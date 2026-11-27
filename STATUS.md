@@ -1,10 +1,10 @@
 # STATUS — svrun
 
-> Local-only private git repository (`~/Silicon/git/svrun`, symlinked at `~/Silicon/active/svrun`). Update before ending a session.
+> Private GitHub repository (`https://github.com/mayurkubavat/svrun`; local clone `~/Silicon/git/svrun`, symlinked at `~/Silicon/active/svrun`). Update before ending a session.
 
 ## Current Milestone
 
-`v0.1.0` clean-room foundational release built directly on `svlang = "0.6.2"`:
+`v0.1.0` clean-room foundational release built directly on `svlang = "0.6.2"` (`crates.io` publish intentionally deferred for now):
 - Strict acyclic module DAG (`error` -> `value` -> `ir` -> `partition` / `frontend` / `trace` / `backend` -> `scheduler` -> `debug` -> `session`).
 - Flat planar `(val_words, xz_words)` `u32` `StateBuffer` and 128-byte cache-line aligned `PartitionWriteLog` (Apple Silicon M5 Max UMA + P-core ready).
 - Configurable `ExecutionConfig` (`CpuScalar`, optional `--features parallel` `CpuParallel` via `rayon`, and `Gpu` backend seam).
