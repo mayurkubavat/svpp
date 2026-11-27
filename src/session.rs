@@ -18,13 +18,15 @@ use crate::frontend::{compile_to_ir, FrontendInputs};
 use crate::ir::{ArrayId, SignalId, SimDesign};
 use crate::partition::PartitionPlan;
 use crate::query::{
-    why_changed, why_x, ActionEntry, ActionJournal, CausalReport, SignalDiff, SimStats, TraceIndex,
-    WhatIfReport,
+    build_live_wavedb, build_wavedb_with_event_counts, sync_ui_from_evidence, what_if_to_summary,
+    why_changed, why_x, ActionEntry, ActionJournal, CausalReport, SharedWaveDbSink, SignalDiff,
+    SimStats, TraceIndex, WhatIfReport,
 };
 use crate::scheduler::{Kernel, KernelSnapshot, PhaseHook, StopReason};
 #[cfg(feature = "fst")]
 use crate::trace::FstSink;
 use crate::trace::{NullSink, SharedMemorySink, TeeSink, TraceSink, VcdSink};
+use crate::ui::{UiBridge, UiState};
 use crate::value::Logic4;
 
 /// Complete, self-contained configuration for one `svrun` simulation run.
@@ -48,6 +50,8 @@ pub struct SimOptions {
     pub fst_path: Option<PathBuf>,
     /// Record signal transitions into an in-memory [`TraceIndex`] for live causality/MCP queries.
     pub record_trace_index: bool,
+    /// Record runtime statement/branch write attributions into live [`SharedWaveDbSink`] / [`SharedMemorySink`].
+    pub record_attribution: bool,
 }
 
 impl Default for SimOptions {
@@ -59,6 +63,7 @@ impl Default for SimOptions {
             vcd_path: None,
             fst_path: None,
             record_trace_index: false,
+            record_attribution: false,
         }
     }
 }
@@ -123,10 +128,18 @@ impl SimOptions {
         self
     }
 
-    /// Enables in-memory [`TraceIndex`] recording for `why_changed`, `why_x`, and `trace_query`.
+    /// Enables in-memory [`TraceIndex`] and live `WaveDb` attribution recording for causality/evidence queries.
     #[must_use]
     pub const fn with_trace_index(mut self, enabled: bool) -> Self {
         self.record_trace_index = enabled;
+        self.record_attribution = enabled;
+        self
+    }
+
+    /// Explicitly enables or disables runtime write/branch attribution recording.
+    #[must_use]
+    pub const fn with_attribution(mut self, enabled: bool) -> Self {
+        self.record_attribution = enabled;
         self
     }
 }
@@ -153,6 +166,7 @@ pub struct Simulator {
     kernel: Kernel,
     sink: Box<dyn TraceSink>,
     mem_trace: Option<SharedMemorySink>,
+    wave_sink: Option<SharedWaveDbSink>,
     journal: ActionJournal,
 }
 
@@ -168,7 +182,11 @@ impl Simulator {
         }
 
         let design = compile_to_ir(&options.frontend)?;
-        let mem_trace = options.record_trace_index.then(SharedMemorySink::new);
+        let mem_trace = options
+            .record_trace_index
+            .then(|| SharedMemorySink::with_attribution(options.record_attribution));
+        let wave_sink = (options.record_trace_index || options.record_attribution)
+            .then(|| SharedWaveDbSink::with_attribution(options.record_attribution));
 
         let mut sinks: Vec<Box<dyn TraceSink>> = Vec::new();
         if let Some(path) = &options.vcd_path {
@@ -182,6 +200,9 @@ impl Simulator {
         if let Some(mem) = &mem_trace {
             sinks.push(Box::new(mem.clone()));
         }
+        if let Some(ws) = &wave_sink {
+            sinks.push(Box::new(ws.clone()));
+        }
 
         let mut iter = sinks.into_iter();
         let (sink, trace_enabled): (Box<dyn TraceSink>, bool) = match iter.next() {
@@ -194,6 +215,7 @@ impl Simulator {
 
         let mut sim = Self::from_design(design, options.execution, sink, trace_enabled)?;
         sim.mem_trace = mem_trace;
+        sim.wave_sink = wave_sink;
         Ok(sim)
     }
 
@@ -211,6 +233,7 @@ impl Simulator {
             kernel,
             sink,
             mem_trace: None,
+            wave_sink: None,
             journal: ActionJournal::default(),
         })
     }
@@ -284,6 +307,171 @@ impl Simulator {
     pub fn why_x(&self, signal: SignalId, time: u64, max_depth: u32) -> CausalReport {
         let index = self.trace_index();
         why_x(self.kernel.design(), &index, signal, time, max_depth)
+    }
+
+    /// Returns a consistent [`svrun_wavedb::WaveDb`] snapshot of the session's recorded waveform
+    /// and dynamic write/branch attributions, overlaid with live `force` flags.
+    #[must_use]
+    pub fn wavedb(&self) -> svrun_wavedb::WaveDb {
+        let cur_time = self.kernel.current_time();
+        if let Some(ws) = &self.wave_sink {
+            return ws.snapshot_with_live_state(cur_time, self.kernel.state());
+        }
+        if let Some(mem) = &self.mem_trace {
+            return build_wavedb_with_event_counts(
+                self.kernel.design(),
+                &mem.events_snapshot(),
+                &mem.attributions_snapshot(),
+                &mem.event_attr_counts_snapshot(),
+                cur_time,
+            );
+        }
+        build_live_wavedb(self.kernel.design(), self.kernel.state(), cur_time)
+    }
+
+    /// Seam 1: Inspects settled 4-state signal values at `time` (defaults to current time).
+    #[must_use]
+    pub fn inspect_state(
+        &self,
+        scope_or_glob: &str,
+        time: Option<u64>,
+        max_signals: usize,
+    ) -> svrun_wavedb::EvidencePacket {
+        let db = self.wavedb();
+        db.inspect_state(
+            scope_or_glob,
+            time.unwrap_or_else(|| db.end_time()),
+            max_signals,
+        )
+    }
+
+    /// Seam 1 with an explicit `max_tokens` compaction budget.
+    #[must_use]
+    pub fn inspect_state_with_budget(
+        &self,
+        scope_or_glob: &str,
+        time: Option<u64>,
+        max_signals: usize,
+        max_tokens: usize,
+    ) -> svrun_wavedb::EvidencePacket {
+        let db = self.wavedb();
+        db.inspect_state_with_budget(
+            scope_or_glob,
+            time.unwrap_or_else(|| db.end_time()),
+            max_signals,
+            max_tokens,
+        )
+    }
+
+    /// Seam 2: Walks the backward active driver cone of `signal` at `time` (defaults to current time).
+    #[must_use]
+    pub fn active_driver_cone(
+        &self,
+        signal: &str,
+        time: Option<u64>,
+        max_depth: usize,
+        what_if: Option<&svrun_wavedb::WhatIfSummary>,
+    ) -> svrun_wavedb::EvidencePacket {
+        let db = self.wavedb();
+        db.active_driver_cone(
+            signal,
+            time.unwrap_or_else(|| db.end_time()),
+            max_depth,
+            what_if,
+        )
+    }
+
+    /// Seam 2 with an explicit `max_tokens` compaction budget.
+    #[must_use]
+    pub fn active_driver_cone_with_budget(
+        &self,
+        signal: &str,
+        time: Option<u64>,
+        max_depth: usize,
+        what_if: Option<&svrun_wavedb::WhatIfSummary>,
+        max_tokens: usize,
+    ) -> svrun_wavedb::EvidencePacket {
+        let db = self.wavedb();
+        db.active_driver_cone_with_budget(
+            signal,
+            time.unwrap_or_else(|| db.end_time()),
+            max_depth,
+            what_if,
+            max_tokens,
+        )
+    }
+
+    /// Seam 2 paired with a zero-side-effect counterfactual `what_if` probe at current session state.
+    pub fn active_driver_cone_with_what_if(
+        &mut self,
+        signal: &str,
+        time: Option<u64>,
+        max_depth: usize,
+        forces: &[(SignalId, Logic4)],
+        ticks: u64,
+    ) -> SimResult<svrun_wavedb::EvidencePacket> {
+        let report = self.what_if(forces, ticks)?;
+        let summary = what_if_to_summary(&report);
+        Ok(self.active_driver_cone(signal, time, max_depth, Some(&summary)))
+    }
+
+    /// Seam 3: Walks backward over planar `xz_words != 0` to pinpoint the exact cycle and
+    /// statement that injected `X` into `signal`.
+    #[must_use]
+    pub fn find_x_origin(&self, signal: &str, time: Option<u64>) -> svrun_wavedb::EvidencePacket {
+        let db = self.wavedb();
+        db.find_x_origin(signal, time.unwrap_or_else(|| db.end_time()))
+    }
+
+    /// Seam 3 with an explicit `max_tokens` compaction budget.
+    #[must_use]
+    pub fn find_x_origin_with_budget(
+        &self,
+        signal: &str,
+        time: Option<u64>,
+        max_tokens: usize,
+    ) -> svrun_wavedb::EvidencePacket {
+        let db = self.wavedb();
+        db.find_x_origin_with_budget(signal, time.unwrap_or_else(|| db.end_time()), max_tokens)
+    }
+
+    /// Seam 4: Summarizes transitions, stalls, FSM timelines, and protocol bursts in `[t_start, t_end]`.
+    #[must_use]
+    pub fn query_wave_window(
+        &self,
+        signals: &[String],
+        t_start: u64,
+        t_end: Option<u64>,
+        options: &svrun_wavedb::WindowQueryOptions,
+    ) -> svrun_wavedb::EvidencePacket {
+        let db = self.wavedb();
+        db.query_wave_window(
+            signals,
+            t_start,
+            t_end.unwrap_or_else(|| db.end_time()),
+            options,
+        )
+    }
+
+    /// Seam 5: Compares `ref_trace` against this session's `WaveDb` across `mapping`.
+    #[must_use]
+    pub fn diff_traces(
+        &self,
+        ref_trace: &svrun_wavedb::WaveDb,
+        mapping: &svrun_wavedb::TraceMapping,
+    ) -> svrun_wavedb::EvidencePacket {
+        let dut_db = self.wavedb();
+        svrun_wavedb::diff_traces(ref_trace, &dut_db, mapping)
+    }
+
+    /// Synchronizes a [`UiBridge`] viewport, watched signals, cone highlights, and annotations
+    /// from an [`svrun_wavedb::EvidencePacket`].
+    pub fn sync_ui_evidence(
+        &self,
+        ui: &mut dyn UiBridge,
+        packet: &svrun_wavedb::EvidencePacket,
+    ) -> UiState {
+        sync_ui_from_evidence(ui, packet)
     }
 
     /// Executes a zero-side-effect counterfactual `what_if` probe, then restores exact prior state.

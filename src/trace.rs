@@ -13,7 +13,8 @@ use std::io::{BufWriter, Seek, SeekFrom};
 #[cfg(feature = "fst")]
 use std::path::Path;
 #[cfg(feature = "fst")]
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "fst")]
@@ -27,10 +28,44 @@ use crate::error::SimError;
 use crate::error::SimResult;
 #[cfg(feature = "fst")]
 use crate::ir::SignalDecl;
-use crate::ir::{ScopeId, SignalId, SimDesign};
+use crate::ir::{BranchKind, ProcessId, ScopeId, SignalId, SimDesign, SourceLoc, StmtId};
 use crate::value::Logic4;
 #[cfg(feature = "fst")]
 use crate::value::{Bit4, NetKind};
+
+/// One dynamic conditional branch decision evaluated along a signal write path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchDecision {
+    /// Source location of the branch condition or case arm.
+    pub loc: SourceLoc,
+    /// Conditional construct kind (`If`, `Case`, or `Ternary`).
+    pub kind: BranchKind,
+    /// Compact source condition or case arm pattern text.
+    pub condition: String,
+    /// Compact evaluated value string of the branch predicate or discriminant.
+    pub evaluated: String,
+    /// Whether this branch arm was taken.
+    pub taken: bool,
+}
+
+/// Runtime provenance record for a single committed signal value change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriteAttribution {
+    /// Simulation timestamp when the write committed.
+    pub time: u64,
+    /// Zero-based delta cycle within `time`.
+    pub delta: u32,
+    /// Signal whose value changed.
+    pub signal: SignalId,
+    /// Process that originated the write (`ProcessId(u32::MAX)` for external `force`/`release`/`deposit`).
+    pub process: ProcessId,
+    /// Statement or ternary expression ID in [`SimDesign::stmt_table`] if known.
+    pub stmt_id: Option<StmtId>,
+    /// Source location of the originating statement if known.
+    pub loc: Option<SourceLoc>,
+    /// Dynamic enclosing branch decisions active when this write was computed.
+    pub branches: Vec<BranchDecision>,
+}
 
 /// Streaming trace callback interface driven by the simulation kernel.
 pub trait TraceSink {
@@ -48,6 +83,16 @@ pub trait TraceSink {
 
     /// Flushes and finalizes the trace at `end_time`.
     fn on_finish(&mut self, end_time: u64) -> SimResult<()>;
+
+    /// Returns `true` if this sink wants runtime write and branch attribution callbacks.
+    ///
+    /// Default returns `false` so file-only and null sinks incur zero attribution overhead.
+    fn wants_attribution(&self) -> bool {
+        false
+    }
+
+    /// Records runtime write provenance immediately after [`TraceSink::on_change`].
+    fn on_write_attribution(&mut self, _attr: &WriteAttribution) {}
 }
 
 /// Zero-overhead trace sink that discards all events.
@@ -91,10 +136,37 @@ pub struct TraceEvent {
 #[derive(Clone, Debug, Default)]
 pub struct MemoryTraceSink {
     current_time: u64,
+    collect_attribution: bool,
+    last_change_idx: Option<usize>,
+    event_attr_counts: Vec<usize>,
     /// Recorded signal change events in chronological order.
     pub events: Vec<TraceEvent>,
+    /// Recorded runtime write attribution events when attribution collection is enabled.
+    pub attributions: Vec<WriteAttribution>,
     /// Final simulation timestamp seen in [`TraceSink::on_finish`].
     pub end_time: u64,
+}
+
+impl MemoryTraceSink {
+    /// Creates an in-memory trace sink with explicit attribution collection setting.
+    #[must_use]
+    pub fn with_attribution(enabled: bool) -> Self {
+        Self {
+            collect_attribution: enabled,
+            ..Self::default()
+        }
+    }
+
+    /// Enables or disables runtime write attribution collection.
+    pub fn set_attribution(&mut self, enabled: bool) {
+        self.collect_attribution = enabled;
+    }
+
+    /// Returns the exact count of [`WriteAttribution`] records emitted for each recorded [`TraceEvent`].
+    #[must_use]
+    pub fn event_attr_counts(&self) -> &[usize] {
+        &self.event_attr_counts
+    }
 }
 
 impl TraceSink for MemoryTraceSink {
@@ -103,18 +175,21 @@ impl TraceSink for MemoryTraceSink {
     }
 
     fn on_initial(&mut self, values: &[(SignalId, Logic4)]) -> SimResult<()> {
+        self.last_change_idx = None;
         for (sig, val) in values {
             self.events.push(TraceEvent {
                 time: 0,
                 signal: *sig,
                 value: val.clone(),
             });
+            self.event_attr_counts.push(0);
         }
         Ok(())
     }
 
     fn on_time(&mut self, time: u64) -> SimResult<()> {
         self.current_time = time;
+        self.last_change_idx = None;
         Ok(())
     }
 
@@ -124,12 +199,36 @@ impl TraceSink for MemoryTraceSink {
             signal,
             value: value.clone(),
         });
+        self.event_attr_counts.push(0);
+        self.last_change_idx = Some(self.events.len() - 1);
         Ok(())
     }
 
     fn on_finish(&mut self, end_time: u64) -> SimResult<()> {
         self.end_time = end_time;
+        self.last_change_idx = None;
         Ok(())
+    }
+
+    fn wants_attribution(&self) -> bool {
+        self.collect_attribution
+    }
+
+    fn on_write_attribution(&mut self, attr: &WriteAttribution) {
+        if self.collect_attribution {
+            self.attributions.push(attr.clone());
+            if let Some(idx) = self.last_change_idx {
+                if self
+                    .events
+                    .get(idx)
+                    .is_some_and(|e| e.time == attr.time && e.signal == attr.signal)
+                {
+                    if let Some(c) = self.event_attr_counts.get_mut(idx) {
+                        *c = c.saturating_add(1);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -137,13 +236,31 @@ impl TraceSink for MemoryTraceSink {
 #[derive(Clone, Debug, Default)]
 pub struct SharedMemorySink {
     inner: Arc<Mutex<MemoryTraceSink>>,
+    attr_enabled: Arc<AtomicBool>,
 }
 
 impl SharedMemorySink {
-    /// Creates a new empty [`SharedMemorySink`].
+    /// Creates a new empty [`SharedMemorySink`] with attribution disabled.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a new [`SharedMemorySink`] with explicit attribution collection setting.
+    #[must_use]
+    pub fn with_attribution(enabled: bool) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(MemoryTraceSink::with_attribution(enabled))),
+            attr_enabled: Arc::new(AtomicBool::new(enabled)),
+        }
+    }
+
+    /// Enables or disables runtime write attribution collection.
+    pub fn set_attribution(&self, enabled: bool) {
+        self.attr_enabled.store(enabled, AtomicOrdering::Relaxed);
+        if let Ok(mut g) = self.inner.lock() {
+            g.set_attribution(enabled);
+        }
     }
 
     /// Clones a snapshot of all recorded [`TraceEvent`]s so far.
@@ -159,6 +276,30 @@ impl SharedMemorySink {
     #[must_use]
     pub fn event_count(&self) -> usize {
         self.inner.lock().map_or(0, |g| g.events.len())
+    }
+
+    /// Clones a snapshot of all recorded [`WriteAttribution`] entries so far.
+    #[must_use]
+    pub fn attributions_snapshot(&self) -> Vec<WriteAttribution> {
+        self.inner
+            .lock()
+            .map(|guard| guard.attributions.clone())
+            .unwrap_or_default()
+    }
+
+    /// Number of recorded write attribution entries.
+    #[must_use]
+    pub fn attribution_count(&self) -> usize {
+        self.inner.lock().map_or(0, |g| g.attributions.len())
+    }
+
+    /// Clones a snapshot of per-event attribution counts aligned 1:1 with [`Self::events_snapshot`].
+    #[must_use]
+    pub fn event_attr_counts_snapshot(&self) -> Vec<usize> {
+        self.inner
+            .lock()
+            .map(|guard| guard.event_attr_counts().to_vec())
+            .unwrap_or_default()
     }
 }
 
@@ -196,6 +337,19 @@ impl TraceSink for SharedMemorySink {
             g.on_finish(end_time)?;
         }
         Ok(())
+    }
+
+    fn wants_attribution(&self) -> bool {
+        self.attr_enabled.load(AtomicOrdering::Relaxed)
+    }
+
+    fn on_write_attribution(&mut self, attr: &WriteAttribution) {
+        if !self.wants_attribution() {
+            return;
+        }
+        if let Ok(mut g) = self.inner.lock() {
+            g.on_write_attribution(attr);
+        }
     }
 }
 
@@ -237,6 +391,19 @@ impl TraceSink for TeeSink {
     fn on_finish(&mut self, end_time: u64) -> SimResult<()> {
         self.first.on_finish(end_time)?;
         self.second.on_finish(end_time)
+    }
+
+    fn wants_attribution(&self) -> bool {
+        self.first.wants_attribution() || self.second.wants_attribution()
+    }
+
+    fn on_write_attribution(&mut self, attr: &WriteAttribution) {
+        if self.first.wants_attribution() {
+            self.first.on_write_attribution(attr);
+        }
+        if self.second.wants_attribution() {
+            self.second.on_write_attribution(attr);
+        }
     }
 }
 
@@ -547,7 +714,20 @@ const fn fst_var_type(sig: &SignalDecl) -> FstVarType {
         Some(NetKind::Tri0) => FstVarType::Tri0,
         Some(NetKind::Tri1) => FstVarType::Tri1,
         None if sig.is_net => FstVarType::Wire,
-        None if sig.four_state => FstVarType::Logic,
+        None if sig.four_state => {
+            if sig.signed && sig.width == 32 {
+                FstVarType::Integer
+            } else {
+                FstVarType::Logic
+            }
+        }
+        None if sig.signed => match sig.width {
+            8 => FstVarType::Byte,
+            16 => FstVarType::ShortInt,
+            32 => FstVarType::Int,
+            64 => FstVarType::LongInt,
+            _ => FstVarType::Bit,
+        },
         None => FstVarType::Bit,
     }
 }
@@ -1536,5 +1716,65 @@ mod fst_tests {
         ));
         assert!(offset_sink.into_inner().is_none());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod attribution_tests {
+    use super::*;
+    use crate::ir::{BranchKind, ProcessId, SignalId, SourceLoc, StmtId};
+
+    #[test]
+    fn attribution_sink_opt_in_and_tee_forwarding() {
+        assert!(!NullSink.wants_attribution());
+        let mem_default = MemoryTraceSink::default();
+        assert!(!mem_default.wants_attribution());
+
+        let mut mem_attr = MemoryTraceSink::with_attribution(true);
+        assert!(mem_attr.wants_attribution());
+
+        let shared = SharedMemorySink::with_attribution(true);
+        assert!(shared.wants_attribution());
+        assert_eq!(shared.attribution_count(), 0);
+
+        let mut tee = TeeSink::new(Box::new(NullSink), Box::new(shared.clone()));
+        assert!(tee.wants_attribution());
+
+        let sample = WriteAttribution {
+            time: 10,
+            delta: 1,
+            signal: SignalId(2),
+            process: ProcessId(0),
+            stmt_id: Some(StmtId(3)),
+            loc: Some(SourceLoc {
+                file: 1,
+                line: 14,
+                column: 9,
+                expansion: None,
+            }),
+            branches: vec![BranchDecision {
+                loc: SourceLoc {
+                    file: 1,
+                    line: 13,
+                    column: 13,
+                    expansion: None,
+                },
+                kind: BranchKind::If,
+                condition: "en".to_string(),
+                evaluated: "1'b1".to_string(),
+                taken: true,
+            }],
+        };
+
+        mem_attr.on_write_attribution(&sample);
+        tee.on_write_attribution(&sample);
+
+        assert_eq!(mem_attr.attributions, vec![sample.clone()]);
+        assert_eq!(shared.attribution_count(), 1);
+        assert_eq!(shared.attributions_snapshot(), vec![sample]);
+
+        shared.set_attribution(false);
+        assert!(!shared.wants_attribution());
+        assert!(!tee.wants_attribution());
     }
 }

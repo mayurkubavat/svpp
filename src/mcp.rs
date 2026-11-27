@@ -12,12 +12,16 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
 use serde_json::{json, Value};
+use svrun_wavedb::{
+    BurstSpec, EvidencePacket, FsmSpec, PortMapping, StallCondSpec, TraceMapping, WaveDb,
+    WindowQueryOptions,
+};
 
 use crate::backend::{BackendKind, ExecutionConfig};
 use crate::debug::DebugSession;
 use crate::error::{SimError, SimResult};
 use crate::ir::EdgeKind;
-use crate::query::ActionEntry;
+use crate::query::{map_wavedb_error, sync_ui_from_evidence, what_if_to_summary, ActionEntry};
 use crate::scheduler::StopReason;
 use crate::session::{SimOptions, Simulator};
 use crate::ui::{
@@ -174,6 +178,11 @@ impl McpServer {
             "why_x" => self.tool_why(args, true),
             "what_if" => self.tool_what_if(args),
             "journal_export" => self.tool_journal_export(args),
+            "inspect_state" => self.tool_inspect_state(args),
+            "active_driver_cone" => self.tool_active_driver_cone(args),
+            "find_x_origin" => self.tool_find_x_origin(args),
+            "query_wave_window" => self.tool_query_wave_window(args),
+            "diff_traces" => self.tool_diff_traces(args),
             "ui_snapshot" => Ok(ui_state_to_json(&self.ui.snapshot())),
             "ui_control" => self.tool_ui_control(args),
             "ui_propose_decision" => self.tool_ui_propose_decision(args),
@@ -797,9 +806,22 @@ impl McpServer {
                 cursor_secondary: args.get("cursor_secondary").and_then(Value::as_u64),
             },
             "add_signals" => UiCommand::AddSignals(string_array(args, "paths")?),
+            "set_watched_signals" => UiCommand::SetWatchedSignals(string_array(args, "paths")?),
             "remove_signals" => UiCommand::RemoveSignals(string_array(args, "paths")?),
             "highlight_cone" => UiCommand::HighlightCone(string_array(args, "paths")?),
             "select_scope" => UiCommand::SelectScope(required_str(args, "scope")?.to_string()),
+            "clear_annotations" => UiCommand::ClearAnnotations,
+            "dismiss_decision" => {
+                let decision_id =
+                    args.get("decision_id")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| {
+                            SimError::InvalidOption(
+                                "dismiss_decision requires `decision_id`".to_string(),
+                            )
+                        })?;
+                UiCommand::DismissDecision { decision_id }
+            }
             "annotate" => {
                 let sev = match args
                     .get("severity")
@@ -875,6 +897,382 @@ impl McpServer {
         });
         Ok(ui_state_to_json(&state))
     }
+
+    fn resolve_wave_source(&self, args: &Value) -> SimResult<WaveDb> {
+        resolve_named_wave_source(
+            &self.sessions,
+            args,
+            "session_id",
+            "vcd_path",
+            "fst_path",
+            None,
+            "waveform",
+        )
+    }
+
+    fn finish_evidence(&mut self, args: &Value, pkt: &EvidencePacket) -> Value {
+        if args
+            .get("sync_ui")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            let _ = sync_ui_from_evidence(self.ui.as_mut(), pkt);
+        }
+        pkt.to_json_value()
+    }
+
+    fn tool_inspect_state(&mut self, args: &Value) -> SimResult<Value> {
+        let db = self.resolve_wave_source(args)?;
+        let scope_or_glob = args
+            .get("scope_or_glob")
+            .or_else(|| args.get("scope"))
+            .or_else(|| args.get("glob"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let time = args
+            .get("time")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| db.end_time());
+        let max_signals = args
+            .get("max_signals")
+            .and_then(Value::as_u64)
+            .map_or(64, |v| v as usize);
+        let max_tokens = args
+            .get("max_tokens")
+            .and_then(Value::as_u64)
+            .map_or(WaveDb::DEFAULT_MAX_TOKENS, |v| v as usize);
+        let pkt = db.inspect_state_with_budget(scope_or_glob, time, max_signals, max_tokens);
+        Ok(self.finish_evidence(args, &pkt))
+    }
+
+    fn tool_active_driver_cone(&mut self, args: &Value) -> SimResult<Value> {
+        let signal = args
+            .get("signal")
+            .or_else(|| args.get("path"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                SimError::InvalidOption(
+                    "active_driver_cone requires `signal` (or `path`) string".to_string(),
+                )
+            })?
+            .to_string();
+        let max_depth = args
+            .get("max_depth")
+            .and_then(Value::as_u64)
+            .map_or(8, |v| v as usize);
+        let max_tokens = args
+            .get("max_tokens")
+            .and_then(Value::as_u64)
+            .map_or(WaveDb::DEFAULT_MAX_TOKENS, |v| v as usize);
+
+        let what_if_summary = if let Some(wi) = args.get("what_if").filter(|v| !v.is_null()) {
+            let sid = args.get("session_id").and_then(Value::as_str).ok_or_else(|| {
+                SimError::InvalidOption(
+                    "`what_if` requires a live `session_id` (cannot run counterfactuals on static VCD/FST files)"
+                        .to_string(),
+                )
+            })?;
+            if args.get("vcd_path").is_some() || args.get("fst_path").is_some() {
+                return Err(SimError::InvalidOption(
+                    "specify exactly one of `session_id`, `vcd_path`, or `fst_path`".to_string(),
+                ));
+            }
+            let ticks = wi.get("ticks").and_then(Value::as_u64).unwrap_or(10);
+            let forces_val = wi.get("forces").and_then(Value::as_array).ok_or_else(|| {
+                SimError::InvalidOption("`what_if` requires `forces` array".to_string())
+            })?;
+            let sim = self
+                .sessions
+                .get_mut(sid)
+                .ok_or_else(|| SimError::InvalidOption(format!("unknown session_id '{sid}'")))?;
+            let mut forces = Vec::with_capacity(forces_val.len());
+            for entry in forces_val {
+                let path = required_str(entry, "path")?;
+                let lit = required_str(entry, "value")?;
+                forces.push((sim.resolve_signal(path)?, parse_lit(lit)?));
+            }
+            let report = sim.what_if(&forces, ticks)?;
+            Some(what_if_to_summary(&report))
+        } else {
+            None
+        };
+
+        let db = self.resolve_wave_source(args)?;
+        let time = args
+            .get("time")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| db.end_time());
+        let pkt = db.active_driver_cone_with_budget(
+            &signal,
+            time,
+            max_depth,
+            what_if_summary.as_ref(),
+            max_tokens,
+        );
+        Ok(self.finish_evidence(args, &pkt))
+    }
+
+    fn tool_find_x_origin(&mut self, args: &Value) -> SimResult<Value> {
+        let signal = args
+            .get("signal")
+            .or_else(|| args.get("path"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                SimError::InvalidOption(
+                    "find_x_origin requires `signal` (or `path`) string".to_string(),
+                )
+            })?;
+        let db = self.resolve_wave_source(args)?;
+        let time = args
+            .get("time")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| db.end_time());
+        let max_tokens = args
+            .get("max_tokens")
+            .and_then(Value::as_u64)
+            .map_or(WaveDb::DEFAULT_MAX_TOKENS, |v| v as usize);
+        let pkt = db.find_x_origin_with_budget(signal, time, max_tokens);
+        Ok(self.finish_evidence(args, &pkt))
+    }
+
+    fn tool_query_wave_window(&mut self, args: &Value) -> SimResult<Value> {
+        let db = self.resolve_wave_source(args)?;
+        let signals = optional_string_array(args, "signals")
+            .or_else(|| optional_string_array(args, "paths"))
+            .unwrap_or_default();
+        let t_start = args.get("t_start").and_then(Value::as_u64).unwrap_or(0);
+        let t_end = args
+            .get("t_end")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| db.end_time());
+        let opts = parse_window_query_options(args)?;
+        let pkt = db.query_wave_window(&signals, t_start, t_end, &opts);
+        Ok(self.finish_evidence(args, &pkt))
+    }
+
+    fn tool_diff_traces(&mut self, args: &Value) -> SimResult<Value> {
+        let ref_db = resolve_named_wave_source(
+            &self.sessions,
+            args,
+            "ref_session_id",
+            "ref_vcd_path",
+            "ref_fst_path",
+            None,
+            "ref",
+        )?;
+        let dut_db = resolve_named_wave_source(
+            &self.sessions,
+            args,
+            "dut_session_id",
+            "dut_vcd_path",
+            "dut_fst_path",
+            Some("session_id"),
+            "dut",
+        )?;
+        let mapping = parse_trace_mapping(args)?;
+        let pkt = svrun_wavedb::diff_traces(&ref_db, &dut_db, &mapping);
+        Ok(self.finish_evidence(args, &pkt))
+    }
+}
+
+fn resolve_named_wave_source(
+    sessions: &BTreeMap<String, Simulator>,
+    args: &Value,
+    sid_key: &str,
+    vcd_key: &str,
+    fst_key: &str,
+    fallback_sid_key: Option<&str>,
+    role: &str,
+) -> SimResult<WaveDb> {
+    let sid = args
+        .get(sid_key)
+        .and_then(Value::as_str)
+        .or_else(|| fallback_sid_key.and_then(|k| args.get(k).and_then(Value::as_str)));
+    let vcd = args.get(vcd_key).and_then(Value::as_str);
+    let fst = args.get(fst_key).and_then(Value::as_str);
+
+    let count =
+        usize::from(sid.is_some()) + usize::from(vcd.is_some()) + usize::from(fst.is_some());
+    if count != 1 {
+        return Err(SimError::InvalidOption(format!(
+            "specify exactly one {role} source (`{sid_key}`, `{vcd_key}`, or `{fst_key}`)"
+        )));
+    }
+    if let Some(id) = sid {
+        let sim = sessions
+            .get(id)
+            .ok_or_else(|| SimError::InvalidOption(format!("unknown session_id '{id}'")))?;
+        return Ok(sim.wavedb());
+    }
+    if let Some(path) = vcd {
+        return WaveDb::from_vcd_file(path).map_err(map_wavedb_error);
+    }
+    if let Some(path) = fst {
+        #[cfg(feature = "fst")]
+        {
+            return WaveDb::from_fst_file(path).map_err(map_wavedb_error);
+        }
+        #[cfg(not(feature = "fst"))]
+        {
+            let _ = path;
+            return Err(SimError::InvalidOption(
+                "FST waveform input (`fst_path`) requires building svrun with `--features fst`"
+                    .to_string(),
+            ));
+        }
+    }
+    Err(SimError::InvalidOption(format!("missing {role} source")))
+}
+
+fn optional_string_array(obj: &Value, key: &str) -> Option<Vec<String>> {
+    let arr = obj.get(key)?.as_array()?;
+    Some(
+        arr.iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect(),
+    )
+}
+
+fn parse_window_query_options(args: &Value) -> SimResult<WindowQueryOptions> {
+    let mut opts = WindowQueryOptions::default();
+    let nested = args.get("options").filter(|v| v.is_object());
+    let sources = [nested, Some(args)];
+    for src in sources.into_iter().flatten() {
+        if let Some(v) = src.get("max_tokens").and_then(Value::as_u64) {
+            opts.max_tokens = v as usize;
+        }
+        if let Some(v) = src.get("max_signals").and_then(Value::as_u64) {
+            opts.max_signals = v as usize;
+        }
+        if let Some(v) = src.get("clock_signal").and_then(Value::as_str) {
+            opts.clock_signal = Some(v.to_string());
+        }
+        if let Some(v) = src.get("cycle_period").and_then(Value::as_u64) {
+            opts.cycle_period = Some(v);
+        }
+        if let Some(v) = src.get("stall_min_cycles").and_then(Value::as_u64) {
+            opts.stall_min_cycles = v;
+        }
+        if let Some(v) = src.get("auto_detect_fsm").and_then(Value::as_bool) {
+            opts.auto_detect_fsm = v;
+        }
+        if let Some(arr) = src.get("stall_conditions").and_then(Value::as_array) {
+            opts.stall_conditions.clear();
+            for item in arr {
+                let label = required_str(item, "label")?.to_string();
+                let min_cycles = item.get("min_cycles").and_then(Value::as_u64).unwrap_or(4);
+                let terms_arr = item.get("terms").and_then(Value::as_array).ok_or_else(|| {
+                    SimError::InvalidOption(
+                        "stall_conditions entry requires `terms` array".to_string(),
+                    )
+                })?;
+                let mut terms = Vec::with_capacity(terms_arr.len());
+                for t in terms_arr {
+                    if let Some(pair) = t.as_array() {
+                        if pair.len() == 2 {
+                            if let (Some(sig), Some(val)) = (pair[0].as_str(), pair[1].as_str()) {
+                                terms.push((sig.to_string(), val.to_string()));
+                                continue;
+                            }
+                        }
+                    }
+                    let sig = required_str(t, "signal")?;
+                    let val = required_str(t, "value")?;
+                    terms.push((sig.to_string(), val.to_string()));
+                }
+                opts.stall_conditions.push(StallCondSpec {
+                    label,
+                    terms,
+                    min_cycles,
+                });
+            }
+        }
+        if let Some(arr) = src.get("fsm_signals").and_then(Value::as_array) {
+            opts.fsm_signals.clear();
+            for item in arr {
+                let signal = required_str(item, "signal")?.to_string();
+                let mut state_names = BTreeMap::new();
+                if let Some(map_obj) = item.get("state_names").and_then(Value::as_object) {
+                    for (k, v) in map_obj {
+                        if let Some(vs) = v.as_str() {
+                            state_names.insert(k.clone(), vs.to_string());
+                        }
+                    }
+                }
+                opts.fsm_signals.push(FsmSpec {
+                    signal,
+                    state_names,
+                });
+            }
+        }
+        if let Some(arr) = src.get("protocol_bursts").and_then(Value::as_array) {
+            opts.protocol_bursts.clear();
+            for item in arr {
+                let name = required_str(item, "name")?.to_string();
+                let valid_signal = required_str(item, "valid_signal")?.to_string();
+                let ready_signal = item
+                    .get("ready_signal")
+                    .and_then(Value::as_str)
+                    .map(String::from);
+                let data_signals = optional_string_array(item, "data_signals").unwrap_or_default();
+                opts.protocol_bursts.push(BurstSpec {
+                    name,
+                    valid_signal,
+                    ready_signal,
+                    data_signals,
+                });
+            }
+        }
+    }
+    Ok(opts)
+}
+
+fn parse_trace_mapping(args: &Value) -> SimResult<TraceMapping> {
+    let mut mapping = TraceMapping::default();
+    let nested = args.get("mapping").filter(|v| v.is_object());
+    let sources = [nested, Some(args)];
+    for src in sources.into_iter().flatten() {
+        if let Some(v) = src.get("auto_match_by_name").and_then(Value::as_bool) {
+            mapping.auto_match_by_name = v;
+        }
+        if let Some(v) = src.get("t_start").and_then(Value::as_u64) {
+            mapping.t_start = v;
+        }
+        if let Some(v) = src.get("t_end").and_then(Value::as_u64) {
+            mapping.t_end = Some(v);
+        }
+        if let Some(v) = src.get("clock_signal").and_then(Value::as_str) {
+            mapping.clock_signal = Some(v.to_string());
+        }
+        if let Some(v) = src.get("cone_depth").and_then(Value::as_u64) {
+            mapping.cone_depth = v as usize;
+        }
+        if let Some(v) = src.get("max_tokens").and_then(Value::as_u64) {
+            mapping.max_tokens = v as usize;
+        }
+        if let Some(arr) = src.get("ports").and_then(Value::as_array) {
+            mapping.ports.clear();
+            for item in arr {
+                let ref_signal = required_str(item, "ref_signal")?.to_string();
+                let dut_signal = required_str(item, "dut_signal")?.to_string();
+                let is_two_state_ref = item
+                    .get("is_two_state_ref")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let ignore_x_on_ref = item
+                    .get("ignore_x_on_ref")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                mapping.ports.push(PortMapping {
+                    ref_signal,
+                    dut_signal,
+                    is_two_state_ref,
+                    ignore_x_on_ref,
+                });
+            }
+        }
+    }
+    Ok(mapping)
 }
 
 fn string_array(obj: &Value, key: &str) -> SimResult<Vec<String>> {
@@ -1224,7 +1622,18 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["set_panel", "focus_time", "add_signals", "remove_signals", "highlight_cone", "select_scope", "annotate"]
+                        "enum": [
+                            "set_panel",
+                            "focus_time",
+                            "add_signals",
+                            "set_watched_signals",
+                            "remove_signals",
+                            "highlight_cone",
+                            "select_scope",
+                            "annotate",
+                            "clear_annotations",
+                            "dismiss_decision"
+                        ]
                     },
                     "panel": { "type": "string" },
                     "t_start": { "type": "integer" },
@@ -1236,7 +1645,8 @@ fn tool_definitions() -> Value {
                     "time": { "type": "integer" },
                     "signal_path": { "type": "string" },
                     "label": { "type": "string" },
-                    "severity": { "type": "string", "enum": ["info", "warning", "error"] }
+                    "severity": { "type": "string", "enum": ["info", "warning", "error"] },
+                    "decision_id": { "type": "integer" }
                 }
             }
         },
@@ -1274,6 +1684,96 @@ fn tool_definitions() -> Value {
                     "decision_id": { "type": "integer" },
                     "option_id": { "type": "string" },
                     "note": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "inspect_state",
+            "description": "Inspect historical or live 4-state signal values with explicit X/Z/forced flags (`svrun.evidence/1`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "vcd_path": { "type": "string" },
+                    "fst_path": { "type": "string" },
+                    "scope_or_glob": { "type": "string" },
+                    "time": { "type": "integer" },
+                    "max_signals": { "type": "integer" },
+                    "max_tokens": { "type": "integer" },
+                    "sync_ui": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "active_driver_cone",
+            "description": "Walk the backward active driver cone with file:line spans, evaluated branch conditions, and optional counterfactual what_if (`svrun.evidence/1`).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["signal"],
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "vcd_path": { "type": "string" },
+                    "fst_path": { "type": "string" },
+                    "signal": { "type": "string" },
+                    "time": { "type": "integer" },
+                    "max_depth": { "type": "integer" },
+                    "max_tokens": { "type": "integer" },
+                    "what_if": { "type": "object" },
+                    "sync_ui": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "find_x_origin",
+            "description": "Walk backward over planar xz_words != 0 to pinpoint the exact cycle, delta, process, and file:line statement injecting X (`svrun.evidence/1`).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["signal"],
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "vcd_path": { "type": "string" },
+                    "fst_path": { "type": "string" },
+                    "signal": { "type": "string" },
+                    "time": { "type": "integer" },
+                    "max_tokens": { "type": "integer" },
+                    "sync_ui": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "query_wave_window",
+            "description": "Summarize transition counts, stuck-at/condition stalls, FSM timelines, and protocol bursts over a time window (`svrun.evidence/1`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "vcd_path": { "type": "string" },
+                    "fst_path": { "type": "string" },
+                    "signals": { "type": "array", "items": { "type": "string" } },
+                    "t_start": { "type": "integer" },
+                    "t_end": { "type": "integer" },
+                    "max_signals": { "type": "integer" },
+                    "max_tokens": { "type": "integer" },
+                    "options": { "type": "object" },
+                    "sync_ui": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "diff_traces",
+            "description": "Diff a reference trace against a DUT trace to pinpoint T_div, diverging signals, SV->SC 2-state X-guard violations, and local causal cone (`svrun.evidence/1`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ref_session_id": { "type": "string" },
+                    "ref_vcd_path": { "type": "string" },
+                    "ref_fst_path": { "type": "string" },
+                    "dut_session_id": { "type": "string" },
+                    "session_id": { "type": "string" },
+                    "dut_vcd_path": { "type": "string" },
+                    "dut_fst_path": { "type": "string" },
+                    "mapping": { "type": "object" },
+                    "sync_ui": { "type": "boolean" }
                 }
             }
         }

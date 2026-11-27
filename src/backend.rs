@@ -10,11 +10,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{SimError, SimResult};
 use crate::ir::{
-    ArrayId, CaseKind, DisplayKind, FormatArg, LhsTarget, LocalSlot, ParamDir, ProcessId, SignalId,
-    SimBinaryOp, SimDesign, SimExpr, SimUnaryOp, Stmt, SubroutineId,
+    ArrayId, BranchKind, CaseKind, DisplayKind, FormatArg, LhsTarget, LocalSlot, ParamDir,
+    ProcessId, SignalId, SimBinaryOp, SimDesign, SimExpr, SimUnaryOp, SourceLoc, Stmt, StmtId,
+    SubroutineId,
 };
 use crate::partition::{DataflowLevel, Partition};
-use crate::value::{Bit4, Logic4, PartitionWriteLog, StagedArrayWrite, StagedWrite, StateBuffer};
+use crate::value::{
+    Bit4, Logic4, PartitionWriteLog, StagedArrayWrite, StagedBranch, StagedLoc, StagedWrite,
+    StagedWriteAttr, StateBuffer,
+};
 
 /// Maximum nested subroutine call depth allowed before aborting with a runtime error.
 const MAX_CALL_DEPTH: usize = 64;
@@ -73,12 +77,27 @@ impl Default for ExecutionConfig {
     }
 }
 
+/// Provenance captured for one behavioral expression signal write in [`ExprSideEffects`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BehavioralWriteAttr {
+    /// Statement ID inside the called function or expression, if known.
+    pub stmt_id: Option<StmtId>,
+    /// Source location of the originating statement, if known.
+    pub loc: Option<SourceLoc>,
+    /// Conditional branch decisions evaluated along the path to this write.
+    pub branches: Vec<StagedBranch>,
+}
+
 /// Side effects captured while evaluating a behavioral expression (e.g., combinational
 /// `function` calls modifying signals, unpacked arrays, or emitting `$display`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExprSideEffects {
     /// Ordered signal writes emitted during expression evaluation.
     pub signal_writes: Vec<(SignalId, Logic4)>,
+    /// Provenance aligned 1:1 with `signal_writes` when attribution collection is enabled.
+    pub signal_write_attrs: Vec<BehavioralWriteAttr>,
+    /// Branch decisions evaluated at the top-level expression (e.g., ternary `Cond`s).
+    pub eval_branches: Vec<StagedBranch>,
     /// Ordered unpacked-array element writes emitted during expression evaluation.
     pub array_writes: Vec<(ArrayId, usize, Logic4)>,
     /// Ordered `$write` (`false`) / `$display` (`true`) formatted output segments.
@@ -93,6 +112,45 @@ pub struct ExprSideEffects {
     pub dumpfile: Option<String>,
     /// `true` if `$dumpvars` executed inside a called function.
     pub dumpvars: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct AttrState {
+    current_stmt: Option<(Option<StmtId>, Option<SourceLoc>)>,
+    branches: Vec<StagedBranch>,
+}
+
+enum AttrTrack<'b> {
+    None,
+    Borrowed(&'b mut AttrState),
+    Owned(AttrState),
+}
+
+impl AttrTrack<'_> {
+    fn state(&self) -> Option<&AttrState> {
+        match self {
+            Self::None => None,
+            Self::Borrowed(s) => Some(s),
+            Self::Owned(s) => Some(s),
+        }
+    }
+
+    fn state_mut(&mut self) -> Option<&mut AttrState> {
+        match self {
+            Self::None => None,
+            Self::Borrowed(s) => Some(s),
+            Self::Owned(s) => Some(s),
+        }
+    }
+}
+
+const fn to_staged_loc(loc: SourceLoc) -> StagedLoc {
+    StagedLoc {
+        file: loc.file,
+        line: loc.line,
+        column: loc.column,
+        expansion: loc.expansion,
+    }
 }
 
 enum StaticStore<'a> {
@@ -184,7 +242,7 @@ impl WriteSink<'_> {
         }
     }
 
-    fn record_signal(&mut self, sig: SignalId, val: Logic4) {
+    fn record_signal(&mut self, sig: SignalId, val: Logic4, attr: Option<&AttrState>) {
         match self {
             Self::ReadOnly { signal_overlay, .. } => {
                 signal_overlay.insert(sig.0, val);
@@ -206,6 +264,17 @@ impl WriteSink<'_> {
                     seq: s,
                     value: val,
                 });
+                if let Some(a) = attr {
+                    let branch_start = log.branches.len() as u32;
+                    let branch_len = a.branches.len() as u32;
+                    log.branches.extend(a.branches.iter().cloned());
+                    log.write_attrs.push(StagedWriteAttr {
+                        stmt_id: a.current_stmt.and_then(|(id, _)| id.map(|x| x.0)),
+                        loc: a.current_stmt.and_then(|(_, loc)| loc.map(to_staged_loc)),
+                        branch_start,
+                        branch_len,
+                    });
+                }
             }
             Self::Behavioral {
                 signal_overlay,
@@ -214,6 +283,13 @@ impl WriteSink<'_> {
             } => {
                 signal_overlay.insert(sig.0, val.clone());
                 effects.signal_writes.push((sig, val));
+                if let Some(a) = attr {
+                    effects.signal_write_attrs.push(BehavioralWriteAttr {
+                        stmt_id: a.current_stmt.and_then(|(id, _)| id),
+                        loc: a.current_stmt.and_then(|(_, loc)| loc),
+                        branches: a.branches.clone(),
+                    });
+                }
             }
         }
     }
@@ -225,6 +301,7 @@ impl WriteSink<'_> {
         width: u32,
         full_overlay_val: Logic4,
         slice_val: Logic4,
+        attr: Option<&AttrState>,
     ) {
         match self {
             Self::ReadOnly { signal_overlay, .. } => {
@@ -247,6 +324,17 @@ impl WriteSink<'_> {
                     seq: s,
                     value: slice_val,
                 });
+                if let Some(a) = attr {
+                    let branch_start = log.branches.len() as u32;
+                    let branch_len = a.branches.len() as u32;
+                    log.branches.extend(a.branches.iter().cloned());
+                    log.write_attrs.push(StagedWriteAttr {
+                        stmt_id: a.current_stmt.and_then(|(id, _)| id.map(|x| x.0)),
+                        loc: a.current_stmt.and_then(|(_, loc)| loc.map(to_staged_loc)),
+                        branch_start,
+                        branch_len,
+                    });
+                }
             }
             Self::Behavioral {
                 signal_overlay,
@@ -255,6 +343,13 @@ impl WriteSink<'_> {
             } => {
                 signal_overlay.insert(sig.0, full_overlay_val.clone());
                 effects.signal_writes.push((sig, full_overlay_val));
+                if let Some(a) = attr {
+                    effects.signal_write_attrs.push(BehavioralWriteAttr {
+                        stmt_id: a.current_stmt.and_then(|(id, _)| id),
+                        loc: a.current_stmt.and_then(|(_, loc)| loc),
+                        branches: a.branches.clone(),
+                    });
+                }
             }
         }
     }
@@ -351,6 +446,31 @@ struct EvalRuntime<'a, 'b> {
     caller_static_sub: Option<SubroutineId>,
     static_store: StaticStore<'b>,
     sink: WriteSink<'b>,
+    attr: AttrTrack<'b>,
+}
+
+impl EvalRuntime<'_, '_> {
+    fn record_signal(&mut self, sig: SignalId, val: Logic4) {
+        self.sink.record_signal(sig, val, self.attr.state());
+    }
+
+    fn record_signal_slice(
+        &mut self,
+        sig: SignalId,
+        lo: u32,
+        width: u32,
+        full_overlay_val: Logic4,
+        slice_val: Logic4,
+    ) {
+        self.sink.record_signal_slice(
+            sig,
+            lo,
+            width,
+            full_overlay_val,
+            slice_val,
+            self.attr.state(),
+        );
+    }
 }
 
 enum FuncFlow {
@@ -398,6 +518,7 @@ pub fn eval_expr(
             signal_overlay: BTreeMap::new(),
             array_overlay: BTreeMap::new(),
         },
+        attr: AttrTrack::None,
     };
     eval_expr_core(expr, &mut locals_copy, &mut rt, 0)
 }
@@ -424,6 +545,7 @@ pub fn eval_expr_with_design(
             signal_overlay: BTreeMap::new(),
             array_overlay: BTreeMap::new(),
         },
+        attr: AttrTrack::None,
     };
     eval_expr_core(expr, &mut locals_copy, &mut rt, 0)
 }
@@ -465,8 +587,35 @@ pub fn eval_expr_with_effects_in_sub(
     static_inited: &mut [BTreeSet<LocalSlot>],
     current_time: u64,
 ) -> SimResult<(Logic4, ExprSideEffects)> {
+    eval_expr_with_effects_in_sub_attr(
+        expr,
+        design,
+        state,
+        locals,
+        caller_static_sub,
+        static_locals,
+        static_inited,
+        current_time,
+        false,
+    )
+}
+
+/// Evaluates a [`SimExpr`] inside a behavioral process with optional branch and write
+/// provenance capture when `collect_attribution` is `true`.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_expr_with_effects_in_sub_attr(
+    expr: &SimExpr,
+    design: &SimDesign,
+    state: &StateBuffer,
+    locals: &mut BTreeMap<LocalSlot, Logic4>,
+    caller_static_sub: Option<SubroutineId>,
+    static_locals: &mut [BTreeMap<LocalSlot, Logic4>],
+    static_inited: &mut [BTreeSet<LocalSlot>],
+    current_time: u64,
+    collect_attribution: bool,
+) -> SimResult<(Logic4, ExprSideEffects)> {
     let mut effects = ExprSideEffects::default();
-    let val = {
+    let (val, eval_branches) = {
         let mut rt = EvalRuntime {
             design: Some(design),
             state,
@@ -481,9 +630,20 @@ pub fn eval_expr_with_effects_in_sub(
                 array_overlay: BTreeMap::new(),
                 effects: &mut effects,
             },
+            attr: if collect_attribution {
+                AttrTrack::Owned(AttrState::default())
+            } else {
+                AttrTrack::None
+            },
         };
-        eval_expr_core(expr, locals, &mut rt, 0)?
+        let val = eval_expr_core(expr, locals, &mut rt, 0)?;
+        let branches = match rt.attr {
+            AttrTrack::Owned(state) => state.branches,
+            _ => Vec::new(),
+        };
+        (val, branches)
     };
+    effects.eval_branches = eval_branches;
     Ok((val, effects))
 }
 
@@ -509,6 +669,7 @@ pub fn format_display_with_design(
             signal_overlay: BTreeMap::new(),
             array_overlay: BTreeMap::new(),
         },
+        attr: AttrTrack::None,
     };
     format_display_rt(args, &mut locals_copy, &mut rt, 0)
 }
@@ -538,6 +699,7 @@ pub fn format_strobe_with_design(
             signal_overlay: BTreeMap::new(),
             array_overlay: BTreeMap::new(),
         },
+        attr: AttrTrack::None,
     };
     format_display_rt(args, &mut locals_copy, &mut rt, 0)
 }
@@ -579,8 +741,35 @@ pub fn format_display_with_effects_in_sub(
     static_inited: &mut [BTreeSet<LocalSlot>],
     current_time: u64,
 ) -> SimResult<(String, ExprSideEffects)> {
+    format_display_with_effects_in_sub_attr(
+        args,
+        design,
+        state,
+        locals,
+        caller_static_sub,
+        static_locals,
+        static_inited,
+        current_time,
+        false,
+    )
+}
+
+/// Formats a `$display` / `$write` argument list inside a behavioral process with optional
+/// branch and write provenance capture when `collect_attribution` is `true`.
+#[allow(clippy::too_many_arguments)]
+pub fn format_display_with_effects_in_sub_attr(
+    args: &[FormatArg],
+    design: &SimDesign,
+    state: &StateBuffer,
+    locals: &mut BTreeMap<LocalSlot, Logic4>,
+    caller_static_sub: Option<SubroutineId>,
+    static_locals: &mut [BTreeMap<LocalSlot, Logic4>],
+    static_inited: &mut [BTreeSet<LocalSlot>],
+    current_time: u64,
+    collect_attribution: bool,
+) -> SimResult<(String, ExprSideEffects)> {
     let mut effects = ExprSideEffects::default();
-    let text = {
+    let (text, eval_branches) = {
         let mut rt = EvalRuntime {
             design: Some(design),
             state,
@@ -595,9 +784,20 @@ pub fn format_display_with_effects_in_sub(
                 array_overlay: BTreeMap::new(),
                 effects: &mut effects,
             },
+            attr: if collect_attribution {
+                AttrTrack::Owned(AttrState::default())
+            } else {
+                AttrTrack::None
+            },
         };
-        format_display_rt(args, locals, &mut rt, 0)?
+        let text = format_display_rt(args, locals, &mut rt, 0)?;
+        let branches = match rt.attr {
+            AttrTrack::Owned(state) => state.branches,
+            _ => Vec::new(),
+        };
+        (text, branches)
     };
+    effects.eval_branches = eval_branches;
     Ok((text, effects))
 }
 
@@ -625,9 +825,26 @@ fn eval_expr_core(
             cond,
             then_val,
             else_val,
+            meta,
         } => {
             let cond_v = eval_expr_core(cond, locals, rt, depth)?;
-            match cond_v.truth_4state() {
+            let truth = cond_v.truth_4state();
+            if let Some(attr) = rt.attr.state_mut() {
+                let (loc, condition) = meta
+                    .and_then(|id| rt.design.and_then(|d| d.stmt_meta(id)))
+                    .map_or_else(
+                        || (StagedLoc::default(), cond.display_compact(rt.design)),
+                        |m| (to_staged_loc(m.loc), m.summary.clone()),
+                    );
+                attr.branches.push(StagedBranch {
+                    loc,
+                    kind: BranchKind::Ternary.as_u8(),
+                    condition,
+                    evaluated: cond_v.format_compact(),
+                    taken: truth == Some(true),
+                });
+            }
+            match truth {
                 Some(true) => eval_expr_core(then_val, locals, rt, depth),
                 Some(false) => eval_expr_core(else_val, locals, rt, depth),
                 None => eval_cond_ambiguous(then_val, else_val, locals, rt, depth),
@@ -973,7 +1190,7 @@ fn write_lhs_in_rt(
                 .layout(sig.0 as usize)
                 .ok_or_else(|| SimError::Runtime(format!("invalid signal id {}", sig.0)))?;
             let v = coerce_logic4(rhs, lay.width, lay.signed, lay.four_state);
-            rt.sink.record_signal(*sig, v);
+            rt.record_signal(*sig, v);
             Ok(())
         }
         LhsTarget::SignalSlice { sig, lo, width } => {
@@ -1007,14 +1224,13 @@ fn write_lhs_in_rt(
                 cur = cur.to_two_state();
             }
             if is_net {
-                rt.sink.record_signal(*sig, cur);
+                rt.record_signal(*sig, cur);
             } else {
                 let mut slice_val = rhs.resize(*width, false);
                 if !four_state {
                     slice_val = slice_val.to_two_state();
                 }
-                rt.sink
-                    .record_signal_slice(*sig, *lo, *width, cur, slice_val);
+                rt.record_signal_slice(*sig, *lo, *width, cur, slice_val);
             }
             Ok(())
         }
@@ -1237,6 +1453,7 @@ fn eval_subroutine_call(
         }
     }
 
+    let fn_entry = rt.attr.state().map(|a| (a.current_stmt, a.branches.len()));
     let prev_caller_sub = rt.caller_static_sub;
     rt.caller_static_sub = if !decl.is_automatic || !decl.static_locals.is_empty() {
         Some(decl.id)
@@ -1253,6 +1470,10 @@ fn eval_subroutine_call(
         depth + 1,
     );
     rt.caller_static_sub = prev_caller_sub;
+    if let (Some((saved_stmt, mark)), Some(a)) = (fn_entry, rt.attr.state_mut()) {
+        a.branches.truncate(mark);
+        a.current_stmt = saved_stmt;
+    }
     let flow = flow_res?;
 
     let raw_ret = match flow {
@@ -1361,8 +1582,13 @@ fn exec_func_stmt(
             depth,
         ),
         Stmt::Assign { lhs, rhs, .. } => {
+            let mark = rt.attr.state().map(|a| a.branches.len());
             let val = eval_expr_core(rhs, locals, rt, depth)?;
-            write_lhs_in_rt(lhs, &val, locals, rt, depth)?;
+            let res = write_lhs_in_rt(lhs, &val, locals, rt, depth);
+            if let (Some(m), Some(a)) = (mark, rt.attr.state_mut()) {
+                a.branches.truncate(m);
+            }
+            res?;
             Ok(FuncFlow::Continue)
         }
         Stmt::If {
@@ -1370,8 +1596,30 @@ fn exec_func_stmt(
             then_branch,
             else_branch,
         } => {
+            let mark = rt.attr.state().map(|a| a.branches.len());
             let c = eval_expr_core(cond, locals, rt, depth)?;
-            if c.is_truthy() {
+            let taken = c.is_truthy();
+            if let (Some(m), Some(a)) = (mark, rt.attr.state_mut()) {
+                a.branches.truncate(m);
+                if taken || else_branch.is_some() {
+                    let (loc, condition) = a
+                        .current_stmt
+                        .and_then(|(id_opt, _)| id_opt)
+                        .and_then(|id| rt.design.and_then(|d| d.stmt_meta(id)))
+                        .map_or_else(
+                            || (StagedLoc::default(), cond.display_compact(rt.design)),
+                            |meta| (to_staged_loc(meta.loc), meta.summary.clone()),
+                        );
+                    a.branches.push(StagedBranch {
+                        loc,
+                        kind: BranchKind::If.as_u8(),
+                        condition,
+                        evaluated: c.format_compact(),
+                        taken,
+                    });
+                }
+            }
+            let res = if taken {
                 exec_func_stmt(
                     then_branch,
                     sub,
@@ -1385,7 +1633,11 @@ fn exec_func_stmt(
                 exec_func_stmt(eb, sub, is_automatic, static_locals, locals, rt, depth)
             } else {
                 Ok(FuncFlow::Continue)
+            };
+            if let (Some(m), Some(a)) = (mark, rt.attr.state_mut()) {
+                a.branches.truncate(m);
             }
+            res
         }
         Stmt::Case {
             kind,
@@ -1452,7 +1704,14 @@ fn exec_func_stmt(
         Stmt::Call {
             sub: callee_sub,
             args,
-        } => exec_func_call(*callee_sub, args, locals, rt, depth),
+        } => {
+            let mark = rt.attr.state().map(|a| a.branches.len());
+            let res = exec_func_call(*callee_sub, args, locals, rt, depth);
+            if let (Some(m), Some(a)) = (mark, rt.attr.state_mut()) {
+                a.branches.truncate(m);
+            }
+            res
+        }
         Stmt::Display { kind, args } => exec_func_display(*kind, args, locals, rt, depth),
         Stmt::Finish | Stmt::Stop | Stmt::DumpFile(_) | Stmt::DumpVars => {
             exec_func_sys_stmt(stmt, rt)
@@ -1462,6 +1721,23 @@ fn exec_func_stmt(
                 "timing controls and $readmem* are not allowed inside combinational functions"
                     .to_string(),
             ))
+        }
+        Stmt::Meta { id, inner } => {
+            if let Some(a) = rt.attr.state_mut() {
+                let prev_stmt = a.current_stmt;
+                let mark = a.branches.len();
+                let loc = rt.design.and_then(|d| d.stmt_meta(*id).map(|m| m.loc));
+                a.current_stmt = Some((Some(*id), loc));
+                let res =
+                    exec_func_stmt(inner, sub, is_automatic, static_locals, locals, rt, depth);
+                if let Some(a_after) = rt.attr.state_mut() {
+                    a_after.branches.truncate(mark);
+                    a_after.current_stmt = prev_stmt;
+                }
+                res
+            } else {
+                exec_func_stmt(inner, sub, is_automatic, static_locals, locals, rt, depth)
+            }
         }
     }
 }
@@ -1511,17 +1787,94 @@ fn exec_func_case(
     rt: &mut EvalRuntime<'_, '_>,
     depth: usize,
 ) -> SimResult<FuncFlow> {
-    let disc = eval_expr_core(expr, locals, rt, depth)?;
-    for (pats, body) in arms {
+    let mark = rt.attr.state().map(|a| a.branches.len());
+    let disc = match eval_expr_core(expr, locals, rt, depth) {
+        Ok(v) => v,
+        Err(e) => {
+            if let (Some(m), Some(a)) = (mark, rt.attr.state_mut()) {
+                a.branches.truncate(m);
+            }
+            return Err(e);
+        }
+    };
+    if let (Some(m), Some(a)) = (mark, rt.attr.state_mut()) {
+        a.branches.truncate(m);
+    }
+    let case_stmt_id = rt
+        .attr
+        .state()
+        .and_then(|a| a.current_stmt.and_then(|(id_opt, _)| id_opt));
+    let case_meta = case_stmt_id.and_then(|id| rt.design.and_then(|d| d.stmt_meta(id)));
+    let disc_eval = disc.format_compact();
+
+    for (arm_idx, (pats, body)) in arms.iter().enumerate() {
         for pat in pats {
-            let pv = eval_expr_core(pat, locals, rt, depth)?;
+            let pv = match eval_expr_core(pat, locals, rt, depth) {
+                Ok(v) => v,
+                Err(e) => {
+                    if let (Some(m), Some(a)) = (mark, rt.attr.state_mut()) {
+                        a.branches.truncate(m);
+                    }
+                    return Err(e);
+                }
+            };
             if case_matches(kind, &disc, &pv) {
-                return exec_func_stmt(body, sub, is_automatic, static_locals, locals, rt, depth);
+                if let Some(a) = rt.attr.state_mut() {
+                    let (loc, condition) = case_stmt_id
+                        .and_then(|cid| rt.design.and_then(|d| d.case_arm_meta(cid, arm_idx)))
+                        .map_or_else(
+                            || {
+                                let cond_str = pats
+                                    .iter()
+                                    .map(|p| p.display_compact(rt.design))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                let fallback_loc = case_meta
+                                    .map_or(StagedLoc::default(), |cm| to_staged_loc(cm.loc));
+                                (fallback_loc, cond_str)
+                            },
+                            |(l, s)| (to_staged_loc(l), s.to_string()),
+                        );
+                    a.branches.push(StagedBranch {
+                        loc,
+                        kind: BranchKind::Case.as_u8(),
+                        condition,
+                        evaluated: disc_eval,
+                        taken: true,
+                    });
+                }
+                let res = exec_func_stmt(body, sub, is_automatic, static_locals, locals, rt, depth);
+                if let (Some(m), Some(a)) = (mark, rt.attr.state_mut()) {
+                    a.branches.truncate(m);
+                }
+                return res;
+            }
+            if let (Some(m), Some(a)) = (mark, rt.attr.state_mut()) {
+                a.branches.truncate(m);
             }
         }
     }
     if let Some(def) = default {
-        exec_func_stmt(def, sub, is_automatic, static_locals, locals, rt, depth)
+        if let Some(a) = rt.attr.state_mut() {
+            let def_loc = case_stmt_id
+                .and_then(|cid| rt.design.and_then(|d| d.case_default_loc(cid)))
+                .map_or_else(
+                    || case_meta.map_or(StagedLoc::default(), |cm| to_staged_loc(cm.loc)),
+                    to_staged_loc,
+                );
+            a.branches.push(StagedBranch {
+                loc: def_loc,
+                kind: BranchKind::Case.as_u8(),
+                condition: "default".to_string(),
+                evaluated: disc_eval,
+                taken: true,
+            });
+        }
+        let res = exec_func_stmt(def, sub, is_automatic, static_locals, locals, rt, depth);
+        if let (Some(m), Some(a)) = (mark, rt.attr.state_mut()) {
+            a.branches.truncate(m);
+        }
+        res
     } else {
         Ok(FuncFlow::Continue)
     }
@@ -1817,6 +2170,9 @@ pub struct DataflowCtx<'a> {
     pub seq: u32,
     /// Destination partition write log.
     pub log: &'a mut PartitionWriteLog,
+    /// Enables runtime write and branch provenance collection when `true`.
+    pub collect_attribution: bool,
+    attr: AttrState,
 }
 
 fn eval_dataflow_expr(ctx: &mut DataflowCtx<'_>, expr: &SimExpr) -> SimResult<Logic4> {
@@ -1836,6 +2192,11 @@ fn eval_dataflow_expr(ctx: &mut DataflowCtx<'_>, expr: &SimExpr) -> SimResult<Lo
             signal_overlay: &mut ctx.overlay,
             array_overlay: &mut ctx.array_overlay,
         },
+        attr: if ctx.collect_attribution {
+            AttrTrack::Borrowed(&mut ctx.attr)
+        } else {
+            AttrTrack::None
+        },
     };
     eval_expr_core(expr, &mut ctx.locals, &mut rt, 0)
 }
@@ -1844,6 +2205,19 @@ fn eval_dataflow_expr(ctx: &mut DataflowCtx<'_>, expr: &SimExpr) -> SimResult<Lo
 pub fn eval_dataflow_stmt(ctx: &mut DataflowCtx<'_>, stmt: &Stmt) -> SimResult<()> {
     match stmt {
         Stmt::Noop => Ok(()),
+        Stmt::Meta { id, inner } => {
+            if !ctx.collect_attribution {
+                return eval_dataflow_stmt(ctx, inner);
+            }
+            let prev_stmt = ctx.attr.current_stmt;
+            let mark = ctx.attr.branches.len();
+            let loc = ctx.design.stmt_meta(*id).map(|m| m.loc);
+            ctx.attr.current_stmt = Some((Some(*id), loc));
+            let res = eval_dataflow_stmt(ctx, inner);
+            ctx.attr.branches.truncate(mark);
+            ctx.attr.current_stmt = prev_stmt;
+            res
+        }
         Stmt::Block(stmts) => {
             for s in stmts {
                 eval_dataflow_stmt(ctx, s)?;
@@ -1867,22 +2241,64 @@ pub fn eval_dataflow_stmt(ctx: &mut DataflowCtx<'_>, stmt: &Stmt) -> SimResult<(
             Ok(())
         }
         Stmt::Assign { lhs, rhs, .. } => {
+            if !ctx.collect_attribution {
+                let val = eval_dataflow_expr(ctx, rhs)?;
+                return stage_lhs_write(ctx, lhs, &val);
+            }
+            let mark = ctx.attr.branches.len();
             let val = eval_dataflow_expr(ctx, rhs)?;
-            stage_lhs_write(ctx, lhs, &val)
+            let res = stage_lhs_write(ctx, lhs, &val);
+            ctx.attr.branches.truncate(mark);
+            res
         }
         Stmt::If {
             cond,
             then_branch,
             else_branch,
         } => {
+            if !ctx.collect_attribution {
+                let c = eval_dataflow_expr(ctx, cond)?;
+                return if c.is_truthy() {
+                    eval_dataflow_stmt(ctx, then_branch)
+                } else if let Some(eb) = else_branch {
+                    eval_dataflow_stmt(ctx, eb)
+                } else {
+                    Ok(())
+                };
+            }
+            let mark = ctx.attr.branches.len();
             let c = eval_dataflow_expr(ctx, cond)?;
-            if c.is_truthy() {
-                eval_dataflow_stmt(ctx, then_branch)
-            } else if let Some(eb) = else_branch {
-                eval_dataflow_stmt(ctx, eb)
+            ctx.attr.branches.truncate(mark);
+            let taken = c.is_truthy();
+            let res = if taken || else_branch.is_some() {
+                let (loc, condition) = ctx
+                    .attr
+                    .current_stmt
+                    .and_then(|(id_opt, _)| id_opt)
+                    .and_then(|id| ctx.design.stmt_meta(id))
+                    .map_or_else(
+                        || (StagedLoc::default(), cond.display_compact(Some(ctx.design))),
+                        |m| (to_staged_loc(m.loc), m.summary.clone()),
+                    );
+                ctx.attr.branches.push(StagedBranch {
+                    loc,
+                    kind: BranchKind::If.as_u8(),
+                    condition,
+                    evaluated: c.format_compact(),
+                    taken,
+                });
+                if taken {
+                    eval_dataflow_stmt(ctx, then_branch)
+                } else if let Some(eb) = else_branch {
+                    eval_dataflow_stmt(ctx, eb)
+                } else {
+                    Ok(())
+                }
             } else {
                 Ok(())
-            }
+            };
+            ctx.attr.branches.truncate(mark);
+            res
         }
         Stmt::Case {
             kind,
@@ -1890,19 +2306,99 @@ pub fn eval_dataflow_stmt(ctx: &mut DataflowCtx<'_>, stmt: &Stmt) -> SimResult<(
             arms,
             default,
         } => {
-            let disc = eval_dataflow_expr(ctx, expr)?;
-            for (pats, body) in arms {
-                for pat in pats {
-                    let pv = eval_dataflow_expr(ctx, pat)?;
-                    if case_matches(*kind, &disc, &pv) {
-                        return eval_dataflow_stmt(ctx, body);
+            if !ctx.collect_attribution {
+                let disc = eval_dataflow_expr(ctx, expr)?;
+                for (pats, body) in arms {
+                    for pat in pats {
+                        let pv = eval_dataflow_expr(ctx, pat)?;
+                        if case_matches(*kind, &disc, &pv) {
+                            return eval_dataflow_stmt(ctx, body);
+                        }
                     }
                 }
+                if let Some(def) = default {
+                    eval_dataflow_stmt(ctx, def)?;
+                }
+                return Ok(());
             }
-            if let Some(def) = default {
-                eval_dataflow_stmt(ctx, def)?;
+            let mark = ctx.attr.branches.len();
+            let disc = match eval_dataflow_expr(ctx, expr) {
+                Ok(v) => v,
+                Err(e) => {
+                    ctx.attr.branches.truncate(mark);
+                    return Err(e);
+                }
+            };
+            ctx.attr.branches.truncate(mark);
+            let case_stmt_id = ctx.attr.current_stmt.and_then(|(id_opt, _)| id_opt);
+            let case_meta = case_stmt_id.and_then(|id| ctx.design.stmt_meta(id));
+            let disc_eval = disc.format_compact();
+            let mut matched = false;
+            let mut res = Ok(());
+            for (arm_idx, (pats, body)) in arms.iter().enumerate() {
+                let mut arm_hit = false;
+                for pat in pats {
+                    let pv = match eval_dataflow_expr(ctx, pat) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            ctx.attr.branches.truncate(mark);
+                            return Err(e);
+                        }
+                    };
+                    if case_matches(*kind, &disc, &pv) {
+                        arm_hit = true;
+                        break;
+                    }
+                    ctx.attr.branches.truncate(mark);
+                }
+                if arm_hit {
+                    let (loc, condition) = case_stmt_id
+                        .and_then(|cid| ctx.design.case_arm_meta(cid, arm_idx))
+                        .map_or_else(
+                            || {
+                                let cond_str = pats
+                                    .iter()
+                                    .map(|p| p.display_compact(Some(ctx.design)))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                let fallback_loc = case_meta
+                                    .map_or(StagedLoc::default(), |m| to_staged_loc(m.loc));
+                                (fallback_loc, cond_str)
+                            },
+                            |(l, s)| (to_staged_loc(l), s.to_string()),
+                        );
+                    ctx.attr.branches.push(StagedBranch {
+                        loc,
+                        kind: BranchKind::Case.as_u8(),
+                        condition,
+                        evaluated: disc_eval.clone(),
+                        taken: true,
+                    });
+                    res = eval_dataflow_stmt(ctx, body);
+                    matched = true;
+                    break;
+                }
             }
-            Ok(())
+            if !matched {
+                if let Some(def) = default {
+                    let def_loc = case_stmt_id
+                        .and_then(|cid| ctx.design.case_default_loc(cid))
+                        .map_or_else(
+                            || case_meta.map_or(StagedLoc::default(), |m| to_staged_loc(m.loc)),
+                            to_staged_loc,
+                        );
+                    ctx.attr.branches.push(StagedBranch {
+                        loc: def_loc,
+                        kind: BranchKind::Case.as_u8(),
+                        condition: "default".to_string(),
+                        evaluated: disc_eval,
+                        taken: true,
+                    });
+                    res = eval_dataflow_stmt(ctx, def);
+                }
+            }
+            ctx.attr.branches.truncate(mark);
+            res
         }
         Stmt::Repeat { count, body } => {
             let cv = eval_dataflow_expr(ctx, count)?;
@@ -1955,25 +2451,36 @@ pub fn eval_dataflow_stmt(ctx: &mut DataflowCtx<'_>, stmt: &Stmt) -> SimResult<(
             Ok(())
         }
         Stmt::Call { sub, args } => {
-            let mut rt = EvalRuntime {
-                design: Some(ctx.design),
-                state: ctx.state,
-                current_time: ctx.current_time,
-                caller_static_sub: None,
-                static_store: StaticStore::MapMut {
-                    locals: &mut ctx.static_locals,
-                    inited: &mut ctx.static_inited,
-                },
-                sink: WriteSink::Dataflow {
-                    proc_id: ctx.proc_id,
-                    seq: &mut ctx.seq,
-                    log: ctx.log,
-                    signal_overlay: &mut ctx.overlay,
-                    array_overlay: &mut ctx.array_overlay,
-                },
+            let mark = ctx.attr.branches.len();
+            let res = {
+                let mut rt = EvalRuntime {
+                    design: Some(ctx.design),
+                    state: ctx.state,
+                    current_time: ctx.current_time,
+                    caller_static_sub: None,
+                    static_store: StaticStore::MapMut {
+                        locals: &mut ctx.static_locals,
+                        inited: &mut ctx.static_inited,
+                    },
+                    sink: WriteSink::Dataflow {
+                        proc_id: ctx.proc_id,
+                        seq: &mut ctx.seq,
+                        log: ctx.log,
+                        signal_overlay: &mut ctx.overlay,
+                        array_overlay: &mut ctx.array_overlay,
+                    },
+                    attr: if ctx.collect_attribution {
+                        AttrTrack::Borrowed(&mut ctx.attr)
+                    } else {
+                        AttrTrack::None
+                    },
+                };
+                eval_subroutine_call(*sub, args, &mut ctx.locals, &mut rt, 0).map(|_| ())
             };
-            let _ = eval_subroutine_call(*sub, args, &mut ctx.locals, &mut rt, 0)?;
-            Ok(())
+            if ctx.collect_attribution {
+                ctx.attr.branches.truncate(mark);
+            }
+            res
         }
         _ => Err(SimError::Runtime(format!(
             "unexpected behavioral statement inside dataflow process {}",
@@ -1998,6 +2505,11 @@ fn stage_lhs_write(ctx: &mut DataflowCtx<'_>, lhs: &LhsTarget, rhs: &Logic4) -> 
             log: ctx.log,
             signal_overlay: &mut ctx.overlay,
             array_overlay: &mut ctx.array_overlay,
+        },
+        attr: if ctx.collect_attribution {
+            AttrTrack::Borrowed(&mut ctx.attr)
+        } else {
+            AttrTrack::None
         },
     };
     write_lhs_in_rt(lhs, rhs, &mut ctx.locals, &mut rt, 0)
@@ -2102,6 +2614,19 @@ pub fn eval_partition(
     state: &StateBuffer,
     current_time: u64,
 ) -> SimResult<PartitionWriteLog> {
+    eval_partition_with_attribution(design, partition, active_procs, state, current_time, false)
+}
+
+/// Evaluates one static [`Partition`] against an immutable `&StateBuffer`, optionally
+/// recording per-write statement and branch attribution into [`PartitionWriteLog`].
+pub fn eval_partition_with_attribution(
+    design: &SimDesign,
+    partition: &Partition,
+    active_procs: &[ProcessId],
+    state: &StateBuffer,
+    current_time: u64,
+    collect_attribution: bool,
+) -> SimResult<PartitionWriteLog> {
     let mut log = PartitionWriteLog::new(partition.id.0);
     for &pid in &partition.processes {
         if active_procs.binary_search(&pid).is_err() {
@@ -2122,6 +2647,8 @@ pub fn eval_partition(
             static_inited: BTreeMap::new(),
             seq: 0,
             log: &mut log,
+            collect_attribution,
+            attr: AttrState::default(),
         };
         eval_dataflow_stmt(&mut ctx, &p.body)?;
     }
@@ -2143,6 +2670,19 @@ pub trait ExecutionBackend {
         state: &StateBuffer,
         current_time: u64,
     ) -> SimResult<Vec<PartitionWriteLog>>;
+
+    /// Evaluates every active partition in `level` with optional write and branch attribution.
+    fn eval_dataflow_level_attributed(
+        &self,
+        design: &SimDesign,
+        level: &DataflowLevel,
+        active_procs: &[ProcessId],
+        state: &StateBuffer,
+        current_time: u64,
+        _collect_attribution: bool,
+    ) -> SimResult<Vec<PartitionWriteLog>> {
+        self.eval_dataflow_level(design, level, active_procs, state, current_time)
+    }
 }
 
 /// Deterministic single-threaded CPU execution backend.
@@ -2162,9 +2702,28 @@ impl ExecutionBackend for CpuScalarBackend {
         state: &StateBuffer,
         current_time: u64,
     ) -> SimResult<Vec<PartitionWriteLog>> {
+        self.eval_dataflow_level_attributed(design, level, active_procs, state, current_time, false)
+    }
+
+    fn eval_dataflow_level_attributed(
+        &self,
+        design: &SimDesign,
+        level: &DataflowLevel,
+        active_procs: &[ProcessId],
+        state: &StateBuffer,
+        current_time: u64,
+        collect_attribution: bool,
+    ) -> SimResult<Vec<PartitionWriteLog>> {
         let mut logs = Vec::with_capacity(level.partitions.len());
         for part in &level.partitions {
-            let log = eval_partition(design, part, active_procs, state, current_time)?;
+            let log = eval_partition_with_attribution(
+                design,
+                part,
+                active_procs,
+                state,
+                current_time,
+                collect_attribution,
+            )?;
             if !log.is_empty() {
                 logs.push(log);
             }
@@ -2238,6 +2797,18 @@ impl ExecutionBackend for CpuParallelBackend {
         state: &StateBuffer,
         current_time: u64,
     ) -> SimResult<Vec<PartitionWriteLog>> {
+        self.eval_dataflow_level_attributed(design, level, active_procs, state, current_time, false)
+    }
+
+    fn eval_dataflow_level_attributed(
+        &self,
+        design: &SimDesign,
+        level: &DataflowLevel,
+        active_procs: &[ProcessId],
+        state: &StateBuffer,
+        current_time: u64,
+        collect_attribution: bool,
+    ) -> SimResult<Vec<PartitionWriteLog>> {
         use rayon::prelude::*;
 
         let ready_parts: Vec<&Partition> = level
@@ -2251,19 +2822,29 @@ impl ExecutionBackend for CpuParallelBackend {
             .collect();
 
         if ready_parts.len() < self.threshold {
-            return CpuScalarBackend.eval_dataflow_level(
+            return CpuScalarBackend.eval_dataflow_level_attributed(
                 design,
                 level,
                 active_procs,
                 state,
                 current_time,
+                collect_attribution,
             );
         }
 
         let results: Vec<SimResult<PartitionWriteLog>> = self.pool.install(|| {
             ready_parts
                 .into_par_iter()
-                .map(|part| eval_partition(design, part, active_procs, state, current_time))
+                .map(|part| {
+                    eval_partition_with_attribution(
+                        design,
+                        part,
+                        active_procs,
+                        state,
+                        current_time,
+                        collect_attribution,
+                    )
+                })
                 .collect()
         });
 
@@ -2590,6 +3171,7 @@ mod tests {
                         }],
                     }),
                 }),
+                meta: None,
             })),
         };
         design.subroutines.push(fact_sub);

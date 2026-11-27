@@ -16,16 +16,16 @@ use svlang::semantic::expr::{
 use svlang::syntax::{parse_source, Child, TokenKind};
 use svlang::{
     BinaryOp, BitState, CVal, Compilation, Driver, ElabItem, ElabItemKind, ElaboratedDesign,
-    ExprArena, ExprBinder, ExprId, ExprKind, InstanceId, LocalBinding, LocalId, NodeId, PortDir,
-    RtlType, Severity, Symbol, SymbolId, SymbolKind, SyntaxKind, Tree, UnaryOp,
+    ExprArena, ExprBinder, ExprId, ExprKind, InstanceId, Loc, LocalBinding, LocalId, Locator,
+    NodeId, PortDir, RtlType, Severity, Symbol, SymbolId, SymbolKind, SyntaxKind, Tree, UnaryOp,
 };
 
 use crate::error::{SimError, SimResult};
 use crate::ir::{
     ArrayDecl, ArrayId, CallArg, CaseKind, DisplayKind, EdgeKind, ExecDomain, FormatArg, LhsTarget,
     LocalSlot, ParamDir, ProcessDecl, ProcessId, ProcessKind, ScopeId, ScopeInfo, SensitivityItem,
-    SignalDecl, SignalId, SimBinaryOp, SimDesign, SimExpr, SimUnaryOp, Stmt, SubroutineDecl,
-    SubroutineId, SubroutineParam,
+    SignalDecl, SignalId, SimBinaryOp, SimDesign, SimExpr, SimUnaryOp, SourceLoc, Stmt, StmtId,
+    StmtMeta, SubroutineDecl, SubroutineId, SubroutineParam,
 };
 use crate::value::{Bit4, Logic4, NetKind};
 
@@ -108,6 +108,7 @@ fn lower_compilation(comp: &Compilation) -> SimResult<SimDesign> {
 struct IrLowerer<'a> {
     trees: &'a [Tree],
     elab: &'a ElaboratedDesign,
+    locator: Locator,
     parents: Vec<Vec<u32>>,
     design: SimDesign,
     inst_to_scope: BTreeMap<InstanceId, ScopeId>,
@@ -201,9 +202,15 @@ impl<'a> IrLowerer<'a> {
                 parent
             })
             .collect();
+        let initial_files = if elab.files.is_empty() {
+            vec![String::new()]
+        } else {
+            elab.files.clone()
+        };
         Self {
             trees,
             elab,
+            locator: Locator::new(initial_files),
             parents,
             design: SimDesign {
                 top,
@@ -219,8 +226,45 @@ impl<'a> IrLowerer<'a> {
         }
     }
 
-    fn finish(self) -> SimDesign {
+    fn finish(mut self) -> SimDesign {
+        self.design.files = self.locator.into_files();
         self.design
+    }
+
+    const fn loc_to_source_loc(loc: Loc) -> SourceLoc {
+        SourceLoc {
+            file: loc.file,
+            line: loc.line,
+            column: loc.column,
+            expansion: loc.expansion,
+        }
+    }
+
+    fn node_loc(&mut self, tree_idx: usize, node: NodeId) -> SourceLoc {
+        let Some(tree) = self.trees.get(tree_idx) else {
+            return SourceLoc::UNKNOWN;
+        };
+        let Some((first_tok, _)) = tree.token_bounds(node) else {
+            return SourceLoc::UNKNOWN;
+        };
+        Self::loc_to_source_loc(self.locator.loc(tree_idx, tree, first_tok))
+    }
+
+    fn alloc_stmt(&mut self, loc: SourceLoc, summary: String) -> StmtId {
+        let id = StmtId(self.design.stmt_table.len() as u32);
+        self.design.stmt_table.push(StmtMeta { id, loc, summary });
+        id
+    }
+
+    fn wrap_stmt(&mut self, loc: SourceLoc, summary: String, stmt: Stmt) -> Stmt {
+        if stmt == Stmt::Noop || matches!(stmt, Stmt::Meta { .. }) {
+            return stmt;
+        }
+        let id = self.alloc_stmt(loc, summary);
+        Stmt::Meta {
+            id,
+            inner: Box::new(stmt),
+        }
     }
 
     fn alloc_local_slot(&mut self, width: u32, four_state: bool) -> LocalSlot {
@@ -243,6 +287,9 @@ impl<'a> IrLowerer<'a> {
         for inst in &self.elab.instances {
             let scope_id = ScopeId(self.design.scopes.len() as u32);
             self.inst_to_scope.insert(inst.id, scope_id);
+            self.design
+                .scope_locs
+                .push(Self::loc_to_source_loc(inst.loc));
             self.design.scopes.push(ScopeInfo {
                 id: scope_id,
                 name: inst.name.clone(),
@@ -321,6 +368,9 @@ impl<'a> IrLowerer<'a> {
                 self.design
                     .array_by_path
                     .insert(sym.full_path.clone(), arr_id);
+                self.design
+                    .array_locs
+                    .push(Self::loc_to_source_loc(sym.loc));
                 self.design.arrays.push(ArrayDecl {
                     id: arr_id,
                     name: sym.rel_path.clone(),
@@ -745,6 +795,9 @@ impl<'a> IrLowerer<'a> {
             let sig_id = SignalId(self.design.signals.len() as u32);
             root_to_sig.insert(root_sym_id, sig_id);
             self.design.scopes[scope_id.0 as usize].signals.push(sig_id);
+            self.design
+                .signal_locs
+                .push(Self::loc_to_source_loc(sym.loc));
             self.design.signals.push(SignalDecl {
                 id: sig_id,
                 name: sym.rel_path.clone(),
@@ -947,6 +1000,9 @@ impl<'a> IrLowerer<'a> {
                 self.design
                     .signal_by_path
                     .insert(sym.full_path.clone(), mirror_id);
+                self.design
+                    .signal_locs
+                    .push(Self::loc_to_source_loc(sym.loc));
                 self.design.signals.push(SignalDecl {
                     id: mirror_id,
                     name: sym.rel_path.clone(),
@@ -960,6 +1016,16 @@ impl<'a> IrLowerer<'a> {
                     init: Logic4::all_z(meta.width, meta.signed),
                 });
                 let rhs = self.sym_read_expr(member_id)?;
+                let sym_loc = Self::loc_to_source_loc(sym.loc);
+                let body = self.wrap_stmt(
+                    sym_loc,
+                    format!("alias {}", sym.rel_path),
+                    Stmt::Assign {
+                        lhs: LhsTarget::Signal(mirror_id),
+                        rhs,
+                        nonblocking: false,
+                    },
+                );
                 self.push_process(
                     scope_id,
                     format!(
@@ -968,11 +1034,8 @@ impl<'a> IrLowerer<'a> {
                         self.design.processes.len()
                     ),
                     ProcessKind::ContinuousAssign,
-                    Stmt::Assign {
-                        lhs: LhsTarget::Signal(mirror_id),
-                        rhs,
-                        nonblocking: false,
-                    },
+                    sym_loc,
+                    body,
                 );
             }
         }
@@ -1015,6 +1078,16 @@ impl<'a> IrLowerer<'a> {
             } else {
                 ProcessKind::Initial
             };
+            let sym_loc = Self::loc_to_source_loc(sym.loc);
+            let body = self.wrap_stmt(
+                sym_loc,
+                format!("init {}", sym.rel_path),
+                Stmt::Assign {
+                    lhs,
+                    rhs: SimExpr::Const(val),
+                    nonblocking: false,
+                },
+            );
             self.push_process(
                 scope_id,
                 format!(
@@ -1023,11 +1096,8 @@ impl<'a> IrLowerer<'a> {
                     self.design.processes.len()
                 ),
                 kind,
-                Stmt::Assign {
-                    lhs,
-                    rhs: SimExpr::Const(val),
-                    nonblocking: false,
-                },
+                sym_loc,
+                body,
             );
         }
 
@@ -1077,15 +1147,18 @@ impl<'a> IrLowerer<'a> {
                 let mut stmts = Vec::new();
                 self.lower_unpacked_array_init(arr_id, &dims, &[], &arena, eid, &mut stmts)?;
                 if !stmts.is_empty() {
-                    let body = if stmts.len() == 1 {
+                    let sym_loc = Self::loc_to_source_loc(sym.loc);
+                    let raw_body = if stmts.len() == 1 {
                         stmts.into_iter().next().unwrap_or(Stmt::Noop)
                     } else {
                         Stmt::Block(stmts)
                     };
+                    let body = self.wrap_stmt(sym_loc, format!("init {}", sym.rel_path), raw_body);
                     self.push_process(
                         scope_id,
                         format!("{}.init#{}", sym.full_path, self.design.processes.len()),
                         ProcessKind::Initial,
+                        sym_loc,
                         body,
                     );
                 }
@@ -1117,15 +1190,21 @@ impl<'a> IrLowerer<'a> {
                 ProcessKind::Initial
             };
             let lhs = self.sym_lhs_target(sym.id)?;
-            let body = Stmt::Assign {
-                lhs,
-                rhs: expr,
-                nonblocking: false,
-            };
+            let sym_loc = Self::loc_to_source_loc(sym.loc);
+            let body = self.wrap_stmt(
+                sym_loc,
+                format!("init {}", sym.rel_path),
+                Stmt::Assign {
+                    lhs,
+                    rhs: expr,
+                    nonblocking: false,
+                },
+            );
             self.push_process(
                 scope_id,
                 format!("{}.init#{}", sym.full_path, self.design.processes.len()),
                 kind,
+                sym_loc,
                 body,
             );
         }
@@ -1192,15 +1271,24 @@ impl<'a> IrLowerer<'a> {
                         };
                         if let Some(rhs) = connected_rhs {
                             let lhs = self.sym_lhs_target(formal_sym_id)?;
-                            let body = Stmt::Assign {
-                                lhs,
-                                rhs,
-                                nonblocking: false,
-                            };
+                            let loc = conn_opt.map_or_else(
+                                || Self::loc_to_source_loc(formal_sym.loc),
+                                |c| Self::loc_to_source_loc(c.loc),
+                            );
+                            let body = self.wrap_stmt(
+                                loc,
+                                format!(".{}()", formal_sym.name),
+                                Stmt::Assign {
+                                    lhs,
+                                    rhs,
+                                    nonblocking: false,
+                                },
+                            );
                             self.push_process(
                                 parent_scope,
                                 format!("{}.port_in.{}", inst.path, formal_sym.name),
                                 ProcessKind::ContinuousAssign,
+                                loc,
                                 body,
                             );
                         } else if let Some(cv) = &formal_sym.cval {
@@ -1221,15 +1309,22 @@ impl<'a> IrLowerer<'a> {
                                 ProcessKind::Initial
                             };
                             let lhs = self.sym_lhs_target(formal_sym_id)?;
-                            self.push_process(
-                                child_scope,
-                                format!("{}.port_default.{}", inst.path, formal_sym.name),
-                                kind,
+                            let loc = Self::loc_to_source_loc(formal_sym.loc);
+                            let body = self.wrap_stmt(
+                                loc,
+                                format!("port default {}", formal_sym.name),
                                 Stmt::Assign {
                                     lhs,
                                     rhs: SimExpr::Const(val),
                                     nonblocking: false,
                                 },
+                            );
+                            self.push_process(
+                                child_scope,
+                                format!("{}.port_default.{}", inst.path, formal_sym.name),
+                                kind,
+                                loc,
+                                body,
                             );
                         } else if let Some((ti, init_node)) = formal_sym.init_node {
                             let rhs = self.bind_and_lower_assigned_expr(
@@ -1248,15 +1343,22 @@ impl<'a> IrLowerer<'a> {
                                 ProcessKind::Initial
                             };
                             let lhs = self.sym_lhs_target(formal_sym_id)?;
-                            self.push_process(
-                                child_scope,
-                                format!("{}.port_default.{}", inst.path, formal_sym.name),
-                                kind,
+                            let loc = Self::loc_to_source_loc(formal_sym.loc);
+                            let body = self.wrap_stmt(
+                                loc,
+                                format!("port default {}", formal_sym.name),
                                 Stmt::Assign {
                                     lhs,
                                     rhs,
                                     nonblocking: false,
                                 },
+                            );
+                            self.push_process(
+                                child_scope,
+                                format!("{}.port_default.{}", inst.path, formal_sym.name),
+                                kind,
+                                loc,
+                                body,
                             );
                         }
                     }
@@ -1300,15 +1402,24 @@ impl<'a> IrLowerer<'a> {
                             _ => continue,
                         };
                         let rhs = self.sym_read_expr(formal_sym_id)?;
-                        let body = Stmt::Assign {
-                            lhs,
-                            rhs,
-                            nonblocking: false,
-                        };
+                        let loc = conn_opt.map_or_else(
+                            || Self::loc_to_source_loc(formal_sym.loc),
+                            |c| Self::loc_to_source_loc(c.loc),
+                        );
+                        let body = self.wrap_stmt(
+                            loc,
+                            format!(".{}()", formal_sym.name),
+                            Stmt::Assign {
+                                lhs,
+                                rhs,
+                                nonblocking: false,
+                            },
+                        );
                         self.push_process(
                             parent_scope,
                             format!("{}.port_out.{}", inst.path, formal_sym.name),
                             ProcessKind::ContinuousAssign,
+                            loc,
                             body,
                         );
                     }
@@ -1340,7 +1451,14 @@ impl<'a> IrLowerer<'a> {
         Ok(())
     }
 
-    fn push_process(&mut self, scope: ScopeId, name: String, kind: ProcessKind, body: Stmt) {
+    fn push_process(
+        &mut self,
+        scope: ScopeId,
+        name: String,
+        kind: ProcessKind,
+        loc: SourceLoc,
+        body: Stmt,
+    ) {
         let mut reads = Vec::new();
         let mut writes = Vec::new();
         let mut array_reads = Vec::new();
@@ -1386,6 +1504,7 @@ impl<'a> IrLowerer<'a> {
         };
 
         let id = ProcessId(self.design.processes.len() as u32);
+        self.design.process_locs.push(loc);
         self.design.processes.push(ProcessDecl {
             id,
             name,
@@ -1435,16 +1554,27 @@ impl<'a> IrLowerer<'a> {
                             &lhs_ty,
                         )?;
                         let idx = self.design.processes.len();
-                        let path = &self.elab.instances[inst_id.0 as usize].path;
-                        self.push_process(
-                            scope_id,
-                            format!("{path}.assign#{idx}"),
-                            ProcessKind::ContinuousAssign,
+                        let path = self.elab.instances[inst_id.0 as usize].path.clone();
+                        let mut loc = self.node_loc(item.tree, child);
+                        if loc.is_unknown() {
+                            loc = Self::loc_to_source_loc(item.loc);
+                        }
+                        let summary = readable_node_text(&self.trees[item.tree], child);
+                        let body = self.wrap_stmt(
+                            loc,
+                            summary,
                             Stmt::Assign {
                                 lhs,
                                 rhs,
                                 nonblocking: false,
                             },
+                        );
+                        self.push_process(
+                            scope_id,
+                            format!("{path}.assign#{idx}"),
+                            ProcessKind::ContinuousAssign,
+                            loc,
+                            body,
                         );
                     }
                 }
@@ -1638,10 +1768,14 @@ impl<'a> IrLowerer<'a> {
                 let invert_data = matches!(gate_kw.as_str(), "notif0" | "notif1");
                 let active_low = matches!(gate_kw.as_str(), "bufif0" | "notif0");
                 let idx = self.design.processes.len();
-                self.push_process(
-                    scope_id,
-                    format!("{inst_path}.{gate_kw}#{idx}"),
-                    ProcessKind::ContinuousAssign,
+                let mut gate_loc = self.node_loc(item.tree, inst_node);
+                if gate_loc.is_unknown() {
+                    gate_loc = Self::loc_to_source_loc(item.loc);
+                }
+                let gate_summary = readable_node_text(&self.trees[item.tree], inst_node);
+                let body = self.wrap_stmt(
+                    gate_loc,
+                    gate_summary,
                     Stmt::Assign {
                         lhs,
                         rhs: SimExpr::TriBuf {
@@ -1652,6 +1786,13 @@ impl<'a> IrLowerer<'a> {
                         },
                         nonblocking: false,
                     },
+                );
+                self.push_process(
+                    scope_id,
+                    format!("{inst_path}.{gate_kw}#{idx}"),
+                    ProcessKind::ContinuousAssign,
+                    gate_loc,
+                    body,
                 );
                 continue;
             }
@@ -1695,15 +1836,26 @@ impl<'a> IrLowerer<'a> {
                         out_node,
                     )?;
                     let idx = self.design.processes.len();
-                    self.push_process(
-                        scope_id,
-                        format!("{inst_path}.{gate_kw}#{idx}"),
-                        ProcessKind::ContinuousAssign,
+                    let mut gate_loc = self.node_loc(item.tree, inst_node);
+                    if gate_loc.is_unknown() {
+                        gate_loc = Self::loc_to_source_loc(item.loc);
+                    }
+                    let gate_summary = readable_node_text(&self.trees[item.tree], inst_node);
+                    let body = self.wrap_stmt(
+                        gate_loc,
+                        gate_summary,
                         Stmt::Assign {
                             lhs,
                             rhs: rhs.clone(),
                             nonblocking: false,
                         },
+                    );
+                    self.push_process(
+                        scope_id,
+                        format!("{inst_path}.{gate_kw}#{idx}"),
+                        ProcessKind::ContinuousAssign,
+                        gate_loc,
+                        body,
                     );
                 }
             } else {
@@ -1752,15 +1904,26 @@ impl<'a> IrLowerer<'a> {
                         };
                     }
                     let idx = self.design.processes.len();
-                    self.push_process(
-                        scope_id,
-                        format!("{inst_path}.{gate_kw}#{idx}"),
-                        ProcessKind::ContinuousAssign,
+                    let mut gate_loc = self.node_loc(item.tree, inst_node);
+                    if gate_loc.is_unknown() {
+                        gate_loc = Self::loc_to_source_loc(item.loc);
+                    }
+                    let gate_summary = readable_node_text(&self.trees[item.tree], inst_node);
+                    let body = self.wrap_stmt(
+                        gate_loc,
+                        gate_summary,
                         Stmt::Assign {
                             lhs,
                             rhs,
                             nonblocking: false,
                         },
+                    );
+                    self.push_process(
+                        scope_id,
+                        format!("{inst_path}.{gate_kw}#{idx}"),
+                        ProcessKind::ContinuousAssign,
+                        gate_loc,
+                        body,
                     );
                 }
             }
@@ -1813,8 +1976,12 @@ impl<'a> IrLowerer<'a> {
         )?;
 
         let idx = self.design.processes.len();
-        let path = &self.elab.instances[inst_id.0 as usize].path;
-        self.push_process(scope_id, format!("{path}.{kw}#{idx}"), kind, body);
+        let path = self.elab.instances[inst_id.0 as usize].path.clone();
+        let mut loc = Self::loc_to_source_loc(item.loc);
+        if loc.is_unknown() {
+            loc = self.node_loc(item.tree, body_node);
+        }
+        self.push_process(scope_id, format!("{path}.{kw}#{idx}"), kind, loc, body);
         Ok(())
     }
 
@@ -2076,6 +2243,8 @@ impl<'a> IrLowerer<'a> {
 
         let sub_id = SubroutineId(self.design.subroutines.len() as u32);
         self.sub_cache.insert(cache_key, sub_id);
+        let sub_loc = self.node_loc(fn_tree, fn_node);
+        self.design.subroutine_locs.push(sub_loc);
         self.design.subroutines.push(SubroutineDecl {
             id: sub_id,
             name: sub_name,
@@ -2246,7 +2415,9 @@ impl<'a> IrLowerer<'a> {
                     }
                     None => None,
                 };
-                Ok(Stmt::Return(val_opt))
+                let loc = self.node_loc(tree_idx, node);
+                let summary = readable_node_text(&self.trees[tree_idx], node);
+                Ok(self.wrap_stmt(loc, summary, Stmt::Return(val_opt)))
             }
             SyntaxKind::TimedStmt => self.lower_timed_stmt(
                 inst_id,
@@ -2327,11 +2498,22 @@ impl<'a> IrLowerer<'a> {
                 } else {
                     None
                 };
-                Ok(Stmt::If {
-                    cond,
-                    then_branch,
-                    else_branch,
-                })
+                let mut if_loc = self.node_loc(tree_idx, cond_node);
+                if if_loc.is_unknown() {
+                    if_loc = self.node_loc(tree_idx, node);
+                }
+                let cond_summary =
+                    strip_outer_parens(&readable_node_text(&self.trees[tree_idx], cond_node))
+                        .to_string();
+                Ok(self.wrap_stmt(
+                    if_loc,
+                    cond_summary,
+                    Stmt::If {
+                        cond,
+                        then_branch,
+                        else_branch,
+                    },
+                ))
             }
             SyntaxKind::CaseStmt => self.lower_case_stmt(
                 inst_id,
@@ -2500,11 +2682,14 @@ impl<'a> IrLowerer<'a> {
             });
         }
 
-        Ok(if stmts.len() == 1 {
+        let raw = if stmts.len() == 1 {
             stmts.into_iter().next().unwrap_or(Stmt::Noop)
         } else {
             Stmt::Block(stmts)
-        })
+        };
+        let loc = self.node_loc(tree_idx, node);
+        let summary = readable_node_text(&self.trees[tree_idx], node);
+        Ok(self.wrap_stmt(loc, summary, raw))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2617,11 +2802,14 @@ impl<'a> IrLowerer<'a> {
                 init: Some(init_expr),
             });
         }
-        Ok(if stmts.len() == 1 {
+        let raw = if stmts.len() == 1 {
             stmts.into_iter().next().unwrap_or(Stmt::Noop)
         } else {
             Stmt::Block(stmts)
-        })
+        };
+        let loc = self.node_loc(tree_idx, node);
+        let summary = readable_node_text(&self.trees[tree_idx], node);
+        Ok(self.wrap_stmt(loc, summary, raw))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2680,10 +2868,15 @@ impl<'a> IrLowerer<'a> {
                 let parsed = num_text.trim().parse::<u64>().unwrap_or(0);
                 SimExpr::Const(Logic4::from_u64(64, false, parsed))
             };
-            return Ok(Stmt::Delay {
-                ticks,
-                body: Box::new(body),
-            });
+            let loc = self.node_loc(tree_idx, node);
+            return Ok(self.wrap_stmt(
+                loc,
+                readable_node_text(&self.trees[tree_idx], node),
+                Stmt::Delay {
+                    ticks,
+                    body: Box::new(body),
+                },
+            ));
         }
 
         if first_tok == "@" {
@@ -2710,10 +2903,15 @@ impl<'a> IrLowerer<'a> {
                         edge: EdgeKind::Any,
                     });
                 }
-                return Ok(Stmt::EventWait {
-                    events,
-                    body: Box::new(body),
-                });
+                let loc = self.node_loc(tree_idx, node);
+                return Ok(self.wrap_stmt(
+                    loc,
+                    readable_node_text(&self.trees[tree_idx], tc_node),
+                    Stmt::EventWait {
+                        events,
+                        body: Box::new(body),
+                    },
+                ));
             }
 
             let mut ev_nodes: Vec<NodeId> = tree
@@ -2766,10 +2964,15 @@ impl<'a> IrLowerer<'a> {
                     events.push(SensitivityItem { signal: sig, edge });
                 }
             }
-            return Ok(Stmt::EventWait {
-                events,
-                body: Box::new(body),
-            });
+            let loc = self.node_loc(tree_idx, node);
+            return Ok(self.wrap_stmt(
+                loc,
+                readable_node_text(&self.trees[tree_idx], tc_node),
+                Stmt::EventWait {
+                    events,
+                    body: Box::new(body),
+                },
+            ));
         }
 
         Err(SimError::UnsupportedConstruct(format!(
@@ -2833,15 +3036,20 @@ impl<'a> IrLowerer<'a> {
                                 "|=" => SimBinaryOp::BitOr,
                                 _ => SimBinaryOp::BitXor,
                             };
-                            return Ok(Stmt::Assign {
-                                lhs,
-                                rhs: SimExpr::Binary {
-                                    op: bin,
-                                    lhs: Box::new(lhs_read),
-                                    rhs: Box::new(rhs_val),
+                            let loc = self.node_loc(tree_idx, node);
+                            return Ok(self.wrap_stmt(
+                                loc,
+                                readable_node_text(&self.trees[tree_idx], node),
+                                Stmt::Assign {
+                                    lhs,
+                                    rhs: SimExpr::Binary {
+                                        op: bin,
+                                        lhs: Box::new(lhs_read),
+                                        rhs: Box::new(rhs_val),
+                                    },
+                                    nonblocking: false,
                                 },
-                                nonblocking: false,
-                            });
+                            ));
                         }
                         other => {
                             return Err(SimError::UnsupportedConstruct(format!(
@@ -2861,7 +3069,12 @@ impl<'a> IrLowerer<'a> {
                         rhs_node,
                         nonblocking,
                     )? {
-                        return Ok(stmt);
+                        let loc = self.node_loc(tree_idx, node);
+                        return Ok(self.wrap_stmt(
+                            loc,
+                            readable_node_text(&self.trees[tree_idx], node),
+                            stmt,
+                        ));
                     }
                     let (lhs, lhs_ty) = self.lower_lhs_node(
                         inst_id,
@@ -2882,11 +3095,16 @@ impl<'a> IrLowerer<'a> {
                         rhs_node,
                         &lhs_ty,
                     )?;
-                    return Ok(Stmt::Assign {
-                        lhs,
-                        rhs,
-                        nonblocking,
-                    });
+                    let loc = self.node_loc(tree_idx, node);
+                    return Ok(self.wrap_stmt(
+                        loc,
+                        readable_node_text(&self.trees[tree_idx], node),
+                        Stmt::Assign {
+                            lhs,
+                            rhs,
+                            nonblocking,
+                        },
+                    ));
                 }
                 Ok(Stmt::Noop)
             }
@@ -2924,15 +3142,20 @@ impl<'a> IrLowerer<'a> {
                     } else {
                         SimBinaryOp::Sub
                     };
-                    return Ok(Stmt::Assign {
-                        lhs,
-                        rhs: SimExpr::Binary {
-                            op,
-                            lhs: Box::new(cur),
-                            rhs: Box::new(one),
+                    let loc = self.node_loc(tree_idx, node);
+                    return Ok(self.wrap_stmt(
+                        loc,
+                        readable_node_text(&self.trees[tree_idx], node),
+                        Stmt::Assign {
+                            lhs,
+                            rhs: SimExpr::Binary {
+                                op,
+                                lhs: Box::new(cur),
+                                rhs: Box::new(one),
+                            },
+                            nonblocking: false,
                         },
-                        nonblocking: false,
-                    });
+                    ));
                 }
                 Ok(Stmt::Noop)
             }
@@ -2992,7 +3215,12 @@ impl<'a> IrLowerer<'a> {
                         inner,
                     )?;
                     if let SimExpr::Call { sub, args } = expr {
-                        return Ok(Stmt::Call { sub, args });
+                        let loc = self.node_loc(tree_idx, node);
+                        return Ok(self.wrap_stmt(
+                            loc,
+                            readable_node_text(&self.trees[tree_idx], node),
+                            Stmt::Call { sub, args },
+                        ));
                     }
                     return Ok(Stmt::Noop);
                 }
@@ -3109,7 +3337,7 @@ impl<'a> IrLowerer<'a> {
             })
             .unwrap_or_default();
 
-        match callee.as_str() {
+        let stmt = match callee.as_str() {
             "$finish" => Ok(Stmt::Finish),
             "$stop" => Ok(Stmt::Stop),
             "$dumpfile" => {
@@ -3477,7 +3705,10 @@ impl<'a> IrLowerer<'a> {
                     args: call_args,
                 })
             }
-        }
+        }?;
+        let loc = self.node_loc(tree_idx, node);
+        let summary = readable_node_text(&self.trees[tree_idx], node);
+        Ok(self.wrap_stmt(loc, summary, stmt))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3531,11 +3762,20 @@ impl<'a> IrLowerer<'a> {
             disc_node,
         )?;
 
+        let disc_text =
+            strip_outer_parens(&readable_node_text(&self.trees[tree_idx], disc_node)).to_string();
+        let mut case_loc = self.node_loc(tree_idx, disc_node);
+        if case_loc.is_unknown() {
+            case_loc = self.node_loc(tree_idx, node);
+        }
+
         let mut arms: Vec<(Vec<SimExpr>, Stmt)> = Vec::new();
+        let mut arm_metas: Vec<(SourceLoc, String)> = Vec::new();
         let mut default: Option<Box<Stmt>> = None;
         let mut pending_pats: Vec<NodeId> = Vec::new();
         let mut seen_default = false;
         let mut expect_body = false;
+        let mut default_tok: Option<u32> = None;
 
         for c in child_iter {
             match *c {
@@ -3543,6 +3783,7 @@ impl<'a> IrLowerer<'a> {
                     let txt = &*tree.tokens[ti as usize].text;
                     if txt == "default" {
                         seen_default = true;
+                        default_tok = Some(ti);
                     } else if txt == ":" {
                         expect_body = true;
                     }
@@ -3566,6 +3807,14 @@ impl<'a> IrLowerer<'a> {
                             default = Some(Box::new(body));
                             seen_default = false;
                         } else {
+                            let arm_loc = pending_pats
+                                .first()
+                                .map_or(case_loc, |&pn| self.node_loc(tree_idx, pn));
+                            let arm_summary = pending_pats
+                                .iter()
+                                .map(|&pn| readable_node_text(&self.trees[tree_idx], pn))
+                                .collect::<Vec<_>>()
+                                .join(", ");
                             let mut pat_exprs = Vec::with_capacity(pending_pats.len());
                             for pn in pending_pats.drain(..) {
                                 pat_exprs.push(self.bind_and_lower_self_expr(
@@ -3578,6 +3827,7 @@ impl<'a> IrLowerer<'a> {
                                     pn,
                                 )?);
                             }
+                            arm_metas.push((arm_loc, arm_summary));
                             arms.push((pat_exprs, body));
                         }
                         expect_body = false;
@@ -3588,11 +3838,23 @@ impl<'a> IrLowerer<'a> {
             }
         }
 
-        Ok(Stmt::Case {
-            kind,
-            expr,
-            arms,
-            default,
+        let case_id = self.alloc_stmt(case_loc, disc_text);
+        self.design.case_arms.insert(case_id, arm_metas);
+        if let Some(d_tok) = default_tok {
+            let d_loc =
+                Self::loc_to_source_loc(self.locator.loc(tree_idx, &self.trees[tree_idx], d_tok));
+            if !d_loc.is_unknown() {
+                self.design.case_default_locs.insert(case_id, d_loc);
+            }
+        }
+        Ok(Stmt::Meta {
+            id: case_id,
+            inner: Box::new(Stmt::Case {
+                kind,
+                expr,
+                arms,
+                default,
+            }),
         })
     }
 
@@ -3616,7 +3878,7 @@ impl<'a> IrLowerer<'a> {
             .filter(|&c| !matches!(tree.kind(c), SyntaxKind::Attribute | SyntaxKind::StmtLabel))
             .collect();
 
-        match kw {
+        let stmt = match kw {
             "repeat" => {
                 if nodes.len() < 2 {
                     return Err(SimError::UnsupportedConstruct(
@@ -3642,10 +3904,10 @@ impl<'a> IrLowerer<'a> {
                     tree_idx,
                     nodes[1],
                 )?;
-                Ok(Stmt::Repeat {
+                Stmt::Repeat {
                     count,
                     body: Box::new(body),
-                })
+                }
             }
             "while" => {
                 if nodes.len() < 2 {
@@ -3672,10 +3934,10 @@ impl<'a> IrLowerer<'a> {
                     tree_idx,
                     nodes[1],
                 )?;
-                Ok(Stmt::While {
+                Stmt::While {
                     cond,
                     body: Box::new(body),
-                })
+                }
             }
             "forever" => {
                 let body_node = nodes.first().copied().ok_or_else(|| {
@@ -3691,10 +3953,10 @@ impl<'a> IrLowerer<'a> {
                     tree_idx,
                     body_node,
                 )?;
-                Ok(Stmt::While {
+                Stmt::While {
                     cond: SimExpr::Const(Logic4::from_bool(true)),
                     body: Box::new(body),
-                })
+                }
             }
             "for" => {
                 let mut loop_locals = locals.clone();
@@ -3795,17 +4057,22 @@ impl<'a> IrLowerer<'a> {
                     )?),
                     None => Box::new(Stmt::Noop),
                 };
-                Ok(Stmt::For {
+                Stmt::For {
                     init,
                     cond,
                     step,
                     body,
-                })
+                }
             }
-            other => Err(SimError::UnsupportedConstruct(format!(
-                "loop kind '{other}' is not supported"
-            ))),
-        }
+            other => {
+                return Err(SimError::UnsupportedConstruct(format!(
+                    "loop kind '{other}' is not supported"
+                )));
+            }
+        };
+        let loc = self.node_loc(tree_idx, node);
+        let summary = readable_node_text(&self.trees[tree_idx], node);
+        Ok(self.wrap_stmt(loc, summary, stmt))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4268,7 +4535,17 @@ impl<'a> IrLowerer<'a> {
         let (node_lo, node_hi) = tree.token_bounds(node).ok_or_else(|| {
             SimError::UnsupportedConstruct("missing token bounds for expression".to_string())
         })?;
+        let (wrap_prefix, wrap_suffix) = if let Some(pkg) = enclosing_package(tree, node) {
+            (format!("package {pkg}; logic __x = "), "; endpackage\n")
+        } else {
+            (
+                "module __svrun_wrap; logic __x = ".to_string(),
+                "; endmodule\n",
+            )
+        };
+        let prefix_len = wrap_prefix.len() as u32;
         let mut spliced = String::new();
+        let mut col_to_tok: Vec<(u32, u32)> = Vec::new();
         let mut h_idx = 0usize;
         let mut ti = node_lo;
         let mut prev_was_int_lit = false;
@@ -4278,6 +4555,8 @@ impl<'a> IrLowerer<'a> {
                 if !spliced.is_empty() && !prev_was_int_base {
                     spliced.push(' ');
                 }
+                let col = prefix_len + spliced.len() as u32 + 1;
+                col_to_tok.push((col, hcall_spans[h_idx].0));
                 spliced.push_str(&hcall_spans[h_idx].2);
                 prev_was_int_lit = false;
                 prev_was_int_base = false;
@@ -4290,17 +4569,15 @@ impl<'a> IrLowerer<'a> {
             if !(spliced.is_empty() || prev_was_int_base || (prev_was_int_lit && cur_is_int_base)) {
                 spliced.push(' ');
             }
+            let col = prefix_len + spliced.len() as u32 + 1;
+            col_to_tok.push((col, ti));
             spliced.push_str(&tok.text);
             prev_was_int_lit = tok.kind == TokenKind::IntegerLiteral;
             prev_was_int_base = cur_is_int_base;
             ti += 1;
         }
 
-        let wrap_src = if let Some(pkg) = enclosing_package(tree, node) {
-            format!("package {pkg}; logic __x = {spliced}; endpackage\n")
-        } else {
-            format!("module __svrun_wrap; logic __x = {spliced}; endmodule\n")
-        };
+        let wrap_src = format!("{wrap_prefix}{spliced}{wrap_suffix}");
         let syn_tree = parse_source(
             &wrap_src,
             "__svrun_wrap.sv",
@@ -4319,6 +4596,7 @@ impl<'a> IrLowerer<'a> {
         })?;
 
         let syn_tree_idx = self.trees.len();
+        let pre_syn_len = arena.exprs.len();
         let mut binder = ExprBinder::new(
             self.trees,
             self.elab,
@@ -4343,7 +4621,7 @@ impl<'a> IrLowerer<'a> {
                 "assigned expression",
             ),
         };
-        eid_opt.ok_or_else(|| {
+        let eid = eid_opt.ok_or_else(|| {
             let msg = binder
                 .diags
                 .into_iter()
@@ -4351,7 +4629,22 @@ impl<'a> IrLowerer<'a> {
                 .collect::<Vec<_>>()
                 .join("; ");
             SimError::UnsupportedConstruct(format!("{ctx_label} binding failed: {msg}"))
-        })
+        })?;
+        // Remap synthetic `__svrun_wrap.sv` locations back to the original CST tree so
+        // `SimExpr::Cond` (and any nested expressions) preserve real file/line/macro spans.
+        let min_syn_file = self.elab.files.len().max(1);
+        for be in &mut arena.exprs[pre_syn_len..] {
+            if (be.loc.file as usize) >= min_syn_file && be.loc.line == 1 {
+                let idx = col_to_tok.partition_point(|&(c, _)| c <= be.loc.column);
+                let orig_tok = if idx > 0 {
+                    col_to_tok[idx - 1].1
+                } else {
+                    node_lo
+                };
+                be.loc = self.locator.loc(tree_idx, &self.trees[tree_idx], orig_tok);
+            }
+        }
+        Ok(eid)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4797,11 +5090,24 @@ impl<'a> IrLowerer<'a> {
                 cond,
                 then_val,
                 else_val,
-            } => Ok(SimExpr::Cond {
-                cond: Box::new(self.lower_bound_expr(arena, *cond)?),
-                then_val: Box::new(self.lower_bound_expr(arena, *then_val)?),
-                else_val: Box::new(self.lower_bound_expr(arena, *else_val)?),
-            }),
+            } => {
+                let cond_ir = self.lower_bound_expr(arena, *cond)?;
+                let then_ir = self.lower_bound_expr(arena, *then_val)?;
+                let else_ir = self.lower_bound_expr(arena, *else_val)?;
+                let loc = if (be.loc.file as usize) < self.locator.files().len() {
+                    Self::loc_to_source_loc(be.loc)
+                } else {
+                    SourceLoc::UNKNOWN
+                };
+                let summary = cond_ir.display_compact(Some(&self.design));
+                let meta_id = self.alloc_stmt(loc, summary);
+                Ok(SimExpr::Cond {
+                    cond: Box::new(cond_ir),
+                    then_val: Box::new(then_ir),
+                    else_val: Box::new(else_ir),
+                    meta: Some(meta_id),
+                })
+            }
             ExprKind::Concat(parts) => {
                 let mut out = Vec::with_capacity(parts.len());
                 for &p in parts {
@@ -5965,6 +6271,106 @@ fn bare_text(tree: &Tree, node: NodeId) -> String {
         out.push_str(&tree.tokens[ti as usize].text);
     }
     out
+}
+
+fn is_sv_base_specifier(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix('\'') else {
+        return false;
+    };
+    let rest = rest.strip_prefix(['s', 'S']).unwrap_or(rest);
+    matches!(rest, "b" | "B" | "o" | "O" | "d" | "D" | "h" | "H")
+}
+
+fn readable_node_text(tree: &Tree, node: NodeId) -> String {
+    const MAX_LEN: usize = 96;
+    let mut out = String::new();
+    let mut prev = "";
+    let mut bracket_depth = 0u32;
+    for ti in tree.token_range(node) {
+        let Some(tok) = tree.tokens.get(ti as usize) else {
+            continue;
+        };
+        let t: &str = &tok.text;
+        if t.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            let tick_attaches = t.starts_with('\'')
+                && prev
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, ')' | ']'));
+            let no_space_before = tick_attaches
+                || (t == ":" && bracket_depth > 0)
+                || matches!(
+                    t,
+                    "," | ";" | ")" | "]" | "}" | "." | "::" | "[" | "++" | "--"
+                );
+            let no_space_after = (prev == ":" && bracket_depth > 0)
+                || is_sv_base_specifier(prev)
+                || matches!(
+                    prev,
+                    "'" | "'{"
+                        | "("
+                        | "["
+                        | "{"
+                        | "."
+                        | "::"
+                        | "~"
+                        | "!"
+                        | "~&"
+                        | "~|"
+                        | "~^"
+                        | "^~"
+                );
+            if !no_space_before && !no_space_after {
+                out.push(' ');
+            }
+        }
+        if t == "[" {
+            bracket_depth = bracket_depth.saturating_add(1);
+        } else if t == "]" {
+            bracket_depth = bracket_depth.saturating_sub(1);
+        }
+        out.push_str(t);
+        prev = t;
+    }
+    let trimmed = out.trim();
+    if trimmed.chars().count() > MAX_LEN {
+        let mut s: String = trimmed.chars().take(MAX_LEN - 3).collect();
+        s.push_str("...");
+        s
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn strip_outer_parens(s: &str) -> &str {
+    let mut cur = s.trim();
+    while cur.starts_with('(') && cur.ends_with(')') {
+        let inner = &cur[1..cur.len() - 1];
+        let mut depth = 0i32;
+        let mut balanced = true;
+        for ch in inner.chars() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        balanced = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if balanced && depth == 0 {
+            cur = inner.trim();
+        } else {
+            break;
+        }
+    }
+    cur
 }
 
 fn unquote_sv_string(s: &str) -> String {

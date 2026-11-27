@@ -1307,6 +1307,16 @@ impl Logic4 {
             *last &= top_word_mask(self.width);
         }
     }
+
+    /// Formats the vector compactly (`N'b...` for width <= 8, `N'h...` for wider vectors).
+    #[must_use]
+    pub fn format_compact(&self) -> String {
+        if self.width <= 8 {
+            self.to_string()
+        } else {
+            format!("{}'h{}", self.width, self.format_hex())
+        }
+    }
 }
 
 impl fmt::Display for Logic4 {
@@ -1796,6 +1806,47 @@ pub struct StagedArrayWrite {
     pub value: Logic4,
 }
 
+/// Compact source location stored in [`PartitionWriteLog`] without importing `crate::ir`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct StagedLoc {
+    /// 1-based file index (`0` = unknown).
+    pub file: u32,
+    /// 1-based line number (`0` = unknown).
+    pub line: u32,
+    /// 1-based byte column (`0` = unknown).
+    pub column: u32,
+    /// Outermost macro expansion site `(file, line)` if expanded from a macro.
+    pub expansion: Option<(u32, u32)>,
+}
+
+/// Compact conditional branch decision captured in [`PartitionWriteLog`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedBranch {
+    /// Source location of the branch condition or case arm.
+    pub loc: StagedLoc,
+    /// Branch kind code (`0 = If`, `1 = Case`, `2 = Ternary`).
+    pub kind: u8,
+    /// Compact branch condition or arm pattern text.
+    pub condition: String,
+    /// Compact evaluated value string of the branch condition/discriminant.
+    pub evaluated: String,
+    /// Whether this branch arm was taken.
+    pub taken: bool,
+}
+
+/// Provenance metadata aligned 1:1 with [`PartitionWriteLog::writes`] when attribution is enabled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StagedWriteAttr {
+    /// Optional statement ID (`StmtId::0`) that produced this write.
+    pub stmt_id: Option<u32>,
+    /// Optional source location of the statement that produced this write.
+    pub loc: Option<StagedLoc>,
+    /// Start index into [`PartitionWriteLog::branches`].
+    pub branch_start: u32,
+    /// Number of entries in [`PartitionWriteLog::branches`] belonging to this write.
+    pub branch_len: u32,
+}
+
 /// Cache-line-aligned per-partition write staging log.
 ///
 /// Aligned to 128 bytes to eliminate false sharing across Apple Silicon (M-series)
@@ -1809,6 +1860,10 @@ pub struct PartitionWriteLog {
     pub writes: Vec<StagedWrite>,
     /// Staged unpacked-array element writes emitted during the current region pass.
     pub array_writes: Vec<StagedArrayWrite>,
+    /// Optional per-write provenance aligned 1:1 with [`Self::writes`] when attribution is enabled.
+    pub write_attrs: Vec<StagedWriteAttr>,
+    /// Flattened branch decision table indexed by [`StagedWriteAttr`].
+    pub branches: Vec<StagedBranch>,
 }
 
 impl PartitionWriteLog {
@@ -1819,6 +1874,8 @@ impl PartitionWriteLog {
             partition_id,
             writes: Vec::new(),
             array_writes: Vec::new(),
+            write_attrs: Vec::new(),
+            branches: Vec::new(),
         }
     }
 
@@ -1826,6 +1883,8 @@ impl PartitionWriteLog {
     pub fn clear(&mut self) {
         self.writes.clear();
         self.array_writes.clear();
+        self.write_attrs.clear();
+        self.branches.clear();
     }
 
     /// Returns `true` if no signal or array writes are currently staged.
@@ -1873,6 +1932,15 @@ mod tests {
     #[test]
     fn state_buffer_roundtrip_and_alignment() {
         assert_eq!(std::mem::align_of::<PartitionWriteLog>(), 128);
+        assert!(std::mem::size_of::<PartitionWriteLog>() <= 128);
+        assert_eq!(
+            Logic4::from_u64(4, false, 0b1010).format_compact(),
+            "4'b1010"
+        );
+        assert_eq!(
+            Logic4::from_u64(12, false, 0xABC).format_compact(),
+            "12'habc"
+        );
         let specs = vec![
             (1, false, true, Logic4::all_x(1, false)),
             (8, false, false, Logic4::from_u64(8, false, 42)),
@@ -2009,9 +2077,34 @@ mod tests {
             seq: 1,
             value: Logic4::from_u64(12, false, 7),
         });
+        log.branches.push(StagedBranch {
+            loc: StagedLoc {
+                file: 1,
+                line: 10,
+                column: 5,
+                expansion: None,
+            },
+            kind: 0,
+            condition: "en".to_string(),
+            evaluated: "1'b1".to_string(),
+            taken: true,
+        });
+        log.write_attrs.push(StagedWriteAttr {
+            stmt_id: Some(0),
+            loc: Some(StagedLoc {
+                file: 1,
+                line: 11,
+                column: 9,
+                expansion: None,
+            }),
+            branch_start: 0,
+            branch_len: 1,
+        });
         assert!(!log.is_empty());
         log.clear();
         assert!(log.is_empty());
+        assert_eq!(log.write_attrs.len(), 0);
+        assert_eq!(log.branches.len(), 0);
     }
 
     #[test]

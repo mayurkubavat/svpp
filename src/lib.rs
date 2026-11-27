@@ -16,10 +16,12 @@
 //! - [`scheduler`]: IEEE 1800-2023 §4.4 stratified event wheel + [`scheduler::PhaseHook`] seam
 //! - [`trace`]: [`trace::TraceSink`], [`trace::VcdSink`], [`trace::MemoryTraceSink`], [`trace::TeeSink`]
 //! - [`debug`]: interactive [`debug::DebugSession`] control and fanin/fanout query trait
-//! - [`query`]: [`query::TraceIndex`], `why_changed`/`why_x`, `what_if`, [`query::ActionJournal`], [`query::SimStats`]
+//! - [`query`]: [`query::TraceIndex`], `why_changed`/`why_x`, `what_if`, [`query::ActionJournal`],
+//!   [`query::SimStats`], [`query::SharedWaveDbSink`], and `svrun-wavedb` Evidence adapters
 //! - [`ui`]: Chrome-DevTools-style AI-controlled UI protocol ([`ui::UiState`], [`ui::UiCommand`], [`ui::UiBridge`])
 //! - [`session`]: re-entrant [`session::SimOptions`] and [`session::Simulator`] entry points
 //! - `mcp` *(feature `mcp`)*: stdio JSON-RPC 2.0 MCP server (`svrun mcp`)
+//! - [`svrun_wavedb`]: standalone deterministic planar 4-state waveform database & bounded `svrun.evidence/1` engine
 //!
 //! # Example
 //!
@@ -60,13 +62,20 @@ pub use backend::{BackendKind, DeterminismMode, ExecutionConfig};
 pub use debug::{DebugSession, SessionStatus, SignalSnapshot};
 pub use error::{exit_code, SimError, SimResult};
 pub use query::{
-    ActionEntry, ActionJournal, CausalNode, CausalReport, FirstXHit, SignalDiff, SimStats,
-    TraceIndex, WhatIfReport, WindowResult,
+    build_live_wavedb, build_wavedb, build_wavedb_with_event_counts, logic4_to_wave_value,
+    map_wavedb_error, register_design_into_wavedb, sync_ui_from_evidence, to_wavedb_branch_kind,
+    to_wavedb_loc, to_wavedb_loc_opt, what_if_to_summary, ActionEntry, ActionJournal, CausalNode,
+    CausalReport, FirstXHit, SharedWaveDbSink, SignalDiff, SimStats, TraceIndex, WhatIfReport,
+    WindowResult,
 };
 pub use scheduler::{KernelSnapshot, PhaseHook, StopReason};
 #[cfg(feature = "parallel")]
 pub use session::simulate_batch_parallel;
 pub use session::{simulate, simulate_with, SimOptions, SimOutput, Simulator};
+pub use svrun_wavedb::{
+    self, diff_traces, EvidenceKind, EvidencePacket, TraceMapping, WaveDb, WhatIfSummary,
+    WindowQueryOptions,
+};
 pub use ui::{
     AnnotationSeverity, DecisionOption, DecisionStatus, HeadlessUiBridge, UiAnnotation, UiBridge,
     UiCommand, UiDecision, UiState, UiViewport,

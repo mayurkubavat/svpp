@@ -356,8 +356,40 @@ endmodule
 
     // 13 requests with `id` (notification produces no reply).
     assert_eq!(replies.len(), 13);
-    // tools/list returns all 19 tools (15 sim/query + 4 UI control/decision tools).
-    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 19);
+    // tools/list returns all 24 tools (15 baseline sim/query + 4 UI tools + 5 Evidence Engine tools).
+    let tools = replies[1]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 24);
+    for expected in [
+        "session_open",
+        "session_status",
+        "session_close",
+        "sim_run",
+        "sim_step",
+        "sim_script",
+        "design_hierarchy",
+        "signal_read",
+        "signal_force",
+        "signal_release",
+        "trace_query",
+        "why_changed",
+        "why_x",
+        "what_if",
+        "journal_export",
+        "ui_snapshot",
+        "ui_control",
+        "ui_propose_decision",
+        "ui_resolve_decision",
+        "inspect_state",
+        "active_driver_cone",
+        "find_x_origin",
+        "query_wave_window",
+        "diff_traces",
+    ] {
+        assert!(
+            tools.iter().any(|t| t["name"] == expected),
+            "missing expected MCP tool '{expected}'"
+        );
+    }
     // session_open returns s1 with svrun.session/1.
     assert_eq!(
         replies[2]["result"]["structuredContent"]["schema"],

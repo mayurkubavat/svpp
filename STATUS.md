@@ -6,63 +6,76 @@
 
 - **Standards-only verification surface (no bespoke Rust TB/UVM DSL):** `svrun` targets standard **IEEE 1800-2023 (SystemVerilog / UVM)** and **IEEE 1666 (SystemC 3.0 / UVM-SystemC / TLM-2.0 / CRAVE / FC4SC)** inside one unified, deterministic Rust simulation kernel, integrated with `svlang`, `svcc`, and `InFormal`.
 - **4-Rung SystemC ↔ RTL ↔ SV/UVM Proof Bar** (see `docs/architecture.md` for full contract and seams):
-  1. **Rung 1 (Static Contract):** `svlang` + `svcc` verify pin/width/signedness/2-state-vs-4-state/clock/reset parity between SV RTL and SystemC `SC_MODULE`/TLM headers.
+  1. **Rung 1 (Static Contract):** `svlang` + `svcc` verify pin, bit-width, signedness, 2-state-vs-4-state, clock, and reset parity between SV RTL and SystemC `SC_MODULE`/TLM headers.
   2. **Rung 2 (Formal Equivalence):** `svcc` (`rtl-prove`/`prove-sec`) + `InFormal` (`check_sec`) prove functional/C2RTL equivalence and emit explicit `NOT COVERED` boundaries (multi-clock, async reset, delta-cycle races, 4-state X/Z, UPF).
   3. **Rung 3 (Lockstep Dual-DUT Co-Sim in `svrun`):** Run the SystemC model and SV RTL side by side inside `svrun`'s unified scheduler under the *same* testbench (SV-UVM or UVM-SystemC/CRAVE/FC4SC) to close every formal `NOT COVERED` boundary.
   4. **Rung 4 (Cross-Language TB & Coverage Parity):** Support Swap-the-DUT (UVM-SystemC/CRAVE/FC4SC TB on SC model vs. SV RTL) and Swap-the-TB (SV-UVM vs. UVM-SystemC/CRAVE/FC4SC on the same RTL), unifying **FC4SC + SV covergroups + SVA + RTL code coverage** and comparing CRAVE vs. SV CRV closure.
 
 ## Current Milestone
 
-Phase 2B (`v0.2.0` completion — Language Completeness & Optional FST Sink) is **complete** on `main` (`Cargo.toml` bumped to `0.2.0`, `rust-version = "1.85"`, `svlang = "0.6.2"` from `crates.io`; `crates.io` publish intentionally deferred):
+**`v0.3.0` (Phase 3A Deterministic Evidence Engine `svrun-wavedb` + `apps/svrun-ai` Local Ollama Companion, Milestones M1–M6) is complete on `main`** (`svrun` `0.3.0`, `crates/svrun-wavedb` `0.3.0`, `apps/svrun-ai` `0.3.0` with `publish = false`, `rust-version = "1.85"`, `svlang = "0.6.2"` from `crates.io`; `crates.io` publish intentionally deferred).
 
-### Phase 2A Foundation (Agent-Native Runtime, MCP Server & Self-Eval Harness)
-- Agent & engineering governance files: `AGENTS.md` + `CLAUDE.md` (excluded from `crates.io`).
-- `StateBuffer` (`src/value.rs`): orthogonal `force`/`deposit`/`release` flat `u32` planes, `has_unknown(sig)`, `read_driven(sig)`, `blend_forced(sig, driven)`, and `Logic4::parse_sv_literal`.
-- `Kernel` (`src/scheduler.rs`): restorable `KernelSnapshot` (including `trace_enabled`, `net_drivers`, `array` state, `static_subroutine_locals`, and `CallReturn` frames), `PhaseHook` watchpoint / IEEE 1666 interleaving seam, and IEEE 1800 §21.2.1.3 `%0h`/`%0b` minimum-width formatting.
-- Agentic query & counterfactual engine (`src/query.rs`, zero `svlang` dep): `TraceIndex` (`query_window`, `find_edge`, `find_first_x`), `why_changed`/`why_x` causal driver cone backtracer, zero-side-effect `what_if` with `"under_ai": true` D17 tainting, replayable `ActionJournal`, and `SimStats`.
-- Optional MCP server (`src/mcp.rs`, `--features mcp`, `svrun mcp`): stdio JSON-RPC 2.0 server with 19 schema-versioned (`svrun.<kind>/1`) tools including Code-Mode `sim_script` and 4 Chrome-DevTools-style AI-controlled UI tools (`ui_snapshot`, `ui_control`, `ui_propose_decision`, `ui_resolve_decision`) backed by the zero-GUI-dep `UiBridge` / `HeadlessUiBridge` protocol (`src/ui.rs`).
-- Agent-first CLI (`src/main.rs`): `--json`, `--stats-json`, `--strict-time-limit`, semantic exit codes (`0`..`5`), and fuzzy `did_you_mean` hints on `SimError::UnknownSignal`.
-- AlphaEvolve-style differential & perf harness (`scripts/eval_harness.py`): scores conformance parity vs. local `insim`, `scalar` == `parallel` determinism, and throughput (`deltas_per_sec`).
+### Phase 3A & `apps/svrun-ai` Capabilities (`v0.3.0`, M1–M6)
 
-### Phase 2B Capabilities (`v0.2.0`)
-- **R1 Multi-module `inout` & tri-state net resolution (`src/value.rs`, `src/ir.rs`, `src/partition.rs`, `src/frontend.rs`, `src/backend.rs`, `src/scheduler.rs`):**
-  - `NetKind::{Wire, Tri, Tri0, Tri1}` with word-parallel `Logic4::resolve_tri` and heterogeneous `Logic4::resolve_tri_per_bit` (`SimDesign::per_bit_net_kind`), `Kernel::net_drivers` glitch-free per-level resolution, and `pullup`/`pulldown` weak-pull lowering.
-  - `bufif0`/`bufif1`/`notif0`/`notif1` tri-state gates (`SimExpr::TriBuf`, IEEE §28.6 4-state truth tables including scalar and matched-width vector enables) plus logic gate primitives (`buf`/`not`/`and`/`nand`/`or`/`nor`/`xor`/`xnor`).
-  - Multi-pass Union-Find `inout` port aliasing (`.name`, `.*`, positional/named) and `NetAlias` collapsing, CST `decl_node` `NetKind` recovery, and partial-slice / `Concat` bit-remapping without combinational feedback latches.
-- **R2 Combinational `function` & procedural `task` calls (`src/ir.rs`, `src/frontend.rs`, `src/backend.rs`, `src/scheduler.rs`):**
-  - Unified `eval_expr_core` supporting `SimExpr::Call` (`Dataflow` and `Behavioral`) and `ProcRuntime` `Frame::CallReturn` stacks for `Stmt::Call` / `Stmt::Return` across `#delay` and `@(event)` suspensions.
-  - `automatic` vs. `static` lifetimes (including explicit `static` locals inside `automatic` subroutines and `!decl.is_automatic` static-fn retention in `always_comb`/`assign`), `output`/`inout`/`ref` writebacks, hierarchical `CallExpr` pre-binding (`m0.s0.fn()`), and `MAX_CALL_DEPTH = 64` guard.
-- **R3 Packed `struct` member reads/writes (`src/frontend.rs`, `src/ir.rs`, `src/backend.rs`, `src/scheduler.rs`):**
-  - `s.field`, nested structs (`o.inner.s4`), field bit/part-selects (`s.mid[3:0]`), field signedness preservation (`SimExpr::CastSign`), `AssignPattern` (`'{...}` positional/named/`default:`), `LhsTarget::LocalSlice`, and composed `SignalSlice`/`ArrayElem` canonical RMW merging.
-- **R4 Fixed-size unpacked arrays & `$readmemh`/`$readmemb` (`src/value.rs`, `src/ir.rs`, `src/partition.rs`, `src/frontend.rs`, `src/backend.rs`, `src/scheduler.rs`, `src/session.rs`):**
-  - Contiguous flat planar `StateBuffer` array arenas (`array_val_words`, `array_xz_words`), `#[repr(align(128))] PartitionWriteLog::array_writes` (`StagedArrayWrite`), 1D/2D ascending/descending/negative-bound indexing, packed-struct array elements, IEEE §7.4.6 OOB/X/Z handling (`'x` for 4-state, `'0` for 2-state, ignored OOB writes), `array_fanout` wakeups, and `Simulator::read_array_elem` / `read_array_elem_by_path` (`DebugSession`).
-  - `$readmemh`/`$readmemb` (`Stmt::ReadMem`): 2/3/4 arguments (`start <= finish` and `start > finish`), `@hex_addr`, `_`, `//` and `/* ... */` comments, `x`/`z`/`?`, and 2D row-major loading.
-- **R5 Optional FST waveform sink (`Cargo.toml`, `src/trace.rs`, `src/session.rs`, `src/main.rs`, `src/mcp.rs`, `scripts/gate.sh`):**
-  - Feature-gated behind `--features fst` using `fst-writer = "0.3.2"` (which requires `rust-version = "1.85"` MSRV and `fst-reader = "0.17.1"` dev-dep), exposed via `SimOptions::fst_path` / `SimOptions::with_fst`, CLI `--fst <path>`, and MCP `session_open.fst_path` (returning clean `SimError::InvalidOption` / `exit_code::USAGE = 2` when `--features fst` is disabled).
-  - Implements `t=0` section-0 frame patching (`OffsetWriter<W>` + `patch_fst_t0_frame`) so `end_time == 0` runs preserve initial/delta values alongside single-finalization `TimeLimit` semantics, `initial_pos != 0` panic guard, and IEEE 1364-2005 §18.2.1 Table 18-1 `Logic4::to_vcd_bits` compaction.
+- **M1 — `svrun::ir` `Loc` Spans & Runtime Attribution (`src/ir.rs`, `src/frontend.rs`, `src/value.rs`, `src/backend.rs`, `src/scheduler.rs`, `src/trace.rs`):**
+  - Added `SimDesign::files: Vec<String>`, `SourceLoc { file, line, column, expansion }`, `StmtId`, `BranchKind::{If, Case, Ternary}`, and `StmtMeta` in `src/ir.rs` (zero `svlang` dep).
+  - Lowered `svlang::Locator` source spans and evaluated/taken branch predicate metadata across scopes, signals, arrays, subroutines, processes, `Stmt::{If, Case, Assign}`, and `SimExpr::Cond` in `src/frontend.rs`.
+  - Propagated deterministic write and branch attribution (`StagedLoc`, `StagedBranch`, `BranchDecision`, `WriteAttribution`, `TraceSink::wants_attribution`, `TraceSink::on_write_attribution`) across `CpuScalar` and `CpuParallel` (`PartitionWriteLog`) with bit-exact parity.
+- **M2 — `crates/svrun-wavedb` Crate & 5 Deterministic Evidence Seams (`crates/svrun-wavedb/*`):**
+  - Standalone workspace crate (`version = "0.3.0"`, `unsafe_code = "forbid"`, `missing_docs = "warn"`, `clippy::pedantic -D warnings`, zero `svrun`/`svlang`/HTTP/LLM-SDK dependencies).
+  - Features: `default = []` (pure `std`), `fst = ["dep:fst-reader"]`, `serde = ["dep:serde_json"]`.
+  - Implemented planar 4-state `WaveValue` matching `StateBuffer`, pure-Rust IEEE 1364/1800 VCD reader (`WaveDb::from_vcd_str`, `WaveDb::from_vcd_file`), hardened feature-gated FST reader (`WaveDb::from_fst_file`, `WaveDb::from_fst_reader` with cumulative allocation caps and CRC/varint bounds checks), and 4-stage AST compaction + fixed-point `token_estimate` solver (`schema: "svrun.evidence/1"`, bounded ~500–2,000 tokens, default `1800`).
+  - Implemented all 5 `svrun.evidence/1` seams (`crates/svrun-wavedb/src/seams.rs`):
+    1. `inspect_state(scope_or_glob, time, max_signals)` — historical/live 4-state `WaveDb`/`StateBuffer` read with explicit `has_x`/`has_z`/`xz_bit_count`/`xz_bits`/`forced` flags.
+    2. `active_driver_cone(signal, time, max_depth, what_if)` — dynamic backward causality chain with `file:line` spans, `PacketBranchOutcome` predicates, static fallback, and optional `WhatIfSummary` attachment.
+    3. `find_x_origin(signal, time)` — backward walk over planar `xz_words != 0` to the exact first cycle, delta, process, `XInjectionKind`, and `file:line` statement injecting `X`.
+    4. `query_wave_window(signals, t_start, t_end, options)` — transition counts, stuck-at & multi-signal condition stalls (`StallCondSpec`), auto/explicit FSM dwell timelines (`FsmSpec`), and valid/ready protocol bursts (`BurstSpec`).
+    5. `diff_traces(ref_trace, dut_trace, mapping)` — exact first-divergence timestamp `T_div`, diverging signals, SV→SC 2-state X-guard violations (`is_two_state_ref`), local causal cone at `T_div`, and timescale/0-posedge diagnostic warnings.
+- **M3 — `svrun` CLI, MCP, `UiBridge` & Workspace Integration (`src/query.rs`, `src/session.rs`, `src/ui.rs`, `src/mcp.rs`, `src/main.rs`, `src/lib.rs`, `scripts/gate.sh`):**
+  - Added `SharedWaveDbSink`, `build_wavedb`, `build_wavedb_with_event_counts`, `build_live_wavedb`, `sync_ui_from_evidence`, and `UiBridge::focus_causal_evidence` + `UiCommand::SetWatchedSignals`, plus `Simulator::{wavedb, inspect_state, active_driver_cone, find_x_origin, query_wave_window}` (and `*_with_budget` variants).
+  - Exposed CLI subcommands `svrun inspect`, `svrun cone`, `svrun x-origin`, `svrun wave-window`, `svrun diff-traces` (emitting `svrun.evidence/1` JSON via `--json`) and `svrun diagnose` (subprocess delegation to `svrun-ai`).
+  - Extended `svrun mcp` (`--features mcp`) from 19 to **24** schema-versioned (`svrun.<kind>/1`) JSON-RPC 2.0 tools by adding `inspect_state`, `active_driver_cone`, `find_x_origin`, `query_wave_window`, and `diff_traces`.
+- **M4 — `apps/svrun-ai` Local Ollama Companion (`apps/svrun-ai/*`, `publish = false`):**
+  - Pure-`std` HTTP/1.1 client over `std::net::TcpStream` (`src/http.rs`, `src/ollama.rs`) targeting local Ollama (`localhost:11434`, zero external HTTP/LLM-SDK crates; `svrun` and `svrun-wavedb` retain zero HTTP/LLM dependencies).
+  - `ModelRouter` (`src/router.rs`) with `/api/tags` discovery and fallback across `ModelRole::Fast` (`gemma3:12b` -> `gemma3:4b` -> installed) and `ModelRole::Coder` (`qwen2.5-coder:7b` -> `qwen*` -> `gemma3*`).
+  - `BoundedPrompt` + `verify_citations` (`src/prompt.rs`) enforcing `<= 2000` tokens per packet and `<= 128` catalog signals (never sending raw VCD/FST or full RTL).
+  - Workflows (`src/workflows.rs`, `src/main.rs`): `diagnose` (`svrun.ai_diagnose/1`), `nl_query_wavedb` (`svrun.ai_query/1`), `populate_ui_from_nl` (`svrun.ui_state/1`), `triage_divergence` (`svrun.ai_triage/1`), and `cluster_triage_cases` (`ClusterKey` over `(causal_cone_hash, T_div_hash)`), exposed via `svrun-ai {diagnose, query, triage, ui-focus}`.
+- **M5 & M6 — Opaque-Box E2E Suite (Tiers 1–4) & Tier-5 Adversarial Hardening:**
+  - `128` opaque-box `TEST_PLAN` requirement IDs (`130` `#[test]` functions across `wavedb_evidence_e2e`, `v03_evidence_e2e`, `v03_mcp_evidence_e2e`, `svrun_ai_e2e`) covering Tiers 1–4 across all features.
+  - Tier-5 white-box adversarial hardening resolved sequential same-delta blocking overwrites, NBA loop + trailing override coalescing (`dirty_vars` / `NbaTarget::SignalSlices` replacing `seen_var_attrs`), `SharedWaveDbSink::fallback_floor` multi-timestamp isolation, `MemoryTraceSink::event_attr_counts` + `build_wavedb_with_event_counts` + `later_delta_attrs` event-to-attribution alignment, exact `(time, delta)` attribution matching in `find_x_origin`/`active_driver_cone`, IEEE 1800 `byte` signedness in VCD/FST (`WaveDb::record_sample` normalization), `diff_traces` timescale/0-posedge warnings, and `svrun diff-traces --port` empty `REF`/`DUT` validation.
 
-### Phase 2B Verification Summary (`v0.2.0`)
+### Verification Summary (`v0.3.0`)
+
 - **`./scripts/gate.sh` (all 6 stages green):**
-  - `[1/6]` `cargo fmt --all -- --check`: PASS
-  - `[2/6]` `cargo clippy --all-targets -- -D warnings` (`default`, `parallel`, `mcp`, `fst`, `--all-features`): PASS (`0` warnings)
-  - `[3/6]` `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features`: PASS (`0` warnings)
-  - `[4/6]` Strict module DAG boundary checks: PASS
-  - `[5/6]` `cargo test` feature matrix:
-    - `default`: `47` lib + `0` bin + `6` `e2e` + `4` `v02_agent_mcp` + `106` `v02_language` + `1` doctest = **`164 passed; 0 failed`**
-    - `--features mcp`: `47` lib + `0` bin + `6` `e2e` + `5` `v02_agent_mcp` + `106` `v02_language` + `1` doctest = **`165 passed; 0 failed`**
-    - `--features fst`: `56` lib + `0` bin + `6` `e2e` + `4` `v02_agent_mcp` + `117` `v02_language` + `1` doctest = **`184 passed; 0 failed`**
-    - `--features parallel`: `47` lib + `0` bin + `7` `e2e` + `4` `v02_agent_mcp` + `111` `v02_language` + `1` doctest = **`170 passed; 0 failed`**
-    - `--all-features`: `56` lib + `0` bin + `7` `e2e` + `5` `v02_agent_mcp` + `124` `v02_language` + `1` doctest = **`193 passed; 0 failed`**
-  - `[6/6]` `cargo package --list --allow-dirty`: PASS
-- **`scripts/eval_harness.py` (vs. local `insim` oracle):** `19/19` passed, `19/19` `CpuScalar`==`CpuParallel` determinism, `19/19` `oracle_matched`, `0` warnings.
+  - `[1/6]` `cargo fmt --all -- --check`: **PASS**
+  - `[2/6]` `cargo clippy --all-targets -- -D warnings` (`svrun` x5 features, `svrun-wavedb` x4 features, `svrun-ai` x3 features, `--workspace --all-targets --all-features`): **PASS** (`0` warnings)
+  - `[3/6]` `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features`: **PASS** (`0` warnings)
+  - `[4/6]` Strict module DAG & purity boundaries (zero non-`frontend` `svlang`, zero `crate::` in `error`/`value`/`ui`, `ir` depends only on `value`, `query` free of `svlang`/`frontend`/`session`/`mcp`, `svrun-wavedb` free of `svrun`/`svlang`, zero HTTP/LLM in `svrun` & `svrun-wavedb`): **PASS**
+  - `[5/6]` `cargo test` workspace feature matrix (**0 failures**):
+    - `svrun` (`default`): `49` lib + `6` `e2e` + `4` `v02_agent_mcp` + `106` `v02_language` + `15` `v03_attribution` + `49` `v03_evidence_e2e` + `5` `v03_integration` + `1` doctest = **`235 passed; 0 failed`**
+    - `svrun --features parallel`: `49` lib + `7` `e2e` + `4` `v02_agent_mcp` + `111` `v02_language` + `16` `v03_attribution` + `52` `v03_evidence_e2e` + `6` `v03_integration` + `1` doctest = **`246 passed; 0 failed`**
+    - `svrun --features mcp`: `49` lib + `6` `e2e` + `5` `v02_agent_mcp` + `106` `v02_language` + `15` `v03_attribution` + `49` `v03_evidence_e2e` + `7` `v03_integration` + `7` `v03_mcp_evidence_e2e` + `1` doctest = **`245 passed; 0 failed`**
+    - `svrun --features fst`: `58` lib + `6` `e2e` + `4` `v02_agent_mcp` + `117` `v02_language` + `16` `v03_attribution` + `50` `v03_evidence_e2e` + `5` `v03_integration` + `1` doctest = **`257 passed; 0 failed`**
+    - `svrun --all-features`: `58` lib + `7` `e2e` + `5` `v02_agent_mcp` + `124` `v02_language` + `17` `v03_attribution` + `54` `v03_evidence_e2e` + `8` `v03_integration` + `7` `v03_mcp_evidence_e2e` + `1` doctest = **`281 passed; 0 failed`**
+    - `svrun-wavedb` (`default`): `11` lib + `15` `vcd_and_live` + `56` `wavedb_evidence_e2e` = **`82 passed; 0 failed`**
+    - `svrun-wavedb --features fst`: `13` lib + `11` `fst_seams` + `15` `vcd_and_live` + `59` `wavedb_evidence_e2e` = **`98 passed; 0 failed`**
+    - `svrun-wavedb --features serde`: `11` lib + `2` `serde_parity` + `15` `vcd_and_live` + `57` `wavedb_evidence_e2e` = **`85 passed; 0 failed`**
+    - `svrun-wavedb --all-features`: `13` lib + `11` `fst_seams` + `2` `serde_parity` + `15` `vcd_and_live` + `60` `wavedb_evidence_e2e` = **`101 passed; 0 failed`**
+    - `svrun-ai` (`default`, `--features fst`, `--all-features`): `8` lib + `9` `mock_ollama` + `15` `svrun_ai_e2e` = **`32 passed; 0 failed; 2 ignored`** (deterministic mock Ollama)
+    - `--workspace --all-features`: **`414 passed; 0 failed; 2 ignored`**
+  - `[6/6]` `cargo package --list --allow-dirty` (`svrun` and `svrun-wavedb`): **PASS**
+- **`python3 scripts/eval_harness.py` (vs. local `insim` oracle):** `19/19` passed, `19/19` `CpuScalar == CpuParallel` determinism, `19/19` `oracle_matched` (`120,018.54 deltas/sec`), `0` warnings.
+- **Live Ollama verification (`http://localhost:11434`, `SVRUN_AI_LIVE_OLLAMA=1`):** Both `#[ignore]` integration tests (`tests/live_ollama.rs` and `tests/svrun_ai_e2e.rs::t4_app_06_live_ollama_smoke_if_enabled`) passed (`2/2`) against installed local models (`gemma3:4b`, `gemma3:12b`, `qwen2.5vl:7b`).
+
+### Prior Foundations (`v0.1.0` – `v0.2.0`)
+- **Phase 2A (`v0.2.0-phase2a`):** Clean-room kernel on `svlang`, `StateBuffer` `force`/`deposit`/`release` planes, `KernelSnapshot`, `PhaseHook`, `TraceIndex`, `why_changed`/`why_x`, zero-side-effect `what_if`, `ActionJournal`, `UiBridge` / `HeadlessUiBridge` (`src/ui.rs`), initial 19-tool `svrun mcp`, semantic CLI exit codes `0..5`, and `scripts/eval_harness.py`.
+- **Phase 2B (`v0.2.0`):** Multi-module `inout` & `wire`/`tri`/`tri0`/`tri1` + `bufif*`/`notif*` + `pullup`/`pulldown`, combinational `function` & procedural `task` calls (`automatic` vs. `static`, hierarchical `CallExpr`), packed `struct` members/`'{...}`, fixed unpacked arrays + `$readmemh`/`$readmemb`, and optional `--features fst` (`fst-writer`) sink with `t=0` section-0 frame patching.
 
 ## Next Milestones
 
-- `v0.3.0`:
-  - **`svrun-wavedb` + `Loc` spans:** Preserve `svlang` `file:line` spans and taken branch predicates in `ir`, extract `svrun-wavedb` implementing all 5 deterministic Evidence Packet seams (`inspect_state`, `active_driver_cone`, `find_x_origin`, `query_wave_window` w/ stalls/FSMs/bursts, `diff_traces` w/ `T_div` + SV→SC X-guards).
-  - **Optional `svrun-sc` C++17 adapter crate:** SystemC 3.0 `SC_MODULE` / TLM-2.0 phase interleaving, zero-copy `StateBuffer` bindings, automatic SV→SC `xz_words != 0` boundary guards, Rung 3 lockstep SC↔RTL dual-DUT co-sim feeding `diff_traces`.
-  - **Optional `apps/svrun-ai` (`publish = false`):** Local Ollama (`localhost:11434`) / MLX client for Gemma 3 + Qwen Coder on M5 Max UMA (`svrun diagnose`, NL→`WaveDb`, auto-populating causal waveforms/zoom into `UiBridge`, SC-vs-RTL divergence triage).
+- `v0.3.x` / `v0.4.0`:
+  - **Optional `svrun-sc` C++17 adapter crate:** SystemC 3.0 `SC_MODULE` / TLM-2.0 phase interleaving, zero-copy `StateBuffer` bindings, automatic SV→SC `xz_words != 0` boundary guards, Rung 3 lockstep SC↔RTL dual-DUT co-sim feeding `svrun-wavedb::diff_traces`.
   - **Dynamic SV/HVL foundation:** `class`, queues/dynamic/assoc arrays, `fork..join`, events/semaphores/mailboxes, interfaces, clocking blocks.
-- `v0.4.0`: Unified verification & coverage engine (constrained randomization CSP solver + Annex N `$random`, covergroups/crosses + RTL code coverage DB + normalized **FC4SC** / SV coverage parity export for Rung 4, concurrent SVA via `svlang::SvaBinder` & `$assertcontrol`) + local Gemma bulk regression clustering (`(causal_cone_hash, T_div_hash)` → ~200-word cited MCP briefs).
+  - **Unified verification & coverage engine:** Constrained randomization CSP solver + Annex N `$random`, covergroups/crosses + RTL code coverage DB + normalized **FC4SC** / SV coverage parity export for Rung 4, concurrent SVA via `svlang::SvaBinder` & `$assertcontrol`.
 - `v0.5.0`: DPI-C, IEEE 1800 VPI + `cocotb` runner, gate-level UDPs/strengths/`specify`/SDF, IEEE 1801 UPF power-aware sim (closing PA formal boundaries in Rung 3), `gpu-wgpu` / macOS M5 Max `gpu-metal` dataflow offload, and live `apps/svrun-studio` GUI (`publish = false`, AG-UI + HITL interrupts + AccessKit/Tauri).
 - `v0.6.0+`: Bytecode VM + Cranelift JIT/AOT, 2-state fast path, warm design cache, save/restore checkpoints, and full UVM 1800.2 regression parity.

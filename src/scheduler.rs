@@ -15,17 +15,18 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::backend::{
-    case_matches, eval_expr_with_effects_in_sub, format_display_with_effects_in_sub,
+    case_matches, eval_expr_with_effects_in_sub_attr, format_display_with_effects_in_sub_attr,
     format_strobe_with_design, lhs_width_with_design, ExecutionBackend, ExprSideEffects,
 };
 use crate::error::{SimError, SimResult};
 use crate::ir::{
-    ArrayId, DisplayKind, EdgeKind, ExecDomain, FormatArg, LhsTarget, LocalSlot, ParamDir,
-    ProcessId, ProcessKind, SensitivityItem, SignalId, SimDesign, SimExpr, Stmt, SubroutineId,
+    ArrayId, BranchKind, DisplayKind, EdgeKind, ExecDomain, FormatArg, LhsTarget, LocalSlot,
+    ParamDir, ProcessId, ProcessKind, SensitivityItem, SignalId, SimDesign, SimExpr, SourceLoc,
+    Stmt, StmtId, SubroutineId,
 };
 use crate::partition::PartitionPlan;
-use crate::trace::TraceSink;
-use crate::value::{Bit4, Logic4, StateBuffer};
+use crate::trace::{BranchDecision, TraceSink, WriteAttribution};
+use crate::value::{Bit4, Logic4, StagedBranch, StagedLoc, StateBuffer};
 
 /// Maximum delta cycles allowed within a single simulation timestamp before aborting as a zero-delay loop.
 const MAX_DELTA_CYCLES: u32 = 100_000;
@@ -95,6 +96,10 @@ enum NbaTarget {
         sig: SignalId,
         slice: Option<(u32, u32)>,
     },
+    SignalSlices {
+        sig: SignalId,
+        ops: Vec<(Option<(u32, u32)>, Logic4)>,
+    },
     ArrayElem {
         array: ArrayId,
         flat_idx: Option<usize>,
@@ -108,11 +113,50 @@ enum NbaTarget {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingWriteAttr {
+    process: ProcessId,
+    stmt_id: Option<StmtId>,
+    loc: Option<SourceLoc>,
+    branches: Vec<BranchDecision>,
+}
+
+fn push_unique_attr(
+    map: &mut BTreeMap<SignalId, Vec<PendingWriteAttr>>,
+    sig: SignalId,
+    pa: PendingWriteAttr,
+) {
+    let list = map.entry(sig).or_default();
+    if !list.contains(&pa) {
+        list.push(pa);
+    }
+}
+
+const fn from_staged_loc(loc: StagedLoc) -> SourceLoc {
+    SourceLoc {
+        file: loc.file,
+        line: loc.line,
+        column: loc.column,
+        expansion: loc.expansion,
+    }
+}
+
+fn from_staged_branch(b: &StagedBranch) -> BranchDecision {
+    BranchDecision {
+        loc: from_staged_loc(b.loc),
+        kind: BranchKind::from_u8(b.kind),
+        condition: b.condition.clone(),
+        evaluated: b.evaluated.clone(),
+        taken: b.taken,
+    }
+}
+
 #[derive(Clone, Debug)]
 struct NbaUpdate {
     driver: u32,
     target: NbaTarget,
     value: Logic4,
+    attr: Option<Box<PendingWriteAttr>>,
 }
 
 #[derive(Clone, Debug)]
@@ -166,6 +210,14 @@ enum Frame {
         caller_sub: Option<SubroutineId>,
         writebacks: Vec<(LocalSlot, LhsTarget)>,
         ret_slot: Option<LocalSlot>,
+        call_site: Option<(Option<StmtId>, Option<SourceLoc>)>,
+        call_branch_len: Option<usize>,
+    },
+    /// Restore `ProcRuntime::branch_stack` to `target_len` upon exiting an `if`/`case` arm.
+    PopBranch { target_len: usize },
+    /// Restore `ProcRuntime::current_stmt` upon exiting a wrapped statement.
+    PopStmt {
+        prev: Option<(Option<StmtId>, Option<SourceLoc>)>,
     },
 }
 
@@ -179,6 +231,8 @@ struct ProcRuntime {
     current_sub: Option<SubroutineId>,
     queued: bool,
     done: bool,
+    branch_stack: Vec<BranchDecision>,
+    current_stmt: Option<(Option<StmtId>, Option<SourceLoc>)>,
 }
 
 /// Extension hook invoked at IEEE 1800-2023 §4.4 scheduling boundaries.
@@ -211,6 +265,7 @@ pub struct KernelSnapshot {
     static_locals_inited: Vec<BTreeSet<LocalSlot>>,
     wheel: BTreeMap<u64, TimeSlot>,
     current_time: u64,
+    time_delta: u32,
     delta_count: u64,
     initialized: bool,
     finished: bool,
@@ -244,6 +299,7 @@ pub struct Kernel {
     static_locals_inited: Vec<BTreeSet<LocalSlot>>,
     wheel: BTreeMap<u64, TimeSlot>,
     current_time: u64,
+    time_delta: u32,
     delta_count: u64,
     initialized: bool,
     finished: bool,
@@ -350,6 +406,8 @@ impl Kernel {
                 current_sub: None,
                 queued: false,
                 done: false,
+                branch_stack: Vec::new(),
+                current_stmt: None,
             });
         }
 
@@ -399,6 +457,7 @@ impl Kernel {
             static_locals_inited,
             wheel: BTreeMap::new(),
             current_time: 0,
+            time_delta: 0,
             delta_count: 0,
             initialized: false,
             finished: false,
@@ -505,6 +564,7 @@ impl Kernel {
             static_locals_inited: self.static_locals_inited.clone(),
             wheel: self.wheel.clone(),
             current_time: self.current_time,
+            time_delta: self.time_delta,
             delta_count: self.delta_count,
             initialized: self.initialized,
             finished: self.finished,
@@ -529,6 +589,7 @@ impl Kernel {
             .clone_from(&snap.static_locals_inited);
         self.wheel.clone_from(&snap.wheel);
         self.current_time = snap.current_time;
+        self.time_delta = snap.time_delta;
         self.delta_count = snap.delta_count;
         self.initialized = snap.initialized;
         self.finished = snap.finished;
@@ -537,6 +598,11 @@ impl Kernel {
         self.dumpfile_override.clone_from(&snap.dumpfile_override);
         self.trace_enabled = snap.trace_enabled;
         self.under_ai = snap.under_ai;
+    }
+
+    #[inline]
+    fn wants_attr(&self, sink: &dyn TraceSink) -> bool {
+        self.trace_enabled && sink.wants_attribution()
     }
 
     /// Forces `signal` to `value` (overriding drivers until [`Self::release_signal`]) and wakes fanout.
@@ -560,7 +626,19 @@ impl Kernel {
                 .state
                 .read(signal.0 as usize)
                 .ok_or_else(|| SimError::Runtime(format!("invalid signal id {}", signal.0)))?;
-            self.notify_signal_change(signal, &prev, &next, sink)?;
+            let ext_attr;
+            let attrs: &[PendingWriteAttr] = if self.wants_attr(sink) {
+                ext_attr = [PendingWriteAttr {
+                    process: ProcessId(u32::MAX),
+                    stmt_id: None,
+                    loc: None,
+                    branches: Vec::new(),
+                }];
+                &ext_attr
+            } else {
+                &[]
+            };
+            self.notify_signal_change_attr(signal, &prev, &next, attrs, sink)?;
         }
         Ok(())
     }
@@ -580,7 +658,19 @@ impl Kernel {
                 .state
                 .read(signal.0 as usize)
                 .ok_or_else(|| SimError::Runtime(format!("invalid signal id {}", signal.0)))?;
-            self.notify_signal_change(signal, &prev, &next, sink)?;
+            let ext_attr;
+            let attrs: &[PendingWriteAttr] = if self.wants_attr(sink) {
+                ext_attr = [PendingWriteAttr {
+                    process: ProcessId(u32::MAX),
+                    stmt_id: None,
+                    loc: None,
+                    branches: Vec::new(),
+                }];
+                &ext_attr
+            } else {
+                &[]
+            };
+            self.notify_signal_change_attr(signal, &prev, &next, attrs, sink)?;
         }
         Ok(())
     }
@@ -593,7 +683,19 @@ impl Kernel {
         sink: &mut dyn TraceSink,
     ) -> SimResult<()> {
         self.under_ai = true;
-        self.commit_signal_write(signal, value, sink)
+        let ext_attr;
+        let attrs: &[PendingWriteAttr] = if self.wants_attr(sink) {
+            ext_attr = [PendingWriteAttr {
+                process: ProcessId(u32::MAX),
+                stmt_id: None,
+                loc: None,
+                branches: Vec::new(),
+            }];
+            &ext_attr
+        } else {
+            &[]
+        };
+        self.commit_signal_write_attr(signal, value, attrs, sink)
     }
 
     /// Initializes time-0 processes, emits the trace header, and schedules initial evaluations.
@@ -667,6 +769,7 @@ impl Kernel {
             return Ok(StopReason::NoEvents);
         };
         self.current_time = next_time;
+        self.time_delta = 0;
         if self.trace_enabled {
             sink.on_time(next_time)?;
         }
@@ -755,6 +858,7 @@ impl Kernel {
         };
         if next_time != self.current_time {
             self.current_time = next_time;
+            self.time_delta = 0;
             if self.trace_enabled {
                 sink.on_time(next_time)?;
             }
@@ -813,21 +917,45 @@ impl Kernel {
             .unwrap_or_default();
         if !active_df.is_empty() {
             did_work = true;
+            let wants_attr = self.wants_attr(sink);
             let level_count = self.plan.dataflow_levels.len();
             for level_idx in 0..level_count {
-                let logs = self.backend.eval_dataflow_level(
+                let logs = self.backend.eval_dataflow_level_attributed(
                     &self.design,
                     &self.plan.dataflow_levels[level_idx],
                     &active_df,
                     &self.state,
                     self.current_time,
+                    wants_attr,
                 )?;
                 let mut dirty_nets = BTreeSet::<SignalId>::new();
                 let mut dirty_vars = BTreeMap::<SignalId, Logic4>::new();
+                let mut dirty_var_attrs = BTreeMap::<SignalId, Vec<PendingWriteAttr>>::new();
+                let mut dirty_net_attrs = BTreeMap::<SignalId, Vec<PendingWriteAttr>>::new();
                 let mut dirty_arrays = BTreeMap::<(ArrayId, usize), Logic4>::new();
                 for log in logs {
-                    for w in log.writes {
+                    for (w_idx, w) in log.writes.into_iter().enumerate() {
                         let sig = SignalId(w.signal);
+                        let pending_attr = if wants_attr {
+                            log.write_attrs.get(w_idx).map(|wa| {
+                                let start = wa.branch_start as usize;
+                                let end = start
+                                    .saturating_add(wa.branch_len as usize)
+                                    .min(log.branches.len());
+                                let branches = log.branches[start..end]
+                                    .iter()
+                                    .map(from_staged_branch)
+                                    .collect();
+                                PendingWriteAttr {
+                                    process: ProcessId(w.process),
+                                    stmt_id: wa.stmt_id.map(StmtId),
+                                    loc: wa.loc.map(from_staged_loc),
+                                    branches,
+                                }
+                            })
+                        } else {
+                            None
+                        };
                         if self
                             .design
                             .signal(sig)
@@ -836,11 +964,17 @@ impl Kernel {
                             if let Some(drv_map) = self.net_drivers.get_mut(sig.0 as usize) {
                                 drv_map.insert(w.process, w.value);
                                 dirty_nets.insert(sig);
+                                if let Some(pa) = pending_attr {
+                                    push_unique_attr(&mut dirty_net_attrs, sig, pa);
+                                }
                             }
                         } else {
                             match w.slice {
                                 None => {
                                     dirty_vars.insert(sig, w.value);
+                                    if let Some(pa) = pending_attr {
+                                        dirty_var_attrs.insert(sig, vec![pa]);
+                                    }
                                 }
                                 Some((lo, width)) => {
                                     let entry = match dirty_vars.entry(sig) {
@@ -861,6 +995,9 @@ impl Kernel {
                                         }
                                     };
                                     entry.write_slice(lo, width, &w.value);
+                                    if let Some(pa) = pending_attr {
+                                        push_unique_attr(&mut dirty_var_attrs, sig, pa);
+                                    }
                                 }
                             }
                         }
@@ -890,13 +1027,15 @@ impl Kernel {
                     }
                 }
                 for (sig, val) in dirty_vars {
-                    self.commit_signal_write(sig, &val, sink)?;
+                    let attrs = dirty_var_attrs.remove(&sig).unwrap_or_default();
+                    self.commit_signal_write_attr(sig, &val, &attrs, sink)?;
                 }
                 for ((arr, elem_idx), val) in dirty_arrays {
                     self.commit_array_write(arr, elem_idx, &val)?;
                 }
                 for sig in dirty_nets {
-                    self.resolve_and_commit_net(sig, sink)?;
+                    let attrs = dirty_net_attrs.remove(&sig).unwrap_or_default();
+                    self.resolve_and_commit_net_attr(sig, &attrs, sink)?;
                 }
             }
         }
@@ -908,6 +1047,7 @@ impl Kernel {
             .is_some_and(|s| !s.active_procs.is_empty() || !s.active_dataflow.is_empty())
         {
             self.delta_count += 1;
+            self.time_delta = self.time_delta.saturating_add(1);
             return Ok(true);
         }
 
@@ -923,6 +1063,7 @@ impl Kernel {
                 slot.active_procs.push_back(pid);
             }
             self.delta_count += 1;
+            self.time_delta = self.time_delta.saturating_add(1);
             return Ok(true);
         }
 
@@ -934,18 +1075,22 @@ impl Kernel {
             .unwrap_or_default();
         if !nbas.is_empty() {
             let mut dirty_nets = BTreeSet::<SignalId>::new();
+            let mut dirty_net_attrs = BTreeMap::<SignalId, Vec<PendingWriteAttr>>::new();
             for upd in nbas {
-                self.apply_nba_update(upd, &mut dirty_nets, sink)?;
+                self.apply_nba_update(upd, &mut dirty_nets, &mut dirty_net_attrs, sink)?;
             }
             for sig in dirty_nets {
-                self.resolve_and_commit_net(sig, sink)?;
+                let attrs = dirty_net_attrs.remove(&sig).unwrap_or_default();
+                self.resolve_and_commit_net_attr(sig, &attrs, sink)?;
             }
             self.delta_count += 1;
+            self.time_delta = self.time_delta.saturating_add(1);
             return Ok(true);
         }
 
         if did_work {
             self.delta_count += 1;
+            self.time_delta = self.time_delta.saturating_add(1);
         }
         Ok(false)
     }
@@ -1079,6 +1224,8 @@ impl Kernel {
                     caller_sub,
                     writebacks,
                     ret_slot: _,
+                    call_site,
+                    call_branch_len,
                 } => {
                     self.finish_call_return(
                         pid,
@@ -1086,8 +1233,16 @@ impl Kernel {
                         caller_locals,
                         caller_sub,
                         &writebacks,
+                        call_site,
+                        call_branch_len,
                         sink,
                     )?;
+                }
+                Frame::PopBranch { target_len } => {
+                    self.procs[idx].branch_stack.truncate(target_len);
+                }
+                Frame::PopStmt { prev } => {
+                    self.procs[idx].current_stmt = prev;
                 }
             }
         }
@@ -1115,12 +1270,23 @@ impl Kernel {
         expr: &SimExpr,
         sink: &mut dyn TraceSink,
     ) -> SimResult<Logic4> {
+        let (val, _) = self.eval_stmt_expr_attr(pid, expr, sink)?;
+        Ok(val)
+    }
+
+    fn eval_stmt_expr_attr(
+        &mut self,
+        pid: ProcessId,
+        expr: &SimExpr,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<(Logic4, Vec<BranchDecision>)> {
         let idx = pid.0 as usize;
+        let wants_attr = self.wants_attr(sink);
         let caller_sub = self.procs[idx].current_sub;
         if let Some(sub) = caller_sub {
             self.save_proc_static_locals(pid, sub);
         }
-        let (val, effects) = eval_expr_with_effects_in_sub(
+        let (val, effects) = eval_expr_with_effects_in_sub_attr(
             expr,
             &self.design,
             &self.state,
@@ -1129,12 +1295,22 @@ impl Kernel {
             &mut self.static_subroutine_locals,
             &mut self.static_locals_inited,
             self.current_time,
+            wants_attr,
         )?;
         if let Some(sub) = caller_sub {
             self.save_proc_static_locals(pid, sub);
         }
+        let eval_branches: Vec<BranchDecision> = if wants_attr {
+            effects
+                .eval_branches
+                .iter()
+                .map(from_staged_branch)
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.apply_expr_side_effects(pid, effects, sink)?;
-        Ok(val)
+        Ok((val, eval_branches))
     }
 
     fn apply_expr_side_effects(
@@ -1143,8 +1319,29 @@ impl Kernel {
         effects: ExprSideEffects,
         sink: &mut dyn TraceSink,
     ) -> SimResult<()> {
+        let wants_attr = self.wants_attr(sink);
+        let idx = pid.0 as usize;
         let mut dirty_nets = BTreeSet::<SignalId>::new();
-        for (sig, val) in effects.signal_writes {
+        let mut dirty_net_attrs = BTreeMap::<SignalId, Vec<PendingWriteAttr>>::new();
+        for (w_idx, (sig, val)) in effects.signal_writes.into_iter().enumerate() {
+            let pending_attr = if wants_attr {
+                let mut branches = self.procs[idx].branch_stack.clone();
+                let (stmt_id, loc) = if let Some(wa) = effects.signal_write_attrs.get(w_idx) {
+                    branches.extend(wa.branches.iter().map(from_staged_branch));
+                    (wa.stmt_id, wa.loc)
+                } else {
+                    (None, None)
+                };
+                Some(PendingWriteAttr {
+                    process: pid,
+                    stmt_id: stmt_id
+                        .or_else(|| self.procs[idx].current_stmt.and_then(|(id, _)| id)),
+                    loc: loc.or_else(|| self.procs[idx].current_stmt.and_then(|(_, l)| l)),
+                    branches,
+                })
+            } else {
+                None
+            };
             if self
                 .design
                 .signal(sig)
@@ -1153,13 +1350,18 @@ impl Kernel {
                 if let Some(drv_map) = self.net_drivers.get_mut(sig.0 as usize) {
                     drv_map.insert(pid.0, val);
                     dirty_nets.insert(sig);
+                    if let Some(pa) = pending_attr {
+                        push_unique_attr(&mut dirty_net_attrs, sig, pa);
+                    }
                 }
             } else {
-                self.commit_signal_write(sig, &val, sink)?;
+                let attrs: &[PendingWriteAttr] = pending_attr.as_slice();
+                self.commit_signal_write_attr(sig, &val, attrs, sink)?;
             }
         }
         for sig in dirty_nets {
-            self.resolve_and_commit_net(sig, sink)?;
+            let attrs = dirty_net_attrs.remove(&sig).unwrap_or_default();
+            self.resolve_and_commit_net_attr(sig, &attrs, sink)?;
         }
         for (array, flat_idx, val) in effects.array_writes {
             self.commit_array_write(array, flat_idx, &val)?;
@@ -1204,6 +1406,15 @@ impl Kernel {
     ) -> SimResult<bool> {
         let idx = pid.0 as usize;
         match stmt {
+            Stmt::Meta { id, inner } => {
+                if self.wants_attr(sink) {
+                    let prev = self.procs[idx].current_stmt;
+                    let loc = self.design.stmt_meta(id).map(|m| m.loc);
+                    self.procs[idx].current_stmt = Some((Some(id), loc));
+                    self.procs[idx].stack.push(Frame::PopStmt { prev });
+                }
+                self.exec_stmt(pid, *inner, sink)
+            }
             Stmt::Noop => Ok(false),
             Stmt::Block(stmts) => {
                 if !stmts.is_empty() {
@@ -1241,14 +1452,26 @@ impl Kernel {
                 rhs,
                 nonblocking,
             } => {
-                let val = self.eval_stmt_expr(pid, &rhs, sink)?;
+                let (val, rhs_branches) = self.eval_stmt_expr_attr(pid, &rhs, sink)?;
                 if self.finished || self.stopped {
                     return Ok(true);
                 }
-                if nonblocking {
-                    self.schedule_nba_lhs(pid, &lhs, &val, sink)?;
+                let pending = if self.wants_attr(sink) {
+                    let mut branches = self.procs[idx].branch_stack.clone();
+                    branches.extend(rhs_branches);
+                    Some(PendingWriteAttr {
+                        process: pid,
+                        stmt_id: self.procs[idx].current_stmt.and_then(|(id, _)| id),
+                        loc: self.procs[idx].current_stmt.and_then(|(_, l)| l),
+                        branches,
+                    })
                 } else {
-                    self.apply_blocking_lhs(pid, &lhs, &val, sink)?;
+                    None
+                };
+                if nonblocking {
+                    self.schedule_nba_lhs(pid, &lhs, &val, pending.as_ref(), sink)?;
+                } else {
+                    self.apply_blocking_lhs_attr(pid, &lhs, &val, pending.as_ref(), sink)?;
                 }
                 Ok(false)
             }
@@ -1318,14 +1541,34 @@ impl Kernel {
                 if self.finished || self.stopped {
                     return Ok(true);
                 }
-                if c.is_truthy() {
+                let taken = c.is_truthy();
+                let branch_stmt = if taken {
+                    Some(*then_branch)
+                } else {
+                    else_branch.map(|eb| *eb)
+                };
+                if let Some(next_stmt) = branch_stmt {
+                    if self.wants_attr(sink) {
+                        let (loc, condition) = self.procs[idx]
+                            .current_stmt
+                            .and_then(|(id_opt, _)| id_opt)
+                            .and_then(|id| self.design.stmt_meta(id))
+                            .map_or_else(
+                                || (SourceLoc::UNKNOWN, cond.display_compact(Some(&self.design))),
+                                |m| (m.loc, m.summary.clone()),
+                            );
+                        let target_len = self.procs[idx].branch_stack.len();
+                        self.procs[idx].stack.push(Frame::PopBranch { target_len });
+                        self.procs[idx].branch_stack.push(BranchDecision {
+                            loc,
+                            kind: BranchKind::If,
+                            condition,
+                            evaluated: c.format_compact(),
+                            taken,
+                        });
+                    }
                     self.procs[idx].stack.push(Frame::Seq {
-                        stmts: vec![*then_branch],
-                        idx: 0,
-                    });
-                } else if let Some(eb) = else_branch {
-                    self.procs[idx].stack.push(Frame::Seq {
-                        stmts: vec![*eb],
+                        stmts: vec![next_stmt],
                         idx: 0,
                     });
                 }
@@ -1341,13 +1584,43 @@ impl Kernel {
                 if self.finished || self.stopped {
                     return Ok(true);
                 }
-                for (pats, body) in arms {
-                    for pat in pats {
-                        let pv = self.eval_stmt_expr(pid, &pat, sink)?;
+                let wants_attr = self.wants_attr(sink);
+                let case_stmt_id = self.procs[idx].current_stmt.and_then(|(id, _)| id);
+                let case_fallback_loc = case_stmt_id
+                    .and_then(|id| self.design.stmt_meta(id))
+                    .map_or(SourceLoc::UNKNOWN, |m| m.loc);
+                for (arm_idx, (pats, body)) in arms.into_iter().enumerate() {
+                    for pat in &pats {
+                        let (pv, pat_branches) = self.eval_stmt_expr_attr(pid, pat, sink)?;
                         if self.finished || self.stopped {
                             return Ok(true);
                         }
                         if case_matches(kind, &disc, &pv) {
+                            if wants_attr {
+                                let (loc, condition) = case_stmt_id
+                                    .and_then(|cid| self.design.case_arm_meta(cid, arm_idx))
+                                    .map_or_else(
+                                        || {
+                                            let cond_str = pats
+                                                .iter()
+                                                .map(|p| p.display_compact(Some(&self.design)))
+                                                .collect::<Vec<_>>()
+                                                .join(", ");
+                                            (case_fallback_loc, cond_str)
+                                        },
+                                        |(l, s)| (l, s.to_string()),
+                                    );
+                                let target_len = self.procs[idx].branch_stack.len();
+                                self.procs[idx].stack.push(Frame::PopBranch { target_len });
+                                self.procs[idx].branch_stack.extend(pat_branches);
+                                self.procs[idx].branch_stack.push(BranchDecision {
+                                    loc,
+                                    kind: BranchKind::Case,
+                                    condition,
+                                    evaluated: disc.format_compact(),
+                                    taken: true,
+                                });
+                            }
                             self.procs[idx].stack.push(Frame::Seq {
                                 stmts: vec![body],
                                 idx: 0,
@@ -1357,6 +1630,20 @@ impl Kernel {
                     }
                 }
                 if let Some(def) = default {
+                    if wants_attr {
+                        let def_loc = case_stmt_id
+                            .and_then(|cid| self.design.case_default_loc(cid))
+                            .unwrap_or(case_fallback_loc);
+                        let target_len = self.procs[idx].branch_stack.len();
+                        self.procs[idx].stack.push(Frame::PopBranch { target_len });
+                        self.procs[idx].branch_stack.push(BranchDecision {
+                            loc: def_loc,
+                            kind: BranchKind::Case,
+                            condition: "default".to_string(),
+                            evaluated: disc.format_compact(),
+                            taken: true,
+                        });
+                    }
                     self.procs[idx].stack.push(Frame::Seq {
                         stmts: vec![*def],
                         idx: 0,
@@ -1411,7 +1698,8 @@ impl Kernel {
                         if let Some(sub) = caller_sub {
                             self.save_proc_static_locals(pid, sub);
                         }
-                        let (line, effects) = format_display_with_effects_in_sub(
+                        let wants_attr = self.wants_attr(sink);
+                        let (line, effects) = format_display_with_effects_in_sub_attr(
                             &args,
                             &self.design,
                             &self.state,
@@ -1420,6 +1708,7 @@ impl Kernel {
                             &mut self.static_subroutine_locals,
                             &mut self.static_locals_inited,
                             self.current_time,
+                            wants_attr,
                         )?;
                         if let Some(sub) = caller_sub {
                             self.save_proc_static_locals(pid, sub);
@@ -1558,12 +1847,20 @@ impl Kernel {
                     }
                 }
 
+                let call_site = self.procs[idx].current_stmt;
+                let call_branch_len = if self.wants_attr(sink) {
+                    Some(self.procs[idx].branch_stack.len())
+                } else {
+                    None
+                };
                 self.procs[idx].stack.push(Frame::CallReturn {
                     sub,
                     caller_locals,
                     caller_sub,
                     writebacks,
                     ret_slot: decl.ret_slot,
+                    call_site,
+                    call_branch_len,
                 });
                 self.procs[idx].stack.push(Frame::Seq {
                     stmts: vec![decl.body],
@@ -1582,34 +1879,46 @@ impl Kernel {
                     None
                 };
                 while let Some(frame) = self.procs[idx].stack.pop() {
-                    if let Frame::CallReturn {
-                        sub,
-                        caller_locals,
-                        caller_sub,
-                        writebacks,
-                        ret_slot,
-                    } = frame
-                    {
-                        if let (Some(rv), Some(rs)) = (ret_val, ret_slot) {
-                            if let Some(decl) = self.design.subroutine(sub) {
-                                let coerced = coerce_logic4(
-                                    &rv,
-                                    decl.ret_width,
-                                    decl.ret_signed,
-                                    decl.ret_four_state,
-                                );
-                                self.procs[idx].locals.insert(rs, coerced);
-                            }
+                    match frame {
+                        Frame::PopBranch { target_len } => {
+                            self.procs[idx].branch_stack.truncate(target_len);
                         }
-                        self.finish_call_return(
-                            pid,
+                        Frame::PopStmt { prev } => {
+                            self.procs[idx].current_stmt = prev;
+                        }
+                        Frame::CallReturn {
                             sub,
                             caller_locals,
                             caller_sub,
-                            &writebacks,
-                            sink,
-                        )?;
-                        return Ok(false);
+                            writebacks,
+                            ret_slot,
+                            call_site,
+                            call_branch_len,
+                        } => {
+                            if let (Some(rv), Some(rs)) = (ret_val, ret_slot) {
+                                if let Some(decl) = self.design.subroutine(sub) {
+                                    let coerced = coerce_logic4(
+                                        &rv,
+                                        decl.ret_width,
+                                        decl.ret_signed,
+                                        decl.ret_four_state,
+                                    );
+                                    self.procs[idx].locals.insert(rs, coerced);
+                                }
+                            }
+                            self.finish_call_return(
+                                pid,
+                                sub,
+                                caller_locals,
+                                caller_sub,
+                                &writebacks,
+                                call_site,
+                                call_branch_len,
+                                sink,
+                            )?;
+                            return Ok(false);
+                        }
+                        _ => {}
                     }
                 }
                 self.procs[idx].done = true;
@@ -1636,6 +1945,7 @@ impl Kernel {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_call_return(
         &mut self,
         pid: ProcessId,
@@ -1643,6 +1953,8 @@ impl Kernel {
         caller_locals: BTreeMap<LocalSlot, Logic4>,
         caller_sub: Option<SubroutineId>,
         writebacks: &[(LocalSlot, LhsTarget)],
+        call_site: Option<(Option<StmtId>, Option<SourceLoc>)>,
+        call_branch_len: Option<usize>,
         sink: &mut dyn TraceSink,
     ) -> SimResult<()> {
         let idx = pid.0 as usize;
@@ -1668,12 +1980,41 @@ impl Kernel {
             }
         }
 
+        let pending = if self.wants_attr(sink) {
+            if let Some(len) = call_branch_len {
+                self.procs[idx].branch_stack.truncate(len);
+            }
+            self.procs[idx].current_stmt = call_site;
+            Some(PendingWriteAttr {
+                process: pid,
+                stmt_id: call_site.and_then(|(id, _)| id),
+                loc: call_site.and_then(|(_, l)| l),
+                branches: self.procs[idx].branch_stack.clone(),
+            })
+        } else {
+            None
+        };
+
         let mut dirty_nets = BTreeSet::new();
+        let mut dirty_net_attrs = BTreeMap::<SignalId, Vec<PendingWriteAttr>>::new();
+        let wb_attrs: &[PendingWriteAttr] = pending.as_slice();
         for (val, target) in wb_vals {
-            self.apply_blocking_lhs_inner(pid, target, &val, &mut dirty_nets, sink)?;
+            let mut dirty_vars = Vec::<(SignalId, Logic4)>::new();
+            self.apply_blocking_lhs_inner(
+                pid,
+                target,
+                &val,
+                pending.as_ref(),
+                &mut dirty_nets,
+                &mut dirty_net_attrs,
+                &mut dirty_vars,
+                sink,
+            )?;
+            self.flush_dirty_vars(&mut dirty_vars, wb_attrs, sink)?;
         }
         for sig in dirty_nets {
-            self.resolve_and_commit_net(sig, sink)?;
+            let attrs = dirty_net_attrs.remove(&sig).unwrap_or_default();
+            self.resolve_and_commit_net_attr(sig, &attrs, sink)?;
         }
         if let Some(prev_sub) = caller_sub {
             self.save_proc_static_locals(pid, prev_sub);
@@ -1759,8 +2100,10 @@ impl Kernel {
         pid: ProcessId,
         lhs: &LhsTarget,
         val: &Logic4,
+        attr: Option<&PendingWriteAttr>,
         sink: &mut dyn TraceSink,
     ) -> SimResult<()> {
+        let boxed_attr = || attr.cloned().map(Box::new);
         match lhs {
             LhsTarget::Signal(sig) => {
                 self.wheel
@@ -1774,6 +2117,7 @@ impl Kernel {
                             slice: None,
                         },
                         value: val.clone(),
+                        attr: boxed_attr(),
                     });
                 Ok(())
             }
@@ -1789,6 +2133,7 @@ impl Kernel {
                             slice: Some((*lo, *width)),
                         },
                         value: val.clone(),
+                        attr: boxed_attr(),
                     });
                 Ok(())
             }
@@ -1806,6 +2151,7 @@ impl Kernel {
                             four_state: self.design.local_four_state(*slot),
                         },
                         value: val.clone(),
+                        attr: None,
                     });
                 Ok(())
             }
@@ -1828,6 +2174,7 @@ impl Kernel {
                             four_state: *four_state,
                         },
                         value: val.clone(),
+                        attr: None,
                     });
                 Ok(())
             }
@@ -1864,7 +2211,177 @@ impl Kernel {
                             slice: *slice,
                         },
                         value: val.clone(),
+                        attr: None,
                     });
+                Ok(())
+            }
+            LhsTarget::Concat(_) => {
+                let mut staged = Vec::new();
+                self.schedule_nba_concat_parts(pid, lhs, val, attr, &mut staged, sink)?;
+                self.wheel
+                    .entry(self.current_time)
+                    .or_default()
+                    .nba_updates
+                    .extend(staged);
+                Ok(())
+            }
+        }
+    }
+
+    fn push_nba_var_part(
+        out: &mut Vec<NbaUpdate>,
+        driver: u32,
+        sig: SignalId,
+        slice: Option<(u32, u32)>,
+        value: Logic4,
+        attr: Option<Box<PendingWriteAttr>>,
+    ) {
+        for existing in out.iter_mut() {
+            match &mut existing.target {
+                NbaTarget::Signal {
+                    sig: prev_sig,
+                    slice: prev_slice,
+                } if *prev_sig == sig => {
+                    let first_val = std::mem::replace(&mut existing.value, Logic4::zero(1, false));
+                    let ops = vec![(*prev_slice, first_val), (slice, value)];
+                    existing.target = NbaTarget::SignalSlices { sig, ops };
+                    return;
+                }
+                NbaTarget::SignalSlices { sig: prev_sig, ops } if *prev_sig == sig => {
+                    ops.push((slice, value));
+                    return;
+                }
+                _ => {}
+            }
+        }
+        out.push(NbaUpdate {
+            driver,
+            target: NbaTarget::Signal { sig, slice },
+            value,
+            attr,
+        });
+    }
+
+    fn schedule_nba_concat_parts(
+        &mut self,
+        pid: ProcessId,
+        lhs: &LhsTarget,
+        val: &Logic4,
+        attr: Option<&PendingWriteAttr>,
+        out: &mut Vec<NbaUpdate>,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<()> {
+        let boxed_attr = || attr.cloned().map(Box::new);
+        match lhs {
+            LhsTarget::Signal(sig) => {
+                let is_net = self
+                    .design
+                    .signal(*sig)
+                    .is_some_and(|s| s.net_kind.is_some());
+                if is_net {
+                    out.push(NbaUpdate {
+                        driver: pid.0,
+                        target: NbaTarget::Signal {
+                            sig: *sig,
+                            slice: None,
+                        },
+                        value: val.clone(),
+                        attr: boxed_attr(),
+                    });
+                } else {
+                    Self::push_nba_var_part(out, pid.0, *sig, None, val.clone(), boxed_attr());
+                }
+                Ok(())
+            }
+            LhsTarget::SignalSlice { sig, lo, width } => {
+                let is_net = self
+                    .design
+                    .signal(*sig)
+                    .is_some_and(|s| s.net_kind.is_some());
+                if is_net {
+                    out.push(NbaUpdate {
+                        driver: pid.0,
+                        target: NbaTarget::Signal {
+                            sig: *sig,
+                            slice: Some((*lo, *width)),
+                        },
+                        value: val.clone(),
+                        attr: boxed_attr(),
+                    });
+                } else {
+                    Self::push_nba_var_part(
+                        out,
+                        pid.0,
+                        *sig,
+                        Some((*lo, *width)),
+                        val.clone(),
+                        boxed_attr(),
+                    );
+                }
+                Ok(())
+            }
+            LhsTarget::Local(slot) => {
+                out.push(NbaUpdate {
+                    driver: pid.0,
+                    target: NbaTarget::Local {
+                        pid,
+                        slot: *slot,
+                        slice: None,
+                        four_state: self.design.local_four_state(*slot),
+                    },
+                    value: val.clone(),
+                    attr: None,
+                });
+                Ok(())
+            }
+            LhsTarget::LocalSlice {
+                slot,
+                lo,
+                width,
+                four_state,
+            } => {
+                out.push(NbaUpdate {
+                    driver: pid.0,
+                    target: NbaTarget::Local {
+                        pid,
+                        slot: *slot,
+                        slice: Some((*lo, *width)),
+                        four_state: *four_state,
+                    },
+                    value: val.clone(),
+                    attr: None,
+                });
+                Ok(())
+            }
+            LhsTarget::ArrayElem {
+                array,
+                indices,
+                slice,
+            } => {
+                let decl =
+                    self.design.array(*array).cloned().ok_or_else(|| {
+                        SimError::Runtime(format!("invalid array id {}", array.0))
+                    })?;
+                let mut idx_vals: Option<Vec<i128>> = Some(Vec::with_capacity(indices.len()));
+                for idx_expr in indices {
+                    let v = self.eval_stmt_expr(pid, idx_expr, sink)?;
+                    if let (Some(vec), Some(n)) = (&mut idx_vals, v.to_i128()) {
+                        vec.push(n);
+                    } else {
+                        idx_vals = None;
+                    }
+                }
+                let flat_idx = idx_vals.and_then(|v| decl.flat_index(&v));
+                out.push(NbaUpdate {
+                    driver: pid.0,
+                    target: NbaTarget::ArrayElem {
+                        array: *array,
+                        flat_idx,
+                        slice: *slice,
+                    },
+                    value: val.clone(),
+                    attr: None,
+                });
                 Ok(())
             }
             LhsTarget::Concat(parts) => {
@@ -1883,7 +2400,7 @@ impl Kernel {
                 for (part, w) in parts.iter().zip(widths) {
                     cursor -= w;
                     let slice = wide.slice(cursor, w);
-                    self.schedule_nba_lhs(pid, part, &slice, sink)?;
+                    self.schedule_nba_concat_parts(pid, part, &slice, attr, out, sink)?;
                 }
                 Ok(())
             }
@@ -1894,9 +2411,16 @@ impl Kernel {
         &mut self,
         upd: NbaUpdate,
         dirty_nets: &mut BTreeSet<SignalId>,
+        dirty_net_attrs: &mut BTreeMap<SignalId, Vec<PendingWriteAttr>>,
         sink: &mut dyn TraceSink,
     ) -> SimResult<()> {
-        match upd.target {
+        let NbaUpdate {
+            driver,
+            target,
+            value,
+            attr,
+        } = upd;
+        match target {
             NbaTarget::Signal { sig, slice } => {
                 if let Some((is_net, width, signed, four_state)) = self
                     .design
@@ -1909,31 +2433,56 @@ impl Kernel {
                                 let mut d = self
                                     .net_drivers
                                     .get(sig.0 as usize)
-                                    .and_then(|m| m.get(&upd.driver))
+                                    .and_then(|m| m.get(&driver))
                                     .cloned()
                                     .unwrap_or_else(|| Logic4::all_z(width, signed));
-                                d.write_slice(lo, w, &upd.value);
+                                d.write_slice(lo, w, &value);
                                 d
                             }
-                            None => coerce_logic4(&upd.value, width, signed, four_state),
+                            None => coerce_logic4(&value, width, signed, four_state),
                         };
                         if let Some(drv_map) = self.net_drivers.get_mut(sig.0 as usize) {
-                            drv_map.insert(upd.driver, driver_val);
+                            drv_map.insert(driver, driver_val);
                             dirty_nets.insert(sig);
+                            if let Some(pa) = attr {
+                                push_unique_attr(dirty_net_attrs, sig, *pa);
+                            }
                         }
                         return Ok(());
                     }
                 }
+                let attrs: Vec<PendingWriteAttr> = attr.map(|pa| vec![*pa]).unwrap_or_default();
                 match slice {
                     Some((lo, w)) => {
                         let mut cur = self.state.read_driven(sig.0 as usize).ok_or_else(|| {
                             SimError::Runtime(format!("invalid signal id {}", sig.0))
                         })?;
-                        cur.write_slice(lo, w, &upd.value);
-                        self.commit_signal_write(sig, &cur, sink)
+                        cur.write_slice(lo, w, &value);
+                        self.commit_signal_write_attr(sig, &cur, &attrs, sink)
                     }
-                    None => self.commit_signal_write(sig, &upd.value, sink),
+                    None => self.commit_signal_write_attr(sig, &value, &attrs, sink),
                 }
+            }
+            NbaTarget::SignalSlices { sig, ops } => {
+                let Some((width, signed, four_state)) = self
+                    .design
+                    .signal(sig)
+                    .map(|s| (s.width, s.signed, s.four_state))
+                else {
+                    return Err(SimError::Runtime(format!("invalid signal id {}", sig.0)));
+                };
+                let mut cur = self
+                    .state
+                    .read_driven(sig.0 as usize)
+                    .ok_or_else(|| SimError::Runtime(format!("invalid signal id {}", sig.0)))?;
+                for (slice, part_val) in ops {
+                    match slice {
+                        Some((lo, w)) => cur.write_slice(lo, w, &part_val),
+                        None => cur = coerce_logic4(&part_val, width, signed, four_state),
+                    }
+                }
+                let attrs: Vec<PendingWriteAttr> = attr.map(|pa| vec![*pa]).unwrap_or_default();
+                self.commit_signal_write_attr(sig, &cur, &attrs, sink)
             }
             NbaTarget::ArrayElem {
                 array,
@@ -1951,14 +2500,14 @@ impl Kernel {
                     let Some(mut cur) = self.state.read_array_elem(array.0, fi) else {
                         return Ok(());
                     };
-                    cur.write_slice(lo, w, &upd.value);
+                    cur.write_slice(lo, w, &value);
                     let mut coerced = cur.with_signed(decl.signed);
                     if !decl.four_state {
                         coerced = coerced.to_two_state();
                     }
                     coerced
                 } else {
-                    coerce_logic4(&upd.value, decl.elem_width, decl.signed, decl.four_state)
+                    coerce_logic4(&value, decl.elem_width, decl.signed, decl.four_state)
                 };
                 self.commit_array_write(array, fi, &elem_val)
             }
@@ -1971,18 +2520,18 @@ impl Kernel {
                 let locals = &mut self.procs[pid.0 as usize].locals;
                 if let Some((lo, w)) = slice {
                     if let Some(cur) = locals.get_mut(&slot) {
-                        cur.write_slice(lo, w, &upd.value);
+                        cur.write_slice(lo, w, &value);
                         if !four_state {
                             *cur = cur.to_two_state();
                         }
                     }
                 } else {
                     let mut updated = if let Some(prev) = locals.get(&slot) {
-                        upd.value
-                            .resize(prev.width(), upd.value.is_signed())
+                        value
+                            .resize(prev.width(), value.is_signed())
                             .with_signed(prev.is_signed())
                     } else {
-                        upd.value
+                        value
                     };
                     if !four_state {
                         updated = updated.to_two_state();
@@ -1994,27 +2543,61 @@ impl Kernel {
         }
     }
 
-    fn apply_blocking_lhs(
+    fn flush_dirty_vars(
         &mut self,
-        pid: ProcessId,
-        lhs: &LhsTarget,
-        val: &Logic4,
+        dirty_vars: &mut Vec<(SignalId, Logic4)>,
+        attrs: &[PendingWriteAttr],
         sink: &mut dyn TraceSink,
     ) -> SimResult<()> {
-        let mut dirty_nets = BTreeSet::new();
-        self.apply_blocking_lhs_inner(pid, lhs, val, &mut dirty_nets, sink)?;
-        for sig in dirty_nets {
-            self.resolve_and_commit_net(sig, sink)?;
+        for (sig, val) in dirty_vars.drain(..) {
+            self.commit_signal_write_attr(sig, &val, attrs, sink)?;
         }
         Ok(())
     }
 
+    fn apply_blocking_lhs_attr(
+        &mut self,
+        pid: ProcessId,
+        lhs: &LhsTarget,
+        val: &Logic4,
+        attr: Option<&PendingWriteAttr>,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<()> {
+        let mut dirty_nets = BTreeSet::new();
+        let mut dirty_net_attrs = BTreeMap::<SignalId, Vec<PendingWriteAttr>>::new();
+        let mut dirty_vars = Vec::<(SignalId, Logic4)>::new();
+        self.apply_blocking_lhs_inner(
+            pid,
+            lhs,
+            val,
+            attr,
+            &mut dirty_nets,
+            &mut dirty_net_attrs,
+            &mut dirty_vars,
+            sink,
+        )?;
+        let var_attrs: &[PendingWriteAttr] = match attr {
+            Some(pa) => std::slice::from_ref(pa),
+            None => &[],
+        };
+        self.flush_dirty_vars(&mut dirty_vars, var_attrs, sink)?;
+        for sig in dirty_nets {
+            let attrs = dirty_net_attrs.remove(&sig).unwrap_or_default();
+            self.resolve_and_commit_net_attr(sig, &attrs, sink)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn apply_blocking_lhs_inner(
         &mut self,
         pid: ProcessId,
         lhs: &LhsTarget,
         val: &Logic4,
+        attr: Option<&PendingWriteAttr>,
         dirty_nets: &mut BTreeSet<SignalId>,
+        dirty_net_attrs: &mut BTreeMap<SignalId, Vec<PendingWriteAttr>>,
+        dirty_vars: &mut Vec<(SignalId, Logic4)>,
         sink: &mut dyn TraceSink,
     ) -> SimResult<()> {
         match lhs {
@@ -2050,19 +2633,31 @@ impl Kernel {
                 Ok(())
             }
             LhsTarget::Signal(sig) => {
-                if let Some((true, width, signed, four_state)) = self
+                if let Some((is_net, width, signed, four_state)) = self
                     .design
                     .signal(*sig)
                     .map(|s| (s.net_kind.is_some(), s.width, s.signed, s.four_state))
                 {
-                    let driver_val = coerce_logic4(val, width, signed, four_state);
-                    if let Some(drv_map) = self.net_drivers.get_mut(sig.0 as usize) {
-                        drv_map.insert(pid.0, driver_val);
-                        dirty_nets.insert(*sig);
+                    if is_net {
+                        let driver_val = coerce_logic4(val, width, signed, four_state);
+                        if let Some(drv_map) = self.net_drivers.get_mut(sig.0 as usize) {
+                            drv_map.insert(pid.0, driver_val);
+                            dirty_nets.insert(*sig);
+                            if let Some(pa) = attr {
+                                push_unique_attr(dirty_net_attrs, *sig, pa.clone());
+                            }
+                        }
+                        return Ok(());
+                    }
+                    let coerced = coerce_logic4(val, width, signed, four_state);
+                    if let Some((_, existing)) = dirty_vars.iter_mut().find(|(s, _)| *s == *sig) {
+                        *existing = coerced;
+                    } else {
+                        dirty_vars.push((*sig, coerced));
                     }
                     return Ok(());
                 }
-                self.commit_signal_write(*sig, val, sink)
+                Err(SimError::Runtime(format!("invalid signal id {}", sig.0)))
             }
             LhsTarget::SignalSlice { sig, lo, width } => {
                 if let Some((true, net_w, signed, _)) = self
@@ -2080,21 +2675,34 @@ impl Kernel {
                     if let Some(drv_map) = self.net_drivers.get_mut(sig.0 as usize) {
                         drv_map.insert(pid.0, driver_val);
                         dirty_nets.insert(*sig);
+                        if let Some(pa) = attr {
+                            push_unique_attr(dirty_net_attrs, *sig, pa.clone());
+                        }
                     }
                     return Ok(());
                 }
-                let mut cur = self
-                    .state
-                    .read_driven(sig.0 as usize)
-                    .ok_or_else(|| SimError::Runtime(format!("invalid signal id {}", sig.0)))?;
-                cur.write_slice(*lo, *width, val);
-                self.commit_signal_write(*sig, &cur, sink)
+                if let Some((_, existing)) = dirty_vars.iter_mut().find(|(s, _)| *s == *sig) {
+                    existing.write_slice(*lo, *width, val);
+                } else {
+                    let mut cur = self
+                        .state
+                        .read_driven(sig.0 as usize)
+                        .ok_or_else(|| SimError::Runtime(format!("invalid signal id {}", sig.0)))?;
+                    cur.write_slice(*lo, *width, val);
+                    dirty_vars.push((*sig, cur));
+                }
+                Ok(())
             }
             LhsTarget::ArrayElem {
                 array,
                 indices,
                 slice,
             } => {
+                let var_attrs: &[PendingWriteAttr] = match attr {
+                    Some(pa) => std::slice::from_ref(pa),
+                    None => &[],
+                };
+                self.flush_dirty_vars(dirty_vars, var_attrs, sink)?;
                 let decl =
                     self.design.array(*array).cloned().ok_or_else(|| {
                         SimError::Runtime(format!("invalid array id {}", array.0))
@@ -2143,14 +2751,28 @@ impl Kernel {
                 for (part, w) in parts.iter().zip(widths) {
                     cursor -= w;
                     let slice = wide.slice(cursor, w);
-                    self.apply_blocking_lhs_inner(pid, part, &slice, dirty_nets, sink)?;
+                    self.apply_blocking_lhs_inner(
+                        pid,
+                        part,
+                        &slice,
+                        attr,
+                        dirty_nets,
+                        dirty_net_attrs,
+                        dirty_vars,
+                        sink,
+                    )?;
                 }
                 Ok(())
             }
         }
     }
 
-    fn resolve_and_commit_net(&mut self, sig: SignalId, sink: &mut dyn TraceSink) -> SimResult<()> {
+    fn resolve_and_commit_net_attr(
+        &mut self,
+        sig: SignalId,
+        attrs: &[PendingWriteAttr],
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<()> {
         let Some((width, signed, net_kind)) = self
             .design
             .signal(sig)
@@ -2165,13 +2787,14 @@ impl Kernel {
             self.design.per_bit_net_kind(sig),
         )
         .with_signed(signed);
-        self.commit_signal_write(sig, &resolved, sink)
+        self.commit_signal_write_attr(sig, &resolved, attrs, sink)
     }
 
-    fn commit_signal_write(
+    fn commit_signal_write_attr(
         &mut self,
         sig: SignalId,
         val: &Logic4,
+        attrs: &[PendingWriteAttr],
         sink: &mut dyn TraceSink,
     ) -> SimResult<()> {
         let prev = self
@@ -2189,7 +2812,7 @@ impl Kernel {
             .state
             .read(sig.0 as usize)
             .ok_or_else(|| SimError::Runtime(format!("invalid signal id {}", sig.0)))?;
-        self.notify_signal_change(sig, &prev, &next, sink)
+        self.notify_signal_change_attr(sig, &prev, &next, attrs, sink)
     }
 
     fn commit_array_write(
@@ -2235,16 +2858,31 @@ impl Kernel {
         }
     }
 
-    fn notify_signal_change(
+    fn notify_signal_change_attr(
         &mut self,
         sig: SignalId,
         prev: &Logic4,
         next: &Logic4,
+        attrs: &[PendingWriteAttr],
         sink: &mut dyn TraceSink,
     ) -> SimResult<()> {
         if self.trace_enabled {
             sink.on_time(self.current_time)?;
             sink.on_change(sig, next)?;
+            if sink.wants_attribution() {
+                for pa in attrs {
+                    let wa = WriteAttribution {
+                        time: self.current_time,
+                        delta: self.time_delta,
+                        signal: sig,
+                        process: pa.process,
+                        stmt_id: pa.stmt_id,
+                        loc: pa.loc,
+                        branches: pa.branches.clone(),
+                    };
+                    sink.on_write_attribution(&wa);
+                }
+            }
         }
 
         if let Some(hook) = &mut self.phase_hook {

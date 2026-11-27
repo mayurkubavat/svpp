@@ -152,6 +152,142 @@ impl Default for UiState {
     }
 }
 
+impl UiState {
+    /// Serializes this UI state snapshot into compact deterministic `svrun.ui_state/1` JSON
+    /// using only `std` (zero external `serde` dependency).
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::with_capacity(512);
+        let _ = write!(
+            out,
+            "{{\"schema\":\"svrun.ui_state/1\",\"revision\":{},\"active_panel\":",
+            self.revision
+        );
+        push_json_str(&mut out, &self.active_panel);
+        out.push_str(",\"session_id\":");
+        push_opt_json_str(&mut out, self.session_id.as_deref());
+        let _ = write!(
+            out,
+            ",\"viewport\":{{\"t_start\":{},\"t_end\":{},\"cursor_primary\":",
+            self.viewport.t_start, self.viewport.t_end
+        );
+        push_opt_u64(&mut out, self.viewport.cursor_primary);
+        out.push_str(",\"cursor_secondary\":");
+        push_opt_u64(&mut out, self.viewport.cursor_secondary);
+        out.push_str("},\"watched_signals\":[");
+        for (i, s) in self.watched_signals.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_json_str(&mut out, s);
+        }
+        out.push_str("],\"highlighted_cone\":[");
+        for (i, s) in self.highlighted_cone.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_json_str(&mut out, s);
+        }
+        out.push_str("],\"selected_scope\":");
+        push_opt_json_str(&mut out, self.selected_scope.as_deref());
+        out.push_str(",\"annotations\":[");
+        for (i, ann) in self.annotations.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{\"id\":{},\"time\":{},\"signal_path\":",
+                ann.id, ann.time
+            );
+            push_opt_json_str(&mut out, ann.signal_path.as_deref());
+            out.push_str(",\"label\":");
+            push_json_str(&mut out, &ann.label);
+            out.push_str(",\"severity\":");
+            push_json_str(&mut out, ann.severity.as_str());
+            out.push('}');
+        }
+        out.push_str("],\"decisions\":[");
+        for (i, dec) in self.decisions.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{{\"id\":{},\"title\":", dec.id);
+            push_json_str(&mut out, &dec.title);
+            out.push_str(",\"summary\":");
+            push_json_str(&mut out, &dec.summary);
+            out.push_str(",\"options\":[");
+            for (j, opt) in dec.options.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                out.push_str("{\"id\":");
+                push_json_str(&mut out, &opt.id);
+                out.push_str(",\"label\":");
+                push_json_str(&mut out, &opt.label);
+                out.push_str(",\"description\":");
+                push_json_str(&mut out, &opt.description);
+                out.push('}');
+            }
+            out.push_str("],\"status\":");
+            match &dec.status {
+                DecisionStatus::Pending => out.push_str("{\"state\":\"pending\"}"),
+                DecisionStatus::Resolved { option_id, note } => {
+                    out.push_str("{\"state\":\"resolved\",\"option_id\":");
+                    push_json_str(&mut out, option_id);
+                    out.push_str(",\"note\":");
+                    push_opt_json_str(&mut out, note.as_deref());
+                    out.push('}');
+                }
+                DecisionStatus::Dismissed => out.push_str("{\"state\":\"dismissed\"}"),
+            }
+            out.push('}');
+        }
+        out.push_str("]}");
+        out
+    }
+}
+
+fn push_json_str(out: &mut String, s: &str) {
+    use std::fmt::Write as _;
+
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn push_opt_json_str(out: &mut String, opt: Option<&str>) {
+    match opt {
+        Some(s) => push_json_str(out, s),
+        None => out.push_str("null"),
+    }
+}
+
+fn push_opt_u64(out: &mut String, opt: Option<u64>) {
+    use std::fmt::Write as _;
+
+    match opt {
+        Some(v) => {
+            let _ = write!(out, "{v}");
+        }
+        None => out.push_str("null"),
+    }
+}
+
 /// Programmatic UI command sent by an AI agent (analogous to Chrome DevTools CDP commands).
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -171,6 +307,8 @@ pub enum UiCommand {
     },
     /// Add signals to the waveform viewer (deduplicated, preserving order).
     AddSignals(Vec<String>),
+    /// Replace the watched signal list with `paths` (deduplicated, preserving order).
+    SetWatchedSignals(Vec<String>),
     /// Remove signals from the waveform viewer.
     RemoveSignals(Vec<String>),
     /// Highlight a causal cone of signal paths in the waveform/schematic views.
@@ -188,6 +326,8 @@ pub enum UiCommand {
         /// Severity styling.
         severity: AnnotationSeverity,
     },
+    /// Clear all diagnostic timeline annotations.
+    ClearAnnotations,
     /// Propose an interactive decision card for the human observer.
     ProposeDecision {
         /// Card title.
@@ -206,6 +346,11 @@ pub enum UiCommand {
         /// Optional user prompt note.
         note: Option<String>,
     },
+    /// Dismiss a pending decision card without selecting an option.
+    DismissDecision {
+        /// Target decision ID.
+        decision_id: u64,
+    },
 }
 
 /// Bridge connecting `svrun` / `svrun mcp` to either a live GUI window or a headless state mirror.
@@ -215,6 +360,44 @@ pub trait UiBridge {
 
     /// Applies a [`UiCommand`], returning the updated [`UiState`].
     fn apply(&mut self, cmd: UiCommand) -> UiState;
+
+    /// Convenience helper focusing the UI on causal evidence (panel, viewport, watched signals,
+    /// highlighted driver cone, and an optional diagnostic annotation).
+    #[allow(clippy::too_many_arguments)]
+    fn focus_causal_evidence(
+        &mut self,
+        panel: Option<&str>,
+        t_start: u64,
+        t_end: u64,
+        cursor_primary: Option<u64>,
+        cursor_secondary: Option<u64>,
+        signals: Vec<String>,
+        cone: Vec<String>,
+        annotation: Option<(u64, Option<String>, String, AnnotationSeverity)>,
+    ) -> UiState {
+        if let Some(p) = panel {
+            let _ = self.apply(UiCommand::SetPanel(p.to_string()));
+        }
+        let _ = self.apply(UiCommand::FocusTime {
+            t_start,
+            t_end,
+            cursor_primary,
+            cursor_secondary,
+        });
+        if !signals.is_empty() {
+            let _ = self.apply(UiCommand::AddSignals(signals));
+        }
+        let mut state = self.apply(UiCommand::HighlightCone(cone));
+        if let Some((time, signal_path, label, severity)) = annotation {
+            state = self.apply(UiCommand::AddAnnotation {
+                time,
+                signal_path,
+                label,
+                severity,
+            });
+        }
+        state
+    }
 }
 
 /// Deterministic in-memory [`UiBridge`] used when no desktop GUI is attached (and in unit/MCP tests).
@@ -279,6 +462,14 @@ impl UiBridge for HeadlessUiBridge {
                     }
                 }
             }
+            UiCommand::SetWatchedSignals(paths) => {
+                self.state.watched_signals.clear();
+                for p in paths {
+                    if !self.state.watched_signals.contains(&p) {
+                        self.state.watched_signals.push(p);
+                    }
+                }
+            }
             UiCommand::RemoveSignals(paths) => {
                 self.state
                     .watched_signals
@@ -304,6 +495,9 @@ impl UiBridge for HeadlessUiBridge {
                     label,
                     severity,
                 });
+            }
+            UiCommand::ClearAnnotations => {
+                self.state.annotations.clear();
             }
             UiCommand::ProposeDecision {
                 title,
@@ -331,6 +525,16 @@ impl UiBridge for HeadlessUiBridge {
                     .find(|d| d.id == decision_id)
                 {
                     dec.status = DecisionStatus::Resolved { option_id, note };
+                }
+            }
+            UiCommand::DismissDecision { decision_id } => {
+                if let Some(dec) = self
+                    .state
+                    .decisions
+                    .iter_mut()
+                    .find(|d| d.id == decision_id)
+                {
+                    dec.status = DecisionStatus::Dismissed;
                 }
             }
         }

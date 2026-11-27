@@ -1,10 +1,18 @@
 //! `svrun` command-line SystemVerilog simulator driver (human + agent-first CLI).
 
+use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
+use svrun::debug::DebugSession;
+use svrun::svrun_wavedb::{
+    diff_traces, BurstSpec, EvidencePacket, EvidencePayload, FsmSpec, PortMapping, StallCondSpec,
+    TraceMapping, WaveDb, WindowQueryOptions,
+};
 use svrun::{
-    exit_code, simulate_with, BackendKind, ExecutionConfig, SimError, SimOptions, StopReason,
+    exit_code, map_wavedb_error, simulate_with, what_if_to_summary, BackendKind, ExecutionConfig,
+    Logic4, SimError, SimOptions, SimResult, Simulator, StopReason,
 };
 
 fn print_help() {
@@ -13,7 +21,13 @@ fn print_help() {
          \n\
          USAGE:\n\
            svrun [OPTIONS] <FILES...>\n\
-           svrun mcp                   Start stdio JSON-RPC 2.0 MCP server (requires `--features mcp`)\n\
+           svrun mcp                           Start stdio JSON-RPC 2.0 MCP server (requires `--features mcp`)\n\
+           svrun inspect [OPTIONS] [FILES...]  Inspect 4-state signal values (`svrun.evidence/1`)\n\
+           svrun cone [OPTIONS] [FILES...]     Walk backward active driver cone (`svrun.evidence/1`)\n\
+           svrun x-origin [OPTIONS] [FILES...] Find exact cycle & File:line X origin (`svrun.evidence/1`)\n\
+           svrun wave-window [OPTIONS] [FILES...] Query transitions, stalls, FSMs, bursts (`svrun.evidence/1`)\n\
+           svrun diff-traces [OPTIONS]         Diff reference vs DUT traces (`svrun.evidence/1`)\n\
+           svrun diagnose [ARGS...]            Delegate AI diagnosis to `svrun-ai` companion\n\
          \n\
          OPTIONS:\n\
            -s, --top <MODULE>          Explicit top module name\n\
@@ -47,15 +61,79 @@ struct CliAction {
     strict_time_limit: bool,
 }
 
+enum WaveOrSvSource {
+    Vcd(PathBuf),
+    Fst(PathBuf),
+    Sv(Box<SimOptions>),
+}
+
+struct InspectCmd {
+    source: WaveOrSvSource,
+    scope_or_glob: String,
+    time: Option<u64>,
+    max_signals: usize,
+    max_tokens: usize,
+    json_out: bool,
+}
+
+struct ConeCmd {
+    source: WaveOrSvSource,
+    signal: String,
+    time: Option<u64>,
+    max_time_explicit: bool,
+    max_depth: usize,
+    max_tokens: usize,
+    what_if: Vec<(String, String)>,
+    what_if_ticks: u64,
+    json_out: bool,
+}
+
+struct XOriginCmd {
+    source: WaveOrSvSource,
+    signal: String,
+    time: Option<u64>,
+    max_tokens: usize,
+    json_out: bool,
+}
+
+struct WaveWindowCmd {
+    source: WaveOrSvSource,
+    signals: Vec<String>,
+    t_start: u64,
+    t_end: Option<u64>,
+    options: WindowQueryOptions,
+    json_out: bool,
+}
+
+struct DiffTracesCmd {
+    ref_source: WaveOrSvSource,
+    dut_source: WaveOrSvSource,
+    mapping: TraceMapping,
+    json_out: bool,
+}
+
 enum ParsedCli {
     ExitOk,
     ServeMcp,
     Run(Box<CliAction>),
+    Inspect(Box<InspectCmd>),
+    Cone(Box<ConeCmd>),
+    XOrigin(Box<XOriginCmd>),
+    WaveWindow(Box<WaveWindowCmd>),
+    DiffTraces(Box<DiffTracesCmd>),
+    Diagnose(Vec<String>),
 }
 
 fn parse_cli(args: &[String]) -> Result<ParsedCli, String> {
-    if args.first().map(String::as_str) == Some("mcp") {
-        return Ok(ParsedCli::ServeMcp);
+    match args.first().map(String::as_str) {
+        Some("mcp") => return Ok(ParsedCli::ServeMcp),
+        Some("inspect") => return parse_inspect(&args[1..]),
+        Some("cone") => return parse_cone(&args[1..]),
+        Some("x-origin") => return parse_x_origin(&args[1..]),
+        Some("wave-window") => return parse_wave_window(&args[1..]),
+        Some("diff-traces") => return parse_diff_traces(&args[1..]),
+        Some("diagnose") => return Ok(ParsedCli::Diagnose(args[1..].to_vec())),
+        _ => {}
     }
 
     let mut opts = SimOptions::default();
@@ -374,5 +452,1117 @@ fn main() -> ExitCode {
                 ExitCode::from(err.cli_exit_code())
             }
         },
+        ParsedCli::Inspect(cmd) => run_evidence_cli(cmd.json_out, || exec_inspect(*cmd)),
+        ParsedCli::Cone(cmd) => run_evidence_cli(cmd.json_out, || exec_cone(*cmd)),
+        ParsedCli::XOrigin(cmd) => run_evidence_cli(cmd.json_out, || exec_x_origin(*cmd)),
+        ParsedCli::WaveWindow(cmd) => run_evidence_cli(cmd.json_out, || exec_wave_window(*cmd)),
+        ParsedCli::DiffTraces(cmd) => run_evidence_cli(cmd.json_out, || exec_diff_traces(*cmd)),
+        ParsedCli::Diagnose(sub_args) => exec_diagnose(&sub_args, wants_json),
+    }
+}
+
+fn run_evidence_cli(json_out: bool, f: impl FnOnce() -> SimResult<EvidencePacket>) -> ExitCode {
+    match f() {
+        Ok(pkt) => {
+            if json_out {
+                println!("{}", pkt.to_json());
+            } else {
+                print!("{}", format_evidence_human(&pkt));
+            }
+            ExitCode::from(exit_code::OK)
+        }
+        Err(err) => {
+            if json_out {
+                println!("{}", format_error_json(&err));
+            } else {
+                eprintln!("svrun: {err}");
+            }
+            ExitCode::from(err.cli_exit_code())
+        }
+    }
+}
+
+fn format_evidence_human(pkt: &EvidencePacket) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "[{}] kind={} status={} tokens={}/{} truncated={}",
+        pkt.schema,
+        pkt.kind.as_str(),
+        pkt.status,
+        pkt.token_estimate,
+        pkt.max_tokens,
+        pkt.truncated
+    );
+    for w in &pkt.warnings {
+        let _ = writeln!(out, "  warning: {w}");
+    }
+    match &pkt.payload {
+        EvidencePayload::InspectState(p) => {
+            let _ = writeln!(
+                out,
+                "  time={} query={:?} matched={}/{} x={} z={} forced={}",
+                p.time, p.query, p.returned, p.total_matched, p.x_count, p.z_count, p.forced_count
+            );
+            for s in &p.signals {
+                let _ = writeln!(
+                    out,
+                    "  {} = {}{}{}",
+                    s.path,
+                    s.value,
+                    if s.forced { " [forced]" } else { "" },
+                    if s.has_x || s.has_z { " [XZ]" } else { "" }
+                );
+            }
+        }
+        EvidencePayload::ActiveDriverCone(p) => {
+            let _ = writeln!(
+                out,
+                "  target={} time={} hash={} roots=[{}]",
+                p.target,
+                p.query_time,
+                p.cone_hash,
+                p.root_causes.join(", ")
+            );
+            for n in &p.chain {
+                let _ = writeln!(
+                    out,
+                    "  [d={}] {} @ t={}:{} = {} ({}, loc={})",
+                    n.depth,
+                    n.path,
+                    n.time,
+                    n.delta,
+                    n.value,
+                    n.source,
+                    n.loc.as_deref().unwrap_or("-")
+                );
+            }
+        }
+        EvidencePayload::FindXOrigin(p) => {
+            let _ = writeln!(
+                out,
+                "  target={} time={} found={} origin={} @ t={}:{} ({}, loc={})",
+                p.target,
+                p.query_time,
+                p.found,
+                p.origin_signal.as_deref().unwrap_or("-"),
+                p.origin_time
+                    .map_or_else(|| "-".to_string(), |t| t.to_string()),
+                p.origin_delta
+                    .map_or_else(|| "-".to_string(), |d| d.to_string()),
+                p.injection_kind.as_deref().unwrap_or("-"),
+                p.origin_loc.as_deref().unwrap_or("-")
+            );
+        }
+        EvidencePayload::QueryWaveWindow(p) => {
+            let _ = writeln!(
+                out,
+                "  window=[{}, {}] signals={} stalls={} fsms={} bursts={}",
+                p.t_start,
+                p.t_end,
+                p.signals.len(),
+                p.stall_intervals.len(),
+                p.fsm_timelines.len(),
+                p.protocol_bursts.len()
+            );
+            for s in &p.signals {
+                let _ = writeln!(
+                    out,
+                    "  {} transitions={} x_trans={} [{} -> {}]",
+                    s.path, s.transitions, s.x_transitions, s.first_value, s.last_value
+                );
+            }
+        }
+        EvidencePayload::DiffTraces(p) => {
+            let _ = writeln!(
+                out,
+                "  equivalent={} t_div={} compared={} divergences={} x_guards={}",
+                p.equivalent,
+                p.t_div.map_or_else(|| "-".to_string(), |t| t.to_string()),
+                p.compared_ports,
+                p.divergences.len(),
+                p.x_guard_violations.len()
+            );
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct SvSourceAccum {
+    vcd: Option<PathBuf>,
+    fst: Option<PathBuf>,
+    opts: SimOptions,
+    backend_str: Option<String>,
+    threads: Option<usize>,
+    max_time_explicit: bool,
+}
+
+impl SvSourceAccum {
+    fn try_consume(&mut self, args: &[String], idx: &mut usize) -> Result<bool, String> {
+        let arg = args[*idx].as_str();
+        match arg {
+            "--vcd" => {
+                *idx += 1;
+                let p = args
+                    .get(*idx)
+                    .ok_or_else(|| "--vcd requires a file path".to_string())?;
+                self.vcd = Some(PathBuf::from(p));
+            }
+            "--fst" => {
+                *idx += 1;
+                let p = args
+                    .get(*idx)
+                    .ok_or_else(|| "--fst requires a file path".to_string())?;
+                self.fst = Some(PathBuf::from(p));
+            }
+            "--single-unit" => self.opts.frontend.single_unit = true,
+            "-s" | "--top" | "-top" => {
+                *idx += 1;
+                let top = args
+                    .get(*idx)
+                    .ok_or_else(|| format!("{arg} requires a module name"))?;
+                self.opts.frontend.tops.push(top.clone());
+            }
+            "-f" | "-F" => {
+                *idx += 1;
+                let fl = args
+                    .get(*idx)
+                    .ok_or_else(|| format!("{arg} requires a filelist path"))?;
+                self.opts.frontend.args.push(arg.to_string());
+                self.opts.frontend.args.push(fl.clone());
+            }
+            "-I" => {
+                *idx += 1;
+                let dir = args
+                    .get(*idx)
+                    .ok_or_else(|| "-I requires a directory".to_string())?;
+                self.opts.frontend.include_dirs.push(PathBuf::from(dir));
+            }
+            "-D" => {
+                *idx += 1;
+                let def = args
+                    .get(*idx)
+                    .ok_or_else(|| "-D requires NAME[=VAL]".to_string())?;
+                let (name, val) = split_define(def);
+                self.opts.frontend.defines.push((name, val));
+            }
+            "-G" => {
+                *idx += 1;
+                let kv = args
+                    .get(*idx)
+                    .ok_or_else(|| "-G requires NAME=VAL".to_string())?;
+                let (name, val) = kv
+                    .split_once('=')
+                    .ok_or_else(|| format!("expected NAME=VAL for -G, got '{kv}'"))?;
+                self.opts
+                    .frontend
+                    .params
+                    .push((name.to_string(), val.to_string()));
+            }
+            "--max-time" => {
+                *idx += 1;
+                let val = args
+                    .get(*idx)
+                    .ok_or_else(|| "--max-time requires a number".to_string())?;
+                self.opts.max_time = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --max-time value '{val}'"))?;
+                self.max_time_explicit = true;
+            }
+            "--backend" => {
+                *idx += 1;
+                let b = args
+                    .get(*idx)
+                    .ok_or_else(|| "--backend requires scalar|parallel|gpu".to_string())?;
+                self.backend_str = Some(b.clone());
+            }
+            "--threads" => {
+                *idx += 1;
+                let val = args
+                    .get(*idx)
+                    .ok_or_else(|| "--threads requires a positive integer".to_string())?;
+                self.threads = Some(
+                    val.parse::<usize>()
+                        .map_err(|_| format!("invalid --threads value '{val}'"))?,
+                );
+            }
+            flag if flag.starts_with("+incdir+") => {
+                for dir in flag
+                    .trim_start_matches("+incdir+")
+                    .split('+')
+                    .filter(|d| !d.is_empty())
+                {
+                    self.opts.frontend.include_dirs.push(PathBuf::from(dir));
+                }
+            }
+            flag if flag.starts_with("+define+") => {
+                for def in flag
+                    .trim_start_matches("+define+")
+                    .split('+')
+                    .filter(|d| !d.is_empty())
+                {
+                    let (name, val) = split_define(def);
+                    self.opts.frontend.defines.push((name, val));
+                }
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn finish(mut self) -> Result<(WaveOrSvSource, bool), String> {
+        let has_sv = !self.opts.frontend.files.is_empty() || !self.opts.frontend.args.is_empty();
+        let src_count =
+            usize::from(self.vcd.is_some()) + usize::from(self.fst.is_some()) + usize::from(has_sv);
+        if src_count != 1 {
+            return Err(
+                "provide exactly one input source: `--vcd <PATH>`, `--fst <PATH>`, or SystemVerilog `<FILES...>`"
+                    .to_string(),
+            );
+        }
+        if let Some(p) = self.vcd {
+            return Ok((WaveOrSvSource::Vcd(p), self.max_time_explicit));
+        }
+        if let Some(p) = self.fst {
+            return Ok((WaveOrSvSource::Fst(p), self.max_time_explicit));
+        }
+        let backend_str = self.backend_str.as_deref().unwrap_or("scalar");
+        let backend = match backend_str {
+            "scalar" => BackendKind::CpuScalar,
+            "parallel" => BackendKind::CpuParallel {
+                threads: self.threads,
+            },
+            "gpu" => BackendKind::Gpu {
+                device_index: None,
+                batch_size: 1,
+            },
+            other => {
+                return Err(format!(
+                    "unknown backend '{other}' (expected scalar|parallel|gpu)"
+                ))
+            }
+        };
+        self.opts.execution = ExecutionConfig {
+            backend,
+            ..ExecutionConfig::default()
+        };
+        self.opts.record_trace_index = true;
+        self.opts.record_attribution = true;
+        Ok((
+            WaveOrSvSource::Sv(Box::new(self.opts)),
+            self.max_time_explicit,
+        ))
+    }
+}
+
+fn load_wave_source(src: WaveOrSvSource) -> SimResult<WaveDb> {
+    match src {
+        WaveOrSvSource::Vcd(path) => WaveDb::from_vcd_file(path).map_err(map_wavedb_error),
+        WaveOrSvSource::Fst(path) => {
+            #[cfg(feature = "fst")]
+            {
+                WaveDb::from_fst_file(path).map_err(map_wavedb_error)
+            }
+            #[cfg(not(feature = "fst"))]
+            {
+                let _ = path;
+                Err(SimError::InvalidOption(
+                    "FST waveform input (`--fst`) requires building svrun with `--features fst`"
+                        .to_string(),
+                ))
+            }
+        }
+        WaveOrSvSource::Sv(opts) => {
+            let mut sim = Simulator::from_options(&opts)?;
+            let _ = sim.run(opts.max_time)?;
+            Ok(sim.wavedb())
+        }
+    }
+}
+
+fn parse_inspect(args: &[String]) -> Result<ParsedCli, String> {
+    let mut src = SvSourceAccum::default();
+    let mut scope_or_glob = String::new();
+    let mut time = None;
+    let mut max_signals = 64usize;
+    let mut max_tokens = WaveDb::DEFAULT_MAX_TOKENS;
+    let mut json_out = false;
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        if src.try_consume(args, &mut idx)? {
+            idx += 1;
+            continue;
+        }
+        match args[idx].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "USAGE: svrun inspect [--vcd <PATH> | --fst <PATH> | <FILES...>] [--scope <PAT>] [--time <TICKS>] [--max-signals <N>] [--max-tokens <N>] [--json]"
+                );
+                return Ok(ParsedCli::ExitOk);
+            }
+            "--scope" | "--glob" => {
+                idx += 1;
+                scope_or_glob.clone_from(
+                    args.get(idx)
+                        .ok_or_else(|| "--scope/--glob requires a pattern".to_string())?,
+                );
+            }
+            "--time" => {
+                idx += 1;
+                let v = args
+                    .get(idx)
+                    .ok_or_else(|| "--time requires a timestamp".to_string())?;
+                time = Some(
+                    v.parse::<u64>()
+                        .map_err(|_| format!("invalid --time '{v}'"))?,
+                );
+            }
+            "--max-signals" => {
+                idx += 1;
+                let v = args
+                    .get(idx)
+                    .ok_or_else(|| "--max-signals requires an integer".to_string())?;
+                max_signals = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-signals '{v}'"))?;
+            }
+            "--max-tokens" => {
+                idx += 1;
+                let v = args
+                    .get(idx)
+                    .ok_or_else(|| "--max-tokens requires an integer".to_string())?;
+                max_tokens = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-tokens '{v}'"))?;
+            }
+            "--json" => json_out = true,
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}' for `svrun inspect`"));
+            }
+            path => src.opts.frontend.files.push(PathBuf::from(path)),
+        }
+        idx += 1;
+    }
+    let (source, _) = src.finish()?;
+    Ok(ParsedCli::Inspect(Box::new(InspectCmd {
+        source,
+        scope_or_glob,
+        time,
+        max_signals,
+        max_tokens,
+        json_out,
+    })))
+}
+
+fn exec_inspect(cmd: InspectCmd) -> SimResult<EvidencePacket> {
+    let db = load_wave_source(cmd.source)?;
+    let time = cmd.time.unwrap_or_else(|| db.end_time());
+    Ok(db.inspect_state_with_budget(&cmd.scope_or_glob, time, cmd.max_signals, cmd.max_tokens))
+}
+
+fn parse_cone(args: &[String]) -> Result<ParsedCli, String> {
+    let mut src = SvSourceAccum::default();
+    let mut signal: Option<String> = None;
+    let mut time = None;
+    let mut max_depth = 8usize;
+    let mut max_tokens = WaveDb::DEFAULT_MAX_TOKENS;
+    let mut what_if = Vec::new();
+    let mut what_if_ticks = 10u64;
+    let mut json_out = false;
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        if src.try_consume(args, &mut idx)? {
+            idx += 1;
+            continue;
+        }
+        match args[idx].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "USAGE: svrun cone [--vcd <PATH> | --fst <PATH> | <FILES...>] --signal <PATH> [--time <TICKS>] [--max-depth <N>] [--max-tokens <N>] [--what-if <SIG=LIT>] [--what-if-ticks <N>] [--json]"
+                );
+                return Ok(ParsedCli::ExitOk);
+            }
+            "--signal" | "--path" => {
+                idx += 1;
+                signal = Some(
+                    args.get(idx)
+                        .ok_or_else(|| "--signal requires a hierarchical path".to_string())?
+                        .clone(),
+                );
+            }
+            "--time" => {
+                idx += 1;
+                let v = args
+                    .get(idx)
+                    .ok_or_else(|| "--time requires a timestamp".to_string())?;
+                time = Some(
+                    v.parse::<u64>()
+                        .map_err(|_| format!("invalid --time '{v}'"))?,
+                );
+            }
+            "--max-depth" => {
+                idx += 1;
+                let v = args
+                    .get(idx)
+                    .ok_or_else(|| "--max-depth requires an integer".to_string())?;
+                max_depth = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-depth '{v}'"))?;
+            }
+            "--max-tokens" => {
+                idx += 1;
+                let v = args
+                    .get(idx)
+                    .ok_or_else(|| "--max-tokens requires an integer".to_string())?;
+                max_tokens = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-tokens '{v}'"))?;
+            }
+            "--what-if" => {
+                idx += 1;
+                let kv = args
+                    .get(idx)
+                    .ok_or_else(|| "--what-if requires SIG=LIT".to_string())?;
+                let (sig, lit) = kv
+                    .split_once('=')
+                    .ok_or_else(|| format!("expected SIG=LIT for --what-if, got '{kv}'"))?;
+                what_if.push((sig.to_string(), lit.to_string()));
+            }
+            "--what-if-ticks" => {
+                idx += 1;
+                let v = args
+                    .get(idx)
+                    .ok_or_else(|| "--what-if-ticks requires an integer".to_string())?;
+                what_if_ticks = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --what-if-ticks '{v}'"))?;
+            }
+            "--json" => json_out = true,
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}' for `svrun cone`"));
+            }
+            path => src.opts.frontend.files.push(PathBuf::from(path)),
+        }
+        idx += 1;
+    }
+    let signal = signal.ok_or_else(|| "`svrun cone` requires `--signal <PATH>`".to_string())?;
+    let (source, max_time_explicit) = src.finish()?;
+    if !what_if.is_empty() && !matches!(source, WaveOrSvSource::Sv(_)) {
+        return Err("`--what-if` requires live SystemVerilog input files".to_string());
+    }
+    Ok(ParsedCli::Cone(Box::new(ConeCmd {
+        source,
+        signal,
+        time,
+        max_time_explicit,
+        max_depth,
+        max_tokens,
+        what_if,
+        what_if_ticks,
+        json_out,
+    })))
+}
+
+fn exec_cone(cmd: ConeCmd) -> SimResult<EvidencePacket> {
+    if cmd.what_if.is_empty() {
+        let db = load_wave_source(cmd.source)?;
+        let time = cmd.time.unwrap_or_else(|| db.end_time());
+        return Ok(db.active_driver_cone_with_budget(
+            &cmd.signal,
+            time,
+            cmd.max_depth,
+            None,
+            cmd.max_tokens,
+        ));
+    }
+
+    let WaveOrSvSource::Sv(opts) = cmd.source else {
+        return Err(SimError::InvalidOption(
+            "`--what-if` requires live SystemVerilog input files".to_string(),
+        ));
+    };
+    let mut sim = Simulator::from_options(&opts)?;
+    let run_horizon = if cmd.max_time_explicit {
+        opts.max_time
+    } else {
+        cmd.time.unwrap_or(opts.max_time)
+    };
+    let _ = sim.run(run_horizon)?;
+
+    let mut forces = Vec::with_capacity(cmd.what_if.len());
+    for (path, lit) in &cmd.what_if {
+        let sig = sim.resolve_signal(path)?;
+        let val = Logic4::parse_sv_literal(lit).ok_or_else(|| {
+            SimError::InvalidOption(format!("invalid SystemVerilog literal '{lit}'"))
+        })?;
+        forces.push((sig, val));
+    }
+    let report = sim.what_if(&forces, cmd.what_if_ticks)?;
+    let summary = what_if_to_summary(&report);
+    let db = sim.wavedb();
+    let time = cmd.time.unwrap_or_else(|| db.end_time());
+    Ok(db.active_driver_cone_with_budget(
+        &cmd.signal,
+        time,
+        cmd.max_depth,
+        Some(&summary),
+        cmd.max_tokens,
+    ))
+}
+
+fn parse_x_origin(args: &[String]) -> Result<ParsedCli, String> {
+    let mut src = SvSourceAccum::default();
+    let mut signal: Option<String> = None;
+    let mut time = None;
+    let mut max_tokens = WaveDb::DEFAULT_MAX_TOKENS;
+    let mut json_out = false;
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        if src.try_consume(args, &mut idx)? {
+            idx += 1;
+            continue;
+        }
+        match args[idx].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "USAGE: svrun x-origin [--vcd <PATH> | --fst <PATH> | <FILES...>] --signal <PATH> [--time <TICKS>] [--max-tokens <N>] [--json]"
+                );
+                return Ok(ParsedCli::ExitOk);
+            }
+            "--signal" | "--path" => {
+                idx += 1;
+                signal = Some(
+                    args.get(idx)
+                        .ok_or_else(|| "--signal requires a hierarchical path".to_string())?
+                        .clone(),
+                );
+            }
+            "--time" => {
+                idx += 1;
+                let v = args
+                    .get(idx)
+                    .ok_or_else(|| "--time requires a timestamp".to_string())?;
+                time = Some(
+                    v.parse::<u64>()
+                        .map_err(|_| format!("invalid --time '{v}'"))?,
+                );
+            }
+            "--max-tokens" => {
+                idx += 1;
+                let v = args
+                    .get(idx)
+                    .ok_or_else(|| "--max-tokens requires an integer".to_string())?;
+                max_tokens = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-tokens '{v}'"))?;
+            }
+            "--json" => json_out = true,
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}' for `svrun x-origin`"));
+            }
+            path => src.opts.frontend.files.push(PathBuf::from(path)),
+        }
+        idx += 1;
+    }
+    let signal = signal.ok_or_else(|| "`svrun x-origin` requires `--signal <PATH>`".to_string())?;
+    let (source, _) = src.finish()?;
+    Ok(ParsedCli::XOrigin(Box::new(XOriginCmd {
+        source,
+        signal,
+        time,
+        max_tokens,
+        json_out,
+    })))
+}
+
+fn exec_x_origin(cmd: XOriginCmd) -> SimResult<EvidencePacket> {
+    let db = load_wave_source(cmd.source)?;
+    let time = cmd.time.unwrap_or_else(|| db.end_time());
+    Ok(db.find_x_origin_with_budget(&cmd.signal, time, cmd.max_tokens))
+}
+
+fn parse_wave_window(args: &[String]) -> Result<ParsedCli, String> {
+    let mut src = SvSourceAccum::default();
+    let mut signals = Vec::new();
+    let mut t_start = 0u64;
+    let mut t_end = None;
+    let mut options = WindowQueryOptions::default();
+    let mut json_out = false;
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        if src.try_consume(args, &mut idx)? {
+            idx += 1;
+            continue;
+        }
+        match args[idx].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "USAGE: svrun wave-window [--vcd <PATH> | --fst <PATH> | <FILES...>] [--signal <PAT>] [--signals <CSV>] [--t-start <N>] [--t-end <N>] [--clock <SIG>] [--cycle-period <N>] [--stall-min-cycles <N>] [--stall-cond <LABEL:SIG=LIT[,...]:MIN>] [--fsm <SIG>] [--no-auto-fsm] [--burst <NAME:VALID[,READY][,DATA...]>] [--max-signals <N>] [--max-tokens <N>] [--json]"
+                );
+                return Ok(ParsedCli::ExitOk);
+            }
+            "--signal" => {
+                idx += 1;
+                let s = args
+                    .get(idx)
+                    .ok_or_else(|| "--signal requires a signal pattern".to_string())?;
+                signals.push(s.clone());
+            }
+            "--signals" => {
+                idx += 1;
+                let csv = args
+                    .get(idx)
+                    .ok_or_else(|| "--signals requires a comma-separated list".to_string())?;
+                for s in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    signals.push(s.to_string());
+                }
+            }
+            "--t-start" => {
+                idx += 1;
+                let v = args
+                    .get(idx)
+                    .ok_or_else(|| "--t-start requires a timestamp".to_string())?;
+                t_start = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --t-start '{v}'"))?;
+            }
+            "--t-end" => {
+                idx += 1;
+                let v = args
+                    .get(idx)
+                    .ok_or_else(|| "--t-end requires a timestamp".to_string())?;
+                t_end = Some(
+                    v.parse::<u64>()
+                        .map_err(|_| format!("invalid --t-end '{v}'"))?,
+                );
+            }
+            "--clock" => {
+                idx += 1;
+                options.clock_signal = Some(
+                    args.get(idx)
+                        .ok_or_else(|| "--clock requires a signal path".to_string())?
+                        .clone(),
+                );
+            }
+            "--cycle-period" => {
+                idx += 1;
+                let v = args
+                    .get(idx)
+                    .ok_or_else(|| "--cycle-period requires an integer".to_string())?;
+                options.cycle_period = Some(
+                    v.parse::<u64>()
+                        .map_err(|_| format!("invalid --cycle-period '{v}'"))?,
+                );
+            }
+            "--stall-min-cycles" => {
+                idx += 1;
+                let v = args
+                    .get(idx)
+                    .ok_or_else(|| "--stall-min-cycles requires an integer".to_string())?;
+                options.stall_min_cycles = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --stall-min-cycles '{v}'"))?;
+            }
+            "--stall-cond" => {
+                idx += 1;
+                let raw = args
+                    .get(idx)
+                    .ok_or_else(|| "--stall-cond requires LABEL:SIG=LIT[,...]:MIN".to_string())?;
+                options.stall_conditions.push(parse_stall_cond_flag(raw)?);
+            }
+            "--fsm" => {
+                idx += 1;
+                let sig = args
+                    .get(idx)
+                    .ok_or_else(|| "--fsm requires a signal path".to_string())?;
+                options.fsm_signals.push(FsmSpec {
+                    signal: sig.clone(),
+                    state_names: BTreeMap::new(),
+                });
+            }
+            "--no-auto-fsm" => options.auto_detect_fsm = false,
+            "--burst" => {
+                idx += 1;
+                let raw = args
+                    .get(idx)
+                    .ok_or_else(|| "--burst requires NAME:VALID[,READY][,DATA...]".to_string())?;
+                options.protocol_bursts.push(parse_burst_flag(raw)?);
+            }
+            "--max-signals" => {
+                idx += 1;
+                let v = args
+                    .get(idx)
+                    .ok_or_else(|| "--max-signals requires an integer".to_string())?;
+                options.max_signals = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-signals '{v}'"))?;
+            }
+            "--max-tokens" => {
+                idx += 1;
+                let v = args
+                    .get(idx)
+                    .ok_or_else(|| "--max-tokens requires an integer".to_string())?;
+                options.max_tokens = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-tokens '{v}'"))?;
+            }
+            "--json" => json_out = true,
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}' for `svrun wave-window`"));
+            }
+            path => src.opts.frontend.files.push(PathBuf::from(path)),
+        }
+        idx += 1;
+    }
+    let (source, _) = src.finish()?;
+    Ok(ParsedCli::WaveWindow(Box::new(WaveWindowCmd {
+        source,
+        signals,
+        t_start,
+        t_end,
+        options,
+        json_out,
+    })))
+}
+
+fn parse_stall_cond_flag(raw: &str) -> Result<StallCondSpec, String> {
+    let mut parts = raw.splitn(3, ':');
+    let label = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("invalid --stall-cond '{raw}': expected LABEL:SIG=LIT:MIN"))?;
+    let terms_raw = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("invalid --stall-cond '{raw}': missing SIG=LIT terms"))?;
+    let min_str = parts
+        .next()
+        .ok_or_else(|| format!("invalid --stall-cond '{raw}': missing MIN_CYCLES"))?;
+    let min_cycles = min_str
+        .parse::<u64>()
+        .map_err(|_| format!("invalid min_cycles '{min_str}' in --stall-cond"))?;
+    let mut terms = Vec::new();
+    for term in terms_raw.split(',').filter(|t| !t.is_empty()) {
+        let (sig, lit) = term
+            .split_once('=')
+            .ok_or_else(|| format!("invalid term '{term}' in --stall-cond (expected SIG=LIT)"))?;
+        terms.push((sig.trim().to_string(), lit.trim().to_string()));
+    }
+    if terms.is_empty() {
+        return Err(format!("--stall-cond '{raw}' has no SIG=LIT terms"));
+    }
+    Ok(StallCondSpec {
+        label: label.to_string(),
+        terms,
+        min_cycles,
+    })
+}
+
+fn parse_burst_flag(raw: &str) -> Result<BurstSpec, String> {
+    let (name, rest) = raw
+        .split_once(':')
+        .ok_or_else(|| format!("invalid --burst '{raw}': expected NAME:VALID[,READY][,DATA...]"))?;
+    let fields: Vec<&str> = rest
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let Some(&valid) = fields.first() else {
+        return Err(format!("invalid --burst '{raw}': missing VALID signal"));
+    };
+    let ready_signal = fields.get(1).map(|&s| s.to_string());
+    let data_signals = fields.iter().skip(2).map(|&s| s.to_string()).collect();
+    Ok(BurstSpec {
+        name: name.to_string(),
+        valid_signal: valid.to_string(),
+        ready_signal,
+        data_signals,
+    })
+}
+
+fn exec_wave_window(cmd: WaveWindowCmd) -> SimResult<EvidencePacket> {
+    let db = load_wave_source(cmd.source)?;
+    let t_end = cmd.t_end.unwrap_or_else(|| db.end_time());
+    Ok(db.query_wave_window(&cmd.signals, cmd.t_start, t_end, &cmd.options))
+}
+
+fn parse_diff_traces(args: &[String]) -> Result<ParsedCli, String> {
+    let mut ref_vcd: Option<PathBuf> = None;
+    let mut ref_fst: Option<PathBuf> = None;
+    let mut ref_opts = SimOptions::default();
+    let mut dut_vcd: Option<PathBuf> = None;
+    let mut dut_fst: Option<PathBuf> = None;
+    let mut dut_opts = SimOptions::default();
+    let mut mapping = TraceMapping::default();
+    let mut json_out = false;
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "USAGE: svrun diff-traces (--ref-vcd <P> | --ref-fst <P> | --ref-sv <P>) (--dut-vcd <P> | --dut-fst <P> | --dut-sv <P>) [--port <REF=DUT[:2state][:ignore_x]>] [--no-auto-match] [--t-start <N>] [--t-end <N>] [--clock <SIG>] [--cone-depth <N>] [--max-tokens <N>] [--json]"
+                );
+                return Ok(ParsedCli::ExitOk);
+            }
+            "--ref-vcd" => {
+                idx += 1;
+                ref_vcd = Some(PathBuf::from(
+                    args.get(idx)
+                        .ok_or_else(|| "--ref-vcd requires a path".to_string())?,
+                ));
+            }
+            "--ref-fst" => {
+                idx += 1;
+                ref_fst = Some(PathBuf::from(
+                    args.get(idx)
+                        .ok_or_else(|| "--ref-fst requires a path".to_string())?,
+                ));
+            }
+            "--ref-sv" => {
+                idx += 1;
+                ref_opts.frontend.files.push(PathBuf::from(
+                    args.get(idx)
+                        .ok_or_else(|| "--ref-sv requires a path".to_string())?,
+                ));
+            }
+            "--ref-top" => {
+                idx += 1;
+                ref_opts.frontend.tops.push(
+                    args.get(idx)
+                        .ok_or_else(|| "--ref-top requires a module".to_string())?
+                        .clone(),
+                );
+            }
+            "--dut-vcd" => {
+                idx += 1;
+                dut_vcd = Some(PathBuf::from(
+                    args.get(idx)
+                        .ok_or_else(|| "--dut-vcd requires a path".to_string())?,
+                ));
+            }
+            "--dut-fst" => {
+                idx += 1;
+                dut_fst = Some(PathBuf::from(
+                    args.get(idx)
+                        .ok_or_else(|| "--dut-fst requires a path".to_string())?,
+                ));
+            }
+            "--dut-sv" => {
+                idx += 1;
+                dut_opts.frontend.files.push(PathBuf::from(
+                    args.get(idx)
+                        .ok_or_else(|| "--dut-sv requires a path".to_string())?,
+                ));
+            }
+            "--dut-top" => {
+                idx += 1;
+                dut_opts.frontend.tops.push(
+                    args.get(idx)
+                        .ok_or_else(|| "--dut-top requires a module".to_string())?
+                        .clone(),
+                );
+            }
+            "--max-time" => {
+                idx += 1;
+                let v = args
+                    .get(idx)
+                    .ok_or_else(|| "--max-time requires a number".to_string())?;
+                let mt = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --max-time '{v}'"))?;
+                ref_opts.max_time = mt;
+                dut_opts.max_time = mt;
+            }
+            "--port" => {
+                idx += 1;
+                let raw = args
+                    .get(idx)
+                    .ok_or_else(|| "--port requires REF=DUT[:2state][:ignore_x]".to_string())?;
+                mapping.ports.push(parse_port_mapping_flag(raw)?);
+            }
+            "--no-auto-match" => mapping.auto_match_by_name = false,
+            "--t-start" => {
+                idx += 1;
+                let v = args
+                    .get(idx)
+                    .ok_or_else(|| "--t-start requires a timestamp".to_string())?;
+                mapping.t_start = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --t-start '{v}'"))?;
+            }
+            "--t-end" => {
+                idx += 1;
+                let v = args
+                    .get(idx)
+                    .ok_or_else(|| "--t-end requires a timestamp".to_string())?;
+                mapping.t_end = Some(
+                    v.parse::<u64>()
+                        .map_err(|_| format!("invalid --t-end '{v}'"))?,
+                );
+            }
+            "--clock" => {
+                idx += 1;
+                mapping.clock_signal = Some(
+                    args.get(idx)
+                        .ok_or_else(|| "--clock requires a signal path".to_string())?
+                        .clone(),
+                );
+            }
+            "--cone-depth" => {
+                idx += 1;
+                let v = args
+                    .get(idx)
+                    .ok_or_else(|| "--cone-depth requires an integer".to_string())?;
+                mapping.cone_depth = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --cone-depth '{v}'"))?;
+            }
+            "--max-tokens" => {
+                idx += 1;
+                let v = args
+                    .get(idx)
+                    .ok_or_else(|| "--max-tokens requires an integer".to_string())?;
+                mapping.max_tokens = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-tokens '{v}'"))?;
+            }
+            "--json" => json_out = true,
+            other => {
+                return Err(format!(
+                    "unknown argument '{other}' for `svrun diff-traces`"
+                ));
+            }
+        }
+        idx += 1;
+    }
+
+    let ref_source = pick_wave_or_sv(ref_vcd, ref_fst, ref_opts, "reference (--ref-*)")?;
+    let dut_source = pick_wave_or_sv(dut_vcd, dut_fst, dut_opts, "DUT (--dut-*)")?;
+    Ok(ParsedCli::DiffTraces(Box::new(DiffTracesCmd {
+        ref_source,
+        dut_source,
+        mapping,
+        json_out,
+    })))
+}
+
+fn pick_wave_or_sv(
+    vcd: Option<PathBuf>,
+    fst: Option<PathBuf>,
+    mut opts: SimOptions,
+    role: &str,
+) -> Result<WaveOrSvSource, String> {
+    let has_sv = !opts.frontend.files.is_empty();
+    let count = usize::from(vcd.is_some()) + usize::from(fst.is_some()) + usize::from(has_sv);
+    if count != 1 {
+        return Err(format!("provide exactly one {role} trace input"));
+    }
+    if let Some(p) = vcd {
+        return Ok(WaveOrSvSource::Vcd(p));
+    }
+    if let Some(p) = fst {
+        return Ok(WaveOrSvSource::Fst(p));
+    }
+    opts.record_trace_index = true;
+    opts.record_attribution = true;
+    Ok(WaveOrSvSource::Sv(Box::new(opts)))
+}
+
+fn parse_port_mapping_flag(raw: &str) -> Result<PortMapping, String> {
+    let mut parts = raw.split(':');
+    let pair = parts
+        .next()
+        .ok_or_else(|| format!("invalid --port '{raw}': expected REF=DUT"))?;
+    let (ref_sig, dut_sig) = pair
+        .split_once('=')
+        .ok_or_else(|| format!("invalid --port '{raw}': expected REF=DUT"))?;
+    let ref_trimmed = ref_sig.trim();
+    let dut_trimmed = dut_sig.trim();
+    if ref_trimmed.is_empty() || dut_trimmed.is_empty() {
+        return Err(format!(
+            "invalid --port '{raw}': both REF and DUT signal names must be non-empty"
+        ));
+    }
+    let mut is_two_state_ref = false;
+    let mut ignore_x_on_ref = false;
+    for flag in parts {
+        match flag {
+            "2state" => is_two_state_ref = true,
+            "ignore_x" => ignore_x_on_ref = true,
+            other => {
+                return Err(format!(
+                    "unknown --port modifier '{other}' (expected 2state or ignore_x)"
+                ))
+            }
+        }
+    }
+    Ok(PortMapping {
+        ref_signal: ref_trimmed.to_string(),
+        dut_signal: dut_trimmed.to_string(),
+        is_two_state_ref,
+        ignore_x_on_ref,
+    })
+}
+
+fn exec_diff_traces(cmd: DiffTracesCmd) -> SimResult<EvidencePacket> {
+    let ref_db = load_wave_source(cmd.ref_source)?;
+    let dut_db = load_wave_source(cmd.dut_source)?;
+    Ok(diff_traces(&ref_db, &dut_db, &cmd.mapping))
+}
+
+fn find_svrun_ai_bin() -> PathBuf {
+    if let Some(val) = std::env::var_os("SVRUN_AI_BIN") {
+        if !val.is_empty() {
+            return PathBuf::from(val);
+        }
+    }
+    let bin_name = if cfg!(windows) {
+        "svrun-ai.exe"
+    } else {
+        "svrun-ai"
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(bin_name);
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+    }
+    PathBuf::from(bin_name)
+}
+
+fn exec_diagnose(sub_args: &[String], wants_json: bool) -> ExitCode {
+    let bin = find_svrun_ai_bin();
+    match Command::new(&bin).arg("diagnose").args(sub_args).status() {
+        Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            let sim_err = SimError::InvalidOption(
+                "`svrun diagnose` requires the `svrun-ai` companion binary (checked `SVRUN_AI_BIN`, sibling binary, and `PATH`). Build it with `cargo build -p svrun-ai` or place it on `PATH`.".to_string(),
+            );
+            if wants_json {
+                println!("{}", format_error_json(&sim_err));
+            } else {
+                eprintln!("svrun: {sim_err}");
+            }
+            ExitCode::from(exit_code::USAGE)
+        }
+        Err(err) => {
+            let sim_err = SimError::Io(err);
+            if wants_json {
+                println!("{}", format_error_json(&sim_err));
+            } else {
+                eprintln!("svrun: {sim_err}");
+            }
+            ExitCode::from(sim_err.cli_exit_code())
+        }
     }
 }

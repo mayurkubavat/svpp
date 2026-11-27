@@ -37,6 +37,102 @@ pub struct PartitionId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LocalSlot(pub u32);
 
+/// Dense identifier for an elaborated statement or expression branch in [`SimDesign::stmt_table`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StmtId(pub u32);
+
+/// Compact source location span in an elaborated SystemVerilog design.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SourceLoc {
+    /// 1-based file index into [`SimDesign::files`] (`0` means unknown/synthetic).
+    pub file: u32,
+    /// 1-based line number (`0` when unknown).
+    pub line: u32,
+    /// 1-based byte column (`0` when unknown or macro-expanded).
+    pub column: u32,
+    /// Outermost macro expansion site `(file, line)` when originating from a macro.
+    pub expansion: Option<(u32, u32)>,
+}
+
+impl SourceLoc {
+    /// Sentinel unknown/synthetic source location (`file == 0`).
+    pub const UNKNOWN: Self = Self {
+        file: 0,
+        line: 0,
+        column: 0,
+        expansion: None,
+    };
+
+    /// Returns `true` if this location has no associated source file (`file == 0`).
+    #[must_use]
+    pub const fn is_unknown(self) -> bool {
+        self.file == 0
+    }
+
+    /// Formats this location against a [`SimDesign::files`] table as `<path>:<line>:<col>`.
+    #[must_use]
+    pub fn display_with(self, files: &[String]) -> String {
+        if self.is_unknown() {
+            return "<unknown>".to_string();
+        }
+        let path = files
+            .get(self.file as usize)
+            .filter(|s| !s.is_empty())
+            .map_or("<unknown>", String::as_str);
+        if self.column > 0 {
+            format!("{path}:{}:{}", self.line, self.column)
+        } else if self.line > 0 {
+            format!("{path}:{}", self.line)
+        } else {
+            path.to_string()
+        }
+    }
+}
+
+/// Kind of conditional control-flow branch captured during simulation attribution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BranchKind {
+    /// Procedural `if (...)` / `else` branch.
+    If,
+    /// Procedural `case` / `casez` / `casex` arm (or `default`).
+    Case,
+    /// Expression-level ternary `cond ? a : b` mux.
+    Ternary,
+}
+
+impl BranchKind {
+    /// Encodes `self` into the compact `u8` tag stored inside staging write logs.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::If => 0,
+            Self::Case => 1,
+            Self::Ternary => 2,
+        }
+    }
+
+    /// Decodes a compact `u8` tag stored inside staging write logs.
+    #[must_use]
+    pub const fn from_u8(code: u8) -> Self {
+        match code {
+            0 => Self::If,
+            1 => Self::Case,
+            _ => Self::Ternary,
+        }
+    }
+}
+
+/// Source metadata for an elaborated statement or expression branch in [`SimDesign::stmt_table`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StmtMeta {
+    /// Dense statement identifier.
+    pub id: StmtId,
+    /// Source file/line/column span.
+    pub loc: SourceLoc,
+    /// Compact human-readable condition, discriminant, or statement summary.
+    pub summary: String,
+}
+
 /// One elaborated scope (module or interface instance) in the simulation hierarchy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScopeInfo {
@@ -320,6 +416,8 @@ pub enum SimExpr {
         then_val: Box<SimExpr>,
         /// False branch.
         else_val: Box<SimExpr>,
+        /// Optional branch metadata ID in [`SimDesign::stmt_table`].
+        meta: Option<StmtId>,
     },
     /// Bit concatenation `{parts[0], parts[1], ...}` (MSB first).
     Concat(Vec<SimExpr>),
@@ -430,6 +528,7 @@ impl SimExpr {
                 cond,
                 then_val,
                 else_val,
+                ..
             } => {
                 cond.collect_reads(out);
                 then_val.collect_reads(out);
@@ -481,6 +580,7 @@ impl SimExpr {
                 cond,
                 then_val,
                 else_val,
+                ..
             } => {
                 cond.collect_array_reads(out);
                 then_val.collect_array_reads(out);
@@ -506,6 +606,157 @@ impl SimExpr {
                         t.collect_array_reads(out);
                     }
                 }
+            }
+        }
+    }
+
+    /// Formats `self` into a compact, single-line SystemVerilog-like expression string.
+    #[must_use]
+    pub fn display_compact(&self, design: Option<&SimDesign>) -> String {
+        const MAX_LEN: usize = 96;
+        let mut out = self.format_compact_inner(design);
+        if out.chars().count() > MAX_LEN {
+            out = out.chars().take(MAX_LEN - 3).collect();
+            out.push_str("...");
+        }
+        out
+    }
+
+    fn format_compact_inner(&self, design: Option<&SimDesign>) -> String {
+        match self {
+            Self::Const(v) => v.format_compact(),
+            Self::Signal(id) => design
+                .and_then(|d| d.signal(*id))
+                .map_or_else(|| format!("sig#{}", id.0), |s| s.name.clone()),
+            Self::Local(slot) => format!("local#{}", slot.0),
+            Self::SysTime => "$time".to_string(),
+            Self::Unary { op, arg } => {
+                let op_str = match op {
+                    SimUnaryOp::Plus => "+",
+                    SimUnaryOp::Neg => "-",
+                    SimUnaryOp::BitNot => "~",
+                    SimUnaryOp::LogNot => "!",
+                    SimUnaryOp::RedAnd => "&",
+                    SimUnaryOp::RedNand => "~&",
+                    SimUnaryOp::RedOr => "|",
+                    SimUnaryOp::RedNor => "~|",
+                    SimUnaryOp::RedXor => "^",
+                    SimUnaryOp::RedXnor => "~^",
+                };
+                let inner = arg.format_compact_inner(design);
+                match arg.as_ref() {
+                    Self::Binary { .. } | Self::Cond { .. } => format!("{op_str}({inner})"),
+                    _ => format!("{op_str}{inner}"),
+                }
+            }
+            Self::Binary { op, lhs, rhs } => {
+                let op_str = match op {
+                    SimBinaryOp::Add => "+",
+                    SimBinaryOp::Sub => "-",
+                    SimBinaryOp::Mul => "*",
+                    SimBinaryOp::Div => "/",
+                    SimBinaryOp::Mod => "%",
+                    SimBinaryOp::BitAnd => "&",
+                    SimBinaryOp::BitOr => "|",
+                    SimBinaryOp::BitXor => "^",
+                    SimBinaryOp::BitXnor => "~^",
+                    SimBinaryOp::LogAnd => "&&",
+                    SimBinaryOp::LogOr => "||",
+                    SimBinaryOp::Shl => "<<",
+                    SimBinaryOp::LShr => ">>",
+                    SimBinaryOp::AShr => ">>>",
+                    SimBinaryOp::Eq => "==",
+                    SimBinaryOp::Neq => "!=",
+                    SimBinaryOp::CaseEq => "===",
+                    SimBinaryOp::CaseNeq => "!==",
+                    SimBinaryOp::WildEq => "==?",
+                    SimBinaryOp::WildNeq => "!=?",
+                    SimBinaryOp::Lt => "<",
+                    SimBinaryOp::Le => "<=",
+                    SimBinaryOp::Gt => ">",
+                    SimBinaryOp::Ge => ">=",
+                };
+                format!(
+                    "{} {op_str} {}",
+                    lhs.format_compact_inner(design),
+                    rhs.format_compact_inner(design)
+                )
+            }
+            Self::Cond {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => format!(
+                "{} ? {} : {}",
+                cond.format_compact_inner(design),
+                then_val.format_compact_inner(design),
+                else_val.format_compact_inner(design)
+            ),
+            Self::Concat(parts) => {
+                let items: Vec<String> = parts
+                    .iter()
+                    .map(|p| p.format_compact_inner(design))
+                    .collect();
+                format!("{{{}}}", items.join(", "))
+            }
+            Self::Replicate { count, expr } => {
+                format!("{{{count}{{{}}}}}", expr.format_compact_inner(design))
+            }
+            Self::Slice { base, lo, width } => {
+                if *width == 1 {
+                    format!("{}[{lo}]", base.format_compact_inner(design))
+                } else {
+                    format!("{}[{lo}+:{width}]", base.format_compact_inner(design))
+                }
+            }
+            Self::DynSelect { base, index, .. } => {
+                format!(
+                    "{}[{}]",
+                    base.format_compact_inner(design),
+                    index.format_compact_inner(design)
+                )
+            }
+            Self::Resize { arg, .. }
+            | Self::CastSign { arg, .. }
+            | Self::CastFourState { arg, .. } => arg.format_compact_inner(design),
+            Self::TriBuf {
+                invert_data,
+                active_low,
+                data,
+                enable,
+            } => {
+                let gate = match (*invert_data, *active_low) {
+                    (false, false) => "bufif1",
+                    (false, true) => "bufif0",
+                    (true, false) => "notif1",
+                    (true, true) => "notif0",
+                };
+                format!(
+                    "{gate}({}, {})",
+                    data.format_compact_inner(design),
+                    enable.format_compact_inner(design)
+                )
+            }
+            Self::Call { sub, args } => {
+                let name = design
+                    .and_then(|d| d.subroutine(*sub))
+                    .map_or_else(|| format!("sub#{}", sub.0), |s| s.name.clone());
+                let arg_strs: Vec<String> = args
+                    .iter()
+                    .filter_map(|a| a.expr.as_ref().map(|e| e.format_compact_inner(design)))
+                    .collect();
+                format!("{name}({})", arg_strs.join(", "))
+            }
+            Self::ArrayRead { array, indices } => {
+                let name = design
+                    .and_then(|d| d.array(*array))
+                    .map_or_else(|| format!("arr#{}", array.0), |a| a.name.clone());
+                let idx_strs: Vec<String> = indices
+                    .iter()
+                    .map(|i| format!("[{}]", i.format_compact_inner(design)))
+                    .collect();
+                format!("{name}{}", idx_strs.join(""))
             }
         }
     }
@@ -800,9 +1051,26 @@ pub enum Stmt {
         /// Optional finishing address expression.
         finish: Option<SimExpr>,
     },
+    /// Source attribution wrapper associating an inner statement with [`SimDesign::stmt_table`].
+    Meta {
+        /// Dense index into [`SimDesign::stmt_table`].
+        id: StmtId,
+        /// Wrapped statement.
+        inner: Box<Stmt>,
+    },
 }
 
 impl Stmt {
+    /// Peels any [`Stmt::Meta`] wrappers to inspect the underlying statement node.
+    #[must_use]
+    pub fn unwrap_meta(&self) -> &Self {
+        let mut cur = self;
+        while let Self::Meta { inner, .. } = cur {
+            cur = inner;
+        }
+        cur
+    }
+
     /// Collects all statically referenced read and write [`SignalId`]s inside `self`.
     pub fn collect_io(&self, reads: &mut Vec<SignalId>, writes: &mut Vec<SignalId>) {
         match self {
@@ -916,6 +1184,7 @@ impl Stmt {
                     f.collect_reads(reads);
                 }
             }
+            Self::Meta { inner, .. } => inner.collect_io(reads, writes),
         }
     }
 
@@ -1039,6 +1308,7 @@ impl Stmt {
                     f.collect_array_reads(array_reads);
                 }
             }
+            Self::Meta { inner, .. } => inner.collect_array_io(array_reads, array_writes),
         }
     }
 
@@ -1081,6 +1351,7 @@ impl Stmt {
                     || step.as_deref().is_some_and(Self::has_behavioral_effects)
                     || body.has_behavioral_effects()
             }
+            Self::Meta { inner, .. } => inner.has_behavioral_effects(),
         }
     }
 }
@@ -1162,9 +1433,110 @@ pub struct SimDesign {
     /// Optional per-bit [`NetKind`] overrides for heterogeneous nets (e.g. partial-slice
     /// `pullup`/`pulldown` or mixed `alias` slices); absent entries use [`SignalDecl::net_kind`].
     pub per_bit_net_kind: BTreeMap<SignalId, Vec<NetKind>>,
+    /// Deduplicated 1-based source file path table (`files[0] == ""`).
+    pub files: Vec<String>,
+    /// Elaborated statement and ternary expression source metadata indexed by [`StmtId`].
+    pub stmt_table: Vec<StmtMeta>,
+    /// Source locations and pattern strings for `case` arms indexed by the `case` statement's [`StmtId`].
+    pub case_arms: BTreeMap<StmtId, Vec<(SourceLoc, String)>>,
+    /// Source locations of `default:` keywords for `case` statements indexed by [`StmtId`].
+    pub case_default_locs: BTreeMap<StmtId, SourceLoc>,
+    /// Source locations for each scope indexed by [`ScopeId`].
+    pub scope_locs: Vec<SourceLoc>,
+    /// Source locations for each signal indexed by [`SignalId`].
+    pub signal_locs: Vec<SourceLoc>,
+    /// Source locations for each unpacked array indexed by [`ArrayId`].
+    pub array_locs: Vec<SourceLoc>,
+    /// Source locations for each subroutine indexed by [`SubroutineId`].
+    pub subroutine_locs: Vec<SourceLoc>,
+    /// Source locations for each process indexed by [`ProcessId`].
+    pub process_locs: Vec<SourceLoc>,
 }
 
 impl SimDesign {
+    /// Looks up a source file path by 1-based file index (`0` returns `None`).
+    #[must_use]
+    pub fn file_path(&self, file_id: u32) -> Option<&str> {
+        if file_id == 0 {
+            return None;
+        }
+        self.files
+            .get(file_id as usize)
+            .filter(|s| !s.is_empty())
+            .map(String::as_str)
+    }
+
+    /// Formats a [`SourceLoc`] against [`Self::files`].
+    #[must_use]
+    pub fn format_loc(&self, loc: SourceLoc) -> String {
+        loc.display_with(&self.files)
+    }
+
+    /// Returns elaborated metadata for `id`.
+    #[must_use]
+    pub fn stmt_meta(&self, id: StmtId) -> Option<&StmtMeta> {
+        self.stmt_table.get(id.0 as usize)
+    }
+
+    /// Returns `(loc, pattern_summary)` for arm `arm_idx` of `case` statement `id`.
+    #[must_use]
+    pub fn case_arm_meta(&self, id: StmtId, arm_idx: usize) -> Option<(SourceLoc, &str)> {
+        self.case_arms
+            .get(&id)
+            .and_then(|arms| arms.get(arm_idx))
+            .map(|(loc, text)| (*loc, text.as_str()))
+    }
+
+    /// Returns the [`SourceLoc`] of the `default:` keyword for `case` statement `id`, if present.
+    #[must_use]
+    pub fn case_default_loc(&self, id: StmtId) -> Option<SourceLoc> {
+        self.case_default_locs.get(&id).copied()
+    }
+
+    /// Returns the declaration [`SourceLoc`] for scope `id` (or [`SourceLoc::UNKNOWN`]).
+    #[must_use]
+    pub fn scope_loc(&self, id: ScopeId) -> SourceLoc {
+        self.scope_locs
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or(SourceLoc::UNKNOWN)
+    }
+
+    /// Returns the declaration [`SourceLoc`] for signal `id` (or [`SourceLoc::UNKNOWN`]).
+    #[must_use]
+    pub fn signal_loc(&self, id: SignalId) -> SourceLoc {
+        self.signal_locs
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or(SourceLoc::UNKNOWN)
+    }
+
+    /// Returns the declaration [`SourceLoc`] for array `id` (or [`SourceLoc::UNKNOWN`]).
+    #[must_use]
+    pub fn array_loc(&self, id: ArrayId) -> SourceLoc {
+        self.array_locs
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or(SourceLoc::UNKNOWN)
+    }
+
+    /// Returns the declaration [`SourceLoc`] for subroutine `id` (or [`SourceLoc::UNKNOWN`]).
+    #[must_use]
+    pub fn subroutine_loc(&self, id: SubroutineId) -> SourceLoc {
+        self.subroutine_locs
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or(SourceLoc::UNKNOWN)
+    }
+
+    /// Returns the declaration [`SourceLoc`] for process `id` (or [`SourceLoc::UNKNOWN`]).
+    #[must_use]
+    pub fn process_loc(&self, id: ProcessId) -> SourceLoc {
+        self.process_locs
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or(SourceLoc::UNKNOWN)
+    }
     /// Looks up a signal by its full hierarchical path (`"top.count"`).
     #[must_use]
     pub fn signal_by_path(&self, path: &str) -> Option<SignalId> {
@@ -1424,6 +1796,9 @@ impl SimDesign {
                     self.collect_io_expr_rec(f, reads, writes, array_reads, array_writes, visited);
                 }
             }
+            Stmt::Meta { inner, .. } => {
+                self.collect_io_stmt_rec(inner, reads, writes, array_reads, array_writes, visited);
+            }
         }
     }
 
@@ -1531,6 +1906,7 @@ impl SimDesign {
                 cond,
                 then_val,
                 else_val,
+                ..
             } => {
                 self.collect_io_expr_rec(cond, reads, writes, array_reads, array_writes, visited);
                 self.collect_io_expr_rec(
@@ -1653,6 +2029,7 @@ impl SimDesign {
                     || self.stmt_has_effects_rec(body, visited)
             }
             Stmt::Call { sub, args } => self.call_has_effects_rec(*sub, args, visited),
+            Stmt::Meta { inner, .. } => self.stmt_has_effects_rec(inner, visited),
         }
     }
 
@@ -1728,6 +2105,7 @@ impl SimDesign {
                 cond,
                 then_val,
                 else_val,
+                ..
             } => {
                 self.expr_has_effects_rec(cond, visited)
                     || self.expr_has_effects_rec(then_val, visited)
@@ -1902,5 +2280,60 @@ mod tests {
             nonblocking: false,
         };
         assert!(design2.stmt_has_behavioral_effects(&call_static));
+    }
+
+    #[test]
+    fn source_loc_stmt_meta_and_display_compact() {
+        assert!(SourceLoc::UNKNOWN.is_unknown());
+        assert_eq!(SourceLoc::UNKNOWN.display_with(&[]), "<unknown>");
+        let loc = SourceLoc {
+            file: 1,
+            line: 12,
+            column: 5,
+            expansion: Some((1, 4)),
+        };
+        let files = vec![String::new(), "rtl/alu.sv".to_string()];
+        assert_eq!(loc.display_with(&files), "rtl/alu.sv:12:5");
+
+        let meta = StmtMeta {
+            id: StmtId(0),
+            loc,
+            summary: "en ? a : b".to_string(),
+        };
+        let mut design = SimDesign {
+            files,
+            stmt_table: vec![meta],
+            scope_locs: vec![loc],
+            signal_locs: vec![loc],
+            ..SimDesign::default()
+        };
+        design
+            .case_arms
+            .insert(StmtId(0), vec![(loc, "2'b01".to_string())]);
+        design.case_default_locs.insert(StmtId(0), loc);
+        assert_eq!(design.file_path(0), None);
+        assert_eq!(design.file_path(1), Some("rtl/alu.sv"));
+        assert_eq!(design.format_loc(loc), "rtl/alu.sv:12:5");
+        assert_eq!(design.scope_loc(ScopeId(0)), loc);
+        assert_eq!(design.scope_loc(ScopeId(99)), SourceLoc::UNKNOWN);
+        assert_eq!(design.signal_loc(SignalId(0)), loc);
+        assert_eq!(design.case_arm_meta(StmtId(0), 0), Some((loc, "2'b01")));
+        assert_eq!(design.case_default_loc(StmtId(0)), Some(loc));
+
+        let wrapped = Stmt::Meta {
+            id: StmtId(0),
+            inner: Box::new(Stmt::Finish),
+        };
+        assert_eq!(wrapped.unwrap_meta(), &Stmt::Finish);
+        assert!(wrapped.has_behavioral_effects());
+        assert!(design.stmt_has_behavioral_effects(&wrapped));
+
+        let cond_expr = SimExpr::Cond {
+            cond: Box::new(SimExpr::Signal(SignalId(0))),
+            then_val: Box::new(SimExpr::Const(Logic4::from_u64(4, false, 1))),
+            else_val: Box::new(SimExpr::Const(Logic4::from_u64(4, false, 0))),
+            meta: Some(StmtId(0)),
+        };
+        assert_eq!(cond_expr.display_compact(None), "sig#0 ? 4'b0001 : 4'b0000");
     }
 }

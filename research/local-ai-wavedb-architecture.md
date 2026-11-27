@@ -2,7 +2,7 @@
 date: 2026-11-27
 milestone: v0.3.0
 tags: [svrun, architecture, wavedb, local-ai, ollama, gemma, qwen, m5-max, evidence-packets]
-status: planned
+status: implemented
 ---
 
 # Deterministic Evidence Packets (`svrun-wavedb`) & Optional Local-AI Layer (`apps/svrun-ai`)
