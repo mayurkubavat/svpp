@@ -122,6 +122,41 @@ struct ProcRuntime {
     done: bool,
 }
 
+/// Extension hook invoked at IEEE 1800-2023 §4.4 scheduling boundaries.
+///
+/// Powers zero-overhead runtime watchpoints (`stop_on_x`, signal watch) today and
+/// deterministic IEEE 1666 SystemC phase interleaving (`Evaluate` ↔ `Active`,
+/// `Update` ↔ `NBA`, `Delta-Notify` ↔ delta loop) in `svrun-sc`.
+pub trait PhaseHook {
+    /// Called whenever a signal's effective value changes; return `true` to request an interactive stop.
+    fn on_signal_change(&mut self, _time: u64, _signal: SignalId, _value: &Logic4) -> bool {
+        false
+    }
+
+    /// Called at the end of each delta cycle before advancing to the next delta or region.
+    fn on_delta_end(&mut self, _time: u64, _delta: u64) {}
+
+    /// Called in the Postponed region after all deltas at `time` have converged.
+    fn on_postponed(&mut self, _time: u64) {}
+}
+
+/// Complete, restorable snapshot of [`Kernel`] runtime state for zero-side-effect `what_if` probing.
+#[derive(Clone, Debug)]
+pub struct KernelSnapshot {
+    state: StateBuffer,
+    procs: Vec<ProcRuntime>,
+    waiters: Vec<Vec<(ProcessId, EdgeKind)>>,
+    wheel: BTreeMap<u64, TimeSlot>,
+    current_time: u64,
+    delta_count: u64,
+    initialized: bool,
+    finished: bool,
+    stopped: bool,
+    stdout: String,
+    dumpfile_override: Option<String>,
+    under_ai: bool,
+}
+
 /// Core IEEE 1800 event-driven simulation engine.
 pub struct Kernel {
     design: SimDesign,
@@ -142,6 +177,8 @@ pub struct Kernel {
     stdout: String,
     dumpfile_override: Option<String>,
     trace_enabled: bool,
+    under_ai: bool,
+    phase_hook: Option<Box<dyn PhaseHook>>,
 }
 
 impl Kernel {
@@ -221,6 +258,8 @@ impl Kernel {
             stdout: String::new(),
             dumpfile_override: None,
             trace_enabled,
+            under_ai: false,
+            phase_hook: None,
         }
     }
 
@@ -278,13 +317,106 @@ impl Kernel {
         self.state.read(signal.0 as usize)
     }
 
-    /// Forces `signal` to `value` immediately and wakes dependent processes at `current_time`.
+    /// Installs an optional [`PhaseHook`] (for watchpoints or future IEEE 1666 interleaving).
+    pub fn set_phase_hook(&mut self, hook: Option<Box<dyn PhaseHook>>) {
+        self.phase_hook = hook;
+    }
+
+    /// Returns `true` if any AI/interactive force or deposit has touched this session (D17 taint flag).
+    #[must_use]
+    pub const fn under_ai(&self) -> bool {
+        self.under_ai
+    }
+
+    /// Captures a complete, bit-exact [`KernelSnapshot`] for zero-side-effect rollback.
+    #[must_use]
+    pub fn snapshot(&self) -> KernelSnapshot {
+        KernelSnapshot {
+            state: self.state.clone(),
+            procs: self.procs.clone(),
+            waiters: self.waiters.clone(),
+            wheel: self.wheel.clone(),
+            current_time: self.current_time,
+            delta_count: self.delta_count,
+            initialized: self.initialized,
+            finished: self.finished,
+            stopped: self.stopped,
+            stdout: self.stdout.clone(),
+            dumpfile_override: self.dumpfile_override.clone(),
+            under_ai: self.under_ai,
+        }
+    }
+
+    /// Restores the kernel to a previously captured [`KernelSnapshot`].
+    pub fn restore(&mut self, snap: &KernelSnapshot) {
+        self.state.clone_from(&snap.state);
+        self.procs.clone_from(&snap.procs);
+        self.waiters.clone_from(&snap.waiters);
+        self.wheel.clone_from(&snap.wheel);
+        self.current_time = snap.current_time;
+        self.delta_count = snap.delta_count;
+        self.initialized = snap.initialized;
+        self.finished = snap.finished;
+        self.stopped = snap.stopped;
+        self.stdout.clone_from(&snap.stdout);
+        self.dumpfile_override.clone_from(&snap.dumpfile_override);
+        self.under_ai = snap.under_ai;
+    }
+
+    /// Forces `signal` to `value` (overriding drivers until [`Self::release_signal`]) and wakes fanout.
     pub fn force_signal(
         &mut self,
         signal: SignalId,
         value: &Logic4,
         sink: &mut dyn TraceSink,
     ) -> SimResult<()> {
+        self.under_ai = true;
+        let prev = self
+            .state
+            .read(signal.0 as usize)
+            .ok_or_else(|| SimError::Runtime(format!("invalid signal id {}", signal.0)))?;
+        let changed = self
+            .state
+            .force(signal.0 as usize, value)
+            .ok_or_else(|| SimError::Runtime(format!("invalid signal id {}", signal.0)))?;
+        if changed {
+            let next = self
+                .state
+                .read(signal.0 as usize)
+                .ok_or_else(|| SimError::Runtime(format!("invalid signal id {}", signal.0)))?;
+            self.notify_signal_change(signal, &prev, &next, sink)?;
+        }
+        Ok(())
+    }
+
+    /// Releases an active `force` on `signal`, restoring its underlying driven value and waking fanout.
+    pub fn release_signal(&mut self, signal: SignalId, sink: &mut dyn TraceSink) -> SimResult<()> {
+        let prev = self
+            .state
+            .read(signal.0 as usize)
+            .ok_or_else(|| SimError::Runtime(format!("invalid signal id {}", signal.0)))?;
+        let changed = self
+            .state
+            .release(signal.0 as usize)
+            .ok_or_else(|| SimError::Runtime(format!("invalid signal id {}", signal.0)))?;
+        if changed {
+            let next = self
+                .state
+                .read(signal.0 as usize)
+                .ok_or_else(|| SimError::Runtime(format!("invalid signal id {}", signal.0)))?;
+            self.notify_signal_change(signal, &prev, &next, sink)?;
+        }
+        Ok(())
+    }
+
+    /// Deposits `value` onto `signal` (overridable by future driver writes) and wakes fanout.
+    pub fn deposit_signal(
+        &mut self,
+        signal: SignalId,
+        value: &Logic4,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<()> {
+        self.under_ai = true;
         self.commit_signal_write(signal, value, sink)
     }
 
@@ -373,6 +505,11 @@ impl Kernel {
                 )));
             }
             let progressed = self.step_delta_inner(sink)?;
+            if progressed {
+                if let Some(hook) = &mut self.phase_hook {
+                    hook.on_delta_end(self.current_time, self.delta_count);
+                }
+            }
             if self.finished {
                 return Ok(StopReason::Finished);
             }
@@ -394,6 +531,9 @@ impl Kernel {
             let line = format_display(&st.args, &self.state, &st.locals, self.current_time)?;
             self.stdout.push_str(&line);
             self.stdout.push('\n');
+        }
+        if let Some(hook) = &mut self.phase_hook {
+            hook.on_postponed(self.current_time);
         }
 
         // Clean up empty time slot.
@@ -1030,10 +1170,25 @@ impl Kernel {
             .state
             .read(sig.0 as usize)
             .ok_or_else(|| SimError::Runtime(format!("invalid signal id {}", sig.0)))?;
+        self.notify_signal_change(sig, &prev, &next, sink)
+    }
 
+    fn notify_signal_change(
+        &mut self,
+        sig: SignalId,
+        prev: &Logic4,
+        next: &Logic4,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<()> {
         if self.trace_enabled {
             sink.on_time(self.current_time)?;
-            sink.on_change(sig, &next)?;
+            sink.on_change(sig, next)?;
+        }
+
+        if let Some(hook) = &mut self.phase_hook {
+            if hook.on_signal_change(self.current_time, sig, next) {
+                self.stopped = true;
+            }
         }
 
         // Wake static dataflow fanout processes.
@@ -1150,7 +1305,7 @@ fn format_display(
                             continue;
                         }
                     };
-                    let formatted = match spec.to_ascii_lowercase() {
+                    let mut formatted = match spec.to_ascii_lowercase() {
                         'b' => val.format_bin(),
                         'h' | 'x' => val.format_hex(),
                         't' => val
@@ -1158,7 +1313,15 @@ fn format_display(
                             .map_or_else(|| val.format_dec(), |t| t.to_string()),
                         _ => val.format_dec(),
                     };
-                    if let Ok(pad) = min_width.parse::<usize>() {
+                    // IEEE 1800-2023 §21.2.1.3: `%0h`/`%0b` prints minimum width (no leading zeros).
+                    if min_width == "0" && matches!(spec.to_ascii_lowercase(), 'b' | 'h' | 'x') {
+                        let trimmed = formatted.trim_start_matches('0');
+                        formatted = if trimmed.is_empty() {
+                            "0".to_string()
+                        } else {
+                            trimmed.to_string()
+                        };
+                    } else if let Ok(pad) = min_width.parse::<usize>() {
                         if pad > formatted.len() {
                             let fill = if min_width.starts_with('0') { '0' } else { ' ' };
                             for _ in 0..(pad - formatted.len()) {

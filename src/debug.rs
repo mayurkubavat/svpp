@@ -1,10 +1,10 @@
 //! Interactive debug & introspection seam for GUI (`apps/svrun-studio`) and MCP agents.
 //!
-//! Exposes stepping (`step_delta`, `step_time`, `run_until`), live signal reads and forces,
-//! hierarchical scope browsing, and static driver/load fanin queries without coupling the
-//! core kernel to any GUI framework or transport layer.
+//! Exposes stepping (`step_delta`, `step_time`, `run_until`), live signal reads,
+//! `force`/`deposit`/`release`, hierarchical scope browsing, and static driver/load
+//! fanin queries without coupling the core kernel to any GUI framework or transport layer.
 
-use crate::error::SimResult;
+use crate::error::{closest_matches, SimError, SimResult};
 use crate::ir::{ProcessId, ScopeId, SignalId, SimDesign};
 use crate::scheduler::StopReason;
 use crate::value::Logic4;
@@ -20,9 +20,11 @@ pub struct SignalSnapshot {
     pub width: u32,
     /// Live 4-state value at the current simulation timestamp.
     pub value: Logic4,
+    /// `true` when an active `force` overrides normal drivers on this signal.
+    pub forced: bool,
 }
 
-/// Summary of the simulator's live state for interactive GUI/debugger refresh.
+/// Summary of the simulator's live state for interactive GUI/debugger/MCP refresh.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionStatus {
     /// Current simulation timestamp in ticks.
@@ -37,6 +39,10 @@ pub struct SessionStatus {
     pub process_count: usize,
     /// Number of static parallel dataflow partitions.
     pub partition_count: usize,
+    /// `true` if any AI/interactive force or deposit has touched this session (D17 taint flag).
+    pub under_ai: bool,
+    /// Number of signals currently held under an active `force`.
+    pub forced_count: usize,
 }
 
 /// Interactive debugging and introspection interface implemented by [`crate::session::Simulator`].
@@ -59,14 +65,39 @@ pub trait DebugSession {
     /// Reads the live 4-state value of `signal`.
     fn read_signal(&self, signal: SignalId) -> Option<Logic4>;
 
+    /// Resolves `path` to a [`SignalId`] or returns [`SimError::UnknownSignal`] with closest matches.
+    fn resolve_signal(&self, path: &str) -> SimResult<SignalId> {
+        if let Some(id) = self.design().signal_by_path(path) {
+            return Ok(id);
+        }
+        let hints = closest_matches(
+            path,
+            self.design().signal_by_path.keys().map(String::as_str),
+            5,
+        );
+        Err(SimError::UnknownSignal {
+            path: path.to_string(),
+            did_you_mean: hints,
+        })
+    }
+
     /// Looks up a signal by hierarchical path (`"top.count"`) and returns its live value.
     fn read_signal_by_path(&self, path: &str) -> Option<Logic4> {
         let id = self.design().signal_by_path(path)?;
         self.read_signal(id)
     }
 
-    /// Forces `signal` to `value` immediately and schedules dependent fanout.
+    /// Forces `signal` to `value` (overriding normal drivers until [`Self::release_signal`]).
     fn force_signal(&mut self, signal: SignalId, value: &Logic4) -> SimResult<()>;
+
+    /// Releases an active `force` on `signal`, restoring its underlying driven value.
+    fn release_signal(&mut self, signal: SignalId) -> SimResult<()>;
+
+    /// Deposits `value` onto `signal` (overridable by future driver writes).
+    fn deposit_signal(&mut self, signal: SignalId, value: &Logic4) -> SimResult<()>;
+
+    /// Returns `true` when `signal` currently has an active `force`.
+    fn is_forced(&self, signal: SignalId) -> bool;
 
     /// Lists all signals declared directly under `scope` with their current values.
     fn scope_signals(&self, scope: ScopeId) -> Vec<SignalSnapshot> {
@@ -83,6 +114,7 @@ pub trait DebugSession {
                     full_path: decl.full_path.clone(),
                     width: decl.width,
                     value,
+                    forced: self.is_forced(id),
                 })
             })
             .collect()

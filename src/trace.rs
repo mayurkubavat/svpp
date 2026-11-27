@@ -6,6 +6,7 @@
 //! a future `svrun-studio` app or PulseWave Studio).
 
 use std::io::Write;
+use std::sync::{Arc, Mutex};
 
 use crate::error::SimResult;
 use crate::ir::{ScopeId, SignalId, SimDesign};
@@ -109,6 +110,113 @@ impl TraceSink for MemoryTraceSink {
     fn on_finish(&mut self, end_time: u64) -> SimResult<()> {
         self.end_time = end_time;
         Ok(())
+    }
+}
+
+/// Thread-safe handle to a shared [`MemoryTraceSink`] for live queries alongside file dumping.
+#[derive(Clone, Debug, Default)]
+pub struct SharedMemorySink {
+    inner: Arc<Mutex<MemoryTraceSink>>,
+}
+
+impl SharedMemorySink {
+    /// Creates a new empty [`SharedMemorySink`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clones a snapshot of all recorded [`TraceEvent`]s so far.
+    #[must_use]
+    pub fn events_snapshot(&self) -> Vec<TraceEvent> {
+        self.inner
+            .lock()
+            .map(|guard| guard.events.clone())
+            .unwrap_or_default()
+    }
+
+    /// Number of recorded transition events.
+    #[must_use]
+    pub fn event_count(&self) -> usize {
+        self.inner.lock().map_or(0, |g| g.events.len())
+    }
+}
+
+impl TraceSink for SharedMemorySink {
+    fn on_header(&mut self, design: &SimDesign) -> SimResult<()> {
+        if let Ok(mut g) = self.inner.lock() {
+            g.on_header(design)?;
+        }
+        Ok(())
+    }
+
+    fn on_initial(&mut self, values: &[(SignalId, Logic4)]) -> SimResult<()> {
+        if let Ok(mut g) = self.inner.lock() {
+            g.on_initial(values)?;
+        }
+        Ok(())
+    }
+
+    fn on_time(&mut self, time: u64) -> SimResult<()> {
+        if let Ok(mut g) = self.inner.lock() {
+            g.on_time(time)?;
+        }
+        Ok(())
+    }
+
+    fn on_change(&mut self, signal: SignalId, value: &Logic4) -> SimResult<()> {
+        if let Ok(mut g) = self.inner.lock() {
+            g.on_change(signal, value)?;
+        }
+        Ok(())
+    }
+
+    fn on_finish(&mut self, end_time: u64) -> SimResult<()> {
+        if let Ok(mut g) = self.inner.lock() {
+            g.on_finish(end_time)?;
+        }
+        Ok(())
+    }
+}
+
+/// Fan-out [`TraceSink`] forwarding every event to two downstream sinks (e.g. VCD + live index).
+pub struct TeeSink {
+    first: Box<dyn TraceSink>,
+    second: Box<dyn TraceSink>,
+}
+
+impl TeeSink {
+    /// Combines two trace sinks so both receive identical header, change, and finish events.
+    #[must_use]
+    pub fn new(first: Box<dyn TraceSink>, second: Box<dyn TraceSink>) -> Self {
+        Self { first, second }
+    }
+}
+
+impl TraceSink for TeeSink {
+    fn on_header(&mut self, design: &SimDesign) -> SimResult<()> {
+        self.first.on_header(design)?;
+        self.second.on_header(design)
+    }
+
+    fn on_initial(&mut self, values: &[(SignalId, Logic4)]) -> SimResult<()> {
+        self.first.on_initial(values)?;
+        self.second.on_initial(values)
+    }
+
+    fn on_time(&mut self, time: u64) -> SimResult<()> {
+        self.first.on_time(time)?;
+        self.second.on_time(time)
+    }
+
+    fn on_change(&mut self, signal: SignalId, value: &Logic4) -> SimResult<()> {
+        self.first.on_change(signal, value)?;
+        self.second.on_change(signal, value)
+    }
+
+    fn on_finish(&mut self, end_time: u64) -> SimResult<()> {
+        self.first.on_finish(end_time)?;
+        self.second.on_finish(end_time)
     }
 }
 

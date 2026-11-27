@@ -1020,6 +1020,128 @@ impl Logic4 {
         full[start..].to_string()
     }
 
+    /// Parses a SystemVerilog or numeric literal (`"4'b101x"`, `"8'ha5"`, `"42"`, `"0xff"`, `"'x"`, `"'z"`).
+    #[must_use]
+    pub fn parse_sv_literal(raw: &str) -> Option<Self> {
+        let s = raw.trim().replace('_', "");
+        if s.is_empty() {
+            return None;
+        }
+        if let Some(rest) = s.strip_prefix('\'') {
+            return match rest.to_ascii_lowercase().as_str() {
+                "0" => Some(Self::zero(1, false)),
+                "1" => Some(Self::from_bool(true)),
+                "x" => Some(Self::all_x(1, false)),
+                "z" => Some(Self::all_z(1, false)),
+                _ => None,
+            };
+        }
+        if let Some((w_str, rest)) = s.split_once('\'') {
+            let width = w_str.trim().parse::<u32>().ok()?.max(1);
+            let mut chars = rest.chars().peekable();
+            let signed = if matches!(chars.peek(), Some('s' | 'S')) {
+                chars.next();
+                true
+            } else {
+                false
+            };
+            let base = chars.next()?.to_ascii_lowercase();
+            let digits: String = chars.collect();
+            if digits.is_empty() {
+                return None;
+            }
+            return match base {
+                'b' => {
+                    let mut out = Self::zero(width, signed);
+                    let mut bit_idx = 0u32;
+                    for ch in digits.chars().rev() {
+                        if bit_idx >= width {
+                            break;
+                        }
+                        let b = match ch.to_ascii_lowercase() {
+                            '0' => Bit4::Zero,
+                            '1' => Bit4::One,
+                            'x' => Bit4::X,
+                            'z' | '?' => Bit4::Z,
+                            _ => return None,
+                        };
+                        out.set_bit(bit_idx, b);
+                        bit_idx += 1;
+                    }
+                    // IEEE 1800 §5.7.1: MSB X/Z extends leftward.
+                    if let Some(msb_ch) = digits.chars().next() {
+                        let ext = match msb_ch.to_ascii_lowercase() {
+                            'x' => Some(Bit4::X),
+                            'z' | '?' => Some(Bit4::Z),
+                            _ => None,
+                        };
+                        if let Some(fill) = ext {
+                            for i in bit_idx..width {
+                                out.set_bit(i, fill);
+                            }
+                        }
+                    }
+                    Some(out)
+                }
+                'h' => {
+                    let mut out = Self::zero(width, signed);
+                    let mut bit_idx = 0u32;
+                    for ch in digits.chars().rev() {
+                        if bit_idx >= width {
+                            break;
+                        }
+                        match ch.to_ascii_lowercase() {
+                            'x' => {
+                                for k in 0..4 {
+                                    out.set_bit(bit_idx + k, Bit4::X);
+                                }
+                            }
+                            'z' | '?' => {
+                                for k in 0..4 {
+                                    out.set_bit(bit_idx + k, Bit4::Z);
+                                }
+                            }
+                            hex => {
+                                let nibble = hex.to_digit(16)?;
+                                for k in 0..4 {
+                                    let b = if (nibble >> k) & 1 != 0 {
+                                        Bit4::One
+                                    } else {
+                                        Bit4::Zero
+                                    };
+                                    out.set_bit(bit_idx + k, b);
+                                }
+                            }
+                        }
+                        bit_idx += 4;
+                    }
+                    Some(out)
+                }
+                'd' => {
+                    if digits.eq_ignore_ascii_case("x") {
+                        return Some(Self::all_x(width, signed));
+                    }
+                    if digits.eq_ignore_ascii_case("z") {
+                        return Some(Self::all_z(width, signed));
+                    }
+                    let v = digits.parse::<u128>().ok()?;
+                    Some(Self::from_u128(width, signed, v))
+                }
+                _ => None,
+            };
+        }
+        if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            let v = u128::from_str_radix(hex, 16).ok()?;
+            return Some(Self::from_u128(64, false, v));
+        }
+        if let Some(neg) = s.strip_prefix('-') {
+            let v = neg.parse::<i64>().ok()?;
+            return Some(Self::from_i64(64, true, -v));
+        }
+        let v = s.parse::<u128>().ok()?;
+        Some(Self::from_u128(64, false, v))
+    }
+
     fn from_u128(width: u32, signed: bool, value: u128) -> Self {
         let mut out = Self::zero(width, signed);
         for (i, w) in out.val.iter_mut().take(4).enumerate() {
@@ -1072,16 +1194,20 @@ pub struct SignalLayout {
     pub four_state: bool,
 }
 
-/// Flat Structure-of-Arrays (SoA) four-state signal arena.
+/// Flat Structure-of-Arrays (SoA) four-state signal arena with orthogonal `force` planes.
 ///
-/// All signal values live in two contiguous `u32` arrays (`val_words` and `xz_words`),
-/// enabling zero-pointer-chasing CPU evaluation and direct zero-copy mapping onto
-/// GPU storage buffers (e.g., Apple Silicon `MTLStorageModeShared` / `wgpu`).
-#[derive(Clone, Debug, Default)]
+/// All signal values live in contiguous `u32` arrays (`val_words`, `xz_words`, plus
+/// `force_mask`, `force_val`, `force_xz`), enabling zero-pointer-chasing CPU evaluation,
+/// direct zero-copy mapping onto GPU storage buffers (e.g., Apple Silicon
+/// `MTLStorageModeShared` / `wgpu`), and future zero-copy `svrun-sc` C++17 bindings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StateBuffer {
     layouts: Vec<SignalLayout>,
     val_words: Vec<u32>,
     xz_words: Vec<u32>,
+    force_mask: Vec<u32>,
+    force_val: Vec<u32>,
+    force_xz: Vec<u32>,
 }
 
 impl StateBuffer {
@@ -1107,6 +1233,9 @@ impl StateBuffer {
             layouts,
             val_words: vec![0; total_words],
             xz_words: vec![0; total_words],
+            force_mask: vec![0; total_words],
+            force_val: vec![0; total_words],
+            force_xz: vec![0; total_words],
         };
         for (idx, (_, _, _, init)) in specs.iter().enumerate() {
             let _ = buf.write(idx, init);
@@ -1149,39 +1278,153 @@ impl StateBuffer {
         &self.xz_words
     }
 
-    /// Reads signal `sig` into a [`Logic4`]. Returns `None` if `sig` is out of bounds.
+    /// Contiguous planar force-mask word slice (`1` where a force overrides the driven value).
+    #[inline]
+    #[must_use]
+    pub fn force_mask_words(&self) -> &[u32] {
+        &self.force_mask
+    }
+
+    /// Returns `true` when signal `sig` currently has any `X` or `Z` bit (effective value).
+    ///
+    /// Used by `TraceIndex` X-birth detection and future SV→SC 4-state boundary guards.
+    #[must_use]
+    pub fn has_unknown(&self, sig: usize) -> bool {
+        let Some(lay) = self.layouts.get(sig) else {
+            return false;
+        };
+        let end = lay.offset + lay.word_len;
+        for i in lay.offset..end {
+            let fm = self.force_mask[i];
+            let eff_xz = (self.xz_words[i] & !fm) | (self.force_xz[i] & fm);
+            if eff_xz != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` when signal `sig` currently has an active `force` override.
+    #[must_use]
+    pub fn is_forced(&self, sig: usize) -> bool {
+        let Some(lay) = self.layouts.get(sig) else {
+            return false;
+        };
+        self.force_mask[lay.offset..lay.offset + lay.word_len]
+            .iter()
+            .any(|&w| w != 0)
+    }
+
+    /// Number of signals currently under an active `force`.
+    #[must_use]
+    pub fn forced_signal_count(&self) -> usize {
+        (0..self.layouts.len())
+            .filter(|&i| self.is_forced(i))
+            .count()
+    }
+
+    /// Reads the effective (post-`force`) value of signal `sig` into a [`Logic4`].
     #[must_use]
     pub fn read(&self, sig: usize) -> Option<Logic4> {
         let lay = *self.layouts.get(sig)?;
         let end = lay.offset + lay.word_len;
-        Some(Logic4::from_planes(
-            lay.width,
-            lay.signed,
-            self.val_words[lay.offset..end].to_vec(),
-            self.xz_words[lay.offset..end].to_vec(),
-        ))
+        let mut val = Vec::with_capacity(lay.word_len);
+        let mut xz = Vec::with_capacity(lay.word_len);
+        for i in lay.offset..end {
+            let fm = self.force_mask[i];
+            val.push((self.val_words[i] & !fm) | (self.force_val[i] & fm));
+            xz.push((self.xz_words[i] & !fm) | (self.force_xz[i] & fm));
+        }
+        Some(Logic4::from_planes(lay.width, lay.signed, val, xz))
     }
 
-    /// Writes `value` (resized and 2-state coerced if needed) into signal `sig`.
+    /// Writes `value` into the underlying driven planes of signal `sig`.
     ///
-    /// Returns `Some(true)` if the stored bits changed, `Some(false)` if unchanged,
-    /// or `None` if `sig` is out of bounds.
+    /// If `sig` is currently forced, the driven planes still record `value` (so a subsequent
+    /// [`Self::release`] restores the latest driven value per IEEE 1800 §10.6.2), while the
+    /// returned change flag reflects whether the *effective* observable value changed.
     pub fn write(&mut self, sig: usize, value: &Logic4) -> Option<bool> {
         let lay = *self.layouts.get(sig)?;
+        let coerced = Self::coerce_for_layout(lay, value);
+        let end = lay.offset + lay.word_len;
+        let mut eff_changed = false;
+        for (wi, idx) in (lay.offset..end).enumerate() {
+            let fm = self.force_mask[idx];
+            let old_eff_v = (self.val_words[idx] & !fm) | (self.force_val[idx] & fm);
+            let old_eff_x = (self.xz_words[idx] & !fm) | (self.force_xz[idx] & fm);
+            self.val_words[idx] = coerced.val[wi];
+            self.xz_words[idx] = coerced.xz[wi];
+            let new_eff_v = (self.val_words[idx] & !fm) | (self.force_val[idx] & fm);
+            let new_eff_x = (self.xz_words[idx] & !fm) | (self.force_xz[idx] & fm);
+            if old_eff_v != new_eff_v || old_eff_x != new_eff_x {
+                eff_changed = true;
+            }
+        }
+        Some(eff_changed)
+    }
+
+    /// Deposits `value` directly onto signal `sig` (overridable by future driver writes).
+    pub fn deposit(&mut self, sig: usize, value: &Logic4) -> Option<bool> {
+        self.write(sig, value)
+    }
+
+    /// Forces signal `sig` to `value`, overriding all normal driver writes until [`Self::release`].
+    ///
+    /// Returns `Some(true)` if the effective observable value changed.
+    pub fn force(&mut self, sig: usize, value: &Logic4) -> Option<bool> {
+        let lay = *self.layouts.get(sig)?;
+        let coerced = Self::coerce_for_layout(lay, value);
+        let end = lay.offset + lay.word_len;
+        let last_wi = lay.word_len - 1;
+        let top_mask = top_word_mask(lay.width);
+        let mut eff_changed = false;
+        for (wi, idx) in (lay.offset..end).enumerate() {
+            let old_fm = self.force_mask[idx];
+            let old_eff_v = (self.val_words[idx] & !old_fm) | (self.force_val[idx] & old_fm);
+            let old_eff_x = (self.xz_words[idx] & !old_fm) | (self.force_xz[idx] & old_fm);
+            let mask = if wi == last_wi { top_mask } else { u32::MAX };
+            self.force_mask[idx] = mask;
+            self.force_val[idx] = coerced.val[wi] & mask;
+            self.force_xz[idx] = coerced.xz[wi] & mask;
+            if old_eff_v != self.force_val[idx] || old_eff_x != self.force_xz[idx] {
+                eff_changed = true;
+            }
+        }
+        Some(eff_changed)
+    }
+
+    /// Releases any active `force` on signal `sig`, restoring its underlying driven value.
+    ///
+    /// Returns `Some(true)` if the effective observable value changed.
+    pub fn release(&mut self, sig: usize) -> Option<bool> {
+        let lay = *self.layouts.get(sig)?;
+        let end = lay.offset + lay.word_len;
+        let mut eff_changed = false;
+        for idx in lay.offset..end {
+            let old_fm = self.force_mask[idx];
+            if old_fm == 0 {
+                continue;
+            }
+            let old_eff_v = (self.val_words[idx] & !old_fm) | (self.force_val[idx] & old_fm);
+            let old_eff_x = (self.xz_words[idx] & !old_fm) | (self.force_xz[idx] & old_fm);
+            self.force_mask[idx] = 0;
+            self.force_val[idx] = 0;
+            self.force_xz[idx] = 0;
+            if old_eff_v != self.val_words[idx] || old_eff_x != self.xz_words[idx] {
+                eff_changed = true;
+            }
+        }
+        Some(eff_changed)
+    }
+
+    fn coerce_for_layout(lay: SignalLayout, value: &Logic4) -> Logic4 {
         let mut coerced = value
             .resize(lay.width, value.is_signed())
             .with_signed(lay.signed);
         if !lay.four_state {
             coerced = coerced.to_two_state();
         }
-        let end = lay.offset + lay.word_len;
-        let changed = self.val_words[lay.offset..end] != coerced.val[..]
-            || self.xz_words[lay.offset..end] != coerced.xz[..];
-        if changed {
-            self.val_words[lay.offset..end].copy_from_slice(&coerced.val);
-            self.xz_words[lay.offset..end].copy_from_slice(&coerced.xz);
-        }
-        Some(changed)
+        coerced
     }
 }
 

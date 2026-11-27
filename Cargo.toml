@@ -15,6 +15,8 @@ exclude = [
     "docs/",
     "scripts/",
     "testdata/",
+    "AGENTS.md",
+    "CLAUDE.md",
     "STATUS.md",
     ".gitignore",
 ]
@@ -31,10 +33,13 @@ path = "src/main.rs"
 default = []
 # Multi-core CPU partition and batch-parallel execution via rayon.
 parallel = ["dep:rayon"]
+# Model Context Protocol (JSON-RPC 2.0) server (`svrun mcp`).
+mcp = ["dep:serde_json"]
 
 [dependencies]
 svlang = "0.6.2"
 rayon = { version = "1.10", optional = true }
+serde_json = { version = "1", optional = true }
 
 [lints.rust]
 unsafe_code = "forbid"

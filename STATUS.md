@@ -13,21 +13,18 @@
 
 ## Current Milestone
 
-`v0.1.0` clean-room foundational release built directly on `svlang = "0.6.2"` (tagged `v0.1.0` on private GitHub; `crates.io` publish intentionally deferred for now):
-- Strict acyclic module DAG (`error` -> `value` -> `ir` -> `partition` / `frontend` / `trace` / `backend` -> `scheduler` -> `debug` -> `session`).
-- Flat planar `(val_words, xz_words)` `u32` `StateBuffer` and 128-byte cache-line aligned `PartitionWriteLog` (Apple Silicon M5 Max UMA + P-core ready, and zero-copy `SignalId` binding ready for future `svrun-sc`).
-- Configurable `ExecutionConfig` (`CpuScalar`, optional `--features parallel` `CpuParallel` via `rayon`, and `Gpu` backend seam).
-- `DebugSession` step/probe interface + `TraceSink` (`VcdSink`, `MemoryTraceSink`) ready for future `apps/svrun-studio` GUI, MCP integration, and unified SV + SystemC/TLM timelines.
-
-## Preserved Architectural Seams (Do Not Break)
-
-1. **`StateBuffer` (`src/value.rs`):** Keep flat planar `(val_words, xz_words)` `u32` arenas suitable for zero-copy `SignalId` bindings from an optional C++17 `svrun-sc` adapter crate, future `force`/`deposit`/`release` planes, and automatic **SV→SC 4-state X/Z boundary guards** (`xz_words != 0` detection when driving 2-state SystemC inputs).
-2. **`Scheduler` (`src/scheduler.rs`):** Keep IEEE 1800 §4.4 stratified regions cleanly hookable for deterministic **IEEE 1666 SystemC phase interleaving** (`Evaluate` ↔ `Active`, `Update` ↔ `NBA`, `Delta-Notify` ↔ delta loop, `Timed-Notify` ↔ time wheel, TLM-2.0 sync hooks) to close `svcc`'s delta-cycle verification gap.
-3. **`TraceSink` (`src/trace.rs`) & Coverage DB:** Keep trace and future coverage sinks format-neutral so SV + SystemC/TLM timelines and normalized `FC4SC` + SV covergroup/SVA/code coverage export share one schema.
+Phase 2A (Agent-Native Runtime, MCP Server & Self-Eval Harness) complete on `main` (on top of `v0.1.0` tag; `crates.io` publish intentionally deferred for now):
+- Agent & engineering governance files: `AGENTS.md` + `CLAUDE.md` (excluded from `crates.io`).
+- `StateBuffer` (`src/value.rs`): orthogonal `force`/`deposit`/`release` flat `u32` planes, `has_unknown(sig)`, and `Logic4::parse_sv_literal`.
+- `Kernel` (`src/scheduler.rs`): restorable `KernelSnapshot`, `PhaseHook` watchpoint / IEEE 1666 interleaving seam, and IEEE 1800 §21.2.1.3 `%0h`/`%0b` minimum-width formatting.
+- Agentic query & counterfactual engine (`src/query.rs`, zero `svlang` dep): `TraceIndex` (`query_window`, `find_edge`, `find_first_x`), `why_changed`/`why_x` causal driver cone backtracer, zero-side-effect `what_if` with `"under_ai": true` D17 tainting, replayable `ActionJournal`, and `SimStats`.
+- Optional MCP server (`src/mcp.rs`, `--features mcp`, `svrun mcp`): stdio JSON-RPC 2.0 server with 19 schema-versioned (`svrun.<kind>/1`) tools including Code-Mode `sim_script` and 4 Chrome-DevTools-style AI-controlled UI tools (`ui_snapshot`, `ui_control`, `ui_propose_decision`, `ui_resolve_decision`) backed by the zero-GUI-dep `UiBridge` / `HeadlessUiBridge` protocol (`src/ui.rs`).
+- Agent-first CLI (`src/main.rs`): `--json`, `--stats-json`, `--strict-time-limit`, semantic exit codes (`0`..`5`), and fuzzy `did_you_mean` hints on `SimError::UnknownSignal`.
+- AlphaEvolve-style differential & perf harness (`scripts/eval_harness.py`): scores conformance parity vs. local `insim`, `scalar` == `parallel` determinism, and throughput (`deltas_per_sec`).
 
 ## Next Milestones
 
-- `v0.2.0`: Multi-module `inout`/tri-state resolution, functions/tasks, packed structs/unpacked arrays, `$readmemh`/`$readmemb`, `force`/`deposit`/`release` planes in `StateBuffer`, FST waveforms, and `Scheduler` phase-hook seam for IEEE 1666 interleaving.
+- Phase 2B (`v0.2.0` completion): Multi-module `inout`/tri-state resolution, functions/tasks, packed structs/unpacked arrays, `$readmemh`/`$readmemb`, and optional FST waveforms (`--features fst`).
 - `v0.3.0`: Optional `svrun-sc` C++17 adapter crate (SystemC 3.0 `SC_MODULE` / TLM-2.0 phase interleaving, zero-copy `StateBuffer` bindings, automatic SV→SC `xz_words != 0` boundary guards, Rung 3 lockstep SC↔RTL dual-DUT co-sim) + dynamic SV/HVL foundation (`class`, queues/dynamic/assoc arrays, `fork..join`, events/semaphores/mailboxes, interfaces, clocking blocks).
 - `v0.4.0`: Unified verification & coverage engine: constrained randomization (SV CSP solver + Annex N `$random`), covergroups/crosses + RTL code coverage DB + normalized **FC4SC** / SV coverage parity export (Rung 4 with UVM-SystemC/CRAVE/FC4SC), concurrent SVA (via `svlang::SvaBinder`) & `$assertcontrol`.
 - `v0.5.0`: DPI-C, IEEE 1800 VPI + `cocotb` runner, gate-level UDPs/strengths/`specify`/SDF, IEEE 1801 UPF power-aware sim (closing PA formal boundaries in Rung 3), and `gpu-wgpu` / macOS M5 Max `gpu-metal` dataflow offload.
