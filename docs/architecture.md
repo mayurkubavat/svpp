@@ -1,0 +1,72 @@
+# svrun Architecture & Unified IEEE 1800 / IEEE 1666 Verification Plan
+
+## 1. Scope Decision
+
+`svrun` is a modular, deterministic Rust simulation kernel targeting **industry-standard verification languages only**:
+
+- **IEEE 1800-2023**: SystemVerilog RTL, gate-level/SDF, UPF, SVA, functional/code coverage, and UVM 1800.2.
+- **IEEE 1666**: SystemC 3.0, TLM-2.0, UVM-SystemC, CRAVE, and FC4SC (via an optional future C++17 `svrun-sc` adapter crate).
+
+`svrun` deliberately **does not** introduce a bespoke Rust testbench or UVM DSL. Instead, it anchors the dynamic execution half of the `svlang` + `svcc` + `InFormal` + `svrun` toolchain.
+
+---
+
+## 2. The 4-Rung SystemC ↔ RTL ↔ SV/UVM Proof Bar
+
+| Rung | Owner | Verification Guarantee |
+| :--- | :--- | :--- |
+| **1. Static Contract** | `svlang` + `svcc` | Verifies pin, bit-width, signedness, 2-state vs. 4-state, clock, and reset parity between SV RTL and SystemC `SC_MODULE`/TLM headers. |
+| **2. Formal Equivalence** | `svcc` (`rtl-prove`/`prove-sec`) + `InFormal` (`check_sec`) | Proves functional / C2RTL equivalence and explicitly reports `NOT COVERED` boundaries (multi-clock, async reset, delta-cycle races, 4-state X/Z, UPF). |
+| **3. Lockstep Dual-DUT Co-Sim** | `svrun` + `svrun-sc` | Executes SystemC model and SV RTL side-by-side inside `svrun`'s single unified scheduler under the **same** testbench (SV-UVM or UVM-SystemC/CRAVE/FC4SC) to close every formal `NOT COVERED` boundary (delta cycles, multi-clock, 4-state X/Z, UPF, long stress). |
+| **4. Cross-Language TB & Coverage Parity** | `svrun` + `svrun-sc` | Supports **Swap-the-DUT** (UVM-SystemC/CRAVE/FC4SC TB on SC model vs. SV RTL) and **Swap-the-TB** (SV-UVM vs. UVM-SystemC/CRAVE/FC4SC on the same RTL), unifying **FC4SC + SV covergroups + SVA + RTL code coverage** and comparing CRAVE vs. SV CRV closure. |
+
+---
+
+## 3. Core Module DAG & Extraction Boundaries
+
+```text
+error (zero deps)
+value (zero deps; planar 4-state Logic4, flat StateBuffer, 128B PartitionWriteLog)
+  └── ir (depends only on: value; zero svlang dep)
+        ├── partition (static cone/level DAG for CPU-parallel & GPU)
+        ├── frontend  (ONLY module permitted to import `svlang`)
+        ├── trace     (TraceSink trait, VcdSink, MemoryTraceSink)
+        ├── backend   (ExecutionBackend trait: CpuScalar, CpuParallel, Gpu seam)
+        └── scheduler (IEEE 1800 §4.4 stratified wheel + IEEE 1666 hook seam)
+              └── debug   (DebugSession stepping, force, hierarchy, driver/load cones)
+                    └── session (zero-global SimOptions, Simulator, batch parallel)
+```
+
+---
+
+## 4. Preserved Architectural Seams
+
+### 4.1 `StateBuffer` (`src/value.rs`) — Apple M5 Max UMA + `svrun-sc` Boundary
+- Planar contiguous `u32` arenas (`val_words`, `xz_words`) indexed by dense `SignalId(u32)`:
+  - **Apple M5 Max:** Direct zero-copy mapping onto Metal `MTLStorageModeShared` buffers; `#[repr(align(128))]` per-partition write logs avoid P-core false sharing.
+  - **Optional `svrun-sc` (C++17):** Zero-copy `SignalId` bindings directly into `StateBuffer` word offsets.
+  - **Planned `force`/`deposit`/`release` planes:** Orthogonal mask/value word planes layered cleanly onto `StateBuffer` without changing signal indexing.
+  - **Automatic SV→SC 4-state boundary guards:** Whenever a 4-state SV driver drives a 2-state SystemC port, checking `xz_words != 0` at the boundary flags X/Z leakage deterministically (closing Rung 2's 2-state proof assumption).
+
+### 4.2 Stratified Event Scheduler (`src/scheduler.rs`) — IEEE 1800 ↔ IEEE 1666 Interleaving
+`Kernel` executes IEEE 1800-2023 §4.4 regions in strict order per timestamp, aligning directly with IEEE 1666 SystemC simulation phases for future lockstep interleaving:
+
+| IEEE 1800-2023 Region (`svrun`) | IEEE 1666 SystemC Phase (`svrun-sc`) |
+| :--- | :--- |
+| `Active` | `Evaluate` (SC_METHOD / SC_THREAD) |
+| `Inactive` (`#0`) | Immediate notification (`notify()`) |
+| `NBA` (`<=`) | `Update` (`sc_signal::update()`) |
+| Delta-cycle convergence loop | `Delta-Notify` (`notify(SC_ZERO_TIME)`) |
+| Time wheel (`BTreeMap<u64, TimeSlot>`) | `Timed-Notify` (`notify(t)`) & TLM-2.0 quantum sync |
+| `Postponed` (`$strobe`) | End-of-time-slot lockstep comparator & trace commit |
+
+### 4.3 Unified Trace & Coverage (`src/trace.rs` & future coverage module)
+- `TraceSink` is transport- and language-agnostic: SV signals, SystemC `sc_signal`s, and TLM-2.0 transactions can stream onto one unified timeline (VCD, future FST/XTrace, or live `apps/svrun-studio` / PulseWave ring buffer).
+- Future coverage DB normalizes SV covergroups, SVA cover properties, RTL statement/branch/toggle coverage, and **FC4SC** coverage exports into one common schema for Rung 4 closure comparison.
+
+---
+
+## 5. Monorepo vs. `crates.io` Policy
+
+- **One private GitHub monorepo** (`mayurkubavat/svrun`) holds the Rust library/CLI crates, full docs (`docs/`), benchmarks (`benchmarks/`), regression corpora (`testdata/`), optional `svrun-sc` C++17 bridge, and future GUI (`apps/svrun-studio`, `publish = false`).
+- When published to `crates.io`, `Cargo.toml`'s `exclude` strips non-crate directories so `svrun` (and any later extracted `svrun-*` crates) remain lean, headless, and tag-aligned (`v0.x.y`).
