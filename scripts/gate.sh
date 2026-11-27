@@ -6,10 +6,11 @@ cd "$(dirname "$0")/.."
 echo "==> [1/6] Checking formatting (cargo fmt)"
 cargo fmt --all -- --check
 
-echo "==> [2/6] Checking Clippy (-D warnings: default, parallel, mcp, all-features)"
+echo "==> [2/6] Checking Clippy (-D warnings: default, parallel, mcp, fst, all-features)"
 cargo clippy --all-targets -- -D warnings
 cargo clippy --all-targets --features parallel -- -D warnings
 cargo clippy --all-targets --features mcp -- -D warnings
+cargo clippy --all-targets --features fst -- -D warnings
 cargo clippy --all-targets --all-features -- -D warnings
 
 echo "==> [3/6] Checking rustdoc (-D warnings)"
@@ -40,9 +41,10 @@ if grep -En "crate::(frontend|session|mcp)" src/query.rs | grep -v "^[0-9]*:[[:s
 fi
 echo "Module DAG boundaries clean."
 
-echo "==> [5/6] Running tests (default, mcp, and --all-features)"
+echo "==> [5/6] Running tests (default, mcp, fst, and --all-features)"
 cargo test
 cargo test --features mcp
+cargo test --features fst
 cargo test --all-features
 
 echo "==> [6/6] Checking crates.io package manifest"

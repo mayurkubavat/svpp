@@ -11,15 +11,19 @@ use std::time::Instant;
 
 use crate::backend::{build_backend, ExecutionConfig};
 use crate::debug::{DebugSession, SessionStatus};
+#[cfg(not(feature = "fst"))]
+use crate::error::SimError;
 use crate::error::SimResult;
 use crate::frontend::{compile_to_ir, FrontendInputs};
-use crate::ir::{SignalId, SimDesign};
+use crate::ir::{ArrayId, SignalId, SimDesign};
 use crate::partition::PartitionPlan;
 use crate::query::{
     why_changed, why_x, ActionEntry, ActionJournal, CausalReport, SignalDiff, SimStats, TraceIndex,
     WhatIfReport,
 };
 use crate::scheduler::{Kernel, KernelSnapshot, PhaseHook, StopReason};
+#[cfg(feature = "fst")]
+use crate::trace::FstSink;
 use crate::trace::{NullSink, SharedMemorySink, TeeSink, TraceSink, VcdSink};
 use crate::value::Logic4;
 
@@ -34,6 +38,14 @@ pub struct SimOptions {
     pub execution: ExecutionConfig,
     /// Optional VCD waveform output file path.
     pub vcd_path: Option<PathBuf>,
+    /// Optional FST waveform output file path (requires `--features fst`).
+    ///
+    /// Note: FST tracing has single-finalization semantics (`FstSink::on_finish`
+    /// permanently finalizes and flushes the underlying `FstBodyWriter` stream).
+    /// Interactive multi-run resumption after a `TimeLimit` stop (`run_until`
+    /// followed by another `run_until` or `step`) is not supported when FST
+    /// tracing is active.
+    pub fst_path: Option<PathBuf>,
     /// Record signal transitions into an in-memory [`TraceIndex`] for live causality/MCP queries.
     pub record_trace_index: bool,
 }
@@ -45,6 +57,7 @@ impl Default for SimOptions {
             max_time: 1_000_000,
             execution: ExecutionConfig::default(),
             vcd_path: None,
+            fst_path: None,
             record_trace_index: false,
         }
     }
@@ -97,6 +110,19 @@ impl SimOptions {
         self
     }
 
+    /// Enables streaming FST waveform dumping to `path` (requires `--features fst`).
+    ///
+    /// Note: FST tracing has single-finalization semantics (`FstSink::on_finish`
+    /// permanently finalizes and flushes the underlying `FstBodyWriter` stream).
+    /// Interactive multi-run resumption after a `TimeLimit` stop (`run_until`
+    /// followed by another `run_until` or `step`) is not supported when FST
+    /// tracing is active.
+    #[must_use]
+    pub fn with_fst(mut self, path: impl Into<PathBuf>) -> Self {
+        self.fst_path = Some(path.into());
+        self
+    }
+
     /// Enables in-memory [`TraceIndex`] recording for `why_changed`, `why_x`, and `trace_query`.
     #[must_use]
     pub const fn with_trace_index(mut self, enabled: bool) -> Self {
@@ -133,21 +159,37 @@ pub struct Simulator {
 impl Simulator {
     /// Compiles `options`, builds the static [`PartitionPlan`], and initializes a [`Simulator`].
     pub fn from_options(options: &SimOptions) -> SimResult<Self> {
+        #[cfg(not(feature = "fst"))]
+        if options.fst_path.is_some() {
+            return Err(SimError::InvalidOption(
+                "FST waveform output (`--fst`) requires building svrun with `--features fst`"
+                    .to_string(),
+            ));
+        }
+
         let design = compile_to_ir(&options.frontend)?;
         let mem_trace = options.record_trace_index.then(SharedMemorySink::new);
 
-        let vcd_sink: Option<Box<dyn TraceSink>> = if let Some(path) = &options.vcd_path {
+        let mut sinks: Vec<Box<dyn TraceSink>> = Vec::new();
+        if let Some(path) = &options.vcd_path {
             let file = File::create(path)?;
-            Some(Box::new(VcdSink::new(BufWriter::new(file))))
-        } else {
-            None
-        };
+            sinks.push(Box::new(VcdSink::new(BufWriter::new(file))));
+        }
+        #[cfg(feature = "fst")]
+        if let Some(path) = &options.fst_path {
+            sinks.push(Box::new(FstSink::create(path)?));
+        }
+        if let Some(mem) = &mem_trace {
+            sinks.push(Box::new(mem.clone()));
+        }
 
-        let (sink, trace_enabled): (Box<dyn TraceSink>, bool) = match (vcd_sink, &mem_trace) {
-            (Some(vcd), Some(mem)) => (Box::new(TeeSink::new(vcd, Box::new(mem.clone()))), true),
-            (Some(vcd), None) => (vcd, true),
-            (None, Some(mem)) => (Box::new(mem.clone()), true),
-            (None, None) => (Box::new(NullSink), false),
+        let mut iter = sinks.into_iter();
+        let (sink, trace_enabled): (Box<dyn TraceSink>, bool) = match iter.next() {
+            None => (Box::new(NullSink), false),
+            Some(first) => (
+                iter.fold(first, |acc, next| Box::new(TeeSink::new(acc, next))),
+                true,
+            ),
         };
 
         let mut sim = Self::from_design(design, options.execution, sink, trace_enabled)?;
@@ -246,7 +288,7 @@ impl Simulator {
 
     /// Executes a zero-side-effect counterfactual `what_if` probe, then restores exact prior state.
     ///
-    /// Applies `forces` temporarily, advances by `ticks` using a discard trace sink (so VCD and
+    /// Applies `forces` temporarily, advances by `ticks` using a discard trace sink (so VCD/FST and
     /// [`TraceIndex`] stay unpolluted), records all signal differences and stdout delta, and rolls
     /// back the entire [`KernelSnapshot`].
     pub fn what_if(
@@ -384,6 +426,14 @@ impl DebugSession for Simulator {
         self.kernel.read_signal(signal)
     }
 
+    fn read_array_elem(&self, array: ArrayId, flat_idx: usize) -> Option<Logic4> {
+        self.kernel.read_array_elem(array, flat_idx)
+    }
+
+    fn read_array_elem_by_path(&self, path: &str, flat_idx: usize) -> Option<Logic4> {
+        self.kernel.read_array_elem_by_path(path, flat_idx)
+    }
+
     fn force_signal(&mut self, signal: SignalId, value: &Logic4) -> SimResult<()> {
         let path = self
             .kernel
@@ -458,4 +508,47 @@ pub fn simulate_with(options: &SimOptions) -> SimResult<SimOutput> {
 pub fn simulate_batch_parallel(batch: &[SimOptions]) -> Vec<SimResult<SimOutput>> {
     use rayon::prelude::*;
     batch.par_iter().map(simulate_with).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::SimError;
+
+    #[test]
+    fn simulator_debug_session_reads_unpacked_array_elements() -> SimResult<()> {
+        let sv = r"
+module top;
+    logic signed [7:0] mem [0:1][0:1];
+    initial begin
+        mem[0][1] = 8'sd25;
+        mem[1][0] = -8'sd12;
+    end
+endmodule
+";
+        let opts = SimOptions::from_source("arr_session.sv", sv, 10);
+        let mut sim = Simulator::from_options(&opts)?;
+        let _ = sim.run(10)?;
+
+        let arr_id = sim
+            .design()
+            .array_by_path("top.mem")
+            .ok_or_else(|| SimError::Runtime("missing top.mem array".to_string()))?;
+
+        let elem_01 = sim
+            .read_array_elem(arr_id, 1)
+            .ok_or_else(|| SimError::Runtime("missing mem[0][1]".to_string()))?;
+        assert_eq!(elem_01.to_i128(), Some(25));
+        assert!(elem_01.is_signed());
+
+        let elem_10 = sim
+            .read_array_elem_by_path("top.mem", 2)
+            .ok_or_else(|| SimError::Runtime("missing mem[1][0]".to_string()))?;
+        assert_eq!(elem_10.to_i128(), Some(-12));
+        assert!(elem_10.is_signed());
+
+        assert_eq!(sim.read_array_elem(arr_id, 99), None);
+        assert_eq!(sim.read_array_elem_by_path("top.missing", 0), None);
+        Ok(())
+    }
 }

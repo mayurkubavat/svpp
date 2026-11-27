@@ -225,6 +225,9 @@ impl McpServer {
         if let Some(vcd) = args.get("vcd_path").and_then(Value::as_str) {
             opts.vcd_path = Some(PathBuf::from(vcd));
         }
+        if let Some(fst) = args.get("fst_path").and_then(Value::as_str) {
+            opts.fst_path = Some(PathBuf::from(fst));
+        }
         if let Some(backend) = args.get("backend").and_then(Value::as_str) {
             let threads = args
                 .get("threads")
@@ -1016,7 +1019,8 @@ fn tool_definitions() -> Value {
                     "max_time": { "type": "integer" },
                     "backend": { "type": "string", "enum": ["scalar", "parallel", "gpu"] },
                     "threads": { "type": "integer" },
-                    "vcd_path": { "type": "string" }
+                    "vcd_path": { "type": "string" },
+                    "fst_path": { "type": "string" }
                 }
             }
         },

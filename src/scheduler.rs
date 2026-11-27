@@ -14,11 +14,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::backend::{case_matches, eval_expr, lhs_width, ExecutionBackend};
+use crate::backend::{
+    case_matches, eval_expr_with_effects_in_sub, format_display_with_effects_in_sub,
+    format_strobe_with_design, lhs_width_with_design, ExecutionBackend, ExprSideEffects,
+};
 use crate::error::{SimError, SimResult};
 use crate::ir::{
-    DisplayKind, EdgeKind, ExecDomain, FormatArg, LhsTarget, LocalSlot, ProcessId, ProcessKind,
-    SensitivityItem, SignalId, SimDesign, SimExpr, Stmt,
+    ArrayId, DisplayKind, EdgeKind, ExecDomain, FormatArg, LhsTarget, LocalSlot, ParamDir,
+    ProcessId, ProcessKind, SensitivityItem, SignalId, SimDesign, SimExpr, Stmt, SubroutineId,
 };
 use crate::partition::PartitionPlan;
 use crate::trace::TraceSink;
@@ -26,6 +29,31 @@ use crate::value::{Bit4, Logic4, StateBuffer};
 
 /// Maximum delta cycles allowed within a single simulation timestamp before aborting as a zero-delay loop.
 const MAX_DELTA_CYCLES: u32 = 100_000;
+
+/// Maximum nested subroutine call depth allowed before aborting with a runtime error.
+const MAX_CALL_DEPTH: usize = 64;
+
+/// Synthetic driver ID used for constant declaration net initializers (`wire w = 1'b1;`).
+const DESIGN_INIT_DRIVER: u32 = u32::MAX;
+
+#[inline]
+fn default_logic4(width: u32, signed: bool, four_state: bool) -> Logic4 {
+    if four_state {
+        Logic4::all_x(width, signed)
+    } else {
+        Logic4::zero(width, signed)
+    }
+}
+
+#[inline]
+fn coerce_logic4(val: &Logic4, width: u32, signed: bool, four_state: bool) -> Logic4 {
+    let coerced = val.resize(width, val.is_signed()).with_signed(signed);
+    if four_state {
+        coerced
+    } else {
+        coerced.to_two_state()
+    }
+}
 
 /// IEEE 1800-2023 §4.4 scheduling region.
 #[non_exhaustive]
@@ -62,8 +90,28 @@ pub enum StopReason {
 }
 
 #[derive(Clone, Debug)]
+enum NbaTarget {
+    Signal {
+        sig: SignalId,
+        slice: Option<(u32, u32)>,
+    },
+    ArrayElem {
+        array: ArrayId,
+        flat_idx: Option<usize>,
+        slice: Option<(u32, u32)>,
+    },
+    Local {
+        pid: ProcessId,
+        slot: LocalSlot,
+        slice: Option<(u32, u32)>,
+        four_state: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
 struct NbaUpdate {
-    lhs: LhsTarget,
+    driver: u32,
+    target: NbaTarget,
     value: Logic4,
 }
 
@@ -71,6 +119,7 @@ struct NbaUpdate {
 struct StrobeItem {
     args: Vec<FormatArg>,
     locals: BTreeMap<LocalSlot, Logic4>,
+    caller_sub: Option<SubroutineId>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -110,6 +159,14 @@ enum Frame {
     },
     /// Restart an `always` / `always_ff` / `always_comb` / `always_latch` process body.
     AlwaysLoop { body: Stmt },
+    /// Restore caller local frame and apply `output`/`inout`/`ref` writebacks upon subroutine exit.
+    CallReturn {
+        sub: SubroutineId,
+        caller_locals: BTreeMap<LocalSlot, Logic4>,
+        caller_sub: Option<SubroutineId>,
+        writebacks: Vec<(LocalSlot, LhsTarget)>,
+        ret_slot: Option<LocalSlot>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -118,6 +175,8 @@ struct ProcRuntime {
     stack: Vec<Frame>,
     locals: BTreeMap<LocalSlot, Logic4>,
     waiting: Vec<SensitivityItem>,
+    waiting_arrays: Vec<ArrayId>,
+    current_sub: Option<SubroutineId>,
     queued: bool,
     done: bool,
 }
@@ -145,7 +204,11 @@ pub trait PhaseHook {
 pub struct KernelSnapshot {
     state: StateBuffer,
     procs: Vec<ProcRuntime>,
+    net_drivers: Vec<BTreeMap<u32, Logic4>>,
     waiters: Vec<Vec<(ProcessId, EdgeKind)>>,
+    array_waiters: Vec<Vec<ProcessId>>,
+    static_subroutine_locals: Vec<BTreeMap<LocalSlot, Logic4>>,
+    static_locals_inited: Vec<BTreeSet<LocalSlot>>,
     wheel: BTreeMap<u64, TimeSlot>,
     current_time: u64,
     delta_count: u64,
@@ -154,6 +217,7 @@ pub struct KernelSnapshot {
     stopped: bool,
     stdout: String,
     dumpfile_override: Option<String>,
+    trace_enabled: bool,
     under_ai: bool,
 }
 
@@ -164,10 +228,20 @@ pub struct Kernel {
     backend: Box<dyn ExecutionBackend>,
     state: StateBuffer,
     procs: Vec<ProcRuntime>,
+    /// Per-net driver table (`SignalId` -> `driver_id -> contributed Logic4`), resolved via `Logic4::resolve_tri`.
+    net_drivers: Vec<BTreeMap<u32, Logic4>>,
     /// Static sensitivity fanout for dataflow processes (`SignalId` -> `Vec<ProcessId>`).
     dataflow_fanout: Vec<Vec<ProcessId>>,
+    /// Static sensitivity fanout for dataflow processes (`ArrayId` -> `Vec<ProcessId>`).
+    array_fanout: Vec<Vec<ProcessId>>,
     /// Dynamic sensitivity waiters for suspended behavioral processes (`SignalId` -> `Vec<(ProcessId, EdgeKind)>`).
     waiters: Vec<Vec<(ProcessId, EdgeKind)>>,
+    /// Dynamic sensitivity waiters for suspended behavioral processes reading unpacked arrays (`ArrayId` -> `Vec<ProcessId>`).
+    array_waiters: Vec<Vec<ProcessId>>,
+    /// Persistent local frames for `!is_automatic` subroutines (`SubroutineId` -> `LocalSlot -> Logic4`).
+    static_subroutine_locals: Vec<BTreeMap<LocalSlot, Logic4>>,
+    /// Tracks once-only initialization of static local declarations per subroutine.
+    static_locals_inited: Vec<BTreeSet<LocalSlot>>,
     wheel: BTreeMap<u64, TimeSlot>,
     current_time: u64,
     delta_count: u64,
@@ -195,16 +269,45 @@ impl Kernel {
             .iter()
             .map(|s| (s.width, s.signed, s.four_state, s.init.clone()))
             .collect();
-        let state = StateBuffer::from_inits(&init_specs);
+        let array_specs: Vec<(usize, u32, bool)> = design
+            .arrays
+            .iter()
+            .map(|a| (a.elem_count(), a.elem_width, a.four_state))
+            .collect();
+        let mut state = StateBuffer::from_inits_and_arrays(&init_specs, &array_specs);
         let sig_count = design.signals.len();
+        let arr_count = design.arrays.len();
+
+        let mut net_drivers = vec![BTreeMap::new(); sig_count];
+        for (sig_idx, s) in design.signals.iter().enumerate() {
+            if let Some(nk) = s.net_kind {
+                if s.init != Logic4::all_z(s.width, s.signed) {
+                    net_drivers[sig_idx].insert(DESIGN_INIT_DRIVER, s.init.clone());
+                }
+                let settled = Logic4::resolve_tri_per_bit(
+                    s.width,
+                    net_drivers[sig_idx].values(),
+                    nk,
+                    design.per_bit_net_kind(s.id),
+                )
+                .with_signed(s.signed);
+                let _ = state.write(sig_idx, &settled);
+            }
+        }
 
         let mut dataflow_fanout: Vec<Vec<ProcessId>> = vec![Vec::new(); sig_count];
+        let mut array_fanout: Vec<Vec<ProcessId>> = vec![Vec::new(); arr_count];
         let mut procs = Vec::with_capacity(design.processes.len());
 
         for p in &design.processes {
             if p.domain == ExecDomain::Dataflow {
                 for &sig in &p.reads {
                     if let Some(bucket) = dataflow_fanout.get_mut(sig.0 as usize) {
+                        bucket.push(p.id);
+                    }
+                }
+                for &arr in &p.array_reads {
+                    if let Some(bucket) = array_fanout.get_mut(arr.0 as usize) {
                         bucket.push(p.id);
                     }
                 }
@@ -224,13 +327,27 @@ impl Kernel {
                 }
                 ProcessKind::AlwaysComb
                 | ProcessKind::AlwaysLatch
-                | ProcessKind::ContinuousAssign => {}
+                | ProcessKind::ContinuousAssign => {
+                    if p.domain == ExecDomain::Behavioral {
+                        let wait_stmt = Stmt::EventWait {
+                            events: p.sensitivity.clone(),
+                            body: Box::new(p.body.clone()),
+                        };
+                        stack.push(Frame::AlwaysLoop { body: wait_stmt });
+                        stack.push(Frame::Seq {
+                            stmts: vec![p.body.clone()],
+                            idx: 0,
+                        });
+                    }
+                }
             }
             procs.push(ProcRuntime {
                 domain: p.domain,
                 stack,
                 locals: BTreeMap::new(),
                 waiting: Vec::new(),
+                waiting_arrays: Vec::new(),
+                current_sub: None,
                 queued: false,
                 done: false,
             });
@@ -240,6 +357,32 @@ impl Kernel {
             bucket.sort_unstable();
             bucket.dedup();
         }
+        for bucket in &mut array_fanout {
+            bucket.sort_unstable();
+            bucket.dedup();
+        }
+
+        let mut static_subroutine_locals = vec![BTreeMap::new(); design.subroutines.len()];
+        let static_locals_inited = vec![BTreeSet::new(); design.subroutines.len()];
+        for (sub_idx, sub) in design.subroutines.iter().enumerate() {
+            if !sub.is_automatic || !sub.static_locals.is_empty() {
+                let map = &mut static_subroutine_locals[sub_idx];
+                if !sub.is_automatic {
+                    for p in &sub.params {
+                        map.insert(p.slot, default_logic4(p.width, p.signed, p.four_state));
+                    }
+                    if let Some(rs) = sub.ret_slot {
+                        map.insert(
+                            rs,
+                            default_logic4(sub.ret_width, sub.ret_signed, sub.ret_four_state),
+                        );
+                    }
+                }
+                for &(slot, w, s, fs) in &sub.static_locals {
+                    map.insert(slot, default_logic4(w, s, fs));
+                }
+            }
+        }
 
         Self {
             design,
@@ -247,8 +390,13 @@ impl Kernel {
             backend,
             state,
             procs,
+            net_drivers,
             dataflow_fanout,
+            array_fanout,
             waiters: vec![Vec::new(); sig_count],
+            array_waiters: vec![Vec::new(); arr_count],
+            static_subroutine_locals,
+            static_locals_inited,
             wheel: BTreeMap::new(),
             current_time: 0,
             delta_count: 0,
@@ -317,6 +465,22 @@ impl Kernel {
         self.state.read(signal.0 as usize)
     }
 
+    /// Reads one flattened element from unpacked array `array`, preserving declared signedness.
+    #[must_use]
+    pub fn read_array_elem(&self, array: ArrayId, flat_idx: usize) -> Option<Logic4> {
+        let decl = self.design.array(array)?;
+        self.state
+            .read_array_elem(array.0, flat_idx)
+            .map(|v| v.with_signed(decl.signed))
+    }
+
+    /// Looks up an unpacked array by hierarchical path (`"top.mem"`) and reads element `flat_idx`.
+    #[must_use]
+    pub fn read_array_elem_by_path(&self, path: &str, flat_idx: usize) -> Option<Logic4> {
+        let id = self.design.array_by_path(path)?;
+        self.read_array_elem(id, flat_idx)
+    }
+
     /// Installs an optional [`PhaseHook`] (for watchpoints or future IEEE 1666 interleaving).
     pub fn set_phase_hook(&mut self, hook: Option<Box<dyn PhaseHook>>) {
         self.phase_hook = hook;
@@ -334,7 +498,11 @@ impl Kernel {
         KernelSnapshot {
             state: self.state.clone(),
             procs: self.procs.clone(),
+            net_drivers: self.net_drivers.clone(),
             waiters: self.waiters.clone(),
+            array_waiters: self.array_waiters.clone(),
+            static_subroutine_locals: self.static_subroutine_locals.clone(),
+            static_locals_inited: self.static_locals_inited.clone(),
             wheel: self.wheel.clone(),
             current_time: self.current_time,
             delta_count: self.delta_count,
@@ -343,6 +511,7 @@ impl Kernel {
             stopped: self.stopped,
             stdout: self.stdout.clone(),
             dumpfile_override: self.dumpfile_override.clone(),
+            trace_enabled: self.trace_enabled,
             under_ai: self.under_ai,
         }
     }
@@ -351,7 +520,13 @@ impl Kernel {
     pub fn restore(&mut self, snap: &KernelSnapshot) {
         self.state.clone_from(&snap.state);
         self.procs.clone_from(&snap.procs);
+        self.net_drivers.clone_from(&snap.net_drivers);
         self.waiters.clone_from(&snap.waiters);
+        self.array_waiters.clone_from(&snap.array_waiters);
+        self.static_subroutine_locals
+            .clone_from(&snap.static_subroutine_locals);
+        self.static_locals_inited
+            .clone_from(&snap.static_locals_inited);
         self.wheel.clone_from(&snap.wheel);
         self.current_time = snap.current_time;
         self.delta_count = snap.delta_count;
@@ -360,6 +535,7 @@ impl Kernel {
         self.stopped = snap.stopped;
         self.stdout.clone_from(&snap.stdout);
         self.dumpfile_override.clone_from(&snap.dumpfile_override);
+        self.trace_enabled = snap.trace_enabled;
         self.under_ai = snap.under_ai;
     }
 
@@ -522,16 +698,7 @@ impl Kernel {
         }
 
         // Postponed region: evaluate `$strobe` after all Active/Inactive/NBA deltas settle.
-        let strobes = self
-            .wheel
-            .get_mut(&self.current_time)
-            .map(|slot| std::mem::take(&mut slot.strobes))
-            .unwrap_or_default();
-        for st in strobes {
-            let line = format_display(&st.args, &self.state, &st.locals, self.current_time)?;
-            self.stdout.push_str(&line);
-            self.stdout.push('\n');
-        }
+        self.flush_postponed_strobes()?;
         if let Some(hook) = &mut self.phase_hook {
             hook.on_postponed(self.current_time);
         }
@@ -546,6 +713,38 @@ impl Kernel {
         }
 
         Ok(StopReason::StepComplete)
+    }
+
+    fn flush_postponed_strobes(&mut self) -> SimResult<()> {
+        let strobes = self
+            .wheel
+            .get_mut(&self.current_time)
+            .map(|slot| std::mem::take(&mut slot.strobes))
+            .unwrap_or_default();
+        for st in strobes {
+            let mut locals = st.locals;
+            if let Some(sub) = st.caller_sub {
+                if self.design.subroutine(sub).is_some_and(|d| !d.is_automatic) {
+                    if let Some(static_map) = self.static_subroutine_locals.get(sub.0 as usize) {
+                        for (slot, val) in static_map {
+                            locals.insert(*slot, val.clone());
+                        }
+                    }
+                }
+            }
+            let line = format_strobe_with_design(
+                &st.args,
+                &self.design,
+                &self.state,
+                &locals,
+                &mut self.static_subroutine_locals,
+                &mut self.static_locals_inited,
+                self.current_time,
+            )?;
+            self.stdout.push_str(&line);
+            self.stdout.push('\n');
+        }
+        Ok(())
     }
 
     /// Executes one delta cycle at the earliest pending timestamp (for GUI/debugger stepping).
@@ -573,16 +772,7 @@ impl Kernel {
                 && s.inactive_procs.is_empty()
                 && s.nba_updates.is_empty()
         }) {
-            let strobes = self
-                .wheel
-                .get_mut(&self.current_time)
-                .map(|slot| std::mem::take(&mut slot.strobes))
-                .unwrap_or_default();
-            for st in strobes {
-                let line = format_display(&st.args, &self.state, &st.locals, self.current_time)?;
-                self.stdout.push_str(&line);
-                self.stdout.push('\n');
-            }
+            self.flush_postponed_strobes()?;
             if self
                 .wheel
                 .get(&self.current_time)
@@ -632,10 +822,81 @@ impl Kernel {
                     &self.state,
                     self.current_time,
                 )?;
+                let mut dirty_nets = BTreeSet::<SignalId>::new();
+                let mut dirty_vars = BTreeMap::<SignalId, Logic4>::new();
+                let mut dirty_arrays = BTreeMap::<(ArrayId, usize), Logic4>::new();
                 for log in logs {
                     for w in log.writes {
-                        self.commit_signal_write(SignalId(w.signal), &w.value, sink)?;
+                        let sig = SignalId(w.signal);
+                        if self
+                            .design
+                            .signal(sig)
+                            .is_some_and(|s| s.net_kind.is_some())
+                        {
+                            if let Some(drv_map) = self.net_drivers.get_mut(sig.0 as usize) {
+                                drv_map.insert(w.process, w.value);
+                                dirty_nets.insert(sig);
+                            }
+                        } else {
+                            match w.slice {
+                                None => {
+                                    dirty_vars.insert(sig, w.value);
+                                }
+                                Some((lo, width)) => {
+                                    let entry = match dirty_vars.entry(sig) {
+                                        std::collections::btree_map::Entry::Occupied(e) => {
+                                            e.into_mut()
+                                        }
+                                        std::collections::btree_map::Entry::Vacant(e) => {
+                                            let base = self
+                                                .state
+                                                .read_driven(sig.0 as usize)
+                                                .ok_or_else(|| {
+                                                    SimError::Runtime(format!(
+                                                        "invalid signal id {}",
+                                                        sig.0
+                                                    ))
+                                                })?;
+                                            e.insert(base)
+                                        }
+                                    };
+                                    entry.write_slice(lo, width, &w.value);
+                                }
+                            }
+                        }
                     }
+                    for aw in log.array_writes {
+                        let key = (ArrayId(aw.array), aw.elem_idx as usize);
+                        match aw.slice {
+                            None => {
+                                dirty_arrays.insert(key, aw.value);
+                            }
+                            Some((lo, width)) => {
+                                let entry = match dirty_arrays.entry(key) {
+                                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                                    std::collections::btree_map::Entry::Vacant(e) => {
+                                        let Some(base) = self
+                                            .state
+                                            .read_array_elem(aw.array, aw.elem_idx as usize)
+                                        else {
+                                            continue;
+                                        };
+                                        e.insert(base)
+                                    }
+                                };
+                                entry.write_slice(lo, width, &aw.value);
+                            }
+                        }
+                    }
+                }
+                for (sig, val) in dirty_vars {
+                    self.commit_signal_write(sig, &val, sink)?;
+                }
+                for ((arr, elem_idx), val) in dirty_arrays {
+                    self.commit_array_write(arr, elem_idx, &val)?;
+                }
+                for sig in dirty_nets {
+                    self.resolve_and_commit_net(sig, sink)?;
                 }
             }
         }
@@ -672,8 +933,12 @@ impl Kernel {
             .map(|s| std::mem::take(&mut s.nba_updates))
             .unwrap_or_default();
         if !nbas.is_empty() {
+            let mut dirty_nets = BTreeSet::<SignalId>::new();
             for upd in nbas {
-                self.apply_lhs_signal_write(&upd.lhs, &upd.value, sink)?;
+                self.apply_nba_update(upd, &mut dirty_nets, sink)?;
+            }
+            for sig in dirty_nets {
+                self.resolve_and_commit_net(sig, sink)?;
             }
             self.delta_count += 1;
             return Ok(true);
@@ -693,6 +958,11 @@ impl Kernel {
         let idx = pid.0 as usize;
         if self.procs[idx].done {
             return Ok(());
+        }
+        if let Some(sub) = self.procs[idx].current_sub {
+            for (slot, val) in &self.static_subroutine_locals[sub.0 as usize] {
+                self.procs[idx].locals.insert(*slot, val.clone());
+            }
         }
 
         loop {
@@ -724,7 +994,7 @@ impl Kernel {
                             idx: stmt_idx + 1,
                         });
                     }
-                    if self.exec_stmt(pid, stmt, sink)? {
+                    if self.exec_stmt(pid, stmt, sink)? || self.finished || self.stopped {
                         // Process suspended on `#delay`, `@(event)`, `$finish`, or `$stop`.
                         return Ok(());
                     }
@@ -744,12 +1014,10 @@ impl Kernel {
                     }
                 }
                 Frame::While { cond, body } => {
-                    let c = eval_expr(
-                        &cond,
-                        &self.state,
-                        &self.procs[idx].locals,
-                        self.current_time,
-                    )?;
+                    let c = self.eval_stmt_expr(pid, &cond, sink)?;
+                    if self.finished || self.stopped {
+                        return Ok(());
+                    }
                     if c.is_truthy() {
                         self.procs[idx].stack.push(Frame::While {
                             cond,
@@ -784,8 +1052,11 @@ impl Kernel {
                     }
                     let cont = match &cond {
                         Some(c) => {
-                            eval_expr(c, &self.state, &self.procs[idx].locals, self.current_time)?
-                                .is_truthy()
+                            let cv = self.eval_stmt_expr(pid, c, sink)?;
+                            if self.finished || self.stopped {
+                                return Ok(());
+                            }
+                            cv.is_truthy()
                         }
                         None => true,
                     };
@@ -802,8 +1073,126 @@ impl Kernel {
                         });
                     }
                 }
+                Frame::CallReturn {
+                    sub,
+                    caller_locals,
+                    caller_sub,
+                    writebacks,
+                    ret_slot: _,
+                } => {
+                    self.finish_call_return(
+                        pid,
+                        sub,
+                        caller_locals,
+                        caller_sub,
+                        &writebacks,
+                        sink,
+                    )?;
+                }
             }
         }
+    }
+
+    fn save_proc_static_locals(&mut self, pid: ProcessId, sub: SubroutineId) {
+        let idx = pid.0 as usize;
+        if let Some(decl) = self.design.subroutine(sub) {
+            if !decl.is_automatic {
+                self.static_subroutine_locals[sub.0 as usize] = self.procs[idx].locals.clone();
+            } else if !decl.static_locals.is_empty() {
+                let dst = &mut self.static_subroutine_locals[sub.0 as usize];
+                for &(slot, _, _, _) in &decl.static_locals {
+                    if let Some(v) = self.procs[idx].locals.get(&slot) {
+                        dst.insert(slot, v.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    fn eval_stmt_expr(
+        &mut self,
+        pid: ProcessId,
+        expr: &SimExpr,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<Logic4> {
+        let idx = pid.0 as usize;
+        let caller_sub = self.procs[idx].current_sub;
+        if let Some(sub) = caller_sub {
+            self.save_proc_static_locals(pid, sub);
+        }
+        let (val, effects) = eval_expr_with_effects_in_sub(
+            expr,
+            &self.design,
+            &self.state,
+            &mut self.procs[idx].locals,
+            caller_sub,
+            &mut self.static_subroutine_locals,
+            &mut self.static_locals_inited,
+            self.current_time,
+        )?;
+        if let Some(sub) = caller_sub {
+            self.save_proc_static_locals(pid, sub);
+        }
+        self.apply_expr_side_effects(pid, effects, sink)?;
+        Ok(val)
+    }
+
+    fn apply_expr_side_effects(
+        &mut self,
+        pid: ProcessId,
+        effects: ExprSideEffects,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<()> {
+        let mut dirty_nets = BTreeSet::<SignalId>::new();
+        for (sig, val) in effects.signal_writes {
+            if self
+                .design
+                .signal(sig)
+                .is_some_and(|s| s.net_kind.is_some())
+            {
+                if let Some(drv_map) = self.net_drivers.get_mut(sig.0 as usize) {
+                    drv_map.insert(pid.0, val);
+                    dirty_nets.insert(sig);
+                }
+            } else {
+                self.commit_signal_write(sig, &val, sink)?;
+            }
+        }
+        for sig in dirty_nets {
+            self.resolve_and_commit_net(sig, sink)?;
+        }
+        for (array, flat_idx, val) in effects.array_writes {
+            self.commit_array_write(array, flat_idx, &val)?;
+        }
+        for (newline, text) in effects.stdout_ops {
+            self.stdout.push_str(&text);
+            if newline {
+                self.stdout.push('\n');
+            }
+        }
+        if !effects.strobes.is_empty() {
+            let slot = self.wheel.entry(self.current_time).or_default();
+            for (args, locals) in effects.strobes {
+                slot.strobes.push(StrobeItem {
+                    args,
+                    locals,
+                    caller_sub: None,
+                });
+            }
+        }
+        if let Some(path) = effects.dumpfile {
+            self.dumpfile_override = Some(path);
+        }
+        if effects.dumpvars {
+            self.trace_enabled = true;
+        }
+        if effects.finish {
+            self.finished = true;
+        }
+        if effects.stop {
+            self.stopped = true;
+        }
+        Ok(())
     }
 
     /// Executes one statement; returns `Ok(true)` if the process suspended or terminated.
@@ -829,23 +1218,20 @@ impl Kernel {
                 four_state,
                 init,
             } => {
-                let val = if let Some(expr) = init {
-                    let raw = eval_expr(
-                        &expr,
-                        &self.state,
-                        &self.procs[idx].locals,
-                        self.current_time,
-                    )?;
-                    let r = raw.resize(width, raw.is_signed()).with_signed(signed);
-                    if four_state {
-                        r
-                    } else {
-                        r.to_two_state()
+                if let Some(sub) = self.procs[idx].current_sub {
+                    let is_static_local = self
+                        .design
+                        .subroutine(sub)
+                        .is_some_and(|d| d.static_locals.iter().any(|&(s, _, _, _)| s == slot));
+                    if is_static_local && !self.static_locals_inited[sub.0 as usize].insert(slot) {
+                        return Ok(false);
                     }
-                } else if four_state {
-                    Logic4::all_x(width, signed)
+                }
+                let val = if let Some(expr) = init {
+                    let raw = self.eval_stmt_expr(pid, &expr, sink)?;
+                    coerce_logic4(&raw, width, signed, four_state)
                 } else {
-                    Logic4::zero(width, signed)
+                    default_logic4(width, signed, four_state)
                 };
                 self.procs[idx].locals.insert(slot, val);
                 Ok(false)
@@ -855,41 +1241,31 @@ impl Kernel {
                 rhs,
                 nonblocking,
             } => {
-                let val = eval_expr(
-                    &rhs,
-                    &self.state,
-                    &self.procs[idx].locals,
-                    self.current_time,
-                )?;
+                let val = self.eval_stmt_expr(pid, &rhs, sink)?;
+                if self.finished || self.stopped {
+                    return Ok(true);
+                }
                 if nonblocking {
-                    if let LhsTarget::Local(slot) = lhs {
-                        // Local variables in NBA still update on NBA; for simplicity update local immediately only if blocking.
-                        self.procs[idx].locals.insert(slot, val);
-                    } else {
-                        self.wheel
-                            .entry(self.current_time)
-                            .or_default()
-                            .nba_updates
-                            .push(NbaUpdate { lhs, value: val });
-                    }
+                    self.schedule_nba_lhs(pid, &lhs, &val, sink)?;
                 } else {
                     self.apply_blocking_lhs(pid, &lhs, &val, sink)?;
                 }
                 Ok(false)
             }
             Stmt::Delay { ticks, body } => {
-                let tv = eval_expr(
-                    &ticks,
-                    &self.state,
-                    &self.procs[idx].locals,
-                    self.current_time,
-                )?;
+                let tv = self.eval_stmt_expr(pid, &ticks, sink)?;
+                if self.finished || self.stopped {
+                    return Ok(true);
+                }
                 let delta = tv.to_u64().unwrap_or(0);
                 self.procs[idx].stack.push(Frame::Seq {
                     stmts: vec![*body],
                     idx: 0,
                 });
                 self.procs[idx].queued = true;
+                if let Some(sub) = self.procs[idx].current_sub {
+                    self.save_proc_static_locals(pid, sub);
+                }
                 if delta == 0 {
                     // IEEE 1800-2023 §4.4.2.2: `#0` suspends to Inactive region of the current slot.
                     self.wheel
@@ -908,11 +1284,29 @@ impl Kernel {
                 Ok(true)
             }
             Stmt::EventWait { events, body } => {
+                let mut waiting_arrays = Vec::new();
+                if events.is_empty() || events.iter().all(|e| e.edge == EdgeKind::Any) {
+                    let mut sig_reads = Vec::new();
+                    let mut sig_writes = Vec::new();
+                    let mut arr_writes = Vec::new();
+                    self.design.collect_io_transitive(
+                        &body,
+                        &mut sig_reads,
+                        &mut sig_writes,
+                        &mut waiting_arrays,
+                        &mut arr_writes,
+                    );
+                    waiting_arrays.sort_unstable();
+                    waiting_arrays.dedup();
+                }
                 self.procs[idx].stack.push(Frame::Seq {
                     stmts: vec![*body],
                     idx: 0,
                 });
-                self.register_waiters(pid, events);
+                if let Some(sub) = self.procs[idx].current_sub {
+                    self.save_proc_static_locals(pid, sub);
+                }
+                self.register_waiters(pid, events, waiting_arrays);
                 Ok(true)
             }
             Stmt::If {
@@ -920,12 +1314,10 @@ impl Kernel {
                 then_branch,
                 else_branch,
             } => {
-                let c = eval_expr(
-                    &cond,
-                    &self.state,
-                    &self.procs[idx].locals,
-                    self.current_time,
-                )?;
+                let c = self.eval_stmt_expr(pid, &cond, sink)?;
+                if self.finished || self.stopped {
+                    return Ok(true);
+                }
                 if c.is_truthy() {
                     self.procs[idx].stack.push(Frame::Seq {
                         stmts: vec![*then_branch],
@@ -945,20 +1337,16 @@ impl Kernel {
                 arms,
                 default,
             } => {
-                let disc = eval_expr(
-                    &expr,
-                    &self.state,
-                    &self.procs[idx].locals,
-                    self.current_time,
-                )?;
+                let disc = self.eval_stmt_expr(pid, &expr, sink)?;
+                if self.finished || self.stopped {
+                    return Ok(true);
+                }
                 for (pats, body) in arms {
                     for pat in pats {
-                        let pv = eval_expr(
-                            &pat,
-                            &self.state,
-                            &self.procs[idx].locals,
-                            self.current_time,
-                        )?;
+                        let pv = self.eval_stmt_expr(pid, &pat, sink)?;
+                        if self.finished || self.stopped {
+                            return Ok(true);
+                        }
                         if case_matches(kind, &disc, &pv) {
                             self.procs[idx].stack.push(Frame::Seq {
                                 stmts: vec![body],
@@ -977,12 +1365,10 @@ impl Kernel {
                 Ok(false)
             }
             Stmt::Repeat { count, body } => {
-                let cv = eval_expr(
-                    &count,
-                    &self.state,
-                    &self.procs[idx].locals,
-                    self.current_time,
-                )?;
+                let cv = self.eval_stmt_expr(pid, &count, sink)?;
+                if self.finished || self.stopped {
+                    return Ok(true);
+                }
                 let remaining = cv.to_i128().unwrap_or(0).max(0) as usize;
                 if remaining > 0 {
                     self.procs[idx].stack.push(Frame::Repeat {
@@ -1020,32 +1406,42 @@ impl Kernel {
             }
             Stmt::Display { kind, args } => {
                 match kind {
-                    DisplayKind::Display => {
-                        let line = format_display(
+                    DisplayKind::Display | DisplayKind::Write => {
+                        let caller_sub = self.procs[idx].current_sub;
+                        if let Some(sub) = caller_sub {
+                            self.save_proc_static_locals(pid, sub);
+                        }
+                        let (line, effects) = format_display_with_effects_in_sub(
                             &args,
+                            &self.design,
                             &self.state,
-                            &self.procs[idx].locals,
+                            &mut self.procs[idx].locals,
+                            caller_sub,
+                            &mut self.static_subroutine_locals,
+                            &mut self.static_locals_inited,
                             self.current_time,
                         )?;
+                        if let Some(sub) = caller_sub {
+                            self.save_proc_static_locals(pid, sub);
+                        }
+                        self.apply_expr_side_effects(pid, effects, sink)?;
                         self.stdout.push_str(&line);
-                        self.stdout.push('\n');
-                    }
-                    DisplayKind::Write => {
-                        let line = format_display(
-                            &args,
-                            &self.state,
-                            &self.procs[idx].locals,
-                            self.current_time,
-                        )?;
-                        self.stdout.push_str(&line);
+                        if matches!(kind, DisplayKind::Display) {
+                            self.stdout.push('\n');
+                        }
                     }
                     DisplayKind::Strobe => {
                         let locals = self.procs[idx].locals.clone();
+                        let caller_sub = self.procs[idx].current_sub;
                         self.wheel
                             .entry(self.current_time)
                             .or_default()
                             .strobes
-                            .push(StrobeItem { args, locals });
+                            .push(StrobeItem {
+                                args,
+                                locals,
+                                caller_sub,
+                            });
                     }
                 }
                 Ok(false)
@@ -1066,10 +1462,299 @@ impl Kernel {
                 self.trace_enabled = true;
                 Ok(false)
             }
+            Stmt::Call { sub, args } => {
+                let call_depth = self.procs[idx]
+                    .stack
+                    .iter()
+                    .filter(|f| matches!(f, Frame::CallReturn { .. }))
+                    .count();
+                if call_depth >= MAX_CALL_DEPTH {
+                    return Err(SimError::Runtime(format!(
+                        "subroutine call depth exceeded {MAX_CALL_DEPTH}"
+                    )));
+                }
+                let decl =
+                    self.design.subroutine(sub).cloned().ok_or_else(|| {
+                        SimError::Runtime(format!("invalid subroutine id {}", sub.0))
+                    })?;
+
+                // Evaluate `input`/`inout`/`ref` arguments in caller's frame before swapping locals.
+                let mut in_vals = Vec::with_capacity(decl.params.len());
+                for (param, arg) in decl.params.iter().zip(args.iter()) {
+                    if matches!(param.dir, ParamDir::Input | ParamDir::Inout | ParamDir::Ref) {
+                        let raw = if let Some(expr) = &arg.expr {
+                            self.eval_stmt_expr(pid, expr, sink)?
+                        } else if let Some(target) = &arg.target {
+                            self.read_lhs_value(pid, target, sink)?
+                        } else {
+                            default_logic4(param.width, param.signed, param.four_state)
+                        };
+                        if self.finished || self.stopped {
+                            return Ok(true);
+                        }
+                        in_vals.push(Some(coerce_logic4(
+                            &raw,
+                            param.width,
+                            param.signed,
+                            param.four_state,
+                        )));
+                    } else {
+                        in_vals.push(None);
+                    }
+                }
+
+                if let Some(prev_sub) = self.procs[idx].current_sub {
+                    self.save_proc_static_locals(pid, prev_sub);
+                }
+
+                let caller_locals = std::mem::take(&mut self.procs[idx].locals);
+                let caller_sub = self.procs[idx].current_sub.take();
+
+                if decl.is_automatic {
+                    for &(slot, _, _, _) in &decl.static_locals {
+                        if let Some(v) = self.static_subroutine_locals[sub.0 as usize].get(&slot) {
+                            self.procs[idx].locals.insert(slot, v.clone());
+                        }
+                    }
+                    if let Some(rs) = decl.ret_slot {
+                        self.procs[idx].locals.insert(
+                            rs,
+                            default_logic4(decl.ret_width, decl.ret_signed, decl.ret_four_state),
+                        );
+                    }
+                    if !decl.static_locals.is_empty() {
+                        self.procs[idx].current_sub = Some(sub);
+                    }
+                } else {
+                    self.procs[idx].locals = self.static_subroutine_locals[sub.0 as usize].clone();
+                    self.procs[idx].current_sub = Some(sub);
+                }
+
+                for (param, val_opt) in decl.params.iter().zip(in_vals) {
+                    match val_opt {
+                        Some(v) => {
+                            self.procs[idx].locals.insert(param.slot, v);
+                        }
+                        None => {
+                            if decl.is_automatic {
+                                self.procs[idx].locals.insert(
+                                    param.slot,
+                                    default_logic4(param.width, param.signed, param.four_state),
+                                );
+                            }
+                        }
+                    }
+                }
+
+                let mut writebacks = Vec::new();
+                for (param, arg) in decl.params.iter().zip(args.iter()) {
+                    if matches!(
+                        param.dir,
+                        ParamDir::Output | ParamDir::Inout | ParamDir::Ref
+                    ) {
+                        if let Some(target) = &arg.target {
+                            writebacks.push((param.slot, target.clone()));
+                        }
+                    }
+                }
+
+                self.procs[idx].stack.push(Frame::CallReturn {
+                    sub,
+                    caller_locals,
+                    caller_sub,
+                    writebacks,
+                    ret_slot: decl.ret_slot,
+                });
+                self.procs[idx].stack.push(Frame::Seq {
+                    stmts: vec![decl.body],
+                    idx: 0,
+                });
+                Ok(false)
+            }
+            Stmt::Return(opt_expr) => {
+                let ret_val = if let Some(expr) = opt_expr {
+                    let v = self.eval_stmt_expr(pid, &expr, sink)?;
+                    if self.finished || self.stopped {
+                        return Ok(true);
+                    }
+                    Some(v)
+                } else {
+                    None
+                };
+                while let Some(frame) = self.procs[idx].stack.pop() {
+                    if let Frame::CallReturn {
+                        sub,
+                        caller_locals,
+                        caller_sub,
+                        writebacks,
+                        ret_slot,
+                    } = frame
+                    {
+                        if let (Some(rv), Some(rs)) = (ret_val, ret_slot) {
+                            if let Some(decl) = self.design.subroutine(sub) {
+                                let coerced = coerce_logic4(
+                                    &rv,
+                                    decl.ret_width,
+                                    decl.ret_signed,
+                                    decl.ret_four_state,
+                                );
+                                self.procs[idx].locals.insert(rs, coerced);
+                            }
+                        }
+                        self.finish_call_return(
+                            pid,
+                            sub,
+                            caller_locals,
+                            caller_sub,
+                            &writebacks,
+                            sink,
+                        )?;
+                        return Ok(false);
+                    }
+                }
+                self.procs[idx].done = true;
+                Ok(true)
+            }
+            Stmt::ReadMem {
+                hex,
+                path,
+                array,
+                start,
+                finish,
+            } => {
+                self.exec_readmem(
+                    pid,
+                    hex,
+                    &path,
+                    array,
+                    start.as_ref(),
+                    finish.as_ref(),
+                    sink,
+                )?;
+                Ok(false)
+            }
         }
     }
 
-    fn apply_blocking_lhs(
+    fn finish_call_return(
+        &mut self,
+        pid: ProcessId,
+        sub: SubroutineId,
+        caller_locals: BTreeMap<LocalSlot, Logic4>,
+        caller_sub: Option<SubroutineId>,
+        writebacks: &[(LocalSlot, LhsTarget)],
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<()> {
+        let idx = pid.0 as usize;
+        let wb_vals: Vec<(Logic4, &LhsTarget)> = writebacks
+            .iter()
+            .map(|(slot, target)| {
+                let v = self.procs[idx]
+                    .locals
+                    .get(slot)
+                    .cloned()
+                    .unwrap_or_else(|| Logic4::all_x(1, false));
+                (v, target)
+            })
+            .collect();
+
+        self.save_proc_static_locals(pid, sub);
+
+        self.procs[idx].locals = caller_locals;
+        self.procs[idx].current_sub = caller_sub;
+        if let Some(prev_sub) = caller_sub {
+            for (slot, val) in &self.static_subroutine_locals[prev_sub.0 as usize] {
+                self.procs[idx].locals.insert(*slot, val.clone());
+            }
+        }
+
+        let mut dirty_nets = BTreeSet::new();
+        for (val, target) in wb_vals {
+            self.apply_blocking_lhs_inner(pid, target, &val, &mut dirty_nets, sink)?;
+        }
+        for sig in dirty_nets {
+            self.resolve_and_commit_net(sig, sink)?;
+        }
+        if let Some(prev_sub) = caller_sub {
+            self.save_proc_static_locals(pid, prev_sub);
+        }
+        Ok(())
+    }
+
+    fn read_lhs_value(
+        &mut self,
+        pid: ProcessId,
+        target: &LhsTarget,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<Logic4> {
+        let idx = pid.0 as usize;
+        match target {
+            LhsTarget::Signal(sig) => self
+                .state
+                .read(sig.0 as usize)
+                .ok_or_else(|| SimError::Runtime(format!("invalid signal id {}", sig.0))),
+            LhsTarget::SignalSlice { sig, lo, width } => {
+                let base = self
+                    .state
+                    .read(sig.0 as usize)
+                    .ok_or_else(|| SimError::Runtime(format!("invalid signal id {}", sig.0)))?;
+                Ok(base.slice(*lo, *width))
+            }
+            LhsTarget::Local(slot) => {
+                self.procs[idx].locals.get(slot).cloned().ok_or_else(|| {
+                    SimError::Runtime(format!("uninitialized local slot {}", slot.0))
+                })
+            }
+            LhsTarget::LocalSlice {
+                slot, lo, width, ..
+            } => {
+                let base = self.procs[idx].locals.get(slot).ok_or_else(|| {
+                    SimError::Runtime(format!("uninitialized local slot {}", slot.0))
+                })?;
+                Ok(base.slice(*lo, *width))
+            }
+            LhsTarget::ArrayElem {
+                array,
+                indices,
+                slice,
+            } => {
+                let decl =
+                    self.design.array(*array).cloned().ok_or_else(|| {
+                        SimError::Runtime(format!("invalid array id {}", array.0))
+                    })?;
+                let mut idx_vals: Option<Vec<i128>> = Some(Vec::with_capacity(indices.len()));
+                for idx_expr in indices {
+                    let v = self.eval_stmt_expr(pid, idx_expr, sink)?;
+                    if let (Some(vec), Some(n)) = (&mut idx_vals, v.to_i128()) {
+                        vec.push(n);
+                    } else {
+                        idx_vals = None;
+                    }
+                }
+                let elem = if let Some(fi) = idx_vals.and_then(|v| decl.flat_index(&v)) {
+                    self.state.read_array_elem(array.0, fi).map_or_else(
+                        || default_logic4(decl.elem_width, decl.signed, decl.four_state),
+                        |v| v.with_signed(decl.signed),
+                    )
+                } else {
+                    default_logic4(decl.elem_width, decl.signed, decl.four_state)
+                };
+                Ok(match slice {
+                    Some((lo, width)) => elem.slice(*lo, *width),
+                    None => elem,
+                })
+            }
+            LhsTarget::Concat(parts) => {
+                let mut vals = Vec::with_capacity(parts.len());
+                for p in parts {
+                    vals.push(self.read_lhs_value(pid, p, sink)?);
+                }
+                Ok(Logic4::concat(&vals))
+            }
+        }
+    }
+
+    fn schedule_nba_lhs(
         &mut self,
         pid: ProcessId,
         lhs: &LhsTarget,
@@ -1077,25 +1762,117 @@ impl Kernel {
         sink: &mut dyn TraceSink,
     ) -> SimResult<()> {
         match lhs {
-            LhsTarget::Local(slot) => {
-                let locals = &mut self.procs[pid.0 as usize].locals;
-                let updated = if let Some(prev) = locals.get(slot) {
-                    val.resize(prev.width(), val.is_signed())
-                        .with_signed(prev.is_signed())
-                } else {
-                    val.clone()
-                };
-                locals.insert(*slot, updated);
+            LhsTarget::Signal(sig) => {
+                self.wheel
+                    .entry(self.current_time)
+                    .or_default()
+                    .nba_updates
+                    .push(NbaUpdate {
+                        driver: pid.0,
+                        target: NbaTarget::Signal {
+                            sig: *sig,
+                            slice: None,
+                        },
+                        value: val.clone(),
+                    });
                 Ok(())
             }
-            LhsTarget::Signal(_) | LhsTarget::SignalSlice { .. } => {
-                self.apply_lhs_signal_write(lhs, val, sink)
+            LhsTarget::SignalSlice { sig, lo, width } => {
+                self.wheel
+                    .entry(self.current_time)
+                    .or_default()
+                    .nba_updates
+                    .push(NbaUpdate {
+                        driver: pid.0,
+                        target: NbaTarget::Signal {
+                            sig: *sig,
+                            slice: Some((*lo, *width)),
+                        },
+                        value: val.clone(),
+                    });
+                Ok(())
+            }
+            LhsTarget::Local(slot) => {
+                self.wheel
+                    .entry(self.current_time)
+                    .or_default()
+                    .nba_updates
+                    .push(NbaUpdate {
+                        driver: pid.0,
+                        target: NbaTarget::Local {
+                            pid,
+                            slot: *slot,
+                            slice: None,
+                            four_state: self.design.local_four_state(*slot),
+                        },
+                        value: val.clone(),
+                    });
+                Ok(())
+            }
+            LhsTarget::LocalSlice {
+                slot,
+                lo,
+                width,
+                four_state,
+            } => {
+                self.wheel
+                    .entry(self.current_time)
+                    .or_default()
+                    .nba_updates
+                    .push(NbaUpdate {
+                        driver: pid.0,
+                        target: NbaTarget::Local {
+                            pid,
+                            slot: *slot,
+                            slice: Some((*lo, *width)),
+                            four_state: *four_state,
+                        },
+                        value: val.clone(),
+                    });
+                Ok(())
+            }
+            LhsTarget::ArrayElem {
+                array,
+                indices,
+                slice,
+            } => {
+                // IEEE 1800-2023 §10.4.2: evaluate array index expressions in the Active region,
+                // while deferring element slice RMW to the NBA update region.
+                let decl =
+                    self.design.array(*array).cloned().ok_or_else(|| {
+                        SimError::Runtime(format!("invalid array id {}", array.0))
+                    })?;
+                let mut idx_vals: Option<Vec<i128>> = Some(Vec::with_capacity(indices.len()));
+                for idx_expr in indices {
+                    let v = self.eval_stmt_expr(pid, idx_expr, sink)?;
+                    if let (Some(vec), Some(n)) = (&mut idx_vals, v.to_i128()) {
+                        vec.push(n);
+                    } else {
+                        idx_vals = None;
+                    }
+                }
+                let flat_idx = idx_vals.and_then(|v| decl.flat_index(&v));
+                self.wheel
+                    .entry(self.current_time)
+                    .or_default()
+                    .nba_updates
+                    .push(NbaUpdate {
+                        driver: pid.0,
+                        target: NbaTarget::ArrayElem {
+                            array: *array,
+                            flat_idx,
+                            slice: *slice,
+                        },
+                        value: val.clone(),
+                    });
+                Ok(())
             }
             LhsTarget::Concat(parts) => {
                 let mut widths = Vec::with_capacity(parts.len());
                 for p in parts {
-                    widths.push(lhs_width(
+                    widths.push(lhs_width_with_design(
                         p,
+                        Some(&self.design),
                         &self.state,
                         &self.procs[pid.0 as usize].locals,
                     )?);
@@ -1106,35 +1883,259 @@ impl Kernel {
                 for (part, w) in parts.iter().zip(widths) {
                     cursor -= w;
                     let slice = wide.slice(cursor, w);
-                    self.apply_blocking_lhs(pid, part, &slice, sink)?;
+                    self.schedule_nba_lhs(pid, part, &slice, sink)?;
                 }
                 Ok(())
             }
         }
     }
 
-    fn apply_lhs_signal_write(
+    fn apply_nba_update(
         &mut self,
+        upd: NbaUpdate,
+        dirty_nets: &mut BTreeSet<SignalId>,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<()> {
+        match upd.target {
+            NbaTarget::Signal { sig, slice } => {
+                if let Some((is_net, width, signed, four_state)) = self
+                    .design
+                    .signal(sig)
+                    .map(|s| (s.net_kind.is_some(), s.width, s.signed, s.four_state))
+                {
+                    if is_net {
+                        let driver_val = match slice {
+                            Some((lo, w)) => {
+                                let mut d = self
+                                    .net_drivers
+                                    .get(sig.0 as usize)
+                                    .and_then(|m| m.get(&upd.driver))
+                                    .cloned()
+                                    .unwrap_or_else(|| Logic4::all_z(width, signed));
+                                d.write_slice(lo, w, &upd.value);
+                                d
+                            }
+                            None => coerce_logic4(&upd.value, width, signed, four_state),
+                        };
+                        if let Some(drv_map) = self.net_drivers.get_mut(sig.0 as usize) {
+                            drv_map.insert(upd.driver, driver_val);
+                            dirty_nets.insert(sig);
+                        }
+                        return Ok(());
+                    }
+                }
+                match slice {
+                    Some((lo, w)) => {
+                        let mut cur = self.state.read_driven(sig.0 as usize).ok_or_else(|| {
+                            SimError::Runtime(format!("invalid signal id {}", sig.0))
+                        })?;
+                        cur.write_slice(lo, w, &upd.value);
+                        self.commit_signal_write(sig, &cur, sink)
+                    }
+                    None => self.commit_signal_write(sig, &upd.value, sink),
+                }
+            }
+            NbaTarget::ArrayElem {
+                array,
+                flat_idx,
+                slice,
+            } => {
+                let Some(fi) = flat_idx else {
+                    return Ok(());
+                };
+                let decl =
+                    self.design.array(array).cloned().ok_or_else(|| {
+                        SimError::Runtime(format!("invalid array id {}", array.0))
+                    })?;
+                let elem_val = if let Some((lo, w)) = slice {
+                    let Some(mut cur) = self.state.read_array_elem(array.0, fi) else {
+                        return Ok(());
+                    };
+                    cur.write_slice(lo, w, &upd.value);
+                    let mut coerced = cur.with_signed(decl.signed);
+                    if !decl.four_state {
+                        coerced = coerced.to_two_state();
+                    }
+                    coerced
+                } else {
+                    coerce_logic4(&upd.value, decl.elem_width, decl.signed, decl.four_state)
+                };
+                self.commit_array_write(array, fi, &elem_val)
+            }
+            NbaTarget::Local {
+                pid,
+                slot,
+                slice,
+                four_state,
+            } => {
+                let locals = &mut self.procs[pid.0 as usize].locals;
+                if let Some((lo, w)) = slice {
+                    if let Some(cur) = locals.get_mut(&slot) {
+                        cur.write_slice(lo, w, &upd.value);
+                        if !four_state {
+                            *cur = cur.to_two_state();
+                        }
+                    }
+                } else {
+                    let mut updated = if let Some(prev) = locals.get(&slot) {
+                        upd.value
+                            .resize(prev.width(), upd.value.is_signed())
+                            .with_signed(prev.is_signed())
+                    } else {
+                        upd.value
+                    };
+                    if !four_state {
+                        updated = updated.to_two_state();
+                    }
+                    locals.insert(slot, updated);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn apply_blocking_lhs(
+        &mut self,
+        pid: ProcessId,
         lhs: &LhsTarget,
         val: &Logic4,
         sink: &mut dyn TraceSink,
     ) -> SimResult<()> {
+        let mut dirty_nets = BTreeSet::new();
+        self.apply_blocking_lhs_inner(pid, lhs, val, &mut dirty_nets, sink)?;
+        for sig in dirty_nets {
+            self.resolve_and_commit_net(sig, sink)?;
+        }
+        Ok(())
+    }
+
+    fn apply_blocking_lhs_inner(
+        &mut self,
+        pid: ProcessId,
+        lhs: &LhsTarget,
+        val: &Logic4,
+        dirty_nets: &mut BTreeSet<SignalId>,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<()> {
         match lhs {
-            LhsTarget::Signal(sig) => self.commit_signal_write(*sig, val, sink),
+            LhsTarget::Local(slot) => {
+                let four_state = self.design.local_four_state(*slot);
+                let locals = &mut self.procs[pid.0 as usize].locals;
+                let mut updated = if let Some(prev) = locals.get(slot) {
+                    val.resize(prev.width(), val.is_signed())
+                        .with_signed(prev.is_signed())
+                } else {
+                    val.clone()
+                };
+                if !four_state {
+                    updated = updated.to_two_state();
+                }
+                locals.insert(*slot, updated);
+                Ok(())
+            }
+            LhsTarget::LocalSlice {
+                slot,
+                lo,
+                width,
+                four_state,
+            } => {
+                let locals = &mut self.procs[pid.0 as usize].locals;
+                let cur = locals.get_mut(slot).ok_or_else(|| {
+                    SimError::Runtime(format!("uninitialized local slot {}", slot.0))
+                })?;
+                cur.write_slice(*lo, *width, val);
+                if !*four_state {
+                    *cur = cur.to_two_state();
+                }
+                Ok(())
+            }
+            LhsTarget::Signal(sig) => {
+                if let Some((true, width, signed, four_state)) = self
+                    .design
+                    .signal(*sig)
+                    .map(|s| (s.net_kind.is_some(), s.width, s.signed, s.four_state))
+                {
+                    let driver_val = coerce_logic4(val, width, signed, four_state);
+                    if let Some(drv_map) = self.net_drivers.get_mut(sig.0 as usize) {
+                        drv_map.insert(pid.0, driver_val);
+                        dirty_nets.insert(*sig);
+                    }
+                    return Ok(());
+                }
+                self.commit_signal_write(*sig, val, sink)
+            }
             LhsTarget::SignalSlice { sig, lo, width } => {
+                if let Some((true, net_w, signed, _)) = self
+                    .design
+                    .signal(*sig)
+                    .map(|s| (s.net_kind.is_some(), s.width, s.signed, s.four_state))
+                {
+                    let mut driver_val = self
+                        .net_drivers
+                        .get(sig.0 as usize)
+                        .and_then(|m| m.get(&pid.0))
+                        .cloned()
+                        .unwrap_or_else(|| Logic4::all_z(net_w, signed));
+                    driver_val.write_slice(*lo, *width, val);
+                    if let Some(drv_map) = self.net_drivers.get_mut(sig.0 as usize) {
+                        drv_map.insert(pid.0, driver_val);
+                        dirty_nets.insert(*sig);
+                    }
+                    return Ok(());
+                }
                 let mut cur = self
                     .state
-                    .read(sig.0 as usize)
+                    .read_driven(sig.0 as usize)
                     .ok_or_else(|| SimError::Runtime(format!("invalid signal id {}", sig.0)))?;
                 cur.write_slice(*lo, *width, val);
                 self.commit_signal_write(*sig, &cur, sink)
             }
-            LhsTarget::Local(_) => Ok(()),
+            LhsTarget::ArrayElem {
+                array,
+                indices,
+                slice,
+            } => {
+                let decl =
+                    self.design.array(*array).cloned().ok_or_else(|| {
+                        SimError::Runtime(format!("invalid array id {}", array.0))
+                    })?;
+                let mut idx_vals: Option<Vec<i128>> = Some(Vec::with_capacity(indices.len()));
+                for idx_expr in indices {
+                    let v = self.eval_stmt_expr(pid, idx_expr, sink)?;
+                    if let (Some(vec), Some(n)) = (&mut idx_vals, v.to_i128()) {
+                        vec.push(n);
+                    } else {
+                        idx_vals = None;
+                    }
+                }
+                let Some(fi) = idx_vals.and_then(|v| decl.flat_index(&v)) else {
+                    // IEEE 1800-2023 §7.4.6: OOB or X/Z index write is silently ignored.
+                    return Ok(());
+                };
+                let elem_val = if let Some((lo, w)) = *slice {
+                    let Some(mut cur) = self.state.read_array_elem(array.0, fi) else {
+                        return Ok(());
+                    };
+                    cur.write_slice(lo, w, val);
+                    let mut coerced = cur.with_signed(decl.signed);
+                    if !decl.four_state {
+                        coerced = coerced.to_two_state();
+                    }
+                    coerced
+                } else {
+                    coerce_logic4(val, decl.elem_width, decl.signed, decl.four_state)
+                };
+                self.commit_array_write(*array, fi, &elem_val)
+            }
             LhsTarget::Concat(parts) => {
-                let empty_locals = BTreeMap::new();
                 let mut widths = Vec::with_capacity(parts.len());
                 for p in parts {
-                    widths.push(lhs_width(p, &self.state, &empty_locals)?);
+                    widths.push(lhs_width_with_design(
+                        p,
+                        Some(&self.design),
+                        &self.state,
+                        &self.procs[pid.0 as usize].locals,
+                    )?);
                 }
                 let total: u32 = widths.iter().sum();
                 let wide = val.resize(total.max(1), false);
@@ -1142,11 +2143,29 @@ impl Kernel {
                 for (part, w) in parts.iter().zip(widths) {
                     cursor -= w;
                     let slice = wide.slice(cursor, w);
-                    self.apply_lhs_signal_write(part, &slice, sink)?;
+                    self.apply_blocking_lhs_inner(pid, part, &slice, dirty_nets, sink)?;
                 }
                 Ok(())
             }
         }
+    }
+
+    fn resolve_and_commit_net(&mut self, sig: SignalId, sink: &mut dyn TraceSink) -> SimResult<()> {
+        let Some((width, signed, net_kind)) = self
+            .design
+            .signal(sig)
+            .and_then(|s| s.net_kind.map(|nk| (s.width, s.signed, nk)))
+        else {
+            return Ok(());
+        };
+        let resolved = Logic4::resolve_tri_per_bit(
+            width,
+            self.net_drivers[sig.0 as usize].values(),
+            net_kind,
+            self.design.per_bit_net_kind(sig),
+        )
+        .with_signed(signed);
+        self.commit_signal_write(sig, &resolved, sink)
     }
 
     fn commit_signal_write(
@@ -1171,6 +2190,49 @@ impl Kernel {
             .read(sig.0 as usize)
             .ok_or_else(|| SimError::Runtime(format!("invalid signal id {}", sig.0)))?;
         self.notify_signal_change(sig, &prev, &next, sink)
+    }
+
+    fn commit_array_write(
+        &mut self,
+        array: ArrayId,
+        flat_idx: usize,
+        val: &Logic4,
+    ) -> SimResult<()> {
+        if self.design.array(array).is_none() {
+            return Err(SimError::Runtime(format!("invalid array id {}", array.0)));
+        }
+        if self.state.write_array_elem(array.0, flat_idx, val) {
+            self.notify_array_change(array);
+        }
+        Ok(())
+    }
+
+    fn notify_array_change(&mut self, array: ArrayId) {
+        if let Some(df_procs) = self.array_fanout.get(array.0 as usize) {
+            if !df_procs.is_empty() {
+                let slot = self.wheel.entry(self.current_time).or_default();
+                for &pid in df_procs {
+                    slot.active_dataflow.insert(pid);
+                }
+            }
+        }
+        let to_wake: Vec<ProcessId> = self
+            .array_waiters
+            .get(array.0 as usize)
+            .cloned()
+            .unwrap_or_default();
+        for pid in to_wake {
+            self.clear_waiters(pid);
+            let p = &mut self.procs[pid.0 as usize];
+            if !p.queued && !p.done {
+                p.queued = true;
+                self.wheel
+                    .entry(self.current_time)
+                    .or_default()
+                    .active_procs
+                    .push_back(pid);
+            }
+        }
     }
 
     fn notify_signal_change(
@@ -1231,14 +2293,25 @@ impl Kernel {
         Ok(())
     }
 
-    fn register_waiters(&mut self, pid: ProcessId, events: Vec<SensitivityItem>) {
+    fn register_waiters(
+        &mut self,
+        pid: ProcessId,
+        events: Vec<SensitivityItem>,
+        waiting_arrays: Vec<ArrayId>,
+    ) {
         self.clear_waiters(pid);
         for ev in &events {
             if let Some(bucket) = self.waiters.get_mut(ev.signal.0 as usize) {
                 bucket.push((pid, ev.edge));
             }
         }
+        for &arr in &waiting_arrays {
+            if let Some(bucket) = self.array_waiters.get_mut(arr.0 as usize) {
+                bucket.push(pid);
+            }
+        }
         self.procs[pid.0 as usize].waiting = events;
+        self.procs[pid.0 as usize].waiting_arrays = waiting_arrays;
     }
 
     fn clear_waiters(&mut self, pid: ProcessId) {
@@ -1248,7 +2321,282 @@ impl Kernel {
                 bucket.retain(|&(p, _)| p != pid);
             }
         }
+        let old_arrs = std::mem::take(&mut self.procs[pid.0 as usize].waiting_arrays);
+        for arr in old_arrs {
+            if let Some(bucket) = self.array_waiters.get_mut(arr.0 as usize) {
+                bucket.retain(|&p| p != pid);
+            }
+        }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_readmem(
+        &mut self,
+        pid: ProcessId,
+        hex: bool,
+        path: &str,
+        array: ArrayId,
+        start: Option<&SimExpr>,
+        finish: Option<&SimExpr>,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<()> {
+        let content = std::fs::read_to_string(path)?;
+        let decl = self
+            .design
+            .array(array)
+            .cloned()
+            .ok_or_else(|| SimError::Runtime(format!("invalid array id {}", array.0)))?;
+        let elem_count = decl.elem_count();
+        if elem_count == 0 || decl.dims.is_empty() {
+            return Ok(());
+        }
+
+        let lo = decl.dims[0].0.min(decl.dims[0].1);
+        let hi = if decl.dims.len() == 1 {
+            decl.dims[0].0.max(decl.dims[0].1)
+        } else {
+            lo + (elem_count as i128) - 1
+        };
+
+        let start_addr = if let Some(s) = start {
+            let Some(v) = self.eval_stmt_expr(pid, s, sink)?.to_i128() else {
+                return Ok(());
+            };
+            v
+        } else {
+            lo
+        };
+        let finish_addr = if let Some(f) = finish {
+            let Some(v) = self.eval_stmt_expr(pid, f, sink)?.to_i128() else {
+                return Ok(());
+            };
+            v
+        } else {
+            hi
+        };
+
+        let step: i128 = if start_addr <= finish_addr { 1 } else { -1 };
+        let tokens = tokenize_readmem(&content, path)?;
+
+        let mut cur_addr = start_addr;
+        let mut any_changed = false;
+        let mut indices = vec![0i128; decl.dims.len()];
+
+        for tok in tokens {
+            if let Some(addr_str) = tok.strip_prefix('@') {
+                let clean: String = addr_str.chars().filter(|&c| c != '_').collect();
+                let hex_digits = clean
+                    .strip_prefix("0x")
+                    .or_else(|| clean.strip_prefix("0X"))
+                    .unwrap_or(&clean);
+                if hex_digits.is_empty() {
+                    return Err(SimError::Runtime(format!(
+                        "empty @address directive in $readmem file '{path}'"
+                    )));
+                }
+                let raw = u128::from_str_radix(hex_digits, 16).map_err(|_| {
+                    SimError::Runtime(format!(
+                        "invalid @address '{tok}' in $readmem file '{path}'"
+                    ))
+                })?;
+                cur_addr = if (raw >> 64) == 0 && (raw >> 63) == 1 && lo < 0 {
+                    i128::from(raw as u64 as i64)
+                } else {
+                    raw as i128
+                };
+                continue;
+            }
+
+            let val = parse_readmem_word(
+                &tok,
+                hex,
+                decl.elem_width,
+                decl.signed,
+                decl.four_state,
+                path,
+            )?;
+            let in_bounds = if step > 0 {
+                cur_addr >= start_addr && cur_addr <= finish_addr
+            } else {
+                cur_addr <= start_addr && cur_addr >= finish_addr
+            };
+
+            if in_bounds {
+                if decl.dims.len() == 1 {
+                    indices[0] = cur_addr;
+                    if let Some(fi) = decl.flat_index(&indices) {
+                        any_changed |= self.state.write_array_elem(array.0, fi, &val);
+                    }
+                } else if let Some(rel_start) = cur_addr.checked_sub(lo) {
+                    if rel_start >= 0 {
+                        let mut rem = rel_start;
+                        let mut valid = true;
+                        for (dim_idx, &(left, right)) in decl.dims.iter().enumerate().rev() {
+                            let d_lo = left.min(right);
+                            let d_len = (left.abs_diff(right) as i128) + 1;
+                            if d_len <= 0 {
+                                valid = false;
+                                break;
+                            }
+                            indices[dim_idx] = d_lo + (rem % d_len);
+                            rem /= d_len;
+                        }
+                        if valid && rem == 0 {
+                            if let Some(fi) = decl.flat_index(&indices) {
+                                any_changed |= self.state.write_array_elem(array.0, fi, &val);
+                            }
+                        }
+                    }
+                }
+            }
+
+            cur_addr = cur_addr.saturating_add(step);
+        }
+
+        if any_changed {
+            self.notify_array_change(array);
+        }
+        Ok(())
+    }
+}
+
+fn tokenize_readmem(content: &str, path: &str) -> SimResult<Vec<String>> {
+    let mut stripped = String::with_capacity(content.len());
+    let mut chars = content.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '/' {
+            match chars.peek().copied() {
+                Some('/') => {
+                    chars.next();
+                    for nc in chars.by_ref() {
+                        if nc == '\n' {
+                            stripped.push('\n');
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Some('*') => {
+                    chars.next();
+                    let mut closed = false;
+                    while let Some(bc) = chars.next() {
+                        if bc == '*' && chars.peek() == Some(&'/') {
+                            chars.next();
+                            closed = true;
+                            break;
+                        }
+                    }
+                    if !closed {
+                        return Err(SimError::Runtime(format!(
+                            "unclosed block comment in $readmem file '{path}'"
+                        )));
+                    }
+                    stripped.push(' ');
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        stripped.push(c);
+    }
+    Ok(stripped
+        .split_ascii_whitespace()
+        .map(str::to_string)
+        .collect())
+}
+
+fn parse_readmem_word(
+    tok: &str,
+    hex: bool,
+    width: u32,
+    signed: bool,
+    four_state: bool,
+    path: &str,
+) -> SimResult<Logic4> {
+    let clean: String = tok.chars().filter(|&c| c != '_').collect();
+    let Some(msb_char) = clean.chars().next() else {
+        return Err(SimError::Runtime(format!(
+            "empty data token '{tok}' in $readmem file '{path}'"
+        )));
+    };
+    let msb_fill = match msb_char {
+        'x' | 'X' => Bit4::X,
+        'z' | 'Z' | '?' => Bit4::Z,
+        _ => Bit4::Zero,
+    };
+
+    let mut out = Logic4::filled(width, signed, msb_fill);
+    let mut bit_idx = 0u32;
+
+    if hex {
+        for ch in clean.chars().rev() {
+            let bits = match ch {
+                '0'..='9' | 'a'..='f' | 'A'..='F' => {
+                    let nib = ch.to_digit(16).ok_or_else(|| {
+                        SimError::Runtime(format!("invalid hex digit '{ch}' in '{path}'"))
+                    })?;
+                    [
+                        if (nib & 1) != 0 {
+                            Bit4::One
+                        } else {
+                            Bit4::Zero
+                        },
+                        if (nib & 2) != 0 {
+                            Bit4::One
+                        } else {
+                            Bit4::Zero
+                        },
+                        if (nib & 4) != 0 {
+                            Bit4::One
+                        } else {
+                            Bit4::Zero
+                        },
+                        if (nib & 8) != 0 {
+                            Bit4::One
+                        } else {
+                            Bit4::Zero
+                        },
+                    ]
+                }
+                'x' | 'X' => [Bit4::X; 4],
+                'z' | 'Z' | '?' => [Bit4::Z; 4],
+                _ => {
+                    return Err(SimError::Runtime(format!(
+                        "invalid $readmemh token '{tok}' in '{path}'"
+                    )));
+                }
+            };
+            for b in bits {
+                if bit_idx < width {
+                    out.set_bit(bit_idx, b);
+                }
+                bit_idx = bit_idx.saturating_add(1);
+            }
+        }
+    } else {
+        for ch in clean.chars().rev() {
+            let b = match ch {
+                '0' => Bit4::Zero,
+                '1' => Bit4::One,
+                'x' | 'X' => Bit4::X,
+                'z' | 'Z' | '?' => Bit4::Z,
+                _ => {
+                    return Err(SimError::Runtime(format!(
+                        "invalid $readmemb token '{tok}' in '{path}'"
+                    )));
+                }
+            };
+            if bit_idx < width {
+                out.set_bit(bit_idx, b);
+            }
+            bit_idx = bit_idx.saturating_add(1);
+        }
+    }
+
+    if !four_state {
+        out = out.to_two_state();
+    }
+    Ok(out)
 }
 
 fn edge_matches(edge: EdgeKind, prev: Bit4, next: Bit4) -> bool {
@@ -1260,84 +2608,2652 @@ fn edge_matches(edge: EdgeKind, prev: Bit4, next: Bit4) -> bool {
     }
 }
 
-fn format_display(
-    args: &[FormatArg],
-    state: &StateBuffer,
-    locals: &BTreeMap<LocalSlot, Logic4>,
-    current_time: u64,
-) -> SimResult<String> {
-    let mut out = String::new();
-    let mut i = 0;
-    while i < args.len() {
-        match &args[i] {
-            FormatArg::Literal(fmt_str) => {
-                i += 1;
-                let mut chars = fmt_str.chars().peekable();
-                while let Some(c) = chars.next() {
-                    if c != '%' {
-                        out.push(c);
-                        continue;
-                    }
-                    if chars.peek() == Some(&'%') {
-                        chars.next();
-                        out.push('%');
-                        continue;
-                    }
-                    // Consume optional width/zero specifier (e.g. `%0d`, `%0t`, `%04h`).
-                    let mut min_width = String::new();
-                    while let Some(&d) = chars.peek() {
-                        if d.is_ascii_digit() {
-                            min_width.push(d);
-                            chars.next();
-                        } else {
-                            break;
-                        }
-                    }
-                    let spec = chars.next().unwrap_or('d');
-                    let Some(val_arg) = args.get(i) else {
-                        continue;
-                    };
-                    i += 1;
-                    let val = match val_arg {
-                        FormatArg::Expr(e) => eval_expr(e, state, locals, current_time)?,
-                        FormatArg::Literal(s) => {
-                            out.push_str(s);
-                            continue;
-                        }
-                    };
-                    let mut formatted = match spec.to_ascii_lowercase() {
-                        'b' => val.format_bin(),
-                        'h' | 'x' => val.format_hex(),
-                        't' => val
-                            .to_u64()
-                            .map_or_else(|| val.format_dec(), |t| t.to_string()),
-                        _ => val.format_dec(),
-                    };
-                    // IEEE 1800-2023 §21.2.1.3: `%0h`/`%0b` prints minimum width (no leading zeros).
-                    if min_width == "0" && matches!(spec.to_ascii_lowercase(), 'b' | 'h' | 'x') {
-                        let trimmed = formatted.trim_start_matches('0');
-                        formatted = if trimmed.is_empty() {
-                            "0".to_string()
-                        } else {
-                            trimmed.to_string()
-                        };
-                    } else if let Ok(pad) = min_width.parse::<usize>() {
-                        if pad > formatted.len() {
-                            let fill = if min_width.starts_with('0') { '0' } else { ' ' };
-                            for _ in 0..(pad - formatted.len()) {
-                                out.push(fill);
-                            }
-                        }
-                    }
-                    out.push_str(&formatted);
-                }
-            }
-            FormatArg::Expr(e) => {
-                let v = eval_expr(e, state, locals, current_time)?;
-                out.push_str(&v.format_dec());
-                i += 1;
-            }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{build_backend, BackendKind, CpuScalarBackend, ExecutionConfig};
+    use crate::ir::{
+        ArrayDecl, CallArg, ProcessDecl, ScopeId, ScopeInfo, SignalDecl, SimBinaryOp,
+        SubroutineDecl, SubroutineParam,
+    };
+    use crate::trace::MemoryTraceSink;
+    use crate::value::NetKind;
+
+    fn mk_design() -> SimDesign {
+        SimDesign {
+            top: "top".to_string(),
+            scopes: vec![ScopeInfo {
+                id: ScopeId(0),
+                name: "top".to_string(),
+                full_path: "top".to_string(),
+                module: "top".to_string(),
+                parent: None,
+                children: Vec::new(),
+                signals: Vec::new(),
+            }],
+            ..SimDesign::default()
         }
     }
-    Ok(out)
+
+    fn mk_sig(
+        id: u32,
+        name: &str,
+        width: u32,
+        signed: bool,
+        four_state: bool,
+        net_kind: Option<NetKind>,
+        init: Logic4,
+    ) -> SignalDecl {
+        SignalDecl {
+            id: SignalId(id),
+            name: name.to_string(),
+            full_path: format!("top.{name}"),
+            scope: ScopeId(0),
+            width,
+            signed,
+            four_state,
+            is_net: net_kind.is_some(),
+            net_kind,
+            init,
+        }
+    }
+
+    fn run_design(design: SimDesign, max_time: u64) -> SimResult<(Kernel, StopReason)> {
+        let plan = PartitionPlan::build(&design);
+        let mut kernel = Kernel::new(design, plan, Box::new(CpuScalarBackend), false);
+        let mut sink = MemoryTraceSink::default();
+        let reason = kernel.run_until(max_time, &mut sink)?;
+        Ok((kernel, reason))
+    }
+
+    #[test]
+    fn tri_nets_init_and_glitch_free_same_level_contention() -> SimResult<()> {
+        let mut design = mk_design();
+        // sig 0: tri0 (undriven -> 0)
+        design.signals.push(mk_sig(
+            0,
+            "n_tri0",
+            4,
+            false,
+            true,
+            Some(NetKind::Tri0),
+            Logic4::all_z(4, false),
+        ));
+        // sig 1: tri1 (undriven -> 1)
+        design.signals.push(mk_sig(
+            1,
+            "n_tri1",
+            4,
+            false,
+            true,
+            Some(NetKind::Tri1),
+            Logic4::all_z(4, false),
+        ));
+        // sig 2: wire const init = 1'b1
+        design.signals.push(mk_sig(
+            2,
+            "n_const",
+            1,
+            false,
+            true,
+            Some(NetKind::Wire),
+            Logic4::from_u64(1, false, 1),
+        ));
+        // sig 3: multi-driver wire `w` driven by p0=1 and p1=0 at level 0 -> resolves directly z -> x (NO posedge!)
+        design.signals.push(mk_sig(
+            3,
+            "w",
+            1,
+            false,
+            true,
+            Some(NetKind::Wire),
+            Logic4::all_z(1, false),
+        ));
+        // sig 4: posedge_seen counter
+        design.signals.push(mk_sig(
+            4,
+            "posedge_seen",
+            8,
+            false,
+            false,
+            None,
+            Logic4::zero(8, false),
+        ));
+        // sig 5: bus[7:0] wire driven by two Z-padded slice drivers + force/release check
+        design.signals.push(mk_sig(
+            5,
+            "bus",
+            8,
+            false,
+            true,
+            Some(NetKind::Wire),
+            Logic4::all_z(8, false),
+        ));
+
+        // p0 drives w = 1
+        design.processes.push(ProcessDecl {
+            id: ProcessId(0),
+            name: "p0".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::ContinuousAssign,
+            domain: ExecDomain::Dataflow,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: vec![SignalId(3)],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::Assign {
+                lhs: LhsTarget::Signal(SignalId(3)),
+                rhs: SimExpr::Const(Logic4::from_u64(1, false, 1)),
+                nonblocking: false,
+            },
+        });
+        // p1 drives w = 0
+        design.processes.push(ProcessDecl {
+            id: ProcessId(1),
+            name: "p1".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::ContinuousAssign,
+            domain: ExecDomain::Dataflow,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: vec![SignalId(3)],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::Assign {
+                lhs: LhsTarget::Signal(SignalId(3)),
+                rhs: SimExpr::Const(Logic4::from_u64(1, false, 0)),
+                nonblocking: false,
+            },
+        });
+        // p2 waits @(posedge w): z->x is posedge? Wait: IEEE Table 9-2 z->x is NOT posedge!
+        // z->1 IS posedge! If p0 resolved before p1, z->1 would falsely fire @(posedge w)!
+        design.processes.push(ProcessDecl {
+            id: ProcessId(2),
+            name: "watch_posedge".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::Always,
+            domain: ExecDomain::Behavioral,
+            sensitivity: Vec::new(),
+            reads: vec![SignalId(3)],
+            writes: vec![SignalId(4)],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::EventWait {
+                events: vec![SensitivityItem {
+                    signal: SignalId(3),
+                    edge: EdgeKind::Posedge,
+                }],
+                body: Box::new(Stmt::Assign {
+                    lhs: LhsTarget::Signal(SignalId(4)),
+                    rhs: SimExpr::Binary {
+                        op: SimBinaryOp::Add,
+                        lhs: Box::new(SimExpr::Signal(SignalId(4))),
+                        rhs: Box::new(SimExpr::Const(Logic4::from_u64(8, false, 1))),
+                    },
+                    nonblocking: false,
+                }),
+            },
+        });
+        // p3 drives bus[3:0] = 4'hA, p4 drives bus[7:4] = 4'h5
+        design.processes.push(ProcessDecl {
+            id: ProcessId(3),
+            name: "bus_lo".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::ContinuousAssign,
+            domain: ExecDomain::Dataflow,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: vec![SignalId(5)],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::Assign {
+                lhs: LhsTarget::SignalSlice {
+                    sig: SignalId(5),
+                    lo: 0,
+                    width: 4,
+                },
+                rhs: SimExpr::Const(Logic4::from_u64(4, false, 0xA)),
+                nonblocking: false,
+            },
+        });
+        design.processes.push(ProcessDecl {
+            id: ProcessId(4),
+            name: "bus_hi".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::ContinuousAssign,
+            domain: ExecDomain::Dataflow,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: vec![SignalId(5)],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::Assign {
+                lhs: LhsTarget::SignalSlice {
+                    sig: SignalId(5),
+                    lo: 4,
+                    width: 4,
+                },
+                rhs: SimExpr::Const(Logic4::from_u64(4, false, 0x5)),
+                nonblocking: false,
+            },
+        });
+
+        let (mut kernel, _) = run_design(design.clone(), 10)?;
+        assert_eq!(
+            kernel.read_signal(SignalId(0)).and_then(|v| v.to_u64()),
+            Some(0)
+        );
+        assert_eq!(
+            kernel.read_signal(SignalId(1)).and_then(|v| v.to_u64()),
+            Some(0xF)
+        );
+        assert_eq!(
+            kernel.read_signal(SignalId(2)).and_then(|v| v.to_u64()),
+            Some(1)
+        );
+        assert_eq!(
+            kernel.read_signal(SignalId(3)).map(|v| v.bit(0)),
+            Some(Bit4::X)
+        );
+        assert_eq!(
+            kernel.read_signal(SignalId(4)).and_then(|v| v.to_u64()),
+            Some(0),
+            "same-level contention must not emit phantom z->1->x posedge"
+        );
+        assert_eq!(
+            kernel.read_signal(SignalId(5)).and_then(|v| v.to_u64()),
+            Some(0x5A)
+        );
+
+        // Force & release bus keeps net_drivers intact.
+        let mut sink = MemoryTraceSink::default();
+        kernel.force_signal(SignalId(5), &Logic4::from_u64(8, false, 0xFF), &mut sink)?;
+        assert_eq!(
+            kernel.read_signal(SignalId(5)).and_then(|v| v.to_u64()),
+            Some(0xFF)
+        );
+        kernel.release_signal(SignalId(5), &mut sink)?;
+        assert_eq!(
+            kernel.read_signal(SignalId(5)).and_then(|v| v.to_u64()),
+            Some(0x5A)
+        );
+
+        // Parity check against CpuParallel when compiled with `--features parallel`.
+        if cfg!(feature = "parallel") {
+            let par_cfg = ExecutionConfig {
+                backend: BackendKind::CpuParallel { threads: Some(2) },
+                parallel_threshold: 1,
+                ..ExecutionConfig::default()
+            };
+            let par_plan = PartitionPlan::build(&design);
+            let par_be = build_backend(&par_cfg)?;
+            let mut par_kernel = Kernel::new(design, par_plan, par_be, false);
+            par_kernel.run_until(10, &mut sink)?;
+            for s in 0..=5 {
+                assert_eq!(
+                    par_kernel.read_signal(SignalId(s)),
+                    kernel.read_signal(SignalId(s))
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn procedural_tasks_with_delays_static_vs_automatic_and_return() -> SimResult<()> {
+        let mut design = mk_design();
+        design.signals.push(mk_sig(
+            0,
+            "res_auto",
+            32,
+            false,
+            true,
+            None,
+            Logic4::zero(32, false),
+        ));
+        design.signals.push(mk_sig(
+            1,
+            "res_stat",
+            32,
+            false,
+            true,
+            None,
+            Logic4::zero(32, false),
+        ));
+
+        // Subroutine 0: automatic recursive task `sum_down(input int n, inout int acc)`:
+        //   if (n == 0) return;
+        //   #2 acc = acc + n;
+        //   sum_down(n - 1, acc);
+        let n_slot = LocalSlot(0);
+        let acc_slot = LocalSlot(1);
+        design.subroutines.push(SubroutineDecl {
+            id: SubroutineId(0),
+            name: "sum_down".to_string(),
+            is_task: true,
+            is_automatic: true,
+            params: vec![
+                SubroutineParam {
+                    slot: n_slot,
+                    name: "n".to_string(),
+                    dir: ParamDir::Input,
+                    width: 32,
+                    signed: false,
+                    four_state: true,
+                },
+                SubroutineParam {
+                    slot: acc_slot,
+                    name: "acc".to_string(),
+                    dir: ParamDir::Inout,
+                    width: 32,
+                    signed: false,
+                    four_state: true,
+                },
+            ],
+            ret_slot: None,
+            ret_width: 1,
+            ret_signed: false,
+            ret_four_state: true,
+            static_locals: Vec::new(),
+            body: Stmt::Block(vec![
+                Stmt::If {
+                    cond: SimExpr::Binary {
+                        op: SimBinaryOp::Eq,
+                        lhs: Box::new(SimExpr::Local(n_slot)),
+                        rhs: Box::new(SimExpr::Const(Logic4::zero(32, false))),
+                    },
+                    then_branch: Box::new(Stmt::Return(None)),
+                    else_branch: None,
+                },
+                Stmt::Delay {
+                    ticks: SimExpr::Const(Logic4::from_u64(32, false, 2)),
+                    body: Box::new(Stmt::Assign {
+                        lhs: LhsTarget::Local(acc_slot),
+                        rhs: SimExpr::Binary {
+                            op: SimBinaryOp::Add,
+                            lhs: Box::new(SimExpr::Local(acc_slot)),
+                            rhs: Box::new(SimExpr::Local(n_slot)),
+                        },
+                        nonblocking: false,
+                    }),
+                },
+                Stmt::Call {
+                    sub: SubroutineId(0),
+                    args: vec![
+                        CallArg {
+                            expr: Some(SimExpr::Binary {
+                                op: SimBinaryOp::Sub,
+                                lhs: Box::new(SimExpr::Local(n_slot)),
+                                rhs: Box::new(SimExpr::Const(Logic4::from_u64(32, false, 1))),
+                            }),
+                            target: None,
+                        },
+                        CallArg {
+                            expr: Some(SimExpr::Local(acc_slot)),
+                            target: Some(LhsTarget::Local(acc_slot)),
+                        },
+                    ],
+                },
+            ]),
+        });
+
+        // Subroutine 1: static task `bump_static(output int out)`:
+        //   static int c = 10;
+        //   #1 c = c + 1;
+        //   out = c;
+        let out_slot = LocalSlot(0);
+        let c_slot = LocalSlot(1);
+        design.subroutines.push(SubroutineDecl {
+            id: SubroutineId(1),
+            name: "bump_static".to_string(),
+            is_task: true,
+            is_automatic: false,
+            params: vec![SubroutineParam {
+                slot: out_slot,
+                name: "out".to_string(),
+                dir: ParamDir::Output,
+                width: 32,
+                signed: false,
+                four_state: true,
+            }],
+            ret_slot: None,
+            ret_width: 1,
+            ret_signed: false,
+            ret_four_state: true,
+            static_locals: vec![(c_slot, 32, false, true)],
+            body: Stmt::Block(vec![
+                Stmt::LocalDecl {
+                    slot: c_slot,
+                    width: 32,
+                    signed: false,
+                    four_state: true,
+                    init: Some(SimExpr::Const(Logic4::from_u64(32, false, 10))),
+                },
+                Stmt::Delay {
+                    ticks: SimExpr::Const(Logic4::from_u64(32, false, 1)),
+                    body: Box::new(Stmt::Assign {
+                        lhs: LhsTarget::Local(c_slot),
+                        rhs: SimExpr::Binary {
+                            op: SimBinaryOp::Add,
+                            lhs: Box::new(SimExpr::Local(c_slot)),
+                            rhs: Box::new(SimExpr::Const(Logic4::from_u64(32, false, 1))),
+                        },
+                        nonblocking: false,
+                    }),
+                },
+                Stmt::Assign {
+                    lhs: LhsTarget::Local(out_slot),
+                    rhs: SimExpr::Local(c_slot),
+                    nonblocking: false,
+                },
+            ]),
+        });
+
+        design.processes.push(ProcessDecl {
+            id: ProcessId(0),
+            name: "tb".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::Initial,
+            domain: ExecDomain::Behavioral,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: vec![SignalId(0), SignalId(1)],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::Block(vec![
+                Stmt::Call {
+                    sub: SubroutineId(0),
+                    args: vec![
+                        CallArg {
+                            expr: Some(SimExpr::Const(Logic4::from_u64(32, false, 4))),
+                            target: None,
+                        },
+                        CallArg {
+                            expr: Some(SimExpr::Signal(SignalId(0))),
+                            target: Some(LhsTarget::Signal(SignalId(0))),
+                        },
+                    ],
+                },
+                Stmt::Call {
+                    sub: SubroutineId(1),
+                    args: vec![CallArg {
+                        expr: None,
+                        target: Some(LhsTarget::Signal(SignalId(1))),
+                    }],
+                },
+                Stmt::Call {
+                    sub: SubroutineId(1),
+                    args: vec![CallArg {
+                        expr: None,
+                        target: Some(LhsTarget::Signal(SignalId(1))),
+                    }],
+                },
+                Stmt::Finish,
+            ]),
+        });
+
+        let (kernel, reason) = run_design(design, 100)?;
+        assert_eq!(reason, StopReason::Finished);
+        // sum_down(4): 4+3+2+1 = 10, taking 4 * 2 = 8 ticks; bump_static twice: 10->11->12 (+2 ticks = t=10).
+        assert_eq!(kernel.current_time(), 10);
+        assert_eq!(
+            kernel.read_signal(SignalId(0)).and_then(|v| v.to_u64()),
+            Some(10)
+        );
+        assert_eq!(
+            kernel.read_signal(SignalId(1)).and_then(|v| v.to_u64()),
+            Some(12)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nba_local_slice_and_array_elem_active_index_semantics() -> SimResult<()> {
+        let mut design = mk_design();
+        design.arrays.push(ArrayDecl {
+            id: ArrayId(0),
+            name: "mem".to_string(),
+            full_path: "top.mem".to_string(),
+            scope: ScopeId(0),
+            dims: vec![(0, 3)],
+            elem_width: 16,
+            signed: true,
+            four_state: true,
+        });
+        design
+            .array_by_path
+            .insert("top.mem".to_string(), ArrayId(0));
+        design.signals.push(mk_sig(
+            0,
+            "df_obs",
+            16,
+            true,
+            true,
+            None,
+            Logic4::zero(16, true),
+        ));
+        design.signals.push(mk_sig(
+            1,
+            "beh_obs",
+            16,
+            true,
+            true,
+            None,
+            Logic4::zero(16, true),
+        ));
+        design.signals.push(mk_sig(
+            2,
+            "local_obs",
+            16,
+            false,
+            true,
+            None,
+            Logic4::zero(16, false),
+        ));
+
+        let i_slot = LocalSlot(0);
+        let st_slot = LocalSlot(1);
+        design.processes.push(ProcessDecl {
+            id: ProcessId(0),
+            name: "writer".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::Initial,
+            domain: ExecDomain::Behavioral,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: vec![SignalId(2)],
+            array_reads: Vec::new(),
+            array_writes: vec![ArrayId(0)],
+            body: Stmt::Block(vec![
+                Stmt::LocalDecl {
+                    slot: st_slot,
+                    width: 16,
+                    signed: false,
+                    four_state: true,
+                    init: Some(SimExpr::Const(Logic4::zero(16, false))),
+                },
+                Stmt::For {
+                    init: Some(Box::new(Stmt::LocalDecl {
+                        slot: i_slot,
+                        width: 32,
+                        signed: true,
+                        four_state: false,
+                        init: Some(SimExpr::Const(Logic4::zero(32, true))),
+                    })),
+                    cond: Some(SimExpr::Binary {
+                        op: SimBinaryOp::Lt,
+                        lhs: Box::new(SimExpr::Local(i_slot)),
+                        rhs: Box::new(SimExpr::Const(Logic4::from_u64(32, true, 4))),
+                    }),
+                    step: Some(Box::new(Stmt::Assign {
+                        lhs: LhsTarget::Local(i_slot),
+                        rhs: SimExpr::Binary {
+                            op: SimBinaryOp::Add,
+                            lhs: Box::new(SimExpr::Local(i_slot)),
+                            rhs: Box::new(SimExpr::Const(Logic4::from_u64(32, true, 1))),
+                        },
+                        nonblocking: false,
+                    })),
+                    body: Box::new(Stmt::Assign {
+                        lhs: LhsTarget::ArrayElem {
+                            array: ArrayId(0),
+                            indices: vec![SimExpr::Local(i_slot)],
+                            slice: None,
+                        },
+                        rhs: SimExpr::Binary {
+                            op: SimBinaryOp::Mul,
+                            lhs: Box::new(SimExpr::Local(i_slot)),
+                            rhs: Box::new(SimExpr::Const(Logic4::from_u64(16, true, 10))),
+                        },
+                        nonblocking: true,
+                    }),
+                },
+                // Two NBA packed-struct/slice writes to mem[0] in the same time slot compose in NBA!
+                Stmt::Delay {
+                    ticks: SimExpr::Const(Logic4::from_u64(32, false, 5)),
+                    body: Box::new(Stmt::Block(vec![
+                        Stmt::Assign {
+                            lhs: LhsTarget::ArrayElem {
+                                array: ArrayId(0),
+                                indices: vec![SimExpr::Const(Logic4::zero(32, false))],
+                                slice: Some((0, 8)),
+                            },
+                            rhs: SimExpr::Const(Logic4::from_u64(8, false, 0xAB)),
+                            nonblocking: true,
+                        },
+                        Stmt::Assign {
+                            lhs: LhsTarget::ArrayElem {
+                                array: ArrayId(0),
+                                indices: vec![SimExpr::Const(Logic4::zero(32, false))],
+                                slice: Some((8, 8)),
+                            },
+                            rhs: SimExpr::Const(Logic4::from_u64(8, false, 0xCD)),
+                            nonblocking: true,
+                        },
+                        Stmt::Assign {
+                            lhs: LhsTarget::LocalSlice {
+                                slot: st_slot,
+                                lo: 0,
+                                width: 8,
+                                four_state: true,
+                            },
+                            rhs: SimExpr::Const(Logic4::from_u64(8, false, 0x34)),
+                            nonblocking: false,
+                        },
+                        Stmt::Assign {
+                            lhs: LhsTarget::LocalSlice {
+                                slot: st_slot,
+                                lo: 8,
+                                width: 8,
+                                four_state: true,
+                            },
+                            rhs: SimExpr::Const(Logic4::from_u64(8, false, 0x12)),
+                            nonblocking: true,
+                        },
+                        Stmt::Delay {
+                            ticks: SimExpr::Const(Logic4::from_u64(32, false, 1)),
+                            body: Box::new(Stmt::Block(vec![
+                                Stmt::Assign {
+                                    lhs: LhsTarget::Signal(SignalId(2)),
+                                    rhs: SimExpr::Local(st_slot),
+                                    nonblocking: false,
+                                },
+                                Stmt::Finish,
+                            ])),
+                        },
+                    ])),
+                },
+            ]),
+        });
+
+        // Dataflow observer reading mem[2] via array_fanout
+        design.processes.push(ProcessDecl {
+            id: ProcessId(1),
+            name: "df_obs".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::ContinuousAssign,
+            domain: ExecDomain::Dataflow,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: vec![SignalId(0)],
+            array_reads: vec![ArrayId(0)],
+            array_writes: Vec::new(),
+            body: Stmt::Assign {
+                lhs: LhsTarget::Signal(SignalId(0)),
+                rhs: SimExpr::ArrayRead {
+                    array: ArrayId(0),
+                    indices: vec![SimExpr::Const(Logic4::from_u64(32, false, 2))],
+                },
+                nonblocking: false,
+            },
+        });
+
+        // `always @*` behavioral observer reading mem[0] via array_waiters
+        design.processes.push(ProcessDecl {
+            id: ProcessId(2),
+            name: "beh_obs".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::Always,
+            domain: ExecDomain::Behavioral,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: vec![SignalId(1)],
+            array_reads: vec![ArrayId(0)],
+            array_writes: Vec::new(),
+            body: Stmt::EventWait {
+                events: Vec::new(),
+                body: Box::new(Stmt::Assign {
+                    lhs: LhsTarget::Signal(SignalId(1)),
+                    rhs: SimExpr::ArrayRead {
+                        array: ArrayId(0),
+                        indices: vec![SimExpr::Const(Logic4::zero(32, false))],
+                    },
+                    nonblocking: false,
+                }),
+            },
+        });
+
+        let (kernel, reason) = run_design(design, 50)?;
+        assert_eq!(reason, StopReason::Finished);
+        assert_eq!(
+            kernel
+                .read_array_elem_by_path("top.mem", 0)
+                .and_then(|v| v.to_u64()),
+            Some(0xCDAB)
+        );
+        assert_eq!(
+            kernel
+                .read_array_elem(ArrayId(0), 1)
+                .and_then(|v| v.to_i128()),
+            Some(10)
+        );
+        assert_eq!(
+            kernel
+                .read_array_elem(ArrayId(0), 2)
+                .and_then(|v| v.to_i128()),
+            Some(20)
+        );
+        assert_eq!(
+            kernel
+                .read_array_elem(ArrayId(0), 3)
+                .and_then(|v| v.to_i128()),
+            Some(30)
+        );
+        assert!(kernel
+            .read_array_elem(ArrayId(0), 0)
+            .is_some_and(|v| v.is_signed()));
+        assert_eq!(
+            kernel.read_signal(SignalId(0)).and_then(|v| v.to_i128()),
+            Some(20)
+        );
+        assert_eq!(
+            kernel.read_signal(SignalId(1)).and_then(|v| v.to_u64()),
+            Some(0xCDAB)
+        );
+        assert_eq!(
+            kernel.read_signal(SignalId(2)).and_then(|v| v.to_u64()),
+            Some(0x1234)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn readmem_hex_bin_comments_wildcards_bounds_and_descending() -> SimResult<()> {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let hex_path = dir.join(format!("svrun_m3_test_{pid}.hex"));
+        let bin_path = dir.join(format!("svrun_m3_test_{pid}.bin"));
+
+        // Hex file with //, /* */, _, @addr, ?->Z, and MSB x/z extension
+        std::fs::write(
+            &hex_path,
+            "// header comment\n\
+             A_5 /* inline */ x5\n\
+             @06 z_?\n",
+        )?;
+        // Bin file for descending [7:0] bounds with start > finish
+        std::fs::write(
+            &bin_path,
+            "1010_0101\n\
+             x1?0\n",
+        )?;
+
+        let mut design = mk_design();
+        // array 0: [7:0] descending 1D array
+        design.arrays.push(ArrayDecl {
+            id: ArrayId(0),
+            name: "rom".to_string(),
+            full_path: "top.rom".to_string(),
+            scope: ScopeId(0),
+            dims: vec![(7, 0)],
+            elem_width: 8,
+            signed: false,
+            four_state: true,
+        });
+        // array 1: [0:3] 1D array loaded via $readmemb descending start=3, finish=0
+        design.arrays.push(ArrayDecl {
+            id: ArrayId(1),
+            name: "brom".to_string(),
+            full_path: "top.brom".to_string(),
+            scope: ScopeId(0),
+            dims: vec![(0, 3)],
+            elem_width: 8,
+            signed: false,
+            four_state: true,
+        });
+
+        design.processes.push(ProcessDecl {
+            id: ProcessId(0),
+            name: "loader".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::Initial,
+            domain: ExecDomain::Behavioral,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: Vec::new(),
+            array_reads: Vec::new(),
+            array_writes: vec![ArrayId(0), ArrayId(1)],
+            body: Stmt::Block(vec![
+                Stmt::ReadMem {
+                    hex: true,
+                    path: hex_path.to_string_lossy().into_owned(),
+                    array: ArrayId(0),
+                    start: None,
+                    finish: None,
+                },
+                Stmt::ReadMem {
+                    hex: false,
+                    path: bin_path.to_string_lossy().into_owned(),
+                    array: ArrayId(1),
+                    start: Some(SimExpr::Const(Logic4::from_u64(32, false, 3))),
+                    finish: Some(SimExpr::Const(Logic4::from_u64(32, false, 0))),
+                },
+                Stmt::Finish,
+            ]),
+        });
+
+        let res = run_design(design, 10);
+        let _ = std::fs::remove_file(&hex_path);
+        let _ = std::fs::remove_file(&bin_path);
+        let (kernel, _) = res?;
+
+        // `rom` has dims [(7, 0)]. 2-arg $readmemh loads lowest addr 0 -> highest addr 7:
+        // rom[0] -> flat_idx 7 = 0xA5
+        // rom[1] -> flat_idx 6 = xxxx_0101
+        // rom[6] -> flat_idx 1 = zzzz_zzzz (from `z_?`)
+        assert_eq!(
+            kernel
+                .read_array_elem(ArrayId(0), 7)
+                .and_then(|v| v.to_u64()),
+            Some(0xA5)
+        );
+        let rom1 = kernel
+            .read_array_elem(ArrayId(0), 6)
+            .ok_or_else(|| SimError::Runtime("missing".to_string()))?;
+        assert_eq!(rom1.slice(0, 4).to_u64(), Some(0x5));
+        for b in 4..8 {
+            assert_eq!(rom1.bit(b), Bit4::X);
+        }
+        let rom6 = kernel
+            .read_array_elem(ArrayId(0), 1)
+            .ok_or_else(|| SimError::Runtime("missing".to_string()))?;
+        for b in 0..8 {
+            assert_eq!(rom6.bit(b), Bit4::Z);
+        }
+
+        // `brom` has start=3, finish=0 -> word 0 goes to brom[3], word 1 (`x1?0`) goes to brom[2]
+        assert_eq!(
+            kernel
+                .read_array_elem(ArrayId(1), 3)
+                .and_then(|v| v.to_u64()),
+            Some(0b1010_0101)
+        );
+        let b2 = kernel
+            .read_array_elem(ArrayId(1), 2)
+            .ok_or_else(|| SimError::Runtime("missing".to_string()))?;
+        assert_eq!(b2.bit(0), Bit4::Zero);
+        assert_eq!(b2.bit(1), Bit4::Z);
+        assert_eq!(b2.bit(2), Bit4::One);
+        for b in 3..8 {
+            assert_eq!(b2.bit(b), Bit4::X);
+        }
+
+        // Missing file returns SimError::Io cleanly.
+        let mut missing_design = mk_design();
+        missing_design.arrays.push(ArrayDecl {
+            id: ArrayId(0),
+            name: "rom".to_string(),
+            full_path: "top.rom".to_string(),
+            scope: ScopeId(0),
+            dims: vec![(0, 3)],
+            elem_width: 8,
+            signed: false,
+            four_state: true,
+        });
+        missing_design.processes.push(ProcessDecl {
+            id: ProcessId(0),
+            name: "bad_loader".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::Initial,
+            domain: ExecDomain::Behavioral,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: Vec::new(),
+            array_reads: Vec::new(),
+            array_writes: vec![ArrayId(0)],
+            body: Stmt::ReadMem {
+                hex: true,
+                path: "/nonexistent/svrun_missing_readmem_file.hex".to_string(),
+                array: ArrayId(0),
+                start: None,
+                finish: None,
+            },
+        });
+        let Err(err) = run_design(missing_design, 10) else {
+            return Err(SimError::Runtime(
+                "expected SimError::Io for missing readmem file".to_string(),
+            ));
+        };
+        assert!(matches!(err, SimError::Io(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn kernel_snapshot_rolls_back_nets_arrays_waiters_and_static_locals() -> SimResult<()> {
+        let mut design = mk_design();
+        design.signals.push(mk_sig(
+            0,
+            "w",
+            4,
+            false,
+            true,
+            Some(NetKind::Tri0),
+            Logic4::all_z(4, false),
+        ));
+        design.arrays.push(ArrayDecl {
+            id: ArrayId(0),
+            name: "mem".to_string(),
+            full_path: "top.mem".to_string(),
+            scope: ScopeId(0),
+            dims: vec![(0, 1)],
+            elem_width: 8,
+            signed: false,
+            four_state: true,
+        });
+        let s_slot = LocalSlot(0);
+        design.subroutines.push(SubroutineDecl {
+            id: SubroutineId(0),
+            name: "bump".to_string(),
+            is_task: true,
+            is_automatic: false,
+            params: Vec::new(),
+            ret_slot: None,
+            ret_width: 1,
+            ret_signed: false,
+            ret_four_state: true,
+            static_locals: vec![(s_slot, 8, false, true)],
+            body: Stmt::Block(vec![
+                Stmt::LocalDecl {
+                    slot: s_slot,
+                    width: 8,
+                    signed: false,
+                    four_state: true,
+                    init: Some(SimExpr::Const(Logic4::from_u64(8, false, 1))),
+                },
+                Stmt::Assign {
+                    lhs: LhsTarget::Local(s_slot),
+                    rhs: SimExpr::Binary {
+                        op: SimBinaryOp::Add,
+                        lhs: Box::new(SimExpr::Local(s_slot)),
+                        rhs: Box::new(SimExpr::Const(Logic4::from_u64(8, false, 1))),
+                    },
+                    nonblocking: false,
+                },
+                Stmt::Assign {
+                    lhs: LhsTarget::ArrayElem {
+                        array: ArrayId(0),
+                        indices: vec![SimExpr::Const(Logic4::zero(32, false))],
+                        slice: None,
+                    },
+                    rhs: SimExpr::Local(s_slot),
+                    nonblocking: false,
+                },
+            ]),
+        });
+        design.processes.push(ProcessDecl {
+            id: ProcessId(0),
+            name: "p".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::Initial,
+            domain: ExecDomain::Behavioral,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: vec![SignalId(0)],
+            array_reads: Vec::new(),
+            array_writes: vec![ArrayId(0)],
+            body: Stmt::Block(vec![
+                Stmt::Call {
+                    sub: SubroutineId(0),
+                    args: Vec::new(),
+                },
+                Stmt::Delay {
+                    ticks: SimExpr::Const(Logic4::from_u64(32, false, 5)),
+                    body: Box::new(Stmt::Block(vec![
+                        Stmt::Call {
+                            sub: SubroutineId(0),
+                            args: Vec::new(),
+                        },
+                        Stmt::Assign {
+                            lhs: LhsTarget::Signal(SignalId(0)),
+                            rhs: SimExpr::Const(Logic4::from_u64(4, false, 0x9)),
+                            nonblocking: false,
+                        },
+                    ])),
+                },
+            ]),
+        });
+
+        let plan = PartitionPlan::build(&design);
+        let mut kernel = Kernel::new(design, plan, Box::new(CpuScalarBackend), false);
+        let mut sink = MemoryTraceSink::default();
+        let _ = kernel.run_until(2, &mut sink)?;
+        assert_eq!(
+            kernel
+                .read_array_elem(ArrayId(0), 0)
+                .and_then(|v| v.to_u64()),
+            Some(2)
+        );
+        assert_eq!(
+            kernel.read_signal(SignalId(0)).and_then(|v| v.to_u64()),
+            Some(0)
+        );
+
+        let snap = kernel.snapshot();
+        let _ = kernel.run_until(10, &mut sink)?;
+        assert_eq!(
+            kernel
+                .read_array_elem(ArrayId(0), 0)
+                .and_then(|v| v.to_u64()),
+            Some(3)
+        );
+        assert_eq!(
+            kernel.read_signal(SignalId(0)).and_then(|v| v.to_u64()),
+            Some(9)
+        );
+
+        kernel.restore(&snap);
+        assert_eq!(
+            kernel
+                .read_array_elem(ArrayId(0), 0)
+                .and_then(|v| v.to_u64()),
+            Some(2)
+        );
+        assert_eq!(
+            kernel.read_signal(SignalId(0)).and_then(|v| v.to_u64()),
+            Some(0)
+        );
+        // Re-running after restore produces identical deterministic result (`static` local was rolled back to 2).
+        let _ = kernel.run_until(10, &mut sink)?;
+        assert_eq!(
+            kernel
+                .read_array_elem(ArrayId(0), 0)
+                .and_then(|v| v.to_u64()),
+            Some(3)
+        );
+        assert_eq!(
+            kernel.read_signal(SignalId(0)).and_then(|v| v.to_u64()),
+            Some(9)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn static_task_eval_stmt_expr_output_writeback_preserved() -> SimResult<()> {
+        let mut design = mk_design();
+        // sig 0: out_z, sig 1: out_slice
+        design.signals.push(mk_sig(
+            0,
+            "out_z",
+            16,
+            false,
+            true,
+            None,
+            Logic4::zero(16, false),
+        ));
+        design.signals.push(mk_sig(
+            1,
+            "out_slice",
+            16,
+            false,
+            true,
+            None,
+            Logic4::zero(16, false),
+        ));
+
+        // Sub 0 (`helper`): function with output `o = 99`, inout `io = io + 1`, ref `r = 0xAB`.
+        design.subroutines.push(SubroutineDecl {
+            id: SubroutineId(0),
+            name: "helper".to_string(),
+            is_task: false,
+            is_automatic: true,
+            params: vec![
+                SubroutineParam {
+                    slot: LocalSlot(0),
+                    name: "o".to_string(),
+                    dir: ParamDir::Output,
+                    width: 16,
+                    signed: false,
+                    four_state: true,
+                },
+                SubroutineParam {
+                    slot: LocalSlot(1),
+                    name: "io".to_string(),
+                    dir: ParamDir::Inout,
+                    width: 16,
+                    signed: false,
+                    four_state: true,
+                },
+                SubroutineParam {
+                    slot: LocalSlot(2),
+                    name: "r".to_string(),
+                    dir: ParamDir::Ref,
+                    width: 8,
+                    signed: false,
+                    four_state: true,
+                },
+            ],
+            ret_slot: None,
+            ret_width: 16,
+            ret_signed: false,
+            ret_four_state: true,
+            static_locals: Vec::new(),
+            body: Stmt::Block(vec![
+                Stmt::Assign {
+                    lhs: LhsTarget::Local(LocalSlot(0)),
+                    rhs: SimExpr::Const(Logic4::from_u64(16, false, 99)),
+                    nonblocking: false,
+                },
+                Stmt::Assign {
+                    lhs: LhsTarget::Local(LocalSlot(1)),
+                    rhs: SimExpr::Binary {
+                        op: SimBinaryOp::Add,
+                        lhs: Box::new(SimExpr::Local(LocalSlot(1))),
+                        rhs: Box::new(SimExpr::Const(Logic4::from_u64(16, false, 1))),
+                    },
+                    nonblocking: false,
+                },
+                Stmt::Assign {
+                    lhs: LhsTarget::Local(LocalSlot(2)),
+                    rhs: SimExpr::Const(Logic4::from_u64(8, false, 0xAB)),
+                    nonblocking: false,
+                },
+                Stmt::Return(Some(SimExpr::Const(Logic4::from_u64(16, false, 7)))),
+            ]),
+        });
+
+        // Sub 1 (`t_static`): static task with static locals `t_z` (10), `t_io` (20), `t_packed` (0x1234), `tmp`.
+        let t_z = LocalSlot(10);
+        let t_io = LocalSlot(11);
+        let t_packed = LocalSlot(12);
+        let t_tmp = LocalSlot(13);
+        design.subroutines.push(SubroutineDecl {
+            id: SubroutineId(1),
+            name: "t_static".to_string(),
+            is_task: true,
+            is_automatic: false,
+            params: Vec::new(),
+            ret_slot: None,
+            ret_width: 1,
+            ret_signed: false,
+            ret_four_state: true,
+            static_locals: vec![
+                (t_z, 16, false, true),
+                (t_io, 16, false, true),
+                (t_packed, 16, false, true),
+                (t_tmp, 16, false, true),
+            ],
+            body: Stmt::Block(vec![
+                Stmt::LocalDecl {
+                    slot: t_z,
+                    width: 16,
+                    signed: false,
+                    four_state: true,
+                    init: Some(SimExpr::Const(Logic4::from_u64(16, false, 10))),
+                },
+                Stmt::LocalDecl {
+                    slot: t_io,
+                    width: 16,
+                    signed: false,
+                    four_state: true,
+                    init: Some(SimExpr::Const(Logic4::from_u64(16, false, 20))),
+                },
+                Stmt::LocalDecl {
+                    slot: t_packed,
+                    width: 16,
+                    signed: false,
+                    four_state: true,
+                    init: Some(SimExpr::Const(Logic4::from_u64(16, false, 0x1234))),
+                },
+                // Invokes `helper` via `eval_stmt_expr` inside `Stmt::Assign`.
+                Stmt::Assign {
+                    lhs: LhsTarget::Local(t_tmp),
+                    rhs: SimExpr::Call {
+                        sub: SubroutineId(0),
+                        args: vec![
+                            CallArg {
+                                expr: None,
+                                target: Some(LhsTarget::Local(t_z)),
+                            },
+                            CallArg {
+                                expr: Some(SimExpr::Local(t_io)),
+                                target: Some(LhsTarget::Local(t_io)),
+                            },
+                            CallArg {
+                                expr: Some(SimExpr::Slice {
+                                    base: Box::new(SimExpr::Local(t_packed)),
+                                    lo: 8,
+                                    width: 8,
+                                }),
+                                target: Some(LhsTarget::LocalSlice {
+                                    slot: t_packed,
+                                    lo: 8,
+                                    width: 8,
+                                    four_state: true,
+                                }),
+                            },
+                        ],
+                    },
+                    nonblocking: false,
+                },
+                Stmt::Delay {
+                    ticks: SimExpr::Const(Logic4::from_u64(32, false, 5)),
+                    body: Box::new(Stmt::Block(vec![
+                        Stmt::Display {
+                            kind: DisplayKind::Display,
+                            args: vec![
+                                FormatArg::Literal("ret=%0d z=%0d io=%0d".to_string()),
+                                FormatArg::Expr(SimExpr::Call {
+                                    sub: SubroutineId(0),
+                                    args: vec![
+                                        CallArg {
+                                            expr: None,
+                                            target: Some(LhsTarget::Local(t_z)),
+                                        },
+                                        CallArg {
+                                            expr: Some(SimExpr::Local(t_io)),
+                                            target: Some(LhsTarget::Local(t_io)),
+                                        },
+                                        CallArg {
+                                            expr: Some(SimExpr::Slice {
+                                                base: Box::new(SimExpr::Local(t_packed)),
+                                                lo: 8,
+                                                width: 8,
+                                            }),
+                                            target: Some(LhsTarget::LocalSlice {
+                                                slot: t_packed,
+                                                lo: 8,
+                                                width: 8,
+                                                four_state: true,
+                                            }),
+                                        },
+                                    ],
+                                }),
+                                FormatArg::Expr(SimExpr::Local(t_z)),
+                                FormatArg::Expr(SimExpr::Local(t_io)),
+                            ],
+                        },
+                        Stmt::Assign {
+                            lhs: LhsTarget::Signal(SignalId(0)),
+                            rhs: SimExpr::Local(t_z),
+                            nonblocking: false,
+                        },
+                        Stmt::Assign {
+                            lhs: LhsTarget::Signal(SignalId(1)),
+                            rhs: SimExpr::Local(t_packed),
+                            nonblocking: false,
+                        },
+                    ])),
+                },
+            ]),
+        });
+
+        design.processes.push(ProcessDecl {
+            id: ProcessId(0),
+            name: "p".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::Initial,
+            domain: ExecDomain::Behavioral,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: vec![SignalId(0), SignalId(1)],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::Call {
+                sub: SubroutineId(1),
+                args: Vec::new(),
+            },
+        });
+
+        let (kernel, _) = run_design(design, 20)?;
+        assert_eq!(
+            kernel.read_signal(SignalId(0)).and_then(|v| v.to_u64()),
+            Some(99)
+        );
+        assert_eq!(
+            kernel.read_signal(SignalId(1)).and_then(|v| v.to_u64()),
+            Some(0xAB34)
+        );
+        assert_eq!(kernel.stdout().trim(), "ret=7 z=99 io=22");
+        Ok(())
+    }
+
+    #[test]
+    fn behavioral_and_nba_multi_slice_net_drivers_and_concat_atomic() -> SimResult<()> {
+        let mut design = mk_design();
+        for (idx, name) in [
+            (0, "bus_blk"),
+            (1, "bus_cat"),
+            (2, "bus_nba"),
+            (3, "bus_cnba"),
+            (4, "bus_tsk"),
+            (5, "bus_cont"),
+        ] {
+            design.signals.push(mk_sig(
+                idx,
+                name,
+                8,
+                false,
+                true,
+                Some(NetKind::Wire),
+                Logic4::all_z(8, false),
+            ));
+        }
+
+        // Sub 0 (`drive_pair`): task with two 4-bit outputs targeting disjoint slices of `bus_tsk`.
+        design.subroutines.push(SubroutineDecl {
+            id: SubroutineId(0),
+            name: "drive_pair".to_string(),
+            is_task: true,
+            is_automatic: true,
+            params: vec![
+                SubroutineParam {
+                    slot: LocalSlot(0),
+                    name: "hi".to_string(),
+                    dir: ParamDir::Output,
+                    width: 4,
+                    signed: false,
+                    four_state: true,
+                },
+                SubroutineParam {
+                    slot: LocalSlot(1),
+                    name: "lo".to_string(),
+                    dir: ParamDir::Output,
+                    width: 4,
+                    signed: false,
+                    four_state: true,
+                },
+            ],
+            ret_slot: None,
+            ret_width: 1,
+            ret_signed: false,
+            ret_four_state: true,
+            static_locals: Vec::new(),
+            body: Stmt::Block(vec![
+                Stmt::Assign {
+                    lhs: LhsTarget::Local(LocalSlot(0)),
+                    rhs: SimExpr::Const(Logic4::from_u64(4, false, 0x5)),
+                    nonblocking: false,
+                },
+                Stmt::Assign {
+                    lhs: LhsTarget::Local(LocalSlot(1)),
+                    rhs: SimExpr::Const(Logic4::from_u64(4, false, 0xA)),
+                    nonblocking: false,
+                },
+            ]),
+        });
+
+        // Proc 0: observer on `bus_cat` verifying atomic Concat transition (`8'h5A`, never `8'h5z`).
+        design.processes.push(ProcessDecl {
+            id: ProcessId(0),
+            name: "obs_cat".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::Always,
+            domain: ExecDomain::Behavioral,
+            sensitivity: vec![SensitivityItem {
+                signal: SignalId(1),
+                edge: EdgeKind::Any,
+            }],
+            reads: vec![SignalId(1)],
+            writes: Vec::new(),
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::EventWait {
+                events: vec![SensitivityItem {
+                    signal: SignalId(1),
+                    edge: EdgeKind::Any,
+                }],
+                body: Box::new(Stmt::Display {
+                    kind: DisplayKind::Display,
+                    args: vec![
+                        FormatArg::Literal("cat=%02h".to_string()),
+                        FormatArg::Expr(SimExpr::Signal(SignalId(1))),
+                    ],
+                }),
+            },
+        });
+
+        // Proc 1: drives sequential blocking slices, Concat blocking, NBA slices, Concat NBA,
+        //   multi-output task writeback, and lower/upper slices of `bus_cont`.
+        design.processes.push(ProcessDecl {
+            id: ProcessId(1),
+            name: "drv0".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::Initial,
+            domain: ExecDomain::Behavioral,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: vec![
+                SignalId(0),
+                SignalId(1),
+                SignalId(2),
+                SignalId(3),
+                SignalId(4),
+                SignalId(5),
+            ],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::Block(vec![
+                Stmt::Assign {
+                    lhs: LhsTarget::SignalSlice {
+                        sig: SignalId(0),
+                        lo: 0,
+                        width: 4,
+                    },
+                    rhs: SimExpr::Const(Logic4::from_u64(4, false, 0xA)),
+                    nonblocking: false,
+                },
+                Stmt::Assign {
+                    lhs: LhsTarget::SignalSlice {
+                        sig: SignalId(0),
+                        lo: 4,
+                        width: 4,
+                    },
+                    rhs: SimExpr::Const(Logic4::from_u64(4, false, 0x5)),
+                    nonblocking: false,
+                },
+                Stmt::Assign {
+                    lhs: LhsTarget::Concat(vec![
+                        LhsTarget::SignalSlice {
+                            sig: SignalId(1),
+                            lo: 4,
+                            width: 4,
+                        },
+                        LhsTarget::SignalSlice {
+                            sig: SignalId(1),
+                            lo: 0,
+                            width: 4,
+                        },
+                    ]),
+                    rhs: SimExpr::Const(Logic4::from_u64(8, false, 0x5A)),
+                    nonblocking: false,
+                },
+                Stmt::Assign {
+                    lhs: LhsTarget::SignalSlice {
+                        sig: SignalId(2),
+                        lo: 0,
+                        width: 4,
+                    },
+                    rhs: SimExpr::Const(Logic4::from_u64(4, false, 0xA)),
+                    nonblocking: true,
+                },
+                Stmt::Assign {
+                    lhs: LhsTarget::SignalSlice {
+                        sig: SignalId(2),
+                        lo: 4,
+                        width: 4,
+                    },
+                    rhs: SimExpr::Const(Logic4::from_u64(4, false, 0x5)),
+                    nonblocking: true,
+                },
+                Stmt::Assign {
+                    lhs: LhsTarget::Concat(vec![
+                        LhsTarget::SignalSlice {
+                            sig: SignalId(3),
+                            lo: 4,
+                            width: 4,
+                        },
+                        LhsTarget::SignalSlice {
+                            sig: SignalId(3),
+                            lo: 0,
+                            width: 4,
+                        },
+                    ]),
+                    rhs: SimExpr::Const(Logic4::from_u64(8, false, 0x5A)),
+                    nonblocking: true,
+                },
+                Stmt::Call {
+                    sub: SubroutineId(0),
+                    args: vec![
+                        CallArg {
+                            expr: None,
+                            target: Some(LhsTarget::SignalSlice {
+                                sig: SignalId(4),
+                                lo: 4,
+                                width: 4,
+                            }),
+                        },
+                        CallArg {
+                            expr: None,
+                            target: Some(LhsTarget::SignalSlice {
+                                sig: SignalId(4),
+                                lo: 0,
+                                width: 4,
+                            }),
+                        },
+                    ],
+                },
+                Stmt::Assign {
+                    lhs: LhsTarget::SignalSlice {
+                        sig: SignalId(5),
+                        lo: 0,
+                        width: 4,
+                    },
+                    rhs: SimExpr::Const(Logic4::from_u64(4, false, 0xA)),
+                    nonblocking: false,
+                },
+                Stmt::Assign {
+                    lhs: LhsTarget::SignalSlice {
+                        sig: SignalId(5),
+                        lo: 4,
+                        width: 4,
+                    },
+                    rhs: SimExpr::Const(Logic4::from_u64(4, false, 0x5)),
+                    nonblocking: false,
+                },
+            ]),
+        });
+
+        // Proc 2: contends only on `bus_cont[3:0] = 4'hF` (leaves [7:4] at `Z` from Proc 2's view).
+        design.processes.push(ProcessDecl {
+            id: ProcessId(2),
+            name: "drv1".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::Initial,
+            domain: ExecDomain::Behavioral,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: vec![SignalId(5)],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::Assign {
+                lhs: LhsTarget::SignalSlice {
+                    sig: SignalId(5),
+                    lo: 0,
+                    width: 4,
+                },
+                rhs: SimExpr::Const(Logic4::from_u64(4, false, 0xF)),
+                nonblocking: false,
+            },
+        });
+
+        let (scalar_k, _) = run_design(design.clone(), 10)?;
+        for sig_idx in 0..5 {
+            assert_eq!(
+                scalar_k
+                    .read_signal(SignalId(sig_idx))
+                    .and_then(|v| v.to_u64()),
+                Some(0x5A),
+                "net signal {sig_idx} expected 0x5A"
+            );
+        }
+        // `bus_cont`: Proc 0 drives `0101_1010`, Proc 1 drives `zzzz_1111` -> `0101_x1x1` (`5` on [7:4], `0101`/`x` on [3:0]).
+        let cont_v = scalar_k
+            .read_signal(SignalId(5))
+            .ok_or_else(|| SimError::Runtime("missing bus_cont".to_string()))?;
+        assert_eq!(cont_v.slice(4, 4).to_u64(), Some(0x5));
+        assert_eq!(cont_v.bit(0), Bit4::X);
+        assert_eq!(cont_v.bit(1), Bit4::One);
+        assert_eq!(cont_v.bit(2), Bit4::X);
+        assert_eq!(cont_v.bit(3), Bit4::One);
+        assert_eq!(scalar_k.stdout().trim(), "cat=5a");
+
+        if cfg!(feature = "parallel") {
+            let plan = PartitionPlan::build(&design);
+            let backend = build_backend(&ExecutionConfig {
+                backend: BackendKind::CpuParallel { threads: Some(2) },
+                ..ExecutionConfig::default()
+            })?;
+            let mut par_k = Kernel::new(design, plan, backend, false);
+            let mut sink = MemoryTraceSink::default();
+            let _ = par_k.run_until(10, &mut sink)?;
+            for sig_idx in 0..6 {
+                assert_eq!(
+                    par_k.read_signal(SignalId(sig_idx)),
+                    scalar_k.read_signal(SignalId(sig_idx))
+                );
+            }
+            assert_eq!(par_k.stdout(), scalar_k.stdout());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn always_star_behavioral_wakes_on_transitive_array_read() -> SimResult<()> {
+        let mut design = mk_design();
+        design
+            .signals
+            .push(mk_sig(0, "y", 16, true, true, None, Logic4::zero(16, true)));
+        design.arrays.push(ArrayDecl {
+            id: ArrayId(0),
+            name: "mem".to_string(),
+            full_path: "top.mem".to_string(),
+            scope: ScopeId(0),
+            dims: vec![(0, 3)],
+            elem_width: 16,
+            signed: true,
+            four_state: true,
+        });
+        // Sub 0 (`read_mem`): reads `mem[idx]`.
+        design.subroutines.push(SubroutineDecl {
+            id: SubroutineId(0),
+            name: "read_mem".to_string(),
+            is_task: false,
+            is_automatic: true,
+            params: vec![SubroutineParam {
+                slot: LocalSlot(0),
+                name: "idx".to_string(),
+                dir: ParamDir::Input,
+                width: 32,
+                signed: true,
+                four_state: true,
+            }],
+            ret_slot: None,
+            ret_width: 16,
+            ret_signed: true,
+            ret_four_state: true,
+            static_locals: Vec::new(),
+            body: Stmt::Return(Some(SimExpr::ArrayRead {
+                array: ArrayId(0),
+                indices: vec![SimExpr::Local(LocalSlot(0))],
+            })),
+        });
+
+        // Proc 0: behavioral `always @*` (`events: []` + `$display` + `y = read_mem(0)`).
+        design.processes.push(ProcessDecl {
+            id: ProcessId(0),
+            name: "star_proc".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::Always,
+            domain: ExecDomain::Behavioral,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: vec![SignalId(0)],
+            array_reads: vec![ArrayId(0)],
+            array_writes: Vec::new(),
+            body: Stmt::EventWait {
+                events: Vec::new(),
+                body: Box::new(Stmt::Block(vec![
+                    Stmt::Assign {
+                        lhs: LhsTarget::Signal(SignalId(0)),
+                        rhs: SimExpr::Call {
+                            sub: SubroutineId(0),
+                            args: vec![CallArg {
+                                expr: Some(SimExpr::Const(Logic4::zero(32, true))),
+                                target: None,
+                            }],
+                        },
+                        nonblocking: false,
+                    },
+                    Stmt::Display {
+                        kind: DisplayKind::Display,
+                        args: vec![
+                            FormatArg::Literal("y=%0d".to_string()),
+                            FormatArg::Expr(SimExpr::Signal(SignalId(0))),
+                        ],
+                    },
+                ])),
+            },
+        });
+
+        // Proc 1: writes `mem[0] = 10` at #0, then `mem[0] = -42` at #5.
+        design.processes.push(ProcessDecl {
+            id: ProcessId(1),
+            name: "writer".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::Initial,
+            domain: ExecDomain::Behavioral,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: Vec::new(),
+            array_reads: Vec::new(),
+            array_writes: vec![ArrayId(0)],
+            body: Stmt::Block(vec![
+                Stmt::Assign {
+                    lhs: LhsTarget::ArrayElem {
+                        array: ArrayId(0),
+                        indices: vec![SimExpr::Const(Logic4::zero(32, true))],
+                        slice: None,
+                    },
+                    rhs: SimExpr::Const(Logic4::from_i64(16, true, 10)),
+                    nonblocking: false,
+                },
+                Stmt::Delay {
+                    ticks: SimExpr::Const(Logic4::from_u64(32, false, 5)),
+                    body: Box::new(Stmt::Assign {
+                        lhs: LhsTarget::ArrayElem {
+                            array: ArrayId(0),
+                            indices: vec![SimExpr::Const(Logic4::zero(32, true))],
+                            slice: None,
+                        },
+                        rhs: SimExpr::Const(Logic4::from_i64(16, true, -42)),
+                        nonblocking: false,
+                    }),
+                },
+            ]),
+        });
+
+        let (kernel, _) = run_design(design, 20)?;
+        assert_eq!(
+            kernel.read_signal(SignalId(0)).and_then(|v| v.to_i128()),
+            Some(-42)
+        );
+        assert!(
+            kernel.stdout().contains("y=-42"),
+            "stdout was: {}",
+            kernel.stdout()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dataflow_signal_multi_write_self_read_converges_scalar_and_parallel() -> SimResult<()> {
+        let mut design = mk_design();
+        // sig 0: `a`, sig 1: `s` (8-bit, self-read & multi-written), sig 2: `y`
+        design.signals.push(mk_sig(
+            0,
+            "a",
+            4,
+            false,
+            true,
+            None,
+            Logic4::from_u64(4, false, 0x5),
+        ));
+        design.signals.push(mk_sig(
+            1,
+            "s",
+            8,
+            false,
+            true,
+            None,
+            Logic4::all_x(8, false),
+        ));
+        design.signals.push(mk_sig(
+            2,
+            "y",
+            8,
+            false,
+            true,
+            None,
+            Logic4::all_x(8, false),
+        ));
+
+        // Proc 0: Dataflow `always_comb` doing `s = 8'h00; s[3:0] = a; y = s;` with `s` in reads & writes.
+        design.processes.push(ProcessDecl {
+            id: ProcessId(0),
+            name: "comb_multi_sig".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::AlwaysComb,
+            domain: ExecDomain::Dataflow,
+            sensitivity: Vec::new(),
+            reads: vec![SignalId(0), SignalId(1)],
+            writes: vec![SignalId(1), SignalId(2)],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::Block(vec![
+                Stmt::Assign {
+                    lhs: LhsTarget::Signal(SignalId(1)),
+                    rhs: SimExpr::Const(Logic4::zero(8, false)),
+                    nonblocking: false,
+                },
+                Stmt::Assign {
+                    lhs: LhsTarget::SignalSlice {
+                        sig: SignalId(1),
+                        lo: 0,
+                        width: 4,
+                    },
+                    rhs: SimExpr::Signal(SignalId(0)),
+                    nonblocking: false,
+                },
+                Stmt::Assign {
+                    lhs: LhsTarget::Signal(SignalId(2)),
+                    rhs: SimExpr::Signal(SignalId(1)),
+                    nonblocking: false,
+                },
+            ]),
+        });
+        // Proc 1: Behavioral stimulus toggling `a = 4'h9` at #5.
+        design.processes.push(ProcessDecl {
+            id: ProcessId(1),
+            name: "stim".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::Initial,
+            domain: ExecDomain::Behavioral,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: vec![SignalId(0)],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::Delay {
+                ticks: SimExpr::Const(Logic4::from_u64(32, false, 5)),
+                body: Box::new(Stmt::Assign {
+                    lhs: LhsTarget::Signal(SignalId(0)),
+                    rhs: SimExpr::Const(Logic4::from_u64(4, false, 0x9)),
+                    nonblocking: false,
+                }),
+            },
+        });
+
+        let (scalar_k, _) = run_design(design.clone(), 10)?;
+        assert_eq!(
+            scalar_k.read_signal(SignalId(1)).and_then(|v| v.to_u64()),
+            Some(0x09)
+        );
+        assert_eq!(
+            scalar_k.read_signal(SignalId(2)).and_then(|v| v.to_u64()),
+            Some(0x09)
+        );
+
+        if cfg!(feature = "parallel") {
+            let plan = PartitionPlan::build(&design);
+            let backend = build_backend(&ExecutionConfig {
+                backend: BackendKind::CpuParallel { threads: Some(2) },
+                parallel_threshold: 1,
+                ..ExecutionConfig::default()
+            })?;
+            let mut par_k = Kernel::new(design, plan, backend, false);
+            let mut sink = MemoryTraceSink::default();
+            let _ = par_k.run_until(10, &mut sink)?;
+            assert_eq!(
+                par_k.read_signal(SignalId(1)),
+                scalar_k.read_signal(SignalId(1))
+            );
+            assert_eq!(
+                par_k.read_signal(SignalId(2)),
+                scalar_k.read_signal(SignalId(2))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dataflow_array_multi_write_self_read_converges_scalar_and_parallel() -> SimResult<()> {
+        let mut design = mk_design();
+        // sig 0: `lo_byte` (8-bit), sig 1: `obs` (16-bit), arr 0: `mem[0:1]` (16-bit)
+        design.signals.push(mk_sig(
+            0,
+            "lo_byte",
+            8,
+            false,
+            true,
+            None,
+            Logic4::from_u64(8, false, 0x22),
+        ));
+        design.signals.push(mk_sig(
+            1,
+            "obs",
+            16,
+            false,
+            true,
+            None,
+            Logic4::all_x(16, false),
+        ));
+        design.arrays.push(ArrayDecl {
+            id: ArrayId(0),
+            name: "mem".to_string(),
+            full_path: "top.mem".to_string(),
+            scope: ScopeId(0),
+            dims: vec![(0, 1)],
+            elem_width: 16,
+            signed: false,
+            four_state: true,
+        });
+
+        // Proc 0: Dataflow `always_comb` writing `mem[0] = 16'h1100; mem[0][7:0] = lo_byte; obs = mem[1];`
+        // while `ArrayId(0)` is in both `array_reads` and `array_writes`.
+        design.processes.push(ProcessDecl {
+            id: ProcessId(0),
+            name: "comb_multi_arr".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::AlwaysComb,
+            domain: ExecDomain::Dataflow,
+            sensitivity: Vec::new(),
+            reads: vec![SignalId(0)],
+            writes: vec![SignalId(1)],
+            array_reads: vec![ArrayId(0)],
+            array_writes: vec![ArrayId(0)],
+            body: Stmt::Block(vec![
+                Stmt::Assign {
+                    lhs: LhsTarget::ArrayElem {
+                        array: ArrayId(0),
+                        indices: vec![SimExpr::Const(Logic4::zero(32, true))],
+                        slice: None,
+                    },
+                    rhs: SimExpr::Const(Logic4::from_u64(16, false, 0x1100)),
+                    nonblocking: false,
+                },
+                Stmt::Assign {
+                    lhs: LhsTarget::ArrayElem {
+                        array: ArrayId(0),
+                        indices: vec![SimExpr::Const(Logic4::zero(32, true))],
+                        slice: Some((0, 8)),
+                    },
+                    rhs: SimExpr::Signal(SignalId(0)),
+                    nonblocking: false,
+                },
+                Stmt::Assign {
+                    lhs: LhsTarget::Signal(SignalId(1)),
+                    rhs: SimExpr::ArrayRead {
+                        array: ArrayId(0),
+                        indices: vec![SimExpr::Const(Logic4::from_i64(32, true, 1))],
+                    },
+                    nonblocking: false,
+                },
+            ]),
+        });
+        // Proc 1: Behavioral stimulus writing `mem[1] = 16'hBEEF` and `lo_byte = 8'h77` at #5.
+        design.processes.push(ProcessDecl {
+            id: ProcessId(1),
+            name: "stim".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::Initial,
+            domain: ExecDomain::Behavioral,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: vec![SignalId(0)],
+            array_reads: Vec::new(),
+            array_writes: vec![ArrayId(0)],
+            body: Stmt::Delay {
+                ticks: SimExpr::Const(Logic4::from_u64(32, false, 5)),
+                body: Box::new(Stmt::Block(vec![
+                    Stmt::Assign {
+                        lhs: LhsTarget::ArrayElem {
+                            array: ArrayId(0),
+                            indices: vec![SimExpr::Const(Logic4::from_i64(32, true, 1))],
+                            slice: None,
+                        },
+                        rhs: SimExpr::Const(Logic4::from_u64(16, false, 0xBEEF)),
+                        nonblocking: false,
+                    },
+                    Stmt::Assign {
+                        lhs: LhsTarget::Signal(SignalId(0)),
+                        rhs: SimExpr::Const(Logic4::from_u64(8, false, 0x77)),
+                        nonblocking: false,
+                    },
+                ])),
+            },
+        });
+
+        let (scalar_k, _) = run_design(design.clone(), 10)?;
+        assert_eq!(
+            scalar_k
+                .read_array_elem(ArrayId(0), 0)
+                .and_then(|v| v.to_u64()),
+            Some(0x1177)
+        );
+        assert_eq!(
+            scalar_k.read_signal(SignalId(1)).and_then(|v| v.to_u64()),
+            Some(0xBEEF)
+        );
+
+        if cfg!(feature = "parallel") {
+            let plan = PartitionPlan::build(&design);
+            let backend = build_backend(&ExecutionConfig {
+                backend: BackendKind::CpuParallel { threads: Some(2) },
+                parallel_threshold: 1,
+                ..ExecutionConfig::default()
+            })?;
+            let mut par_k = Kernel::new(design, plan, backend, false);
+            let mut sink = MemoryTraceSink::default();
+            let _ = par_k.run_until(10, &mut sink)?;
+            assert_eq!(
+                par_k.read_array_elem(ArrayId(0), 0),
+                scalar_k.read_array_elem(ArrayId(0), 0)
+            );
+            assert_eq!(
+                par_k.read_signal(SignalId(1)),
+                scalar_k.read_signal(SignalId(1))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dataflow_multi_write_no_phantom_glitch_in_trace_or_waiter() -> SimResult<()> {
+        let mut design = mk_design();
+        // sig 0: `trig` (toggles 0 -> 1 at #5)
+        // sig 1: `s` (initialized to 8'hA5, overwritten 8'h00 then s[7:0] = 8'hA5 in Dataflow)
+        // sig 2: `wake_cnt` (incremented if `@(s)` ever wakes!)
+        design.signals.push(mk_sig(
+            0,
+            "trig",
+            1,
+            false,
+            true,
+            None,
+            Logic4::zero(1, false),
+        ));
+        design.signals.push(mk_sig(
+            1,
+            "s",
+            8,
+            false,
+            true,
+            None,
+            Logic4::from_u64(8, false, 0xA5),
+        ));
+        design.signals.push(mk_sig(
+            2,
+            "wake_cnt",
+            32,
+            false,
+            false,
+            None,
+            Logic4::zero(32, false),
+        ));
+
+        // Proc 0: Dataflow `always_comb` reading `trig`, doing `s = 8'h00; s[7:0] = 8'hA5;`.
+        design.processes.push(ProcessDecl {
+            id: ProcessId(0),
+            name: "comb_glitch_guard".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::AlwaysComb,
+            domain: ExecDomain::Dataflow,
+            sensitivity: Vec::new(),
+            reads: vec![SignalId(0)],
+            writes: vec![SignalId(1)],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::If {
+                cond: SimExpr::Binary {
+                    op: SimBinaryOp::Eq,
+                    lhs: Box::new(SimExpr::Signal(SignalId(0))),
+                    rhs: Box::new(SimExpr::Const(Logic4::from_u64(1, false, 1))),
+                },
+                then_branch: Box::new(Stmt::Block(vec![
+                    Stmt::Assign {
+                        lhs: LhsTarget::Signal(SignalId(1)),
+                        rhs: SimExpr::Const(Logic4::zero(8, false)),
+                        nonblocking: false,
+                    },
+                    Stmt::Assign {
+                        lhs: LhsTarget::SignalSlice {
+                            sig: SignalId(1),
+                            lo: 0,
+                            width: 8,
+                        },
+                        rhs: SimExpr::Const(Logic4::from_u64(8, false, 0xA5)),
+                        nonblocking: false,
+                    },
+                ])),
+                else_branch: Some(Box::new(Stmt::Block(vec![
+                    Stmt::Assign {
+                        lhs: LhsTarget::Signal(SignalId(1)),
+                        rhs: SimExpr::Const(Logic4::zero(8, false)),
+                        nonblocking: false,
+                    },
+                    Stmt::Assign {
+                        lhs: LhsTarget::SignalSlice {
+                            sig: SignalId(1),
+                            lo: 0,
+                            width: 8,
+                        },
+                        rhs: SimExpr::Const(Logic4::from_u64(8, false, 0xA5)),
+                        nonblocking: false,
+                    },
+                ]))),
+            },
+        });
+        // Proc 1: Behavioral `@(s)` observer incrementing `wake_cnt`.
+        design.processes.push(ProcessDecl {
+            id: ProcessId(1),
+            name: "observer".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::Always,
+            domain: ExecDomain::Behavioral,
+            sensitivity: vec![SensitivityItem {
+                signal: SignalId(1),
+                edge: EdgeKind::Any,
+            }],
+            reads: vec![SignalId(1), SignalId(2)],
+            writes: vec![SignalId(2)],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::EventWait {
+                events: vec![SensitivityItem {
+                    signal: SignalId(1),
+                    edge: EdgeKind::Any,
+                }],
+                body: Box::new(Stmt::Assign {
+                    lhs: LhsTarget::Signal(SignalId(2)),
+                    rhs: SimExpr::Binary {
+                        op: SimBinaryOp::Add,
+                        lhs: Box::new(SimExpr::Signal(SignalId(2))),
+                        rhs: Box::new(SimExpr::Const(Logic4::from_u64(32, false, 1))),
+                    },
+                    nonblocking: false,
+                }),
+            },
+        });
+        // Proc 2: Toggles `trig = 1` at #5.
+        design.processes.push(ProcessDecl {
+            id: ProcessId(2),
+            name: "stim".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::Initial,
+            domain: ExecDomain::Behavioral,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: vec![SignalId(0)],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::Delay {
+                ticks: SimExpr::Const(Logic4::from_u64(32, false, 5)),
+                body: Box::new(Stmt::Assign {
+                    lhs: LhsTarget::Signal(SignalId(0)),
+                    rhs: SimExpr::Const(Logic4::from_u64(1, false, 1)),
+                    nonblocking: false,
+                }),
+            },
+        });
+
+        let plan = PartitionPlan::build(&design);
+        let mut scalar_k = Kernel::new(design.clone(), plan, Box::new(CpuScalarBackend), true);
+        let mut scalar_sink = MemoryTraceSink::default();
+        let _ = scalar_k.run_until(10, &mut scalar_sink)?;
+
+        assert_eq!(
+            scalar_k.read_signal(SignalId(2)).and_then(|v| v.to_u64()),
+            Some(0),
+            "phantom glitch woke @(s)!"
+        );
+        let s_changes: Vec<_> = scalar_sink
+            .events
+            .iter()
+            .filter(|ev| ev.signal == SignalId(1))
+            .collect();
+        // Only the time-0 `on_initial` entry for `s = 8'hA5`; zero transient `0x00 -> 0xA5` glitches!
+        assert_eq!(
+            s_changes.len(),
+            1,
+            "trace saw unexpected glitch on s: {s_changes:?}"
+        );
+
+        if cfg!(feature = "parallel") {
+            let plan = PartitionPlan::build(&design);
+            let backend = build_backend(&ExecutionConfig {
+                backend: BackendKind::CpuParallel { threads: Some(2) },
+                parallel_threshold: 1,
+                ..ExecutionConfig::default()
+            })?;
+            let mut par_k = Kernel::new(design, plan, backend, true);
+            let mut par_sink = MemoryTraceSink::default();
+            let _ = par_k.run_until(10, &mut par_sink)?;
+            assert_eq!(
+                par_k.read_signal(SignalId(2)),
+                scalar_k.read_signal(SignalId(2))
+            );
+            assert_eq!(par_sink.events, scalar_sink.events);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn strobe_reads_and_persists_static_subroutine_locals() -> SimResult<()> {
+        let mut design = mk_design();
+        // Sub 0 (`static int next_cnt()`): static local slot 0 initialized once to 10, returns ++slot0.
+        design.subroutines.push(SubroutineDecl {
+            id: SubroutineId(0),
+            name: "next_cnt".to_string(),
+            is_task: false,
+            is_automatic: false,
+            params: Vec::new(),
+            ret_slot: None,
+            ret_width: 32,
+            ret_signed: true,
+            ret_four_state: false,
+            static_locals: vec![(LocalSlot(0), 32, true, false)],
+            body: Stmt::Block(vec![
+                Stmt::LocalDecl {
+                    slot: LocalSlot(0),
+                    width: 32,
+                    signed: true,
+                    four_state: false,
+                    init: Some(SimExpr::Const(Logic4::from_i64(32, true, 10))),
+                },
+                Stmt::Assign {
+                    lhs: LhsTarget::Local(LocalSlot(0)),
+                    rhs: SimExpr::Binary {
+                        op: SimBinaryOp::Add,
+                        lhs: Box::new(SimExpr::Local(LocalSlot(0))),
+                        rhs: Box::new(SimExpr::Const(Logic4::from_i64(32, true, 1))),
+                    },
+                    nonblocking: false,
+                },
+                Stmt::Return(Some(SimExpr::Local(LocalSlot(0)))),
+            ]),
+        });
+        // Sub 1 (`static task strobe_task()`): static local slot 0 initialized once to 100;
+        // calls `$strobe("task_s=%0d", slot0)` and then updates `slot0 = 200` before returning.
+        design.subroutines.push(SubroutineDecl {
+            id: SubroutineId(1),
+            name: "strobe_task".to_string(),
+            is_task: true,
+            is_automatic: false,
+            params: Vec::new(),
+            ret_slot: None,
+            ret_width: 32,
+            ret_signed: true,
+            ret_four_state: false,
+            static_locals: vec![(LocalSlot(0), 32, true, false)],
+            body: Stmt::Block(vec![
+                Stmt::LocalDecl {
+                    slot: LocalSlot(0),
+                    width: 32,
+                    signed: true,
+                    four_state: false,
+                    init: Some(SimExpr::Const(Logic4::from_i64(32, true, 100))),
+                },
+                Stmt::Display {
+                    kind: DisplayKind::Strobe,
+                    args: vec![
+                        FormatArg::Literal("task_s=%0d".to_string()),
+                        FormatArg::Expr(SimExpr::Local(LocalSlot(0))),
+                    ],
+                },
+                Stmt::Assign {
+                    lhs: LhsTarget::Local(LocalSlot(0)),
+                    rhs: SimExpr::Const(Logic4::from_i64(32, true, 200)),
+                    nonblocking: false,
+                },
+            ]),
+        });
+        // sig 0: `res` (captures `next_cnt()` at #5 after time-0 `$strobe`)
+        design.signals.push(mk_sig(
+            0,
+            "res",
+            32,
+            true,
+            false,
+            None,
+            Logic4::zero(32, true),
+        ));
+
+        design.processes.push(ProcessDecl {
+            id: ProcessId(0),
+            name: "tb".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::Initial,
+            domain: ExecDomain::Behavioral,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: vec![SignalId(0)],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::Block(vec![
+                // Active at t=0: `next_cnt()` -> 11
+                Stmt::Display {
+                    kind: DisplayKind::Display,
+                    args: vec![
+                        FormatArg::Literal("disp=%0d".to_string()),
+                        FormatArg::Expr(SimExpr::Call {
+                            sub: SubroutineId(0),
+                            args: Vec::new(),
+                        }),
+                    ],
+                },
+                // Postponed at t=0: `next_cnt()` must see 11 and increment to 12 (not re-init to 10!)
+                Stmt::Display {
+                    kind: DisplayKind::Strobe,
+                    args: vec![
+                        FormatArg::Literal("strobe=%0d".to_string()),
+                        FormatArg::Expr(SimExpr::Call {
+                            sub: SubroutineId(0),
+                            args: Vec::new(),
+                        }),
+                    ],
+                },
+                // Static task `$strobe` at t=0 must observe postponed static value 200
+                Stmt::Call {
+                    sub: SubroutineId(1),
+                    args: Vec::new(),
+                },
+                // At t=5: `next_cnt()` must observe persisted 12 and return 13
+                Stmt::Delay {
+                    ticks: SimExpr::Const(Logic4::from_u64(32, false, 5)),
+                    body: Box::new(Stmt::Assign {
+                        lhs: LhsTarget::Signal(SignalId(0)),
+                        rhs: SimExpr::Call {
+                            sub: SubroutineId(0),
+                            args: Vec::new(),
+                        },
+                        nonblocking: false,
+                    }),
+                },
+            ]),
+        });
+
+        let (kernel, _) = run_design(design, 10)?;
+        assert_eq!(
+            kernel.read_signal(SignalId(0)).and_then(|v| v.to_i128()),
+            Some(13)
+        );
+        assert_eq!(kernel.stdout(), "disp=11\nstrobe=12\ntask_s=200\n");
+        Ok(())
+    }
+
+    #[test]
+    fn dataflow_disjoint_overlapping_and_array_slice_rmw_parity() -> SimResult<()> {
+        let mut design = mk_design();
+        // sig 0: 8-bit 4-state `disjoint` (driven by P0 [3:0] and P1 [7:4])
+        design.signals.push(mk_sig(
+            0,
+            "disjoint",
+            8,
+            false,
+            true,
+            None,
+            Logic4::all_x(8, false),
+        ));
+        // sig 1: 8-bit 4-state `comb` (default-then-override in P2: comb = 8'h50; comb[3:0] = 4'hC)
+        design.signals.push(mk_sig(
+            1,
+            "comb",
+            8,
+            false,
+            true,
+            None,
+            Logic4::all_x(8, false),
+        ));
+        // sig 2: 8-bit 4-state `overlap` (P3 writes [5:0] = 6'h15, P4 writes [7:2] = 6'b10_1101 -> 8'b1011_0101 = 0xB5)
+        design.signals.push(mk_sig(
+            2,
+            "overlap",
+            8,
+            false,
+            true,
+            None,
+            Logic4::all_x(8, false),
+        ));
+        // sig 3: 8-bit 2-state `bits2` (P5 writes [3:0] = 4'b1x0z -> 4'b1000 -> 0x08)
+        design.signals.push(mk_sig(
+            3,
+            "bits2",
+            8,
+            false,
+            false,
+            None,
+            Logic4::zero(8, false),
+        ));
+        // arr 0: 2 elements of 16-bit signed (`logic signed [15:0] arr [0:1]`), initialized to 'x
+        design.arrays.push(crate::ir::ArrayDecl {
+            id: ArrayId(0),
+            name: "arr".to_string(),
+            full_path: "top.arr".to_string(),
+            scope: ScopeId(0),
+            dims: vec![(0, 1)],
+            elem_width: 16,
+            signed: true,
+            four_state: true,
+        });
+        design
+            .array_by_path
+            .insert("top.arr".to_string(), ArrayId(0));
+
+        design.processes.push(ProcessDecl {
+            id: ProcessId(0),
+            name: "df_lo".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::ContinuousAssign,
+            domain: ExecDomain::Dataflow,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: vec![SignalId(0)],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::Assign {
+                lhs: LhsTarget::SignalSlice {
+                    sig: SignalId(0),
+                    lo: 0,
+                    width: 4,
+                },
+                rhs: SimExpr::Const(Logic4::from_u64(4, false, 0xA)),
+                nonblocking: false,
+            },
+        });
+        design.processes.push(ProcessDecl {
+            id: ProcessId(1),
+            name: "df_hi".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::ContinuousAssign,
+            domain: ExecDomain::Dataflow,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: vec![SignalId(0)],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::Assign {
+                lhs: LhsTarget::SignalSlice {
+                    sig: SignalId(0),
+                    lo: 4,
+                    width: 4,
+                },
+                rhs: SimExpr::Const(Logic4::from_u64(4, false, 0x3)),
+                nonblocking: false,
+            },
+        });
+        design.processes.push(ProcessDecl {
+            id: ProcessId(2),
+            name: "df_comb".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::AlwaysComb,
+            domain: ExecDomain::Dataflow,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: vec![SignalId(1)],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::Block(vec![
+                Stmt::Assign {
+                    lhs: LhsTarget::Signal(SignalId(1)),
+                    rhs: SimExpr::Const(Logic4::from_u64(8, false, 0x50)),
+                    nonblocking: false,
+                },
+                Stmt::Assign {
+                    lhs: LhsTarget::SignalSlice {
+                        sig: SignalId(1),
+                        lo: 0,
+                        width: 4,
+                    },
+                    rhs: SimExpr::Const(Logic4::from_u64(4, false, 0xC)),
+                    nonblocking: false,
+                },
+            ]),
+        });
+        design.processes.push(ProcessDecl {
+            id: ProcessId(3),
+            name: "df_ov0".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::ContinuousAssign,
+            domain: ExecDomain::Dataflow,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: vec![SignalId(2)],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::Assign {
+                lhs: LhsTarget::SignalSlice {
+                    sig: SignalId(2),
+                    lo: 0,
+                    width: 6,
+                },
+                rhs: SimExpr::Const(Logic4::from_u64(6, false, 0x15)),
+                nonblocking: false,
+            },
+        });
+        design.processes.push(ProcessDecl {
+            id: ProcessId(4),
+            name: "df_ov1".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::ContinuousAssign,
+            domain: ExecDomain::Dataflow,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: vec![SignalId(2)],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::Assign {
+                lhs: LhsTarget::SignalSlice {
+                    sig: SignalId(2),
+                    lo: 2,
+                    width: 6,
+                },
+                rhs: SimExpr::Const(Logic4::from_u64(6, false, 0b10_1101)),
+                nonblocking: false,
+            },
+        });
+        design.processes.push(ProcessDecl {
+            id: ProcessId(5),
+            name: "df_bit2".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::ContinuousAssign,
+            domain: ExecDomain::Dataflow,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: vec![SignalId(3)],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::Assign {
+                lhs: LhsTarget::SignalSlice {
+                    sig: SignalId(3),
+                    lo: 0,
+                    width: 4,
+                },
+                rhs: SimExpr::Const(
+                    Logic4::parse_sv_literal("4'b1x0z")
+                        .ok_or_else(|| SimError::Runtime("bad literal".to_string()))?,
+                ),
+                nonblocking: false,
+            },
+        });
+        // P6 writes full arr[0] = -5 (16'hFFFB), P7 writes disjoint slice arr[0][7:0] = 8'hFE -> -2 (16'hFFFE)
+        // P8 writes arr[1][15:8] = 8'hA5, P9 writes arr[1][7:0] = 8'h3C -> 16'hA53C
+        design.processes.push(ProcessDecl {
+            id: ProcessId(6),
+            name: "df_arr0_full".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::ContinuousAssign,
+            domain: ExecDomain::Dataflow,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: Vec::new(),
+            array_reads: Vec::new(),
+            array_writes: vec![ArrayId(0)],
+            body: Stmt::Assign {
+                lhs: LhsTarget::ArrayElem {
+                    array: ArrayId(0),
+                    indices: vec![SimExpr::Const(Logic4::zero(32, false))],
+                    slice: None,
+                },
+                rhs: SimExpr::Const(Logic4::from_i64(16, true, -5)),
+                nonblocking: false,
+            },
+        });
+        design.processes.push(ProcessDecl {
+            id: ProcessId(7),
+            name: "df_arr0_lo".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::ContinuousAssign,
+            domain: ExecDomain::Dataflow,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: Vec::new(),
+            array_reads: Vec::new(),
+            array_writes: vec![ArrayId(0)],
+            body: Stmt::Assign {
+                lhs: LhsTarget::ArrayElem {
+                    array: ArrayId(0),
+                    indices: vec![SimExpr::Const(Logic4::zero(32, false))],
+                    slice: Some((0, 8)),
+                },
+                rhs: SimExpr::Const(Logic4::from_u64(8, false, 0xFE)),
+                nonblocking: false,
+            },
+        });
+        design.processes.push(ProcessDecl {
+            id: ProcessId(8),
+            name: "df_arr1_hi".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::ContinuousAssign,
+            domain: ExecDomain::Dataflow,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: Vec::new(),
+            array_reads: Vec::new(),
+            array_writes: vec![ArrayId(0)],
+            body: Stmt::Assign {
+                lhs: LhsTarget::ArrayElem {
+                    array: ArrayId(0),
+                    indices: vec![SimExpr::Const(Logic4::from_u64(32, false, 1))],
+                    slice: Some((8, 8)),
+                },
+                rhs: SimExpr::Const(Logic4::from_u64(8, false, 0xA5)),
+                nonblocking: false,
+            },
+        });
+        design.processes.push(ProcessDecl {
+            id: ProcessId(9),
+            name: "df_arr1_lo".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::ContinuousAssign,
+            domain: ExecDomain::Dataflow,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: Vec::new(),
+            array_reads: Vec::new(),
+            array_writes: vec![ArrayId(0)],
+            body: Stmt::Assign {
+                lhs: LhsTarget::ArrayElem {
+                    array: ArrayId(0),
+                    indices: vec![SimExpr::Const(Logic4::from_u64(32, false, 1))],
+                    slice: Some((0, 8)),
+                },
+                rhs: SimExpr::Const(Logic4::from_u64(8, false, 0x3C)),
+                nonblocking: false,
+            },
+        });
+
+        let plan = PartitionPlan::build(&design);
+        let mut scalar_k = Kernel::new(design.clone(), plan, Box::new(CpuScalarBackend), true);
+        let mut scalar_sink = MemoryTraceSink::default();
+        let _ = scalar_k.run_until(5, &mut scalar_sink)?;
+
+        assert_eq!(
+            scalar_k.read_signal(SignalId(0)).and_then(|v| v.to_u64()),
+            Some(0x3A)
+        );
+        assert_eq!(
+            scalar_k.read_signal(SignalId(1)).and_then(|v| v.to_u64()),
+            Some(0x5C)
+        );
+        assert_eq!(
+            scalar_k.read_signal(SignalId(2)).and_then(|v| v.to_u64()),
+            Some(0xB5)
+        );
+        assert_eq!(
+            scalar_k.read_signal(SignalId(3)).and_then(|v| v.to_u64()),
+            Some(0x08)
+        );
+        assert_eq!(
+            scalar_k
+                .read_array_elem(ArrayId(0), 0)
+                .and_then(|v| v.to_i128()),
+            Some(-2)
+        );
+        assert!(scalar_k
+            .read_array_elem(ArrayId(0), 0)
+            .is_some_and(|v| v.is_signed()));
+        assert_eq!(
+            scalar_k
+                .read_array_elem(ArrayId(0), 1)
+                .map(|v| (v.val_words()[0] & 0xFFFF, v.xz_words()[0] & 0xFFFF)),
+            Some((0xA53C, 0))
+        );
+
+        if cfg!(feature = "parallel") {
+            let plan = PartitionPlan::build(&design);
+            let backend = build_backend(&ExecutionConfig {
+                backend: BackendKind::CpuParallel { threads: Some(2) },
+                parallel_threshold: 1,
+                ..ExecutionConfig::default()
+            })?;
+            let mut par_k = Kernel::new(design, plan, backend, true);
+            let mut par_sink = MemoryTraceSink::default();
+            let _ = par_k.run_until(5, &mut par_sink)?;
+            for id in 0..4 {
+                assert_eq!(
+                    par_k.read_signal(SignalId(id)),
+                    scalar_k.read_signal(SignalId(id))
+                );
+            }
+            for idx in 0..2 {
+                assert_eq!(
+                    par_k.read_array_elem(ArrayId(0), idx),
+                    scalar_k.read_array_elem(ArrayId(0), idx)
+                );
+            }
+            assert_eq!(par_sink.events, scalar_sink.events);
+        }
+        Ok(())
+    }
 }

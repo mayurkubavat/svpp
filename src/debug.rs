@@ -5,7 +5,7 @@
 //! fanin queries without coupling the core kernel to any GUI framework or transport layer.
 
 use crate::error::{closest_matches, SimError, SimResult};
-use crate::ir::{ProcessId, ScopeId, SignalId, SimDesign};
+use crate::ir::{ArrayId, ProcessId, ScopeId, SignalId, SimDesign};
 use crate::scheduler::StopReason;
 use crate::value::Logic4;
 
@@ -85,6 +85,17 @@ pub trait DebugSession {
     fn read_signal_by_path(&self, path: &str) -> Option<Logic4> {
         let id = self.design().signal_by_path(path)?;
         self.read_signal(id)
+    }
+
+    /// Reads the live 4-state value of unpacked array `array` at flattened element `flat_idx`.
+    fn read_array_elem(&self, _array: ArrayId, _flat_idx: usize) -> Option<Logic4> {
+        None
+    }
+
+    /// Looks up an unpacked array by hierarchical path (`"top.mem"`) and reads element `flat_idx`.
+    fn read_array_elem_by_path(&self, path: &str, flat_idx: usize) -> Option<Logic4> {
+        let id = self.design().array_by_path(path)?;
+        self.read_array_elem(id, flat_idx)
     }
 
     /// Forces `signal` to `value` (overriding normal drivers until [`Self::release_signal`]).

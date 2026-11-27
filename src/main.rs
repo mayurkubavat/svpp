@@ -25,6 +25,7 @@ fn print_help() {
            --max-time <TICKS>          Maximum simulation time (default: 1000000)\n\
            --strict-time-limit         Exit with code 5 if max-time is reached before $finish\n\
            --vcd <PATH>                Write VCD waveform trace to PATH\n\
+           --fst <PATH>                Write FST waveform trace to PATH (requires `--features fst`)\n\
            --backend <MODE>            Execution backend: scalar | parallel | gpu (default: scalar)\n\
            --threads <N>               Worker threads for parallel backend\n\
            --json                      Emit structured JSON output (`schema: svrun.run/1`)\n\
@@ -145,6 +146,13 @@ fn parse_cli(args: &[String]) -> Result<ParsedCli, String> {
                     .get(idx)
                     .ok_or_else(|| "--vcd requires a file path".to_string())?;
                 opts.vcd_path = Some(PathBuf::from(path));
+            }
+            "--fst" => {
+                idx += 1;
+                let path = args
+                    .get(idx)
+                    .ok_or_else(|| "--fst requires a file path".to_string())?;
+                opts.fst_path = Some(PathBuf::from(path));
             }
             "--backend" => {
                 idx += 1;

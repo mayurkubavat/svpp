@@ -1,8 +1,8 @@
 [package]
 name = "svrun"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.85"
 description = "Modular, deterministic IEEE 1800-2023 SystemVerilog event-driven simulator built on svlang"
 license = "Apache-2.0"
 repository = "https://github.com/mayurkubavat/svrun"
@@ -36,11 +36,17 @@ default = []
 parallel = ["dep:rayon"]
 # Model Context Protocol (JSON-RPC 2.0) server (`svrun mcp`).
 mcp = ["dep:serde_json"]
+# Streaming Fast Signal Trace (FST) waveform writer (`--fst`).
+fst = ["dep:fst-writer"]
 
 [dependencies]
 svlang = "0.6.2"
 rayon = { version = "1.10", optional = true }
 serde_json = { version = "1", optional = true }
+fst-writer = { version = "0.3.2", optional = true }
+
+[dev-dependencies]
+fst-reader = "0.17.1"
 
 [lints.rust]
 unsafe_code = "forbid"

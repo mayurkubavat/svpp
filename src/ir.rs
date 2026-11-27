@@ -5,13 +5,21 @@
 //! interpreters, multi-core partitioners, JIT/AOT compilers, GPU codegens, and
 //! GUI/MCP debug browsers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::value::Logic4;
+use crate::value::{Logic4, NetKind};
 
 /// Dense identifier for a signal in [`SimDesign::signals`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SignalId(pub u32);
+
+/// Dense identifier for a fixed-size unpacked array in [`SimDesign::arrays`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ArrayId(pub u32);
+
+/// Dense identifier for a subroutine (`function` or `task`) in [`SimDesign::subroutines`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SubroutineId(pub u32);
 
 /// Dense identifier for a process in [`SimDesign::processes`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -65,10 +73,138 @@ pub struct SignalDecl {
     pub signed: bool,
     /// Four-state (`logic`/`reg`/`wire`) vs two-state (`bit`/`int`).
     pub four_state: bool,
-    /// `true` for nets (`wire`, `tri`), `false` for variables (`logic`, `reg`, `bit`).
+    /// `true` for nets (`wire`, `tri`, `tri0`, `tri1`), `false` for variables (`logic`, `reg`, `bit`).
     pub is_net: bool,
+    /// Net resolution kind when `is_net` is `true` (`None` for variables or unresolved legacy stubs).
+    pub net_kind: Option<NetKind>,
     /// Time-0 default value (`'x` for 4-state vars, `'z` for nets, `'0` for 2-state, or declaration init).
     pub init: Logic4,
+}
+
+/// Static declaration metadata for one fixed-size unpacked array (IEEE 1800-2023 §7.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArrayDecl {
+    /// Arena index in [`SimDesign::arrays`].
+    pub id: ArrayId,
+    /// Local array name (`"mem"`).
+    pub name: String,
+    /// Full hierarchical path (`"top.u_dut.mem"`).
+    pub full_path: String,
+    /// Owning scope.
+    pub scope: ScopeId,
+    /// Unpacked dimension bounds `(left, right)` from outermost to innermost.
+    pub dims: Vec<(i128, i128)>,
+    /// Packed bit width of each element (`>= 1`).
+    pub elem_width: u32,
+    /// Two's-complement signedness of each element.
+    pub signed: bool,
+    /// Four-state (`logic`/`reg`) vs two-state (`bit`/`int`) element type.
+    pub four_state: bool,
+}
+
+impl ArrayDecl {
+    /// Total number of elements across all unpacked dimensions (`0` if `dims` is empty).
+    #[must_use]
+    pub fn elem_count(&self) -> usize {
+        if self.dims.is_empty() {
+            return 0;
+        }
+        let mut total = 1usize;
+        for &(left, right) in &self.dims {
+            let len = usize::try_from(left.abs_diff(right).saturating_add(1)).unwrap_or(usize::MAX);
+            total = total.saturating_mul(len);
+        }
+        total
+    }
+
+    /// Maps multi-dimensional `indices` in row-major order to a zero-based flat element index.
+    ///
+    /// Returns `None` if `indices.len() != self.dims.len()`, `self.dims` is empty, or any index
+    /// falls outside `[min(left, right), max(left, right)]`.
+    #[must_use]
+    pub fn flat_index(&self, indices: &[i128]) -> Option<usize> {
+        if self.dims.is_empty() || indices.len() != self.dims.len() {
+            return None;
+        }
+        let mut flat = 0usize;
+        for (&(left, right), &idx) in self.dims.iter().zip(indices.iter()) {
+            let lo = left.min(right);
+            let hi = left.max(right);
+            if idx < lo || idx > hi {
+                return None;
+            }
+            let dim_len = usize::try_from(left.abs_diff(right).saturating_add(1)).ok()?;
+            let offset = usize::try_from(idx.abs_diff(left)).ok()?;
+            flat = flat.checked_mul(dim_len)?.checked_add(offset)?;
+        }
+        Some(flat)
+    }
+}
+
+/// Direction of a formal subroutine parameter (IEEE 1800-2023 §13.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ParamDir {
+    /// `input` argument (copied in on call).
+    Input,
+    /// `output` argument (copied out on return).
+    Output,
+    /// `inout` argument (copied in on call and copied out on return).
+    Inout,
+    /// `ref` argument (aliased reference).
+    Ref,
+}
+
+/// Formal parameter metadata for a [`SubroutineDecl`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubroutineParam {
+    /// Local frame slot bound to this parameter inside the subroutine body.
+    pub slot: LocalSlot,
+    /// Formal parameter name.
+    pub name: String,
+    /// Parameter passing direction.
+    pub dir: ParamDir,
+    /// Packed bit width (`>= 1`).
+    pub width: u32,
+    /// Two's-complement signedness.
+    pub signed: bool,
+    /// Four-state vs two-state flag.
+    pub four_state: bool,
+}
+
+/// Elaborated SystemVerilog `function` or `task` declaration (IEEE 1800-2023 §13).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubroutineDecl {
+    /// Arena index in [`SimDesign::subroutines`].
+    pub id: SubroutineId,
+    /// Hierarchical or module-scoped subroutine name.
+    pub name: String,
+    /// `true` for `task`, `false` for `function`.
+    pub is_task: bool,
+    /// `true` for `automatic` lifetime, `false` for `static` lifetime.
+    pub is_automatic: bool,
+    /// Ordered formal parameter list.
+    pub params: Vec<SubroutineParam>,
+    /// Implicit function-name return variable slot (`None` for tasks and `void` functions).
+    pub ret_slot: Option<LocalSlot>,
+    /// Return value bit width (`1` for `void` functions or tasks).
+    pub ret_width: u32,
+    /// Return value signedness.
+    pub ret_signed: bool,
+    /// Return value four-state flag.
+    pub ret_four_state: bool,
+    /// Static local variable slots `(slot, width, signed, four_state)` retained across calls.
+    pub static_locals: Vec<(LocalSlot, u32, bool, bool)>,
+    /// Subroutine body statement.
+    pub body: Stmt,
+}
+
+/// One actual argument passed to a [`SimExpr::Call`] or [`Stmt::Call`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallArg {
+    /// Value expression evaluated for `input` / `inout` formals.
+    pub expr: Option<SimExpr>,
+    /// Target LHS updated on return for `output` / `inout` / `ref` formals.
+    pub target: Option<LhsTarget>,
 }
 
 /// Unary and reduction operators in [`SimExpr::Unary`].
@@ -237,6 +373,31 @@ pub enum SimExpr {
         /// Target 4-state flag.
         four_state: bool,
     },
+    /// Tri-state buffer gate (`bufif0` / `bufif1` / `notif0` / `notif1` per IEEE 1800-2023 §28.6).
+    TriBuf {
+        /// `true` for `notif0`/`notif1` (inverts data), `false` for `bufif0`/`bufif1`.
+        invert_data: bool,
+        /// `true` for `bufif0`/`notif0` (active when enable == 0), `false` for `bufif1`/`notif1`.
+        active_low: bool,
+        /// Data input expression.
+        data: Box<SimExpr>,
+        /// Enable control expression.
+        enable: Box<SimExpr>,
+    },
+    /// Value-returning `function` call expression (IEEE 1800-2023 §13.4).
+    Call {
+        /// Target subroutine ID.
+        sub: SubroutineId,
+        /// Ordered actual arguments matching [`SubroutineDecl::params`].
+        args: Vec<CallArg>,
+    },
+    /// Fixed-size unpacked array element read `mem[idx0][idx1]...`.
+    ArrayRead {
+        /// Target array ID.
+        array: ArrayId,
+        /// Index expressions from outermost to innermost dimension.
+        indices: Vec<SimExpr>,
+    },
 }
 
 impl SimExpr {
@@ -256,6 +417,11 @@ impl SimExpr {
                 base: lhs,
                 index: rhs,
                 ..
+            }
+            | Self::TriBuf {
+                data: lhs,
+                enable: rhs,
+                ..
             } => {
                 lhs.collect_reads(out);
                 rhs.collect_reads(out);
@@ -269,9 +435,76 @@ impl SimExpr {
                 then_val.collect_reads(out);
                 else_val.collect_reads(out);
             }
-            Self::Concat(parts) => {
+            Self::Concat(parts) | Self::ArrayRead { indices: parts, .. } => {
                 for p in parts {
                     p.collect_reads(out);
+                }
+            }
+            Self::Call { args, .. } => {
+                for arg in args {
+                    if let Some(e) = &arg.expr {
+                        e.collect_reads(out);
+                    }
+                    if let Some(t) = &arg.target {
+                        t.collect_reads(out);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Appends every [`ArrayId`] read by `self` into `out`.
+    pub fn collect_array_reads(&self, out: &mut Vec<ArrayId>) {
+        match self {
+            Self::Const(_) | Self::Signal(_) | Self::Local(_) | Self::SysTime => {}
+            Self::Unary { arg, .. }
+            | Self::Replicate { expr: arg, .. }
+            | Self::Slice { base: arg, .. }
+            | Self::Resize { arg, .. }
+            | Self::CastSign { arg, .. }
+            | Self::CastFourState { arg, .. } => arg.collect_array_reads(out),
+            Self::Binary { lhs, rhs, .. }
+            | Self::DynSelect {
+                base: lhs,
+                index: rhs,
+                ..
+            }
+            | Self::TriBuf {
+                data: lhs,
+                enable: rhs,
+                ..
+            } => {
+                lhs.collect_array_reads(out);
+                rhs.collect_array_reads(out);
+            }
+            Self::Cond {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                cond.collect_array_reads(out);
+                then_val.collect_array_reads(out);
+                else_val.collect_array_reads(out);
+            }
+            Self::Concat(parts) => {
+                for p in parts {
+                    p.collect_array_reads(out);
+                }
+            }
+            Self::ArrayRead { array, indices } => {
+                out.push(*array);
+                for idx in indices {
+                    idx.collect_array_reads(out);
+                }
+            }
+            Self::Call { args, .. } => {
+                for arg in args {
+                    if let Some(e) = &arg.expr {
+                        e.collect_array_reads(out);
+                    }
+                    if let Some(t) = &arg.target {
+                        t.collect_array_reads(out);
+                    }
                 }
             }
         }
@@ -294,19 +527,95 @@ pub enum LhsTarget {
     },
     /// Procedural local variable.
     Local(LocalSlot),
+    /// Constant bit/part slice of a procedural local variable (`local_var[lo +: width]`).
+    LocalSlice {
+        /// Target local slot.
+        slot: LocalSlot,
+        /// 0-based LSB offset.
+        lo: u32,
+        /// Slice width in bits.
+        width: u32,
+        /// Whether the target local variable preserves 4-state (`X`/`Z`) bits.
+        four_state: bool,
+    },
+    /// Fixed-size unpacked array element (with optional packed slice `mem[idx][lo +: width]`).
+    ArrayElem {
+        /// Target unpacked array.
+        array: ArrayId,
+        /// Index expressions from outermost to innermost dimension.
+        indices: Vec<SimExpr>,
+        /// Optional packed `(lo, width)` slice within the element.
+        slice: Option<(u32, u32)>,
+    },
     /// Concatenation LHS `{msb, ..., lsb}` (MSB first).
     Concat(Vec<LhsTarget>),
 }
 
 impl LhsTarget {
+    /// Appends every [`SignalId`] read by index subexpressions inside `self` into `out`.
+    pub fn collect_reads(&self, out: &mut Vec<SignalId>) {
+        match self {
+            Self::Signal(_)
+            | Self::SignalSlice { .. }
+            | Self::Local(_)
+            | Self::LocalSlice { .. } => {}
+            Self::ArrayElem { indices, .. } => {
+                for idx in indices {
+                    idx.collect_reads(out);
+                }
+            }
+            Self::Concat(parts) => {
+                for p in parts {
+                    p.collect_reads(out);
+                }
+            }
+        }
+    }
+
     /// Appends every [`SignalId`] written by `self` into `out`.
     pub fn collect_writes(&self, out: &mut Vec<SignalId>) {
         match self {
             Self::Signal(id) | Self::SignalSlice { sig: id, .. } => out.push(*id),
-            Self::Local(_) => {}
+            Self::Local(_) | Self::LocalSlice { .. } | Self::ArrayElem { .. } => {}
             Self::Concat(parts) => {
                 for p in parts {
                     p.collect_writes(out);
+                }
+            }
+        }
+    }
+
+    /// Appends every [`ArrayId`] read by index subexpressions inside `self` into `out`.
+    pub fn collect_array_reads(&self, out: &mut Vec<ArrayId>) {
+        match self {
+            Self::Signal(_)
+            | Self::SignalSlice { .. }
+            | Self::Local(_)
+            | Self::LocalSlice { .. } => {}
+            Self::ArrayElem { indices, .. } => {
+                for idx in indices {
+                    idx.collect_array_reads(out);
+                }
+            }
+            Self::Concat(parts) => {
+                for p in parts {
+                    p.collect_array_reads(out);
+                }
+            }
+        }
+    }
+
+    /// Appends every [`ArrayId`] written by `self` into `out`.
+    pub fn collect_array_writes(&self, out: &mut Vec<ArrayId>) {
+        match self {
+            Self::Signal(_)
+            | Self::SignalSlice { .. }
+            | Self::Local(_)
+            | Self::LocalSlice { .. } => {}
+            Self::ArrayElem { array, .. } => out.push(*array),
+            Self::Concat(parts) => {
+                for p in parts {
+                    p.collect_array_writes(out);
                 }
             }
         }
@@ -469,6 +778,28 @@ pub enum Stmt {
     DumpFile(String),
     /// `$dumpvars` — enable trace capture.
     DumpVars,
+    /// Procedural `task` or `void function` call statement (IEEE 1800-2023 §13).
+    Call {
+        /// Target subroutine ID.
+        sub: SubroutineId,
+        /// Ordered actual arguments matching [`SubroutineDecl::params`].
+        args: Vec<CallArg>,
+    },
+    /// Early return from a `function` or `task` (`return [expr];`).
+    Return(Option<SimExpr>),
+    /// Memory file load (`$readmemh` / `$readmemb`, IEEE 1800-2023 §21.4).
+    ReadMem {
+        /// `true` for `$readmemh` (hex), `false` for `$readmemb` (binary).
+        hex: bool,
+        /// Path to memory initialization file.
+        path: String,
+        /// Target unpacked array.
+        array: ArrayId,
+        /// Optional starting address expression.
+        start: Option<SimExpr>,
+        /// Optional finishing address expression.
+        finish: Option<SimExpr>,
+    },
 }
 
 impl Stmt {
@@ -488,6 +819,7 @@ impl Stmt {
             }
             Self::Assign { lhs, rhs, .. } => {
                 lhs.collect_writes(writes);
+                lhs.collect_reads(reads);
                 rhs.collect_reads(reads);
             }
             Self::Delay { ticks, body } => {
@@ -560,21 +892,172 @@ impl Stmt {
                     }
                 }
             }
+            Self::Call { args, .. } => {
+                for arg in args {
+                    if let Some(e) = &arg.expr {
+                        e.collect_reads(reads);
+                    }
+                    if let Some(t) = &arg.target {
+                        t.collect_writes(writes);
+                        t.collect_reads(reads);
+                    }
+                }
+            }
+            Self::Return(expr) => {
+                if let Some(e) = expr {
+                    e.collect_reads(reads);
+                }
+            }
+            Self::ReadMem { start, finish, .. } => {
+                if let Some(s) = start {
+                    s.collect_reads(reads);
+                }
+                if let Some(f) = finish {
+                    f.collect_reads(reads);
+                }
+            }
         }
     }
 
-    /// Returns `true` if `self` contains timing controls, `$display`, `$finish`, or `$stop`.
+    /// Collects all statically referenced read and write [`ArrayId`]s inside `self`.
+    pub fn collect_array_io(
+        &self,
+        array_reads: &mut Vec<ArrayId>,
+        array_writes: &mut Vec<ArrayId>,
+    ) {
+        match self {
+            Self::Noop | Self::Finish | Self::Stop | Self::DumpFile(_) | Self::DumpVars => {}
+            Self::Block(stmts) => {
+                for s in stmts {
+                    s.collect_array_io(array_reads, array_writes);
+                }
+            }
+            Self::LocalDecl { init, .. } => {
+                if let Some(e) = init {
+                    e.collect_array_reads(array_reads);
+                }
+            }
+            Self::Assign { lhs, rhs, .. } => {
+                lhs.collect_array_writes(array_writes);
+                lhs.collect_array_reads(array_reads);
+                rhs.collect_array_reads(array_reads);
+            }
+            Self::Delay { ticks, body } => {
+                ticks.collect_array_reads(array_reads);
+                body.collect_array_io(array_reads, array_writes);
+            }
+            Self::EventWait { body, .. } => {
+                body.collect_array_io(array_reads, array_writes);
+            }
+            Self::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                cond.collect_array_reads(array_reads);
+                then_branch.collect_array_io(array_reads, array_writes);
+                if let Some(eb) = else_branch {
+                    eb.collect_array_io(array_reads, array_writes);
+                }
+            }
+            Self::Case {
+                expr,
+                arms,
+                default,
+                ..
+            } => {
+                expr.collect_array_reads(array_reads);
+                for (pats, body) in arms {
+                    for p in pats {
+                        p.collect_array_reads(array_reads);
+                    }
+                    body.collect_array_io(array_reads, array_writes);
+                }
+                if let Some(def) = default {
+                    def.collect_array_io(array_reads, array_writes);
+                }
+            }
+            Self::Repeat { count, body } => {
+                count.collect_array_reads(array_reads);
+                body.collect_array_io(array_reads, array_writes);
+            }
+            Self::While { cond, body } => {
+                cond.collect_array_reads(array_reads);
+                body.collect_array_io(array_reads, array_writes);
+            }
+            Self::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                if let Some(i) = init {
+                    i.collect_array_io(array_reads, array_writes);
+                }
+                if let Some(c) = cond {
+                    c.collect_array_reads(array_reads);
+                }
+                if let Some(st) = step {
+                    st.collect_array_io(array_reads, array_writes);
+                }
+                body.collect_array_io(array_reads, array_writes);
+            }
+            Self::Display { args, .. } => {
+                for a in args {
+                    if let FormatArg::Expr(e) = a {
+                        e.collect_array_reads(array_reads);
+                    }
+                }
+            }
+            Self::Call { args, .. } => {
+                for arg in args {
+                    if let Some(e) = &arg.expr {
+                        e.collect_array_reads(array_reads);
+                    }
+                    if let Some(t) = &arg.target {
+                        t.collect_array_writes(array_writes);
+                        t.collect_array_reads(array_reads);
+                    }
+                }
+            }
+            Self::Return(expr) => {
+                if let Some(e) = expr {
+                    e.collect_array_reads(array_reads);
+                }
+            }
+            Self::ReadMem {
+                array,
+                start,
+                finish,
+                ..
+            } => {
+                array_writes.push(*array);
+                if let Some(s) = start {
+                    s.collect_array_reads(array_reads);
+                }
+                if let Some(f) = finish {
+                    f.collect_array_reads(array_reads);
+                }
+            }
+        }
+    }
+
+    /// Returns `true` if `self` contains timing controls, `$display`, `$finish`, `$stop`,
+    /// `$readmem*`, or procedural `Call` statements (use [`SimDesign::stmt_has_behavioral_effects`]
+    /// to resolve subroutine bodies transitively).
     #[must_use]
     pub fn has_behavioral_effects(&self) -> bool {
         match self {
-            Self::Noop | Self::LocalDecl { .. } | Self::Assign { .. } => false,
+            Self::Noop | Self::LocalDecl { .. } | Self::Assign { .. } | Self::Return(_) => false,
             Self::Delay { .. }
             | Self::EventWait { .. }
             | Self::Display { .. }
             | Self::Finish
             | Self::Stop
             | Self::DumpFile(_)
-            | Self::DumpVars => true,
+            | Self::DumpVars
+            | Self::Call { .. }
+            | Self::ReadMem { .. } => true,
             Self::Block(stmts) => stmts.iter().any(Self::has_behavioral_effects),
             Self::If {
                 then_branch,
@@ -647,6 +1130,10 @@ pub struct ProcessDecl {
     pub reads: Vec<SignalId>,
     /// Deduplicated, sorted signals written by this process.
     pub writes: Vec<SignalId>,
+    /// Deduplicated, sorted unpacked arrays read by this process.
+    pub array_reads: Vec<ArrayId>,
+    /// Deduplicated, sorted unpacked arrays written by this process.
+    pub array_writes: Vec<ArrayId>,
     /// Process body.
     pub body: Stmt,
 }
@@ -660,10 +1147,21 @@ pub struct SimDesign {
     pub scopes: Vec<ScopeInfo>,
     /// Elaborated signals (nets and variables).
     pub signals: Vec<SignalDecl>,
+    /// Elaborated fixed-size unpacked arrays.
+    pub arrays: Vec<ArrayDecl>,
+    /// Elaborated `function` and `task` subroutines.
+    pub subroutines: Vec<SubroutineDecl>,
+    /// Per-[`LocalSlot`] 4-state flag (`true` = 4-state `logic`/`reg`, `false` = 2-state `bit`/`int`).
+    pub local_four_state: Vec<bool>,
     /// Elaborated processes and continuous assignments.
     pub processes: Vec<ProcessDecl>,
     /// Deterministic path lookup (`"top.u_dut.q"` -> [`SignalId`]).
     pub signal_by_path: BTreeMap<String, SignalId>,
+    /// Deterministic path lookup (`"top.u_dut.mem"` -> [`ArrayId`]).
+    pub array_by_path: BTreeMap<String, ArrayId>,
+    /// Optional per-bit [`NetKind`] overrides for heterogeneous nets (e.g. partial-slice
+    /// `pullup`/`pulldown` or mixed `alias` slices); absent entries use [`SignalDecl::net_kind`].
+    pub per_bit_net_kind: BTreeMap<SignalId, Vec<NetKind>>,
 }
 
 impl SimDesign {
@@ -673,10 +1171,43 @@ impl SimDesign {
         self.signal_by_path.get(path).copied()
     }
 
+    /// Looks up an unpacked array by its full hierarchical path (`"top.mem"`).
+    #[must_use]
+    pub fn array_by_path(&self, path: &str) -> Option<ArrayId> {
+        self.array_by_path.get(path).copied()
+    }
+
     /// Returns declaration metadata for `id`.
     #[must_use]
     pub fn signal(&self, id: SignalId) -> Option<&SignalDecl> {
         self.signals.get(id.0 as usize)
+    }
+
+    /// Returns optional per-bit [`NetKind`] overrides for heterogeneous net `id`.
+    #[must_use]
+    pub fn per_bit_net_kind(&self, id: SignalId) -> Option<&[NetKind]> {
+        self.per_bit_net_kind.get(&id).map(Vec::as_slice)
+    }
+
+    /// Returns unpacked array metadata for `id`.
+    #[must_use]
+    pub fn array(&self, id: ArrayId) -> Option<&ArrayDecl> {
+        self.arrays.get(id.0 as usize)
+    }
+
+    /// Returns subroutine metadata for `id`.
+    #[must_use]
+    pub fn subroutine(&self, id: SubroutineId) -> Option<&SubroutineDecl> {
+        self.subroutines.get(id.0 as usize)
+    }
+
+    /// Returns `true` if `slot` holds a 4-state local variable (defaults to `true` for synthetic slots).
+    #[must_use]
+    pub fn local_four_state(&self, slot: LocalSlot) -> bool {
+        self.local_four_state
+            .get(slot.0 as usize)
+            .copied()
+            .unwrap_or(true)
     }
 
     /// Returns process declaration metadata for `id`.
@@ -709,5 +1240,667 @@ impl SimDesign {
             .filter(|p| p.reads.binary_search(&signal).is_ok())
             .map(|p| p.id)
             .collect()
+    }
+
+    /// Transitively collects all signal and unpacked-array reads/writes reachable from `stmt`,
+    /// including called [`SubroutineDecl`] bodies (guarded against recursive cycles).
+    pub fn collect_io_transitive(
+        &self,
+        stmt: &Stmt,
+        reads: &mut Vec<SignalId>,
+        writes: &mut Vec<SignalId>,
+        array_reads: &mut Vec<ArrayId>,
+        array_writes: &mut Vec<ArrayId>,
+    ) {
+        let mut visited = BTreeSet::new();
+        self.collect_io_stmt_rec(stmt, reads, writes, array_reads, array_writes, &mut visited);
+    }
+
+    /// Returns `true` if `stmt` (or any transitively called subroutine) contains behavioral
+    /// effects such as tasks, timing controls, `$display`, `$finish`, `$stop`, or `$readmem*`.
+    #[must_use]
+    pub fn stmt_has_behavioral_effects(&self, stmt: &Stmt) -> bool {
+        let mut visited = BTreeSet::new();
+        self.stmt_has_effects_rec(stmt, &mut visited)
+    }
+
+    fn collect_io_stmt_rec(
+        &self,
+        stmt: &Stmt,
+        reads: &mut Vec<SignalId>,
+        writes: &mut Vec<SignalId>,
+        array_reads: &mut Vec<ArrayId>,
+        array_writes: &mut Vec<ArrayId>,
+        visited: &mut BTreeSet<SubroutineId>,
+    ) {
+        match stmt {
+            Stmt::Noop | Stmt::Finish | Stmt::Stop | Stmt::DumpFile(_) | Stmt::DumpVars => {}
+            Stmt::Block(stmts) => {
+                for s in stmts {
+                    self.collect_io_stmt_rec(s, reads, writes, array_reads, array_writes, visited);
+                }
+            }
+            Stmt::LocalDecl { init, .. } => {
+                if let Some(e) = init {
+                    self.collect_io_expr_rec(e, reads, writes, array_reads, array_writes, visited);
+                }
+            }
+            Stmt::Assign { lhs, rhs, .. } => {
+                self.collect_io_lhs_rec(lhs, reads, writes, array_reads, array_writes, visited);
+                self.collect_io_expr_rec(rhs, reads, writes, array_reads, array_writes, visited);
+            }
+            Stmt::Delay { ticks, body } => {
+                self.collect_io_expr_rec(ticks, reads, writes, array_reads, array_writes, visited);
+                self.collect_io_stmt_rec(body, reads, writes, array_reads, array_writes, visited);
+            }
+            Stmt::EventWait { events, body } => {
+                for ev in events {
+                    reads.push(ev.signal);
+                }
+                self.collect_io_stmt_rec(body, reads, writes, array_reads, array_writes, visited);
+            }
+            Stmt::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.collect_io_expr_rec(cond, reads, writes, array_reads, array_writes, visited);
+                self.collect_io_stmt_rec(
+                    then_branch,
+                    reads,
+                    writes,
+                    array_reads,
+                    array_writes,
+                    visited,
+                );
+                if let Some(eb) = else_branch {
+                    self.collect_io_stmt_rec(eb, reads, writes, array_reads, array_writes, visited);
+                }
+            }
+            Stmt::Case {
+                expr,
+                arms,
+                default,
+                ..
+            } => {
+                self.collect_io_expr_rec(expr, reads, writes, array_reads, array_writes, visited);
+                for (pats, body) in arms {
+                    for p in pats {
+                        self.collect_io_expr_rec(
+                            p,
+                            reads,
+                            writes,
+                            array_reads,
+                            array_writes,
+                            visited,
+                        );
+                    }
+                    self.collect_io_stmt_rec(
+                        body,
+                        reads,
+                        writes,
+                        array_reads,
+                        array_writes,
+                        visited,
+                    );
+                }
+                if let Some(def) = default {
+                    self.collect_io_stmt_rec(
+                        def,
+                        reads,
+                        writes,
+                        array_reads,
+                        array_writes,
+                        visited,
+                    );
+                }
+            }
+            Stmt::Repeat { count, body } => {
+                self.collect_io_expr_rec(count, reads, writes, array_reads, array_writes, visited);
+                self.collect_io_stmt_rec(body, reads, writes, array_reads, array_writes, visited);
+            }
+            Stmt::While { cond, body } => {
+                self.collect_io_expr_rec(cond, reads, writes, array_reads, array_writes, visited);
+                self.collect_io_stmt_rec(body, reads, writes, array_reads, array_writes, visited);
+            }
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                if let Some(i) = init {
+                    self.collect_io_stmt_rec(i, reads, writes, array_reads, array_writes, visited);
+                }
+                if let Some(c) = cond {
+                    self.collect_io_expr_rec(c, reads, writes, array_reads, array_writes, visited);
+                }
+                if let Some(st) = step {
+                    self.collect_io_stmt_rec(st, reads, writes, array_reads, array_writes, visited);
+                }
+                self.collect_io_stmt_rec(body, reads, writes, array_reads, array_writes, visited);
+            }
+            Stmt::Display { args, .. } => {
+                for a in args {
+                    if let FormatArg::Expr(e) = a {
+                        self.collect_io_expr_rec(
+                            e,
+                            reads,
+                            writes,
+                            array_reads,
+                            array_writes,
+                            visited,
+                        );
+                    }
+                }
+            }
+            Stmt::Call { sub, args } => {
+                self.collect_io_call_rec(
+                    *sub,
+                    args,
+                    reads,
+                    writes,
+                    array_reads,
+                    array_writes,
+                    visited,
+                );
+            }
+            Stmt::Return(expr) => {
+                if let Some(e) = expr {
+                    self.collect_io_expr_rec(e, reads, writes, array_reads, array_writes, visited);
+                }
+            }
+            Stmt::ReadMem {
+                array,
+                start,
+                finish,
+                ..
+            } => {
+                array_writes.push(*array);
+                if let Some(s) = start {
+                    self.collect_io_expr_rec(s, reads, writes, array_reads, array_writes, visited);
+                }
+                if let Some(f) = finish {
+                    self.collect_io_expr_rec(f, reads, writes, array_reads, array_writes, visited);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_io_call_rec(
+        &self,
+        sub: SubroutineId,
+        args: &[CallArg],
+        reads: &mut Vec<SignalId>,
+        writes: &mut Vec<SignalId>,
+        array_reads: &mut Vec<ArrayId>,
+        array_writes: &mut Vec<ArrayId>,
+        visited: &mut BTreeSet<SubroutineId>,
+    ) {
+        for arg in args {
+            if let Some(e) = &arg.expr {
+                self.collect_io_expr_rec(e, reads, writes, array_reads, array_writes, visited);
+            }
+            if let Some(t) = &arg.target {
+                self.collect_io_lhs_rec(t, reads, writes, array_reads, array_writes, visited);
+            }
+        }
+        if visited.insert(sub) {
+            if let Some(decl) = self.subroutine(sub) {
+                self.collect_io_stmt_rec(
+                    &decl.body,
+                    reads,
+                    writes,
+                    array_reads,
+                    array_writes,
+                    visited,
+                );
+            }
+        }
+    }
+
+    fn collect_io_lhs_rec(
+        &self,
+        lhs: &LhsTarget,
+        reads: &mut Vec<SignalId>,
+        writes: &mut Vec<SignalId>,
+        array_reads: &mut Vec<ArrayId>,
+        array_writes: &mut Vec<ArrayId>,
+        visited: &mut BTreeSet<SubroutineId>,
+    ) {
+        match lhs {
+            LhsTarget::Signal(id) | LhsTarget::SignalSlice { sig: id, .. } => writes.push(*id),
+            LhsTarget::Local(_) | LhsTarget::LocalSlice { .. } => {}
+            LhsTarget::ArrayElem { array, indices, .. } => {
+                array_writes.push(*array);
+                for idx in indices {
+                    self.collect_io_expr_rec(
+                        idx,
+                        reads,
+                        writes,
+                        array_reads,
+                        array_writes,
+                        visited,
+                    );
+                }
+            }
+            LhsTarget::Concat(parts) => {
+                for p in parts {
+                    self.collect_io_lhs_rec(p, reads, writes, array_reads, array_writes, visited);
+                }
+            }
+        }
+    }
+
+    fn collect_io_expr_rec(
+        &self,
+        expr: &SimExpr,
+        reads: &mut Vec<SignalId>,
+        writes: &mut Vec<SignalId>,
+        array_reads: &mut Vec<ArrayId>,
+        array_writes: &mut Vec<ArrayId>,
+        visited: &mut BTreeSet<SubroutineId>,
+    ) {
+        match expr {
+            SimExpr::Const(_) | SimExpr::Local(_) | SimExpr::SysTime => {}
+            SimExpr::Signal(id) => reads.push(*id),
+            SimExpr::Unary { arg, .. }
+            | SimExpr::Replicate { expr: arg, .. }
+            | SimExpr::Slice { base: arg, .. }
+            | SimExpr::Resize { arg, .. }
+            | SimExpr::CastSign { arg, .. }
+            | SimExpr::CastFourState { arg, .. } => {
+                self.collect_io_expr_rec(arg, reads, writes, array_reads, array_writes, visited);
+            }
+            SimExpr::Binary { lhs, rhs, .. }
+            | SimExpr::DynSelect {
+                base: lhs,
+                index: rhs,
+                ..
+            }
+            | SimExpr::TriBuf {
+                data: lhs,
+                enable: rhs,
+                ..
+            } => {
+                self.collect_io_expr_rec(lhs, reads, writes, array_reads, array_writes, visited);
+                self.collect_io_expr_rec(rhs, reads, writes, array_reads, array_writes, visited);
+            }
+            SimExpr::Cond {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                self.collect_io_expr_rec(cond, reads, writes, array_reads, array_writes, visited);
+                self.collect_io_expr_rec(
+                    then_val,
+                    reads,
+                    writes,
+                    array_reads,
+                    array_writes,
+                    visited,
+                );
+                self.collect_io_expr_rec(
+                    else_val,
+                    reads,
+                    writes,
+                    array_reads,
+                    array_writes,
+                    visited,
+                );
+            }
+            SimExpr::Concat(parts) => {
+                for p in parts {
+                    self.collect_io_expr_rec(p, reads, writes, array_reads, array_writes, visited);
+                }
+            }
+            SimExpr::ArrayRead { array, indices } => {
+                array_reads.push(*array);
+                for idx in indices {
+                    self.collect_io_expr_rec(
+                        idx,
+                        reads,
+                        writes,
+                        array_reads,
+                        array_writes,
+                        visited,
+                    );
+                }
+            }
+            SimExpr::Call { sub, args } => {
+                self.collect_io_call_rec(
+                    *sub,
+                    args,
+                    reads,
+                    writes,
+                    array_reads,
+                    array_writes,
+                    visited,
+                );
+            }
+        }
+    }
+
+    fn stmt_has_effects_rec(&self, stmt: &Stmt, visited: &mut BTreeSet<SubroutineId>) -> bool {
+        match stmt {
+            Stmt::Noop => false,
+            Stmt::LocalDecl { init, .. } => init
+                .as_ref()
+                .is_some_and(|e| self.expr_has_effects_rec(e, visited)),
+            Stmt::Assign { lhs, rhs, .. } => {
+                self.lhs_has_effects_rec(lhs, visited) || self.expr_has_effects_rec(rhs, visited)
+            }
+            Stmt::Return(expr) => expr
+                .as_ref()
+                .is_some_and(|e| self.expr_has_effects_rec(e, visited)),
+            Stmt::Delay { .. }
+            | Stmt::EventWait { .. }
+            | Stmt::Display { .. }
+            | Stmt::Finish
+            | Stmt::Stop
+            | Stmt::DumpFile(_)
+            | Stmt::DumpVars
+            | Stmt::ReadMem { .. } => true,
+            Stmt::Block(stmts) => stmts.iter().any(|s| self.stmt_has_effects_rec(s, visited)),
+            Stmt::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.expr_has_effects_rec(cond, visited)
+                    || self.stmt_has_effects_rec(then_branch, visited)
+                    || else_branch
+                        .as_deref()
+                        .is_some_and(|b| self.stmt_has_effects_rec(b, visited))
+            }
+            Stmt::Case {
+                expr,
+                arms,
+                default,
+                ..
+            } => {
+                self.expr_has_effects_rec(expr, visited)
+                    || arms.iter().any(|(pats, b)| {
+                        pats.iter().any(|p| self.expr_has_effects_rec(p, visited))
+                            || self.stmt_has_effects_rec(b, visited)
+                    })
+                    || default
+                        .as_deref()
+                        .is_some_and(|b| self.stmt_has_effects_rec(b, visited))
+            }
+            Stmt::Repeat { count, body } => {
+                self.expr_has_effects_rec(count, visited)
+                    || self.stmt_has_effects_rec(body, visited)
+            }
+            Stmt::While { cond, body } => {
+                self.expr_has_effects_rec(cond, visited) || self.stmt_has_effects_rec(body, visited)
+            }
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                init.as_deref()
+                    .is_some_and(|i| self.stmt_has_effects_rec(i, visited))
+                    || cond
+                        .as_ref()
+                        .is_some_and(|c| self.expr_has_effects_rec(c, visited))
+                    || step
+                        .as_deref()
+                        .is_some_and(|s| self.stmt_has_effects_rec(s, visited))
+                    || self.stmt_has_effects_rec(body, visited)
+            }
+            Stmt::Call { sub, args } => self.call_has_effects_rec(*sub, args, visited),
+        }
+    }
+
+    fn call_has_effects_rec(
+        &self,
+        sub: SubroutineId,
+        args: &[CallArg],
+        visited: &mut BTreeSet<SubroutineId>,
+    ) -> bool {
+        for arg in args {
+            if arg
+                .expr
+                .as_ref()
+                .is_some_and(|e| self.expr_has_effects_rec(e, visited))
+            {
+                return true;
+            }
+            if arg
+                .target
+                .as_ref()
+                .is_some_and(|t| self.lhs_has_effects_rec(t, visited))
+            {
+                return true;
+            }
+        }
+        let Some(decl) = self.subroutine(sub) else {
+            return true;
+        };
+        if decl.is_task || !decl.is_automatic || !decl.static_locals.is_empty() {
+            return true;
+        }
+        if visited.insert(sub) {
+            self.stmt_has_effects_rec(&decl.body, visited)
+        } else {
+            false
+        }
+    }
+
+    fn lhs_has_effects_rec(&self, lhs: &LhsTarget, visited: &mut BTreeSet<SubroutineId>) -> bool {
+        match lhs {
+            LhsTarget::Signal(_)
+            | LhsTarget::SignalSlice { .. }
+            | LhsTarget::Local(_)
+            | LhsTarget::LocalSlice { .. } => false,
+            LhsTarget::ArrayElem { indices, .. } => indices
+                .iter()
+                .any(|idx| self.expr_has_effects_rec(idx, visited)),
+            LhsTarget::Concat(parts) => parts.iter().any(|p| self.lhs_has_effects_rec(p, visited)),
+        }
+    }
+
+    fn expr_has_effects_rec(&self, expr: &SimExpr, visited: &mut BTreeSet<SubroutineId>) -> bool {
+        match expr {
+            SimExpr::Const(_) | SimExpr::Signal(_) | SimExpr::Local(_) | SimExpr::SysTime => false,
+            SimExpr::Unary { arg, .. }
+            | SimExpr::Replicate { expr: arg, .. }
+            | SimExpr::Slice { base: arg, .. }
+            | SimExpr::Resize { arg, .. }
+            | SimExpr::CastSign { arg, .. }
+            | SimExpr::CastFourState { arg, .. } => self.expr_has_effects_rec(arg, visited),
+            SimExpr::Binary { lhs, rhs, .. }
+            | SimExpr::DynSelect {
+                base: lhs,
+                index: rhs,
+                ..
+            }
+            | SimExpr::TriBuf {
+                data: lhs,
+                enable: rhs,
+                ..
+            } => self.expr_has_effects_rec(lhs, visited) || self.expr_has_effects_rec(rhs, visited),
+            SimExpr::Cond {
+                cond,
+                then_val,
+                else_val,
+            } => {
+                self.expr_has_effects_rec(cond, visited)
+                    || self.expr_has_effects_rec(then_val, visited)
+                    || self.expr_has_effects_rec(else_val, visited)
+            }
+            SimExpr::Concat(parts) | SimExpr::ArrayRead { indices: parts, .. } => {
+                parts.iter().any(|p| self.expr_has_effects_rec(p, visited))
+            }
+            SimExpr::Call { sub, args } => self.call_has_effects_rec(*sub, args, visited),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn array_decl_elem_count_and_flat_index() {
+        let decl = ArrayDecl {
+            id: ArrayId(0),
+            name: "mem".to_string(),
+            full_path: "top.mem".to_string(),
+            scope: ScopeId(0),
+            dims: vec![(0, 1), (3, 0)],
+            elem_width: 8,
+            signed: false,
+            four_state: true,
+        };
+        assert_eq!(decl.elem_count(), 8);
+        assert_eq!(decl.flat_index(&[0, 3]), Some(0));
+        assert_eq!(decl.flat_index(&[0, 0]), Some(3));
+        assert_eq!(decl.flat_index(&[1, 2]), Some(5));
+        assert_eq!(decl.flat_index(&[1, 0]), Some(7));
+        assert_eq!(decl.flat_index(&[2, 0]), None);
+        assert_eq!(decl.flat_index(&[0, -1]), None);
+        assert_eq!(decl.flat_index(&[0]), None);
+    }
+
+    #[test]
+    fn transitive_io_and_behavioral_effects_with_recursion_guard() {
+        // f0 (function) reads Signal(0), reads Array(0)[Signal(1)], and recursively calls f0.
+        // t0 (task) contains Display.
+        let f0 = SubroutineDecl {
+            id: SubroutineId(0),
+            name: "f0".to_string(),
+            is_task: false,
+            is_automatic: true,
+            params: Vec::new(),
+            ret_slot: Some(LocalSlot(0)),
+            ret_width: 8,
+            ret_signed: false,
+            ret_four_state: true,
+            static_locals: Vec::new(),
+            body: Stmt::Block(vec![
+                Stmt::Assign {
+                    lhs: LhsTarget::LocalSlice {
+                        slot: LocalSlot(0),
+                        lo: 0,
+                        width: 8,
+                        four_state: true,
+                    },
+                    rhs: SimExpr::Binary {
+                        op: SimBinaryOp::Add,
+                        lhs: Box::new(SimExpr::Signal(SignalId(0))),
+                        rhs: Box::new(SimExpr::ArrayRead {
+                            array: ArrayId(0),
+                            indices: vec![SimExpr::Signal(SignalId(1))],
+                        }),
+                    },
+                    nonblocking: false,
+                },
+                Stmt::Return(Some(SimExpr::Call {
+                    sub: SubroutineId(0),
+                    args: Vec::new(),
+                })),
+            ]),
+        };
+        let t0 = SubroutineDecl {
+            id: SubroutineId(1),
+            name: "t0".to_string(),
+            is_task: true,
+            is_automatic: false,
+            params: Vec::new(),
+            ret_slot: None,
+            ret_width: 1,
+            ret_signed: false,
+            ret_four_state: false,
+            static_locals: Vec::new(),
+            body: Stmt::Noop,
+        };
+        let design = SimDesign {
+            subroutines: vec![f0, t0],
+            ..SimDesign::default()
+        };
+
+        // Calling f0 in an assign writing ArrayElem[Signal(2)] -> Signal(3) via output arg.
+        let stmt_pure = Stmt::Assign {
+            lhs: LhsTarget::ArrayElem {
+                array: ArrayId(1),
+                indices: vec![SimExpr::Signal(SignalId(2))],
+                slice: None,
+            },
+            rhs: SimExpr::Call {
+                sub: SubroutineId(0),
+                args: vec![CallArg {
+                    expr: None,
+                    target: Some(LhsTarget::Signal(SignalId(3))),
+                }],
+            },
+            nonblocking: false,
+        };
+        let mut reads = Vec::new();
+        let mut writes = Vec::new();
+        let mut arr_reads = Vec::new();
+        let mut arr_writes = Vec::new();
+        design.collect_io_transitive(
+            &stmt_pure,
+            &mut reads,
+            &mut writes,
+            &mut arr_reads,
+            &mut arr_writes,
+        );
+        reads.sort_unstable();
+        reads.dedup();
+        assert_eq!(reads, vec![SignalId(0), SignalId(1), SignalId(2)]);
+        assert_eq!(writes, vec![SignalId(3)]);
+        assert_eq!(arr_reads, vec![ArrayId(0)]);
+        assert_eq!(arr_writes, vec![ArrayId(1)]);
+        assert!(!design.stmt_has_behavioral_effects(&stmt_pure));
+
+        // Task call and ReadMem are behavioral; Return alone is non-behavioral.
+        let task_stmt = Stmt::Call {
+            sub: SubroutineId(1),
+            args: Vec::new(),
+        };
+        assert!(design.stmt_has_behavioral_effects(&task_stmt));
+        assert!(Stmt::ReadMem {
+            hex: true,
+            path: "mem.hex".to_string(),
+            array: ArrayId(0),
+            start: None,
+            finish: None,
+        }
+        .has_behavioral_effects());
+        assert!(!Stmt::Return(None).has_behavioral_effects());
+
+        // Function with static_locals is treated as having behavioral effects (stateful across calls).
+        let f_static = SubroutineDecl {
+            id: SubroutineId(2),
+            name: "f_static".to_string(),
+            is_task: false,
+            is_automatic: true,
+            params: Vec::new(),
+            ret_slot: Some(LocalSlot(0)),
+            ret_width: 32,
+            ret_signed: true,
+            ret_four_state: false,
+            static_locals: vec![(LocalSlot(1), 32, true, false)],
+            body: Stmt::Return(Some(SimExpr::Local(LocalSlot(1)))),
+        };
+        let design2 = SimDesign {
+            subroutines: vec![f_static],
+            ..SimDesign::default()
+        };
+        let call_static = Stmt::Assign {
+            lhs: LhsTarget::Signal(SignalId(0)),
+            rhs: SimExpr::Call {
+                sub: SubroutineId(0),
+                args: Vec::new(),
+            },
+            nonblocking: false,
+        };
+        assert!(design2.stmt_has_behavioral_effects(&call_static));
     }
 }

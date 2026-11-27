@@ -36,6 +36,32 @@ pub enum Bit4 {
     Z,
 }
 
+/// Net resolution kind per IEEE 1800-2023 §6.5 / §28.14.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NetKind {
+    /// Standard `wire` net (undriven bits resolve to `Z`).
+    Wire,
+    /// Tri-state `tri` net (undriven bits resolve to `Z`).
+    Tri,
+    /// Resistive pull-down `tri0` net (undriven bits resolve to `0`).
+    Tri0,
+    /// Resistive pull-up `tri1` net (undriven bits resolve to `1`).
+    Tri1,
+}
+
+impl NetKind {
+    /// Default resolved bit when all drivers are high-impedance (`Z`) or no drivers exist.
+    #[inline]
+    #[must_use]
+    pub const fn undriven_bit(self) -> Bit4 {
+        match self {
+            Self::Wire | Self::Tri => Bit4::Z,
+            Self::Tri0 => Bit4::Zero,
+            Self::Tri1 => Bit4::One,
+        }
+    }
+}
+
 impl Bit4 {
     /// Decodes a bit from planar `(val, xz)` flags.
     #[inline]
@@ -213,6 +239,103 @@ impl Logic4 {
             val: v,
             xz: x,
         };
+        out.mask_top();
+        out
+    }
+
+    /// Resolves multiple tri-state drivers onto a `width`-bit net per IEEE 1800-2023 Table 6-1 / §28.14.
+    ///
+    /// For each bit `b` in `0..width.max(1)`:
+    /// - Drivers narrower than `width` contribute `Bit4::Z` for bits `>= d.width()`.
+    /// - If all drivers drive `Z` (or `drivers` is empty), the bit resolves to `net_kind.undriven_bit()`.
+    /// - If all active (non-`Z`) drivers agree on `0` or `1`, the bit resolves to that value.
+    /// - Contention (`0` vs `1`) or any active `X` driver resolves to `Bit4::X`.
+    #[must_use]
+    pub fn resolve_tri<'a, I>(width: u32, drivers: I, net_kind: NetKind) -> Self
+    where
+        I: IntoIterator<Item = &'a Self>,
+    {
+        Self::resolve_tri_per_bit(width, drivers, net_kind, None)
+    }
+
+    /// Resolves multiple tri-state drivers onto a `width`-bit net per IEEE 1800-2023 Table 6-1 / §28.14,
+    /// using optional per-bit [`NetKind`] overrides (`per_bit[bit_idx]`) for undriven bits.
+    ///
+    /// Bits where `per_bit` is `None` or shorter than `width` fall back to `default_net_kind`.
+    #[must_use]
+    pub fn resolve_tri_per_bit<'a, I>(
+        width: u32,
+        drivers: I,
+        default_net_kind: NetKind,
+        per_bit: Option<&[NetKind]>,
+    ) -> Self
+    where
+        I: IntoIterator<Item = &'a Self>,
+    {
+        let w = width.max(1);
+        let n = word_count(w);
+        let mut seen_0 = vec![0u32; n];
+        let mut seen_1 = vec![0u32; n];
+        let mut seen_x = vec![0u32; n];
+
+        for d in drivers {
+            if d.width == 0 {
+                continue;
+            }
+            let d_words = d.val.len().min(n);
+            for wi in 0..d_words {
+                let valid_mask = if wi + 1 == d.val.len() && d.width < w {
+                    top_word_mask(d.width)
+                } else {
+                    u32::MAX
+                };
+                let v = d.val[wi];
+                let x = d.xz[wi];
+                seen_0[wi] |= (!v & !x) & valid_mask;
+                seen_1[wi] |= (v & !x) & valid_mask;
+                seen_x[wi] |= (!v & x) & valid_mask;
+            }
+        }
+
+        let (default_v, default_x) = default_net_kind.undriven_bit().to_planes();
+        let default_val_word = if default_v { u32::MAX } else { 0 };
+        let default_xz_word = if default_x { u32::MAX } else { 0 };
+
+        let mut out = Self::zero(w, false);
+        for i in 0..n {
+            let (undriv_val_word, undriv_xz_word) = match per_bit {
+                None => (default_val_word, default_xz_word),
+                Some(kinds) => {
+                    let mut uv = 0u32;
+                    let mut ux = 0u32;
+                    let base_bit = i * 32;
+                    for bit in 0..32usize {
+                        let abs_bit = base_bit + bit;
+                        if abs_bit >= w as usize {
+                            break;
+                        }
+                        let nk = kinds.get(abs_bit).copied().unwrap_or(default_net_kind);
+                        let (bv, bx) = nk.undriven_bit().to_planes();
+                        if bv {
+                            uv |= 1u32 << bit;
+                        }
+                        if bx {
+                            ux |= 1u32 << bit;
+                        }
+                    }
+                    (uv, ux)
+                }
+            };
+            let s0 = seen_0[i];
+            let s1 = seen_1[i];
+            let sx = seen_x[i];
+            let all_z = !(s0 | s1 | sx);
+            let only_1 = s1 & !s0 & !sx;
+            let only_0 = s0 & !s1 & !sx;
+            let is_x = !(all_z | only_0 | only_1);
+            out.val[i] = only_1 | (all_z & undriv_val_word);
+            out.xz[i] = is_x | (all_z & undriv_xz_word);
+        }
         out.mask_top();
         out
     }
@@ -1004,7 +1127,8 @@ impl Logic4 {
         digits.into_iter().rev().collect()
     }
 
-    /// Compact VCD bit-vector string (without leading `b` or trailing identifier).
+    /// Compact VCD bit-vector string (without leading `b` or trailing identifier),
+    /// preserving the IEEE 1364-2005 §18.2.1 Table 18-1 left-extension bit.
     #[must_use]
     pub fn to_vcd_bits(&self) -> String {
         if self.width == 1 {
@@ -1012,10 +1136,22 @@ impl Logic4 {
         }
         let full = self.format_bin();
         let bytes = full.as_bytes();
+        if bytes.is_empty() {
+            return full;
+        }
         let first = bytes[0];
         let mut start = 0;
-        while start + 1 < bytes.len() && bytes[start] == first && first != b'1' {
-            start += 1;
+        if first == b'0' {
+            while start + 1 < bytes.len()
+                && bytes[start] == b'0'
+                && matches!(bytes[start + 1], b'0' | b'1')
+            {
+                start += 1;
+            }
+        } else if matches!(first, b'x' | b'z') {
+            while start + 1 < bytes.len() && bytes[start + 1] == first {
+                start += 1;
+            }
         }
         full[start..].to_string()
     }
@@ -1194,12 +1330,28 @@ pub struct SignalLayout {
     pub four_state: bool,
 }
 
-/// Flat Structure-of-Arrays (SoA) four-state signal arena with orthogonal `force` planes.
+/// Memory layout descriptor for one fixed-size unpacked array inside a [`StateBuffer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArrayLayout {
+    /// Word offset into `StateBuffer::array_val_words` and `StateBuffer::array_xz_words`.
+    pub offset: usize,
+    /// Total number of elements in the array.
+    pub elem_count: usize,
+    /// Element packed bit width (`>= 1`).
+    pub elem_width: u32,
+    /// Number of 32-bit words per element (`word_count(elem_width)`).
+    pub words_per_elem: usize,
+    /// Four-state (`logic`/`reg`) vs two-state (`bit`/`int`).
+    pub four_state: bool,
+}
+
+/// Flat Structure-of-Arrays (SoA) four-state signal and array arena with orthogonal `force` planes.
 ///
-/// All signal values live in contiguous `u32` arrays (`val_words`, `xz_words`, plus
-/// `force_mask`, `force_val`, `force_xz`), enabling zero-pointer-chasing CPU evaluation,
-/// direct zero-copy mapping onto GPU storage buffers (e.g., Apple Silicon
-/// `MTLStorageModeShared` / `wgpu`), and future zero-copy `svrun-sc` C++17 bindings.
+/// All signal and unpacked-array values live in contiguous `u32` arrays (`val_words`,
+/// `xz_words`, `array_val_words`, `array_xz_words`, plus `force_mask`, `force_val`,
+/// `force_xz`), enabling zero-pointer-chasing CPU evaluation, direct zero-copy mapping
+/// onto GPU storage buffers (e.g., Apple Silicon `MTLStorageModeShared` / `wgpu`), and
+/// future zero-copy `svrun-sc` C++17 bindings.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StateBuffer {
     layouts: Vec<SignalLayout>,
@@ -1208,6 +1360,9 @@ pub struct StateBuffer {
     force_mask: Vec<u32>,
     force_val: Vec<u32>,
     force_xz: Vec<u32>,
+    array_layouts: Vec<ArrayLayout>,
+    array_val_words: Vec<u32>,
+    array_xz_words: Vec<u32>,
 }
 
 impl StateBuffer {
@@ -1215,6 +1370,20 @@ impl StateBuffer {
     /// `(width, signed, four_state, initial_value)`.
     #[must_use]
     pub fn from_inits(specs: &[(u32, bool, bool, Logic4)]) -> Self {
+        Self::from_inits_and_arrays(specs, &[])
+    }
+
+    /// Allocates a new [`StateBuffer`] initialized with signal specs
+    /// `(width, signed, four_state, initial_value)` and fixed-size unpacked array specs
+    /// `(elem_count, elem_width, four_state)`.
+    ///
+    /// Per IEEE 1800-2023 §6.8 / §7.4, four-state unpacked arrays start filled with `X`
+    /// and two-state unpacked arrays start filled with `0`.
+    #[must_use]
+    pub fn from_inits_and_arrays(
+        specs: &[(u32, bool, bool, Logic4)],
+        arrays: &[(usize, u32, bool)],
+    ) -> Self {
         let mut layouts = Vec::with_capacity(specs.len());
         let mut total_words = 0usize;
         for &(width, signed, four_state, _) in specs {
@@ -1229,6 +1398,39 @@ impl StateBuffer {
             });
             total_words += word_len;
         }
+
+        let mut array_layouts = Vec::with_capacity(arrays.len());
+        let mut total_arr_words = 0usize;
+        for &(elem_count, elem_width, four_state) in arrays {
+            let ew = elem_width.max(1);
+            let words_per_elem = word_count(ew);
+            let elem_words = elem_count.saturating_mul(words_per_elem);
+            array_layouts.push(ArrayLayout {
+                offset: total_arr_words,
+                elem_count,
+                elem_width: ew,
+                words_per_elem,
+                four_state,
+            });
+            total_arr_words += elem_words;
+        }
+
+        let array_val_words = vec![0; total_arr_words];
+        let mut array_xz_words = vec![0; total_arr_words];
+        for lay in &array_layouts {
+            if !lay.four_state || lay.elem_count == 0 {
+                continue;
+            }
+            let top_mask = top_word_mask(lay.elem_width);
+            let last_wi = lay.words_per_elem - 1;
+            for elem in 0..lay.elem_count {
+                let base = lay.offset + elem * lay.words_per_elem;
+                for wi in 0..lay.words_per_elem {
+                    array_xz_words[base + wi] = if wi == last_wi { top_mask } else { u32::MAX };
+                }
+            }
+        }
+
         let mut buf = Self {
             layouts,
             val_words: vec![0; total_words],
@@ -1236,6 +1438,9 @@ impl StateBuffer {
             force_mask: vec![0; total_words],
             force_val: vec![0; total_words],
             force_xz: vec![0; total_words],
+            array_layouts,
+            array_val_words,
+            array_xz_words,
         };
         for (idx, (_, _, _, init)) in specs.iter().enumerate() {
             let _ = buf.write(idx, init);
@@ -1338,6 +1543,42 @@ impl StateBuffer {
         Some(Logic4::from_planes(lay.width, lay.signed, val, xz))
     }
 
+    /// Reads the underlying driven (pre-`force`) value of signal `sig` into a [`Logic4`].
+    ///
+    /// Used by partial-slice read-modify-write paths so unforced bits keep their driven values
+    /// when a `force` is active and later released.
+    #[must_use]
+    pub fn read_driven(&self, sig: usize) -> Option<Logic4> {
+        let lay = *self.layouts.get(sig)?;
+        let end = lay.offset + lay.word_len;
+        let val = self.val_words[lay.offset..end].to_vec();
+        let xz = self.xz_words[lay.offset..end].to_vec();
+        Some(Logic4::from_planes(lay.width, lay.signed, val, xz))
+    }
+
+    /// Blends a provisional `driven` value with any active `force` override on signal `sig`.
+    ///
+    /// Used by intra-block and intra-function read-after-write overlays so reading a forced
+    /// signal after writing to it still observes active `force` bits per IEEE 1800-2023 §10.6.2,
+    /// while keeping the underlying driven overlay intact for later slice writes and `release`.
+    #[must_use]
+    pub fn blend_forced(&self, sig: usize, driven: &Logic4) -> Option<Logic4> {
+        let lay = *self.layouts.get(sig)?;
+        let coerced = Self::coerce_for_layout(lay, driven);
+        let end = lay.offset + lay.word_len;
+        if self.force_mask[lay.offset..end].iter().all(|&w| w == 0) {
+            return Some(coerced);
+        }
+        let mut val = Vec::with_capacity(lay.word_len);
+        let mut xz = Vec::with_capacity(lay.word_len);
+        for (wi, idx) in (lay.offset..end).enumerate() {
+            let fm = self.force_mask[idx];
+            val.push((coerced.val[wi] & !fm) | (self.force_val[idx] & fm));
+            xz.push((coerced.xz[wi] & !fm) | (self.force_xz[idx] & fm));
+        }
+        Some(Logic4::from_planes(lay.width, lay.signed, val, xz))
+    }
+
     /// Writes `value` into the underlying driven planes of signal `sig`.
     ///
     /// If `sig` is currently forced, the driven planes still record `value` (so a subsequent
@@ -1426,6 +1667,101 @@ impl StateBuffer {
         }
         coerced
     }
+
+    /// Number of unpacked arrays stored in this buffer.
+    #[inline]
+    #[must_use]
+    pub fn array_count(&self) -> usize {
+        self.array_layouts.len()
+    }
+
+    /// Layout metadata for unpacked array `array_id`.
+    #[inline]
+    #[must_use]
+    pub fn array_layout(&self, array_id: u32) -> Option<ArrayLayout> {
+        self.array_layouts.get(array_id as usize).copied()
+    }
+
+    /// Number of elements in unpacked array `array_id` (`0` if invalid).
+    #[inline]
+    #[must_use]
+    pub fn array_len(&self, array_id: u32) -> usize {
+        self.array_layouts
+            .get(array_id as usize)
+            .map_or(0, |l| l.elem_count)
+    }
+
+    /// Packed element bit width of unpacked array `array_id` (`0` if invalid).
+    #[inline]
+    #[must_use]
+    pub fn array_elem_width(&self, array_id: u32) -> u32 {
+        self.array_layouts
+            .get(array_id as usize)
+            .map_or(0, |l| l.elem_width)
+    }
+
+    /// Contiguous planar value-word slice for unpacked arrays (for SIMD or GPU buffer upload).
+    #[inline]
+    #[must_use]
+    pub fn array_val_words(&self) -> &[u32] {
+        &self.array_val_words
+    }
+
+    /// Contiguous planar unknown-mask word slice for unpacked arrays (for SIMD or GPU buffer upload).
+    #[inline]
+    #[must_use]
+    pub fn array_xz_words(&self) -> &[u32] {
+        &self.array_xz_words
+    }
+
+    /// Reads one flattened element from unpacked array `array_id`, returning `None` if out of bounds.
+    #[must_use]
+    pub fn read_array_elem(&self, array_id: u32, flat_idx: usize) -> Option<Logic4> {
+        let lay = *self.array_layouts.get(array_id as usize)?;
+        if flat_idx >= lay.elem_count {
+            return None;
+        }
+        let base = lay.offset + flat_idx * lay.words_per_elem;
+        let end = base + lay.words_per_elem;
+        Some(Logic4::from_planes(
+            lay.elem_width,
+            false,
+            self.array_val_words[base..end].to_vec(),
+            self.array_xz_words[base..end].to_vec(),
+        ))
+    }
+
+    /// Writes `val` into one flattened element of unpacked array `array_id`.
+    ///
+    /// Out-of-bounds `array_id` or `flat_idx` is ignored and returns `false` per IEEE 1800-2023 §7.4.6.
+    /// Returns `true` when any word of the target element changed.
+    pub fn write_array_elem(&mut self, array_id: u32, flat_idx: usize, val: &Logic4) -> bool {
+        let Some(lay) = self.array_layouts.get(array_id as usize).copied() else {
+            return false;
+        };
+        if flat_idx >= lay.elem_count {
+            return false;
+        }
+        let mut coerced = val
+            .resize(lay.elem_width, val.is_signed())
+            .with_signed(false);
+        if !lay.four_state {
+            coerced = coerced.to_two_state();
+        }
+        let base = lay.offset + flat_idx * lay.words_per_elem;
+        let mut changed = false;
+        for wi in 0..lay.words_per_elem {
+            let idx = base + wi;
+            if self.array_val_words[idx] != coerced.val[wi]
+                || self.array_xz_words[idx] != coerced.xz[wi]
+            {
+                changed = true;
+            }
+            self.array_val_words[idx] = coerced.val[wi];
+            self.array_xz_words[idx] = coerced.xz[wi];
+        }
+        changed
+    }
 }
 
 /// One staged write produced during partition evaluation for deterministic commit.
@@ -1433,11 +1769,30 @@ impl StateBuffer {
 pub struct StagedWrite {
     /// Target signal arena index.
     pub signal: u32,
+    /// Optional `(lo, width)` bit-slice for partial non-net writes (`None` = full signal).
+    pub slice: Option<(u32, u32)>,
     /// Producer process arena index (canonical merge tie-breaker).
     pub process: u32,
     /// Monotonic sequence number within the producer process.
     pub seq: u32,
-    /// Value to commit.
+    /// Value to commit (slice-sized when `slice` is `Some`, full-width when `None`).
+    pub value: Logic4,
+}
+
+/// One staged unpacked-array element write produced during partition evaluation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedArrayWrite {
+    /// Target array arena index.
+    pub array: u32,
+    /// Flattened zero-based element index.
+    pub elem_idx: u32,
+    /// Optional `(lo, width)` packed bit-slice (`None` = full element).
+    pub slice: Option<(u32, u32)>,
+    /// Producer process arena index (canonical merge tie-breaker).
+    pub process: u32,
+    /// Monotonic sequence number within the producer process.
+    pub seq: u32,
+    /// Value to commit (slice-sized when `slice` is `Some`, full-element when `None`).
     pub value: Logic4,
 }
 
@@ -1450,8 +1805,10 @@ pub struct StagedWrite {
 pub struct PartitionWriteLog {
     /// Partition index owning this log.
     pub partition_id: u32,
-    /// Staged writes emitted during the current region pass.
+    /// Staged signal writes emitted during the current region pass.
     pub writes: Vec<StagedWrite>,
+    /// Staged unpacked-array element writes emitted during the current region pass.
+    pub array_writes: Vec<StagedArrayWrite>,
 }
 
 impl PartitionWriteLog {
@@ -1461,12 +1818,21 @@ impl PartitionWriteLog {
         Self {
             partition_id,
             writes: Vec::new(),
+            array_writes: Vec::new(),
         }
     }
 
-    /// Clears staged writes while retaining allocated capacity.
+    /// Clears staged signal and array writes while retaining allocated capacity.
     pub fn clear(&mut self) {
         self.writes.clear();
+        self.array_writes.clear();
+    }
+
+    /// Returns `true` if no signal or array writes are currently staged.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.writes.is_empty() && self.array_writes.is_empty()
     }
 }
 
@@ -1517,5 +1883,219 @@ mod tests {
         // 2-state signal coerces X to 0.
         assert_eq!(buf.write(1, &Logic4::all_x(8, false)), Some(true));
         assert_eq!(buf.read(1).unwrap().to_u64(), Some(0));
+    }
+
+    #[test]
+    fn net_kind_and_resolve_tri_table() {
+        assert_eq!(NetKind::Wire.undriven_bit(), Bit4::Z);
+        assert_eq!(NetKind::Tri.undriven_bit(), Bit4::Z);
+        assert_eq!(NetKind::Tri0.undriven_bit(), Bit4::Zero);
+        assert_eq!(NetKind::Tri1.undriven_bit(), Bit4::One);
+
+        // Empty drivers fall back to net_kind.
+        let empty: [&Logic4; 0] = [];
+        assert_eq!(
+            Logic4::resolve_tri(4, empty, NetKind::Wire),
+            Logic4::all_z(4, false)
+        );
+        assert_eq!(
+            Logic4::resolve_tri(4, empty, NetKind::Tri0),
+            Logic4::zero(4, false)
+        );
+        assert_eq!(
+            Logic4::resolve_tri(4, empty, NetKind::Tri1),
+            Logic4::filled(4, false, Bit4::One)
+        );
+
+        // Per-bit resolution: bit0: 0+z=0, bit1: 1+z=1, bit2: 0+1=x, bit3: x+z=x, bit4: z+z=1(tri1).
+        let d0 = Logic4::parse_sv_literal("5'bzz010").unwrap();
+        let d1 = Logic4::parse_sv_literal("5'bzx1zz").unwrap();
+        let res = Logic4::resolve_tri(5, [&d0, &d1], NetKind::Tri1);
+        assert_eq!(res.bit(0), Bit4::Zero);
+        assert_eq!(res.bit(1), Bit4::One);
+        assert_eq!(res.bit(2), Bit4::X);
+        assert_eq!(res.bit(3), Bit4::X);
+        assert_eq!(res.bit(4), Bit4::One);
+
+        // Narrower driver (5-bit) on a 40-bit (>32-bit, non-aligned) net must treat bits >= 5 as Z, not 0.
+        let narrow = Logic4::parse_sv_literal("5'b10101").unwrap();
+        let wide_pull = Logic4::filled(40, false, Bit4::Z);
+        let res_wide = Logic4::resolve_tri(40, [&narrow, &wide_pull], NetKind::Tri1);
+        assert_eq!(res_wide.slice(0, 5), narrow);
+        for b in 5..40 {
+            assert_eq!(res_wide.bit(b), Bit4::One);
+        }
+        // Unused top bits in word 1 (>= 40) must remain masked to 0.
+        assert_eq!(res_wide.val_words()[1] >> 8, 0);
+        assert_eq!(res_wide.xz_words()[1] >> 8, 0);
+    }
+
+    #[test]
+    fn resolve_tri_per_bit_heterogeneous_and_override() {
+        let per_bit = [NetKind::Tri1, NetKind::Wire, NetKind::Wire, NetKind::Tri0];
+        let empty: [&Logic4; 0] = [];
+        let idle = Logic4::resolve_tri_per_bit(4, empty, NetKind::Wire, Some(&per_bit));
+        assert_eq!(idle, Logic4::parse_sv_literal("4'b0zz1").unwrap());
+
+        // Strong 0 overrides pullup bit 0, strong 1 overrides pulldown bit 3, Z leaves pulls intact.
+        let drv = Logic4::parse_sv_literal("4'b1zz0").unwrap();
+        let overridden = Logic4::resolve_tri_per_bit(4, [&drv], NetKind::Wire, Some(&per_bit));
+        assert_eq!(overridden, Logic4::parse_sv_literal("4'b1zz0").unwrap());
+
+        // Wide (>32-bit) per-bit slice shorter than width falls back to default_net_kind.
+        let mut wide_kinds = vec![NetKind::Wire; 35];
+        wide_kinds[0] = NetKind::Tri1;
+        wide_kinds[33] = NetKind::Tri0;
+        let wide_idle = Logic4::resolve_tri_per_bit(40, empty, NetKind::Wire, Some(&wide_kinds));
+        assert_eq!(wide_idle.bit(0), Bit4::One);
+        assert_eq!(wide_idle.bit(33), Bit4::Zero);
+        assert_eq!(wide_idle.bit(39), Bit4::Z);
+    }
+
+    #[test]
+    fn state_buffer_planar_arrays_and_write_log() {
+        let sig_specs = vec![(4, false, true, Logic4::zero(4, false))];
+        let arr_specs = vec![
+            (4, 12, true),  // 4 elements x 12-bit 4-state
+            (3, 40, false), // 3 elements x 40-bit 2-state
+        ];
+        let mut buf = StateBuffer::from_inits_and_arrays(&sig_specs, &arr_specs);
+        assert_eq!(buf.array_count(), 2);
+        assert_eq!(buf.array_len(0), 4);
+        assert_eq!(buf.array_elem_width(0), 12);
+        assert_eq!(buf.array_len(1), 3);
+        assert_eq!(buf.array_elem_width(1), 40);
+        assert_eq!(buf.array_len(99), 0);
+
+        // 4-state array initialized to 'x; 2-state array initialized to '0.
+        assert_eq!(buf.read_array_elem(0, 2), Some(Logic4::all_x(12, false)));
+        assert_eq!(buf.read_array_elem(1, 1), Some(Logic4::zero(40, false)));
+        assert_eq!(buf.read_array_elem(0, 4), None);
+
+        // Writes, change detection, 2-state coercion, and ignored OOB writes.
+        let v12 = Logic4::from_u64(12, false, 0xABC);
+        assert!(buf.write_array_elem(0, 2, &v12));
+        assert!(!buf.write_array_elem(0, 2, &v12));
+        assert_eq!(buf.read_array_elem(0, 2), Some(v12));
+        assert!(!buf.write_array_elem(0, 99, &Logic4::from_u64(12, false, 1)));
+        assert!(!buf.write_array_elem(99, 0, &Logic4::from_u64(12, false, 1)));
+
+        // 2-state array coerces X/Z to 0 on write.
+        assert!(buf.write_array_elem(1, 0, &Logic4::from_u64(40, false, 0x1_0000_0005)));
+        assert_eq!(
+            buf.read_array_elem(1, 0).unwrap().to_u64(),
+            Some(0x1_0000_0005)
+        );
+        assert!(buf.write_array_elem(1, 0, &Logic4::all_x(40, false)));
+        assert_eq!(buf.read_array_elem(1, 0), Some(Logic4::zero(40, false)));
+        assert_eq!(buf.array_val_words().len(), 10);
+        assert_eq!(buf.array_xz_words().len(), 10);
+
+        // PartitionWriteLog alignment & array_writes clearing.
+        let mut log = PartitionWriteLog::new(3);
+        assert!(log.is_empty());
+        log.writes.push(StagedWrite {
+            signal: 0,
+            slice: None,
+            process: 1,
+            seq: 0,
+            value: Logic4::from_bool(true),
+        });
+        log.array_writes.push(StagedArrayWrite {
+            array: 0,
+            elem_idx: 2,
+            slice: None,
+            process: 1,
+            seq: 1,
+            value: Logic4::from_u64(12, false, 7),
+        });
+        assert!(!log.is_empty());
+        log.clear();
+        assert!(log.is_empty());
+    }
+
+    #[test]
+    fn state_buffer_blend_forced_roundtrip() {
+        let specs = vec![
+            (8, false, true, Logic4::from_u64(8, false, 0x21)),
+            (8, false, false, Logic4::from_u64(8, false, 0x10)),
+            (
+                80,
+                false,
+                true,
+                Logic4::from_u128(80, false, 0x1122_3344_5566_7788_99AA),
+            ),
+        ];
+        let mut buf = StateBuffer::from_inits(&specs);
+
+        // Invalid signal returns None.
+        assert_eq!(buf.blend_forced(99, &Logic4::zero(8, false)), None);
+
+        // Unforced fast path preserves driven value and applies layout coercion.
+        let drv_25 = Logic4::from_u64(8, false, 0x25);
+        assert_eq!(buf.blend_forced(0, &drv_25), Some(drv_25.clone()));
+        assert_eq!(
+            buf.blend_forced(1, &Logic4::all_x(8, false)),
+            Some(Logic4::zero(8, false))
+        );
+
+        // Active force overrides driven overlay while leaving read_driven intact.
+        let forced_xz = Logic4::from_u64(8, false, 0xA5);
+        assert_eq!(buf.force(0, &forced_xz), Some(true));
+        assert_eq!(buf.blend_forced(0, &drv_25), Some(forced_xz));
+        assert_eq!(buf.read_driven(0), Some(Logic4::from_u64(8, false, 0x21)));
+
+        // 4-state X/Z force planes are preserved by blend_forced.
+        let forced_x = Logic4::all_x(8, false);
+        assert_eq!(buf.force(0, &forced_x), Some(true));
+        assert_eq!(buf.blend_forced(0, &drv_25), Some(forced_x));
+
+        // Release restores unforced overlay blending.
+        assert_eq!(buf.release(0), Some(true));
+        assert_eq!(buf.blend_forced(0, &drv_25), Some(drv_25));
+
+        // Wide (>64-bit) signal blending keeps top unused word bits masked.
+        let wide_forced = Logic4::from_u128(80, false, 0xDEAD_BEEF_CAFE_BABE_0123);
+        let wide_drv = Logic4::from_u128(80, false, 0x0102_0304_0506_0708_090A);
+        assert_eq!(buf.force(2, &wide_forced), Some(true));
+        assert_eq!(buf.blend_forced(2, &wide_drv), Some(wide_forced));
+        assert_eq!(buf.release(2), Some(true));
+        assert_eq!(buf.blend_forced(2, &wide_drv), Some(wide_drv));
+    }
+
+    #[test]
+    fn to_vcd_bits_ieee_compaction() {
+        // 1-bit scalars always emit their single bit character.
+        assert_eq!(Logic4::zero(1, false).to_vcd_bits(), "0");
+        assert_eq!(Logic4::from_bool(true).to_vcd_bits(), "1");
+        assert_eq!(Logic4::all_x(1, false).to_vcd_bits(), "x");
+        assert_eq!(Logic4::all_z(1, false).to_vcd_bits(), "z");
+
+        // Multi-bit vectors preserve the IEEE 1364-2005 §18.2.1 Table 18-1 left-extension bit.
+        let cases = [
+            ("4'b0000", "0"),
+            ("4'b0010", "10"),
+            ("4'b0001", "1"),
+            ("4'b1111", "1111"),
+            ("4'b0zz1", "0zz1"),
+            ("4'b0x10", "0x10"),
+            ("4'b00x1", "0x1"),
+            ("4'bzzzz", "z"),
+            ("4'bzz10", "z10"),
+            ("4'bz010", "z010"),
+            ("4'bxxxx", "x"),
+            ("4'bxx10", "x10"),
+            ("4'bx101", "x101"),
+            ("8'bxz10_xz10", "xz10xz10"),
+        ];
+        for (lit, expected) in cases {
+            assert_eq!(
+                Logic4::parse_sv_literal(lit)
+                    .map(|v| v.to_vcd_bits())
+                    .as_deref(),
+                Some(expected),
+                "unexpected VCD compaction for {lit}"
+            );
+        }
     }
 }
