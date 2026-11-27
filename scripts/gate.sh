@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+echo "==> [1/6] Checking formatting (cargo fmt)"
+cargo fmt --all -- --check
+
+echo "==> [2/6] Checking Clippy (-D warnings, default + all features)"
+cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --all-features -- -D warnings
+
+echo "==> [3/6] Checking rustdoc (-D warnings)"
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+
+echo "==> [4/6] Checking strict module DAG boundaries"
+# Only src/frontend.rs may import svlang.
+if grep -rn "svlang" src/ --exclude="frontend.rs" --exclude="lib.rs" --exclude="main.rs" | grep -v "^[^:]*:[0-9]*:[[:space:]]*//" ; then
+    echo "ERROR: non-frontend module references svlang!"
+    exit 1
+fi
+# src/value.rs must remain self-contained (zero crate:: imports).
+if grep -n "crate::" src/value.rs | grep -v "^[0-9]*:[[:space:]]*//"; then
+    echo "ERROR: src/value.rs must have zero internal crate dependencies!"
+    exit 1
+fi
+# src/ir.rs may depend only on crate::value (not scheduler/backend/frontend/session).
+if grep -En "crate::(frontend|backend|scheduler|session|trace|debug)" src/ir.rs | grep -v "^[0-9]*:[[:space:]]*//"; then
+    echo "ERROR: src/ir.rs violates acyclic DAG boundary!"
+    exit 1
+fi
+echo "Module DAG boundaries clean."
+
+echo "==> [5/6] Running tests (default features + --all-features)"
+cargo test
+cargo test --all-features
+
+echo "==> [6/6] Checking crates.io package manifest"
+cargo package --list --allow-dirty
+
+echo "svrun gate: ALL CHECKS PASSED"

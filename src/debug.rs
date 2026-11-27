@@ -1,0 +1,100 @@
+//! Interactive debug & introspection seam for GUI (`apps/svrun-studio`) and MCP agents.
+//!
+//! Exposes stepping (`step_delta`, `step_time`, `run_until`), live signal reads and forces,
+//! hierarchical scope browsing, and static driver/load fanin queries without coupling the
+//! core kernel to any GUI framework or transport layer.
+
+use crate::error::SimResult;
+use crate::ir::{ProcessId, ScopeId, SignalId, SimDesign};
+use crate::scheduler::StopReason;
+use crate::value::Logic4;
+
+/// Snapshot of a single signal's metadata and live value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignalSnapshot {
+    /// Dense signal ID.
+    pub id: SignalId,
+    /// Full hierarchical path (`"top.u_dut.count"`).
+    pub full_path: String,
+    /// Bit width.
+    pub width: u32,
+    /// Live 4-state value at the current simulation timestamp.
+    pub value: Logic4,
+}
+
+/// Summary of the simulator's live state for interactive GUI/debugger refresh.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionStatus {
+    /// Current simulation timestamp in ticks.
+    pub time: u64,
+    /// Total delta cycles executed.
+    pub delta_count: u64,
+    /// Active backend name (`"cpu-scalar"`, `"cpu-parallel"`).
+    pub backend: &'static str,
+    /// Total number of simulated signals.
+    pub signal_count: usize,
+    /// Total number of simulated processes.
+    pub process_count: usize,
+    /// Number of static parallel dataflow partitions.
+    pub partition_count: usize,
+}
+
+/// Interactive debugging and introspection interface implemented by [`crate::session::Simulator`].
+pub trait DebugSession {
+    /// Returns live status counters and active backend metadata.
+    fn status(&self) -> SessionStatus;
+
+    /// Borrows the immutable elaborated [`SimDesign`] (scopes, signals, processes).
+    fn design(&self) -> &SimDesign;
+
+    /// Advances by a single IEEE 1800 delta cycle.
+    fn step_delta(&mut self) -> SimResult<StopReason>;
+
+    /// Advances through the next complete simulation timestamp.
+    fn step_time(&mut self) -> SimResult<StopReason>;
+
+    /// Runs until `$finish`, `$stop`, empty queue, or `max_time`.
+    fn run_until(&mut self, max_time: u64) -> SimResult<StopReason>;
+
+    /// Reads the live 4-state value of `signal`.
+    fn read_signal(&self, signal: SignalId) -> Option<Logic4>;
+
+    /// Looks up a signal by hierarchical path (`"top.count"`) and returns its live value.
+    fn read_signal_by_path(&self, path: &str) -> Option<Logic4> {
+        let id = self.design().signal_by_path(path)?;
+        self.read_signal(id)
+    }
+
+    /// Forces `signal` to `value` immediately and schedules dependent fanout.
+    fn force_signal(&mut self, signal: SignalId, value: &Logic4) -> SimResult<()>;
+
+    /// Lists all signals declared directly under `scope` with their current values.
+    fn scope_signals(&self, scope: ScopeId) -> Vec<SignalSnapshot> {
+        let Some(sc) = self.design().scope(scope) else {
+            return Vec::new();
+        };
+        sc.signals
+            .iter()
+            .filter_map(|&id| {
+                let decl = self.design().signal(id)?;
+                let value = self.read_signal(id)?;
+                Some(SignalSnapshot {
+                    id,
+                    full_path: decl.full_path.clone(),
+                    width: decl.width,
+                    value,
+                })
+            })
+            .collect()
+    }
+
+    /// Returns static driver processes of `signal` (for Verdi-style backward cone tracing).
+    fn drivers_of(&self, signal: SignalId) -> Vec<ProcessId> {
+        self.design().drivers_of(signal)
+    }
+
+    /// Returns static fanout processes reading `signal`.
+    fn loads_of(&self, signal: SignalId) -> Vec<ProcessId> {
+        self.design().loads_of(signal)
+    }
+}
