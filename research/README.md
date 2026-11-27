@@ -1,0 +1,20 @@
+---
+date: 2026-11-26
+milestone: v0.1.0
+tags: [svrun, research, index, moc]
+status: active
+---
+
+# svrun Research & Development Logs (MOC)
+
+Obsidian-compatible Map of Content (MOC) for `svrun` engineering decisions, IEEE 1800-2023 / IEEE 1666 learnings, differential-oracle catches, Apple Silicon M5 Max performance notes, and Tool+AI-first research.
+
+## Development Logs
+
+- [[2026-11-26-v0.1-and-phase2a-foundation]] — Clean-room `svrun` architecture on `svlang`, M5 Max UMA/128B seams, 4-Rung IEEE 1800/1666 proof bar, Phase 2A MCP/UI protocol, and first differential oracle catch (`%0h` formatting).
+
+## Conventions
+
+- Every phase or significant technical investigation adds/updates a note here with YAML frontmatter (`date`, `milestone`, `tags`, `status`) and links it from this index.
+- Prefer concise, evidence-backed notes: cite exact LRM clauses (`IEEE 1800-2023 §...`), benchmark numbers, and reproduction commands.
+- `research/` is excluded from `crates.io` tarballs via `Cargo.toml`.

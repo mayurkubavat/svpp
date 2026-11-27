@@ -48,7 +48,7 @@ Every feature in `svrun` must be designed simultaneously for human DV engineers,
    - Keep `StateBuffer::has_unknown` / `force` / `deposit` / `release` planes intact.
    - Keep `Kernel` `PhaseHook` aligned with IEEE 1800 §4.4 ↔ IEEE 1666 phase boundaries.
 4. **Monorepo vs. `crates.io`:**
-   - Keep `apps/`, `benchmarks/`, `docs/`, `scripts/`, `testdata/`, `AGENTS.md`, `CLAUDE.md`, and `STATUS.md` in `Cargo.toml`'s `exclude` list.
+   - Keep `apps/`, `benchmarks/`, `docs/`, `research/`, `scripts/`, `testdata/`, `AGENTS.md`, `CLAUDE.md`, and `STATUS.md` in `Cargo.toml`'s `exclude` list.
    - Keep optional heavy dependencies (`parallel` → `rayon`, `mcp` → `serde`/`serde_json`, future `fst`, `gpu-*`) strictly feature-gated.
 
 ## Documentation & Lint Rules
@@ -56,6 +56,23 @@ Every feature in `svrun` must be designed simultaneously for human DV engineers,
 - `unsafe_code = "forbid"`, `missing_docs = "warn"`, `clippy::pedantic`, `unwrap_used`/`expect_used`/`panic` denied in library code (tests exempt via `clippy.toml`).
 - Cite IEEE 1800-2023 (or IEEE 1666) sections (e.g., `§4.4`, `§9.4.2`) in doc comments and regression tests for non-obvious semantics.
 - Every public item must carry rustdoc comments; `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features` must stay clean.
+
+## Obsidian Development Logs & Learnings (`research/`)
+
+Maintain Obsidian-compatible Markdown notes inside `research/` (excluded from `crates.io`, tracked in git) so every engineering milestone compounds institutional knowledge for both humans and future AI agents:
+
+- **Index:** Keep `research/README.md` updated with `[[wikilinks]]` to every log and learning note.
+- **Per-phase / per-topic notes:** Name files `YYYY-MM-DD-<slug>.md` (development logs) or `<topic>.md` (evergreen technical notes) with YAML frontmatter:
+  ```yaml
+  ---
+  date: YYYY-MM-DD
+  milestone: v0.2.0
+  tags: [svrun, devlog, ieee1800]
+  status: active
+  ---
+  ```
+- **What to log:** Architectural decisions and trade-offs, IEEE 1800-2023 / IEEE 1666 edge-case learnings, bugs surfaced by `scripts/eval_harness.py` or differential oracles, M5 Max performance measurements, and AI/MCP/UI ergonomics findings.
+- **Cross-link** related notes with Obsidian `[[wikilinks]]` and cite exact source files/LRM sections.
 
 ## Verification Command ("Done" Means Green)
 
