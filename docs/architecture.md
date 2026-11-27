@@ -66,7 +66,25 @@ value (zero deps; planar 4-state Logic4, flat StateBuffer, 128B PartitionWriteLo
 
 ---
 
-## 5. Monorepo vs. `crates.io` Policy
+## 5. AI-Controlled Live UI Architecture (Chrome-DevTools / AG-UI / MCP Apps Pattern)
+
+To let a human engineer **observe the live UI in real time and steer decisions via clicks or prompts** while an AI agent operates the simulator and GUI autonomously, `svrun` separates the UI control plane into three clean layers (with **zero GUI crate dependencies** inside the core `svrun` crate):
+
+1. **Domain-Level Semantic UI Control (`src/ui.rs` + `svrun mcp`, implemented in Phase 2A):**
+   - `UiState` (`schema: svrun.ui_state/1`) is a compact semantic snapshot of the GUI (`active_panel`, `viewport` + `C1`/`C2` cursors, `watched_signals`, `highlighted_cone`, `selected_scope`, `annotations`, `decisions`, monotonic `revision`).
+   - `UiCommand` + `UiBridge` (`ui_snapshot`, `ui_control`, `ui_propose_decision`, `ui_resolve_decision`) allow any agent to zoom to a bug timestamp, pin signals, highlight a `why_x` driver cone, drop timeline callouts, and present interactive HITL decision cards.
+2. **Bidirectional Live Streaming & HITL Interrupts (AG-UI Pattern, planned for `apps/svrun-studio`):**
+   - Connect `apps/svrun-studio` to `svrun mcp` via a local WebSocket/Unix socket carrying AG-UI-style live events (`StateSnapshot`, `StateDelta`, `ToolCallStart/End`, `Interrupt` on `UiDecision::Pending`, and `Resume` when the user clicks or enters a prompt).
+   - Add `ui_capture` (optional PNG/SVG viewport snapshot) for multimodal inspection alongside deterministic semantic snapshots.
+3. **Two Delivery Targets Sharing One `UiBridge`:**
+   - **Embedded Agent Host UI (MCP Apps / `mcp-ui`):** Serve a lightweight sandboxed interactive waveform + causal-cone + decision-card view directly inside MCP-App-capable hosts (Antigravity, Claude, Cursor) with zero separate app launch.
+   - **Native M5 Max Desktop Studio (`apps/svrun-studio`, `publish = false`):**
+     - If built in **`egui` + `wgpu`** (120 FPS Metal): enable **AccessKit** (`ctx.enable_accesskit()`) and expose an embedded CDP-style `--driver <port>` endpoint returning semantic widget trees (`[ref=eN]`) plus `ui_click`/`ui_type` alongside domain `UiCommand`s — avoiding brittle pixel/coordinate automation.
+     - If built in **Tauri 2.0** (reusing PulseWave Studio): expose the WebView remote-debugging CDP endpoint plus `UiBridge` WebSocket.
+
+---
+
+## 6. Monorepo vs. `crates.io` Policy
 
 - **One private GitHub monorepo** (`mayurkubavat/svrun`) holds the Rust library/CLI crates, full docs (`docs/`), benchmarks (`benchmarks/`), regression corpora (`testdata/`), optional `svrun-sc` C++17 bridge, and future GUI (`apps/svrun-studio`, `publish = false`).
 - When published to `crates.io`, `Cargo.toml`'s `exclude` strips non-crate directories so `svrun` (and any later extracted `svrun-*` crates) remain lean, headless, and tag-aligned (`v0.x.y`).
