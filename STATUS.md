@@ -58,7 +58,11 @@ Phase 2B (`v0.2.0` completion — Language Completeness & Optional FST Sink) is 
 
 ## Next Milestones
 
-- `v0.3.0`: Optional `svrun-sc` C++17 adapter crate (SystemC 3.0 `SC_MODULE` / TLM-2.0 phase interleaving, zero-copy `StateBuffer` bindings, automatic SV→SC `xz_words != 0` boundary guards, Rung 3 lockstep SC↔RTL dual-DUT co-sim) + dynamic SV/HVL foundation (`class`, queues/dynamic/assoc arrays, `fork..join`, events/semaphores/mailboxes, interfaces, clocking blocks).
-- `v0.4.0`: Unified verification & coverage engine: constrained randomization (SV CSP solver + Annex N `$random`), covergroups/crosses + RTL code coverage DB + normalized **FC4SC** / SV coverage parity export (Rung 4 with UVM-SystemC/CRAVE/FC4SC), concurrent SVA (via `svlang::SvaBinder`) & `$assertcontrol`.
-- `v0.5.0`: DPI-C, IEEE 1800 VPI + `cocotb` runner, gate-level UDPs/strengths/`specify`/SDF, IEEE 1801 UPF power-aware sim (closing PA formal boundaries in Rung 3), and `gpu-wgpu` / macOS M5 Max `gpu-metal` dataflow offload.
-- `v0.6.0+`: Bytecode VM + Cranelift JIT/AOT, 2-state fast path, warm design cache, save/restore checkpoints, full UVM 1800.2 regression parity, and `apps/svrun-studio` GUI (`publish = false`).
+- `v0.3.0`:
+  - **`svrun-wavedb` + `Loc` spans:** Preserve `svlang` `file:line` spans and taken branch predicates in `ir`, extract `svrun-wavedb` implementing all 5 deterministic Evidence Packet seams (`inspect_state`, `active_driver_cone`, `find_x_origin`, `query_wave_window` w/ stalls/FSMs/bursts, `diff_traces` w/ `T_div` + SV→SC X-guards).
+  - **Optional `svrun-sc` C++17 adapter crate:** SystemC 3.0 `SC_MODULE` / TLM-2.0 phase interleaving, zero-copy `StateBuffer` bindings, automatic SV→SC `xz_words != 0` boundary guards, Rung 3 lockstep SC↔RTL dual-DUT co-sim feeding `diff_traces`.
+  - **Optional `apps/svrun-ai` (`publish = false`):** Local Ollama (`localhost:11434`) / MLX client for Gemma 3 + Qwen Coder on M5 Max UMA (`svrun diagnose`, NL→`WaveDb`, auto-populating causal waveforms/zoom into `UiBridge`, SC-vs-RTL divergence triage).
+  - **Dynamic SV/HVL foundation:** `class`, queues/dynamic/assoc arrays, `fork..join`, events/semaphores/mailboxes, interfaces, clocking blocks.
+- `v0.4.0`: Unified verification & coverage engine (constrained randomization CSP solver + Annex N `$random`, covergroups/crosses + RTL code coverage DB + normalized **FC4SC** / SV coverage parity export for Rung 4, concurrent SVA via `svlang::SvaBinder` & `$assertcontrol`) + local Gemma bulk regression clustering (`(causal_cone_hash, T_div_hash)` → ~200-word cited MCP briefs).
+- `v0.5.0`: DPI-C, IEEE 1800 VPI + `cocotb` runner, gate-level UDPs/strengths/`specify`/SDF, IEEE 1801 UPF power-aware sim (closing PA formal boundaries in Rung 3), `gpu-wgpu` / macOS M5 Max `gpu-metal` dataflow offload, and live `apps/svrun-studio` GUI (`publish = false`, AG-UI + HITL interrupts + AccessKit/Tauri).
+- `v0.6.0+`: Bytecode VM + Cranelift JIT/AOT, 2-state fast path, warm design cache, save/restore checkpoints, and full UVM 1800.2 regression parity.

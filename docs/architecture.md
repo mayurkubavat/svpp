@@ -84,7 +84,22 @@ To let a human engineer **observe the live UI in real time and steer decisions v
 
 ---
 
-## 6. Monorepo vs. `crates.io` Policy
+## 6. Deterministic Evidence Packets, `svrun-wavedb`, and Optional Local-AI Layer (`apps/svrun-ai`)
+
+- **Core invariant:** `svrun` and `svrun-wavedb` stay **100% deterministic, zero-HTTP, and zero-LLM-SDK**. Raw multi-GB VCD/FST dumps or large RTL files are never fed directly into local models.
+- Instead, deterministic Rust seams extract compact, `file:line`-cited **JSON Evidence Packets (~500–2,000 tokens, `schema: svrun.evidence/1`)**, shared identically by local Gemma/Qwen models, MCP frontier agents, and `apps/svrun-studio`:
+  1. `inspect_state(scope_or_glob, time)` — reads flat `StateBuffer` / `WaveDb` with explicit 4-state `X`/`Z` flags.
+  2. `active_driver_cone(signal, time, max_depth)` — dynamic backward causality chain preserving `svlang` `file:line` (`Loc`) spans and evaluated branch conditions (paired with `what_if` snapshots).
+  3. `find_x_origin(signal, time)` — backward walk over planar `xz_words != 0` to the exact first cycle and statement that injected `X`.
+  4. `query_wave_window(signals, t_start, t_end)` — transition counts, stuck-at/stall intervals (`cond` held ≥ N cycles), FSM timelines, and protocol bursts over FST/VCD/live `WaveDb`.
+  5. `diff_traces(ref_trace, dut_trace, mapping)` — exact first-divergence timestamp `T_div`, diverging signals, SV→SC 2-state X-guard violations, and local causal cone at `T_div` (directly serving Rung 3 SC↔RTL co-sim).
+- **Optional companion (`apps/svrun-ai`, `publish = false`):** Connects to local **Ollama (`localhost:11434`) / MLX / OpenAI-compatible** endpoints on Apple M5 Max UMA (zero API cost, zero IP egress):
+  - **Gemma 3 (4B/12B/27B):** NL → deterministic `WaveDb` queries, auto-selecting 12–20 causal signals + zoom window into `UiBridge`, execution phase summaries, and bulk regression clustering by `(causal_cone_hash, T_div_hash)` into ~200-word cited briefs for frontier MCP agents.
+  - **Qwen Coder (7B/14B/32B):** `svrun diagnose` cited RTL/SystemC root-cause analysis (optionally verified via `what_if` snapshot + `force`) and SystemC-vs-RTL divergence classification (RTL bug vs. SC abstraction/latency vs. 2-state X-coercion leak vs. delta-cycle race).
+
+---
+
+## 7. Monorepo vs. `crates.io` Policy
 
 - **One private GitHub monorepo** (`mayurkubavat/svrun`) holds the Rust library/CLI crates, full docs (`docs/`), benchmarks (`benchmarks/`), regression corpora (`testdata/`), optional `svrun-sc` C++17 bridge, and future GUI (`apps/svrun-studio`, `publish = false`).
 - When published to `crates.io`, `Cargo.toml`'s `exclude` strips non-crate directories so `svrun` (and any later extracted `svrun-*` crates) remain lean, headless, and tag-aligned (`v0.x.y`).

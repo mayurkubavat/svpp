@@ -13,6 +13,7 @@ Obsidian-compatible Map of Content (MOC) for `svrun` engineering decisions, IEEE
 
 - [[2026-11-26-v0.1-and-phase2a-foundation]] — Clean-room `svrun` architecture on `svlang`, M5 Max UMA/128B seams, 4-Rung IEEE 1800/1666 proof bar, Phase 2A MCP/UI protocol, and first differential oracle catch (`%0h` formatting).
 - [[2026-11-27-phase2b-v02-language-and-fst]] — Phase 2B (`v0.2.0`, completed) devlog: multi-module `inout`/tri-state resolution, combinational functions & procedural tasks, packed structs, unpacked arrays + `$readmemh`/`$readmemb`, optional `--features fst`, differential oracle catches, and Tier 5 adversarial hardening.
+- [[local-ai-wavedb-architecture]] — Deterministic Evidence Packet seams (`svrun-wavedb`) and optional M5 Max local-AI companion (`apps/svrun-ai` with Ollama/MLX Gemma 3 + Qwen Coder).
 
 ## Conventions
 
