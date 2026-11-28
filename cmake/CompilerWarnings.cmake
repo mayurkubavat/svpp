@@ -1,5 +1,8 @@
 # Strict warning, -fno-exceptions, and -fno-rtti policy for svl C++23 core targets.
 
+include(CheckCXXCompilerFlag)
+check_cxx_compiler_flag("-Wno-missing-designated-field-initializers" SVPP_HAS_WNO_MISSING_DESIG_INIT)
+
 function(svpp_apply_strict_cxx target_name)
   target_compile_features(${target_name} PUBLIC cxx_std_23)
   target_compile_options(${target_name} PRIVATE
@@ -18,6 +21,9 @@ function(svpp_apply_strict_cxx target_name)
     -Wnon-virtual-dtor
     -Woverloaded-virtual
   )
+  if(SVPP_HAS_WNO_MISSING_DESIG_INIT)
+    target_compile_options(${target_name} PRIVATE -Wno-missing-designated-field-initializers)
+  endif()
   if(SVPP_ENABLE_WARNINGS_AS_ERRORS)
     target_compile_options(${target_name} PRIVATE -Werror)
   endif()
@@ -34,6 +40,9 @@ function(svpp_apply_test_cxx target_name)
     -Wshadow
     -Wnull-dereference
   )
+  if(SVPP_HAS_WNO_MISSING_DESIG_INIT)
+    target_compile_options(${target_name} PRIVATE -Wno-missing-designated-field-initializers)
+  endif()
   if(SVPP_ENABLE_WARNINGS_AS_ERRORS)
     target_compile_options(${target_name} PRIVATE -Werror)
   endif()
@@ -56,6 +65,9 @@ function(svpp_apply_adapter_cxx target_name)
     -Wnon-virtual-dtor
     -Woverloaded-virtual
   )
+  if(SVPP_HAS_WNO_MISSING_DESIG_INIT)
+    target_compile_options(${target_name} PRIVATE -Wno-missing-designated-field-initializers)
+  endif()
   if(SVPP_ENABLE_WARNINGS_AS_ERRORS)
     target_compile_options(${target_name} PRIVATE -Werror)
   endif()

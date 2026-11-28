@@ -65,6 +65,8 @@ struct PreprocessOptions {
   std::unordered_map<std::string, std::string> initial_defines;
   uint32_t max_include_depth = 64;
   uint32_t max_macro_depth = 64;
+  uint64_t max_macro_expansions = 100'000;
+  size_t max_expanded_bytes = size_t{1024} * size_t{1024};
   DiagnosticBag* diagnostics = nullptr;  ///< Optional multi-diagnostic collector.
 };
 
@@ -123,6 +125,9 @@ class Preprocessor {
   Timescale timescale_{};
   std::string default_nettype_ = "wire";
   uint32_t current_expansion_id_ = 0;
+  std::vector<std::string> active_macros_;
+  uint64_t macro_expansion_count_ = 0;
+  bool macro_limit_reported_ = false;
 };
 
 }  // namespace svpp::lang

@@ -1,0 +1,1 @@
+{"schema":"svpp.ui_state/1","revision":2,"active_panel":"waveform","session_id":"s1","viewport":{"t_start":0,"t_end":100,"cursor_primary":10,"cursor_secondary":null},"watched_signals":["top.clk"],"highlighted_cone":["top.q"],"selected_scope":"top","annotations":[{"id":1,"time":10,"signal_path":"top.q","label":"x","severity":"warning"}],"decisions":[]}

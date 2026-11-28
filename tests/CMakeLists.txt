@@ -15,6 +15,11 @@ target_compile_definitions(svpp_lang_test PRIVATE SVPP_SOURCE_DIR="${CMAKE_SOURC
 svpp_apply_test_cxx(svpp_lang_test)
 gtest_discover_tests(svpp_lang_test)
 
+add_executable(svpp_fuzz_regression_test fuzz/svpp_fuzz_regression_test.cpp)
+target_link_libraries(svpp_fuzz_regression_test PRIVATE svpp::lang svpp::frontend svpp::wavedb GTest::gtest_main)
+svpp_apply_test_cxx(svpp_fuzz_regression_test)
+gtest_discover_tests(svpp_fuzz_regression_test)
+
 add_executable(svpp_sim_test sim/svpp_sim_test.cpp)
 target_link_libraries(svpp_sim_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
 svpp_apply_test_cxx(svpp_sim_test)
