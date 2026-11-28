@@ -282,6 +282,18 @@ Logic4 EvalBinary(ir::IrBinaryOp op, const Logic4& a, const Logic4& b) {
         return Bool1(false);
       return Bit1(Bit4::kX);
     }
+    case ir::IrBinaryOp::kImplies: {
+      if ((a.IsKnown() && !a.IsTrue()) || b.IsTrue())
+        return Bool1(true);
+      if (a.IsTrue() && b.IsKnown() && !b.IsTrue())
+        return Bool1(false);
+      return Bit1(Bit4::kX);
+    }
+    case ir::IrBinaryOp::kIff: {
+      if (!a.IsKnown() || !b.IsKnown())
+        return Bit1(Bit4::kX);
+      return Bool1(a.IsTrue() == b.IsTrue());
+    }
     case ir::IrBinaryOp::kEq:
       return EvalLogicalEq(a, b, false);
     case ir::IrBinaryOp::kNeq:
@@ -1117,6 +1129,25 @@ struct Kernel::Impl {
                 return EvalVal{.is_string = false,
                                .logic = Logic4::FromU64(32, a.logic.Width(), true)};
               }
+              case ir::SysFuncKind::kOneHot:
+              case ir::SysFuncKind::kOneHot0:
+              case ir::SysFuncKind::kCountOnes: {
+                if (node.args.empty())
+                  return EvalVal{};
+                const EvalVal a = EvalExpr(design, state, *node.args[0], locals, now, rec_depth);
+                uint32_t ones = 0;
+                for (uint32_t b = 0; b < a.logic.Width(); ++b) {
+                  if (a.logic.Bit(b) == Bit4::kOne) {
+                    ++ones;
+                  }
+                }
+                if (node.kind == ir::SysFuncKind::kCountOnes) {
+                  return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, ones, true)};
+                }
+                const bool ok =
+                    (node.kind == ir::SysFuncKind::kOneHot) ? (ones == 1u) : (ones <= 1u);
+                return EvalVal{.is_string = false, .logic = Bool1(ok)};
+              }
               case ir::SysFuncKind::kSformatf: {
                 ir::DisplayIrStmt fake;
                 fake.kind = ir::DisplayKind::kWrite;
@@ -1299,6 +1330,10 @@ struct Kernel::Impl {
             return EvalHvlIndexRead(design, state, node, locals, now, rec_depth);
           } else if constexpr (std::is_same_v<T, ir::ObjFieldReadIrExpr>) {
             return EvalObjFieldRead(design, state, node, locals, now, rec_depth);
+          } else if constexpr (std::is_same_v<T, ir::RandomizeIrExpr>) {
+            return EvalRandomizeExpr(design, state, node, locals, now, rec_depth);
+          } else if constexpr (std::is_same_v<T, ir::CrvModeIrExpr>) {
+            return EvalCrvModeExpr(design, state, node, locals, now, rec_depth);
           }
         },
         expr.node);
@@ -1377,7 +1412,22 @@ struct Kernel::Impl {
       const ObjectId oid = hvl_heap.AllocObject(ne.class_id, cdef.fields.size());
       if (auto* obj = hvl_heap.GetObject(oid); obj != nullptr) {
         for (size_t i = 0; i < cdef.fields.size(); ++i) {
-          obj->fields[i] = HvlValue::FromLogic(cdef.fields[i].init_val);
+          if (cdef.fields[i].is_array) {
+            const uint32_t dh = hvl_heap.AllocDynArray(cdef.fields[i].elem_width,
+                                                       cdef.fields[i].elem_signed, false);
+            if (cdef.fields[i].fixed_array_size > 0u) {
+              if (auto* da = hvl_heap.GetDynArray(dh); da != nullptr) {
+                da->elems.resize(cdef.fields[i].fixed_array_size,
+                                 HvlValue::FromLogic(Logic4::Zero(cdef.fields[i].elem_width,
+                                                                  cdef.fields[i].elem_signed)));
+              }
+            }
+            // Re-fetch obj after potential vector growth (AllocDynArray touches dyn_arrays_, not
+            // objects_)
+            obj->fields[i] = HvlValue::FromHandle(dh);
+          } else {
+            obj->fields[i] = HvlValue::FromLogic(cdef.fields[i].init_val);
+          }
         }
       }
       if (cdef.constructor_id.has_value()) {
@@ -1417,6 +1467,15 @@ struct Kernel::Impl {
         sf != nullptr && sf->kind == ir::SysFuncKind::kProcessSelf) {
       return ir::HvlKind::kProcess;
     }
+    if (const auto* of = std::get_if<ir::ObjFieldReadIrExpr>(&recv.node); of != nullptr) {
+      for (const ir::SimClassDef& cdef : design.classes) {
+        if (const auto fit = cdef.field_index.find(of->field_name); fit != cdef.field_index.end()) {
+          if (cdef.fields[fit->second].hvl_kind != ir::HvlKind::kNone) {
+            return cdef.fields[fit->second].hvl_kind;
+          }
+        }
+      }
+    }
     return ir::HvlKind::kNone;
   }
 
@@ -1436,13 +1495,16 @@ struct Kernel::Impl {
   EvalVal EvalHvlIndexRead(const ir::SimDesign& design, const StateBuffer& state,
                            const ir::HvlIndexReadIrExpr& rd, const std::vector<Logic4>& locals,
                            uint64_t now, uint32_t rec_depth) {
-    const uint32_t h =
-        rd.handle_sig.IsValid()
-            ? static_cast<uint32_t>(
-                  state.ReadEffective(rd.handle_sig).value_or(Logic4::Zero(64)).ToU64().value_or(0))
-            : (rd.local_slot.has_value() && *rd.local_slot < locals.size()
-                   ? static_cast<uint32_t>(locals[*rd.local_slot].ToU64().value_or(0))
-                   : 0u);
+    uint32_t h = 0u;
+    if (rd.handle_expr != nullptr) {
+      const EvalVal hv = EvalExpr(design, state, *rd.handle_expr, locals, now, rec_depth + 1);
+      h = static_cast<uint32_t>(hv.logic.ToU64().value_or(0));
+    } else if (rd.handle_sig.IsValid()) {
+      h = static_cast<uint32_t>(
+          state.ReadEffective(rd.handle_sig).value_or(Logic4::Zero(64)).ToU64().value_or(0));
+    } else if (rd.local_slot.has_value() && *rd.local_slot < locals.size()) {
+      h = static_cast<uint32_t>(locals[*rd.local_slot].ToU64().value_or(0));
+    }
     const EvalVal kv = EvalExpr(design, state, *rd.key_expr, locals, now, rec_depth);
 
     if (rd.kind == ir::HvlKind::kQueue) {
@@ -1801,6 +1863,244 @@ struct Kernel::Impl {
     return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
   }
 
+  EvalVal EvalRandomizeExpr(const ir::SimDesign& design, const StateBuffer& state,
+                            const ir::RandomizeIrExpr& re, const std::vector<Logic4>& locals,
+                            uint64_t now, uint32_t rec_depth) {
+    if (owner_kernel_ == nullptr || owner_kernel_->solver_ == nullptr) {
+      runtime_error = Error::Make(
+          ErrorCode::kUnsupportedConstruct,
+          "randomize() invoked without a ConstraintSolver attached (disabled in --sim-only mode "
+          "or built with SVL_ENABLE_CRAVE=OFF)",
+          re.receiver != nullptr ? re.receiver->loc : SourceLoc::Unknown());
+      stop_requested = true;
+      return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+    }
+    ConstraintSolver& solver = *owner_kernel_->solver_;
+
+    SolveRequest req;
+    if (re.inline_constraint.has_value()) {
+      req.inline_constraints.push_back(*re.inline_constraint);
+    }
+    for (const auto& [cap_name, cap_expr] : re.captured_state) {
+      const EvalVal cv = EvalExpr(design, state, *cap_expr, locals, now, rec_depth + 1);
+      req.state_values.insert_or_assign(cap_name, cv.logic);
+    }
+
+    if (re.is_std_randomize) {
+      req.class_id = ClassId::Invalid();
+      req.object_id = ObjectId::Invalid();
+      req.adhoc_fields = re.std_target_decls;
+      auto res = solver.Solve(req);
+      if (!res.has_value()) {
+        runtime_error = std::move(res).error();
+        stop_requested = true;
+        return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+      }
+      if (!res->sat) {
+        return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+      }
+      if (mut_state_for_calls_ != nullptr) {
+        std::vector<Logic4> tmp_locs = locals;
+        std::vector<Logic4>& target_locs =
+            (caller_locals_for_calls_ != nullptr) ? *caller_locals_for_calls_ : tmp_locs;
+        for (size_t i = 0; i < re.std_targets.size() && i < re.std_target_names.size(); ++i) {
+          if (const auto ait = res->assignments.find(re.std_target_names[i]);
+              ait != res->assignments.end()) {
+            CommitBlockingLvalue(design, *mut_state_for_calls_, re.std_targets[i], ait->second,
+                                 target_locs, now, current_proc_);
+          }
+        }
+      }
+      return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, 1u, true)};
+    }
+
+    // Class object `obj.randomize() [with { ... }]` (IEEE 1800-2023 §18.6)
+    const EvalVal rv = EvalExpr(design, state, *re.receiver, locals, now, rec_depth + 1);
+    const auto raw_h = static_cast<uint32_t>(rv.logic.ToU64().value_or(0));
+    const ObjectId oid(raw_h);
+    auto* obj = hvl_heap.GetObject(oid);
+    if (obj == nullptr || !obj->class_id.IsValid() ||
+        obj->class_id.Index() >= design.classes.size()) {
+      runtime_error = Error::Make(ErrorCode::kRuntime, "null object dereference in randomize()",
+                                  re.receiver->loc);
+      stop_requested = true;
+      return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+    }
+    const ClassId cid = obj->class_id;
+    const ir::SimClassDef& cdef = design.classes[cid.Index()];
+
+    // 1. Invoke `pre_randomize()` hook if defined on class or base class (IEEE §18.6.1).
+    if (const auto mit = cdef.vtable.find("pre_randomize"); mit != cdef.vtable.end()) {
+      const ObjectId saved = current_this_;
+      current_this_ = oid;
+      ir::FuncCallIrExpr hook_call;
+      hook_call.subprogram_id = mit->second;
+      (void)EvalPureOrMutatingFunc(design, state, hook_call, locals, now, rec_depth + 1);
+      current_this_ = saved;
+      obj = hvl_heap.GetObject(oid);
+      if (obj == nullptr) {
+        return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+      }
+    }
+
+    // 2. Snapshot current field values, array values, and mode maps into SolveRequest.
+    req.class_id = cid;
+    req.object_id = oid;
+    req.field_rand_mode = obj->field_rand_mode;
+    req.constraint_mode = obj->constraint_mode;
+    for (size_t i = 0; i < cdef.fields.size() && i < obj->fields.size(); ++i) {
+      const ir::ClassFieldMeta& fm = cdef.fields[i];
+      if (fm.is_array) {
+        const uint32_t dh = obj->fields[i].AsHandle();
+        std::vector<Logic4> elems;
+        if (const auto* da = hvl_heap.GetDynArray(dh); da != nullptr) {
+          elems.reserve(da->elems.size());
+          for (const HvlValue& ev : da->elems) {
+            elems.push_back(ev.bits.Resize(fm.elem_width, fm.elem_signed));
+          }
+        }
+        req.array_values.insert_or_assign(fm.name, std::move(elems));
+      } else {
+        req.state_values.insert_or_assign(fm.name,
+                                          obj->fields[i].bits.Resize(fm.width, fm.is_signed));
+      }
+    }
+
+    // 3. Call ConstraintSolver::Solve().
+    auto res = solver.Solve(req);
+    if (!res.has_value()) {
+      runtime_error = std::move(res).error();
+      stop_requested = true;
+      return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+    }
+    if (!res->sat) {
+      return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+    }
+
+    // 4. Write solved assignments back to object fields (respecting rand_mode).
+    obj = hvl_heap.GetObject(oid);
+    if (obj != nullptr) {
+      for (size_t i = 0; i < cdef.fields.size() && i < obj->fields.size(); ++i) {
+        const ir::ClassFieldMeta& fm = cdef.fields[i];
+        if (fm.rand_qual == ir::RandQualifier::kNone) {
+          continue;
+        }
+        if (const auto mit = obj->field_rand_mode.find(fm.name);
+            mit != obj->field_rand_mode.end() && !mit->second) {
+          continue;
+        }
+        if (fm.is_array) {
+          if (const auto ait = res->array_assignments.find(fm.name);
+              ait != res->array_assignments.end()) {
+            uint32_t dh = obj->fields[i].AsHandle();
+            if (dh == 0u) {
+              dh = hvl_heap.AllocDynArray(fm.elem_width, fm.elem_signed, false);
+              obj = hvl_heap.GetObject(oid);
+              if (obj == nullptr) {
+                break;
+              }
+              obj->fields[i] = HvlValue::FromHandle(dh);
+            }
+            if (auto* da = hvl_heap.GetDynArray(dh); da != nullptr) {
+              da->elems.clear();
+              da->elems.reserve(ait->second.size());
+              for (const Logic4& ev : ait->second) {
+                da->elems.push_back(
+                    HvlValue::FromLogic(ev.Resize(fm.elem_width, fm.elem_signed).ToTwoState()));
+              }
+            }
+          }
+        } else if (const auto ait = res->assignments.find(fm.name); ait != res->assignments.end()) {
+          Logic4 v = ait->second.Resize(fm.width, fm.is_signed);
+          if (!fm.four_state) {
+            v = v.ToTwoState();
+          }
+          obj->fields[i] = HvlValue::FromLogic(std::move(v));
+        }
+      }
+    }
+
+    // 5. Invoke `post_randomize()` hook if defined (IEEE §18.6.1).
+    if (const auto mit = cdef.vtable.find("post_randomize"); mit != cdef.vtable.end()) {
+      const ObjectId saved = current_this_;
+      current_this_ = oid;
+      ir::FuncCallIrExpr hook_call;
+      hook_call.subprogram_id = mit->second;
+      (void)EvalPureOrMutatingFunc(design, state, hook_call, locals, now, rec_depth + 1);
+      current_this_ = saved;
+    }
+
+    return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, 1u, true)};
+  }
+
+  EvalVal EvalCrvModeExpr(const ir::SimDesign& design, const StateBuffer& state,
+                          const ir::CrvModeIrExpr& mq, const std::vector<Logic4>& locals,
+                          uint64_t now, uint32_t rec_depth) {
+    const EvalVal ov = EvalExpr(design, state, *mq.obj_expr, locals, now, rec_depth + 1);
+    const auto raw_h = static_cast<uint32_t>(ov.logic.ToU64().value_or(0));
+    const auto* obj = hvl_heap.GetObject(ObjectId(raw_h));
+    if (obj == nullptr || !obj->class_id.IsValid() ||
+        obj->class_id.Index() >= design.classes.size()) {
+      return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+    }
+    if (mq.is_constraint_mode) {
+      if (const auto it = obj->constraint_mode.find(mq.target_name);
+          it != obj->constraint_mode.end()) {
+        return EvalVal{.is_string = false,
+                       .logic = Logic4::FromU64(32, it->second ? 1u : 0u, true)};
+      }
+      return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, 1u, true)};
+    }
+    if (const auto it = obj->field_rand_mode.find(mq.target_name);
+        it != obj->field_rand_mode.end()) {
+      return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, it->second ? 1u : 0u, true)};
+    }
+    const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
+    if (const auto fit = cdef.field_index.find(mq.target_name); fit != cdef.field_index.end()) {
+      const bool on = cdef.fields[fit->second].rand_qual != ir::RandQualifier::kNone;
+      return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, on ? 1u : 0u, true)};
+    }
+    return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+  }
+
+  void ExecCrvModeStmt(const ir::SimDesign& design, const StateBuffer& state,
+                       const ir::CrvModeIrStmt& ms, const std::vector<Logic4>& locals, uint64_t now,
+                       uint32_t rec_depth) {
+    const EvalVal ov = EvalExpr(design, state, *ms.obj_expr, locals, now, rec_depth + 1);
+    const auto raw_h = static_cast<uint32_t>(ov.logic.ToU64().value_or(0));
+    auto* obj = hvl_heap.GetObject(ObjectId(raw_h));
+    if (obj == nullptr || !obj->class_id.IsValid() ||
+        obj->class_id.Index() >= design.classes.size()) {
+      return;
+    }
+    const EvalVal vv = EvalExpr(design, state, *ms.value_expr, locals, now, rec_depth + 1);
+    const bool enable = vv.logic.IsTrue();
+    const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
+    if (ms.is_constraint_mode) {
+      if (ms.target_name.empty()) {
+        for (const ir::ConstraintClassIR& cc : design.constraint_classes) {
+          if (cc.class_id == obj->class_id) {
+            for (const ir::ConstraintBlockIR& blk : cc.constraints) {
+              obj->constraint_mode.insert_or_assign(blk.name, enable);
+            }
+          }
+        }
+      } else {
+        obj->constraint_mode.insert_or_assign(ms.target_name, enable);
+      }
+    } else {
+      if (ms.target_name.empty()) {
+        for (const ir::ClassFieldMeta& fm : cdef.fields) {
+          if (fm.rand_qual != ir::RandQualifier::kNone) {
+            obj->field_rand_mode.insert_or_assign(fm.name, enable);
+          }
+        }
+      } else {
+        obj->field_rand_mode.insert_or_assign(ms.target_name, enable);
+      }
+    }
+  }
+
   EvalVal EvalDpiCall(const ir::SimDesign& design, const StateBuffer& state,
                       const ir::SimSubprogram& sub, const std::vector<ir::IrExprPtr>& args,
                       const std::vector<std::optional<ir::IrLvalue>>& arg_lvals,
@@ -2104,6 +2404,10 @@ struct Kernel::Impl {
                 }
               }
             }
+          } else if constexpr (std::is_same_v<T, ir::RandomizeIrStmt>) {
+            (void)EvalRandomizeExpr(design, state, node.expr, locals, now, rec_depth + 1);
+          } else if constexpr (std::is_same_v<T, ir::CrvModeIrStmt>) {
+            ExecCrvModeStmt(design, state, node, locals, now, rec_depth + 1);
           }
         },
         stmt.node);
@@ -2333,12 +2637,18 @@ struct Kernel::Impl {
               CommitBlockingLvalue(design, state, part, slice, locals, now, driver);
             }
           } else if constexpr (std::is_same_v<T, ir::HvlIndexLval>) {
-            const uint32_t h = target.handle_sig.IsValid()
-                                   ? static_cast<uint32_t>(state.ReadEffective(target.handle_sig)
-                                                               .value_or(Logic4::Zero(64))
-                                                               .ToU64()
-                                                               .value_or(0))
-                                   : 0u;
+            uint32_t h = 0u;
+            if (target.handle_expr != nullptr) {
+              const EvalVal hv = EvalExpr(design, state, *target.handle_expr, locals, now, 0);
+              h = static_cast<uint32_t>(hv.logic.ToU64().value_or(0));
+            } else if (target.handle_sig.IsValid()) {
+              h = static_cast<uint32_t>(state.ReadEffective(target.handle_sig)
+                                            .value_or(Logic4::Zero(64))
+                                            .ToU64()
+                                            .value_or(0));
+            } else if (target.local_slot.has_value() && *target.local_slot < locals.size()) {
+              h = static_cast<uint32_t>(locals[*target.local_slot].ToU64().value_or(0));
+            }
             const EvalVal kv = EvalExpr(design, state, *target.key_expr, locals, now, 0);
             const HvlValue hv = rhs_str.has_value() ? HvlValue::FromString(std::string(*rhs_str))
                                                     : HvlValue::FromLogic(rhs);
@@ -3770,6 +4080,10 @@ struct Kernel::Impl {
                   procs[pid.Index()].frames.push_back(std::move(tf));
                 }
               }
+            } else if constexpr (std::is_same_v<T, ir::RandomizeIrStmt>) {
+              (void)EvalRandomizeExpr(design, state, node.expr, procs[pid.Index()].locals, now, 0);
+            } else if constexpr (std::is_same_v<T, ir::CrvModeIrStmt>) {
+              ExecCrvModeStmt(design, state, node, procs[pid.Index()].locals, now, 0);
             }
           },
           cur_stmt->node);
@@ -4200,6 +4514,12 @@ Kernel::~Kernel() = default;
 
 Result<RunResult> Kernel::Run() {
   const auto wall_start = std::chrono::steady_clock::now();
+
+  if (solver_ != nullptr) {
+    for (const ir::ConstraintClassIR& cc : design_.constraint_classes) {
+      SVL_RETURN_IF_ERROR(solver_->RegisterClass(cc));
+    }
+  }
 
   if (options_.vcd_path.has_value()) {
     SVL_RETURN_IF_ERROR(impl_->vcd.Open(*options_.vcd_path, design_));

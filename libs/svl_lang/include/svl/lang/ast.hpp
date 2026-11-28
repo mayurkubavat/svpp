@@ -182,6 +182,8 @@ enum class BinaryOp : uint8_t {
   kShr,
   kAShl,
   kAShr,
+  kImplies,  ///< `->` (IEEE 1800 §11.4.7 / §18.5.6)
+  kIff,      ///< `<->` (IEEE 1800 §11.4.7 / §18.5.6)
 };
 
 struct IntLiteralExpr {
@@ -266,7 +268,9 @@ struct TernaryExpr {
 
 struct InsideRange {
   ExprPtr low;
-  ExprPtr high;  ///< Non-null for `[low:high]` range inside `inside { ... }`.
+  ExprPtr high;                    ///< Non-null for `[low:high]` range inside `inside { ... }`.
+  bool is_tol_plus_minus = false;  ///< `[val +:- tol]`
+  bool is_tol_plus_pct = false;    ///< `[val +:% pct]`
 };
 
 struct InsideExpr {
@@ -274,9 +278,13 @@ struct InsideExpr {
   std::vector<InsideRange> ranges;
 };
 
+struct AstConstraintItem;
+
 struct CallExpr {
   ExprPtr callee;  ///< `IdentExpr` (func/system task) or `MemberExpr` (`obj.method`).
   std::vector<ExprPtr> args;
+  bool has_with_clause = false;
+  std::vector<AstConstraintItem> with_constraints;
 };
 
 struct CastExpr {
@@ -322,11 +330,18 @@ struct EventControl {
   std::vector<EventTerm> terms;
 };
 
+enum class AstRandQual : uint8_t {
+  kNone = 0,
+  kRand,
+  kRandc,
+};
+
 struct VarDecl {
   DataType type;
   std::string name;
   std::vector<RangeDim> unpacked_dims;
   ExprPtr init;
+  AstRandQual rand_qual = AstRandQual::kNone;
   bool is_static = false;
   bool is_automatic = false;
   bool is_const = false;
@@ -671,6 +686,70 @@ struct ClockingDecl {
   SourceLoc loc = SourceLoc::Unknown();
 };
 
+/// Single weighted value or range inside `x dist { v := w, [lo:hi] :/ w }`.
+struct AstDistItem {
+  ExprPtr low;
+  ExprPtr high;  ///< Null for single value.
+  ExprPtr weight;
+  bool is_per_range = false;  ///< `false` for `:=`, `true` for `:/`.
+};
+
+struct AstConstraintExpr {
+  ExprPtr expr;
+  bool is_soft = false;
+};
+
+struct AstDistConstraint {
+  ExprPtr target;
+  std::vector<AstDistItem> items;
+  bool is_soft = false;
+};
+
+struct AstSolveOrder {
+  std::vector<std::string> before;
+  std::vector<std::string> after;
+};
+
+struct AstImplicationConstraint {
+  ExprPtr cond;
+  std::vector<AstConstraintItem> body;
+};
+
+struct AstIfElseConstraint {
+  ExprPtr cond;
+  std::vector<AstConstraintItem> then_body;
+  std::vector<AstConstraintItem> else_body;
+};
+
+struct AstUniqueConstraint {
+  std::vector<ExprPtr> targets;
+};
+
+struct AstForeachConstraint {
+  std::string array_name;
+  std::string iter_var;
+  std::vector<AstConstraintItem> body;
+};
+
+using AstConstraintItemVariant =
+    std::variant<AstConstraintExpr, AstDistConstraint, AstSolveOrder, AstImplicationConstraint,
+                 AstIfElseConstraint, AstUniqueConstraint, AstForeachConstraint>;
+
+struct AstConstraintItem {
+  AstConstraintItemVariant node;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct ConstraintDecl {
+  std::string class_scope;  ///< Non-empty for out-of-block `constraint Cls::cname { ... }`.
+  std::string name;
+  bool is_static = false;
+  bool is_extern = false;
+  bool is_soft = false;
+  std::vector<AstConstraintItem> items;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
 struct ClassDecl {
   std::string name;
   std::string base_name;
@@ -679,6 +758,7 @@ struct ClassDecl {
   std::vector<ParamDecl> params;
   std::vector<VarDecl> fields;
   std::vector<SubprogramDecl> methods;
+  std::vector<ConstraintDecl> constraints;
   SourceLoc loc = SourceLoc::Unknown();
 };
 
@@ -729,7 +809,7 @@ using ModuleItemVariant =
     std::variant<ParamDecl, VarDecl, TypedefDecl, ImportDecl, SubprogramDecl, DpiImportDecl,
                  ProcessDecl, ContinuousAssignDecl, GateInstDecl, ModuleInstDecl, GenvarDecl,
                  GenerateIfDecl, GenerateForDecl, ModportDecl, ClockingDecl, ClassDecl,
-                 SvaNamedDecl, ConcurrentAssertDecl>;
+                 ConstraintDecl, SvaNamedDecl, ConcurrentAssertDecl>;
 
 struct ModuleItem {
   ModuleItemVariant node;

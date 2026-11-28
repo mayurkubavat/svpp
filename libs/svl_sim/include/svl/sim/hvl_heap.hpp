@@ -24,6 +24,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "svl/base/error.hpp"
@@ -99,6 +100,8 @@ struct AssocArraySlot {
 struct ClassObjectSlot {
   ClassId class_id = ClassId::Invalid();
   std::vector<HvlValue> fields;
+  std::unordered_map<std::string, bool> field_rand_mode;
+  std::unordered_map<std::string, bool> constraint_mode;
 };
 
 /// Value-semantic arena holding all dynamic HVL runtime state (copyable for `KernelSnapshot`).

@@ -616,6 +616,14 @@ class Parser {
       items.push_back(ModuleItem{.node = std::move(cls), .loc = loc});
       return OkStatus();
     }
+    if (t.Is(TokenKind::kKwConstraint) ||
+        (t.Is(TokenKind::kKwStatic) && Peek(1).Is(TokenKind::kKwConstraint))) {
+      const bool is_static = Match(TokenKind::kKwStatic);
+      SVL_ASSIGN_OR_RETURN(ConstraintDecl cdecl, ParseConstraintDecl(is_static, false));
+      const SourceLoc loc = cdecl.loc;
+      items.push_back(ModuleItem{.node = std::move(cdecl), .loc = loc});
+      return OkStatus();
+    }
     if (t.Is(TokenKind::kKwModport)) {
       return ParseModportDecl(items);
     }
@@ -1174,6 +1182,7 @@ class Parser {
       bool is_local = false;
       bool is_protected = false;
       bool is_const = false;
+      AstRandQual rand_qual = AstRandQual::kNone;
       while (true) {
         SVL_RETURN_IF_ERROR(CheckUnsupportedGuard());
         if (Match(TokenKind::kKwVirtual)) {
@@ -1196,11 +1205,18 @@ class Parser {
           is_const = true;
         } else if (Match(TokenKind::kKwPure)) {
           is_extern = true;
+        } else if (features_.enable_crv && Match(TokenKind::kKwRand)) {
+          rand_qual = AstRandQual::kRand;
+        } else if (features_.enable_crv && Match(TokenKind::kKwRandc)) {
+          rand_qual = AstRandQual::kRandc;
         } else {
           break;
         }
       }
-      if (Check(TokenKind::kKwFunction) || Check(TokenKind::kKwTask)) {
+      if (Check(TokenKind::kKwConstraint)) {
+        SVL_ASSIGN_OR_RETURN(ConstraintDecl cdecl, ParseConstraintDecl(is_static, is_extern));
+        cls.constraints.push_back(std::move(cdecl));
+      } else if (Check(TokenKind::kKwFunction) || Check(TokenKind::kKwTask)) {
         SVL_ASSIGN_OR_RETURN(SubprogramDecl method,
                              ParseSubprogramDecl(is_virtual, is_static, is_extern));
         cls.methods.push_back(std::move(method));
@@ -1208,6 +1224,7 @@ class Parser {
         std::vector<VarDecl> decls;
         SVL_RETURN_IF_ERROR(ParseLocalVarDeclList(decls));
         for (VarDecl& d : decls) {
+          d.rand_qual = rand_qual;
           d.is_static = d.is_static || is_static;
           d.is_local = is_local;
           d.is_protected = is_protected;
@@ -1219,6 +1236,214 @@ class Parser {
     SVL_RETURN_IF_ERROR(Expect(TokenKind::kKwEndclass, "'endclass'"));
     ConsumeOptionalEndLabel();
     return cls;
+  }
+
+  // ===========================================================================
+  // IEEE 1800-2023 §18 Constraint Declarations & Items
+  // ===========================================================================
+
+  Result<ConstraintDecl> ParseConstraintDecl(bool is_static, bool is_extern) {
+    const SourceLoc loc = Peek().loc;
+    SVL_RETURN_IF_ERROR(CheckUnsupportedGuard());
+    SVL_RETURN_IF_ERROR(Expect(TokenKind::kKwConstraint, "'constraint'"));
+    ConstraintDecl cdecl;
+    cdecl.loc = loc;
+    cdecl.is_static = is_static;
+    cdecl.is_extern = is_extern;
+    SVL_ASSIGN_OR_RETURN(std::string first_name, ExpectIdent("constraint name"));
+    if (Match(TokenKind::kDoubleColon)) {
+      cdecl.class_scope = std::move(first_name);
+      SVL_ASSIGN_OR_RETURN(cdecl.name, ExpectIdent("constraint name after '::'"));
+    } else {
+      cdecl.name = std::move(first_name);
+    }
+    if (Match(TokenKind::kSemicolon)) {
+      cdecl.is_extern = true;
+      return cdecl;
+    }
+    SVL_RETURN_IF_ERROR(ParseConstraintBlockItems(cdecl.items));
+    return cdecl;
+  }
+
+  Status ParseConstraintBlockItems(std::vector<AstConstraintItem>& out) {
+    SVL_RETURN_IF_ERROR(Expect(TokenKind::kLBrace, "'{' in constraint block"));
+    while (!AtEof() && !Check(TokenKind::kRBrace)) {
+      if (Match(TokenKind::kSemicolon)) {
+        continue;
+      }
+      SVL_ASSIGN_OR_RETURN(AstConstraintItem item, ParseConstraintItem());
+      out.push_back(std::move(item));
+    }
+    SVL_RETURN_IF_ERROR(Expect(TokenKind::kRBrace, "'}' in constraint block"));
+    return OkStatus();
+  }
+
+  Result<AstConstraintItem> ParseConstraintItem() {
+    const SourceLoc loc = Peek().loc;
+
+    // 1. `solve a, b before c, d;` (IEEE 1800 §18.5.10)
+    if (Check(TokenKind::kIdent) && Peek().text == "solve") {
+      Advance();
+      AstSolveOrder so;
+      do {
+        SVL_ASSIGN_OR_RETURN(std::string b, ExpectIdent("variable name in 'solve ... before'"));
+        so.before.push_back(std::move(b));
+      } while (Match(TokenKind::kComma));
+      if (!Check(TokenKind::kIdent) || Peek().text != "before") {
+        return std::unexpected(Error::Make(
+            ErrorCode::kCompile, "expected 'before' in 'solve ... before' constraint", Peek().loc));
+      }
+      Advance();  // 'before'
+      do {
+        SVL_ASSIGN_OR_RETURN(std::string a, ExpectIdent("variable name after 'before'"));
+        so.after.push_back(std::move(a));
+      } while (Match(TokenKind::kComma));
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+      return AstConstraintItem{.node = std::move(so), .loc = loc};
+    }
+
+    // 2. `unique { a, b, c };` (IEEE 1800 §18.5.5)
+    if (Match(TokenKind::kKwUnique)) {
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kLBrace, "'{' after 'unique'"));
+      AstUniqueConstraint uq;
+      if (!Check(TokenKind::kRBrace)) {
+        do {
+          SVL_ASSIGN_OR_RETURN(ExprPtr t, ParseExpr());
+          uq.targets.push_back(std::move(t));
+        } while (Match(TokenKind::kComma));
+      }
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kRBrace, "'}'"));
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+      return AstConstraintItem{.node = std::move(uq), .loc = loc};
+    }
+
+    // 3. `foreach (arr[i]) { ... }` or `foreach (arr[i]) item;` (IEEE 1800 §18.5.8)
+    if (Match(TokenKind::kKwForeach)) {
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'(' after 'foreach'"));
+      SVL_ASSIGN_OR_RETURN(std::string arr_name, ExpectIdent("array name in 'foreach'"));
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kLBracket, "'[' in 'foreach'"));
+      SVL_ASSIGN_OR_RETURN(std::string iter_var, ExpectIdent("iterator name in 'foreach'"));
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']' in 'foreach'"));
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')' after 'foreach'"));
+      AstForeachConstraint fe;
+      fe.array_name = std::move(arr_name);
+      fe.iter_var = std::move(iter_var);
+      if (Check(TokenKind::kLBrace)) {
+        SVL_RETURN_IF_ERROR(ParseConstraintBlockItems(fe.body));
+      } else {
+        SVL_ASSIGN_OR_RETURN(AstConstraintItem single, ParseConstraintItem());
+        fe.body.push_back(std::move(single));
+      }
+      return AstConstraintItem{.node = std::move(fe), .loc = loc};
+    }
+
+    // 4. `if (cond) { ... } [else { ... }]` (IEEE 1800 §18.5.6)
+    if (Match(TokenKind::kKwIf)) {
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'(' after 'if'"));
+      SVL_ASSIGN_OR_RETURN(ExprPtr cond, ParseExpr());
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+      AstIfElseConstraint ie;
+      ie.cond = std::move(cond);
+      if (Check(TokenKind::kLBrace)) {
+        SVL_RETURN_IF_ERROR(ParseConstraintBlockItems(ie.then_body));
+      } else {
+        SVL_ASSIGN_OR_RETURN(AstConstraintItem single, ParseConstraintItem());
+        ie.then_body.push_back(std::move(single));
+      }
+      if (Match(TokenKind::kKwElse)) {
+        if (Check(TokenKind::kLBrace)) {
+          SVL_RETURN_IF_ERROR(ParseConstraintBlockItems(ie.else_body));
+        } else {
+          SVL_ASSIGN_OR_RETURN(AstConstraintItem single, ParseConstraintItem());
+          ie.else_body.push_back(std::move(single));
+        }
+      }
+      return AstConstraintItem{.node = std::move(ie), .loc = loc};
+    }
+
+    // 5. Optional `soft` prefix (IEEE 1800 §18.5.14)
+    bool is_soft = false;
+    if (Check(TokenKind::kIdent) && Peek().text == "soft" && !Peek(1).Is(TokenKind::kSemicolon) &&
+        !Peek(1).Is(TokenKind::kAssign)) {
+      Advance();
+      is_soft = true;
+    }
+
+    // Parse left-hand expression without consuming `->` so `cond -> { ... }` works cleanly.
+    SVL_ASSIGN_OR_RETURN(ExprPtr lhs, ParseExprPrec(1));
+
+    // 6. Implication `cond -> { ... }` or `cond -> item;`
+    if (Match(TokenKind::kArrow)) {
+      AstImplicationConstraint imp;
+      imp.cond = std::move(lhs);
+      if (Check(TokenKind::kLBrace)) {
+        SVL_RETURN_IF_ERROR(ParseConstraintBlockItems(imp.body));
+      } else {
+        SVL_ASSIGN_OR_RETURN(AstConstraintItem single, ParseConstraintItem());
+        imp.body.push_back(std::move(single));
+      }
+      return AstConstraintItem{.node = std::move(imp), .loc = loc};
+    }
+
+    // 7. Biconditional `a <-> b;`
+    if (Match(TokenKind::kEquiv)) {
+      SVL_ASSIGN_OR_RETURN(ExprPtr rhs, ParseExpr());
+      lhs = std::make_unique<Expr>(Expr{
+          .node = BinaryExpr{.op = BinaryOp::kIff, .lhs = std::move(lhs), .rhs = std::move(rhs)},
+          .loc = loc,
+      });
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+      return AstConstraintItem{
+          .node = AstConstraintExpr{.expr = std::move(lhs), .is_soft = is_soft},
+          .loc = loc,
+      };
+    }
+
+    // 8. Weighted distribution `x dist { v := w, [lo:hi] :/ w };` (IEEE 1800 §18.5.4)
+    if (Check(TokenKind::kIdent) && Peek().text == "dist") {
+      Advance();  // 'dist'
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kLBrace, "'{' after 'dist'"));
+      AstDistConstraint dc;
+      dc.target = std::move(lhs);
+      dc.is_soft = is_soft;
+      while (!AtEof() && !Check(TokenKind::kRBrace)) {
+        AstDistItem item;
+        if (Match(TokenKind::kLBracket)) {
+          SVL_ASSIGN_OR_RETURN(item.low, ParseExpr());
+          SVL_RETURN_IF_ERROR(Expect(TokenKind::kColon, "':' in dist range"));
+          SVL_ASSIGN_OR_RETURN(item.high, ParseExpr());
+          SVL_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']' in dist range"));
+        } else {
+          SVL_ASSIGN_OR_RETURN(item.low, ParseExpr());
+        }
+        if (Match(TokenKind::kColonEq)) {
+          item.is_per_range = false;
+          SVL_ASSIGN_OR_RETURN(item.weight, ParseExpr());
+        } else if (Match(TokenKind::kColonSlash)) {
+          item.is_per_range = true;
+          SVL_ASSIGN_OR_RETURN(item.weight, ParseExpr());
+        } else {
+          // Default weight `:= 1` per IEEE 1800 §18.5.4.
+          item.is_per_range = false;
+          item.weight =
+              std::make_unique<Expr>(Expr{.node = IntLiteralExpr{.raw = "1"}, .loc = Peek().loc});
+        }
+        dc.items.push_back(std::move(item));
+        if (!Match(TokenKind::kComma)) {
+          break;
+        }
+      }
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kRBrace, "'}' after 'dist' items"));
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+      return AstConstraintItem{.node = std::move(dc), .loc = loc};
+    }
+
+    // 9. Standard constraint expression `expr;`
+    SVL_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';' in constraint block"));
+    return AstConstraintItem{
+        .node = AstConstraintExpr{.expr = std::move(lhs), .is_soft = is_soft},
+        .loc = loc,
+    };
   }
 
   Status ParseModportDecl(std::vector<ModuleItem>& items) {
@@ -2348,12 +2573,25 @@ class Parser {
   // Expressions — IEEE 1800-2023 Table 11-2 Pratt Precedence Climbing
   // ===========================================================================
 
-  Result<ExprPtr> ParseExpr() { return ParseExprPrec(1); }
+  Result<ExprPtr> ParseExpr() { return ParseExprPrec(0); }
 
   Result<ExprPtr> ParseExprPrec(int min_prec) {
     SVL_ASSIGN_OR_RETURN(ExprPtr lhs, ParseUnary());
 
     while (!AtEof()) {
+      // Logical implication `a -> b` and equivalence `a <-> b` (precedence 0, right-associative).
+      if (min_prec <= 0 && ((Check(TokenKind::kArrow) && !Peek(1).Is(TokenKind::kLBrace)) ||
+                            Check(TokenKind::kEquiv))) {
+        const Token op_tok = Advance();
+        const BinaryOp bop = op_tok.Is(TokenKind::kArrow) ? BinaryOp::kImplies : BinaryOp::kIff;
+        SVL_ASSIGN_OR_RETURN(ExprPtr rhs, ParseExprPrec(0));
+        lhs = std::make_unique<Expr>(Expr{
+            .node = BinaryExpr{.op = bop, .lhs = std::move(lhs), .rhs = std::move(rhs)},
+            .loc = op_tok.loc,
+        });
+        continue;
+      }
+
       // Ternary `cond ? then : else` (precedence 1, right-associative).
       if (min_prec <= 1 && Match(TokenKind::kQuestion)) {
         const SourceLoc loc = tokens_[pos_ - 1].loc;
@@ -2369,7 +2607,7 @@ class Parser {
         continue;
       }
 
-      // `expr inside { a, [lo:hi], b }` (precedence 8).
+      // `expr inside { a, [lo:hi], [v +:- tol], [v +:% pct], b }` (precedence 8).
       if (min_prec <= 8 && Match(TokenKind::kKwInside)) {
         const SourceLoc loc = tokens_[pos_ - 1].loc;
         SVL_RETURN_IF_ERROR(Expect(TokenKind::kLBrace, "'{' after 'inside'"));
@@ -2378,10 +2616,21 @@ class Parser {
         while (!AtEof() && !Check(TokenKind::kRBrace)) {
           if (Match(TokenKind::kLBracket)) {
             SVL_ASSIGN_OR_RETURN(ExprPtr lo, ParseExpr());
-            SVL_RETURN_IF_ERROR(Expect(TokenKind::kColon, "':'"));
+            bool tol_pm = false;
+            bool tol_pct = false;
+            if (Match(TokenKind::kPlusColonMinus)) {
+              tol_pm = true;
+            } else if (Match(TokenKind::kPlusColonPct)) {
+              tol_pct = true;
+            } else {
+              SVL_RETURN_IF_ERROR(Expect(TokenKind::kColon, "':'"));
+            }
             SVL_ASSIGN_OR_RETURN(ExprPtr hi, ParseExpr());
             SVL_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
-            ie.ranges.push_back(InsideRange{.low = std::move(lo), .high = std::move(hi)});
+            ie.ranges.push_back(InsideRange{.low = std::move(lo),
+                                            .high = std::move(hi),
+                                            .is_tol_plus_minus = tol_pm,
+                                            .is_tol_plus_pct = tol_pct});
           } else {
             SVL_ASSIGN_OR_RETURN(ExprPtr v, ParseExpr());
             ie.ranges.push_back(InsideRange{.low = std::move(v), .high = nullptr});
@@ -2466,7 +2715,7 @@ class Parser {
 
     while (!AtEof()) {
       const SourceLoc loc = Peek().loc;
-      // Member access `.field` (including `super.new(...)`)
+      // Member access `.field` (including `super.new(...)` and `obj.randomize with { ... }`)
       if (Match(TokenKind::kDot)) {
         std::string mem;
         if (Match(TokenKind::kKwNew)) {
@@ -2476,6 +2725,25 @@ class Parser {
         }
         expr = std::make_unique<Expr>(Expr{
             .node = MemberExpr{.base = std::move(expr), .member = std::move(mem)}, .loc = loc});
+        if (const auto* m = std::get_if<MemberExpr>(&expr->node);
+            m != nullptr && m->member == "randomize" && Check(TokenKind::kKwWith)) {
+          if (!features_.enable_crv) {
+            return std::unexpected(Error::Make(
+                ErrorCode::kUnsupportedConstruct,
+                "'randomize with' requires CRV support (disabled in --sim-only mode or built with "
+                "SVL_ENABLE_CRAVE=OFF)",
+                loc));
+          }
+          Advance();  // 'with'
+          if (Check(TokenKind::kLParen)) {
+            SVL_RETURN_IF_ERROR(SkipBalancedParens());
+          }
+          CallExpr call;
+          call.callee = std::move(expr);
+          call.has_with_clause = true;
+          SVL_RETURN_IF_ERROR(ParseConstraintBlockItems(call.with_constraints));
+          expr = std::make_unique<Expr>(Expr{.node = std::move(call), .loc = loc});
+        }
         continue;
       }
       // Index / slice `[i]`, `[hi:lo]`, `[base+:w]`, `[base-:w]`
@@ -2511,7 +2779,7 @@ class Parser {
         }
         continue;
       }
-      // Function / method / system call `(args...)`
+      // Function / method / system call `(args...)` (+ optional `with { ... }` on `randomize()`)
       if (Match(TokenKind::kLParen)) {
         CallExpr call;
         call.callee = std::move(expr);
@@ -2522,6 +2790,29 @@ class Parser {
           } while (Match(TokenKind::kComma));
         }
         SVL_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+        const bool is_randomize_call = [&]() {
+          if (const auto* mem = std::get_if<MemberExpr>(&call.callee->node); mem != nullptr) {
+            return mem->member == "randomize";
+          }
+          if (const auto* id = std::get_if<IdentExpr>(&call.callee->node); id != nullptr) {
+            return id->name == "randomize";
+          }
+          return false;
+        }();
+        if (is_randomize_call && !features_.enable_crv) {
+          return std::unexpected(Error::Make(
+              ErrorCode::kUnsupportedConstruct,
+              "'randomize()' requires CRV support (disabled in --sim-only mode or built with "
+              "SVL_ENABLE_CRAVE=OFF)",
+              loc));
+        }
+        if (is_randomize_call && Match(TokenKind::kKwWith)) {
+          if (Check(TokenKind::kLParen)) {
+            SVL_RETURN_IF_ERROR(SkipBalancedParens());
+          }
+          call.has_with_clause = true;
+          SVL_RETURN_IF_ERROR(ParseConstraintBlockItems(call.with_constraints));
+        }
         expr = std::make_unique<Expr>(Expr{.node = std::move(call), .loc = loc});
         continue;
       }

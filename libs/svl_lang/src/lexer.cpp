@@ -492,10 +492,20 @@ class Scanner {
       return emit(3, TokenKind::kPipeArrow);
     if (rem.starts_with("|=>"))
       return emit(3, TokenKind::kPipeEqArrow);
+    if (rem.starts_with("+:-"))
+      return emit(3, TokenKind::kPlusColonMinus);
+    if (rem.starts_with("+:%"))
+      return emit(3, TokenKind::kPlusColonPct);
 
     // 2-char operators
     if (rem.starts_with("::"))
       return emit(2, TokenKind::kDoubleColon);
+    if (rem.starts_with(":="))
+      return emit(2, TokenKind::kColonEq);
+    if (rem.starts_with(":/"))
+      return emit(2, TokenKind::kColonSlash);
+    if (rem.starts_with("=>"))
+      return emit(2, TokenKind::kEqArrow);
     if (rem.starts_with(".*"))
       return emit(2, TokenKind::kDotStar);
     if (rem.starts_with("##"))

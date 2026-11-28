@@ -54,6 +54,8 @@ class Elaborator {
         SVL_RETURN_IF_ERROR(ApplyImport(*imp, unit_scope_));
       } else if (const auto* cls = std::get_if<ClassDecl>(&item.node); cls != nullptr) {
         design.unit_classes.emplace(cls->name, cls);
+      } else if (const auto* cdecl = std::get_if<ConstraintDecl>(&item.node); cdecl != nullptr) {
+        design.unit_constraints.push_back(cdecl);
       } else if (const auto* sub = std::get_if<SubprogramDecl>(&item.node); sub != nullptr) {
         design.unit_subprograms.emplace(sub->name, sub);
       } else if (const auto* dpi = std::get_if<DpiImportDecl>(&item.node); dpi != nullptr) {
@@ -346,6 +348,9 @@ class Elaborator {
               return OkStatus();
             } else if constexpr (std::is_same_v<T, ClassDecl>) {
               out.classes.push_back(&node);
+              return OkStatus();
+            } else if constexpr (std::is_same_v<T, ConstraintDecl>) {
+              out.out_of_block_constraints.push_back(&node);
               return OkStatus();
             } else if constexpr (std::is_same_v<T, SvaNamedDecl>) {
               out.sva_decls.push_back(&node);
@@ -889,6 +894,12 @@ class Elaborator {
                 r = static_cast<int64_t>((ua >> sh) | fill);
                 break;
               }
+              case BinaryOp::kImplies:
+                r = (a == 0 || b != 0) ? 1 : 0;
+                break;
+              case BinaryOp::kIff:
+                r = ((a != 0) == (b != 0)) ? 1 : 0;
+                break;
             }
             return ConstValue{Logic4::FromI64(32, r, true)};
           } else if constexpr (std::is_same_v<T, TernaryExpr>) {

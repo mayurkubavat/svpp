@@ -222,6 +222,8 @@ enum class IrBinaryOp : uint8_t {
   kShr,
   kAShl,
   kAShr,
+  kImplies,
+  kIff,
 };
 
 struct ConstExpr {
@@ -301,6 +303,9 @@ enum class SysFuncKind : uint8_t {
   kUnsigned,
   kClog2,
   kBits,
+  kOneHot,
+  kOneHot0,
+  kCountOnes,
   kSformatf,
   kCast,
   kPast,
@@ -345,6 +350,7 @@ struct HvlMethodCallIrExpr {
 struct HvlIndexReadIrExpr {
   SignalId handle_sig = SignalId::Invalid();
   std::optional<uint32_t> local_slot;
+  IrExprPtr handle_expr;  ///< Optional dynamic base expression (e.g. `obj.arr[i]`).
   HvlKind kind = HvlKind::kQueue;
   IrExprPtr key_expr;
 };
@@ -364,12 +370,30 @@ struct ScopeHandleIrExpr {
   ScopeId interface_scope = ScopeId::Invalid();
 };
 
+/// `obj.randomize() [with { ... }]` or `std::randomize(vars...) [with { ... }]` (IEEE 1800 §18).
+struct RandomizeIrExpr {
+  bool is_std_randomize = false;
+  IrExprPtr receiver;
+  std::vector<struct IrLvalue> std_targets;
+  std::vector<std::string> std_target_names;
+  std::vector<RandFieldDecl> std_target_decls;
+  std::optional<ConstraintBlockIR> inline_constraint;
+  std::vector<std::pair<std::string, IrExprPtr>> captured_state;
+};
+
+/// Query form of `obj.field.rand_mode()` / `obj.cname.constraint_mode()` (returns 0/1).
+struct CrvModeIrExpr {
+  bool is_constraint_mode = false;
+  IrExprPtr obj_expr;
+  std::string target_name;
+};
+
 using IrExprVariant =
     std::variant<ConstExpr, StringConstExpr, SignalReadExpr, ArrayReadExpr, LocalReadExpr,
                  UnaryIrExpr, BinaryIrExpr, TernaryIrExpr, ConcatIrExpr, ReplicateIrExpr,
                  SliceIrExpr, CastIrExpr, SysFuncIrExpr, FuncCallIrExpr, HvlNewIrExpr,
                  HvlMethodCallIrExpr, HvlIndexReadIrExpr, ObjFieldReadIrExpr, ThisIrExpr,
-                 NullIrExpr, DollarIrExpr, ScopeHandleIrExpr>;
+                 NullIrExpr, DollarIrExpr, ScopeHandleIrExpr, RandomizeIrExpr, CrvModeIrExpr>;
 
 struct IrExpr {
   IrExprVariant node;
@@ -416,6 +440,7 @@ struct ConcatLval {
 struct HvlIndexLval {
   SignalId handle_sig = SignalId::Invalid();
   std::optional<uint32_t> local_slot;
+  IrExprPtr handle_expr;  ///< Optional dynamic base expression (e.g. `obj.arr[i]`).
   HvlKind kind = HvlKind::kQueue;
   IrExprPtr key_expr;
 };
@@ -646,13 +671,27 @@ struct CycleDelayIrStmt {
   IrStmtPtr body;
 };
 
+/// Statement form of `obj.randomize() [with { ... }]` / `std::randomize(...) [with { ... }]`.
+struct RandomizeIrStmt {
+  RandomizeIrExpr expr;
+};
+
+/// Setter form of `obj[.field].rand_mode(v)` / `obj[.cname].constraint_mode(v)`.
+struct CrvModeIrStmt {
+  bool is_constraint_mode = false;
+  IrExprPtr obj_expr;
+  std::string target_name;  ///< Empty = whole object; non-empty = specific field/constraint.
+  IrExprPtr value_expr;
+};
+
 using IrStmtVariant =
     std::variant<NopStmt, BlockIrStmt, AssignIrStmt, ForceReleaseIrStmt, IfIrStmt, CaseIrStmt,
                  ForIrStmt, WhileIrStmt, RepeatIrStmt, ForeverIrStmt, DelayIrStmt, EventWaitIrStmt,
                  WaitCondIrStmt, TaskCallIrStmt, ReturnIrStmt, BreakIrStmt, ContinueIrStmt,
                  DisplayIrStmt, ReadMemIrStmt, FinishIrStmt, AssertIrStmt, ForkIrStmt,
                  WaitForkIrStmt, DisableForkIrStmt, DisableBlockIrStmt, CastIrStmt, FileIoIrStmt,
-                 TriggerEventIrStmt, WaitEventHandleIrStmt, HvlMethodCallIrStmt, CycleDelayIrStmt>;
+                 TriggerEventIrStmt, WaitEventHandleIrStmt, HvlMethodCallIrStmt, CycleDelayIrStmt,
+                 RandomizeIrStmt, CrvModeIrStmt>;
 
 struct IrStmt {
   IrStmtVariant node;
@@ -710,6 +749,12 @@ struct ClassFieldMeta {
   bool four_state = false;
   HvlKind hvl_kind = HvlKind::kNone;
   ClassId class_id = ClassId::Invalid();
+  RandQualifier rand_qual = RandQualifier::kNone;
+  bool is_array = false;
+  bool is_dynamic_array = false;
+  uint32_t fixed_array_size = 0;
+  uint32_t elem_width = 32;
+  bool elem_signed = true;
   Logic4 init_val = Logic4::Zero(32, true);
 };
 
@@ -860,6 +905,7 @@ struct SimDesign {
   std::vector<SimNet> nets;
   std::vector<SimEnumDef> enums;
   std::vector<SimClassDef> classes;
+  std::vector<ConstraintClassIR> constraint_classes;
   std::vector<SimClockingBlock> clockings;
   std::vector<SimSubprogram> subprograms;
   std::vector<SimDpiExport> dpi_exports;

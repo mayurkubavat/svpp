@@ -59,58 +59,63 @@ enum class TokenKind : uint8_t {
   kTick,         ///< '
 
   // Operators
-  kAssign,       ///< =
-  kPlus,         ///< +
-  kMinus,        ///< -
-  kStar,         ///< *
-  kPower,        ///< **
-  kSlash,        ///< /
-  kPercent,      ///< %
-  kAmp,          ///< &
-  kPipe,         ///< |
-  kCaret,        ///< ^
-  kTilde,        ///< ~
-  kBang,         ///< !
-  kTildeAmp,     ///< ~&
-  kTildePipe,    ///< ~|
-  kTildeCaret,   ///< ~^ or ^~
-  kAmpAmp,       ///< &&
-  kPipePipe,     ///< ||
-  kPipeArrow,    ///< |-> (SVA overlapping implication)
-  kPipeEqArrow,  ///< |=> (SVA non-overlapping implication)
-  kEqEq,         ///< ==
-  kBangEq,       ///< !=
-  kEqEqEq,       ///< ===
-  kBangEqEq,     ///< !==
-  kEqEqQ,        ///< ==?
-  kBangEqQ,      ///< !=?
-  kLt,           ///< <
-  kLe,           ///< <=
-  kGt,           ///< >
-  kGe,           ///< >=
-  kShl,          ///< <<
-  kShr,          ///< >>
-  kAShl,         ///< <<<
-  kAShr,         ///< >>>
-  kPlusPlus,     ///< ++
-  kMinusMinus,   ///< --
-  kPlusEq,       ///< +=
-  kMinusEq,      ///< -=
-  kStarEq,       ///< *=
-  kSlashEq,      ///< /=
-  kPercentEq,    ///< %=
-  kAmpEq,        ///< &=
-  kPipeEq,       ///< |=
-  kCaretEq,      ///< ^=
-  kShlEq,        ///< <<=
-  kShrEq,        ///< >>=
-  kAShlEq,       ///< <<<=
-  kAShrEq,       ///< >>>=
-  kPlusColon,    ///< +:
-  kMinusColon,   ///< -:
-  kArrow,        ///< ->
-  kDoubleArrow,  ///< ->>
-  kEquiv,        ///< <->
+  kAssign,          ///< =
+  kPlus,            ///< +
+  kMinus,           ///< -
+  kStar,            ///< *
+  kPower,           ///< **
+  kSlash,           ///< /
+  kPercent,         ///< %
+  kAmp,             ///< &
+  kPipe,            ///< |
+  kCaret,           ///< ^
+  kTilde,           ///< ~
+  kBang,            ///< !
+  kTildeAmp,        ///< ~&
+  kTildePipe,       ///< ~|
+  kTildeCaret,      ///< ~^ or ^~
+  kAmpAmp,          ///< &&
+  kPipePipe,        ///< ||
+  kPipeArrow,       ///< |-> (SVA overlapping implication)
+  kPipeEqArrow,     ///< |=> (SVA non-overlapping implication)
+  kEqEq,            ///< ==
+  kBangEq,          ///< !=
+  kEqEqEq,          ///< ===
+  kBangEqEq,        ///< !==
+  kEqEqQ,           ///< ==?
+  kBangEqQ,         ///< !=?
+  kLt,              ///< <
+  kLe,              ///< <=
+  kGt,              ///< >
+  kGe,              ///< >=
+  kShl,             ///< <<
+  kShr,             ///< >>
+  kAShl,            ///< <<<
+  kAShr,            ///< >>>
+  kPlusPlus,        ///< ++
+  kMinusMinus,      ///< --
+  kPlusEq,          ///< +=
+  kMinusEq,         ///< -=
+  kStarEq,          ///< *=
+  kSlashEq,         ///< /=
+  kPercentEq,       ///< %=
+  kAmpEq,           ///< &=
+  kPipeEq,          ///< |=
+  kCaretEq,         ///< ^=
+  kShlEq,           ///< <<=
+  kShrEq,           ///< >>=
+  kAShlEq,          ///< <<<=
+  kAShrEq,          ///< >>>=
+  kPlusColon,       ///< +:
+  kMinusColon,      ///< -:
+  kPlusColonMinus,  ///< +:-
+  kPlusColonPct,    ///< +:%
+  kColonEq,         ///< :=
+  kColonSlash,      ///< :/
+  kEqArrow,         ///< =>
+  kArrow,           ///< ->
+  kDoubleArrow,     ///< ->>
+  kEquiv,           ///< <->
 
   // Keywords — Design structure
   kKwModule,

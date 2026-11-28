@@ -107,6 +107,65 @@ TEST(ParserTest, RejectsRandConstraintAndCovergroupAsUnsupported) {
   }
 }
 
+TEST(ParserTest, ParsesCrvConstructsWhenEnabled) {
+  SourceManager sm;
+  const FeatureFlags crv_on{.enable_crv = true, .enable_coverage = false};
+  const auto cu = ParseSourceString(sm, "crv.sv", R"(
+class packet;
+  rand bit [7:0] addr;
+  randc bit [3:0] id;
+  rand bit [7:0] payload[4];
+  bit [7:0] limit;
+
+  constraint c_addr {
+    addr inside {[8'h10:8'h7F], 8'hFF};
+    soft addr == 8'h20;
+    addr dist { 8'h10 := 3, [8'h20:8'h2F] :/ 5 };
+    solve id before addr;
+    (id == 4'h0) -> { addr == 8'h10; }
+    (id == 4'h1) <-> (addr == 8'hFF);
+    if (limit > 0) {
+      addr < limit;
+    } else {
+      addr >= 8'h10;
+    }
+    unique { payload[0], payload[1], payload[2], payload[3] };
+    foreach (payload[i]) {
+      payload[i] < 8'hF0;
+    }
+  }
+endclass
+
+module top;
+  initial begin
+    packet p = new();
+    int a, b;
+    p.addr.rand_mode(0);
+    p.c_addr.constraint_mode(1);
+    void'(p.randomize() with { addr > 8'h10; });
+    void'(std::randomize(a, b) with { a < b; b < 100; });
+  end
+endmodule
+)",
+                                    {}, crv_on);
+  ASSERT_TRUE(cu.has_value()) << cu.error().Format();
+  ASSERT_EQ(cu->unit_items.size(), 1u);
+  const auto* cls = std::get_if<ClassDecl>(&cu->unit_items[0].node);
+  ASSERT_NE(cls, nullptr);
+  EXPECT_EQ(cls->name, "packet");
+  ASSERT_EQ(cls->fields.size(), 4u);
+  EXPECT_EQ(cls->fields[0].rand_qual, AstRandQual::kRand);
+  EXPECT_EQ(cls->fields[1].rand_qual, AstRandQual::kRandc);
+  EXPECT_EQ(cls->fields[2].rand_qual, AstRandQual::kRand);
+  EXPECT_EQ(cls->fields[3].rand_qual, AstRandQual::kNone);
+  ASSERT_EQ(cls->constraints.size(), 1u);
+  EXPECT_EQ(cls->constraints[0].name, "c_addr");
+  EXPECT_EQ(cls->constraints[0].items.size(), 9u);
+
+  const auto elab = Elaborate(*cu);
+  ASSERT_TRUE(elab.has_value()) << elab.error().Format();
+}
+
 TEST(ParserTest, ParsesSimOnlyHvlAndDpiConstructs) {
   SourceManager sm;
   const auto cu = ParseSourceString(sm, "hvl.sv", R"(
