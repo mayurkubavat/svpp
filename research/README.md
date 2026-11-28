@@ -21,6 +21,7 @@ Obsidian-compatible Map of Content (MOC) for `svl` engineering decisions, IEEE 1
 - [[2026-11-27-svl-studio-tauri-workbench]] — `InFormal.app`-style Tauri 2 + React 18 + Dockview 8 + CodeMirror 6 + ELK.js + SEP-1865 MCP App `apps/svl-studio` workbench upgrade devlog, live `svl://ui-state` event sync from the `127.0.0.1:7474` AI driver, and macOS `.app` installer.
 - [[2026-11-27-dpi-c-and-vpi-cocotb]] — IEEE 1800-2023 §35 DPI-C (`crates/svl-dpi` with `svdpi.h`, 4-state `svLogicVecVal`, `context`/`svGetScope`, C→SV `export "DPI-C"` trampolines) and §36–§38 VPI + `cocotb 2.1.0` Python runner (`crates/svl-vpi`).
 - [[2026-11-27-mcp-live-studio-bridge]] — Pure-`std` zero-`std::net` atomic mailbox `FileMailboxUiBridge` connecting `svl mcp` (`ui_snapshot` HITL wait + `ui_wait_decision`) directly to live `SVL.app`, plus interactive Sim Transport Bar and `WhatIfDrawer`.
+- [[2026-11-27-cpp23-c0-base-and-scaffold]] — C++23 Migration Milestone `C0` (completed): zero-Rust CMake 3.28+ presets (`dev`, `asan-ubsan`, `tsan`, `release`, `linux-gcc`, `linux-clang`), 6-stage quality gate, `libs/svl_base` (`Error`/`Result`, `Arena`, planar `Logic4`, `StateBuffer`, 128B `PartitionWriteLog`, `yyjson` `UiState`/`FileMailboxUiBridge`), and `docs/internals/00-base-and-memory-layout.md`.
 
 ## Conventions
 

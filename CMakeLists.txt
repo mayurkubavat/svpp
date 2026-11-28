@@ -1,0 +1,47 @@
+cmake_minimum_required(VERSION 3.28)
+
+project(
+  svl
+  VERSION 0.5.0
+  DESCRIPTION "Clean-room C++23 IEEE 1800-2023 SystemVerilog & IEEE 1666 SystemC simulator"
+  HOMEPAGE_URL "https://github.com/mayurkubavat/svl"
+  LANGUAGES C CXX)
+
+# Enforce out-of-source builds to keep the source tree pristine.
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
+  message(FATAL_ERROR "In-source builds are not permitted. Use `cmake --preset dev`.")
+endif()
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# Optional ccache acceleration when installed.
+find_program(SVL_CCACHE_BIN ccache)
+if(SVL_CCACHE_BIN)
+  set(CMAKE_C_COMPILER_LAUNCHER "${SVL_CCACHE_BIN}")
+  set(CMAKE_CXX_COMPILER_LAUNCHER "${SVL_CCACHE_BIN}")
+endif()
+
+option(SVL_BUILD_TESTS "Build GoogleTest unit & integration suites" ON)
+option(SVL_ENABLE_ASAN_UBSAN "Enable AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
+option(SVL_ENABLE_TSAN "Enable ThreadSanitizer (mutually exclusive with ASan)" OFF)
+option(SVL_ENABLE_WARNINGS_AS_ERRORS "Treat compiler warnings as errors (-Werror)" ON)
+option(SVL_ENABLE_PARALLEL "Enable Taskflow multi-core execution backend" ON)
+option(SVL_ENABLE_FST "Enable FST waveform support" OFF)
+option(SVL_ENABLE_SYSTEMC "Enable optional IEEE 1666 SystemC 3.0 / TLM-2.0 library" OFF)
+
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+include(CompilerWarnings)
+include(Sanitizers)
+include(Dependencies)
+
+# Acyclic library DAG (enforced by target_link_libraries + scripts/gate.sh):
+#   svl_base -> svl_lang -> svl_ir -> svl_frontend -> svl_sim -> svl_wavedb -> svl_query
+add_subdirectory(libs/svl_base)
+
+if(SVL_BUILD_TESTS)
+  enable_testing()
+  add_subdirectory(tests)
+endif()

@@ -1,0 +1,10 @@
+include(GoogleTest)
+
+add_executable(svl_base_test base/svl_base_test.cpp)
+target_link_libraries(svl_base_test PRIVATE svl::base GTest::gtest_main)
+if(SVL_ENABLE_PARALLEL)
+  target_link_libraries(svl_base_test PRIVATE Taskflow::Taskflow)
+  target_compile_definitions(svl_base_test PRIVATE SVL_HAS_TASKFLOW=1)
+endif()
+svl_apply_test_cxx(svl_base_test)
+gtest_discover_tests(svl_base_test)

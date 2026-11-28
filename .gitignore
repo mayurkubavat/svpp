@@ -8,3 +8,9 @@ apps/svl-studio/dist
 apps/svl-studio/dist-mcp-app
 apps/svl-studio/src-tauri/gen
 apps/svl-studio/src-tauri/target
+
+# C++23 CMake / Ninja build directories
+out/
+build/
+.cache/
+compile_commands.json

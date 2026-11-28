@@ -1,4 +1,0 @@
-allow-unwrap-in-tests = true
-allow-expect-in-tests = true
-allow-panic-in-tests = true
-doc-valid-idents = ["SystemVerilog", "SystemC", "TLM", "Accellera", "QuickThreads", "FFI", "SoA", "WaveDb", "StateBuffer", "PhaseHook", "UiBridge", "RTL", "DUT", "macOS", ".."]

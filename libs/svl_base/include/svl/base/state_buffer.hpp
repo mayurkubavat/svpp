@@ -1,0 +1,184 @@
+// =============================================================================
+// svl/base/state_buffer.hpp — Flat Planar SoA StateBuffer & 128B Write Logs
+// =============================================================================
+//
+// HOW THIS MODULE WORKS
+// ---------------------
+// `StateBuffer` is the single contiguous memory arena holding every packed
+// signal, procedural `force` override, and unpacked array element in a running
+// simulation:
+//
+//   SignalId(i) -> SignalLayout { word_offset, word_count, width, signed }
+//                  ├── val_words_[word_offset .. +word_count]
+//                  ├── xz_words_[word_offset .. +word_count]
+//                  ├── force_mask_[word_offset .. +word_count]
+//                  ├── force_val_[word_offset .. +word_count]
+//                  └── force_xz_[word_offset .. +word_count]
+//
+// Effective bit read (branchless per 32-bit word):
+//   eff_val = (val & ~force_mask) | (force_val & force_mask)
+//   eff_xz  = (xz  & ~force_mask) | (force_xz  & force_mask)
+//
+// Why this layout powers both Apple Silicon M5 Max and Linux Xeon/EPYC:
+//   1. `force`/`release` are orthogonal planes: releasing a forced signal
+//      instantly restores the underlying driven value without re-evaluating.
+//   2. `PartitionWriteLog` is aligned to 128 bytes (`alignas(128)` — Apple
+//      Silicon cache line & x86 dual-line prefetch unit) so parallel Taskflow
+//      workers stage writes with zero false sharing, then merge in strict
+//      deterministic `PartitionId` order.
+//   3. Snapshotting `StateBuffer` for zero-side-effect `what_if` probes is a
+//      flat `memcpy` of 5 contiguous vectors.
+// =============================================================================
+
+#pragma once
+
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+#include "svl/base/error.hpp"
+#include "svl/base/ids.hpp"
+#include "svl/base/logic4.hpp"
+
+namespace svl {
+
+/// Contiguous slice descriptor for one packed signal inside `StateBuffer`.
+struct SignalLayout {
+  uint32_t word_offset = 0;
+  uint32_t word_count = 1;
+  uint32_t width = 1;
+  bool is_signed = false;
+  bool four_state = true;
+};
+
+/// Contiguous slice descriptor for one unpacked array inside `StateBuffer`.
+struct ArrayLayout {
+  uint32_t word_offset = 0;
+  uint32_t elem_word_count = 1;
+  uint32_t elem_width = 1;
+  uint32_t elem_count = 0;
+  bool is_signed = false;
+  bool four_state = true;
+};
+
+/// Branch construct kind preserved for deterministic `svl.evidence/1` attribution.
+enum class BranchKind : uint8_t {
+  kIf,
+  kCase,
+  kTernary,
+};
+
+/// Evaluated branch predicate recorded during procedural/dataflow evaluation.
+struct StagedBranch {
+  SourceLoc loc = SourceLoc::Unknown();
+  BranchKind kind = BranchKind::kIf;
+  std::string condition;
+  std::string evaluated;
+  bool taken = false;
+};
+
+/// Single staged signal write emitted by a parallel worker into `PartitionWriteLog`.
+struct StagedWrite {
+  SignalId signal;
+  Logic4 value;
+  ProcessId process;
+  StmtId stmt;
+  SourceLoc loc = SourceLoc::Unknown();
+  uint32_t branch_offset = 0;
+  uint32_t branch_count = 0;
+};
+
+/// Single staged unpacked-array element write emitted into `PartitionWriteLog`.
+struct StagedArrayWrite {
+  ArrayId array;
+  uint32_t flat_index = 0;
+  Logic4 value;
+};
+
+/// 128-byte cache-line-aligned per-partition scratch buffer for lock-free
+/// parallel evaluation (`CpuParallel` via Taskflow).
+struct alignas(128) PartitionWriteLog {
+  std::vector<StagedWrite> writes;
+  std::vector<StagedArrayWrite> array_writes;
+  std::vector<StagedBranch> branches;
+
+  void Clear() noexcept {
+    writes.clear();
+    array_writes.clear();
+    branches.clear();
+  }
+};
+
+static_assert(alignof(PartitionWriteLog) == 128,
+              "PartitionWriteLog must be 128-byte aligned for Apple Silicon M-series P-cores");
+
+/// Flat planar SoA simulation state with orthogonal `force`/`release` planes.
+class StateBuffer {
+ public:
+  StateBuffer() = default;
+
+  /// Registers a packed signal and allocates its planar words (initialized to `init`).
+  [[nodiscard]] SignalId AddSignal(uint32_t width, bool is_signed, bool four_state,
+                                   const Logic4& init);
+
+  /// Registers a fixed-size unpacked array and allocates its planar element arena.
+  [[nodiscard]] ArrayId AddArray(uint32_t elem_width, uint32_t elem_count, bool is_signed,
+                                 bool four_state, const Logic4& elem_init);
+
+  [[nodiscard]] size_t SignalCount() const noexcept { return signals_.size(); }
+  [[nodiscard]] size_t ArrayCount() const noexcept { return arrays_.size(); }
+  [[nodiscard]] std::span<const SignalLayout> SignalLayouts() const noexcept { return signals_; }
+  [[nodiscard]] std::span<const ArrayLayout> ArrayLayouts() const noexcept { return arrays_; }
+
+  /// Reads the effective (force-blended) value of `id`.
+  [[nodiscard]] Result<Logic4> ReadEffective(SignalId id) const;
+
+  /// Reads the underlying unforced driven value of `id`.
+  [[nodiscard]] Result<Logic4> ReadDriven(SignalId id) const;
+
+  /// Fast O(words) check: true iff any effective bit of `id` is `X` or `Z`.
+  [[nodiscard]] bool HasUnknown(SignalId id) const noexcept;
+
+  /// Returns true if any bit of `id` is currently overridden by procedural `force`.
+  [[nodiscard]] bool IsForced(SignalId id) const noexcept;
+
+  /// Count of signals currently having at least one forced bit.
+  [[nodiscard]] size_t ForcedSignalCount() const noexcept;
+
+  /// Deposits a driven value into `id`, returning `true` if the effective value changed.
+  [[nodiscard]] Result<bool> Deposit(SignalId id, const Logic4& value);
+
+  /// Applies a procedural `force` override on `id`, returning `true` if effective value changed.
+  [[nodiscard]] Result<bool> Force(SignalId id, const Logic4& value);
+
+  /// Releases any procedural `force` on `id`, returning `true` if effective value changed.
+  [[nodiscard]] Result<bool> Release(SignalId id);
+
+  /// Reads unpacked array element `flat_index` (out-of-bounds returns X/0 per IEEE 1800 §7.4.6).
+  [[nodiscard]] Result<Logic4> ReadArrayElem(ArrayId id, uint32_t flat_index) const;
+
+  /// Writes unpacked array element `flat_index` (out-of-bounds write is a safe no-op).
+  [[nodiscard]] Result<bool> WriteArrayElem(ArrayId id, uint32_t flat_index, const Logic4& value);
+
+  /// Raw read-only access to planar arenas (zero-copy seam for `svl_sc`, `svl_dpi`, `metal-cpp`).
+  [[nodiscard]] std::span<const uint32_t> ValWords() const noexcept { return val_words_; }
+  [[nodiscard]] std::span<const uint32_t> XzWords() const noexcept { return xz_words_; }
+  [[nodiscard]] std::span<const uint32_t> ForceMaskWords() const noexcept { return force_mask_; }
+
+  bool operator==(const StateBuffer& rhs) const noexcept = default;
+
+ private:
+  std::vector<SignalLayout> signals_;
+  std::vector<uint32_t> val_words_;
+  std::vector<uint32_t> xz_words_;
+  std::vector<uint32_t> force_mask_;
+  std::vector<uint32_t> force_val_;
+  std::vector<uint32_t> force_xz_;
+
+  std::vector<ArrayLayout> arrays_;
+  std::vector<uint32_t> array_val_words_;
+  std::vector<uint32_t> array_xz_words_;
+};
+
+}  // namespace svl
