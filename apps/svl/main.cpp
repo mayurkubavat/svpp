@@ -58,6 +58,9 @@
 #ifdef SVL_HAS_FC4SC
 #include "svl/fc4sc/fc4sc_collector.hpp"
 #endif
+#ifdef SVL_HAS_LP
+#include "svl/lp/lp_engine.hpp"
+#endif
 
 namespace {
 
@@ -95,6 +98,11 @@ void PrintHelp() {
       "  --seed <N>              Deterministic PRNG seed for CRAVE CRV (default: 1)\n"
       "  --solver z3|cudd        CRAVE constraint solver backend (default: z3)\n"
       "  --cov-out <ucis.xml>    Write UCIS XML functional coverage database\n"
+      "  --upf <file.upf>        Load IEEE 1801 UPF 3.1 low-power intent (Flow A)\n"
+      "  --lp-lint off|warn|error  Static UPF sign-off lint mode (default: warn)\n"
+      "  --lp-corrupt x|flip|scramble|jitter|zero|one  Power-down corruption (default: x)\n"
+      "  --lp-seed <N>           Deterministic PRNG seed for UPF scramble/jitter\n"
+      "  --lp-ucis <file.xml>    Write UCIS XML PST coverage database\n"
       "  --backend scalar|parallel  Execution backend (default: scalar)\n"
       "  --threads <N>           Worker threads for parallel backend (default: 4)\n"
       "  --max-time <T>          Stop simulation at time T\n"
@@ -156,6 +164,8 @@ std::string FormatStatsJson(const svl::ir::SimDesign& design, const svl::sim::Ru
   yyjson_mut_obj_add_uint(doc, root, "assertions_vacuous", res.assertions_vacuous);
   yyjson_mut_obj_add_uint(doc, root, "assertions_covered", res.assertions_covered);
   yyjson_mut_obj_add_uint(doc, root, "illegal_bin_hits", res.illegal_bin_hits.size());
+  yyjson_mut_obj_add_uint(doc, root, "power_events", res.power_events.size());
+  yyjson_mut_obj_add_uint(doc, root, "pst_transitions", res.pst_transitions.size());
   yyjson_mut_obj_add_uint(doc, root, "end_time", res.end_time);
   yyjson_mut_obj_add_uint(doc, root, "delta_count", res.delta_count);
   yyjson_mut_obj_add_uint(doc, root, "wall_us", res.wall_us);
@@ -190,7 +200,47 @@ struct ParsedInputs {
   std::vector<std::filesystem::path> files;
   std::vector<std::filesystem::path> sv_libs;
   std::vector<std::filesystem::path> vpi_libs;
+  std::optional<std::filesystem::path> upf_path;
+  std::string lp_lint_str = "warn";
+  std::string lp_corrupt_str = "x";
+  uint64_t lp_seed = 0x5EED1801ULL;
+  std::optional<std::filesystem::path> lp_ucis_path;
 };
+
+svl::Result<std::unique_ptr<svl::sim::PowerIntentEngine>> MakePowerEngineIfConfigured(
+    const ParsedInputs& in) {
+  if (!in.upf_path.has_value()) {
+    return std::unique_ptr<svl::sim::PowerIntentEngine>{};
+  }
+#ifdef SVL_HAS_LP
+  const auto lint_mode = svl::lp::ParseLpLintMode(in.lp_lint_str);
+  if (!lint_mode.has_value()) {
+    return std::unexpected(svl::Error::Make(
+        svl::ErrorCode::kInvalidOption,
+        fmt::format("invalid --lp-lint '{}' (expected off|warn|error)", in.lp_lint_str)));
+  }
+  const auto corrupt_pol = svl::lp::ParseLpCorruptPolicy(in.lp_corrupt_str);
+  if (!corrupt_pol.has_value()) {
+    return std::unexpected(svl::Error::Make(
+        svl::ErrorCode::kInvalidOption,
+        fmt::format("invalid --lp-corrupt '{}' (expected x|flip|scramble|jitter|zero|one)",
+                    in.lp_corrupt_str)));
+  }
+  svl::sim::LpOptions opts;
+  opts.upf_path = *in.upf_path;
+  opts.lint_mode = *lint_mode;
+  opts.corrupt_policy = *corrupt_pol;
+  opts.seed = in.lp_seed;
+  if (in.lp_ucis_path.has_value()) {
+    opts.ucis_out = *in.lp_ucis_path;
+  }
+  return svl::lp::CreateLpEngine(std::move(opts));
+#else
+  return std::unexpected(
+      svl::Error::Make(svl::ErrorCode::kUnsupportedConstruct,
+                       "--upf requires UPF low-power support (built with SVL_ENABLE_LP=OFF)"));
+#endif
+}
 
 svl::Status ParseFilelist(const std::filesystem::path& fl_path, bool relative_to_filelist,
                           ParsedInputs& out, uint32_t depth = 0) {
@@ -326,6 +376,12 @@ svl::Result<RecordedSim> CompileAndRecord(const ParsedInputs& in,
   svl::wavedb::WaveDbRecorder rec(out.wavedb, out.design);
   svl::sim::Kernel kernel(out.design, ropts);
 
+  SVL_ASSIGN_OR_RETURN(std::unique_ptr<svl::sim::PowerIntentEngine> lp_engine,
+                       MakePowerEngineIfConfigured(in));
+  if (lp_engine != nullptr) {
+    kernel.SetPowerIntentEngine(lp_engine.get());
+  }
+
   svl::dpi::DpiRuntime dpi;
   if (!in.sv_libs.empty()) {
     for (const auto& lib : in.sv_libs) {
@@ -402,6 +458,46 @@ bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
   }
   if (arg == "--max-time" && i + 1 < argc) {
     max_time = std::strtoull(argv[++i], nullptr, 10);
+    return true;
+  }
+  if (arg == "--upf" && i + 1 < argc) {
+    in.upf_path = argv[++i];
+    return true;
+  }
+  if (arg.starts_with("--upf=")) {
+    in.upf_path = std::string(arg.substr(6));
+    return true;
+  }
+  if (arg == "--lp-lint" && i + 1 < argc) {
+    in.lp_lint_str = argv[++i];
+    return true;
+  }
+  if (arg.starts_with("--lp-lint=")) {
+    in.lp_lint_str = std::string(arg.substr(10));
+    return true;
+  }
+  if (arg == "--lp-corrupt" && i + 1 < argc) {
+    in.lp_corrupt_str = argv[++i];
+    return true;
+  }
+  if (arg.starts_with("--lp-corrupt=")) {
+    in.lp_corrupt_str = std::string(arg.substr(13));
+    return true;
+  }
+  if (arg == "--lp-seed" && i + 1 < argc) {
+    in.lp_seed = std::strtoull(argv[++i], nullptr, 10);
+    return true;
+  }
+  if (arg.starts_with("--lp-seed=")) {
+    in.lp_seed = std::strtoull(std::string(arg.substr(10)).c_str(), nullptr, 10);
+    return true;
+  }
+  if (arg == "--lp-ucis" && i + 1 < argc) {
+    in.lp_ucis_path = argv[++i];
+    return true;
+  }
+  if (arg.starts_with("--lp-ucis=")) {
+    in.lp_ucis_path = std::string(arg.substr(10));
     return true;
   }
   return false;
@@ -957,6 +1053,11 @@ int main(int argc, char** argv) {
         factories.create_coverage = []() { return svl::fc4sc_adapter::CreateFc4scCollector(); };
 #endif
       }
+#ifdef SVL_HAS_LP
+      factories.create_power_engine = [](const svl::sim::LpOptions& lp_opts) {
+        return svl::lp::CreateLpEngine(lp_opts);
+      };
+#endif
       svl::mcp::McpServer server(std::move(bridge_dir), std::move(factories));
       return server.RunStdio(std::cin, std::cout);
     }
@@ -1128,6 +1229,20 @@ int main(int argc, char** argv) {
   }
 
   svl::sim::Kernel kernel(*design, run_opts);
+
+  auto lp_engine_res = MakePowerEngineIfConfigured(in);
+  if (!lp_engine_res.has_value()) {
+    if (json_mode || stats_json) {
+      fmt::print("{}\n", FormatErrorJson(lp_engine_res.error()));
+    } else {
+      fmt::print(stderr, "{}\n", lp_engine_res.error().Format());
+    }
+    return static_cast<int>(lp_engine_res.error().CliExitCode());
+  }
+  std::unique_ptr<svl::sim::PowerIntentEngine> lp_engine = std::move(*lp_engine_res);
+  if (lp_engine != nullptr) {
+    kernel.SetPowerIntentEngine(lp_engine.get());
+  }
 
   std::unique_ptr<svl::sim::ConstraintSolver> crv_solver;
   std::unique_ptr<svl::sim::CoverageCollector> cov_collector;

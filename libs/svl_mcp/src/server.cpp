@@ -15,7 +15,7 @@ namespace svl::mcp {
 
 namespace {
 
-constexpr std::array<const char*, 27> kToolNames = {
+constexpr std::array<const char*, 28> kToolNames = {
     "session_open",
     "session_status",
     "session_close",
@@ -38,12 +38,48 @@ constexpr std::array<const char*, 27> kToolNames = {
     "diff_traces",
     "coverage_summary",
     "unsat_diagnostics",
+    "power_summary",
     "ui_snapshot",
     "ui_wait_decision",
     "ui_control",
     "ui_propose_decision",
     "ui_resolve_decision",
 };
+
+std::optional<sim::LpCorruptPolicy> ParseMcpLpCorrupt(std::string_view s) noexcept {
+  if (s == "x" || s == "X" || s == "4state" || s == "all_x") {
+    return sim::LpCorruptPolicy::kX;
+  }
+  if (s == "flip" || s == "FLIP") {
+    return sim::LpCorruptPolicy::kFlip;
+  }
+  if (s == "scramble" || s == "SCRAMBLE") {
+    return sim::LpCorruptPolicy::kScramble;
+  }
+  if (s == "jitter" || s == "JITTER") {
+    return sim::LpCorruptPolicy::kJitter;
+  }
+  if (s == "zero" || s == "0") {
+    return sim::LpCorruptPolicy::kZero;
+  }
+  if (s == "one" || s == "1") {
+    return sim::LpCorruptPolicy::kOne;
+  }
+  return std::nullopt;
+}
+
+std::optional<sim::LpLintMode> ParseMcpLpLint(std::string_view s) noexcept {
+  if (s == "off" || s == "OFF") {
+    return sim::LpLintMode::kOff;
+  }
+  if (s == "warn" || s == "WARN") {
+    return sim::LpLintMode::kWarn;
+  }
+  if (s == "error" || s == "ERROR") {
+    return sim::LpLintMode::kError;
+  }
+  return std::nullopt;
+}
 
 std::string WriteMutDoc(yyjson_mut_doc* doc) {
   size_t len = 0;
@@ -361,6 +397,52 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
           sess->kernel->SetCoverageCollector(sess->coverage.get());
         }
       }
+      const auto upf_path = GetOptStr(args, "upf");
+      const auto upf_inline = GetOptStr(args, "upf_inline");
+      if (upf_path.has_value() || upf_inline.has_value()) {
+        if (!factories_.create_power_engine) {
+          return std::unexpected(Error::Make(
+              ErrorCode::kUnsupportedConstruct,
+              "UPF low-power engine is not available in this build/mode (SVL_ENABLE_LP=OFF)"));
+        }
+        sim::LpOptions lp_opts;
+        if (upf_path.has_value()) {
+          lp_opts.upf_path = *upf_path;
+        }
+        if (upf_inline.has_value()) {
+          lp_opts.upf_inline = *upf_inline;
+        }
+        if (const auto lint_s = GetOptStr(args, "lp_lint"); lint_s.has_value()) {
+          const auto parsed = ParseMcpLpLint(*lint_s);
+          if (!parsed.has_value()) {
+            return std::unexpected(Error::Make(
+                ErrorCode::kInvalidOption,
+                fmt::format("invalid lp_lint '{}' (expected off|warn|error)", *lint_s)));
+          }
+          lp_opts.lint_mode = *parsed;
+        }
+        if (const auto cor_s = GetOptStr(args, "lp_corrupt"); cor_s.has_value()) {
+          const auto parsed = ParseMcpLpCorrupt(*cor_s);
+          if (!parsed.has_value()) {
+            return std::unexpected(Error::Make(
+                ErrorCode::kInvalidOption,
+                fmt::format("invalid lp_corrupt '{}' (expected x|flip|scramble|jitter|zero|one)",
+                            *cor_s)));
+          }
+          lp_opts.corrupt_policy = *parsed;
+        }
+        if (const auto lp_seed = GetOptU64(args, "lp_seed"); lp_seed.has_value()) {
+          lp_opts.seed = *lp_seed;
+        }
+        if (const auto lp_ucis = GetOptStr(args, "lp_ucis"); lp_ucis.has_value()) {
+          lp_opts.ucis_out = *lp_ucis;
+        }
+        sess->lp_options = lp_opts;
+        sess->power_engine = factories_.create_power_engine(*sess->lp_options);
+        if (sess->power_engine != nullptr) {
+          sess->kernel->SetPowerIntentEngine(sess->power_engine.get());
+        }
+      }
       sess->recorder = std::make_unique<wavedb::WaveDbRecorder>(sess->wavedb, sess->design);
       sess->recorder->CaptureInitial(sess->kernel->State());
       sess->kernel->SetPhaseHook(sess->recorder.get());
@@ -424,6 +506,12 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
           s->kernel->SetCoverageCollector(s->coverage.get());
         }
       }
+      if (s->lp_options.has_value() && factories_.create_power_engine) {
+        s->power_engine = factories_.create_power_engine(*s->lp_options);
+        if (s->power_engine != nullptr) {
+          s->kernel->SetPowerIntentEngine(s->power_engine.get());
+        }
+      }
       s->recorder = std::make_unique<wavedb::WaveDbRecorder>(s->wavedb, s->design);
       s->recorder->CaptureInitial(s->kernel->State());
       s->kernel->SetPhaseHook(s->recorder.get());
@@ -442,6 +530,8 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
       yyjson_mut_obj_add_uint(d, r, "assertions_failed", s->last_result.assertions_failed);
       yyjson_mut_obj_add_uint(d, r, "assertions_vacuous", s->last_result.assertions_vacuous);
       yyjson_mut_obj_add_uint(d, r, "assertions_covered", s->last_result.assertions_covered);
+      yyjson_mut_obj_add_uint(d, r, "power_events", s->last_result.power_events.size());
+      yyjson_mut_obj_add_uint(d, r, "pst_transitions", s->last_result.pst_transitions.size());
       yyjson_mut_obj_add_strncpy(d, r, "stdout", s->last_result.stdout_text.data(),
                                  s->last_result.stdout_text.size());
       return WriteMutDoc(d);
@@ -725,6 +815,94 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
         }
       }
       yyjson_mut_obj_add_val(d, r, "unsat_events", events);
+      return WriteMutDoc(d);
+    }
+
+    if (*tool_name == "power_summary") {
+      SVL_ASSIGN_OR_RETURN(Session * s, lookup_session());
+      const sim::PowerSummaryReport rep =
+          s->power_engine != nullptr ? s->power_engine->Summary() : sim::PowerSummaryReport{};
+      yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+      yyjson_mut_val* r = yyjson_mut_obj(d);
+      yyjson_mut_doc_set_root(d, r);
+      yyjson_mut_obj_add_str(d, r, "schema", "svl.power/1");
+      yyjson_mut_obj_add_bool(d, r, "enabled", rep.enabled);
+      yyjson_mut_obj_add_strncpy(d, r, "upf_source", rep.upf_source.data(), rep.upf_source.size());
+      yyjson_mut_obj_add_strncpy(d, r, "corrupt_policy", rep.corrupt_policy.data(),
+                                 rep.corrupt_policy.size());
+      yyjson_mut_obj_add_uint(d, r, "seed", rep.seed);
+      yyjson_mut_obj_add_uint(d, r, "lint_count", rep.lint_count);
+
+      yyjson_mut_val* larr = yyjson_mut_arr(d);
+      for (const std::string& lf : rep.lint_findings) {
+        yyjson_mut_arr_add_strncpy(d, larr, lf.data(), lf.size());
+      }
+      yyjson_mut_obj_add_val(d, r, "lint_findings", larr);
+
+      yyjson_mut_val* darr = yyjson_mut_arr(d);
+      for (const sim::PowerDomainSummary& dom : rep.domains) {
+        yyjson_mut_val* o = yyjson_mut_obj(d);
+        yyjson_mut_obj_add_strncpy(d, o, "name", dom.name.data(), dom.name.size());
+        yyjson_mut_obj_add_strncpy(d, o, "primary_power_net", dom.primary_power_net.data(),
+                                   dom.primary_power_net.size());
+        yyjson_mut_obj_add_strncpy(d, o, "primary_ground_net", dom.primary_ground_net.data(),
+                                   dom.primary_ground_net.size());
+        yyjson_mut_obj_add_strncpy(d, o, "simstate", dom.simstate.data(), dom.simstate.size());
+        yyjson_mut_obj_add_strncpy(d, o, "active_power_state", dom.active_power_state.data(),
+                                   dom.active_power_state.size());
+        yyjson_mut_obj_add_bool(d, o, "iso_asserted", dom.iso_asserted);
+        yyjson_mut_obj_add_bool(d, o, "retention_valid", dom.retention_valid);
+        yyjson_mut_obj_add_uint(d, o, "collapse_count", dom.collapse_count);
+        yyjson_mut_arr_append(darr, o);
+      }
+      yyjson_mut_obj_add_val(d, r, "domains", darr);
+
+      yyjson_mut_val* parr = yyjson_mut_arr(d);
+      for (const sim::PstSummary& p : rep.psts) {
+        yyjson_mut_val* o = yyjson_mut_obj(d);
+        yyjson_mut_obj_add_strncpy(d, o, "name", p.name.data(), p.name.size());
+        yyjson_mut_obj_add_strncpy(d, o, "active_state", p.active_state.data(),
+                                   p.active_state.size());
+        yyjson_mut_obj_add_bool(d, o, "is_legal", p.is_legal);
+        yyjson_mut_val* lstates = yyjson_mut_arr(d);
+        for (const std::string& ls : p.legal_states) {
+          yyjson_mut_arr_add_strncpy(d, lstates, ls.data(), ls.size());
+        }
+        yyjson_mut_obj_add_val(d, o, "legal_states", lstates);
+        yyjson_mut_arr_append(parr, o);
+      }
+      yyjson_mut_obj_add_val(d, r, "psts", parr);
+
+      yyjson_mut_val* earr = yyjson_mut_arr(d);
+      const auto& ev_src = !rep.events.empty() ? rep.events : s->wavedb.PowerEvents();
+      for (const sim::PowerDomainEvent& ev : ev_src) {
+        yyjson_mut_val* o = yyjson_mut_obj(d);
+        yyjson_mut_obj_add_uint(d, o, "time", ev.time);
+        yyjson_mut_obj_add_uint(d, o, "delta", ev.delta);
+        yyjson_mut_obj_add_strncpy(d, o, "domain", ev.domain.data(), ev.domain.size());
+        const std::string_view kname = sim::LpDomainEventKindName(ev.kind);
+        yyjson_mut_obj_add_strncpy(d, o, "kind", kname.data(), kname.size());
+        if (!ev.switch_name.empty()) {
+          yyjson_mut_obj_add_strncpy(d, o, "switch", ev.switch_name.data(), ev.switch_name.size());
+        }
+        yyjson_mut_obj_add_strncpy(d, o, "detail", ev.detail.data(), ev.detail.size());
+        yyjson_mut_arr_append(earr, o);
+      }
+      yyjson_mut_obj_add_val(d, r, "events", earr);
+
+      yyjson_mut_val* tarr = yyjson_mut_arr(d);
+      const auto& tr_src =
+          !rep.pst_transitions.empty() ? rep.pst_transitions : s->wavedb.PstTransitions();
+      for (const sim::PstTransitionEvent& tr : tr_src) {
+        yyjson_mut_val* o = yyjson_mut_obj(d);
+        yyjson_mut_obj_add_uint(d, o, "time", tr.time);
+        yyjson_mut_obj_add_strncpy(d, o, "pst", tr.pst_name.data(), tr.pst_name.size());
+        yyjson_mut_obj_add_strncpy(d, o, "from_state", tr.from_state.data(), tr.from_state.size());
+        yyjson_mut_obj_add_strncpy(d, o, "to_state", tr.to_state.data(), tr.to_state.size());
+        yyjson_mut_obj_add_bool(d, o, "is_legal", tr.is_legal);
+        yyjson_mut_arr_append(tarr, o);
+      }
+      yyjson_mut_obj_add_val(d, r, "pst_transitions", tarr);
       return WriteMutDoc(d);
     }
 

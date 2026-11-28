@@ -102,6 +102,8 @@ struct DriverConeNode {
   std::string source_loc;
   std::vector<std::string> inputs;
   std::vector<BranchProvenance> branches;
+  std::optional<std::string> power_domain;
+  std::optional<std::string> power_cause;
 };
 
 struct WindowSignalSeries {
@@ -141,6 +143,9 @@ struct EvidencePacket {
   std::optional<std::string> x_origin_signal;
   std::optional<uint64_t> x_origin_time;
   std::optional<std::string> x_origin_loc;
+  std::optional<std::string> x_origin_power_domain;
+  std::optional<std::string> x_origin_power_event;
+  std::optional<std::string> x_origin_power_detail;
   std::vector<WindowSignalSeries> series;
   std::optional<uint64_t> first_divergence_time;
   std::vector<TraceDiffEntry> diffs;

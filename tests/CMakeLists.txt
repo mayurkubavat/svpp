@@ -145,6 +145,17 @@ if(SVL_HAS_LP)
   endif()
   svl_apply_test_cxx(svl_lp_test)
   gtest_discover_tests(svl_lp_test)
+
+  add_executable(svl_lp_evidence_test lp/svl_lp_evidence_test.cpp)
+  target_link_libraries(svl_lp_evidence_test PRIVATE
+    svl::frontend svl::sim svl::wavedb svl::mcp svl::lp GTest::gtest_main
+  )
+  target_compile_definitions(svl_lp_evidence_test PRIVATE SVL_CLI_BIN="$<TARGET_FILE:svl>")
+  if(SVL_LP_RPATH_DIRS)
+    set_target_properties(svl_lp_evidence_test PROPERTIES BUILD_RPATH "${SVL_LP_RPATH_DIRS}")
+  endif()
+  svl_apply_test_cxx(svl_lp_evidence_test)
+  gtest_discover_tests(svl_lp_evidence_test)
 endif()
 
 # Optional zero-FFI Accellera SystemC 3.0 + TLM-2.0 in-process co-sim test (when installed on host)

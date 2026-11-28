@@ -111,6 +111,21 @@ std::string SerializePacket(const EvidencePacket& pkt, uint32_t stage, bool trun
       yyjson_mut_obj_add_strncpy(doc, root, "x_origin_loc", pkt.x_origin_loc->data(),
                                  pkt.x_origin_loc->size());
     }
+    if (pkt.x_origin_power_domain.has_value() && !pkt.x_origin_power_domain->empty()) {
+      yyjson_mut_obj_add_strncpy(doc, root, "x_origin_power_domain",
+                                 pkt.x_origin_power_domain->data(),
+                                 pkt.x_origin_power_domain->size());
+    }
+    if (pkt.x_origin_power_event.has_value() && !pkt.x_origin_power_event->empty()) {
+      yyjson_mut_obj_add_strncpy(doc, root, "x_origin_power_event",
+                                 pkt.x_origin_power_event->data(),
+                                 pkt.x_origin_power_event->size());
+    }
+    if (pkt.x_origin_power_detail.has_value() && !pkt.x_origin_power_detail->empty()) {
+      yyjson_mut_obj_add_strncpy(doc, root, "x_origin_power_detail",
+                                 pkt.x_origin_power_detail->data(),
+                                 pkt.x_origin_power_detail->size());
+    }
     const size_t cap = (stage >= 4u) ? 4u : ((stage >= 2u) ? 12u : pkt.cone.size());
     const size_t n = std::min(pkt.cone.size(), cap);
     yyjson_mut_val* arr = yyjson_mut_arr(doc);
@@ -124,6 +139,14 @@ std::string SerializePacket(const EvidencePacket& pkt, uint32_t stage, bool trun
       if (!c.source_loc.empty()) {
         yyjson_mut_obj_add_strncpy(doc, obj, "source_loc", c.source_loc.data(),
                                    c.source_loc.size());
+      }
+      if (c.power_domain.has_value() && !c.power_domain->empty()) {
+        yyjson_mut_obj_add_strncpy(doc, obj, "power_domain", c.power_domain->data(),
+                                   c.power_domain->size());
+      }
+      if (c.power_cause.has_value() && !c.power_cause->empty()) {
+        yyjson_mut_obj_add_strncpy(doc, obj, "power_cause", c.power_cause->data(),
+                                   c.power_cause->size());
       }
       if (stage < 3u && !c.inputs.empty()) {
         yyjson_mut_val* ins = yyjson_mut_arr(doc);
@@ -641,6 +664,34 @@ EvidencePacket WaveDb::ActiveDriverCone(std::string_view signal_path, uint64_t t
   bfs.emplace(*root, 0u);
   visited.insert(root->Index());
 
+  auto find_power_cause = [&](SignalId sid, std::string_view sig_path, uint64_t t_change,
+                              bool allow_earlier) -> const sim::PowerDomainEvent* {
+    const sim::PowerDomainEvent* fallback = nullptr;
+    for (const sim::PowerDomainEvent& ev : std::views::reverse(power_events_)) {
+      if (ev.time > t_change) {
+        continue;
+      }
+      if (ev.kind != sim::LpDomainEventKind::kEnterCorrupt &&
+          ev.kind != sim::LpDomainEventKind::kRetentionHazard &&
+          ev.kind != sim::LpDomainEventKind::kSramDisturb) {
+        continue;
+      }
+      const bool sig_match =
+          std::ranges::find(ev.affected_signals, sid) != ev.affected_signals.end() ||
+          std::ranges::find(ev.affected_paths, sig_path) != ev.affected_paths.end();
+      if (!sig_match) {
+        continue;
+      }
+      if (ev.time == t_change) {
+        return &ev;
+      }
+      if (allow_earlier && fallback == nullptr) {
+        fallback = &ev;
+      }
+    }
+    return fallback;
+  };
+
   while (!bfs.empty()) {
     const auto [sid, depth] = bfs.front();
     bfs.pop();
@@ -653,9 +704,19 @@ EvidencePacket WaveDb::ActiveDriverCone(std::string_view signal_path, uint64_t t
     node.value = tv.has_value() ? FormatSvValue(tv->value) : "unknown";
     node.last_change_time = tv.has_value() ? tv->time : 0u;
 
+    const bool had_explicit_driver = tv.has_value() && tv->driver.IsValid();
+    if (!had_explicit_driver && tv.has_value()) {
+      if (const auto* pev = find_power_cause(sid, rec.path, node.last_change_time, true);
+          pev != nullptr) {
+        node.power_domain = pev->domain;
+        node.power_cause =
+            fmt::format("{}: {}", sim::LpDomainEventKindName(pev->kind), pev->detail);
+      }
+    }
+
     ProcessId drv = tv.has_value() ? tv->driver : ProcessId::Invalid();
-    if (!drv.IsValid() && sid.Index() < writers_of_signal_.size() &&
-        !writers_of_signal_[sid.Index()].empty()) {
+    if (!drv.IsValid() && !node.power_domain.has_value() &&
+        sid.Index() < writers_of_signal_.size() && !writers_of_signal_[sid.Index()].empty()) {
       drv = writers_of_signal_[sid.Index()][0];
     }
     node.driver_process = drv;
@@ -694,15 +755,21 @@ EvidencePacket WaveDb::FindXOrigin(std::string_view signal_path, uint64_t time,
     return pkt;
   }
 
-  // Helper: find earliest transition <= `limit_time` where `sig` entered an X state continuously
-  // leading up to `limit_time`.
+  // Helper: find earliest timestamp <= `limit_time` where `sig`'s settled per-timestep value
+  // entered an X state continuously leading up to `limit_time` (ignoring transient intra-timestep
+  // delta glitches such as ungated clock NBA writes immediately re-corrupted in PostDelta).
   auto find_x_entry = [&](SignalId sid, uint64_t limit_time) -> std::optional<WaveTransition> {
     const auto& tx = signals_[sid.Index()].transitions;
     std::optional<WaveTransition> entry;
+    std::optional<uint64_t> seen_time;
     for (const WaveTransition& w : std::views::reverse(tx)) {
       if (w.time > limit_time) {
         continue;
       }
+      if (seen_time.has_value() && w.time == *seen_time) {
+        continue;
+      }
+      seen_time = w.time;
       if (w.value.HasX()) {
         entry = w;
       } else {
@@ -710,6 +777,34 @@ EvidencePacket WaveDb::FindXOrigin(std::string_view signal_path, uint64_t time,
       }
     }
     return entry;
+  };
+
+  auto find_power_cause = [&](SignalId sid, std::string_view sig_path, uint64_t t_change,
+                              bool allow_earlier) -> const sim::PowerDomainEvent* {
+    const sim::PowerDomainEvent* fallback = nullptr;
+    for (const sim::PowerDomainEvent& ev : std::views::reverse(power_events_)) {
+      if (ev.time > t_change) {
+        continue;
+      }
+      if (ev.kind != sim::LpDomainEventKind::kEnterCorrupt &&
+          ev.kind != sim::LpDomainEventKind::kRetentionHazard &&
+          ev.kind != sim::LpDomainEventKind::kSramDisturb) {
+        continue;
+      }
+      const bool sig_match =
+          std::ranges::find(ev.affected_signals, sid) != ev.affected_signals.end() ||
+          std::ranges::find(ev.affected_paths, sig_path) != ev.affected_paths.end();
+      if (!sig_match) {
+        continue;
+      }
+      if (ev.time == t_change) {
+        return &ev;
+      }
+      if (allow_earlier && fallback == nullptr) {
+        fallback = &ev;
+      }
+    }
+    return fallback;
   };
 
   auto cur_entry = find_x_entry(*root, time);
@@ -725,23 +820,33 @@ EvidencePacket WaveDb::FindXOrigin(std::string_view signal_path, uint64_t time,
   for (uint32_t depth = 0; depth <= max_depth; ++depth) {
     visited.insert(cur_sig.Index());
     const WaveSignalRecord& rec = signals_[cur_sig.Index()];
-    ProcessId drv = cur_entry->driver;
-    if (!drv.IsValid() && cur_sig.Index() < writers_of_signal_.size() &&
-        !writers_of_signal_[cur_sig.Index()].empty()) {
-      drv = writers_of_signal_[cur_sig.Index()][0];
-    }
 
     DriverConeNode node;
     node.signal = rec.path;
     node.depth = depth;
     node.value = FormatSvValue(cur_entry->value);
     node.last_change_time = cur_time;
+
+    const sim::PowerDomainEvent* power_ev =
+        !cur_entry->driver.IsValid() ? find_power_cause(cur_sig, rec.path, cur_time, true)
+                                     : nullptr;
+    if (power_ev != nullptr) {
+      node.power_domain = power_ev->domain;
+      node.power_cause =
+          fmt::format("{}: {}", sim::LpDomainEventKindName(power_ev->kind), power_ev->detail);
+    }
+
+    ProcessId drv = cur_entry->driver;
+    if (!drv.IsValid() && power_ev == nullptr && cur_sig.Index() < writers_of_signal_.size() &&
+        !writers_of_signal_[cur_sig.Index()].empty()) {
+      drv = writers_of_signal_[cur_sig.Index()][0];
+    }
     node.driver_process = drv;
 
     std::optional<SignalId> next_x_input;
     std::optional<WaveTransition> next_x_entry;
 
-    if (drv.IsValid() && drv.Index() < process_meta_.size()) {
+    if (power_ev == nullptr && drv.IsValid() && drv.Index() < process_meta_.size()) {
       const ProcessMeta& pm = process_meta_[drv.Index()];
       node.source_loc = pm.source_loc;
       node.branches = BranchesForProcessAt(drv, node.last_change_time);
@@ -767,6 +872,11 @@ EvidencePacket WaveDb::FindXOrigin(std::string_view signal_path, uint64_t time,
     if (!node.source_loc.empty()) {
       pkt.x_origin_loc = node.source_loc;
     }
+    if (power_ev != nullptr) {
+      pkt.x_origin_power_domain = power_ev->domain;
+      pkt.x_origin_power_event = std::string(sim::LpDomainEventKindName(power_ev->kind));
+      pkt.x_origin_power_detail = power_ev->detail;
+    }
     pkt.cone.push_back(std::move(node));
 
     if (!next_x_input.has_value()) {
@@ -777,8 +887,16 @@ EvidencePacket WaveDb::FindXOrigin(std::string_view signal_path, uint64_t time,
     cur_time = cur_entry->time;
   }
 
-  pkt.summary = fmt::format("earliest X origin for '{}' traces to '{}' at t={}", signal_path,
-                            pkt.x_origin_signal.value_or(""), pkt.x_origin_time.value_or(0));
+  if (pkt.x_origin_power_domain.has_value()) {
+    pkt.summary =
+        fmt::format("earliest X origin for '{}' traces to '{}' at t={} (UPF {} on domain '{}': {})",
+                    signal_path, pkt.x_origin_signal.value_or(""), pkt.x_origin_time.value_or(0),
+                    pkt.x_origin_power_event.value_or("ENTER_CORRUPT"), *pkt.x_origin_power_domain,
+                    pkt.x_origin_power_detail.value_or(""));
+  } else {
+    pkt.summary = fmt::format("earliest X origin for '{}' traces to '{}' at t={}", signal_path,
+                              pkt.x_origin_signal.value_or(""), pkt.x_origin_time.value_or(0));
+  }
   return pkt;
 }
 
