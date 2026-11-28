@@ -38,12 +38,17 @@ include(Sanitizers)
 include(Dependencies)
 
 # Acyclic library DAG (enforced by target_link_libraries + scripts/gate.sh):
-#   svl_base -> svl_lang -> svl_ir -> svl_frontend -> svl_sim -> svl_wavedb -> svl_query
+#   svl_base -> svl_lang -> svl_ir -> svl_frontend -> svl_sim -> svl_wavedb -> svl_query -> svl_mcp
+#   svl_base + svl_wavedb -> svl_ai (isolated loopback-only Ollama companion)
 add_subdirectory(libs/svl_base)
 add_subdirectory(libs/svl_lang)
 add_subdirectory(libs/svl_ir)
 add_subdirectory(libs/svl_frontend)
 add_subdirectory(libs/svl_sim)
+add_subdirectory(libs/svl_wavedb)
+add_subdirectory(libs/svl_query)
+add_subdirectory(libs/svl_mcp)
+add_subdirectory(libs/svl_ai)
 add_subdirectory(apps/svl)
 
 if(SVL_BUILD_TESTS)

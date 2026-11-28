@@ -24,3 +24,8 @@ add_executable(svl_hvl_test sim/svl_hvl_test.cpp)
 target_link_libraries(svl_hvl_test PRIVATE svl::frontend svl::sim GTest::gtest_main)
 svl_apply_test_cxx(svl_hvl_test)
 gtest_discover_tests(svl_hvl_test)
+
+add_executable(svl_c4_test wavedb/svl_c4_test.cpp)
+target_link_libraries(svl_c4_test PRIVATE svl::frontend svl::sim svl::wavedb svl::query svl::mcp svl::ai GTest::gtest_main)
+svl_apply_test_cxx(svl_c4_test)
+gtest_discover_tests(svl_c4_test)

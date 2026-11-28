@@ -28,6 +28,7 @@
 
 #include "svl/base/error.hpp"
 #include "svl/frontend/lower.hpp"
+#include "svl/mcp/server.hpp"
 #include "svl/sim/kernel.hpp"
 
 namespace {
@@ -38,6 +39,7 @@ void PrintHelp() {
       "\n"
       "Usage:\n"
       "  svl [options] <file.sv>...\n"
+      "  svl mcp [--ui-bridge-dir <dir>]\n"
       "  svl -gui [file.sv]\n"
       "\n"
       "Options:\n"
@@ -109,6 +111,20 @@ void ParseKeyValue(std::string_view kv, std::unordered_map<std::string, std::str
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc >= 2 && std::string_view(argv[1]) == "mcp") {
+    std::optional<std::filesystem::path> bridge_dir;
+    if (const char* env = std::getenv("SVL_UI_BRIDGE_DIR"); env != nullptr && env[0] != '\0') {
+      bridge_dir = std::filesystem::path(env);
+    }
+    for (int i = 2; i < argc; ++i) {
+      if (std::string_view(argv[i]) == "--ui-bridge-dir" && i + 1 < argc) {
+        bridge_dir = std::filesystem::path(argv[++i]);
+      }
+    }
+    svl::mcp::McpServer server(std::move(bridge_dir));
+    return server.RunStdio(std::cin, std::cout);
+  }
+
   svl::frontend::CompileOptions comp_opts;
   svl::sim::RunOptions run_opts;
   std::vector<std::filesystem::path> files;
