@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <limits>
 
 #include "kernel_internal.hpp"
 
@@ -15,7 +16,12 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
   if (options_.max_mem_bytes_override.has_value()) {
     impl_->hvl_heap.SetMemoryCapBytes(*options_.max_mem_bytes_override);
   } else if (options_.max_mem_mb > 0u) {
-    impl_->hvl_heap.SetMemoryCapBytes(options_.max_mem_mb * 1024ULL * 1024ULL);
+    constexpr uint64_t kBytesPerMiB = 1024ULL * 1024ULL;
+    constexpr uint64_t kMaxMiB = std::numeric_limits<uint64_t>::max() / kBytesPerMiB;
+    const uint64_t cap_bytes = (options_.max_mem_mb > kMaxMiB)
+                                   ? std::numeric_limits<uint64_t>::max()
+                                   : (options_.max_mem_mb * kBytesPerMiB);
+    impl_->hvl_heap.SetMemoryCapBytes(cap_bytes);
   }
 
   // 1. Populate `StateBuffer` with all signals & unpacked arrays, and pre-allocate HVL handles.
@@ -288,6 +294,9 @@ Result<RunResult> Kernel::Run() {
               });
             }
             impl_->executor->run(flow).wait();
+            if (impl_->runtime_error.has_value()) {
+              return std::unexpected(*impl_->runtime_error);
+            }
 
             // Deterministic merge in strict ascending ProcessId order!
             std::vector<SimWriteLog::DirectWrite> merged_direct;
@@ -325,6 +334,12 @@ Result<RunResult> Kernel::Run() {
             for (ProcessId pid : parallel_wave) {
               const ir::SimProcess& proc = design_.processes[pid.Index()];
               impl_->EvalCombinationalIntoLog(design_, state_, proc, now_, log);
+              if (impl_->runtime_error.has_value() || impl_->stop_requested) {
+                break;
+              }
+            }
+            if (impl_->runtime_error.has_value()) {
+              return std::unexpected(*impl_->runtime_error);
             }
             for (const auto& w : log.direct_writes) {
               if (!w.slice_lsb.has_value()) {
@@ -341,6 +356,12 @@ Result<RunResult> Kernel::Run() {
             for (const auto& w : log.net_writes) {
               impl_->CommitNetDriverWrite(design_, state_, w.net, w.driver, w.value, w.proc);
             }
+          }
+          if (impl_->runtime_error.has_value()) {
+            return std::unexpected(*impl_->runtime_error);
+          }
+          if (impl_->stop_requested) {
+            break;
           }
         }
 

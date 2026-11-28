@@ -24,6 +24,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -240,7 +241,12 @@ class WaveDb {
                                               uint64_t max_wave_bytes = 0);
 
   /// Memory cap & truncation inspection (`--max-wave-mb`).
-  void SetMemoryCapMb(uint64_t max_mb) noexcept { memory_cap_bytes_ = max_mb * 1024ULL * 1024ULL; }
+  void SetMemoryCapMb(uint64_t max_mb) noexcept {
+    constexpr uint64_t kBytesPerMiB = 1024ULL * 1024ULL;
+    constexpr uint64_t kMaxMiB = std::numeric_limits<uint64_t>::max() / kBytesPerMiB;
+    memory_cap_bytes_ =
+        (max_mb > kMaxMiB) ? std::numeric_limits<uint64_t>::max() : (max_mb * kBytesPerMiB);
+  }
   void SetMemoryCapBytes(uint64_t max_bytes) noexcept { memory_cap_bytes_ = max_bytes; }
   [[nodiscard]] uint64_t MemoryCapBytes() const noexcept { return memory_cap_bytes_; }
   [[nodiscard]] uint64_t EstimatedBytes() const noexcept { return estimated_bytes_; }

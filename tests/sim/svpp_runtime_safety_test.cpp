@@ -134,6 +134,56 @@ endmodule
   EXPECT_EQ(static_cast<int>(res.error().CliExitCode()), 5);
 }
 
+TEST(RuntimeSafetyTest, ContinuousAssignFunctionTripsWatchdogAndRecursionCap) {
+  // 1. Continuous assign calling a runaway loop function (no procedural processes).
+  const auto spin_design = frontend::CompileString("cont_assign_spin.sv", R"(
+module top;
+  function automatic logic [7:0] spin(input logic [7:0] x);
+    logic [7:0] acc = x;
+    while (1) begin
+      acc = acc + 8'd1;
+    end
+    return acc;
+  endfunction
+
+  logic [7:0] a = 8'd1;
+  wire [7:0] y;
+  assign y = spin(a);
+endmodule
+)");
+  ASSERT_TRUE(spin_design.has_value()) << spin_design.error().Format();
+
+  RunOptions spin_opts;
+  spin_opts.max_loop_iters = 200;
+  Kernel spin_k(*spin_design, spin_opts);
+  const auto spin_res = spin_k.Run();
+  ASSERT_FALSE(spin_res.has_value());
+  EXPECT_EQ(spin_res.error().code, ErrorCode::kWatchdogTimeout);
+  EXPECT_EQ(static_cast<int>(spin_res.error().CliExitCode()), 5);
+
+  // 2. Continuous assign calling an infinitely recursive function.
+  const auto rec_design = frontend::CompileString("cont_assign_rec.sv", R"(
+module top;
+  function automatic logic [7:0] boom(input logic [7:0] n);
+    return boom(n + 8'd1);
+  endfunction
+
+  logic [7:0] a = 8'd0;
+  wire [7:0] y;
+  assign y = boom(a);
+endmodule
+)");
+  ASSERT_TRUE(rec_design.has_value()) << rec_design.error().Format();
+
+  RunOptions rec_opts;
+  rec_opts.max_recursion_depth = 24;
+  Kernel rec_k(*rec_design, rec_opts);
+  const auto rec_res = rec_k.Run();
+  ASSERT_FALSE(rec_res.has_value());
+  EXPECT_EQ(rec_res.error().code, ErrorCode::kResourceLimit);
+  EXPECT_EQ(static_cast<int>(rec_res.error().CliExitCode()), 5);
+}
+
 TEST(RuntimeSafetyTest, ZeroDelayCombOscillationWatchdog) {
   const auto design = frontend::CompileString("comb_osc.sv", R"(
 module top;
@@ -427,11 +477,21 @@ TEST(RuntimeSafetyTest, CliFlagsAndSigintGracefulFlush) {
   EXPECT_EQ(r_mem.exit_code, 5) << r_mem.output;
   EXPECT_NE(r_mem.output.find("E_RESOURCE_LIMIT"), std::string::npos) << r_mem.output;
 
-  // 5. Invalid CLI limit value rejected cleanly
+  // 5. Invalid CLI limit values (non-numeric or MiB-to-bytes overflow) rejected cleanly
   const auto r_bad = RunSvppCli({"--max-loop-iters", "not_a_number", loop_sv.string()});
   EXPECT_TRUE(r_bad.exited_normally);
   EXPECT_NE(r_bad.exit_code, 0);
   EXPECT_NE(r_bad.output.find("E_INVALID_OPTION"), std::string::npos) << r_bad.output;
+
+  const auto r_ovf_mem = RunSvppCli({"--max-mem-mb", "17592186044416", mem_sv.string()});
+  EXPECT_TRUE(r_ovf_mem.exited_normally);
+  EXPECT_NE(r_ovf_mem.exit_code, 0);
+  EXPECT_NE(r_ovf_mem.output.find("E_INVALID_OPTION"), std::string::npos) << r_ovf_mem.output;
+
+  const auto r_ovf_wave = RunSvppCli({"--max-wave-mb", "17592186044416", mem_sv.string()});
+  EXPECT_TRUE(r_ovf_wave.exited_normally);
+  EXPECT_NE(r_ovf_wave.exit_code, 0);
+  EXPECT_NE(r_ovf_wave.output.find("E_INVALID_OPTION"), std::string::npos) << r_ovf_wave.output;
 
   // 6. Live SIGINT graceful shutdown flushes VCD + $fopen (+ UCIS XML when FC4SC enabled) cleanly
   const auto sig_sv = dir / "sig_flush.sv";

@@ -5,6 +5,7 @@
 #include <array>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -166,6 +167,11 @@ TEST(WaveDbCapTest, CliMaxWaveMbFlagRunsCleanly) {
   EXPECT_TRUE(WIFEXITED(status));
   EXPECT_EQ(WEXITSTATUS(status), 0) << out;
   EXPECT_NE(out.find("\"schema\":\"svpp.evidence/1\""), std::string::npos) << out;
+
+  // Verify SetMemoryCapMb saturates rather than wrapping to 0 on huge MiB values.
+  WaveDb sat_db;
+  sat_db.SetMemoryCapMb(1ULL << 44);
+  EXPECT_EQ(sat_db.MemoryCapBytes(), std::numeric_limits<uint64_t>::max());
 
   std::filesystem::remove_all(dir);
 }

@@ -206,6 +206,9 @@ int HandleCosimSubcommand(int argc, char** argv) {
     yyjson_doc_free(ddoc);
   }
   fmt::print("{}\n", WriteMut(doc));
+  if (const int sig = sig_guard.ReceivedSignal(); sig != 0) {
+    return 128 + sig;
+  }
   return 0;
 }
 
@@ -291,6 +294,9 @@ int HandleCocotbSubcommand(int argc, char** argv) {
   }
   if (!vpi.VpiLog().empty()) {
     fmt::print("{}", vpi.VpiLog());
+  }
+  if (const int sig = sig_guard.ReceivedSignal(); sig != 0) {
+    return 128 + sig;
   }
   return 0;
 }

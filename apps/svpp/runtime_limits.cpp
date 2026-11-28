@@ -115,6 +115,13 @@ bool TryConsumeRuntimeLimitOption(int argc, char** argv, int& i, RuntimeLimitOpt
       err_out = std::unexpected(std::move(parsed).error());
       return true;
     }
+    constexpr uint64_t kMaxMiB = std::numeric_limits<uint64_t>::max() / (1024ULL * 1024ULL);
+    if (*parsed > kMaxMiB) {
+      err_out = std::unexpected(
+          svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                            fmt::format("value '{}' out of range for '--max-mem-mb'", raw)));
+      return true;
+    }
     out.max_mem_mb = *parsed;
     return true;
   }
@@ -125,6 +132,13 @@ bool TryConsumeRuntimeLimitOption(int argc, char** argv, int& i, RuntimeLimitOpt
     auto parsed = ParseU64Arg("--max-wave-mb", raw);
     if (!parsed.has_value()) {
       err_out = std::unexpected(std::move(parsed).error());
+      return true;
+    }
+    constexpr uint64_t kMaxMiB = std::numeric_limits<uint64_t>::max() / (1024ULL * 1024ULL);
+    if (*parsed > kMaxMiB) {
+      err_out = std::unexpected(
+          svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                            fmt::format("value '{}' out of range for '--max-wave-mb'", raw)));
       return true;
     }
     out.max_wave_mb = *parsed;
@@ -158,7 +172,12 @@ uint64_t WaveDbCapBytes(const RuntimeLimitOptions& limits) noexcept {
   if (!limits.max_wave_mb.has_value()) {
     return 0u;
   }
-  return (*limits.max_wave_mb) * 1024ULL * 1024ULL;
+  constexpr uint64_t kBytesPerMiB = 1024ULL * 1024ULL;
+  constexpr uint64_t kMaxMiB = std::numeric_limits<uint64_t>::max() / kBytesPerMiB;
+  if (*limits.max_wave_mb > kMaxMiB) {
+    return std::numeric_limits<uint64_t>::max();
+  }
+  return (*limits.max_wave_mb) * kBytesPerMiB;
 }
 
 std::string_view RuntimeLimitHelpText() noexcept {
