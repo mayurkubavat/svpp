@@ -33,6 +33,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -79,9 +80,16 @@ struct RunOptions {
   std::optional<uint64_t> max_time;
   bool strict_time_limit = false;
   uint64_t max_deltas_per_time = 100'000;
+  uint64_t max_loop_iters = 10'000'000;            ///< 0 = unlimited; procedural loop watchdog.
+  uint32_t max_recursion_depth = 256;              ///< 0 = unlimited; function/task call-stack cap.
+  uint64_t max_mem_mb = 0;                         ///< 0 = unlimited; HvlHeap cap in MiB.
+  std::optional<uint64_t> max_mem_bytes_override;  ///< Optional exact byte cap (tests/embedders).
+  const std::atomic<bool>* stop_flag = nullptr;    ///< Optional async-signal-safe external stop.
   std::optional<std::filesystem::path> vcd_path;
   std::filesystem::path work_dir = std::filesystem::current_path();
 };
+
+using KernelConfig = RunOptions;
 
 /// Runtime `if`/`else`/`case` branch decision recorded for causal cone & X-origin provenance.
 struct BranchDecision {
@@ -147,6 +155,7 @@ struct RunResult {
   uint64_t wall_us = 0;
   bool finished_by_system_task = false;
   bool hit_time_limit = false;
+  bool stopped_externally = false;
   std::string stdout_text;
   uint64_t assertions_passed = 0;
   uint64_t assertions_failed = 0;
@@ -209,6 +218,16 @@ class Kernel {
   void ScheduleReadOnlySynch(ExternalCallback cb);
   void ScheduleNextSimTime(ExternalCallback cb);
   void RequestFinish();
+
+  /// Thread-safe / async-signal-safe cooperative cancellation request.
+  void RequestStop() noexcept { external_stop_.store(true, std::memory_order_release); }
+
+  /// Returns true if `RequestStop()` or `RunOptions::stop_flag` has been signaled.
+  [[nodiscard]] bool IsStopRequested() const noexcept {
+    return external_stop_.load(std::memory_order_acquire) ||
+           (options_.stop_flag != nullptr && options_.stop_flag->load(std::memory_order_acquire));
+  }
+
   [[nodiscard]] Status ExternalDeposit(SignalId sig, const Logic4& val);
   [[nodiscard]] Status ExternalForce(SignalId sig, const Logic4& val);
   [[nodiscard]] Status ExternalRelease(SignalId sig);
@@ -231,6 +250,7 @@ class Kernel {
   ConstraintSolver* solver_ = nullptr;
   CoverageCollector* coverage_ = nullptr;
   PowerIntentEngine* lp_ = nullptr;
+  std::atomic<bool> external_stop_{false};
   std::unique_ptr<Impl> impl_;
 };
 

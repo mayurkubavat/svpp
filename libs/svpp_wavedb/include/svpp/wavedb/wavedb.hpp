@@ -24,6 +24,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -134,6 +135,8 @@ struct EvidencePacket {
   std::string query;
   std::string summary;
   bool truncated = false;
+  bool wavedb_truncated = false;
+  uint64_t wavedb_dropped_transitions = 0;
   uint32_t compaction_stage = 0;  ///< 0 = uncompacted, 1..4 = applied compaction tier.
 
   // Seam-specific structured payloads:
@@ -167,6 +170,20 @@ struct AssertionRecord {
   bool is_concurrent = false;
   std::string source_loc;
   std::string message;
+};
+
+/// Memory-budget & truncation statistics for `WaveDb` (`--max-wave-mb`).
+struct WaveDbStats {
+  size_t signal_count = 0;
+  size_t total_transitions = 0;
+  uint64_t estimated_bytes = 0;
+  uint64_t memory_cap_bytes = 0;  ///< `0` means unlimited.
+  bool truncated = false;
+  uint64_t dropped_transitions = 0;
+  uint64_t dropped_branches = 0;
+  uint64_t dropped_events = 0;
+
+  [[nodiscard]] std::string ToJson() const;
 };
 
 /// Time-indexed 4-state waveform database with optional `SimDesign` driver metadata.
@@ -220,7 +237,22 @@ class WaveDb {
   [[nodiscard]] SignalId AddSignal(std::string path, uint32_t width, bool is_signed = false);
 
   /// Loads an IEEE 1364 `.vcd` waveform file into a standalone `WaveDb`.
-  [[nodiscard]] static Result<WaveDb> LoadVcd(const std::filesystem::path& path);
+  [[nodiscard]] static Result<WaveDb> LoadVcd(const std::filesystem::path& path,
+                                              uint64_t max_wave_bytes = 0);
+
+  /// Memory cap & truncation inspection (`--max-wave-mb`).
+  void SetMemoryCapMb(uint64_t max_mb) noexcept {
+    constexpr uint64_t kBytesPerMiB = 1024ULL * 1024ULL;
+    constexpr uint64_t kMaxMiB = std::numeric_limits<uint64_t>::max() / kBytesPerMiB;
+    memory_cap_bytes_ =
+        (max_mb > kMaxMiB) ? std::numeric_limits<uint64_t>::max() : (max_mb * kBytesPerMiB);
+  }
+  void SetMemoryCapBytes(uint64_t max_bytes) noexcept { memory_cap_bytes_ = max_bytes; }
+  [[nodiscard]] uint64_t MemoryCapBytes() const noexcept { return memory_cap_bytes_; }
+  [[nodiscard]] uint64_t EstimatedBytes() const noexcept { return estimated_bytes_; }
+  [[nodiscard]] bool IsTruncated() const noexcept { return truncated_; }
+  [[nodiscard]] uint64_t DroppedTransitions() const noexcept { return dropped_transitions_; }
+  [[nodiscard]] WaveDbStats Stats() const noexcept;
 
   /// Returns settled transition at or before `time` (binary search, `O(log N)`).
   [[nodiscard]] std::optional<WaveTransition> ValueAt(SignalId sig, uint64_t time) const;
@@ -268,6 +300,14 @@ class WaveDb {
   std::vector<sim::PowerDomainEvent> power_events_;
   std::vector<sim::PstTransitionEvent> pst_transitions_;
   uint64_t max_time_ = 0;
+  uint64_t memory_cap_bytes_ = 0;  ///< `0` means unlimited.
+  uint64_t estimated_bytes_ = 0;
+  bool truncated_ = false;
+  uint64_t dropped_transitions_ = 0;
+  uint64_t dropped_branches_ = 0;
+  uint64_t dropped_events_ = 0;
+
+  [[nodiscard]] bool TryAccountBytes(uint64_t delta_bytes) noexcept;
 };
 
 /// Live `svpp::sim::PhaseHook` adapter that records initial values and all transitions into

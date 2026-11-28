@@ -220,8 +220,11 @@ struct Kernel::Impl {
   VcdWriter vcd;
   std::string stdout_buf;
   bool stop_requested = false;
+  bool stopped_externally = false;
   uint64_t delta_count = 0;
   uint32_t current_delta = 0;
+  uint32_t sync_call_depth = 0;
+  uint64_t sync_loop_iters = 0;
 
   // Local string pool, file I/O descriptors, and positive clocking input-skew history.
   const std::vector<ir::LocalSlotMeta>* current_local_metas_ = nullptr;
@@ -360,6 +363,19 @@ struct Kernel::Impl {
   void EvaluatePendingSvaTicks(const ir::SimDesign& design, StateBuffer& state, uint64_t now);
   void FinishTaskCallFrame(const ir::SimDesign& design, StateBuffer& state, ProcRuntime& pr,
                            uint64_t now, ProcessId pid);
+  Status ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer& state, ProcessId pid,
+                           const ir::IrStmt* cur_stmt, const ir::HvlMethodCallIrStmt& node,
+                           uint64_t now, bool& suspended);
+
+  // Runtime safety watchdogs, resource caps, and output flushing (`kernel_safety.cpp`).
+  [[nodiscard]] bool CheckExternalStop() noexcept;
+  [[nodiscard]] bool CheckLoopBudget(uint64_t& iter_count, SourceLoc loc = SourceLoc::Unknown());
+  [[nodiscard]] uint32_t ActiveTaskCallDepth(ProcessId pid) const noexcept;
+  [[nodiscard]] bool CheckRecursionDepth(std::string_view sub_name,
+                                         SourceLoc loc = SourceLoc::Unknown());
+  [[nodiscard]] bool CheckHeapBudget(uint64_t extra_bytes, SourceLoc loc = SourceLoc::Unknown());
+  void ReportHeapLimitIfExceeded(SourceLoc loc = SourceLoc::Unknown());
+  void FlushAndCloseOutputs() noexcept;
 };
 
 }  // namespace svpp::sim

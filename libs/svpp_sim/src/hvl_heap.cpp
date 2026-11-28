@@ -16,7 +16,39 @@ HvlHeap::HvlHeap() {
   covergroups_.emplace_back();
 }
 
+uint64_t HvlHeap::EstimateValueBytes(const HvlValue& val) noexcept {
+  uint64_t bytes = sizeof(HvlValue) + val.str.size();
+  const uint32_t w = val.bits.Width();
+  if (w > 64u) {
+    const uint64_t words = (static_cast<uint64_t>(w) + 63u) / 64u;
+    bytes += words * 16u;
+  }
+  return bytes;
+}
+
+bool HvlHeap::TryAccountBytes(uint64_t delta_bytes) noexcept {
+  if (max_bytes_ > 0u) {
+    if (delta_bytes > max_bytes_ || estimated_bytes_ > (max_bytes_ - delta_bytes)) {
+      memory_limit_exceeded_ = true;
+      return false;
+    }
+  }
+  estimated_bytes_ += delta_bytes;
+  return true;
+}
+
+void HvlHeap::ReleaseBytes(uint64_t delta_bytes) noexcept {
+  if (delta_bytes >= estimated_bytes_) {
+    estimated_bytes_ = 0;
+  } else {
+    estimated_bytes_ -= delta_bytes;
+  }
+}
+
 uint32_t HvlHeap::AllocEvent() {
+  if (!TryAccountBytes(sizeof(EventSlot))) {
+    return 0u;
+  }
   const auto id = static_cast<uint32_t>(events_.size());
   events_.emplace_back();
   return id;
@@ -31,6 +63,9 @@ const EventSlot* HvlHeap::GetEvent(uint32_t handle) const noexcept {
 }
 
 uint32_t HvlHeap::AllocSemaphore(int64_t initial_keys) {
+  if (!TryAccountBytes(sizeof(SemaphoreSlot))) {
+    return 0u;
+  }
   const auto id = static_cast<uint32_t>(semaphores_.size());
   semaphores_.push_back(SemaphoreSlot{.keys = initial_keys, .waiters = {}});
   return id;
@@ -41,6 +76,9 @@ SemaphoreSlot* HvlHeap::GetSemaphore(uint32_t handle) noexcept {
 }
 
 uint32_t HvlHeap::AllocMailbox(uint32_t bound) {
+  if (!TryAccountBytes(sizeof(MailboxSlot))) {
+    return 0u;
+  }
   const auto id = static_cast<uint32_t>(mailboxes_.size());
   mailboxes_.push_back(
       MailboxSlot{.bound = bound, .queue = {}, .get_waiters = {}, .put_waiters = {}});
@@ -53,6 +91,9 @@ MailboxSlot* HvlHeap::GetMailbox(uint32_t handle) noexcept {
 
 uint32_t HvlHeap::AllocQueue(uint32_t elem_width, bool elem_signed, bool elem_string,
                              uint32_t max_bound) {
+  if (!TryAccountBytes(sizeof(QueueSlot))) {
+    return 0u;
+  }
   const auto id = static_cast<uint32_t>(queues_.size());
   queues_.push_back(QueueSlot{
       .elem_width = elem_width,
@@ -69,6 +110,9 @@ QueueSlot* HvlHeap::GetQueue(uint32_t handle) noexcept {
 }
 
 uint32_t HvlHeap::AllocDynArray(uint32_t elem_width, bool elem_signed, bool elem_string) {
+  if (!TryAccountBytes(sizeof(DynArraySlot))) {
+    return 0u;
+  }
   const auto id = static_cast<uint32_t>(dyn_arrays_.size());
   dyn_arrays_.push_back(DynArraySlot{
       .elem_width = elem_width,
@@ -84,6 +128,9 @@ DynArraySlot* HvlHeap::GetDynArray(uint32_t handle) noexcept {
 }
 
 uint32_t HvlHeap::AllocAssocArray(uint32_t elem_width, bool elem_signed, bool key_is_string) {
+  if (!TryAccountBytes(sizeof(AssocArraySlot))) {
+    return 0u;
+  }
   const auto id = static_cast<uint32_t>(assoc_arrays_.size());
   assoc_arrays_.push_back(AssocArraySlot{
       .elem_width = elem_width,
@@ -100,6 +147,11 @@ AssocArraySlot* HvlHeap::GetAssocArray(uint32_t handle) noexcept {
 }
 
 ObjectId HvlHeap::AllocObject(ClassId class_id, size_t field_count) {
+  const uint64_t cost =
+      sizeof(ClassObjectSlot) + static_cast<uint64_t>(field_count) * sizeof(HvlValue);
+  if (!TryAccountBytes(cost)) {
+    return ObjectId::Invalid();
+  }
   const ObjectId id(static_cast<uint32_t>(objects_.size()));
   objects_.push_back(ClassObjectSlot{
       .class_id = class_id,
@@ -120,6 +172,10 @@ const ClassObjectSlot* HvlHeap::GetObject(ObjectId id) const noexcept {
 
 uint32_t HvlHeap::AllocCovergroup(uint32_t covergroup_id, uint32_t collector_handle,
                                   ObjectId owner_obj, std::string inst_name) {
+  const uint64_t cost = sizeof(CovergroupInstSlot) + inst_name.size();
+  if (!TryAccountBytes(cost)) {
+    return 0u;
+  }
   const auto id = static_cast<uint32_t>(covergroups_.size());
   covergroups_.push_back(CovergroupInstSlot{
       .covergroup_id = covergroup_id,

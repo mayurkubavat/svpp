@@ -24,7 +24,9 @@ EvidencePacket WaveDb::InspectState(uint64_t time, std::string_view glob_pattern
     }
   }
   pkt.total_matched = matched.size();
-  pkt.truncated = matched.size() > max_signals;
+  pkt.wavedb_truncated = truncated_;
+  pkt.wavedb_dropped_transitions = dropped_transitions_;
+  pkt.truncated = matched.size() > max_signals || truncated_;
 
   for (size_t i = 0; i < std::min(matched.size(), max_signals); ++i) {
     const WaveSignalRecord& rec = signals_[matched[i].Index()];
@@ -53,6 +55,11 @@ EvidencePacket WaveDb::ActiveDriverCone(std::string_view signal_path, uint64_t t
   pkt.kind = EvidenceKind::kActiveDriverCone;
   pkt.query_time = time;
   pkt.query = std::string(signal_path);
+  pkt.wavedb_truncated = truncated_;
+  pkt.wavedb_dropped_transitions = dropped_transitions_;
+  if (truncated_) {
+    pkt.truncated = true;
+  }
 
   const auto root = FindSignal(signal_path);
   if (!root.has_value()) {
@@ -149,6 +156,11 @@ EvidencePacket WaveDb::FindXOrigin(std::string_view signal_path, uint64_t time,
   pkt.kind = EvidenceKind::kFindXOrigin;
   pkt.query_time = time;
   pkt.query = std::string(signal_path);
+  pkt.wavedb_truncated = truncated_;
+  pkt.wavedb_dropped_transitions = dropped_transitions_;
+  if (truncated_) {
+    pkt.truncated = true;
+  }
 
   const auto root = FindSignal(signal_path);
   if (!root.has_value()) {
@@ -307,6 +319,11 @@ EvidencePacket WaveDb::QueryWaveWindow(std::string_view glob_pattern, uint64_t t
   pkt.kind = EvidenceKind::kQueryWaveWindow;
   pkt.query_time = t_start;
   pkt.query = fmt::format("{} [{},{}]", glob_pattern, t_start, t_end);
+  pkt.wavedb_truncated = truncated_;
+  pkt.wavedb_dropped_transitions = dropped_transitions_;
+  if (truncated_) {
+    pkt.truncated = true;
+  }
 
   for (const WaveSignalRecord& rec : signals_) {
     if (!MatchGlob(glob_pattern, rec.path)) {
@@ -343,6 +360,11 @@ EvidencePacket WaveDb::DiffTraces(const WaveDb& lhs, const WaveDb& rhs,
   EvidencePacket pkt;
   pkt.kind = EvidenceKind::kDiffTraces;
   pkt.query = std::string(glob_pattern);
+  pkt.wavedb_truncated = lhs.truncated_ || rhs.truncated_;
+  pkt.wavedb_dropped_transitions = lhs.dropped_transitions_ + rhs.dropped_transitions_;
+  if (pkt.wavedb_truncated) {
+    pkt.truncated = true;
+  }
 
   std::set<std::string> all_paths;
   for (const WaveSignalRecord& s : lhs.signals_) {

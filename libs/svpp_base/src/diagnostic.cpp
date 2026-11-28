@@ -335,6 +335,8 @@ DiagnosticCode ErrorCodeToDiagnosticCode(ErrorCode code) noexcept {
       return DiagnosticCode::kRuntimeError;
     case ErrorCode::kTimeLimit:
     case ErrorCode::kMemoryBudgetExceeded:
+    case ErrorCode::kWatchdogTimeout:
+    case ErrorCode::kResourceLimit:
       return DiagnosticCode::kWatchdogError;
     case ErrorCode::kInternal:
       return DiagnosticCode::kInternalError;

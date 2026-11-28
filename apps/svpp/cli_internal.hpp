@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "runtime_limits.hpp"
 #include "svpp/base/diagnostic.hpp"
 #include "svpp/base/error.hpp"
 #include "svpp/frontend/lower.hpp"
@@ -39,6 +40,7 @@ struct ParsedInputs {
   std::string lp_corrupt_str = "x";
   uint64_t lp_seed = 0x5EED1801ULL;
   std::optional<std::filesystem::path> lp_ucis_path;
+  RuntimeLimitOptions limits;
 };
 
 struct RecordedSim {
@@ -63,7 +65,8 @@ svpp::Result<RecordedSim> CompileAndRecord(const ParsedInputs& in,
                                            std::optional<uint64_t> max_time);
 svpp::Result<svpp::wavedb::WaveDb> LoadWaveDbFromPath(const std::filesystem::path& p,
                                                       const svpp::frontend::CompileOptions& copts,
-                                                      std::optional<uint64_t> max_time);
+                                                      std::optional<uint64_t> max_time,
+                                                      const RuntimeLimitOptions& limits = {});
 bool TryConsumeDiagOption(int argc, char** argv, int& i, ParsedInputs& in, svpp::Status& err_out);
 void PrintDiagnostics(const svpp::DiagnosticBag& bag, const svpp::lang::SourceManager* sources,
                       const DiagCliOptions& opts, bool legacy_json_mode,

@@ -1,4 +1,4 @@
-add_executable(svpp cli_args.cpp cli_diag.cpp cli_evidence.cpp main.cpp)
+add_executable(svpp cli_args.cpp cli_diag.cpp cli_evidence.cpp runtime_limits.cpp main.cpp)
 
 target_link_libraries(svpp PRIVATE
   svpp::frontend

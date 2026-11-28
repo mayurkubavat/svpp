@@ -57,6 +57,7 @@ void PrintHelp() {
       "  --threads <N>           Worker threads for parallel backend (default: 4)\n"
       "  --max-time <T>          Stop simulation at time T\n"
       "  --strict-time-limit     Exit with code 5 if --max-time is reached\n"
+      "{}"
       "  --vcd <path>            Write IEEE 1364 VCD waveform to <path>\n"
       "  --diag-format=FMT       Diagnostic format: human|json|sarif (default: human)\n"
       "  -Werror                 Promote all compiler warnings to errors\n"
@@ -66,7 +67,7 @@ void PrintHelp() {
       "  -gui, --gui             Launch SV++ Studio GUI workbench\n"
       "  -V, --version           Print version and exit\n"
       "  -h, --help              Print this help and exit\n",
-      kSvppVersion);
+      kSvppVersion, RuntimeLimitHelpText());
 }
 
 std::string WriteMut(yyjson_mut_doc* doc) {
@@ -91,6 +92,7 @@ std::string FormatRunJson(const svpp::sim::RunResult& res, std::string_view back
   yyjson_mut_obj_add_uint(doc, root, "wall_us", res.wall_us);
   yyjson_mut_obj_add_bool(doc, root, "finished", res.finished_by_system_task);
   yyjson_mut_obj_add_bool(doc, root, "hit_time_limit", res.hit_time_limit);
+  yyjson_mut_obj_add_bool(doc, root, "interrupted", res.stopped_externally);
   yyjson_mut_obj_add_strncpy(doc, root, "stdout", res.stdout_text.data(), res.stdout_text.size());
   return WriteMut(doc);
 }
@@ -124,6 +126,7 @@ std::string FormatStatsJson(const svpp::ir::SimDesign& design, const svpp::sim::
   yyjson_mut_obj_add_uint(doc, root, "wall_us", res.wall_us);
   yyjson_mut_obj_add_bool(doc, root, "finished", res.finished_by_system_task);
   yyjson_mut_obj_add_bool(doc, root, "hit_time_limit", res.hit_time_limit);
+  yyjson_mut_obj_add_bool(doc, root, "interrupted", res.stopped_externally);
   return WriteMut(doc);
 }
 
@@ -327,11 +330,15 @@ svpp::Result<RecordedSim> CompileAndRecord(const ParsedInputs& in,
                                            std::optional<uint64_t> max_time) {
   SVPP_ASSIGN_OR_RETURN(svpp::ir::SimDesign design,
                         svpp::frontend::CompileFiles(in.files, in.comp_opts));
+  ScopedSignalStopGuard sig_guard;
   svpp::sim::RunOptions ropts;
   ropts.max_time = max_time;
+  ApplyRuntimeLimits(in.limits, ropts);
+  ropts.stop_flag = sig_guard.StopFlag();
 
   RecordedSim out;
   out.design = std::move(design);
+  ApplyWaveDbLimit(in.limits, out.wavedb);
   svpp::wavedb::WaveDbRecorder rec(out.wavedb, out.design);
   svpp::sim::Kernel kernel(out.design, ropts);
 
@@ -357,12 +364,14 @@ svpp::Result<RecordedSim> CompileAndRecord(const ParsedInputs& in,
 
 svpp::Result<svpp::wavedb::WaveDb> LoadWaveDbFromPath(const std::filesystem::path& p,
                                                       const svpp::frontend::CompileOptions& copts,
-                                                      std::optional<uint64_t> max_time) {
+                                                      std::optional<uint64_t> max_time,
+                                                      const RuntimeLimitOptions& limits) {
   if (p.extension() == ".vcd") {
-    return svpp::wavedb::WaveDb::LoadVcd(p);
+    return svpp::wavedb::WaveDb::LoadVcd(p, WaveDbCapBytes(limits));
   }
   ParsedInputs pi;
   pi.comp_opts = copts;
+  pi.limits = limits;
   pi.files.push_back(p);
   SVPP_ASSIGN_OR_RETURN(RecordedSim rec, CompileAndRecord(pi, max_time));
   return std::move(rec.wavedb);
@@ -486,6 +495,9 @@ bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
   }
   if (arg.starts_with("--lp-ucis=")) {
     in.lp_ucis_path = std::string(arg.substr(10));
+    return true;
+  }
+  if (TryConsumeRuntimeLimitOption(argc, argv, i, in.limits, err_out)) {
     return true;
   }
   return false;

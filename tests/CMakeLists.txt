@@ -30,10 +30,27 @@ target_link_libraries(svpp_sva_test PRIVATE svpp::frontend svpp::sim svpp::waved
 svpp_apply_test_cxx(svpp_sva_test)
 gtest_discover_tests(svpp_sva_test)
 
+add_executable(svpp_runtime_safety_test sim/svpp_runtime_safety_test.cpp)
+target_link_libraries(svpp_runtime_safety_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+target_compile_definitions(svpp_runtime_safety_test PRIVATE SVPP_CLI_BIN_PATH="$<TARGET_FILE:svpp>")
+if(SVPP_HAS_FC4SC)
+  target_compile_definitions(svpp_runtime_safety_test PRIVATE SVPP_HAS_FC4SC=1)
+endif()
+add_dependencies(svpp_runtime_safety_test svpp)
+svpp_apply_test_cxx(svpp_runtime_safety_test)
+gtest_discover_tests(svpp_runtime_safety_test)
+
 add_executable(svpp_c4_test wavedb/svpp_c4_test.cpp)
 target_link_libraries(svpp_c4_test PRIVATE svpp::frontend svpp::sim svpp::wavedb svpp::query svpp::mcp svpp::ai GTest::gtest_main)
 svpp_apply_test_cxx(svpp_c4_test)
 gtest_discover_tests(svpp_c4_test)
+
+add_executable(svpp_wavedb_cap_test wavedb/svpp_wavedb_cap_test.cpp)
+target_link_libraries(svpp_wavedb_cap_test PRIVATE svpp::frontend svpp::sim svpp::wavedb GTest::gtest_main)
+target_compile_definitions(svpp_wavedb_cap_test PRIVATE SVPP_CLI_BIN_PATH="$<TARGET_FILE:svpp>")
+add_dependencies(svpp_wavedb_cap_test svpp)
+svpp_apply_test_cxx(svpp_wavedb_cap_test)
+gtest_discover_tests(svpp_wavedb_cap_test)
 
 # Milestone C5: compiled-C DPI-C & VPI shared library fixtures + co-sim GoogleTest suite
 add_library(svpp_dpi_sample_lib MODULE cosim/dpi_sample_lib.c)

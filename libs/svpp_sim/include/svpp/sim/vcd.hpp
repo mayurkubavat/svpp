@@ -26,11 +26,15 @@ namespace svpp::sim {
 class VcdWriter {
  public:
   VcdWriter() = default;
+  ~VcdWriter();
+  VcdWriter(const VcdWriter&) = delete;
+  VcdWriter& operator=(const VcdWriter&) = delete;
 
   [[nodiscard]] Status Open(const std::filesystem::path& path, const ir::SimDesign& design);
   void WriteInitial(uint64_t time, const std::vector<Logic4>& values);
   void RecordChange(uint64_t time, SignalId id, const Logic4& value);
   void Flush();
+  void Close();
 
   [[nodiscard]] bool IsOpen() const noexcept { return file_.is_open(); }
 
