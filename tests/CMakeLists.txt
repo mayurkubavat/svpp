@@ -102,6 +102,18 @@ if(SVL_HAS_CRAVE)
   gtest_discover_tests(svl_crave_diff_test)
 endif()
 
+if(SVL_HAS_FC4SC)
+  add_executable(svl_fc4sc_test crv_cov/svl_fc4sc_test.cpp)
+  target_link_libraries(svl_fc4sc_test PRIVATE svl::frontend svl::sim svl::fc4sc GTest::gtest_main)
+  svl_apply_test_cxx(svl_fc4sc_test)
+  gtest_discover_tests(svl_fc4sc_test)
+
+  add_executable(svl_fc4sc_oracle_test crv_cov/svl_fc4sc_oracle_test.cpp)
+  target_link_libraries(svl_fc4sc_oracle_test PRIVATE svl::sim svl::fc4sc GTest::gtest_main)
+  svl_apply_test_cxx(svl_fc4sc_oracle_test)
+  gtest_discover_tests(svl_fc4sc_oracle_test)
+endif()
+
 # Optional zero-FFI Accellera SystemC 3.0 + TLM-2.0 in-process co-sim test (when installed on host)
 if(NOT SVL_ENABLE_ASAN_UBSAN AND NOT SVL_ENABLE_TSAN)
   set(_sc_candidates
