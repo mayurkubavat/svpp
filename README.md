@@ -1,68 +1,49 @@
 # svl
 
-A modular, deterministic IEEE 1800-2023 SystemVerilog event-driven simulator, bounded waveform Evidence Engine (`svl-wavedb`), local Ollama verification companion (`svl-ai`), and optional C++17 IEEE 1666 SystemC 3.0 / TLM-2.0 Rung 3 co-simulation adapter (`svl-sc`) written in Rust on [`svlang`](https://crates.io/crates/svlang).
+A pure modern **C++23** IEEE 1800-2023 SystemVerilog & IEEE 1666 SystemC 3.0 / TLM-2.0 simulator, clean-room SV frontend (`svl_lang`), bounded deterministic Evidence Engine (`svl_wavedb`), 25-tool stdio MCP server (`svl_mcp`), loopback-only local Ollama companion (`svl_ai`), DPI-C / VPI (`cocotb 2.1.0`) runtime, and zero-Rust cross-platform desktop workbench (`SVL.app` / `svl-studio`).
 
-> **Status: `v0.3.0` — IEEE 1800-2023 RTL Core + Deterministic Evidence Engine (`svl-wavedb`) + Local Ollama Companion (`apps/svl-ai`) + Optional SystemC 3.0 / TLM-2.0 Rung 3 Co-Sim (`crates/svl-sc`).**
+> **Status: `v0.5.0` — 100% Pure C++23 (`-std=c++23 -fno-exceptions -fno-rtti`), zero Rust, zero third-party `slang`, macOS + Linux.**
 
-## Workspace Crates
+## Architecture & Libraries
 
-| Crate | Path | Version | Purpose |
-| --- | --- | --- | --- |
-| **`svl`** | `.` (`src/`) | `0.3.0` | Deterministic IEEE 1800-2023 simulator, CLI (including `svl cosim` delegation), `UiBridge`, and `--features mcp` / `--features fst` / `--features parallel` (`#![forbid(unsafe_code)]`, zero C++/HTTP/LLM) |
-| **`svl-wavedb`** | `crates/svl-wavedb/` | `0.3.0` | Standalone planar 4-state `WaveDb`, VCD & `--features fst` FST readers, and 5 bounded `svl.evidence/1` seams (`#![forbid(unsafe_code)]`, zero `svl`/`svlang`/C++/HTTP/LLM) |
-| **`svl-ai`** | `apps/svl-ai/` | `0.3.0` (`publish = false`) | Local Ollama (`http://localhost:11434`) companion for Gemma 3 + Qwen Coder over bounded `svl.evidence/1` packets (`#![forbid(unsafe_code)]`) |
-| **`svl-sc`** | `crates/svl-sc/` | `0.3.0` (`publish = false`) | Optional C++17 IEEE 1666 SystemC 3.0 & loosely-timed TLM-2.0 adapter (`b_transport` + `tlm_quantumkeeper`), planar `StateBuffer` bindings, SV→SC 2-state X-guards, and Rung 3 lockstep dual-DUT co-sim (`unsafe` isolated to `src/ffi.rs`) |
+Read the self-documenting walkthroughs in [`docs/internals/`](docs/internals/):
 
-## Capabilities (`v0.3.0`)
+| Library / App | Path | Purpose |
+| --- | --- | --- |
+| **`svl_base`** | `libs/svl_base/` | `Result<T>` (`std::expected`), `Arena`, planar 4-state `Logic4`, `StateBuffer`, 128B `PartitionWriteLog`, `yyjson` `UiState` + atomic `FileMailboxUiBridge` |
+| **`svl_lang`** | `libs/svl_lang/` | Clean-room IEEE 1800-2023 `SourceManager`, `Lexer`, `Preprocessor`, Table 11-2 Pratt `Parser`, `Elaborator` |
+| **`svl_ir`** & **`svl_frontend`** | `libs/svl_ir/`, `libs/svl_frontend/` | Dense-indexed `SimDesign` IR, connected-component `PartitionPlan`, and AST-to-IR lowering |
+| **`svl_sim`** | `libs/svl_sim/` | Stratified IEEE 1800 §4.4 kernel, Taskflow parallel wave, VCD writer, value-semantic `HvlHeap` & `KernelSnapshot` |
+| **`svl_wavedb`** & **`svl_query`** | `libs/svl_wavedb/`, `libs/svl_query/` | 5 bounded `svl.evidence/1` seams (`inspect_state`, `active_driver_cone`, `find_x_origin`, `query_wave_window`, `diff_traces`), 4-stage compactor, VCD loader, `TraceIndex`, `RunWhatIf` |
+| **`svl_mcp`** & **`svl_ai`** | `libs/svl_mcp/`, `libs/svl_ai/` | 25-tool stdio JSON-RPC 2.0 `svl mcp` server (zero HTTP) and isolated loopback-only local Ollama (`127.0.0.1:11434`) companion |
+| **`svl_sc`**, **`svl_dpi`**, **`svl_vpi`** | `libs/svl_{sc,dpi,vpi}/` | Zero-FFI native Accellera SystemC 3.0 / TLM-2.0 lockstep co-sim, IEEE 1800 §35 DPI-C (`svdpi.h`), and §36–§38 VPI (`vpi_user.h` + `cocotb 2.1.0`) |
+| **`svl`** & **`svl-studio`** | `apps/svl/`, `apps/svl-studio/` | Default CLI `svl` (`svl design.sv`, `svl mcp`, `svl -gui`) and zero-Rust native `WKWebView` / `WebKitGTK` / `--web` Studio workbench |
 
-- **IEEE 1800-2023 Front End & Elaboration (`src/frontend.rs`, `src/ir.rs`):** Pure-Rust `svlang` compilation (`-s`/`--top`, `-f`/`-F`, `-I`/`+incdir+`, `-D`/`+define+`, `-G`, `--single-unit`), preserving `SourceLoc` (`file:line:column`), `StmtId`, and conditional branch metadata across scopes, signals, subroutines, packed structs, unpacked arrays, and `$readmemh`/`$readmemb`.
-- **Planar 4-State `StateBuffer` & Multi-Driver Net Resolution (`src/value.rs`, `src/partition.rs`):** Contiguous planar `(val_words, xz_words)` arenas and orthogonal `force`/`deposit`/`release` planes, `wire`/`tri`/`tri0`/`tri1` + `bufif*`/`notif*` + `pullup`/`pulldown` + multi-module `inout` aliasing, and 128-byte-aligned `PartitionWriteLog`s for bit-exact `--backend scalar` vs. `--backend parallel` (`--features parallel`) execution.
-- **IEEE 1800-2023 §4.4 Stratified Scheduler & Waveform Sinks (`src/scheduler.rs`, `src/trace.rs`):** `Active`, `Inactive`, `NBA`, `Observed`, `Reactive`, and `Postponed` regions, `KernelSnapshot` / `PhaseHook` seams, `VcdSink`, optional `FstSink` (`--features fst`), `MemoryTraceSink`, and live `SharedWaveDbSink` with 1:1 `WriteAttribution` & `BranchDecision` provenance.
-- **Deterministic Evidence Engine (`crates/svl-wavedb`, `schema: svl.evidence/1`):** Five bounded (~500–2,000 tokens) JSON Evidence Packet seams exposed via Rust APIs, CLI, and MCP:
-  1. `inspect_state` (`svl inspect`) — historical/live 4-state snapshot with explicit `X`/`Z`/`forced` flags.
-  2. `active_driver_cone` (`svl cone`) — dynamic backward causal chain with `file:line` spans, evaluated branch conditions, and optional `--what-if` counterfactual snapshots.
-  3. `find_x_origin` (`svl x-origin`) — backward walk over planar `xz_words != 0` to the exact cycle, delta, process, `XInjectionKind`, and `file:line` statement injecting `X`.
-  4. `query_wave_window` (`svl wave-window`) — transition counts, stuck-at/condition stalls, auto/explicit FSM timelines, and protocol valid/ready bursts.
-  5. `diff_traces` (`svl diff-traces`) — first-divergence timestamp `T_div`, diverging signals, SV→SC 2-state X-guard violations (`--port REF=DUT:2state`), and local causal cone at `T_div`.
-- **Agent-First CLI, MCP Server & `UiBridge` (`src/main.rs`, `src/mcp.rs`, `src/ui.rs`):** Semantic exit codes (`0..5`), `--json` (`svl.run/1`), `--stats-json` (`svl.stats/1`), `svl mcp` (`--features mcp`, 24 schema-versioned `svl.<kind>/1` JSON-RPC 2.0 tools), and zero-GUI-dep `UiBridge` / `HeadlessUiBridge` (`svl.ui_state/1`).
-- **Local Ollama Companion (`apps/svl-ai`, `publish = false`):** Pure-`std` HTTP/1.1 client targeting `http://localhost:11434` (`svl diagnose`, `svl-ai {diagnose, query, triage, ui-focus}`) with Gemma 3 + Qwen Coder model routing (`ModelRouter`), `BoundedPrompt` (`<= 2000` tokens), `verify_citations`, `UiBridge` focus updates, and SC-vs-RTL divergence triage/clustering.
-- **Optional SystemC 3.0 / TLM-2.0 & Rung 3 Lockstep Co-Sim (`crates/svl-sc`, `publish = false`):**
-  - Automatic build-time SystemC >= 3.0 discovery (`SVL_SC_NO_SYSTEMC=1` -> `$SYSTEMC_HOME` -> `pkg-config --atleast-version=3.0.0 systemc` -> `/usr/local/systemc-3.0.0`, `/opt/homebrew/opt/systemc`, `/usr/local`) with clean safe stub fallback when SystemC is absent.
-  - Preserves `#![forbid(unsafe_code)]`, zero-C++, zero-HTTP, and zero-LLM-SDK in `svl` and `svl-wavedb`; isolates all `unsafe` C++17 FFI strictly to `crates/svl-sc/src/ffi.rs`.
-  - IEEE 1666 ↔ IEEE 1800 delta/timed phase interleaving (`ScRuntime`), planar `(val ^ xz, xz)` ↔ `(m_data, m_ctrl)` `StateBuffer` port bindings (`SvlScModuleBridge`), automatic SV→SC 2-state X-guards (`XGuardEvent`), loosely-timed TLM-2.0 `b_transport` + `tlm_quantumkeeper`, and `run_lockstep` -> `svl.evidence/1` -> `svl-ai` / `UiBridge`. (`uvm-systemc`, `crave`, `fc4sc`, and `systemc-lp` are deferred to future milestones / Rung 4.)
-
-## Quick Start
+## Quick Start (macOS & Linux)
 
 ```bash
-# Build all workspace crates and run simulation
-cargo build --workspace --all-features
-cargo run --all-features -- counter.sv --vcd wave.vcd --fst wave.fst
+# Configure, build, and test Debug preset
+cmake --preset dev
+cmake --build --preset dev
+ctest --preset dev --output-on-failure
 
-# Deterministic Evidence Engine CLI subcommands
-cargo run --all-features -- inspect counter.sv --scope "top.*" --json
-cargo run --all-features -- cone counter.sv --signal top.count --max-depth 4 --json
-cargo run --all-features -- x-origin --vcd wave.vcd --signal top.count --json
-cargo run --all-features -- wave-window --fst wave.fst --signal "top.*" --t-start 0 --t-end 100 --json
-cargo run --all-features -- diff-traces --ref-vcd ref.vcd --dut-vcd dut.vcd --port top.out=top.out:2state --json
+# Build optimized Release preset (-O3)
+cmake --preset release
+cmake --build --preset release
 
-# MCP JSON-RPC 2.0 server (24 tools)
-cargo run --features mcp -- mcp
+# Run headless CLI simulation
+./out/build/release/apps/svl/svl design.sv --backend parallel --threads 4 --vcd wave.vcd --json
 
-# Local Ollama companion (requires Ollama running at http://localhost:11434)
-cargo run -p svl-ai -- diagnose --signal top.count --time 50 counter.sv --json
+# Run 25-tool stdio MCP server
+./out/build/release/apps/svl/svl mcp
 
-# Optional SystemC 3.0 / TLM-2.0 Rung 3 lockstep co-simulation (or `svl cosim ...`)
-# Discovery order: SVL_SC_NO_SYSTEMC=1 -> $SYSTEMC_HOME -> pkg-config -> /usr/local/systemc-3.0.0
-SYSTEMC_HOME=/path/to/systemc cargo test -p svl-sc
-SVL_SC_NO_SYSTEMC=1 cargo test -p svl-sc
-cargo run -p svl-sc -- --sc-module CombAluRef --sc-instance comb_alu_ref --top tb_comb_alu --port 'tb_comb_alu.a=a:sv2sc:sc_uint<32>' --port 'tb_comb_alu.b=b:sv2sc:sc_uint<32>' --port 'tb_comb_alu.op=op:sv2sc:sc_uint<3>' --compare comb_alu_ref.y=tb_comb_alu.u_dut.y:2state --clock tb_comb_alu.clk --json crates/svl-sc/tests/fixtures/comb_alu/rtl/comb_alu_dut.sv crates/svl-sc/tests/fixtures/comb_alu/tb/tb_comb_alu.sv
+# Launch SVL Studio desktop GUI (or headless SSH --web mode)
+./out/build/release/apps/svl/svl -gui
+./out/build/release/apps/svl-studio/host/svl-studio --web --driver 7474
+
+# Full 6-stage quality, static analysis, DAG, ASan/UBSan, TSan & Release gate
+./scripts/gate.sh
 ```
-
-## Verification & Documentation
-
-- **Full 6-stage quality, DAG, rustdoc, test, and package gate:** `./scripts/gate.sh`
-- **Determinism (`CpuScalar == CpuParallel`) & `insim` parity harness:** `cargo build --release --all-features && python3 scripts/eval_harness.py`
-- **Architecture & Research Vault:** See [`STATUS.md`](STATUS.md), [`docs/architecture.md`](docs/architecture.md), and [`research/README.md`](research/README.md).
 
 ## License
 

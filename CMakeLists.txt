@@ -53,6 +53,7 @@ add_subdirectory(libs/svl_sc)
 add_subdirectory(libs/svl_dpi)
 add_subdirectory(libs/svl_vpi)
 add_subdirectory(apps/svl)
+add_subdirectory(apps/svl-studio/host)
 
 if(SVL_BUILD_TESTS)
   enable_testing()

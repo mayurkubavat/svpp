@@ -1,10 +1,9 @@
-// Unified backend transport:
-// - Tauri 2 native runtime (`invoke` + live `svl://ui-state` events)
+// Unified zero-Rust backend transport:
+// - Native C++23 `svl-studio` host (`WKWebView` on macOS, `WebKitGTK` on Linux,
+//   or headless SSH `--web` mode) via loopback `POST /api/rpc` & `GET /ui/state`
 // - SEP-1865 MCP App iframe (`mcpBridge`)
 // - Stateful deterministic browser / Vitest fallback (`mockData`)
 
-import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { isMcpAppSurface, mcpBridge } from "./mcpApp";
 import {
   createMockWaveformWindow,
@@ -25,8 +24,45 @@ import type {
   WorkspaceSummary,
 } from "./types";
 
+export type UnlistenFn = () => void;
+
 export const isTauriRuntime = (): boolean =>
-  typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  typeof window !== "undefined" &&
+  !(import.meta as unknown as { env?: { VITEST?: unknown; MODE?: string } }).env?.VITEST &&
+  (import.meta as unknown as { env?: { MODE?: string } }).env?.MODE !== "test" &&
+  window.location.protocol === "http:" &&
+  (window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost") &&
+  window.location.port !== "";
+
+async function invoke<T>(method: string, args: Record<string, unknown> = {}): Promise<T> {
+  const resp = await fetch("/api/rpc", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ method, args }),
+  });
+  if (!resp.ok) {
+    throw new Error(`SVL host RPC '${method}' failed (${resp.status})`);
+  }
+  return (await resp.json()) as T;
+}
+
+async function listen<T>(_event: string, cb: (evt: { payload: T }) => void): Promise<UnlistenFn> {
+  let lastRev = -1;
+  const timer = window.setInterval(async () => {
+    try {
+      const resp = await fetch("/ui/state");
+      if (!resp.ok) return;
+      const st = (await resp.json()) as UiState;
+      if (st.revision !== lastRev) {
+        lastRev = st.revision;
+        cb({ payload: st as unknown as T });
+      }
+    } catch {
+      // Ignore transient poll errors while host shuts down.
+    }
+  }, 500);
+  return () => window.clearInterval(timer);
+}
 
 // Stateful in-memory mock controller used outside Tauri (browser preview / Vitest).
 let mockState: WorkspaceSummary = createMockWorkspace("x-origin");

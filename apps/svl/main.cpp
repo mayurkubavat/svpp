@@ -215,12 +215,27 @@ int main(int argc, char** argv) {
   }
 
   if (launch_gui) {
+    // Prefer sibling `svl-studio` binary built alongside `svl` (cross-platform macOS + Linux).
+    std::error_code ec;
+    const auto self_dir = std::filesystem::canonical(argv[0], ec).parent_path();
+    const auto sibling_studio = self_dir.parent_path() / "svl-studio" / "host" / "svl-studio";
+    const auto same_dir_studio = self_dir / "svl-studio";
+    std::string extra;
+    for (const auto& f : files) {
+      extra += " \"" + f.string() + "\"";
+    }
+    if (std::filesystem::exists(same_dir_studio, ec)) {
+      return std::system(("\"" + same_dir_studio.string() + "\"" + extra).c_str()) == 0 ? 0 : 1;
+    }
+    if (std::filesystem::exists(sibling_studio, ec)) {
+      return std::system(("\"" + sibling_studio.string() + "\"" + extra).c_str()) == 0 ? 0 : 1;
+    }
 #ifdef __APPLE__
-    if (std::filesystem::exists("/Applications/SVL.app")) {
+    if (std::filesystem::exists("/Applications/SVL.app", ec)) {
       return std::system("open -a /Applications/SVL.app") == 0 ? 0 : 1;
     }
 #endif
-    fmt::print(stderr, "error: SVL Studio GUI host not installed yet (Milestone C6)\n");
+    fmt::print(stderr, "error: svl-studio GUI host binary not found\n");
     return static_cast<int>(svl::ExitCode::kUsage);
   }
 
