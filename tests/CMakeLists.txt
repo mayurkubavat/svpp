@@ -158,6 +158,28 @@ if(SVL_HAS_LP)
   gtest_discover_tests(svl_lp_evidence_test)
 endif()
 
+if(SVL_HAS_LP AND SVL_HAS_UVM_SYSTEMC AND SVL_HAS_FC4SC AND SVL_HAS_CRAVE)
+  add_executable(svl_lp_uvm_cosim_test cosim/svl_lp_uvm_cosim_test.cpp)
+  target_link_libraries(svl_lp_uvm_cosim_test PRIVATE
+    svl::frontend svl::sim svl::wavedb svl::lp
+    SystemCLP::systemc-lp UVMSystemC::uvm-systemc SystemC::systemc
+    FC4SC::fc4sc crave::crave
+  )
+  target_compile_definitions(svl_lp_uvm_cosim_test PRIVATE SC_CPLUSPLUS=201703L)
+  set(_lp_uvm_rpaths ${SVL_LP_RPATH_DIRS} ${SVL_UVM_RPATH_DIRS} ${SVL_CRAVE_RPATH_DIRS})
+  if(_lp_uvm_rpaths)
+    list(REMOVE_DUPLICATES _lp_uvm_rpaths)
+    set_target_properties(svl_lp_uvm_cosim_test PROPERTIES BUILD_RPATH "${_lp_uvm_rpaths}")
+  endif()
+  svl_apply_adapter_cxx(svl_lp_uvm_cosim_test)
+  # Workaround for Fork Issue `UVMSC-01`: `libuvm-systemc` (C++17) emits
+  # `uvm::uvm_queue<T>::type_name` in writable `__DATA` with a dynamic initializer, whereas C++23
+  # (`constexpr std::string`) emits it in read-only `__TEXT,__const`, causing macOS dyld weak
+  # coalescing to SIGBUS before `main()`. Hiding executable template statics prevents coalescing.
+  target_compile_options(svl_lp_uvm_cosim_test PRIVATE -fvisibility=hidden)
+  add_test(NAME SvlLpUvmCosimFullStack COMMAND svl_lp_uvm_cosim_test)
+endif()
+
 # Optional zero-FFI Accellera SystemC 3.0 + TLM-2.0 in-process co-sim test (when installed on host)
 if(NOT SVL_ENABLE_ASAN_UBSAN AND NOT SVL_ENABLE_TSAN)
   set(_sc_candidates

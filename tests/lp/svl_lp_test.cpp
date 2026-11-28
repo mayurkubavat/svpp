@@ -496,7 +496,7 @@ TEST(SvlLpTest, MultiThreadTsanAndAsanConcurrentLpRuns) {
   ASSERT_TRUE(design.has_value()) << design.error().Format();
 
   std::vector<std::thread> workers;
-  std::vector<bool> ok(4, false);
+  std::vector<uint8_t> ok(4, 0u);
   for (size_t t = 0; t < 4u; ++t) {
     workers.emplace_back([&, t]() {
       svl::sim::LpOptions opts;
@@ -507,14 +507,16 @@ TEST(SvlLpTest, MultiThreadTsanAndAsanConcurrentLpRuns) {
       svl::sim::Kernel kernel(*design);
       kernel.SetPowerIntentEngine(lp.get());
       auto res = kernel.Run();
-      ok[t] = res.has_value() &&
-              res->stdout_text.find("RESTORED norm=xx ret=ff iz=xx ack=1") != std::string::npos;
+      ok[t] = (res.has_value() &&
+               res->stdout_text.find("RESTORED norm=xx ret=ff iz=xx ack=1") != std::string::npos)
+                  ? 1u
+                  : 0u;
     });
   }
   for (auto& w : workers) {
     w.join();
   }
-  for (bool b : ok) {
-    EXPECT_TRUE(b);
+  for (uint8_t b : ok) {
+    EXPECT_EQ(b, 1u);
   }
 }
