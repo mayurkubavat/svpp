@@ -1,5 +1,5 @@
 // =============================================================================
-// apps/svl/main.cpp — Unified Pure-C++23 `svl` Command-Line Interface (`v0.6.0`)
+// apps/svl/main.cpp — Unified Pure-C++23 `svl` Command-Line Interface (`v0.7.0`)
 // =============================================================================
 //
 // Default mode is headless CLI simulation (`svl [options] <file.sv>...`).
@@ -12,7 +12,9 @@
 //   svl diagnose    <file.sv> ...            — Local loopback Ollama grounded diagnosis
 //   svl cosim       <dut.sv> ...             — Lockstep co-sim & XGuard verification
 //   svl cocotb      <file.sv>... --module M  — Real Python `@cocotb.test()` execution via VPI
-//   svl mcp         [--ui-bridge-dir <dir>]  — 25-tool stdio JSON-RPC 2.0 MCP server
+//   svl cov-merge   <a.xml> <b.xml> -o out   — Merge UCIS XML coverage databases
+//   svl cov-report  <db.xml> [--json]        — Summarize UCIS XML coverage database
+//   svl mcp         [--ui-bridge-dir <dir>]  — 27-tool stdio JSON-RPC 2.0 MCP server
 //   svl -gui        [file.sv]                — Launch native SVL Studio GUI host
 //
 // Exit codes (stable contract):
@@ -20,7 +22,7 @@
 //   1 = runtime simulation error / `$fatal`
 //   2 = invalid CLI usage / unknown option
 //   3 = compile / elaboration error
-//   4 = unsupported LRM construct (e.g. `rand` / `covergroup`)
+//   4 = unsupported LRM construct (e.g. `rand`/`covergroup` in `--sim-only` builds/mode)
 //   5 = reached `--max-time` with `--strict-time-limit`
 // =============================================================================
 
@@ -50,10 +52,16 @@
 #include "svl/sim/kernel.hpp"
 #include "svl/vpi/vpi.hpp"
 #include "svl/wavedb/wavedb.hpp"
+#ifdef SVL_HAS_CRAVE
+#include "svl/crave/crave_solver.hpp"
+#endif
+#ifdef SVL_HAS_FC4SC
+#include "svl/fc4sc/fc4sc_collector.hpp"
+#endif
 
 namespace {
 
-constexpr std::string_view kSvlVersion = "0.6.0";
+constexpr std::string_view kSvlVersion = "0.7.0";
 
 void PrintHelp() {
   fmt::print(
@@ -69,7 +77,9 @@ void PrintHelp() {
       "  svl diagnose    [options] <file.sv>\n"
       "  svl cosim       [options] <dut.sv> [--ref <ref.sv|ref.vcd>]\n"
       "  svl cocotb      [options] <file.sv>... --module <py_mod>\n"
-      "  svl mcp         [--ui-bridge-dir <dir>]\n"
+      "  svl cov-merge   <in1.xml> [in2.xml ...] -o <out.xml>\n"
+      "  svl cov-report  <db.xml> [--json]\n"
+      "  svl mcp         [--ui-bridge-dir <dir>] [--sim-only]\n"
       "  svl -gui        [file.sv]\n"
       "\n"
       "Simulation Options:\n"
@@ -81,6 +91,10 @@ void PrintHelp() {
       "  -G <NAME=VAL>           Override top-level parameter\n"
       "  -sv_lib <path>          Load compiled DPI-C shared library (.dylib/.so)\n"
       "  --vpi <path>            Load compiled VPI plugin (.dylib/.so)\n"
+      "  --sim-only              Disable CRV & functional coverage (exit 4 on rand/covergroup)\n"
+      "  --seed <N>              Deterministic PRNG seed for CRAVE CRV (default: 1)\n"
+      "  --solver z3|cudd        CRAVE constraint solver backend (default: z3)\n"
+      "  --cov-out <ucis.xml>    Write UCIS XML functional coverage database\n"
       "  --backend scalar|parallel  Execution backend (default: scalar)\n"
       "  --threads <N>           Worker threads for parallel backend (default: 4)\n"
       "  --max-time <T>          Stop simulation at time T\n"
@@ -141,6 +155,7 @@ std::string FormatStatsJson(const svl::ir::SimDesign& design, const svl::sim::Ru
   yyjson_mut_obj_add_uint(doc, root, "assertions_failed", res.assertions_failed);
   yyjson_mut_obj_add_uint(doc, root, "assertions_vacuous", res.assertions_vacuous);
   yyjson_mut_obj_add_uint(doc, root, "assertions_covered", res.assertions_covered);
+  yyjson_mut_obj_add_uint(doc, root, "illegal_bin_hits", res.illegal_bin_hits.size());
   yyjson_mut_obj_add_uint(doc, root, "end_time", res.end_time);
   yyjson_mut_obj_add_uint(doc, root, "delta_count", res.delta_count);
   yyjson_mut_obj_add_uint(doc, root, "wall_us", res.wall_us);
@@ -837,6 +852,78 @@ int HandleCocotbSubcommand(int argc, char** argv) {
   return 0;
 }
 
+int HandleCovMergeSubcommand(int argc, char** argv) {
+  std::vector<std::string> inputs;
+  std::string output;
+  for (int i = 2; i < argc; ++i) {
+    const std::string_view arg(argv[i]);
+    if ((arg == "-o" || arg == "--out") && i + 1 < argc) {
+      output = argv[++i];
+    } else if (!arg.empty() && arg[0] == '-') {
+      fmt::print(stderr, "error: unknown option '{}' for 'svl cov-merge'\n", arg);
+      return static_cast<int>(svl::ExitCode::kUsage);
+    } else {
+      inputs.emplace_back(arg);
+    }
+  }
+  if (inputs.empty() || output.empty()) {
+    fmt::print(stderr, "usage: svl cov-merge <in1.xml> [in2.xml ...] -o <out.xml>\n");
+    return static_cast<int>(svl::ExitCode::kUsage);
+  }
+#ifdef SVL_HAS_FC4SC
+  auto st = svl::fc4sc_adapter::MergeUcisCoverageFiles(inputs, output);
+  if (!st.has_value()) {
+    fmt::print(stderr, "{}\n", st.error().Format());
+    return static_cast<int>(st.error().CliExitCode());
+  }
+  return 0;
+#else
+  fmt::print(
+      stderr,
+      "error: 'svl cov-merge' requires FC4SC coverage support (built with SVL_ENABLE_FC4SC=OFF)\n");
+  return static_cast<int>(svl::ExitCode::kUnsupported);
+#endif
+}
+
+int HandleCovReportSubcommand(int argc, char** argv) {
+  std::string input;
+  bool json_out = false;
+  for (int i = 2; i < argc; ++i) {
+    const std::string_view arg(argv[i]);
+    if (arg == "--json") {
+      json_out = true;
+    } else if (!arg.empty() && arg[0] == '-') {
+      fmt::print(stderr, "error: unknown option '{}' for 'svl cov-report'\n", arg);
+      return static_cast<int>(svl::ExitCode::kUsage);
+    } else {
+      input = std::string(arg);
+    }
+  }
+  if (input.empty()) {
+    fmt::print(stderr, "usage: svl cov-report <db.xml> [--json]\n");
+    return static_cast<int>(svl::ExitCode::kUsage);
+  }
+#ifdef SVL_HAS_FC4SC
+  auto rep = svl::fc4sc_adapter::ReadUcisCoverageReport(input);
+  if (!rep.has_value()) {
+    fmt::print(stderr, "{}\n", rep.error().Format());
+    return static_cast<int>(rep.error().CliExitCode());
+  }
+  if (json_out) {
+    fmt::print("{}\n", svl::fc4sc_adapter::FormatCoverageReportJson(*rep));
+  } else {
+    fmt::print("{}", svl::fc4sc_adapter::FormatCoverageReportText(*rep));
+  }
+  return 0;
+#else
+  (void)json_out;
+  fmt::print(stderr,
+             "error: 'svl cov-report' requires FC4SC coverage support (built with "
+             "SVL_ENABLE_FC4SC=OFF)\n");
+  return static_cast<int>(svl::ExitCode::kUnsupported);
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -844,16 +931,40 @@ int main(int argc, char** argv) {
     const std::string_view sub(argv[1]);
     if (sub == "mcp") {
       std::optional<std::filesystem::path> bridge_dir;
+      bool mcp_sim_only = false;
       if (const char* env = std::getenv("SVL_UI_BRIDGE_DIR"); env != nullptr && env[0] != '\0') {
         bridge_dir = std::filesystem::path(env);
       }
       for (int i = 2; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--ui-bridge-dir" && i + 1 < argc) {
           bridge_dir = std::filesystem::path(argv[++i]);
+        } else if (std::string_view(argv[i]) == "--sim-only") {
+          mcp_sim_only = true;
         }
       }
-      svl::mcp::McpServer server(std::move(bridge_dir));
+      svl::mcp::SessionFactories factories;
+      if (!mcp_sim_only) {
+#ifdef SVL_HAS_CRAVE
+        factories.create_solver = [](uint32_t seed, std::string_view solver_name) {
+          svl::crave_adapter::CraveOptions copts;
+          copts.seed = seed;
+          copts.backend = svl::crave_adapter::ParseCraveBackend(solver_name)
+                              .value_or(svl::crave_adapter::CraveBackend::kZ3);
+          return svl::crave_adapter::CreateCraveSolver(copts);
+        };
+#endif
+#ifdef SVL_HAS_FC4SC
+        factories.create_coverage = []() { return svl::fc4sc_adapter::CreateFc4scCollector(); };
+#endif
+      }
+      svl::mcp::McpServer server(std::move(bridge_dir), std::move(factories));
       return server.RunStdio(std::cin, std::cout);
+    }
+    if (sub == "cov-merge") {
+      return HandleCovMergeSubcommand(argc, argv);
+    }
+    if (sub == "cov-report") {
+      return HandleCovReportSubcommand(argc, argv);
     }
     if (sub == "inspect" || sub == "cone" || sub == "x-origin" || sub == "wave-window" ||
         sub == "diff-traces") {
@@ -875,6 +986,10 @@ int main(int argc, char** argv) {
   bool json_mode = false;
   bool stats_json = false;
   bool launch_gui = false;
+  bool sim_only = false;
+  uint32_t crv_seed = 1;
+  std::string solver_name = "z3";
+  std::optional<std::filesystem::path> cov_out_path;
   std::string backend_name = "scalar";
 
   for (int i = 1; i < argc; ++i) {
@@ -889,6 +1004,27 @@ int main(int argc, char** argv) {
     }
     if (arg == "-gui" || arg == "--gui") {
       launch_gui = true;
+      continue;
+    }
+    if (arg == "--sim-only") {
+      sim_only = true;
+      continue;
+    }
+    if (arg == "--seed" && i + 1 < argc) {
+      crv_seed = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+      continue;
+    }
+    if (arg == "--solver" && i + 1 < argc) {
+      solver_name = argv[++i];
+      if (solver_name != "z3" && solver_name != "cudd" && solver_name != "Z3" &&
+          solver_name != "CUDD") {
+        fmt::print(stderr, "error: unknown solver '{}' (expected z3 or cudd)\n", solver_name);
+        return static_cast<int>(svl::ExitCode::kUsage);
+      }
+      continue;
+    }
+    if (arg == "--cov-out" && i + 1 < argc) {
+      cov_out_path = argv[++i];
       continue;
     }
     if (arg == "--json") {
@@ -972,6 +1108,15 @@ int main(int argc, char** argv) {
     return static_cast<int>(svl::ExitCode::kUsage);
   }
 
+  if (!sim_only) {
+#ifdef SVL_HAS_CRAVE
+    in.comp_opts.features.enable_crv = true;
+#endif
+#ifdef SVL_HAS_FC4SC
+    in.comp_opts.features.enable_coverage = true;
+#endif
+  }
+
   auto design = svl::frontend::CompileFiles(in.files, in.comp_opts);
   if (!design.has_value()) {
     if (json_mode || stats_json) {
@@ -983,6 +1128,30 @@ int main(int argc, char** argv) {
   }
 
   svl::sim::Kernel kernel(*design, run_opts);
+
+  std::unique_ptr<svl::sim::ConstraintSolver> crv_solver;
+  std::unique_ptr<svl::sim::CoverageCollector> cov_collector;
+  if (!sim_only) {
+#ifdef SVL_HAS_CRAVE
+    svl::crave_adapter::CraveOptions copts;
+    copts.seed = crv_seed;
+    copts.backend = svl::crave_adapter::ParseCraveBackend(solver_name)
+                        .value_or(svl::crave_adapter::CraveBackend::kZ3);
+    crv_solver = svl::crave_adapter::CreateCraveSolver(copts);
+    if (crv_solver != nullptr) {
+      kernel.SetConstraintSolver(crv_solver.get());
+    }
+#else
+    (void)crv_seed;
+#endif
+#ifdef SVL_HAS_FC4SC
+    cov_collector = svl::fc4sc_adapter::CreateFc4scCollector();
+    if (cov_collector != nullptr) {
+      kernel.SetCoverageCollector(cov_collector.get());
+    }
+#endif
+  }
+
   svl::dpi::DpiRuntime dpi;
   if (!in.sv_libs.empty()) {
     for (const auto& lib : in.sv_libs) {
@@ -1025,6 +1194,19 @@ int main(int argc, char** argv) {
       fmt::print(stderr, "{}\n", res.error().Format());
     }
     return static_cast<int>(res.error().CliExitCode());
+  }
+
+  if (cov_out_path.has_value()) {
+    if (cov_collector == nullptr) {
+      fmt::print(
+          stderr,
+          "error: --cov-out requires FC4SC coverage support (disabled in --sim-only mode)\n");
+      return static_cast<int>(svl::ExitCode::kUnsupported);
+    }
+    if (auto st = cov_collector->SaveUcis(cov_out_path->string()); !st.has_value()) {
+      fmt::print(stderr, "{}\n", st.error().Format());
+      return static_cast<int>(st.error().CliExitCode());
+    }
   }
 
   if (stats_json) {

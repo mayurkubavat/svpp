@@ -1,13 +1,13 @@
 // =============================================================================
-// svl/mcp/server.hpp — Pure-C++23 Stdio JSON-RPC 2.0 MCP Server (25 Tools)
+// svl/mcp/server.hpp — Pure-C++23 Stdio JSON-RPC 2.0 MCP Server (27 Tools)
 // =============================================================================
 //
 // HOW THIS MODULE WORKS
 // ---------------------
 // Implements the Model Context Protocol (JSON-RPC 2.0 over newline-delimited
-// stdio) for `svl mcp`, exposing all 25 interactive simulation, evidence,
-// speculative `what_if`, and HITL UI-bridge tools with ZERO HTTP / socket
-// dependencies:
+// stdio) for `svl mcp`, exposing all 27 interactive simulation, evidence,
+// CRV/coverage diagnostics, speculative `what_if`, and HITL UI-bridge tools
+// with ZERO HTTP / socket / CRAVE / FC4SC dependencies:
 //   - Session lifecycle: `session_open`, `session_status`, `session_close`
 //   - Execution:         `sim_run`, `sim_step`, `sim_script`
 //   - Design & State:    `design_hierarchy`, `signal_read`, `signal_force`,
@@ -16,6 +16,7 @@
 //                        `journal_export`
 //   - Evidence Seams:    `inspect_state`, `active_driver_cone`, `find_x_origin`,
 //                        `query_wave_window`, `diff_traces`
+//   - CRV & Coverage:    `coverage_summary`, `unsat_diagnostics`
 //   - Live Studio UI:    `ui_snapshot`, `ui_wait_decision`, `ui_control`,
 //                        `ui_propose_decision`, `ui_resolve_decision`
 // =============================================================================
@@ -23,6 +24,7 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <istream>
 #include <memory>
 #include <optional>
@@ -35,17 +37,28 @@
 #include "svl/base/ui.hpp"
 #include "svl/ir/design.hpp"
 #include "svl/query/query.hpp"
+#include "svl/sim/cov_port.hpp"
+#include "svl/sim/crv_port.hpp"
 #include "svl/sim/kernel.hpp"
 #include "svl/wavedb/wavedb.hpp"
 
 namespace svl::mcp {
+
+/// Optional dependency-injected leaf factories (keep `svl_mcp` 100% free of
+/// CRAVE/FC4SC headers while enabling CRV & coverage in `svl mcp` sessions).
+struct SessionFactories {
+  std::function<std::unique_ptr<sim::ConstraintSolver>(uint32_t seed, std::string_view solver)>
+      create_solver;
+  std::function<std::unique_ptr<sim::CoverageCollector>()> create_coverage;
+};
 
 /// Stateful JSON-RPC 2.0 MCP server holding live simulation sessions and a `UiBridge`.
 class McpServer {
  public:
   /// Constructs a server backed by a headless in-memory `UiBridge` (or a live
   /// `FileMailboxUiBridge` when `ui_bridge_dir` is provided).
-  explicit McpServer(std::optional<std::filesystem::path> ui_bridge_dir = std::nullopt);
+  explicit McpServer(std::optional<std::filesystem::path> ui_bridge_dir = std::nullopt,
+                     SessionFactories factories = {});
   ~McpServer();
 
   McpServer(const McpServer&) = delete;
@@ -65,6 +78,11 @@ class McpServer {
     std::string id;
     ir::SimDesign design;
     sim::RunOptions options;
+    bool sim_only = false;
+    uint32_t seed = 1;
+    std::string solver_name = "z3";
+    std::unique_ptr<sim::ConstraintSolver> solver;
+    std::unique_ptr<sim::CoverageCollector> coverage;
     std::unique_ptr<sim::Kernel> kernel;
     wavedb::WaveDb wavedb;
     std::unique_ptr<wavedb::WaveDbRecorder> recorder;
@@ -73,6 +91,7 @@ class McpServer {
     bool has_run = false;
   };
 
+  SessionFactories factories_;
   std::unique_ptr<UiBridge> bridge_;
   std::unordered_map<std::string, std::unique_ptr<Session>> sessions_;
   uint64_t next_session_seq_ = 1;

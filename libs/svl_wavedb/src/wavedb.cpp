@@ -927,4 +927,12 @@ void WaveDbRecorder::OnAssertionEvent(const sim::AssertionEvent& event) {
   db_.RecordAssertionEvent(event);
 }
 
+void WaveDb::RecordIllegalBinHit(const sim::IllegalBinHit& hit) {
+  illegal_bin_hits_.push_back(hit);
+}
+
+void WaveDbRecorder::OnIllegalBinHit(const sim::IllegalBinHit& hit) noexcept {
+  db_.RecordIllegalBinHit(hit);
+}
+
 }  // namespace svl::wavedb

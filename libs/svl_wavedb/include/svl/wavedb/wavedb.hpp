@@ -182,8 +182,15 @@ class WaveDb {
   /// Records a structured IEEE 1800-2023 immediate or concurrent SVA assertion event.
   void RecordAssertionEvent(const sim::AssertionEvent& event);
 
+  /// Records a structured IEEE 1800-2023 §19.5.4 functional coverage `illegal_bins` hit.
+  void RecordIllegalBinHit(const sim::IllegalBinHit& hit);
+
   [[nodiscard]] const std::vector<AssertionRecord>& Assertions() const noexcept {
     return assertions_;
+  }
+
+  [[nodiscard]] const std::vector<sim::IllegalBinHit>& IllegalBinHits() const noexcept {
+    return illegal_bin_hits_;
   }
 
   /// Returns recorded branch decisions for a process at (or most recently at/before) `time`.
@@ -238,6 +245,7 @@ class WaveDb {
   std::vector<std::string> source_files_;
   std::unordered_map<uint32_t, std::vector<BranchProvenance>> branches_by_proc_;
   std::vector<AssertionRecord> assertions_;
+  std::vector<sim::IllegalBinHit> illegal_bin_hits_;
   uint64_t max_time_ = 0;
 };
 
@@ -254,6 +262,7 @@ class WaveDbRecorder final : public sim::PhaseHook {
                      ProcessId driver) override;
   void OnBranchDecision(const sim::BranchDecision& decision) override;
   void OnAssertionEvent(const sim::AssertionEvent& event) override;
+  void OnIllegalBinHit(const sim::IllegalBinHit& hit) noexcept override;
 
  private:
   WaveDb& db_;

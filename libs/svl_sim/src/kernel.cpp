@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <deque>
 #include <fstream>
 #include <map>
@@ -1274,7 +1275,7 @@ struct Kernel::Impl {
                 }
                 return EvalVal{
                     .is_string = false,
-                    .logic = Logic4::FromI64(32, static_cast<int64_t>(pct + 0.5), true),
+                    .logic = Logic4::FromI64(32, static_cast<int64_t>(std::llround(pct)), true),
                 };
               }
               case ir::SysFuncKind::kPast: {
@@ -1358,7 +1359,7 @@ struct Kernel::Impl {
             }
             return EvalVal{
                 .is_string = false,
-                .logic = Logic4::FromI64(32, static_cast<int64_t>(pct + 0.5), true),
+                .logic = Logic4::FromI64(32, static_cast<int64_t>(std::llround(pct)), true),
             };
           }
         },
@@ -1778,13 +1779,15 @@ struct Kernel::Impl {
         const ir::SimCovergroup& scg = design.covergroups[cg_slot->covergroup_id];
         if (mc.method == "get_inst_coverage") {
           const double pct = owner_kernel_->coverage_->GetInstCoverage(cg_slot->collector_handle);
-          return EvalVal{.is_string = false,
-                         .logic = Logic4::FromI64(32, static_cast<int64_t>(pct + 0.5), true)};
+          return EvalVal{
+              .is_string = false,
+              .logic = Logic4::FromI64(32, static_cast<int64_t>(std::llround(pct)), true)};
         }
         if (mc.method == "get_coverage") {
           const double pct = owner_kernel_->coverage_->GetTypeCoverage(scg.name);
-          return EvalVal{.is_string = false,
-                         .logic = Logic4::FromI64(32, static_cast<int64_t>(pct + 0.5), true)};
+          return EvalVal{
+              .is_string = false,
+              .logic = Logic4::FromI64(32, static_cast<int64_t>(std::llround(pct)), true)};
         }
         if (mc.method == "sample") {
           SampleCovergroupInstance(design, state, h, mc.args, locals, now, rec_depth + 1);

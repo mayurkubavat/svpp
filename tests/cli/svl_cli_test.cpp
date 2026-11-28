@@ -224,4 +224,93 @@ TEST(SvlCliTest, RealCocotbPythonEndToEnd) {
   EXPECT_NE(r.output.find("PASS=1 FAIL=0"), std::string::npos) << r.output;
 }
 
+TEST(SvlCliTest, SimOnlyModeRejectsCrvAndCoverageWithExitCode4) {
+  const auto dir = std::filesystem::temp_directory_path() / "svl_cli_v07_simonly";
+  std::filesystem::create_directories(dir);
+  const auto crv_sv = dir / "crv.sv";
+  {
+    std::ofstream out(crv_sv);
+    out << "class P; rand int x; constraint c { x > 0; } endclass\n"
+           "module top; P p; initial begin p = new(); void'(p.randomize()); end endmodule\n";
+  }
+  const auto cov_sv = dir / "cov.sv";
+  {
+    std::ofstream out(cov_sv);
+    out << "module top; covergroup cg; cp: coverpoint 1; endgroup endmodule\n";
+  }
+
+  const auto r1 = RunSvl({"--sim-only", crv_sv.string()});
+  EXPECT_EQ(r1.exit_code, 4) << r1.output;
+
+  const auto r2 = RunSvl({"--sim-only", cov_sv.string()});
+  EXPECT_EQ(r2.exit_code, 4) << r2.output;
+
+  std::filesystem::remove_all(dir);
+}
+
+#if defined(SVL_HAS_CRAVE) && defined(SVL_HAS_FC4SC)
+TEST(SvlCliTest, CrvCoverageSeedSolverCovOutMergeAndReport) {
+  const auto dir = std::filesystem::temp_directory_path() / "svl_cli_v07_crv_cov";
+  std::filesystem::create_directories(dir);
+  const auto sv_path = dir / "crv_cov.sv";
+  {
+    std::ofstream out(sv_path);
+    out << R"sv(
+class Txn;
+  rand bit [1:0] mode;
+  constraint c_valid { mode inside {[0:3]}; }
+endclass
+module top;
+  covergroup cg with function sample(bit [1:0] m);
+    cp_m: coverpoint m {
+      bins m0 = {0};
+      bins m1 = {1};
+      bins m2 = {2};
+      bins m3 = {3};
+    }
+  endgroup
+  Txn t;
+  cg c;
+  initial begin
+    t = new();
+    c = new();
+    for (int i = 0; i < 8; i = i + 1) begin
+      void'(t.randomize());
+      c.sample(t.mode);
+    end
+    $display("DONE cov=%0d", c.get_inst_coverage());
+  end
+endmodule
+)sv";
+  }
+
+  const auto xml_a = dir / "seed_a.xml";
+  const auto xml_b = dir / "seed_b.xml";
+  const auto xml_m = dir / "merged.xml";
+
+  const auto run_a =
+      RunSvl({"--seed", "11", "--solver", "z3", "--cov-out", xml_a.string(), sv_path.string()});
+  EXPECT_EQ(run_a.exit_code, 0) << run_a.output;
+  EXPECT_NE(run_a.output.find("DONE cov="), std::string::npos) << run_a.output;
+  EXPECT_TRUE(std::filesystem::exists(xml_a));
+
+  const auto run_b =
+      RunSvl({"--seed", "29", "--solver", "cudd", "--cov-out", xml_b.string(), sv_path.string()});
+  EXPECT_EQ(run_b.exit_code, 0) << run_b.output;
+  EXPECT_TRUE(std::filesystem::exists(xml_b));
+
+  const auto merge_res =
+      RunSvl({"cov-merge", xml_a.string(), xml_b.string(), "-o", xml_m.string()});
+  EXPECT_EQ(merge_res.exit_code, 0) << merge_res.output;
+  EXPECT_TRUE(std::filesystem::exists(xml_m));
+
+  const auto rep_res = RunSvl({"cov-report", "--json", xml_m.string()});
+  EXPECT_EQ(rep_res.exit_code, 0) << rep_res.output;
+  EXPECT_NE(rep_res.output.find("\"total_coverage_pct\""), std::string::npos) << rep_res.output;
+  EXPECT_NE(rep_res.output.find("\"cp_m\""), std::string::npos) << rep_res.output;
+
+  std::filesystem::remove_all(dir);
+}
+#endif
+
 }  // namespace

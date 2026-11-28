@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.28)
 
 project(
   svl
-  VERSION 0.6.0
+  VERSION 0.7.0
   DESCRIPTION "Clean-room C++23 IEEE 1800-2023 SystemVerilog & IEEE 1666 SystemC simulator"
   HOMEPAGE_URL "https://github.com/mayurkubavat/svl"
   LANGUAGES C CXX)

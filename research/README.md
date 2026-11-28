@@ -1,6 +1,6 @@
 ---
 date: 2026-11-28
-milestone: v0.6.0
+milestone: v0.7.0
 tags: [svl, research, index, moc]
 status: active
 ---
@@ -29,6 +29,8 @@ Obsidian-compatible Map of Content (MOC) for `svl` engineering decisions, IEEE 1
 - [[2026-11-27-cpp23-c5-cosim-sc-dpi-vpi]] — C++23 Migration Milestone `C5` (completed): zero-FFI native in-process Accellera SystemC 3.0 + TLM-2.0 (`libs/svl_sc`, `XGuard`, lockstep `DiffTraces`), IEEE 1800 §35 DPI-C (`libs/svl_dpi` + compiled-C `svLogicVecVal` shared lib), and §36–§38 VPI + `cocotb 2.1.0` (`libs/svl_vpi` + compiled-C `vlog_startup_routines` plugin).
 - [[2026-11-27-cpp23-c6-zero-rust-studio]] — C++23 Migration Milestone `C6` (completed): zero-Rust cross-platform `SVL.app` Studio host (`apps/svl-studio/host/`: C++23 `StudioController`, loopback `DriverServer` `127.0.0.1:7474`, macOS ObjC++ `WKWebView`, Linux `WebKitGTK` + `--web`, zero Tauri/Rust, React 18 + Dockview 8 + CodeMirror 6 + ELK.js preserved).
 - [[2026-11-28-v06-tracks-1-2-runtime-and-verification]] — `v0.6.0` Track 1 & Track 2 (completed): live DPI-C + VPI / real Python `cocotb 2.1.0`, full `svl` CLI + filelists, Studio host RPCs (`ask_ollama`, `diagnose_ollama`, `run_diff_traces`, macOS `NSOpenPanel`), full 10-fixture (18/18 sub-run) Accellera SystemC 3.0.3 Rung-3 suite, runtime branch-decision provenance, IEEE 1800-2023 immediate & concurrent SVA monitors, and Track 2.4 HVL/OOP/file-I/O constructs.
+- [[2026-11-28-v07-crave-fc4sc-integration]] — `v0.7.0` (`M7.0`–`M7.5`, completed) devlog: IEEE 1800-2023 §18 CRV (`libs/svl_crave` with `Z3`/`CUDD`, `randc`, `dist`, `solve..before`, UNSAT cores) & §19 Functional Coverage (`libs/svl_fc4sc` with isolated `fc4sc::global`, arity 2..8 `cross`, UCIS XML save/load/merge, `Snapshot`/`Restore`), closed-loop CDG (`fc4sc_crave.hpp` on `rr_arbiter.sv`), CLI (`--sim-only`, `--seed`, `--solver`, `--cov-out`, `cov-merge`, `cov-report`), and 27-tool `svl_mcp`.
+- [[fork-issues-flushed]] — Complete catalog of 18 forked Accellera `CRAVE` (`CRAVE-01`..`CRAVE-06`) & `FC4SC` (`FC4SC-01`..`FC4SC-12`) bugs, sanitizer findings, and API gaps flushed during `v0.7.0` with exact file:line, reproducers, adapter defenses, and suggested minimal upstream patches.
 
 ## Conventions
 

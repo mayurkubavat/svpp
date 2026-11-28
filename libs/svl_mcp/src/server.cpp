@@ -15,7 +15,7 @@ namespace svl::mcp {
 
 namespace {
 
-constexpr std::array<const char*, 25> kToolNames = {
+constexpr std::array<const char*, 27> kToolNames = {
     "session_open",
     "session_status",
     "session_close",
@@ -36,6 +36,8 @@ constexpr std::array<const char*, 25> kToolNames = {
     "find_x_origin",
     "query_wave_window",
     "diff_traces",
+    "coverage_summary",
+    "unsat_diagnostics",
     "ui_snapshot",
     "ui_wait_decision",
     "ui_control",
@@ -113,6 +115,17 @@ std::optional<std::string> GetOptStr(yyjson_val* obj, const char* key) {
   return std::nullopt;
 }
 
+std::optional<bool> GetOptBool(yyjson_val* obj, const char* key) {
+  if (obj == nullptr || !yyjson_is_obj(obj)) {
+    return std::nullopt;
+  }
+  yyjson_val* v = yyjson_obj_get(obj, key);
+  if (v != nullptr && yyjson_is_bool(v)) {
+    return yyjson_get_bool(v);
+  }
+  return std::nullopt;
+}
+
 std::optional<uint64_t> GetOptU64(yyjson_val* obj, const char* key) {
   if (obj == nullptr || !yyjson_is_obj(obj)) {
     return std::nullopt;
@@ -172,7 +185,8 @@ Result<Logic4> ParseValLiteral(std::string_view lit, uint32_t width, bool is_sig
 
 }  // namespace
 
-McpServer::McpServer(std::optional<std::filesystem::path> ui_bridge_dir) {
+McpServer::McpServer(std::optional<std::filesystem::path> ui_bridge_dir, SessionFactories factories)
+    : factories_(std::move(factories)) {
   if (ui_bridge_dir.has_value()) {
     bridge_ = std::make_unique<FileMailboxUiBridge>(std::move(*ui_bridge_dir));
   } else {
@@ -220,7 +234,7 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
     yyjson_mut_obj_add_val(rdoc, res, "capabilities", caps);
     yyjson_mut_val* info = yyjson_mut_obj(rdoc);
     yyjson_mut_obj_add_str(rdoc, info, "name", "svl");
-    yyjson_mut_obj_add_str(rdoc, info, "version", "0.6.0");
+    yyjson_mut_obj_add_str(rdoc, info, "version", "0.7.0");
     yyjson_mut_obj_add_val(rdoc, res, "serverInfo", info);
     yyjson_mut_obj_add_val(rdoc, rroot, "result", res);
     yyjson_doc_free(doc);
@@ -294,9 +308,17 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
 
   auto dispatch = [&]() -> Result<std::string> {
     if (*tool_name == "session_open") {
+      const bool sim_only = GetOptBool(args, "sim_only").value_or(false);
+      const uint32_t seed = static_cast<uint32_t>(GetOptU64(args, "seed").value_or(1));
+      const std::string solver_name = GetOptStr(args, "solver").value_or("z3");
+
       frontend::CompileOptions copts;
       if (const auto top = GetOptStr(args, "top"); top.has_value()) {
         copts.top_module = *top;
+      }
+      if (!sim_only) {
+        copts.features.enable_crv = static_cast<bool>(factories_.create_solver);
+        copts.features.enable_coverage = static_cast<bool>(factories_.create_coverage);
       }
       Result<ir::SimDesign> compiled =
           std::unexpected(Error::Make(ErrorCode::kInvalidOption, "provide 'source' or 'files'"));
@@ -320,10 +342,25 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
       auto sess = std::make_unique<Session>();
       sess->id = fmt::format("sess-{}", next_session_seq_++);
       sess->design = std::move(*compiled);
+      sess->sim_only = sim_only;
+      sess->seed = seed;
+      sess->solver_name = solver_name;
       if (const auto be = GetOptStr(args, "backend"); be.has_value() && *be == "parallel") {
         sess->options.backend = sim::BackendKind::kCpuParallel;
       }
       sess->kernel = std::make_unique<sim::Kernel>(sess->design, sess->options);
+      if (!sess->sim_only && factories_.create_solver) {
+        sess->solver = factories_.create_solver(sess->seed, sess->solver_name);
+        if (sess->solver != nullptr) {
+          sess->kernel->SetConstraintSolver(sess->solver.get());
+        }
+      }
+      if (!sess->sim_only && factories_.create_coverage) {
+        sess->coverage = factories_.create_coverage();
+        if (sess->coverage != nullptr) {
+          sess->kernel->SetCoverageCollector(sess->coverage.get());
+        }
+      }
       sess->recorder = std::make_unique<wavedb::WaveDbRecorder>(sess->wavedb, sess->design);
       sess->recorder->CaptureInitial(sess->kernel->State());
       sess->kernel->SetPhaseHook(sess->recorder.get());
@@ -375,6 +412,18 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
       // Re-run cleanly with updated time horizon while recording full WaveDb.
       s->wavedb = wavedb::WaveDb();
       s->kernel = std::make_unique<sim::Kernel>(s->design, ropts);
+      if (!s->sim_only && factories_.create_solver) {
+        s->solver = factories_.create_solver(s->seed, s->solver_name);
+        if (s->solver != nullptr) {
+          s->kernel->SetConstraintSolver(s->solver.get());
+        }
+      }
+      if (!s->sim_only && factories_.create_coverage) {
+        s->coverage = factories_.create_coverage();
+        if (s->coverage != nullptr) {
+          s->kernel->SetCoverageCollector(s->coverage.get());
+        }
+      }
       s->recorder = std::make_unique<wavedb::WaveDbRecorder>(s->wavedb, s->design);
       s->recorder->CaptureInitial(s->kernel->State());
       s->kernel->SetPhaseHook(s->recorder.get());
@@ -591,6 +640,92 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
     if (*tool_name == "journal_export") {
       SVL_ASSIGN_OR_RETURN(Session * s, lookup_session());
       return s->journal.ExportJson();
+    }
+
+    if (*tool_name == "coverage_summary") {
+      SVL_ASSIGN_OR_RETURN(Session * s, lookup_session());
+      yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+      yyjson_mut_val* r = yyjson_mut_obj(d);
+      yyjson_mut_doc_set_root(d, r);
+      yyjson_mut_obj_add_bool(d, r, "enabled", s->coverage != nullptr);
+      sim::CoverageReport rep =
+          s->coverage != nullptr ? s->coverage->BuildReport() : sim::CoverageReport{};
+      yyjson_mut_obj_add_real(d, r, "total_coverage_pct", rep.total_coverage_pct);
+      yyjson_mut_val* cgs = yyjson_mut_arr(d);
+      for (const sim::CovergroupSummary& cg : rep.covergroups) {
+        yyjson_mut_val* o = yyjson_mut_obj(d);
+        yyjson_mut_obj_add_strncpy(d, o, "type_name", cg.type_name.data(), cg.type_name.size());
+        yyjson_mut_obj_add_strncpy(d, o, "inst_name", cg.inst_name.data(), cg.inst_name.size());
+        yyjson_mut_obj_add_real(d, o, "inst_coverage_pct", cg.inst_coverage_pct);
+        yyjson_mut_obj_add_real(d, o, "type_coverage_pct", cg.type_coverage_pct);
+        yyjson_mut_val* cps = yyjson_mut_arr(d);
+        for (const sim::CoverpointSummary& cp : cg.coverpoints) {
+          yyjson_mut_val* co = yyjson_mut_obj(d);
+          yyjson_mut_obj_add_strncpy(d, co, "name", cp.name.data(), cp.name.size());
+          yyjson_mut_obj_add_real(d, co, "coverage_pct", cp.coverage_pct);
+          yyjson_mut_obj_add_uint(d, co, "covered_bins", cp.covered_bins);
+          yyjson_mut_obj_add_uint(d, co, "total_bins", cp.total_bins);
+          yyjson_mut_arr_append(cps, co);
+        }
+        yyjson_mut_obj_add_val(d, o, "coverpoints", cps);
+        yyjson_mut_val* crs_arr = yyjson_mut_arr(d);
+        for (const sim::CrossSummary& crs : cg.crosses) {
+          yyjson_mut_val* xo = yyjson_mut_obj(d);
+          yyjson_mut_obj_add_strncpy(d, xo, "name", crs.name.data(), crs.name.size());
+          yyjson_mut_obj_add_real(d, xo, "coverage_pct", crs.coverage_pct);
+          yyjson_mut_obj_add_uint(d, xo, "covered_bins", crs.covered_bins);
+          yyjson_mut_obj_add_uint(d, xo, "total_bins", crs.total_bins);
+          yyjson_mut_arr_append(crs_arr, xo);
+        }
+        yyjson_mut_obj_add_val(d, o, "crosses", crs_arr);
+        yyjson_mut_arr_append(cgs, o);
+      }
+      yyjson_mut_obj_add_val(d, r, "covergroups", cgs);
+      yyjson_mut_val* ills = yyjson_mut_arr(d);
+      const auto& ill_src =
+          !rep.illegal_hits.empty() ? rep.illegal_hits : s->wavedb.IllegalBinHits();
+      for (const sim::IllegalBinHit& h : ill_src) {
+        yyjson_mut_val* ho = yyjson_mut_obj(d);
+        yyjson_mut_obj_add_uint(d, ho, "time", h.time);
+        yyjson_mut_obj_add_strncpy(d, ho, "covergroup", h.covergroup.data(), h.covergroup.size());
+        yyjson_mut_obj_add_strncpy(d, ho, "instance", h.instance.data(), h.instance.size());
+        yyjson_mut_obj_add_strncpy(d, ho, "coverpoint", h.coverpoint.data(), h.coverpoint.size());
+        yyjson_mut_obj_add_strncpy(d, ho, "bin_name", h.bin_name.data(), h.bin_name.size());
+        yyjson_mut_obj_add_sint(d, ho, "value", h.value);
+        yyjson_mut_arr_append(ills, ho);
+      }
+      yyjson_mut_obj_add_val(d, r, "illegal_hits", ills);
+      return WriteMutDoc(d);
+    }
+
+    if (*tool_name == "unsat_diagnostics") {
+      SVL_ASSIGN_OR_RETURN(Session * s, lookup_session());
+      yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+      yyjson_mut_val* r = yyjson_mut_obj(d);
+      yyjson_mut_doc_set_root(d, r);
+      yyjson_mut_obj_add_bool(d, r, "enabled", s->solver != nullptr);
+      const std::string_view bname =
+          s->solver != nullptr ? s->solver->BackendName() : std::string_view("none");
+      yyjson_mut_obj_add_strncpy(d, r, "backend", bname.data(), bname.size());
+      yyjson_mut_val* events = yyjson_mut_arr(d);
+      if (s->solver != nullptr) {
+        for (const sim::SolveOutcome& u : s->solver->RecentUnsatDiagnostics()) {
+          yyjson_mut_val* eo = yyjson_mut_obj(d);
+          yyjson_mut_obj_add_strncpy(d, eo, "diagnostic", u.diagnostic.data(), u.diagnostic.size());
+          yyjson_mut_val* cores = yyjson_mut_arr(d);
+          for (const auto& core : u.unsat_cores) {
+            yyjson_mut_val* carr = yyjson_mut_arr(d);
+            for (const std::string& cname : core) {
+              yyjson_mut_arr_add_strncpy(d, carr, cname.data(), cname.size());
+            }
+            yyjson_mut_arr_append(cores, carr);
+          }
+          yyjson_mut_obj_add_val(d, eo, "unsat_cores", cores);
+          yyjson_mut_arr_append(events, eo);
+        }
+      }
+      yyjson_mut_obj_add_val(d, r, "unsat_events", events);
+      return WriteMutDoc(d);
     }
 
     if (*tool_name == "ui_snapshot") {

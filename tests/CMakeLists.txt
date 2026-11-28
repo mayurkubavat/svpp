@@ -80,6 +80,12 @@ target_compile_definitions(svl_cli_test PRIVATE
   SVL_DPI_SAMPLE_LIB_PATH="$<TARGET_FILE:svl_dpi_sample_lib>"
   SVL_VPI_SAMPLE_PLUGIN_PATH="$<TARGET_FILE:svl_vpi_sample_plugin>"
 )
+if(SVL_HAS_CRAVE)
+  target_compile_definitions(svl_cli_test PRIVATE SVL_HAS_CRAVE=1)
+endif()
+if(SVL_HAS_FC4SC)
+  target_compile_definitions(svl_cli_test PRIVATE SVL_HAS_FC4SC=1)
+endif()
 add_dependencies(svl_cli_test svl svl_dpi_sample_lib svl_vpi_sample_plugin)
 svl_apply_test_cxx(svl_cli_test)
 gtest_discover_tests(svl_cli_test)
@@ -112,6 +118,23 @@ if(SVL_HAS_FC4SC)
   target_link_libraries(svl_fc4sc_oracle_test PRIVATE svl::sim svl::fc4sc GTest::gtest_main)
   svl_apply_test_cxx(svl_fc4sc_oracle_test)
   gtest_discover_tests(svl_fc4sc_oracle_test)
+endif()
+
+if(SVL_HAS_CRAVE AND SVL_HAS_FC4SC)
+  add_executable(svl_cdg_test crv_cov/svl_cdg_test.cpp)
+  target_link_libraries(svl_cdg_test PRIVATE
+    svl::frontend svl::sim svl::wavedb svl::mcp svl::crave svl::fc4sc
+    crave::crave FC4SC::fc4sc GTest::gtest_main
+  )
+  target_compile_definitions(svl_cdg_test PRIVATE
+    SVL_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    SC_CPLUSPLUS=201703L
+  )
+  if(SVL_CRAVE_RPATH_DIRS)
+    set_target_properties(svl_cdg_test PROPERTIES BUILD_RPATH "${SVL_CRAVE_RPATH_DIRS}")
+  endif()
+  svl_apply_adapter_cxx(svl_cdg_test)
+  gtest_discover_tests(svl_cdg_test)
 endif()
 
 # Optional zero-FFI Accellera SystemC 3.0 + TLM-2.0 in-process co-sim test (when installed on host)

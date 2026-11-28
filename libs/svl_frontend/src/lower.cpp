@@ -519,6 +519,7 @@ class Lowerer {
 
   void BuildAllConstraintClassIrs() {
     std::vector<const lang::ConstraintDecl*> out_of_block;
+    out_of_block.reserve(elab_.unit_constraints.size());
     for (const lang::ConstraintDecl* c : elab_.unit_constraints) {
       out_of_block.push_back(c);
     }
