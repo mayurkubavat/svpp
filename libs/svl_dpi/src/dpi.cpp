@@ -3,6 +3,9 @@
 #include <dlfcn.h>
 #include <fmt/format.h>
 
+#include <array>
+#include <cstdint>
+#include <cstring>
 #include <memory>
 #include <unordered_map>
 
@@ -21,6 +24,63 @@ struct ActiveDpiState {
 ActiveDpiState& State() {
   static thread_local ActiveDpiState st;
   return st;
+}
+
+#if defined(__clang__)
+__attribute__((no_sanitize("function")))
+#endif
+uint64_t InvokeCAbi64(void* sym, size_t nargs, const std::array<uintptr_t, 6>& a) {
+  switch (nargs) {
+    case 0:
+      return reinterpret_cast<uint64_t (*)()>(sym)();
+    case 1:
+      return reinterpret_cast<uint64_t (*)(uintptr_t)>(sym)(a[0]);
+    case 2:
+      return reinterpret_cast<uint64_t (*)(uintptr_t, uintptr_t)>(sym)(a[0], a[1]);
+    case 3:
+      return reinterpret_cast<uint64_t (*)(uintptr_t, uintptr_t, uintptr_t)>(sym)(a[0], a[1], a[2]);
+    case 4:
+      return reinterpret_cast<uint64_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t)>(sym)(
+          a[0], a[1], a[2], a[3]);
+    case 5:
+      return reinterpret_cast<uint64_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t)>(
+          sym)(a[0], a[1], a[2], a[3], a[4]);
+    default:
+      return reinterpret_cast<uint64_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
+                                           uintptr_t)>(sym)(a[0], a[1], a[2], a[3], a[4], a[5]);
+  }
+}
+
+#if defined(__clang__)
+__attribute__((no_sanitize("function")))
+#endif
+void InvokeCAbiVoid(void* sym, size_t nargs, const std::array<uintptr_t, 6>& a) {
+  switch (nargs) {
+    case 0:
+      reinterpret_cast<void (*)()>(sym)();
+      return;
+    case 1:
+      reinterpret_cast<void (*)(uintptr_t)>(sym)(a[0]);
+      return;
+    case 2:
+      reinterpret_cast<void (*)(uintptr_t, uintptr_t)>(sym)(a[0], a[1]);
+      return;
+    case 3:
+      reinterpret_cast<void (*)(uintptr_t, uintptr_t, uintptr_t)>(sym)(a[0], a[1], a[2]);
+      return;
+    case 4:
+      reinterpret_cast<void (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t)>(sym)(a[0], a[1], a[2],
+                                                                                  a[3]);
+      return;
+    case 5:
+      reinterpret_cast<void (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t)>(sym)(
+          a[0], a[1], a[2], a[3], a[4]);
+      return;
+    default:
+      reinterpret_cast<void (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t)>(
+          sym)(a[0], a[1], a[2], a[3], a[4], a[5]);
+      return;
+  }
 }
 
 }  // namespace
@@ -77,6 +137,7 @@ DpiLibrary& DpiLibrary::operator=(DpiLibrary&& other) noexcept {
 }
 
 Result<DpiLibrary> DpiLibrary::Open(const std::filesystem::path& path) {
+  RetainDpiAbiSymbols();
   void* h = ::dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
   if (h == nullptr) {
     const char* err = ::dlerror();
@@ -153,6 +214,235 @@ Result<int64_t> InvokeExportCallback(std::string_view name, int64_t arg) {
 
 void ClearExportCallbacks() {
   State().exports.clear();
+}
+
+// =============================================================================
+// Live DPI-C Runtime (`DpiRuntime` <-> `svl::sim::Kernel`)
+// =============================================================================
+
+DpiRuntime::~DpiRuntime() {
+  Detach();
+}
+
+Status DpiRuntime::LoadLibrary(const std::filesystem::path& path) {
+  SVL_ASSIGN_OR_RETURN(DpiLibrary lib, DpiLibrary::Open(path));
+  libs_.push_back(std::move(lib));
+  return OkStatus();
+}
+
+void DpiRuntime::Attach(const ir::SimDesign& design, sim::Kernel& kernel) {
+  RetainDpiAbiSymbols();
+  kernel_ = &kernel;
+  scope_handles_.clear();
+  for (const ir::SimScope& sc : design.scopes) {
+    scope_handles_.emplace(sc.full_path, scopes_.RegisterScope(sc.full_path));
+  }
+  scopes_.Activate();
+
+  for (const ir::SimDpiExport& exp : design.dpi_exports) {
+    const uint32_t sub_id = exp.subprogram_id;
+    RegisterExportCallback(exp.c_name, [&kernel, &design, sub_id](int64_t arg) -> int64_t {
+      std::vector<Logic4> sv_args;
+      if (sub_id < design.subprograms.size() && !design.subprograms[sub_id].args.empty()) {
+        const auto& a0 = design.subprograms[sub_id].args[0];
+        sv_args.push_back(Logic4::FromI64(a0.width, arg, a0.is_signed));
+      }
+      auto res = kernel.InvokeSubprogram(sub_id, std::move(sv_args));
+      if (!res.has_value()) {
+        return 0;
+      }
+      return static_cast<int64_t>(res->Resize(64, res->IsSigned()).ToU64().value_or(0));
+    });
+  }
+
+  kernel.SetDpiDispatcher(this);
+}
+
+void DpiRuntime::Detach() {
+  if (kernel_ != nullptr) {
+    kernel_->SetDpiDispatcher(nullptr);
+    kernel_ = nullptr;
+  }
+  ClearExportCallbacks();
+  scopes_.Deactivate();
+}
+
+Result<void*> DpiRuntime::ResolveImportSymbol(std::string_view c_name) const {
+  for (const DpiLibrary& lib : libs_) {
+    if (auto sym = lib.LookupSymbol(c_name); sym.has_value()) {
+      return *sym;
+    }
+  }
+  return std::unexpected(Error::Make(
+      ErrorCode::kRuntime,
+      fmt::format("DPI-C import symbol '{}' not found in any loaded -sv_lib library", c_name)));
+}
+
+Result<sim::DpiArgVal> DpiRuntime::CallImport(const ir::SimSubprogram& sub,
+                                              std::string_view scope_path,
+                                              std::vector<sim::DpiArgVal>& args) {
+  if (sub.args.size() > 6u) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kRuntime,
+                    fmt::format("DPI-C import '{}' exceeds 6-argument marshaling limit (got {})",
+                                sub.dpi_c_name, sub.args.size())));
+  }
+  SVL_ASSIGN_OR_RETURN(void* sym, ResolveImportSymbol(sub.dpi_c_name));
+
+  svScope prev_scope = svGetScope();
+  if (!scope_path.empty()) {
+    if (const auto sit = scope_handles_.find(std::string(scope_path));
+        sit != scope_handles_.end()) {
+      svSetScope(sit->second);
+    }
+  }
+
+  // Backing storage for pointer arguments (`svLogicVecVal*`, `svBitVecVal*`, `int32_t*`, etc.).
+  struct ArgStorage {
+    std::vector<svLogicVecVal> logic_vec;
+    std::vector<svBitVecVal> bit_vec;
+    int32_t i32 = 0;
+    uint32_t u32 = 0;
+    int64_t i64 = 0;
+    const char* cstr = nullptr;
+  };
+  std::vector<ArgStorage> storage(sub.args.size());
+  std::array<uintptr_t, 6> raw_args{};
+
+  for (size_t i = 0; i < sub.args.size(); ++i) {
+    const ir::SubprogramArgMeta& meta = sub.args[i];
+    const sim::DpiArgVal& av = args[i];
+    const bool is_out = (meta.dir != ir::ArgDir::kInput);
+
+    switch (meta.dpi_type) {
+      case ir::DpiTypeKind::kLogicVec: {
+        storage[i].logic_vec = Logic4ToSvLogicVec(av.bits.Resize(meta.width, meta.is_signed));
+        if (storage[i].logic_vec.empty()) {
+          storage[i].logic_vec.push_back(svLogicVecVal{0u, 0u});
+        }
+        raw_args[i] = reinterpret_cast<uintptr_t>(storage[i].logic_vec.data());
+        break;
+      }
+      case ir::DpiTypeKind::kBitVec: {
+        const Logic4 two = av.bits.Resize(meta.width, meta.is_signed).ToTwoState();
+        const auto vw = two.ValWords();
+        storage[i].bit_vec.assign(vw.begin(), vw.end());
+        if (storage[i].bit_vec.empty()) {
+          storage[i].bit_vec.push_back(0u);
+        }
+        raw_args[i] = reinterpret_cast<uintptr_t>(storage[i].bit_vec.data());
+        break;
+      }
+      case ir::DpiTypeKind::kString: {
+        storage[i].cstr = av.str.c_str();
+        raw_args[i] = is_out ? reinterpret_cast<uintptr_t>(&storage[i].cstr)
+                             : reinterpret_cast<uintptr_t>(storage[i].cstr);
+        break;
+      }
+      case ir::DpiTypeKind::kInt64: {
+        storage[i].i64 =
+            static_cast<int64_t>(av.bits.Resize(64, meta.is_signed).ToU64().value_or(0));
+        raw_args[i] = is_out ? reinterpret_cast<uintptr_t>(&storage[i].i64)
+                             : static_cast<uintptr_t>(storage[i].i64);
+        break;
+      }
+      case ir::DpiTypeKind::kUint32: {
+        storage[i].u32 = static_cast<uint32_t>(av.bits.ToU64().value_or(0));
+        raw_args[i] = is_out ? reinterpret_cast<uintptr_t>(&storage[i].u32)
+                             : static_cast<uintptr_t>(storage[i].u32);
+        break;
+      }
+      case ir::DpiTypeKind::kChandle: {
+        storage[i].i64 = static_cast<int64_t>(av.bits.Resize(64, false).ToU64().value_or(0));
+        raw_args[i] = is_out ? reinterpret_cast<uintptr_t>(&storage[i].i64)
+                             : static_cast<uintptr_t>(storage[i].i64);
+        break;
+      }
+      case ir::DpiTypeKind::kVoid:
+      case ir::DpiTypeKind::kInt32: {
+        storage[i].i32 =
+            static_cast<int32_t>(av.bits.Resize(32, meta.is_signed).ToU64().value_or(0));
+        raw_args[i] = is_out ? reinterpret_cast<uintptr_t>(&storage[i].i32)
+                             : static_cast<uintptr_t>(static_cast<intptr_t>(storage[i].i32));
+        break;
+      }
+    }
+  }
+
+  sim::DpiArgVal ret;
+  if (sub.returns_void || sub.return_dpi_type == ir::DpiTypeKind::kVoid) {
+    InvokeCAbiVoid(sym, sub.args.size(), raw_args);
+    ret.bits = Logic4::Zero(1);
+  } else {
+    const uint64_t raw_ret = InvokeCAbi64(sym, sub.args.size(), raw_args);
+    if (sub.return_dpi_type == ir::DpiTypeKind::kString) {
+      const auto* s = reinterpret_cast<const char*>(static_cast<uintptr_t>(raw_ret));
+      ret.is_string = true;
+      ret.str = (s != nullptr) ? std::string(s) : std::string{};
+      ret.bits = Logic4::Zero(1);
+    } else if (sub.return_dpi_type == ir::DpiTypeKind::kInt64 ||
+               sub.return_dpi_type == ir::DpiTypeKind::kChandle) {
+      ret.bits = Logic4::FromU64(sub.return_width, raw_ret, sub.return_signed);
+    } else {
+      const auto v32 = static_cast<int32_t>(raw_ret & 0xFFFF'FFFFu);
+      ret.bits = sub.return_signed
+                     ? Logic4::FromI64(sub.return_width, v32, true)
+                     : Logic4::FromU64(sub.return_width, raw_ret & 0xFFFF'FFFFu, false);
+    }
+  }
+
+  svSetScope(prev_scope);
+
+  // Marshal `output`/`inout` arguments back into `args`.
+  for (size_t i = 0; i < sub.args.size(); ++i) {
+    const ir::SubprogramArgMeta& meta = sub.args[i];
+    if (meta.dir == ir::ArgDir::kInput) {
+      continue;
+    }
+    switch (meta.dpi_type) {
+      case ir::DpiTypeKind::kLogicVec:
+        args[i].bits = SvLogicVecToLogic4(storage[i].logic_vec.data(), meta.width, meta.is_signed);
+        break;
+      case ir::DpiTypeKind::kBitVec: {
+        std::vector<uint32_t> xz(storage[i].bit_vec.size(), 0u);
+        args[i].bits =
+            Logic4::FromPlanes(meta.width, meta.is_signed, storage[i].bit_vec, std::move(xz));
+        break;
+      }
+      case ir::DpiTypeKind::kString:
+        args[i].is_string = true;
+        args[i].str = (storage[i].cstr != nullptr) ? std::string(storage[i].cstr) : std::string{};
+        break;
+      case ir::DpiTypeKind::kInt64:
+      case ir::DpiTypeKind::kChandle:
+        args[i].bits = Logic4::FromI64(meta.width, storage[i].i64, meta.is_signed);
+        break;
+      case ir::DpiTypeKind::kUint32:
+        args[i].bits = Logic4::FromU64(meta.width, storage[i].u32, false);
+        break;
+      case ir::DpiTypeKind::kVoid:
+      case ir::DpiTypeKind::kInt32:
+        args[i].bits = Logic4::FromI64(meta.width, storage[i].i32, meta.is_signed);
+        break;
+    }
+  }
+  return ret;
+}
+
+void RetainDpiAbiSymbols() noexcept {
+  static volatile uintptr_t anchor = 0;
+  anchor ^= reinterpret_cast<uintptr_t>(&svDpiVersion);
+  anchor ^= reinterpret_cast<uintptr_t>(&svGetScope);
+  anchor ^= reinterpret_cast<uintptr_t>(&svSetScope);
+  anchor ^= reinterpret_cast<uintptr_t>(&svGetNameFromScope);
+  anchor ^= reinterpret_cast<uintptr_t>(&svGetScopeFromName);
+  anchor ^= reinterpret_cast<uintptr_t>(&svPutUserData);
+  anchor ^= reinterpret_cast<uintptr_t>(&svGetUserData);
+  anchor ^= reinterpret_cast<uintptr_t>(&svGetBitselBit);
+  anchor ^= reinterpret_cast<uintptr_t>(&svGetBitselLogic);
+  anchor ^= reinterpret_cast<uintptr_t>(&svPutBitselBit);
+  anchor ^= reinterpret_cast<uintptr_t>(&svPutBitselLogic);
+  anchor ^= reinterpret_cast<uintptr_t>(&svl_dpi_invoke_export);
 }
 
 }  // namespace svl::dpi
@@ -254,6 +544,14 @@ void svPutBitselLogic(svLogicVecVal* d, int i, svLogic s) {
   } else {
     d[idx / 32u].bval &= ~mask;
   }
+}
+
+int64_t svl_dpi_invoke_export(const char* name, int64_t arg) {
+  if (name == nullptr) {
+    return 0;
+  }
+  auto res = svl::dpi::InvokeExportCallback(name, arg);
+  return res.has_value() ? *res : 0;
 }
 
 }  // extern "C"

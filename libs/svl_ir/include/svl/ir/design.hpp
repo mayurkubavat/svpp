@@ -610,6 +610,17 @@ enum class ArgDir : uint8_t {
   kRef,
 };
 
+enum class DpiTypeKind : uint8_t {
+  kVoid = 0,
+  kInt32,
+  kUint32,
+  kInt64,
+  kString,
+  kLogicVec,
+  kBitVec,
+  kChandle,
+};
+
 struct SubprogramArgMeta {
   std::string name;
   ArgDir dir = ArgDir::kInput;
@@ -617,6 +628,7 @@ struct SubprogramArgMeta {
   uint32_t width = 32;
   bool is_signed = false;
   bool four_state = true;
+  DpiTypeKind dpi_type = DpiTypeKind::kInt32;
 };
 
 struct LocalSlotMeta {
@@ -669,10 +681,22 @@ struct SimSubprogram {
   uint32_t return_width = 1;
   bool return_signed = false;
   bool return_four_state = true;
+  bool is_dpi_import = false;
+  bool dpi_is_context = false;
+  std::string dpi_c_name;
+  ScopeId dpi_scope = ScopeId::Invalid();
+  DpiTypeKind return_dpi_type = DpiTypeKind::kVoid;
   std::vector<SubprogramArgMeta> args;
   std::vector<LocalSlotMeta> locals;
   std::vector<IrStmtPtr> body;
   SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct SimDpiExport {
+  std::string c_name;
+  std::string sv_name;
+  uint32_t subprogram_id = 0;
+  ScopeId scope = ScopeId::Invalid();
 };
 
 enum class SimProcessKind : uint8_t {
@@ -745,6 +769,7 @@ struct SimDesign {
   std::vector<SimClassDef> classes;
   std::vector<SimClockingBlock> clockings;
   std::vector<SimSubprogram> subprograms;
+  std::vector<SimDpiExport> dpi_exports;
   std::vector<SimProcess> processes;
 
   std::unordered_map<std::string, SignalId> signal_by_path;

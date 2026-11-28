@@ -35,9 +35,11 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "svl/base/error.hpp"
@@ -102,9 +104,28 @@ struct RunResult {
   std::string stdout_text;
 };
 
+/// Value passed across the `svl_sim` <-> `svl_dpi` runtime boundary (keeps `svl_sim` free of
+/// `dlopen`/`svdpi.h` while preserving full 4-state & string fidelity).
+struct DpiArgVal {
+  Logic4 bits = Logic4::Zero(32, true);
+  std::string str;
+  bool is_string = false;
+};
+
+/// Abstract DPI-C invocation bridge implemented by `svl::dpi::DpiRuntime` in `libs/svl_dpi`.
+class DpiDispatcher {
+ public:
+  virtual ~DpiDispatcher() = default;
+  [[nodiscard]] virtual Result<DpiArgVal> CallImport(const ir::SimSubprogram& sub,
+                                                     std::string_view scope_path,
+                                                     std::vector<DpiArgVal>& args) = 0;
+};
+
 /// IEEE 1800-2023 §4.4 simulation kernel owning live `StateBuffer` and event queues.
 class Kernel {
  public:
+  using ExternalCallback = std::function<void()>;
+
   Kernel(const ir::SimDesign& design, RunOptions options = {});
   ~Kernel();
 
@@ -112,9 +133,23 @@ class Kernel {
   Kernel& operator=(const Kernel&) = delete;
 
   void SetPhaseHook(PhaseHook* hook) noexcept { hook_ = hook; }
+  void SetDpiDispatcher(DpiDispatcher* dpi) noexcept { dpi_ = dpi; }
 
   /// Runs the simulation until `$finish`, event exhaustion, or `max_time`.
   [[nodiscard]] Result<RunResult> Run();
+
+  /// Invokes an SV subprogram directly from C/C++ (used by `export "DPI-C"` callbacks).
+  [[nodiscard]] Result<Logic4> InvokeSubprogram(uint32_t subprogram_id, std::vector<Logic4> args);
+
+  // Cooperative VPI / co-simulation scheduling & value-injection hooks (IEEE 1800 §36-§38).
+  void ScheduleAfterDelay(uint64_t delay, ExternalCallback cb);
+  void ScheduleReadWriteSynch(ExternalCallback cb);
+  void ScheduleReadOnlySynch(ExternalCallback cb);
+  void ScheduleNextSimTime(ExternalCallback cb);
+  void RequestFinish();
+  [[nodiscard]] Status ExternalDeposit(SignalId sig, const Logic4& val);
+  [[nodiscard]] Status ExternalForce(SignalId sig, const Logic4& val);
+  [[nodiscard]] Status ExternalRelease(SignalId sig);
 
   [[nodiscard]] uint64_t CurrentTime() const noexcept { return now_; }
   [[nodiscard]] const StateBuffer& State() const noexcept { return state_; }
@@ -130,6 +165,7 @@ class Kernel {
   StateBuffer state_;
   uint64_t now_ = 0;
   PhaseHook* hook_ = nullptr;
+  DpiDispatcher* dpi_ = nullptr;
   std::unique_ptr<Impl> impl_;
 };
 

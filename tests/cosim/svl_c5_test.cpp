@@ -247,6 +247,51 @@ TEST(SvlDpiTest, DynamicLibraryFourStateMarshalingScopeAndExport) {
   svl::dpi::ClearExportCallbacks();
 }
 
+TEST(SvlDpiTest, LiveSvImportAndExportExecutionInsideKernel) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      import "DPI-C" pure function int dpi_add_i32(input int a, input int b);
+      import "DPI-C" function void dpi_invert_known_4state(input logic [7:0] a, output logic [7:0] b);
+      import "DPI-C" context function int dpi_check_scope(input string expected);
+      import "DPI-C" context function int dpi_call_sv_export(input int x);
+
+      export "DPI-C" function sv_triple;
+      function int sv_triple(input int v);
+        return v * 3;
+      endfunction
+
+      int sum_r;
+      logic [7:0] vec_in;
+      logic [7:0] vec_out;
+      int scope_ok;
+      int cb_res;
+
+      initial begin
+        sum_r = dpi_add_i32(19, 23);
+        vec_in = 8'b10xz_01zx;
+        dpi_invert_known_4state(vec_in, vec_out);
+        scope_ok = dpi_check_scope("top");
+        cb_res = dpi_call_sv_export(13);
+        $display("DPI sum=%0d vec=%b scope=%0d cb=%0d", sum_r, vec_out, scope_ok, cb_res);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svl::frontend::CompileString("dpi_live.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svl::sim::Kernel kernel(*design);
+  svl::dpi::DpiRuntime dpi;
+  ASSERT_TRUE(dpi.LoadLibrary(SVL_DPI_SAMPLE_LIB_PATH).has_value());
+  dpi.Attach(*design, kernel);
+
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_NE(res->stdout_text.find("DPI sum=42 vec=01xz10zx scope=1 cb=40"), std::string::npos)
+      << res->stdout_text;
+}
+
 TEST(SvlVpiTest, CompiledCPluginCallbacksAndCocotbDiscovery) {
   constexpr std::string_view kSv = R"sv(
     module top;

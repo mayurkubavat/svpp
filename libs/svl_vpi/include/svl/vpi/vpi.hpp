@@ -7,11 +7,13 @@
 // Implements the IEEE 1800-2023 VPI C ABI over `svl::ir::SimDesign` and
 // `svl::sim::Kernel`:
 //   - Dense handle table mapping opaque `vpiHandle`s to scopes, signals,
-//     iterators, and registered callbacks (`cbStartOfSimulation`,
-//     `cbValueChange`, `cbEndOfSimulation`, `cbAfterDelay`).
+//     arrays, constant ranges, iterators, and registered callbacks
+//     (`cbStartOfSimulation`, `cbEndOfSimulation`, `cbValueChange`,
+//     `cbAfterDelay`, `cbReadWriteSynch`, `cbReadOnlySynch`, `cbNextSimTime`).
 //   - Dynamic VPI plugin loader (`dlopen` + `vlog_startup_routines`).
-//   - Portable `cocotb 2.1.0` environment discovery (`DiscoverCocotbEnv`) for
-//     running Python `@cocotb.test()` suites on macOS & Linux.
+//   - Portable `cocotb 2.1.0` environment discovery (`DiscoverCocotbEnv`) and
+//     end-to-end `LoadCocotb` runner so real Python `@cocotb.test()` suites
+//     execute directly in-process via `libcocotbvpi_icarus.so` + `libgpi.so`.
 // =============================================================================
 
 #pragma once
@@ -53,10 +55,20 @@ class VpiSession {
   VpiSession& operator=(const VpiSession&) = delete;
 
   /// Loads a compiled VPI plugin (`.so` / `.dylib`) and executes its `vlog_startup_routines`.
-  [[nodiscard]] Status LoadPlugin(const std::filesystem::path& plugin_path);
+  /// Pass `global_symbols = true` when loading `libcocotbvpi_*` so Python extensions resolve
+  /// `libpython` symbols cleanly.
+  [[nodiscard]] Status LoadPlugin(const std::filesystem::path& plugin_path,
+                                  bool global_symbols = false);
 
-  /// Runs the simulation while firing `cbStartOfSimulation`, `cbValueChange`, and
-  /// `cbEndOfSimulation` callbacks in IEEE 1800-2023 order.
+  /// Configures environment variables (`COCOTB_TEST_MODULES`, `PYTHONPATH`, `LIBPYTHON_LOC`,
+  /// `PYGPI_PYTHON_BIN`, `PYGPI_ENTRY_POINT`) and loads `libcocotbvpi` for a real Python
+  /// `@cocotb.test()` run.
+  [[nodiscard]] Status LoadCocotb(
+      const CocotbEnv& env, std::string_view test_module,
+      const std::optional<std::filesystem::path>& pythonpath = std::nullopt);
+
+  /// Runs the simulation while firing `cbStartOfSimulation`, `cbValueChange`, `cbAfterDelay`,
+  /// `cbReadWriteSynch`, `cbReadOnlySynch`, and `cbEndOfSimulation` in IEEE 1800-2023 order.
   [[nodiscard]] Result<sim::RunResult> Run();
 
   [[nodiscard]] const std::string& VpiLog() const noexcept;
@@ -66,5 +78,8 @@ class VpiSession {
  private:
   std::unique_ptr<Impl> impl_;
 };
+
+/// Ensures all `extern "C"` IEEE 1800 Annex K `vpi_*` symbols are retained in linked binaries.
+void RetainVpiAbiSymbols() noexcept;
 
 }  // namespace svl::vpi

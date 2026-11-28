@@ -10,9 +10,10 @@
 //   - Active DPI scope context (`svGetScope`, `svSetScope`, `svGetScopeFromName`,
 //     `svGetNameFromScope`, `svPutUserData`, `svGetUserData`).
 //   - Portable POSIX `dlopen`/`dlsym`/`dlclose` shared-library loader (macOS &
-//     Linux) for compiled C/C++ DPI libraries.
-//   - C->SV `export "DPI-C"` trampoline registry so loaded C code can invoke SV
-//     tasks/functions cleanly.
+//     Linux) for compiled C/C++ DPI libraries (`-sv_lib <path>`).
+//   - `DpiRuntime`: implements `svl::sim::DpiDispatcher` so live SV `import "DPI-C"`
+//     calls execute directly inside `svl::sim::Kernel` and `export "DPI-C"`
+//     callbacks dispatch from C back into live SV subprograms.
 // =============================================================================
 
 #pragma once
@@ -20,6 +21,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -28,6 +30,8 @@
 #include "svl/base/error.hpp"
 #include "svl/base/logic4.hpp"
 #include "svl/dpi/svdpi.h"
+#include "svl/ir/design.hpp"
+#include "svl/sim/kernel.hpp"
 
 namespace svl::dpi {
 
@@ -56,6 +60,11 @@ class DpiLibrary {
   [[nodiscard]] Result<Fn> Lookup(std::string_view symbol) const {
     SVL_ASSIGN_OR_RETURN(void* raw, LookupRaw(symbol));
     return reinterpret_cast<Fn>(raw);
+  }
+
+  /// Raw symbol lookup (used by `DpiRuntime`).
+  [[nodiscard]] Result<void*> LookupSymbol(std::string_view symbol) const {
+    return LookupRaw(symbol);
   }
 
   [[nodiscard]] bool IsOpen() const noexcept { return handle_ != nullptr; }
@@ -92,4 +101,45 @@ void RegisterExportCallback(std::string name, ExportCallback cb);
 [[nodiscard]] Result<int64_t> InvokeExportCallback(std::string_view name, int64_t arg);
 void ClearExportCallbacks();
 
+/// Live DPI-C runtime attaching one or more `-sv_lib` libraries to a `Kernel`.
+class DpiRuntime final : public sim::DpiDispatcher {
+ public:
+  DpiRuntime() = default;
+  ~DpiRuntime() override;
+
+  DpiRuntime(const DpiRuntime&) = delete;
+  DpiRuntime& operator=(const DpiRuntime&) = delete;
+
+  /// Loads a compiled C/C++ shared library (`.dylib`/`.so`) for `import "DPI-C"` resolution.
+  [[nodiscard]] Status LoadLibrary(const std::filesystem::path& path);
+
+  /// Binds all design scopes, registers `export "DPI-C"` callbacks into `kernel`,
+  /// and installs this runtime as `kernel.SetDpiDispatcher(this)`.
+  void Attach(const ir::SimDesign& design, sim::Kernel& kernel);
+
+  /// Detaches from the kernel and clears registered export callbacks.
+  void Detach();
+
+  [[nodiscard]] Result<sim::DpiArgVal> CallImport(const ir::SimSubprogram& sub,
+                                                  std::string_view scope_path,
+                                                  std::vector<sim::DpiArgVal>& args) override;
+
+ private:
+  [[nodiscard]] Result<void*> ResolveImportSymbol(std::string_view c_name) const;
+
+  std::vector<DpiLibrary> libs_;
+  DpiScopeTable scopes_;
+  sim::Kernel* kernel_ = nullptr;
+  std::unordered_map<std::string, svScope> scope_handles_;
+};
+
+/// Ensures all `extern "C"` IEEE 1800 §35 `svdpi.h` symbols are retained in linked binaries.
+void RetainDpiAbiSymbols() noexcept;
+
 }  // namespace svl::dpi
+
+extern "C" {
+/// C-callable trampoline allowing loaded DPI libraries to invoke registered `export "DPI-C"` SV
+/// functions (`int64_t` scalar bridge).
+int64_t svl_dpi_invoke_export(const char* name, int64_t arg);
+}

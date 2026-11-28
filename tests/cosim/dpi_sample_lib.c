@@ -1,9 +1,11 @@
 /* Real compiled-C DPI-C shared library fixture for Milestone C5 tests. */
-#include "svl/dpi/svdpi.h"
-
 #include <string.h>
 
-int32_t dpi_add_i32(int32_t a, int32_t b) { return a + b; }
+#include "svl/dpi/svdpi.h"
+
+int32_t dpi_add_i32(int32_t a, int32_t b) {
+  return a + b;
+}
 
 /* Inverts known bits of a 4-state 8-bit svLogicVecVal while preserving X and Z! */
 void dpi_invert_known_4state(const svLogicVecVal* in, svLogicVecVal* out) {
@@ -26,4 +28,13 @@ int32_t dpi_check_scope(const char* expected_name) {
   svScope sc = svGetScope();
   const char* actual = svGetNameFromScope(sc);
   return (actual != NULL && strcmp(actual, expected_name) == 0) ? 1 : 0;
+}
+
+/* C->SV callback bridge declared by libs/svl_dpi. */
+extern int64_t svl_dpi_invoke_export(const char* name, int64_t arg);
+
+/* Invokes an SV `export "DPI-C"` function `sv_triple` from C and adds 1. */
+int32_t dpi_call_sv_export(int32_t x) {
+  int64_t r = svl_dpi_invoke_export("sv_triple", (int64_t)x);
+  return (int32_t)(r + 1);
 }

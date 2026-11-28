@@ -11,6 +11,8 @@ target_include_directories(svl_dpi
 target_link_libraries(svl_dpi
   PUBLIC
     svl::base
+    svl::ir
+    svl::sim
   PRIVATE
     fmt::fmt
     ${CMAKE_DL_LIBS}

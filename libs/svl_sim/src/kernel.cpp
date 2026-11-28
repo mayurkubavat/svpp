@@ -626,6 +626,7 @@ struct Kernel::Impl {
 
   struct TimeSlot {
     std::vector<ProcessId> wake_procs;
+    std::vector<Kernel::ExternalCallback> ext_callbacks;
   };
 
   std::deque<ProcessId> active_queue;
@@ -633,7 +634,11 @@ struct Kernel::Impl {
   std::vector<NbaSignalWrite> nba_signal_queue;
   std::vector<NbaArrayWrite> nba_array_queue;
   std::vector<StrobeEntry> strobe_queue;
+  std::vector<Kernel::ExternalCallback> rw_synch_callbacks;
+  std::vector<Kernel::ExternalCallback> ro_synch_callbacks;
+  std::vector<Kernel::ExternalCallback> next_sim_time_callbacks;
   std::map<uint64_t, TimeSlot> time_wheel;
+  std::optional<Error> runtime_error;
 
   ir::PartitionPlan plan;
   std::vector<SimWriteLog> parallel_logs;
@@ -1274,6 +1279,81 @@ struct Kernel::Impl {
     return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
   }
 
+  EvalVal EvalDpiCall(const ir::SimDesign& design, const StateBuffer& state,
+                      const ir::SimSubprogram& sub, const std::vector<ir::IrExprPtr>& args,
+                      const std::vector<std::optional<ir::IrLvalue>>& arg_lvals,
+                      const std::vector<Logic4>& caller_locals, uint64_t now, uint32_t rec_depth) {
+    if (owner_kernel_ == nullptr || owner_kernel_->dpi_ == nullptr) {
+      runtime_error = Error::Make(
+          ErrorCode::kRuntime,
+          fmt::format("DPI-C import '{}' invoked without loaded library (-sv_lib)", sub.dpi_c_name),
+          sub.loc);
+      stop_requested = true;
+      return EvalVal{.is_string = false,
+                     .logic = Logic4::AllX(sub.return_width, sub.return_signed)};
+    }
+    std::vector<DpiArgVal> dpi_args;
+    dpi_args.reserve(sub.args.size());
+    for (size_t i = 0; i < sub.args.size(); ++i) {
+      DpiArgVal dv;
+      dv.bits = Logic4::Zero(sub.args[i].width, sub.args[i].is_signed);
+      if (sub.args[i].dir != ir::ArgDir::kOutput && i < args.size()) {
+        const EvalVal av =
+            EvalExpr(design, state, *args[i], caller_locals, now, rec_depth + 1, sub.args[i].width);
+        dv.is_string = av.is_string || (sub.args[i].dpi_type == ir::DpiTypeKind::kString);
+        dv.str = av.str;
+        dv.bits = av.logic.Resize(sub.args[i].width, sub.args[i].is_signed);
+      } else {
+        dv.is_string = (sub.args[i].dpi_type == ir::DpiTypeKind::kString);
+      }
+      dpi_args.push_back(std::move(dv));
+    }
+
+    std::string_view scope_path;
+    if (sub.dpi_scope.IsValid() && sub.dpi_scope.Index() < design.scopes.size()) {
+      scope_path = design.scopes[sub.dpi_scope.Index()].full_path;
+    } else if (current_proc_.IsValid() && current_proc_.Index() < design.processes.size()) {
+      const ScopeId psc = design.processes[current_proc_.Index()].scope;
+      if (psc.IsValid() && psc.Index() < design.scopes.size()) {
+        scope_path = design.scopes[psc.Index()].full_path;
+      }
+    }
+
+    auto res = owner_kernel_->dpi_->CallImport(sub, scope_path, dpi_args);
+    if (!res.has_value()) {
+      runtime_error = res.error();
+      stop_requested = true;
+      return EvalVal{.is_string = false,
+                     .logic = Logic4::AllX(sub.return_width, sub.return_signed)};
+    }
+
+    if (mut_state_for_calls_ != nullptr) {
+      for (size_t i = 0; i < sub.args.size() && i < arg_lvals.size(); ++i) {
+        const std::optional<ir::IrLvalue>& lv = arg_lvals[i];
+        if (sub.args[i].dir != ir::ArgDir::kInput && lv.has_value()) {
+          std::vector<Logic4> fallback_locs = caller_locals;
+          std::vector<Logic4>& clocs =
+              (caller_locals_for_calls_ != nullptr) ? *caller_locals_for_calls_ : fallback_locs;
+          CommitBlockingLvalue(design, *mut_state_for_calls_, *lv,
+                               dpi_args[i].bits.Resize(sub.args[i].width, sub.args[i].is_signed),
+                               clocs, now, current_proc_,
+                               dpi_args[i].is_string
+                                   ? std::optional<std::string_view>(dpi_args[i].str)
+                                   : std::nullopt);
+        }
+      }
+    }
+
+    if (sub.returns_void) {
+      return EvalVal{.is_string = false, .logic = Logic4::Zero(1)};
+    }
+    return EvalVal{
+        .is_string = res->is_string,
+        .logic = res->bits.Resize(sub.return_width, sub.return_signed),
+        .str = std::move(res->str),
+    };
+  }
+
   EvalVal EvalPureOrMutatingFunc(const ir::SimDesign& design, const StateBuffer& state,
                                  const ir::FuncCallIrExpr& call,
                                  const std::vector<Logic4>& caller_locals, uint64_t now,
@@ -1282,6 +1362,10 @@ struct Kernel::Impl {
       return EvalVal{.is_string = false, .logic = Logic4::AllX(32)};
     }
     const ir::SimSubprogram& sub = design.subprograms[call.subprogram_id];
+    if (sub.is_dpi_import) {
+      return EvalDpiCall(design, state, sub, call.args, call.arg_lvals, caller_locals, now,
+                         rec_depth);
+    }
     std::vector<Logic4> flocs;
     flocs.reserve(sub.locals.size());
     for (const ir::LocalSlotMeta& m : sub.locals) {
@@ -2479,29 +2563,37 @@ struct Kernel::Impl {
             } else if constexpr (std::is_same_v<T, ir::TaskCallIrStmt>) {
               if (node.subprogram_id < design.subprograms.size()) {
                 const ir::SimSubprogram& sub = design.subprograms[node.subprogram_id];
-                std::vector<Logic4> callee_locals;
-                callee_locals.reserve(sub.locals.size());
-                for (const ir::LocalSlotMeta& m : sub.locals) {
-                  callee_locals.push_back(m.init_val);
-                }
-                for (size_t i = 0; i < sub.args.size() && i < node.args.size(); ++i) {
-                  if (sub.args[i].dir != ir::ArgDir::kOutput) {
-                    const EvalVal av =
-                        EvalExpr(design, state, *node.args[i], procs[pid.Index()].locals, now, 0,
-                                 sub.args[i].width);
-                    callee_locals[sub.args[i].local_slot] =
-                        av.logic.Resize(sub.args[i].width, sub.args[i].is_signed);
+                if (sub.is_dpi_import) {
+                  (void)EvalDpiCall(design, state, sub, node.args, node.arg_lvals,
+                                    procs[pid.Index()].locals, now, 0);
+                  if (runtime_error.has_value()) {
+                    st = std::unexpected(*runtime_error);
                   }
+                } else {
+                  std::vector<Logic4> callee_locals;
+                  callee_locals.reserve(sub.locals.size());
+                  for (const ir::LocalSlotMeta& m : sub.locals) {
+                    callee_locals.push_back(m.init_val);
+                  }
+                  for (size_t i = 0; i < sub.args.size() && i < node.args.size(); ++i) {
+                    if (sub.args[i].dir != ir::ArgDir::kOutput) {
+                      const EvalVal av =
+                          EvalExpr(design, state, *node.args[i], procs[pid.Index()].locals, now, 0,
+                                   sub.args[i].width);
+                      callee_locals[sub.args[i].local_slot] =
+                          av.logic.Resize(sub.args[i].width, sub.args[i].is_signed);
+                    }
+                  }
+                  ExecFrame tf;
+                  tf.kind = ExecFrame::Kind::kTaskCall;
+                  tf.subprogram_id = node.subprogram_id;
+                  tf.index = 0;
+                  tf.out_lvals = &node.arg_lvals;
+                  tf.saved_locals = std::move(procs[pid.Index()].locals);
+                  tf.saved_this = procs[pid.Index()].current_this;
+                  procs[pid.Index()].locals = std::move(callee_locals);
+                  procs[pid.Index()].frames.push_back(std::move(tf));
                 }
-                ExecFrame tf;
-                tf.kind = ExecFrame::Kind::kTaskCall;
-                tf.subprogram_id = node.subprogram_id;
-                tf.index = 0;
-                tf.out_lvals = &node.arg_lvals;
-                tf.saved_locals = std::move(procs[pid.Index()].locals);
-                tf.saved_this = procs[pid.Index()].current_this;
-                procs[pid.Index()].locals = std::move(callee_locals);
-                procs[pid.Index()].frames.push_back(std::move(tf));
               }
             } else if constexpr (std::is_same_v<T, ir::ReturnIrStmt>) {
               while (!procs[pid.Index()].frames.empty() &&
@@ -3192,17 +3284,52 @@ Result<RunResult> Kernel::Run() {
         continue;
       }
 
-      // All Active, Inactive, and NBA regions empty -> converge to Postponed!
+      // 3b. READ-WRITE SYNCH REGION (IEEE 1800 §38.4.2 / VPI `cbReadWriteSynch`)
+      if (!impl_->rw_synch_callbacks.empty()) {
+        std::vector<ExternalCallback> cbs = std::move(impl_->rw_synch_callbacks);
+        impl_->rw_synch_callbacks.clear();
+        for (auto& cb : cbs) {
+          if (cb) {
+            cb();
+          }
+          if (impl_->stop_requested) {
+            break;
+          }
+        }
+        if (!impl_->active_queue.empty() || !impl_->inactive_queue.empty() ||
+            !impl_->nba_signal_queue.empty() || !impl_->nba_array_queue.empty() ||
+            !impl_->nba_event_triggers.empty() || !impl_->rw_synch_callbacks.empty()) {
+          continue;
+        }
+      }
+
+      // All Active, Inactive, NBA, and ReadWriteSynch regions empty -> converge to Postponed!
       break;
     }
 
-    // 4. POSTPONED REGION (`$strobe` + PhaseHook)
+    if (impl_->runtime_error.has_value()) {
+      return std::unexpected(*impl_->runtime_error);
+    }
+
+    // 4. POSTPONED / READ-ONLY SYNCH REGION (`$strobe` + VPI `cbReadOnlySynch` + PhaseHook)
     if (!impl_->strobe_queue.empty()) {
       std::vector<Impl::StrobeEntry> strobes = std::move(impl_->strobe_queue);
       impl_->strobe_queue.clear();
       for (const auto& entry : strobes) {
         impl_->stdout_buf +=
             impl_->FormatDisplay(design_, state_, *entry.stmt, entry.locals_snapshot, now_);
+      }
+    }
+    while (!impl_->ro_synch_callbacks.empty() && !impl_->stop_requested) {
+      std::vector<ExternalCallback> cbs = std::move(impl_->ro_synch_callbacks);
+      impl_->ro_synch_callbacks.clear();
+      for (auto& cb : cbs) {
+        if (cb) {
+          cb();
+        }
+        if (impl_->stop_requested) {
+          break;
+        }
       }
     }
     if (hook_ != nullptr) {
@@ -3229,6 +3356,26 @@ Result<RunResult> Kernel::Run() {
     for (ProcessId pid : slot.wake_procs) {
       impl_->procs[pid.Index()].waiting_delay = false;
       impl_->EnqueueActive(pid);
+    }
+    if (!impl_->next_sim_time_callbacks.empty()) {
+      std::vector<ExternalCallback> cbs = std::move(impl_->next_sim_time_callbacks);
+      impl_->next_sim_time_callbacks.clear();
+      for (auto& cb : cbs) {
+        if (cb) {
+          cb();
+        }
+        if (impl_->stop_requested) {
+          break;
+        }
+      }
+    }
+    for (auto& cb : slot.ext_callbacks) {
+      if (cb) {
+        cb();
+      }
+      if (impl_->stop_requested) {
+        break;
+      }
     }
   }
 
@@ -3288,6 +3435,108 @@ void Kernel::RestoreSnapshot(const KernelSnapshot& snap) {
   impl_->string_signals = snap.string_signals;
   impl_->net_drivers = snap.net_drivers;
   impl_->preponed_state = snap.state;
+}
+
+Result<Logic4> Kernel::InvokeSubprogram(uint32_t subprogram_id, std::vector<Logic4> args) {
+  if (subprogram_id >= design_.subprograms.size()) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kRuntime,
+                    fmt::format("invalid subprogram ID {} in InvokeSubprogram", subprogram_id)));
+  }
+  ir::FuncCallIrExpr call;
+  call.subprogram_id = subprogram_id;
+  for (Logic4& v : args) {
+    call.args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
+        .node = ir::ConstExpr{.value = std::move(v)},
+        .loc = SourceLoc::Unknown(),
+    }));
+  }
+  StateBuffer* prev_mut = impl_->mut_state_for_calls_;
+  impl_->mut_state_for_calls_ = &state_;
+  const std::vector<Logic4> empty_locals;
+  const Impl::EvalVal res =
+      impl_->EvalPureOrMutatingFunc(design_, state_, call, empty_locals, now_, 0);
+  impl_->mut_state_for_calls_ = prev_mut;
+  if (impl_->runtime_error.has_value()) {
+    Error err = std::move(*impl_->runtime_error);
+    impl_->runtime_error.reset();
+    return std::unexpected(std::move(err));
+  }
+  return res.logic;
+}
+
+void Kernel::ScheduleAfterDelay(uint64_t delay, ExternalCallback cb) {
+  if (!cb) {
+    return;
+  }
+  if (delay == 0u) {
+    impl_->rw_synch_callbacks.push_back(std::move(cb));
+  } else {
+    impl_->time_wheel[now_ + delay].ext_callbacks.push_back(std::move(cb));
+  }
+}
+
+void Kernel::ScheduleReadWriteSynch(ExternalCallback cb) {
+  if (cb) {
+    impl_->rw_synch_callbacks.push_back(std::move(cb));
+  }
+}
+
+void Kernel::ScheduleReadOnlySynch(ExternalCallback cb) {
+  if (cb) {
+    impl_->ro_synch_callbacks.push_back(std::move(cb));
+  }
+}
+
+void Kernel::ScheduleNextSimTime(ExternalCallback cb) {
+  if (cb) {
+    impl_->next_sim_time_callbacks.push_back(std::move(cb));
+  }
+}
+
+void Kernel::RequestFinish() {
+  impl_->stop_requested = true;
+}
+
+Status Kernel::ExternalDeposit(SignalId sig, const Logic4& val) {
+  if (!sig.IsValid() || sig.Index() >= design_.signals.size()) {
+    return std::unexpected(Error::Make(ErrorCode::kSignalNotFound, "invalid SignalId"));
+  }
+  impl_->CommitSignalWrite(design_, state_, sig, val, ProcessId::Invalid());
+  return OkStatus();
+}
+
+Status Kernel::ExternalForce(SignalId sig, const Logic4& val) {
+  if (!sig.IsValid() || sig.Index() >= design_.signals.size()) {
+    return std::unexpected(Error::Make(ErrorCode::kSignalNotFound, "invalid SignalId"));
+  }
+  const auto prev = state_.ReadEffective(sig);
+  const ir::SimSignal& meta = design_.signals[sig.Index()];
+  Logic4 sized = val.Resize(meta.width, meta.is_signed);
+  if (!meta.four_state) {
+    sized = sized.ToTwoState();
+  }
+  SVL_ASSIGN_OR_RETURN(const bool changed, state_.Force(sig, sized));
+  if (changed && prev.has_value()) {
+    if (const auto cur = state_.ReadEffective(sig); cur.has_value()) {
+      impl_->OnSignalChanged(sig, *prev, *cur, ProcessId::Invalid());
+    }
+  }
+  return OkStatus();
+}
+
+Status Kernel::ExternalRelease(SignalId sig) {
+  if (!sig.IsValid() || sig.Index() >= design_.signals.size()) {
+    return std::unexpected(Error::Make(ErrorCode::kSignalNotFound, "invalid SignalId"));
+  }
+  const auto prev = state_.ReadEffective(sig);
+  SVL_ASSIGN_OR_RETURN(const bool changed, state_.Release(sig));
+  if (changed && prev.has_value()) {
+    if (const auto cur = state_.ReadEffective(sig); cur.has_value()) {
+      impl_->OnSignalChanged(sig, *prev, *cur, ProcessId::Invalid());
+    }
+  }
+  return OkStatus();
 }
 
 }  // namespace svl::sim
