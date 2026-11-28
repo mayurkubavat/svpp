@@ -5,7 +5,7 @@
 `svrun` is a modular, deterministic Rust simulation kernel targeting **industry-standard verification languages only**:
 
 - **IEEE 1800-2023**: SystemVerilog RTL, gate-level/SDF, UPF, SVA, functional/code coverage, and UVM 1800.2.
-- **IEEE 1666**: SystemC 3.0, TLM-2.0, UVM-SystemC, CRAVE, and FC4SC (via an optional future C++17 `svrun-sc` adapter crate).
+- **IEEE 1666**: SystemC 3.0 and TLM-2.0 (`b_transport` + `tlm_quantumkeeper`) via the optional C++17 `crates/svrun-sc` adapter crate (`UVM-SystemC`, `CRAVE`, `FC4SC`, and `systemc-lp` deferred to future milestones / Rung 4).
 
 `svrun` deliberately **does not** introduce a bespoke Rust testbench or UVM DSL. Instead, it anchors the dynamic execution half of the `svlang` + `svcc` + `InFormal` + `svrun` toolchain.
 
@@ -24,31 +24,32 @@
 
 ## 3. Workspace Layout, Core Module DAG & Extraction Boundaries
 
-The `svrun` Cargo workspace (`Cargo.toml`, `rust-version = "1.85"`, `unsafe_code = "forbid"`, `missing_docs = "warn"`, `clippy::pedantic -D warnings`) comprises three crates:
+The `svrun` Cargo workspace (`Cargo.toml`, `rust-version = "1.85"`, `missing_docs = "warn"`, `clippy::pedantic -D warnings`) comprises four crates (`svrun`, `svrun-wavedb`, and `svrun-ai` enforce `unsafe_code = "forbid"`, while `svrun-sc` sets `unsafe_code = "deny"` and confines all `unsafe` strictly to `crates/svrun-sc/src/ffi.rs`):
 
 | Crate | Path | `crates.io` | Role & Dependencies |
 | :--- | :--- | :--- | :--- |
-| **`svrun`** | `.` (`src/`) | Publishable (`0.3.0`) | Core IEEE 1800-2023 simulator, CLI, and optional `--features mcp` / `--features fst` / `--features parallel`. Zero HTTP/LLM deps. |
-| **`svrun-wavedb`** | `crates/svrun-wavedb/` | Publishable (`0.3.0`) | Standalone planar 4-state waveform DB, pure-Rust VCD reader, `--features fst` FST reader, `--features serde` JSON export, and 5 bounded `svrun.evidence/1` seams. Zero `svrun`, `svlang`, HTTP, or LLM deps. |
-| **`svrun-ai`** | `apps/svrun-ai/` | `publish = false` (`0.3.0`) | Optional local Ollama companion (`localhost:11434`, pure-`std` `TcpStream` HTTP/1.1 + `serde_json`) for Gemma 3 + Qwen Coder workflows over bounded `svrun.evidence/1` packets and `UiBridge`. |
+| **`svrun`** | `.` (`src/`) | Publishable (`0.3.0`) | Core IEEE 1800-2023 simulator, CLI (including `svrun cosim` subprocess delegation), and optional `--features mcp` / `--features fst` / `--features parallel`. `#![forbid(unsafe_code)]`; zero `svrun-sc`, C++, HTTP, or LLM deps. |
+| **`svrun-wavedb`** | `crates/svrun-wavedb/` | Publishable (`0.3.0`) | Standalone planar 4-state waveform DB, pure-Rust VCD reader, `--features fst` FST reader, `--features serde` JSON export, and 5 bounded `svrun.evidence/1` seams. `#![forbid(unsafe_code)]`; zero `svrun`, `svlang`, `svrun-sc`, C++, HTTP, or LLM deps. |
+| **`svrun-ai`** | `apps/svrun-ai/` | `publish = false` (`0.3.0`) | Optional local Ollama companion (`localhost:11434`, pure-`std` `TcpStream` HTTP/1.1 + `serde_json`) for Gemma 3 + Qwen Coder workflows over bounded `svrun.evidence/1` packets and `UiBridge` (including `triage_divergence_with_ui`). `#![forbid(unsafe_code)]`. |
+| **`svrun-sc`** | `crates/svrun-sc/` | `publish = false` (`0.3.0`, `links = "svrun_sc"`) | Optional C++17 IEEE 1666 SystemC 3.0 & TLM-2.0 (`b_transport` + `tlm_quantumkeeper`) adapter, planar `StateBuffer` bindings, SV→SC 2-state X-guards, and Rung 3 lockstep co-sim harness (`svrun-sc` CLI). Builds cleanly in safe stub mode when SystemC is absent (`SVRUN_SC_NO_SYSTEMC=1`). |
 
-Inside the root `svrun` crate, `scripts/gate.sh` (Stage 4) mechanically enforces a **strict acyclic module DAG** and purity boundaries:
+Inside the root `svrun` crate, `scripts/gate.sh` (Stage 4) mechanically enforces a **strict acyclic module DAG** and purity boundaries (including zero `svrun-sc`, C++, or `unsafe` in `svrun`/`svrun-wavedb` and strict isolation of `unsafe` to `crates/svrun-sc/src/ffi.rs`):
 
 ```text
 error (zero crate:: deps)
-value (zero crate:: deps; planar 4-state Logic4, flat StateBuffer w/ force/deposit/release, 128B PartitionWriteLog)
+value (zero crate:: deps; planar 4-state Logic4, flat StateBuffer w/ effective_word + force/deposit/release, 128B PartitionWriteLog)
 ui    (zero crate:: deps; zero GUI deps; UiState, UiCommand, UiBridge, HeadlessUiBridge)
   └── ir (depends only on: value; zero svlang / svrun_wavedb; files, SourceLoc, StmtId, BranchKind, StmtMeta)
         ├── partition (depends on: ir; static cone/level DAG + DSU multi-driver/array coalescing)
         ├── frontend  (depends on: error, ir, value; ONLY module permitted to import `svlang`; lowers Loc + branch metadata)
         ├── trace     (depends on: error, ir, value; TraceSink, BranchDecision, WriteAttribution, MemoryTraceSink, VcdSink, FstSink)
         ├── backend   (depends on: error, ir, partition, value; ExecutionBackend: CpuScalar, CpuParallel, Gpu seam)
-        └── scheduler (depends on: backend, error, ir, partition, trace, value; IEEE 1800 §4.4 + PhaseHook + deterministic attribution)
+        └── scheduler (depends on: backend, error, ir, partition, trace, value; IEEE 1800 §4.4 + PhaseHook co-sim seams + deterministic attribution)
               └── debug   (depends on: error, ir, scheduler, value; DebugSession stepping, force, hierarchy, driver/load cones)
               └── query   (depends on: error, ir, scheduler::StopReason, trace, ui, value, svrun_wavedb; zero svlang/frontend/session/mcp)
                     └── session (depends on core modules + svrun_wavedb; SimOptions, Simulator, wavedb(), batch parallel)
                           ├── mcp  (--features mcp; 24 stdio JSON-RPC 2.0 tools, `svrun.<kind>/1`)
-                          └── main (human + agent-first CLI, Evidence subcommands, `svrun diagnose` subprocess delegation)
+                          └── main (human + agent-first CLI, Evidence subcommands, `svrun diagnose` & `svrun cosim` subprocess delegation)
 ```
 
 ---
@@ -58,12 +59,12 @@ ui    (zero crate:: deps; zero GUI deps; UiState, UiCommand, UiBridge, HeadlessU
 ### 4.1 `StateBuffer` (`src/value.rs`) — Apple M5 Max UMA + `svrun-sc` Boundary
 - Planar contiguous `u32` arenas (`val_words`, `xz_words`, `array_val_words`, `array_xz_words`) and orthogonal `force_mask`, `force_val`, `force_xz` planes indexed by dense `SignalId(u32)` and `ArrayId(u32)`:
   - **Apple M5 Max:** Direct zero-copy mapping onto Metal `MTLStorageModeShared` buffers; `#[repr(align(128))]` per-partition `PartitionWriteLog` (with `StagedWrite`, `StagedArrayWrite`, `StagedLoc`, `StagedBranch`) avoids P-core false sharing while keeping `CpuScalar` and `CpuParallel` bit-exact.
-  - **Optional `svrun-sc` (C++17):** Zero-copy `SignalId` bindings directly into `StateBuffer` word offsets.
+  - **Optional `svrun-sc` (C++17) Boundary (`src/value.rs`, `crates/svrun-sc/src/bindings.rs`):** `StateBuffer::effective_word` and `StateBuffer::read_effective_words` blend `(val_words, xz_words)` with active `force_mask`/`force_val`/`force_xz` words cleanly. `SvrunScModuleBridge` maps `SignalId` layouts to SystemC `sc_lv`/`sc_logic` using `(m_data = val ^ xz, m_ctrl = xz)` (reconciling `svrun`'s `X=(0,1), Z=(1,1)` with SystemC's `Log_Z=(0,1), Log_X=(1,1)`).
   - **Orthogonal `force`/`deposit`/`release` planes:** Implemented cleanly without changing signal indexing (`read_driven` preserves unforced driven bits; `blend_forced` preserves intra-block `force` observation).
-  - **Automatic SV→SC 4-state boundary guards:** Whenever a 4-state SV driver drives a 2-state SystemC port, checking `xz_words != 0` at the boundary flags X/Z leakage deterministically (implemented in `svrun-wavedb::diff_traces` via `PortMapping::is_two_state_ref`, closing Rung 2's 2-state proof assumption).
+  - **Automatic SV→SC 2-state boundary guards (`crates/svrun-sc/src/xguard.rs`, `svrun-wavedb`):** On every 4-state SV → 2-state SystemC (`bool`, `sc_uint`, `sc_int`, `sc_bv`, or TLM-2.0 readback) crossing, `read_and_guard_signal` / `read_sv_signal_for_tlm` inspects effective `xz_words != 0`, logs a deterministic `XGuardEvent`, and coerces `X/Z -> 0` (`val & !xz`). In Rung 3 lockstep co-sim, `merge_x_guard_events` merges runtime `XGuardEvent`s with `svrun-wavedb::diff_traces` (`PortMapping::is_two_state_ref`) into `svrun.evidence/1`.
 
 ### 4.2 Stratified Event Scheduler (`src/scheduler.rs`) — IEEE 1800 ↔ IEEE 1666 Interleaving
-`Kernel` executes IEEE 1800-2023 §4.4 regions in strict order per timestamp, aligning directly with IEEE 1666 SystemC simulation phases for future lockstep interleaving:
+`Kernel` executes IEEE 1800-2023 §4.4 regions in strict order per timestamp, aligning directly with IEEE 1666 SystemC simulation phases via backward-compatible `PhaseHook` extensions (`on_initialize_with_state`, `on_delta_end_with_state`, `on_postponed_with_state`, `next_pending_time`), `Kernel::next_event_time`, `Kernel::commit_external_writes` (attributing external writes to `ProcessId(u32::MAX)` / `"<external>"` without setting `under_ai = true`), and `step_delta` hook parity. `LockstepPhaseHook` (`crates/svrun-sc/src/cosim.rs`) drives `ScRuntime` via `sc_stage_callback_if` (`SC_POST_UPDATE | SC_PRE_TIMESTEP | SC_PRE_PAUSE`), `sc_pending_activity_at_current_time()`, `simc->next_time(nt)`, and `tlm_quantumkeeper`:
 
 | IEEE 1800-2023 Region (`svrun`) | IEEE 1666 SystemC Phase (`svrun-sc`) |
 | :--- | :--- |
@@ -78,7 +79,7 @@ ui    (zero crate:: deps; zero GUI deps; UiState, UiCommand, UiBridge, HeadlessU
 - `SimDesign` stores `files: Vec<String>` (`file == 0` sentinel for `SourceLoc::UNKNOWN`), `stmt_table: Vec<StmtMeta>`, and `SourceLoc` spans lowered from `svlang::Locator` in `src/frontend.rs` for scopes, signals, arrays, subroutines, processes, statements, and `SimExpr::Cond`.
 - During simulation, `BranchDecision { loc, kind, condition, evaluated, taken }` and `WriteAttribution { time, delta, signal, process, stmt_id, loc, branches }` stream through `TraceSink::wants_attribution()` / `TraceSink::on_write_attribution(&WriteAttribution)` in strict 1:1 chronological pairing with `TraceSink::on_change` (`src/scheduler.rs`).
 - `MemoryTraceSink` maintains 1:1 `event_attr_counts: Vec<usize>` aligned with `TraceEvent`s (`SharedMemorySink::event_attr_counts_snapshot`), consumed by `build_wavedb_with_event_counts` in `SimSession::wavedb()`, while `SharedWaveDbSink` provides direct live `(time, delta)` streaming into `svrun_wavedb::WaveDb`.
-- `TraceSink` remains transport- and language-agnostic (`VcdSink`, `--features fst` `FstSink`, `MemoryTraceSink`, `SharedWaveDbSink`, `TeeSink`), ready for future unified SV + SystemC coverage/trace streams.
+- `TraceSink` remains transport- and language-agnostic (`VcdSink`, `--features fst` `FstSink`, `MemoryTraceSink`, `SharedWaveDbSink`, `TeeSink`), serving alongside Rung 3 reference `WaveDb` capture and ready for future Rung 4 unified SV + SystemC coverage/trace streams.
 
 ---
 
@@ -120,7 +121,26 @@ To let a human engineer **observe the live UI in real time and steer decisions v
 
 ---
 
-## 7. Monorepo vs. `crates.io` Policy
+## 7. Optional SystemC 3.0 / TLM-2.0 Bridge & Rung 3 Lockstep Co-Sim (`crates/svrun-sc`)
+
+1. **SystemC 3.0 Discovery & Stub Mode (`crates/svrun-sc/build.rs`, `src/runtime.rs`):**
+   - Build-time discovery follows the strict precedence order: `SVRUN_SC_NO_SYSTEMC=1|true` (stub mode) -> `$SYSTEMC_HOME` -> `pkg-config --atleast-version=3.0.0 systemc` -> `/usr/local/systemc-3.0.0` -> `/opt/homebrew/opt/systemc` -> `/usr/local`.
+   - Requires SystemC >= 3.0 headers (`SC_VERSION_MAJOR >= 3`) and a dynamic `libsystemc` (`libsystemc.dylib` / `libsystemc.so`), compiling C++17 shims (`-std=c++17`) with `-Wl,-rpath,<libdir>` (and macOS `-Wl,-u,_sc_main` retention). When absent or disabled, `crates/svrun-sc` compiles safe Rust stubs (`cfg(not(svrun_has_systemc))`) where `systemc_available()` returns `false` and `ScRuntime::new` returns `Err(ScError::Unsupported)`.
+2. **FFI Isolation & Safety Invariants (`crates/svrun-sc/src/ffi.rs`, `src/runtime.rs`, `cpp/svrun_sc_runtime.cpp`):**
+   - `crates/svrun-sc` sets `unsafe_code = "deny"` and confines every `unsafe` block strictly to `src/ffi.rs` (`#![forbid(unsafe_code)]` on every sibling module).
+   - Safety invariants: process-global `SESSION_OWNER` `Mutex<Option<ThreadId>> + Condvar` serializes concurrent sessions across OS threads while failing fast on same-thread re-entrancy (`ScError::SessionActive`); `ScRuntime` is `!Send + !Sync` to bind QuickThreads coroutines to their creating OS thread; handle tokens validate thread-local `ACTIVE_SESSION` `session_id`; `ContextHandle::drop` destroys the C++ runtime before releasing pinned `TlmTargetCallbackState` closures; C++ `try/catch` + `sc_report_handler` + Rust `catch_unwind_ffi` prevent exceptions/panics from crossing FFI; and teardown retires `sc_simcontext` rather than deleting suspended `SC_THREAD`/`SC_CTHREAD` QuickThreads contexts (`ScRuntime::last_teardown_retired()`).
+3. **Planar Port Bindings & SV→SC 2-State X-Guards (`src/bindings.rs`, `src/xguard.rs`, `cpp/svrun_sc_ports.*`):**
+   - `SvrunScModuleBridge` binds `SignalId`s via `PortBindingSpec` across `BindingDirection::{SvToSc, ScToSv, InOut}` and `ScPortType::{Bool, ScUint(u32), ScInt(u32), ScBv(u32), ScLv(u32), ScLogic}` (supporting arbitrary `sc_bv`/`sc_lv` widths via `SvrunDynSignalPort` and pre-elaboration `init_sv_to_sc` / `set_initial_no_event` seeding).
+   - Planar 4-state translation applies `m_ctrl = xz`, `m_data = val ^ xz`. Every SV→SC crossing to a 2-state target (`Bool`, `ScUint`, `ScInt`, `ScBv`, or TLM-2.0 readback) runs `read_and_guard_signal` / `read_sv_signal_for_tlm` (`crates/svrun-sc/src/xguard.rs`), recording deterministic `XGuardEvent`s whenever effective `xz_words != 0` and coercing `X/Z -> 0`.
+4. **Loosely-Timed TLM-2.0 & `QuantumKeeper` Scheduling (`src/tlm.rs`, `cpp/svrun_sc_tlm.*`):**
+   - Exposes `TlmInitiatorBridge` (immediate and `SC_THREAD`-backed `b_transport` + `qk_sync_threaded`), `TlmTargetBridge` (safe Rust handler closures wrapped in `catch_unwind_ffi`), `TlmTxn` (`TlmCmd`, `TlmStatus`), and `QuantumKeeper` (`set_global_quantum`, `inc`, `need_sync`, `sync`, and `schedule_sync` via pooled `SyncSlot` `sc_event`s surfaced through `ScRuntime::next_pending_ps()`).
+5. **Rung 3 Lockstep Co-Sim, Evidence & Companion Integration (`src/cosim.rs`, `src/main.rs`, `apps/svrun-ai`):**
+   - `run_lockstep` / `run_lockstep_with_setup` (`LockstepPhaseHook`) synchronizes SV and SystemC delta loops and time-wheel wakeups (`next_pending_ticks = ps.div_ceil(ps_per_tick)`), records settled `Postponed` SystemC outputs into `ref_wavedb` (timescale-aligned to `dut_wavedb`), runs `svrun_wavedb::diff_traces` + `merge_x_guard_events` to emit `svrun.evidence/1`, and feeds `svrun::sync_ui_from_evidence` (`UiBridge`) and `svrun_ai::triage_divergence_with_ui` (`svrun.ai_triage/1`).
+   - Exposed via the `svrun-sc` CLI binary and `svrun cosim [ARGS...]` subprocess delegation (`SVRUN_COSIM_BIN` -> sibling `svrun-sc` -> `PATH`). `uvm-systemc`, `crave`, `fc4sc`, and `systemc-lp` remain deferred to future milestones / Rung 4.
+
+---
+
+## 8. Monorepo vs. `crates.io` Policy
 
 - **One private GitHub monorepo** (`mayurkubavat/svrun`) holds the publishable Rust crates (`svrun`, `crates/svrun-wavedb`), local-only companion apps (`apps/svrun-ai` and future `apps/svrun-studio`, `publish = false`), full docs (`docs/`), research vault (`research/`), scripts (`scripts/`), and optional `svrun-sc` C++17 bridge.
 - When published to `crates.io`, `Cargo.toml`'s `exclude` strips non-crate directories (`apps/`, `crates/`, `docs/`, `research/`, `scripts/`, etc.) so `svrun` and `svrun-wavedb` remain lean, headless, and tag-aligned (`v0.x.y`).

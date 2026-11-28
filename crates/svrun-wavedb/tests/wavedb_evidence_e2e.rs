@@ -3550,3 +3550,100 @@ b00000011 #
         clk_pkt.warnings
     );
 }
+
+#[test]
+fn t5_g3_diff_traces_ignores_zero_delay_clock_glitch() {
+    let mut ref_db = WaveDb::new();
+    let ref_y = ref_db
+        .add_signal(WaveSignalSpec::new("sc_ref.y", 32).with_four_state(false))
+        .unwrap();
+    ref_db
+        .record_sample(ref_y, 0, 0, WaveValue::from_u64(32, false, 5))
+        .unwrap();
+    ref_db.set_end_time(30);
+
+    let mut dut_db = WaveDb::new();
+    let dut_clk = dut_db
+        .add_signal(WaveSignalSpec::new("top.clk", 1).with_four_state(false))
+        .unwrap();
+    let dut_y = dut_db
+        .add_signal(WaveSignalSpec::new("top.y", 32).with_four_state(false))
+        .unwrap();
+
+    // t=0 settled clk=0, y=5
+    dut_db
+        .record_sample(dut_clk, 0, 0, WaveValue::from_u64(1, false, 0))
+        .unwrap();
+    dut_db
+        .record_sample(dut_y, 0, 0, WaveValue::from_u64(32, false, 5))
+        .unwrap();
+
+    // t=15: 0-delay clock glitch (0 -> 1 -> 0) while y=999; settled Postponed clk == 0.
+    dut_db
+        .record_sample(dut_clk, 15, 0, WaveValue::from_u64(1, false, 1))
+        .unwrap();
+    dut_db
+        .record_sample(dut_clk, 15, 1, WaveValue::from_u64(1, false, 0))
+        .unwrap();
+    dut_db
+        .record_sample(dut_y, 15, 0, WaveValue::from_u64(32, false, 999))
+        .unwrap();
+
+    // t=25: real posedge (0 -> 1) and y=5 matching sc_ref.y.
+    dut_db
+        .record_sample(dut_clk, 25, 0, WaveValue::from_u64(1, false, 1))
+        .unwrap();
+    dut_db
+        .record_sample(dut_y, 25, 0, WaveValue::from_u64(32, false, 5))
+        .unwrap();
+    dut_db.set_end_time(30);
+
+    let pkt = diff_traces(
+        &ref_db,
+        &dut_db,
+        &TraceMapping {
+            ports: vec![PortMapping {
+                ref_signal: "sc_ref.y".to_string(),
+                dut_signal: "top.y".to_string(),
+                is_two_state_ref: true,
+                ignore_x_on_ref: false,
+            }],
+            auto_match_by_name: false,
+            t_start: 0,
+            t_end: Some(30),
+            clock_signal: Some("top.clk".to_string()),
+            cone_depth: 4,
+            max_tokens: 1800,
+        },
+    );
+    assert_evidence_packet_bounds(&pkt, "diff_traces", None, 1800, Some(false));
+    let EvidencePayload::DiffTraces(diff) = &pkt.payload else {
+        panic!("expected DiffTraces");
+    };
+    assert!(
+        diff.equivalent,
+        "0-delay clock glitch at t=15 must not trigger posedge divergence: {diff:?}"
+    );
+    assert_eq!(diff.t_div, None);
+    assert_eq!(diff.divergences, [] as [svrun_wavedb::DivergenceEntry; 0]);
+
+    // Also verify query_wave_window counts only 1 real posedge cycle (t=25) in [0, 30].
+    let win = dut_db.query_wave_window(
+        &["top.clk".to_string()],
+        0,
+        30,
+        &WindowQueryOptions {
+            clock_signal: Some("top.clk".to_string()),
+            stall_min_cycles: 2,
+            ..WindowQueryOptions::default()
+        },
+    );
+    let EvidencePayload::QueryWaveWindow(w) = &win.payload else {
+        panic!("expected QueryWaveWindow");
+    };
+    assert!(
+        w.stall_intervals.is_empty(),
+        "only 1 real posedge exists in [0,30], so stall_min_cycles=2 must not fire: {:?}",
+        w.stall_intervals
+    );
+}

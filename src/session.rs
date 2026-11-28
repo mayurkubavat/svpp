@@ -243,6 +243,17 @@ impl Simulator {
         self.kernel.set_phase_hook(hook);
     }
 
+    /// Detaches and returns the currently installed [`PhaseHook`], if any.
+    pub fn take_phase_hook(&mut self) -> Option<Box<dyn PhaseHook>> {
+        self.kernel.take_phase_hook()
+    }
+
+    /// Returns the earliest pending simulation timestamp in the event wheel, if any.
+    #[must_use]
+    pub fn next_event_time(&self) -> Option<u64> {
+        self.kernel.next_event_time()
+    }
+
     /// Runs the simulation up to `max_time` and returns a [`SimOutput`] with [`SimStats`].
     pub fn run(&mut self, max_time: u64) -> SimResult<SimOutput> {
         let started = Instant::now();
@@ -477,14 +488,17 @@ impl Simulator {
     /// Executes a zero-side-effect counterfactual `what_if` probe, then restores exact prior state.
     ///
     /// Applies `forces` temporarily, advances by `ticks` using a discard trace sink (so VCD/FST and
-    /// [`TraceIndex`] stay unpolluted), records all signal differences and stdout delta, and rolls
-    /// back the entire [`KernelSnapshot`].
+    /// [`TraceIndex`] stay unpolluted), temporarily detaches any installed [`PhaseHook`] so
+    /// external co-simulation or watchpoint state is never observed or mutated, records all signal
+    /// differences and stdout delta, and rolls back the entire [`KernelSnapshot`] (reattaching the
+    /// untouched [`PhaseHook`] on both `Ok` and `Err` paths).
     pub fn what_if(
         &mut self,
         forces: &[(SignalId, Logic4)],
         ticks: u64,
     ) -> SimResult<WhatIfReport> {
         let snap = self.kernel.snapshot();
+        let saved_hook = self.kernel.take_phase_hook();
         let start_time = self.kernel.current_time();
         let before_stdout_len = self.kernel.stdout().len();
         let before_vals: Vec<(SignalId, Logic4)> = self
@@ -527,8 +541,10 @@ impl Simulator {
             Ok((stop_reason, end_time, stdout_delta, changed_signals))
         })();
 
-        // Always restore exact baseline state, even if the counterfactual probe errored.
+        // Always restore exact baseline state and reattach any detached PhaseHook,
+        // even if the counterfactual probe errored.
         self.kernel.restore(&snap);
+        self.kernel.set_phase_hook(saved_hook);
 
         let (stop_reason, end_time, stdout_delta, changed_signals) = probe_result?;
         self.journal.push(ActionEntry::WhatIf {
@@ -737,6 +753,34 @@ endmodule
 
         assert_eq!(sim.read_array_elem(arr_id, 99), None);
         assert_eq!(sim.read_array_elem_by_path("top.missing", 0), None);
+        Ok(())
+    }
+
+    #[test]
+    fn simulator_next_event_time_tracks_wheel() -> SimResult<()> {
+        let sv = r"
+module top;
+    logic a = 0;
+    initial begin
+        #5 a = 1;
+        #10 a = 0;
+    end
+endmodule
+";
+        let opts = SimOptions::from_source("next_ev.sv", sv, 100);
+        let mut sim = Simulator::from_options(&opts)?;
+        assert_eq!(sim.next_event_time(), None);
+
+        assert_eq!(sim.step_delta()?, StopReason::StepComplete);
+        assert_eq!(sim.status().time, 0);
+        assert_eq!(sim.next_event_time(), Some(5));
+
+        assert_eq!(sim.step_time()?, StopReason::StepComplete);
+        assert_eq!(sim.status().time, 5);
+        assert_eq!(sim.next_event_time(), Some(15));
+
+        assert_eq!(sim.run_until(100)?, StopReason::NoEvents);
+        assert_eq!(sim.next_event_time(), None);
         Ok(())
     }
 }

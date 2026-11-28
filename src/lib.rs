@@ -80,4 +80,4 @@ pub use ui::{
     AnnotationSeverity, DecisionOption, DecisionStatus, HeadlessUiBridge, UiAnnotation, UiBridge,
     UiCommand, UiDecision, UiState, UiViewport,
 };
-pub use value::{Bit4, Logic4, StateBuffer};
+pub use value::{Bit4, Logic4, SignalLayout, StateBuffer};

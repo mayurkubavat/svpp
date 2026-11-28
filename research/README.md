@@ -15,6 +15,7 @@ Obsidian-compatible Map of Content (MOC) for `svrun` engineering decisions, IEEE
 - [[2026-11-27-phase2b-v02-language-and-fst]] — Phase 2B (`v0.2.0`, completed) devlog: multi-module `inout`/tri-state resolution, combinational functions & procedural tasks, packed structs, unpacked arrays + `$readmemh`/`$readmemb`, optional `--features fst`, differential oracle catches, and Tier 5 adversarial hardening.
 - [[local-ai-wavedb-architecture]] — Deterministic Evidence Packet seams (`svrun-wavedb`) and optional M5 Max local-AI companion (`apps/svrun-ai` with Ollama/MLX Gemma 3 + Qwen Coder).
 - [[2026-11-27-v03-wavedb-and-local-ai]] — Phase 3A (`v0.3.0`, completed) devlog: `SourceLoc`/`BranchDecision` provenance, `svrun-wavedb` 5 `svrun.evidence/1` seams & 4-stage compaction, 24-tool MCP / CLI / `UiBridge`, `apps/svrun-ai` local Ollama workflows, and Tier-5 adversarial hardening learnings.
+- [[2026-11-27-svrun-sc-rung3-cosim]] — Rung 3 (`crates/svrun-sc`, completed) devlog: `svrun` `PhaseHook`/`StateBuffer` seams, SystemC 3.0 discovery & stub fallback, isolated `ffi.rs` + QuickThreads `sc_simcontext` retirement, `sc_stage_callback_if` interleaving, `(m_data = val ^ xz, m_ctrl = xz)` planar bindings + SV→SC X-guards, TLM-2.0 `b_transport` + `tlm_quantumkeeper`, and lockstep `WaveDb`/`diff_traces`/`svrun-ai`/`UiBridge` integration.
 
 ## Conventions
 

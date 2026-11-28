@@ -24,7 +24,7 @@ exclude = [
 ]
 
 [workspace]
-members = [".", "crates/svrun-wavedb", "apps/svrun-ai"]
+members = [".", "crates/svrun-wavedb", "apps/svrun-ai", "crates/svrun-sc"]
 resolver = "2"
 
 [lib]

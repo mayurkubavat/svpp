@@ -20,9 +20,9 @@ use crate::backend::{
 };
 use crate::error::{SimError, SimResult};
 use crate::ir::{
-    ArrayId, BranchKind, DisplayKind, EdgeKind, ExecDomain, FormatArg, LhsTarget, LocalSlot,
-    ParamDir, ProcessId, ProcessKind, SensitivityItem, SignalId, SimDesign, SimExpr, SourceLoc,
-    Stmt, StmtId, SubroutineId,
+    ArrayId, BranchKind, CallArg, CaseKind, DisplayKind, EdgeKind, ExecDomain, FormatArg,
+    LhsTarget, LocalSlot, ParamDir, ProcessId, ProcessKind, SensitivityItem, SignalId, SimDesign,
+    SimExpr, SourceLoc, Stmt, StmtId, SubroutineId,
 };
 use crate::partition::PartitionPlan;
 use crate::trace::{BranchDecision, TraceSink, WriteAttribution};
@@ -107,6 +107,8 @@ enum NbaTarget {
     },
     Local {
         pid: ProcessId,
+        sub: Option<SubroutineId>,
+        call_id: Option<u64>,
         slot: LocalSlot,
         slice: Option<(u32, u32)>,
         four_state: bool,
@@ -208,6 +210,7 @@ enum Frame {
         sub: SubroutineId,
         caller_locals: BTreeMap<LocalSlot, Logic4>,
         caller_sub: Option<SubroutineId>,
+        caller_call_id: Option<u64>,
         writebacks: Vec<(LocalSlot, LhsTarget)>,
         ret_slot: Option<LocalSlot>,
         call_site: Option<(Option<StmtId>, Option<SourceLoc>)>,
@@ -219,6 +222,22 @@ enum Frame {
     PopStmt {
         prev: Option<(Option<StmtId>, Option<SourceLoc>)>,
     },
+    /// Resume `case` arm pattern matching after a mid-evaluation `$stop` / watchpoint pause.
+    CaseMatch {
+        kind: CaseKind,
+        disc: Logic4,
+        arms: Vec<(Vec<SimExpr>, Stmt)>,
+        arm_idx: usize,
+        pat_idx: usize,
+        default: Option<Box<Stmt>>,
+    },
+    /// Resume `Stmt::Call` argument evaluation after a mid-argument `$stop` / watchpoint pause.
+    CallEvalArgs {
+        sub: SubroutineId,
+        args: Vec<CallArg>,
+        in_vals: Vec<Option<Logic4>>,
+        next_arg: usize,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -229,6 +248,8 @@ struct ProcRuntime {
     waiting: Vec<SensitivityItem>,
     waiting_arrays: Vec<ArrayId>,
     current_sub: Option<SubroutineId>,
+    active_call_id: Option<u64>,
+    next_call_id: u64,
     queued: bool,
     done: bool,
     branch_stack: Vec<BranchDecision>,
@@ -251,6 +272,46 @@ pub trait PhaseHook {
 
     /// Called in the Postponed region after all deltas at `time` have converged.
     fn on_postponed(&mut self, _time: u64) {}
+
+    /// Called during [`Kernel::initialize`] after time-0 trace headers and process queuing.
+    ///
+    /// Implementations may append external initial signal updates into `writes` and optionally
+    /// return a future wakeup timestamp (`>= 0`) to schedule onto the event wheel.
+    fn on_initialize_with_state(
+        &mut self,
+        _design: &SimDesign,
+        _state: &StateBuffer,
+        _writes: &mut Vec<(SignalId, Logic4)>,
+    ) -> Option<u64> {
+        None
+    }
+
+    /// Called at the end of every delta iteration with read-only access to the live [`StateBuffer`].
+    ///
+    /// Implementations may append external signal updates into `writes` (committed at the
+    /// current timestamp, waking `dataflow_fanout` and `waiters`) and optionally return a
+    /// pending wakeup timestamp (`>= time`; returning `Some(time)` forces another delta cycle
+    /// at the current timestamp).
+    fn on_delta_end_with_state(
+        &mut self,
+        _time: u64,
+        _delta: u64,
+        _state: &StateBuffer,
+        _writes: &mut Vec<(SignalId, Logic4)>,
+    ) -> Option<u64> {
+        None
+    }
+
+    /// Called in the Postponed region after all deltas at `time` have converged, with read-only
+    /// access to the live [`StateBuffer`]. Return `true` to request an interactive stop.
+    fn on_postponed_with_state(&mut self, _time: u64, _state: &StateBuffer) -> bool {
+        false
+    }
+
+    /// Queries the earliest pending external event timestamp at or after `current_time`, if any.
+    fn next_pending_time(&mut self, _current_time: u64) -> Option<u64> {
+        None
+    }
 }
 
 /// Complete, restorable snapshot of [`Kernel`] runtime state for zero-side-effect `what_if` probing.
@@ -270,9 +331,11 @@ pub struct KernelSnapshot {
     initialized: bool,
     finished: bool,
     stopped: bool,
+    stopped_mid_delta: bool,
     stdout: String,
     dumpfile_override: Option<String>,
     trace_enabled: bool,
+    last_trace_time: Option<u64>,
     under_ai: bool,
 }
 
@@ -304,9 +367,11 @@ pub struct Kernel {
     initialized: bool,
     finished: bool,
     stopped: bool,
+    stopped_mid_delta: bool,
     stdout: String,
     dumpfile_override: Option<String>,
     trace_enabled: bool,
+    last_trace_time: Option<u64>,
     under_ai: bool,
     phase_hook: Option<Box<dyn PhaseHook>>,
 }
@@ -404,6 +469,8 @@ impl Kernel {
                 waiting: Vec::new(),
                 waiting_arrays: Vec::new(),
                 current_sub: None,
+                active_call_id: None,
+                next_call_id: 1,
                 queued: false,
                 done: false,
                 branch_stack: Vec::new(),
@@ -462,9 +529,11 @@ impl Kernel {
             initialized: false,
             finished: false,
             stopped: false,
+            stopped_mid_delta: false,
             stdout: String::new(),
             dumpfile_override: None,
             trace_enabled,
+            last_trace_time: None,
             under_ai: false,
             phase_hook: None,
         }
@@ -545,6 +614,17 @@ impl Kernel {
         self.phase_hook = hook;
     }
 
+    /// Detaches and returns the currently installed [`PhaseHook`], if any.
+    pub fn take_phase_hook(&mut self) -> Option<Box<dyn PhaseHook>> {
+        self.phase_hook.take()
+    }
+
+    /// Returns the earliest pending timestamp in the event wheel, if any.
+    #[must_use]
+    pub fn next_event_time(&self) -> Option<u64> {
+        self.wheel.first_key_value().map(|(&t, _)| t)
+    }
+
     /// Returns `true` if any AI/interactive force or deposit has touched this session (D17 taint flag).
     #[must_use]
     pub const fn under_ai(&self) -> bool {
@@ -569,9 +649,11 @@ impl Kernel {
             initialized: self.initialized,
             finished: self.finished,
             stopped: self.stopped,
+            stopped_mid_delta: self.stopped_mid_delta,
             stdout: self.stdout.clone(),
             dumpfile_override: self.dumpfile_override.clone(),
             trace_enabled: self.trace_enabled,
+            last_trace_time: self.last_trace_time,
             under_ai: self.under_ai,
         }
     }
@@ -594,10 +676,21 @@ impl Kernel {
         self.initialized = snap.initialized;
         self.finished = snap.finished;
         self.stopped = snap.stopped;
+        self.stopped_mid_delta = snap.stopped_mid_delta;
         self.stdout.clone_from(&snap.stdout);
         self.dumpfile_override.clone_from(&snap.dumpfile_override);
         self.trace_enabled = snap.trace_enabled;
+        self.last_trace_time = snap.last_trace_time;
         self.under_ai = snap.under_ai;
+    }
+
+    #[inline]
+    fn emit_trace_time(&mut self, time: u64, sink: &mut dyn TraceSink) -> SimResult<()> {
+        if self.trace_enabled && self.last_trace_time != Some(time) {
+            sink.on_time(time)?;
+            self.last_trace_time = Some(time);
+        }
+        Ok(())
     }
 
     #[inline]
@@ -698,6 +791,127 @@ impl Kernel {
         self.commit_signal_write_attr(signal, value, attrs, sink)
     }
 
+    /// Commits a batch of external co-simulation writes onto [`StateBuffer`] without setting `under_ai`.
+    ///
+    /// Pre-validates every [`SignalId`] before mutating state so invalid batches fail atomically.
+    /// Emits `TraceSink::on_change` and external [`WriteAttribution`] (`ProcessId(u32::MAX)`),
+    /// invokes [`PhaseHook::on_signal_change`], and wakes `dataflow_fanout` and `waiters` at
+    /// `self.current_time`. Returns `Ok(true)` if any signal's effective value changed.
+    ///
+    /// Writes directly to [`StateBuffer`] (deposit semantics matching [`Self::deposit_signal`])
+    /// without mutating `net_drivers`. Consequently, if a batch targets a `wire`/`tri` net that
+    /// also has an active internal SystemVerilog driver, `StateBuffer` holds the deposited value
+    /// only until an internal SV driver on that net next updates and re-resolves from `net_drivers`.
+    pub fn commit_external_writes(
+        &mut self,
+        writes: &[(SignalId, Logic4)],
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<bool> {
+        for (sig, _) in writes {
+            if self.state.layout(sig.0 as usize).is_none() {
+                return Err(SimError::Runtime(format!("invalid signal id {}", sig.0)));
+            }
+        }
+        if writes.is_empty() {
+            return Ok(false);
+        }
+        let ext_attr;
+        let attrs: &[PendingWriteAttr] = if self.wants_attr(sink) {
+            ext_attr = [PendingWriteAttr {
+                process: ProcessId(u32::MAX),
+                stmt_id: None,
+                loc: None,
+                branches: Vec::new(),
+            }];
+            &ext_attr
+        } else {
+            &[]
+        };
+        let mut any_changed = false;
+        for (sig, val) in writes {
+            any_changed |= self.commit_signal_write_attr_changed(*sig, val, attrs, sink)?;
+        }
+        Ok(any_changed)
+    }
+
+    fn slot_has_work(&self, time: u64) -> bool {
+        self.wheel.get(&time).is_some_and(|s| {
+            !s.active_procs.is_empty()
+                || !s.active_dataflow.is_empty()
+                || !s.inactive_procs.is_empty()
+                || !s.nba_updates.is_empty()
+        })
+    }
+
+    fn schedule_external_wakeup(&mut self, wakeup: Option<u64>) {
+        if let Some(t) = wakeup {
+            if t >= self.current_time {
+                self.wheel.entry(t).or_default();
+            }
+        }
+    }
+
+    fn sync_external_pending_time(&mut self, max_time: Option<u64>) -> Option<u64> {
+        let pending = self
+            .phase_hook
+            .as_mut()
+            .and_then(|hook| hook.next_pending_time(self.current_time))
+            .filter(|&t| t > self.current_time);
+        if let Some(t) = pending {
+            if max_time.is_none_or(|m| t <= m) {
+                self.wheel.entry(t).or_default();
+            }
+        }
+        pending
+    }
+
+    fn invoke_delta_end_with_state(&mut self, sink: &mut dyn TraceSink) -> SimResult<(bool, bool)> {
+        let mut writes = Vec::new();
+        let wakeup = if let Some(hook) = &mut self.phase_hook {
+            hook.on_delta_end_with_state(
+                self.current_time,
+                self.delta_count,
+                &self.state,
+                &mut writes,
+            )
+        } else {
+            None
+        };
+        self.schedule_external_wakeup(wakeup);
+        let sc_same_time = wakeup == Some(self.current_time);
+        let ext_changed = if writes.is_empty() {
+            false
+        } else {
+            self.commit_external_writes(&writes, sink)?
+        };
+        Ok((ext_changed, sc_same_time))
+    }
+
+    fn run_postponed_region(&mut self) -> SimResult<StopReason> {
+        self.flush_postponed_strobes()?;
+        let stop_requested = if let Some(hook) = &mut self.phase_hook {
+            hook.on_postponed(self.current_time);
+            hook.on_postponed_with_state(self.current_time, &self.state)
+        } else {
+            false
+        };
+        if stop_requested {
+            self.stopped = true;
+        }
+        if self
+            .wheel
+            .get(&self.current_time)
+            .is_some_and(TimeSlot::is_empty)
+        {
+            self.wheel.remove(&self.current_time);
+        }
+        if self.stopped {
+            Ok(StopReason::Stopped)
+        } else {
+            Ok(StopReason::StepComplete)
+        }
+    }
+
     /// Initializes time-0 processes, emits the trace header, and schedules initial evaluations.
     pub fn initialize(&mut self, sink: &mut dyn TraceSink) -> SimResult<()> {
         if self.initialized {
@@ -724,14 +938,29 @@ impl Kernel {
                 slot.active_procs.push_back(pid);
             }
         }
+
+        let mut init_writes = Vec::new();
+        let wakeup = if let Some(hook) = &mut self.phase_hook {
+            hook.on_initialize_with_state(&self.design, &self.state, &mut init_writes)
+        } else {
+            None
+        };
+        self.schedule_external_wakeup(wakeup);
+        if !init_writes.is_empty() {
+            let _ = self.commit_external_writes(&init_writes, sink)?;
+        }
+
         self.initialized = true;
         Ok(())
     }
 
     /// Runs the simulation until `$finish`, `$stop`, empty queue, or `max_time`.
     pub fn run_until(&mut self, max_time: u64, sink: &mut dyn TraceSink) -> SimResult<StopReason> {
-        self.initialize(sink)?;
         self.stopped = false;
+        self.initialize(sink)?;
+        if self.stopped {
+            return Ok(StopReason::Stopped);
+        }
 
         loop {
             if self.finished {
@@ -740,7 +969,14 @@ impl Kernel {
                 }
                 return Ok(StopReason::Finished);
             }
+            let ext_next = self.sync_external_pending_time(Some(max_time));
             let Some((&next_time, _)) = self.wheel.first_key_value() else {
+                if ext_next.is_some_and(|t| t > max_time) {
+                    if self.trace_enabled {
+                        sink.on_finish(max_time)?;
+                    }
+                    return Ok(StopReason::TimeLimit);
+                }
                 if self.trace_enabled {
                     sink.on_finish(self.current_time)?;
                 }
@@ -752,7 +988,7 @@ impl Kernel {
                 }
                 return Ok(StopReason::TimeLimit);
             }
-            let reason = self.step_time(sink)?;
+            let reason = self.step_time_inner(sink, Some(max_time))?;
             if matches!(reason, StopReason::Finished | StopReason::Stopped) {
                 if reason == StopReason::Finished && self.trace_enabled {
                     sink.on_finish(self.current_time)?;
@@ -764,58 +1000,85 @@ impl Kernel {
 
     /// Executes one full simulation timestamp (all delta cycles and Postponed region).
     pub fn step_time(&mut self, sink: &mut dyn TraceSink) -> SimResult<StopReason> {
+        self.step_time_inner(sink, None)
+    }
+
+    fn step_time_inner(
+        &mut self,
+        sink: &mut dyn TraceSink,
+        max_pending_time: Option<u64>,
+    ) -> SimResult<StopReason> {
+        self.stopped = false;
+        let resume_empty_mid_delta = std::mem::take(&mut self.stopped_mid_delta);
         self.initialize(sink)?;
+        if self.finished {
+            return Ok(StopReason::Finished);
+        }
+        if self.stopped {
+            return Ok(StopReason::Stopped);
+        }
+        let _ = self.sync_external_pending_time(max_pending_time);
         let Some((&next_time, _)) = self.wheel.first_key_value() else {
             return Ok(StopReason::NoEvents);
         };
-        self.current_time = next_time;
-        self.time_delta = 0;
-        if self.trace_enabled {
-            sink.on_time(next_time)?;
+        if next_time != self.current_time {
+            self.current_time = next_time;
+            self.time_delta = 0;
         }
+        self.emit_trace_time(next_time, sink)?;
 
         let mut deltas_here = 0u32;
         loop {
             deltas_here += 1;
-            if deltas_here > MAX_DELTA_CYCLES {
+            let allow_mid_delta_drain = deltas_here == 1
+                && resume_empty_mid_delta
+                && !self.slot_has_work(self.current_time);
+            if deltas_here > MAX_DELTA_CYCLES
+                || (self.time_delta >= MAX_DELTA_CYCLES && !allow_mid_delta_drain)
+            {
                 return Err(SimError::Runtime(format!(
                     "zero-delay combinational/event loop exceeded {MAX_DELTA_CYCLES} delta cycles at time {}",
                     self.current_time
                 )));
             }
+            let prev_delta = self.delta_count;
             let progressed = self.step_delta_inner(sink)?;
+            if self.finished {
+                return Ok(StopReason::Finished);
+            }
+            if self.stopped {
+                self.stopped_mid_delta = !self.slot_has_work(self.current_time);
+                return Ok(StopReason::Stopped);
+            }
             if progressed {
                 if let Some(hook) = &mut self.phase_hook {
                     hook.on_delta_end(self.current_time, self.delta_count);
                 }
             }
+            let (ext_changed, sc_same_time) = self.invoke_delta_end_with_state(sink)?;
+            if self.delta_count == prev_delta && (ext_changed || sc_same_time) {
+                self.delta_count += 1;
+                self.time_delta = self.time_delta.saturating_add(1);
+            }
             if self.finished {
                 return Ok(StopReason::Finished);
             }
             if self.stopped {
+                if !sc_same_time
+                    && !self.slot_has_work(self.current_time)
+                    && (!ext_changed || self.time_delta >= MAX_DELTA_CYCLES)
+                {
+                    return self.run_postponed_region();
+                }
                 return Ok(StopReason::Stopped);
             }
-            if !progressed {
+            if !ext_changed && !sc_same_time && !self.slot_has_work(self.current_time) {
                 break;
             }
         }
 
-        // Postponed region: evaluate `$strobe` after all Active/Inactive/NBA deltas settle.
-        self.flush_postponed_strobes()?;
-        if let Some(hook) = &mut self.phase_hook {
-            hook.on_postponed(self.current_time);
-        }
-
-        // Clean up empty time slot.
-        if self
-            .wheel
-            .get(&self.current_time)
-            .is_some_and(TimeSlot::is_empty)
-        {
-            self.wheel.remove(&self.current_time);
-        }
-
-        Ok(StopReason::StepComplete)
+        // Postponed region: evaluate `$strobe` and hooks after all Active/Inactive/NBA deltas settle.
+        self.run_postponed_region()
     }
 
     fn flush_postponed_strobes(&mut self) -> SimResult<()> {
@@ -852,38 +1115,65 @@ impl Kernel {
 
     /// Executes one delta cycle at the earliest pending timestamp (for GUI/debugger stepping).
     pub fn step_delta(&mut self, sink: &mut dyn TraceSink) -> SimResult<StopReason> {
+        self.stopped = false;
+        let resume_empty_mid_delta = std::mem::take(&mut self.stopped_mid_delta);
         self.initialize(sink)?;
-        let Some((&next_time, _)) = self.wheel.first_key_value() else {
-            return Ok(StopReason::NoEvents);
-        };
-        if next_time != self.current_time {
-            self.current_time = next_time;
-            self.time_delta = 0;
-            if self.trace_enabled {
-                sink.on_time(next_time)?;
-            }
-        }
-        let _ = self.step_delta_inner(sink)?;
         if self.finished {
             return Ok(StopReason::Finished);
         }
         if self.stopped {
             return Ok(StopReason::Stopped);
         }
-        if self.wheel.get(&self.current_time).is_some_and(|s| {
-            s.active_procs.is_empty()
-                && s.active_dataflow.is_empty()
-                && s.inactive_procs.is_empty()
-                && s.nba_updates.is_empty()
-        }) {
-            self.flush_postponed_strobes()?;
-            if self
-                .wheel
-                .get(&self.current_time)
-                .is_some_and(TimeSlot::is_empty)
-            {
-                self.wheel.remove(&self.current_time);
+        let _ = self.sync_external_pending_time(None);
+        let Some((&next_time, _)) = self.wheel.first_key_value() else {
+            return Ok(StopReason::NoEvents);
+        };
+        if next_time != self.current_time {
+            self.current_time = next_time;
+            self.time_delta = 0;
+        }
+        let allow_mid_delta_drain =
+            resume_empty_mid_delta && !self.slot_has_work(self.current_time);
+        if self.time_delta >= MAX_DELTA_CYCLES && !allow_mid_delta_drain {
+            return Err(SimError::Runtime(format!(
+                "zero-delay combinational/event loop exceeded {MAX_DELTA_CYCLES} delta cycles at time {}",
+                self.current_time
+            )));
+        }
+        self.emit_trace_time(next_time, sink)?;
+        let prev_delta = self.delta_count;
+        let progressed = self.step_delta_inner(sink)?;
+        if self.finished {
+            return Ok(StopReason::Finished);
+        }
+        if self.stopped {
+            self.stopped_mid_delta = !self.slot_has_work(self.current_time);
+            return Ok(StopReason::Stopped);
+        }
+        if progressed {
+            if let Some(hook) = &mut self.phase_hook {
+                hook.on_delta_end(self.current_time, self.delta_count);
             }
+        }
+        let (ext_changed, sc_same_time) = self.invoke_delta_end_with_state(sink)?;
+        if self.delta_count == prev_delta && (ext_changed || sc_same_time) {
+            self.delta_count += 1;
+            self.time_delta = self.time_delta.saturating_add(1);
+        }
+        if self.finished {
+            return Ok(StopReason::Finished);
+        }
+        if self.stopped {
+            if !sc_same_time
+                && !self.slot_has_work(self.current_time)
+                && (!ext_changed || self.time_delta >= MAX_DELTA_CYCLES)
+            {
+                return self.run_postponed_region();
+            }
+            return Ok(StopReason::Stopped);
+        }
+        if !ext_changed && !sc_same_time && !self.slot_has_work(self.current_time) {
+            return self.run_postponed_region();
         }
         Ok(StopReason::StepComplete)
     }
@@ -900,6 +1190,21 @@ impl Kernel {
             did_work = true;
             self.procs[pid.0 as usize].queued = false;
             self.run_behavioral_process(pid, sink)?;
+            if self.stopped && !self.finished {
+                let p = &mut self.procs[pid.0 as usize];
+                if !p.done && !p.queued && p.waiting.is_empty() && p.waiting_arrays.is_empty() {
+                    if p.stack.is_empty() {
+                        p.done = true;
+                    } else {
+                        p.queued = true;
+                        self.wheel
+                            .entry(self.current_time)
+                            .or_default()
+                            .active_procs
+                            .push_front(pid);
+                    }
+                }
+            }
             if self.finished || self.stopped {
                 return Ok(true);
             }
@@ -1109,7 +1414,17 @@ impl Kernel {
                 self.procs[idx].locals.insert(*slot, val.clone());
             }
         }
+        self.run_behavioral_loop(pid, sink)?;
+        if self.stopped && !self.finished {
+            if let Some(sub) = self.procs[idx].current_sub {
+                self.save_proc_static_locals(pid, sub);
+            }
+        }
+        Ok(())
+    }
 
+    fn run_behavioral_loop(&mut self, pid: ProcessId, sink: &mut dyn TraceSink) -> SimResult<()> {
+        let idx = pid.0 as usize;
         loop {
             let Some(frame) = self.procs[idx].stack.pop() else {
                 self.procs[idx].done = true;
@@ -1160,7 +1475,7 @@ impl Kernel {
                 }
                 Frame::While { cond, body } => {
                     let c = self.eval_stmt_expr(pid, &cond, sink)?;
-                    if self.finished || self.stopped {
+                    if self.finished {
                         return Ok(());
                     }
                     if c.is_truthy() {
@@ -1172,6 +1487,9 @@ impl Kernel {
                             stmts: vec![body],
                             idx: 0,
                         });
+                    }
+                    if self.stopped {
+                        return Ok(());
                     }
                 }
                 Frame::For {
@@ -1198,7 +1516,7 @@ impl Kernel {
                     let cont = match &cond {
                         Some(c) => {
                             let cv = self.eval_stmt_expr(pid, c, sink)?;
-                            if self.finished || self.stopped {
+                            if self.finished {
                                 return Ok(());
                             }
                             cv.is_truthy()
@@ -1217,11 +1535,15 @@ impl Kernel {
                             idx: 0,
                         });
                     }
+                    if self.stopped {
+                        return Ok(());
+                    }
                 }
                 Frame::CallReturn {
                     sub,
                     caller_locals,
                     caller_sub,
+                    caller_call_id,
                     writebacks,
                     ret_slot: _,
                     call_site,
@@ -1232,17 +1554,50 @@ impl Kernel {
                         sub,
                         caller_locals,
                         caller_sub,
+                        caller_call_id,
                         &writebacks,
                         call_site,
                         call_branch_len,
                         sink,
                     )?;
+                    if self.finished || self.stopped {
+                        return Ok(());
+                    }
                 }
                 Frame::PopBranch { target_len } => {
                     self.procs[idx].branch_stack.truncate(target_len);
                 }
                 Frame::PopStmt { prev } => {
                     self.procs[idx].current_stmt = prev;
+                }
+                Frame::CaseMatch {
+                    kind,
+                    disc,
+                    arms,
+                    arm_idx,
+                    pat_idx,
+                    default,
+                } => {
+                    if self
+                        .step_case_match(pid, kind, disc, arms, arm_idx, pat_idx, default, sink)?
+                        || self.finished
+                        || self.stopped
+                    {
+                        return Ok(());
+                    }
+                }
+                Frame::CallEvalArgs {
+                    sub,
+                    args,
+                    in_vals,
+                    next_arg,
+                } => {
+                    if self.step_call_eval_args(pid, sub, args, in_vals, next_arg, sink)?
+                        || self.finished
+                        || self.stopped
+                    {
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -1440,6 +1795,9 @@ impl Kernel {
                 }
                 let val = if let Some(expr) = init {
                     let raw = self.eval_stmt_expr(pid, &expr, sink)?;
+                    if self.finished {
+                        return Ok(true);
+                    }
                     coerce_logic4(&raw, width, signed, four_state)
                 } else {
                     default_logic4(width, signed, four_state)
@@ -1453,7 +1811,7 @@ impl Kernel {
                 nonblocking,
             } => {
                 let (val, rhs_branches) = self.eval_stmt_expr_attr(pid, &rhs, sink)?;
-                if self.finished || self.stopped {
+                if self.finished {
                     return Ok(true);
                 }
                 let pending = if self.wants_attr(sink) {
@@ -1477,7 +1835,7 @@ impl Kernel {
             }
             Stmt::Delay { ticks, body } => {
                 let tv = self.eval_stmt_expr(pid, &ticks, sink)?;
-                if self.finished || self.stopped {
+                if self.finished {
                     return Ok(true);
                 }
                 let delta = tv.to_u64().unwrap_or(0);
@@ -1538,7 +1896,7 @@ impl Kernel {
                 else_branch,
             } => {
                 let c = self.eval_stmt_expr(pid, &cond, sink)?;
-                if self.finished || self.stopped {
+                if self.finished {
                     return Ok(true);
                 }
                 let taken = c.is_truthy();
@@ -1581,79 +1939,25 @@ impl Kernel {
                 default,
             } => {
                 let disc = self.eval_stmt_expr(pid, &expr, sink)?;
-                if self.finished || self.stopped {
+                if self.finished {
                     return Ok(true);
                 }
-                let wants_attr = self.wants_attr(sink);
-                let case_stmt_id = self.procs[idx].current_stmt.and_then(|(id, _)| id);
-                let case_fallback_loc = case_stmt_id
-                    .and_then(|id| self.design.stmt_meta(id))
-                    .map_or(SourceLoc::UNKNOWN, |m| m.loc);
-                for (arm_idx, (pats, body)) in arms.into_iter().enumerate() {
-                    for pat in &pats {
-                        let (pv, pat_branches) = self.eval_stmt_expr_attr(pid, pat, sink)?;
-                        if self.finished || self.stopped {
-                            return Ok(true);
-                        }
-                        if case_matches(kind, &disc, &pv) {
-                            if wants_attr {
-                                let (loc, condition) = case_stmt_id
-                                    .and_then(|cid| self.design.case_arm_meta(cid, arm_idx))
-                                    .map_or_else(
-                                        || {
-                                            let cond_str = pats
-                                                .iter()
-                                                .map(|p| p.display_compact(Some(&self.design)))
-                                                .collect::<Vec<_>>()
-                                                .join(", ");
-                                            (case_fallback_loc, cond_str)
-                                        },
-                                        |(l, s)| (l, s.to_string()),
-                                    );
-                                let target_len = self.procs[idx].branch_stack.len();
-                                self.procs[idx].stack.push(Frame::PopBranch { target_len });
-                                self.procs[idx].branch_stack.extend(pat_branches);
-                                self.procs[idx].branch_stack.push(BranchDecision {
-                                    loc,
-                                    kind: BranchKind::Case,
-                                    condition,
-                                    evaluated: disc.format_compact(),
-                                    taken: true,
-                                });
-                            }
-                            self.procs[idx].stack.push(Frame::Seq {
-                                stmts: vec![body],
-                                idx: 0,
-                            });
-                            return Ok(false);
-                        }
-                    }
-                }
-                if let Some(def) = default {
-                    if wants_attr {
-                        let def_loc = case_stmt_id
-                            .and_then(|cid| self.design.case_default_loc(cid))
-                            .unwrap_or(case_fallback_loc);
-                        let target_len = self.procs[idx].branch_stack.len();
-                        self.procs[idx].stack.push(Frame::PopBranch { target_len });
-                        self.procs[idx].branch_stack.push(BranchDecision {
-                            loc: def_loc,
-                            kind: BranchKind::Case,
-                            condition: "default".to_string(),
-                            evaluated: disc.format_compact(),
-                            taken: true,
-                        });
-                    }
-                    self.procs[idx].stack.push(Frame::Seq {
-                        stmts: vec![*def],
-                        idx: 0,
+                if self.stopped {
+                    self.procs[idx].stack.push(Frame::CaseMatch {
+                        kind,
+                        disc,
+                        arms,
+                        arm_idx: 0,
+                        pat_idx: 0,
+                        default,
                     });
+                    return Ok(true);
                 }
-                Ok(false)
+                self.step_case_match(pid, kind, disc, arms, 0, 0, default, sink)
             }
             Stmt::Repeat { count, body } => {
                 let cv = self.eval_stmt_expr(pid, &count, sink)?;
-                if self.finished || self.stopped {
+                if self.finished {
                     return Ok(true);
                 }
                 let remaining = cv.to_i128().unwrap_or(0).max(0) as usize;
@@ -1714,6 +2018,9 @@ impl Kernel {
                             self.save_proc_static_locals(pid, sub);
                         }
                         self.apply_expr_side_effects(pid, effects, sink)?;
+                        if self.finished {
+                            return Ok(true);
+                        }
                         self.stdout.push_str(&line);
                         if matches!(kind, DisplayKind::Display) {
                             self.stdout.push('\n');
@@ -1762,116 +2069,18 @@ impl Kernel {
                         "subroutine call depth exceeded {MAX_CALL_DEPTH}"
                     )));
                 }
-                let decl =
-                    self.design.subroutine(sub).cloned().ok_or_else(|| {
-                        SimError::Runtime(format!("invalid subroutine id {}", sub.0))
-                    })?;
-
-                // Evaluate `input`/`inout`/`ref` arguments in caller's frame before swapping locals.
-                let mut in_vals = Vec::with_capacity(decl.params.len());
-                for (param, arg) in decl.params.iter().zip(args.iter()) {
-                    if matches!(param.dir, ParamDir::Input | ParamDir::Inout | ParamDir::Ref) {
-                        let raw = if let Some(expr) = &arg.expr {
-                            self.eval_stmt_expr(pid, expr, sink)?
-                        } else if let Some(target) = &arg.target {
-                            self.read_lhs_value(pid, target, sink)?
-                        } else {
-                            default_logic4(param.width, param.signed, param.four_state)
-                        };
-                        if self.finished || self.stopped {
-                            return Ok(true);
-                        }
-                        in_vals.push(Some(coerce_logic4(
-                            &raw,
-                            param.width,
-                            param.signed,
-                            param.four_state,
-                        )));
-                    } else {
-                        in_vals.push(None);
-                    }
-                }
-
-                if let Some(prev_sub) = self.procs[idx].current_sub {
-                    self.save_proc_static_locals(pid, prev_sub);
-                }
-
-                let caller_locals = std::mem::take(&mut self.procs[idx].locals);
-                let caller_sub = self.procs[idx].current_sub.take();
-
-                if decl.is_automatic {
-                    for &(slot, _, _, _) in &decl.static_locals {
-                        if let Some(v) = self.static_subroutine_locals[sub.0 as usize].get(&slot) {
-                            self.procs[idx].locals.insert(slot, v.clone());
-                        }
-                    }
-                    if let Some(rs) = decl.ret_slot {
-                        self.procs[idx].locals.insert(
-                            rs,
-                            default_logic4(decl.ret_width, decl.ret_signed, decl.ret_four_state),
-                        );
-                    }
-                    if !decl.static_locals.is_empty() {
-                        self.procs[idx].current_sub = Some(sub);
-                    }
-                } else {
-                    self.procs[idx].locals = self.static_subroutine_locals[sub.0 as usize].clone();
-                    self.procs[idx].current_sub = Some(sub);
-                }
-
-                for (param, val_opt) in decl.params.iter().zip(in_vals) {
-                    match val_opt {
-                        Some(v) => {
-                            self.procs[idx].locals.insert(param.slot, v);
-                        }
-                        None => {
-                            if decl.is_automatic {
-                                self.procs[idx].locals.insert(
-                                    param.slot,
-                                    default_logic4(param.width, param.signed, param.four_state),
-                                );
-                            }
-                        }
-                    }
-                }
-
-                let mut writebacks = Vec::new();
-                for (param, arg) in decl.params.iter().zip(args.iter()) {
-                    if matches!(
-                        param.dir,
-                        ParamDir::Output | ParamDir::Inout | ParamDir::Ref
-                    ) {
-                        if let Some(target) = &arg.target {
-                            writebacks.push((param.slot, target.clone()));
-                        }
-                    }
-                }
-
-                let call_site = self.procs[idx].current_stmt;
-                let call_branch_len = if self.wants_attr(sink) {
-                    Some(self.procs[idx].branch_stack.len())
-                } else {
-                    None
-                };
-                self.procs[idx].stack.push(Frame::CallReturn {
-                    sub,
-                    caller_locals,
-                    caller_sub,
-                    writebacks,
-                    ret_slot: decl.ret_slot,
-                    call_site,
-                    call_branch_len,
-                });
-                self.procs[idx].stack.push(Frame::Seq {
-                    stmts: vec![decl.body],
-                    idx: 0,
-                });
-                Ok(false)
+                let arg_count = self
+                    .design
+                    .subroutine(sub)
+                    .map(|d| d.params.len().min(args.len()))
+                    .ok_or_else(|| SimError::Runtime(format!("invalid subroutine id {}", sub.0)))?;
+                let in_vals = Vec::with_capacity(arg_count);
+                self.step_call_eval_args(pid, sub, args, in_vals, 0, sink)
             }
             Stmt::Return(opt_expr) => {
                 let ret_val = if let Some(expr) = opt_expr {
                     let v = self.eval_stmt_expr(pid, &expr, sink)?;
-                    if self.finished || self.stopped {
+                    if self.finished {
                         return Ok(true);
                     }
                     Some(v)
@@ -1890,6 +2099,7 @@ impl Kernel {
                             sub,
                             caller_locals,
                             caller_sub,
+                            caller_call_id,
                             writebacks,
                             ret_slot,
                             call_site,
@@ -1911,6 +2121,7 @@ impl Kernel {
                                 sub,
                                 caller_locals,
                                 caller_sub,
+                                caller_call_id,
                                 &writebacks,
                                 call_site,
                                 call_branch_len,
@@ -1946,12 +2157,252 @@ impl Kernel {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn step_case_match(
+        &mut self,
+        pid: ProcessId,
+        kind: CaseKind,
+        disc: Logic4,
+        arms: Vec<(Vec<SimExpr>, Stmt)>,
+        mut arm_idx: usize,
+        mut pat_idx: usize,
+        default: Option<Box<Stmt>>,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<bool> {
+        let idx = pid.0 as usize;
+        let wants_attr = self.wants_attr(sink);
+        let case_stmt_id = self.procs[idx].current_stmt.and_then(|(id, _)| id);
+        let case_fallback_loc = case_stmt_id
+            .and_then(|id| self.design.stmt_meta(id))
+            .map_or(SourceLoc::UNKNOWN, |m| m.loc);
+        while arm_idx < arms.len() {
+            if pat_idx >= arms[arm_idx].0.len() {
+                arm_idx += 1;
+                pat_idx = 0;
+                continue;
+            }
+            let (pv, pat_branches) =
+                self.eval_stmt_expr_attr(pid, &arms[arm_idx].0[pat_idx], sink)?;
+            if self.finished {
+                return Ok(true);
+            }
+            if case_matches(kind, &disc, &pv) {
+                if wants_attr {
+                    let (loc, condition) = case_stmt_id
+                        .and_then(|cid| self.design.case_arm_meta(cid, arm_idx))
+                        .map_or_else(
+                            || {
+                                let cond_str = arms[arm_idx]
+                                    .0
+                                    .iter()
+                                    .map(|p| p.display_compact(Some(&self.design)))
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                (case_fallback_loc, cond_str)
+                            },
+                            |(l, s)| (l, s.to_string()),
+                        );
+                    let target_len = self.procs[idx].branch_stack.len();
+                    self.procs[idx].stack.push(Frame::PopBranch { target_len });
+                    self.procs[idx].branch_stack.extend(pat_branches);
+                    self.procs[idx].branch_stack.push(BranchDecision {
+                        loc,
+                        kind: BranchKind::Case,
+                        condition,
+                        evaluated: disc.format_compact(),
+                        taken: true,
+                    });
+                }
+                let body = arms[arm_idx].1.clone();
+                self.procs[idx].stack.push(Frame::Seq {
+                    stmts: vec![body],
+                    idx: 0,
+                });
+                return Ok(self.stopped);
+            }
+            pat_idx += 1;
+            if pat_idx >= arms[arm_idx].0.len() {
+                arm_idx += 1;
+                pat_idx = 0;
+            }
+            if self.stopped {
+                if arm_idx < arms.len() {
+                    self.procs[idx].stack.push(Frame::CaseMatch {
+                        kind,
+                        disc,
+                        arms,
+                        arm_idx,
+                        pat_idx,
+                        default,
+                    });
+                    return Ok(true);
+                }
+                break;
+            }
+        }
+        if let Some(def) = default {
+            if wants_attr {
+                let def_loc = case_stmt_id
+                    .and_then(|cid| self.design.case_default_loc(cid))
+                    .unwrap_or(case_fallback_loc);
+                let target_len = self.procs[idx].branch_stack.len();
+                self.procs[idx].stack.push(Frame::PopBranch { target_len });
+                self.procs[idx].branch_stack.push(BranchDecision {
+                    loc: def_loc,
+                    kind: BranchKind::Case,
+                    condition: "default".to_string(),
+                    evaluated: disc.format_compact(),
+                    taken: true,
+                });
+            }
+            self.procs[idx].stack.push(Frame::Seq {
+                stmts: vec![*def],
+                idx: 0,
+            });
+        }
+        Ok(self.stopped)
+    }
+
+    fn step_call_eval_args(
+        &mut self,
+        pid: ProcessId,
+        sub: SubroutineId,
+        args: Vec<CallArg>,
+        mut in_vals: Vec<Option<Logic4>>,
+        mut next_arg: usize,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<bool> {
+        let idx = pid.0 as usize;
+        let decl = self
+            .design
+            .subroutine(sub)
+            .cloned()
+            .ok_or_else(|| SimError::Runtime(format!("invalid subroutine id {}", sub.0)))?;
+        let arg_count = decl.params.len().min(args.len());
+        while next_arg < arg_count {
+            let param = &decl.params[next_arg];
+            let arg = &args[next_arg];
+            let val_opt = if matches!(param.dir, ParamDir::Input | ParamDir::Inout | ParamDir::Ref)
+            {
+                let raw = if let Some(expr) = &arg.expr {
+                    self.eval_stmt_expr(pid, expr, sink)?
+                } else if let Some(target) = &arg.target {
+                    self.read_lhs_value(pid, target, sink)?
+                } else {
+                    default_logic4(param.width, param.signed, param.four_state)
+                };
+                if self.finished {
+                    return Ok(true);
+                }
+                Some(coerce_logic4(
+                    &raw,
+                    param.width,
+                    param.signed,
+                    param.four_state,
+                ))
+            } else {
+                None
+            };
+            in_vals.push(val_opt);
+            next_arg += 1;
+            if self.stopped && next_arg < arg_count {
+                self.procs[idx].stack.push(Frame::CallEvalArgs {
+                    sub,
+                    args,
+                    in_vals,
+                    next_arg,
+                });
+                return Ok(true);
+            }
+        }
+
+        if let Some(prev_sub) = self.procs[idx].current_sub {
+            self.save_proc_static_locals(pid, prev_sub);
+        }
+
+        let caller_locals = std::mem::take(&mut self.procs[idx].locals);
+        let caller_sub = self.procs[idx].current_sub.take();
+        let caller_call_id = self.procs[idx].active_call_id.take();
+        let call_id = self.procs[idx].next_call_id;
+        self.procs[idx].next_call_id = call_id.wrapping_add(1);
+        self.procs[idx].active_call_id = Some(call_id);
+
+        if decl.is_automatic {
+            for &(slot, _, _, _) in &decl.static_locals {
+                if let Some(v) = self.static_subroutine_locals[sub.0 as usize].get(&slot) {
+                    self.procs[idx].locals.insert(slot, v.clone());
+                }
+            }
+            if let Some(rs) = decl.ret_slot {
+                self.procs[idx].locals.insert(
+                    rs,
+                    default_logic4(decl.ret_width, decl.ret_signed, decl.ret_four_state),
+                );
+            }
+            self.procs[idx].current_sub = Some(sub);
+        } else {
+            self.procs[idx].locals = self.static_subroutine_locals[sub.0 as usize].clone();
+            self.procs[idx].current_sub = Some(sub);
+        }
+
+        for (param, val_opt) in decl.params.iter().zip(in_vals) {
+            match val_opt {
+                Some(v) => {
+                    self.procs[idx].locals.insert(param.slot, v);
+                }
+                None => {
+                    if decl.is_automatic {
+                        self.procs[idx].locals.insert(
+                            param.slot,
+                            default_logic4(param.width, param.signed, param.four_state),
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut writebacks = Vec::new();
+        for (param, arg) in decl.params.iter().zip(args.iter()) {
+            if matches!(
+                param.dir,
+                ParamDir::Output | ParamDir::Inout | ParamDir::Ref
+            ) {
+                if let Some(target) = &arg.target {
+                    writebacks.push((param.slot, target.clone()));
+                }
+            }
+        }
+
+        let call_site = self.procs[idx].current_stmt;
+        let call_branch_len = if self.wants_attr(sink) {
+            Some(self.procs[idx].branch_stack.len())
+        } else {
+            None
+        };
+        self.procs[idx].stack.push(Frame::CallReturn {
+            sub,
+            caller_locals,
+            caller_sub,
+            caller_call_id,
+            writebacks,
+            ret_slot: decl.ret_slot,
+            call_site,
+            call_branch_len,
+        });
+        self.procs[idx].stack.push(Frame::Seq {
+            stmts: vec![decl.body],
+            idx: 0,
+        });
+        Ok(self.stopped)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn finish_call_return(
         &mut self,
         pid: ProcessId,
         sub: SubroutineId,
         caller_locals: BTreeMap<LocalSlot, Logic4>,
         caller_sub: Option<SubroutineId>,
+        caller_call_id: Option<u64>,
         writebacks: &[(LocalSlot, LhsTarget)],
         call_site: Option<(Option<StmtId>, Option<SourceLoc>)>,
         call_branch_len: Option<usize>,
@@ -1974,6 +2425,7 @@ impl Kernel {
 
         self.procs[idx].locals = caller_locals;
         self.procs[idx].current_sub = caller_sub;
+        self.procs[idx].active_call_id = caller_call_id;
         if let Some(prev_sub) = caller_sub {
             for (slot, val) in &self.static_subroutine_locals[prev_sub.0 as usize] {
                 self.procs[idx].locals.insert(*slot, val.clone());
@@ -2010,11 +2462,20 @@ impl Kernel {
                 &mut dirty_vars,
                 sink,
             )?;
+            if self.finished {
+                return Ok(());
+            }
             self.flush_dirty_vars(&mut dirty_vars, wb_attrs, sink)?;
+            if self.finished {
+                return Ok(());
+            }
         }
         for sig in dirty_nets {
             let attrs = dirty_net_attrs.remove(&sig).unwrap_or_default();
             self.resolve_and_commit_net_attr(sig, &attrs, sink)?;
+            if self.finished {
+                return Ok(());
+            }
         }
         if let Some(prev_sub) = caller_sub {
             self.save_proc_static_locals(pid, prev_sub);
@@ -2066,6 +2527,9 @@ impl Kernel {
                 let mut idx_vals: Option<Vec<i128>> = Some(Vec::with_capacity(indices.len()));
                 for idx_expr in indices {
                     let v = self.eval_stmt_expr(pid, idx_expr, sink)?;
+                    if self.finished {
+                        return Ok(Logic4::zero(1, false));
+                    }
                     if let (Some(vec), Some(n)) = (&mut idx_vals, v.to_i128()) {
                         vec.push(n);
                     } else {
@@ -2089,9 +2553,30 @@ impl Kernel {
                 let mut vals = Vec::with_capacity(parts.len());
                 for p in parts {
                     vals.push(self.read_lhs_value(pid, p, sink)?);
+                    if self.finished {
+                        return Ok(Logic4::zero(1, false));
+                    }
                 }
                 Ok(Logic4::concat(&vals))
             }
+        }
+    }
+
+    fn make_nba_local_target(
+        &self,
+        pid: ProcessId,
+        slot: LocalSlot,
+        slice: Option<(u32, u32)>,
+        four_state: bool,
+    ) -> NbaTarget {
+        let p = &self.procs[pid.0 as usize];
+        NbaTarget::Local {
+            pid,
+            sub: p.current_sub,
+            call_id: p.active_call_id,
+            slot,
+            slice,
+            four_state,
         }
     }
 
@@ -2138,18 +2623,19 @@ impl Kernel {
                 Ok(())
             }
             LhsTarget::Local(slot) => {
+                let target = self.make_nba_local_target(
+                    pid,
+                    *slot,
+                    None,
+                    self.design.local_four_state(*slot),
+                );
                 self.wheel
                     .entry(self.current_time)
                     .or_default()
                     .nba_updates
                     .push(NbaUpdate {
                         driver: pid.0,
-                        target: NbaTarget::Local {
-                            pid,
-                            slot: *slot,
-                            slice: None,
-                            four_state: self.design.local_four_state(*slot),
-                        },
+                        target,
                         value: val.clone(),
                         attr: None,
                     });
@@ -2161,18 +2647,15 @@ impl Kernel {
                 width,
                 four_state,
             } => {
+                let target =
+                    self.make_nba_local_target(pid, *slot, Some((*lo, *width)), *four_state);
                 self.wheel
                     .entry(self.current_time)
                     .or_default()
                     .nba_updates
                     .push(NbaUpdate {
                         driver: pid.0,
-                        target: NbaTarget::Local {
-                            pid,
-                            slot: *slot,
-                            slice: Some((*lo, *width)),
-                            four_state: *four_state,
-                        },
+                        target,
                         value: val.clone(),
                         attr: None,
                     });
@@ -2192,6 +2675,9 @@ impl Kernel {
                 let mut idx_vals: Option<Vec<i128>> = Some(Vec::with_capacity(indices.len()));
                 for idx_expr in indices {
                     let v = self.eval_stmt_expr(pid, idx_expr, sink)?;
+                    if self.finished {
+                        return Ok(());
+                    }
                     if let (Some(vec), Some(n)) = (&mut idx_vals, v.to_i128()) {
                         vec.push(n);
                     } else {
@@ -2218,6 +2704,9 @@ impl Kernel {
             LhsTarget::Concat(_) => {
                 let mut staged = Vec::new();
                 self.schedule_nba_concat_parts(pid, lhs, val, attr, &mut staged, sink)?;
+                if self.finished {
+                    return Ok(());
+                }
                 self.wheel
                     .entry(self.current_time)
                     .or_default()
@@ -2321,14 +2810,15 @@ impl Kernel {
                 Ok(())
             }
             LhsTarget::Local(slot) => {
+                let target = self.make_nba_local_target(
+                    pid,
+                    *slot,
+                    None,
+                    self.design.local_four_state(*slot),
+                );
                 out.push(NbaUpdate {
                     driver: pid.0,
-                    target: NbaTarget::Local {
-                        pid,
-                        slot: *slot,
-                        slice: None,
-                        four_state: self.design.local_four_state(*slot),
-                    },
+                    target,
                     value: val.clone(),
                     attr: None,
                 });
@@ -2340,14 +2830,11 @@ impl Kernel {
                 width,
                 four_state,
             } => {
+                let target =
+                    self.make_nba_local_target(pid, *slot, Some((*lo, *width)), *four_state);
                 out.push(NbaUpdate {
                     driver: pid.0,
-                    target: NbaTarget::Local {
-                        pid,
-                        slot: *slot,
-                        slice: Some((*lo, *width)),
-                        four_state: *four_state,
-                    },
+                    target,
                     value: val.clone(),
                     attr: None,
                 });
@@ -2365,6 +2852,9 @@ impl Kernel {
                 let mut idx_vals: Option<Vec<i128>> = Some(Vec::with_capacity(indices.len()));
                 for idx_expr in indices {
                     let v = self.eval_stmt_expr(pid, idx_expr, sink)?;
+                    if self.finished {
+                        return Ok(());
+                    }
                     if let (Some(vec), Some(n)) = (&mut idx_vals, v.to_i128()) {
                         vec.push(n);
                     } else {
@@ -2401,9 +2891,41 @@ impl Kernel {
                     cursor -= w;
                     let slice = wide.slice(cursor, w);
                     self.schedule_nba_concat_parts(pid, part, &slice, attr, out, sink)?;
+                    if self.finished {
+                        return Ok(());
+                    }
                 }
                 Ok(())
             }
+        }
+    }
+
+    fn apply_local_nba_to_map(
+        locals: &mut BTreeMap<LocalSlot, Logic4>,
+        slot: LocalSlot,
+        slice: Option<(u32, u32)>,
+        four_state: bool,
+        value: &Logic4,
+    ) {
+        if let Some((lo, w)) = slice {
+            if let Some(cur) = locals.get_mut(&slot) {
+                cur.write_slice(lo, w, value);
+                if !four_state {
+                    *cur = cur.to_two_state();
+                }
+            }
+        } else {
+            let mut updated = if let Some(prev) = locals.get(&slot) {
+                value
+                    .resize(prev.width(), value.is_signed())
+                    .with_signed(prev.is_signed())
+            } else {
+                value.clone()
+            };
+            if !four_state {
+                updated = updated.to_two_state();
+            }
+            locals.insert(slot, updated);
         }
     }
 
@@ -2513,30 +3035,85 @@ impl Kernel {
             }
             NbaTarget::Local {
                 pid,
+                sub,
+                call_id,
                 slot,
                 slice,
                 four_state,
             } => {
-                let locals = &mut self.procs[pid.0 as usize].locals;
-                if let Some((lo, w)) = slice {
-                    if let Some(cur) = locals.get_mut(&slot) {
-                        cur.write_slice(lo, w, &value);
-                        if !four_state {
-                            *cur = cur.to_two_state();
+                let static_sub = sub.filter(|&s| {
+                    self.design.subroutine(s).is_some_and(|d| {
+                        (!d.is_automatic
+                            && (self.static_subroutine_locals[s.0 as usize].contains_key(&slot)
+                                || d.params.iter().any(|p| p.slot == slot)
+                                || d.ret_slot == Some(slot)))
+                            || d.static_locals.iter().any(|&(st, _, _, _)| st == slot)
+                    })
+                });
+                if let Some(s) = static_sub {
+                    if let Some(static_map) = self.static_subroutine_locals.get_mut(s.0 as usize) {
+                        Self::apply_local_nba_to_map(static_map, slot, slice, four_state, &value);
+                    }
+                    for proc_rt in &mut self.procs {
+                        if proc_rt.current_sub == Some(s) {
+                            Self::apply_local_nba_to_map(
+                                &mut proc_rt.locals,
+                                slot,
+                                slice,
+                                four_state,
+                                &value,
+                            );
+                        }
+                        for frame in &mut proc_rt.stack {
+                            if let Frame::CallReturn {
+                                caller_sub,
+                                caller_locals,
+                                ..
+                            } = frame
+                            {
+                                if *caller_sub == Some(s) {
+                                    Self::apply_local_nba_to_map(
+                                        caller_locals,
+                                        slot,
+                                        slice,
+                                        four_state,
+                                        &value,
+                                    );
+                                }
+                            }
                         }
                     }
                 } else {
-                    let mut updated = if let Some(prev) = locals.get(&slot) {
-                        value
-                            .resize(prev.width(), value.is_signed())
-                            .with_signed(prev.is_signed())
+                    let proc_rt = &mut self.procs[pid.0 as usize];
+                    if proc_rt.active_call_id == call_id {
+                        Self::apply_local_nba_to_map(
+                            &mut proc_rt.locals,
+                            slot,
+                            slice,
+                            four_state,
+                            &value,
+                        );
                     } else {
-                        value
-                    };
-                    if !four_state {
-                        updated = updated.to_two_state();
+                        for frame in proc_rt.stack.iter_mut().rev() {
+                            if let Frame::CallReturn {
+                                caller_call_id,
+                                caller_locals,
+                                ..
+                            } = frame
+                            {
+                                if *caller_call_id == call_id {
+                                    Self::apply_local_nba_to_map(
+                                        caller_locals,
+                                        slot,
+                                        slice,
+                                        four_state,
+                                        &value,
+                                    );
+                                    break;
+                                }
+                            }
+                        }
                     }
-                    locals.insert(slot, updated);
                 }
                 Ok(())
             }
@@ -2576,6 +3153,9 @@ impl Kernel {
             &mut dirty_vars,
             sink,
         )?;
+        if self.finished {
+            return Ok(());
+        }
         let var_attrs: &[PendingWriteAttr] = match attr {
             Some(pa) => std::slice::from_ref(pa),
             None => &[],
@@ -2710,6 +3290,9 @@ impl Kernel {
                 let mut idx_vals: Option<Vec<i128>> = Some(Vec::with_capacity(indices.len()));
                 for idx_expr in indices {
                     let v = self.eval_stmt_expr(pid, idx_expr, sink)?;
+                    if self.finished {
+                        return Ok(());
+                    }
                     if let (Some(vec), Some(n)) = (&mut idx_vals, v.to_i128()) {
                         vec.push(n);
                     } else {
@@ -2761,6 +3344,9 @@ impl Kernel {
                         dirty_vars,
                         sink,
                     )?;
+                    if self.finished {
+                        return Ok(());
+                    }
                 }
                 Ok(())
             }
@@ -2797,6 +3383,17 @@ impl Kernel {
         attrs: &[PendingWriteAttr],
         sink: &mut dyn TraceSink,
     ) -> SimResult<()> {
+        let _ = self.commit_signal_write_attr_changed(sig, val, attrs, sink)?;
+        Ok(())
+    }
+
+    fn commit_signal_write_attr_changed(
+        &mut self,
+        sig: SignalId,
+        val: &Logic4,
+        attrs: &[PendingWriteAttr],
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<bool> {
         let prev = self
             .state
             .read(sig.0 as usize)
@@ -2806,13 +3403,14 @@ impl Kernel {
             .write(sig.0 as usize, val)
             .ok_or_else(|| SimError::Runtime(format!("invalid signal id {}", sig.0)))?;
         if !changed {
-            return Ok(());
+            return Ok(false);
         }
         let next = self
             .state
             .read(sig.0 as usize)
             .ok_or_else(|| SimError::Runtime(format!("invalid signal id {}", sig.0)))?;
-        self.notify_signal_change_attr(sig, &prev, &next, attrs, sink)
+        self.notify_signal_change_attr(sig, &prev, &next, attrs, sink)?;
+        Ok(true)
     }
 
     fn commit_array_write(
@@ -2867,7 +3465,7 @@ impl Kernel {
         sink: &mut dyn TraceSink,
     ) -> SimResult<()> {
         if self.trace_enabled {
-            sink.on_time(self.current_time)?;
+            self.emit_trace_time(self.current_time, sink)?;
             sink.on_change(sig, next)?;
             if sink.wants_attribution() {
                 for pa in attrs {
@@ -2997,7 +3595,11 @@ impl Kernel {
         };
 
         let start_addr = if let Some(s) = start {
-            let Some(v) = self.eval_stmt_expr(pid, s, sink)?.to_i128() else {
+            let raw = self.eval_stmt_expr(pid, s, sink)?;
+            if self.finished {
+                return Ok(());
+            }
+            let Some(v) = raw.to_i128() else {
                 return Ok(());
             };
             v
@@ -3005,7 +3607,11 @@ impl Kernel {
             lo
         };
         let finish_addr = if let Some(f) = finish {
-            let Some(v) = self.eval_stmt_expr(pid, f, sink)?.to_i128() else {
+            let raw = self.eval_stmt_expr(pid, f, sink)?;
+            if self.finished {
+                return Ok(());
+            }
+            let Some(v) = raw.to_i128() else {
                 return Ok(());
             };
             v
@@ -5891,6 +6497,1880 @@ mod tests {
                 );
             }
             assert_eq!(par_sink.events, scalar_sink.events);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn commit_external_writes_wakes_fanout_without_under_ai_and_validates_atomically(
+    ) -> SimResult<()> {
+        let mut design = mk_design();
+        // sig 0: ext_clk, sig 1: ext_d, sig 2: comb_y (= ext_d), sig 3: ff_q (<= ext_d on posedge ext_clk)
+        design.signals.push(mk_sig(
+            0,
+            "ext_clk",
+            1,
+            false,
+            true,
+            None,
+            Logic4::zero(1, false),
+        ));
+        design.signals.push(mk_sig(
+            1,
+            "ext_d",
+            8,
+            false,
+            true,
+            None,
+            Logic4::zero(8, false),
+        ));
+        design.signals.push(mk_sig(
+            2,
+            "comb_y",
+            8,
+            false,
+            true,
+            None,
+            Logic4::zero(8, false),
+        ));
+        design.signals.push(mk_sig(
+            3,
+            "ff_q",
+            8,
+            false,
+            true,
+            None,
+            Logic4::zero(8, false),
+        ));
+
+        // P0: Dataflow `assign comb_y = ext_d`
+        design.processes.push(ProcessDecl {
+            id: ProcessId(0),
+            name: "df_comb".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::ContinuousAssign,
+            domain: ExecDomain::Dataflow,
+            sensitivity: Vec::new(),
+            reads: vec![SignalId(1)],
+            writes: vec![SignalId(2)],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::Assign {
+                lhs: LhsTarget::Signal(SignalId(2)),
+                rhs: SimExpr::Signal(SignalId(1)),
+                nonblocking: false,
+            },
+        });
+        // P1: Behavioral `always_ff @(posedge ext_clk) ff_q <= ext_d`
+        design.processes.push(ProcessDecl {
+            id: ProcessId(1),
+            name: "ff_proc".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::AlwaysFf,
+            domain: ExecDomain::Behavioral,
+            sensitivity: vec![SensitivityItem {
+                signal: SignalId(0),
+                edge: EdgeKind::Posedge,
+            }],
+            reads: vec![SignalId(1)],
+            writes: vec![SignalId(3)],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::EventWait {
+                events: vec![SensitivityItem {
+                    signal: SignalId(0),
+                    edge: EdgeKind::Posedge,
+                }],
+                body: Box::new(Stmt::Assign {
+                    lhs: LhsTarget::Signal(SignalId(3)),
+                    rhs: SimExpr::Signal(SignalId(1)),
+                    nonblocking: true,
+                }),
+            },
+        });
+
+        let build_kernel = |backend: Box<dyn ExecutionBackend>| -> Kernel {
+            let plan = PartitionPlan::build(&design);
+            Kernel::new(design.clone(), plan, backend, true)
+        };
+
+        let mut scalar_k = build_kernel(Box::new(CpuScalarBackend));
+        let mut scalar_sink = MemoryTraceSink::with_attribution(true);
+        scalar_k.initialize(&mut scalar_sink)?;
+        assert_eq!(scalar_k.next_event_time(), Some(0));
+
+        // Let time-0 initial processes suspend on `@(posedge ext_clk)`.
+        assert_eq!(
+            scalar_k.step_time(&mut scalar_sink)?,
+            StopReason::StepComplete
+        );
+        assert_eq!(scalar_k.next_event_time(), None);
+
+        // Pre-validation failure on invalid SignalId leaves earlier writes in the batch untouched.
+        let bad_err = scalar_k
+            .commit_external_writes(
+                &[
+                    (SignalId(1), Logic4::from_u64(8, false, 0x77)),
+                    (SignalId(99), Logic4::from_bool(true)),
+                ],
+                &mut scalar_sink,
+            )
+            .unwrap_err();
+        assert!(matches!(bad_err, SimError::Runtime(_)));
+        assert_eq!(
+            scalar_k.read_signal(SignalId(1)).and_then(|v| v.to_u64()),
+            Some(0)
+        );
+        assert!(!scalar_k.under_ai());
+
+        // Commit valid external writes: must NOT taint under_ai, must emit ProcessId(u32::MAX),
+        // and must wake both dataflow (comb_y) and behavioral waiter (ff_q) at current_time.
+        let changed = scalar_k.commit_external_writes(
+            &[
+                (SignalId(1), Logic4::from_u64(8, false, 0x5A)),
+                (SignalId(0), Logic4::from_bool(true)),
+            ],
+            &mut scalar_sink,
+        )?;
+        assert!(changed);
+        assert!(!scalar_k.under_ai());
+        assert_eq!(scalar_k.next_event_time(), Some(0));
+        assert_eq!(
+            scalar_k.step_time(&mut scalar_sink)?,
+            StopReason::StepComplete
+        );
+        assert_eq!(
+            scalar_k.read_signal(SignalId(2)).and_then(|v| v.to_u64()),
+            Some(0x5A)
+        );
+        assert_eq!(
+            scalar_k.read_signal(SignalId(3)).and_then(|v| v.to_u64()),
+            Some(0x5A)
+        );
+        assert!(scalar_sink
+            .attributions
+            .iter()
+            .any(|a| a.signal == SignalId(1)
+                && a.process == ProcessId(u32::MAX)
+                && a.stmt_id.is_none()));
+        assert!(!scalar_k.under_ai());
+
+        if cfg!(feature = "parallel") {
+            let backend = build_backend(&ExecutionConfig {
+                backend: BackendKind::CpuParallel { threads: Some(2) },
+                parallel_threshold: 1,
+                ..ExecutionConfig::default()
+            })?;
+            let mut par_k = build_kernel(backend);
+            let mut par_sink = MemoryTraceSink::with_attribution(true);
+            par_k.initialize(&mut par_sink)?;
+            let _ = par_k.step_time(&mut par_sink)?;
+            let _ = par_k.commit_external_writes(
+                &[
+                    (SignalId(1), Logic4::from_u64(8, false, 0x5A)),
+                    (SignalId(0), Logic4::from_bool(true)),
+                ],
+                &mut par_sink,
+            )?;
+            let _ = par_k.step_time(&mut par_sink)?;
+            assert_eq!(
+                par_k.read_signal(SignalId(2)),
+                scalar_k.read_signal(SignalId(2))
+            );
+            assert_eq!(
+                par_k.read_signal(SignalId(3)),
+                scalar_k.read_signal(SignalId(3))
+            );
+            assert_eq!(par_sink.events, scalar_sink.events);
+            assert_eq!(par_sink.attributions, scalar_sink.attributions);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn phase_hook_cosim_lifecycle_step_time_and_step_delta_parity() -> SimResult<()> {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        #[derive(Default)]
+        struct HookLog {
+            inits: usize,
+            delta_ends: Vec<(u64, u64)>,
+            delta_states: Vec<(u64, u64)>,
+            postponed: Vec<u64>,
+            postponed_q: Vec<(u64, Option<u64>)>,
+            stop_at_time: Option<u64>,
+            pending_time: Option<u64>,
+            same_time_extra_delta_done: bool,
+        }
+
+        struct MockCosimHook {
+            log: Rc<RefCell<HookLog>>,
+        }
+
+        impl PhaseHook for MockCosimHook {
+            fn on_initialize_with_state(
+                &mut self,
+                _design: &SimDesign,
+                _state: &StateBuffer,
+                writes: &mut Vec<(SignalId, Logic4)>,
+            ) -> Option<u64> {
+                let mut g = self.log.borrow_mut();
+                g.inits += 1;
+                g.pending_time = Some(10);
+                // Initialize `d` (sig 1) = 4 at t=0.
+                writes.push((SignalId(1), Logic4::from_u64(8, false, 4)));
+                Some(10)
+            }
+
+            fn on_delta_end(&mut self, time: u64, delta: u64) {
+                self.log.borrow_mut().delta_ends.push((time, delta));
+            }
+
+            fn on_delta_end_with_state(
+                &mut self,
+                time: u64,
+                delta: u64,
+                state: &StateBuffer,
+                writes: &mut Vec<(SignalId, Logic4)>,
+            ) -> Option<u64> {
+                let mut g = self.log.borrow_mut();
+                g.delta_states.push((time, delta));
+                if time == 10 && !g.same_time_extra_delta_done {
+                    g.same_time_extra_delta_done = true;
+                    // First delta at empty t=10 slot: force an extra external delta at t=10 before driving clk/d.
+                    return Some(10);
+                }
+                if time == 10 && state.read(0).and_then(|v| v.to_u64()) == Some(0) {
+                    writes.push((SignalId(1), Logic4::from_u64(8, false, 7)));
+                    writes.push((SignalId(0), Logic4::from_bool(true)));
+                    g.pending_time = None;
+                }
+                None
+            }
+
+            fn on_postponed(&mut self, time: u64) {
+                self.log.borrow_mut().postponed.push(time);
+            }
+
+            fn on_postponed_with_state(&mut self, time: u64, state: &StateBuffer) -> bool {
+                let mut g = self.log.borrow_mut();
+                let q_val = state.read(2).and_then(|v| v.to_u64());
+                g.postponed_q.push((time, q_val));
+                g.stop_at_time == Some(time)
+            }
+
+            fn next_pending_time(&mut self, _current_time: u64) -> Option<u64> {
+                self.log.borrow().pending_time
+            }
+        }
+
+        let mut design = mk_design();
+        design.signals.push(mk_sig(
+            0,
+            "clk",
+            1,
+            false,
+            true,
+            None,
+            Logic4::zero(1, false),
+        ));
+        design
+            .signals
+            .push(mk_sig(1, "d", 8, false, true, None, Logic4::zero(8, false)));
+        design
+            .signals
+            .push(mk_sig(2, "q", 8, false, true, None, Logic4::zero(8, false)));
+        design.processes.push(ProcessDecl {
+            id: ProcessId(0),
+            name: "ff".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::AlwaysFf,
+            domain: ExecDomain::Behavioral,
+            sensitivity: vec![SensitivityItem {
+                signal: SignalId(0),
+                edge: EdgeKind::Posedge,
+            }],
+            reads: vec![SignalId(1)],
+            writes: vec![SignalId(2)],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::EventWait {
+                events: vec![SensitivityItem {
+                    signal: SignalId(0),
+                    edge: EdgeKind::Posedge,
+                }],
+                body: Box::new(Stmt::Assign {
+                    lhs: LhsTarget::Signal(SignalId(2)),
+                    rhs: SimExpr::Signal(SignalId(1)),
+                    nonblocking: true,
+                }),
+            },
+        });
+
+        // 1. Run via run_until (step_time_inner).
+        let log_time = Rc::new(RefCell::new(HookLog::default()));
+        let mut k_time = Kernel::new(
+            design.clone(),
+            PartitionPlan::build(&design),
+            Box::new(CpuScalarBackend),
+            true,
+        );
+        k_time.set_phase_hook(Some(Box::new(MockCosimHook {
+            log: Rc::clone(&log_time),
+        })));
+        let mut sink_time = MemoryTraceSink::default();
+        assert_eq!(k_time.run_until(20, &mut sink_time)?, StopReason::NoEvents);
+        assert_eq!(
+            k_time.read_signal(SignalId(2)).and_then(|v| v.to_u64()),
+            Some(7)
+        );
+        assert!(!k_time.under_ai());
+
+        // 2. Run via step_delta loop and verify bit-exact parity of state, trace, and hooks.
+        let log_delta = Rc::new(RefCell::new(HookLog::default()));
+        let mut k_delta = Kernel::new(
+            design.clone(),
+            PartitionPlan::build(&design),
+            Box::new(CpuScalarBackend),
+            true,
+        );
+        k_delta.set_phase_hook(Some(Box::new(MockCosimHook {
+            log: Rc::clone(&log_delta),
+        })));
+        let mut sink_delta = MemoryTraceSink::default();
+        loop {
+            match k_delta.step_delta(&mut sink_delta)? {
+                StopReason::StepComplete => {}
+                StopReason::NoEvents => break,
+                other => return Err(SimError::Runtime(format!("unexpected stop {other:?}"))),
+            }
+        }
+        assert_eq!(k_delta.current_time(), k_time.current_time());
+        assert_eq!(k_delta.delta_count(), k_time.delta_count());
+        assert_eq!(
+            k_delta.read_signal(SignalId(2)),
+            k_time.read_signal(SignalId(2))
+        );
+        assert_eq!(sink_delta.events, sink_time.events);
+
+        let lt = log_time.borrow();
+        let ld = log_delta.borrow();
+        assert_eq!(lt.inits, 1);
+        assert_eq!(ld.inits, 1);
+        assert_eq!(lt.delta_ends, ld.delta_ends);
+        assert_eq!(lt.delta_states, ld.delta_states);
+        assert_eq!(lt.postponed, vec![0, 10]);
+        assert_eq!(ld.postponed, vec![0, 10]);
+        assert_eq!(lt.postponed_q, vec![(0, Some(0)), (10, Some(7))]);
+        assert_eq!(ld.postponed_q, vec![(0, Some(0)), (10, Some(7))]);
+
+        // 3. Verify on_postponed_with_state returning true produces StopReason::Stopped in both modes.
+        let log_stop_t = Rc::new(RefCell::new(HookLog {
+            stop_at_time: Some(10),
+            ..HookLog::default()
+        }));
+        let mut k_stop_t = Kernel::new(
+            design.clone(),
+            PartitionPlan::build(&design),
+            Box::new(CpuScalarBackend),
+            false,
+        );
+        k_stop_t.set_phase_hook(Some(Box::new(MockCosimHook { log: log_stop_t })));
+        let mut null_sink = crate::trace::NullSink;
+        assert_eq!(k_stop_t.run_until(20, &mut null_sink)?, StopReason::Stopped);
+        assert_eq!(k_stop_t.current_time(), 10);
+
+        let log_stop_d = Rc::new(RefCell::new(HookLog {
+            stop_at_time: Some(10),
+            ..HookLog::default()
+        }));
+        let mut k_stop_d = Kernel::new(
+            design,
+            PartitionPlan::build(&mk_design()),
+            Box::new(CpuScalarBackend),
+            false,
+        );
+        k_stop_d.set_phase_hook(Some(Box::new(MockCosimHook { log: log_stop_d })));
+        let mut stop_reason = StopReason::StepComplete;
+        while stop_reason == StopReason::StepComplete {
+            stop_reason = k_stop_d.step_delta(&mut null_sink)?;
+        }
+        assert_eq!(stop_reason, StopReason::Stopped);
+        assert_eq!(k_stop_d.current_time(), 10);
+        Ok(())
+    }
+
+    #[test]
+    fn phase_hook_run_until_pending_time_boundaries_and_loop_guard() -> SimResult<()> {
+        struct PendingOnlyHook {
+            pending_after_10: Option<u64>,
+            pending_always: Option<u64>,
+            loop_same_time: bool,
+            stop_on_init_change: bool,
+        }
+
+        impl PhaseHook for PendingOnlyHook {
+            fn on_signal_change(&mut self, _time: u64, _signal: SignalId, _value: &Logic4) -> bool {
+                self.stop_on_init_change
+            }
+
+            fn on_initialize_with_state(
+                &mut self,
+                _design: &SimDesign,
+                _state: &StateBuffer,
+                writes: &mut Vec<(SignalId, Logic4)>,
+            ) -> Option<u64> {
+                if self.stop_on_init_change {
+                    writes.push((SignalId(0), Logic4::from_bool(true)));
+                }
+                None
+            }
+
+            fn on_delta_end_with_state(
+                &mut self,
+                time: u64,
+                _delta: u64,
+                _state: &StateBuffer,
+                _writes: &mut Vec<(SignalId, Logic4)>,
+            ) -> Option<u64> {
+                if self.loop_same_time {
+                    Some(time)
+                } else {
+                    None
+                }
+            }
+
+            fn next_pending_time(&mut self, current_time: u64) -> Option<u64> {
+                if current_time >= 10 && self.pending_after_10.is_some() {
+                    self.pending_after_10
+                } else {
+                    self.pending_always
+                }
+            }
+        }
+
+        let mut design = mk_design();
+        design
+            .signals
+            .push(mk_sig(0, "a", 1, false, true, None, Logic4::zero(1, false)));
+
+        // 1. next_pending_time > max_time on empty wheel -> TimeLimit without mutating wheel.
+        let mut k = Kernel::new(
+            design.clone(),
+            PartitionPlan::build(&design),
+            Box::new(CpuScalarBackend),
+            false,
+        );
+        k.set_phase_hook(Some(Box::new(PendingOnlyHook {
+            pending_after_10: None,
+            pending_always: Some(50),
+            loop_same_time: false,
+            stop_on_init_change: false,
+        })));
+        let mut null_sink = crate::trace::NullSink;
+        assert_eq!(k.run_until(20, &mut null_sink)?, StopReason::TimeLimit);
+        assert_eq!(k.next_event_time(), None);
+
+        // 2. next_pending_time <= current_time (both < and ==) is ignored -> NoEvents.
+        let mut design_t10 = design.clone();
+        design_t10.processes.push(ProcessDecl {
+            id: ProcessId(0),
+            name: "p".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::Initial,
+            domain: ExecDomain::Behavioral,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: Vec::new(),
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::Delay {
+                ticks: SimExpr::Const(Logic4::from_u64(32, false, 10)),
+                body: Box::new(Stmt::Block(Vec::new())),
+            },
+        });
+        for stale_t in [5u64, 10u64] {
+            let mut k_past = Kernel::new(
+                design_t10.clone(),
+                PartitionPlan::build(&design_t10),
+                Box::new(CpuScalarBackend),
+                false,
+            );
+            k_past.set_phase_hook(Some(Box::new(PendingOnlyHook {
+                pending_after_10: Some(stale_t),
+                pending_always: None,
+                loop_same_time: false,
+                stop_on_init_change: false,
+            })));
+            assert_eq!(k_past.run_until(20, &mut null_sink)?, StopReason::NoEvents);
+            assert_eq!(k_past.current_time(), 10);
+        }
+
+        // 3. on_initialize_with_state triggering on_signal_change stop returns StopReason::Stopped.
+        let mut k_init_stop = Kernel::new(
+            design.clone(),
+            PartitionPlan::build(&design),
+            Box::new(CpuScalarBackend),
+            false,
+        );
+        k_init_stop.set_phase_hook(Some(Box::new(PendingOnlyHook {
+            pending_after_10: None,
+            pending_always: None,
+            loop_same_time: false,
+            stop_on_init_change: true,
+        })));
+        assert_eq!(
+            k_init_stop.run_until(20, &mut null_sink)?,
+            StopReason::Stopped
+        );
+
+        // 4. Infinite Some(current_time) delta loop hits MAX_DELTA_CYCLES error.
+        let mut k_loop = Kernel::new(
+            design.clone(),
+            PartitionPlan::build(&design),
+            Box::new(CpuScalarBackend),
+            false,
+        );
+        k_loop.set_phase_hook(Some(Box::new(PendingOnlyHook {
+            pending_after_10: None,
+            pending_always: None,
+            loop_same_time: true,
+            stop_on_init_change: false,
+        })));
+        let err = k_loop.step_time(&mut null_sink).unwrap_err();
+        assert!(matches!(err, SimError::Runtime(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn step_delta_max_delta_cycles_enforced_and_consistent() -> SimResult<()> {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        #[derive(Default)]
+        struct HookCounts {
+            delta_end: Cell<u32>,
+            delta_end_with_state: Cell<u32>,
+            postponed: Cell<u32>,
+        }
+
+        struct SameTimeLoopHook {
+            counts: Rc<HookCounts>,
+            loop_same_time: bool,
+        }
+
+        impl PhaseHook for SameTimeLoopHook {
+            fn on_delta_end(&mut self, _time: u64, _delta: u64) {
+                self.counts.delta_end.set(self.counts.delta_end.get() + 1);
+            }
+
+            fn on_delta_end_with_state(
+                &mut self,
+                time: u64,
+                _delta: u64,
+                _state: &StateBuffer,
+                _writes: &mut Vec<(SignalId, Logic4)>,
+            ) -> Option<u64> {
+                self.counts
+                    .delta_end_with_state
+                    .set(self.counts.delta_end_with_state.get() + 1);
+                if self.loop_same_time {
+                    Some(time)
+                } else {
+                    None
+                }
+            }
+
+            fn on_postponed(&mut self, _time: u64) {
+                self.counts.postponed.set(self.counts.postponed.get() + 1);
+            }
+        }
+
+        let mut null_sink = crate::trace::NullSink;
+
+        // (a) + (b) `PendingOnlyHook { loop_same_time: true }` aborts in `step_delta` at MAX_DELTA_CYCLES,
+        // matches `step_time` parity, and repeated `step_delta` calls stay `Err` without calling hooks again.
+        let mut empty_design = mk_design();
+        empty_design
+            .signals
+            .push(mk_sig(0, "a", 1, false, true, None, Logic4::zero(1, false)));
+
+        let counts_time = Rc::new(HookCounts::default());
+        let mut k_time = Kernel::new(
+            empty_design.clone(),
+            PartitionPlan::build(&empty_design),
+            Box::new(CpuScalarBackend),
+            false,
+        );
+        k_time.set_phase_hook(Some(Box::new(SameTimeLoopHook {
+            counts: Rc::clone(&counts_time),
+            loop_same_time: true,
+        })));
+        let err_time = k_time.step_time(&mut null_sink).unwrap_err();
+        assert_eq!(err_time.code(), "E_RUNTIME");
+        assert_eq!(counts_time.delta_end_with_state.get(), MAX_DELTA_CYCLES);
+        assert_eq!(counts_time.postponed.get(), 0);
+
+        let counts_delta = Rc::new(HookCounts::default());
+        let mut k_delta = Kernel::new(
+            empty_design.clone(),
+            PartitionPlan::build(&empty_design),
+            Box::new(CpuScalarBackend),
+            false,
+        );
+        k_delta.set_phase_hook(Some(Box::new(SameTimeLoopHook {
+            counts: Rc::clone(&counts_delta),
+            loop_same_time: true,
+        })));
+        for _ in 0..MAX_DELTA_CYCLES {
+            assert_eq!(
+                k_delta.step_delta(&mut null_sink)?,
+                StopReason::StepComplete
+            );
+        }
+        assert_eq!(k_delta.time_delta, MAX_DELTA_CYCLES);
+        let err_delta = k_delta.step_delta(&mut null_sink).unwrap_err();
+        assert_eq!(err_delta.code(), err_time.code());
+        assert_eq!(
+            counts_delta.delta_end_with_state.get(),
+            counts_time.delta_end_with_state.get()
+        );
+        assert_eq!(counts_delta.postponed.get(), 0);
+
+        // (b) Repeated `step_delta` calls stay `Err` without invoking delta/postponed hooks again.
+        for _ in 0..3 {
+            let err_repeat = k_delta.step_delta(&mut null_sink).unwrap_err();
+            assert_eq!(err_repeat.code(), "E_RUNTIME");
+            assert_eq!(counts_delta.delta_end_with_state.get(), MAX_DELTA_CYCLES);
+            assert_eq!(counts_delta.delta_end.get(), 0);
+            assert_eq!(counts_delta.postponed.get(), 0);
+        }
+
+        // (a) + (b) Zero-delay NBA loop (`always @(a) a <= ~a; initial #1 a = 1'b1;`).
+        let mut nba_design = mk_design();
+        nba_design
+            .signals
+            .push(mk_sig(0, "a", 1, false, true, None, Logic4::zero(1, false)));
+        nba_design.processes.push(ProcessDecl {
+            id: ProcessId(0),
+            name: "nba_loop".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::Always,
+            domain: ExecDomain::Behavioral,
+            sensitivity: vec![SensitivityItem {
+                signal: SignalId(0),
+                edge: EdgeKind::Any,
+            }],
+            reads: vec![SignalId(0)],
+            writes: vec![SignalId(0)],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::EventWait {
+                events: vec![SensitivityItem {
+                    signal: SignalId(0),
+                    edge: EdgeKind::Any,
+                }],
+                body: Box::new(Stmt::Assign {
+                    lhs: LhsTarget::Signal(SignalId(0)),
+                    rhs: SimExpr::Unary {
+                        op: crate::ir::SimUnaryOp::BitNot,
+                        arg: Box::new(SimExpr::Signal(SignalId(0))),
+                    },
+                    nonblocking: true,
+                }),
+            },
+        });
+        nba_design.processes.push(ProcessDecl {
+            id: ProcessId(1),
+            name: "kick".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::Initial,
+            domain: ExecDomain::Behavioral,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: vec![SignalId(0)],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::Delay {
+                ticks: SimExpr::Const(Logic4::from_u64(32, false, 1)),
+                body: Box::new(Stmt::Assign {
+                    lhs: LhsTarget::Signal(SignalId(0)),
+                    rhs: SimExpr::Const(Logic4::from_bool(true)),
+                    nonblocking: false,
+                }),
+            },
+        });
+
+        let nba_counts_t = Rc::new(HookCounts::default());
+        let mut k_nba_t = Kernel::new(
+            nba_design.clone(),
+            PartitionPlan::build(&nba_design),
+            Box::new(CpuScalarBackend),
+            false,
+        );
+        k_nba_t.set_phase_hook(Some(Box::new(SameTimeLoopHook {
+            counts: Rc::clone(&nba_counts_t),
+            loop_same_time: false,
+        })));
+        assert_eq!(k_nba_t.step_time(&mut null_sink)?, StopReason::StepComplete);
+        let err_nba_t = k_nba_t.step_time(&mut null_sink).unwrap_err();
+        assert_eq!(err_nba_t.code(), "E_RUNTIME");
+
+        let nba_counts_d = Rc::new(HookCounts::default());
+        let mut k_nba_d = Kernel::new(
+            nba_design.clone(),
+            PartitionPlan::build(&nba_design),
+            Box::new(CpuScalarBackend),
+            false,
+        );
+        k_nba_d.set_phase_hook(Some(Box::new(SameTimeLoopHook {
+            counts: Rc::clone(&nba_counts_d),
+            loop_same_time: false,
+        })));
+        // t=0 takes 1 delta, t=1 takes MAX_DELTA_CYCLES deltas before aborting.
+        let mut ok_steps = 0u32;
+        let err_nba_d = loop {
+            match k_nba_d.step_delta(&mut null_sink) {
+                Ok(StopReason::StepComplete) => ok_steps += 1,
+                Ok(other) => panic!("expected StepComplete or Runtime error, got {other:?}"),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(ok_steps, MAX_DELTA_CYCLES + 1);
+        assert_eq!(err_nba_d.code(), err_nba_t.code());
+        assert_eq!(
+            nba_counts_d.delta_end_with_state.get(),
+            nba_counts_t.delta_end_with_state.get()
+        );
+        assert_eq!(nba_counts_d.delta_end.get(), nba_counts_t.delta_end.get());
+        let saved_de = nba_counts_d.delta_end.get();
+        let saved_des = nba_counts_d.delta_end_with_state.get();
+        let saved_pp = nba_counts_d.postponed.get();
+        for _ in 0..2 {
+            assert_eq!(
+                k_nba_d.step_delta(&mut null_sink).unwrap_err().code(),
+                "E_RUNTIME"
+            );
+            assert_eq!(nba_counts_d.delta_end.get(), saved_de);
+            assert_eq!(nba_counts_d.delta_end_with_state.get(), saved_des);
+            assert_eq!(nba_counts_d.postponed.get(), saved_pp);
+        }
+
+        // (c) Mixed `step_delta` -> `step_time` shares the per-timestamp `MAX_DELTA_CYCLES` cap.
+        let mixed_counts = Rc::new(HookCounts::default());
+        let mut k_mixed = Kernel::new(
+            empty_design.clone(),
+            PartitionPlan::build(&empty_design),
+            Box::new(CpuScalarBackend),
+            false,
+        );
+        k_mixed.set_phase_hook(Some(Box::new(SameTimeLoopHook {
+            counts: Rc::clone(&mixed_counts),
+            loop_same_time: true,
+        })));
+        let half = 60_000u32;
+        for _ in 0..half {
+            assert_eq!(
+                k_mixed.step_delta(&mut null_sink)?,
+                StopReason::StepComplete
+            );
+        }
+        assert_eq!(k_mixed.time_delta, half);
+        let err_mixed = k_mixed.step_time(&mut null_sink).unwrap_err();
+        assert_eq!(err_mixed.code(), "E_RUNTIME");
+        assert_eq!(mixed_counts.delta_end_with_state.get(), MAX_DELTA_CYCLES);
+        assert_eq!(k_mixed.time_delta, MAX_DELTA_CYCLES);
+        // Immediate `step_time` after full `step_delta` budget also aborts with 0 extra hook calls.
+        assert_eq!(
+            k_mixed.step_time(&mut null_sink).unwrap_err().code(),
+            "E_RUNTIME"
+        );
+        assert_eq!(mixed_counts.delta_end_with_state.get(), MAX_DELTA_CYCLES);
+
+        // (d) Slot finishing cleanly at exact `MAX_DELTA_CYCLES` (`100_000`) deltas:
+        // (d1) empty wheel afterwards -> `NoEvents`
+        // (d2) future timestamp afterwards -> resets `time_delta` and completes cleanly.
+        let make_exact_max_design = |with_t10: bool| -> SimDesign {
+            let mut d = mk_design();
+            d.signals.push(mk_sig(
+                0,
+                "cnt",
+                32,
+                false,
+                false,
+                None,
+                Logic4::zero(32, false),
+            ));
+            if with_t10 {
+                d.signals.push(mk_sig(
+                    1,
+                    "done",
+                    1,
+                    false,
+                    false,
+                    None,
+                    Logic4::zero(1, false),
+                ));
+            }
+            d.processes.push(ProcessDecl {
+                id: ProcessId(0),
+                name: "inc_to_max".to_string(),
+                scope: ScopeId(0),
+                kind: ProcessKind::Always,
+                domain: ExecDomain::Behavioral,
+                sensitivity: vec![SensitivityItem {
+                    signal: SignalId(0),
+                    edge: EdgeKind::Any,
+                }],
+                reads: vec![SignalId(0)],
+                writes: vec![SignalId(0)],
+                array_reads: Vec::new(),
+                array_writes: Vec::new(),
+                body: Stmt::EventWait {
+                    events: vec![SensitivityItem {
+                        signal: SignalId(0),
+                        edge: EdgeKind::Any,
+                    }],
+                    body: Box::new(Stmt::If {
+                        cond: SimExpr::Binary {
+                            op: SimBinaryOp::Lt,
+                            lhs: Box::new(SimExpr::Signal(SignalId(0))),
+                            rhs: Box::new(SimExpr::Const(Logic4::from_u64(
+                                32,
+                                false,
+                                u64::from(MAX_DELTA_CYCLES - 1),
+                            ))),
+                        },
+                        then_branch: Box::new(Stmt::Assign {
+                            lhs: LhsTarget::Signal(SignalId(0)),
+                            rhs: SimExpr::Binary {
+                                op: SimBinaryOp::Add,
+                                lhs: Box::new(SimExpr::Signal(SignalId(0))),
+                                rhs: Box::new(SimExpr::Const(Logic4::from_u64(32, false, 1))),
+                            },
+                            nonblocking: true,
+                        }),
+                        else_branch: None,
+                    }),
+                },
+            });
+            d.processes.push(ProcessDecl {
+                id: ProcessId(1),
+                name: "init_cnt".to_string(),
+                scope: ScopeId(0),
+                kind: ProcessKind::Initial,
+                domain: ExecDomain::Behavioral,
+                sensitivity: Vec::new(),
+                reads: Vec::new(),
+                writes: vec![SignalId(0)],
+                array_reads: Vec::new(),
+                array_writes: Vec::new(),
+                body: Stmt::Assign {
+                    lhs: LhsTarget::Signal(SignalId(0)),
+                    rhs: SimExpr::Const(Logic4::from_u64(32, false, 1)),
+                    nonblocking: true,
+                },
+            });
+            if with_t10 {
+                d.processes.push(ProcessDecl {
+                    id: ProcessId(2),
+                    name: "later".to_string(),
+                    scope: ScopeId(0),
+                    kind: ProcessKind::Initial,
+                    domain: ExecDomain::Behavioral,
+                    sensitivity: Vec::new(),
+                    reads: Vec::new(),
+                    writes: vec![SignalId(1)],
+                    array_reads: Vec::new(),
+                    array_writes: Vec::new(),
+                    body: Stmt::Delay {
+                        ticks: SimExpr::Const(Logic4::from_u64(32, false, 10)),
+                        body: Box::new(Stmt::Assign {
+                            lhs: LhsTarget::Signal(SignalId(1)),
+                            rhs: SimExpr::Const(Logic4::from_bool(true)),
+                            nonblocking: false,
+                        }),
+                    },
+                });
+            }
+            d
+        };
+
+        // (d1) Clean `MAX_DELTA_CYCLES` slot followed by `NoEvents`.
+        let d_empty_after = make_exact_max_design(false);
+        let mut k_d1 = Kernel::new(
+            d_empty_after.clone(),
+            PartitionPlan::build(&d_empty_after),
+            Box::new(CpuScalarBackend),
+            false,
+        );
+        for _ in 0..MAX_DELTA_CYCLES {
+            assert_eq!(k_d1.step_delta(&mut null_sink)?, StopReason::StepComplete);
+        }
+        assert_eq!(k_d1.time_delta, MAX_DELTA_CYCLES);
+        assert_eq!(
+            k_d1.read_signal(SignalId(0)).and_then(|v| v.to_u64()),
+            Some(u64::from(MAX_DELTA_CYCLES - 1))
+        );
+        assert_eq!(k_d1.step_delta(&mut null_sink)?, StopReason::NoEvents);
+
+        // (d2) Clean `MAX_DELTA_CYCLES` slot at t=0 followed by t=10 resets `time_delta`.
+        let d_with_t10 = make_exact_max_design(true);
+        let mut k_d2 = Kernel::new(
+            d_with_t10.clone(),
+            PartitionPlan::build(&d_with_t10),
+            Box::new(CpuScalarBackend),
+            false,
+        );
+        for _ in 0..MAX_DELTA_CYCLES {
+            assert_eq!(k_d2.step_delta(&mut null_sink)?, StopReason::StepComplete);
+        }
+        assert_eq!(k_d2.current_time(), 0);
+        assert_eq!(k_d2.time_delta, MAX_DELTA_CYCLES);
+        assert_eq!(k_d2.step_delta(&mut null_sink)?, StopReason::StepComplete);
+        assert_eq!(k_d2.current_time(), 10);
+        assert_eq!(k_d2.time_delta, 1);
+        assert_eq!(
+            k_d2.read_signal(SignalId(1)).and_then(|v| v.to_u64()),
+            Some(1)
+        );
+        assert_eq!(k_d2.step_delta(&mut null_sink)?, StopReason::NoEvents);
+
+        // Parity check for `step_time` on the exact `MAX_DELTA_CYCLES` slot + next timestamp.
+        let mut k_d2_t = Kernel::new(
+            d_with_t10.clone(),
+            PartitionPlan::build(&d_with_t10),
+            Box::new(CpuScalarBackend),
+            false,
+        );
+        assert_eq!(k_d2_t.step_time(&mut null_sink)?, StopReason::StepComplete);
+        assert_eq!(k_d2_t.current_time(), 0);
+        assert_eq!(k_d2_t.time_delta, MAX_DELTA_CYCLES);
+        assert_eq!(k_d2_t.step_time(&mut null_sink)?, StopReason::StepComplete);
+        assert_eq!(k_d2_t.current_time(), 10);
+        assert_eq!(k_d2_t.time_delta, 1);
+        assert_eq!(k_d2_t.step_time(&mut null_sink)?, StopReason::NoEvents);
+        Ok(())
+    }
+
+    #[test]
+    fn mid_slot_stop_resume_preserves_time_delta_and_attribution_parity() -> SimResult<()> {
+        #[derive(Clone, Copy)]
+        enum Mode {
+            RunUntil,
+            StepTime,
+            StepDelta,
+        }
+
+        struct MidSlotStopHook {
+            driven_t10: bool,
+            stopped_once: bool,
+        }
+
+        impl PhaseHook for MidSlotStopHook {
+            fn on_signal_change(&mut self, time: u64, signal: SignalId, value: &Logic4) -> bool {
+                if time == 10
+                    && signal == SignalId(2)
+                    && value.to_u64() == Some(15)
+                    && !self.stopped_once
+                {
+                    self.stopped_once = true;
+                    return true;
+                }
+                false
+            }
+
+            fn on_initialize_with_state(
+                &mut self,
+                _design: &SimDesign,
+                _state: &StateBuffer,
+                _writes: &mut Vec<(SignalId, Logic4)>,
+            ) -> Option<u64> {
+                Some(10)
+            }
+
+            fn on_delta_end_with_state(
+                &mut self,
+                time: u64,
+                _delta: u64,
+                _state: &StateBuffer,
+                writes: &mut Vec<(SignalId, Logic4)>,
+            ) -> Option<u64> {
+                if time == 10 && !self.driven_t10 {
+                    self.driven_t10 = true;
+                    writes.push((SignalId(1), Logic4::from_u64(8, false, 5)));
+                    writes.push((SignalId(0), Logic4::from_bool(true)));
+                }
+                None
+            }
+        }
+
+        let mut design = mk_design();
+        design.signals.push(mk_sig(
+            0,
+            "clk",
+            1,
+            false,
+            true,
+            None,
+            Logic4::zero(1, false),
+        ));
+        design
+            .signals
+            .push(mk_sig(1, "a", 8, false, true, None, Logic4::zero(8, false)));
+        design
+            .signals
+            .push(mk_sig(2, "b", 8, false, true, None, Logic4::zero(8, false)));
+
+        // Process 0: always_ff @(posedge clk) a <= 8'd2;
+        design.processes.push(ProcessDecl {
+            id: ProcessId(0),
+            name: "ff_a".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::AlwaysFf,
+            domain: ExecDomain::Behavioral,
+            sensitivity: vec![SensitivityItem {
+                signal: SignalId(0),
+                edge: EdgeKind::Posedge,
+            }],
+            reads: Vec::new(),
+            writes: vec![SignalId(1)],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::EventWait {
+                events: vec![SensitivityItem {
+                    signal: SignalId(0),
+                    edge: EdgeKind::Posedge,
+                }],
+                body: Box::new(Stmt::Assign {
+                    lhs: LhsTarget::Signal(SignalId(1)),
+                    rhs: SimExpr::Const(Logic4::from_u64(8, false, 2)),
+                    nonblocking: true,
+                }),
+            },
+        });
+        // Process 1: always @(a) b = a + 8'd10;
+        design.processes.push(ProcessDecl {
+            id: ProcessId(1),
+            name: "comb_b".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::Always,
+            domain: ExecDomain::Behavioral,
+            sensitivity: vec![SensitivityItem {
+                signal: SignalId(1),
+                edge: EdgeKind::Any,
+            }],
+            reads: vec![SignalId(1)],
+            writes: vec![SignalId(2)],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::EventWait {
+                events: vec![SensitivityItem {
+                    signal: SignalId(1),
+                    edge: EdgeKind::Any,
+                }],
+                body: Box::new(Stmt::Assign {
+                    lhs: LhsTarget::Signal(SignalId(2)),
+                    rhs: SimExpr::Binary {
+                        op: SimBinaryOp::Add,
+                        lhs: Box::new(SimExpr::Signal(SignalId(1))),
+                        rhs: Box::new(SimExpr::Const(Logic4::from_u64(8, false, 10))),
+                    },
+                    nonblocking: false,
+                }),
+            },
+        });
+
+        let run_mode = |mode: Mode| -> SimResult<(u64, u64, MemoryTraceSink, Logic4, Logic4)> {
+            let mut k = Kernel::new(
+                design.clone(),
+                PartitionPlan::build(&design),
+                Box::new(CpuScalarBackend),
+                true,
+            );
+            k.set_phase_hook(Some(Box::new(MidSlotStopHook {
+                driven_t10: false,
+                stopped_once: false,
+            })));
+            let mut sink = MemoryTraceSink::with_attribution(true);
+            let mut saw_stop = false;
+            match mode {
+                Mode::RunUntil => {
+                    assert_eq!(k.run_until(50, &mut sink)?, StopReason::Stopped);
+                    assert_eq!(k.current_time(), 10);
+                    saw_stop = true;
+                    assert_eq!(k.run_until(50, &mut sink)?, StopReason::NoEvents);
+                }
+                Mode::StepTime => loop {
+                    match k.step_time(&mut sink)? {
+                        StopReason::StepComplete => {}
+                        StopReason::Stopped => {
+                            assert_eq!(k.current_time(), 10);
+                            assert!(!saw_stop);
+                            saw_stop = true;
+                        }
+                        StopReason::NoEvents => break,
+                        other => {
+                            return Err(SimError::Runtime(format!("unexpected stop {other:?}")))
+                        }
+                    }
+                },
+                Mode::StepDelta => loop {
+                    match k.step_delta(&mut sink)? {
+                        StopReason::StepComplete => {}
+                        StopReason::Stopped => {
+                            assert_eq!(k.current_time(), 10);
+                            assert!(!saw_stop);
+                            saw_stop = true;
+                        }
+                        StopReason::NoEvents => break,
+                        other => {
+                            return Err(SimError::Runtime(format!("unexpected stop {other:?}")))
+                        }
+                    }
+                },
+            }
+            assert!(saw_stop);
+            let a_val = k
+                .read_signal(SignalId(1))
+                .ok_or_else(|| SimError::Runtime("missing a".to_string()))?;
+            let b_val = k
+                .read_signal(SignalId(2))
+                .ok_or_else(|| SimError::Runtime("missing b".to_string()))?;
+            Ok((k.current_time(), k.delta_count(), sink, a_val, b_val))
+        };
+
+        let (t_run, dc_run, s_run, a_run, b_run) = run_mode(Mode::RunUntil)?;
+        let (t_time, dc_time, s_time, a_time, b_time) = run_mode(Mode::StepTime)?;
+        let (t_delta, dc_delta, s_delta, a_delta, b_delta) = run_mode(Mode::StepDelta)?;
+
+        assert_eq!(a_run.to_u64(), Some(2));
+        assert_eq!(b_run.to_u64(), Some(12));
+        assert_eq!((t_run, dc_run), (t_time, dc_time));
+        assert_eq!((t_run, dc_run), (t_delta, dc_delta));
+        assert_eq!((&a_run, &b_run), (&a_time, &b_time));
+        assert_eq!((&a_run, &b_run), (&a_delta, &b_delta));
+        assert_eq!(s_run.events, s_time.events);
+        assert_eq!(s_run.events, s_delta.events);
+        assert_eq!(s_run.attributions, s_time.attributions);
+        assert_eq!(s_run.attributions, s_delta.attributions);
+
+        // Verify strictly increasing delta indices at t=10 for `a` (external at delta 0, NBA at delta 1)
+        // and `b` (15 at delta 1, 12 at delta 2).
+        let a_t10_deltas: Vec<(u32, ProcessId)> = s_run
+            .attributions
+            .iter()
+            .filter(|attr| attr.time == 10 && attr.signal == SignalId(1))
+            .map(|attr| (attr.delta, attr.process))
+            .collect();
+        assert_eq!(
+            a_t10_deltas,
+            vec![(0, ProcessId(u32::MAX)), (1, ProcessId(0))]
+        );
+        let b_t10_deltas: Vec<u32> = s_run
+            .attributions
+            .iter()
+            .filter(|attr| attr.time == 10 && attr.signal == SignalId(2))
+            .map(|attr| attr.delta)
+            .collect();
+        assert_eq!(b_t10_deltas, vec![1, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn step_time_and_step_delta_emit_on_time_zero_once() -> SimResult<()> {
+        #[derive(Default)]
+        struct LoggingTraceSink {
+            calls: Vec<String>,
+        }
+
+        impl TraceSink for LoggingTraceSink {
+            fn on_header(&mut self, _design: &SimDesign) -> SimResult<()> {
+                self.calls.push("header".to_string());
+                Ok(())
+            }
+
+            fn on_initial(&mut self, _values: &[(SignalId, Logic4)]) -> SimResult<()> {
+                self.calls.push("initial".to_string());
+                Ok(())
+            }
+
+            fn on_time(&mut self, time: u64) -> SimResult<()> {
+                self.calls.push(format!("time({time})"));
+                Ok(())
+            }
+
+            fn on_change(&mut self, signal: SignalId, _value: &Logic4) -> SimResult<()> {
+                self.calls.push(format!("change({})", signal.0));
+                Ok(())
+            }
+
+            fn on_finish(&mut self, end_time: u64) -> SimResult<()> {
+                self.calls.push(format!("finish({end_time})"));
+                Ok(())
+            }
+        }
+
+        struct InitWriteHook;
+        impl PhaseHook for InitWriteHook {
+            fn on_initialize_with_state(
+                &mut self,
+                _design: &SimDesign,
+                _state: &StateBuffer,
+                writes: &mut Vec<(SignalId, Logic4)>,
+            ) -> Option<u64> {
+                writes.push((SignalId(1), Logic4::from_u64(8, false, 9)));
+                None
+            }
+        }
+
+        let mut design = mk_design();
+        design
+            .signals
+            .push(mk_sig(0, "a", 8, false, true, None, Logic4::zero(8, false)));
+        design
+            .signals
+            .push(mk_sig(1, "b", 8, false, true, None, Logic4::zero(8, false)));
+        design.scopes[0].signals = vec![SignalId(0), SignalId(1)];
+        design.processes.push(ProcessDecl {
+            id: ProcessId(0),
+            name: "p0".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::Initial,
+            domain: ExecDomain::Behavioral,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: vec![SignalId(0), SignalId(1)],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::Block(vec![
+                Stmt::Assign {
+                    lhs: LhsTarget::Signal(SignalId(0)),
+                    rhs: SimExpr::Const(Logic4::from_u64(8, false, 1)),
+                    nonblocking: false,
+                },
+                Stmt::Assign {
+                    lhs: LhsTarget::Signal(SignalId(1)),
+                    rhs: SimExpr::Const(Logic4::from_u64(8, false, 2)),
+                    nonblocking: true,
+                },
+                Stmt::Delay {
+                    ticks: SimExpr::Const(Logic4::from_u64(32, false, 10)),
+                    body: Box::new(Stmt::Assign {
+                        lhs: LhsTarget::Signal(SignalId(0)),
+                        rhs: SimExpr::Const(Logic4::from_u64(8, false, 3)),
+                        nonblocking: false,
+                    }),
+                },
+            ]),
+        });
+
+        // 1. step_time vs step_delta emit identical trace sequences with single time(0) & time(10).
+        let mut k_time = Kernel::new(
+            design.clone(),
+            PartitionPlan::build(&design),
+            Box::new(CpuScalarBackend),
+            true,
+        );
+        let mut log_time = LoggingTraceSink::default();
+        while k_time.step_time(&mut log_time)? != StopReason::NoEvents {}
+
+        let mut k_delta = Kernel::new(
+            design.clone(),
+            PartitionPlan::build(&design),
+            Box::new(CpuScalarBackend),
+            true,
+        );
+        let mut log_delta = LoggingTraceSink::default();
+        assert_eq!(
+            k_delta.step_delta(&mut log_delta)?,
+            StopReason::StepComplete
+        );
+        assert_eq!(
+            log_delta.calls.get(0..3),
+            Some(
+                &[
+                    "header".to_string(),
+                    "initial".to_string(),
+                    "time(0)".to_string()
+                ][..]
+            )
+        );
+        while k_delta.step_delta(&mut log_delta)? != StopReason::NoEvents {}
+
+        assert_eq!(log_delta.calls, log_time.calls);
+        assert_eq!(
+            log_delta
+                .calls
+                .iter()
+                .filter(|c| c.as_str() == "time(0)")
+                .count(),
+            1
+        );
+        assert_eq!(
+            log_delta
+                .calls
+                .iter()
+                .filter(|c| c.as_str() == "time(10)")
+                .count(),
+            1
+        );
+
+        // 2. With on_initialize_with_state writing at t=0, time(0) is still emitted exactly once.
+        let mut k_init_t = Kernel::new(
+            design.clone(),
+            PartitionPlan::build(&design),
+            Box::new(CpuScalarBackend),
+            true,
+        );
+        k_init_t.set_phase_hook(Some(Box::new(InitWriteHook)));
+        let mut log_init_t = LoggingTraceSink::default();
+        while k_init_t.step_time(&mut log_init_t)? != StopReason::NoEvents {}
+
+        let mut k_init_d = Kernel::new(
+            design.clone(),
+            PartitionPlan::build(&design),
+            Box::new(CpuScalarBackend),
+            true,
+        );
+        k_init_d.set_phase_hook(Some(Box::new(InitWriteHook)));
+        let mut log_init_d = LoggingTraceSink::default();
+        while k_init_d.step_delta(&mut log_init_d)? != StopReason::NoEvents {}
+
+        assert_eq!(log_init_d.calls, log_init_t.calls);
+        assert_eq!(
+            log_init_d
+                .calls
+                .iter()
+                .filter(|c| c.as_str() == "time(0)")
+                .count(),
+            1
+        );
+
+        // 3. Kernel::snapshot / restore preserves last_trace_time across NullSink probes.
+        let mut k_snap = Kernel::new(
+            design.clone(),
+            PartitionPlan::build(&design),
+            Box::new(CpuScalarBackend),
+            true,
+        );
+        let mut log_real = LoggingTraceSink::default();
+        assert_eq!(k_snap.step_time(&mut log_real)?, StopReason::StepComplete);
+        assert!(log_real.calls.iter().any(|c| c == "time(0)"));
+        let snap = k_snap.snapshot();
+        let mut null_sink = crate::trace::NullSink;
+        assert_eq!(k_snap.run_until(20, &mut null_sink)?, StopReason::NoEvents);
+        k_snap.restore(&snap);
+        assert_eq!(k_snap.step_time(&mut log_real)?, StopReason::StepComplete);
+        assert_eq!(
+            log_real
+                .calls
+                .iter()
+                .filter(|c| c.as_str() == "time(10)")
+                .count(),
+            1
+        );
+
+        // 4. VcdSink timestamps remain strictly monotonic across TimeLimit -> resume.
+        let mut vcd_design = mk_design();
+        vcd_design
+            .signals
+            .push(mk_sig(0, "a", 1, false, true, None, Logic4::zero(1, false)));
+        vcd_design.processes.push(ProcessDecl {
+            id: ProcessId(0),
+            name: "vcd_p".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::Initial,
+            domain: ExecDomain::Behavioral,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: vec![SignalId(0)],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::Block(vec![
+                Stmt::Delay {
+                    ticks: SimExpr::Const(Logic4::from_u64(32, false, 10)),
+                    body: Box::new(Stmt::Assign {
+                        lhs: LhsTarget::Signal(SignalId(0)),
+                        rhs: SimExpr::Const(Logic4::from_bool(true)),
+                        nonblocking: false,
+                    }),
+                },
+                Stmt::Delay {
+                    ticks: SimExpr::Const(Logic4::from_u64(32, false, 10)),
+                    body: Box::new(Stmt::Assign {
+                        lhs: LhsTarget::Signal(SignalId(0)),
+                        rhs: SimExpr::Const(Logic4::from_bool(false)),
+                        nonblocking: false,
+                    }),
+                },
+            ]),
+        });
+        let mut k_vcd = Kernel::new(
+            vcd_design,
+            PartitionPlan::build(&mk_design()),
+            Box::new(CpuScalarBackend),
+            true,
+        );
+        let vcd_buf = Vec::<u8>::new();
+        let mut vcd_sink = crate::trace::VcdSink::new(vcd_buf);
+        assert_eq!(k_vcd.run_until(10, &mut vcd_sink)?, StopReason::TimeLimit);
+        assert_eq!(k_vcd.run_until(30, &mut vcd_sink)?, StopReason::NoEvents);
+        let vcd_text = String::from_utf8(vcd_sink.into_inner())
+            .map_err(|e| SimError::Runtime(format!("invalid vcd utf8: {e}")))?;
+        let timestamps: Vec<u64> = vcd_text
+            .lines()
+            .filter_map(|line| line.strip_prefix('#')?.parse::<u64>().ok())
+            .collect();
+        assert_eq!(timestamps, vec![0, 10, 20]);
+        Ok(())
+    }
+
+    #[cfg(feature = "fst")]
+    #[test]
+    fn fst_resumes_cleanly_after_mid_slot_stop_at_t0_and_nonzero() -> SimResult<()> {
+        use fst_reader::{FstFilter, FstReader, FstSignalValue};
+        use std::io::Cursor;
+
+        struct StopOnASeqHook {
+            stops: Vec<(u64, u64)>,
+        }
+
+        impl PhaseHook for StopOnASeqHook {
+            fn on_signal_change(&mut self, time: u64, signal: SignalId, value: &Logic4) -> bool {
+                if signal == SignalId(0) {
+                    if let Some(v) = value.to_u64() {
+                        if (time == 0 && v == 1) || (time == 10 && v == 3) {
+                            self.stops.push((time, v));
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+        }
+
+        let mut design = mk_design();
+        design
+            .signals
+            .push(mk_sig(0, "a", 8, false, true, None, Logic4::zero(8, false)));
+        design
+            .signals
+            .push(mk_sig(1, "b", 8, false, true, None, Logic4::zero(8, false)));
+        design.scopes[0].signals = vec![SignalId(0), SignalId(1)];
+        design.processes.push(ProcessDecl {
+            id: ProcessId(0),
+            name: "p".to_string(),
+            scope: ScopeId(0),
+            kind: ProcessKind::Initial,
+            domain: ExecDomain::Behavioral,
+            sensitivity: Vec::new(),
+            reads: Vec::new(),
+            writes: vec![SignalId(0), SignalId(1)],
+            array_reads: Vec::new(),
+            array_writes: Vec::new(),
+            body: Stmt::Block(vec![
+                Stmt::Assign {
+                    lhs: LhsTarget::Signal(SignalId(0)),
+                    rhs: SimExpr::Const(Logic4::from_u64(8, false, 1)),
+                    nonblocking: false,
+                },
+                Stmt::Assign {
+                    lhs: LhsTarget::Signal(SignalId(1)),
+                    rhs: SimExpr::Const(Logic4::from_u64(8, false, 2)),
+                    nonblocking: true,
+                },
+                Stmt::Delay {
+                    ticks: SimExpr::Const(Logic4::from_u64(32, false, 10)),
+                    body: Box::new(Stmt::Block(vec![
+                        Stmt::Assign {
+                            lhs: LhsTarget::Signal(SignalId(0)),
+                            rhs: SimExpr::Const(Logic4::from_u64(8, false, 3)),
+                            nonblocking: false,
+                        },
+                        Stmt::Assign {
+                            lhs: LhsTarget::Signal(SignalId(1)),
+                            rhs: SimExpr::Const(Logic4::from_u64(8, false, 4)),
+                            nonblocking: true,
+                        },
+                    ])),
+                },
+            ]),
+        });
+
+        let mut k = Kernel::new(
+            design.clone(),
+            PartitionPlan::build(&design),
+            Box::new(CpuScalarBackend),
+            true,
+        );
+        k.set_phase_hook(Some(Box::new(StopOnASeqHook { stops: Vec::new() })));
+        let mut sink = crate::trace::FstSink::new(Cursor::new(Vec::<u8>::new()));
+
+        assert_eq!(k.run_until(50, &mut sink)?, StopReason::Stopped);
+        assert_eq!(k.current_time(), 0);
+        assert_eq!(k.run_until(50, &mut sink)?, StopReason::Stopped);
+        assert_eq!(k.current_time(), 10);
+        assert_eq!(k.run_until(50, &mut sink)?, StopReason::NoEvents);
+        assert_eq!(k.current_time(), 10);
+
+        let raw = sink
+            .into_inner()
+            .ok_or_else(|| SimError::Runtime("missing finalized FST cursor".to_string()))?
+            .into_inner();
+        let mut reader = FstReader::open(Cursor::new(raw))
+            .map_err(|e| SimError::Runtime(format!("fst reader open failed: {e}")))?;
+        let header = reader.get_header();
+        assert_eq!(header.start_time, 0);
+        assert_eq!(header.end_time, 10);
+
+        let mut recorded = Vec::new();
+        reader
+            .read_signals(&FstFilter::all(), |time, handle, val| {
+                if let FstSignalValue::String(bytes) = val {
+                    recorded.push((
+                        time,
+                        handle.get_index(),
+                        String::from_utf8_lossy(bytes).into_owned(),
+                    ));
+                }
+                Ok::<(), std::convert::Infallible>(())
+            })
+            .map_err(|e| SimError::Runtime(format!("fst read_signals failed: {e}")))?;
+
+        assert!(recorded.contains(&(0, 0, "00000001".to_string())));
+        assert!(recorded.contains(&(0, 1, "00000010".to_string())));
+        assert!(recorded.contains(&(10, 0, "00000011".to_string())));
+        assert!(recorded.contains(&(10, 1, "00000100".to_string())));
+        Ok(())
+    }
+
+    #[test]
+    fn on_delta_end_not_called_mid_delta_on_stopped_and_fires_once_on_completion() -> SimResult<()>
+    {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        #[derive(Clone, Debug, Default, PartialEq, Eq)]
+        struct DeltaLog {
+            on_delta_end: Vec<(u64, u64)>,
+            on_delta_end_with_state: Vec<(u64, u64)>,
+        }
+
+        struct DeltaHook {
+            stop_on_a_sig: Option<SignalId>,
+            stopped_once: bool,
+            log: Rc<RefCell<DeltaLog>>,
+        }
+
+        impl PhaseHook for DeltaHook {
+            fn on_signal_change(&mut self, _time: u64, signal: SignalId, value: &Logic4) -> bool {
+                if self.stop_on_a_sig == Some(signal)
+                    && value.to_u64() == Some(1)
+                    && !self.stopped_once
+                {
+                    self.stopped_once = true;
+                    return true;
+                }
+                false
+            }
+
+            fn on_delta_end(&mut self, time: u64, delta: u64) {
+                self.log.borrow_mut().on_delta_end.push((time, delta));
+            }
+
+            fn on_delta_end_with_state(
+                &mut self,
+                time: u64,
+                delta: u64,
+                _state: &StateBuffer,
+                _writes: &mut Vec<(SignalId, Logic4)>,
+            ) -> Option<u64> {
+                self.log
+                    .borrow_mut()
+                    .on_delta_end_with_state
+                    .push((time, delta));
+                None
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum StepMode {
+            RunUntil,
+            StepTime,
+            StepDelta,
+        }
+
+        let build_design = |use_stop_stmt: bool| {
+            let mut design = mk_design();
+            design
+                .signals
+                .push(mk_sig(0, "a", 8, false, true, None, Logic4::zero(8, false)));
+            design
+                .signals
+                .push(mk_sig(1, "b", 8, false, true, None, Logic4::zero(8, false)));
+            design
+                .signals
+                .push(mk_sig(2, "c", 8, false, true, None, Logic4::zero(8, false)));
+            design.scopes[0].signals = vec![SignalId(0), SignalId(1), SignalId(2)];
+            let mut p0_stmts = vec![Stmt::Assign {
+                lhs: LhsTarget::Signal(SignalId(0)),
+                rhs: SimExpr::Const(Logic4::from_u64(8, false, 1)),
+                nonblocking: false,
+            }];
+            if use_stop_stmt {
+                p0_stmts.push(Stmt::Stop);
+            }
+            p0_stmts.push(Stmt::Assign {
+                lhs: LhsTarget::Signal(SignalId(0)),
+                rhs: SimExpr::Const(Logic4::from_u64(8, false, 2)),
+                nonblocking: false,
+            });
+            design.processes.push(ProcessDecl {
+                id: ProcessId(0),
+                name: "p0".to_string(),
+                scope: ScopeId(0),
+                kind: ProcessKind::Initial,
+                domain: ExecDomain::Behavioral,
+                sensitivity: Vec::new(),
+                reads: Vec::new(),
+                writes: vec![SignalId(0)],
+                array_reads: Vec::new(),
+                array_writes: Vec::new(),
+                body: Stmt::Block(p0_stmts),
+            });
+            design.processes.push(ProcessDecl {
+                id: ProcessId(1),
+                name: "p1".to_string(),
+                scope: ScopeId(0),
+                kind: ProcessKind::Initial,
+                domain: ExecDomain::Behavioral,
+                sensitivity: Vec::new(),
+                reads: Vec::new(),
+                writes: vec![SignalId(1)],
+                array_reads: Vec::new(),
+                array_writes: Vec::new(),
+                body: Stmt::Assign {
+                    lhs: LhsTarget::Signal(SignalId(1)),
+                    rhs: SimExpr::Const(Logic4::from_u64(8, false, 3)),
+                    nonblocking: true,
+                },
+            });
+            design.processes.push(ProcessDecl {
+                id: ProcessId(2),
+                name: "p2".to_string(),
+                scope: ScopeId(0),
+                kind: ProcessKind::Always,
+                domain: ExecDomain::Behavioral,
+                sensitivity: vec![SensitivityItem {
+                    signal: SignalId(1),
+                    edge: EdgeKind::Any,
+                }],
+                reads: vec![SignalId(1)],
+                writes: vec![SignalId(2)],
+                array_reads: Vec::new(),
+                array_writes: Vec::new(),
+                body: Stmt::EventWait {
+                    events: vec![SensitivityItem {
+                        signal: SignalId(1),
+                        edge: EdgeKind::Any,
+                    }],
+                    body: Box::new(Stmt::Assign {
+                        lhs: LhsTarget::Signal(SignalId(2)),
+                        rhs: SimExpr::Const(Logic4::from_u64(8, false, 4)),
+                        nonblocking: true,
+                    }),
+                },
+            });
+            design
+        };
+
+        let run_case = |use_stop_stmt: bool, mode: StepMode| -> SimResult<DeltaLog> {
+            let design = build_design(use_stop_stmt);
+            let mut k = Kernel::new(
+                design.clone(),
+                PartitionPlan::build(&design),
+                Box::new(CpuScalarBackend),
+                false,
+            );
+            let log = Rc::new(RefCell::new(DeltaLog::default()));
+            k.set_phase_hook(Some(Box::new(DeltaHook {
+                stop_on_a_sig: if use_stop_stmt {
+                    None
+                } else {
+                    Some(SignalId(0))
+                },
+                stopped_once: false,
+                log: Rc::clone(&log),
+            })));
+            let mut sink = crate::trace::NullSink;
+
+            let first_reason = match mode {
+                StepMode::RunUntil => k.run_until(10, &mut sink)?,
+                StepMode::StepTime => k.step_time(&mut sink)?,
+                StepMode::StepDelta => k.step_delta(&mut sink)?,
+            };
+            assert_eq!(first_reason, StopReason::Stopped);
+            assert_eq!(k.delta_count(), 0);
+            assert!(
+                log.borrow().on_delta_end.is_empty(),
+                "on_delta_end must not fire mid-delta on StopReason::Stopped"
+            );
+            assert!(
+                log.borrow().on_delta_end_with_state.is_empty(),
+                "on_delta_end_with_state must not fire mid-delta on StopReason::Stopped"
+            );
+
+            match mode {
+                StepMode::RunUntil => {
+                    assert_eq!(k.run_until(10, &mut sink)?, StopReason::NoEvents);
+                }
+                StepMode::StepTime => {
+                    assert_eq!(k.step_time(&mut sink)?, StopReason::StepComplete);
+                    assert_eq!(k.step_time(&mut sink)?, StopReason::NoEvents);
+                }
+                StepMode::StepDelta => {
+                    assert_eq!(k.step_delta(&mut sink)?, StopReason::StepComplete);
+                    assert_eq!(log.borrow().on_delta_end, vec![(0, 1)]);
+                    assert_eq!(log.borrow().on_delta_end_with_state, vec![(0, 1)]);
+                    assert_eq!(k.step_delta(&mut sink)?, StopReason::StepComplete);
+                    assert_eq!(k.step_delta(&mut sink)?, StopReason::NoEvents);
+                }
+            }
+
+            assert_eq!(
+                k.state().read(0).and_then(|v| v.to_u64()),
+                Some(2),
+                "a should finish as 2"
+            );
+            assert_eq!(
+                k.state().read(1).and_then(|v| v.to_u64()),
+                Some(3),
+                "b should finish as 3"
+            );
+            assert_eq!(
+                k.state().read(2).and_then(|v| v.to_u64()),
+                Some(4),
+                "c should finish as 4"
+            );
+            assert_eq!(k.delta_count(), 2);
+            let out = log.borrow().clone();
+            Ok(out)
+        };
+
+        for use_stop_stmt in [true, false] {
+            let r = run_case(use_stop_stmt, StepMode::RunUntil)?;
+            let t = run_case(use_stop_stmt, StepMode::StepTime)?;
+            let d = run_case(use_stop_stmt, StepMode::StepDelta)?;
+            assert_eq!(r.on_delta_end, vec![(0, 1), (0, 2)]);
+            assert_eq!(r.on_delta_end_with_state, vec![(0, 1), (0, 2)]);
+            assert_eq!(t, r);
+            assert_eq!(d, r);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_scheduler_stop_on_exact_100000th_delta_empty_slot_resume() -> SimResult<()> {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct ExactMaxDeltaStopHook {
+            sig: SignalId,
+            calls: Cell<u32>,
+            postponed_calls: Rc<Cell<u32>>,
+        }
+
+        impl PhaseHook for ExactMaxDeltaStopHook {
+            fn on_delta_end_with_state(
+                &mut self,
+                _time: u64,
+                _delta: u64,
+                _state: &StateBuffer,
+                writes: &mut Vec<(SignalId, Logic4)>,
+            ) -> Option<u64> {
+                let n = self.calls.get() + 1;
+                self.calls.set(n);
+                if n <= MAX_DELTA_CYCLES {
+                    writes.push((self.sig, Logic4::from_bool(n % 2 == 1)));
+                }
+                None
+            }
+
+            fn on_signal_change(&mut self, _time: u64, signal: SignalId, _value: &Logic4) -> bool {
+                signal == self.sig && self.calls.get() == MAX_DELTA_CYCLES
+            }
+
+            fn on_postponed_with_state(&mut self, _time: u64, _state: &StateBuffer) -> bool {
+                self.postponed_calls.set(self.postponed_calls.get() + 1);
+                false
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum ResumeMode {
+            RunUntil,
+            StepTime,
+            StepDelta,
+        }
+
+        for mode in [
+            ResumeMode::RunUntil,
+            ResumeMode::StepTime,
+            ResumeMode::StepDelta,
+        ] {
+            let mut design = mk_design();
+            design.signals.push(mk_sig(
+                0,
+                "top.s",
+                1,
+                false,
+                true,
+                None,
+                Logic4::zero(1, false),
+            ));
+            let mut k = Kernel::new(
+                design.clone(),
+                PartitionPlan::build(&design),
+                Box::new(CpuScalarBackend),
+                false,
+            );
+            let postponed_calls = Rc::new(Cell::new(0));
+            k.set_phase_hook(Some(Box::new(ExactMaxDeltaStopHook {
+                sig: SignalId(0),
+                calls: Cell::new(0),
+                postponed_calls: Rc::clone(&postponed_calls),
+            })));
+            let mut sink = crate::trace::NullSink;
+
+            let first = match mode {
+                ResumeMode::RunUntil => k.run_until(10, &mut sink)?,
+                ResumeMode::StepTime => k.step_time(&mut sink)?,
+                ResumeMode::StepDelta => {
+                    let mut stopped = None;
+                    for _ in 0..MAX_DELTA_CYCLES {
+                        let r = k.step_delta(&mut sink)?;
+                        if r == StopReason::Stopped {
+                            stopped = Some(r);
+                            break;
+                        }
+                        assert_eq!(r, StopReason::StepComplete);
+                    }
+                    stopped.expect("expected StopReason::Stopped on 100000th step_delta")
+                }
+            };
+            assert_eq!(first, StopReason::Stopped);
+            assert_eq!(k.current_time(), 0);
+            assert_eq!(k.delta_count(), u64::from(MAX_DELTA_CYCLES));
+            assert_eq!(postponed_calls.get(), 1);
+
+            let resumed = match mode {
+                ResumeMode::RunUntil => k.run_until(10, &mut sink)?,
+                ResumeMode::StepTime => k.step_time(&mut sink)?,
+                ResumeMode::StepDelta => k.step_delta(&mut sink)?,
+            };
+            assert_eq!(resumed, StopReason::NoEvents);
         }
         Ok(())
     }

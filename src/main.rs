@@ -28,6 +28,7 @@ fn print_help() {
            svrun wave-window [OPTIONS] [FILES...] Query transitions, stalls, FSMs, bursts (`svrun.evidence/1`)\n\
            svrun diff-traces [OPTIONS]         Diff reference vs DUT traces (`svrun.evidence/1`)\n\
            svrun diagnose [ARGS...]            Delegate AI diagnosis to `svrun-ai` companion\n\
+           svrun cosim [ARGS...]               Delegate SystemC lockstep co-simulation\n\
          \n\
          OPTIONS:\n\
            -s, --top <MODULE>          Explicit top module name\n\
@@ -122,6 +123,7 @@ enum ParsedCli {
     WaveWindow(Box<WaveWindowCmd>),
     DiffTraces(Box<DiffTracesCmd>),
     Diagnose(Vec<String>),
+    Cosim(Vec<String>),
 }
 
 fn parse_cli(args: &[String]) -> Result<ParsedCli, String> {
@@ -133,6 +135,7 @@ fn parse_cli(args: &[String]) -> Result<ParsedCli, String> {
         Some("wave-window") => return parse_wave_window(&args[1..]),
         Some("diff-traces") => return parse_diff_traces(&args[1..]),
         Some("diagnose") => return Ok(ParsedCli::Diagnose(args[1..].to_vec())),
+        Some("cosim") => return Ok(ParsedCli::Cosim(args[1..].to_vec())),
         _ => {}
     }
 
@@ -458,6 +461,7 @@ fn main() -> ExitCode {
         ParsedCli::WaveWindow(cmd) => run_evidence_cli(cmd.json_out, || exec_wave_window(*cmd)),
         ParsedCli::DiffTraces(cmd) => run_evidence_cli(cmd.json_out, || exec_diff_traces(*cmd)),
         ParsedCli::Diagnose(sub_args) => exec_diagnose(&sub_args, wants_json),
+        ParsedCli::Cosim(sub_args) => exec_cosim(&sub_args, wants_json),
     }
 }
 
@@ -1547,6 +1551,55 @@ fn exec_diagnose(sub_args: &[String], wants_json: bool) -> ExitCode {
         Err(err) if err.kind() == ErrorKind::NotFound => {
             let sim_err = SimError::InvalidOption(
                 "`svrun diagnose` requires the `svrun-ai` companion binary (checked `SVRUN_AI_BIN`, sibling binary, and `PATH`). Build it with `cargo build -p svrun-ai` or place it on `PATH`.".to_string(),
+            );
+            if wants_json {
+                println!("{}", format_error_json(&sim_err));
+            } else {
+                eprintln!("svrun: {sim_err}");
+            }
+            ExitCode::from(exit_code::USAGE)
+        }
+        Err(err) => {
+            let sim_err = SimError::Io(err);
+            if wants_json {
+                println!("{}", format_error_json(&sim_err));
+            } else {
+                eprintln!("svrun: {sim_err}");
+            }
+            ExitCode::from(sim_err.cli_exit_code())
+        }
+    }
+}
+
+fn find_cosim_bin() -> PathBuf {
+    if let Some(val) = std::env::var_os("SVRUN_COSIM_BIN") {
+        if !val.is_empty() {
+            return PathBuf::from(val);
+        }
+    }
+    let bin_name = if cfg!(windows) {
+        concat!("svrun-", "sc.exe")
+    } else {
+        concat!("svrun-", "sc")
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(bin_name);
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+    }
+    PathBuf::from(bin_name)
+}
+
+fn exec_cosim(sub_args: &[String], wants_json: bool) -> ExitCode {
+    let bin = find_cosim_bin();
+    match Command::new(&bin).args(sub_args).status() {
+        Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            let sim_err = SimError::InvalidOption(
+                "`svrun cosim` requires the SystemC co-simulation companion binary (checked `SVRUN_COSIM_BIN`, sibling binary, and `PATH`).".to_string(),
             );
             if wants_json {
                 println!("{}", format_error_json(&sim_err));

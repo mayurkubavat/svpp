@@ -1340,6 +1340,22 @@ pub struct SignalLayout {
     pub four_state: bool,
 }
 
+impl SignalLayout {
+    /// Returns the contiguous `val_words` / `xz_words` index range occupied by this signal.
+    #[inline]
+    #[must_use]
+    pub const fn word_range(self) -> std::ops::Range<usize> {
+        self.offset..self.offset + self.word_len
+    }
+
+    /// Returns the bitmask of valid bits in the highest `u32` word of this signal.
+    #[inline]
+    #[must_use]
+    pub const fn top_mask(self) -> u32 {
+        top_word_mask(self.width)
+    }
+}
+
 /// Memory layout descriptor for one fixed-size unpacked array inside a [`StateBuffer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArrayLayout {
@@ -1498,6 +1514,64 @@ impl StateBuffer {
     #[must_use]
     pub fn force_mask_words(&self) -> &[u32] {
         &self.force_mask
+    }
+
+    /// Contiguous planar force-value word slice (paired with [`Self::force_mask_words`]).
+    #[inline]
+    #[must_use]
+    pub fn force_val_words(&self) -> &[u32] {
+        &self.force_val
+    }
+
+    /// Contiguous planar force-unknown-mask word slice (paired with [`Self::force_mask_words`]).
+    #[inline]
+    #[must_use]
+    pub fn force_xz_words(&self) -> &[u32] {
+        &self.force_xz
+    }
+
+    /// Returns the effective `(val, xz)` word pair at flat `word_idx`, blending any active `force` mask.
+    ///
+    /// Computes `((val & !fm) | (force_val & fm), (xz & !fm) | (force_xz & fm))`, or `None` if
+    /// `word_idx` is out of bounds.
+    #[inline]
+    #[must_use]
+    pub fn effective_word(&self, word_idx: usize) -> Option<(u32, u32)> {
+        let vw = *self.val_words.get(word_idx)?;
+        let xw = *self.xz_words.get(word_idx)?;
+        let fm = *self.force_mask.get(word_idx)?;
+        let fv = *self.force_val.get(word_idx)?;
+        let fx = *self.force_xz.get(word_idx)?;
+        Some(((vw & !fm) | (fv & fm), (xw & !fm) | (fx & fm)))
+    }
+
+    /// Copies the effective (post-`force`) planar `(val, xz)` words of signal `sig` into
+    /// `out_val` and `out_xz`, returning `Some(word_len)` on success.
+    ///
+    /// Uses a fast slice copy when unforced and blends per-word when `force_mask` is non-zero.
+    /// Returns `None` if `sig` is out of bounds or either output slice is shorter than `word_len`.
+    pub fn read_effective_words(
+        &self,
+        sig: usize,
+        out_val: &mut [u32],
+        out_xz: &mut [u32],
+    ) -> Option<usize> {
+        let lay = *self.layouts.get(sig)?;
+        if out_val.len() < lay.word_len || out_xz.len() < lay.word_len {
+            return None;
+        }
+        let range = lay.word_range();
+        if self.force_mask[range.clone()].iter().all(|&w| w == 0) {
+            out_val[..lay.word_len].copy_from_slice(&self.val_words[range.clone()]);
+            out_xz[..lay.word_len].copy_from_slice(&self.xz_words[range]);
+        } else {
+            for (wi, idx) in range.enumerate() {
+                let fm = self.force_mask[idx];
+                out_val[wi] = (self.val_words[idx] & !fm) | (self.force_val[idx] & fm);
+                out_xz[wi] = (self.xz_words[idx] & !fm) | (self.force_xz[idx] & fm);
+            }
+        }
+        Some(lay.word_len)
     }
 
     /// Returns `true` when signal `sig` currently has any `X` or `Z` bit (effective value).
@@ -2190,5 +2264,176 @@ mod tests {
                 "unexpected VCD compaction for {lit}"
             );
         }
+    }
+
+    #[test]
+    fn effective_word_and_read_effective_words_forced_blending() {
+        let init_40 = Logic4::from_u64(40, false, 0xAB_1234_5678);
+        let init_8 = Logic4::parse_sv_literal("8'b10zx_01xz").unwrap();
+        let mut buf = StateBuffer::from_inits(&[
+            (40, false, true, init_40.clone()),
+            (8, false, true, init_8),
+        ]);
+
+        let lay0 = buf.layout(0).unwrap();
+        assert_eq!(lay0.word_range(), 0..2);
+        assert_eq!(lay0.top_mask(), 0xFF);
+        let lay1 = buf.layout(1).unwrap();
+        assert_eq!(lay1.word_range(), 2..3);
+        assert_eq!(lay1.top_mask(), 0xFF);
+
+        // Unforced fast path matches driven words and Logic4::read.
+        let mut out_val = [0u32; 2];
+        let mut out_xz = [0u32; 2];
+        assert_eq!(
+            buf.read_effective_words(0, &mut out_val, &mut out_xz),
+            Some(2)
+        );
+        assert_eq!(out_val, [0x1234_5678, 0xAB]);
+        assert_eq!(out_xz, [0, 0]);
+        assert_eq!(buf.effective_word(0), Some((0x1234_5678, 0)));
+        assert_eq!(buf.effective_word(1), Some((0xAB, 0)));
+
+        // Signal 1 has X/Z bits: X=(0,1), Z=(1,1).
+        let (v2, x2) = buf.effective_word(2).unwrap();
+        assert_eq!((v2, x2), (buf.val_words()[2], buf.xz_words()[2]));
+        assert_ne!(x2, 0);
+
+        // Force signal 0 with mixed known/X/Z 40-bit value; driven write updates underlying plane only.
+        let forced_40 = Logic4::from_planes(
+            40,
+            false,
+            vec![0xDEAD_BEEF, 0x0000_005A],
+            vec![0x000F_0000, 0x0000_000F],
+        );
+        assert_eq!(buf.force(0, &forced_40), Some(true));
+        assert_eq!(buf.force_mask_words()[0], u32::MAX);
+        assert_eq!(buf.force_mask_words()[1], 0xFF);
+        assert_eq!(buf.force_val_words()[0], 0xDEAD_BEEF);
+        assert_eq!(buf.force_xz_words()[1], 0x0F);
+
+        let new_drv = Logic4::from_u64(40, false, 0xCD_8765_4321);
+        assert_eq!(buf.write(0, &new_drv), Some(false));
+
+        assert_eq!(
+            buf.read_effective_words(0, &mut out_val, &mut out_xz),
+            Some(2)
+        );
+        let expected_read = buf.read(0).unwrap();
+        assert_eq!(out_val, expected_read.val_words());
+        assert_eq!(out_xz, expected_read.xz_words());
+        assert_eq!(buf.effective_word(0), Some((out_val[0], out_xz[0])));
+        assert_eq!(buf.effective_word(1), Some((out_val[1], out_xz[1])));
+
+        // Release restores the latest driven value.
+        assert_eq!(buf.release(0), Some(true));
+        assert_eq!(
+            buf.read_effective_words(0, &mut out_val, &mut out_xz),
+            Some(2)
+        );
+        assert_eq!(out_val, [0x8765_4321, 0xCD]);
+        assert_eq!(out_xz, [0, 0]);
+
+        // Bounds checks: OOB word_idx, OOB signal, and undersized output slices return None.
+        assert_eq!(buf.effective_word(99), None);
+        assert_eq!(
+            buf.read_effective_words(99, &mut out_val, &mut out_xz),
+            None
+        );
+        let mut short = [0u32; 1];
+        assert_eq!(buf.read_effective_words(0, &mut short, &mut out_xz), None);
+        assert_eq!(buf.read_effective_words(0, &mut out_val, &mut short), None);
+    }
+
+    #[test]
+    fn effective_word_and_read_effective_words_partial_bit_force_mask() {
+        let mut buf = StateBuffer::from_inits(&[
+            (8, false, true, Logic4::from_u64(8, false, 0x5A)),
+            (40, false, true, Logic4::from_u64(40, false, 0xAB_1234_5678)),
+        ]);
+
+        let lay0 = buf.layout(0).unwrap();
+        assert_eq!(lay0.word_range(), 0..1);
+        let lay1 = buf.layout(1).unwrap();
+        assert_eq!(lay1.word_range(), 1..3);
+
+        // Signal 0: partial nibble force on [3:0] with stray unmasked bits in force_val/force_xz.
+        buf.force_mask[0] = 0x0F;
+        buf.force_val[0] = 0xF5;
+        buf.force_xz[0] = 0xF3;
+
+        assert_eq!(buf.effective_word(0), Some((0x55, 0x03)));
+        let mut v1 = [0u32; 1];
+        let mut x1 = [0u32; 1];
+        assert_eq!(buf.read_effective_words(0, &mut v1, &mut x1), Some(1));
+        assert_eq!(v1, [0x55]);
+        assert_eq!(x1, [0x03]);
+        let r0 = buf.read(0).unwrap();
+        assert_eq!(r0.val_words(), &[0x55]);
+        assert_eq!(r0.xz_words(), &[0x03]);
+
+        let blended = buf
+            .blend_forced(0, &Logic4::from_u64(8, false, 0xA0))
+            .unwrap();
+        assert_eq!(blended.val_words(), &[0xA5]);
+        assert_eq!(blended.xz_words(), &[0x03]);
+        assert!(buf.is_forced(0));
+        assert!(buf.has_unknown(0));
+
+        // Writing only forced bits [3:0] updates driven plane without changing effective value.
+        assert_eq!(buf.write(0, &Logic4::from_u64(8, false, 0x5F)), Some(false));
+        assert_eq!(buf.read_driven(0).unwrap().val_words(), &[0x5F]);
+        assert_eq!(buf.effective_word(0), Some((0x55, 0x03)));
+
+        // Writing unforced bits [7:4] changes effective value while preserving forced [3:0].
+        assert_eq!(buf.write(0, &Logic4::from_u64(8, false, 0xC0)), Some(true));
+        assert_eq!(buf.effective_word(0), Some((0xC5, 0x03)));
+        assert_eq!(buf.read_effective_words(0, &mut v1, &mut x1), Some(1));
+        assert_eq!(v1, [0xC5]);
+        assert_eq!(x1, [0x03]);
+
+        // Signal 1 (40-bit, words 1..3): partial mask in word 0 + stray bits in unforced word 1.
+        buf.force_mask[1] = 0x0000_00F0;
+        buf.force_val[1] = 0xDEAD_BEEF;
+        buf.force_xz[1] = 0xFFFF_FF30;
+        buf.force_mask[2] = 0;
+        buf.force_val[2] = 0xFFFF;
+        buf.force_xz[2] = 0xFFFF;
+
+        let mut v2 = [0u32; 2];
+        let mut x2 = [0u32; 2];
+        assert_eq!(buf.read_effective_words(1, &mut v2, &mut x2), Some(2));
+        assert_eq!(v2, [0x1234_56E8, 0xAB]);
+        assert_eq!(x2, [0x30, 0]);
+        assert_eq!(buf.effective_word(1), Some((v2[0], x2[0])));
+        assert_eq!(buf.effective_word(2), Some((v2[1], x2[1])));
+        let r1 = buf.read(1).unwrap();
+        assert_eq!(r1.val_words(), &v2);
+        assert_eq!(r1.xz_words(), &x2);
+
+        // Signal 1: unforced word 0 (with stray bits), partial low nibble in top word.
+        buf.force_mask[1] = 0;
+        buf.force_mask[2] = 0x0F;
+        buf.force_val[2] = 0xF5;
+        buf.force_xz[2] = 0xF3;
+
+        assert_eq!(buf.read_effective_words(1, &mut v2, &mut x2), Some(2));
+        assert_eq!(v2, [0x1234_5678, 0xA5]);
+        assert_eq!(x2, [0, 0x03]);
+        assert_eq!(buf.effective_word(1), Some((v2[0], x2[0])));
+        assert_eq!(buf.effective_word(2), Some((v2[1], x2[1])));
+        let r1b = buf.read(1).unwrap();
+        assert_eq!(r1b.val_words(), &v2);
+        assert_eq!(r1b.xz_words(), &x2);
+
+        // Releasing restores full driven planes and clears force flags.
+        assert_eq!(buf.release(0), Some(true));
+        assert_eq!(buf.release(1), Some(true));
+        assert!(!buf.is_forced(0));
+        assert!(!buf.is_forced(1));
+        assert_eq!(buf.read(0).unwrap().val_words(), &[0xC0]);
+        assert_eq!(buf.read(0).unwrap().xz_words(), &[0]);
+        assert_eq!(buf.read(1).unwrap().val_words(), &[0x1234_5678, 0xAB]);
+        assert_eq!(buf.read(1).unwrap().xz_words(), &[0, 0]);
     }
 }

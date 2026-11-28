@@ -1111,19 +1111,25 @@ impl WaveDb {
         let mut prev_bit = self
             .signal_meta(clk_id)
             .map_or(WaveBit4::Zero, |m| m.init.bit(0));
-        for s in samples {
-            let cur_bit = s.value.bit(0);
-            if s.time >= t_start
-                && s.time <= t_end
-                && prev_bit != WaveBit4::One
-                && cur_bit == WaveBit4::One
-            {
-                posedge_push_unique(&mut posedges, s.time);
-            }
-            if s.time > t_end {
+        let mut i = 0usize;
+        while i < samples.len() {
+            let t = samples[i].time;
+            if t > t_end {
                 break;
             }
-            prev_bit = cur_bit;
+            // Evaluate the settled (last-delta) clock value at timestamp `t` so
+            // intra-timestep 0-delay glitches (`0 -> 1 -> 0`) do not create false
+            // sampling edges, matching Postponed lockstep sampling.
+            let mut j = i + 1;
+            while j < samples.len() && samples[j].time == t {
+                j += 1;
+            }
+            let settled_bit = samples[j - 1].value.bit(0);
+            if t >= t_start && prev_bit != WaveBit4::One && settled_bit == WaveBit4::One {
+                posedge_push_unique(&mut posedges, t);
+            }
+            prev_bit = settled_bit;
+            i = j;
         }
         Some(posedges)
     }
