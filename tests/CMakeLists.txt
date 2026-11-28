@@ -62,6 +62,18 @@ target_compile_definitions(svl_c6_studio_test PRIVATE
 svl_apply_test_cxx(svl_c6_studio_test)
 gtest_discover_tests(svl_c6_studio_test)
 
+add_executable(svl_cli_test cli/svl_cli_test.cpp)
+target_link_libraries(svl_cli_test PRIVATE svl::vpi GTest::gtest_main)
+target_compile_definitions(svl_cli_test PRIVATE
+  SVL_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+  SVL_CLI_BIN_PATH="$<TARGET_FILE:svl>"
+  SVL_DPI_SAMPLE_LIB_PATH="$<TARGET_FILE:svl_dpi_sample_lib>"
+  SVL_VPI_SAMPLE_PLUGIN_PATH="$<TARGET_FILE:svl_vpi_sample_plugin>"
+)
+add_dependencies(svl_cli_test svl svl_dpi_sample_lib svl_vpi_sample_plugin)
+svl_apply_test_cxx(svl_cli_test)
+gtest_discover_tests(svl_cli_test)
+
 # Optional zero-FFI Accellera SystemC 3.0 + TLM-2.0 in-process co-sim test (when installed on host)
 if(NOT SVL_ENABLE_ASAN_UBSAN AND NOT SVL_ENABLE_TSAN)
   set(_sc_candidates

@@ -4,6 +4,7 @@
 
 #include <fmt/format.h>
 
+#include <optional>
 #include <string>
 
 #ifdef SVL_HAS_WEBKITGTK
@@ -12,6 +13,10 @@
 #endif
 
 namespace svl::studio {
+
+std::optional<std::string> PickNativeDesktopFile() {
+  return std::nullopt;
+}
 
 int RunNativeDesktopWindow(const std::string& url, const std::string& title) {
 #ifdef SVL_HAS_WEBKITGTK

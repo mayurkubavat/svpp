@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -33,8 +34,16 @@ namespace svl::studio {
 /// Thread-safe backend controller serving both the GUI webview and HTTP driver.
 class StudioController {
  public:
+  using NativeFilePicker = std::function<std::optional<std::string>()>;
+
   explicit StudioController(std::optional<std::filesystem::path> mailbox_dir = std::nullopt,
                             uint16_t driver_port = 7474);
+
+  /// Installs an optional platform native file picker (`NSOpenPanel` / GTK) for `pick_native_file`.
+  void SetNativeFilePicker(NativeFilePicker picker);
+
+  /// Configures the loopback Ollama endpoint (defaults to `127.0.0.1:11434`).
+  void SetOllamaEndpoint(ai::OllamaEndpoint endpoint);
 
   /// Loads one of the built-in real-SV demos (`"x-origin"`, `"counter"`, `"tristate"`).
   [[nodiscard]] Status LoadDemo(std::string_view demo_key);
@@ -86,9 +95,17 @@ class StudioController {
   sim::RunResult last_run_;
   uint64_t max_time_ = 100;
 
+  struct SourceFocus {
+    std::string file;
+    uint32_t line = 0;
+  };
+
   HeadlessUiBridge ui_;
   std::vector<ConsoleLine> console_;
   std::optional<std::string> last_evidence_json_;
+  std::optional<SourceFocus> focused_source_;
+  ai::OllamaEndpoint ollama_endpoint_;
+  NativeFilePicker native_file_picker_;
   uint64_t mcp_commands_processed_ = 0;
   std::optional<std::string> mcp_last_command_;
 };

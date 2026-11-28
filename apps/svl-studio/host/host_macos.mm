@@ -3,11 +3,38 @@
 // =============================================================================
 
 #import <Cocoa/Cocoa.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <WebKit/WebKit.h>
 
+#include <optional>
 #include <string>
 
 namespace svl::studio {
+
+std::optional<std::string> PickNativeDesktopFile() {
+  __block std::optional<std::string> chosen;
+  void (^runPanel)(void) = ^{
+    @autoreleasepool {
+      NSOpenPanel* panel = [NSOpenPanel openPanel];
+      [panel setCanChooseFiles:YES];
+      [panel setCanChooseDirectories:NO];
+      [panel setAllowsMultipleSelection:NO];
+      [panel setTitle:@"Open SystemVerilog or VCD File"];
+      if ([panel runModal] == NSModalResponseOK) {
+        NSURL* url = [[panel URLs] firstObject];
+        if (url != nil && [url path] != nil) {
+          chosen = std::string([[url path] UTF8String]);
+        }
+      }
+    }
+  };
+  if ([NSThread isMainThread]) {
+    runPanel();
+  } else {
+    dispatch_sync(dispatch_get_main_queue(), runPanel);
+  }
+  return chosen;
+}
 
 int RunNativeDesktopWindow(const std::string& url, const std::string& title) {
   @autoreleasepool {

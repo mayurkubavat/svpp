@@ -134,6 +134,16 @@ StudioController::StudioController(std::optional<std::filesystem::path> mailbox_
   (void)LoadDemo("x-origin");
 }
 
+void StudioController::SetNativeFilePicker(NativeFilePicker picker) {
+  const std::scoped_lock lk(mu_);
+  native_file_picker_ = std::move(picker);
+}
+
+void StudioController::SetOllamaEndpoint(ai::OllamaEndpoint endpoint) {
+  const std::scoped_lock lk(mu_);
+  ollama_endpoint_ = std::move(endpoint);
+}
+
 Status StudioController::LoadDemo(std::string_view demo_key) {
   const std::scoped_lock lk(mu_);
   if (demo_key == "counter") {
@@ -275,11 +285,21 @@ std::string StudioController::BuildWorkspaceSummaryJsonUnlocked() const {
   yyjson_mut_obj_add_val(doc, root, "sim_control", sc);
 
   yyjson_mut_obj_add_val(doc, root, "mcp_decision_ids", yyjson_mut_arr(doc));
-  yyjson_mut_obj_add_str(doc, root, "ollama_url", "http://127.0.0.1:11434");
+  yyjson_mut_obj_add_str(
+      doc, root, "ollama_url",
+      fmt::format("http://{}:{}", ollama_endpoint_.host, ollama_endpoint_.port).c_str());
   yyjson_mut_obj_add_bool(doc, root, "ai_busy", false);
   yyjson_mut_obj_add_strncpy(doc, root, "sim_stdout", last_run_.stdout_text.data(),
                              last_run_.stdout_text.size());
-  yyjson_mut_obj_add_null(doc, root, "focused_source");
+  if (focused_source_.has_value()) {
+    yyjson_mut_val* fs = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_strncpy(doc, fs, "file", focused_source_->file.data(),
+                               focused_source_->file.size());
+    yyjson_mut_obj_add_uint(doc, fs, "line", focused_source_->line);
+    yyjson_mut_obj_add_val(doc, root, "focused_source", fs);
+  } else {
+    yyjson_mut_obj_add_null(doc, root, "focused_source");
+  }
 
   yyjson_mut_val* sfiles = yyjson_mut_arr(doc);
   for (const auto& [fp, _] : source_texts_) {
@@ -519,6 +539,19 @@ Result<std::string> StudioController::DispatchRpc(std::string_view method,
           OptStr(args, "signal").value_or(""), OptU64(args, "time").value_or(last_run_.end_time),
           static_cast<uint32_t>(OptU64(args, "maxDepth").value_or(6)));
       query::SyncUiFromEvidence(ui_, pkt);
+      for (const auto& node : pkt.cone) {
+        if (!node.source_loc.empty()) {
+          const size_t colon = node.source_loc.rfind(':');
+          if (colon != std::string::npos) {
+            focused_source_ = SourceFocus{
+                .file = node.source_loc.substr(0, colon),
+                .line = static_cast<uint32_t>(
+                    std::strtoul(node.source_loc.c_str() + colon + 1, nullptr, 10)),
+            };
+            break;
+          }
+        }
+      }
       std::string j = pkt.ToJson();
       last_evidence_json_ = j;
       return j;
@@ -528,6 +561,16 @@ Result<std::string> StudioController::DispatchRpc(std::string_view method,
       const auto pkt = wavedb_.FindXOrigin(OptStr(args, "signal").value_or(""),
                                            OptU64(args, "time").value_or(last_run_.end_time));
       query::SyncUiFromEvidence(ui_, pkt);
+      if (pkt.x_origin_loc.has_value() && !pkt.x_origin_loc->empty()) {
+        const size_t colon = pkt.x_origin_loc->rfind(':');
+        if (colon != std::string::npos) {
+          focused_source_ = SourceFocus{
+              .file = pkt.x_origin_loc->substr(0, colon),
+              .line = static_cast<uint32_t>(
+                  std::strtoul(pkt.x_origin_loc->c_str() + colon + 1, nullptr, 10)),
+          };
+        }
+      }
       std::string j = pkt.ToJson();
       last_evidence_json_ = j;
       return j;
@@ -539,6 +582,211 @@ Result<std::string> StudioController::DispatchRpc(std::string_view method,
       std::string j = pkt.ToJson();
       last_evidence_json_ = j;
       return j;
+    }
+    if (method == "run_diff_traces") {
+      const auto ref_path_str = OptStr(args, "refPath");
+      if (!ref_path_str.has_value() || ref_path_str->empty()) {
+        return std::unexpected(Error::Make(ErrorCode::kInvalidOption, "missing 'refPath'"));
+      }
+      const auto dut_path_str = OptStr(args, "dutPath");
+      const auto diff_max_time = OptU64(args, "maxTime");
+
+      auto load_trace = [&](const std::filesystem::path& p) -> Result<wavedb::WaveDb> {
+        if (p.extension() == ".vcd") {
+          return wavedb::WaveDb::LoadVcd(p);
+        }
+        SVL_ASSIGN_OR_RETURN(ir::SimDesign compiled, frontend::CompileFiles({p}));
+        sim::RunOptions ropts;
+        ropts.max_time = diff_max_time.value_or(max_time_);
+        wavedb::WaveDb db;
+        wavedb::WaveDbRecorder rec(db, compiled);
+        sim::Kernel k(compiled, ropts);
+        rec.CaptureInitial(k.State());
+        k.SetPhaseHook(&rec);
+        SVL_RETURN_IF_ERROR(k.Run().transform([](const auto&) {}));
+        return db;
+      };
+
+      SVL_ASSIGN_OR_RETURN(wavedb::WaveDb ref_db, load_trace(*ref_path_str));
+      std::optional<wavedb::WaveDb> custom_dut;
+      if (dut_path_str.has_value() && !dut_path_str->empty()) {
+        SVL_ASSIGN_OR_RETURN(custom_dut, load_trace(*dut_path_str));
+      }
+
+      const std::scoped_lock lk(mu_);
+      const wavedb::WaveDb& dut_db = custom_dut.has_value() ? *custom_dut : wavedb_;
+      const auto pkt = wavedb::WaveDb::DiffTraces(ref_db, dut_db, "*");
+      query::SyncUiFromEvidence(ui_, pkt);
+
+      // Build `svl.evidence/1` payload matching Studio `DiffTracesPayload`.
+      yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+      yyjson_mut_val* r = yyjson_mut_obj(d);
+      yyjson_mut_doc_set_root(d, r);
+      yyjson_mut_obj_add_str(d, r, "schema", "svl.evidence/1");
+      yyjson_mut_obj_add_str(d, r, "kind", "diff_traces");
+      const bool equiv = !pkt.first_divergence_time.has_value() && pkt.diffs.empty();
+      yyjson_mut_obj_add_str(d, r, "status", equiv ? "ok" : "diverged");
+      yyjson_mut_obj_add_uint(d, r, "token_estimate", 256u);
+      yyjson_mut_obj_add_uint(d, r, "max_tokens", 1800u);
+      yyjson_mut_obj_add_bool(d, r, "truncated", pkt.truncated);
+
+      yyjson_mut_val* payload = yyjson_mut_obj(d);
+      yyjson_mut_obj_add_bool(d, payload, "equivalent", equiv);
+      if (pkt.first_divergence_time.has_value()) {
+        yyjson_mut_obj_add_uint(d, payload, "t_div", *pkt.first_divergence_time);
+      } else {
+        yyjson_mut_obj_add_null(d, payload, "t_div");
+      }
+      yyjson_mut_obj_add_uint(d, payload, "compared_ports",
+                              std::max(ref_db.Signals().size(), dut_db.Signals().size()));
+      yyjson_mut_val* divs = yyjson_mut_arr(d);
+      yyjson_mut_val* xgs = yyjson_mut_arr(d);
+      for (const auto& de : pkt.diffs) {
+        yyjson_mut_val* o = yyjson_mut_obj(d);
+        yyjson_mut_obj_add_uint(d, o, "time", de.time);
+        yyjson_mut_obj_add_strncpy(d, o, "ref_signal", de.path.data(), de.path.size());
+        yyjson_mut_obj_add_strncpy(d, o, "dut_signal", de.path.data(), de.path.size());
+        yyjson_mut_obj_add_strncpy(d, o, "ref_value", de.lhs_value.data(), de.lhs_value.size());
+        yyjson_mut_obj_add_strncpy(d, o, "dut_value", de.rhs_value.data(), de.rhs_value.size());
+        yyjson_mut_obj_add_strncpy(d, o, "kind", de.classification.data(),
+                                   de.classification.size());
+        yyjson_mut_arr_append(divs, o);
+        if (de.classification == "x_mismatch") {
+          yyjson_mut_val* xo = yyjson_mut_obj(d);
+          yyjson_mut_obj_add_uint(d, xo, "time", de.time);
+          yyjson_mut_obj_add_strncpy(d, xo, "ref_signal", de.path.data(), de.path.size());
+          yyjson_mut_obj_add_strncpy(d, xo, "dut_signal", de.path.data(), de.path.size());
+          yyjson_mut_obj_add_strncpy(d, xo, "dut_value", de.rhs_value.data(), de.rhs_value.size());
+          yyjson_mut_arr_append(xgs, xo);
+        }
+      }
+      yyjson_mut_obj_add_val(d, payload, "divergences", divs);
+      yyjson_mut_obj_add_val(d, payload, "x_guard_violations", xgs);
+      yyjson_mut_obj_add_val(d, payload, "local_causal_cone", yyjson_mut_arr(d));
+      yyjson_mut_obj_add_val(d, r, "payload", payload);
+
+      std::string out = WriteMut(d);
+      last_evidence_json_ = out;
+      console_.push_back(ConsoleLine{
+          .source = "diff",
+          .headline = fmt::format("diff_traces vs {}: {}", *ref_path_str, pkt.summary),
+          .detail = "",
+      });
+      PublishMailboxStateUnlocked();
+      return out;
+    }
+    if (method == "pick_native_file") {
+      NativeFilePicker picker;
+      {
+        const std::scoped_lock lk(mu_);
+        picker = native_file_picker_;
+      }
+      if (!picker) {
+        return std::string("null");
+      }
+      const auto chosen = picker();
+      if (!chosen.has_value()) {
+        return std::string("null");
+      }
+      yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+      yyjson_mut_doc_set_root(d, yyjson_mut_strncpy(d, chosen->data(), chosen->size()));
+      return WriteMut(d);
+    }
+    if (method == "ask_ollama" || method == "diagnose_ollama") {
+      wavedb::EvidencePacket pkt;
+      std::string question;
+      std::string headline;
+      ai::OllamaEndpoint ep;
+      {
+        const std::scoped_lock lk(mu_);
+        ep = ollama_endpoint_;
+        if (method == "ask_ollama") {
+          question = OptStr(args, "question").value_or("Explain the active waveform state.");
+          const query::TraceIndex idx(wavedb_);
+          if (const auto xhit = idx.FindFirstX("*"); xhit.has_value()) {
+            pkt = wavedb_.FindXOrigin(xhit->path, last_run_.end_time);
+            headline = fmt::format("Ollama Answer ({})", xhit->path);
+          } else {
+            pkt = wavedb_.InspectState(last_run_.end_time, "*");
+            headline = "Ollama Answer (inspect_state)";
+          }
+        } else {
+          const uint64_t t = OptU64(args, "time").value_or(last_run_.end_time);
+          std::string sig = OptStr(args, "signal").value_or("");
+          if (sig.empty()) {
+            const query::TraceIndex idx(wavedb_);
+            if (const auto xhit = idx.FindFirstX("*"); xhit.has_value()) {
+              sig = xhit->path;
+            }
+          }
+          pkt = sig.empty() ? wavedb_.InspectState(t, "*") : wavedb_.FindXOrigin(sig, t);
+          headline = sig.empty() ? "Diagnosis (workspace)" : fmt::format("Diagnosis ({})", sig);
+          question = "Identify the root cause and cite exact file:line locations.";
+        }
+        query::SyncUiFromEvidence(ui_, pkt);
+        if (pkt.x_origin_loc.has_value() && !pkt.x_origin_loc->empty()) {
+          const size_t colon = pkt.x_origin_loc->rfind(':');
+          if (colon != std::string::npos) {
+            focused_source_ = SourceFocus{
+                .file = pkt.x_origin_loc->substr(0, colon),
+                .line = static_cast<uint32_t>(
+                    std::strtoul(pkt.x_origin_loc->c_str() + colon + 1, nullptr, 10)),
+            };
+          }
+        }
+        last_evidence_json_ = pkt.ToJson();
+      }
+
+      std::vector<std::string> citations;
+      if (pkt.x_origin_loc.has_value() && !pkt.x_origin_loc->empty()) {
+        citations.push_back(*pkt.x_origin_loc);
+      }
+      for (const auto& node : pkt.cone) {
+        if (!node.source_loc.empty() &&
+            std::ranges::find(citations, node.source_loc) == citations.end()) {
+          citations.push_back(node.source_loc);
+        }
+      }
+
+      ai::AiCompanion companion(ep);
+      auto diag = companion.DiagnoseFromEvidence(pkt, question);
+      std::string model_name;
+      std::string detail;
+      if (diag.has_value()) {
+        model_name = diag->selection.resolved;
+        detail = diag->analysis;
+      } else {
+        model_name = "offline (evidence-only)";
+        detail = fmt::format("Local Ollama unavailable ({}). Grounded evidence summary: {}",
+                             diag.error().message, pkt.summary);
+      }
+
+      const std::scoped_lock lk(mu_);
+      console_.push_back(ConsoleLine{
+          .source = "ollama",
+          .headline = headline,
+          .detail = detail,
+      });
+      PublishMailboxStateUnlocked();
+
+      yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+      yyjson_mut_val* r = yyjson_mut_obj(d);
+      yyjson_mut_doc_set_root(d, r);
+      yyjson_mut_obj_add_strncpy(d, r, "model", model_name.data(), model_name.size());
+      yyjson_mut_obj_add_strncpy(d, r, "headline", headline.data(), headline.size());
+      yyjson_mut_obj_add_strncpy(d, r, "detail", detail.data(), detail.size());
+      yyjson_mut_val* cits = yyjson_mut_arr(d);
+      for (const std::string& c : citations) {
+        yyjson_mut_arr_add_strncpy(d, cits, c.data(), c.size());
+      }
+      yyjson_mut_obj_add_val(d, r, "citations", cits);
+      const std::string ws_json = BuildWorkspaceSummaryJsonUnlocked();
+      if (yyjson_doc* wdoc = yyjson_read(ws_json.data(), ws_json.size(), 0); wdoc != nullptr) {
+        yyjson_mut_obj_add_val(d, r, "workspace",
+                               yyjson_val_mut_copy(d, yyjson_doc_get_root(wdoc)));
+        yyjson_doc_free(wdoc);
+      }
+      return WriteMut(d);
     }
     if (method == "run_what_if") {
       const std::scoped_lock lk(mu_);

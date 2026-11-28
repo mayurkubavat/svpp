@@ -13,6 +13,7 @@
 
 #include <array>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <string_view>
 
@@ -103,6 +104,56 @@ TEST(SvlStudioHostTest, DemosWaveformWhatIfAndLoopbackDriverServer) {
   const std::string r_html = HttpRequest(server.Port(), "GET", "/");
   EXPECT_NE(r_html.find("200 OK"), std::string::npos);
   EXPECT_NE(r_html.find("<!doctype html>"), std::string::npos);
+
+  // 6. `pick_native_file` RPC: returns null when headless, returns chosen path when hooked.
+  const std::string r_pick_null =
+      HttpRequest(server.Port(), "POST", "/api/rpc", R"({"method":"pick_native_file","args":{}})");
+  EXPECT_NE(r_pick_null.find("200 OK"), std::string::npos);
+  EXPECT_NE(r_pick_null.find("\r\n\r\nnull"), std::string::npos);
+  ctrl.SetNativeFilePicker([]() -> std::optional<std::string> { return "/tmp/picked_demo.sv"; });
+  const std::string r_pick_ok =
+      HttpRequest(server.Port(), "POST", "/api/rpc", R"({"method":"pick_native_file","args":{}})");
+  EXPECT_NE(r_pick_ok.find("/tmp/picked_demo.sv"), std::string::npos);
+
+  // 7. `run_diff_traces` RPC against a real SV reference file.
+  const auto ref_sv = tmp_mb / "ref_tristate.sv";
+  std::filesystem::create_directories(tmp_mb);
+  {
+    std::ofstream out(ref_sv);
+    out << "module tristate_top;\n"
+           "  logic oe_a, oe_b; logic [7:0] drv_a, drv_b; tri [7:0] bus;\n"
+           "  assign bus = oe_a ? drv_a : 8'hzz;\n"
+           "  assign bus = oe_b ? drv_b : 8'hzz;\n"
+           "  initial begin oe_a = 0; oe_b = 0; drv_a = 8'h55; drv_b = 8'h5a; #10; oe_a = 1; #10; "
+           "$finish; end\n"
+           "endmodule\n";
+  }
+  const std::string r_diff =
+      HttpRequest(server.Port(), "POST", "/api/rpc",
+                  std::string(R"({"method":"run_diff_traces","args":{"refPath":")") +
+                      ref_sv.string() + R"("}})");
+  EXPECT_NE(r_diff.find("200 OK"), std::string::npos);
+  EXPECT_NE(r_diff.find("\"kind\":\"diff_traces\""), std::string::npos);
+  EXPECT_NE(r_diff.find("\"equivalent\":false"), std::string::npos);
+
+  // 8. `ask_ollama` & `diagnose_ollama` RPCs (pointed at an unused loopback port -> clean offline
+  // evidence-grounded response with citations and workspace snapshot).
+  ctrl.SetOllamaEndpoint(
+      svl::ai::OllamaEndpoint{.host = "127.0.0.1", .port = 1, .timeout_ms = 200});
+  (void)ctrl.LoadDemo("x-origin");
+  const std::string r_ask =
+      HttpRequest(server.Port(), "POST", "/api/rpc",
+                  R"({"method":"ask_ollama","args":{"question":"Why is data_out X?"}})");
+  EXPECT_NE(r_ask.find("200 OK"), std::string::npos);
+  EXPECT_NE(r_ask.find("x_origin_pipe"), std::string::npos);
+  EXPECT_NE(r_ask.find("\"workspace\""), std::string::npos);
+
+  const std::string r_diag = HttpRequest(
+      server.Port(), "POST", "/api/rpc",
+      R"({"method":"diagnose_ollama","args":{"signal":"x_origin_pipe.data_out","time":50}})");
+  EXPECT_NE(r_diag.find("200 OK"), std::string::npos);
+  EXPECT_NE(r_diag.find("Diagnosis (x_origin_pipe.data_out)"), std::string::npos);
+  EXPECT_NE(r_diag.find("\"citations\""), std::string::npos);
 
   server.Stop();
   std::filesystem::remove_all(tmp_mb);

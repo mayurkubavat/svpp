@@ -19,7 +19,8 @@
 
 namespace svl::studio {
 int RunNativeDesktopWindow(const std::string& url, const std::string& title);
-}
+std::optional<std::string> PickNativeDesktopFile();
+}  // namespace svl::studio
 
 namespace {
 
@@ -76,6 +77,9 @@ int main(int argc, char** argv) {
   }
 
   svl::studio::StudioController controller(mailbox_dir, driver_port);
+  if (!web_only) {
+    controller.SetNativeFilePicker(svl::studio::PickNativeDesktopFile);
+  }
   if (open_file.has_value()) {
     if (auto st = controller.LoadFile(*open_file); !st.has_value()) {
       fmt::print(stderr, "warning: {}\n", st.error().Format());
