@@ -40,6 +40,7 @@ include(Dependencies)
 # Acyclic library DAG (enforced by target_link_libraries + scripts/gate.sh):
 #   svl_base -> svl_lang -> svl_ir -> svl_frontend -> svl_sim -> svl_wavedb -> svl_query
 add_subdirectory(libs/svl_base)
+add_subdirectory(libs/svl_lang)
 
 if(SVL_BUILD_TESTS)
   enable_testing()

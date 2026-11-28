@@ -1,0 +1,709 @@
+// =============================================================================
+// svl/lang/ast.hpp — Self-Documenting IEEE 1800-2023 SystemVerilog AST
+// =============================================================================
+//
+// HOW THIS MODULE WORKS
+// ---------------------
+// Clean, readable AST nodes representing IEEE 1800-2023 synthesis + simulation-only
+// HVL designs (modules, interfaces, modports, clocking blocks, packages, classes,
+// functions/tasks, packed structs, enums, unpacked/dynamic/queue/assoc arrays,
+// gate primitives, DPI-C imports/exports).
+//
+// Ownership model:
+//   Expressions (`Expr`) and statements (`Stmt`) are heap-linked via
+//   `std::unique_ptr` inside `CompilationUnit` so every node is value-semantic,
+//   ASan/UBSan-verified, and trivial to traverse with `std::visit` — zero raw
+//   owning pointers and zero RTTI (`-fno-rtti`).
+// =============================================================================
+
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <variant>
+#include <vector>
+
+#include "svl/base/error.hpp"
+#include "svl/lang/preprocessor.hpp"
+
+namespace svl::lang {
+
+struct Expr;
+struct Stmt;
+struct DataType;
+struct ModuleItem;
+
+using ExprPtr = std::unique_ptr<Expr>;
+using StmtPtr = std::unique_ptr<Stmt>;
+
+// =============================================================================
+// 1. Data Types & Dimensions (IEEE 1800-2023 §6, §7)
+// =============================================================================
+
+enum class NetKind : uint8_t {
+  kNone = 0,  ///< Variable (`logic`, `reg`, `bit`, `int`, ...).
+  kWire,
+  kTri,
+  kTri0,
+  kTri1,
+  kWand,
+  kWor,
+  kSupply0,
+  kSupply1,
+};
+
+enum class PortDir : uint8_t {
+  kNone = 0,
+  kInput,
+  kOutput,
+  kInout,
+  kRef,
+};
+
+enum class BaseTypeKind : uint8_t {
+  kLogic,     ///< 4-state `logic` / `reg` / implicit net.
+  kBit,       ///< 2-state `bit`.
+  kInt,       ///< 32-bit 2-state signed.
+  kInteger,   ///< 32-bit 4-state signed.
+  kShortint,  ///< 16-bit 2-state signed.
+  kLongint,   ///< 64-bit 2-state signed.
+  kByte,      ///< 8-bit 2-state signed.
+  kTime,      ///< 64-bit 4-state unsigned.
+  kReal,      ///< 64-bit IEEE-754 double.
+  kString,    ///< Dynamic UTF-8 string.
+  kEvent,     ///< Named event handle (IEEE 1800 §15.5).
+  kChandle,   ///< Opaque C pointer (DPI-C).
+  kVoid,
+  kStructPacked,
+  kEnum,
+  kNamed,  ///< User `typedef`, `class`, `interface`, `semaphore`, `mailbox`.
+  kVirtualInterface,
+};
+
+/// Single packed or unpacked range dimension.
+struct RangeDim {
+  enum class Kind : uint8_t {
+    kRange,        ///< `[msb:lsb]`
+    kSize,         ///< `[size]` (equivalent to `[0:size-1]` for unpacked)
+    kDynamic,      ///< `[]`
+    kQueue,        ///< `[$]` or `[$:bound]`
+    kAssociative,  ///< `[key_type]` or `[*]`
+  };
+
+  Kind kind = Kind::kRange;
+  ExprPtr msb;  ///< Or size / queue bound.
+  ExprPtr lsb;
+  std::string
+      assoc_key_type;  ///< Key type name for associative arrays (`"int"`, `"string"`, `"*"`).
+};
+
+struct StructFieldDecl {
+  std::unique_ptr<DataType> type;
+  std::string name;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct EnumMemberDecl {
+  std::string name;
+  ExprPtr value;  ///< Optional explicit initializer.
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct DataType {
+  BaseTypeKind kind = BaseTypeKind::kLogic;
+  NetKind net_kind = NetKind::kNone;
+  bool is_signed = false;
+  bool explicit_unsigned = false;
+  std::string type_name;     ///< For `kNamed` or `kVirtualInterface` (interface name).
+  std::string modport_name;  ///< Optional `.modport` on `virtual interface` or interface port.
+  std::string package_name;  ///< Optional `pkg::type_name`.
+  std::vector<RangeDim> packed_dims;
+  std::vector<StructFieldDecl> struct_fields;
+  std::vector<EnumMemberDecl> enum_members;
+  std::unique_ptr<DataType> enum_base;  ///< Optional base type for `enum logic [1:0] { ... }`.
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+// =============================================================================
+// 2. Expressions (IEEE 1800-2023 §11)
+// =============================================================================
+
+enum class UnaryOp : uint8_t {
+  kPlus,
+  kMinus,
+  kBitNot,
+  kLogNot,
+  kRedAnd,
+  kRedNand,
+  kRedOr,
+  kRedNor,
+  kRedXor,
+  kRedXnor,
+  kPreInc,
+  kPreDec,
+  kPostInc,
+  kPostDec,
+};
+
+enum class BinaryOp : uint8_t {
+  kAdd,
+  kSub,
+  kMul,
+  kDiv,
+  kMod,
+  kPow,
+  kBitAnd,
+  kBitOr,
+  kBitXor,
+  kBitXnor,
+  kLogAnd,
+  kLogOr,
+  kEq,
+  kNeq,
+  kCaseEq,
+  kCaseNeq,
+  kWildEq,
+  kWildNeq,
+  kLt,
+  kLe,
+  kGt,
+  kGe,
+  kShl,
+  kShr,
+  kAShl,
+  kAShr,
+};
+
+struct IntLiteralExpr {
+  std::string raw;  ///< Preserved IEEE literal text (e.g., `"8'hA5"`, `"'0"`, `"42"`).
+};
+struct RealLiteralExpr {
+  double value = 0.0;
+};
+struct TimeLiteralExpr {
+  std::string raw;  ///< e.g., `"10ns"`, `"1step"`.
+};
+struct StringLiteralExpr {
+  std::string value;
+};
+struct DollarExpr {};
+struct NullExpr {};
+struct ThisExpr {};
+struct SuperExpr {};
+
+struct IdentExpr {
+  std::string package_scope;  ///< Optional `pkg::` qualifier.
+  std::string name;
+};
+
+struct MemberExpr {
+  ExprPtr base;
+  std::string member;
+};
+
+struct IndexExpr {
+  ExprPtr base;
+  ExprPtr index;
+};
+
+enum class SliceKind : uint8_t {
+  kConstRange,    ///< `a[hi:lo]`
+  kIndexedPlus,   ///< `a[base+:width]`
+  kIndexedMinus,  ///< `a[base-:width]`
+};
+
+struct SliceExpr {
+  ExprPtr base;
+  SliceKind kind = SliceKind::kConstRange;
+  ExprPtr lhs;  ///< `hi` or `base`.
+  ExprPtr rhs;  ///< `lo` or `width`.
+};
+
+struct ConcatExpr {
+  std::vector<ExprPtr> elements;
+};
+
+struct ReplicateExpr {
+  ExprPtr count;
+  std::vector<ExprPtr> elements;
+};
+
+struct PatternItem {
+  std::optional<std::string> key;  ///< `std::nullopt` = positional, `"default"` = default key.
+  ExprPtr value;
+};
+
+struct AssignPatternExpr {
+  std::vector<PatternItem> items;
+};
+
+struct UnaryExpr {
+  UnaryOp op = UnaryOp::kPlus;
+  ExprPtr operand;
+};
+
+struct BinaryExpr {
+  BinaryOp op = BinaryOp::kAdd;
+  ExprPtr lhs;
+  ExprPtr rhs;
+};
+
+struct TernaryExpr {
+  ExprPtr cond;
+  ExprPtr then_expr;
+  ExprPtr else_expr;
+};
+
+struct InsideRange {
+  ExprPtr low;
+  ExprPtr high;  ///< Non-null for `[low:high]` range inside `inside { ... }`.
+};
+
+struct InsideExpr {
+  ExprPtr value;
+  std::vector<InsideRange> ranges;
+};
+
+struct CallExpr {
+  ExprPtr callee;  ///< `IdentExpr` (func/system task) or `MemberExpr` (`obj.method`).
+  std::vector<ExprPtr> args;
+};
+
+struct CastExpr {
+  std::string target_type;  ///< Type name, `"signed"`, `"unsigned"`, or empty for width cast.
+  ExprPtr width_expr;       ///< Non-null for `N'(expr)`.
+  ExprPtr operand;
+};
+
+struct NewExpr {
+  ExprPtr array_size;  ///< Non-null for `new[n]` dynamic array allocation.
+  std::vector<ExprPtr> args;
+};
+
+using ExprVariant =
+    std::variant<IntLiteralExpr, RealLiteralExpr, TimeLiteralExpr, StringLiteralExpr, DollarExpr,
+                 NullExpr, ThisExpr, SuperExpr, IdentExpr, MemberExpr, IndexExpr, SliceExpr,
+                 ConcatExpr, ReplicateExpr, AssignPatternExpr, UnaryExpr, BinaryExpr, TernaryExpr,
+                 InsideExpr, CallExpr, CastExpr, NewExpr>;
+
+struct Expr {
+  ExprVariant node;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+// =============================================================================
+// 3. Event Controls & Statements (IEEE 1800-2023 §9, §10, §12)
+// =============================================================================
+
+enum class EdgeKind : uint8_t {
+  kLevel,
+  kPosedge,
+  kNegedge,
+  kEdge,
+};
+
+struct EventTerm {
+  EdgeKind edge = EdgeKind::kLevel;
+  ExprPtr expr;
+};
+
+struct EventControl {
+  bool is_star = false;  ///< `@*` or `@(*)`
+  std::vector<EventTerm> terms;
+};
+
+struct VarDecl {
+  DataType type;
+  std::string name;
+  std::vector<RangeDim> unpacked_dims;
+  ExprPtr init;
+  bool is_static = false;
+  bool is_automatic = false;
+  bool is_const = false;
+  bool is_local = false;
+  bool is_protected = false;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+enum class AssignKind : uint8_t {
+  kBlocking,     ///< `=`
+  kNonBlocking,  ///< `<=`
+};
+
+enum class ForkJoinKind : uint8_t {
+  kJoin,
+  kJoinAny,
+  kJoinNone,
+};
+
+enum class CaseKind : uint8_t {
+  kCase,
+  kCasex,
+  kCasez,
+  kCaseInside,
+};
+
+struct EmptyStmt {};
+
+struct BlockStmt {
+  std::string label;
+  std::vector<VarDecl> local_vars;
+  std::vector<StmtPtr> stmts;
+};
+
+struct ForkStmt {
+  std::string label;
+  ForkJoinKind join_kind = ForkJoinKind::kJoin;
+  std::vector<StmtPtr> branches;
+};
+
+struct AssignStmt {
+  AssignKind kind = AssignKind::kBlocking;
+  std::optional<BinaryOp> compound_op;  ///< Set for `+=`, `-=`, `&=`, etc.
+  ExprPtr lhs;
+  ExprPtr rhs;
+  ExprPtr intra_delay;                   ///< Optional `#d` in `a = #5 b;`.
+  std::optional<EventControl> intra_ev;  ///< Optional `@(...)` in `a <= @(posedge clk) b;`.
+};
+
+struct ForceReleaseStmt {
+  enum class Kind : uint8_t { kForce, kRelease, kAssign, kDeassign };
+  Kind kind = Kind::kForce;
+  ExprPtr lhs;
+  ExprPtr rhs;
+};
+
+struct ExprStmt {
+  ExprPtr expr;  ///< Task/function/system call or `i++`.
+};
+
+struct IfStmt {
+  ExprPtr cond;
+  StmtPtr then_branch;
+  StmtPtr else_branch;
+};
+
+struct CaseItem {
+  bool is_default = false;
+  std::vector<ExprPtr> patterns;
+  StmtPtr body;
+};
+
+struct CaseStmt {
+  CaseKind kind = CaseKind::kCase;
+  ExprPtr selector;
+  std::vector<CaseItem> items;
+};
+
+struct ForStmt {
+  std::vector<VarDecl> init_vars;
+  std::vector<StmtPtr> init_stmts;
+  ExprPtr cond;
+  std::vector<StmtPtr> step_stmts;
+  StmtPtr body;
+};
+
+struct ForeachStmt {
+  ExprPtr array_expr;
+  std::vector<std::string> loop_vars;
+  StmtPtr body;
+};
+
+struct WhileStmt {
+  bool is_do_while = false;
+  ExprPtr cond;
+  StmtPtr body;
+};
+
+struct RepeatStmt {
+  ExprPtr count;
+  StmtPtr body;
+};
+
+struct ForeverStmt {
+  StmtPtr body;
+};
+
+struct DelayStmt {
+  ExprPtr delay;
+  StmtPtr body;  ///< May be empty (`#5;`).
+};
+
+struct EventCtrlStmt {
+  EventControl control;
+  StmtPtr body;
+};
+
+struct WaitStmt {
+  bool is_wait_fork = false;
+  ExprPtr cond;
+  StmtPtr body;
+};
+
+struct DisableStmt {
+  bool is_disable_fork = false;
+  std::string target_block;
+};
+
+struct TriggerStmt {
+  bool non_blocking = false;  ///< `->` vs `->>`
+  ExprPtr event_expr;
+};
+
+struct CycleDelayStmt {
+  ExprPtr cycles;  ///< `##N`
+  StmtPtr body;
+};
+
+struct ReturnStmt {
+  ExprPtr value;
+};
+struct BreakStmt {};
+struct ContinueStmt {};
+
+struct ImmediateAssertStmt {
+  enum class Kind : uint8_t { kAssert, kAssume, kCover };
+  Kind kind = Kind::kAssert;
+  ExprPtr cond;
+  StmtPtr pass_stmt;
+  StmtPtr fail_stmt;
+};
+
+using StmtVariant =
+    std::variant<EmptyStmt, BlockStmt, ForkStmt, AssignStmt, ForceReleaseStmt, ExprStmt, IfStmt,
+                 CaseStmt, ForStmt, ForeachStmt, WhileStmt, RepeatStmt, ForeverStmt, DelayStmt,
+                 EventCtrlStmt, WaitStmt, DisableStmt, TriggerStmt, CycleDelayStmt, ReturnStmt,
+                 BreakStmt, ContinueStmt, ImmediateAssertStmt>;
+
+struct Stmt {
+  StmtVariant node;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+// =============================================================================
+// 4. Module / Interface / Package / Class Items
+// =============================================================================
+
+struct ParamDecl {
+  bool is_localparam = false;
+  bool is_type_param = false;
+  DataType type;
+  std::string name;
+  ExprPtr default_value;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct PortDecl {
+  PortDir dir = PortDir::kNone;
+  DataType type;
+  std::string name;
+  std::vector<RangeDim> unpacked_dims;
+  ExprPtr default_value;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct TypedefDecl {
+  DataType type;
+  std::string name;
+  std::vector<RangeDim> unpacked_dims;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct ImportDecl {
+  std::string package_name;
+  std::string symbol_name;  ///< `"*"` for wildcard `import pkg::*;`.
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct SubprogramArg {
+  PortDir dir = PortDir::kInput;
+  DataType type;
+  std::string name;
+  std::vector<RangeDim> unpacked_dims;
+  ExprPtr default_value;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct SubprogramDecl {
+  bool is_task = false;
+  bool is_automatic = false;
+  bool is_virtual = false;
+  bool is_static = false;
+  bool is_extern = false;
+  DataType return_type;
+  std::string name;
+  std::vector<SubprogramArg> args;
+  std::vector<VarDecl> local_vars;
+  std::vector<StmtPtr> body;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct DpiImportDecl {
+  bool is_export = false;
+  bool is_task = false;
+  bool is_context = false;
+  bool is_pure = false;
+  std::string c_name;
+  std::string sv_name;
+  DataType return_type;
+  std::vector<SubprogramArg> args;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+enum class ProcessKind : uint8_t {
+  kInitial,
+  kFinal,
+  kAlways,
+  kAlwaysComb,
+  kAlwaysFf,
+  kAlwaysLatch,
+};
+
+struct ProcessDecl {
+  ProcessKind kind = ProcessKind::kInitial;
+  StmtPtr body;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct ContinuousAssignDecl {
+  ExprPtr lhs;
+  ExprPtr rhs;
+  ExprPtr delay;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+enum class GateKind : uint8_t {
+  kAnd,
+  kNand,
+  kOr,
+  kNor,
+  kXor,
+  kXnor,
+  kBuf,
+  kNot,
+  kBufif0,
+  kBufif1,
+  kNotif0,
+  kNotif1,
+};
+
+struct GateInstDecl {
+  GateKind kind = GateKind::kBufif1;
+  std::string inst_name;
+  std::optional<RangeDim> array_range;  ///< e.g. `bufif1 drv [3:0] (bus, din, oe);`
+  std::vector<ExprPtr> terminals;       ///< `[output, input, (control)]`
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct NamedConn {
+  bool is_wildcard = false;  ///< `.*`
+  std::string port_name;     ///< Empty for positional connections.
+  ExprPtr expr;              ///< Null for `.name` implicit connection or `.*`.
+};
+
+struct ModuleInstDecl {
+  std::string module_type;
+  std::string inst_name;
+  std::optional<RangeDim> array_range;
+  std::vector<NamedConn> param_overrides;
+  std::vector<NamedConn> port_conns;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct GenvarDecl {
+  std::vector<std::string> names;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct GenerateIfDecl {
+  ExprPtr cond;
+  std::string then_label;
+  std::vector<ModuleItem> then_items;
+  std::string else_label;
+  std::vector<ModuleItem> else_items;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct GenerateForDecl {
+  std::string var_name;
+  ExprPtr init_expr;
+  ExprPtr cond_expr;
+  ExprPtr step_expr;
+  std::string block_label;
+  std::vector<ModuleItem> body_items;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct ModportPort {
+  PortDir dir = PortDir::kInput;
+  std::string name;
+};
+
+struct ModportDecl {
+  std::string name;
+  std::vector<ModportPort> ports;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct ClockingSignalDecl {
+  PortDir dir = PortDir::kInput;
+  std::string skew_text;  ///< e.g. `"#1step"`, `"#2"`, or empty (inherit default).
+  std::string name;
+};
+
+struct ClockingDecl {
+  std::string name;
+  EventControl event;
+  std::string default_input_skew = "1step";
+  std::string default_output_skew = "0";
+  std::vector<ClockingSignalDecl> signals;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct ClassDecl {
+  std::string name;
+  std::string base_name;
+  bool is_virtual = false;
+  std::vector<ParamDecl> params;
+  std::vector<VarDecl> fields;
+  std::vector<SubprogramDecl> methods;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+using ModuleItemVariant =
+    std::variant<ParamDecl, VarDecl, TypedefDecl, ImportDecl, SubprogramDecl, DpiImportDecl,
+                 ProcessDecl, ContinuousAssignDecl, GateInstDecl, ModuleInstDecl, GenvarDecl,
+                 GenerateIfDecl, GenerateForDecl, ModportDecl, ClockingDecl, ClassDecl>;
+
+struct ModuleItem {
+  ModuleItemVariant node;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct ModuleDecl {
+  bool is_interface = false;
+  bool is_program = false;
+  std::string name;
+  std::vector<ParamDecl> params;
+  std::vector<PortDecl> ports;
+  std::vector<ModuleItem> items;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct PackageDecl {
+  std::string name;
+  std::vector<ModuleItem> items;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+/// Top-level parsed compilation unit.
+struct CompilationUnit {
+  Timescale timescale{};
+  std::vector<PackageDecl> packages;
+  std::vector<ModuleDecl> modules;     ///< Includes `module`, `interface`, and `program`.
+  std::vector<ModuleItem> unit_items;  ///< `$unit` typedefs, classes, imports, DPI decls.
+};
+
+}  // namespace svl::lang

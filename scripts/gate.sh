@@ -65,8 +65,12 @@ if grep -rnE '#include[[:space:]]*[<"]svl/(lang|ir|frontend|sim|wavedb|query|sc|
     echo "ERROR: libs/svl_base violates acyclic include DAG!"
     exit 1
 fi
-if grep -rnE '#include[[:space:]]*<(sys/socket\.h|netdb\.h|arpa/inet\.h|curl/|boost/beast|httplib\.h)' libs/svl_base/ ; then
-    echo "ERROR: libs/svl_base must have zero HTTP/network socket dependencies!"
+if grep -rnE '#include[[:space:]]*[<"]svl/(ir|frontend|sim|wavedb|query|sc|dpi|vpi|mcp|ai)/' libs/svl_lang/ ; then
+    echo "ERROR: libs/svl_lang violates acyclic include DAG!"
+    exit 1
+fi
+if grep -rnE '#include[[:space:]]*<(sys/socket\.h|netdb\.h|arpa/inet\.h|curl/|boost/beast|httplib\.h)' libs/svl_base/ libs/svl_lang/ ; then
+    echo "ERROR: core libraries must have zero HTTP/network socket dependencies!"
     exit 1
 fi
 # Ensure zero Rust files remain in the C++23 tree.
