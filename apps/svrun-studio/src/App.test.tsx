@@ -21,6 +21,11 @@ describe("SVRun Studio workbench", () => {
       paletteOpen: false,
       shortcutsOpen: false,
       diffModalOpen: false,
+      whatIfOpen: false,
+      whatIfTargetSignal: null,
+      whatIfLoading: false,
+      whatIfResult: null,
+      simBusy: false,
       aiLoading: false,
       copilotMessages: [],
       statusMessage: null,
@@ -41,6 +46,8 @@ describe("SVRun Studio workbench", () => {
     });
 
     expect(screen.getByText(/127\.0\.0\.1:7474/)).toBeInTheDocument();
+    expect(screen.getByTestId("mcp-bridge-pill")).toHaveTextContent(/MCP: live/);
+    expect(screen.getByTestId("sim-transport")).toBeInTheDocument();
     expect(screen.getByText(/X-propagation detected on x_origin_pipe\.data_out/)).toBeInTheDocument();
   });
 
@@ -97,6 +104,63 @@ describe("SVRun Studio workbench", () => {
     useStudioStore.getState().setShowWelcome(true);
     await waitFor(() => {
       expect(screen.getByTestId("welcome-pane")).toBeInTheDocument();
+    });
+  });
+
+  it("drives Sim Transport Bar (Reset, Step Δ, Step Time, Run +50t, Run to End)", async () => {
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId("sim-transport")).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("sim-clock-pill")).toHaveTextContent("t=0 · Δ0");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Step Δ" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("sim-clock-pill")).toHaveTextContent("t=0 · Δ1");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Step Time" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("sim-clock-pill")).toHaveTextContent("t=5 · Δ3");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Run +50t" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("sim-clock-pill")).toHaveTextContent("t=55");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Run to End" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("sim-clock-pill")).toHaveTextContent("t=140");
+    });
+  });
+
+  it("opens What-If Force Drawer, runs counterfactual probe, displays diff table and jumps", async () => {
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId("design-tree")).toBeInTheDocument());
+
+    // Open What-If drawer from DesignTree signal button (`W?` on stage1_q).
+    fireEvent.click(screen.getByRole("button", { name: "What-If x_origin_pipe.stage1_q" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("whatif-drawer")).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByLabelText("Force literal 1"), { target: { value: "8'h00" } });
+    fireEvent.change(screen.getByLabelText("What-if tick window"), { target: { value: "20" } });
+    fireEvent.click(screen.getByRole("button", { name: "Run What-If Probe" }));
+
+    await waitFor(() => {
+      expect(screen.getByText("rolled_back")).toBeInTheDocument();
+      expect(screen.getByRole("table", { name: "What-if signal differences" })).toBeInTheDocument();
+      expect(screen.getByText(/what_if probe @ t=/)).toBeInTheDocument();
+    });
+
+    const jumpBtns = screen.getAllByRole("button", { name: "Jump" });
+    fireEvent.click(jumpBtns[0]);
+    await waitFor(() => {
+      expect(screen.queryByTestId("whatif-drawer")).not.toBeInTheDocument();
     });
   });
 });

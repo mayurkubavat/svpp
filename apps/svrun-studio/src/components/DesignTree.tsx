@@ -16,18 +16,22 @@ export function DesignTree({
   scopes,
   selectedSignal,
   c1,
+  simAvailable,
   onSelectSignal,
   onToggleWatch,
   onRunCone,
   onRunXOrigin,
+  onOpenWhatIf,
 }: {
   scopes: ScopeNode[];
   selectedSignal: string | null;
   c1: number | null;
+  simAvailable?: boolean;
   onSelectSignal: (path: string) => void;
   onToggleWatch: (path: string) => void;
   onRunCone: (path: string) => void;
   onRunXOrigin: (path: string) => void;
+  onOpenWhatIf?: (path: string) => void;
 }) {
   const [filter, setFilter] = useState("");
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
@@ -94,6 +98,12 @@ export function DesignTree({
                         key={sig.path}
                         className={`tree-sig-row ${sig.in_cone ? "in-cone" : ""} ${selectedSignal === sig.path ? "selected" : ""}`}
                         onClick={() => onSelectSignal(sig.path)}
+                        onContextMenu={(e) => {
+                          if (!simAvailable || !onOpenWhatIf) return;
+                          e.preventDefault();
+                          onSelectSignal(sig.path);
+                          onOpenWhatIf(sig.path);
+                        }}
                       >
                         <button
                           type="button"
@@ -145,6 +155,21 @@ export function DesignTree({
                           >
                             X?
                           </button>
+                          {simAvailable && onOpenWhatIf && (
+                            <button
+                              type="button"
+                              className="mini-btn"
+                              title={`Run counterfactual what_if force probe on ${sig.path}`}
+                              aria-label={`What-If ${sig.path}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onSelectSignal(sig.path);
+                                onOpenWhatIf(sig.path);
+                              }}
+                            >
+                              W?
+                            </button>
+                          )}
                         </div>
                       </div>
                     ))}

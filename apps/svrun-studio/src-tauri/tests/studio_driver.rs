@@ -10,9 +10,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use svrun::ui::{DecisionOption, FileMailboxUiBridge, UiCommand};
 use svrun::{DecisionStatus, UiBridge};
 use svrun_studio::{
-    build_workspace_summary, extract_waveform_window, DemoKind, DriverServer, StudioController,
+    build_workspace_summary, extract_waveform_window, DemoKind, DriverServer, MailboxBridge,
+    StudioController, WhatIfForceInput,
 };
 
 fn http_request(
@@ -189,5 +191,217 @@ fn live_driver_http_endpoint_drives_ui_and_evidence_seams() {
     assert_eq!(win_pkt["schema"], "svrun.evidence/1");
     assert_eq!(win_pkt["kind"], "query_wave_window");
 
+    // Verify /sim/control and /sim/what-if driver endpoints.
+    let (code, reset_ws) = http_request(
+        addr,
+        "POST",
+        "/sim/control",
+        Some(&json!({"action": "reset"}).to_string()),
+    );
+    assert_eq!(code, 200);
+    assert_eq!(reset_ws["sim_control"]["time"], 0);
+    assert_eq!(reset_ws["sim_control"]["finished"], false);
+
+    let (code, run_ws) = http_request(
+        addr,
+        "POST",
+        "/sim/control",
+        Some(&json!({"action": "run_ticks", "ticks": 15}).to_string()),
+    );
+    assert_eq!(code, 200);
+    assert!(run_ws["sim_control"]["time"].as_u64().unwrap() >= 15);
+
+    let (code, wi) = http_request(
+        addr,
+        "POST",
+        "/sim/what-if",
+        Some(
+            &json!({
+                "forces": [{"path": "x_origin_pipe.stage1_q", "value": "8'h00"}],
+                "ticks": 25
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(code, 200);
+    assert_eq!(wi["rolled_back"], true);
+    assert_eq!(wi["under_ai"], true);
+    assert_ne!(wi["changed_signals"].as_array().unwrap().len(), 0);
+
     srv.stop();
+}
+
+#[test]
+fn live_mailbox_bridge_bidirectional_mcp_and_hitl_decision_sync() {
+    let dir = std::env::temp_dir().join(format!(
+        "svrun_studio_mailbox_e2e_{}_{}",
+        std::process::id(),
+        svrun::ui::unix_epoch_ms()
+    ));
+    let ctrl = StudioController::from_demo(
+        DemoKind::XOriginPipeline,
+        "http://localhost:11434".to_string(),
+    )
+    .expect("load demo");
+    let ui_events = Arc::new(AtomicUsize::new(0));
+    let shared = Arc::new(Mutex::new(ctrl));
+    {
+        let ev = Arc::clone(&ui_events);
+        shared.lock().unwrap().set_state_hook(Arc::new(move |_st| {
+            ev.fetch_add(1, Ordering::Relaxed);
+        }));
+    }
+
+    let mut studio_bridge =
+        MailboxBridge::start(&dir, Arc::clone(&shared)).expect("start MailboxBridge");
+    let mut mcp_bridge =
+        FileMailboxUiBridge::new(&dir).with_ack_timeout(Duration::from_millis(2000));
+
+    assert!(mcp_bridge.is_studio_live());
+    let snap0 = mcp_bridge.snapshot();
+    assert_eq!(snap0.session_id.as_deref(), Some("studio-live"));
+    let rev0 = snap0.revision;
+
+    // External MCP agent applies FocusTime + ProposeDecision via atomic inbox/outbox.
+    let snap1 = mcp_bridge.apply(UiCommand::FocusTime {
+        t_start: 5,
+        t_end: 75,
+        cursor_primary: 35.into(),
+        cursor_secondary: 25.into(),
+    });
+    assert!(snap1.revision > rev0);
+    assert_eq!(snap1.viewport.t_start, 5);
+    assert_eq!(snap1.viewport.t_end, 75);
+
+    let snap2 = mcp_bridge.apply(UiCommand::ProposeDecision {
+        title: "MCP: Reset stage1_q".to_string(),
+        summary: "Clear stage1_q during !rst_n".to_string(),
+        options: vec![
+            DecisionOption {
+                id: "approve".to_string(),
+                label: "Approve Fix".to_string(),
+                description: "Reset stage1_q <= 8'h00".to_string(),
+            },
+            DecisionOption {
+                id: "defer".to_string(),
+                label: "Defer".to_string(),
+                description: "Keep investigating".to_string(),
+            },
+        ],
+    });
+    let mcp_dec = snap2
+        .decisions
+        .iter()
+        .find(|d| d.title == "MCP: Reset stage1_q")
+        .expect("MCP decision present in Studio");
+    assert!(matches!(mcp_dec.status, DecisionStatus::Pending));
+
+    // Verify StudioController tracked the MCP origin, logged console entry, and fired Tauri hook.
+    {
+        let guard = shared.lock().unwrap();
+        let ws = build_workspace_summary(&guard);
+        assert!(ws.mcp_bridge.enabled);
+        assert_eq!(ws.mcp_bridge.commands_processed, 2);
+        assert!(ws.mcp_decision_ids.contains(&mcp_dec.id));
+        assert!(ws.console.iter().any(|e| e.source == "mcp"));
+    }
+    assert!(ui_events.load(Ordering::Relaxed) >= 2);
+
+    // Human clicks "Approve Fix" + note directly on StudioController -> ui_state.json updates immediately!
+    let dec_id = mcp_dec.id;
+    let _ = shared.lock().unwrap().apply(UiCommand::ResolveDecision {
+        decision_id: dec_id,
+        option_id: "approve".to_string(),
+        note: Some("Ship the reset fix".to_string()),
+    });
+
+    let live_after_click = mcp_bridge.snapshot();
+    let resolved = live_after_click
+        .decisions
+        .iter()
+        .find(|d| d.id == dec_id)
+        .expect("resolved decision");
+    assert_eq!(
+        resolved.status,
+        DecisionStatus::Resolved {
+            option_id: "approve".to_string(),
+            note: Some("Ship the reset fix".to_string()),
+        }
+    );
+
+    studio_bridge.stop();
+    assert!(!mcp_bridge.is_studio_live());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_sim_transport_stepping_and_zero_side_effect_what_if() {
+    let mut ctrl = StudioController::from_demo(
+        DemoKind::XOriginPipeline,
+        "http://localhost:11434".to_string(),
+    )
+    .expect("load demo");
+
+    // Initially finished at t=132; what_if still works via scratch probe at C1/explicit time.
+    let initial_st = ctrl.sim_control_status();
+    assert!(initial_st.available);
+    assert!(initial_st.finished);
+    let scratch_wi = ctrl
+        .run_what_if(
+            &[WhatIfForceInput {
+                path: "x_origin_pipe.stage1_q".to_string(),
+                value: "8'h00".to_string(),
+            }],
+            25,
+            Some(15),
+        )
+        .expect("scratch what_if probe");
+    assert!(scratch_wi.rolled_back);
+    assert!(scratch_wi.under_ai);
+    assert_eq!(scratch_wi.used_probe_time, Some(15));
+    assert!(
+        scratch_wi
+            .changed_signals
+            .iter()
+            .any(|d| d.path == "x_origin_pipe.data_out" && !d.after_has_x),
+        "forcing stage1_q=8'h00 at t=15 must clear X on data_out within +25t"
+    );
+
+    // Reset live simulator to t=0, then step delta -> step time -> run +20t -> live what_if -> run to end.
+    ctrl.sim_reset().expect("reset sim");
+    assert_eq!(ctrl.sim_control_status().time, 0);
+    assert!(!ctrl.sim_control_status().finished);
+
+    let _ = ctrl.sim_step_delta().expect("step delta");
+    assert!(ctrl.sim_control_status().delta_count >= 1);
+
+    let _ = ctrl.sim_step_time().expect("step time");
+    let t_after_step = ctrl.sim_control_status().time;
+    assert!(t_after_step > 0);
+
+    let _ = ctrl.sim_run_ticks(15).expect("run +15t");
+    let t_mid = ctrl.sim_control_status().time;
+    assert!(t_mid >= t_after_step);
+    assert!(!ctrl.sim_control_status().under_ai);
+
+    // Live zero-side-effect what_if directly on active simulator rolls back time & under_ai cleanly.
+    let live_wi = ctrl
+        .run_what_if(
+            &[WhatIfForceInput {
+                path: "x_origin_pipe.stage1_q".to_string(),
+                value: "8'h00".to_string(),
+            }],
+            25,
+            None,
+        )
+        .expect("live what_if");
+    assert!(live_wi.rolled_back);
+    assert_eq!(live_wi.used_probe_time, None);
+    assert_eq!(ctrl.sim_control_status().time, t_mid);
+    assert!(!ctrl.sim_control_status().under_ai);
+    assert_eq!(ctrl.sim_control_status().forced_count, 0);
+
+    let _ = ctrl.sim_run_to_end().expect("run to end");
+    assert!(ctrl.sim_control_status().finished);
+    assert!(ctrl.workspace.db.end_time() >= 100);
 }

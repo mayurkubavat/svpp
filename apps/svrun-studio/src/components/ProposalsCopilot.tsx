@@ -16,6 +16,8 @@ function parseLoc(citation: string): { file: string; line: number } | null {
 
 export function ProposalsCopilot({
   decisions,
+  mcpDecisionIds,
+  mcpBridgeEnabled,
   messages,
   ollamaUrl,
   aiLoading,
@@ -27,6 +29,8 @@ export function ProposalsCopilot({
   onJumpSource,
 }: {
   decisions: UiDecision[];
+  mcpDecisionIds?: number[];
+  mcpBridgeEnabled?: boolean;
   messages: CopilotMessage[];
   ollamaUrl: string;
   aiLoading: boolean;
@@ -40,6 +44,7 @@ export function ProposalsCopilot({
   const [notes, setNotes] = useState<Record<number, string>>({});
   const [prompt, setPrompt] = useState("");
   const pendingCount = decisions.filter((d) => d.status.state === "pending").length;
+  const mcpIdSet = new Set(mcpDecisionIds ?? []);
 
   return (
     <div className="pane-column proposals-copilot" data-testid="proposals-copilot">
@@ -50,75 +55,96 @@ export function ProposalsCopilot({
           <span className="status-pill pill-warn mono">{pendingCount} pending</span>
         )}
         <span className="spacer" />
-        <span className="muted small mono">svrun.ui_state/1</span>
+        <span className="muted small mono">
+          {mcpBridgeEnabled ? "MCP bridge synced" : "svrun.ui_state/1"}
+        </span>
       </div>
 
       <div className="decisions-list" role="list" aria-label="Decision cards">
         {decisions.length === 0 ? (
           <p className="empty small">
-            No active decision cards. Agents connected to <code>--driver</code> or X-origin alerts propose interactive cards here.
+            No active decision cards. External <code>svrun mcp</code> agents, <code>--driver</code> clients, or X-origin alerts propose interactive cards here.
           </p>
         ) : (
-          decisions.map((dec) => (
-            <article
-              key={dec.id}
-              role="listitem"
-              className={`decision-card state-${dec.status.state}`}
-            >
-              <header className="decision-head">
-                <span className="strong">{dec.title}</span>
-                <span className="spacer" />
-                <span className={`status-pill pill-${dec.status.state} mono`}>
-                  {dec.status.state}
-                </span>
-              </header>
-              <p className="decision-summary small dim">{dec.summary}</p>
-
-              {dec.status.state === "pending" ? (
-                <div className="decision-controls">
-                  <div className="decision-options">
-                    {dec.options.map((opt) => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        className="btn decision-opt-btn"
-                        title={opt.description}
-                        onClick={() => onResolveDecision(dec.id, opt.id, notes[dec.id])}
-                      >
-                        <span className="strong">{opt.label}</span>
-                        <span className="small muted">{opt.description}</span>
-                      </button>
-                    ))}
-                  </div>
-                  <div className="decision-note-row">
-                    <input
-                      className="tool-input small"
-                      placeholder="Optional guidance note for agent…"
-                      aria-label={`Guidance note for decision ${dec.id}`}
-                      value={notes[dec.id] ?? ""}
-                      onChange={(e) =>
-                        setNotes((prev) => ({ ...prev, [dec.id]: e.target.value }))
-                      }
-                    />
-                    <button
-                      type="button"
-                      className="btn small"
-                      onClick={() => onDismissDecision(dec.id)}
+          decisions.map((dec) => {
+            const fromMcp = mcpIdSet.has(dec.id);
+            return (
+              <article
+                key={dec.id}
+                role="listitem"
+                className={`decision-card state-${dec.status.state} ${fromMcp ? "from-mcp" : ""}`}
+              >
+                <header className="decision-head">
+                  <span className="strong">{dec.title}</span>
+                  <span className="spacer" />
+                  {fromMcp && (
+                    <span
+                      className="status-pill pill-mcp mono"
+                      title="Proposed by external svrun mcp agent over live mailbox bridge"
                     >
-                      Dismiss
-                    </button>
+                      MCP Agent
+                    </span>
+                  )}
+                  <span className={`status-pill pill-${dec.status.state} mono`}>
+                    {dec.status.state}
+                  </span>
+                </header>
+                <p className="decision-summary small dim">{dec.summary}</p>
+                {fromMcp && dec.status.state === "pending" && (
+                  <p className="small mono mcp-wait-hint">
+                    External MCP agent is waiting — click an option to send reply via live bridge.
+                  </p>
+                )}
+
+                {dec.status.state === "pending" ? (
+                  <div className="decision-controls">
+                    <div className="decision-options">
+                      {dec.options.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          className="btn decision-opt-btn"
+                          title={opt.description}
+                          onClick={() => onResolveDecision(dec.id, opt.id, notes[dec.id])}
+                        >
+                          <span className="strong">{opt.label}</span>
+                          <span className="small muted">{opt.description}</span>
+                        </button>
+                      ))}
+                    </div>
+                    <div className="decision-note-row">
+                      <input
+                        className="tool-input small"
+                        placeholder="Optional guidance note for agent…"
+                        aria-label={`Guidance note for decision ${dec.id}`}
+                        value={notes[dec.id] ?? ""}
+                        onChange={(e) =>
+                          setNotes((prev) => ({ ...prev, [dec.id]: e.target.value }))
+                        }
+                      />
+                      <button
+                        type="button"
+                        className="btn small"
+                        onClick={() => onDismissDecision(dec.id)}
+                      >
+                        Dismiss
+                      </button>
+                    </div>
                   </div>
-                </div>
-              ) : dec.status.state === "resolved" ? (
-                <p className="small mono muted">
-                  Chosen: <strong>{dec.status.option_id}</strong>
-                  {dec.status.note ? ` · "${dec.status.note}"` : ""}
-                </p>
-              ) : (
-                <p className="small mono muted">Dismissed by engineer.</p>
-              )}
-            </article>
-          ))
+                ) : dec.status.state === "resolved" ? (
+                  <p className="small mono muted">
+                    Chosen: <strong>{dec.status.option_id}</strong>
+                    {dec.status.note ? ` · "${dec.status.note}"` : ""}
+                    {fromMcp ? " · synced to MCP" : ""}
+                  </p>
+                ) : (
+                  <p className="small mono muted">
+                    Dismissed by engineer.{fromMcp ? " (synced to MCP)" : ""}
+                  </p>
+                )}
+              </article>
+            );
+          })
         )}
       </div>
 

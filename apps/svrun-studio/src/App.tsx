@@ -11,6 +11,7 @@ import { ShortcutSheet } from "./components/ShortcutSheet";
 import { SourceView } from "./components/SourceView";
 import { TraceView } from "./components/TraceView";
 import { WelcomePane } from "./components/WelcomePane";
+import { WhatIfDrawer } from "./components/WhatIfDrawer";
 import { WorkbenchDock, type DockSlots } from "./components/WorkbenchDock";
 import { isMcpAppSurface, mcpBridge } from "./mcpApp";
 import { useStudioStore } from "./store/studioStore";
@@ -37,6 +38,11 @@ export function App() {
     paletteOpen,
     shortcutsOpen,
     diffModalOpen,
+    whatIfOpen,
+    whatIfTargetSignal,
+    whatIfLoading,
+    whatIfResult,
+    simBusy,
     aiLoading,
     copilotMessages,
     statusMessage,
@@ -169,6 +175,11 @@ export function App() {
             disabled: !selectedSignal,
             onClick: () => selectedSignal && void store.runXOrigin(selectedSignal),
           },
+          {
+            label: "What-If Counterfactual Force Probe…",
+            disabled: !workspace?.sim_control.available,
+            onClick: () => store.openWhatIf(selectedSignal),
+          },
           { sep: true },
           { label: "Diagnose @ C1 with Ollama", onClick: () => void store.diagnoseOllama() },
         ],
@@ -191,6 +202,12 @@ export function App() {
       { id: "demo-t", group: "Demo", label: "Load Tri-State Bus", detail: "demo/tristate_bus.sv", run: () => void store.loadDemo("tristate") },
       { id: "file-open", group: "File", label: "Open .sv / .vcd / .fst File…", shortcut: "⌘O", run: () => void store.pickAndLoadFile() },
       { id: "diff-open", group: "Evidence", label: "Run SC↔RTL Diff Traces", detail: "Seam 5 diff_traces", run: () => store.setDiffModalOpen(true) },
+      { id: "whatif-open", group: "Sim", label: "Open What-If Counterfactual Force Probe", detail: "Zero side-effect snapshot + rollback", run: () => store.openWhatIf(selectedSignal) },
+      { id: "sim-reset", group: "Sim", label: "Simulation: Reset to t=0", run: () => void store.simControl("reset") },
+      { id: "sim-step-delta", group: "Sim", label: "Simulation: Step Δ Cycle", run: () => void store.simControl("step_delta") },
+      { id: "sim-step-time", group: "Sim", label: "Simulation: Step Time", run: () => void store.simControl("step_time") },
+      { id: "sim-run-50", group: "Sim", label: "Simulation: Run +50t", run: () => void store.simControl("run_ticks", 50) },
+      { id: "sim-run-end", group: "Sim", label: "Simulation: Run to End", run: () => void store.simControl("run_to_end") },
       { id: "inspect-all", group: "Evidence", label: "Inspect Full Scope @ C1", detail: "Seam 1 inspect_state", run: () => void store.runInspectAll() },
       { id: "ollama-diag", group: "Copilot", label: "Diagnose @ C1 with Ollama", detail: workspace?.ollama_url, run: () => void store.diagnoseOllama() },
       { id: "layout-debug", group: "Layout", label: "Preset: Debug", run: () => store.setLayoutPreset("debug") },
@@ -220,10 +237,12 @@ export function App() {
           scopes={workspace?.scopes ?? []}
           selectedSignal={selectedSignal}
           c1={workspace?.ui_state.viewport.cursor_primary ?? null}
+          simAvailable={workspace?.sim_control.available ?? false}
           onSelectSignal={(p) => store.selectSignal(p)}
           onToggleWatch={(p) => void store.toggleWatchSignal(p)}
           onRunCone={(p) => void store.runCone(p)}
           onRunXOrigin={(p) => void store.runXOrigin(p)}
+          onOpenWhatIf={(p) => store.openWhatIf(p)}
         />
       ),
       trace: (
@@ -279,6 +298,8 @@ export function App() {
       proposals: (
         <ProposalsCopilot
           decisions={workspace?.ui_state.decisions ?? []}
+          mcpDecisionIds={workspace?.mcp_decision_ids ?? []}
+          mcpBridgeEnabled={workspace?.mcp_bridge.enabled ?? false}
           messages={copilotMessages}
           ollamaUrl={workspace?.ollama_url ?? "http://localhost:11434"}
           aiLoading={aiLoading}
@@ -310,11 +331,33 @@ export function App() {
   const driverLabel = workspace?.driver_port
     ? `127.0.0.1:${workspace.driver_port} • rev #${rev}`
     : `driver: off • rev #${rev}`;
+  const mcpMailbox = workspace?.mcp_bridge;
+  const mcpLabel = mcpMailbox?.enabled
+    ? mcpMailbox.commands_processed > 0
+      ? `MCP: live (${mcpMailbox.commands_processed})`
+      : "MCP: live"
+    : "MCP: off";
 
   return (
     <div className={`app ${isMcpAppSurface ? "mcp-app-mode" : ""}`}>
       <MenuBar menus={menus} macOverlay={isTauriRuntime()}>
-        <span className="driver-pill mono small" title="Live loopback AI UI driver status">
+        <span
+          className="driver-pill mcp-pill mono small"
+          data-testid="mcp-bridge-pill"
+          title={
+            mcpMailbox?.enabled
+              ? `Live atomic MCP mailbox bridge: ${mcpMailbox.dir ?? "~/.svrun/live-bridge"}${mcpMailbox.last_command ? ` · last: ${mcpMailbox.last_command}` : ""}`
+              : "MCP mailbox bridge disabled (--no-bridge)"
+          }
+        >
+          <span className={`driver-dot ${mcpMailbox?.enabled ? "online" : ""}`} />
+          {mcpLabel}
+        </span>
+        <span
+          className="driver-pill mono small"
+          title="Live loopback AI UI driver status"
+          style={{ marginLeft: 5 }}
+        >
           <span className={`driver-dot ${workspace?.driver_port ? "online" : ""}`} />
           {driverLabel}
         </span>
@@ -351,9 +394,12 @@ export function App() {
         workspace={workspace}
         radix={radix}
         layoutPreset={layoutPreset}
+        simBusy={simBusy}
         onLoadDemo={(d) => void store.loadDemo(d)}
         onLoadFile={(p, m) => void store.loadFile(p, m)}
         onPickFile={() => void store.pickAndLoadFile()}
+        onSimControl={(act, ticks) => void store.simControl(act, ticks)}
+        onOpenWhatIf={() => store.openWhatIf(selectedSignal)}
         onZoomIn={() => void store.zoomBy(0.65)}
         onZoomOut={() => void store.zoomBy(1.5)}
         onFitAll={() => void store.fitAll()}
@@ -412,6 +458,24 @@ export function App() {
       <ShortcutSheet
         open={shortcutsOpen}
         onClose={() => store.setShortcutsOpen(false)}
+      />
+
+      <WhatIfDrawer
+        open={whatIfOpen}
+        signals={allSignals}
+        initialSignal={whatIfTargetSignal}
+        defaultStartTime={
+          workspace?.sim_control.finished
+            ? (workspace?.ui_state.viewport.cursor_primary ?? 0)
+            : (workspace?.sim_control.time ?? 0)
+        }
+        simFinished={workspace?.sim_control.finished ?? true}
+        simAvailable={workspace?.sim_control.available ?? false}
+        loading={whatIfLoading}
+        result={whatIfResult}
+        onClose={() => store.setWhatIfOpen(false)}
+        onRun={(forces, ticks, atTime) => void store.runWhatIf(forces, ticks, atTime)}
+        onJumpSignal={(path, tStart, tEnd) => void store.jumpToWhatIfSignal(path, tStart, tEnd)}
       />
 
       {diffModalOpen && (

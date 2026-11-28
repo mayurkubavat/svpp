@@ -16,9 +16,12 @@ import type {
   DemoKey,
   EvidencePacket,
   OllamaResponsePayload,
+  SimControlAction,
   SourceFilePayload,
   UiState,
   WaveformWindowPayload,
+  WhatIfForceInput,
+  WhatIfResponse,
   WorkspaceSummary,
 } from "./types";
 
@@ -100,6 +103,35 @@ function applyMockUiCommand(cmd: Record<string, unknown>): UiState {
     case "clear_annotations":
       ui.annotations = [];
       break;
+    case "propose_decision": {
+      const nextId = ui.decisions.reduce((m, d) => Math.max(m, d.id), 0) + 1;
+      const rawOpts = Array.isArray(cmd.options)
+        ? (cmd.options as { id: string; label: string; description?: string }[])
+        : [];
+      ui.decisions.push({
+        id: nextId,
+        title: String(cmd.title ?? "Agent Decision"),
+        summary: String(cmd.summary ?? ""),
+        options: rawOpts.map((o) => ({
+          id: String(o.id),
+          label: String(o.label),
+          description: String(o.description ?? ""),
+        })),
+        status: { state: "pending" },
+      });
+      if (cmd._from_mcp) {
+        mockState = {
+          ...mockState,
+          mcp_decision_ids: [...mockState.mcp_decision_ids, nextId],
+          mcp_bridge: {
+            ...mockState.mcp_bridge,
+            commands_processed: mockState.mcp_bridge.commands_processed + 1,
+            last_command: `propose_decision "${String(cmd.title ?? "Agent Decision")}"`,
+          },
+        };
+      }
+      break;
+    }
     case "resolve_decision": {
       const id = Number(cmd.decision_id);
       const optionId = String(cmd.option_id ?? "");
@@ -449,6 +481,162 @@ export const backend = {
     mockState = { ...mockState, last_evidence: pkt };
     notifyMock();
     return pkt;
+  },
+
+  async simControl(action: SimControlAction, ticks?: number): Promise<WorkspaceSummary> {
+    if (isTauriRuntime()) {
+      return invoke<WorkspaceSummary>("sim_control", {
+        action,
+        ticks: ticks ?? null,
+      });
+    }
+    const sc = { ...mockState.sim_control };
+    const vp = { ...mockState.ui_state.viewport };
+    let label = "";
+    switch (action) {
+      case "reset":
+        sc.time = 0;
+        sc.delta_count = 0;
+        sc.stop_reason = "ready";
+        sc.finished = false;
+        vp.t_start = 0;
+        vp.t_end = 20;
+        vp.cursor_primary = 0;
+        label = "Reset live simulator to t=0";
+        break;
+      case "step_delta":
+        sc.delta_count += 1;
+        sc.stop_reason = "step_complete";
+        sc.finished = false;
+        vp.cursor_primary = sc.time;
+        label = `Step Δ -> t=${sc.time} (Δ=${sc.delta_count})`;
+        break;
+      case "step_time":
+        sc.time = Math.min(sc.max_time, sc.time + 5);
+        sc.delta_count += 2;
+        sc.stop_reason = sc.time >= sc.max_time ? "finished" : "step_complete";
+        sc.finished = sc.time >= sc.max_time;
+        vp.t_end = Math.max(vp.t_end, sc.time, 20);
+        vp.cursor_primary = sc.time;
+        label = `Step Time -> t=${sc.time} (Δ=${sc.delta_count})`;
+        break;
+      case "run_ticks": {
+        const step = Math.max(1, ticks ?? 50);
+        sc.time = Math.min(sc.max_time, sc.time + step);
+        sc.delta_count += 12;
+        sc.stop_reason = sc.time >= sc.max_time ? "finished" : "time_limit";
+        sc.finished = sc.time >= sc.max_time;
+        vp.t_end = Math.max(vp.t_end, sc.time, 20);
+        vp.cursor_primary = sc.time;
+        label = `Run +${step}t -> t=${sc.time} (Δ=${sc.delta_count})`;
+        break;
+      }
+      case "run_to_end":
+        sc.time = sc.max_time;
+        sc.delta_count += 24;
+        sc.stop_reason = "finished";
+        sc.finished = true;
+        vp.t_end = Math.max(vp.t_end, sc.time, 20);
+        vp.cursor_primary = sc.time;
+        label = `Run to End -> t=${sc.time} (Δ=${sc.delta_count})`;
+        break;
+    }
+    mockState = {
+      ...mockState,
+      end_time: Math.max(sc.time, action === "reset" ? 0 : mockState.end_time),
+      sim_control: sc,
+      ui_state: {
+        ...mockState.ui_state,
+        viewport: vp,
+        revision: mockState.ui_state.revision + 1,
+      },
+      console: [...mockState.console, { source: "sim", headline: label, detail: "" }],
+    };
+    notifyMock();
+    return structuredClone(mockState);
+  },
+
+  async runWhatIf(
+    forces: WhatIfForceInput[],
+    ticks = 20,
+    atTime?: number,
+  ): Promise<WhatIfResponse> {
+    if (isTauriRuntime()) {
+      return invoke<WhatIfResponse>("run_what_if", {
+        forces,
+        ticks,
+        atTime: atTime ?? null,
+      });
+    }
+    if (forces.length === 0) {
+      throw new Error("what_if requires at least one signal force");
+    }
+    const start =
+      atTime ??
+      (mockState.sim_control.finished
+        ? (mockState.ui_state.viewport.cursor_primary ?? 0)
+        : mockState.sim_control.time);
+    const end = start + Math.max(1, ticks);
+    const first = forces[0];
+    const isXClear = first.path.includes("stage1_q") && !first.value.toLowerCase().includes("x");
+    const changed = isXClear
+      ? [
+          {
+            path: first.path,
+            before: "8'hxx",
+            after: first.value,
+            before_has_x: true,
+            after_has_x: false,
+          },
+          {
+            path: "x_origin_pipe.stage2_q",
+            before: "8'hxx",
+            after: "8'h01",
+            before_has_x: true,
+            after_has_x: false,
+          },
+          {
+            path: "x_origin_pipe.data_out",
+            before: "8'hxx",
+            after: "8'h01",
+            before_has_x: true,
+            after_has_x: false,
+          },
+        ]
+      : [
+          {
+            path: first.path,
+            before: "8'h00",
+            after: first.value,
+            before_has_x: false,
+            after_has_x: first.value.toLowerCase().includes("x"),
+          },
+        ];
+    const resp: WhatIfResponse = {
+      start_time: start,
+      end_time: end,
+      ticks,
+      stop_reason: "time_limit",
+      under_ai: true,
+      rolled_back: true,
+      used_probe_time: atTime ?? (mockState.sim_control.finished ? start : null),
+      stdout_delta: isXClear ? `what_if probe @ t=${end}: data_out=01\n` : "",
+      forces,
+      changed_signals: changed,
+    };
+    mockState = {
+      ...mockState,
+      console: [
+        ...mockState.console,
+        {
+          source: "what-if",
+          headline: `what_if(${forces.map((f) => `${f.path}=${f.value}`).join(", ")}, +${ticks}t @ t=${start}) -> ${changed.length} changed signals (rolled back)`,
+          detail: resp.stdout_delta,
+        },
+      ],
+    };
+    notifyMock();
+    return resp;
   },
 
   async getSourceFile(path: string): Promise<SourceFilePayload> {

@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use svrun::{AnnotationSeverity, DecisionOption, UiBridge, UiCommand};
 
 use crate::controller::SharedController;
-use crate::waveform::build_workspace_summary;
+use crate::waveform::{build_workspace_summary, WhatIfForceInput};
 
 /// Default loopback TCP port for the live `svrun-studio --driver` control endpoint.
 pub const DEFAULT_DRIVER_PORT: u16 = 7474;
@@ -337,6 +337,67 @@ fn dispatch(
                 Err(err) => (400, "Bad Request", json!({"error": err}).to_string()),
             }
         }
+        ("POST", "/sim/control") => {
+            let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+            let Some(action) = v.get("action").and_then(Value::as_str) else {
+                return (
+                    400,
+                    "Bad Request",
+                    json!({"error": "missing required field 'action'"}).to_string(),
+                );
+            };
+            let ticks = v.get("ticks").and_then(Value::as_u64).unwrap_or(50);
+            let Ok(mut guard) = controller.lock() else {
+                return (
+                    500,
+                    "Internal Server Error",
+                    json!({"error": "studio state lock poisoned"}).to_string(),
+                );
+            };
+            let res = match action {
+                "reset" => guard.sim_reset(),
+                "step_delta" => guard.sim_step_delta().map(|_| ()),
+                "step_time" => guard.sim_step_time().map(|_| ()),
+                "run_ticks" => guard.sim_run_ticks(ticks).map(|_| ()),
+                "run_to_end" => guard.sim_run_to_end().map(|_| ()),
+                other => Err(format!(
+                    "unknown sim action '{other}' (expected reset|step_delta|step_time|run_ticks|run_to_end)"
+                )),
+            };
+            match res {
+                Ok(()) => {
+                    let summary = build_workspace_summary(&guard);
+                    let serialized =
+                        serde_json::to_string(&summary).unwrap_or_else(|_| "{}".to_string());
+                    (200, "OK", serialized)
+                }
+                Err(err) => (400, "Bad Request", json!({"error": err}).to_string()),
+            }
+        }
+        ("POST", "/sim/what-if") => {
+            let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+            let forces: Vec<WhatIfForceInput> = v
+                .get("forces")
+                .and_then(|f| serde_json::from_value(f.clone()).ok())
+                .unwrap_or_default();
+            let ticks = v.get("ticks").and_then(Value::as_u64).unwrap_or(20);
+            let at_time = v.get("at_time").and_then(Value::as_u64);
+            let Ok(mut guard) = controller.lock() else {
+                return (
+                    500,
+                    "Internal Server Error",
+                    json!({"error": "studio state lock poisoned"}).to_string(),
+                );
+            };
+            match guard.run_what_if(&forces, ticks, at_time) {
+                Ok(report) => {
+                    let serialized =
+                        serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string());
+                    (200, "OK", serialized)
+                }
+                Err(err) => (400, "Bad Request", json!({"error": err}).to_string()),
+            }
+        }
         _ => (
             404,
             "Not Found",
@@ -379,16 +440,10 @@ pub fn parse_ui_command(v: &Value) -> Result<UiCommand, String> {
                 cursor_secondary,
             })
         }
-        "add_signals" => Ok(UiCommand::AddSignals(extract_string_array(v, "signals")?)),
-        "set_watched_signals" => Ok(UiCommand::SetWatchedSignals(extract_string_array(
-            v, "signals",
-        )?)),
-        "remove_signals" => Ok(UiCommand::RemoveSignals(extract_string_array(
-            v, "signals",
-        )?)),
-        "highlight_cone" => Ok(UiCommand::HighlightCone(extract_string_array(
-            v, "signals",
-        )?)),
+        "add_signals" => Ok(UiCommand::AddSignals(extract_signal_list(v)?)),
+        "set_watched_signals" => Ok(UiCommand::SetWatchedSignals(extract_signal_list(v)?)),
+        "remove_signals" => Ok(UiCommand::RemoveSignals(extract_signal_list(v)?)),
+        "highlight_cone" => Ok(UiCommand::HighlightCone(extract_signal_list(v)?)),
         "select_scope" => {
             let scope = v
                 .get("scope")
@@ -396,7 +451,7 @@ pub fn parse_ui_command(v: &Value) -> Result<UiCommand, String> {
                 .ok_or_else(|| "select_scope requires 'scope'".to_string())?;
             Ok(UiCommand::SelectScope(scope.to_string()))
         }
-        "add_annotation" => {
+        "add_annotation" | "annotate" => {
             let time = v
                 .get("time")
                 .and_then(Value::as_u64)
@@ -485,6 +540,10 @@ pub fn parse_ui_command(v: &Value) -> Result<UiCommand, String> {
         }
         other => Err(format!("unknown UI action '{other}'")),
     }
+}
+
+fn extract_signal_list(v: &Value) -> Result<Vec<String>, String> {
+    extract_string_array(v, "signals").or_else(|_| extract_string_array(v, "paths"))
 }
 
 fn extract_string_array(v: &Value, key: &str) -> Result<Vec<String>, String> {

@@ -1,25 +1,33 @@
 //! Shared studio state controller implementing [`svrun::UiBridge`] for both the Tauri 2
-//! React workbench and the Chrome-DevTools-style live `--driver` HTTP control server.
+//! React workbench, the Chrome-DevTools-style live `--driver` HTTP control server, and the
+//! atomic filesystem [`crate::bridge::MailboxBridge`].
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use svrun::{
-    sync_ui_from_evidence, AnnotationSeverity, DecisionOption, HeadlessUiBridge, UiBridge,
-    UiCommand, UiState,
+    sync_ui_from_evidence, AnnotationSeverity, DecisionOption, HeadlessUiBridge, Logic4,
+    StopReason, UiBridge, UiCommand, UiState,
 };
 use svrun_wavedb::{
     diff_traces, EvidencePacket, EvidencePayload, TraceMapping, WaveDb, WindowQueryOptions,
 };
 
-use crate::demo::{load_demo, load_path, DemoKind, LoadedWorkspace};
+use crate::demo::{
+    load_demo_with_sim, load_path, load_path_with_sim, DemoKind, LiveSimHandle, LiveSimStepOutput,
+    LoadedWorkspace,
+};
+use crate::waveform::{
+    McpBridgeStatus, SimControlStatus, WhatIfForceInput, WhatIfResponsePayload,
+    WhatIfSignalDiffPayload,
+};
 
 /// Single entry in the studio AI / diagnostic console log.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ConsoleEntry {
-    /// Source tag (`"system"`, `"evidence"`, `"ollama"`, `"driver"`, `"error"`).
+    /// Source tag (`"system"`, `"evidence"`, `"ollama"`, `"driver"`, `"mcp"`, `"sim"`, `"what-if"`, `"error"`).
     pub source: String,
     /// Headline or command summary.
     pub headline: String,
@@ -30,7 +38,7 @@ pub struct ConsoleEntry {
 /// Callback invoked whenever `UiState` or workspace mutates.
 pub type StateHook = Arc<dyn Fn(&UiState) + Send + Sync>;
 
-/// Core shared state synchronized between the Tauri GUI and the live `--driver` server.
+/// Core shared state synchronized between the Tauri GUI, `--driver`, and live MCP mailbox bridge.
 pub struct StudioController {
     /// Loaded waveform database and optional RTL source texts.
     pub workspace: LoadedWorkspace,
@@ -48,9 +56,22 @@ pub struct StudioController {
     pub ai_busy: bool,
     /// Bound live `--driver` port (if enabled).
     pub driver_port: Option<u16>,
-    /// Optional notification hook invoked whenever `UiState` or workspace changes
-    /// (used to emit live Tauri `svrun://ui-state` events to the React frontend).
+    /// Safe `Send` actor handle owning the live `svrun::Simulator` (for demos and `.sv`/`.v` files).
+    simulator: Option<LiveSimHandle>,
+    /// True immediately after a `sim_reset` before any delta/time step executes.
+    sim_just_reset: bool,
+    /// Active live MCP atomic mailbox bridge directory, if enabled.
+    mcp_bridge_dir: Option<PathBuf>,
+    /// Total incoming commands processed via the live MCP mailbox bridge.
+    mcp_commands_processed: u64,
+    /// Human-readable summary of the most recent MCP command received.
+    mcp_last_command: Option<String>,
+    /// Decision IDs proposed by an external MCP agent (or `--driver` client).
+    mcp_decision_ids: Vec<u64>,
+    /// Primary notification hook (typically Tauri `svrun://ui-state` emitter).
     state_hook: Option<StateHook>,
+    /// Additional state hooks (e.g. atomic `ui_state.json` writer for [`crate::bridge::MailboxBridge`]).
+    extra_hooks: Vec<StateHook>,
 }
 
 impl std::fmt::Debug for StudioController {
@@ -61,14 +82,25 @@ impl std::fmt::Debug for StudioController {
             .field("ollama_url", &self.ollama_url)
             .field("ai_busy", &self.ai_busy)
             .field("driver_port", &self.driver_port)
+            .field("has_live_simulator", &self.simulator.is_some())
+            .field("mcp_bridge_dir", &self.mcp_bridge_dir)
+            .field("mcp_commands_processed", &self.mcp_commands_processed)
             .finish_non_exhaustive()
     }
 }
 
 impl StudioController {
-    /// Creates a new [`StudioController`] initialized with `workspace`.
+    /// Creates a new [`StudioController`] initialized with `workspace` (without a live simulator).
     #[must_use]
     pub fn new(workspace: LoadedWorkspace, ollama_url: String) -> Self {
+        Self::new_with_sim(workspace, ollama_url, None)
+    }
+
+    fn new_with_sim(
+        workspace: LoadedWorkspace,
+        ollama_url: String,
+        simulator: Option<LiveSimHandle>,
+    ) -> Self {
         let mut ctrl = Self {
             workspace,
             bridge: HeadlessUiBridge::new(Some("studio-live".to_string())),
@@ -78,28 +110,41 @@ impl StudioController {
             ollama_url,
             ai_busy: false,
             driver_port: None,
+            simulator,
+            sim_just_reset: false,
+            mcp_bridge_dir: None,
+            mcp_commands_processed: 0,
+            mcp_last_command: None,
+            mcp_decision_ids: Vec::new(),
             state_hook: None,
+            extra_hooks: Vec::new(),
         };
         ctrl.initialize_view_from_workspace();
         ctrl
     }
 
-    /// Creates a [`StudioController`] preloaded with the specified built-in demo.
+    /// Creates a [`StudioController`] preloaded with the specified built-in demo and live simulator.
     pub fn from_demo(kind: DemoKind, ollama_url: String) -> Result<Self, String> {
-        let ws = load_demo(kind)?;
-        Ok(Self::new(ws, ollama_url))
+        let (ws, sim) = load_demo_with_sim(kind)?;
+        Ok(Self::new_with_sim(ws, ollama_url, Some(sim)))
     }
 
     /// Creates a [`StudioController`] by loading a `.sv`, `.v`, `.vcd`, or `.fst` file.
     pub fn from_file(path: &Path, max_time: u64, ollama_url: String) -> Result<Self, String> {
-        let ws = load_path(path, max_time)?;
-        Ok(Self::new(ws, ollama_url))
+        let (ws, sim) = load_path_with_sim(path, max_time)?;
+        Ok(Self::new_with_sim(ws, ollama_url, sim))
     }
 
-    /// Registers a state-change callback invoked whenever `UiState` or workspace mutates
+    /// Registers the primary state-change callback invoked whenever `UiState` or workspace mutates
     /// (e.g. to emit live Tauri `svrun://ui-state` events).
     pub fn set_state_hook(&mut self, hook: StateHook) {
         self.state_hook = Some(hook);
+    }
+
+    /// Appends an auxiliary state-change observer (e.g. `MailboxBridge` `ui_state.json` writer)
+    /// without displacing the primary Tauri emitter hook.
+    pub fn add_state_hook(&mut self, hook: StateHook) {
+        self.extra_hooks.push(hook);
     }
 
     /// Convenience wrapper registering a zero-arg repaint/update notification callback.
@@ -107,10 +152,16 @@ impl StudioController {
         self.state_hook = Some(Arc::new(move |_state: &UiState| hook()));
     }
 
-    /// Notifies the registered UI hook with the latest [`UiState`] snapshot.
+    /// Notifies all registered UI hooks with the latest [`UiState`] snapshot.
     pub fn notify_ui_changed(&self) {
+        if self.state_hook.is_none() && self.extra_hooks.is_empty() {
+            return;
+        }
+        let snap = self.bridge.snapshot();
         if let Some(hook) = &self.state_hook {
-            let snap = self.bridge.snapshot();
+            hook(&snap);
+        }
+        for hook in &self.extra_hooks {
             hook(&snap);
         }
     }
@@ -120,27 +171,321 @@ impl StudioController {
         self.notify_ui_changed();
     }
 
+    /// Records the active MCP mailbox bridge directory for status pills and tooltips.
+    pub fn set_mcp_bridge_dir(&mut self, dir: Option<PathBuf>) {
+        self.mcp_bridge_dir = dir;
+    }
+
+    /// Returns the live MCP mailbox bridge status snapshot.
+    #[must_use]
+    pub fn mcp_bridge_status(&self) -> McpBridgeStatus {
+        McpBridgeStatus {
+            enabled: self.mcp_bridge_dir.is_some(),
+            dir: self
+                .mcp_bridge_dir
+                .as_ref()
+                .map(|p| p.display().to_string()),
+            commands_processed: self.mcp_commands_processed,
+            last_command: self.mcp_last_command.clone(),
+        }
+    }
+
+    /// Returns decision IDs proposed by external MCP / `--driver` agents.
+    #[must_use]
+    pub fn mcp_decision_ids(&self) -> &[u64] {
+        &self.mcp_decision_ids
+    }
+
+    /// Applies a [`UiCommand`] originating from an external MCP agent via [`crate::bridge::MailboxBridge`],
+    /// recording telemetry, console visibility, and MCP decision origin tags.
+    pub fn apply_external_mcp_command(
+        &mut self,
+        cmd: UiCommand,
+        source: &str,
+        summary: &str,
+    ) -> UiState {
+        let is_propose = matches!(cmd, UiCommand::ProposeDecision { .. });
+        let before_max_id = self
+            .bridge
+            .snapshot()
+            .decisions
+            .iter()
+            .map(|d| d.id)
+            .max()
+            .unwrap_or(0);
+        let state = self.bridge.apply(cmd);
+        if is_propose {
+            if let Some(new_dec) = state.decisions.iter().find(|d| d.id > before_max_id) {
+                if !self.mcp_decision_ids.contains(&new_dec.id) {
+                    self.mcp_decision_ids.push(new_dec.id);
+                }
+            }
+        }
+        self.mcp_commands_processed += 1;
+        self.mcp_last_command = Some(summary.to_string());
+        self.push_console("mcp", format!("{source}: {summary}"), String::new());
+        state
+    }
+
+    /// Returns the live interactive [`SimControlStatus`] snapshot.
+    #[must_use]
+    pub fn sim_control_status(&self) -> SimControlStatus {
+        match &self.simulator {
+            Some(sim) => {
+                let st = sim.status();
+                let stop_reason = if self.sim_just_reset {
+                    "ready".to_string()
+                } else {
+                    stop_reason_label(st.stop_reason).to_string()
+                };
+                SimControlStatus {
+                    available: true,
+                    time: st.time,
+                    delta_count: st.delta_count,
+                    stop_reason,
+                    finished: st.finished,
+                    max_time: sim.origin().max_time(),
+                    backend: st.backend.clone(),
+                    under_ai: st.under_ai,
+                    forced_count: st.forced_count,
+                }
+            }
+            None => SimControlStatus {
+                available: false,
+                time: self.workspace.db.end_time(),
+                delta_count: 0,
+                stop_reason: "static_trace".to_string(),
+                finished: true,
+                max_time: self.workspace.db.end_time(),
+                backend: "wavedb".to_string(),
+                under_ai: false,
+                forced_count: 0,
+            },
+        }
+    }
+
+    /// Resets the live [`LiveSimHandle`] back to `t=0` and refreshes the waveform view.
+    pub fn sim_reset(&mut self) -> Result<(), String> {
+        let out = self
+            .simulator
+            .as_mut()
+            .ok_or_else(|| "no live SystemVerilog simulator attached (static trace)".to_string())?
+            .reset()?;
+        self.workspace.db = out.db;
+        self.workspace.sim_stdout = out.stdout;
+        self.sim_just_reset = true;
+
+        let end_view = 20u64.max(self.workspace.db.end_time());
+        let _ = self.bridge.apply(UiCommand::FocusTime {
+            t_start: 0,
+            t_end: end_view,
+            cursor_primary: Some(0),
+            cursor_secondary: None,
+        });
+        self.push_console(
+            "sim",
+            "Reset live simulator to t=0".to_string(),
+            "Ready for Step Δ, Step Time, Run +50t, Run to End, or What-If.".to_string(),
+        );
+        Ok(())
+    }
+
+    /// Advances the live simulator by a single IEEE 1800 delta cycle.
+    pub fn sim_step_delta(&mut self) -> Result<StopReason, String> {
+        let out = self
+            .simulator
+            .as_mut()
+            .ok_or_else(|| "no live SystemVerilog simulator attached (static trace)".to_string())?
+            .step_delta()?;
+        let reason = out.status.stop_reason;
+        self.apply_sim_step_output("Step Δ", out);
+        Ok(reason)
+    }
+
+    /// Advances the live simulator through the next simulation timestamp.
+    pub fn sim_step_time(&mut self) -> Result<StopReason, String> {
+        let out = self
+            .simulator
+            .as_mut()
+            .ok_or_else(|| "no live SystemVerilog simulator attached (static trace)".to_string())?
+            .step_time()?;
+        let reason = out.status.stop_reason;
+        self.apply_sim_step_output("Step Time", out);
+        Ok(reason)
+    }
+
+    /// Advances the live simulator by `ticks` simulation ticks from its current timestamp.
+    pub fn sim_run_ticks(&mut self, ticks: u64) -> Result<StopReason, String> {
+        let step = ticks.max(1);
+        let out = self
+            .simulator
+            .as_mut()
+            .ok_or_else(|| "no live SystemVerilog simulator attached (static trace)".to_string())?
+            .run_ticks(step)?;
+        let reason = out.status.stop_reason;
+        self.apply_sim_step_output(&format!("Run +{step}t"), out);
+        Ok(reason)
+    }
+
+    /// Runs the live simulator until `$finish`, empty event queue, or configured `max_time`.
+    pub fn sim_run_to_end(&mut self) -> Result<StopReason, String> {
+        let out = {
+            let sim = self.simulator.as_mut().ok_or_else(|| {
+                "no live SystemVerilog simulator attached (static trace)".to_string()
+            })?;
+            let max_time = sim.origin().max_time();
+            sim.run_to_end(max_time)?
+        };
+        let reason = out.status.stop_reason;
+        self.apply_sim_step_output("Run to End", out);
+        Ok(reason)
+    }
+
+    fn apply_sim_step_output(&mut self, label: &str, out: LiveSimStepOutput) {
+        self.sim_just_reset = false;
+        self.workspace.db = out.db;
+        self.workspace.sim_stdout = out.stdout;
+
+        let cur_vp = self.bridge.snapshot().viewport;
+        let new_end = self.workspace.db.end_time().max(20).max(cur_vp.t_end);
+        let _ = self.bridge.apply(UiCommand::FocusTime {
+            t_start: cur_vp.t_start,
+            t_end: new_end,
+            cursor_primary: Some(out.status.time),
+            cursor_secondary: cur_vp.cursor_secondary,
+        });
+        self.push_console(
+            "sim",
+            format!(
+                "{label} -> t={} (Δ={}, {})",
+                out.status.time,
+                out.status.delta_count,
+                stop_reason_label(out.status.stop_reason)
+            ),
+            String::new(),
+        );
+    }
+
+    /// Executes a zero-side-effect counterfactual `Simulator::what_if` probe and returns the
+    /// structured before/after signal diff and stdout delta.
+    pub fn run_what_if(
+        &mut self,
+        forces: &[WhatIfForceInput],
+        ticks: u64,
+        at_time: Option<u64>,
+    ) -> Result<WhatIfResponsePayload, String> {
+        if forces.is_empty() {
+            return Err("what_if requires at least one signal force".to_string());
+        }
+        let ticks = ticks.max(1);
+
+        let mut parsed_lits = Vec::with_capacity(forces.len());
+        let mut actor_forces = Vec::with_capacity(forces.len());
+        for f in forces {
+            let trimmed_path = f.path.trim();
+            let trimmed_val = f.value.trim();
+            if trimmed_path.is_empty() {
+                return Err("force signal path must not be empty".to_string());
+            }
+            let lit = Logic4::parse_sv_literal(trimmed_val).ok_or_else(|| {
+                format!(
+                    "invalid SystemVerilog literal '{trimmed_val}' (examples: 1'b0, 1'b1, 8'h00, 'x)"
+                )
+            })?;
+            parsed_lits.push((trimmed_path.to_string(), trimmed_val.to_string()));
+            actor_forces.push((trimmed_path.to_string(), lit));
+        }
+
+        let fallback_time = self.bridge.snapshot().viewport.cursor_primary.unwrap_or(0);
+        let sim = self.simulator.as_ref().ok_or_else(|| {
+            "what_if requires a live SystemVerilog design (.sv/.v or built-in demo)".to_string()
+        })?;
+        let (report, used_probe_time) = sim.what_if(actor_forces, ticks, at_time, fallback_time)?;
+
+        let changed_signals: Vec<WhatIfSignalDiffPayload> = report
+            .changed_signals
+            .iter()
+            .map(|d| {
+                let before_str = d.before.to_string();
+                let after_str = d.after.to_string();
+                WhatIfSignalDiffPayload {
+                    path: d.full_path.clone(),
+                    before_has_x: !d.before.is_known(),
+                    after_has_x: !d.after.is_known(),
+                    before: before_str,
+                    after: after_str,
+                }
+            })
+            .collect();
+
+        let force_desc = parsed_lits
+            .iter()
+            .map(|(p, v)| format!("{p}={v}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.push_console(
+            "what-if",
+            format!(
+                "what_if({force_desc}, +{ticks}t @ t={}) -> {} changed signals (rolled back)",
+                report.start_time,
+                changed_signals.len()
+            ),
+            if report.stdout_delta.is_empty() {
+                String::new()
+            } else {
+                format!("stdout_delta:\n{}", report.stdout_delta)
+            },
+        );
+
+        Ok(WhatIfResponsePayload {
+            start_time: report.start_time,
+            end_time: report.end_time,
+            ticks,
+            stop_reason: stop_reason_label(report.stop_reason).to_string(),
+            under_ai: report.under_ai,
+            rolled_back: true,
+            used_probe_time,
+            stdout_delta: report.stdout_delta,
+            forces: parsed_lits
+                .into_iter()
+                .map(|(path, value)| WhatIfForceInput { path, value })
+                .collect(),
+            changed_signals,
+        })
+    }
+
     /// Replaces the loaded workspace and resets viewport, watched signals, and initial evidence.
     pub fn replace_workspace(&mut self, workspace: LoadedWorkspace) {
+        self.replace_workspace_with_sim(workspace, None);
+    }
+
+    fn replace_workspace_with_sim(
+        &mut self,
+        workspace: LoadedWorkspace,
+        simulator: Option<LiveSimHandle>,
+    ) {
         self.workspace = workspace;
+        self.simulator = simulator;
+        self.sim_just_reset = false;
         self.last_evidence = None;
         self.focused_source = None;
+        self.mcp_decision_ids.clear();
         self.bridge = HeadlessUiBridge::new(Some("studio-live".to_string()));
         self.initialize_view_from_workspace();
         self.notify_ui_changed();
     }
 
-    /// Reloads a built-in demo design.
+    /// Reloads a built-in demo design with a live [`LiveSimHandle`].
     pub fn load_demo_workspace(&mut self, kind: DemoKind) -> Result<(), String> {
-        let ws = load_demo(kind)?;
-        self.replace_workspace(ws);
+        let (ws, sim) = load_demo_with_sim(kind)?;
+        self.replace_workspace_with_sim(ws, Some(sim));
         Ok(())
     }
 
     /// Loads a `.sv`, `.v`, `.vcd`, or `.fst` file from disk.
     pub fn load_file_workspace(&mut self, path: &Path, max_time: u64) -> Result<(), String> {
-        let ws = load_path(path, max_time)?;
-        self.replace_workspace(ws);
+        let (ws, sim) = load_path_with_sim(path, max_time)?;
+        self.replace_workspace_with_sim(ws, sim);
         Ok(())
     }
 
@@ -449,4 +794,15 @@ pub fn parse_file_line(loc: &str) -> Option<(String, u32)> {
         return None;
     }
     Some((file.to_string(), line))
+}
+
+fn stop_reason_label(reason: StopReason) -> &'static str {
+    match reason {
+        StopReason::Finished => "finished",
+        StopReason::Stopped => "stopped",
+        StopReason::NoEvents => "no_events",
+        StopReason::TimeLimit => "time_limit",
+        StopReason::StepComplete => "step_complete",
+        _ => "unknown",
+    }
 }

@@ -1,16 +1,20 @@
 // Cross-pane ContextBar & toolbar: Demo picker, File/Sim quick loader,
-// Zoom/Fit controls, C1/C2/Δt cursor metrics, Radix selector, and Layout presets.
+// Live Sim Transport Bar (Reset, Step Δ, Step Time, Run +50t, Run End),
+// What-If Force Probe trigger, Zoom/Fit controls, C1/C2/Δt cursor metrics, Radix selector, and Layout presets.
 
 import { useState } from "react";
-import type { DemoKey, LayoutPreset, Radix, WorkspaceSummary } from "../types";
+import type { DemoKey, LayoutPreset, Radix, SimControlAction, WorkspaceSummary } from "../types";
 
 export function ContextBar({
   workspace,
   radix,
   layoutPreset,
+  simBusy,
   onLoadDemo,
   onLoadFile,
   onPickFile,
+  onSimControl,
+  onOpenWhatIf,
   onZoomIn,
   onZoomOut,
   onFitAll,
@@ -21,9 +25,12 @@ export function ContextBar({
   workspace: WorkspaceSummary | null;
   radix: Radix;
   layoutPreset: LayoutPreset;
+  simBusy: boolean;
   onLoadDemo: (demo: DemoKey) => void;
   onLoadFile: (path: string, maxTime?: number) => void;
   onPickFile: () => void;
+  onSimControl: (action: SimControlAction, ticks?: number) => void;
+  onOpenWhatIf: () => void;
   onZoomIn: () => void;
   onZoomOut: () => void;
   onFitAll: () => void;
@@ -36,6 +43,8 @@ export function ContextBar({
   const c1 = vp?.cursor_primary ?? null;
   const c2 = vp?.cursor_secondary ?? null;
   const delta = c1 !== null && c2 !== null ? Math.abs(c1 - c2) : null;
+  const sim = workspace?.sim_control;
+  const simAvailable = !!sim?.available;
 
   return (
     <div className="toolrow" role="toolbar" aria-label="Workbench controls">
@@ -78,6 +87,80 @@ export function ContextBar({
           Browse…
         </button>
       </form>
+
+      <span className="vsep" />
+
+      <div
+        className="btn-group sim-transport"
+        role="group"
+        aria-label="Simulation transport"
+        data-testid="sim-transport"
+      >
+        <button
+          type="button"
+          className="btn small"
+          disabled={!simAvailable || simBusy}
+          onClick={() => onSimControl("reset")}
+          title="Reset live simulator to t=0"
+        >
+          Reset
+        </button>
+        <button
+          type="button"
+          className="btn small"
+          disabled={!simAvailable || simBusy || !!sim?.finished}
+          onClick={() => onSimControl("step_delta")}
+          title="Advance by one IEEE 1800 delta cycle"
+        >
+          Step Δ
+        </button>
+        <button
+          type="button"
+          className="btn small"
+          disabled={!simAvailable || simBusy || !!sim?.finished}
+          onClick={() => onSimControl("step_time")}
+          title="Advance to next simulation timestamp"
+        >
+          Step Time
+        </button>
+        <button
+          type="button"
+          className="btn small"
+          disabled={!simAvailable || simBusy || !!sim?.finished}
+          onClick={() => onSimControl("run_ticks", 50)}
+          title="Run live simulator +50 ticks"
+        >
+          Run +50t
+        </button>
+        <button
+          type="button"
+          className="btn small"
+          disabled={!simAvailable || simBusy || !!sim?.finished}
+          onClick={() => onSimControl("run_to_end")}
+          title="Run live simulator to $finish or max_time"
+        >
+          Run to End
+        </button>
+        {simAvailable && sim && (
+          <span
+            className="sim-clock-pill mono small"
+            title={`Live Simulator (${sim.backend}) · status: ${sim.stop_reason}`}
+            data-testid="sim-clock-pill"
+          >
+            t={sim.time} · Δ{sim.delta_count}
+          </span>
+        )}
+      </div>
+
+      <button
+        type="button"
+        className="btn small active"
+        disabled={!simAvailable}
+        onClick={onOpenWhatIf}
+        title="Run zero-side-effect counterfactual what_if force probe"
+      >
+        What-If
+      </button>
 
       <span className="vsep" />
 
