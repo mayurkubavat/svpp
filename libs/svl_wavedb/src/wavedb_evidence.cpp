@@ -1,0 +1,427 @@
+#include <fmt/format.h>
+
+#include <algorithm>
+#include <queue>
+#include <ranges>
+#include <set>
+#include <unordered_set>
+
+#include "wavedb_internal.hpp"
+
+namespace svl::wavedb {
+
+EvidencePacket WaveDb::InspectState(uint64_t time, std::string_view glob_pattern,
+                                    size_t max_signals) const {
+  EvidencePacket pkt;
+  pkt.kind = EvidenceKind::kInspectState;
+  pkt.query_time = time;
+  pkt.query = std::string(glob_pattern);
+
+  std::vector<SignalId> matched;
+  for (const WaveSignalRecord& rec : signals_) {
+    if (MatchGlob(glob_pattern, rec.path)) {
+      matched.push_back(rec.id);
+    }
+  }
+  pkt.total_matched = matched.size();
+  pkt.truncated = matched.size() > max_signals;
+
+  for (size_t i = 0; i < std::min(matched.size(), max_signals); ++i) {
+    const WaveSignalRecord& rec = signals_[matched[i].Index()];
+    const auto tv = ValueAt(rec.id, time);
+    const Logic4 val = tv.has_value() ? tv->value : Logic4::AllX(rec.width, rec.is_signed);
+    InspectSignalEntry e;
+    e.path = rec.path;
+    e.width = rec.width;
+    e.value = detail::FormatSvValue(val);
+    if (rec.width > 1u) {
+      e.hex = val.FormatCompactSv();
+    }
+    detail::AnalyzeXz(val, e.has_x, e.has_z, e.xz_bit_count, e.xz_bits);
+    e.forced = tv.has_value() && tv->forced;
+    e.sample_time = tv.has_value() ? tv->time : 0u;
+    pkt.signals.push_back(std::move(e));
+  }
+  pkt.summary = fmt::format("inspected {}/{} signals matching '{}' at t={}", pkt.signals.size(),
+                            pkt.total_matched, glob_pattern, time);
+  return pkt;
+}
+
+EvidencePacket WaveDb::ActiveDriverCone(std::string_view signal_path, uint64_t time,
+                                        uint32_t max_depth) const {
+  EvidencePacket pkt;
+  pkt.kind = EvidenceKind::kActiveDriverCone;
+  pkt.query_time = time;
+  pkt.query = std::string(signal_path);
+
+  const auto root = FindSignal(signal_path);
+  if (!root.has_value()) {
+    pkt.summary = fmt::format("signal '{}' not found", signal_path);
+    return pkt;
+  }
+
+  std::unordered_set<size_t> visited;
+  std::queue<std::pair<SignalId, uint32_t>> bfs;
+  bfs.emplace(*root, 0u);
+  visited.insert(root->Index());
+
+  auto find_power_cause = [&](SignalId sid, std::string_view sig_path, uint64_t t_change,
+                              bool allow_earlier) -> const sim::PowerDomainEvent* {
+    const sim::PowerDomainEvent* fallback = nullptr;
+    for (const sim::PowerDomainEvent& ev : std::views::reverse(power_events_)) {
+      if (ev.time > t_change) {
+        continue;
+      }
+      if (ev.kind != sim::LpDomainEventKind::kEnterCorrupt &&
+          ev.kind != sim::LpDomainEventKind::kRetentionHazard &&
+          ev.kind != sim::LpDomainEventKind::kSramDisturb) {
+        continue;
+      }
+      const bool sig_match =
+          std::ranges::find(ev.affected_signals, sid) != ev.affected_signals.end() ||
+          std::ranges::find(ev.affected_paths, sig_path) != ev.affected_paths.end();
+      if (!sig_match) {
+        continue;
+      }
+      if (ev.time == t_change) {
+        return &ev;
+      }
+      if (allow_earlier && fallback == nullptr) {
+        fallback = &ev;
+      }
+    }
+    return fallback;
+  };
+
+  while (!bfs.empty()) {
+    const auto [sid, depth] = bfs.front();
+    bfs.pop();
+    const WaveSignalRecord& rec = signals_[sid.Index()];
+    const auto tv = ValueAt(sid, time);
+
+    DriverConeNode node;
+    node.signal = rec.path;
+    node.depth = depth;
+    node.value = tv.has_value() ? detail::FormatSvValue(tv->value) : "unknown";
+    node.last_change_time = tv.has_value() ? tv->time : 0u;
+
+    const bool had_explicit_driver = tv.has_value() && tv->driver.IsValid();
+    if (!had_explicit_driver && tv.has_value()) {
+      if (const auto* pev = find_power_cause(sid, rec.path, node.last_change_time, true);
+          pev != nullptr) {
+        node.power_domain = pev->domain;
+        node.power_cause =
+            fmt::format("{}: {}", sim::LpDomainEventKindName(pev->kind), pev->detail);
+      }
+    }
+
+    ProcessId drv = tv.has_value() ? tv->driver : ProcessId::Invalid();
+    if (!drv.IsValid() && !node.power_domain.has_value() &&
+        sid.Index() < writers_of_signal_.size() && !writers_of_signal_[sid.Index()].empty()) {
+      drv = writers_of_signal_[sid.Index()][0];
+    }
+    node.driver_process = drv;
+
+    if (drv.IsValid() && drv.Index() < process_meta_.size()) {
+      const ProcessMeta& pm = process_meta_[drv.Index()];
+      node.source_loc = pm.source_loc;
+      node.branches = BranchesForProcessAt(drv, node.last_change_time);
+      for (SignalId in_sid : pm.read_signals) {
+        if (in_sid.Index() < signals_.size()) {
+          node.inputs.push_back(signals_[in_sid.Index()].path);
+          if (depth + 1u <= max_depth && visited.insert(in_sid.Index()).second) {
+            bfs.emplace(in_sid, depth + 1u);
+          }
+        }
+      }
+    }
+    pkt.cone.push_back(std::move(node));
+  }
+
+  pkt.summary = fmt::format("driver cone for '{}' at t={} ({} nodes, max_depth={})", signal_path,
+                            time, pkt.cone.size(), max_depth);
+  return pkt;
+}
+
+EvidencePacket WaveDb::FindXOrigin(std::string_view signal_path, uint64_t time,
+                                   uint32_t max_depth) const {
+  EvidencePacket pkt;
+  pkt.kind = EvidenceKind::kFindXOrigin;
+  pkt.query_time = time;
+  pkt.query = std::string(signal_path);
+
+  const auto root = FindSignal(signal_path);
+  if (!root.has_value()) {
+    pkt.summary = fmt::format("signal '{}' not found", signal_path);
+    return pkt;
+  }
+
+  // Helper: find earliest timestamp <= `limit_time` where `sig`'s settled per-timestep value
+  // entered an X state continuously leading up to `limit_time` (ignoring transient intra-timestep
+  // delta glitches such as ungated clock NBA writes immediately re-corrupted in PostDelta).
+  auto find_x_entry = [&](SignalId sid, uint64_t limit_time) -> std::optional<WaveTransition> {
+    const auto& tx = signals_[sid.Index()].transitions;
+    std::optional<WaveTransition> entry;
+    std::optional<uint64_t> seen_time;
+    for (const WaveTransition& w : std::views::reverse(tx)) {
+      if (w.time > limit_time) {
+        continue;
+      }
+      if (seen_time.has_value() && w.time == *seen_time) {
+        continue;
+      }
+      seen_time = w.time;
+      if (w.value.HasX()) {
+        entry = w;
+      } else {
+        break;
+      }
+    }
+    return entry;
+  };
+
+  auto find_power_cause = [&](SignalId sid, std::string_view sig_path, uint64_t t_change,
+                              bool allow_earlier) -> const sim::PowerDomainEvent* {
+    const sim::PowerDomainEvent* fallback = nullptr;
+    for (const sim::PowerDomainEvent& ev : std::views::reverse(power_events_)) {
+      if (ev.time > t_change) {
+        continue;
+      }
+      if (ev.kind != sim::LpDomainEventKind::kEnterCorrupt &&
+          ev.kind != sim::LpDomainEventKind::kRetentionHazard &&
+          ev.kind != sim::LpDomainEventKind::kSramDisturb) {
+        continue;
+      }
+      const bool sig_match =
+          std::ranges::find(ev.affected_signals, sid) != ev.affected_signals.end() ||
+          std::ranges::find(ev.affected_paths, sig_path) != ev.affected_paths.end();
+      if (!sig_match) {
+        continue;
+      }
+      if (ev.time == t_change) {
+        return &ev;
+      }
+      if (allow_earlier && fallback == nullptr) {
+        fallback = &ev;
+      }
+    }
+    return fallback;
+  };
+
+  auto cur_entry = find_x_entry(*root, time);
+  if (!cur_entry.has_value()) {
+    pkt.summary = fmt::format("signal '{}' has no X bits at t={}", signal_path, time);
+    return pkt;
+  }
+
+  SignalId cur_sig = *root;
+  uint64_t cur_time = cur_entry->time;
+  std::unordered_set<size_t> visited;
+
+  for (uint32_t depth = 0; depth <= max_depth; ++depth) {
+    visited.insert(cur_sig.Index());
+    const WaveSignalRecord& rec = signals_[cur_sig.Index()];
+
+    DriverConeNode node;
+    node.signal = rec.path;
+    node.depth = depth;
+    node.value = detail::FormatSvValue(cur_entry->value);
+    node.last_change_time = cur_time;
+
+    const sim::PowerDomainEvent* power_ev =
+        !cur_entry->driver.IsValid() ? find_power_cause(cur_sig, rec.path, cur_time, true)
+                                     : nullptr;
+    if (power_ev != nullptr) {
+      node.power_domain = power_ev->domain;
+      node.power_cause =
+          fmt::format("{}: {}", sim::LpDomainEventKindName(power_ev->kind), power_ev->detail);
+    }
+
+    ProcessId drv = cur_entry->driver;
+    if (!drv.IsValid() && power_ev == nullptr && cur_sig.Index() < writers_of_signal_.size() &&
+        !writers_of_signal_[cur_sig.Index()].empty()) {
+      drv = writers_of_signal_[cur_sig.Index()][0];
+    }
+    node.driver_process = drv;
+
+    std::optional<SignalId> next_x_input;
+    std::optional<WaveTransition> next_x_entry;
+
+    if (power_ev == nullptr && drv.IsValid() && drv.Index() < process_meta_.size()) {
+      const ProcessMeta& pm = process_meta_[drv.Index()];
+      node.source_loc = pm.source_loc;
+      node.branches = BranchesForProcessAt(drv, node.last_change_time);
+      for (SignalId in_sid : pm.read_signals) {
+        if (in_sid.Index() >= signals_.size()) {
+          continue;
+        }
+        node.inputs.push_back(signals_[in_sid.Index()].path);
+        if (visited.contains(in_sid.Index())) {
+          continue;
+        }
+        if (auto in_entry = find_x_entry(in_sid, cur_time); in_entry.has_value()) {
+          if (!next_x_entry.has_value() || in_entry->time <= next_x_entry->time) {
+            next_x_input = in_sid;
+            next_x_entry = in_entry;
+          }
+        }
+      }
+    }
+
+    pkt.x_origin_signal = rec.path;
+    pkt.x_origin_time = cur_time;
+    if (!node.source_loc.empty()) {
+      pkt.x_origin_loc = node.source_loc;
+    }
+    if (power_ev != nullptr) {
+      pkt.x_origin_power_domain = power_ev->domain;
+      pkt.x_origin_power_event = std::string(sim::LpDomainEventKindName(power_ev->kind));
+      pkt.x_origin_power_detail = power_ev->detail;
+    }
+    pkt.cone.push_back(std::move(node));
+
+    if (!next_x_input.has_value()) {
+      break;
+    }
+    cur_sig = *next_x_input;
+    cur_entry = next_x_entry;
+    cur_time = cur_entry->time;
+  }
+
+  if (pkt.x_origin_power_domain.has_value()) {
+    pkt.summary =
+        fmt::format("earliest X origin for '{}' traces to '{}' at t={} (UPF {} on domain '{}': {})",
+                    signal_path, pkt.x_origin_signal.value_or(""), pkt.x_origin_time.value_or(0),
+                    pkt.x_origin_power_event.value_or("ENTER_CORRUPT"), *pkt.x_origin_power_domain,
+                    pkt.x_origin_power_detail.value_or(""));
+  } else {
+    pkt.summary = fmt::format("earliest X origin for '{}' traces to '{}' at t={}", signal_path,
+                              pkt.x_origin_signal.value_or(""), pkt.x_origin_time.value_or(0));
+  }
+  return pkt;
+}
+
+EvidencePacket WaveDb::QueryWaveWindow(std::string_view glob_pattern, uint64_t t_start,
+                                       uint64_t t_end, size_t max_transitions) const {
+  EvidencePacket pkt;
+  pkt.kind = EvidenceKind::kQueryWaveWindow;
+  pkt.query_time = t_start;
+  pkt.query = fmt::format("{} [{},{}]", glob_pattern, t_start, t_end);
+
+  for (const WaveSignalRecord& rec : signals_) {
+    if (!MatchGlob(glob_pattern, rec.path)) {
+      continue;
+    }
+    WindowSignalSeries ser;
+    ser.path = rec.path;
+    ser.width = rec.width;
+    for (const WaveTransition& w : rec.transitions) {
+      if (w.time < t_start || w.time > t_end) {
+        continue;
+      }
+      ++ser.total_transitions;
+      if (ser.samples.size() < max_transitions) {
+        ser.samples.push_back(WindowSignalSeries::Sample{
+            .time = w.time,
+            .delta = w.delta,
+            .value = detail::FormatSvValue(w.value),
+            .has_x = w.value.HasX(),
+        });
+      } else {
+        pkt.truncated = true;
+      }
+    }
+    pkt.series.push_back(std::move(ser));
+  }
+  pkt.summary = fmt::format("window [{},{}] matched {} signals for '{}'", t_start, t_end,
+                            pkt.series.size(), glob_pattern);
+  return pkt;
+}
+
+EvidencePacket WaveDb::DiffTraces(const WaveDb& lhs, const WaveDb& rhs,
+                                  std::string_view glob_pattern, size_t max_diffs) {
+  EvidencePacket pkt;
+  pkt.kind = EvidenceKind::kDiffTraces;
+  pkt.query = std::string(glob_pattern);
+
+  std::set<std::string> all_paths;
+  for (const WaveSignalRecord& s : lhs.signals_) {
+    if (MatchGlob(glob_pattern, s.path)) {
+      all_paths.insert(s.path);
+    }
+  }
+  for (const WaveSignalRecord& s : rhs.signals_) {
+    if (MatchGlob(glob_pattern, s.path)) {
+      all_paths.insert(s.path);
+    }
+  }
+
+  for (const std::string& path : all_paths) {
+    const auto lid = lhs.FindSignal(path);
+    const auto rid = rhs.FindSignal(path);
+    if (!lid.has_value() || !rid.has_value()) {
+      if (pkt.diffs.size() < max_diffs) {
+        pkt.diffs.push_back(TraceDiffEntry{
+            .path = path,
+            .time = 0,
+            .lhs_value = lid.has_value() ? "present" : "missing",
+            .rhs_value = rid.has_value() ? "present" : "missing",
+            .classification = "missing_signal",
+        });
+      }
+      continue;
+    }
+
+    std::set<uint64_t> times;
+    for (const WaveTransition& w : lhs.signals_[lid->Index()].transitions) {
+      times.insert(w.time);
+    }
+    for (const WaveTransition& w : rhs.signals_[rid->Index()].transitions) {
+      times.insert(w.time);
+    }
+
+    for (uint64_t t : times) {
+      const auto lv = lhs.ValueAt(*lid, t);
+      const auto rv = rhs.ValueAt(*rid, t);
+      const std::string ls = lv.has_value() ? detail::FormatSvValue(lv->value) : "none";
+      const std::string rs = rv.has_value() ? detail::FormatSvValue(rv->value) : "none";
+      if (ls != rs) {
+        if (!pkt.first_divergence_time.has_value() || t < *pkt.first_divergence_time) {
+          pkt.first_divergence_time = t;
+        }
+        if (pkt.diffs.size() < max_diffs) {
+          const bool either_x =
+              (lv.has_value() && lv->value.HasX()) || (rv.has_value() && rv->value.HasX());
+          pkt.diffs.push_back(TraceDiffEntry{
+              .path = path,
+              .time = t,
+              .lhs_value = ls,
+              .rhs_value = rs,
+              .classification = either_x ? "x_mismatch" : "value_mismatch",
+          });
+        } else {
+          pkt.truncated = true;
+        }
+        break;  // Report first divergence per signal.
+      }
+    }
+  }
+
+  std::ranges::sort(pkt.diffs, [](const TraceDiffEntry& a, const TraceDiffEntry& b) {
+    if (a.time != b.time) {
+      return a.time < b.time;
+    }
+    return a.path < b.path;
+  });
+
+  if (pkt.first_divergence_time.has_value()) {
+    pkt.query_time = *pkt.first_divergence_time;
+    pkt.summary = fmt::format("{} signal divergence(s); first t_div={}", pkt.diffs.size(),
+                              *pkt.first_divergence_time);
+  } else {
+    pkt.summary = fmt::format("traces match across {} signal(s)", all_paths.size());
+  }
+  return pkt;
+}
+
+}  // namespace svl::wavedb

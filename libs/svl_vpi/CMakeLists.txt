@@ -1,5 +1,6 @@
 add_library(svl_vpi STATIC
-  src/vpi.cpp
+  src/vpi_session.cpp
+  src/vpi_abi.cpp
 )
 add_library(svl::vpi ALIAS svl_vpi)
 

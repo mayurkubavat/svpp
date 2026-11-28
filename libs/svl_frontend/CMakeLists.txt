@@ -1,4 +1,15 @@
-add_library(svl_frontend STATIC src/lower.cpp)
+add_library(
+  svl_frontend STATIC
+  src/lower_scope.cpp
+  src/lower_behavior.cpp
+  src/lower_class.cpp
+  src/lower_crv.cpp
+  src/lower_cov.cpp
+  src/lower_stmt.cpp
+  src/lower_lvalue.cpp
+  src/lower_expr.cpp
+  src/lower_sva.cpp
+  src/lower_helpers.cpp)
 
 add_library(svl::frontend ALIAS svl_frontend)
 

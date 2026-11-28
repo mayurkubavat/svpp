@@ -111,7 +111,21 @@ if find libs apps/svl tests -name '*.rs' | grep -q . ; then
     echo "ERROR: Rust source file found inside C++23 tree!"
     exit 1
 fi
-echo "Module DAG & purity boundaries clean."
+# File-size guardrail on `libs/` and `apps/` `.cpp` files (warn >800 LOC, fail >1,200 LOC).
+SIZE_FAIL=0
+while IFS= read -r -d '' cppf; do
+    lines="$(wc -l < "${cppf}" | tr -d '[:space:]')"
+    if (( lines > 1200 )); then
+        echo "ERROR: ${cppf} has ${lines} LOC (exceeds hard limit of 1200 LOC)!"
+        SIZE_FAIL=1
+    elif (( lines > 800 )); then
+        echo "WARNING: ${cppf} has ${lines} LOC (exceeds soft target of 800 LOC)"
+    fi
+done < <(find libs apps -path '*/node_modules' -prune -o -type f -name '*.cpp' -print0 2>/dev/null)
+if (( SIZE_FAIL != 0 )); then
+    exit 1
+fi
+echo "Module DAG, purity & file-size boundaries clean."
 
 echo "==> [5/6] Building & testing ASan + UBSan preset"
 cmake --preset asan-ubsan

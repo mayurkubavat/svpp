@@ -1,5 +1,6 @@
 add_library(svl_mcp STATIC
   src/server.cpp
+  src/server_tools.cpp
 )
 add_library(svl::mcp ALIAS svl_mcp)
 

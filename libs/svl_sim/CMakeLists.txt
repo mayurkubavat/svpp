@@ -2,7 +2,15 @@ add_library(
   svl_sim STATIC
   src/vcd.cpp
   src/hvl_heap.cpp
-  src/kernel.cpp)
+  src/kernel_ops.cpp
+  src/kernel_scheduler.cpp
+  src/kernel_state.cpp
+  src/kernel_expr.cpp
+  src/kernel_hvl.cpp
+  src/kernel_crv_cov.cpp
+  src/kernel_systasks.cpp
+  src/kernel_stmt.cpp
+  src/kernel_sva.cpp)
 
 add_library(svl::sim ALIAS svl_sim)
 

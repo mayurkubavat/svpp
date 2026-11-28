@@ -3,7 +3,13 @@ add_library(
   src/source.cpp
   src/lexer.cpp
   src/preprocessor.cpp
-  src/parser.cpp
+  src/parser_core.cpp
+  src/parser_decl.cpp
+  src/parser_class.cpp
+  src/parser_sva.cpp
+  src/parser_crv_cov.cpp
+  src/parser_stmt.cpp
+  src/parser_expr.cpp
   src/elab.cpp)
 
 add_library(svl::lang ALIAS svl_lang)

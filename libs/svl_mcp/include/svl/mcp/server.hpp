@@ -76,6 +76,7 @@ class McpServer {
   [[nodiscard]] UiBridge& Bridge() noexcept { return *bridge_; }
 
  private:
+  friend struct McpToolDispatcher;
   struct Session {
     std::string id;
     ir::SimDesign design;

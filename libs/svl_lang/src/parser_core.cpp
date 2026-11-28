@@ -1,0 +1,670 @@
+#include <fmt/format.h>
+
+#include <algorithm>
+#include <cstdlib>
+
+#include "parser_internal.hpp"
+
+namespace svl::lang {
+
+namespace detail {
+
+bool IsDirectionToken(TokenKind k) noexcept {
+  return k == TokenKind::kKwInput || k == TokenKind::kKwOutput || k == TokenKind::kKwInout ||
+         k == TokenKind::kKwRef;
+}
+
+PortDir TokenToPortDir(TokenKind k) noexcept {
+  switch (k) {
+    case TokenKind::kKwInput:
+      return PortDir::kInput;
+    case TokenKind::kKwOutput:
+      return PortDir::kOutput;
+    case TokenKind::kKwInout:
+      return PortDir::kInout;
+    case TokenKind::kKwRef:
+      return PortDir::kRef;
+    default:
+      return PortDir::kNone;
+  }
+}
+
+bool IsNetKindToken(TokenKind k) noexcept {
+  switch (k) {
+    case TokenKind::kKwWire:
+    case TokenKind::kKwTri:
+    case TokenKind::kKwTri0:
+    case TokenKind::kKwTri1:
+    case TokenKind::kKwWand:
+    case TokenKind::kKwWor:
+    case TokenKind::kKwSupply0:
+    case TokenKind::kKwSupply1:
+      return true;
+    default:
+      return false;
+  }
+}
+
+NetKind TokenToNetKind(TokenKind k) noexcept {
+  switch (k) {
+    case TokenKind::kKwWire:
+      return NetKind::kWire;
+    case TokenKind::kKwTri:
+      return NetKind::kTri;
+    case TokenKind::kKwTri0:
+      return NetKind::kTri0;
+    case TokenKind::kKwTri1:
+      return NetKind::kTri1;
+    case TokenKind::kKwWand:
+      return NetKind::kWand;
+    case TokenKind::kKwWor:
+      return NetKind::kWor;
+    case TokenKind::kKwSupply0:
+      return NetKind::kSupply0;
+    case TokenKind::kKwSupply1:
+      return NetKind::kSupply1;
+    default:
+      return NetKind::kNone;
+  }
+}
+
+bool IsBuiltinTypeStart(TokenKind k) noexcept {
+  switch (k) {
+    case TokenKind::kKwLogic:
+    case TokenKind::kKwReg:
+    case TokenKind::kKwBit:
+    case TokenKind::kKwInteger:
+    case TokenKind::kKwInt:
+    case TokenKind::kKwShortint:
+    case TokenKind::kKwLongint:
+    case TokenKind::kKwByte:
+    case TokenKind::kKwTime:
+    case TokenKind::kKwRealtime:
+    case TokenKind::kKwReal:
+    case TokenKind::kKwShortreal:
+    case TokenKind::kKwString:
+    case TokenKind::kKwEvent:
+    case TokenKind::kKwChandle:
+    case TokenKind::kKwVoid:
+    case TokenKind::kKwStruct:
+    case TokenKind::kKwUnion:
+    case TokenKind::kKwEnum:
+    case TokenKind::kKwVirtual:
+    case TokenKind::kKwVar:
+    case TokenKind::kKwSigned:
+    case TokenKind::kKwUnsigned:
+      return true;
+    default:
+      return IsNetKindToken(k);
+  }
+}
+
+bool IsGateKindToken(TokenKind k) noexcept {
+  switch (k) {
+    case TokenKind::kKwAnd:
+    case TokenKind::kKwNand:
+    case TokenKind::kKwOr:
+    case TokenKind::kKwNor:
+    case TokenKind::kKwXor:
+    case TokenKind::kKwXnor:
+    case TokenKind::kKwBuf:
+    case TokenKind::kKwNot:
+    case TokenKind::kKwBufif0:
+    case TokenKind::kKwBufif1:
+    case TokenKind::kKwNotif0:
+    case TokenKind::kKwNotif1:
+      return true;
+    default:
+      return false;
+  }
+}
+
+GateKind TokenToGateKind(TokenKind k) noexcept {
+  switch (k) {
+    case TokenKind::kKwAnd:
+      return GateKind::kAnd;
+    case TokenKind::kKwNand:
+      return GateKind::kNand;
+    case TokenKind::kKwOr:
+      return GateKind::kOr;
+    case TokenKind::kKwNor:
+      return GateKind::kNor;
+    case TokenKind::kKwXor:
+      return GateKind::kXor;
+    case TokenKind::kKwXnor:
+      return GateKind::kXnor;
+    case TokenKind::kKwBuf:
+      return GateKind::kBuf;
+    case TokenKind::kKwNot:
+      return GateKind::kNot;
+    case TokenKind::kKwBufif0:
+      return GateKind::kBufif0;
+    case TokenKind::kKwBufif1:
+      return GateKind::kBufif1;
+    case TokenKind::kKwNotif0:
+      return GateKind::kNotif0;
+    case TokenKind::kKwNotif1:
+      return GateKind::kNotif1;
+    default:
+      return GateKind::kBufif1;
+  }
+}
+
+std::optional<BinaryOp> TokenToCompoundOp(TokenKind k) noexcept {
+  switch (k) {
+    case TokenKind::kPlusEq:
+      return BinaryOp::kAdd;
+    case TokenKind::kMinusEq:
+      return BinaryOp::kSub;
+    case TokenKind::kStarEq:
+      return BinaryOp::kMul;
+    case TokenKind::kSlashEq:
+      return BinaryOp::kDiv;
+    case TokenKind::kPercentEq:
+      return BinaryOp::kMod;
+    case TokenKind::kAmpEq:
+      return BinaryOp::kBitAnd;
+    case TokenKind::kPipeEq:
+      return BinaryOp::kBitOr;
+    case TokenKind::kCaretEq:
+      return BinaryOp::kBitXor;
+    case TokenKind::kShlEq:
+      return BinaryOp::kShl;
+    case TokenKind::kShrEq:
+      return BinaryOp::kShr;
+    case TokenKind::kAShlEq:
+      return BinaryOp::kAShl;
+    case TokenKind::kAShrEq:
+      return BinaryOp::kAShr;
+    default:
+      return std::nullopt;
+  }
+}
+
+std::optional<InfixInfo> LookupInfix(TokenKind k) noexcept {
+  switch (k) {
+    case TokenKind::kPipePipe:
+      return InfixInfo{.prec = 2, .op = BinaryOp::kLogOr};
+    case TokenKind::kAmpAmp:
+      return InfixInfo{.prec = 3, .op = BinaryOp::kLogAnd};
+    case TokenKind::kPipe:
+      return InfixInfo{.prec = 4, .op = BinaryOp::kBitOr};
+    case TokenKind::kCaret:
+      return InfixInfo{.prec = 5, .op = BinaryOp::kBitXor};
+    case TokenKind::kTildeCaret:
+      return InfixInfo{.prec = 5, .op = BinaryOp::kBitXnor};
+    case TokenKind::kAmp:
+      return InfixInfo{.prec = 6, .op = BinaryOp::kBitAnd};
+    case TokenKind::kEqEq:
+      return InfixInfo{.prec = 7, .op = BinaryOp::kEq};
+    case TokenKind::kBangEq:
+      return InfixInfo{.prec = 7, .op = BinaryOp::kNeq};
+    case TokenKind::kEqEqEq:
+      return InfixInfo{.prec = 7, .op = BinaryOp::kCaseEq};
+    case TokenKind::kBangEqEq:
+      return InfixInfo{.prec = 7, .op = BinaryOp::kCaseNeq};
+    case TokenKind::kEqEqQ:
+      return InfixInfo{.prec = 7, .op = BinaryOp::kWildEq};
+    case TokenKind::kBangEqQ:
+      return InfixInfo{.prec = 7, .op = BinaryOp::kWildNeq};
+    case TokenKind::kLt:
+      return InfixInfo{.prec = 8, .op = BinaryOp::kLt};
+    case TokenKind::kLe:
+      return InfixInfo{.prec = 8, .op = BinaryOp::kLe};
+    case TokenKind::kGt:
+      return InfixInfo{.prec = 8, .op = BinaryOp::kGt};
+    case TokenKind::kGe:
+      return InfixInfo{.prec = 8, .op = BinaryOp::kGe};
+    case TokenKind::kShl:
+      return InfixInfo{.prec = 9, .op = BinaryOp::kShl};
+    case TokenKind::kShr:
+      return InfixInfo{.prec = 9, .op = BinaryOp::kShr};
+    case TokenKind::kAShl:
+      return InfixInfo{.prec = 9, .op = BinaryOp::kAShl};
+    case TokenKind::kAShr:
+      return InfixInfo{.prec = 9, .op = BinaryOp::kAShr};
+    case TokenKind::kPlus:
+      return InfixInfo{.prec = 10, .op = BinaryOp::kAdd};
+    case TokenKind::kMinus:
+      return InfixInfo{.prec = 10, .op = BinaryOp::kSub};
+    case TokenKind::kStar:
+      return InfixInfo{.prec = 11, .op = BinaryOp::kMul};
+    case TokenKind::kSlash:
+      return InfixInfo{.prec = 11, .op = BinaryOp::kDiv};
+    case TokenKind::kPercent:
+      return InfixInfo{.prec = 11, .op = BinaryOp::kMod};
+    case TokenKind::kPower:
+      return InfixInfo{.prec = 12, .op = BinaryOp::kPow};
+    default:
+      return std::nullopt;
+  }
+}
+
+Result<CompilationUnit> Parser::ParseCompilationUnit(Timescale timescale) {
+  CompilationUnit cu;
+  cu.timescale = timescale;
+
+  while (!AtEof()) {
+    SVL_RETURN_IF_ERROR(CheckUnsupportedGuard());
+    if (Check(TokenKind::kKwModule) || Check(TokenKind::kKwInterface) ||
+        Check(TokenKind::kKwProgram)) {
+      SVL_ASSIGN_OR_RETURN(ModuleDecl mod, ParseModuleDecl());
+      cu.modules.push_back(std::move(mod));
+    } else if (Check(TokenKind::kKwPackage)) {
+      SVL_ASSIGN_OR_RETURN(PackageDecl pkg, ParsePackageDecl());
+      cu.packages.push_back(std::move(pkg));
+    } else if (Match(TokenKind::kSemicolon)) {
+      continue;
+    } else {
+      SVL_RETURN_IF_ERROR(ParseModuleItem(cu.unit_items));
+    }
+  }
+  return cu;
+}
+
+Result<Token> Parser::Expect(TokenKind k, std::string_view what) {
+  if (Check(k)) {
+    return Advance();
+  }
+  return std::unexpected(Error::Make(
+      ErrorCode::kCompile,
+      fmt::format("expected {}, got '{}' ({})", what, Peek().text, TokenKindName(Peek().kind)),
+      Peek().loc));
+}
+
+Result<std::string> Parser::ExpectIdent(std::string_view context) {
+  if (Check(TokenKind::kIdent)) {
+    return Advance().text;
+  }
+  return std::unexpected(Error::Make(
+      ErrorCode::kCompile,
+      fmt::format("expected identifier for {}, got '{}'", context, Peek().text), Peek().loc));
+}
+
+Status Parser::CheckUnsupportedGuard() const {
+  const Token& t = Peek();
+  if (!features_.enable_crv &&
+      (t.Is(TokenKind::kKwRand) || t.Is(TokenKind::kKwRandc) || t.Is(TokenKind::kKwConstraint))) {
+    return std::unexpected(Error::Make(
+        ErrorCode::kUnsupportedConstruct,
+        fmt::format("'{}' requires CRV support (disabled in --sim-only mode or built with "
+                    "SVL_ENABLE_CRAVE=OFF)",
+                    t.text),
+        t.loc));
+  }
+  if (!features_.enable_coverage && (t.Is(TokenKind::kKwCovergroup) ||
+                                     t.Is(TokenKind::kKwCoverpoint) || t.Is(TokenKind::kKwCross))) {
+    return std::unexpected(Error::Make(
+        ErrorCode::kUnsupportedConstruct,
+        fmt::format("'{}' requires functional coverage support (disabled in --sim-only mode "
+                    "or built with SVL_ENABLE_FC4SC=OFF)",
+                    t.text),
+        t.loc));
+  }
+  return OkStatus();
+}
+
+void Parser::ConsumeOptionalEndLabel() {
+  if (Match(TokenKind::kColon)) {
+    if (Check(TokenKind::kIdent)) {
+      Advance();
+    }
+  }
+}
+
+Result<PackageDecl> Parser::ParsePackageDecl() {
+  const Token kw = Advance();  // 'package'
+  // Optional `automatic` / `static` lifetime qualifier on package.
+  if (Check(TokenKind::kKwAutomatic) || Check(TokenKind::kKwStatic)) {
+    Advance();
+  }
+  SVL_ASSIGN_OR_RETURN(std::string name, ExpectIdent("package name"));
+  SVL_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+
+  PackageDecl pkg;
+  pkg.name = std::move(name);
+  pkg.loc = kw.loc;
+
+  while (!AtEof() && !Check(TokenKind::kKwEndpackage)) {
+    SVL_RETURN_IF_ERROR(CheckUnsupportedGuard());
+    if (Match(TokenKind::kSemicolon)) {
+      continue;
+    }
+    SVL_RETURN_IF_ERROR(ParseModuleItem(pkg.items));
+  }
+  SVL_RETURN_IF_ERROR(Expect(TokenKind::kKwEndpackage, "'endpackage'"));
+  ConsumeOptionalEndLabel();
+  return pkg;
+}
+
+Result<ModuleDecl> Parser::ParseModuleDecl() {
+  const Token kw = Advance();  // 'module' | 'interface' | 'program'
+  ModuleDecl mod;
+  mod.is_interface = kw.Is(TokenKind::kKwInterface);
+  mod.is_program = kw.Is(TokenKind::kKwProgram);
+  mod.loc = kw.loc;
+
+  if (Check(TokenKind::kKwStatic) || Check(TokenKind::kKwAutomatic)) {
+    Advance();
+  }
+  SVL_ASSIGN_OR_RETURN(mod.name, ExpectIdent("module/interface name"));
+
+  // Optional package imports in header: `module m import pkg::*; #(...) (...);`
+  while (Check(TokenKind::kKwImport)) {
+    SVL_RETURN_IF_ERROR(ParseImportDecl(mod.items));
+  }
+
+  // Optional parameter port list: `#(parameter ...)`
+  if (Match(TokenKind::kHash)) {
+    SVL_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
+    SVL_RETURN_IF_ERROR(ParseParamPortList(mod.params));
+    SVL_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+  }
+
+  // Optional port list: `(...)`
+  if (Match(TokenKind::kLParen)) {
+    if (!Check(TokenKind::kRParen)) {
+      SVL_RETURN_IF_ERROR(ParsePortList(mod.ports));
+    }
+    SVL_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+  }
+  SVL_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+
+  const TokenKind end_kw =
+      mod.is_interface ? TokenKind::kKwEndinterface
+                       : (mod.is_program ? TokenKind::kKwEndprogram : TokenKind::kKwEndmodule);
+  while (!AtEof() && !Check(end_kw)) {
+    SVL_RETURN_IF_ERROR(CheckUnsupportedGuard());
+    if (Match(TokenKind::kSemicolon)) {
+      continue;
+    }
+    // Handle non-ANSI port declarations inside module body (`input logic a;`).
+    if (IsDirectionToken(Peek().kind)) {
+      SVL_RETURN_IF_ERROR(ParseNonAnsiPortDecl(mod));
+      continue;
+    }
+    SVL_RETURN_IF_ERROR(ParseModuleItem(mod.items));
+  }
+  SVL_RETURN_IF_ERROR(Expect(end_kw, mod.is_interface ? "'endinterface'" : "'endmodule'"));
+  ConsumeOptionalEndLabel();
+  return mod;
+}
+
+Status Parser::ParseParamPortList(std::vector<ParamDecl>& out) {
+  bool last_local = false;
+  DataType last_type;
+  while (!AtEof() && !Check(TokenKind::kRParen)) {
+    const SourceLoc loc = Peek().loc;
+    if (Match(TokenKind::kKwParameter)) {
+      last_local = false;
+      last_type = DataType{};
+    } else if (Match(TokenKind::kKwLocalparam)) {
+      last_local = true;
+      last_type = DataType{};
+    }
+
+    if (Match(TokenKind::kKwType)) {
+      SVL_ASSIGN_OR_RETURN(std::string pname, ExpectIdent("type parameter name"));
+      ParamDecl p;
+      p.is_localparam = last_local;
+      p.is_type_param = true;
+      p.name = std::move(pname);
+      p.loc = loc;
+      if (Match(TokenKind::kAssign)) {
+        SVL_ASSIGN_OR_RETURN(p.type, ParseDataType());
+      }
+      out.push_back(std::move(p));
+    } else {
+      if (IsDataTypeAheadForParam()) {
+        SVL_ASSIGN_OR_RETURN(last_type, ParseDataType());
+      } else if (Check(TokenKind::kLBracket)) {
+        last_type = DataType{};
+        SVL_RETURN_IF_ERROR(ParsePackedDims(last_type.packed_dims));
+      }
+      SVL_ASSIGN_OR_RETURN(std::string pname, ExpectIdent("parameter name"));
+      ParamDecl p;
+      p.is_localparam = last_local;
+      p.type = CloneDataType(last_type);
+      p.name = std::move(pname);
+      p.loc = loc;
+      if (Match(TokenKind::kAssign)) {
+        SVL_ASSIGN_OR_RETURN(p.default_value, ParseExpr());
+      }
+      out.push_back(std::move(p));
+    }
+
+    if (!Match(TokenKind::kComma)) {
+      break;
+    }
+  }
+  return OkStatus();
+}
+
+Status Parser::ParsePortList(std::vector<PortDecl>& out) {
+  PortDir sticky_dir = PortDir::kNone;
+  DataType sticky_type;
+
+  while (!AtEof() && !Check(TokenKind::kRParen)) {
+    const SourceLoc loc = Peek().loc;
+    bool saw_header = false;
+    if (IsDirectionToken(Peek().kind)) {
+      sticky_dir = TokenToPortDir(Advance().kind);
+      sticky_type = DataType{};
+      saw_header = true;
+    }
+
+    // Check for explicit type, net kind, packed range, or interface port (`bus_if.master p`).
+    if (IsBuiltinTypeStart(Peek().kind)) {
+      SVL_ASSIGN_OR_RETURN(sticky_type, ParseDataType());
+      saw_header = true;
+    } else if (Check(TokenKind::kLBracket)) {
+      sticky_type = DataType{};
+      SVL_RETURN_IF_ERROR(ParsePackedDims(sticky_type.packed_dims));
+      saw_header = true;
+    } else if (IsNamedTypeBeforeIdent()) {
+      SVL_ASSIGN_OR_RETURN(sticky_type, ParseDataType());
+      saw_header = true;
+    }
+
+    SVL_ASSIGN_OR_RETURN(std::string name, ExpectIdent("port name"));
+    PortDecl port;
+    port.dir = sticky_dir;
+    port.type = CloneDataType(sticky_type);
+    port.name = std::move(name);
+    port.loc = loc;
+    SVL_RETURN_IF_ERROR(ParseUnpackedDims(port.unpacked_dims));
+    if (Match(TokenKind::kAssign)) {
+      SVL_ASSIGN_OR_RETURN(port.default_value, ParseExpr());
+    }
+    out.push_back(std::move(port));
+    (void)saw_header;
+
+    if (!Match(TokenKind::kComma)) {
+      break;
+    }
+  }
+  return OkStatus();
+}
+
+Status Parser::ParseNonAnsiPortDecl(ModuleDecl& mod) {
+  const PortDir dir = TokenToPortDir(Advance().kind);
+  DataType base_type;
+  if (IsBuiltinTypeStart(Peek().kind) || IsNamedTypeBeforeIdent()) {
+    SVL_ASSIGN_OR_RETURN(base_type, ParseDataType());
+  } else if (Check(TokenKind::kLBracket)) {
+    SVL_RETURN_IF_ERROR(ParsePackedDims(base_type.packed_dims));
+  }
+
+  do {
+    const SourceLoc loc = Peek().loc;
+    SVL_ASSIGN_OR_RETURN(std::string name, ExpectIdent("port name"));
+    std::vector<RangeDim> unpacked;
+    SVL_RETURN_IF_ERROR(ParseUnpackedDims(unpacked));
+    ExprPtr init;
+    if (Match(TokenKind::kAssign)) {
+      SVL_ASSIGN_OR_RETURN(init, ParseExpr());
+    }
+    auto it = std::ranges::find_if(mod.ports, [&](const PortDecl& p) { return p.name == name; });
+    if (it != mod.ports.end()) {
+      it->dir = dir;
+      it->type = CloneDataType(base_type);
+      it->unpacked_dims = std::move(unpacked);
+      it->default_value = std::move(init);
+    } else {
+      mod.ports.push_back(PortDecl{
+          .dir = dir,
+          .type = CloneDataType(base_type),
+          .name = std::move(name),
+          .unpacked_dims = std::move(unpacked),
+          .default_value = std::move(init),
+          .loc = loc,
+      });
+    }
+  } while (Match(TokenKind::kComma));
+
+  SVL_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+  return OkStatus();
+}
+
+Status Parser::ParseModuleItem(std::vector<ModuleItem>& items) {
+  SVL_RETURN_IF_ERROR(CheckUnsupportedGuard());
+  const Token& t = Peek();
+
+  if (t.Is(TokenKind::kKwParameter) || t.Is(TokenKind::kKwLocalparam)) {
+    return ParseParamStmt(items);
+  }
+  if (t.Is(TokenKind::kKwTypedef)) {
+    return ParseTypedefDecl(items);
+  }
+  if (t.Is(TokenKind::kKwImport)) {
+    if (Peek(1).Is(TokenKind::kStringLiteral)) {
+      return ParseDpiDecl(items, /*is_export=*/false);
+    }
+    return ParseImportDecl(items);
+  }
+  if (t.Is(TokenKind::kKwExport)) {
+    if (Peek(1).Is(TokenKind::kStringLiteral)) {
+      return ParseDpiDecl(items, /*is_export=*/true);
+    }
+    // Package export: skip to semicolon.
+    while (!AtEof() && !Match(TokenKind::kSemicolon)) {
+      Advance();
+    }
+    return OkStatus();
+  }
+  if (t.Is(TokenKind::kKwFunction) || t.Is(TokenKind::kKwTask)) {
+    SVL_ASSIGN_OR_RETURN(SubprogramDecl sub, ParseSubprogramDecl(false, false, false));
+    const SourceLoc loc = sub.loc;
+    items.push_back(ModuleItem{.node = std::move(sub), .loc = loc});
+    return OkStatus();
+  }
+  if (t.Is(TokenKind::kKwClass) ||
+      (t.Is(TokenKind::kKwVirtual) && Peek(1).Is(TokenKind::kKwClass))) {
+    SVL_ASSIGN_OR_RETURN(ClassDecl cls, ParseClassDecl());
+    const SourceLoc loc = cls.loc;
+    items.push_back(ModuleItem{.node = std::move(cls), .loc = loc});
+    return OkStatus();
+  }
+  if (t.Is(TokenKind::kKwConstraint) ||
+      (t.Is(TokenKind::kKwStatic) && Peek(1).Is(TokenKind::kKwConstraint))) {
+    const bool is_static = Match(TokenKind::kKwStatic);
+    SVL_ASSIGN_OR_RETURN(ConstraintDecl cdecl, ParseConstraintDecl(is_static, false));
+    const SourceLoc loc = cdecl.loc;
+    items.push_back(ModuleItem{.node = std::move(cdecl), .loc = loc});
+    return OkStatus();
+  }
+  if (t.Is(TokenKind::kKwCovergroup)) {
+    SVL_ASSIGN_OR_RETURN(CovergroupDecl cg, ParseCovergroupDecl());
+    const SourceLoc loc = cg.loc;
+    items.push_back(ModuleItem{.node = std::move(cg), .loc = loc});
+    return OkStatus();
+  }
+  if (t.Is(TokenKind::kKwModport)) {
+    return ParseModportDecl(items);
+  }
+  if (t.Is(TokenKind::kKwClocking) ||
+      (t.Is(TokenKind::kKwDefault) && Peek(1).Is(TokenKind::kKwClocking))) {
+    return ParseClockingDecl(items);
+  }
+  if (t.Is(TokenKind::kKwAssign)) {
+    return ParseContinuousAssign(items);
+  }
+  if (t.Is(TokenKind::kKwInitial) || t.Is(TokenKind::kKwFinal) || t.Is(TokenKind::kKwAlways) ||
+      t.Is(TokenKind::kKwAlwaysComb) || t.Is(TokenKind::kKwAlwaysFf) ||
+      t.Is(TokenKind::kKwAlwaysLatch)) {
+    return ParseProcessDecl(items);
+  }
+  if (IsGateKindToken(t.kind)) {
+    return ParseGateInstDecl(items);
+  }
+  if (t.Is(TokenKind::kKwGenvar)) {
+    return ParseGenvarDecl(items);
+  }
+  if (t.Is(TokenKind::kKwGenerate)) {
+    Advance();
+    while (!AtEof() && !Check(TokenKind::kKwEndgenerate)) {
+      if (Match(TokenKind::kSemicolon)) {
+        continue;
+      }
+      SVL_RETURN_IF_ERROR(ParseModuleItem(items));
+    }
+    SVL_RETURN_IF_ERROR(Expect(TokenKind::kKwEndgenerate, "'endgenerate'"));
+    return OkStatus();
+  }
+  if (t.Is(TokenKind::kKwIf)) {
+    return ParseGenerateIf(items);
+  }
+  if (t.Is(TokenKind::kKwFor)) {
+    return ParseGenerateFor(items);
+  }
+
+  if (t.Is(TokenKind::kKwProperty) || t.Is(TokenKind::kKwSequence)) {
+    return ParseSvaNamedDecl(items);
+  }
+  if (t.Is(TokenKind::kKwAssert) || t.Is(TokenKind::kKwAssume) || t.Is(TokenKind::kKwCover)) {
+    return ParseConcurrentAssertDecl(items, "");
+  }
+  if (t.Is(TokenKind::kIdent) && Peek(1).Is(TokenKind::kColon) &&
+      (Peek(2).Is(TokenKind::kKwAssert) || Peek(2).Is(TokenKind::kKwAssume) ||
+       Peek(2).Is(TokenKind::kKwCover))) {
+    const std::string lbl = Advance().text;
+    Advance();  // ':'
+    return ParseConcurrentAssertDecl(items, lbl);
+  }
+
+  // Variable / net declaration starting with qualifier or built-in type.
+  if (t.Is(TokenKind::kKwConst) || t.Is(TokenKind::kKwStatic) || t.Is(TokenKind::kKwAutomatic) ||
+      IsBuiltinTypeStart(t.kind)) {
+    return ParseVarDeclListInto(items);
+  }
+
+  // Disambiguate module/interface instantiation vs named-type variable declaration.
+  if (t.Is(TokenKind::kIdent)) {
+    if (LooksLikeModuleInst()) {
+      return ParseModuleInstDecl(items);
+    }
+    return ParseVarDeclListInto(items);
+  }
+
+  return std::unexpected(
+      Error::Make(ErrorCode::kCompile,
+                  fmt::format("unexpected token '{}' in module/package body", t.text), t.loc));
+}
+
+}  // namespace detail
+
+Result<CompilationUnit> ParseTokens(const PreprocessOutput& preprocessed, FeatureFlags features) {
+  detail::Parser parser(preprocessed.tokens, features);
+  return parser.ParseCompilationUnit(preprocessed.timescale);
+}
+
+Result<CompilationUnit> ParseSourceString(SourceManager& sources, std::string virtual_path,
+                                          std::string content, PreprocessOptions pp_opts,
+                                          FeatureFlags features) {
+  const uint32_t fid = sources.AddBuffer(std::move(virtual_path), std::move(content));
+  Preprocessor pp(sources, std::move(pp_opts));
+  SVL_ASSIGN_OR_RETURN(PreprocessOutput out, pp.PreprocessFiles({fid}));
+  return ParseTokens(out, features);
+}
+
+}  // namespace svl::lang

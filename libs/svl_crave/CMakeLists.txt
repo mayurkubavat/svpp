@@ -1,5 +1,6 @@
 add_library(svl_crave STATIC
   src/crave_solver.cpp
+  src/crave_lower.cpp
 )
 add_library(svl::crave ALIAS svl_crave)
 

@@ -1,5 +1,7 @@
 add_library(svl_fc4sc STATIC
   src/fc4sc_collector.cpp
+  src/fc4sc_bins.cpp
+  src/fc4sc_ucis.cpp
 )
 add_library(svl::fc4sc ALIAS svl_fc4sc)
 

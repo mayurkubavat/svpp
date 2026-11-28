@@ -1,5 +1,9 @@
 add_library(svl_lp STATIC
   src/lp_engine.cpp
+  src/lp_expr.cpp
+  src/lp_bind.cpp
+  src/lp_iso_ret.cpp
+  src/lp_eval.cpp
 )
 add_library(svl::lp ALIAS svl_lp)
 

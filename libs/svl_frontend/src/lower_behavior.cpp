@@ -1,0 +1,602 @@
+#include <fmt/format.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <unordered_set>
+
+#include "lower_internal.hpp"
+
+namespace svl::frontend::detail {
+
+Status Lowerer::LowerScopeBehavior(size_t sidx) {
+  const ScopeContext& ctx = scopes_[sidx];
+  const lang::ElaboratedInstance& elab = *ctx.elab;
+
+  // 1. Evaluate constant signal initializers (`logic clk = 0; logic [7:0] mem_reg = BASE;`).
+  for (const lang::ElaboratedSignal& esig : elab.signals) {
+    if (esig.init_expr == nullptr || !esig.unpacked_dims.empty()) {
+      continue;
+    }
+    const auto sit = ctx.signals.find(esig.name);
+    if (sit == ctx.signals.end()) {
+      continue;
+    }
+    if (auto cv = EvalStaticLogic(*esig.init_expr, sidx); cv.has_value()) {
+      ir::SimSignal& s = design_.signals[sit->second.Index()];
+      s.init_val = cv->Resize(s.width, s.is_signed);
+      if (!s.four_state) {
+        s.init_val = s.init_val.ToTwoState();
+      }
+    }
+  }
+
+  // 2. Lower child module `input` / `output` port connections into continuous assigns.
+  for (const auto& [cname, child_sidx] : ctx.child_scopes) {
+    const lang::ElaboratedInstance& celab = *scopes_[child_sidx].elab;
+    if (celab.inst_ast == nullptr) {
+      continue;
+    }
+    const lang::ModuleInstDecl& iast = *celab.inst_ast;
+    std::unordered_map<std::string, const lang::Expr*> pmap;
+    for (size_t i = 0; i < iast.port_conns.size(); ++i) {
+      const lang::NamedConn& nc = iast.port_conns[i];
+      if (nc.is_wildcard) {
+        for (const lang::ElaboratedSignal& p : celab.ports) {
+          if (!pmap.contains(p.name)) {
+            pmap.emplace(p.name, nullptr);
+          }
+        }
+      } else if (!nc.port_name.empty()) {
+        pmap.insert_or_assign(nc.port_name, nc.expr.get());
+      } else if (i < celab.ports.size()) {
+        pmap.insert_or_assign(celab.ports[i].name, nc.expr.get());
+      }
+    }
+
+    for (const lang::ElaboratedSignal& port : celab.ports) {
+      if (port.port_dir == lang::PortDir::kInout) {
+        continue;  // Already aliased directly to parent physical nets!
+      }
+      const auto pit = pmap.find(port.name);
+      if (pit == pmap.end()) {
+        continue;
+      }
+      const auto csig_it = scopes_[child_sidx].signals.find(port.name);
+      if (csig_it == scopes_[child_sidx].signals.end()) {
+        continue;
+      }
+      const SignalId child_sig = csig_it->second;
+      lang::IdentExpr implicit_parent_id{.package_scope = {}, .name = port.name};
+      lang::Expr implicit_parent_expr{.node = implicit_parent_id, .loc = iast.loc};
+      const lang::Expr& parent_expr =
+          (pit->second != nullptr) ? *pit->second : implicit_parent_expr;
+
+      if (port.port_dir == lang::PortDir::kInput) {
+        // `child.port = parent_expr;`
+        SVL_ASSIGN_OR_RETURN(ir::IrExprPtr rhs,
+                             LowerExpr(parent_expr, sidx, nullptr, &port.type, ""));
+        AddDirectContAssign(ctx.scope_id, child_sig, std::move(rhs), iast.loc);
+      } else if (port.port_dir == lang::PortDir::kOutput) {
+        // `parent_lval = child.port;`
+        SVL_ASSIGN_OR_RETURN(ir::IrLvalue lhs, LowerLvalue(parent_expr, sidx, nullptr));
+        auto rhs = std::make_unique<ir::IrExpr>(
+            ir::IrExpr{.node = ir::SignalReadExpr{.signal = child_sig}, .loc = iast.loc});
+        AddLvalContAssign(ctx.scope_id, std::move(lhs), std::move(rhs), iast.loc);
+      }
+    }
+  }
+
+  // 3. Lower continuous `assign` declarations.
+  for (const lang::ContinuousAssignDecl* ca : elab.assigns) {
+    SVL_RETURN_IF_ERROR(LowerContinuousAssign(sidx, *ca));
+  }
+
+  // 4. Lower gate primitives (`bufif1`, `bufif0`, `notif1`, `notif0`, `and`, `or`, ...).
+  for (const lang::GateInstDecl* gate : elab.gates) {
+    SVL_RETURN_IF_ERROR(LowerGateInst(sidx, *gate));
+  }
+
+  // 5. Lower procedural processes (`initial`, `final`, `always`, `always_ff`, `always_comb`).
+  for (const lang::ProcessDecl* p : elab.processes) {
+    ir::SimProcess proc;
+    proc.id = ProcessId(static_cast<uint32_t>(design_.processes.size()));
+    proc.scope = ctx.scope_id;
+    proc.loc = p->loc;
+    switch (p->kind) {
+      case lang::ProcessKind::kInitial:
+        proc.kind = ir::SimProcessKind::kInitial;
+        break;
+      case lang::ProcessKind::kFinal:
+        proc.kind = ir::SimProcessKind::kFinal;
+        break;
+      case lang::ProcessKind::kAlways:
+        proc.kind = ir::SimProcessKind::kAlways;
+        break;
+      case lang::ProcessKind::kAlwaysComb:
+        proc.kind = ir::SimProcessKind::kAlwaysComb;
+        break;
+      case lang::ProcessKind::kAlwaysFf:
+        proc.kind = ir::SimProcessKind::kAlwaysFf;
+        break;
+      case lang::ProcessKind::kAlwaysLatch:
+        proc.kind = ir::SimProcessKind::kAlwaysLatch;
+        break;
+    }
+    LocalFrameBuilder fb;
+    fb.slots = &proc.locals;
+    SVL_ASSIGN_OR_RETURN(proc.body, LowerStmt(*p->body, sidx, &fb, ""));
+    design_.processes.push_back(std::move(proc));
+  }
+
+  return OkStatus();
+}
+
+void Lowerer::AddDirectContAssign(ScopeId scope, SignalId target_sig, ir::IrExprPtr rhs,
+                                  SourceLoc loc) {
+  const ir::SimSignal& s = design_.signals[target_sig.Index()];
+  ir::SimProcess proc;
+  proc.id = ProcessId(static_cast<uint32_t>(design_.processes.size()));
+  proc.scope = scope;
+  proc.kind = ir::SimProcessKind::kContinuousAssign;
+  proc.loc = loc;
+  if (s.backing_net.IsValid()) {
+    proc.cont_net_target = AllocNetDriver(target_sig, 0, s.width, loc);
+    proc.cont_rhs = std::move(rhs);
+  } else {
+    proc.body = std::make_unique<ir::IrStmt>(ir::IrStmt{
+        .node =
+            ir::AssignIrStmt{
+                .non_blocking = false,
+                .lhs = ir::IrLvalue{.target =
+                                        ir::SignalLval{.signal = target_sig, .slice = std::nullopt},
+                                    .width = s.width,
+                                    .is_signed = s.is_signed,
+                                    .four_state = s.four_state},
+                .rhs = std::move(rhs),
+                .intra_delay = nullptr,
+            },
+        .loc = loc,
+    });
+  }
+  design_.processes.push_back(std::move(proc));
+}
+
+void Lowerer::AddLvalContAssign(ScopeId scope, ir::IrLvalue lhs, ir::IrExprPtr rhs, SourceLoc loc) {
+  if (const auto* sl = std::get_if<ir::SignalLval>(&lhs.target); sl != nullptr) {
+    const ir::SimSignal& s = design_.signals[sl->signal.Index()];
+    if (s.backing_net.IsValid()) {
+      uint32_t slice_lsb = 0;
+      uint32_t width = s.width;
+      if (sl->slice.has_value() && sl->slice->lsb_expr == nullptr) {
+        slice_lsb = sl->slice->const_lsb;
+        width = sl->slice->width;
+      }
+      ir::SimProcess proc;
+      proc.id = ProcessId(static_cast<uint32_t>(design_.processes.size()));
+      proc.scope = scope;
+      proc.kind = ir::SimProcessKind::kContinuousAssign;
+      proc.loc = loc;
+      proc.cont_net_target = AllocNetDriver(sl->signal, slice_lsb, width, loc);
+      proc.cont_rhs = std::move(rhs);
+      design_.processes.push_back(std::move(proc));
+      return;
+    }
+  }
+  ir::SimProcess proc;
+  proc.id = ProcessId(static_cast<uint32_t>(design_.processes.size()));
+  proc.scope = scope;
+  proc.kind = ir::SimProcessKind::kContinuousAssign;
+  proc.loc = loc;
+  proc.body = std::make_unique<ir::IrStmt>(ir::IrStmt{
+      .node = ir::AssignIrStmt{.non_blocking = false,
+                               .lhs = std::move(lhs),
+                               .rhs = std::move(rhs),
+                               .intra_delay = nullptr},
+      .loc = loc,
+  });
+  design_.processes.push_back(std::move(proc));
+}
+
+Status Lowerer::LowerContinuousAssign(size_t sidx, const lang::ContinuousAssignDecl& ca) {
+  const ScopeContext& ctx = scopes_[sidx];
+
+  // Check if LHS is an `inout` aliased port!
+  if (const auto* id = std::get_if<lang::IdentExpr>(&ca.lhs->node); id != nullptr) {
+    if (const auto ait = ctx.inout_aliases.find(id->name); ait != ctx.inout_aliases.end()) {
+      for (const InoutSlice& sl : ait->second) {
+        SVL_ASSIGN_OR_RETURN(ir::IrExprPtr rhs_full,
+                             LowerExpr(*ca.rhs, sidx, nullptr, nullptr, ""));
+        ir::IrExprPtr piece_rhs = std::move(rhs_full);
+        if (sl.child_lsb != 0 || ait->second.size() > 1) {
+          piece_rhs = std::make_unique<ir::IrExpr>(ir::IrExpr{
+              .node =
+                  ir::SliceIrExpr{
+                      .base = std::move(piece_rhs),
+                      .lsb_expr = MakeConstU32(sl.child_lsb, ca.loc),
+                      .width = sl.width,
+                      .result_signed = false,
+                      .base_lsb = 0,
+                      .base_descending = true,
+                      .raw_zero_based = true,
+                  },
+              .loc = ca.loc,
+          });
+        }
+        ir::SimProcess proc;
+        proc.id = ProcessId(static_cast<uint32_t>(design_.processes.size()));
+        proc.scope = ctx.scope_id;
+        proc.kind = ir::SimProcessKind::kContinuousAssign;
+        proc.loc = ca.loc;
+        proc.cont_net_target = AllocNetDriver(sl.phys_sig, sl.phys_lsb, sl.width, ca.loc);
+        proc.cont_rhs = std::move(piece_rhs);
+        design_.processes.push_back(std::move(proc));
+      }
+      return OkStatus();
+    }
+  }
+
+  SVL_ASSIGN_OR_RETURN(ir::IrLvalue lhs, LowerLvalue(*ca.lhs, sidx, nullptr));
+  SVL_ASSIGN_OR_RETURN(ir::IrExprPtr rhs, LowerExpr(*ca.rhs, sidx, nullptr, nullptr, ""));
+  AddLvalContAssign(ctx.scope_id, std::move(lhs), std::move(rhs), ca.loc);
+  return OkStatus();
+}
+
+Status Lowerer::LowerGateInst(size_t sidx, const lang::GateInstDecl& gate) {
+  if (gate.terminals.size() < 2) {
+    return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                       "gate primitive requires at least 2 terminals", gate.loc));
+  }
+  const ScopeContext& ctx = scopes_[sidx];
+  const ir::SimGateKind gk = ConvertGateKind(gate.kind);
+  const bool is_tristate = (gk == ir::SimGateKind::kBufif0 || gk == ir::SimGateKind::kBufif1 ||
+                            gk == ir::SimGateKind::kNotif0 || gk == ir::SimGateKind::kNotif1);
+
+  uint32_t gate_width = 1;
+  if (gate.array_range.has_value() && gate.array_range->msb != nullptr &&
+      gate.array_range->lsb != nullptr) {
+    SVL_ASSIGN_OR_RETURN(const int64_t hi, EvalStaticI64(*gate.array_range->msb, sidx));
+    SVL_ASSIGN_OR_RETURN(const int64_t lo, EvalStaticI64(*gate.array_range->lsb, sidx));
+    gate_width = static_cast<uint32_t>(std::abs(hi - lo) + 1);
+  }
+
+  // Check if terminal[0] (output) is an `inout` aliased port!
+  if (const auto* id = std::get_if<lang::IdentExpr>(&gate.terminals[0]->node); id != nullptr) {
+    if (const auto ait = ctx.inout_aliases.find(id->name); ait != ctx.inout_aliases.end()) {
+      for (const InoutSlice& sl : ait->second) {
+        SVL_ASSIGN_OR_RETURN(ir::IrExprPtr data_full,
+                             LowerExpr(*gate.terminals[1], sidx, nullptr, nullptr, ""));
+        ir::IrExprPtr data_piece = std::move(data_full);
+        if (sl.child_lsb != 0 || ait->second.size() > 1) {
+          data_piece = std::make_unique<ir::IrExpr>(ir::IrExpr{
+              .node =
+                  ir::SliceIrExpr{
+                      .base = std::move(data_piece),
+                      .lsb_expr = MakeConstU32(sl.child_lsb, gate.loc),
+                      .width = sl.width,
+                      .result_signed = false,
+                      .base_lsb = 0,
+                      .base_descending = true,
+                      .raw_zero_based = true,
+                  },
+              .loc = gate.loc,
+          });
+        }
+        ir::IrExprPtr ctrl_e;
+        if (is_tristate && gate.terminals.size() >= 3) {
+          SVL_ASSIGN_OR_RETURN(ctrl_e, LowerExpr(*gate.terminals[2], sidx, nullptr, nullptr, ""));
+        }
+        ir::SimProcess proc;
+        proc.id = ProcessId(static_cast<uint32_t>(design_.processes.size()));
+        proc.scope = ctx.scope_id;
+        proc.kind = ir::SimProcessKind::kGatePrimitive;
+        proc.loc = gate.loc;
+        proc.gate_spec = ir::GateEvalSpec{
+            .kind = gk,
+            .width = sl.width,
+            .data_expr = std::move(data_piece),
+            .ctrl_expr = std::move(ctrl_e),
+            .extra_inputs = {},
+            .net_target = AllocNetDriver(sl.phys_sig, sl.phys_lsb, sl.width, gate.loc),
+            .direct_target = std::nullopt,
+        };
+        design_.processes.push_back(std::move(proc));
+      }
+      return OkStatus();
+    }
+  }
+
+  SVL_ASSIGN_OR_RETURN(ir::IrLvalue out_lval, LowerLvalue(*gate.terminals[0], sidx, nullptr));
+  if (!gate.array_range.has_value()) {
+    gate_width = out_lval.width;
+  }
+
+  SVL_ASSIGN_OR_RETURN(ir::IrExprPtr data_e,
+                       LowerExpr(*gate.terminals[1], sidx, nullptr, nullptr, ""));
+  ir::IrExprPtr ctrl_e;
+  std::vector<ir::IrExprPtr> extra;
+  if (is_tristate) {
+    if (gate.terminals.size() < 3) {
+      return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                         "tri-state gate requires control terminal", gate.loc));
+    }
+    SVL_ASSIGN_OR_RETURN(ctrl_e, LowerExpr(*gate.terminals[2], sidx, nullptr, nullptr, ""));
+  } else {
+    for (size_t i = 2; i < gate.terminals.size(); ++i) {
+      SVL_ASSIGN_OR_RETURN(ir::IrExprPtr ei,
+                           LowerExpr(*gate.terminals[i], sidx, nullptr, nullptr, ""));
+      extra.push_back(std::move(ei));
+    }
+  }
+
+  ir::GateEvalSpec spec;
+  spec.kind = gk;
+  spec.width = gate_width;
+  spec.data_expr = std::move(data_e);
+  spec.ctrl_expr = std::move(ctrl_e);
+  spec.extra_inputs = std::move(extra);
+
+  if (const auto* sl = std::get_if<ir::SignalLval>(&out_lval.target); sl != nullptr) {
+    const ir::SimSignal& sig = design_.signals[sl->signal.Index()];
+    if (sig.backing_net.IsValid()) {
+      uint32_t lsb = 0;
+      uint32_t w = gate_width;
+      if (sl->slice.has_value() && sl->slice->lsb_expr == nullptr) {
+        lsb = sl->slice->const_lsb;
+        w = sl->slice->width;
+      }
+      spec.net_target = AllocNetDriver(sl->signal, lsb, w, gate.loc);
+    } else {
+      spec.direct_target = std::move(out_lval);
+    }
+  } else {
+    spec.direct_target = std::move(out_lval);
+  }
+
+  ir::SimProcess proc;
+  proc.id = ProcessId(static_cast<uint32_t>(design_.processes.size()));
+  proc.scope = ctx.scope_id;
+  proc.kind = ir::SimProcessKind::kGatePrimitive;
+  proc.loc = gate.loc;
+  proc.gate_spec = std::move(spec);
+  design_.processes.push_back(std::move(proc));
+  return OkStatus();
+}
+
+void Lowerer::FinalizeProcessSensitivities() {
+  // 1. Collect signals directly read by every subprogram.
+  std::vector<std::vector<SignalId>> sub_reads(design_.subprograms.size());
+  for (size_t i = 0; i < design_.subprograms.size(); ++i) {
+    for (const ir::IrStmtPtr& st : design_.subprograms[i].body) {
+      CollectStmtReads(*st, sub_reads[i]);
+    }
+  }
+
+  // 2. Populate `read_signals`, `write_signals`, and sensitivity lists for continuous assigns,
+  // gates, and always_comb.
+  for (ir::SimProcess& proc : design_.processes) {
+    std::vector<SignalId> reads;
+    std::vector<SignalId> writes;
+    if (proc.cont_rhs != nullptr) {
+      CollectExprReads(*proc.cont_rhs, reads, &sub_reads);
+    }
+    if (proc.cont_net_target.has_value() && proc.cont_net_target->net.IsValid() &&
+        proc.cont_net_target->net.Index() < design_.nets.size()) {
+      const SignalId s = design_.nets[proc.cont_net_target->net.Index()].signal;
+      if (s.IsValid()) {
+        writes.push_back(s);
+      }
+    }
+    if (proc.gate_spec.has_value()) {
+      const auto& gs = *proc.gate_spec;
+      if (gs.data_expr != nullptr) {
+        CollectExprReads(*gs.data_expr, reads, &sub_reads);
+      }
+      if (gs.ctrl_expr != nullptr) {
+        CollectExprReads(*gs.ctrl_expr, reads, &sub_reads);
+      }
+      for (const ir::IrExprPtr& ex : gs.extra_inputs) {
+        CollectExprReads(*ex, reads, &sub_reads);
+      }
+      if (const auto& dt = gs.direct_target; dt.has_value()) {
+        CollectLvalWrites(*dt, writes);
+      }
+      if (const auto& nt = gs.net_target; nt.has_value()) {
+        if (nt->net.IsValid() && nt->net.Index() < design_.nets.size()) {
+          const SignalId s = design_.nets[nt->net.Index()].signal;
+          if (s.IsValid()) {
+            writes.push_back(s);
+          }
+        }
+      }
+    }
+    if (proc.body != nullptr) {
+      CollectStmtReads(*proc.body, reads, &sub_reads);
+      CollectStmtWrites(*proc.body, writes);
+    }
+    std::ranges::sort(reads);
+    reads.erase(std::ranges::unique(reads).begin(), reads.end());
+    proc.read_signals = reads;
+
+    std::ranges::sort(writes);
+    writes.erase(std::ranges::unique(writes).begin(), writes.end());
+    proc.write_signals = writes;
+
+    if (proc.kind == ir::SimProcessKind::kContinuousAssign ||
+        proc.kind == ir::SimProcessKind::kGatePrimitive ||
+        proc.kind == ir::SimProcessKind::kAlwaysComb) {
+      proc.sensitivity.clear();
+      for (SignalId sid : proc.read_signals) {
+        proc.sensitivity.push_back(ir::Sensitivity{.signal = sid, .edge = ir::IrEdge::kLevel});
+      }
+    }
+  }
+}
+
+void Lowerer::CollectExprReads(const ir::IrExpr& e, std::vector<SignalId>& out,
+                               const std::vector<std::vector<SignalId>>* sub_reads) const {
+  std::visit(
+      [&](const auto& node) {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, ir::SignalReadExpr>) {
+          out.push_back(node.signal);
+        } else if constexpr (std::is_same_v<T, ir::ArrayReadExpr>) {
+          for (const ir::IrExprPtr& idx : node.indices) {
+            CollectExprReads(*idx, out, sub_reads);
+          }
+        } else if constexpr (std::is_same_v<T, ir::UnaryIrExpr>) {
+          CollectExprReads(*node.operand, out, sub_reads);
+        } else if constexpr (std::is_same_v<T, ir::BinaryIrExpr>) {
+          CollectExprReads(*node.lhs, out, sub_reads);
+          CollectExprReads(*node.rhs, out, sub_reads);
+        } else if constexpr (std::is_same_v<T, ir::TernaryIrExpr>) {
+          CollectExprReads(*node.cond, out, sub_reads);
+          CollectExprReads(*node.then_expr, out, sub_reads);
+          CollectExprReads(*node.else_expr, out, sub_reads);
+        } else if constexpr (std::is_same_v<T, ir::ConcatIrExpr> ||
+                             std::is_same_v<T, ir::ReplicateIrExpr>) {
+          for (const ir::IrExprPtr& p : node.parts) {
+            CollectExprReads(*p, out, sub_reads);
+          }
+        } else if constexpr (std::is_same_v<T, ir::SliceIrExpr>) {
+          CollectExprReads(*node.base, out, sub_reads);
+          if (node.lsb_expr != nullptr) {
+            CollectExprReads(*node.lsb_expr, out, sub_reads);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CastIrExpr>) {
+          CollectExprReads(*node.operand, out, sub_reads);
+        } else if constexpr (std::is_same_v<T, ir::SysFuncIrExpr>) {
+          for (const ir::IrExprPtr& a : node.args) {
+            CollectExprReads(*a, out, sub_reads);
+          }
+        } else if constexpr (std::is_same_v<T, ir::FuncCallIrExpr>) {
+          for (const ir::IrExprPtr& a : node.args) {
+            CollectExprReads(*a, out, sub_reads);
+          }
+          if (sub_reads != nullptr && node.subprogram_id < sub_reads->size()) {
+            for (SignalId sr : (*sub_reads)[node.subprogram_id]) {
+              out.push_back(sr);
+            }
+          }
+        }
+      },
+      e.node);
+}
+
+void Lowerer::CollectStmtReads(const ir::IrStmt& s, std::vector<SignalId>& out,
+                               const std::vector<std::vector<SignalId>>* sub_reads) const {
+  std::visit(
+      [&](const auto& node) {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, ir::BlockIrStmt>) {
+          for (const ir::IrStmtPtr& st : node.stmts)
+            CollectStmtReads(*st, out, sub_reads);
+        } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
+          CollectExprReads(*node.rhs, out, sub_reads);
+        } else if constexpr (std::is_same_v<T, ir::IfIrStmt>) {
+          CollectExprReads(*node.cond, out, sub_reads);
+          CollectStmtReads(*node.then_branch, out, sub_reads);
+          if (node.else_branch != nullptr)
+            CollectStmtReads(*node.else_branch, out, sub_reads);
+        } else if constexpr (std::is_same_v<T, ir::CaseIrStmt>) {
+          CollectExprReads(*node.selector, out, sub_reads);
+          for (const ir::CaseIrItem& ci : node.items) {
+            for (const ir::IrExprPtr& p : ci.patterns)
+              CollectExprReads(*p, out, sub_reads);
+            CollectStmtReads(*ci.body, out, sub_reads);
+          }
+        } else if constexpr (std::is_same_v<T, ir::ForIrStmt>) {
+          for (const ir::IrStmtPtr& st : node.init)
+            CollectStmtReads(*st, out, sub_reads);
+          if (node.cond != nullptr)
+            CollectExprReads(*node.cond, out, sub_reads);
+          for (const ir::IrStmtPtr& st : node.step)
+            CollectStmtReads(*st, out, sub_reads);
+          CollectStmtReads(*node.body, out, sub_reads);
+        } else if constexpr (std::is_same_v<T, ir::WhileIrStmt>) {
+          CollectExprReads(*node.cond, out, sub_reads);
+          CollectStmtReads(*node.body, out, sub_reads);
+        } else if constexpr (std::is_same_v<T, ir::RepeatIrStmt>) {
+          CollectExprReads(*node.count, out, sub_reads);
+          CollectStmtReads(*node.body, out, sub_reads);
+        } else if constexpr (std::is_same_v<T, ir::ForeverIrStmt>) {
+          CollectStmtReads(*node.body, out, sub_reads);
+        } else if constexpr (std::is_same_v<T, ir::DelayIrStmt>) {
+          CollectStmtReads(*node.body, out, sub_reads);
+        } else if constexpr (std::is_same_v<T, ir::EventWaitIrStmt>) {
+          CollectStmtReads(*node.body, out, sub_reads);
+        } else if constexpr (std::is_same_v<T, ir::ReturnIrStmt>) {
+          if (node.value != nullptr)
+            CollectExprReads(*node.value, out, sub_reads);
+        } else if constexpr (std::is_same_v<T, ir::DisplayIrStmt>) {
+          for (const ir::IrExprPtr& a : node.args)
+            CollectExprReads(*a, out, sub_reads);
+        } else if constexpr (std::is_same_v<T, ir::TaskCallIrStmt>) {
+          for (const ir::IrExprPtr& a : node.args)
+            CollectExprReads(*a, out, sub_reads);
+          if (sub_reads != nullptr && node.subprogram_id < sub_reads->size()) {
+            for (SignalId sr : (*sub_reads)[node.subprogram_id]) {
+              out.push_back(sr);
+            }
+          }
+        }
+      },
+      s.node);
+}
+
+void Lowerer::CollectLvalWrites(const ir::IrLvalue& lv, std::vector<SignalId>& out) const {
+  std::visit(
+      [&](const auto& t) {
+        using T = std::decay_t<decltype(t)>;
+        if constexpr (std::is_same_v<T, ir::SignalLval>) {
+          if (t.signal.IsValid()) {
+            out.push_back(t.signal);
+          }
+        } else if constexpr (std::is_same_v<T, ir::ConcatLval>) {
+          for (const ir::IrLvalue& p : t.parts) {
+            CollectLvalWrites(p, out);
+          }
+        }
+      },
+      lv.target);
+}
+
+void Lowerer::CollectStmtWrites(const ir::IrStmt& s, std::vector<SignalId>& out) const {
+  std::visit(
+      [&](const auto& node) {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, ir::BlockIrStmt>) {
+          for (const ir::IrStmtPtr& st : node.stmts) {
+            CollectStmtWrites(*st, out);
+          }
+        } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
+          CollectLvalWrites(node.lhs, out);
+        } else if constexpr (std::is_same_v<T, ir::IfIrStmt>) {
+          CollectStmtWrites(*node.then_branch, out);
+          if (node.else_branch != nullptr) {
+            CollectStmtWrites(*node.else_branch, out);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CaseIrStmt>) {
+          for (const ir::CaseIrItem& ci : node.items) {
+            CollectStmtWrites(*ci.body, out);
+          }
+        } else if constexpr (std::is_same_v<T, ir::ForIrStmt>) {
+          for (const ir::IrStmtPtr& st : node.init) {
+            CollectStmtWrites(*st, out);
+          }
+          for (const ir::IrStmtPtr& st : node.step) {
+            CollectStmtWrites(*st, out);
+          }
+          CollectStmtWrites(*node.body, out);
+        } else if constexpr (std::is_same_v<T, ir::WhileIrStmt> ||
+                             std::is_same_v<T, ir::RepeatIrStmt> ||
+                             std::is_same_v<T, ir::ForeverIrStmt> ||
+                             std::is_same_v<T, ir::DelayIrStmt> ||
+                             std::is_same_v<T, ir::EventWaitIrStmt>) {
+          CollectStmtWrites(*node.body, out);
+        }
+      },
+      s.node);
+}
+
+}  // namespace svl::frontend::detail

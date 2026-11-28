@@ -1,5 +1,6 @@
 add_library(svl_wavedb STATIC
   src/wavedb.cpp
+  src/wavedb_evidence.cpp
 )
 add_library(svl::wavedb ALIAS svl_wavedb)
 

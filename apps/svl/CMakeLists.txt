@@ -1,4 +1,4 @@
-add_executable(svl main.cpp)
+add_executable(svl cli_args.cpp cli_evidence.cpp main.cpp)
 
 target_link_libraries(svl PRIVATE
   svl::frontend

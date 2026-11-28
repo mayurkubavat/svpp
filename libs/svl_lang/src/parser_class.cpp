@@ -1,0 +1,472 @@
+#include <fmt/format.h>
+
+#include <algorithm>
+#include <cstdlib>
+
+#include "parser_internal.hpp"
+
+namespace svl::lang::detail {
+
+Result<SubprogramDecl> Parser::ParseSubprogramDecl(bool is_virtual, bool is_static,
+                                                   bool is_extern) {
+  const Token kw = Advance();  // 'function' | 'task'
+  SubprogramDecl sub;
+  sub.is_task = kw.Is(TokenKind::kKwTask);
+  sub.is_virtual = is_virtual;
+  sub.is_static = is_static;
+  sub.is_extern = is_extern;
+  sub.loc = kw.loc;
+
+  if (Match(TokenKind::kKwAutomatic)) {
+    sub.is_automatic = true;
+  } else if (Match(TokenKind::kKwStatic)) {
+    sub.is_automatic = false;
+  }
+
+  if (!sub.is_task) {
+    // Constructor `function new(...)` has no return type.
+    if (!Check(TokenKind::kKwNew)) {
+      if (IsBuiltinTypeStart(Peek().kind) || IsNamedTypeBeforeIdent()) {
+        SVL_ASSIGN_OR_RETURN(sub.return_type, ParseDataType());
+      } else if (Check(TokenKind::kLBracket)) {
+        SVL_RETURN_IF_ERROR(ParsePackedDims(sub.return_type.packed_dims));
+      }
+    } else {
+      sub.return_type.kind = BaseTypeKind::kVoid;
+    }
+  }
+
+  if (Match(TokenKind::kKwNew)) {
+    sub.name = "new";
+  } else {
+    SVL_ASSIGN_OR_RETURN(sub.name, ExpectIdent("function/task name"));
+    // Handle out-of-body method `ClassName::method_name` and `ClassName::new` cleanly.
+    if (Match(TokenKind::kDoubleColon)) {
+      if (Match(TokenKind::kKwNew)) {
+        sub.name = sub.name + "::new";
+      } else {
+        SVL_ASSIGN_OR_RETURN(std::string mname, ExpectIdent("method name"));
+        sub.name = sub.name + "::" + mname;
+      }
+    }
+  }
+
+  if (Match(TokenKind::kLParen)) {
+    if (!Check(TokenKind::kRParen)) {
+      SVL_RETURN_IF_ERROR(ParseSubprogramArgs(sub.args));
+    }
+    SVL_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+  }
+  SVL_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+
+  if (is_extern) {
+    return sub;
+  }
+
+  const TokenKind end_kw = sub.is_task ? TokenKind::kKwEndtask : TokenKind::kKwEndfunction;
+  while (!AtEof() && !Check(end_kw)) {
+    SVL_RETURN_IF_ERROR(CheckUnsupportedGuard());
+    if (IsDirectionToken(Peek().kind)) {
+      // Non-ANSI task/function arg declaration inside body.
+      const PortDir dir = TokenToPortDir(Advance().kind);
+      DataType dt;
+      if (IsBuiltinTypeStart(Peek().kind) || IsNamedTypeBeforeIdent()) {
+        SVL_ASSIGN_OR_RETURN(dt, ParseDataType());
+      } else if (Check(TokenKind::kLBracket)) {
+        SVL_RETURN_IF_ERROR(ParsePackedDims(dt.packed_dims));
+      }
+      do {
+        const SourceLoc aloc = Peek().loc;
+        SVL_ASSIGN_OR_RETURN(std::string aname, ExpectIdent("argument name"));
+        std::vector<RangeDim> unpacked;
+        SVL_RETURN_IF_ERROR(ParseUnpackedDims(unpacked));
+        sub.args.push_back(SubprogramArg{
+            .dir = dir,
+            .type = CloneDataType(dt),
+            .name = std::move(aname),
+            .unpacked_dims = std::move(unpacked),
+            .default_value = nullptr,
+            .loc = aloc,
+        });
+      } while (Match(TokenKind::kComma));
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+      continue;
+    }
+    if (LooksLikeLocalVarDecl()) {
+      SVL_RETURN_IF_ERROR(ParseLocalVarDeclList(sub.local_vars));
+      continue;
+    }
+    SVL_ASSIGN_OR_RETURN(StmtPtr stmt, ParseStmt());
+    sub.body.push_back(std::move(stmt));
+  }
+  SVL_RETURN_IF_ERROR(Expect(end_kw, sub.is_task ? "'endtask'" : "'endfunction'"));
+  ConsumeOptionalEndLabel();
+  return sub;
+}
+
+Status Parser::ParseSubprogramArgs(std::vector<SubprogramArg>& args) {
+  PortDir sticky_dir = PortDir::kInput;
+  DataType sticky_type;
+  while (!AtEof() && !Check(TokenKind::kRParen)) {
+    const SourceLoc loc = Peek().loc;
+    if (IsDirectionToken(Peek().kind)) {
+      sticky_dir = TokenToPortDir(Advance().kind);
+      sticky_type = DataType{};
+    }
+    if (Match(TokenKind::kKwConst)) {
+      // `const ref ...`
+      if (IsDirectionToken(Peek().kind)) {
+        sticky_dir = TokenToPortDir(Advance().kind);
+      }
+    }
+    if (IsBuiltinTypeStart(Peek().kind) || IsNamedTypeBeforeIdent()) {
+      SVL_ASSIGN_OR_RETURN(sticky_type, ParseDataType());
+    } else if (Check(TokenKind::kLBracket)) {
+      sticky_type = DataType{};
+      SVL_RETURN_IF_ERROR(ParsePackedDims(sticky_type.packed_dims));
+    }
+
+    SVL_ASSIGN_OR_RETURN(std::string name, ExpectIdent("argument name"));
+    SubprogramArg arg;
+    arg.dir = sticky_dir;
+    arg.type = CloneDataType(sticky_type);
+    arg.name = std::move(name);
+    arg.loc = loc;
+    SVL_RETURN_IF_ERROR(ParseUnpackedDims(arg.unpacked_dims));
+    if (Match(TokenKind::kAssign)) {
+      SVL_ASSIGN_OR_RETURN(arg.default_value, ParseExpr());
+    }
+    args.push_back(std::move(arg));
+
+    if (!Match(TokenKind::kComma)) {
+      break;
+    }
+  }
+  return OkStatus();
+}
+
+Result<ClassDecl> Parser::ParseClassDecl() {
+  ClassDecl cls;
+  cls.loc = Peek().loc;
+  if (Match(TokenKind::kKwVirtual)) {
+    cls.is_virtual = true;
+  }
+  SVL_RETURN_IF_ERROR(Expect(TokenKind::kKwClass, "'class'"));
+  if (Check(TokenKind::kKwAutomatic) || Check(TokenKind::kKwStatic)) {
+    Advance();
+  }
+  SVL_ASSIGN_OR_RETURN(cls.name, ExpectIdent("class name"));
+  if (Match(TokenKind::kHash)) {
+    SVL_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
+    SVL_RETURN_IF_ERROR(ParseParamPortList(cls.params));
+    SVL_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+  }
+  if (Match(TokenKind::kKwExtends)) {
+    SVL_ASSIGN_OR_RETURN(cls.base_name, ExpectIdent("base class name"));
+    if (Match(TokenKind::kHash)) {
+      SVL_RETURN_IF_ERROR(ParseClassParamArgs(cls.base_param_args));
+    }
+    if (Check(TokenKind::kLParen)) {
+      SVL_RETURN_IF_ERROR(SkipBalancedParens());
+    }
+  }
+  SVL_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+
+  while (!AtEof() && !Check(TokenKind::kKwEndclass)) {
+    SVL_RETURN_IF_ERROR(CheckUnsupportedGuard());
+    if (Match(TokenKind::kSemicolon)) {
+      continue;
+    }
+    bool is_virtual = false;
+    bool is_static = false;
+    bool is_extern = false;
+    bool is_local = false;
+    bool is_protected = false;
+    bool is_const = false;
+    AstRandQual rand_qual = AstRandQual::kNone;
+    while (true) {
+      SVL_RETURN_IF_ERROR(CheckUnsupportedGuard());
+      if (Match(TokenKind::kKwVirtual)) {
+        // Careful: `virtual bus_if vif;` is a virtual interface field, not a virtual method!
+        if (Check(TokenKind::kKwFunction) || Check(TokenKind::kKwTask)) {
+          is_virtual = true;
+        } else {
+          --pos_;
+          break;
+        }
+      } else if (Match(TokenKind::kKwStatic)) {
+        is_static = true;
+      } else if (Match(TokenKind::kKwExtern)) {
+        is_extern = true;
+      } else if (Match(TokenKind::kKwLocal)) {
+        is_local = true;
+      } else if (Match(TokenKind::kKwProtected)) {
+        is_protected = true;
+      } else if (Match(TokenKind::kKwConst)) {
+        is_const = true;
+      } else if (Match(TokenKind::kKwPure)) {
+        is_extern = true;
+      } else if (features_.enable_crv && Match(TokenKind::kKwRand)) {
+        rand_qual = AstRandQual::kRand;
+      } else if (features_.enable_crv && Match(TokenKind::kKwRandc)) {
+        rand_qual = AstRandQual::kRandc;
+      } else {
+        break;
+      }
+    }
+    if (Check(TokenKind::kKwConstraint)) {
+      SVL_ASSIGN_OR_RETURN(ConstraintDecl cdecl, ParseConstraintDecl(is_static, is_extern));
+      cls.constraints.push_back(std::move(cdecl));
+    } else if (Check(TokenKind::kKwCovergroup)) {
+      SVL_ASSIGN_OR_RETURN(CovergroupDecl cg, ParseCovergroupDecl());
+      cls.covergroups.push_back(std::move(cg));
+    } else if (Check(TokenKind::kKwFunction) || Check(TokenKind::kKwTask)) {
+      SVL_ASSIGN_OR_RETURN(SubprogramDecl method,
+                           ParseSubprogramDecl(is_virtual, is_static, is_extern));
+      cls.methods.push_back(std::move(method));
+    } else {
+      std::vector<VarDecl> decls;
+      SVL_RETURN_IF_ERROR(ParseLocalVarDeclList(decls));
+      for (VarDecl& d : decls) {
+        d.rand_qual = rand_qual;
+        d.is_static = d.is_static || is_static;
+        d.is_local = is_local;
+        d.is_protected = is_protected;
+        d.is_const = d.is_const || is_const;
+        cls.fields.push_back(std::move(d));
+      }
+    }
+  }
+  SVL_RETURN_IF_ERROR(Expect(TokenKind::kKwEndclass, "'endclass'"));
+  ConsumeOptionalEndLabel();
+  return cls;
+}
+
+[[nodiscard]] bool Parser::IsNamedTypeBeforeIdent() const noexcept {
+  if (!Peek(0).Is(TokenKind::kIdent)) {
+    return false;
+  }
+  size_t i = 1;
+  if (Peek(i).Is(TokenKind::kDoubleColon) && Peek(i + 1).Is(TokenKind::kIdent)) {
+    i += 2;
+  }
+  if (Peek(i).Is(TokenKind::kHash) && Peek(i + 1).Is(TokenKind::kLParen)) {
+    i += 2;
+    int depth = 1;
+    while (pos_ + i < tokens_.size() && depth > 0) {
+      if (Peek(i).Is(TokenKind::kLParen))
+        ++depth;
+      else if (Peek(i).Is(TokenKind::kRParen))
+        --depth;
+      ++i;
+    }
+  }
+  if (Peek(i).Is(TokenKind::kDot) && Peek(i + 1).Is(TokenKind::kIdent)) {
+    i += 2;
+  }
+  return Peek(i).Is(TokenKind::kIdent);
+}
+
+[[nodiscard]] bool Parser::IsDataTypeAheadForParam() const noexcept {
+  if (IsBuiltinTypeStart(Peek(0).kind)) {
+    return true;
+  }
+  return IsNamedTypeBeforeIdent();
+}
+
+[[nodiscard]] bool Parser::LooksLikeLocalVarDecl() const noexcept {
+  const TokenKind k = Peek(0).kind;
+  if (k == TokenKind::kKwStatic || k == TokenKind::kKwAutomatic || k == TokenKind::kKwConst ||
+      IsBuiltinTypeStart(k)) {
+    // Distinguish `int'(x)` cast expression from `int x;` declaration.
+    return !Peek(1).Is(TokenKind::kTick);
+  }
+  return IsNamedTypeBeforeIdent();
+}
+
+[[nodiscard]] bool Parser::LooksLikeModuleInst() const noexcept {
+  if (!Peek(0).Is(TokenKind::kIdent)) {
+    return false;
+  }
+  size_t i = 1;
+  // Skip optional `#(...)`
+  if (Peek(i).Is(TokenKind::kHash) && Peek(i + 1).Is(TokenKind::kLParen)) {
+    i += 2;
+    int depth = 1;
+    while (pos_ + i < tokens_.size() && depth > 0) {
+      if (Peek(i).Is(TokenKind::kLParen))
+        ++depth;
+      else if (Peek(i).Is(TokenKind::kRParen))
+        --depth;
+      ++i;
+    }
+  }
+  // Must have instance name.
+  if (!Peek(i).Is(TokenKind::kIdent)) {
+    return false;
+  }
+  ++i;
+  // Skip optional instance array `[msb:lsb]`
+  if (Peek(i).Is(TokenKind::kLBracket)) {
+    ++i;
+    int depth = 1;
+    while (pos_ + i < tokens_.size() && depth > 0) {
+      if (Peek(i).Is(TokenKind::kLBracket))
+        ++depth;
+      else if (Peek(i).Is(TokenKind::kRBracket))
+        --depth;
+      ++i;
+    }
+  }
+  return Peek(i).Is(TokenKind::kLParen);
+}
+
+Status Parser::ParseClassParamArgs(std::vector<ClassParamArg>& out) {
+  SVL_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
+  while (!AtEof() && !Check(TokenKind::kRParen)) {
+    ClassParamArg arg;
+    if (Match(TokenKind::kDot)) {
+      SVL_ASSIGN_OR_RETURN(arg.param_name, ExpectIdent("parameter name"));
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
+      if (!Check(TokenKind::kRParen)) {
+        if (IsBuiltinTypeStart(Peek().kind) ||
+            (Peek().Is(TokenKind::kIdent) && Peek(1).Is(TokenKind::kHash))) {
+          arg.is_type = true;
+          SVL_ASSIGN_OR_RETURN(DataType tv, ParseDataType());
+          arg.type_val = std::make_unique<DataType>(std::move(tv));
+        } else {
+          SVL_ASSIGN_OR_RETURN(arg.expr_val, ParseExpr());
+        }
+      }
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+    } else {
+      if (IsBuiltinTypeStart(Peek().kind) ||
+          (Peek().Is(TokenKind::kIdent) && Peek(1).Is(TokenKind::kHash))) {
+        arg.is_type = true;
+        SVL_ASSIGN_OR_RETURN(DataType tv, ParseDataType());
+        arg.type_val = std::make_unique<DataType>(std::move(tv));
+      } else {
+        SVL_ASSIGN_OR_RETURN(arg.expr_val, ParseExpr());
+      }
+    }
+    out.push_back(std::move(arg));
+    if (!Match(TokenKind::kComma)) {
+      break;
+    }
+  }
+  SVL_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+  return OkStatus();
+}
+
+Status Parser::SkipBalancedParens() {
+  SVL_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
+  int depth = 1;
+  while (!AtEof() && depth > 0) {
+    if (Check(TokenKind::kLParen))
+      ++depth;
+    else if (Check(TokenKind::kRParen))
+      --depth;
+    Advance();
+  }
+  return OkStatus();
+}
+
+ExprPtr Parser::CloneExprSimple(const Expr* e) {
+  if (e == nullptr) {
+    return nullptr;
+  }
+  return std::visit(
+      [&](const auto& node) -> ExprPtr {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, IntLiteralExpr> || std::is_same_v<T, RealLiteralExpr> ||
+                      std::is_same_v<T, TimeLiteralExpr> || std::is_same_v<T, StringLiteralExpr> ||
+                      std::is_same_v<T, DollarExpr> || std::is_same_v<T, NullExpr> ||
+                      std::is_same_v<T, ThisExpr> || std::is_same_v<T, SuperExpr> ||
+                      std::is_same_v<T, IdentExpr>) {
+          return std::make_unique<Expr>(Expr{.node = node, .loc = e->loc});
+        } else if constexpr (std::is_same_v<T, UnaryExpr>) {
+          return std::make_unique<Expr>(Expr{
+              .node = UnaryExpr{.op = node.op, .operand = CloneExprSimple(node.operand.get())},
+              .loc = e->loc,
+          });
+        } else if constexpr (std::is_same_v<T, BinaryExpr>) {
+          return std::make_unique<Expr>(Expr{
+              .node = BinaryExpr{.op = node.op,
+                                 .lhs = CloneExprSimple(node.lhs.get()),
+                                 .rhs = CloneExprSimple(node.rhs.get())},
+              .loc = e->loc,
+          });
+        } else if constexpr (std::is_same_v<T, TernaryExpr>) {
+          return std::make_unique<Expr>(Expr{
+              .node = TernaryExpr{.cond = CloneExprSimple(node.cond.get()),
+                                  .then_expr = CloneExprSimple(node.then_expr.get()),
+                                  .else_expr = CloneExprSimple(node.else_expr.get())},
+              .loc = e->loc,
+          });
+        } else if constexpr (std::is_same_v<T, CallExpr>) {
+          CallExpr c;
+          c.callee = CloneExprSimple(node.callee.get());
+          for (const ExprPtr& a : node.args) {
+            c.args.push_back(CloneExprSimple(a.get()));
+          }
+          return std::make_unique<Expr>(Expr{.node = std::move(c), .loc = e->loc});
+        } else {
+          return std::make_unique<Expr>(Expr{.node = IntLiteralExpr{.raw = "0"}, .loc = e->loc});
+        }
+      },
+      e->node);
+}
+
+RangeDim Parser::CloneRangeDim(const RangeDim& d) {
+  return RangeDim{
+      .kind = d.kind,
+      .msb = CloneExprSimple(d.msb.get()),
+      .lsb = CloneExprSimple(d.lsb.get()),
+      .assoc_key_type = d.assoc_key_type,
+  };
+}
+
+DataType Parser::CloneDataType(const DataType& dt) {
+  DataType out;
+  out.kind = dt.kind;
+  out.net_kind = dt.net_kind;
+  out.is_signed = dt.is_signed;
+  out.explicit_unsigned = dt.explicit_unsigned;
+  out.type_name = dt.type_name;
+  out.modport_name = dt.modport_name;
+  out.package_name = dt.package_name;
+  out.loc = dt.loc;
+  for (const ClassParamArg& a : dt.class_param_args) {
+    ClassParamArg ca;
+    ca.param_name = a.param_name;
+    ca.is_type = a.is_type;
+    if (a.type_val != nullptr) {
+      ca.type_val = std::make_unique<DataType>(CloneDataType(*a.type_val));
+    }
+    ca.expr_val = CloneExprSimple(a.expr_val.get());
+    out.class_param_args.push_back(std::move(ca));
+  }
+  for (const RangeDim& d : dt.packed_dims) {
+    out.packed_dims.push_back(CloneRangeDim(d));
+  }
+  for (const StructFieldDecl& f : dt.struct_fields) {
+    out.struct_fields.push_back(StructFieldDecl{
+        .type = std::make_unique<DataType>(CloneDataType(*f.type)),
+        .name = f.name,
+        .loc = f.loc,
+    });
+  }
+  for (const EnumMemberDecl& em : dt.enum_members) {
+    out.enum_members.push_back(EnumMemberDecl{
+        .name = em.name,
+        .value = CloneExprSimple(em.value.get()),
+        .loc = em.loc,
+    });
+  }
+  if (dt.enum_base != nullptr) {
+    out.enum_base = std::make_unique<DataType>(CloneDataType(*dt.enum_base));
+  }
+  return out;
+}
+
+}  // namespace svl::lang::detail
