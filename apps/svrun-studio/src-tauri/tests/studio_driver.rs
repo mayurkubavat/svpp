@@ -1,4 +1,5 @@
-//! Integration tests for `svrun-studio` live demos, `UiBridge` sync, and `--driver` HTTP control.
+//! Integration tests for `svrun-studio` live demos, 4-state waveform extraction,
+//! `UiBridge` sync, `diff_traces`, and `--driver` HTTP control.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -10,7 +11,9 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use svrun::{DecisionStatus, UiBridge};
-use svrun_studio::{DemoKind, DriverServer, StudioController};
+use svrun_studio::{
+    build_workspace_summary, extract_waveform_window, DemoKind, DriverServer, StudioController,
+};
 
 fn http_request(
     addr: std::net::SocketAddr,
@@ -41,7 +44,7 @@ fn http_request(
 }
 
 #[test]
-fn all_builtin_demos_load_and_x_origin_demo_populates_decision_card() {
+fn all_builtin_demos_load_and_extract_4state_waveforms() {
     for demo in DemoKind::ALL {
         let ctrl = StudioController::from_demo(demo, "http://localhost:11434".to_string())
             .expect("demo simulates cleanly");
@@ -49,6 +52,16 @@ fn all_builtin_demos_load_and_x_origin_demo_populates_decision_card() {
         assert!(ctrl.workspace.db.end_time() > 0);
         let ui = ctrl.snapshot();
         assert_ne!(ui.watched_signals.len(), 0);
+
+        let summary = build_workspace_summary(&ctrl);
+        assert_eq!(summary.demo_key.as_deref(), Some(demo.key()));
+        assert_ne!(summary.scopes.len(), 0);
+
+        let wave = extract_waveform_window(&ctrl, None, None, None);
+        assert_ne!(wave.rows.len(), 0);
+        for row in &wave.rows {
+            assert_ne!(row.segments.len(), 0);
+        }
 
         if demo == DemoKind::XOriginPipeline {
             assert_ne!(
@@ -66,6 +79,27 @@ fn all_builtin_demos_load_and_x_origin_demo_populates_decision_card() {
                 ctrl.focused_source.is_some(),
                 "X-origin demo should resolve file:line RTL source span"
             );
+            let data_out = wave
+                .rows
+                .iter()
+                .find(|r| r.path == "x_origin_pipe.data_out")
+                .expect("data_out row");
+            assert!(
+                data_out.segments.iter().any(|s| s.has_x),
+                "data_out must expose X segments in waveform window"
+            );
+        }
+
+        if demo == DemoKind::TristateBus {
+            let bus = wave
+                .rows
+                .iter()
+                .find(|r| r.path == "tristate_bus.bus")
+                .expect("bus row");
+            assert!(
+                bus.segments.iter().any(|s| s.has_z),
+                "tristate bus must expose Z segments in waveform window"
+            );
         }
     }
 }
@@ -77,12 +111,12 @@ fn live_driver_http_endpoint_drives_ui_and_evidence_seams() {
         "http://localhost:11434".to_string(),
     )
     .expect("load demo");
-    let repaints = Arc::new(AtomicUsize::new(0));
+    let state_events = Arc::new(AtomicUsize::new(0));
     let shared = Arc::new(Mutex::new(ctrl));
     {
-        let repaints_clone = Arc::clone(&repaints);
-        shared.lock().unwrap().set_repaint_hook(Arc::new(move || {
-            repaints_clone.fetch_add(1, Ordering::Relaxed);
+        let events_clone = Arc::clone(&state_events);
+        shared.lock().unwrap().set_state_hook(Arc::new(move |_st| {
+            events_clone.fetch_add(1, Ordering::Relaxed);
         }));
     }
 
@@ -93,6 +127,10 @@ fn live_driver_http_endpoint_drives_ui_and_evidence_seams() {
     assert_eq!(code, 200);
     assert_eq!(health["status"], "ok");
     assert_eq!(health["app"], "svrun-studio");
+
+    let (code, ws) = http_request(addr, "GET", "/workspace", None);
+    assert_eq!(code, 200);
+    assert_eq!(ws["demo_key"], "x-origin");
 
     let (code, state0) = http_request(addr, "GET", "/ui/state", None);
     assert_eq!(code, 200);
@@ -113,7 +151,7 @@ fn live_driver_http_endpoint_drives_ui_and_evidence_seams() {
     assert_eq!(state1["viewport"]["t_end"], 80);
     assert_eq!(state1["viewport"]["cursor_primary"], 35);
     assert!(state1["revision"].as_u64().unwrap() > rev0);
-    assert!(repaints.load(Ordering::Relaxed) >= 1);
+    assert!(state_events.load(Ordering::Relaxed) >= 1);
 
     let x_req = json!({
         "signal": "x_origin_pipe.data_out",
@@ -138,6 +176,18 @@ fn live_driver_http_endpoint_drives_ui_and_evidence_seams() {
     assert_eq!(code, 200);
     assert_eq!(cone_pkt["schema"], "svrun.evidence/1");
     assert_eq!(cone_pkt["kind"], "active_driver_cone");
+
+    let win_req = json!({
+        "signals": ["x_origin_pipe.data_out", "x_origin_pipe.stage1_q"],
+        "t_start": 0,
+        "t_end": 100,
+        "sync_ui": false
+    })
+    .to_string();
+    let (code, win_pkt) = http_request(addr, "POST", "/evidence/window", Some(&win_req));
+    assert_eq!(code, 200);
+    assert_eq!(win_pkt["schema"], "svrun.evidence/1");
+    assert_eq!(win_pkt["kind"], "query_wave_window");
 
     srv.stop();
 }

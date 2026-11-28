@@ -1,5 +1,6 @@
 //! CLI entrypoint for `SVRun Studio` (`svrun-studio`).
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
@@ -8,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use svrun_ai::DEFAULT_OLLAMA_URL;
 use svrun_studio::{
-    run_native_studio, DemoKind, DriverServer, StudioController, DEFAULT_DRIVER_PORT,
+    run_tauri_studio, DemoKind, DriverServer, StudioController, DEFAULT_DRIVER_PORT,
 };
 
 struct CliArgs {
@@ -61,16 +62,7 @@ fn parse_args() -> Result<CliArgs, String> {
                 let raw = iter
                     .next()
                     .ok_or_else(|| "--demo expects x-origin | counter | tristate".to_string())?;
-                demo = match raw.as_str() {
-                    "x-origin" => DemoKind::XOriginPipeline,
-                    "counter" => DemoKind::SyncCounter,
-                    "tristate" => DemoKind::TristateBus,
-                    other => {
-                        return Err(format!(
-                            "unknown --demo '{other}' (expected x-origin, counter, or tristate)"
-                        ));
-                    }
-                };
+                demo = DemoKind::from_key(&raw)?;
             }
             other if other.starts_with('-') => {
                 // macOS LaunchServices sometimes passes `-psn_0_...` when opening a .app bundle.
@@ -97,7 +89,7 @@ fn parse_args() -> Result<CliArgs, String> {
 
 fn print_help() {
     println!(
-        "SVRun Studio — Native Metal Waveform & AI Verification IDE\n\n\
+        "SVRun Studio — Tauri 2 Waveform, Causal Schematic & AI Verification Workbench\n\n\
          USAGE:\n  svrun-studio [FILE.sv|FILE.vcd|FILE.fst] [OPTIONS]\n\n\
          OPTIONS:\n  \
            --demo <x-origin|counter|tristate>   Built-in live SV demo (default: x-origin)\n  \
@@ -138,7 +130,6 @@ fn main() -> ExitCode {
         match DriverServer::start(port, Arc::clone(&controller)) {
             Ok(srv) => Some(srv),
             Err(e) => {
-                // If default port is already in use by another studio window, fall back to an ephemeral port.
                 if port == DEFAULT_DRIVER_PORT {
                     DriverServer::start(0, Arc::clone(&controller)).ok()
                 } else {
@@ -149,7 +140,7 @@ fn main() -> ExitCode {
         }
     });
 
-    if let Err(e) = run_native_studio(controller, args.max_time) {
+    if let Err(e) = run_tauri_studio(controller, args.max_time) {
         eprintln!("error: {e}");
         return ExitCode::from(1);
     }

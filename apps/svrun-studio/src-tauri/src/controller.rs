@@ -1,20 +1,23 @@
-//! Shared studio state controller implementing [`svrun::UiBridge`] for both the native
-//! `egui`/`wgpu` frontend and the Chrome-DevTools-style live `--driver` HTTP control server.
+//! Shared studio state controller implementing [`svrun::UiBridge`] for both the Tauri 2
+//! React workbench and the Chrome-DevTools-style live `--driver` HTTP control server.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use serde::Serialize;
 use svrun::{
     sync_ui_from_evidence, AnnotationSeverity, DecisionOption, HeadlessUiBridge, UiBridge,
     UiCommand, UiState,
 };
-use svrun_wavedb::{EvidencePacket, EvidencePayload, WaveDb, WindowQueryOptions};
+use svrun_wavedb::{
+    diff_traces, EvidencePacket, EvidencePayload, TraceMapping, WaveDb, WindowQueryOptions,
+};
 
 use crate::demo::{load_demo, load_path, DemoKind, LoadedWorkspace};
 
 /// Single entry in the studio AI / diagnostic console log.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ConsoleEntry {
     /// Source tag (`"system"`, `"evidence"`, `"ollama"`, `"driver"`, `"error"`).
     pub source: String,
@@ -24,7 +27,10 @@ pub struct ConsoleEntry {
     pub detail: String,
 }
 
-/// Core shared state synchronized between the GUI thread and the live `--driver` server.
+/// Callback invoked whenever `UiState` or workspace mutates.
+pub type StateHook = Arc<dyn Fn(&UiState) + Send + Sync>;
+
+/// Core shared state synchronized between the Tauri GUI and the live `--driver` server.
 pub struct StudioController {
     /// Loaded waveform database and optional RTL source texts.
     pub workspace: LoadedWorkspace,
@@ -42,9 +48,9 @@ pub struct StudioController {
     pub ai_busy: bool,
     /// Bound live `--driver` port (if enabled).
     pub driver_port: Option<u16>,
-    /// Optional repaint callback registered by `egui::Context` so remote driver commands
-    /// immediately wake the native Metal window.
-    repaint_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Optional notification hook invoked whenever `UiState` or workspace changes
+    /// (used to emit live Tauri `svrun://ui-state` events to the React frontend).
+    state_hook: Option<StateHook>,
 }
 
 impl std::fmt::Debug for StudioController {
@@ -72,13 +78,13 @@ impl StudioController {
             ollama_url,
             ai_busy: false,
             driver_port: None,
-            repaint_hook: None,
+            state_hook: None,
         };
         ctrl.initialize_view_from_workspace();
         ctrl
     }
 
-    /// Creates a [`StudioController`] preloaded with the built-in X-Origin Pipeline demo.
+    /// Creates a [`StudioController`] preloaded with the specified built-in demo.
     pub fn from_demo(kind: DemoKind, ollama_url: String) -> Result<Self, String> {
         let ws = load_demo(kind)?;
         Ok(Self::new(ws, ollama_url))
@@ -90,16 +96,28 @@ impl StudioController {
         Ok(Self::new(ws, ollama_url))
     }
 
-    /// Registers a repaint callback invoked whenever state changes (e.g. from `--driver` or AI).
-    pub fn set_repaint_hook(&mut self, hook: Arc<dyn Fn() + Send + Sync>) {
-        self.repaint_hook = Some(hook);
+    /// Registers a state-change callback invoked whenever `UiState` or workspace mutates
+    /// (e.g. to emit live Tauri `svrun://ui-state` events).
+    pub fn set_state_hook(&mut self, hook: StateHook) {
+        self.state_hook = Some(hook);
     }
 
-    /// Triggers a native window repaint if a hook is attached.
-    pub fn request_repaint(&self) {
-        if let Some(hook) = &self.repaint_hook {
-            hook();
+    /// Convenience wrapper registering a zero-arg repaint/update notification callback.
+    pub fn set_repaint_hook(&mut self, hook: Arc<dyn Fn() + Send + Sync>) {
+        self.state_hook = Some(Arc::new(move |_state: &UiState| hook()));
+    }
+
+    /// Notifies the registered UI hook with the latest [`UiState`] snapshot.
+    pub fn notify_ui_changed(&self) {
+        if let Some(hook) = &self.state_hook {
+            let snap = self.bridge.snapshot();
+            hook(&snap);
         }
+    }
+
+    /// Alias for [`Self::notify_ui_changed`].
+    pub fn request_repaint(&self) {
+        self.notify_ui_changed();
     }
 
     /// Replaces the loaded workspace and resets viewport, watched signals, and initial evidence.
@@ -109,7 +127,7 @@ impl StudioController {
         self.focused_source = None;
         self.bridge = HeadlessUiBridge::new(Some("studio-live".to_string()));
         self.initialize_view_from_workspace();
-        self.request_repaint();
+        self.notify_ui_changed();
     }
 
     /// Reloads a built-in demo design.
@@ -142,7 +160,7 @@ impl StudioController {
             let overflow = self.console.len() - 200;
             self.console.drain(0..overflow);
         }
-        self.request_repaint();
+        self.notify_ui_changed();
     }
 
     /// Runs Seam 1 (`inspect_state`) and updates `last_evidence`.
@@ -212,6 +230,33 @@ impl StudioController {
         }
         self.set_last_evidence(pkt.clone());
         pkt
+    }
+
+    /// Runs Seam 5 (`diff_traces`) comparing a reference trace/SV against an optional DUT
+    /// trace/SV (defaulting to the active workspace's `WaveDb`).
+    pub fn run_diff_traces(
+        &mut self,
+        ref_path: &Path,
+        dut_path: Option<&Path>,
+        max_time: u64,
+        clock_signal: Option<String>,
+        sync_ui: bool,
+    ) -> Result<EvidencePacket, String> {
+        let ref_ws = load_path(ref_path, max_time)?;
+        let dut_db = match dut_path {
+            Some(p) => load_path(p, max_time)?.db,
+            None => self.workspace.db.clone(),
+        };
+        let mapping = TraceMapping {
+            clock_signal,
+            ..TraceMapping::default()
+        };
+        let pkt = diff_traces(&ref_ws.db, &dut_db, &mapping);
+        if sync_ui {
+            let _ = sync_ui_from_evidence(&mut self.bridge, &pkt);
+        }
+        self.set_last_evidence(pkt.clone());
+        Ok(pkt)
     }
 
     /// Stores `pkt` as the latest Evidence Packet and extracts the primary `file:line` span.
@@ -333,7 +378,7 @@ impl StudioController {
                     let _ = self.bridge.apply(UiCommand::ProposeDecision {
                         title: format!("X-propagation detected on {sig}"),
                         summary: format!(
-                            "Deterministic `find_x_origin` traced `{sig}` at t={time} back to `{origin}` ({origin_loc}). Choose an action or ask Ollama in the prompt box."
+                            "Deterministic `find_x_origin` traced `{sig}` at t={time} back to `{origin}` ({origin_loc}). Choose an action or ask Ollama in the copilot dock."
                         ),
                         options: vec![
                             DecisionOption {
@@ -373,7 +418,7 @@ impl UiBridge for StudioController {
 
     fn apply(&mut self, cmd: UiCommand) -> UiState {
         let state = self.bridge.apply(cmd);
-        self.request_repaint();
+        self.notify_ui_changed();
         state
     }
 }

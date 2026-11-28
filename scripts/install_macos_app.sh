@@ -8,7 +8,16 @@ BUNDLE_DIR="/Applications/${APP_NAME}.app"
 MACOS_DIR="${BUNDLE_DIR}/Contents/MacOS"
 RESOURCES_DIR="${BUNDLE_DIR}/Contents/Resources"
 
-echo "==> Building release binary (svrun-studio, native Metal wgpu)"
+echo "==> Building SVRun Studio React/Vite frontend (dist/)"
+(
+    cd apps/svrun-studio
+    if [[ ! -d node_modules ]]; then
+        npm ci
+    fi
+    npm run build
+)
+
+echo "==> Building release binary (svrun-studio, Tauri 2 + bundled dist/)"
 cargo build --release -p svrun-studio
 
 BIN_PATH="target/release/svrun-studio"
@@ -23,10 +32,13 @@ mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 cp "${BIN_PATH}" "${MACOS_DIR}/svrun-studio"
 chmod +x "${MACOS_DIR}/svrun-studio"
 
-# Generate a clean native macOS .icns icon (dark indigo tile with emerald waveform step)
-ICONSET_DIR="$(mktemp -d)/AppIcon.iconset"
-mkdir -p "${ICONSET_DIR}"
-python3 - "${ICONSET_DIR}" <<'PY'
+# Copy pre-generated .icns icon or synthesize one cleanly via iconutil.
+if [[ -f "apps/svrun-studio/src-tauri/icons/icon.icns" ]]; then
+    cp "apps/svrun-studio/src-tauri/icons/icon.icns" "${RESOURCES_DIR}/AppIcon.icns"
+else
+    ICONSET_DIR="$(mktemp -d)/AppIcon.iconset"
+    mkdir -p "${ICONSET_DIR}"
+    python3 - "${ICONSET_DIR}" <<'PY'
 import os, struct, sys, zlib
 
 out_dir = sys.argv[1]
@@ -39,24 +51,21 @@ def write_png(path, size):
         ny = y / max(1, h - 1)
         for x in range(w):
             nx = x / max(1, w - 1)
-            # Rounded square background
             cx, cy = abs(nx - 0.5), abs(ny - 0.5)
-            r, g, b, a = 18, 24, 38, 255
-            if cx > 0.42 and cy > 0.42 and ((cx - 0.42) ** 2 + (cy - 0.42) ** 2) > (0.08 ** 2):
+            r, g, b, a = 27, 27, 25, 255
+            if cx > 0.41 and cy > 0.41 and ((cx - 0.41) ** 2 + (cy - 0.41) ** 2) > (0.09 ** 2):
                 a = 0
             else:
-                # Subtle border glow
-                if cx > 0.45 or cy > 0.45:
-                    r, g, b = 56, 189, 248
-                # Draw digital waveform trace across middle
-                wave_y = 0.65 if (nx < 0.25 or (0.50 <= nx < 0.72)) else 0.35
-                on_horiz = abs(ny - wave_y) < 0.045 and 0.12 <= nx <= 0.88
+                if cx > 0.445 or cy > 0.445:
+                    r, g, b = 95, 179, 171
+                wave_y = 0.64 if (nx < 0.28 or (0.52 <= nx < 0.72)) else 0.36
+                on_horiz = abs(ny - wave_y) < 0.042 and 0.14 <= nx <= 0.86
                 on_edge = (
-                    (abs(nx - 0.25) < 0.032 or abs(nx - 0.50) < 0.032 or abs(nx - 0.72) < 0.032)
-                    and 0.32 <= ny <= 0.68
+                    (abs(nx - 0.28) < 0.032 or abs(nx - 0.52) < 0.032 or abs(nx - 0.72) < 0.032)
+                    and 0.33 <= ny <= 0.67
                 )
                 if on_horiz or on_edge:
-                    r, g, b = 64, 212, 134
+                    r, g, b = 93, 187, 130
             row.extend((r, g, b, a))
         rows.append(bytes(row))
 
@@ -74,11 +83,11 @@ for s in (16, 32, 64, 128, 256, 512):
     if s <= 256:
         write_png(os.path.join(out_dir, f"icon_{s}x{s}@2x.png"), s * 2)
 PY
-
-if command -v iconutil >/dev/null 2>&1; then
-    iconutil -c icns "${ICONSET_DIR}" -o "${RESOURCES_DIR}/AppIcon.icns" || true
+    if command -v iconutil >/dev/null 2>&1; then
+        iconutil -c icns "${ICONSET_DIR}" -o "${RESOURCES_DIR}/AppIcon.icns" || true
+    fi
+    rm -rf "$(dirname "${ICONSET_DIR}")"
 fi
-rm -rf "$(dirname "${ICONSET_DIR}")"
 
 cat > "${BUNDLE_DIR}/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

@@ -3,7 +3,7 @@ name = "svrun-studio"
 version = "0.3.0"
 edition = "2021"
 rust-version = "1.85"
-description = "Native Metal (egui/wgpu) desktop waveform & AI-steered verification studio for svrun"
+description = "Tauri 2 + React + Dockview + CodeMirror 6 + ELK.js desktop verification workbench for svrun"
 license = "Apache-2.0"
 publish = false
 
@@ -19,14 +19,19 @@ path = "src/main.rs"
 default = ["fst"]
 # Fast Signal Trace (FST) waveform reader support.
 fst = ["svrun/fst", "svrun-wavedb/fst", "svrun-ai/fst"]
+# Enabled by Tauri CLI / release builds to embed `../dist` assets.
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2.2.0", features = [] }
 
 [dependencies]
-eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "wayland", "x11"] }
-egui = "0.31"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-svrun = { path = "../.." }
-svrun-wavedb = { path = "../../crates/svrun-wavedb", features = ["serde"] }
-svrun-ai = { path = "../svrun-ai" }
+tauri = { version = "2.5.1", features = [] }
+svrun = { path = "../../.." }
+svrun-wavedb = { path = "../../../crates/svrun-wavedb", features = ["serde"] }
+svrun-ai = { path = "../../svrun-ai" }
 
 [lints.rust]
 unsafe_code = "forbid"

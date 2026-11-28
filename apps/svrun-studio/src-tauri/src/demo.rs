@@ -3,8 +3,8 @@
 //! When `SVRun Studio.app` launches with no CLI arguments, it immediately compiles and simulates
 //! an IEEE 1800-2023 SystemVerilog design via [`svrun::Simulator`], populates a live
 //! [`svrun_wavedb::WaveDb`] with full `file:line` attribution, and focuses the studio on an
-//! authentic diagnostic scenario so the user can explore waveforms, causal cones, and AI
-//! steering right away.
+//! authentic diagnostic scenario so the user can explore waveforms, causal cones, schematics,
+//! and AI steering right away.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -24,6 +24,28 @@ pub enum DemoKind {
 }
 
 impl DemoKind {
+    /// Stable wire key used by CLI `--demo`, Tauri commands, and UI dropdowns.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::XOriginPipeline => "x-origin",
+            Self::SyncCounter => "counter",
+            Self::TristateBus => "tristate",
+        }
+    }
+
+    /// Parses a demo wire key (`"x-origin"`, `"counter"`, or `"tristate"`).
+    pub fn from_key(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "x-origin" | "x_origin" | "xorigin" => Ok(Self::XOriginPipeline),
+            "counter" | "sync-counter" | "sync_counter" => Ok(Self::SyncCounter),
+            "tristate" | "tristate-bus" | "tristate_bus" => Ok(Self::TristateBus),
+            other => Err(format!(
+                "unknown demo '{other}' (expected x-origin, counter, or tristate)"
+            )),
+        }
+    }
+
     /// Human-readable label for toolbar dropdowns and buttons.
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -187,6 +209,8 @@ endmodule
 pub struct LoadedWorkspace {
     /// Display title shown in the window header and status bar.
     pub title: String,
+    /// Optional demo identifier when loaded from a built-in demo.
+    pub demo_key: Option<String>,
     /// Optional filesystem origin path (when loaded from disk).
     pub source_path: Option<PathBuf>,
     /// Loaded planar 4-state waveform database (with attribution when simulated live).
@@ -218,6 +242,7 @@ pub fn load_demo(kind: DemoKind) -> Result<LoadedWorkspace, String> {
 
     Ok(LoadedWorkspace {
         title: format!("Demo: {}", kind.label()),
+        demo_key: Some(kind.key().to_string()),
         source_path: None,
         db,
         sim_stdout: out.stdout,
@@ -245,6 +270,7 @@ pub fn load_path(path: &Path, max_time: u64) -> Result<LoadedWorkspace, String> 
             let db = WaveDb::from_vcd_file(path).map_err(|e| e.to_string())?;
             Ok(LoadedWorkspace {
                 title: format!("VCD: {title}"),
+                demo_key: None,
                 source_path: Some(path.to_path_buf()),
                 db,
                 sim_stdout: String::new(),
@@ -258,6 +284,7 @@ pub fn load_path(path: &Path, max_time: u64) -> Result<LoadedWorkspace, String> 
                 let db = WaveDb::from_fst_file(path).map_err(|e| e.to_string())?;
                 Ok(LoadedWorkspace {
                     title: format!("FST: {title}"),
+                    demo_key: None,
                     source_path: Some(path.to_path_buf()),
                     db,
                     sim_stdout: String::new(),
@@ -287,6 +314,7 @@ pub fn load_path(path: &Path, max_time: u64) -> Result<LoadedWorkspace, String> 
             source_texts.insert(path.display().to_string(), text);
             Ok(LoadedWorkspace {
                 title: format!("SV: {title}"),
+                demo_key: None,
                 source_path: Some(path.to_path_buf()),
                 db,
                 sim_stdout: out.stdout,
