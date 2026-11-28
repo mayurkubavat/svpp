@@ -104,6 +104,13 @@ struct ClassObjectSlot {
   std::unordered_map<std::string, bool> constraint_mode;
 };
 
+struct CovergroupInstSlot {
+  uint32_t covergroup_id = 0;
+  uint32_t collector_handle = 0;
+  ObjectId owner_obj = ObjectId::Invalid();
+  std::string inst_name;
+};
+
 /// Value-semantic arena holding all dynamic HVL runtime state (copyable for `KernelSnapshot`).
 class HvlHeap {
  public:
@@ -142,6 +149,12 @@ class HvlHeap {
     return objects_.size() > 1u ? (objects_.size() - 1u) : 0u;
   }
 
+  // Covergroup instances (`my_cg cg = new();`) — 1-based handle (`0` == `null`).
+  [[nodiscard]] uint32_t AllocCovergroup(uint32_t covergroup_id, uint32_t collector_handle,
+                                         ObjectId owner_obj, std::string inst_name);
+  [[nodiscard]] CovergroupInstSlot* GetCovergroup(uint32_t handle) noexcept;
+  [[nodiscard]] const CovergroupInstSlot* GetCovergroup(uint32_t handle) const noexcept;
+
   /// Removes `pid` from all pending semaphore/mailbox/event wait queues (used by `disable fork`).
   void CancelWaiter(ProcessId pid) noexcept;
 
@@ -154,6 +167,7 @@ class HvlHeap {
   std::vector<DynArraySlot> dyn_arrays_;
   std::vector<AssocArraySlot> assoc_arrays_;
   std::vector<ClassObjectSlot> objects_;
+  std::vector<CovergroupInstSlot> covergroups_;
 };
 
 }  // namespace svl::sim

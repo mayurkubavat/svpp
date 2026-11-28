@@ -56,6 +56,8 @@ class Elaborator {
         design.unit_classes.emplace(cls->name, cls);
       } else if (const auto* cdecl = std::get_if<ConstraintDecl>(&item.node); cdecl != nullptr) {
         design.unit_constraints.push_back(cdecl);
+      } else if (const auto* cg = std::get_if<CovergroupDecl>(&item.node); cg != nullptr) {
+        design.unit_covergroups.emplace(cg->name, cg);
       } else if (const auto* sub = std::get_if<SubprogramDecl>(&item.node); sub != nullptr) {
         design.unit_subprograms.emplace(sub->name, sub);
       } else if (const auto* dpi = std::get_if<DpiImportDecl>(&item.node); dpi != nullptr) {
@@ -351,6 +353,9 @@ class Elaborator {
               return OkStatus();
             } else if constexpr (std::is_same_v<T, ConstraintDecl>) {
               out.out_of_block_constraints.push_back(&node);
+              return OkStatus();
+            } else if constexpr (std::is_same_v<T, CovergroupDecl>) {
+              out.covergroups.push_back(&node);
               return OkStatus();
             } else if constexpr (std::is_same_v<T, SvaNamedDecl>) {
               out.sva_decls.push_back(&node);

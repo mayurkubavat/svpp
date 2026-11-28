@@ -150,6 +150,7 @@ struct RunResult {
   uint64_t assertions_vacuous = 0;
   uint64_t assertions_covered = 0;
   std::vector<AssertionEvent> assertion_events;
+  std::vector<IllegalBinHit> illegal_bin_hits;
 };
 
 /// Value passed across the `svl_sim` <-> `svl_dpi` runtime boundary (keeps `svl_sim` free of

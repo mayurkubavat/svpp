@@ -125,6 +125,7 @@ struct ElaboratedInstance {
   std::vector<const ClockingDecl*> clockings;
   std::vector<const ClassDecl*> classes;
   std::vector<const ConstraintDecl*> out_of_block_constraints;
+  std::vector<const CovergroupDecl*> covergroups;
   std::vector<const SvaNamedDecl*> sva_decls;
   std::vector<const ConcurrentAssertDecl*> concurrent_asserts;
 
@@ -150,6 +151,7 @@ struct ElaboratedDesign {
   std::unordered_map<std::string, const PackageDecl*> packages;
   std::unordered_map<std::string, const ClassDecl*> unit_classes;
   std::vector<const ConstraintDecl*> unit_constraints;
+  std::unordered_map<std::string, const CovergroupDecl*> unit_covergroups;
   std::unordered_map<std::string, const SubprogramDecl*> unit_subprograms;
   std::unordered_map<std::string, const DpiImportDecl*> unit_dpi_decls;
   std::unordered_map<std::string, ClassSpecialization> class_specializations;

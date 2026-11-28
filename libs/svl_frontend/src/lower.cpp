@@ -218,7 +218,8 @@ struct LocalFrameBuilder {
 
   uint32_t AddSlot(std::string name, const lang::ResolvedType& rt, Logic4 init,
                    ir::HvlKind hk = ir::HvlKind::kNone, ClassId cid = ClassId::Invalid(),
-                   std::optional<uint32_t> enum_id = std::nullopt) {
+                   std::optional<uint32_t> enum_id = std::nullopt,
+                   std::optional<uint32_t> covergroup_id = std::nullopt) {
     const auto idx = static_cast<uint32_t>(slots->size());
     slots->push_back(ir::LocalSlotMeta{
         .name = name,
@@ -227,6 +228,7 @@ struct LocalFrameBuilder {
         .four_state = (hk != ir::HvlKind::kNone) ? false : rt.four_state,
         .hvl_kind = hk,
         .class_id = cid,
+        .covergroup_id = covergroup_id,
         .enum_id = enum_id,
         .init_val = (hk != ir::HvlKind::kNone) ? Logic4::Zero(64, false) : std::move(init),
     });
@@ -250,8 +252,10 @@ class Lowerer {
       design_.files.push_back(ir::SourceFileInfo{.id = f.id, .path = f.path});
     }
 
-    // Pass 0: Pre-register all OOP `class` definitions so class handles resolve in Pass 1.
+    // Pass 0: Pre-register all OOP `class` definitions & `covergroup` types so handles resolve in
+    // Pass 1.
     RegisterAllClassDefinitions();
+    PreRegisterAllCovergroups();
 
     // Pass 1: Allocate all scopes, signals, arrays, and backing nets top-down
     // so parent signals exist before child `inout` aliases resolve to them.
@@ -262,6 +266,9 @@ class Lowerer {
     // Pass 1b: Pre-register all `clocking` blocks across all scopes so parent modules,
     // subprograms, and `##N` cycle delays see child interface clocking blocks.
     RegisterAllClockingBlocks();
+
+    // Pass 1c: Lower all `covergroup` bodies (now that scopes & signals are allocated).
+    SVL_RETURN_IF_ERROR(LowerAllCovergroupBodies());
 
     // Pass 2: Pre-register all package, class & instance subprogram signatures so
     // mutually recursive and cross-instance calls resolve cleanly.
@@ -1273,14 +1280,20 @@ class Lowerer {
                         Logic4 init) {
     const ir::HvlKind hk = ClassifyHvlKind(rt, {});
     ClassId cid = ClassId::Invalid();
+    std::optional<uint32_t> cgid;
     if (hk == ir::HvlKind::kClassObject) {
       if (const auto cit = design_.class_by_name.find(rt.type_name);
           cit != design_.class_by_name.end()) {
         cid = cit->second;
       }
+    } else if (hk == ir::HvlKind::kCovergroup) {
+      if (const auto git = design_.covergroup_by_name.find(rt.type_name);
+          git != design_.covergroup_by_name.end()) {
+        cgid = git->second;
+      }
     }
     const std::optional<uint32_t> eid = RegisterEnumType(rt);
-    return fb.AddSlot(std::move(name), rt, std::move(init), hk, cid, eid);
+    return fb.AddSlot(std::move(name), rt, std::move(init), hk, cid, eid, cgid);
   }
 
   ir::HvlKind ClassifyHvlKind(const lang::ResolvedType& rt,
@@ -1308,8 +1321,340 @@ class Lowerer {
         return ir::HvlKind::kProcess;
       if (design_.class_by_name.contains(rt.type_name))
         return ir::HvlKind::kClassObject;
+      if (design_.covergroup_by_name.contains(rt.type_name))
+        return ir::HvlKind::kCovergroup;
     }
     return ir::HvlKind::kNone;
+  }
+
+  // ===========================================================================
+  // Pass 0b & 1c: IEEE 1800-2023 §19 Covergroup Registry & Body Lowering
+  // ===========================================================================
+
+  struct PendingCovergroup {
+    uint32_t id = 0;
+    const lang::CovergroupDecl* decl = nullptr;
+    const lang::ElaboratedInstance* owner_inst = nullptr;
+    ClassId owner_class = ClassId::Invalid();
+  };
+
+  void CollectCovergroupsFromInstance(const lang::ElaboratedInstance& inst) {
+    for (const lang::CovergroupDecl* cg : inst.covergroups) {
+      RegisterCovergroupEntry(cg, &inst, ClassId::Invalid());
+    }
+    for (const lang::ElaboratedInstance& ch : inst.children) {
+      CollectCovergroupsFromInstance(ch);
+    }
+  }
+
+  void RegisterCovergroupEntry(const lang::CovergroupDecl* cg,
+                               const lang::ElaboratedInstance* owner_inst, ClassId owner_class) {
+    if (cg == nullptr) {
+      return;
+    }
+    const auto id = static_cast<uint32_t>(design_.covergroups.size());
+    ir::SimCovergroup scg;
+    scg.id = id;
+    scg.name = cg->name;
+    scg.owner_class = owner_class;
+    scg.spec.name = cg->name;
+    scg.spec.loc = cg->loc;
+    design_.covergroups.push_back(std::move(scg));
+    design_.covergroup_by_name.emplace(cg->name, id);
+    pending_covergroups_.push_back(PendingCovergroup{
+        .id = id, .decl = cg, .owner_inst = owner_inst, .owner_class = owner_class});
+  }
+
+  void PreRegisterAllCovergroups() {
+    for (const auto& [name, cg] : elab_.unit_covergroups) {
+      (void)name;
+      RegisterCovergroupEntry(cg, nullptr, ClassId::Invalid());
+    }
+    for (const auto& [pname, pdecl] : elab_.packages) {
+      (void)pname;
+      for (const lang::ModuleItem& item : pdecl->items) {
+        if (const auto* cg = std::get_if<lang::CovergroupDecl>(&item.node); cg != nullptr) {
+          RegisterCovergroupEntry(cg, nullptr, ClassId::Invalid());
+        }
+      }
+    }
+    for (const lang::ElaboratedInstance& root : elab_.roots) {
+      CollectCovergroupsFromInstance(root);
+    }
+    // Embedded covergroups inside classes create an implicit covergroup-typed field on the class!
+    for (size_t ci = 0; ci < design_.classes.size(); ++ci) {
+      const lang::ClassDecl* cdecl = class_ast_by_id_[ci];
+      ir::SimClassDef& cdef = design_.classes[ci];
+      for (const lang::CovergroupDecl& cg : cdecl->covergroups) {
+        RegisterCovergroupEntry(&cg, nullptr, cdef.id);
+        const uint32_t cgid = design_.covergroups.back().id;
+        if (!cdef.field_index.contains(cg.name)) {
+          const auto fidx = static_cast<uint32_t>(cdef.fields.size());
+          cdef.field_index.emplace(cg.name, fidx);
+          cdef.fields.push_back(ir::ClassFieldMeta{
+              .name = cg.name,
+              .field_index = fidx,
+              .width = 64,
+              .is_signed = false,
+              .four_state = false,
+              .hvl_kind = ir::HvlKind::kCovergroup,
+              .class_id = ClassId::Invalid(),
+              .covergroup_id = cgid,
+              .init_val = Logic4::Zero(64, false),
+          });
+        }
+      }
+    }
+  }
+
+  void ApplyCovOptions(const std::vector<lang::AstCovOptionAssign>& ast_opts,
+                       std::optional<size_t> sidx, ir::CoverageOptionsIR& inst_opts,
+                       ir::CoverageOptionsIR& type_opts) {
+    for (const lang::AstCovOptionAssign& a : ast_opts) {
+      ir::CoverageOptionsIR& dst = a.is_type_option ? type_opts : inst_opts;
+      if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&a.value->node); sl != nullptr) {
+        if (a.name == "comment") {
+          dst.comment = sl->value;
+        } else if (a.name == "name") {
+          dst.name = sl->value;
+        }
+        continue;
+      }
+      const auto cv = EvalStaticLogic(*a.value, sidx.value_or(0));
+      if (!cv.has_value()) {
+        continue;
+      }
+      const uint64_t val = cv->ToU64().value_or(0);
+      if (a.name == "per_instance") {
+        dst.per_instance = (val != 0u);
+      } else if (a.name == "merge_instances") {
+        dst.merge_instances = (val != 0u);
+      } else if (a.name == "weight") {
+        dst.weight = static_cast<uint32_t>(val);
+      } else if (a.name == "goal") {
+        dst.goal = static_cast<uint32_t>(val);
+      } else if (a.name == "at_least") {
+        dst.at_least = static_cast<uint32_t>(val);
+      } else if (a.name == "auto_bin_max") {
+        dst.auto_bin_max = static_cast<uint32_t>(val);
+      } else if (a.name == "cross_num_print_missing") {
+        dst.cross_num_print_missing = static_cast<uint32_t>(val);
+      }
+    }
+  }
+
+  ir::BinRangeIR LowerBinRange(const lang::AstBinRange& r, std::optional<size_t> sidx) {
+    ir::BinRangeIR out;
+    out.is_range = r.is_range;
+    out.is_open_low = r.is_open_low;
+    out.is_open_high = r.is_open_high;
+    if (r.low != nullptr) {
+      const Logic4 lv = EvalStaticLogic(*r.low, sidx.value_or(0)).value_or(Logic4::Zero(32, true));
+      out.low = static_cast<int64_t>(lv.Resize(64, lv.IsSigned()).ToU64().value_or(0));
+    }
+    if (r.high != nullptr) {
+      const Logic4 hv = EvalStaticLogic(*r.high, sidx.value_or(0)).value_or(Logic4::Zero(32, true));
+      out.high = static_cast<int64_t>(hv.Resize(64, hv.IsSigned()).ToU64().value_or(0));
+    } else if (!r.is_range) {
+      out.high = out.low;
+    }
+    return out;
+  }
+
+  ir::CrossSelectExprPtr LowerCrossSelect(const lang::AstCrossSelectExpr& sel,
+                                          std::optional<size_t> sidx) {
+    return std::visit(
+        [&](const auto& node) -> ir::CrossSelectExprPtr {
+          using T = std::decay_t<decltype(node)>;
+          if constexpr (std::is_same_v<T, lang::AstCrossBinsof>) {
+            ir::CrossBinsofExpr out;
+            out.coverpoint = node.coverpoint;
+            out.bin_name = node.bin_name;
+            out.has_intersect = node.has_intersect;
+            for (const lang::AstBinRange& r : node.intersect_ranges) {
+              out.intersect_ranges.push_back(LowerBinRange(r, sidx));
+            }
+            return std::make_shared<ir::CrossSelectExpr>(
+                ir::CrossSelectExpr{.node = std::move(out)});
+          } else if constexpr (std::is_same_v<T, lang::AstCrossNot>) {
+            return std::make_shared<ir::CrossSelectExpr>(ir::CrossSelectExpr{
+                .node = ir::CrossSelectNot{.operand = LowerCrossSelect(*node.operand, sidx)}});
+          } else {
+            return std::make_shared<ir::CrossSelectExpr>(
+                ir::CrossSelectExpr{.node = ir::CrossSelectBinOp{
+                                        .op = node.is_or ? ir::CrossSelectBinOp::Op::kOr
+                                                         : ir::CrossSelectBinOp::Op::kAnd,
+                                        .lhs = LowerCrossSelect(*node.lhs, sidx),
+                                        .rhs = LowerCrossSelect(*node.rhs, sidx),
+                                    }});
+          }
+        },
+        sel.node);
+  }
+
+  Status LowerAllCovergroupBodies() {
+    for (const PendingCovergroup& pcg : pending_covergroups_) {
+      ir::SimCovergroup& scg = design_.covergroups[pcg.id];
+      const lang::CovergroupDecl& decl = *pcg.decl;
+
+      std::optional<size_t> sidx;
+      if (pcg.owner_inst != nullptr) {
+        for (size_t i = 0; i < scopes_.size(); ++i) {
+          if (scopes_[i].elab == pcg.owner_inst) {
+            sidx = i;
+            scg.owner_scope = scopes_[i].scope_id;
+            break;
+          }
+        }
+      }
+
+      ApplyCovOptions(decl.options, sidx, scg.spec.options, scg.spec.type_options);
+
+      // Lower `@(event)` sensitivity for automatic event-triggered covergroups.
+      if (decl.event.has_value() && sidx.has_value()) {
+        for (const lang::EventTerm& term : decl.event->terms) {
+          if (const auto* id = std::get_if<lang::IdentExpr>(&term.expr->node); id != nullptr) {
+            if (const auto sit = scopes_[*sidx].signals.find(id->name);
+                sit != scopes_[*sidx].signals.end()) {
+              ir::IrEdge edge = ir::IrEdge::kLevel;
+              if (term.edge == lang::EdgeKind::kPosedge) {
+                edge = ir::IrEdge::kPosedge;
+              } else if (term.edge == lang::EdgeKind::kNegedge) {
+                edge = ir::IrEdge::kNegedge;
+              } else if (term.edge == lang::EdgeKind::kEdge) {
+                edge = ir::IrEdge::kEdge;
+              }
+              scg.event_sensitivity.push_back(ir::Sensitivity{.signal = sit->second, .edge = edge});
+            }
+          }
+        }
+      }
+
+      // Bind `with function sample(args...)` or constructor formal args into local frame.
+      LocalFrameBuilder fb;
+      fb.slots = &scg.sample_arg_slots;
+      const auto& formal_list = !decl.sample_args.empty() ? decl.sample_args : decl.args;
+      for (const lang::SubprogramArg& arg : formal_list) {
+        const lang::ResolvedType art = ResolveAstTypeQuick(arg.type, sidx);
+        (void)AddLocalSlot(fb, arg.name, art, DefaultInitForType(art));
+      }
+
+      const ClassId saved_cls = current_class_;
+      current_class_ = pcg.owner_class;
+
+      for (const lang::AstCoverpointDecl& cp : decl.coverpoints) {
+        SVL_ASSIGN_OR_RETURN(ir::IrExprPtr cp_expr, LowerExpr(*cp.expr, sidx, &fb, nullptr, ""));
+        ir::IrExprPtr iff_ir;
+        if (cp.iff_expr != nullptr) {
+          SVL_ASSIGN_OR_RETURN(iff_ir, LowerExpr(*cp.iff_expr, sidx, &fb, nullptr, ""));
+        }
+
+        // Infer coverpoint bitwidth & signedness from expression target.
+        uint32_t cp_w = 32;
+        bool cp_signed = false;
+        if (const auto* id = std::get_if<lang::IdentExpr>(&cp.expr->node); id != nullptr) {
+          if (const auto lit = fb.type_by_name.find(id->name); lit != fb.type_by_name.end()) {
+            cp_w = lit->second.width;
+            cp_signed = lit->second.is_signed;
+          } else if (current_class_.IsValid()) {
+            const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
+            if (const auto fit = cdef.field_index.find(id->name); fit != cdef.field_index.end()) {
+              cp_w = cdef.fields[fit->second].width;
+              cp_signed = cdef.fields[fit->second].is_signed;
+            }
+          } else if (sidx.has_value()) {
+            if (const auto sit = scopes_[*sidx].signals.find(id->name);
+                sit != scopes_[*sidx].signals.end()) {
+              cp_w = design_.signals[sit->second.Index()].width;
+              cp_signed = design_.signals[sit->second.Index()].is_signed;
+            }
+          }
+        }
+
+        ir::CoverpointIR cpir;
+        cpir.name = cp.name;
+        cpir.width = cp_w;
+        cpir.is_signed = cp_signed;
+        cpir.has_iff = (iff_ir != nullptr);
+        cpir.loc = cp.loc;
+        ApplyCovOptions(cp.options, sidx, cpir.options, cpir.type_options);
+
+        for (const lang::AstBinDecl& b : cp.bins) {
+          ir::BinSpecIR bspec;
+          bspec.name = b.name;
+          bspec.kind = static_cast<ir::BinKind>(b.kind);
+          bspec.loc = b.loc;
+          if (b.fixed_count != nullptr) {
+            bspec.fixed_count =
+                static_cast<uint32_t>(EvalStaticLogic(*b.fixed_count, sidx.value_or(0))
+                                          .value_or(Logic4::FromU64(32, 1))
+                                          .ToU64()
+                                          .value_or(1));
+          }
+          for (const lang::AstBinRange& r : b.ranges) {
+            bspec.ranges.push_back(LowerBinRange(r, sidx));
+          }
+          for (const auto& seq : b.transitions) {
+            std::vector<ir::TransStepIR> ir_seq;
+            for (const lang::AstTransStep& st : seq) {
+              ir::TransStepIR irst;
+              irst.repeat = static_cast<ir::TransRepeatKind>(st.repeat_kind);
+              for (const lang::AstBinRange& vr : st.values) {
+                irst.values.push_back(LowerBinRange(vr, sidx));
+              }
+              if (st.min_rep != nullptr) {
+                irst.min_rep = static_cast<uint32_t>(EvalStaticLogic(*st.min_rep, sidx.value_or(0))
+                                                         .value_or(Logic4::FromU64(32, 1))
+                                                         .ToU64()
+                                                         .value_or(1));
+                irst.max_rep = irst.min_rep;
+              }
+              if (st.max_rep != nullptr) {
+                irst.max_rep =
+                    static_cast<uint32_t>(EvalStaticLogic(*st.max_rep, sidx.value_or(0))
+                                              .value_or(Logic4::FromU64(32, irst.min_rep))
+                                              .ToU64()
+                                              .value_or(irst.min_rep));
+              }
+              ir_seq.push_back(std::move(irst));
+            }
+            bspec.transitions.push_back(std::move(ir_seq));
+          }
+          cpir.bins.push_back(std::move(bspec));
+        }
+
+        scg.spec.coverpoints.push_back(std::move(cpir));
+        scg.runtime_coverpoints.push_back(ir::SimCoverpointRuntime{
+            .name = cp.name,
+            .width = cp_w,
+            .is_signed = cp_signed,
+            .expr = std::move(cp_expr),
+            .iff_expr = std::move(iff_ir),
+        });
+      }
+
+      for (const lang::AstCrossDecl& cx : decl.crosses) {
+        ir::CrossIR cxir;
+        cxir.name = cx.name;
+        cxir.coverpoints = cx.coverpoints;
+        cxir.loc = cx.loc;
+        ApplyCovOptions(cx.options, sidx, cxir.options, cxir.type_options);
+        for (const lang::AstCrossBinDecl& cb : cx.bins) {
+          ir::CrossBinSpecIR cbspec;
+          cbspec.name = cb.name;
+          cbspec.kind = static_cast<ir::BinKind>(cb.kind);
+          cbspec.loc = cb.loc;
+          if (cb.select != nullptr) {
+            cbspec.select = LowerCrossSelect(*cb.select, sidx);
+          }
+          cxir.bins.push_back(std::move(cbspec));
+        }
+        scg.spec.crosses.push_back(std::move(cxir));
+      }
+
+      current_class_ = saved_cls;
+    }
+    return OkStatus();
   }
 
   // ===========================================================================
@@ -1465,10 +1810,16 @@ class Lowerer {
     }
     const NetKind nk = ConvertNetKind(esig.type.net_kind);
     ClassId cid = ClassId::Invalid();
+    std::optional<uint32_t> cgid;
     if (hvl_kind == ir::HvlKind::kClassObject) {
       if (const auto cit = design_.class_by_name.find(esig.type.type_name);
           cit != design_.class_by_name.end()) {
         cid = cit->second;
+      }
+    } else if (hvl_kind == ir::HvlKind::kCovergroup) {
+      if (const auto git = design_.covergroup_by_name.find(esig.type.type_name);
+          git != design_.covergroup_by_name.end()) {
+        cgid = git->second;
       }
     }
     const bool key_is_str =
@@ -1487,6 +1838,7 @@ class Lowerer {
         .net_kind = nk,
         .hvl_kind = hvl_kind,
         .class_id = cid,
+        .covergroup_id = cgid,
         .enum_id = enum_id,
         .hvl_key_is_string = key_is_str,
         .hvl_elem_is_string = (esig.type.kind == lang::BaseTypeKind::kString),
@@ -3040,6 +3392,15 @@ class Lowerer {
           }
           return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(fio), .loc = expr.loc});
         }
+        if (cid->name == "$set_coverage_db_name" || cid->name == "$load_coverage_db") {
+          ir::CovDbIrStmt cdb;
+          cdb.is_load = (cid->name == "$load_coverage_db");
+          if (!call->args.empty()) {
+            SVL_ASSIGN_OR_RETURN(cdb.path_expr,
+                                 LowerExpr(*call->args[0], sidx, fb, nullptr, pkg_ctx));
+          }
+          return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(cdb), .loc = expr.loc});
+        }
         // Other system tasks (`$dumpfile`, `$dumpvars`, etc.) -> Nop for now.
         return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = ir::NopStmt{}, .loc = expr.loc});
       }
@@ -4216,6 +4577,8 @@ class Lowerer {
                 sf.kind = ir::SysFuncKind::kFgets;
               else if (cid->name == "$fscanf")
                 sf.kind = ir::SysFuncKind::kFscanf;
+              else if (cid->name == "$get_coverage")
+                sf.kind = ir::SysFuncKind::kGetCoverage;
               else
                 sf.kind = ir::SysFuncKind::kTime;
               for (const lang::ExprPtr& a : node.args) {
@@ -4280,6 +4643,15 @@ class Lowerer {
                                    LowerRandomizeCall(node, sidx, fb, pkg_ctx));
               return std::make_unique<ir::IrExpr>(
                   ir::IrExpr{.node = std::move(re), .loc = expr.loc});
+            }
+            // Static `cg_type::get_coverage()` query (IEEE 1800 §19.8)
+            if (const auto* cid = std::get_if<lang::IdentExpr>(&node.callee->node);
+                cid != nullptr && cid->name == "get_coverage" && !cid->package_scope.empty() &&
+                design_.covergroup_by_name.contains(cid->package_scope)) {
+              return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                  .node = ir::CovTypeQueryIrExpr{.covergroup_type = cid->package_scope},
+                  .loc = expr.loc,
+              });
             }
 
             // HVL method call expression (`sem.try_get()`, `q.size()`, `q.pop_front()`,
@@ -4376,11 +4748,25 @@ class Lowerer {
       const ir::SimSignal& s = design_.signals[sl->signal.Index()];
       hn.kind = (ne.array_size != nullptr) ? ir::HvlKind::kDynArray : s.hvl_kind;
       hn.class_id = s.class_id;
+      hn.covergroup_id = s.covergroup_id;
+      hn.inst_name = s.full_path;
     } else if (const auto* ll = std::get_if<ir::LocalLval>(&lhs.target);
                ll != nullptr && fb != nullptr && ll->slot < fb->slots->size()) {
       hn.kind =
           (ne.array_size != nullptr) ? ir::HvlKind::kDynArray : (*fb->slots)[ll->slot].hvl_kind;
       hn.class_id = (*fb->slots)[ll->slot].class_id;
+      hn.covergroup_id = (*fb->slots)[ll->slot].covergroup_id;
+      hn.inst_name = (*fb->slots)[ll->slot].name;
+    } else if (const auto* ofl = std::get_if<ir::ObjFieldLval>(&lhs.target);
+               ofl != nullptr && current_class_.IsValid()) {
+      const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
+      if (const auto fit = cdef.field_index.find(ofl->field_name); fit != cdef.field_index.end()) {
+        const ir::ClassFieldMeta& fm = cdef.fields[fit->second];
+        hn.kind = (ne.array_size != nullptr) ? ir::HvlKind::kDynArray : fm.hvl_kind;
+        hn.class_id = fm.class_id;
+        hn.covergroup_id = fm.covergroup_id;
+        hn.inst_name = cdef.name + "." + fm.name;
+      }
     }
     (void)lhs_ast;
     for (const lang::ExprPtr& a : ne.args) {
@@ -5232,6 +5618,7 @@ class Lowerer {
   std::vector<ScopeContext> scopes_;
   std::vector<const lang::ClassDecl*> class_decls_;
   std::vector<const lang::ClassDecl*> class_ast_by_id_;
+  std::vector<PendingCovergroup> pending_covergroups_;
   std::vector<ClassParamEnv> class_param_envs_;
   std::unordered_map<std::string, uint32_t> enum_by_key_;
   ClassId current_class_ = ClassId::Invalid();

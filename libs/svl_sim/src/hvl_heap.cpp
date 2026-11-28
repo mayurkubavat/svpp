@@ -13,6 +13,7 @@ HvlHeap::HvlHeap() {
   dyn_arrays_.emplace_back();
   assoc_arrays_.emplace_back();
   objects_.emplace_back();
+  covergroups_.emplace_back();
 }
 
 uint32_t HvlHeap::AllocEvent() {
@@ -115,6 +116,26 @@ ClassObjectSlot* HvlHeap::GetObject(ObjectId id) noexcept {
 const ClassObjectSlot* HvlHeap::GetObject(ObjectId id) const noexcept {
   return (id.IsValid() && id.raw > 0u && id.Index() < objects_.size()) ? &objects_[id.Index()]
                                                                        : nullptr;
+}
+
+uint32_t HvlHeap::AllocCovergroup(uint32_t covergroup_id, uint32_t collector_handle,
+                                  ObjectId owner_obj, std::string inst_name) {
+  const auto id = static_cast<uint32_t>(covergroups_.size());
+  covergroups_.push_back(CovergroupInstSlot{
+      .covergroup_id = covergroup_id,
+      .collector_handle = collector_handle,
+      .owner_obj = owner_obj,
+      .inst_name = std::move(inst_name),
+  });
+  return id;
+}
+
+CovergroupInstSlot* HvlHeap::GetCovergroup(uint32_t handle) noexcept {
+  return (handle > 0u && handle < covergroups_.size()) ? &covergroups_[handle] : nullptr;
+}
+
+const CovergroupInstSlot* HvlHeap::GetCovergroup(uint32_t handle) const noexcept {
+  return (handle > 0u && handle < covergroups_.size()) ? &covergroups_[handle] : nullptr;
 }
 
 void HvlHeap::CancelWaiter(ProcessId pid) noexcept {

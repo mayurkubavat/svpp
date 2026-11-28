@@ -624,6 +624,12 @@ class Parser {
       items.push_back(ModuleItem{.node = std::move(cdecl), .loc = loc});
       return OkStatus();
     }
+    if (t.Is(TokenKind::kKwCovergroup)) {
+      SVL_ASSIGN_OR_RETURN(CovergroupDecl cg, ParseCovergroupDecl());
+      const SourceLoc loc = cg.loc;
+      items.push_back(ModuleItem{.node = std::move(cg), .loc = loc});
+      return OkStatus();
+    }
     if (t.Is(TokenKind::kKwModport)) {
       return ParseModportDecl(items);
     }
@@ -1216,6 +1222,9 @@ class Parser {
       if (Check(TokenKind::kKwConstraint)) {
         SVL_ASSIGN_OR_RETURN(ConstraintDecl cdecl, ParseConstraintDecl(is_static, is_extern));
         cls.constraints.push_back(std::move(cdecl));
+      } else if (Check(TokenKind::kKwCovergroup)) {
+        SVL_ASSIGN_OR_RETURN(CovergroupDecl cg, ParseCovergroupDecl());
+        cls.covergroups.push_back(std::move(cg));
       } else if (Check(TokenKind::kKwFunction) || Check(TokenKind::kKwTask)) {
         SVL_ASSIGN_OR_RETURN(SubprogramDecl method,
                              ParseSubprogramDecl(is_virtual, is_static, is_extern));
@@ -1444,6 +1453,386 @@ class Parser {
         .node = AstConstraintExpr{.expr = std::move(lhs), .is_soft = is_soft},
         .loc = loc,
     };
+  }
+
+  // ===========================================================================
+  // IEEE 1800-2023 §19 Functional Coverage (`covergroup`, `coverpoint`, `cross`)
+  // ===========================================================================
+
+  Result<CovergroupDecl> ParseCovergroupDecl() {
+    const SourceLoc loc = Peek().loc;
+    SVL_RETURN_IF_ERROR(CheckUnsupportedGuard());
+    SVL_RETURN_IF_ERROR(Expect(TokenKind::kKwCovergroup, "'covergroup'"));
+    CovergroupDecl cg;
+    cg.loc = loc;
+    SVL_ASSIGN_OR_RETURN(cg.name, ExpectIdent("covergroup name"));
+
+    if (Match(TokenKind::kLParen)) {
+      if (!Check(TokenKind::kRParen)) {
+        SVL_RETURN_IF_ERROR(ParseSubprogramArgs(cg.args));
+      }
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+    }
+
+    if (Match(TokenKind::kAt)) {
+      SVL_ASSIGN_OR_RETURN(EventControl ev, ParseEventControl());
+      cg.event = std::move(ev);
+    } else if (Match(TokenKind::kKwWith)) {
+      // `with function sample(int x, ...)` (IEEE 1800 §19.8.1)
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kKwFunction, "'function' after 'with'"));
+      SVL_ASSIGN_OR_RETURN(std::string fname, ExpectIdent("'sample'"));
+      (void)fname;
+      if (Match(TokenKind::kLParen)) {
+        if (!Check(TokenKind::kRParen)) {
+          SVL_RETURN_IF_ERROR(ParseSubprogramArgs(cg.sample_args));
+        }
+        SVL_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+      }
+    }
+    SVL_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+
+    uint32_t anon_cp = 0;
+    uint32_t anon_cx = 0;
+    while (!AtEof() && !Check(TokenKind::kKwEndgroup)) {
+      if (Match(TokenKind::kSemicolon)) {
+        continue;
+      }
+      // `option.<name> = <expr>;` or `type_option.<name> = <expr>;`
+      if (Check(TokenKind::kIdent) && (Peek().text == "option" || Peek().text == "type_option") &&
+          Peek(1).Is(TokenKind::kDot)) {
+        SVL_ASSIGN_OR_RETURN(AstCovOptionAssign opt, ParseCovOptionAssign());
+        cg.options.push_back(std::move(opt));
+        continue;
+      }
+      // Optional `label :` prefix before `coverpoint` or `cross`
+      std::string label;
+      if (Check(TokenKind::kIdent) && Peek(1).Is(TokenKind::kColon)) {
+        label = Advance().text;
+        Advance();  // ':'
+      }
+      if (Check(TokenKind::kKwCoverpoint)) {
+        SVL_ASSIGN_OR_RETURN(AstCoverpointDecl cp, ParseCoverpointDecl(std::move(label), anon_cp));
+        cg.coverpoints.push_back(std::move(cp));
+      } else if (Check(TokenKind::kKwCross)) {
+        SVL_ASSIGN_OR_RETURN(AstCrossDecl cx, ParseCrossDecl(std::move(label), anon_cx));
+        cg.crosses.push_back(std::move(cx));
+      } else {
+        return std::unexpected(Error::Make(
+            ErrorCode::kCompile,
+            fmt::format("unexpected token '{}' inside covergroup '{}'", Peek().text, cg.name),
+            Peek().loc));
+      }
+    }
+    SVL_RETURN_IF_ERROR(Expect(TokenKind::kKwEndgroup, "'endgroup'"));
+    ConsumeOptionalEndLabel();
+    return cg;
+  }
+
+  Result<AstCovOptionAssign> ParseCovOptionAssign() {
+    AstCovOptionAssign opt;
+    opt.loc = Peek().loc;
+    opt.is_type_option = (Advance().text == "type_option");
+    SVL_RETURN_IF_ERROR(Expect(TokenKind::kDot, "'.'"));
+    SVL_ASSIGN_OR_RETURN(opt.name, ExpectIdent("coverage option name"));
+    SVL_RETURN_IF_ERROR(Expect(TokenKind::kAssign, "'='"));
+    SVL_ASSIGN_OR_RETURN(opt.value, ParseExpr());
+    SVL_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+    return opt;
+  }
+
+  Status ParseBinRangeList(std::vector<AstBinRange>& out) {
+    SVL_RETURN_IF_ERROR(Expect(TokenKind::kLBrace, "'{' in bin range list"));
+    while (!AtEof() && !Check(TokenKind::kRBrace)) {
+      if (Match(TokenKind::kLBracket)) {
+        AstBinRange r;
+        r.is_range = true;
+        if (Match(TokenKind::kDollar)) {
+          r.is_open_low = true;
+        } else {
+          SVL_ASSIGN_OR_RETURN(r.low, ParseExpr());
+        }
+        SVL_RETURN_IF_ERROR(Expect(TokenKind::kColon, "':' in bin range"));
+        if (Match(TokenKind::kDollar)) {
+          r.is_open_high = true;
+        } else {
+          SVL_ASSIGN_OR_RETURN(r.high, ParseExpr());
+        }
+        SVL_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']' in bin range"));
+        out.push_back(std::move(r));
+      } else {
+        AstBinRange r;
+        r.is_range = false;
+        SVL_ASSIGN_OR_RETURN(r.low, ParseExpr());
+        out.push_back(std::move(r));
+      }
+      if (!Match(TokenKind::kComma)) {
+        break;
+      }
+    }
+    SVL_RETURN_IF_ERROR(Expect(TokenKind::kRBrace, "'}' in bin range list"));
+    return OkStatus();
+  }
+
+  Result<AstTransStep> ParseTransStep() {
+    AstTransStep step;
+    if (Check(TokenKind::kLBrace)) {
+      SVL_RETURN_IF_ERROR(ParseBinRangeList(step.values));
+    } else if (Match(TokenKind::kLBracket)) {
+      AstBinRange r;
+      r.is_range = true;
+      SVL_ASSIGN_OR_RETURN(r.low, ParseExpr());
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kColon, "':'"));
+      SVL_ASSIGN_OR_RETURN(r.high, ParseExpr());
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
+      step.values.push_back(std::move(r));
+    } else {
+      AstBinRange r;
+      r.is_range = false;
+      SVL_ASSIGN_OR_RETURN(r.low, ParseExpr());
+      step.values.push_back(std::move(r));
+    }
+    // Optional repetition `[* m[:n]]`, `[-> m[:n]]`, `[= m[:n]]`
+    if (Match(TokenKind::kLBracket)) {
+      if (Match(TokenKind::kStar)) {
+        step.repeat_kind = 1;
+      } else if (Match(TokenKind::kArrow)) {
+        step.repeat_kind = 2;
+      } else if (Match(TokenKind::kAssign)) {
+        step.repeat_kind = 3;
+      } else {
+        return std::unexpected(Error::Make(
+            ErrorCode::kCompile, "expected '*', '->', or '=' in transition repeat", Peek().loc));
+      }
+      SVL_ASSIGN_OR_RETURN(step.min_rep, ParseExpr());
+      if (Match(TokenKind::kColon)) {
+        SVL_ASSIGN_OR_RETURN(step.max_rep, ParseExpr());
+      }
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
+    }
+    return step;
+  }
+
+  Result<AstBinDecl> ParseBinDecl() {
+    AstBinDecl bd;
+    bd.loc = Peek().loc;
+    const std::string kw = Advance().text;  // "bins" | "ignore_bins" | "illegal_bins"
+    bool is_ignore = (kw == "ignore_bins");
+    bool is_illegal = (kw == "illegal_bins");
+    bool is_array = false;
+    bool is_fixed_array = false;
+
+    SVL_ASSIGN_OR_RETURN(bd.name, ExpectIdent("bin name"));
+    if (Match(TokenKind::kLBracket)) {
+      if (Match(TokenKind::kRBracket)) {
+        is_array = true;
+      } else {
+        is_fixed_array = true;
+        SVL_ASSIGN_OR_RETURN(bd.fixed_count, ParseExpr());
+        SVL_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
+      }
+    }
+    SVL_RETURN_IF_ERROR(Expect(TokenKind::kAssign, "'=' in bin declaration"));
+
+    if (Match(TokenKind::kKwDefault)) {
+      if (Check(TokenKind::kKwSequence)) {
+        Advance();
+        bd.kind = 10;  // BinKind::kDefaultSequence
+      } else {
+        bd.kind = 3;  // BinKind::kDefault
+      }
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+      return bd;
+    }
+
+    if (Check(TokenKind::kLParen)) {
+      // Transition bin list: `(a => b => c), (d => e);`
+      do {
+        SVL_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'(' in transition bin"));
+        std::vector<AstTransStep> seq;
+        do {
+          SVL_ASSIGN_OR_RETURN(AstTransStep step, ParseTransStep());
+          seq.push_back(std::move(step));
+        } while (Match(TokenKind::kEqArrow));
+        SVL_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')' in transition bin"));
+        bd.transitions.push_back(std::move(seq));
+      } while (Match(TokenKind::kComma));
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+      if (is_ignore) {
+        bd.kind = 8;  // kIgnoreTransition
+      } else if (is_illegal) {
+        bd.kind = 9;  // kIllegalTransition
+      } else if (is_array) {
+        bd.kind = 7;  // kTransitionArray
+      } else {
+        bd.kind = 6;  // kTransition
+      }
+      return bd;
+    }
+
+    SVL_RETURN_IF_ERROR(ParseBinRangeList(bd.ranges));
+    SVL_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+    if (is_ignore) {
+      bd.kind = 4;  // kIgnore
+    } else if (is_illegal) {
+      bd.kind = 5;  // kIllegal
+    } else if (is_array) {
+      bd.kind = 1;  // kArray
+    } else if (is_fixed_array) {
+      bd.kind = 2;  // kFixedArray
+    } else {
+      bd.kind = 0;  // kExplicit
+    }
+    return bd;
+  }
+
+  Result<AstCoverpointDecl> ParseCoverpointDecl(std::string label, uint32_t& anon_counter) {
+    AstCoverpointDecl cp;
+    cp.loc = Peek().loc;
+    SVL_RETURN_IF_ERROR(Expect(TokenKind::kKwCoverpoint, "'coverpoint'"));
+    SVL_ASSIGN_OR_RETURN(cp.expr, ParseExpr());
+    if (label.empty()) {
+      if (const auto* id = std::get_if<IdentExpr>(&cp.expr->node); id != nullptr) {
+        cp.name = id->name;
+      } else if (const auto* mem = std::get_if<MemberExpr>(&cp.expr->node); mem != nullptr) {
+        cp.name = mem->member;
+      } else {
+        cp.name = fmt::format("cp_{}", anon_counter++);
+      }
+    } else {
+      cp.name = std::move(label);
+    }
+    if (Match(TokenKind::kKwIff)) {
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'(' after 'iff'"));
+      SVL_ASSIGN_OR_RETURN(cp.iff_expr, ParseExpr());
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+    }
+    if (Match(TokenKind::kSemicolon)) {
+      return cp;
+    }
+    SVL_RETURN_IF_ERROR(Expect(TokenKind::kLBrace, "'{' or ';' after coverpoint"));
+    while (!AtEof() && !Check(TokenKind::kRBrace)) {
+      if (Match(TokenKind::kSemicolon)) {
+        continue;
+      }
+      if (Check(TokenKind::kIdent) && (Peek().text == "option" || Peek().text == "type_option") &&
+          Peek(1).Is(TokenKind::kDot)) {
+        SVL_ASSIGN_OR_RETURN(AstCovOptionAssign opt, ParseCovOptionAssign());
+        cp.options.push_back(std::move(opt));
+      } else if (Check(TokenKind::kIdent) &&
+                 (Peek().text == "bins" || Peek().text == "ignore_bins" ||
+                  Peek().text == "illegal_bins")) {
+        SVL_ASSIGN_OR_RETURN(AstBinDecl bd, ParseBinDecl());
+        cp.bins.push_back(std::move(bd));
+      } else {
+        return std::unexpected(Error::Make(
+            ErrorCode::kCompile,
+            fmt::format("unexpected token '{}' in coverpoint '{}'", Peek().text, cp.name),
+            Peek().loc));
+      }
+    }
+    SVL_RETURN_IF_ERROR(Expect(TokenKind::kRBrace, "'}'"));
+    return cp;
+  }
+
+  Result<AstCrossSelectExprPtr> ParseCrossSelectOr() {
+    SVL_ASSIGN_OR_RETURN(AstCrossSelectExprPtr lhs, ParseCrossSelectAnd());
+    while (Match(TokenKind::kPipePipe)) {
+      SVL_ASSIGN_OR_RETURN(AstCrossSelectExprPtr rhs, ParseCrossSelectAnd());
+      lhs = std::make_unique<AstCrossSelectExpr>(AstCrossSelectExpr{
+          .node = AstCrossBinOp{.is_or = true, .lhs = std::move(lhs), .rhs = std::move(rhs)}});
+    }
+    return lhs;
+  }
+
+  Result<AstCrossSelectExprPtr> ParseCrossSelectAnd() {
+    SVL_ASSIGN_OR_RETURN(AstCrossSelectExprPtr lhs, ParseCrossSelectAtom());
+    while (Match(TokenKind::kAmpAmp)) {
+      SVL_ASSIGN_OR_RETURN(AstCrossSelectExprPtr rhs, ParseCrossSelectAtom());
+      lhs = std::make_unique<AstCrossSelectExpr>(AstCrossSelectExpr{
+          .node = AstCrossBinOp{.is_or = false, .lhs = std::move(lhs), .rhs = std::move(rhs)}});
+    }
+    return lhs;
+  }
+
+  Result<AstCrossSelectExprPtr> ParseCrossSelectAtom() {
+    if (Match(TokenKind::kBang)) {
+      SVL_ASSIGN_OR_RETURN(AstCrossSelectExprPtr op, ParseCrossSelectAtom());
+      return std::make_unique<AstCrossSelectExpr>(
+          AstCrossSelectExpr{.node = AstCrossNot{.operand = std::move(op)}});
+    }
+    if (Match(TokenKind::kLParen)) {
+      SVL_ASSIGN_OR_RETURN(AstCrossSelectExprPtr inner, ParseCrossSelectOr());
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+      return inner;
+    }
+    if (Check(TokenKind::kIdent) && Peek().text == "binsof") {
+      Advance();  // 'binsof'
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'(' after 'binsof'"));
+      AstCrossBinsof bs;
+      SVL_ASSIGN_OR_RETURN(bs.coverpoint, ExpectIdent("coverpoint name in binsof()"));
+      if (Match(TokenKind::kDot)) {
+        SVL_ASSIGN_OR_RETURN(bs.bin_name, ExpectIdent("bin name in binsof()"));
+      }
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+      if (Check(TokenKind::kIdent) && Peek().text == "intersect") {
+        Advance();  // 'intersect'
+        bs.has_intersect = true;
+        SVL_RETURN_IF_ERROR(ParseBinRangeList(bs.intersect_ranges));
+      }
+      return std::make_unique<AstCrossSelectExpr>(AstCrossSelectExpr{.node = std::move(bs)});
+    }
+    return std::unexpected(Error::Make(
+        ErrorCode::kCompile,
+        fmt::format("expected 'binsof(...)' in cross bin select, got '{}'", Peek().text),
+        Peek().loc));
+  }
+
+  Result<AstCrossDecl> ParseCrossDecl(std::string label, uint32_t& anon_counter) {
+    AstCrossDecl cx;
+    cx.loc = Peek().loc;
+    SVL_RETURN_IF_ERROR(Expect(TokenKind::kKwCross, "'cross'"));
+    do {
+      SVL_ASSIGN_OR_RETURN(std::string cpname, ExpectIdent("coverpoint name in cross"));
+      cx.coverpoints.push_back(std::move(cpname));
+    } while (Match(TokenKind::kComma));
+    cx.name = label.empty() ? fmt::format("cross_{}", anon_counter++) : std::move(label);
+    if (Match(TokenKind::kKwIff)) {
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'(' after 'iff'"));
+      SVL_ASSIGN_OR_RETURN(cx.iff_expr, ParseExpr());
+      SVL_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+    }
+    if (Match(TokenKind::kSemicolon)) {
+      return cx;
+    }
+    SVL_RETURN_IF_ERROR(Expect(TokenKind::kLBrace, "'{' or ';' after cross"));
+    while (!AtEof() && !Check(TokenKind::kRBrace)) {
+      if (Match(TokenKind::kSemicolon)) {
+        continue;
+      }
+      if (Check(TokenKind::kIdent) && (Peek().text == "option" || Peek().text == "type_option") &&
+          Peek(1).Is(TokenKind::kDot)) {
+        SVL_ASSIGN_OR_RETURN(AstCovOptionAssign opt, ParseCovOptionAssign());
+        cx.options.push_back(std::move(opt));
+      } else if (Check(TokenKind::kIdent) &&
+                 (Peek().text == "bins" || Peek().text == "ignore_bins" ||
+                  Peek().text == "illegal_bins")) {
+        AstCrossBinDecl cbd;
+        cbd.loc = Peek().loc;
+        const std::string kw = Advance().text;
+        cbd.kind = (kw == "ignore_bins") ? 4 : ((kw == "illegal_bins") ? 5 : 0);
+        SVL_ASSIGN_OR_RETURN(cbd.name, ExpectIdent("cross bin name"));
+        SVL_RETURN_IF_ERROR(Expect(TokenKind::kAssign, "'='"));
+        SVL_ASSIGN_OR_RETURN(cbd.select, ParseCrossSelectOr());
+        SVL_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+        cx.bins.push_back(std::move(cbd));
+      } else {
+        return std::unexpected(Error::Make(
+            ErrorCode::kCompile,
+            fmt::format("unexpected token '{}' in cross '{}'", Peek().text, cx.name), Peek().loc));
+      }
+    }
+    SVL_RETURN_IF_ERROR(Expect(TokenKind::kRBrace, "'}'"));
+    return cx;
   }
 
   Status ParseModportDecl(std::vector<ModuleItem>& items) {
@@ -2747,7 +3136,10 @@ class Parser {
         continue;
       }
       // Index / slice `[i]`, `[hi:lo]`, `[base+:w]`, `[base-:w]`
-      if (Match(TokenKind::kLBracket)) {
+      // (leave `[*`, `[->`, `[=` for transition-bin repetition operators).
+      if (Check(TokenKind::kLBracket) && !Peek(1).Is(TokenKind::kStar) &&
+          !Peek(1).Is(TokenKind::kArrow) && !Peek(1).Is(TokenKind::kAssign)) {
+        Advance();
         SVL_ASSIGN_OR_RETURN(ExprPtr first, ParseExpr());
         if (Match(TokenKind::kColon)) {
           SVL_ASSIGN_OR_RETURN(ExprPtr second, ParseExpr());

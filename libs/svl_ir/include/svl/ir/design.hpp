@@ -71,6 +71,7 @@ enum class HvlKind : uint8_t {
   kClassObject,
   kVirtualInterface,
   kProcess,
+  kCovergroup,
 };
 
 struct SimEnumDef {
@@ -94,6 +95,7 @@ struct SimSignal {
   NetKind net_kind = NetKind::kVar;
   HvlKind hvl_kind = HvlKind::kNone;
   ClassId class_id = ClassId::Invalid();
+  std::optional<uint32_t> covergroup_id;
   std::optional<uint32_t> enum_id;
   bool hvl_key_is_string = false;   ///< For `kAssocArray`: true if keyed by `string`.
   bool hvl_elem_is_string = false;  ///< For `kQueue`/`kDynArray`: true if element type is `string`.
@@ -317,6 +319,7 @@ enum class SysFuncKind : uint8_t {
   kFeof,
   kFgets,
   kFscanf,
+  kGetCoverage,
 };
 
 struct SysFuncIrExpr {
@@ -336,6 +339,8 @@ struct FuncCallIrExpr {
 struct HvlNewIrExpr {
   HvlKind kind = HvlKind::kNone;
   ClassId class_id = ClassId::Invalid();
+  std::optional<uint32_t> covergroup_id;
+  std::string inst_name;
   IrExprPtr size_or_bound;
   std::vector<IrExprPtr> args;
 };
@@ -388,12 +393,18 @@ struct CrvModeIrExpr {
   std::string target_name;
 };
 
+/// Static `cg_type::get_coverage()` query (IEEE 1800 §19.8).
+struct CovTypeQueryIrExpr {
+  std::string covergroup_type;
+};
+
 using IrExprVariant =
     std::variant<ConstExpr, StringConstExpr, SignalReadExpr, ArrayReadExpr, LocalReadExpr,
                  UnaryIrExpr, BinaryIrExpr, TernaryIrExpr, ConcatIrExpr, ReplicateIrExpr,
                  SliceIrExpr, CastIrExpr, SysFuncIrExpr, FuncCallIrExpr, HvlNewIrExpr,
                  HvlMethodCallIrExpr, HvlIndexReadIrExpr, ObjFieldReadIrExpr, ThisIrExpr,
-                 NullIrExpr, DollarIrExpr, ScopeHandleIrExpr, RandomizeIrExpr, CrvModeIrExpr>;
+                 NullIrExpr, DollarIrExpr, ScopeHandleIrExpr, RandomizeIrExpr, CrvModeIrExpr,
+                 CovTypeQueryIrExpr>;
 
 struct IrExpr {
   IrExprVariant node;
@@ -458,6 +469,7 @@ struct IrLvalue {
   bool four_state = true;
   HvlKind hvl_kind = HvlKind::kNone;
   ClassId class_id = ClassId::Invalid();
+  std::optional<uint32_t> covergroup_id;
   std::optional<uint32_t> enum_id;
 };
 
@@ -684,6 +696,12 @@ struct CrvModeIrStmt {
   IrExprPtr value_expr;
 };
 
+/// Coverage database system task (`$set_coverage_db_name` / `$load_coverage_db`).
+struct CovDbIrStmt {
+  bool is_load = false;  ///< `false` = `$set_coverage_db_name`, `true` = `$load_coverage_db`.
+  IrExprPtr path_expr;
+};
+
 using IrStmtVariant =
     std::variant<NopStmt, BlockIrStmt, AssignIrStmt, ForceReleaseIrStmt, IfIrStmt, CaseIrStmt,
                  ForIrStmt, WhileIrStmt, RepeatIrStmt, ForeverIrStmt, DelayIrStmt, EventWaitIrStmt,
@@ -691,7 +709,7 @@ using IrStmtVariant =
                  DisplayIrStmt, ReadMemIrStmt, FinishIrStmt, AssertIrStmt, ForkIrStmt,
                  WaitForkIrStmt, DisableForkIrStmt, DisableBlockIrStmt, CastIrStmt, FileIoIrStmt,
                  TriggerEventIrStmt, WaitEventHandleIrStmt, HvlMethodCallIrStmt, CycleDelayIrStmt,
-                 RandomizeIrStmt, CrvModeIrStmt>;
+                 RandomizeIrStmt, CrvModeIrStmt, CovDbIrStmt>;
 
 struct IrStmt {
   IrStmtVariant node;
@@ -737,6 +755,7 @@ struct LocalSlotMeta {
   bool four_state = false;
   HvlKind hvl_kind = HvlKind::kNone;
   ClassId class_id = ClassId::Invalid();
+  std::optional<uint32_t> covergroup_id;
   std::optional<uint32_t> enum_id;
   Logic4 init_val = Logic4::Zero(32, true);
 };
@@ -749,6 +768,7 @@ struct ClassFieldMeta {
   bool four_state = false;
   HvlKind hvl_kind = HvlKind::kNone;
   ClassId class_id = ClassId::Invalid();
+  std::optional<uint32_t> covergroup_id;
   RandQualifier rand_qual = RandQualifier::kNone;
   bool is_array = false;
   bool is_dynamic_array = false;
@@ -895,6 +915,25 @@ struct SimConcurrentAssert {
   SourceLoc loc = SourceLoc::Unknown();
 };
 
+struct SimCoverpointRuntime {
+  std::string name;
+  uint32_t width = 32;
+  bool is_signed = false;
+  IrExprPtr expr;
+  IrExprPtr iff_expr;
+};
+
+struct SimCovergroup {
+  uint32_t id = 0;
+  std::string name;
+  ScopeId owner_scope = ScopeId::Invalid();
+  ClassId owner_class = ClassId::Invalid();
+  CovergroupIR spec;
+  std::vector<Sensitivity> event_sensitivity;
+  std::vector<LocalSlotMeta> sample_arg_slots;
+  std::vector<SimCoverpointRuntime> runtime_coverpoints;
+};
+
 /// Immutable, dense-indexed design representation consumed by `svl_sim` & `svl_wavedb`.
 struct SimDesign {
   TimescaleInfo timescale{};
@@ -906,6 +945,7 @@ struct SimDesign {
   std::vector<SimEnumDef> enums;
   std::vector<SimClassDef> classes;
   std::vector<ConstraintClassIR> constraint_classes;
+  std::vector<SimCovergroup> covergroups;
   std::vector<SimClockingBlock> clockings;
   std::vector<SimSubprogram> subprograms;
   std::vector<SimDpiExport> dpi_exports;
@@ -916,6 +956,7 @@ struct SimDesign {
   std::unordered_map<std::string, ArrayId> array_by_path;
   std::unordered_map<std::string, ScopeId> scope_by_path;
   std::unordered_map<std::string, ClassId> class_by_name;
+  std::unordered_map<std::string, uint32_t> covergroup_by_name;
 
   [[nodiscard]] std::optional<SignalId> FindSignal(std::string_view path) const {
     const auto it = signal_by_path.find(std::string(path));

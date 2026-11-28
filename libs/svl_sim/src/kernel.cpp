@@ -693,6 +693,13 @@ struct Kernel::Impl {
   uint64_t assertions_vacuous = 0;
   uint64_t assertions_covered = 0;
   std::vector<AssertionEvent> assertion_events;
+  std::vector<IllegalBinHit> illegal_bin_hits;
+  struct EventCovTrigger {
+    uint32_t cg_handle = 0;
+    uint32_t cg_id = 0;
+  };
+  std::vector<EventCovTrigger> event_cov_triggers;
+  std::vector<uint32_t> pending_cov_samples;
 
   VcdWriter vcd;
   std::string stdout_buf;
@@ -1260,6 +1267,16 @@ struct Kernel::Impl {
                     ExecFscanfImpl(design, fd, fmt_v.str, node.arg_lvals, 2u, target_locs, now);
                 return EvalVal{.is_string = false, .logic = Logic4::FromI64(32, n, true)};
               }
+              case ir::SysFuncKind::kGetCoverage: {
+                double pct = 0.0;
+                if (owner_kernel_ != nullptr && owner_kernel_->coverage_ != nullptr) {
+                  pct = owner_kernel_->coverage_->GetTotalCoverage();
+                }
+                return EvalVal{
+                    .is_string = false,
+                    .logic = Logic4::FromI64(32, static_cast<int64_t>(pct + 0.5), true),
+                };
+              }
               case ir::SysFuncKind::kPast: {
                 if (node.args.empty()) {
                   return EvalVal{.is_string = false, .logic = Logic4::AllX(1)};
@@ -1334,6 +1351,15 @@ struct Kernel::Impl {
             return EvalRandomizeExpr(design, state, node, locals, now, rec_depth);
           } else if constexpr (std::is_same_v<T, ir::CrvModeIrExpr>) {
             return EvalCrvModeExpr(design, state, node, locals, now, rec_depth);
+          } else if constexpr (std::is_same_v<T, ir::CovTypeQueryIrExpr>) {
+            double pct = 0.0;
+            if (owner_kernel_ != nullptr && owner_kernel_->coverage_ != nullptr) {
+              pct = owner_kernel_->coverage_->GetTypeCoverage(node.covergroup_type);
+            }
+            return EvalVal{
+                .is_string = false,
+                .logic = Logic4::FromI64(32, static_cast<int64_t>(pct + 0.5), true),
+            };
           }
         },
         expr.node);
@@ -1447,6 +1473,33 @@ struct Kernel::Impl {
         current_this_ = saved;
       }
       return EvalVal{.is_string = false, .logic = Logic4::FromU64(64, oid.raw, false)};
+    }
+    if (ne.kind == ir::HvlKind::kCovergroup && ne.covergroup_id.has_value() &&
+        *ne.covergroup_id < design.covergroups.size()) {
+      if (owner_kernel_ == nullptr || owner_kernel_->coverage_ == nullptr) {
+        runtime_error = Error::Make(
+            ErrorCode::kUnsupportedConstruct,
+            "covergroup instantiation requires a CoverageCollector (disabled in --sim-only mode "
+            "or built with SVL_ENABLE_FC4SC=OFF)",
+            SourceLoc::Unknown());
+        stop_requested = true;
+        return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
+      }
+      const ir::SimCovergroup& scg = design.covergroups[*ne.covergroup_id];
+      const std::string iname = ne.inst_name.empty() ? scg.name : ne.inst_name;
+      auto inst_res = owner_kernel_->coverage_->Instantiate(scg.name, iname);
+      if (!inst_res.has_value()) {
+        runtime_error = std::move(inst_res).error();
+        stop_requested = true;
+        return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
+      }
+      const uint32_t cg_h =
+          hvl_heap.AllocCovergroup(*ne.covergroup_id, *inst_res, current_this_, iname);
+      if (!scg.event_sensitivity.empty()) {
+        event_cov_triggers.push_back(
+            EventCovTrigger{.cg_handle = cg_h, .cg_id = *ne.covergroup_id});
+      }
+      return EvalVal{.is_string = false, .logic = Logic4::FromU64(64, cg_h, false)};
     }
     return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
   }
@@ -1717,6 +1770,38 @@ struct Kernel::Impl {
       }
     }
 
+    // Covergroup methods (`get_inst_coverage`, `get_coverage`, `sample`, `start`, `stop`)
+    if (rkind == ir::HvlKind::kCovergroup) {
+      const auto* cg_slot = hvl_heap.GetCovergroup(h);
+      if (cg_slot != nullptr && owner_kernel_ != nullptr && owner_kernel_->coverage_ != nullptr &&
+          cg_slot->covergroup_id < design.covergroups.size()) {
+        const ir::SimCovergroup& scg = design.covergroups[cg_slot->covergroup_id];
+        if (mc.method == "get_inst_coverage") {
+          const double pct = owner_kernel_->coverage_->GetInstCoverage(cg_slot->collector_handle);
+          return EvalVal{.is_string = false,
+                         .logic = Logic4::FromI64(32, static_cast<int64_t>(pct + 0.5), true)};
+        }
+        if (mc.method == "get_coverage") {
+          const double pct = owner_kernel_->coverage_->GetTypeCoverage(scg.name);
+          return EvalVal{.is_string = false,
+                         .logic = Logic4::FromI64(32, static_cast<int64_t>(pct + 0.5), true)};
+        }
+        if (mc.method == "sample") {
+          SampleCovergroupInstance(design, state, h, mc.args, locals, now, rec_depth + 1);
+          return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+        }
+        if (mc.method == "start") {
+          owner_kernel_->coverage_->Start(cg_slot->collector_handle);
+          return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+        }
+        if (mc.method == "stop") {
+          owner_kernel_->coverage_->Stop(cg_slot->collector_handle);
+          return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+        }
+      }
+      return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+    }
+
     // Event `.triggered` (IEEE 1800 §15.5.3)
     if (rkind == ir::HvlKind::kEvent && mc.method == "triggered") {
       const auto* ev = hvl_heap.GetEvent(h);
@@ -1861,6 +1946,105 @@ struct Kernel::Impl {
     }
 
     return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+  }
+
+  void SampleCovergroupInstance(const ir::SimDesign& design, const StateBuffer& state,
+                                uint32_t cg_handle, const std::vector<ir::IrExprPtr>& args,
+                                const std::vector<Logic4>& caller_locals, uint64_t now,
+                                uint32_t rec_depth) {
+    if (owner_kernel_ == nullptr || owner_kernel_->coverage_ == nullptr) {
+      return;
+    }
+    const auto* slot = hvl_heap.GetCovergroup(cg_handle);
+    if (slot == nullptr || slot->covergroup_id >= design.covergroups.size()) {
+      return;
+    }
+    const ir::SimCovergroup& scg = design.covergroups[slot->covergroup_id];
+    std::vector<Logic4> cg_locals;
+    cg_locals.reserve(scg.sample_arg_slots.size());
+    for (size_t i = 0; i < scg.sample_arg_slots.size(); ++i) {
+      if (i < args.size()) {
+        const EvalVal av = EvalExpr(design, state, *args[i], caller_locals, now, rec_depth + 1);
+        cg_locals.push_back(
+            av.logic.Resize(scg.sample_arg_slots[i].width, scg.sample_arg_slots[i].is_signed));
+      } else {
+        cg_locals.push_back(scg.sample_arg_slots[i].init_val);
+      }
+    }
+
+    const ObjectId saved_this = current_this_;
+    const auto* saved_lmeta = current_local_metas_;
+    if (slot->owner_obj.IsValid()) {
+      current_this_ = slot->owner_obj;
+    }
+    current_local_metas_ = &scg.sample_arg_slots;
+
+    std::vector<SamplePointValue> vals;
+    vals.reserve(scg.runtime_coverpoints.size());
+    for (const ir::SimCoverpointRuntime& cp : scg.runtime_coverpoints) {
+      SamplePointValue sp;
+      sp.coverpoint_name = cp.name;
+      sp.is_signed = cp.is_signed;
+      if (cp.iff_expr != nullptr) {
+        const EvalVal iv = EvalExpr(design, state, *cp.iff_expr, cg_locals, now, rec_depth + 1);
+        sp.iff_pass = iv.logic.IsTrue();
+      }
+      if (sp.iff_pass && cp.expr != nullptr) {
+        const EvalVal ev = EvalExpr(design, state, *cp.expr, cg_locals, now, rec_depth + 1);
+        sp.has_xz = !ev.logic.IsKnown();
+        if (!sp.has_xz) {
+          const Logic4 sized = ev.logic.Resize(cp.width, cp.is_signed);
+          if (cp.is_signed) {
+            sp.signed_val = static_cast<int64_t>(sized.Resize(64, true).ToU64().value_or(0));
+            sp.unsigned_val = static_cast<uint64_t>(sp.signed_val);
+          } else {
+            sp.unsigned_val = sized.ToU64().value_or(0);
+            sp.signed_val = static_cast<int64_t>(sp.unsigned_val);
+          }
+        }
+      }
+      vals.push_back(std::move(sp));
+    }
+
+    current_this_ = saved_this;
+    current_local_metas_ = saved_lmeta;
+
+    auto res = owner_kernel_->coverage_->Sample(slot->collector_handle, now, vals);
+    if (!res.has_value()) {
+      runtime_error = std::move(res).error();
+      stop_requested = true;
+      return;
+    }
+    for (IllegalBinHit& hit : *res) {
+      if (owner_kernel_->hook_ != nullptr) {
+        owner_kernel_->hook_->OnIllegalBinHit(hit);
+      }
+      illegal_bin_hits.push_back(std::move(hit));
+    }
+  }
+
+  void ExecCovDbStmt(const ir::SimDesign& design, const StateBuffer& state,
+                     const ir::CovDbIrStmt& stmt, const std::vector<Logic4>& locals, uint64_t now,
+                     uint32_t rec_depth) {
+    if (owner_kernel_ == nullptr || owner_kernel_->coverage_ == nullptr ||
+        stmt.path_expr == nullptr) {
+      return;
+    }
+    const EvalVal pv = EvalExpr(design, state, *stmt.path_expr, locals, now, rec_depth + 1);
+    const std::string path = pv.str;
+    if (stmt.is_load) {
+      auto res = owner_kernel_->coverage_->LoadUcis(path);
+      if (!res.has_value()) {
+        runtime_error = std::move(res).error();
+        stop_requested = true;
+      }
+    } else {
+      auto st = owner_kernel_->coverage_->SetDbName(path);
+      if (!st.has_value()) {
+        runtime_error = std::move(st).error();
+        stop_requested = true;
+      }
+    }
   }
 
   EvalVal EvalRandomizeExpr(const ir::SimDesign& design, const StateBuffer& state,
@@ -2408,6 +2592,26 @@ struct Kernel::Impl {
             (void)EvalRandomizeExpr(design, state, node.expr, locals, now, rec_depth + 1);
           } else if constexpr (std::is_same_v<T, ir::CrvModeIrStmt>) {
             ExecCrvModeStmt(design, state, node, locals, now, rec_depth + 1);
+          } else if constexpr (std::is_same_v<T, ir::CovDbIrStmt>) {
+            ExecCovDbStmt(design, state, node, locals, now, rec_depth + 1);
+          } else if constexpr (std::is_same_v<T, ir::HvlMethodCallIrStmt>) {
+            const EvalVal recv =
+                EvalExpr(design, state, *node.receiver, locals, now, rec_depth + 1);
+            const ir::HvlKind rkind = InferReceiverHvlKind(design, *node.receiver);
+            const auto h = static_cast<uint32_t>(recv.logic.ToU64().value_or(0));
+            if (rkind == ir::HvlKind::kCovergroup) {
+              const auto* cg_slot = hvl_heap.GetCovergroup(h);
+              if (cg_slot != nullptr && owner_kernel_ != nullptr &&
+                  owner_kernel_->coverage_ != nullptr) {
+                if (node.method == "sample") {
+                  SampleCovergroupInstance(design, state, h, node.args, locals, now, rec_depth + 1);
+                } else if (node.method == "start") {
+                  owner_kernel_->coverage_->Start(cg_slot->collector_handle);
+                } else if (node.method == "stop") {
+                  owner_kernel_->coverage_->Stop(cg_slot->collector_handle);
+                }
+              }
+            }
           }
         },
         stmt.node);
@@ -2516,6 +2720,27 @@ struct Kernel::Impl {
         if (MatchesEdge(owner_kernel_->design_.assertions[aid].clock_edge, old_lsb, new_lsb)) {
           if (std::ranges::find(pending_sva_ticks, aid) == pending_sva_ticks.end()) {
             pending_sva_ticks.push_back(aid);
+          }
+        }
+      }
+    }
+
+    // Schedule event-triggered `covergroup @(event)` instances (sampled in Observed region).
+    if (!event_cov_triggers.empty() && owner_kernel_ != nullptr) {
+      const Bit4 old_lsb = old_val.Bit(0);
+      const Bit4 new_lsb = new_val.Bit(0);
+      for (const EventCovTrigger& trig : event_cov_triggers) {
+        if (trig.cg_id >= owner_kernel_->design_.covergroups.size()) {
+          continue;
+        }
+        const ir::SimCovergroup& scg = owner_kernel_->design_.covergroups[trig.cg_id];
+        for (const ir::Sensitivity& sens : scg.event_sensitivity) {
+          if (sens.signal == sig && MatchesEdge(sens.edge, old_lsb, new_lsb)) {
+            if (std::ranges::find(pending_cov_samples, trig.cg_handle) ==
+                pending_cov_samples.end()) {
+              pending_cov_samples.push_back(trig.cg_handle);
+            }
+            break;
           }
         }
       }
@@ -3879,7 +4104,20 @@ struct Kernel::Impl {
               const ir::HvlKind rkind = InferReceiverHvlKind(design, *node.receiver);
               const auto h = static_cast<uint32_t>(recv.logic.ToU64().value_or(0));
 
-              if (rkind == ir::HvlKind::kProcess) {
+              if (rkind == ir::HvlKind::kCovergroup) {
+                const auto* cg_slot = hvl_heap.GetCovergroup(h);
+                if (cg_slot != nullptr && owner_kernel_ != nullptr &&
+                    owner_kernel_->coverage_ != nullptr) {
+                  if (node.method == "sample") {
+                    SampleCovergroupInstance(design, state, h, node.args, procs[pid.Index()].locals,
+                                             now, 0);
+                  } else if (node.method == "start") {
+                    owner_kernel_->coverage_->Start(cg_slot->collector_handle);
+                  } else if (node.method == "stop") {
+                    owner_kernel_->coverage_->Stop(cg_slot->collector_handle);
+                  }
+                }
+              } else if (rkind == ir::HvlKind::kProcess) {
                 if (h > 0u && (h - 1u) < procs.size()) {
                   const ProcessId target_pid(h - 1u);
                   if (node.method == "kill") {
@@ -4084,6 +4322,8 @@ struct Kernel::Impl {
               (void)EvalRandomizeExpr(design, state, node.expr, procs[pid.Index()].locals, now, 0);
             } else if constexpr (std::is_same_v<T, ir::CrvModeIrStmt>) {
               ExecCrvModeStmt(design, state, node, procs[pid.Index()].locals, now, 0);
+            } else if constexpr (std::is_same_v<T, ir::CovDbIrStmt>) {
+              ExecCovDbStmt(design, state, node, procs[pid.Index()].locals, now, 0);
             }
           },
           cur_stmt->node);
@@ -4520,6 +4760,11 @@ Result<RunResult> Kernel::Run() {
       SVL_RETURN_IF_ERROR(solver_->RegisterClass(cc));
     }
   }
+  if (coverage_ != nullptr) {
+    for (const ir::SimCovergroup& scg : design_.covergroups) {
+      SVL_RETURN_IF_ERROR(coverage_->RegisterCovergroup(scg.spec));
+    }
+  }
 
   if (options_.vcd_path.has_value()) {
     SVL_RETURN_IF_ERROR(impl_->vcd.Open(*options_.vcd_path, design_));
@@ -4729,13 +4974,24 @@ Result<RunResult> Kernel::Run() {
         continue;
       }
 
-      // 3a. OBSERVED REGION (IEEE 1800-2023 §4.4.2.5 — Concurrent SVA evaluation using Preponed
-      //     sampled values after Active/Inactive/NBA converge!)
+      // 3a. OBSERVED REGION (IEEE 1800-2023 §4.4.2.5 — Concurrent SVA & event covergroups)
       if (!impl_->pending_sva_ticks.empty()) {
         impl_->EvaluatePendingSvaTicks(design_, state_, now_);
         if (!impl_->active_queue.empty() || !impl_->inactive_queue.empty() ||
             !impl_->nba_signal_queue.empty()) {
           continue;
+        }
+      }
+      if (!impl_->pending_cov_samples.empty()) {
+        std::vector<uint32_t> cov_handles = std::move(impl_->pending_cov_samples);
+        impl_->pending_cov_samples.clear();
+        const std::vector<ir::IrExprPtr> empty_args;
+        const std::vector<Logic4> empty_locals;
+        for (uint32_t ch : cov_handles) {
+          impl_->SampleCovergroupInstance(design_, state_, ch, empty_args, empty_locals, now_, 0);
+          if (impl_->stop_requested) {
+            break;
+          }
         }
       }
 
@@ -4872,6 +5128,7 @@ Result<RunResult> Kernel::Run() {
       .assertions_vacuous = impl_->assertions_vacuous,
       .assertions_covered = impl_->assertions_covered,
       .assertion_events = std::move(impl_->assertion_events),
+      .illegal_bin_hits = std::move(impl_->illegal_bin_hits),
   };
 }
 

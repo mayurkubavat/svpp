@@ -166,6 +166,66 @@ endmodule
   ASSERT_TRUE(elab.has_value()) << elab.error().Format();
 }
 
+TEST(ParserTest, ParsesFunctionalCoverageWhenEnabled) {
+  SourceManager sm;
+  const FeatureFlags cov_on{.enable_crv = false, .enable_coverage = true};
+  const auto cu = ParseSourceString(sm, "cov.sv", R"(
+module top;
+  logic clk;
+  logic [3:0] opcode;
+  logic [1:0] mode;
+  logic valid;
+
+  covergroup cg_bus @(posedge clk);
+    option.per_instance = 1;
+    option.goal = 90;
+    type_option.merge_instances = 1;
+
+    cp_op: coverpoint opcode iff (valid) {
+      option.at_least = 2;
+      bins zero = {0};
+      bins low[] = {[1:3]};
+      bins mid[2] = {[4:11]};
+      bins trans = (0 => 1 => 2), (3 [* 2:3] => 0);
+      ignore_bins ig = {14};
+      illegal_bins il = {15};
+      bins other = default;
+    }
+
+    cp_mode: coverpoint mode;
+
+    cx_op_mode: cross cp_op, cp_mode {
+      ignore_bins ig_zero = binsof(cp_op.zero) && binsof(cp_mode) intersect {0, 1};
+      illegal_bins bad_combo = !binsof(cp_op.zero) && binsof(cp_mode) intersect {3};
+    }
+  endgroup
+
+  cg_bus cg = new();
+
+  initial begin
+    $set_coverage_db_name("bus_cov.xml");
+    cg.start();
+    cg.sample();
+    cg.stop();
+    $load_coverage_db("bus_cov.xml");
+  end
+endmodule
+)",
+                                    {}, cov_on);
+  ASSERT_TRUE(cu.has_value()) << cu.error().Format();
+  const auto elab = Elaborate(*cu);
+  ASSERT_TRUE(elab.has_value()) << elab.error().Format();
+  ASSERT_EQ(elab->roots.size(), 1u);
+  ASSERT_EQ(elab->roots[0].covergroups.size(), 1u);
+  const CovergroupDecl* cg = elab->roots[0].covergroups[0];
+  EXPECT_EQ(cg->name, "cg_bus");
+  EXPECT_TRUE(cg->event.has_value());
+  ASSERT_EQ(cg->coverpoints.size(), 2u);
+  EXPECT_EQ(cg->coverpoints[0].bins.size(), 7u);
+  ASSERT_EQ(cg->crosses.size(), 1u);
+  EXPECT_EQ(cg->crosses[0].bins.size(), 2u);
+}
+
 TEST(ParserTest, ParsesSimOnlyHvlAndDpiConstructs) {
   SourceManager sm;
   const auto cu = ParseSourceString(sm, "hvl.sv", R"(

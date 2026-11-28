@@ -750,6 +750,101 @@ struct ConstraintDecl {
   SourceLoc loc = SourceLoc::Unknown();
 };
 
+// =============================================================================
+// IEEE 1800-2023 §19 Functional Coverage AST (`covergroup`, `coverpoint`, `cross`)
+// =============================================================================
+
+struct AstBinRange {
+  ExprPtr low;
+  ExprPtr high;  ///< Non-null for `[low:high]`.
+  bool is_range = false;
+  bool is_open_low = false;   ///< `[$:hi]`
+  bool is_open_high = false;  ///< `[lo:$]`
+};
+
+struct AstTransStep {
+  std::vector<AstBinRange> values;
+  uint8_t repeat_kind = 0;  ///< `0`=none, `1`=`*`, `2`=`->`, `3`=`=`.
+  ExprPtr min_rep;
+  ExprPtr max_rep;
+};
+
+struct AstBinDecl {
+  std::string name;
+  uint8_t kind = 0;  ///< Maps 1:1 to `ir::BinKind`.
+  ExprPtr fixed_count;
+  std::vector<AstBinRange> ranges;
+  std::vector<std::vector<AstTransStep>> transitions;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct AstCovOptionAssign {
+  bool is_type_option = false;
+  std::string name;
+  ExprPtr value;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct AstCoverpointDecl {
+  std::string name;
+  ExprPtr expr;
+  ExprPtr iff_expr;
+  std::vector<AstBinDecl> bins;
+  std::vector<AstCovOptionAssign> options;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct AstCrossSelectExpr;
+using AstCrossSelectExprPtr = std::unique_ptr<AstCrossSelectExpr>;
+
+struct AstCrossBinsof {
+  std::string coverpoint;
+  std::string bin_name;
+  bool has_intersect = false;
+  std::vector<AstBinRange> intersect_ranges;
+};
+
+struct AstCrossNot {
+  AstCrossSelectExprPtr operand;
+};
+
+struct AstCrossBinOp {
+  bool is_or = false;  ///< `false` = `&&`, `true` = `||`.
+  AstCrossSelectExprPtr lhs;
+  AstCrossSelectExprPtr rhs;
+};
+
+struct AstCrossSelectExpr {
+  std::variant<AstCrossBinsof, AstCrossNot, AstCrossBinOp> node;
+};
+
+struct AstCrossBinDecl {
+  std::string name;
+  uint8_t kind = 0;  ///< `0`=explicit, `4`=ignore, `5`=illegal (matches `ir::BinKind`).
+  AstCrossSelectExprPtr select;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct AstCrossDecl {
+  std::string name;
+  std::vector<std::string> coverpoints;
+  ExprPtr iff_expr;
+  std::vector<AstCrossBinDecl> bins;
+  std::vector<AstCovOptionAssign> options;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct CovergroupDecl {
+  std::string name;
+  std::vector<SubprogramArg> args;
+  std::vector<SubprogramArg> sample_args;
+  std::optional<EventControl> event;
+  std::vector<AstCovOptionAssign> options;
+  std::vector<AstCoverpointDecl> coverpoints;
+  std::vector<AstCrossDecl> crosses;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
 struct ClassDecl {
   std::string name;
   std::string base_name;
@@ -759,6 +854,7 @@ struct ClassDecl {
   std::vector<VarDecl> fields;
   std::vector<SubprogramDecl> methods;
   std::vector<ConstraintDecl> constraints;
+  std::vector<CovergroupDecl> covergroups;
   SourceLoc loc = SourceLoc::Unknown();
 };
 
@@ -809,7 +905,7 @@ using ModuleItemVariant =
     std::variant<ParamDecl, VarDecl, TypedefDecl, ImportDecl, SubprogramDecl, DpiImportDecl,
                  ProcessDecl, ContinuousAssignDecl, GateInstDecl, ModuleInstDecl, GenvarDecl,
                  GenerateIfDecl, GenerateForDecl, ModportDecl, ClockingDecl, ClassDecl,
-                 ConstraintDecl, SvaNamedDecl, ConcurrentAssertDecl>;
+                 ConstraintDecl, CovergroupDecl, SvaNamedDecl, ConcurrentAssertDecl>;
 
 struct ModuleItem {
   ModuleItemVariant node;
