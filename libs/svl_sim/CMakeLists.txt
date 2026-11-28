@@ -1,6 +1,7 @@
 add_library(
   svl_sim STATIC
   src/vcd.cpp
+  src/hvl_heap.cpp
   src/kernel.cpp)
 
 add_library(svl::sim ALIAS svl_sim)

@@ -19,3 +19,8 @@ add_executable(svl_sim_test sim/svl_sim_test.cpp)
 target_link_libraries(svl_sim_test PRIVATE svl::frontend svl::sim GTest::gtest_main)
 svl_apply_test_cxx(svl_sim_test)
 gtest_discover_tests(svl_sim_test)
+
+add_executable(svl_hvl_test sim/svl_hvl_test.cpp)
+target_link_libraries(svl_hvl_test PRIVATE svl::frontend svl::sim GTest::gtest_main)
+svl_apply_test_cxx(svl_hvl_test)
+gtest_discover_tests(svl_hvl_test)

@@ -46,8 +46,19 @@
 #include "svl/base/state_buffer.hpp"
 #include "svl/ir/design.hpp"
 #include "svl/ir/partition.hpp"
+#include "svl/sim/hvl_heap.hpp"
 
 namespace svl::sim {
+
+/// Complete copyable simulation state snapshot (supports `what_if` speculative rollback
+/// across both packed RTL `StateBuffer` and dynamic HVL/OOP `HvlHeap`).
+struct KernelSnapshot {
+  uint64_t time = 0;
+  StateBuffer state;
+  HvlHeap hvl_heap;
+  std::vector<std::string> string_signals;
+  std::vector<std::vector<Logic4>> net_drivers;
+};
 
 enum class BackendKind : uint8_t {
   kCpuScalar,
@@ -108,6 +119,9 @@ class Kernel {
   [[nodiscard]] uint64_t CurrentTime() const noexcept { return now_; }
   [[nodiscard]] const StateBuffer& State() const noexcept { return state_; }
   [[nodiscard]] StateBuffer& MutableState() noexcept { return state_; }
+  [[nodiscard]] const HvlHeap& Heap() const noexcept;
+  [[nodiscard]] KernelSnapshot CaptureSnapshot() const;
+  void RestoreSnapshot(const KernelSnapshot& snap);
 
  private:
   struct Impl;

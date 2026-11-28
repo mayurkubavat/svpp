@@ -241,13 +241,20 @@ class Lowerer {
       design_.files.push_back(ir::SourceFileInfo{.id = f.id, .path = f.path});
     }
 
+    // Pass 0: Pre-register all OOP `class` definitions so class handles resolve in Pass 1.
+    RegisterAllClassDefinitions();
+
     // Pass 1: Allocate all scopes, signals, arrays, and backing nets top-down
     // so parent signals exist before child `inout` aliases resolve to them.
     for (const lang::ElaboratedInstance& root : elab_.roots) {
       SVL_RETURN_IF_ERROR(AllocateScopeTree(root, ScopeId::Invalid(), std::nullopt));
     }
 
-    // Pass 2: Pre-register all package & instance subprogram signatures so
+    // Pass 1b: Pre-register all `clocking` blocks across all scopes so parent modules,
+    // subprograms, and `##N` cycle delays see child interface clocking blocks.
+    RegisterAllClockingBlocks();
+
+    // Pass 2: Pre-register all package, class & instance subprogram signatures so
     // mutually recursive and cross-instance calls resolve cleanly.
     SVL_RETURN_IF_ERROR(RegisterAllSubprogramSignatures());
 
@@ -255,7 +262,7 @@ class Lowerer {
     SVL_RETURN_IF_ERROR(LowerAllSubprogramBodies());
 
     // Pass 4: Lower port connections (input/output), initializers, continuous assigns,
-    // gate primitives, and procedural processes across all scopes.
+    // gate primitives, clocking blocks, and procedural processes across all scopes.
     for (size_t sidx = 0; sidx < scopes_.size(); ++sidx) {
       SVL_RETURN_IF_ERROR(LowerScopeBehavior(sidx));
     }
@@ -268,6 +275,137 @@ class Lowerer {
   }
 
  private:
+  // ===========================================================================
+  // Pass 0: OOP Class Registry (Simulation-Only Non-`rand` Classes)
+  // ===========================================================================
+
+  void CollectClassesFromInstance(const lang::ElaboratedInstance& inst) {
+    for (const lang::ClassDecl* cls : inst.classes) {
+      class_decls_.push_back(cls);
+    }
+    for (const lang::ElaboratedInstance& child : inst.children) {
+      CollectClassesFromInstance(child);
+    }
+  }
+
+  void RegisterAllClassDefinitions() {
+    for (const auto& [cname, cls] : elab_.unit_classes) {
+      (void)cname;
+      class_decls_.push_back(cls);
+    }
+    for (const auto& [pname, pdecl] : elab_.packages) {
+      (void)pname;
+      for (const lang::ModuleItem& item : pdecl->items) {
+        if (const auto* cls = std::get_if<lang::ClassDecl>(&item.node); cls != nullptr) {
+          class_decls_.push_back(cls);
+        }
+      }
+    }
+    for (const lang::ElaboratedInstance& root : elab_.roots) {
+      CollectClassesFromInstance(root);
+    }
+
+    // 1. Allocate dense ClassId for every class.
+    for (const lang::ClassDecl* cls : class_decls_) {
+      if (design_.class_by_name.contains(cls->name)) {
+        continue;
+      }
+      const ClassId cid(static_cast<uint32_t>(design_.classes.size()));
+      design_.classes.push_back(ir::SimClassDef{
+          .id = cid,
+          .name = cls->name,
+          .base_class = ClassId::Invalid(),
+          .fields = {},
+          .field_index = {},
+          .vtable = {},
+          .constructor_id = std::nullopt,
+      });
+      design_.class_by_name.emplace(cls->name, cid);
+      class_ast_by_id_.push_back(cls);
+    }
+
+    // 2. Link base classes & flatten inherited fields.
+    for (size_t i = 0; i < design_.classes.size(); ++i) {
+      const lang::ClassDecl* cls = class_ast_by_id_[i];
+      if (!cls->base_name.empty()) {
+        if (const auto bit = design_.class_by_name.find(cls->base_name);
+            bit != design_.class_by_name.end()) {
+          design_.classes[i].base_class = bit->second;
+        }
+      }
+    }
+    for (size_t i = 0; i < design_.classes.size(); ++i) {
+      // Collect inheritance chain root -> derived.
+      std::vector<size_t> chain;
+      size_t cur = i;
+      for (size_t guard = 0; guard < 32; ++guard) {
+        chain.push_back(cur);
+        if (!design_.classes[cur].base_class.IsValid()) {
+          break;
+        }
+        cur = design_.classes[cur].base_class.Index();
+      }
+      std::ranges::reverse(chain);
+      ir::SimClassDef& def = design_.classes[i];
+      for (size_t ci : chain) {
+        const lang::ClassDecl* cdecl = class_ast_by_id_[ci];
+        for (const lang::VarDecl& f : cdecl->fields) {
+          if (def.field_index.contains(f.name)) {
+            continue;
+          }
+          const lang::ResolvedType frt = ResolveAstTypeQuick(f.type, std::nullopt);
+          const auto hk = ClassifyHvlKind(frt, {});
+          ClassId fcid = ClassId::Invalid();
+          if (hk == ir::HvlKind::kClassObject) {
+            if (const auto fit = design_.class_by_name.find(frt.type_name);
+                fit != design_.class_by_name.end()) {
+              fcid = fit->second;
+            }
+          }
+          const auto fidx = static_cast<uint32_t>(def.fields.size());
+          def.field_index.emplace(f.name, fidx);
+          def.fields.push_back(ir::ClassFieldMeta{
+              .name = f.name,
+              .field_index = fidx,
+              .width = frt.width,
+              .is_signed = frt.is_signed,
+              .four_state = frt.four_state,
+              .hvl_kind = hk,
+              .class_id = fcid,
+              .init_val = DefaultInitForType(frt),
+          });
+        }
+      }
+    }
+  }
+
+  ir::HvlKind ClassifyHvlKind(const lang::ResolvedType& rt,
+                              const std::vector<lang::ResolvedUnpackedDim>& udims) const {
+    if (!udims.empty()) {
+      if (udims[0].kind == lang::RangeDim::Kind::kQueue)
+        return ir::HvlKind::kQueue;
+      if (udims[0].kind == lang::RangeDim::Kind::kDynamic)
+        return ir::HvlKind::kDynArray;
+      if (udims[0].kind == lang::RangeDim::Kind::kAssociative)
+        return ir::HvlKind::kAssocArray;
+    }
+    if (rt.kind == lang::BaseTypeKind::kEvent)
+      return ir::HvlKind::kEvent;
+    if (rt.kind == lang::BaseTypeKind::kString)
+      return ir::HvlKind::kString;
+    if (rt.kind == lang::BaseTypeKind::kVirtualInterface)
+      return ir::HvlKind::kVirtualInterface;
+    if (rt.kind == lang::BaseTypeKind::kNamed) {
+      if (rt.type_name == "semaphore")
+        return ir::HvlKind::kSemaphore;
+      if (rt.type_name == "mailbox")
+        return ir::HvlKind::kMailbox;
+      if (design_.class_by_name.contains(rt.type_name))
+        return ir::HvlKind::kClassObject;
+    }
+    return ir::HvlKind::kNone;
+  }
+
   // ===========================================================================
   // Pass 1: Scope / Signal / Array / Inout-Alias Allocation
   // ===========================================================================
@@ -377,8 +515,9 @@ class Lowerer {
   void AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal& esig, bool is_port) {
     ScopeContext& ctx = scopes_[ctx_idx];
     const std::string full_path = design_.scopes[ctx.scope_id.Index()].full_path + "." + esig.name;
+    const ir::HvlKind hvl_kind = ClassifyHvlKind(esig.type, esig.unpacked_dims);
 
-    if (!esig.unpacked_dims.empty()) {
+    if (!esig.unpacked_dims.empty() && hvl_kind == ir::HvlKind::kNone) {
       const ArrayId aid(static_cast<uint32_t>(design_.arrays.size()));
       std::vector<ir::ArrayDimInfo> dims;
       uint32_t total = 1;
@@ -419,20 +558,36 @@ class Lowerer {
       });
     }
     const NetKind nk = ConvertNetKind(esig.type.net_kind);
+    ClassId cid = ClassId::Invalid();
+    if (hvl_kind == ir::HvlKind::kClassObject) {
+      if (const auto cit = design_.class_by_name.find(esig.type.type_name);
+          cit != design_.class_by_name.end()) {
+        cid = cit->second;
+      }
+    }
+    const bool key_is_str =
+        !esig.unpacked_dims.empty() && esig.unpacked_dims[0].assoc_key_type == "string";
     design_.signals.push_back(ir::SimSignal{
         .id = sid,
         .scope = ctx.scope_id,
         .name = esig.name,
         .full_path = full_path,
-        .width = esig.type.width,
+        .width = (hvl_kind != ir::HvlKind::kNone) ? 64u : esig.type.width,
         .msb = esig.type.msb,
         .lsb = esig.type.lsb,
         .is_signed = esig.type.is_signed,
-        .four_state = esig.type.four_state,
+        .four_state = (hvl_kind != ir::HvlKind::kNone) ? false : esig.type.four_state,
         .net_kind = nk,
+        .hvl_kind = hvl_kind,
+        .class_id = cid,
+        .hvl_key_is_string = key_is_str,
+        .hvl_elem_is_string = (esig.type.kind == lang::BaseTypeKind::kString),
+        .hvl_elem_width = esig.type.width,
+        .hvl_elem_signed = esig.type.is_signed,
         .is_port = is_port,
         .is_inout = (esig.port_dir == lang::PortDir::kInout),
-        .init_val = DefaultInitForType(esig.type),
+        .init_val = (hvl_kind != ir::HvlKind::kNone) ? Logic4::Zero(64, false)
+                                                     : DefaultInitForType(esig.type),
         .backing_net = NetId::Invalid(),
         .struct_fields = std::move(sfields),
         .loc = esig.loc,
@@ -576,12 +731,75 @@ class Lowerer {
 
   struct PendingSubprogram {
     uint32_t id = 0;
-    std::optional<size_t> scope_idx;  ///< `std::nullopt` for package subprogram.
+    std::optional<size_t> scope_idx;  ///< `std::nullopt` for package/class subprogram.
     std::string pkg_name;
+    ClassId owner_class = ClassId::Invalid();
     const lang::SubprogramDecl* decl = nullptr;
   };
 
+  void RegisterAllClockingBlocks() {
+    for (const ScopeContext& ctx : scopes_) {
+      const lang::ElaboratedInstance& elab = *ctx.elab;
+      for (const lang::ClockingDecl* cb : elab.clockings) {
+        ir::SimClockingBlock ir_cb;
+        ir_cb.name = cb->name;
+        ir_cb.owner_scope = ctx.scope_id;
+        if (!cb->event.terms.empty()) {
+          const auto& term = cb->event.terms[0];
+          if (term.edge == lang::EdgeKind::kNegedge) {
+            ir_cb.clock_edge = ir::IrEdge::kNegedge;
+          } else if (term.edge == lang::EdgeKind::kEdge) {
+            ir_cb.clock_edge = ir::IrEdge::kEdge;
+          } else {
+            ir_cb.clock_edge = ir::IrEdge::kPosedge;
+          }
+          if (const auto* cid = std::get_if<lang::IdentExpr>(&term.expr->node); cid != nullptr) {
+            if (const auto sit = ctx.signals.find(cid->name); sit != ctx.signals.end()) {
+              ir_cb.clock_sig = sit->second;
+            }
+          }
+        }
+        if (!cb->default_output_skew.empty()) {
+          ir_cb.output_skew = std::strtoull(cb->default_output_skew.c_str(), nullptr, 10);
+        }
+        for (const lang::ClockingSignalDecl& csig : cb->signals) {
+          if (const auto sit = ctx.signals.find(csig.name); sit != ctx.signals.end()) {
+            ir_cb.signals.emplace(csig.name, sit->second);
+          }
+        }
+        design_.clockings.push_back(std::move(ir_cb));
+      }
+    }
+  }
+
   Status RegisterAllSubprogramSignatures() {
+    // 0. Class methods (inheriting vtable entries from base class first).
+    for (size_t ci = 0; ci < design_.classes.size(); ++ci) {
+      ir::SimClassDef& cdef = design_.classes[ci];
+      if (cdef.base_class.IsValid()) {
+        cdef.vtable = design_.classes[cdef.base_class.Index()].vtable;
+      }
+      const lang::ClassDecl* cast = class_ast_by_id_[ci];
+      for (const lang::SubprogramDecl& m : cast->methods) {
+        if (m.is_extern) {
+          continue;
+        }
+        const uint32_t id = RegisterSubprogramStub(cdef.name + "::" + m.name, std::nullopt, m);
+        if (m.name == "new") {
+          cdef.constructor_id = id;
+        } else {
+          cdef.vtable.insert_or_assign(m.name, id);
+        }
+        pending_subprograms_.push_back(PendingSubprogram{
+            .id = id,
+            .scope_idx = std::nullopt,
+            .pkg_name = {},
+            .owner_class = cdef.id,
+            .decl = &m,
+        });
+      }
+    }
+
     // 1. Package subprograms
     for (const auto& [pname, pdecl] : elab_.packages) {
       for (const lang::ModuleItem& item : pdecl->items) {
@@ -751,7 +969,9 @@ class Lowerer {
       }
 
       for (const lang::StmtPtr& st : sub.body) {
+        current_class_ = ps.owner_class;
         SVL_ASSIGN_OR_RETURN(ir::IrStmtPtr ir_st, LowerStmt(*st, ps.scope_idx, &fb, ps.pkg_name));
+        current_class_ = ClassId::Invalid();
         ir_sub.body.push_back(std::move(ir_st));
       }
     }
@@ -1179,7 +1399,14 @@ class Lowerer {
           } else if constexpr (std::is_same_v<T, lang::AssignStmt>) {
             const lang::ResolvedType* hint = InferLhsStructType(*node.lhs, sidx, fb);
             SVL_ASSIGN_OR_RETURN(ir::IrLvalue lhs, LowerLvalue(*node.lhs, sidx, fb));
-            SVL_ASSIGN_OR_RETURN(ir::IrExprPtr rhs, LowerExpr(*node.rhs, sidx, fb, hint, pkg_ctx));
+            // Special case: `lhs = new(...)` or `lhs = new[n]` passes target `HvlKind`/`ClassId`!
+            ir::IrExprPtr rhs;
+            if (const auto* ne = std::get_if<lang::NewExpr>(&node.rhs->node); ne != nullptr) {
+              SVL_ASSIGN_OR_RETURN(
+                  rhs, LowerNewExpr(*ne, lhs, *node.lhs, sidx, fb, pkg_ctx, node.rhs->loc));
+            } else {
+              SVL_ASSIGN_OR_RETURN(rhs, LowerExpr(*node.rhs, sidx, fb, hint, pkg_ctx));
+            }
             if (node.compound_op.has_value()) {
               SVL_ASSIGN_OR_RETURN(ir::IrExprPtr lhs_read,
                                    LowerExpr(*node.lhs, sidx, fb, nullptr, pkg_ctx));
@@ -1346,9 +1573,84 @@ class Lowerer {
                 .node = ir::DelayIrStmt{.delay = std::move(d), .body = std::move(body)},
                 .loc = stmt.loc,
             });
+          } else if constexpr (std::is_same_v<T, lang::ForkStmt>) {
+            ir::ForkIrStmt fk;
+            if (node.join_kind == lang::ForkJoinKind::kJoinAny) {
+              fk.join_kind = ir::IrForkJoinKind::kJoinAny;
+            } else if (node.join_kind == lang::ForkJoinKind::kJoinNone) {
+              fk.join_kind = ir::IrForkJoinKind::kJoinNone;
+            } else {
+              fk.join_kind = ir::IrForkJoinKind::kJoin;
+            }
+            for (const lang::StmtPtr& br : node.branches) {
+              SVL_ASSIGN_OR_RETURN(ir::IrStmtPtr ir_br, LowerStmt(*br, sidx, fb, pkg_ctx));
+              fk.branches.push_back(std::move(ir_br));
+            }
+            return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(fk), .loc = stmt.loc});
+          } else if constexpr (std::is_same_v<T, lang::TriggerStmt>) {
+            SVL_ASSIGN_OR_RETURN(ir::IrExprPtr ev_e,
+                                 LowerExpr(*node.event_expr, sidx, fb, nullptr, pkg_ctx));
+            ir::TriggerEventIrStmt tr;
+            tr.non_blocking = node.non_blocking;
+            if (const auto* sr = std::get_if<ir::SignalReadExpr>(&ev_e->node); sr != nullptr) {
+              tr.event_sig = sr->signal;
+            } else if (const auto* lr = std::get_if<ir::LocalReadExpr>(&ev_e->node);
+                       lr != nullptr) {
+              tr.local_slot = lr->slot;
+            }
+            return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = tr, .loc = stmt.loc});
+          } else if constexpr (std::is_same_v<T, lang::DisableStmt>) {
+            if (node.is_disable_fork) {
+              return std::make_unique<ir::IrStmt>(
+                  ir::IrStmt{.node = ir::DisableForkIrStmt{}, .loc = stmt.loc});
+            }
+            return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = ir::NopStmt{}, .loc = stmt.loc});
+          } else if constexpr (std::is_same_v<T, lang::CycleDelayStmt>) {
+            SVL_ASSIGN_OR_RETURN(ir::IrExprPtr cyc,
+                                 LowerExpr(*node.cycles, sidx, fb, nullptr, pkg_ctx));
+            SVL_ASSIGN_OR_RETURN(ir::IrStmtPtr body, LowerStmt(*node.body, sidx, fb, pkg_ctx));
+            SignalId clk = SignalId::Invalid();
+            ir::IrEdge edge = ir::IrEdge::kPosedge;
+            if (!design_.clockings.empty()) {
+              clk = design_.clockings.back().clock_sig;
+              edge = design_.clockings.back().clock_edge;
+            }
+            return std::make_unique<ir::IrStmt>(ir::IrStmt{
+                .node = ir::CycleDelayIrStmt{.cycles = std::move(cyc),
+                                             .clock_sig = clk,
+                                             .clock_edge = edge,
+                                             .body = std::move(body)},
+                .loc = stmt.loc,
+            });
           } else if constexpr (std::is_same_v<T, lang::EventCtrlStmt>) {
             ir::EventWaitIrStmt ew;
             SVL_ASSIGN_OR_RETURN(ew.body, LowerStmt(*node.body, sidx, fb, pkg_ctx));
+            // Check for `@(ev)` where `ev` is a named `event` handle!
+            if (!node.control.is_star && node.control.terms.size() == 1 &&
+                node.control.terms[0].edge == lang::EdgeKind::kLevel) {
+              SVL_ASSIGN_OR_RETURN(ir::IrExprPtr ev_e, LowerExpr(*node.control.terms[0].expr, sidx,
+                                                                 fb, nullptr, pkg_ctx));
+              if (const auto* sr = std::get_if<ir::SignalReadExpr>(&ev_e->node);
+                  sr != nullptr &&
+                  design_.signals[sr->signal.Index()].hvl_kind == ir::HvlKind::kEvent) {
+                return std::make_unique<ir::IrStmt>(ir::IrStmt{
+                    .node = ir::WaitEventHandleIrStmt{.event_sig = sr->signal,
+                                                      .local_slot = std::nullopt,
+                                                      .body = std::move(ew.body)},
+                    .loc = stmt.loc,
+                });
+              }
+              if (const auto* lr = std::get_if<ir::LocalReadExpr>(&ev_e->node);
+                  lr != nullptr && fb != nullptr && lr->slot < fb->slots->size() &&
+                  (*fb->slots)[lr->slot].hvl_kind == ir::HvlKind::kEvent) {
+                return std::make_unique<ir::IrStmt>(ir::IrStmt{
+                    .node = ir::WaitEventHandleIrStmt{.event_sig = SignalId::Invalid(),
+                                                      .local_slot = lr->slot,
+                                                      .body = std::move(ew.body)},
+                    .loc = stmt.loc,
+                });
+              }
+            }
             if (node.control.is_star) {
               // Extract all signals read inside `ew.body`.
               std::vector<SignalId> reads;
@@ -1374,7 +1676,11 @@ class Lowerer {
             }
             return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(ew), .loc = stmt.loc});
           } else if constexpr (std::is_same_v<T, lang::WaitStmt>) {
-            if (!node.is_wait_fork && node.cond != nullptr) {
+            if (node.is_wait_fork) {
+              return std::make_unique<ir::IrStmt>(
+                  ir::IrStmt{.node = ir::WaitForkIrStmt{}, .loc = stmt.loc});
+            }
+            if (node.cond != nullptr) {
               SVL_ASSIGN_OR_RETURN(ir::IrExprPtr c,
                                    LowerExpr(*node.cond, sidx, fb, nullptr, pkg_ctx));
               SVL_ASSIGN_OR_RETURN(ir::IrStmtPtr b, LowerStmt(*node.body, sidx, fb, pkg_ctx));
@@ -1536,6 +1842,35 @@ class Lowerer {
         }
         // Other system tasks (`$dumpfile`, `$dumpvars`, etc.) -> Nop for now.
         return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = ir::NopStmt{}, .loc = expr.loc});
+      }
+
+      // HVL method call statement (`sem.get()`, `mb.put()`, `q.push_back()`, `obj.method()`).
+      if (const auto* mem = std::get_if<lang::MemberExpr>(&call->callee->node); mem != nullptr) {
+        // Distinguish hierarchical module task call (`u_b0.do_write(...)`) from HVL method call!
+        const bool is_child_module_call = [&]() {
+          if (const auto* bid = std::get_if<lang::IdentExpr>(&mem->base->node);
+              bid != nullptr && sidx.has_value()) {
+            return scopes_[*sidx].child_scopes.contains(bid->name);
+          }
+          return false;
+        }();
+        if (!is_child_module_call) {
+          SVL_ASSIGN_OR_RETURN(ir::IrExprPtr recv,
+                               LowerExpr(*mem->base, sidx, fb, nullptr, pkg_ctx));
+          ir::HvlMethodCallIrStmt mc;
+          mc.receiver = std::move(recv);
+          mc.method = mem->member;
+          for (const lang::ExprPtr& a : call->args) {
+            SVL_ASSIGN_OR_RETURN(ir::IrExprPtr ae, LowerExpr(*a, sidx, fb, nullptr, pkg_ctx));
+            mc.args.push_back(std::move(ae));
+            if (auto lv = LowerLvalue(*a, sidx, fb); lv.has_value()) {
+              mc.arg_lvals.emplace_back(std::move(*lv));
+            } else {
+              mc.arg_lvals.emplace_back(std::nullopt);
+            }
+          }
+          return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(mc), .loc = expr.loc});
+        }
       }
 
       // User task / void-function call (local, package-scoped, or hierarchical
@@ -1730,9 +2065,80 @@ class Lowerer {
       return root_lv;
     }
 
-    // 4. Index expression: either unpacked array element `arr[i]` / `grid[r][c]` OR vector
-    // bit-select `p1.u8[7]` / `out_v[2]`!
+    // 3b. Interface / virtual-interface / clocking / class object field lvalue (`this.x`, `obj.x`,
+    // `vif.data`, `u_if.data`, `cb.data`)!
+    if (const auto* mem = std::get_if<lang::MemberExpr>(&expr.node); mem != nullptr) {
+      if (const auto* bid = std::get_if<lang::IdentExpr>(&mem->base->node);
+          bid != nullptr && sidx.has_value()) {
+        // Direct child interface signal (`u_if.data = 8'h55`).
+        if (const auto cit = scopes_[*sidx].child_scopes.find(bid->name);
+            cit != scopes_[*sidx].child_scopes.end()) {
+          const ScopeContext& cctx = scopes_[cit->second];
+          if (const auto sit = cctx.signals.find(mem->member); sit != cctx.signals.end()) {
+            const ir::SimSignal& s = design_.signals[sit->second.Index()];
+            return ir::IrLvalue{
+                .target = ir::SignalLval{.signal = sit->second, .slice = std::nullopt},
+                .width = s.width,
+                .is_signed = s.is_signed,
+                .four_state = s.four_state,
+                .hvl_kind = s.hvl_kind,
+            };
+          }
+        }
+        // Clocking block output drive (`cb.data <= ...`).
+        for (const ir::SimClockingBlock& cb : design_.clockings) {
+          if (cb.owner_scope == scopes_[*sidx].scope_id && cb.name == bid->name) {
+            if (const auto csit = cb.signals.find(mem->member); csit != cb.signals.end()) {
+              const ir::SimSignal& s = design_.signals[csit->second.Index()];
+              return ir::IrLvalue{
+                  .target = ir::SignalLval{.signal = csit->second, .slice = std::nullopt},
+                  .width = s.width,
+                  .is_signed = s.is_signed,
+                  .four_state = s.four_state,
+                  .hvl_kind = s.hvl_kind,
+              };
+            }
+          }
+        }
+      }
+      SVL_ASSIGN_OR_RETURN(ir::IrExprPtr obj_e, LowerExpr(*mem->base, sidx, fb, nullptr, ""));
+      return ir::IrLvalue{
+          .target =
+              ir::ObjFieldLval{
+                  .obj_expr = std::move(obj_e), .field_name = mem->member, .clocking_skew = 0},
+          .width = 64,
+          .is_signed = true,
+          .four_state = false,
+          .hvl_kind = ir::HvlKind::kNone,
+      };
+    }
+
+    // 4. Index expression: unpacked array `arr[i]`, HVL collection `q[i]`/`dyn[i]`/`map[k]`,
+    // OR vector bit-select `p1.u8[7]`!
     if (const auto* ix = std::get_if<lang::IndexExpr>(&expr.node); ix != nullptr) {
+      // Check for HVL collection index lvalue (`q[i] = v`, `dyn[i] = v`, `map[k] = v`).
+      if (const auto* hid = std::get_if<lang::IdentExpr>(&ix->base->node); hid != nullptr) {
+        if (sidx.has_value()) {
+          if (const auto sit = scopes_[*sidx].signals.find(hid->name);
+              sit != scopes_[*sidx].signals.end()) {
+            const ir::SimSignal& sig = design_.signals[sit->second.Index()];
+            if (sig.hvl_kind == ir::HvlKind::kQueue || sig.hvl_kind == ir::HvlKind::kDynArray ||
+                sig.hvl_kind == ir::HvlKind::kAssocArray) {
+              SVL_ASSIGN_OR_RETURN(ir::IrExprPtr ke, LowerExpr(*ix->index, sidx, fb, nullptr, ""));
+              return ir::IrLvalue{
+                  .target = ir::HvlIndexLval{.handle_sig = sit->second,
+                                             .local_slot = std::nullopt,
+                                             .kind = sig.hvl_kind,
+                                             .key_expr = std::move(ke)},
+                  .width = sig.hvl_elem_width,
+                  .is_signed = sig.hvl_elem_signed,
+                  .four_state = false,
+                  .hvl_kind = sig.hvl_elem_is_string ? ir::HvlKind::kString : ir::HvlKind::kNone,
+              };
+            }
+          }
+        }
+      }
       // Collect chained indices `grid[r][c]`.
       std::vector<const lang::Expr*> idx_exprs;
       const lang::Expr* base = &expr;
@@ -1822,6 +2228,24 @@ class Lowerer {
               .width = s.width,
               .is_signed = s.is_signed,
               .four_state = s.four_state,
+              .hvl_kind = s.hvl_kind,
+          };
+        }
+      }
+      // Bare field inside a class method (`x = 5;` -> `this.x = 5;`).
+      if (current_class_.IsValid()) {
+        const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
+        if (const auto fit = cdef.field_index.find(id->name); fit != cdef.field_index.end()) {
+          const ir::ClassFieldMeta& fm = cdef.fields[fit->second];
+          return ir::IrLvalue{
+              .target = ir::ObjFieldLval{.obj_expr = std::make_unique<ir::IrExpr>(
+                                             ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = expr.loc}),
+                                         .field_name = id->name,
+                                         .clocking_skew = 0},
+              .width = fm.width,
+              .is_signed = fm.is_signed,
+              .four_state = fm.four_state,
+              .hvl_kind = fm.hvl_kind,
           };
         }
       }
@@ -1921,6 +2345,15 @@ class Lowerer {
                 .node = ir::ConstExpr{.value = Logic4::FromU64(64, ticks)},
                 .loc = expr.loc,
             });
+          } else if constexpr (std::is_same_v<T, lang::ThisExpr>) {
+            return std::make_unique<ir::IrExpr>(
+                ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = expr.loc});
+          } else if constexpr (std::is_same_v<T, lang::NullExpr>) {
+            return std::make_unique<ir::IrExpr>(
+                ir::IrExpr{.node = ir::NullIrExpr{}, .loc = expr.loc});
+          } else if constexpr (std::is_same_v<T, lang::DollarExpr>) {
+            return std::make_unique<ir::IrExpr>(
+                ir::IrExpr{.node = ir::DollarIrExpr{}, .loc = expr.loc});
           } else if constexpr (std::is_same_v<T, lang::IdentExpr>) {
             if (node.name == "$time") {
               return std::make_unique<ir::IrExpr>(ir::IrExpr{
@@ -1964,6 +2397,14 @@ class Lowerer {
                     .loc = expr.loc,
                 });
               }
+              // Interface instance handle (`vif = u_if;` or `new(u_if)`)!
+              if (const auto cit = ctx.child_scopes.find(node.name);
+                  cit != ctx.child_scopes.end()) {
+                return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                    .node = ir::ScopeHandleIrExpr{.interface_scope = scopes_[cit->second].scope_id},
+                    .loc = expr.loc,
+                });
+              }
               if (const auto pit = ctx.elab->params.find(node.name);
                   pit != ctx.elab->params.end()) {
                 if (const auto* lv = std::get_if<Logic4>(&pit->second)) {
@@ -1979,6 +2420,20 @@ class Lowerer {
                   eit != ctx.elab->enum_constants.end()) {
                 return std::make_unique<ir::IrExpr>(
                     ir::IrExpr{.node = ir::ConstExpr{.value = eit->second}, .loc = expr.loc});
+              }
+            }
+            // Bare field read inside a class method (`return x;` -> `return this.x;`).
+            if (current_class_.IsValid()) {
+              const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
+              if (cdef.field_index.contains(node.name)) {
+                return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                    .node =
+                        ir::ObjFieldReadIrExpr{.obj_expr = std::make_unique<ir::IrExpr>(ir::IrExpr{
+                                                   .node = ir::ThisIrExpr{}, .loc = expr.loc}),
+                                               .field_name = node.name,
+                                               .preponed_sample = false},
+                    .loc = expr.loc,
+                });
               }
             }
             return std::unexpected(Error::Make(ErrorCode::kElaboration,
@@ -2000,7 +2455,59 @@ class Lowerer {
                   .loc = expr.loc,
               });
             }
-            // Hierarchical signal read `child.sig`.
+            // Named event `.triggered` property!
+            if (node.member == "triggered") {
+              SVL_ASSIGN_OR_RETURN(ir::IrExprPtr recv,
+                                   LowerExpr(*node.base, sidx, fb, nullptr, pkg_ctx));
+              return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                  .node = ir::HvlMethodCallIrExpr{.receiver = std::move(recv),
+                                                  .method = "triggered",
+                                                  .args = {},
+                                                  .arg_lvals = {}},
+                  .loc = expr.loc,
+              });
+            }
+            // Nested interface/virtual-interface clocking block read (`bus.cb.data`,
+            // `vif.cb.data`).
+            if (const auto* inner_mem = std::get_if<lang::MemberExpr>(&node.base->node);
+                inner_mem != nullptr) {
+              // Case A: `bus.cb.data` where `bus` is a child interface instance in current scope.
+              if (const auto* iface_id = std::get_if<lang::IdentExpr>(&inner_mem->base->node);
+                  iface_id != nullptr && sidx.has_value()) {
+                if (const auto cit = scopes_[*sidx].child_scopes.find(iface_id->name);
+                    cit != scopes_[*sidx].child_scopes.end()) {
+                  const ScopeId iface_scope = scopes_[cit->second].scope_id;
+                  for (const ir::SimClockingBlock& cb : design_.clockings) {
+                    if (cb.owner_scope == iface_scope && cb.name == inner_mem->member) {
+                      return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                          .node =
+                              ir::ObjFieldReadIrExpr{
+                                  .obj_expr = std::make_unique<ir::IrExpr>(ir::IrExpr{
+                                      .node = ir::ScopeHandleIrExpr{.interface_scope = iface_scope},
+                                      .loc = expr.loc}),
+                                  .field_name = node.member,
+                                  .preponed_sample = true},
+                          .loc = expr.loc,
+                      });
+                    }
+                  }
+                }
+              }
+              // Case B: `vif.cb.data` where `vif` is a virtual interface handle.
+              for (const ir::SimClockingBlock& cb : design_.clockings) {
+                if (cb.name == inner_mem->member) {
+                  SVL_ASSIGN_OR_RETURN(ir::IrExprPtr vif_e,
+                                       LowerExpr(*inner_mem->base, sidx, fb, nullptr, pkg_ctx));
+                  return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                      .node = ir::ObjFieldReadIrExpr{.obj_expr = std::move(vif_e),
+                                                     .field_name = node.member,
+                                                     .preponed_sample = true},
+                      .loc = expr.loc,
+                  });
+                }
+              }
+            }
+            // Hierarchical signal read (`u_if.data`) or clocking block read (`cb.data`).
             if (const auto* bid = std::get_if<lang::IdentExpr>(&node.base->node);
                 bid != nullptr && sidx.has_value()) {
               if (const auto cit = scopes_[*sidx].child_scopes.find(bid->name);
@@ -2013,11 +2520,54 @@ class Lowerer {
                   });
                 }
               }
+              for (const ir::SimClockingBlock& cb : design_.clockings) {
+                if (cb.owner_scope == scopes_[*sidx].scope_id && cb.name == bid->name) {
+                  if (const auto csit = cb.signals.find(node.member); csit != cb.signals.end()) {
+                    return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                        .node =
+                            ir::ObjFieldReadIrExpr{
+                                .obj_expr = std::make_unique<ir::IrExpr>(ir::IrExpr{
+                                    .node =
+                                        ir::ScopeHandleIrExpr{.interface_scope = cb.owner_scope},
+                                    .loc = expr.loc}),
+                                .field_name = node.member,
+                                .preponed_sample = true},
+                        .loc = expr.loc,
+                    });
+                  }
+                }
+              }
             }
-            return std::unexpected(Error::Make(ErrorCode::kElaboration,
-                                               fmt::format("unknown member '.{}'", node.member),
-                                               expr.loc));
+            // OOP object field / virtual interface signal read (`this.x`, `obj.x`, `vif.data`).
+            SVL_ASSIGN_OR_RETURN(ir::IrExprPtr obj_e,
+                                 LowerExpr(*node.base, sidx, fb, nullptr, pkg_ctx));
+            return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                .node = ir::ObjFieldReadIrExpr{.obj_expr = std::move(obj_e),
+                                               .field_name = node.member,
+                                               .preponed_sample = false},
+                .loc = expr.loc,
+            });
           } else if constexpr (std::is_same_v<T, lang::IndexExpr>) {
+            // HVL collection read (`q[i]`, `q[$]`, `dyn[i]`, `map[k]`).
+            if (const auto* hid = std::get_if<lang::IdentExpr>(&node.base->node);
+                hid != nullptr && sidx.has_value()) {
+              if (const auto sit = scopes_[*sidx].signals.find(hid->name);
+                  sit != scopes_[*sidx].signals.end()) {
+                const ir::SimSignal& sig = design_.signals[sit->second.Index()];
+                if (sig.hvl_kind == ir::HvlKind::kQueue || sig.hvl_kind == ir::HvlKind::kDynArray ||
+                    sig.hvl_kind == ir::HvlKind::kAssocArray) {
+                  SVL_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
+                                       LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
+                  return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                      .node = ir::HvlIndexReadIrExpr{.handle_sig = sit->second,
+                                                     .local_slot = std::nullopt,
+                                                     .kind = sig.hvl_kind,
+                                                     .key_expr = std::move(ke)},
+                      .loc = expr.loc,
+                  });
+                }
+              }
+            }
             // Collect chained indices for multi-dim unpacked arrays `grid[r][c]`.
             std::vector<const lang::Expr*> idxs;
             const lang::Expr* base = &expr;
@@ -2204,6 +2754,10 @@ class Lowerer {
                 sf.kind = ir::SysFuncKind::kBits;
               else if (cid->name == "$stime")
                 sf.kind = ir::SysFuncKind::kStime;
+              else if (cid->name == "$sformatf")
+                sf.kind = ir::SysFuncKind::kSformatf;
+              else if (cid->name == "$cast")
+                sf.kind = ir::SysFuncKind::kCast;
               else
                 sf.kind = ir::SysFuncKind::kTime;
               for (const lang::ExprPtr& a : node.args) {
@@ -2212,6 +2766,37 @@ class Lowerer {
               }
               return std::make_unique<ir::IrExpr>(
                   ir::IrExpr{.node = std::move(sf), .loc = expr.loc});
+            }
+
+            // HVL method call expression (`sem.try_get()`, `q.size()`, `q.pop_front()`,
+            // `map.exists()`, `s.toupper()`, `obj.compute()`).
+            if (const auto* mem = std::get_if<lang::MemberExpr>(&node.callee->node);
+                mem != nullptr) {
+              const bool is_child_mod = [&]() {
+                if (const auto* bid = std::get_if<lang::IdentExpr>(&mem->base->node);
+                    bid != nullptr && sidx.has_value()) {
+                  return scopes_[*sidx].child_scopes.contains(bid->name);
+                }
+                return false;
+              }();
+              if (!is_child_mod) {
+                SVL_ASSIGN_OR_RETURN(ir::IrExprPtr recv,
+                                     LowerExpr(*mem->base, sidx, fb, nullptr, pkg_ctx));
+                ir::HvlMethodCallIrExpr mc;
+                mc.receiver = std::move(recv);
+                mc.method = mem->member;
+                for (const lang::ExprPtr& a : node.args) {
+                  SVL_ASSIGN_OR_RETURN(ir::IrExprPtr ae, LowerExpr(*a, sidx, fb, nullptr, pkg_ctx));
+                  mc.args.push_back(std::move(ae));
+                  if (auto lv = LowerLvalue(*a, sidx, fb); lv.has_value()) {
+                    mc.arg_lvals.emplace_back(std::move(*lv));
+                  } else {
+                    mc.arg_lvals.emplace_back(std::nullopt);
+                  }
+                }
+                return std::make_unique<ir::IrExpr>(
+                    ir::IrExpr{.node = std::move(mc), .loc = expr.loc});
+              }
             }
 
             SVL_ASSIGN_OR_RETURN(const uint32_t sub_id, ResolveCallee(*node.callee, sidx, pkg_ctx));
@@ -2239,6 +2824,39 @@ class Lowerer {
           }
         },
         expr.node);
+  }
+
+  Result<ir::IrExprPtr> LowerNewExpr(const lang::NewExpr& ne, const ir::IrLvalue& lhs,
+                                     const lang::Expr& lhs_ast, std::optional<size_t> sidx,
+                                     LocalFrameBuilder* fb, const std::string& pkg_ctx,
+                                     SourceLoc loc) {
+    ir::HvlNewIrExpr hn;
+    hn.kind = lhs.hvl_kind;
+    if (ne.array_size != nullptr) {
+      hn.kind = ir::HvlKind::kDynArray;
+      SVL_ASSIGN_OR_RETURN(hn.size_or_bound, LowerExpr(*ne.array_size, sidx, fb, nullptr, pkg_ctx));
+    }
+    if (const auto* sl = std::get_if<ir::SignalLval>(&lhs.target); sl != nullptr) {
+      const ir::SimSignal& s = design_.signals[sl->signal.Index()];
+      hn.kind = (ne.array_size != nullptr) ? ir::HvlKind::kDynArray : s.hvl_kind;
+      hn.class_id = s.class_id;
+    } else if (const auto* ll = std::get_if<ir::LocalLval>(&lhs.target);
+               ll != nullptr && fb != nullptr && ll->slot < fb->slots->size()) {
+      hn.kind =
+          (ne.array_size != nullptr) ? ir::HvlKind::kDynArray : (*fb->slots)[ll->slot].hvl_kind;
+      hn.class_id = (*fb->slots)[ll->slot].class_id;
+    }
+    (void)lhs_ast;
+    for (const lang::ExprPtr& a : ne.args) {
+      SVL_ASSIGN_OR_RETURN(ir::IrExprPtr ae, LowerExpr(*a, sidx, fb, nullptr, pkg_ctx));
+      hn.args.push_back(std::move(ae));
+    }
+    if ((hn.kind == ir::HvlKind::kSemaphore || hn.kind == ir::HvlKind::kMailbox) &&
+        !hn.args.empty()) {
+      hn.size_or_bound = std::move(hn.args[0]);
+      hn.args.clear();
+    }
+    return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(hn), .loc = loc});
   }
 
   Result<ir::IrExprPtr> LowerStructAssignPattern(const lang::AssignPatternExpr& pat,
@@ -2728,6 +3346,9 @@ class Lowerer {
   const lang::ElaboratedDesign& elab_;
   ir::SimDesign design_;
   std::vector<ScopeContext> scopes_;
+  std::vector<const lang::ClassDecl*> class_decls_;
+  std::vector<const lang::ClassDecl*> class_ast_by_id_;
+  ClassId current_class_ = ClassId::Invalid();
   std::unordered_map<std::string, std::unordered_map<std::string, uint32_t>> pkg_subprograms_;
   std::vector<PendingSubprogram> pending_subprograms_;
 };

@@ -56,6 +56,20 @@ struct StructFieldInfo {
   bool four_state = true;
 };
 
+/// Dynamic HVL handle category for simulation-only IEEE 1800-2023 types.
+enum class HvlKind : uint8_t {
+  kNone = 0,
+  kEvent,
+  kSemaphore,
+  kMailbox,
+  kQueue,
+  kDynArray,
+  kAssocArray,
+  kString,
+  kClassObject,
+  kVirtualInterface,
+};
+
 struct SimSignal {
   SignalId id = SignalId::Invalid();
   ScopeId scope = ScopeId::Invalid();
@@ -67,6 +81,12 @@ struct SimSignal {
   bool is_signed = false;
   bool four_state = true;
   NetKind net_kind = NetKind::kVar;
+  HvlKind hvl_kind = HvlKind::kNone;
+  ClassId class_id = ClassId::Invalid();
+  bool hvl_key_is_string = false;   ///< For `kAssocArray`: true if keyed by `string`.
+  bool hvl_elem_is_string = false;  ///< For `kQueue`/`kDynArray`: true if element type is `string`.
+  uint32_t hvl_elem_width = 32;
+  bool hvl_elem_signed = true;
   bool is_port = false;
   bool is_inout = false;
   Logic4 init_val = Logic4::AllX(1);
@@ -269,6 +289,8 @@ enum class SysFuncKind : uint8_t {
   kUnsigned,
   kClog2,
   kBits,
+  kSformatf,
+  kCast,
 };
 
 struct SysFuncIrExpr {
@@ -283,10 +305,47 @@ struct FuncCallIrExpr {
   std::vector<std::optional<struct IrLvalue>> arg_lvals;
 };
 
+struct HvlNewIrExpr {
+  HvlKind kind = HvlKind::kNone;
+  ClassId class_id = ClassId::Invalid();
+  IrExprPtr size_or_bound;
+  std::vector<IrExprPtr> args;
+};
+
+struct HvlMethodCallIrExpr {
+  IrExprPtr receiver;
+  std::string method;
+  std::vector<IrExprPtr> args;
+  std::vector<std::optional<struct IrLvalue>> arg_lvals;
+};
+
+struct HvlIndexReadIrExpr {
+  SignalId handle_sig = SignalId::Invalid();
+  std::optional<uint32_t> local_slot;
+  HvlKind kind = HvlKind::kQueue;
+  IrExprPtr key_expr;
+};
+
+struct ObjFieldReadIrExpr {
+  IrExprPtr obj_expr;
+  std::string field_name;
+  bool preponed_sample = false;  ///< True when reading via a `clocking` block (`#1step`).
+};
+
+struct ThisIrExpr {};
+struct NullIrExpr {};
+struct DollarIrExpr {};
+
+struct ScopeHandleIrExpr {
+  ScopeId interface_scope = ScopeId::Invalid();
+};
+
 using IrExprVariant =
     std::variant<ConstExpr, StringConstExpr, SignalReadExpr, ArrayReadExpr, LocalReadExpr,
                  UnaryIrExpr, BinaryIrExpr, TernaryIrExpr, ConcatIrExpr, ReplicateIrExpr,
-                 SliceIrExpr, CastIrExpr, SysFuncIrExpr, FuncCallIrExpr>;
+                 SliceIrExpr, CastIrExpr, SysFuncIrExpr, FuncCallIrExpr, HvlNewIrExpr,
+                 HvlMethodCallIrExpr, HvlIndexReadIrExpr, ObjFieldReadIrExpr, ThisIrExpr,
+                 NullIrExpr, DollarIrExpr, ScopeHandleIrExpr>;
 
 struct IrExpr {
   IrExprVariant node;
@@ -329,11 +388,25 @@ struct ConcatLval {
   std::vector<struct IrLvalue> parts;  ///< MSB-first elements.
 };
 
+struct HvlIndexLval {
+  SignalId handle_sig = SignalId::Invalid();
+  std::optional<uint32_t> local_slot;
+  HvlKind kind = HvlKind::kQueue;
+  IrExprPtr key_expr;
+};
+
+struct ObjFieldLval {
+  IrExprPtr obj_expr;
+  std::string field_name;
+  uint64_t clocking_skew = 0;  ///< Non-zero when driving through a `clocking` block.
+};
+
 struct IrLvalue {
-  std::variant<SignalLval, ArrayLval, LocalLval, ConcatLval> target;
+  std::variant<SignalLval, ArrayLval, LocalLval, ConcatLval, HvlIndexLval, ObjFieldLval> target;
   uint32_t width = 1;
   bool is_signed = false;
   bool four_state = true;
+  HvlKind hvl_kind = HvlKind::kNone;
 };
 
 enum class IrEdge : uint8_t {
@@ -473,11 +546,53 @@ struct AssertIrStmt {
   IrStmtPtr fail_stmt;
 };
 
+enum class IrForkJoinKind : uint8_t {
+  kJoin,
+  kJoinAny,
+  kJoinNone,
+};
+
+struct ForkIrStmt {
+  IrForkJoinKind join_kind = IrForkJoinKind::kJoin;
+  std::vector<IrStmtPtr> branches;
+};
+
+struct WaitForkIrStmt {};
+struct DisableForkIrStmt {};
+
+struct TriggerEventIrStmt {
+  bool non_blocking = false;
+  SignalId event_sig = SignalId::Invalid();
+  std::optional<uint32_t> local_slot;
+};
+
+struct WaitEventHandleIrStmt {
+  SignalId event_sig = SignalId::Invalid();
+  std::optional<uint32_t> local_slot;
+  IrStmtPtr body;
+};
+
+struct HvlMethodCallIrStmt {
+  IrExprPtr receiver;
+  std::string method;
+  std::vector<IrExprPtr> args;
+  std::vector<std::optional<IrLvalue>> arg_lvals;
+};
+
+struct CycleDelayIrStmt {
+  IrExprPtr cycles;
+  SignalId clock_sig = SignalId::Invalid();
+  IrEdge clock_edge = IrEdge::kPosedge;
+  IrStmtPtr body;
+};
+
 using IrStmtVariant =
     std::variant<NopStmt, BlockIrStmt, AssignIrStmt, ForceReleaseIrStmt, IfIrStmt, CaseIrStmt,
                  ForIrStmt, WhileIrStmt, RepeatIrStmt, ForeverIrStmt, DelayIrStmt, EventWaitIrStmt,
                  WaitCondIrStmt, TaskCallIrStmt, ReturnIrStmt, BreakIrStmt, ContinueIrStmt,
-                 DisplayIrStmt, ReadMemIrStmt, FinishIrStmt, AssertIrStmt>;
+                 DisplayIrStmt, ReadMemIrStmt, FinishIrStmt, AssertIrStmt, ForkIrStmt,
+                 WaitForkIrStmt, DisableForkIrStmt, TriggerEventIrStmt, WaitEventHandleIrStmt,
+                 HvlMethodCallIrStmt, CycleDelayIrStmt>;
 
 struct IrStmt {
   IrStmtVariant node;
@@ -509,7 +624,39 @@ struct LocalSlotMeta {
   uint32_t width = 32;
   bool is_signed = true;
   bool four_state = false;
+  HvlKind hvl_kind = HvlKind::kNone;
+  ClassId class_id = ClassId::Invalid();
   Logic4 init_val = Logic4::Zero(32, true);
+};
+
+struct ClassFieldMeta {
+  std::string name;
+  uint32_t field_index = 0;
+  uint32_t width = 32;
+  bool is_signed = true;
+  bool four_state = false;
+  HvlKind hvl_kind = HvlKind::kNone;
+  ClassId class_id = ClassId::Invalid();
+  Logic4 init_val = Logic4::Zero(32, true);
+};
+
+struct SimClassDef {
+  ClassId id = ClassId::Invalid();
+  std::string name;
+  ClassId base_class = ClassId::Invalid();
+  std::vector<ClassFieldMeta> fields;
+  std::unordered_map<std::string, uint32_t> field_index;
+  std::unordered_map<std::string, uint32_t> vtable;  ///< Method name -> `SubprogramId`.
+  std::optional<uint32_t> constructor_id;
+};
+
+struct SimClockingBlock {
+  std::string name;
+  ScopeId owner_scope = ScopeId::Invalid();
+  SignalId clock_sig = SignalId::Invalid();
+  IrEdge clock_edge = IrEdge::kPosedge;
+  uint64_t output_skew = 0;
+  std::unordered_map<std::string, SignalId> signals;
 };
 
 struct SimSubprogram {
@@ -595,12 +742,15 @@ struct SimDesign {
   std::vector<SimSignal> signals;
   std::vector<SimArray> arrays;
   std::vector<SimNet> nets;
+  std::vector<SimClassDef> classes;
+  std::vector<SimClockingBlock> clockings;
   std::vector<SimSubprogram> subprograms;
   std::vector<SimProcess> processes;
 
   std::unordered_map<std::string, SignalId> signal_by_path;
   std::unordered_map<std::string, ArrayId> array_by_path;
   std::unordered_map<std::string, ScopeId> scope_by_path;
+  std::unordered_map<std::string, ClassId> class_by_name;
 
   [[nodiscard]] std::optional<SignalId> FindSignal(std::string_view path) const {
     const auto it = signal_by_path.find(std::string(path));
