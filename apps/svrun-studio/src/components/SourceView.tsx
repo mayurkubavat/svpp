@@ -1,0 +1,261 @@
+// CodeMirror 6 SystemVerilog Source Viewer with:
+// - SystemVerilog syntax highlighting (keywords, literals, system tasks, comments)
+// - Active driver/X-origin focus line tint + gutter arrow marker (`▶`)
+// - Causal cone signal line highlight
+// - Live inline signal values `@ C1` synced to TraceView cursor
+
+import { useEffect, useMemo, useRef } from "react";
+import { Compartment, EditorState, RangeSetBuilder } from "@codemirror/state";
+import {
+  Decoration,
+  type DecorationSet,
+  EditorView,
+  gutter,
+  GutterMarker,
+  lineNumbers,
+  ViewPlugin,
+  type ViewUpdate,
+  WidgetType,
+} from "@codemirror/view";
+import type { SignalSummary } from "../types";
+
+const SV_KEYWORDS = new Set([
+  "module", "endmodule", "input", "output", "inout", "logic", "wire", "reg", "tri", "bit",
+  "parameter", "localparam", "always_ff", "always_comb", "always_latch", "always", "initial",
+  "assign", "begin", "end", "if", "else", "case", "casex", "casez", "endcase", "default",
+  "posedge", "negedge", "or", "and", "for", "while", "function", "endfunction", "task", "endtask",
+  "assert", "assume", "cover", "property", "sequence", "disable", "iff", "signed", "unsigned",
+]);
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+class ActiveDriverGutterMarker extends GutterMarker {
+  toDOM(): HTMLElement {
+    const span = document.createElement("span");
+    span.className = "cm-driver-arrow";
+    span.title = "Active driver / X-origin source line";
+    span.textContent = "▶";
+    return span;
+  }
+}
+
+const activeMarker = new ActiveDriverGutterMarker();
+
+class InlineValueWidget extends WidgetType {
+  constructor(readonly summary: string, readonly hasX: boolean) {
+    super();
+  }
+  eq(other: InlineValueWidget): boolean {
+    return this.summary === other.summary && this.hasX === other.hasX;
+  }
+  toDOM(): HTMLElement {
+    const span = document.createElement("span");
+    span.className = `cm-trace-inline mono ${this.hasX ? "cm-trace-inline-x" : ""}`;
+    span.textContent = `  /* ${this.summary} */`;
+    return span;
+  }
+}
+
+function buildSvSyntaxPlugin() {
+  return ViewPlugin.fromClass(
+    class {
+      decorations: DecorationSet;
+      constructor(view: EditorView) {
+        this.decorations = this.compute(view);
+      }
+      update(u: ViewUpdate) {
+        if (u.docChanged || u.viewportChanged) this.decorations = this.compute(u.view);
+      }
+      compute(view: EditorView): DecorationSet {
+        const builder = new RangeSetBuilder<Decoration>();
+        const doc = view.state.doc;
+        const from = view.viewport.from;
+        const to = Math.min(doc.length, view.viewport.to || doc.length);
+        const slice = doc.sliceString(from, to);
+        const tokenRe = /\/\/[^\n]*|\b\d+'[bhdBHD][0-9a-fA-FxXzZ_]+\b|\$[a-zA-Z_]\w*|\b[a-zA-Z_]\w*\b/g;
+        let m: RegExpExecArray | null;
+        while ((m = tokenRe.exec(slice)) !== null) {
+          const tok = m[0];
+          const start = from + m.index;
+          const end = start + tok.length;
+          if (tok.startsWith("//")) {
+            builder.add(start, end, Decoration.mark({ class: "cm-sv-comment" }));
+          } else if (tok.startsWith("$")) {
+            builder.add(start, end, Decoration.mark({ class: "cm-sv-sys" }));
+          } else if (/^\d+'/.test(tok)) {
+            builder.add(start, end, Decoration.mark({ class: "cm-sv-lit" }));
+          } else if (SV_KEYWORDS.has(tok)) {
+            builder.add(start, end, Decoration.mark({ class: "cm-sv-kw" }));
+          }
+        }
+        return builder.finish();
+      }
+    },
+    { decorations: (v) => v.decorations },
+  );
+}
+
+export function SourceView({
+  file,
+  text,
+  focusLine,
+  sourceFiles,
+  causalSignals,
+  liveSignals,
+  c1,
+  onSelectFile,
+}: {
+  file: string | null;
+  text: string;
+  focusLine: number;
+  sourceFiles: string[];
+  causalSignals: string[];
+  liveSignals: SignalSummary[];
+  c1: number | null;
+  onSelectFile: (path: string) => void;
+}) {
+  const hostRef = useRef<HTMLDivElement>(null);
+  const viewRef = useRef<EditorView | null>(null);
+  const overlayComp = useRef(new Compartment());
+
+  const liveByLeaf = useMemo(() => {
+    const m = new Map<string, SignalSummary>();
+    for (const s of liveSignals) {
+      if (s.name !== "clk") m.set(s.name, s);
+    }
+    return m;
+  }, [liveSignals]);
+
+  const causalLeafRe = useMemo(() => {
+    const leaves = Array.from(
+      new Set(causalSignals.map((s) => s.split(".").pop()?.trim() ?? "").filter(Boolean)),
+    );
+    if (!leaves.length) return null;
+    return new RegExp(`\\b(${leaves.map(escapeRegExp).join("|")})\\b`);
+  }, [causalSignals]);
+
+  const overlayExtension = useMemo(() => {
+    const leafKeys = Array.from(liveByLeaf.keys());
+    const liveRe = leafKeys.length ? new RegExp(`\\b(${leafKeys.map(escapeRegExp).join("|")})\\b`, "g") : null;
+
+    const decos = EditorView.decorations.compute(["doc"], (state) => {
+      const builder = new RangeSetBuilder<Decoration>();
+      const doc = state.doc;
+      for (let lno = 1; lno <= doc.lines; lno++) {
+        const line = doc.line(lno);
+        const codePart = line.text.split("//")[0] ?? line.text;
+        const isFocus = focusLine > 0 && lno === focusLine;
+        const isCausal = !!causalLeafRe && causalLeafRe.test(codePart);
+
+        if (isFocus) {
+          builder.add(line.from, line.from, Decoration.line({ class: "focus" }));
+        } else if (isCausal) {
+          builder.add(line.from, line.from, Decoration.line({ class: "causal-line" }));
+        }
+
+        if (liveRe && (isFocus || isCausal)) {
+          liveRe.lastIndex = 0;
+          const matched: string[] = [];
+          let anyX = false;
+          let m: RegExpExecArray | null;
+          while ((m = liveRe.exec(codePart)) !== null) {
+            const name = m[1];
+            const info = liveByLeaf.get(name);
+            if (info && !matched.some((e) => e.startsWith(`${name}=`))) {
+              matched.push(`${name}=${info.value_at_c1}`);
+              if (info.has_x) anyX = true;
+            }
+          }
+          if (matched.length > 0) {
+            const summary = `${matched.slice(0, 3).join(", ")} @ t=${c1 ?? 0}`;
+            builder.add(
+              line.to,
+              line.to,
+              Decoration.widget({ widget: new InlineValueWidget(summary, anyX), side: 1 }),
+            );
+          }
+        }
+      }
+      return builder.finish();
+    });
+
+    const driverGutter = gutter({
+      class: "cm-driver-gutter",
+      lineMarker: (view, line) => {
+        const lno = view.state.doc.lineAt(line.from).number;
+        return focusLine > 0 && lno === focusLine ? activeMarker : null;
+      },
+    });
+
+    return [decos, driverGutter];
+  }, [focusLine, causalLeafRe, liveByLeaf, c1]);
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+    const state = EditorState.create({
+      doc: text || "// No SystemVerilog source attached to this waveform.\n",
+      extensions: [
+        EditorState.readOnly.of(true),
+        EditorView.editable.of(false),
+        lineNumbers(),
+        buildSvSyntaxPlugin(),
+        overlayComp.current.of(overlayExtension),
+      ],
+    });
+    const view = new EditorView({ state, parent: host });
+    viewRef.current = view;
+    return () => {
+      view.destroy();
+      viewRef.current = null;
+    };
+  }, [text]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({ effects: overlayComp.current.reconfigure(overlayExtension) });
+    if (focusLine > 0 && focusLine <= view.state.doc.lines) {
+      const line = view.state.doc.line(focusLine);
+      try {
+        view.dispatch({ effects: EditorView.scrollIntoView(line.from, { y: "center" }) });
+      } catch {
+        // jsdom has no layout metrics
+      }
+    }
+  }, [overlayExtension, focusLine]);
+
+  return (
+    <div className="source-wrap" data-testid="source-view">
+      <div className="source-bar">
+        {sourceFiles.length > 1 ? (
+          <div className="source-file-switcher">
+            {sourceFiles.map((f) => (
+              <button
+                key={f}
+                type="button"
+                className={`source-file-pill mono ${f === file ? "on" : ""}`}
+                onClick={() => onSelectFile(f)}
+              >
+                {f.split("/").pop() ?? f}
+              </button>
+            ))}
+          </div>
+        ) : (
+          <span className="source-file-label mono small strong ellipsis" title={file ?? ""}>
+            {file ?? "No source file"}
+          </span>
+        )}
+        <span className="spacer" />
+        {focusLine > 0 && (
+          <span className="source-live-badge mono">
+            line {focusLine} · C1={c1 ?? "—"}
+          </span>
+        )}
+      </div>
+      <div ref={hostRef} className="cm-source-host" />
+    </div>
+  );
+}

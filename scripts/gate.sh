@@ -19,6 +19,10 @@ cargo clippy -p svrun-wavedb --all-targets --all-features -- -D warnings
 cargo clippy -p svrun-ai --all-targets -- -D warnings
 cargo clippy -p svrun-ai --all-targets --features fst -- -D warnings
 cargo clippy -p svrun-ai --all-targets --all-features -- -D warnings
+if [[ ! -f apps/svrun-studio/dist/index.html ]]; then
+    echo "==> Building svrun-studio frontend dist/ for Tauri assets"
+    (cd apps/svrun-studio && ([ -d node_modules ] || npm ci) && npm run build)
+fi
 cargo clippy -p svrun-studio --all-targets -- -D warnings
 cargo clippy -p svrun-studio --all-targets --all-features -- -D warnings
 cargo clippy -p svrun-sc --all-targets -- -D warnings

@@ -3,10 +3,12 @@
 //! Runs on a pure-`std` [`std::net::TcpListener`] bound strictly to `127.0.0.1` so AI agents
 //! (`svrun mcp`, `svrun-ai`, or external scripts) can inspect live `svrun.ui_state/1` snapshots,
 //! drive [`svrun::UiCommand`] actions, trigger deterministic `svrun.evidence/1` queries, and
-//! observe human decision-card resolutions in real time while the native Metal GUI stays at 120 FPS.
+//! observe human decision-card resolutions in real time while the Tauri 2 React workbench
+//! receives instant `svrun://ui-state` event pushes.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -16,6 +18,7 @@ use serde_json::{json, Value};
 use svrun::{AnnotationSeverity, DecisionOption, UiBridge, UiCommand};
 
 use crate::controller::SharedController;
+use crate::waveform::build_workspace_summary;
 
 /// Default loopback TCP port for the live `svrun-studio --driver` control endpoint.
 pub const DEFAULT_DRIVER_PORT: u16 = 7474;
@@ -47,7 +50,7 @@ impl DriverServer {
             guard.push_console(
                 "driver",
                 format!("Live AI UI driver listening on http://{addr}"),
-                "Endpoints: GET /health, GET /ui/state, POST /ui/command, POST /evidence/cone, POST /evidence/x-origin".to_string(),
+                "Endpoints: GET /health, GET /workspace, GET /ui/state, POST /ui/command, POST /evidence/{inspect,cone,x-origin,window,diff}".to_string(),
             );
         }
 
@@ -176,6 +179,18 @@ fn dispatch(
             })
             .to_string(),
         ),
+        ("GET", "/workspace") => {
+            let Ok(guard) = controller.lock() else {
+                return (
+                    500,
+                    "Internal Server Error",
+                    json!({"error": "studio state lock poisoned"}).to_string(),
+                );
+            };
+            let summary = build_workspace_summary(&guard);
+            let serialized = serde_json::to_string(&summary).unwrap_or_else(|_| "{}".to_string());
+            (200, "OK", serialized)
+        }
         ("GET", "/ui/state") => {
             let Ok(guard) = controller.lock() else {
                 return (
@@ -277,6 +292,50 @@ fn dispatch(
             };
             let pkt = guard.run_find_x_origin(signal, time, sync);
             (200, "OK", pkt.to_json())
+        }
+        ("POST", "/evidence/window") => {
+            let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+            let signals = extract_string_array(&v, "signals").unwrap_or_default();
+            let t_start = v.get("t_start").and_then(Value::as_u64).unwrap_or(0);
+            let t_end = v.get("t_end").and_then(Value::as_u64).unwrap_or(100);
+            let sync = v.get("sync_ui").and_then(Value::as_bool).unwrap_or(true);
+            let Ok(mut guard) = controller.lock() else {
+                return (
+                    500,
+                    "Internal Server Error",
+                    json!({"error": "studio state lock poisoned"}).to_string(),
+                );
+            };
+            let pkt = guard.run_wave_window(&signals, t_start, t_end, sync);
+            (200, "OK", pkt.to_json())
+        }
+        ("POST", "/evidence/diff") => {
+            let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+            let Some(ref_path) = v.get("ref_path").and_then(Value::as_str) else {
+                return (
+                    400,
+                    "Bad Request",
+                    json!({"error": "missing required field 'ref_path'"}).to_string(),
+                );
+            };
+            let dut_path = v.get("dut_path").and_then(Value::as_str).map(Path::new);
+            let max_time = v.get("max_time").and_then(Value::as_u64).unwrap_or(200);
+            let clock = v
+                .get("clock_signal")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let sync = v.get("sync_ui").and_then(Value::as_bool).unwrap_or(true);
+            let Ok(mut guard) = controller.lock() else {
+                return (
+                    500,
+                    "Internal Server Error",
+                    json!({"error": "studio state lock poisoned"}).to_string(),
+                );
+            };
+            match guard.run_diff_traces(Path::new(ref_path), dut_path, max_time, clock, sync) {
+                Ok(pkt) => (200, "OK", pkt.to_json()),
+                Err(err) => (400, "Bad Request", json!({"error": err}).to_string()),
+            }
         }
         _ => (
             404,
