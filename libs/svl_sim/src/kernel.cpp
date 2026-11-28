@@ -1669,7 +1669,12 @@ struct Kernel::Impl {
     }
 
     // Wake static fanout (continuous assigns, gates, always_comb).
+    // IEEE 1800-2023 §9.2.2.2: an `always_comb` process does not self-trigger on its own
+    // intermediate blocking writes within the same activation.
     for (ProcessId pid : static_fanout[sig.Index()]) {
+      if (pid == driver) {
+        continue;
+      }
       EnqueueActive(pid);
     }
 
@@ -3332,7 +3337,7 @@ Result<RunResult> Kernel::Run() {
         }
       }
     }
-    if (hook_ != nullptr) {
+    if (!impl_->stop_requested && hook_ != nullptr) {
       hook_->OnPostponed(now_, state_);
     }
 

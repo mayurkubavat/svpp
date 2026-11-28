@@ -36,11 +36,13 @@ Logic4 ScLvToLogic4(const ScLvWords& lv, bool is_signed) {
 }
 
 CosimCoordinator::CosimCoordinator(const ir::SimDesign& design, ScModelAdapter& sc_model,
-                                   std::vector<PortBinding> bindings, XGuardMode xguard_mode)
+                                   std::vector<PortBinding> bindings, XGuardMode xguard_mode,
+                                   uint64_t compare_start_time)
     : design_(design),
       sc_model_(sc_model),
       bindings_(std::move(bindings)),
-      xguard_mode_(xguard_mode) {}
+      xguard_mode_(xguard_mode),
+      compare_start_time_(compare_start_time) {}
 
 Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
   CosimReport report;
@@ -80,7 +82,11 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
       if (fatal_.has_value()) {
         return;
       }
-      // 1. Push SV -> SC inputs with X-Guard enforcement.
+      // 1. Advance SystemC time to `time` BEFORE driving inputs at `time` so timed SC_THREADs
+      //    (e.g. TLM-2.0 quantum keeper `qk.sync()`) wake at their exact timestamp.
+      sc_.AdvanceTo(time);
+
+      // 2. Push SV -> SC inputs with X-Guard enforcement at `time`.
       for (const ResolvedBinding& rb : binds_) {
         if (!rb.cfg.sv_to_sc) {
           continue;
@@ -110,10 +116,10 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
         rep_.sc_wavedb.RecordTransition(rb.sc_wave_sig, time, 0, to_sc);
       }
 
-      // 2. Step SystemC model to match SV Postponed timestamp `time`.
-      sc_.AdvanceTo(time);
+      // 3. Settle zero-time SystemC delta cycles at `time` (combinational & clocked SC_METHODs).
+      sc_.SettleDeltas(time);
 
-      // 3. Read SC outputs & record both SV and SC settled values for `DiffTraces`.
+      // 4. Read SC outputs & record both SV and SC settled values for `DiffTraces`.
       for (const ResolvedBinding& rb : binds_) {
         if (rb.cfg.sv_to_sc) {
           continue;
@@ -153,7 +159,8 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
 
   report.end_time = sim_res.end_time;
 
-  // Compare only the bound output ports between SV DUT and SystemC reference!
+  // Compare only the bound output ports between SV DUT and SystemC reference (at t >=
+  // compare_start_time_).
   wavedb::WaveDb sv_outs;
   wavedb::WaveDb sc_outs;
   for (const ResolvedBinding& rb : resolved) {
@@ -163,10 +170,14 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
     const SignalId sid_l = sv_outs.AddSignal(rb.cfg.sv_path, rb.cfg.width, false);
     const SignalId sid_r = sc_outs.AddSignal(rb.cfg.sv_path, rb.cfg.width, false);
     for (const auto& w : report.sv_wavedb.Signals()[rb.sv_sig.Index()].transitions) {
-      sv_outs.RecordTransition(sid_l, w.time, w.delta, w.value);
+      if (w.time >= compare_start_time_) {
+        sv_outs.RecordTransition(sid_l, w.time, w.delta, w.value);
+      }
     }
     for (const auto& w : report.sc_wavedb.Signals()[rb.sc_wave_sig.Index()].transitions) {
-      sc_outs.RecordTransition(sid_r, w.time, w.delta, w.value);
+      if (w.time >= compare_start_time_) {
+        sc_outs.RecordTransition(sid_r, w.time, w.delta, w.value);
+      }
     }
   }
 

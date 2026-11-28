@@ -95,8 +95,16 @@ if(NOT SVL_ENABLE_ASAN_UBSAN AND NOT SVL_ENABLE_TSAN)
       add_executable(svl_sc_accellera_test cosim/svl_sc_accellera_test.cpp)
       target_include_directories(svl_sc_accellera_test SYSTEM PRIVATE
         "${_sc_root}/include"
+        "${CMAKE_SOURCE_DIR}/tests/fixtures/systemc/axi_lite_regbank/sc"
+        "${CMAKE_SOURCE_DIR}/tests/fixtures/systemc/cdc_async_rst_multiclk/sc"
         "${CMAKE_SOURCE_DIR}/tests/fixtures/systemc/comb_alu/sc"
         "${CMAKE_SOURCE_DIR}/tests/fixtures/systemc/dma_quantum_tlm/sc"
+        "${CMAKE_SOURCE_DIR}/tests/fixtures/systemc/pipelined_alu/sc"
+        "${CMAKE_SOURCE_DIR}/tests/fixtures/systemc/rr_arbiter/sc"
+        "${CMAKE_SOURCE_DIR}/tests/fixtures/systemc/sig_types_probe/sc"
+        "${CMAKE_SOURCE_DIR}/tests/fixtures/systemc/sync_fifo/sc"
+        "${CMAKE_SOURCE_DIR}/tests/fixtures/systemc/wide_crypto_delta/sc"
+        "${CMAKE_SOURCE_DIR}/tests/fixtures/systemc/x_leak_guard/sc"
       )
       target_link_libraries(svl_sc_accellera_test PRIVATE svl::frontend svl::sc "${_sc_lib}")
       target_compile_definitions(svl_sc_accellera_test PRIVATE

@@ -126,6 +126,10 @@ class ScModelAdapter {
   /// Advances the SystemC kernel to `target_time` (e.g. `sc_core::sc_start(delta)`).
   virtual void AdvanceTo(uint64_t target_time) = 0;
 
+  /// Settles zero-time SystemC delta cycles after writing SV->SC ports at the current timestamp.
+  /// Defaults to `AdvanceTo(target_time)` for adapters that settle deltas inside `AdvanceTo`.
+  virtual void SettleDeltas(uint64_t target_time) { AdvanceTo(target_time); }
+
   /// Reads a bound SC output port value at the current synchronized time.
   [[nodiscard]] virtual std::optional<Logic4> ReadPort(std::string_view sc_port) const = 0;
 };
@@ -144,7 +148,8 @@ class CosimCoordinator {
  public:
   CosimCoordinator(const ir::SimDesign& design, ScModelAdapter& sc_model,
                    std::vector<PortBinding> bindings,
-                   XGuardMode xguard_mode = XGuardMode::kWarnAndCoerceZero);
+                   XGuardMode xguard_mode = XGuardMode::kWarnAndCoerceZero,
+                   uint64_t compare_start_time = 0);
 
   [[nodiscard]] Result<CosimReport> Run(sim::RunOptions options = {});
 
@@ -153,6 +158,7 @@ class CosimCoordinator {
   ScModelAdapter& sc_model_;
   std::vector<PortBinding> bindings_;
   XGuardMode xguard_mode_;
+  uint64_t compare_start_time_ = 0;
 };
 
 }  // namespace svl::sc
