@@ -4,6 +4,9 @@
 
 set(SVPP_STUDIO_HOST_SOURCES
   studio_controller.cpp
+  studio_controller_json.cpp
+  studio_controller_rpc.cpp
+  studio_controller_ai.cpp
   driver_server.cpp
 )
 

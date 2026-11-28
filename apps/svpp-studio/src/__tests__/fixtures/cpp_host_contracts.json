@@ -1,0 +1,1557 @@
+{
+  "ui_state": {
+    "schema": "svpp.ui_state/1",
+    "revision": 2,
+    "active_panel": "waveform",
+    "session_id": "studio-1",
+    "viewport": {
+      "t_start": 0,
+      "t_end": 62,
+      "cursor_primary": 62,
+      "cursor_secondary": null
+    },
+    "watched_signals": [
+      "x_origin_pipe.clk",
+      "x_origin_pipe.rst_n",
+      "x_origin_pipe.data_in",
+      "x_origin_pipe.stage1_q",
+      "x_origin_pipe.stage2_q",
+      "x_origin_pipe.data_out"
+    ],
+    "highlighted_cone": [],
+    "selected_scope": null,
+    "annotations": [],
+    "decisions": []
+  },
+  "workspace_summary": {
+    "title": "Demo: X-Origin Pipeline",
+    "demo_key": "x-origin",
+    "source_path": "demo/x_origin_pipe.sv",
+    "end_time": 62,
+    "signal_count": 6,
+    "assertions_passed": 0,
+    "assertions_failed": 0,
+    "assertions_covered": 0,
+    "driver_port": 7474,
+    "mcp_bridge": {
+      "enabled": true,
+      "dir": "/tmp/svpp-live-bridge",
+      "commands_processed": 0,
+      "last_command": null
+    },
+    "sim_control": {
+      "available": true,
+      "time": 62,
+      "delta_count": 21,
+      "stop_reason": "finished",
+      "finished": true,
+      "max_time": 100,
+      "backend": "cpp23-scalar",
+      "under_ai": false,
+      "forced_count": 0
+    },
+    "mcp_decision_ids": [],
+    "ollama_url": "http://127.0.0.1:11434",
+    "ai_busy": false,
+    "ollama_status": {
+      "checked": false,
+      "reachable": false,
+      "url": "http://127.0.0.1:11434",
+      "host": "127.0.0.1",
+      "port": 11434,
+      "models": [],
+      "fast_model": null,
+      "coder_model": null,
+      "active_model": null,
+      "error": null,
+      "checked_at_ms": 0
+    },
+    "ai_job": null,
+    "sim_stdout": "",
+    "focused_source": null,
+    "source_files": [
+      "demo/x_origin_pipe.sv"
+    ],
+    "scopes": [
+      {
+        "scope": "x_origin_pipe",
+        "signals": [
+          {
+            "path": "x_origin_pipe.clk",
+            "name": "clk",
+            "scope": "x_origin_pipe",
+            "width": 1,
+            "signed": false,
+            "value_at_c1": "1'b0",
+            "has_x": false,
+            "has_z": false,
+            "watched": true,
+            "in_cone": false
+          },
+          {
+            "path": "x_origin_pipe.rst_n",
+            "name": "rst_n",
+            "scope": "x_origin_pipe",
+            "width": 1,
+            "signed": false,
+            "value_at_c1": "1'b1",
+            "has_x": false,
+            "has_z": false,
+            "watched": true,
+            "in_cone": false
+          },
+          {
+            "path": "x_origin_pipe.data_in",
+            "name": "data_in",
+            "scope": "x_origin_pipe",
+            "width": 8,
+            "signed": false,
+            "value_at_c1": "8'h01",
+            "has_x": false,
+            "has_z": false,
+            "watched": true,
+            "in_cone": false
+          },
+          {
+            "path": "x_origin_pipe.stage1_q",
+            "name": "stage1_q",
+            "scope": "x_origin_pipe",
+            "width": 8,
+            "signed": false,
+            "value_at_c1": "8'bxxxxxxxx",
+            "has_x": true,
+            "has_z": false,
+            "watched": true,
+            "in_cone": false
+          },
+          {
+            "path": "x_origin_pipe.stage2_q",
+            "name": "stage2_q",
+            "scope": "x_origin_pipe",
+            "width": 8,
+            "signed": false,
+            "value_at_c1": "8'bxxxxxxxx",
+            "has_x": true,
+            "has_z": false,
+            "watched": true,
+            "in_cone": false
+          },
+          {
+            "path": "x_origin_pipe.data_out",
+            "name": "data_out",
+            "scope": "x_origin_pipe",
+            "width": 8,
+            "signed": false,
+            "value_at_c1": "8'bxxxxxxxx",
+            "has_x": true,
+            "has_z": false,
+            "watched": true,
+            "in_cone": false
+          }
+        ]
+      }
+    ],
+    "console": [
+      {
+        "source": "sim",
+        "headline": "Compiled & simulated Demo: X-Origin Pipeline",
+        "detail": "end_time=62 deltas=21 wall_us=120"
+      }
+    ],
+    "ui_state": {
+      "schema": "svpp.ui_state/1",
+      "revision": 2,
+      "active_panel": "waveform",
+      "session_id": "studio-1",
+      "viewport": {
+        "t_start": 0,
+        "t_end": 62,
+        "cursor_primary": 62,
+        "cursor_secondary": null
+      },
+      "watched_signals": [
+        "x_origin_pipe.clk",
+        "x_origin_pipe.rst_n",
+        "x_origin_pipe.data_in",
+        "x_origin_pipe.stage1_q",
+        "x_origin_pipe.stage2_q",
+        "x_origin_pipe.data_out"
+      ],
+      "highlighted_cone": [],
+      "selected_scope": null,
+      "annotations": [],
+      "decisions": []
+    },
+    "last_evidence": null
+  },
+  "waveform_window": {
+    "t_start": 0,
+    "t_end": 62,
+    "end_time": 62,
+    "cursor_primary": 62,
+    "cursor_secondary": null,
+    "rows": [
+      {
+        "path": "x_origin_pipe.clk",
+        "scope": "x_origin_pipe",
+        "name": "clk",
+        "width": 1,
+        "signed": false,
+        "in_cone": false,
+        "value_at_c1": "1'b0",
+        "hex_at_c1": "1'b0",
+        "bin_at_c1": "0",
+        "dec_at_c1": null,
+        "signed_dec_at_c1": null,
+        "has_x_at_c1": false,
+        "has_z_at_c1": false,
+        "transitions": 14,
+        "segments": [
+          {
+            "t_start": 0,
+            "t_end": 0,
+            "value": "1'bx",
+            "hex": "1'bx",
+            "bin": "x",
+            "dec": null,
+            "signed_dec": null,
+            "bit4": "X",
+            "has_x": true,
+            "has_z": false,
+            "forced": false
+          },
+          {
+            "t_start": 0,
+            "t_end": 5,
+            "value": "1'b0",
+            "hex": "1'b0",
+            "bin": "0",
+            "dec": null,
+            "signed_dec": null,
+            "bit4": "0",
+            "has_x": false,
+            "has_z": false,
+            "forced": false
+          },
+          {
+            "t_start": 5,
+            "t_end": 10,
+            "value": "1'b1",
+            "hex": "1'b1",
+            "bin": "1",
+            "dec": null,
+            "signed_dec": null,
+            "bit4": "1",
+            "has_x": false,
+            "has_z": false,
+            "forced": false
+          },
+          {
+            "t_start": 10,
+            "t_end": 15,
+            "value": "1'b0",
+            "hex": "1'b0",
+            "bin": "0",
+            "dec": null,
+            "signed_dec": null,
+            "bit4": "0",
+            "has_x": false,
+            "has_z": false,
+            "forced": false
+          },
+          {
+            "t_start": 15,
+            "t_end": 20,
+            "value": "1'b1",
+            "hex": "1'b1",
+            "bin": "1",
+            "dec": null,
+            "signed_dec": null,
+            "bit4": "1",
+            "has_x": false,
+            "has_z": false,
+            "forced": false
+          },
+          {
+            "t_start": 20,
+            "t_end": 25,
+            "value": "1'b0",
+            "hex": "1'b0",
+            "bin": "0",
+            "dec": null,
+            "signed_dec": null,
+            "bit4": "0",
+            "has_x": false,
+            "has_z": false,
+            "forced": false
+          },
+          {
+            "t_start": 25,
+            "t_end": 30,
+            "value": "1'b1",
+            "hex": "1'b1",
+            "bin": "1",
+            "dec": null,
+            "signed_dec": null,
+            "bit4": "1",
+            "has_x": false,
+            "has_z": false,
+            "forced": false
+          },
+          {
+            "t_start": 30,
+            "t_end": 35,
+            "value": "1'b0",
+            "hex": "1'b0",
+            "bin": "0",
+            "dec": null,
+            "signed_dec": null,
+            "bit4": "0",
+            "has_x": false,
+            "has_z": false,
+            "forced": false
+          },
+          {
+            "t_start": 35,
+            "t_end": 40,
+            "value": "1'b1",
+            "hex": "1'b1",
+            "bin": "1",
+            "dec": null,
+            "signed_dec": null,
+            "bit4": "1",
+            "has_x": false,
+            "has_z": false,
+            "forced": false
+          },
+          {
+            "t_start": 40,
+            "t_end": 45,
+            "value": "1'b0",
+            "hex": "1'b0",
+            "bin": "0",
+            "dec": null,
+            "signed_dec": null,
+            "bit4": "0",
+            "has_x": false,
+            "has_z": false,
+            "forced": false
+          },
+          {
+            "t_start": 45,
+            "t_end": 50,
+            "value": "1'b1",
+            "hex": "1'b1",
+            "bin": "1",
+            "dec": null,
+            "signed_dec": null,
+            "bit4": "1",
+            "has_x": false,
+            "has_z": false,
+            "forced": false
+          },
+          {
+            "t_start": 50,
+            "t_end": 55,
+            "value": "1'b0",
+            "hex": "1'b0",
+            "bin": "0",
+            "dec": null,
+            "signed_dec": null,
+            "bit4": "0",
+            "has_x": false,
+            "has_z": false,
+            "forced": false
+          },
+          {
+            "t_start": 55,
+            "t_end": 60,
+            "value": "1'b1",
+            "hex": "1'b1",
+            "bin": "1",
+            "dec": null,
+            "signed_dec": null,
+            "bit4": "1",
+            "has_x": false,
+            "has_z": false,
+            "forced": false
+          },
+          {
+            "t_start": 60,
+            "t_end": 62,
+            "value": "1'b0",
+            "hex": "1'b0",
+            "bin": "0",
+            "dec": null,
+            "signed_dec": null,
+            "bit4": "0",
+            "has_x": false,
+            "has_z": false,
+            "forced": false
+          }
+        ]
+      },
+      {
+        "path": "x_origin_pipe.rst_n",
+        "scope": "x_origin_pipe",
+        "name": "rst_n",
+        "width": 1,
+        "signed": false,
+        "in_cone": false,
+        "value_at_c1": "1'b1",
+        "hex_at_c1": "1'b1",
+        "bin_at_c1": "1",
+        "dec_at_c1": null,
+        "signed_dec_at_c1": null,
+        "has_x_at_c1": false,
+        "has_z_at_c1": false,
+        "transitions": 3,
+        "segments": [
+          {
+            "t_start": 0,
+            "t_end": 0,
+            "value": "1'bx",
+            "hex": "1'bx",
+            "bin": "x",
+            "dec": null,
+            "signed_dec": null,
+            "bit4": "X",
+            "has_x": true,
+            "has_z": false,
+            "forced": false
+          },
+          {
+            "t_start": 0,
+            "t_end": 12,
+            "value": "1'b0",
+            "hex": "1'b0",
+            "bin": "0",
+            "dec": null,
+            "signed_dec": null,
+            "bit4": "0",
+            "has_x": false,
+            "has_z": false,
+            "forced": false
+          },
+          {
+            "t_start": 12,
+            "t_end": 62,
+            "value": "1'b1",
+            "hex": "1'b1",
+            "bin": "1",
+            "dec": null,
+            "signed_dec": null,
+            "bit4": "1",
+            "has_x": false,
+            "has_z": false,
+            "forced": false
+          }
+        ]
+      },
+      {
+        "path": "x_origin_pipe.data_in",
+        "scope": "x_origin_pipe",
+        "name": "data_in",
+        "width": 8,
+        "signed": false,
+        "in_cone": false,
+        "value_at_c1": "8'h01",
+        "hex_at_c1": "8'h01",
+        "bin_at_c1": "1",
+        "dec_at_c1": null,
+        "signed_dec_at_c1": null,
+        "has_x_at_c1": false,
+        "has_z_at_c1": false,
+        "transitions": 2,
+        "segments": [
+          {
+            "t_start": 0,
+            "t_end": 0,
+            "value": "8'bxxxxxxxx",
+            "hex": "8'bxxxxxxxx",
+            "bin": "x",
+            "dec": null,
+            "signed_dec": null,
+            "bit4": null,
+            "has_x": true,
+            "has_z": false,
+            "forced": false
+          },
+          {
+            "t_start": 0,
+            "t_end": 62,
+            "value": "8'h01",
+            "hex": "8'h01",
+            "bin": "1",
+            "dec": null,
+            "signed_dec": null,
+            "bit4": null,
+            "has_x": false,
+            "has_z": false,
+            "forced": false
+          }
+        ]
+      },
+      {
+        "path": "x_origin_pipe.stage1_q",
+        "scope": "x_origin_pipe",
+        "name": "stage1_q",
+        "width": 8,
+        "signed": false,
+        "in_cone": false,
+        "value_at_c1": "8'bxxxxxxxx",
+        "hex_at_c1": "8'bxxxxxxxx",
+        "bin_at_c1": "x",
+        "dec_at_c1": null,
+        "signed_dec_at_c1": null,
+        "has_x_at_c1": true,
+        "has_z_at_c1": false,
+        "transitions": 1,
+        "segments": [
+          {
+            "t_start": 0,
+            "t_end": 62,
+            "value": "8'bxxxxxxxx",
+            "hex": "8'bxxxxxxxx",
+            "bin": "x",
+            "dec": null,
+            "signed_dec": null,
+            "bit4": null,
+            "has_x": true,
+            "has_z": false,
+            "forced": false
+          }
+        ]
+      },
+      {
+        "path": "x_origin_pipe.stage2_q",
+        "scope": "x_origin_pipe",
+        "name": "stage2_q",
+        "width": 8,
+        "signed": false,
+        "in_cone": false,
+        "value_at_c1": "8'bxxxxxxxx",
+        "hex_at_c1": "8'bxxxxxxxx",
+        "bin_at_c1": "x",
+        "dec_at_c1": null,
+        "signed_dec_at_c1": null,
+        "has_x_at_c1": true,
+        "has_z_at_c1": false,
+        "transitions": 3,
+        "segments": [
+          {
+            "t_start": 0,
+            "t_end": 5,
+            "value": "8'bxxxxxxxx",
+            "hex": "8'bxxxxxxxx",
+            "bin": "x",
+            "dec": null,
+            "signed_dec": null,
+            "bit4": null,
+            "has_x": true,
+            "has_z": false,
+            "forced": false
+          },
+          {
+            "t_start": 5,
+            "t_end": 15,
+            "value": "8'h00",
+            "hex": "8'h00",
+            "bin": "0",
+            "dec": null,
+            "signed_dec": null,
+            "bit4": null,
+            "has_x": false,
+            "has_z": false,
+            "forced": false
+          },
+          {
+            "t_start": 15,
+            "t_end": 62,
+            "value": "8'bxxxxxxxx",
+            "hex": "8'bxxxxxxxx",
+            "bin": "x",
+            "dec": null,
+            "signed_dec": null,
+            "bit4": null,
+            "has_x": true,
+            "has_z": false,
+            "forced": false
+          }
+        ]
+      },
+      {
+        "path": "x_origin_pipe.data_out",
+        "scope": "x_origin_pipe",
+        "name": "data_out",
+        "width": 8,
+        "signed": false,
+        "in_cone": false,
+        "value_at_c1": "8'bxxxxxxxx",
+        "hex_at_c1": "8'bxxxxxxxx",
+        "bin_at_c1": "x",
+        "dec_at_c1": null,
+        "signed_dec_at_c1": null,
+        "has_x_at_c1": true,
+        "has_z_at_c1": false,
+        "transitions": 3,
+        "segments": [
+          {
+            "t_start": 0,
+            "t_end": 5,
+            "value": "8'bxxxxxxxx",
+            "hex": "8'bxxxxxxxx",
+            "bin": "x",
+            "dec": null,
+            "signed_dec": null,
+            "bit4": null,
+            "has_x": true,
+            "has_z": false,
+            "forced": false
+          },
+          {
+            "t_start": 5,
+            "t_end": 25,
+            "value": "8'h00",
+            "hex": "8'h00",
+            "bin": "0",
+            "dec": null,
+            "signed_dec": null,
+            "bit4": null,
+            "has_x": false,
+            "has_z": false,
+            "forced": false
+          },
+          {
+            "t_start": 25,
+            "t_end": 62,
+            "value": "8'bxxxxxxxx",
+            "hex": "8'bxxxxxxxx",
+            "bin": "x",
+            "dec": null,
+            "signed_dec": null,
+            "bit4": null,
+            "has_x": true,
+            "has_z": false,
+            "forced": false
+          }
+        ]
+      }
+    ]
+  },
+  "find_x_origin": {
+    "schema": "svpp.evidence/1",
+    "kind": "find_x_origin",
+    "query_time": 50,
+    "query": "x_origin_pipe.data_out",
+    "summary": "earliest X origin for 'x_origin_pipe.data_out' traces to 'x_origin_pipe.stage2_q' at t=0",
+    "truncated": false,
+    "compaction_stage": 0,
+    "x_origin_signal": "x_origin_pipe.stage2_q",
+    "x_origin_time": 0,
+    "x_origin_loc": "demo/x_origin_pipe.sv:18",
+    "cone": [
+      {
+        "signal": "x_origin_pipe.data_out",
+        "depth": 0,
+        "value": "8'bxxxxxxxx",
+        "last_change_time": 25,
+        "source_loc": "demo/x_origin_pipe.sv:18",
+        "inputs": [
+          "x_origin_pipe.rst_n",
+          "x_origin_pipe.data_in",
+          "x_origin_pipe.stage1_q",
+          "x_origin_pipe.stage2_q"
+        ],
+        "branches": [
+          {
+            "loc": "demo/x_origin_pipe.sv:19",
+            "line": 19,
+            "col": 5,
+            "kind": "if",
+            "condition": "!rst_n",
+            "evaluated": "1'b0",
+            "taken": false,
+            "arm_index": 1,
+            "time": 25,
+            "delta": 2
+          }
+        ]
+      },
+      {
+        "signal": "x_origin_pipe.stage1_q",
+        "depth": 1,
+        "value": "8'bxxxxxxxx",
+        "last_change_time": 0,
+        "source_loc": "demo/x_origin_pipe.sv:18",
+        "inputs": [
+          "x_origin_pipe.rst_n",
+          "x_origin_pipe.data_in",
+          "x_origin_pipe.stage1_q",
+          "x_origin_pipe.stage2_q"
+        ]
+      },
+      {
+        "signal": "x_origin_pipe.stage2_q",
+        "depth": 2,
+        "value": "8'bxxxxxxxx",
+        "last_change_time": 0,
+        "source_loc": "demo/x_origin_pipe.sv:18",
+        "inputs": [
+          "x_origin_pipe.rst_n",
+          "x_origin_pipe.data_in",
+          "x_origin_pipe.stage1_q",
+          "x_origin_pipe.stage2_q"
+        ]
+      }
+    ]
+  },
+  "active_driver_cone": {
+    "schema": "svpp.evidence/1",
+    "kind": "active_driver_cone",
+    "query_time": 50,
+    "query": "x_origin_pipe.data_out",
+    "summary": "driver cone for 'x_origin_pipe.data_out' at t=50 (5 nodes, max_depth=6)",
+    "truncated": false,
+    "compaction_stage": 0,
+    "cone": [
+      {
+        "signal": "x_origin_pipe.data_out",
+        "depth": 0,
+        "value": "8'bxxxxxxxx",
+        "last_change_time": 25,
+        "source_loc": "demo/x_origin_pipe.sv:18",
+        "inputs": [
+          "x_origin_pipe.rst_n",
+          "x_origin_pipe.data_in",
+          "x_origin_pipe.stage1_q",
+          "x_origin_pipe.stage2_q"
+        ],
+        "branches": [
+          {
+            "loc": "demo/x_origin_pipe.sv:19",
+            "line": 19,
+            "col": 5,
+            "kind": "if",
+            "condition": "!rst_n",
+            "evaluated": "1'b0",
+            "taken": false,
+            "arm_index": 1,
+            "time": 25,
+            "delta": 2
+          }
+        ]
+      },
+      {
+        "signal": "x_origin_pipe.rst_n",
+        "depth": 1,
+        "value": "1'b1",
+        "last_change_time": 12,
+        "source_loc": "demo/x_origin_pipe.sv:30"
+      },
+      {
+        "signal": "x_origin_pipe.data_in",
+        "depth": 1,
+        "value": "8'h01",
+        "last_change_time": 0,
+        "source_loc": "demo/x_origin_pipe.sv:10"
+      },
+      {
+        "signal": "x_origin_pipe.stage1_q",
+        "depth": 1,
+        "value": "8'bxxxxxxxx",
+        "last_change_time": 0,
+        "source_loc": "demo/x_origin_pipe.sv:18",
+        "inputs": [
+          "x_origin_pipe.rst_n",
+          "x_origin_pipe.data_in",
+          "x_origin_pipe.stage1_q",
+          "x_origin_pipe.stage2_q"
+        ]
+      },
+      {
+        "signal": "x_origin_pipe.stage2_q",
+        "depth": 1,
+        "value": "8'bxxxxxxxx",
+        "last_change_time": 15,
+        "source_loc": "demo/x_origin_pipe.sv:18",
+        "inputs": [
+          "x_origin_pipe.rst_n",
+          "x_origin_pipe.data_in",
+          "x_origin_pipe.stage1_q",
+          "x_origin_pipe.stage2_q"
+        ],
+        "branches": [
+          {
+            "loc": "demo/x_origin_pipe.sv:19",
+            "line": 19,
+            "col": 5,
+            "kind": "if",
+            "condition": "!rst_n",
+            "evaluated": "1'b0",
+            "taken": false,
+            "arm_index": 1,
+            "time": 15,
+            "delta": 2
+          }
+        ]
+      }
+    ]
+  },
+  "inspect_state": {
+    "schema": "svpp.evidence/1",
+    "kind": "inspect_state",
+    "query_time": 50,
+    "query": "*",
+    "summary": "inspected 6/6 signals matching '*' at t=50",
+    "truncated": false,
+    "compaction_stage": 0,
+    "total_matched": 6,
+    "returned": 6,
+    "signals": [
+      {
+        "path": "x_origin_pipe.clk",
+        "width": 1,
+        "value": "1'b0",
+        "has_x": false,
+        "has_z": false,
+        "xz_bit_count": 0,
+        "forced": false,
+        "sample_time": 50
+      },
+      {
+        "path": "x_origin_pipe.rst_n",
+        "width": 1,
+        "value": "1'b1",
+        "has_x": false,
+        "has_z": false,
+        "xz_bit_count": 0,
+        "forced": false,
+        "sample_time": 12
+      },
+      {
+        "path": "x_origin_pipe.data_in",
+        "width": 8,
+        "value": "8'h01",
+        "hex": "8'h01",
+        "has_x": false,
+        "has_z": false,
+        "xz_bit_count": 0,
+        "forced": false,
+        "sample_time": 0
+      },
+      {
+        "path": "x_origin_pipe.stage1_q",
+        "width": 8,
+        "value": "8'bxxxxxxxx",
+        "hex": "8'bxxxxxxxx",
+        "has_x": true,
+        "has_z": false,
+        "xz_bit_count": 8,
+        "xz_bits": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "forced": false,
+        "sample_time": 0
+      },
+      {
+        "path": "x_origin_pipe.stage2_q",
+        "width": 8,
+        "value": "8'bxxxxxxxx",
+        "hex": "8'bxxxxxxxx",
+        "has_x": true,
+        "has_z": false,
+        "xz_bit_count": 8,
+        "xz_bits": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "forced": false,
+        "sample_time": 15
+      },
+      {
+        "path": "x_origin_pipe.data_out",
+        "width": 8,
+        "value": "8'bxxxxxxxx",
+        "hex": "8'bxxxxxxxx",
+        "has_x": true,
+        "has_z": false,
+        "xz_bit_count": 8,
+        "xz_bits": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "forced": false,
+        "sample_time": 25
+      }
+    ]
+  },
+  "query_wave_window": {
+    "schema": "svpp.evidence/1",
+    "kind": "query_wave_window",
+    "query_time": 0,
+    "query": "* [0,50]",
+    "summary": "window [0,50] matched 6 signals for '*'",
+    "truncated": false,
+    "compaction_stage": 0,
+    "series": [
+      {
+        "path": "x_origin_pipe.clk",
+        "width": 1,
+        "total_transitions": 12,
+        "samples": [
+          {
+            "time": 0,
+            "delta": 0,
+            "value": "1'bx",
+            "has_x": true
+          },
+          {
+            "time": 0,
+            "delta": 1,
+            "value": "1'b0",
+            "has_x": false
+          },
+          {
+            "time": 5,
+            "delta": 1,
+            "value": "1'b1",
+            "has_x": false
+          },
+          {
+            "time": 10,
+            "delta": 1,
+            "value": "1'b0",
+            "has_x": false
+          },
+          {
+            "time": 15,
+            "delta": 1,
+            "value": "1'b1",
+            "has_x": false
+          },
+          {
+            "time": 20,
+            "delta": 1,
+            "value": "1'b0",
+            "has_x": false
+          },
+          {
+            "time": 25,
+            "delta": 1,
+            "value": "1'b1",
+            "has_x": false
+          },
+          {
+            "time": 30,
+            "delta": 1,
+            "value": "1'b0",
+            "has_x": false
+          },
+          {
+            "time": 35,
+            "delta": 1,
+            "value": "1'b1",
+            "has_x": false
+          },
+          {
+            "time": 40,
+            "delta": 1,
+            "value": "1'b0",
+            "has_x": false
+          },
+          {
+            "time": 45,
+            "delta": 1,
+            "value": "1'b1",
+            "has_x": false
+          },
+          {
+            "time": 50,
+            "delta": 1,
+            "value": "1'b0",
+            "has_x": false
+          }
+        ]
+      },
+      {
+        "path": "x_origin_pipe.rst_n",
+        "width": 1,
+        "total_transitions": 3,
+        "samples": [
+          {
+            "time": 0,
+            "delta": 0,
+            "value": "1'bx",
+            "has_x": true
+          },
+          {
+            "time": 0,
+            "delta": 1,
+            "value": "1'b0",
+            "has_x": false
+          },
+          {
+            "time": 12,
+            "delta": 1,
+            "value": "1'b1",
+            "has_x": false
+          }
+        ]
+      },
+      {
+        "path": "x_origin_pipe.data_in",
+        "width": 8,
+        "total_transitions": 2,
+        "samples": [
+          {
+            "time": 0,
+            "delta": 0,
+            "value": "8'bxxxxxxxx",
+            "has_x": true
+          },
+          {
+            "time": 0,
+            "delta": 1,
+            "value": "8'h01",
+            "has_x": false
+          }
+        ]
+      },
+      {
+        "path": "x_origin_pipe.stage1_q",
+        "width": 8,
+        "total_transitions": 1,
+        "samples": [
+          {
+            "time": 0,
+            "delta": 0,
+            "value": "8'bxxxxxxxx",
+            "has_x": true
+          }
+        ]
+      },
+      {
+        "path": "x_origin_pipe.stage2_q",
+        "width": 8,
+        "total_transitions": 3,
+        "samples": [
+          {
+            "time": 0,
+            "delta": 0,
+            "value": "8'bxxxxxxxx",
+            "has_x": true
+          },
+          {
+            "time": 5,
+            "delta": 2,
+            "value": "8'h00",
+            "has_x": false
+          },
+          {
+            "time": 15,
+            "delta": 2,
+            "value": "8'bxxxxxxxx",
+            "has_x": true
+          }
+        ]
+      },
+      {
+        "path": "x_origin_pipe.data_out",
+        "width": 8,
+        "total_transitions": 3,
+        "samples": [
+          {
+            "time": 0,
+            "delta": 0,
+            "value": "8'bxxxxxxxx",
+            "has_x": true
+          },
+          {
+            "time": 5,
+            "delta": 2,
+            "value": "8'h00",
+            "has_x": false
+          },
+          {
+            "time": 25,
+            "delta": 2,
+            "value": "8'bxxxxxxxx",
+            "has_x": true
+          }
+        ]
+      }
+    ]
+  },
+  "diff_traces": {
+    "schema": "svpp.evidence/1",
+    "kind": "diff_traces",
+    "status": "diverged",
+    "token_estimate": 256,
+    "max_tokens": 1800,
+    "truncated": false,
+    "payload": {
+      "equivalent": false,
+      "t_div": 5,
+      "compared_ports": 6,
+      "divergences": [
+        {
+          "time": 5,
+          "ref_signal": "x_origin_pipe.stage1_q",
+          "dut_signal": "x_origin_pipe.stage1_q",
+          "ref_value": "8'h00",
+          "dut_value": "8'bxxxxxxxx",
+          "kind": "x_mismatch"
+        },
+        {
+          "time": 15,
+          "ref_signal": "x_origin_pipe.stage2_q",
+          "dut_signal": "x_origin_pipe.stage2_q",
+          "ref_value": "8'h00",
+          "dut_value": "8'bxxxxxxxx",
+          "kind": "x_mismatch"
+        },
+        {
+          "time": 25,
+          "ref_signal": "x_origin_pipe.data_out",
+          "dut_signal": "x_origin_pipe.data_out",
+          "ref_value": "8'h00",
+          "dut_value": "8'bxxxxxxxx",
+          "kind": "x_mismatch"
+        }
+      ],
+      "x_guard_violations": [
+        {
+          "time": 5,
+          "ref_signal": "x_origin_pipe.stage1_q",
+          "dut_signal": "x_origin_pipe.stage1_q",
+          "dut_value": "8'bxxxxxxxx"
+        },
+        {
+          "time": 15,
+          "ref_signal": "x_origin_pipe.stage2_q",
+          "dut_signal": "x_origin_pipe.stage2_q",
+          "dut_value": "8'bxxxxxxxx"
+        },
+        {
+          "time": 25,
+          "ref_signal": "x_origin_pipe.data_out",
+          "dut_signal": "x_origin_pipe.data_out",
+          "dut_value": "8'bxxxxxxxx"
+        }
+      ],
+      "local_causal_cone": []
+    }
+  },
+  "ollama_status": {
+    "checked": true,
+    "reachable": true,
+    "url": "http://127.0.0.1:11434",
+    "host": "127.0.0.1",
+    "port": 11434,
+    "models": [
+      "qwen2.5vl:7b",
+      "gemma3:4b",
+      "gemma3:12b"
+    ],
+    "fast_model": "gemma3:12b",
+    "coder_model": "qwen2.5vl:7b",
+    "active_model": "qwen2.5vl:7b",
+    "error": null,
+    "checked_at_ms": 1795907307990
+  },
+  "ollama_job": {
+    "job_id": "",
+    "status": "idle",
+    "mode": "ask",
+    "intent": "conversational",
+    "used_evidence": false,
+    "model": "",
+    "headline": "",
+    "detail": "",
+    "partial_text": "",
+    "citations": [],
+    "error": null,
+    "cancelled": false,
+    "updated_at_ms": 0
+  },
+  "ask_ollama_conversational": {
+    "job_id": "ai-1",
+    "intent": "conversational",
+    "used_evidence": false,
+    "cancelled": false,
+    "model": "gemma3:12b",
+    "headline": "Ollama Assistant",
+    "detail": "Hi! SV++ is a pure C++23 SystemVerilog and SystemC simulator with deterministic waveform debugging.",
+    "citations": [],
+    "workspace": {
+      "title": "Demo: X-Origin Pipeline",
+      "demo_key": "x-origin",
+      "source_path": "demo/x_origin_pipe.sv",
+      "end_time": 62,
+      "signal_count": 6,
+      "assertions_passed": 0,
+      "assertions_failed": 0,
+      "assertions_covered": 0,
+      "driver_port": 7474,
+      "mcp_bridge": {
+        "enabled": true,
+        "dir": "/tmp/svpp-live-bridge",
+        "commands_processed": 0,
+        "last_command": null
+      },
+      "sim_control": {
+        "available": true,
+        "time": 62,
+        "delta_count": 21,
+        "stop_reason": "finished",
+        "finished": true,
+        "max_time": 100,
+        "backend": "cpp23-scalar",
+        "under_ai": false,
+        "forced_count": 0
+      },
+      "mcp_decision_ids": [],
+      "ollama_url": "http://127.0.0.1:11434",
+      "ai_busy": false,
+      "ollama_status": {
+        "checked": false,
+        "reachable": false,
+        "url": "http://127.0.0.1:11434",
+        "host": "127.0.0.1",
+        "port": 11434,
+        "models": [],
+        "fast_model": null,
+        "coder_model": null,
+        "active_model": null,
+        "error": null,
+        "checked_at_ms": 0
+      },
+      "ai_job": null,
+      "sim_stdout": "",
+      "focused_source": null,
+      "source_files": [
+        "demo/x_origin_pipe.sv"
+      ],
+      "scopes": [
+        {
+          "scope": "x_origin_pipe",
+          "signals": [
+            {
+              "path": "x_origin_pipe.clk",
+              "name": "clk",
+              "scope": "x_origin_pipe",
+              "width": 1,
+              "signed": false,
+              "value_at_c1": "1'b0",
+              "has_x": false,
+              "has_z": false,
+              "watched": true,
+              "in_cone": false
+            },
+            {
+              "path": "x_origin_pipe.rst_n",
+              "name": "rst_n",
+              "scope": "x_origin_pipe",
+              "width": 1,
+              "signed": false,
+              "value_at_c1": "1'b1",
+              "has_x": false,
+              "has_z": false,
+              "watched": true,
+              "in_cone": false
+            },
+            {
+              "path": "x_origin_pipe.data_in",
+              "name": "data_in",
+              "scope": "x_origin_pipe",
+              "width": 8,
+              "signed": false,
+              "value_at_c1": "8'h01",
+              "has_x": false,
+              "has_z": false,
+              "watched": true,
+              "in_cone": false
+            },
+            {
+              "path": "x_origin_pipe.stage1_q",
+              "name": "stage1_q",
+              "scope": "x_origin_pipe",
+              "width": 8,
+              "signed": false,
+              "value_at_c1": "8'bxxxxxxxx",
+              "has_x": true,
+              "has_z": false,
+              "watched": true,
+              "in_cone": false
+            },
+            {
+              "path": "x_origin_pipe.stage2_q",
+              "name": "stage2_q",
+              "scope": "x_origin_pipe",
+              "width": 8,
+              "signed": false,
+              "value_at_c1": "8'bxxxxxxxx",
+              "has_x": true,
+              "has_z": false,
+              "watched": true,
+              "in_cone": false
+            },
+            {
+              "path": "x_origin_pipe.data_out",
+              "name": "data_out",
+              "scope": "x_origin_pipe",
+              "width": 8,
+              "signed": false,
+              "value_at_c1": "8'bxxxxxxxx",
+              "has_x": true,
+              "has_z": false,
+              "watched": true,
+              "in_cone": false
+            }
+          ]
+        }
+      ],
+      "console": [
+        {
+          "source": "sim",
+          "headline": "Compiled & simulated Demo: X-Origin Pipeline",
+          "detail": "end_time=62 deltas=21 wall_us=120"
+        }
+      ],
+      "ui_state": {
+        "schema": "svpp.ui_state/1",
+        "revision": 2,
+        "active_panel": "waveform",
+        "session_id": "studio-1",
+        "viewport": {
+          "t_start": 0,
+          "t_end": 62,
+          "cursor_primary": 62,
+          "cursor_secondary": null
+        },
+        "watched_signals": [
+          "x_origin_pipe.clk",
+          "x_origin_pipe.rst_n",
+          "x_origin_pipe.data_in",
+          "x_origin_pipe.stage1_q",
+          "x_origin_pipe.stage2_q",
+          "x_origin_pipe.data_out"
+        ],
+        "highlighted_cone": [],
+        "selected_scope": null,
+        "annotations": [],
+        "decisions": []
+      },
+      "last_evidence": null
+    }
+  },
+  "ask_ollama_debug": {
+    "job_id": "ai-2",
+    "intent": "x_origin_debug",
+    "used_evidence": true,
+    "cancelled": false,
+    "model": "qwen2.5-coder:7b",
+    "headline": "Ollama Answer (x_origin_pipe.data_out)",
+    "detail": "x_origin_pipe.stage1_q is uninitialized during !rst_n at demo/x_origin_pipe.sv:23 and propagates to data_out.",
+    "citations": [
+      "demo/x_origin_pipe.sv:18"
+    ],
+    "workspace": {
+      "title": "Demo: X-Origin Pipeline",
+      "demo_key": "x-origin",
+      "source_path": "demo/x_origin_pipe.sv",
+      "end_time": 62,
+      "signal_count": 6,
+      "assertions_passed": 0,
+      "assertions_failed": 0,
+      "assertions_covered": 0,
+      "driver_port": 7474,
+      "mcp_bridge": {
+        "enabled": true,
+        "dir": "/tmp/svpp-live-bridge",
+        "commands_processed": 0,
+        "last_command": null
+      },
+      "sim_control": {
+        "available": true,
+        "time": 62,
+        "delta_count": 21,
+        "stop_reason": "finished",
+        "finished": true,
+        "max_time": 100,
+        "backend": "cpp23-scalar",
+        "under_ai": false,
+        "forced_count": 0
+      },
+      "mcp_decision_ids": [],
+      "ollama_url": "http://127.0.0.1:11434",
+      "ai_busy": false,
+      "ollama_status": {
+        "checked": false,
+        "reachable": false,
+        "url": "http://127.0.0.1:11434",
+        "host": "127.0.0.1",
+        "port": 11434,
+        "models": [],
+        "fast_model": null,
+        "coder_model": null,
+        "active_model": null,
+        "error": null,
+        "checked_at_ms": 0
+      },
+      "ai_job": null,
+      "sim_stdout": "",
+      "focused_source": null,
+      "source_files": [
+        "demo/x_origin_pipe.sv"
+      ],
+      "scopes": [
+        {
+          "scope": "x_origin_pipe",
+          "signals": [
+            {
+              "path": "x_origin_pipe.clk",
+              "name": "clk",
+              "scope": "x_origin_pipe",
+              "width": 1,
+              "signed": false,
+              "value_at_c1": "1'b0",
+              "has_x": false,
+              "has_z": false,
+              "watched": true,
+              "in_cone": false
+            },
+            {
+              "path": "x_origin_pipe.rst_n",
+              "name": "rst_n",
+              "scope": "x_origin_pipe",
+              "width": 1,
+              "signed": false,
+              "value_at_c1": "1'b1",
+              "has_x": false,
+              "has_z": false,
+              "watched": true,
+              "in_cone": false
+            },
+            {
+              "path": "x_origin_pipe.data_in",
+              "name": "data_in",
+              "scope": "x_origin_pipe",
+              "width": 8,
+              "signed": false,
+              "value_at_c1": "8'h01",
+              "has_x": false,
+              "has_z": false,
+              "watched": true,
+              "in_cone": false
+            },
+            {
+              "path": "x_origin_pipe.stage1_q",
+              "name": "stage1_q",
+              "scope": "x_origin_pipe",
+              "width": 8,
+              "signed": false,
+              "value_at_c1": "8'bxxxxxxxx",
+              "has_x": true,
+              "has_z": false,
+              "watched": true,
+              "in_cone": false
+            },
+            {
+              "path": "x_origin_pipe.stage2_q",
+              "name": "stage2_q",
+              "scope": "x_origin_pipe",
+              "width": 8,
+              "signed": false,
+              "value_at_c1": "8'bxxxxxxxx",
+              "has_x": true,
+              "has_z": false,
+              "watched": true,
+              "in_cone": false
+            },
+            {
+              "path": "x_origin_pipe.data_out",
+              "name": "data_out",
+              "scope": "x_origin_pipe",
+              "width": 8,
+              "signed": false,
+              "value_at_c1": "8'bxxxxxxxx",
+              "has_x": true,
+              "has_z": false,
+              "watched": true,
+              "in_cone": false
+            }
+          ]
+        }
+      ],
+      "console": [
+        {
+          "source": "sim",
+          "headline": "Compiled & simulated Demo: X-Origin Pipeline",
+          "detail": "end_time=62 deltas=21 wall_us=120"
+        }
+      ],
+      "ui_state": {
+        "schema": "svpp.ui_state/1",
+        "revision": 2,
+        "active_panel": "waveform",
+        "session_id": "studio-1",
+        "viewport": {
+          "t_start": 0,
+          "t_end": 62,
+          "cursor_primary": 62,
+          "cursor_secondary": null
+        },
+        "watched_signals": [
+          "x_origin_pipe.clk",
+          "x_origin_pipe.rst_n",
+          "x_origin_pipe.data_in",
+          "x_origin_pipe.stage1_q",
+          "x_origin_pipe.stage2_q",
+          "x_origin_pipe.data_out"
+        ],
+        "highlighted_cone": [],
+        "selected_scope": null,
+        "annotations": [],
+        "decisions": []
+      },
+      "last_evidence": null
+    }
+  },
+  "ollama_status_online": {
+    "checked": true,
+    "reachable": true,
+    "url": "http://127.0.0.1:11434",
+    "host": "127.0.0.1",
+    "port": 11434,
+    "models": [
+      "gemma3:12b",
+      "qwen2.5-coder:7b"
+    ],
+    "fast_model": "gemma3:12b",
+    "coder_model": "qwen2.5-coder:7b",
+    "active_model": "qwen2.5-coder:7b",
+    "error": null,
+    "checked_at_ms": 1700000000000
+  }
+}

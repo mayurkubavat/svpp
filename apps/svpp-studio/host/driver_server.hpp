@@ -1,22 +1,30 @@
 // =============================================================================
-// driver_server.hpp — Loopback-Only POSIX HTTP Server for SV++ Studio & AI Driver
+// driver_server.hpp — Concurrent Loopback HTTP/SSE Server for SV++ Studio Host
 // =============================================================================
 //
-// Serves three surfaces on `127.0.0.1:<port>` (default 7474, or ephemeral `0`):
+// Serves four surfaces on `127.0.0.1:<port>` (default 7474, or ephemeral `0`)
+// with a bounded worker thread pool + dedicated bounded SSE subscriber slots so
+// slow Ollama HTTP calls NEVER block `/ui/state`, waveform queries, stepping,
+// cancellation RPCs, or live UI events:
 //   - `GET  /ui/state`    : live `svpp.ui_state/1` snapshot (AI driver contract)
+//   - `GET  /ui/events`   : Server-Sent Events stream (`ui_state`, `ollama_status`,
+//                           `ollama_chunk`, `ollama_job`)
 //   - `POST /ui/command`  : applies `UiCommand` JSON and returns updated `UiState`
-//   - `POST /api/rpc`     : dispatches `StudioController::DispatchRpc` for the
-//                           React 18 + Dockview 8 + CodeMirror 6 frontend
-//   - `GET  /<asset>`     : serves static `apps/svpp-studio/dist/` files for both
-//                           native `WKWebView`/`WebKitGTK` and `--web` SSH mode
+//   - `POST /api/rpc`     : dispatches `StudioController::DispatchRpc`
+//   - `GET  /<asset>`     : serves static `apps/svpp-studio/dist/` files
 // =============================================================================
 
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
+#include <memory>
+#include <mutex>
 #include <thread>
+#include <vector>
 
 #include "studio_controller.hpp"
 #include "svpp/base/error.hpp"
@@ -25,6 +33,10 @@ namespace svpp::studio {
 
 class DriverServer {
  public:
+  static constexpr size_t kWorkerThreadCount = 8;
+  static constexpr size_t kMaxPendingConnections = 64;
+  static constexpr size_t kMaxSseClients = 16;
+
   DriverServer(StudioController& controller, std::filesystem::path dist_dir, uint16_t port = 7474);
   ~DriverServer();
 
@@ -37,8 +49,19 @@ class DriverServer {
   [[nodiscard]] uint16_t Port() const noexcept { return bound_port_; }
 
  private:
-  void ServeLoop();
-  void HandleClient(int client_fd);
+  struct SseSlot {
+    std::atomic<bool> done{false};
+    std::thread thread;
+  };
+
+  void AcceptLoop();
+  void WorkerLoop();
+  /// Handles a client connection. Returns true if ownership of `client_fd` was
+  /// transferred to an SSE subscriber thread (caller must NOT close it).
+  bool HandleClient(int client_fd);
+  bool DispatchSseClient(int client_fd);
+  void ServeSseClient(int client_fd, const std::shared_ptr<SseSlot>& slot);
+  void ReapFinishedSseSlotsLocked();
 
   StudioController& controller_;
   std::filesystem::path dist_dir_;
@@ -46,7 +69,16 @@ class DriverServer {
   uint16_t bound_port_ = 0;
   int listen_fd_ = -1;
   std::atomic<bool> running_{false};
-  std::thread thread_;
+
+  std::thread accept_thread_;
+  std::vector<std::thread> workers_;
+
+  std::mutex queue_mu_;
+  std::condition_variable queue_cv_;
+  std::deque<int> pending_fds_;
+
+  std::mutex sse_mu_;
+  std::vector<std::shared_ptr<SseSlot>> sse_slots_;
 };
 
 }  // namespace svpp::studio

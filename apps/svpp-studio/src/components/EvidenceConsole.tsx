@@ -2,7 +2,11 @@
 // Rung 3 SC↔RTL `diff_traces` divergence table + runner, and Activity / `$display` Console.
 
 import { useState } from "react";
-import type { ConsoleEntry, DiffTracesPayload, EvidencePacket } from "../types";
+import {
+  extractEvidenceMetaLabel,
+  normalizeDiffTracesPayload,
+} from "../contracts/evidenceContract";
+import type { ConsoleEntry, EvidencePacket } from "../types";
 
 type SubTab = "evidence" | "diff" | "console";
 
@@ -25,40 +29,7 @@ export function EvidenceConsole({
   const [clockSig, setClockSig] = useState("");
   const [copied, setCopied] = useState(false);
 
-  const diffPayload: DiffTracesPayload | null = (() => {
-    if (evidence?.kind !== "diff_traces") return null;
-    if (evidence.payload && typeof evidence.payload === "object") {
-      const p = evidence.payload as unknown as Partial<DiffTracesPayload>;
-      return {
-        equivalent: p.equivalent ?? (p.divergences?.length ?? 0) === 0,
-        compared_ports: p.compared_ports ?? 0,
-        t_div: p.t_div ?? null,
-        divergences: Array.isArray(p.divergences) ? p.divergences : [],
-        x_guard_violations: Array.isArray(p.x_guard_violations) ? p.x_guard_violations : [],
-        local_causal_cone: Array.isArray(p.local_causal_cone) ? p.local_causal_cone : [],
-      };
-    }
-    const raw = evidence as unknown as {
-      first_divergence_time?: number;
-      diffs?: { path?: string; time?: number; lhs?: string; rhs?: string; classification?: string }[];
-    };
-    const diffs = Array.isArray(raw.diffs) ? raw.diffs : [];
-    return {
-      equivalent: diffs.length === 0,
-      compared_ports: diffs.length,
-      t_div: raw.first_divergence_time ?? (diffs[0]?.time ?? null),
-      divergences: diffs.map((d) => ({
-        time: d.time ?? 0,
-        ref_signal: d.path ?? "",
-        dut_signal: d.path ?? "",
-        ref_value: d.lhs ?? "",
-        dut_value: d.rhs ?? "",
-      })),
-      x_guard_violations: [],
-      local_causal_cone: [],
-    };
-  })();
-
+  const diffPayload = normalizeDiffTracesPayload(evidence);
   const prettyJson = evidence ? JSON.stringify(evidence, null, 2) : "";
 
   return (
@@ -93,20 +64,20 @@ export function EvidenceConsole({
         <span className="spacer" />
         {tab === "evidence" && evidence && (
           <>
-            <span className="muted small mono">
-              {evidence.kind}
-              {evidence.token_estimate != null
-                ? ` · ~${evidence.token_estimate}/${evidence.max_tokens ?? 1024} tok`
-                : ""}
+            <span className="muted small mono" data-testid="evidence-meta-label">
+              {extractEvidenceMetaLabel(evidence)}
             </span>
             <button
               type="button"
               className="btn small"
               onClick={() => {
-                navigator.clipboard?.writeText(prettyJson).then(() => {
-                  setCopied(true);
-                  setTimeout(() => setCopied(false), 1500);
-                }).catch(() => {});
+                navigator.clipboard
+                  ?.writeText(prettyJson)
+                  .then(() => {
+                    setCopied(true);
+                    setTimeout(() => setCopied(false), 1500);
+                  })
+                  .catch(() => {});
               }}
             >
               {copied ? "Copied" : "Copy JSON"}
@@ -116,15 +87,22 @@ export function EvidenceConsole({
       </div>
 
       <div className="pane-body">
-        {tab === "evidence" && (
-          evidence ? (
-            <pre className="evidence-json mono">{prettyJson}</pre>
+        {tab === "evidence" &&
+          (evidence ? (
+            <>
+              {evidence.summary && (
+                <div className="diff-summary small mono" data-testid="evidence-summary-banner">
+                  <span>{evidence.summary}</span>
+                </div>
+              )}
+              <pre className="evidence-json mono">{prettyJson}</pre>
+            </>
           ) : (
             <p className="empty small">
-              No <code>svpp.evidence/1</code> packet yet. Trigger <strong>Cone</strong>, <strong>X?</strong>, or <strong>Diff Traces</strong>.
+              No <code>svpp.evidence/1</code> packet yet. Trigger <strong>Cone</strong>,{" "}
+              <strong>X?</strong>, or <strong>Diff Traces</strong>.
             </p>
-          )
-        )}
+          ))}
 
         {tab === "diff" && (
           <div className="diff-pane">
@@ -224,7 +202,8 @@ export function EvidenceConsole({
               </div>
             ) : (
               <p className="empty small">
-                Compare a SystemC / golden reference trace against the active RTL workspace via Seam 5 (<code>diff_traces</code>).
+                Compare a SystemC / golden reference trace against the active RTL workspace via Seam
+                5 (<code>diff_traces</code>).
               </p>
             )}
           </div>

@@ -5,33 +5,15 @@
 
 import { useEffect, useMemo, useState } from "react";
 import ELK, { type ElkNode } from "elkjs/lib/elk.bundled.js";
-import type {
-  ActiveDriverConePayload,
-  EvidencePacket,
-  FindXOriginPayload,
-  PacketBranchOutcome,
-} from "../types";
+import {
+  normalizeConeGraph,
+  type NormalizedConeEdge,
+  type NormalizedConeNode,
+} from "../contracts/evidenceContract";
+import type { EvidencePacket } from "../types";
 
-interface ConeGraphNode {
-  id: string;
-  signal: string;
-  value: string;
-  time: number;
-  delta: number;
-  depth: number;
-  hasX: boolean;
-  hasZ: boolean;
-  process: string | null;
-  loc: string | null;
-  branches: PacketBranchOutcome[];
-  role: "target" | "hop" | "origin";
-}
-
-interface ConeGraphEdge {
-  id: string;
-  from: string;
-  to: string;
-}
+type ConeGraphNode = NormalizedConeNode;
+type ConeGraphEdge = NormalizedConeEdge;
 
 interface LaidNode extends ConeGraphNode {
   x: number;
@@ -46,223 +28,12 @@ interface LaidEdge extends ConeGraphEdge {
 
 const elk = new ELK();
 
-interface FlatConeNode {
-  signal?: string;
-  path?: string;
-  depth?: number;
-  value?: string;
-  last_change_time?: number;
-  time?: number;
-  delta?: number;
-  source_loc?: string | null;
-  loc?: string | null;
-  inputs?: string[];
-  branches?: PacketBranchOutcome[];
-  power_domain?: string;
-  power_cause?: string;
-}
-
-interface FlatEvidencePacket {
-  kind?: string;
-  summary?: string;
-  x_origin_signal?: string;
-  x_origin_time?: number;
-  x_origin_loc?: string;
-  x_origin_power_domain?: string;
-  cone?: FlatConeNode[];
-  payload?: Record<string, unknown>;
-}
-
 function buildConeGraph(evidence: EvidencePacket | null): {
   title: string;
   nodes: ConeGraphNode[];
   edges: ConeGraphEdge[];
 } {
-  if (!evidence) return { title: "No causal cone active", nodes: [], edges: [] };
-
-  const nodes: ConeGraphNode[] = [];
-  const edges: ConeGraphEdge[] = [];
-  const bySignal = new Map<string, string>();
-  const raw = evidence as unknown as FlatEvidencePacket;
-
-  if (evidence.kind === "find_x_origin") {
-    const p = (raw.payload ?? null) as FindXOriginPayload | null;
-    if (p && Array.isArray(p.chain)) {
-      const chain = p.chain;
-      chain.forEach((step, idx) => {
-        const id = `n-${idx}-${step.signal}`;
-        const isOrigin =
-          (p.origin_signal && step.signal === p.origin_signal) || idx === chain.length - 1;
-        const role: ConeGraphNode["role"] = idx === 0 ? "target" : isOrigin ? "origin" : "hop";
-        nodes.push({
-          id,
-          signal: step.signal,
-          value: step.value,
-          time: step.time,
-          delta: step.delta,
-          depth: step.depth,
-          hasX: step.has_x,
-          hasZ: step.has_z,
-          process: step.process,
-          loc: step.loc,
-          branches: step.branches ?? [],
-          role,
-        });
-        bySignal.set(step.signal, id);
-      });
-      // Connect upstream -> downstream (left-to-right causality flow).
-      chain.forEach((step, idx) => {
-        const dstId = `n-${idx}-${step.signal}`;
-        for (const up of step.x_inputs ?? []) {
-          const srcId = bySignal.get(up);
-          if (srcId && srcId !== dstId) {
-            edges.push({ id: `e-${srcId}-${dstId}`, from: srcId, to: dstId });
-          }
-        }
-        if ((step.x_inputs ?? []).length === 0 && idx + 1 < chain.length) {
-          const srcId = `n-${idx + 1}-${chain[idx + 1].signal}`;
-          edges.push({ id: `e-${srcId}-${dstId}`, from: srcId, to: dstId });
-        }
-      });
-      return {
-        title: `X-Origin: ${p.target} ← ${p.origin_signal ?? "unknown"} (${p.injection_kind ?? "trace"})`,
-        nodes,
-        edges,
-      };
-    }
-
-    // Native C++23 flat `svpp.evidence/1` packet (`cone`, `x_origin_signal`, `x_origin_loc`).
-    const cone = Array.isArray(raw.cone) ? raw.cone : [];
-    const originSig = raw.x_origin_signal ?? null;
-    cone.forEach((step, idx) => {
-      const sig = step.signal ?? step.path ?? `sig_${idx}`;
-      const val = step.value ?? "x";
-      const id = `n-${idx}-${sig}`;
-      const isOrigin = (originSig !== null && sig === originSig) || idx === cone.length - 1;
-      const role: ConeGraphNode["role"] = idx === 0 ? "target" : isOrigin ? "origin" : "hop";
-      nodes.push({
-        id,
-        signal: sig,
-        value: val,
-        time: step.last_change_time ?? step.time ?? raw.x_origin_time ?? 0,
-        delta: step.delta ?? 0,
-        depth: step.depth ?? idx,
-        hasX: /[xX]/.test(val),
-        hasZ: /[zZ]/.test(val),
-        process: step.power_domain ? `UPF:${step.power_domain}` : null,
-        loc: step.source_loc ?? step.loc ?? (isOrigin ? (raw.x_origin_loc ?? null) : null),
-        branches: Array.isArray(step.branches) ? step.branches : [],
-        role,
-      });
-      bySignal.set(sig, id);
-    });
-    cone.forEach((step, idx) => {
-      const sig = step.signal ?? step.path ?? `sig_${idx}`;
-      const dstId = `n-${idx}-${sig}`;
-      const ins = Array.isArray(step.inputs) ? step.inputs : [];
-      for (const up of ins) {
-        const srcId = bySignal.get(up);
-        if (srcId && srcId !== dstId) {
-          edges.push({ id: `e-${srcId}-${dstId}`, from: srcId, to: dstId });
-        }
-      }
-      if (ins.length === 0 && idx + 1 < cone.length) {
-        const nextSig = cone[idx + 1].signal ?? cone[idx + 1].path ?? `sig_${idx + 1}`;
-        const srcId = `n-${idx + 1}-${nextSig}`;
-        edges.push({ id: `e-${srcId}-${dstId}`, from: srcId, to: dstId });
-      }
-    });
-    const target = cone[0]?.signal ?? originSig ?? "signal";
-    return {
-      title: `X-Origin: ${target} ← ${originSig ?? "unknown"}${raw.x_origin_power_domain ? ` (UPF ${raw.x_origin_power_domain})` : ""}`,
-      nodes,
-      edges,
-    };
-  }
-
-  if (evidence.kind === "active_driver_cone") {
-    const p = (raw.payload ?? null) as ActiveDriverConePayload | null;
-    if (p && Array.isArray(p.chain)) {
-      const chain = p.chain;
-      const roots = new Set(p.root_causes ?? []);
-      chain.forEach((n, idx) => {
-        const id = `n-${idx}-${n.path}`;
-        const role: ConeGraphNode["role"] =
-          idx === 0 ? "target" : roots.has(n.path) ? "origin" : "hop";
-        nodes.push({
-          id,
-          signal: n.path,
-          value: n.value,
-          time: n.time,
-          delta: n.delta,
-          depth: n.depth,
-          hasX: n.has_x,
-          hasZ: n.has_z,
-          process: n.process,
-          loc: n.loc,
-          branches: n.branches ?? [],
-          role,
-        });
-        bySignal.set(n.path, id);
-      });
-      chain.forEach((n, idx) => {
-        const dstId = `n-${idx}-${n.path}`;
-        for (const up of n.upstream ?? []) {
-          const srcId = bySignal.get(up);
-          if (srcId && srcId !== dstId) {
-            edges.push({ id: `e-${srcId}-${dstId}`, from: srcId, to: dstId });
-          }
-        }
-      });
-      return {
-        title: `Driver Cone: ${p.target} @ t=${p.query_time} (${chain.length} nodes)`,
-        nodes,
-        edges,
-      };
-    }
-
-    // Native C++23 flat `svpp.evidence/1` packet (`cone`).
-    const cone = Array.isArray(raw.cone) ? raw.cone : [];
-    cone.forEach((n, idx) => {
-      const sig = n.signal ?? n.path ?? `sig_${idx}`;
-      const val = n.value ?? "";
-      const id = `n-${idx}-${sig}`;
-      const role: ConeGraphNode["role"] =
-        idx === 0 ? "target" : idx === cone.length - 1 ? "origin" : "hop";
-      nodes.push({
-        id,
-        signal: sig,
-        value: val,
-        time: n.last_change_time ?? n.time ?? 0,
-        delta: n.delta ?? 0,
-        depth: n.depth ?? idx,
-        hasX: /[xX]/.test(val),
-        hasZ: /[zZ]/.test(val),
-        process: n.power_domain ? `UPF:${n.power_domain}` : null,
-        loc: n.source_loc ?? n.loc ?? null,
-        branches: Array.isArray(n.branches) ? n.branches : [],
-        role,
-      });
-      bySignal.set(sig, id);
-    });
-    cone.forEach((n, idx) => {
-      const sig = n.signal ?? n.path ?? `sig_${idx}`;
-      const dstId = `n-${idx}-${sig}`;
-      for (const up of Array.isArray(n.inputs) ? n.inputs : []) {
-        const srcId = bySignal.get(up);
-        if (srcId && srcId !== dstId) {
-          edges.push({ id: `e-${srcId}-${dstId}`, from: srcId, to: dstId });
-        }
-      }
-    });
-    return {
-      title: `Driver Cone: ${cone[0]?.signal ?? "signal"} (${cone.length} nodes)`,
-      nodes,
-      edges,
-    };
-  }
-
-  return { title: `Active packet: ${evidence.kind}`, nodes: [], edges: [] };
+  return normalizeConeGraph(evidence);
 }
 
 function fallbackLayout(nodes: ConeGraphNode[], edges: ConeGraphEdge[]): {

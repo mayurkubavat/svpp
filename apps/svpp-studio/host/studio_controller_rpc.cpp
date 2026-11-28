@@ -1,0 +1,321 @@
+#include <fmt/format.h>
+#include <yyjson.h>
+
+#include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "studio_controller.hpp"
+#include "studio_controller_internal.hpp"
+#include "svpp/frontend/lower.hpp"
+
+namespace svpp::studio {
+
+Result<std::string> StudioController::DispatchRpc(std::string_view method,
+                                                  std::string_view args_json) {
+  yyjson_doc* adoc =
+      args_json.empty() ? nullptr : yyjson_read(args_json.data(), args_json.size(), 0);
+  yyjson_val* args = (adoc != nullptr) ? yyjson_doc_get_root(adoc) : nullptr;
+
+  auto run = [&]() -> Result<std::string> {
+    if (auto ai_res = TryHandleAiRpc(method, args); ai_res.has_value()) {
+      return std::move(*ai_res);
+    }
+
+    if (method == "get_workspace_summary") {
+      const std::scoped_lock lk(mu_);
+      return BuildWorkspaceSummaryJsonUnlocked();
+    }
+    if (method == "load_demo") {
+      SVPP_RETURN_IF_ERROR(LoadDemo(detail::OptStr(args, "demo").value_or("x-origin")));
+      const std::scoped_lock lk(mu_);
+      return BuildWorkspaceSummaryJsonUnlocked();
+    }
+    if (method == "load_file") {
+      const auto p = detail::OptStr(args, "path");
+      if (!p.has_value()) {
+        return std::unexpected(Error::Make(ErrorCode::kInvalidOption, "missing 'path'"));
+      }
+      SVPP_RETURN_IF_ERROR(LoadFile(*p, detail::OptU64(args, "maxTime")));
+      const std::scoped_lock lk(mu_);
+      return BuildWorkspaceSummaryJsonUnlocked();
+    }
+    if (method == "get_ui_state") {
+      return GetUiStateJson();
+    }
+    if (method == "apply_ui_command") {
+      if (args != nullptr && yyjson_is_obj(args)) {
+        if (yyjson_val* c = yyjson_obj_get(args, "command"); c != nullptr) {
+          size_t len = 0;
+          char* raw = yyjson_val_write(c, 0, &len);
+          std::string s(raw != nullptr ? raw : "{}", raw != nullptr ? len : 2);
+          std::free(raw);
+          return ApplyUiCommandJson(s);
+        }
+      }
+      return ApplyUiCommandJson(args_json);
+    }
+    if (method == "get_waveform_window") {
+      const std::scoped_lock lk(mu_);
+      std::vector<std::string> filter;
+      if (args != nullptr && yyjson_is_obj(args)) {
+        if (yyjson_val* arr = yyjson_obj_get(args, "signals");
+            arr != nullptr && yyjson_is_arr(arr)) {
+          size_t idx = 0;
+          size_t max = 0;
+          yyjson_val* it = nullptr;
+          yyjson_arr_foreach(arr, idx, max, it) {
+            if (yyjson_is_str(it)) {
+              filter.emplace_back(yyjson_get_str(it), yyjson_get_len(it));
+            }
+          }
+        }
+      }
+      return BuildWaveformWindowJsonUnlocked(filter, detail::OptU64(args, "tStart"),
+                                             detail::OptU64(args, "tEnd"));
+    }
+    if (method == "run_inspect_state") {
+      const std::scoped_lock lk(mu_);
+      const auto pkt = wavedb_.InspectState(
+          detail::OptU64(args, "time").value_or(last_run_.end_time),
+          detail::OptStr(args, "query").value_or("*"),
+          static_cast<size_t>(detail::OptU64(args, "maxSignals").value_or(64)));
+      std::string j = pkt.ToJson();
+      last_evidence_json_ = j;
+      return j;
+    }
+    if (method == "run_active_driver_cone") {
+      std::string out_json;
+      std::string ui_json;
+      {
+        const std::scoped_lock lk(mu_);
+        const auto pkt = wavedb_.ActiveDriverCone(
+            detail::OptStr(args, "signal").value_or(""),
+            detail::OptU64(args, "time").value_or(last_run_.end_time),
+            static_cast<uint32_t>(detail::OptU64(args, "maxDepth").value_or(6)));
+        query::SyncUiFromEvidence(ui_, pkt);
+        for (const auto& node : pkt.cone) {
+          if (!node.source_loc.empty()) {
+            const size_t colon = node.source_loc.rfind(':');
+            if (colon != std::string::npos) {
+              focused_source_ = SourceFocus{
+                  .file = node.source_loc.substr(0, colon),
+                  .line = static_cast<uint32_t>(
+                      std::strtoul(node.source_loc.c_str() + colon + 1, nullptr, 10)),
+              };
+              break;
+            }
+          }
+        }
+        out_json = pkt.ToJson();
+        last_evidence_json_ = out_json;
+        PublishMailboxStateUnlocked();
+        ui_json = ui_.Snapshot().ToJson();
+      }
+      PublishEvent("ui_state", std::move(ui_json));
+      return out_json;
+    }
+    if (method == "run_find_x_origin") {
+      std::string out_json;
+      std::string ui_json;
+      {
+        const std::scoped_lock lk(mu_);
+        const auto pkt =
+            wavedb_.FindXOrigin(detail::OptStr(args, "signal").value_or(""),
+                                detail::OptU64(args, "time").value_or(last_run_.end_time));
+        query::SyncUiFromEvidence(ui_, pkt);
+        if (pkt.x_origin_loc.has_value() && !pkt.x_origin_loc->empty()) {
+          const size_t colon = pkt.x_origin_loc->rfind(':');
+          if (colon != std::string::npos) {
+            focused_source_ = SourceFocus{
+                .file = pkt.x_origin_loc->substr(0, colon),
+                .line = static_cast<uint32_t>(
+                    std::strtoul(pkt.x_origin_loc->c_str() + colon + 1, nullptr, 10)),
+            };
+          }
+        }
+        out_json = pkt.ToJson();
+        last_evidence_json_ = out_json;
+        PublishMailboxStateUnlocked();
+        ui_json = ui_.Snapshot().ToJson();
+      }
+      PublishEvent("ui_state", std::move(ui_json));
+      return out_json;
+    }
+    if (method == "run_wave_window") {
+      const std::scoped_lock lk(mu_);
+      const auto pkt =
+          wavedb_.QueryWaveWindow("*", detail::OptU64(args, "tStart").value_or(0),
+                                  detail::OptU64(args, "tEnd").value_or(last_run_.end_time));
+      std::string j = pkt.ToJson();
+      last_evidence_json_ = j;
+      return j;
+    }
+    if (method == "run_diff_traces") {
+      const auto ref_path_str = detail::OptStr(args, "refPath");
+      if (!ref_path_str.has_value() || ref_path_str->empty()) {
+        return std::unexpected(Error::Make(ErrorCode::kInvalidOption, "missing 'refPath'"));
+      }
+      const auto dut_path_str = detail::OptStr(args, "dutPath");
+      const auto diff_max_time = detail::OptU64(args, "maxTime");
+      uint64_t default_max_time = 200;
+      {
+        const std::scoped_lock lk(mu_);
+        default_max_time = max_time_;
+      }
+
+      auto load_trace = [&](const std::filesystem::path& p) -> Result<wavedb::WaveDb> {
+        if (p.extension() == ".vcd") {
+          return wavedb::WaveDb::LoadVcd(p);
+        }
+        SVPP_ASSIGN_OR_RETURN(ir::SimDesign compiled, frontend::CompileFiles({p}));
+        sim::RunOptions ropts;
+        ropts.max_time = diff_max_time.value_or(default_max_time);
+        wavedb::WaveDb db;
+        wavedb::WaveDbRecorder rec(db, compiled);
+        sim::Kernel k(compiled, ropts);
+        rec.CaptureInitial(k.State());
+        k.SetPhaseHook(&rec);
+        SVPP_RETURN_IF_ERROR(k.Run().transform([](const auto&) {}));
+        return db;
+      };
+
+      SVPP_ASSIGN_OR_RETURN(wavedb::WaveDb ref_db, load_trace(*ref_path_str));
+      std::optional<wavedb::WaveDb> custom_dut;
+      if (dut_path_str.has_value() && !dut_path_str->empty()) {
+        SVPP_ASSIGN_OR_RETURN(custom_dut, load_trace(*dut_path_str));
+      }
+
+      std::string out;
+      std::string ui_json;
+      {
+        const std::scoped_lock lk(mu_);
+        const wavedb::WaveDb& dut_db = custom_dut.has_value() ? *custom_dut : wavedb_;
+        const auto pkt = wavedb::WaveDb::DiffTraces(ref_db, dut_db, "*");
+        query::SyncUiFromEvidence(ui_, pkt);
+        const size_t compared = std::max(ref_db.Signals().size(), dut_db.Signals().size());
+        out = detail::BuildDiffTracesEvidenceJson(pkt, compared);
+        last_evidence_json_ = out;
+        console_.push_back(ConsoleLine{
+            .source = "diff",
+            .headline = fmt::format("diff_traces vs {}: {}", *ref_path_str, pkt.summary),
+            .detail = "",
+        });
+        PublishMailboxStateUnlocked();
+        ui_json = ui_.Snapshot().ToJson();
+      }
+      PublishEvent("ui_state", std::move(ui_json));
+      return out;
+    }
+    if (method == "pick_native_file") {
+      NativeFilePicker picker;
+      {
+        const std::scoped_lock lk(mu_);
+        picker = native_file_picker_;
+      }
+      if (!picker) {
+        return std::string("null");
+      }
+      const auto chosen = picker();
+      if (!chosen.has_value()) {
+        return std::string("null");
+      }
+      yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+      yyjson_mut_doc_set_root(d, yyjson_mut_strncpy(d, chosen->data(), chosen->size()));
+      return detail::WriteMut(d);
+    }
+    if (method == "run_what_if") {
+      const std::scoped_lock lk(mu_);
+      std::vector<query::WhatIfMutation> muts;
+      if (args != nullptr && yyjson_is_obj(args)) {
+        if (yyjson_val* arr = yyjson_obj_get(args, "forces");
+            arr != nullptr && yyjson_is_arr(arr)) {
+          size_t idx = 0;
+          size_t max = 0;
+          yyjson_val* it = nullptr;
+          yyjson_arr_foreach(arr, idx, max, it) {
+            if (yyjson_is_obj(it)) {
+              muts.push_back(query::WhatIfMutation{
+                  .signal_path = detail::OptStr(it, "path").value_or(""),
+                  .value_literal = detail::OptStr(it, "value").value_or("0"),
+                  .is_force = true,
+              });
+            }
+          }
+        }
+      }
+      const uint64_t ticks = detail::OptU64(args, "ticks").value_or(20);
+      SVPP_ASSIGN_OR_RETURN(const query::WhatIfReport rep,
+                            query::RunWhatIf(design_, muts, max_time_));
+      yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+      yyjson_mut_val* r = yyjson_mut_obj(d);
+      yyjson_mut_doc_set_root(d, r);
+      yyjson_mut_obj_add_uint(d, r, "start_time", 0u);
+      yyjson_mut_obj_add_uint(d, r, "end_time", rep.end_time);
+      yyjson_mut_obj_add_uint(d, r, "ticks", ticks);
+      yyjson_mut_obj_add_str(d, r, "stop_reason", "time_limit");
+      yyjson_mut_obj_add_bool(d, r, "under_ai", true);
+      yyjson_mut_obj_add_bool(d, r, "rolled_back", true);
+      yyjson_mut_obj_add_null(d, r, "used_probe_time");
+      yyjson_mut_obj_add_strncpy(d, r, "stdout_delta", rep.mutated_stdout.data(),
+                                 rep.mutated_stdout.size());
+      yyjson_mut_obj_add_val(d, r, "forces", yyjson_mut_arr(d));
+      yyjson_mut_val* ch = yyjson_mut_arr(d);
+      for (const query::SignalDiff& sd : rep.signal_diffs) {
+        yyjson_mut_val* o = yyjson_mut_obj(d);
+        yyjson_mut_obj_add_strncpy(d, o, "path", sd.path.data(), sd.path.size());
+        yyjson_mut_obj_add_strncpy(d, o, "before", sd.baseline_value.data(),
+                                   sd.baseline_value.size());
+        yyjson_mut_obj_add_strncpy(d, o, "after", sd.mutated_value.data(), sd.mutated_value.size());
+        yyjson_mut_obj_add_bool(d, o, "before_has_x",
+                                sd.baseline_value.find('x') != std::string::npos);
+        yyjson_mut_obj_add_bool(d, o, "after_has_x",
+                                sd.mutated_value.find('x') != std::string::npos);
+        yyjson_mut_arr_append(ch, o);
+      }
+      yyjson_mut_obj_add_val(d, r, "changed_signals", ch);
+      return detail::WriteMut(d);
+    }
+    if (method == "sim_control") {
+      const std::string action = detail::OptStr(args, "action").value_or("run_to_end");
+      const uint64_t ticks = detail::OptU64(args, "ticks").value_or(20);
+      const std::scoped_lock lk(mu_);
+      const uint64_t next_max = (action == "reset") ? 0u : (max_time_ + ticks);
+      if (const auto it = source_texts_.find(source_path_); it != source_texts_.end()) {
+        SVPP_RETURN_IF_ERROR(
+            LoadFromSourceUnlocked(title_, demo_key_, source_path_, it->second, next_max));
+      }
+      return BuildWorkspaceSummaryJsonUnlocked();
+    }
+    if (method == "get_source_file") {
+      const std::scoped_lock lk(mu_);
+      const std::string p = detail::OptStr(args, "path").value_or(source_path_);
+      std::string text;
+      if (const auto it = source_texts_.find(p); it != source_texts_.end()) {
+        text = it->second;
+      } else if (!source_texts_.empty()) {
+        text = source_texts_.begin()->second;
+      }
+      yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+      yyjson_mut_val* r = yyjson_mut_obj(d);
+      yyjson_mut_doc_set_root(d, r);
+      yyjson_mut_obj_add_strncpy(d, r, "path", p.data(), p.size());
+      yyjson_mut_obj_add_strncpy(d, r, "text", text.data(), text.size());
+      return detail::WriteMut(d);
+    }
+    return std::unexpected(
+        Error::Make(ErrorCode::kInvalidOption, fmt::format("unknown Studio RPC '{}'", method)));
+  };
+
+  auto res = run();
+  if (adoc != nullptr) {
+    yyjson_doc_free(adoc);
+  }
+  return res;
+}
+
+}  // namespace svpp::studio

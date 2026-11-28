@@ -9,7 +9,11 @@
 #include <unistd.h>
 #include <yyjson.h>
 
+#include <algorithm>
 #include <array>
+#include <cctype>
+#include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -19,6 +23,16 @@
 namespace svpp::studio {
 
 namespace {
+
+constexpr size_t kMaxHeaderBytes = size_t{64} * size_t{1024};
+constexpr size_t kMaxBodyBytes = size_t{4} * size_t{1024} * size_t{1024};
+
+constexpr int kSendFlags =
+#ifdef MSG_NOSIGNAL
+    MSG_NOSIGNAL;
+#else
+    0;
+#endif
 
 std::string_view GuessMimeType(const std::filesystem::path& p) {
   const std::string ext = p.extension().string();
@@ -43,6 +57,37 @@ std::string_view GuessMimeType(const std::filesystem::path& p) {
   return "application/octet-stream";
 }
 
+bool SendAll(int fd, std::string_view data) {
+  size_t sent = 0;
+  while (sent < data.size()) {
+    const ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, kSendFlags);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return false;
+    }
+    if (n == 0) {
+      return false;
+    }
+    sent += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+std::string MakeErrorJson(std::string_view msg) {
+  yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+  yyjson_mut_val* root = yyjson_mut_obj(doc);
+  yyjson_mut_doc_set_root(doc, root);
+  yyjson_mut_obj_add_strncpy(doc, root, "error", msg.data(), msg.size());
+  size_t len = 0;
+  char* raw = yyjson_mut_write(doc, YYJSON_WRITE_NOFLAG, &len);
+  std::string out(raw != nullptr ? raw : R"({"error":"internal"})", raw != nullptr ? len : 20u);
+  std::free(raw);
+  yyjson_mut_doc_free(doc);
+  return out;
+}
+
 void SendHttpResponse(int fd, std::string_view status, std::string_view content_type,
                       std::string_view body) {
   const std::string header = fmt::format(
@@ -55,10 +100,80 @@ void SendHttpResponse(int fd, std::string_view status, std::string_view content_
       "Connection: close\r\n"
       "\r\n",
       status, content_type, body.size());
-  (void)::send(fd, header.data(), header.size(), 0);
-  if (!body.empty()) {
-    (void)::send(fd, body.data(), body.size(), 0);
+  if (SendAll(fd, header) && !body.empty()) {
+    (void)SendAll(fd, body);
   }
+}
+
+void ConfigureClientSocket(int fd) {
+  timeval tv{};
+  tv.tv_sec = 5;
+  tv.tv_usec = 0;
+  (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#ifdef SO_NOSIGPIPE
+  int nosig = 1;
+  (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
+}
+
+size_t ParseContentLength(std::string_view headers) {
+  std::string lower;
+  lower.reserve(headers.size());
+  for (char c : headers) {
+    lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  }
+  const size_t pos = lower.find("content-length:");
+  if (pos == std::string::npos) {
+    return 0u;
+  }
+  return static_cast<size_t>(std::strtoull(lower.c_str() + pos + 15u, nullptr, 10));
+}
+
+bool IsPeerClosed(int fd) {
+  pollfd pfd{};
+  pfd.fd = fd;
+  pfd.events = POLLIN;
+  const int ready = ::poll(&pfd, 1, 0);
+  if (ready < 0) {
+    return true;
+  }
+  const auto revents = static_cast<unsigned>(pfd.revents);
+  constexpr unsigned kErrMask = static_cast<unsigned>(POLLERR) | static_cast<unsigned>(POLLHUP) |
+                                static_cast<unsigned>(POLLNVAL);
+  if ((revents & kErrMask) != 0u) {
+    return true;
+  }
+  if ((revents & static_cast<unsigned>(POLLIN)) != 0u) {
+    char tmp = 0;
+    const ssize_t n = ::recv(fd, &tmp, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (n == 0) {
+      return true;
+    }
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool SendSseEvent(int fd, uint64_t id, std::string_view event_name, std::string_view data_json) {
+  std::string frame;
+  frame.reserve(event_name.size() + data_json.size() + 48u);
+  if (id > 0u) {
+    frame.append(fmt::format("id: {}\n", id));
+  }
+  frame.append("event: ");
+  frame.append(event_name);
+  frame.append("\ndata: ");
+  // Ensure SSE `data:` stays single-line compliant (replace raw newlines if any).
+  for (char c : data_json) {
+    if (c != '\r' && c != '\n') {
+      frame.push_back(c);
+    }
+  }
+  frame.append("\n\n");
+  return SendAll(fd, frame);
 }
 
 }  // namespace
@@ -72,7 +187,7 @@ DriverServer::~DriverServer() {
 }
 
 Status DriverServer::Start() {
-  if (running_.load()) {
+  if (running_.load(std::memory_order_acquire)) {
     return OkStatus();
   }
   listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -81,11 +196,6 @@ Status DriverServer::Start() {
   }
   int reuse = 1;
   (void)::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-
-  timeval tv{};
-  tv.tv_sec = 0;
-  tv.tv_usec = 100'000;  // 100ms accept poll timeout for clean Stop() + mailbox polling.
-  (void)::setsockopt(listen_fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
@@ -97,7 +207,7 @@ Status DriverServer::Start() {
     return std::unexpected(
         Error::Make(ErrorCode::kIo, fmt::format("failed to bind 127.0.0.1:{}", requested_port_)));
   }
-  if (::listen(listen_fd_, 16) != 0) {
+  if (::listen(listen_fd_, 32) != 0) {
     ::close(listen_fd_);
     listen_fd_ = -1;
     return std::unexpected(Error::Make(ErrorCode::kIo, "failed to listen on Studio socket"));
@@ -109,17 +219,50 @@ Status DriverServer::Start() {
     bound_port_ = ntohs(bound.sin_port);
   }
 
-  running_.store(true);
-  thread_ = std::thread([this]() { ServeLoop(); });
+  running_.store(true, std::memory_order_release);
+  workers_.reserve(kWorkerThreadCount);
+  for (size_t i = 0; i < kWorkerThreadCount; ++i) {
+    workers_.emplace_back([this]() { WorkerLoop(); });
+  }
+  accept_thread_ = std::thread([this]() { AcceptLoop(); });
   return OkStatus();
 }
 
 void DriverServer::Stop() {
-  if (!running_.exchange(false)) {
+  if (!running_.exchange(false, std::memory_order_acq_rel)) {
     return;
   }
-  if (thread_.joinable()) {
-    thread_.join();
+  queue_cv_.notify_all();
+  controller_.NotifyEventWaiters();
+
+  if (accept_thread_.joinable()) {
+    accept_thread_.join();
+  }
+  for (std::thread& w : workers_) {
+    if (w.joinable()) {
+      w.join();
+    }
+  }
+  workers_.clear();
+
+  // Join all active SSE threads cleanly (zero detached threads -> TSan/ASan clean).
+  std::vector<std::shared_ptr<SseSlot>> slots;
+  {
+    const std::scoped_lock lk(sse_mu_);
+    slots.swap(sse_slots_);
+  }
+  for (const auto& slot : slots) {
+    if (slot->thread.joinable()) {
+      slot->thread.join();
+    }
+  }
+
+  {
+    const std::scoped_lock lk(queue_mu_);
+    while (!pending_fds_.empty()) {
+      ::close(pending_fds_.front());
+      pending_fds_.pop_front();
+    }
   }
   if (listen_fd_ >= 0) {
     ::close(listen_fd_);
@@ -127,26 +270,145 @@ void DriverServer::Stop() {
   }
 }
 
-void DriverServer::ServeLoop() {
-  while (running_.load()) {
+void DriverServer::AcceptLoop() {
+  while (running_.load(std::memory_order_acquire)) {
     controller_.PollMailboxOnce();
     pollfd pfd{};
     pfd.fd = listen_fd_;
     pfd.events = POLLIN;
     const int ready = ::poll(&pfd, 1, 50);
-    if (ready <= 0 || (pfd.revents & POLLIN) == 0) {
+    if (ready <= 0 || (static_cast<unsigned>(pfd.revents) & static_cast<unsigned>(POLLIN)) == 0u) {
       continue;
     }
     const int cfd = ::accept(listen_fd_, nullptr, nullptr);
     if (cfd < 0) {
       continue;
     }
-    HandleClient(cfd);
-    ::close(cfd);
+    ConfigureClientSocket(cfd);
+
+    bool queued = false;
+    {
+      const std::scoped_lock lk(queue_mu_);
+      if (pending_fds_.size() < kMaxPendingConnections) {
+        pending_fds_.push_back(cfd);
+        queued = true;
+      }
+    }
+    if (queued) {
+      queue_cv_.notify_one();
+    } else {
+      SendHttpResponse(cfd, "503 Service Unavailable", "application/json; charset=utf-8",
+                       R"({"error":"server overloaded"})");
+      ::close(cfd);
+    }
   }
 }
 
-void DriverServer::HandleClient(int client_fd) {
+void DriverServer::WorkerLoop() {
+  while (true) {
+    int cfd = -1;
+    {
+      std::unique_lock lk(queue_mu_);
+      queue_cv_.wait(
+          lk, [&]() { return !running_.load(std::memory_order_acquire) || !pending_fds_.empty(); });
+      if (!running_.load(std::memory_order_acquire) && pending_fds_.empty()) {
+        return;
+      }
+      if (pending_fds_.empty()) {
+        continue;
+      }
+      cfd = pending_fds_.front();
+      pending_fds_.pop_front();
+    }
+    const bool handed_to_sse = HandleClient(cfd);
+    if (!handed_to_sse) {
+      ::close(cfd);
+    }
+  }
+}
+
+void DriverServer::ReapFinishedSseSlotsLocked() {
+  auto it = sse_slots_.begin();
+  while (it != sse_slots_.end()) {
+    if ((*it)->done.load(std::memory_order_acquire)) {
+      if ((*it)->thread.joinable()) {
+        (*it)->thread.join();
+      }
+      it = sse_slots_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+bool DriverServer::DispatchSseClient(int client_fd) {
+  const std::scoped_lock lk(sse_mu_);
+  ReapFinishedSseSlotsLocked();
+  if (!running_.load(std::memory_order_acquire) || sse_slots_.size() >= kMaxSseClients) {
+    SendHttpResponse(client_fd, "503 Service Unavailable", "application/json; charset=utf-8",
+                     R"({"error":"too many SSE subscribers"})");
+    return false;
+  }
+  auto slot = std::make_shared<SseSlot>();
+  slot->thread = std::thread([this, client_fd, slot]() { ServeSseClient(client_fd, slot); });
+  sse_slots_.push_back(std::move(slot));
+  return true;
+}
+
+void DriverServer::ServeSseClient(int client_fd, const std::shared_ptr<SseSlot>& slot) {
+  const std::string hdr =
+      "HTTP/1.1 200 OK\r\n"
+      "Content-Type: text/event-stream; charset=utf-8\r\n"
+      "Cache-Control: no-cache, no-transform\r\n"
+      "Connection: keep-alive\r\n"
+      "X-Accel-Buffering: no\r\n"
+      "Access-Control-Allow-Origin: *\r\n"
+      "\r\n";
+
+  uint64_t last_id = controller_.LatestEventId();
+  bool ok = SendAll(client_fd, hdr);
+  if (ok) {
+    ok = SendSseEvent(client_fd, last_id, "ui_state", controller_.GetUiStateJson());
+  }
+  if (ok) {
+    ok = SendSseEvent(client_fd, last_id, "ollama_status", controller_.GetOllamaStatusJson());
+  }
+
+  auto last_ping = std::chrono::steady_clock::now();
+  while (ok && running_.load(std::memory_order_acquire)) {
+    if (IsPeerClosed(client_fd)) {
+      break;
+    }
+    const auto events =
+        controller_.WaitForEvents(last_id, running_, std::chrono::milliseconds(150));
+    if (!running_.load(std::memory_order_acquire)) {
+      break;
+    }
+    if (!events.empty()) {
+      for (const StudioEvent& ev : events) {
+        if (!SendSseEvent(client_fd, ev.id, ev.event, ev.data_json)) {
+          ok = false;
+          break;
+        }
+        last_id = std::max(last_id, ev.id);
+      }
+      last_ping = std::chrono::steady_clock::now();
+    } else {
+      const auto now = std::chrono::steady_clock::now();
+      if (now - last_ping >= std::chrono::seconds(10)) {
+        if (!SendAll(client_fd, ": keepalive\n\n")) {
+          break;
+        }
+        last_ping = now;
+      }
+    }
+  }
+
+  ::close(client_fd);
+  slot->done.store(true, std::memory_order_release);
+}
+
+bool DriverServer::HandleClient(int client_fd) {
   std::string raw;
   std::array<char, 4096> buf{};
   size_t content_length = 0;
@@ -154,17 +416,28 @@ void DriverServer::HandleClient(int client_fd) {
 
   while (true) {
     const ssize_t n = ::recv(client_fd, buf.data(), buf.size(), 0);
-    if (n <= 0) {
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      break;
+    }
+    if (n == 0) {
       break;
     }
     raw.append(buf.data(), static_cast<size_t>(n));
     if (header_end == std::string::npos) {
       header_end = raw.find("\r\n\r\n");
+      if (header_end == std::string::npos && raw.size() > kMaxHeaderBytes) {
+        SendHttpResponse(client_fd, "431 Request Header Fields Too Large", "text/plain",
+                         "headers too large");
+        return false;
+      }
       if (header_end != std::string::npos) {
-        const std::string_view hdr(raw.data(), header_end);
-        const size_t cl = hdr.find("Content-Length:");
-        if (cl != std::string_view::npos) {
-          content_length = static_cast<size_t>(std::strtoull(hdr.data() + cl + 15u, nullptr, 10));
+        content_length = ParseContentLength(std::string_view(raw.data(), header_end));
+        if (content_length > kMaxBodyBytes) {
+          SendHttpResponse(client_fd, "413 Payload Too Large", "text/plain", "payload too large");
+          return false;
         }
       }
     }
@@ -174,14 +447,14 @@ void DriverServer::HandleClient(int client_fd) {
   }
 
   if (header_end == std::string::npos) {
-    return;
+    return false;
   }
   const std::string_view req_line(raw.data(), raw.find("\r\n"));
   const size_t sp1 = req_line.find(' ');
   const size_t sp2 = (sp1 != std::string_view::npos) ? req_line.find(' ', sp1 + 1u) : sp1;
   if (sp1 == std::string_view::npos || sp2 == std::string_view::npos) {
     SendHttpResponse(client_fd, "400 Bad Request", "text/plain", "bad request");
-    return;
+    return false;
   }
   const std::string_view method = req_line.substr(0, sp1);
   std::string_view path = req_line.substr(sp1 + 1u, sp2 - sp1 - 1u);
@@ -193,13 +466,17 @@ void DriverServer::HandleClient(int client_fd) {
 
   if (method == "OPTIONS") {
     SendHttpResponse(client_fd, "204 No Content", "text/plain", "");
-    return;
+    return false;
+  }
+
+  if (method == "GET" && path == "/ui/events") {
+    return DispatchSseClient(client_fd);
   }
 
   if (method == "GET" && path == "/ui/state") {
     const std::string st = controller_.GetUiStateJson();
     SendHttpResponse(client_fd, "200 OK", "application/json; charset=utf-8", st);
-    return;
+    return false;
   }
 
   if (method == "POST" && path == "/ui/command") {
@@ -208,9 +485,9 @@ void DriverServer::HandleClient(int client_fd) {
       SendHttpResponse(client_fd, "200 OK", "application/json; charset=utf-8", *res);
     } else {
       SendHttpResponse(client_fd, "400 Bad Request", "application/json; charset=utf-8",
-                       fmt::format(R"({{"error":"{}"}})", res.error().message));
+                       MakeErrorJson(res.error().message));
     }
-    return;
+    return false;
   }
 
   if (method == "POST" && path == "/api/rpc") {
@@ -218,7 +495,7 @@ void DriverServer::HandleClient(int client_fd) {
     if (doc == nullptr) {
       SendHttpResponse(client_fd, "400 Bad Request", "application/json; charset=utf-8",
                        R"({"error":"invalid JSON"})");
-      return;
+      return false;
     }
     yyjson_val* root = yyjson_doc_get_root(doc);
     yyjson_val* mval = yyjson_obj_get(root, "method");
@@ -227,7 +504,7 @@ void DriverServer::HandleClient(int client_fd) {
       yyjson_doc_free(doc);
       SendHttpResponse(client_fd, "400 Bad Request", "application/json; charset=utf-8",
                        R"({"error":"missing method"})");
-      return;
+      return false;
     }
     const std::string rpc_method(yyjson_get_str(mval), yyjson_get_len(mval));
     std::string args_str = "{}";
@@ -246,9 +523,9 @@ void DriverServer::HandleClient(int client_fd) {
       SendHttpResponse(client_fd, "200 OK", "application/json; charset=utf-8", *res);
     } else {
       SendHttpResponse(client_fd, "400 Bad Request", "application/json; charset=utf-8",
-                       fmt::format(R"({{"error":"{}"}})", res.error().message));
+                       MakeErrorJson(res.error().message));
     }
-    return;
+    return false;
   }
 
   // Static asset serving from `dist_dir_` (prevents path traversal).
@@ -256,21 +533,22 @@ void DriverServer::HandleClient(int client_fd) {
     std::string rel = (path == "/" || path.empty()) ? "index.html" : std::string(path.substr(1));
     if (rel.find("..") != std::string::npos) {
       SendHttpResponse(client_fd, "403 Forbidden", "text/plain", "forbidden");
-      return;
+      return false;
     }
     const std::filesystem::path fpath = dist_dir_ / rel;
     std::ifstream in(fpath, std::ios::binary);
     if (!in.is_open()) {
       SendHttpResponse(client_fd, "404 Not Found", "text/plain", "not found");
-      return;
+      return false;
     }
     std::ostringstream ss;
     ss << in.rdbuf();
     SendHttpResponse(client_fd, "200 OK", GuessMimeType(fpath), ss.str());
-    return;
+    return false;
   }
 
   SendHttpResponse(client_fd, "404 Not Found", "text/plain", "not found");
+  return false;
 }
 
 }  // namespace svpp::studio

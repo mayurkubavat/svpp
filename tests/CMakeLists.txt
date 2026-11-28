@@ -72,6 +72,15 @@ target_compile_definitions(svpp_c6_studio_test PRIVATE
 svpp_apply_test_cxx(svpp_c6_studio_test)
 gtest_discover_tests(svpp_c6_studio_test)
 
+add_executable(svpp_studio_reliability_test studio/svpp_studio_reliability_test.cpp)
+target_link_libraries(svpp_studio_reliability_test PRIVATE svpp::studio_core yyjson::yyjson GTest::gtest_main)
+target_compile_definitions(svpp_studio_reliability_test PRIVATE
+  SVPP_STUDIO_DIST_DIR="${CMAKE_SOURCE_DIR}/apps/svpp-studio/dist"
+  SVPP_STUDIO_CONTRACT_FIXTURE_PATH="${CMAKE_SOURCE_DIR}/apps/svpp-studio/src/__tests__/fixtures/cpp_host_contracts.json"
+)
+svpp_apply_test_cxx(svpp_studio_reliability_test)
+gtest_discover_tests(svpp_studio_reliability_test)
+
 add_executable(svpp_cli_test cli/svpp_cli_test.cpp)
 target_link_libraries(svpp_cli_test PRIVATE svpp::vpi GTest::gtest_main)
 target_compile_definitions(svpp_cli_test PRIVATE

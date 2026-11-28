@@ -1,5 +1,5 @@
 // Core TypeScript types matching `svpp-studio` pure-C++23 host RPCs,
-// `svpp.ui_state/1`, and `svpp.evidence/1` payloads.
+// `svpp.ui_state/1`, `svpp.evidence/1` (flat C++23 & nested), and `/ui/events` SSE payloads.
 
 import type { ThemeId } from "./themes";
 
@@ -7,6 +7,16 @@ export type Radix = "hex" | "bin" | "dec" | "signed";
 export type LayoutPreset = "debug" | "wave-source" | "full";
 export type ThemeMode = ThemeId;
 export type DemoKey = "x-origin" | "counter" | "tristate";
+export type SseTransportMode = "sse" | "polling" | "mock";
+
+export type PromptIntentKind =
+  | "conversational"
+  | "general_sv"
+  | "signal_debug"
+  | "x_origin_debug"
+  | "driver_cone_debug"
+  | "diff_triage"
+  | "pending";
 
 export interface UiViewport {
   t_start: number;
@@ -127,10 +137,15 @@ export interface ConsoleEntry {
 
 export interface PacketBranchOutcome {
   loc: string | null;
+  line?: number;
+  col?: number;
   kind: string;
   condition: string;
   evaluated: string;
   taken: boolean;
+  arm_index?: number;
+  time?: number;
+  delta?: number;
 }
 
 export interface DriverConeNode {
@@ -148,6 +163,50 @@ export interface DriverConeNode {
   loc: string | null;
   branches: PacketBranchOutcome[];
   upstream: string[];
+}
+
+export interface FlatConeNode {
+  signal: string;
+  path?: string;
+  depth: number;
+  value: string;
+  last_change_time: number;
+  time?: number;
+  delta?: number;
+  source_loc?: string | null;
+  loc?: string | null;
+  inputs?: string[];
+  branches?: PacketBranchOutcome[];
+  power_domain?: string;
+  power_cause?: string;
+}
+
+export interface FlatInspectSignal {
+  path: string;
+  width: number;
+  value: string;
+  hex?: string;
+  has_x: boolean;
+  has_z: boolean;
+  xz_bit_count?: number;
+  xz_bits?: number[];
+  forced?: boolean;
+  sample_time?: number;
+}
+
+export interface FlatWaveSeries {
+  path: string;
+  width: number;
+  total_transitions: number;
+  samples: { time: number; delta: number; value: string; has_x: boolean }[];
+}
+
+export interface FlatTraceDiffEntry {
+  path: string;
+  time: number;
+  lhs: string;
+  rhs: string;
+  classification: string;
 }
 
 export interface ActiveDriverConePayload {
@@ -224,12 +283,29 @@ export interface EvidencePacket {
     | "find_x_origin"
     | "query_wave_window"
     | "diff_traces";
-  status: string;
-  token_estimate: number;
-  max_tokens: number;
+  status?: string;
+  token_estimate?: number;
+  max_tokens?: number;
   truncated: boolean;
   warnings?: string[];
-  payload: Record<string, unknown>;
+  payload?: Record<string, unknown>;
+  // Native C++23 `WaveDb::EvidencePacket::ToJson()` flat schema fields:
+  query_time?: number;
+  query?: string;
+  summary?: string;
+  compaction_stage?: number;
+  total_matched?: number;
+  signals?: FlatInspectSignal[];
+  cone?: FlatConeNode[];
+  x_origin_signal?: string;
+  x_origin_time?: number;
+  x_origin_loc?: string;
+  x_origin_power_domain?: string;
+  x_origin_power_event?: string;
+  x_origin_power_detail?: string;
+  series?: FlatWaveSeries[];
+  first_divergence_time?: number;
+  diffs?: FlatTraceDiffEntry[];
 }
 
 export type SimControlAction =
@@ -256,6 +332,58 @@ export interface McpBridgeStatus {
   dir: string | null;
   commands_processed: number;
   last_command: string | null;
+}
+
+export interface OllamaStatusPayload {
+  checked: boolean;
+  reachable: boolean;
+  url: string;
+  host: string;
+  port: number;
+  models: string[];
+  fast_model: string | null;
+  coder_model: string | null;
+  active_model: string | null;
+  error: string | null;
+  checked_at_ms: number;
+}
+
+export type OllamaJobState = "idle" | "running" | "completed" | "cancelled" | "error";
+
+export interface OllamaJobStatus {
+  job_id: string;
+  status: OllamaJobState;
+  mode: "ask" | "diagnose";
+  intent: PromptIntentKind;
+  used_evidence: boolean;
+  model: string;
+  headline: string;
+  detail: string;
+  partial_text: string;
+  citations: string[];
+  error: string | null;
+  cancelled: boolean;
+  updated_at_ms: number;
+}
+
+export interface OllamaChunkEvent {
+  job_id: string;
+  delta: string;
+  accumulated_len: number;
+}
+
+export interface StartOllamaJobRequest {
+  mode: "ask" | "diagnose";
+  question?: string;
+  signal?: string | null;
+  time?: number | null;
+  includeEvidence?: boolean;
+}
+
+export interface CancelOllamaJobResponse {
+  cancelled: boolean;
+  job_id: string;
+  status: OllamaJobState;
 }
 
 export interface WhatIfForceInput {
@@ -290,12 +418,17 @@ export interface WorkspaceSummary {
   source_path: string | null;
   end_time: number;
   signal_count: number;
+  assertions_passed?: number;
+  assertions_failed?: number;
+  assertions_covered?: number;
   driver_port: number | null;
   mcp_bridge: McpBridgeStatus;
   sim_control: SimControlStatus;
   mcp_decision_ids: number[];
   ollama_url: string;
   ai_busy: boolean;
+  ollama_status?: OllamaStatusPayload;
+  ai_job?: OllamaJobStatus | null;
   sim_stdout: string;
   focused_source: SourceFocus | null;
   source_files: string[];
@@ -311,6 +444,10 @@ export interface SourceFilePayload {
 }
 
 export interface OllamaResponsePayload {
+  job_id?: string;
+  intent?: PromptIntentKind;
+  used_evidence?: boolean;
+  cancelled?: boolean;
   model: string;
   headline: string;
   detail: string;
@@ -320,9 +457,14 @@ export interface OllamaResponsePayload {
 
 export interface CopilotMessage {
   id: string;
+  jobId?: string;
   role: "user" | "assistant" | "error";
   headline: string;
   detail: string;
   model?: string;
+  intent?: PromptIntentKind;
+  usedEvidence?: boolean;
+  streaming?: boolean;
+  cancelled?: boolean;
   citations: string[];
 }
