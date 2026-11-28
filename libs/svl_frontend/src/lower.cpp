@@ -3,6 +3,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <unordered_set>
 #include <utility>
@@ -1846,6 +1847,7 @@ class Lowerer {
         .hvl_elem_width = esig.type.width,
         .hvl_elem_signed = esig.type.is_signed,
         .is_port = is_port,
+        .is_input_port = (is_port && esig.port_dir == lang::PortDir::kInput),
         .is_inout = (esig.port_dir == lang::PortDir::kInout),
         .init_val = (hvl_kind != ir::HvlKind::kNone) ? Logic4::Zero(64, false)
                                                      : DefaultInitForType(esig.type),
@@ -2238,6 +2240,8 @@ class Lowerer {
         return ir::DpiTypeKind::kChandle;
       case lang::BaseTypeKind::kLongint:
         return ir::DpiTypeKind::kInt64;
+      case lang::BaseTypeKind::kReal:
+        return ir::DpiTypeKind::kReal;
       case lang::BaseTypeKind::kInt:
       case lang::BaseTypeKind::kShortint:
       case lang::BaseTypeKind::kByte:
@@ -2273,6 +2277,7 @@ class Lowerer {
       ir_sub.return_width = rt.width;
       ir_sub.return_signed = rt.is_signed;
       ir_sub.return_four_state = rt.four_state;
+      ir_sub.return_is_real = (dpi.return_type.kind == lang::BaseTypeKind::kReal);
       ir_sub.return_dpi_type = ClassifyDpiType(dpi.return_type, rt);
     } else {
       ir_sub.returns_void = true;
@@ -2297,6 +2302,7 @@ class Lowerer {
           .width = art.width,
           .is_signed = art.is_signed,
           .four_state = art.four_state,
+          .is_real = (arg.type.kind == lang::BaseTypeKind::kReal),
           .dpi_type = ClassifyDpiType(arg.type, art),
       });
     }
@@ -2321,6 +2327,7 @@ class Lowerer {
       ir_sub.return_width = rt.width;
       ir_sub.return_signed = rt.is_signed;
       ir_sub.return_four_state = rt.four_state;
+      ir_sub.return_is_real = (sub.return_type.kind == lang::BaseTypeKind::kReal);
     } else {
       ir_sub.returns_void = true;
     }
@@ -2346,12 +2353,29 @@ class Lowerer {
           return (pos != std::string::npos) ? sub.name.substr(pos + 2u) : sub.name;
         }();
         ir_sub.return_slot = AddLocalSlot(fb, ret_name, ret_rt, DefaultInitForType(ret_rt));
+        if (sub.return_type.kind == lang::BaseTypeKind::kReal) {
+          (*fb.slots)[ir_sub.return_slot].is_real = true;
+        }
       }
 
       // Arguments.
       for (const lang::SubprogramArg& arg : sub.args) {
         const lang::ResolvedType art = ResolveAstTypeQuick(arg.type, ps.scope_idx);
-        const uint32_t slot = AddLocalSlot(fb, arg.name, art, DefaultInitForType(art));
+        Logic4 arg_init = DefaultInitForType(art);
+        if (arg.default_value != nullptr) {
+          if (const auto* rl = std::get_if<lang::RealLiteralExpr>(&arg.default_value->node);
+              rl != nullptr) {
+            arg_init = Logic4::FromU64(64, std::bit_cast<uint64_t>(rl->value), false);
+          } else if (auto cv = EvalStaticLogic(*arg.default_value, ps.scope_idx.value_or(0));
+                     cv.has_value()) {
+            arg_init = cv->Resize(art.width, art.is_signed);
+          }
+        }
+        const uint32_t slot = AddLocalSlot(fb, arg.name, art, std::move(arg_init));
+        const bool is_real_arg = (arg.type.kind == lang::BaseTypeKind::kReal);
+        if (is_real_arg) {
+          (*fb.slots)[slot].is_real = true;
+        }
         ir::ArgDir ad = ir::ArgDir::kInput;
         if (arg.dir == lang::PortDir::kOutput)
           ad = ir::ArgDir::kOutput;
@@ -2366,6 +2390,7 @@ class Lowerer {
             .width = art.width,
             .is_signed = art.is_signed,
             .four_state = art.four_state,
+            .is_real = is_real_arg,
         });
       }
 
@@ -4031,6 +4056,15 @@ class Lowerer {
                 .node = ir::ConstExpr{.value = std::move(*parsed)},
                 .loc = expr.loc,
             });
+          } else if constexpr (std::is_same_v<T, lang::RealLiteralExpr>) {
+            return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                .node =
+                    ir::ConstExpr{
+                        .value = Logic4::FromU64(64, std::bit_cast<uint64_t>(node.value), false),
+                        .is_real = true,
+                    },
+                .loc = expr.loc,
+            });
           } else if constexpr (std::is_same_v<T, lang::StringLiteralExpr>) {
             return std::make_unique<ir::IrExpr>(
                 ir::IrExpr{.node = ir::StringConstExpr{.value = node.value}, .loc = expr.loc});
@@ -4123,6 +4157,42 @@ class Lowerer {
                   eit != ctx.elab->enum_constants.end()) {
                 return std::make_unique<ir::IrExpr>(
                     ir::IrExpr{.node = ir::ConstExpr{.value = eit->second}, .loc = expr.loc});
+              }
+            }
+            // Package-scoped enum literal lookup (e.g. `FULL_ON` inside `package UPF;` or
+            // `UPF::FULL_ON`).
+            {
+              const std::string& target_pkg =
+                  !node.package_scope.empty() ? node.package_scope : pkg_ctx;
+              if (!target_pkg.empty()) {
+                if (const auto pit = elab_.packages.find(target_pkg); pit != elab_.packages.end()) {
+                  for (const lang::ModuleItem& pitem : pit->second->items) {
+                    if (const auto* td = std::get_if<lang::TypedefDecl>(&pitem.node);
+                        td != nullptr && td->type.kind == lang::BaseTypeKind::kEnum) {
+                      int64_t next_val = 0;
+                      const uint32_t ew = (td->type.enum_base != nullptr &&
+                                           td->type.enum_base->kind == lang::BaseTypeKind::kInt)
+                                              ? 32u
+                                              : 32u;
+                      for (const auto& em : td->type.enum_members) {
+                        int64_t cur_val = next_val;
+                        if (em.value != nullptr) {
+                          if (auto ev = EvalStaticI64(*em.value, sidx.value_or(0));
+                              ev.has_value()) {
+                            cur_val = *ev;
+                          }
+                        }
+                        if (em.name == node.name) {
+                          return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                              .node = ir::ConstExpr{.value = Logic4::FromI64(ew, cur_val, true)},
+                              .loc = expr.loc,
+                          });
+                        }
+                        next_val = cur_val + 1;
+                      }
+                    }
+                  }
+                }
               }
             }
             // Built-in `process::state` enum constants (IEEE 1800-2023 §9.7).
@@ -4521,6 +4591,14 @@ class Lowerer {
               cast.target_signed = true;
             } else if (node.target_type == "unsigned") {
               cast.target_signed = false;
+            } else if (node.target_type == "real" || node.target_type == "shortreal" ||
+                       node.target_type == "realtime") {
+              cast.target_width = 64;
+              cast.to_real = true;
+            } else if (node.target_type == "int") {
+              cast.target_width = 32;
+              cast.target_signed = true;
+              cast.from_real_to_int = true;
             } else if (node.width_expr != nullptr) {
               SVL_ASSIGN_OR_RETURN(const int64_t w,
                                    EvalStaticI64(*node.width_expr, sidx.value_or(0)));
@@ -5081,30 +5159,55 @@ class Lowerer {
       }
     }
 
-    // 2. Populate `read_signals` and sensitivity lists for continuous assigns, gates, and
-    // always_comb.
+    // 2. Populate `read_signals`, `write_signals`, and sensitivity lists for continuous assigns,
+    // gates, and always_comb.
     for (ir::SimProcess& proc : design_.processes) {
       std::vector<SignalId> reads;
+      std::vector<SignalId> writes;
       if (proc.cont_rhs != nullptr) {
         CollectExprReads(*proc.cont_rhs, reads, &sub_reads);
       }
+      if (proc.cont_net_target.has_value() && proc.cont_net_target->net.IsValid() &&
+          proc.cont_net_target->net.Index() < design_.nets.size()) {
+        const SignalId s = design_.nets[proc.cont_net_target->net.Index()].signal;
+        if (s.IsValid()) {
+          writes.push_back(s);
+        }
+      }
       if (proc.gate_spec.has_value()) {
-        if (proc.gate_spec->data_expr != nullptr) {
-          CollectExprReads(*proc.gate_spec->data_expr, reads, &sub_reads);
+        const auto& gs = *proc.gate_spec;
+        if (gs.data_expr != nullptr) {
+          CollectExprReads(*gs.data_expr, reads, &sub_reads);
         }
-        if (proc.gate_spec->ctrl_expr != nullptr) {
-          CollectExprReads(*proc.gate_spec->ctrl_expr, reads, &sub_reads);
+        if (gs.ctrl_expr != nullptr) {
+          CollectExprReads(*gs.ctrl_expr, reads, &sub_reads);
         }
-        for (const ir::IrExprPtr& ex : proc.gate_spec->extra_inputs) {
+        for (const ir::IrExprPtr& ex : gs.extra_inputs) {
           CollectExprReads(*ex, reads, &sub_reads);
+        }
+        if (const auto& dt = gs.direct_target; dt.has_value()) {
+          CollectLvalWrites(*dt, writes);
+        }
+        if (const auto& nt = gs.net_target; nt.has_value()) {
+          if (nt->net.IsValid() && nt->net.Index() < design_.nets.size()) {
+            const SignalId s = design_.nets[nt->net.Index()].signal;
+            if (s.IsValid()) {
+              writes.push_back(s);
+            }
+          }
         }
       }
       if (proc.body != nullptr) {
         CollectStmtReads(*proc.body, reads, &sub_reads);
+        CollectStmtWrites(*proc.body, writes);
       }
       std::ranges::sort(reads);
       reads.erase(std::ranges::unique(reads).begin(), reads.end());
       proc.read_signals = reads;
+
+      std::ranges::sort(writes);
+      writes.erase(std::ranges::unique(writes).begin(), writes.end());
+      proc.write_signals = writes;
 
       if (proc.kind == ir::SimProcessKind::kContinuousAssign ||
           proc.kind == ir::SimProcessKind::kGatePrimitive ||
@@ -5228,6 +5331,61 @@ class Lowerer {
         s.node);
   }
 
+  void CollectLvalWrites(const ir::IrLvalue& lv, std::vector<SignalId>& out) const {
+    std::visit(
+        [&](const auto& t) {
+          using T = std::decay_t<decltype(t)>;
+          if constexpr (std::is_same_v<T, ir::SignalLval>) {
+            if (t.signal.IsValid()) {
+              out.push_back(t.signal);
+            }
+          } else if constexpr (std::is_same_v<T, ir::ConcatLval>) {
+            for (const ir::IrLvalue& p : t.parts) {
+              CollectLvalWrites(p, out);
+            }
+          }
+        },
+        lv.target);
+  }
+
+  void CollectStmtWrites(const ir::IrStmt& s, std::vector<SignalId>& out) const {
+    std::visit(
+        [&](const auto& node) {
+          using T = std::decay_t<decltype(node)>;
+          if constexpr (std::is_same_v<T, ir::BlockIrStmt>) {
+            for (const ir::IrStmtPtr& st : node.stmts) {
+              CollectStmtWrites(*st, out);
+            }
+          } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
+            CollectLvalWrites(node.lhs, out);
+          } else if constexpr (std::is_same_v<T, ir::IfIrStmt>) {
+            CollectStmtWrites(*node.then_branch, out);
+            if (node.else_branch != nullptr) {
+              CollectStmtWrites(*node.else_branch, out);
+            }
+          } else if constexpr (std::is_same_v<T, ir::CaseIrStmt>) {
+            for (const ir::CaseIrItem& ci : node.items) {
+              CollectStmtWrites(*ci.body, out);
+            }
+          } else if constexpr (std::is_same_v<T, ir::ForIrStmt>) {
+            for (const ir::IrStmtPtr& st : node.init) {
+              CollectStmtWrites(*st, out);
+            }
+            for (const ir::IrStmtPtr& st : node.step) {
+              CollectStmtWrites(*st, out);
+            }
+            CollectStmtWrites(*node.body, out);
+          } else if constexpr (std::is_same_v<T, ir::WhileIrStmt> ||
+                               std::is_same_v<T, ir::RepeatIrStmt> ||
+                               std::is_same_v<T, ir::ForeverIrStmt> ||
+                               std::is_same_v<T, ir::DelayIrStmt> ||
+                               std::is_same_v<T, ir::EventWaitIrStmt>) {
+            CollectStmtWrites(*node.body, out);
+          }
+        },
+        s.node);
+  }
+
   // ===========================================================================
   // Helpers
   // ===========================================================================
@@ -5243,6 +5401,8 @@ class Lowerer {
             return node.package_scope.empty() ? node.name : (node.package_scope + "::" + node.name);
           } else if constexpr (std::is_same_v<T, lang::IntLiteralExpr>) {
             return node.raw;
+          } else if constexpr (std::is_same_v<T, lang::RealLiteralExpr>) {
+            return fmt::format("{}", node.value);
           } else if constexpr (std::is_same_v<T, lang::StringLiteralExpr>) {
             return "\"" + node.value + "\"";
           } else if constexpr (std::is_same_v<T, lang::MemberExpr>) {
@@ -5417,6 +5577,13 @@ class Lowerer {
         if (const auto tit = scopes_[*sidx].elab->typedefs.find(dt.type_name);
             tit != scopes_[*sidx].elab->typedefs.end()) {
           return tit->second;
+        }
+      } else {
+        for (const ScopeContext& sc : scopes_) {
+          if (const auto tit = sc.elab->typedefs.find(dt.type_name);
+              tit != sc.elab->typedefs.end()) {
+            return tit->second;
+          }
         }
       }
     }

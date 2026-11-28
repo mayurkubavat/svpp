@@ -137,6 +137,16 @@ if(SVL_HAS_CRAVE AND SVL_HAS_FC4SC)
   gtest_discover_tests(svl_cdg_test)
 endif()
 
+if(SVL_HAS_LP)
+  add_executable(svl_lp_test lp/svl_lp_test.cpp)
+  target_link_libraries(svl_lp_test PRIVATE svl::frontend svl::sim svl::lp GTest::gtest_main)
+  if(SVL_LP_RPATH_DIRS)
+    set_target_properties(svl_lp_test PROPERTIES BUILD_RPATH "${SVL_LP_RPATH_DIRS}")
+  endif()
+  svl_apply_test_cxx(svl_lp_test)
+  gtest_discover_tests(svl_lp_test)
+endif()
+
 # Optional zero-FFI Accellera SystemC 3.0 + TLM-2.0 in-process co-sim test (when installed on host)
 if(NOT SVL_ENABLE_ASAN_UBSAN AND NOT SVL_ENABLE_TSAN)
   set(_sc_candidates

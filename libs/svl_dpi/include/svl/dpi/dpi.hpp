@@ -110,6 +110,12 @@ class DpiRuntime final : public sim::DpiDispatcher {
   DpiRuntime(const DpiRuntime&) = delete;
   DpiRuntime& operator=(const DpiRuntime&) = delete;
 
+  /// Registers an in-process built-in DPI-C handler (e.g., `sclp_dpi_*` from `svl_lp`)
+  /// without requiring an external `-sv_lib` dynamic library.
+  using BuiltinHandler = std::function<Result<sim::DpiArgVal>(std::string_view scope_path,
+                                                              std::vector<sim::DpiArgVal>& args)>;
+  void RegisterBuiltinHandler(std::string c_name, BuiltinHandler handler);
+
   /// Loads a compiled C/C++ shared library (`.dylib`/`.so`) for `import "DPI-C"` resolution.
   [[nodiscard]] Status LoadLibrary(const std::filesystem::path& path);
 
@@ -128,6 +134,7 @@ class DpiRuntime final : public sim::DpiDispatcher {
   [[nodiscard]] Result<void*> ResolveImportSymbol(std::string_view c_name) const;
 
   std::vector<DpiLibrary> libs_;
+  std::unordered_map<std::string, BuiltinHandler> builtins_;
   DpiScopeTable scopes_;
   sim::Kernel* kernel_ = nullptr;
   std::unordered_map<std::string, svScope> scope_handles_;

@@ -224,6 +224,10 @@ DpiRuntime::~DpiRuntime() {
   Detach();
 }
 
+void DpiRuntime::RegisterBuiltinHandler(std::string c_name, BuiltinHandler handler) {
+  builtins_.insert_or_assign(std::move(c_name), std::move(handler));
+}
+
 Status DpiRuntime::LoadLibrary(const std::filesystem::path& path) {
   SVL_ASSIGN_OR_RETURN(DpiLibrary lib, DpiLibrary::Open(path));
   libs_.push_back(std::move(lib));
@@ -281,6 +285,9 @@ Result<void*> DpiRuntime::ResolveImportSymbol(std::string_view c_name) const {
 Result<sim::DpiArgVal> DpiRuntime::CallImport(const ir::SimSubprogram& sub,
                                               std::string_view scope_path,
                                               std::vector<sim::DpiArgVal>& args) {
+  if (const auto bit = builtins_.find(sub.dpi_c_name); bit != builtins_.end()) {
+    return bit->second(scope_path, args);
+  }
   if (sub.args.size() > 6u) {
     return std::unexpected(
         Error::Make(ErrorCode::kRuntime,
@@ -339,7 +346,8 @@ Result<sim::DpiArgVal> DpiRuntime::CallImport(const ir::SimSubprogram& sub,
                              : reinterpret_cast<uintptr_t>(storage[i].cstr);
         break;
       }
-      case ir::DpiTypeKind::kInt64: {
+      case ir::DpiTypeKind::kInt64:
+      case ir::DpiTypeKind::kReal: {
         storage[i].i64 =
             static_cast<int64_t>(av.bits.Resize(64, meta.is_signed).ToU64().value_or(0));
         raw_args[i] = is_out ? reinterpret_cast<uintptr_t>(&storage[i].i64)
@@ -415,6 +423,7 @@ Result<sim::DpiArgVal> DpiRuntime::CallImport(const ir::SimSubprogram& sub,
         args[i].str = (storage[i].cstr != nullptr) ? std::string(storage[i].cstr) : std::string{};
         break;
       case ir::DpiTypeKind::kInt64:
+      case ir::DpiTypeKind::kReal:
       case ir::DpiTypeKind::kChandle:
         args[i].bits = Logic4::FromI64(meta.width, storage[i].i64, meta.is_signed);
         break;

@@ -163,7 +163,9 @@ struct RunResult {
 struct DpiArgVal {
   Logic4 bits = Logic4::Zero(32, true);
   std::string str;
+  double real_val = 0.0;
   bool is_string = false;
+  bool is_real = false;
 };
 
 /// Abstract DPI-C invocation bridge implemented by `svl::dpi::DpiRuntime` in `libs/svl_dpi`.

@@ -102,6 +102,7 @@ struct SimSignal {
   uint32_t hvl_elem_width = 32;
   bool hvl_elem_signed = true;
   bool is_port = false;
+  bool is_input_port = false;
   bool is_inout = false;
   Logic4 init_val = Logic4::AllX(1);
   NetId backing_net = NetId::Invalid();  ///< Non-invalid when driven via multi-driver `SimNet`.
@@ -232,6 +233,7 @@ struct ConstExpr {
   Logic4 value;
   bool is_unsized_fill = false;  ///< True for `'0`, `'1`, `'x`, `'z` (adapts to context width).
   Bit4 fill_bit = Bit4::kZero;
+  bool is_real = false;  ///< True for IEEE-754 `double` bit-pattern stored in 64-bit `value`.
 };
 
 struct StringConstExpr {
@@ -295,6 +297,8 @@ struct SliceIrExpr {
 struct CastIrExpr {
   uint32_t target_width = 0;  ///< `0` means preserve width (e.g. `signed'(x)`).
   std::optional<bool> target_signed;
+  bool to_real = false;
+  bool from_real_to_int = false;
   IrExprPtr operand;
 };
 
@@ -732,6 +736,7 @@ enum class DpiTypeKind : uint8_t {
   kInt32,
   kUint32,
   kInt64,
+  kReal,
   kString,
   kLogicVec,
   kBitVec,
@@ -745,6 +750,7 @@ struct SubprogramArgMeta {
   uint32_t width = 32;
   bool is_signed = false;
   bool four_state = true;
+  bool is_real = false;
   DpiTypeKind dpi_type = DpiTypeKind::kInt32;
 };
 
@@ -753,6 +759,7 @@ struct LocalSlotMeta {
   uint32_t width = 32;
   bool is_signed = true;
   bool four_state = false;
+  bool is_real = false;
   HvlKind hvl_kind = HvlKind::kNone;
   ClassId class_id = ClassId::Invalid();
   std::optional<uint32_t> covergroup_id;
@@ -810,6 +817,7 @@ struct SimSubprogram {
   uint32_t return_width = 1;
   bool return_signed = false;
   bool return_four_state = true;
+  bool return_is_real = false;
   bool is_dpi_import = false;
   bool dpi_is_context = false;
   std::string dpi_c_name;

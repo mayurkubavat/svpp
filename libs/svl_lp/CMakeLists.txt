@@ -1,0 +1,36 @@
+add_library(svl_lp STATIC
+  src/lp_engine.cpp
+)
+add_library(svl::lp ALIAS svl_lp)
+
+target_include_directories(svl_lp
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>
+)
+
+target_link_libraries(svl_lp
+  PUBLIC
+    svl::sim
+  PRIVATE
+    SystemCLP::systemc-lp
+    SystemC::systemc
+    fmt::fmt
+    yyjson::yyjson
+)
+
+# Locate installed `systemc_lp_upf_pkg.sv` for auto-include / SV `import UPF::*;` support.
+get_target_property(_sclp_inc SystemCLP::systemc-lp INTERFACE_INCLUDE_DIRECTORIES)
+set(_sclp_upf_pkg_sv "")
+foreach(_d IN LISTS _sclp_inc)
+  if(EXISTS "${_d}/sysc_lp/sv/systemc_lp_upf_pkg.sv")
+    set(_sclp_upf_pkg_sv "${_d}/sysc_lp/sv/systemc_lp_upf_pkg.sv")
+    break()
+  endif()
+endforeach()
+
+target_compile_definitions(svl_lp PRIVATE
+  SC_CPLUSPLUS=201703L
+  SVL_SYSTEMC_LP_UPF_PKG_SV="${_sclp_upf_pkg_sv}"
+)
+svl_apply_adapter_cxx(svl_lp)

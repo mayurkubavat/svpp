@@ -190,7 +190,7 @@ struct PstSummary {
 struct PowerSummaryReport {
   bool enabled = false;
   std::string upf_source;
-  std::string corrupt_policy = "x";
+  std::string corrupt_policy;
   uint64_t seed = 1;
   size_t lint_count = 0;
   std::vector<std::string> lint_findings;

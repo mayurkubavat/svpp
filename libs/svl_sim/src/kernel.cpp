@@ -3,6 +3,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -944,9 +945,22 @@ struct Kernel::Impl {
 
   struct EvalVal {
     bool is_string = false;
+    bool is_real = false;
+    double real_val = 0.0;
     Logic4 logic = Logic4::Zero(1);
     std::string str;
   };
+
+  static double EvalValAsDouble(const EvalVal& v) noexcept {
+    if (v.is_real) {
+      return v.real_val;
+    }
+    if (v.logic.IsSigned()) {
+      return static_cast<double>(
+          static_cast<int64_t>(v.logic.Resize(64, true).ToU64().value_or(0)));
+    }
+    return static_cast<double>(v.logic.ToU64().value_or(0));
+  }
 
   EvalVal EvalExpr(const ir::SimDesign& design, const StateBuffer& state, const ir::IrExpr& expr,
                    const std::vector<Logic4>& locals, uint64_t now, uint32_t rec_depth,
@@ -955,6 +969,11 @@ struct Kernel::Impl {
         [&](const auto& node) -> EvalVal {
           using T = std::decay_t<decltype(node)>;
           if constexpr (std::is_same_v<T, ir::ConstExpr>) {
+            if (node.is_real) {
+              const auto rv = std::bit_cast<double>(node.value.ToU64().value_or(0));
+              return EvalVal{
+                  .is_string = false, .is_real = true, .real_val = rv, .logic = node.value};
+            }
             if (node.is_unsized_fill && ctx_width.has_value()) {
               return EvalVal{.is_string = false, .logic = FillBits(*ctx_width, node.fill_bit)};
             }
@@ -973,11 +992,20 @@ struct Kernel::Impl {
             return EvalVal{.is_string = false, .logic = r.has_value() ? *r : Logic4::AllX(1)};
           } else if constexpr (std::is_same_v<T, ir::LocalReadExpr>) {
             if (node.slot < locals.size()) {
-              if (current_local_metas_ != nullptr && node.slot < current_local_metas_->size() &&
-                  (*current_local_metas_)[node.slot].hvl_kind == ir::HvlKind::kString) {
-                const uint64_t sid = locals[node.slot].ToU64().value_or(0);
-                return EvalVal{
-                    .is_string = true, .logic = Logic4::Zero(1), .str = LookupLocalString(sid)};
+              if (current_local_metas_ != nullptr && node.slot < current_local_metas_->size()) {
+                const ir::LocalSlotMeta& lm = (*current_local_metas_)[node.slot];
+                if (lm.hvl_kind == ir::HvlKind::kString) {
+                  const uint64_t sid = locals[node.slot].ToU64().value_or(0);
+                  return EvalVal{
+                      .is_string = true, .logic = Logic4::Zero(1), .str = LookupLocalString(sid)};
+                }
+                if (lm.is_real) {
+                  const auto rv = std::bit_cast<double>(locals[node.slot].ToU64().value_or(0));
+                  return EvalVal{.is_string = false,
+                                 .is_real = true,
+                                 .real_val = rv,
+                                 .logic = locals[node.slot]};
+                }
               }
               return EvalVal{.is_string = false, .logic = locals[node.slot]};
             }
@@ -1009,6 +1037,46 @@ struct Kernel::Impl {
               }
               if (node.op == ir::IrBinaryOp::kNeq || node.op == ir::IrBinaryOp::kCaseNeq) {
                 return EvalVal{.is_string = false, .logic = Bool1(l.str != r.str)};
+              }
+            }
+            if (l.is_real || r.is_real) {
+              const double ld = EvalValAsDouble(l);
+              const double rd = EvalValAsDouble(r);
+              switch (node.op) {
+                case ir::IrBinaryOp::kAdd:
+                case ir::IrBinaryOp::kSub:
+                case ir::IrBinaryOp::kMul:
+                case ir::IrBinaryOp::kDiv: {
+                  double res = 0.0;
+                  if (node.op == ir::IrBinaryOp::kAdd)
+                    res = ld + rd;
+                  else if (node.op == ir::IrBinaryOp::kSub)
+                    res = ld - rd;
+                  else if (node.op == ir::IrBinaryOp::kMul)
+                    res = ld * rd;
+                  else
+                    res = (rd != 0.0) ? (ld / rd) : 0.0;
+                  return EvalVal{.is_string = false,
+                                 .is_real = true,
+                                 .real_val = res,
+                                 .logic = Logic4::FromU64(64, std::bit_cast<uint64_t>(res), false)};
+                }
+                case ir::IrBinaryOp::kEq:
+                case ir::IrBinaryOp::kCaseEq:
+                  return EvalVal{.is_string = false, .logic = Bool1(ld == rd)};
+                case ir::IrBinaryOp::kNeq:
+                case ir::IrBinaryOp::kCaseNeq:
+                  return EvalVal{.is_string = false, .logic = Bool1(ld != rd)};
+                case ir::IrBinaryOp::kLt:
+                  return EvalVal{.is_string = false, .logic = Bool1(ld < rd)};
+                case ir::IrBinaryOp::kLe:
+                  return EvalVal{.is_string = false, .logic = Bool1(ld <= rd)};
+                case ir::IrBinaryOp::kGt:
+                  return EvalVal{.is_string = false, .logic = Bool1(ld > rd)};
+                case ir::IrBinaryOp::kGe:
+                  return EvalVal{.is_string = false, .logic = Bool1(ld >= rd)};
+                default:
+                  break;
               }
             }
             return EvalVal{.is_string = false, .logic = EvalBinary(node.op, l.logic, r.logic)};
@@ -1096,6 +1164,19 @@ struct Kernel::Impl {
             const std::optional<uint32_t> hint =
                 node.target_width > 0 ? std::optional<uint32_t>(node.target_width) : ctx_width;
             const EvalVal op = EvalExpr(design, state, *node.operand, locals, now, rec_depth, hint);
+            if (node.to_real) {
+              const double rv = EvalValAsDouble(op);
+              return EvalVal{.is_string = false,
+                             .is_real = true,
+                             .real_val = rv,
+                             .logic = Logic4::FromU64(64, std::bit_cast<uint64_t>(rv), false)};
+            }
+            if (node.from_real_to_int && op.is_real) {
+              const uint32_t w = node.target_width > 0 ? node.target_width : 32u;
+              const bool sg = node.target_signed.value_or(true);
+              const auto iv = static_cast<int64_t>(std::llround(op.real_val));
+              return EvalVal{.is_string = false, .logic = Logic4::FromI64(w, iv, sg)};
+            }
             const uint32_t w = node.target_width > 0 ? node.target_width : op.logic.Width();
             const bool sg = node.target_signed.value_or(op.logic.IsSigned());
             return EvalVal{.is_string = false, .logic = op.logic.Resize(w, sg)};
@@ -2295,15 +2376,6 @@ struct Kernel::Impl {
                       const ir::SimSubprogram& sub, const std::vector<ir::IrExprPtr>& args,
                       const std::vector<std::optional<ir::IrLvalue>>& arg_lvals,
                       const std::vector<Logic4>& caller_locals, uint64_t now, uint32_t rec_depth) {
-    if (owner_kernel_ == nullptr || owner_kernel_->dpi_ == nullptr) {
-      runtime_error = Error::Make(
-          ErrorCode::kRuntime,
-          fmt::format("DPI-C import '{}' invoked without loaded library (-sv_lib)", sub.dpi_c_name),
-          sub.loc);
-      stop_requested = true;
-      return EvalVal{.is_string = false,
-                     .logic = Logic4::AllX(sub.return_width, sub.return_signed)};
-    }
     std::vector<DpiArgVal> dpi_args;
     dpi_args.reserve(sub.args.size());
     for (size_t i = 0; i < sub.args.size(); ++i) {
@@ -2313,12 +2385,105 @@ struct Kernel::Impl {
         const EvalVal av =
             EvalExpr(design, state, *args[i], caller_locals, now, rec_depth + 1, sub.args[i].width);
         dv.is_string = av.is_string || (sub.args[i].dpi_type == ir::DpiTypeKind::kString);
+        dv.is_real = av.is_real || (sub.args[i].dpi_type == ir::DpiTypeKind::kReal);
+        dv.real_val = dv.is_real ? EvalValAsDouble(av) : 0.0;
         dv.str = av.str;
-        dv.bits = av.logic.Resize(sub.args[i].width, sub.args[i].is_signed);
+        dv.bits = dv.is_real ? Logic4::FromU64(64, std::bit_cast<uint64_t>(dv.real_val), false)
+                             : av.logic.Resize(sub.args[i].width, sub.args[i].is_signed);
       } else {
         dv.is_string = (sub.args[i].dpi_type == ir::DpiTypeKind::kString);
+        dv.is_real = (sub.args[i].dpi_type == ir::DpiTypeKind::kReal);
       }
       dpi_args.push_back(std::move(dv));
+    }
+
+    // Built-in IEEE 1801 `package UPF;` DPI-C bridge (`systemc_lp_upf_pkg.sv`):
+    // routes directly into the attached `sim::PowerIntentEngine` so standard SV
+    // `import UPF::*;` testbenches work out-of-the-box without external `-sv_lib`.
+    if (owner_kernel_ != nullptr && owner_kernel_->lp_ != nullptr &&
+        sub.dpi_c_name.starts_with("sclp_dpi_")) {
+      PowerIntentEngine& lp = *owner_kernel_->lp_;
+      const std::string_view arg0 =
+          !dpi_args.empty() ? std::string_view(dpi_args[0].str) : std::string_view{};
+      const double arg1 = (dpi_args.size() >= 2u) ? dpi_args[1].real_val : 1.0;
+
+      auto apply_immediate_lp = [&]() {
+        if (mut_state_for_calls_ == nullptr) {
+          return;
+        }
+        std::vector<SignalId> changed;
+        if (auto st = lp.OnPostDelta(now, current_delta, *mut_state_for_calls_, changed);
+            !st.has_value()) {
+          runtime_error = st.error();
+          stop_requested = true;
+          return;
+        }
+        auto pevs = lp.DrainPendingEvents();
+        for (auto& ev : pevs) {
+          if (owner_kernel_->hook_ != nullptr) {
+            owner_kernel_->hook_->OnPowerDomainEvent(ev);
+          }
+          power_events.push_back(std::move(ev));
+        }
+        auto psts = lp.DrainPendingPstTransitions();
+        for (auto& tr : psts) {
+          if (owner_kernel_->hook_ != nullptr) {
+            owner_kernel_->hook_->OnPstTransitionEvent(tr);
+          }
+          pst_transitions.push_back(std::move(tr));
+        }
+        for (SignalId sig : changed) {
+          if (!sig.IsValid() || sig.Index() >= design.signals.size()) {
+            continue;
+          }
+          if (const auto cur = mut_state_for_calls_->ReadEffective(sig); cur.has_value()) {
+            const Logic4 prev =
+                (sig.Index() < lp_prev_state.size()) ? lp_prev_state[sig.Index()] : *cur;
+            OnSignalChanged(sig, prev, *cur, ProcessId::Invalid());
+          }
+        }
+      };
+
+      if (sub.dpi_c_name == "sclp_dpi_supply_on") {
+        const bool ok = lp.SupplyOn(arg0, arg1);
+        apply_immediate_lp();
+        return EvalVal{.is_string = false, .logic = Bool1(ok)};
+      }
+      if (sub.dpi_c_name == "sclp_dpi_supply_off") {
+        const bool ok = lp.SupplyOff(arg0);
+        apply_immediate_lp();
+        return EvalVal{.is_string = false, .logic = Bool1(ok)};
+      }
+      if (sub.dpi_c_name == "sclp_dpi_supply_partial_on") {
+        const bool ok = lp.SupplyPartialOn(arg0, arg1);
+        apply_immediate_lp();
+        return EvalVal{.is_string = false, .logic = Bool1(ok)};
+      }
+      if (sub.dpi_c_name == "sclp_dpi_get_supply_state") {
+        return EvalVal{.is_string = false,
+                       .logic = Logic4::FromI64(32, lp.GetSupplyState(arg0), true)};
+      }
+      if (sub.dpi_c_name == "sclp_dpi_get_supply_voltage") {
+        const double v = lp.GetSupplyVoltage(arg0);
+        return EvalVal{.is_string = false,
+                       .is_real = true,
+                       .real_val = v,
+                       .logic = Logic4::FromU64(64, std::bit_cast<uint64_t>(v), false)};
+      }
+      if (sub.dpi_c_name == "sclp_dpi_get_domain_simstate") {
+        return EvalVal{.is_string = false,
+                       .logic = Logic4::FromI64(32, lp.GetDomainSimstateInt(arg0), true)};
+      }
+    }
+
+    if (owner_kernel_ == nullptr || owner_kernel_->dpi_ == nullptr) {
+      runtime_error = Error::Make(
+          ErrorCode::kRuntime,
+          fmt::format("DPI-C import '{}' invoked without loaded library (-sv_lib)", sub.dpi_c_name),
+          sub.loc);
+      stop_requested = true;
+      return EvalVal{.is_string = false,
+                     .logic = Logic4::AllX(sub.return_width, sub.return_signed)};
     }
 
     std::string_view scope_path;
@@ -2361,7 +2526,10 @@ struct Kernel::Impl {
     }
     return EvalVal{
         .is_string = res->is_string,
-        .logic = res->bits.Resize(sub.return_width, sub.return_signed),
+        .is_real = res->is_real,
+        .real_val = res->real_val,
+        .logic = res->is_real ? Logic4::FromU64(64, std::bit_cast<uint64_t>(res->real_val), false)
+                              : res->bits.Resize(sub.return_width, sub.return_signed),
         .str = std::move(res->str),
     };
   }
@@ -2389,7 +2557,15 @@ struct Kernel::Impl {
       if (sub.args[i].dir != ir::ArgDir::kOutput) {
         const EvalVal av = EvalExpr(design, state, *call.args[i], caller_locals, now, rec_depth + 1,
                                     sub.args[i].width);
-        flocs[sub.args[i].local_slot] = av.logic.Resize(sub.args[i].width, sub.args[i].is_signed);
+        const uint32_t slot = sub.args[i].local_slot;
+        if (slot < sub.locals.size() && sub.locals[slot].hvl_kind == ir::HvlKind::kString) {
+          flocs[slot] = Logic4::FromU64(64, InternLocalString(av.str), false);
+        } else if (sub.args[i].is_real) {
+          const double rv = EvalValAsDouble(av);
+          flocs[slot] = Logic4::FromU64(64, std::bit_cast<uint64_t>(rv), false);
+        } else {
+          flocs[slot] = av.logic.Resize(sub.args[i].width, sub.args[i].is_signed);
+        }
       }
     }
 
@@ -2421,6 +2597,11 @@ struct Kernel::Impl {
 
     if (sub.returns_void || sub.return_slot >= flocs.size()) {
       return EvalVal{.is_string = false, .logic = Logic4::Zero(1)};
+    }
+    if (sub.return_is_real) {
+      const auto rv = std::bit_cast<double>(flocs[sub.return_slot].ToU64().value_or(0));
+      return EvalVal{
+          .is_string = false, .is_real = true, .real_val = rv, .logic = flocs[sub.return_slot]};
     }
     return EvalVal{.is_string = false,
                    .logic = flocs[sub.return_slot].Resize(sub.return_width, sub.return_signed)};
