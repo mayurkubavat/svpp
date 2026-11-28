@@ -21,6 +21,7 @@ void PrintHelp() {
       "\n"
       "Usage:\n"
       "  sv++ [options] <file.sv>...\n"
+      "  sv++ check       [options] <file.sv>...\n"
       "  sv++ inspect     [options] <file.sv|trace.vcd>\n"
       "  sv++ cone        [options] <file.sv> --signal <path>\n"
       "  sv++ x-origin    [options] <file.sv> --signal <path>\n"
@@ -57,6 +58,9 @@ void PrintHelp() {
       "  --max-time <T>          Stop simulation at time T\n"
       "  --strict-time-limit     Exit with code 5 if --max-time is reached\n"
       "  --vcd <path>            Write IEEE 1364 VCD waveform to <path>\n"
+      "  --diag-format=FMT       Diagnostic format: human|json|sarif (default: human)\n"
+      "  -Werror                 Promote all compiler warnings to errors\n"
+      "  -Wno-<id>               Suppress warning by code or slug (e.g. -Wno-W1501)\n"
       "  --json                  Emit structured JSON result (`svpp.run/1`)\n"
       "  --stats-json            Emit structured design/run stats (`svpp.stats/1`)\n"
       "  -gui, --gui             Launch SV++ Studio GUI workbench\n"
@@ -224,7 +228,7 @@ svpp::Status ParseFilelist(const std::filesystem::path& fl_path, bool relative_t
     }
     if (content[i] == '/' && i + 1 < n && content[i + 1] == '*') {
       i += 2;
-      while (i + 1 < n && !(content[i] == '*' && content[i + 1] == '/')) {
+      while (i + 1 < n && (content[i] != '*' || content[i + 1] != '/')) {
         ++i;
       }
       i = std::min(n, i + 2);
@@ -254,11 +258,22 @@ svpp::Status ParseFilelist(const std::filesystem::path& fl_path, bool relative_t
 
   for (size_t t = 0; t < tokens.size(); ++t) {
     const std::string_view arg = tokens[t];
-    if (arg == "-f" && t + 1 < tokens.size()) {
+    auto need_val = [&](std::string_view opt) -> svpp::Status {
+      if (t + 1 >= tokens.size()) {
+        return std::unexpected(svpp::Error::Make(
+            svpp::ErrorCode::kInvalidOption,
+            fmt::format("missing argument for '{}' in filelist '{}'", opt, fl_path.string())));
+      }
+      return svpp::OkStatus();
+    };
+    if (arg == "-f") {
+      SVPP_RETURN_IF_ERROR(need_val(arg));
       SVPP_RETURN_IF_ERROR(ParseFilelist(resolve_path(tokens[++t]), false, out, depth + 1));
-    } else if (arg == "-F" && t + 1 < tokens.size()) {
+    } else if (arg == "-F") {
+      SVPP_RETURN_IF_ERROR(need_val(arg));
       SVPP_RETURN_IF_ERROR(ParseFilelist(resolve_path(tokens[++t]), true, out, depth + 1));
-    } else if (arg == "-I" && t + 1 < tokens.size()) {
+    } else if (arg == "-I") {
+      SVPP_RETURN_IF_ERROR(need_val(arg));
       out.comp_opts.include_dirs.push_back(resolve_path(tokens[++t]));
     } else if (arg.starts_with("+incdir+")) {
       std::string_view rest = arg.substr(8);
@@ -274,21 +289,34 @@ svpp::Status ParseFilelist(const std::filesystem::path& fl_path, bool relative_t
         }
         rest = rest.substr(plus + 1);
       }
-    } else if (arg == "-D" && t + 1 < tokens.size()) {
+    } else if (arg == "-D") {
+      SVPP_RETURN_IF_ERROR(need_val(arg));
       ParseKeyValue(tokens[++t], out.comp_opts.defines);
     } else if (arg.starts_with("-D") && arg.size() > 2) {
       ParseKeyValue(arg.substr(2), out.comp_opts.defines);
     } else if (arg.starts_with("+define+")) {
       ParseKeyValue(arg.substr(8), out.comp_opts.defines);
-    } else if (arg == "-G" && t + 1 < tokens.size()) {
+    } else if (arg == "-G") {
+      SVPP_RETURN_IF_ERROR(need_val(arg));
       ParseKeyValue(tokens[++t], out.comp_opts.param_overrides);
-    } else if (arg == "--top" && t + 1 < tokens.size()) {
+    } else if (arg == "--top") {
+      SVPP_RETURN_IF_ERROR(need_val(arg));
       out.comp_opts.top_module = tokens[++t];
-    } else if (arg == "-sv_lib" && t + 1 < tokens.size()) {
+    } else if (arg == "-sv_lib") {
+      SVPP_RETURN_IF_ERROR(need_val(arg));
       out.sv_libs.push_back(resolve_path(tokens[++t]));
-    } else if (arg == "--vpi" && t + 1 < tokens.size()) {
+    } else if (arg == "--vpi") {
+      SVPP_RETURN_IF_ERROR(need_val(arg));
       out.vpi_libs.push_back(resolve_path(tokens[++t]));
-    } else if (!arg.empty() && arg[0] != '-' && arg[0] != '+') {
+    } else if (arg == "-Werror") {
+      out.comp_opts.diag_filter.warnings_as_errors = true;
+    } else if (arg.starts_with("-Wno-") && arg.size() > 5) {
+      out.comp_opts.diag_filter.AddSuppress(std::string(arg.substr(5)));
+    } else if (!arg.empty() && (arg[0] == '-' || arg[0] == '+')) {
+      return std::unexpected(svpp::Error::Make(
+          svpp::ErrorCode::kInvalidOption,
+          fmt::format("unknown option '{}' in filelist '{}'", arg, fl_path.string())));
+    } else if (!arg.empty()) {
       out.files.push_back(resolve_path(arg));
     }
   }
@@ -342,29 +370,50 @@ svpp::Result<svpp::wavedb::WaveDb> LoadWaveDbFromPath(const std::filesystem::pat
 
 bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
                             std::optional<uint64_t>& max_time, svpp::Status& err_out) {
+  if (TryConsumeDiagOption(argc, argv, i, in, err_out)) {
+    return true;
+  }
   const std::string_view arg(argv[i]);
-  if (arg == "--top" && i + 1 < argc) {
-    in.comp_opts.top_module = argv[++i];
+  auto require_arg = [&](std::string_view opt) -> bool {
+    if (i + 1 >= argc) {
+      err_out = std::unexpected(svpp::Error::Make(
+          svpp::ErrorCode::kInvalidOption, fmt::format("missing argument for option '{}'", opt)));
+      return false;
+    }
+    return true;
+  };
+  if (arg == "--top") {
+    if (require_arg(arg)) {
+      in.comp_opts.top_module = argv[++i];
+    }
     return true;
   }
-  if (arg == "-f" && i + 1 < argc) {
-    err_out = ParseFilelist(argv[++i], false, in);
+  if (arg == "-f") {
+    if (require_arg(arg)) {
+      err_out = ParseFilelist(argv[++i], false, in);
+    }
     return true;
   }
-  if (arg == "-F" && i + 1 < argc) {
-    err_out = ParseFilelist(argv[++i], true, in);
+  if (arg == "-F") {
+    if (require_arg(arg)) {
+      err_out = ParseFilelist(argv[++i], true, in);
+    }
     return true;
   }
-  if (arg == "-I" && i + 1 < argc) {
-    in.comp_opts.include_dirs.emplace_back(argv[++i]);
+  if (arg == "-I") {
+    if (require_arg(arg)) {
+      in.comp_opts.include_dirs.emplace_back(argv[++i]);
+    }
     return true;
   }
   if (arg.starts_with("+incdir+")) {
     in.comp_opts.include_dirs.emplace_back(arg.substr(8));
     return true;
   }
-  if (arg == "-D" && i + 1 < argc) {
-    ParseKeyValue(argv[++i], in.comp_opts.defines);
+  if (arg == "-D") {
+    if (require_arg(arg)) {
+      ParseKeyValue(argv[++i], in.comp_opts.defines);
+    }
     return true;
   }
   if (arg.starts_with("-D") && arg.size() > 2) {
@@ -375,20 +424,28 @@ bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
     ParseKeyValue(arg.substr(8), in.comp_opts.defines);
     return true;
   }
-  if (arg == "-G" && i + 1 < argc) {
-    ParseKeyValue(argv[++i], in.comp_opts.param_overrides);
+  if (arg == "-G") {
+    if (require_arg(arg)) {
+      ParseKeyValue(argv[++i], in.comp_opts.param_overrides);
+    }
     return true;
   }
-  if (arg == "-sv_lib" && i + 1 < argc) {
-    in.sv_libs.emplace_back(argv[++i]);
+  if (arg == "-sv_lib") {
+    if (require_arg(arg)) {
+      in.sv_libs.emplace_back(argv[++i]);
+    }
     return true;
   }
-  if (arg == "--vpi" && i + 1 < argc) {
-    in.vpi_libs.emplace_back(argv[++i]);
+  if (arg == "--vpi") {
+    if (require_arg(arg)) {
+      in.vpi_libs.emplace_back(argv[++i]);
+    }
     return true;
   }
-  if (arg == "--max-time" && i + 1 < argc) {
-    max_time = std::strtoull(argv[++i], nullptr, 10);
+  if (arg == "--max-time") {
+    if (require_arg(arg)) {
+      max_time = std::strtoull(argv[++i], nullptr, 10);
+    }
     return true;
   }
   if (arg == "--upf" && i + 1 < argc) {

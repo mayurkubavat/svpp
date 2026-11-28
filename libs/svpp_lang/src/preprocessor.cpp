@@ -140,18 +140,32 @@ bool Preprocessor::IsDefined(std::string_view name) const noexcept {
   return macros_.contains(std::string(name));
 }
 
+Status Preprocessor::EmitOrFail(DiagnosticCode code, std::string message, SourceLoc loc,
+                                uint32_t span_len, std::vector<std::string> suggestions) const {
+  if (options_.diagnostics == nullptr) {
+    return std::unexpected(Error::Make(DiagnosticCodeToErrorCode(code), std::move(message), loc)
+                               .WithSuggestions(std::move(suggestions)));
+  }
+  Diagnostic d = Diagnostic::MakeError(code, std::move(message), sources_.MakeSpan(loc, span_len));
+  d.suggestions = std::move(suggestions);
+  sources_.EnrichDiagnostic(d, loc, current_expansion_id_);
+  options_.diagnostics->Emit(std::move(d));
+  return OkStatus();
+}
+
 Result<PreprocessOutput> Preprocessor::PreprocessFiles(const std::vector<uint32_t>& file_ids) {
   PreprocessOutput out;
   cond_stack_.clear();
+  current_expansion_id_ = 0;
 
   for (uint32_t fid : file_ids) {
     SVPP_RETURN_IF_ERROR(ProcessFile(fid, 0, out.tokens));
   }
 
   if (!cond_stack_.empty()) {
-    return std::unexpected(Error::Make(ErrorCode::kCompile,
-                                       "unterminated `ifdef/`ifndef block (missing `endif)",
-                                       cond_stack_.back().loc));
+    SVPP_RETURN_IF_ERROR(EmitOrFail(DiagnosticCode::kPpConditionalMismatch,
+                                    "unterminated `ifdef/`ifndef block (missing `endif)",
+                                    cond_stack_.back().loc, 6));
   }
 
   out.tokens.push_back(Token{
@@ -168,20 +182,22 @@ Result<PreprocessOutput> Preprocessor::PreprocessFiles(const std::vector<uint32_
 Status Preprocessor::ProcessFile(uint32_t file_id, uint32_t include_depth,
                                  std::vector<Token>& out) {
   if (include_depth > options_.max_include_depth) {
-    return std::unexpected(Error::Make(ErrorCode::kCompile,
-                                       "`include nesting depth exceeded (possible include cycle)"));
+    return EmitOrFail(DiagnosticCode::kPpIncludeDepth,
+                      "`include nesting depth exceeded (possible include cycle)",
+                      SourceLoc::Unknown(), 8);
   }
   const SourceFile* f = sources_.GetFile(file_id);
   if (f == nullptr) {
     return std::unexpected(
         Error::Make(ErrorCode::kInternal, fmt::format("unknown file_id {}", file_id)));
   }
-  return ExpandText(f->content, file_id, 0, include_depth, 0, 0, 0, out);
+  return ExpandText(f->content, file_id, 0, include_depth, 0, 0, 0, SourceLoc::Unknown(), out);
 }
 
 Status Preprocessor::ExpandText(std::string_view text, uint32_t file_id, uint32_t base_offset,
                                 uint32_t include_depth, uint32_t macro_depth, uint32_t exp_file,
-                                uint32_t exp_line, std::vector<Token>& out) {
+                                uint32_t exp_line, SourceLoc macro_def_loc,
+                                std::vector<Token>& out) {
   size_t pos = 0;
   size_t chunk_start = 0;
 
@@ -190,21 +206,23 @@ Status Preprocessor::ExpandText(std::string_view text, uint32_t file_id, uint32_
       return OkStatus();
     }
     const std::string_view slice = text.substr(chunk_start, end - chunk_start);
+    const bool in_macro = (macro_depth > 0);
     const SourceLoc loc =
-        (file_id != 0)
+        (!in_macro && file_id != 0)
             ? sources_.LookupLoc(file_id, base_offset + static_cast<uint32_t>(chunk_start),
                                  exp_file, exp_line)
-            : SourceLoc{.file = exp_file,
-                        .line = exp_line,
-                        .column = 1,
-                        .expansion_file = 0,
-                        .expansion_line = 0};
+            : SourceLoc{.file = macro_def_loc.file != 0 ? macro_def_loc.file : exp_file,
+                        .line = macro_def_loc.line != 0 ? macro_def_loc.line : exp_line,
+                        .column = macro_def_loc.column != 0 ? macro_def_loc.column : 1u,
+                        .expansion_file = exp_file,
+                        .expansion_line = exp_line};
 
     // When lexing directly from a registered source file with base_offset == 0 and no macro
     // expansion, preserve exact per-token line/col via LexSnippet only for sub-slices or
     // compute exact offsets per token.
-    SVPP_ASSIGN_OR_RETURN(std::vector<Token> toks, LexSnippet(slice, loc));
-    if (file_id != 0) {
+    SVPP_ASSIGN_OR_RETURN(std::vector<Token> toks, LexSnippet(slice, loc, options_.diagnostics,
+                                                              &sources_, current_expansion_id_));
+    if (!in_macro && file_id != 0) {
       // Refine per-token line/col by counting newlines inside `slice` if needed; for exact
       // fidelity on multi-line chunks, scan line starts inside `slice` relative to `loc`.
       uint32_t cur_line = loc.line;
@@ -303,11 +321,13 @@ Status Preprocessor::ExpandText(std::string_view text, uint32_t file_id, uint32_
           }
           scan += step;
         }
+        t.expansion_id = current_expansion_id_;
         out.push_back(std::move(t));
       }
     } else {
       for (Token& t : toks) {
         if (!t.IsEof()) {
+          t.expansion_id = current_expansion_id_;
           out.push_back(std::move(t));
         }
       }
@@ -350,7 +370,7 @@ Status Preprocessor::ExpandText(std::string_view text, uint32_t file_id, uint32_
     if (c == '`') {
       SVPP_RETURN_IF_ERROR(flush_chunk(pos));
       SVPP_RETURN_IF_ERROR(HandleDirective(text, pos, file_id, base_offset, include_depth,
-                                           macro_depth, exp_file, exp_line, out));
+                                           macro_depth, exp_file, exp_line, macro_def_loc, out));
       chunk_start = pos;
       continue;
     }
@@ -363,15 +383,17 @@ Status Preprocessor::ExpandText(std::string_view text, uint32_t file_id, uint32_
 Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_t file_id,
                                      uint32_t base_offset, uint32_t include_depth,
                                      uint32_t macro_depth, uint32_t exp_file, uint32_t exp_line,
-                                     std::vector<Token>& out) {
-  const SourceLoc loc = (file_id != 0)
-                            ? sources_.LookupLoc(file_id, base_offset + static_cast<uint32_t>(pos),
-                                                 exp_file, exp_line)
-                            : SourceLoc{.file = exp_file,
-                                        .line = exp_line,
-                                        .column = 1,
-                                        .expansion_file = 0,
-                                        .expansion_line = 0};
+                                     SourceLoc macro_def_loc, std::vector<Token>& out) {
+  const bool in_macro = (macro_depth > 0);
+  const SourceLoc loc =
+      (!in_macro && file_id != 0)
+          ? sources_.LookupLoc(file_id, base_offset + static_cast<uint32_t>(pos), exp_file,
+                               exp_line)
+          : SourceLoc{.file = macro_def_loc.file != 0 ? macro_def_loc.file : exp_file,
+                      .line = macro_def_loc.line != 0 ? macro_def_loc.line : exp_line,
+                      .column = macro_def_loc.column != 0 ? macro_def_loc.column : 1u,
+                      .expansion_file = exp_file,
+                      .expansion_line = exp_line};
 
   ++pos;  // consume '`'
   const size_t name_start = pos;
@@ -401,8 +423,8 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
   }
   if (name == "elsif") {
     if (cond_stack_.empty() || cond_stack_.back().seen_else) {
-      return std::unexpected(
-          Error::Make(ErrorCode::kCompile, "misplaced `elsif without matching `ifdef", loc));
+      return EmitOrFail(DiagnosticCode::kPpConditionalMismatch,
+                        "misplaced `elsif without matching `ifdef", loc, 6);
     }
     SkipSpacesNoNewline(text, pos);
     const size_t id_start = pos;
@@ -418,8 +440,8 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
   }
   if (name == "else") {
     if (cond_stack_.empty() || cond_stack_.back().seen_else) {
-      return std::unexpected(
-          Error::Make(ErrorCode::kCompile, "misplaced `else without matching `ifdef", loc));
+      return EmitOrFail(DiagnosticCode::kPpConditionalMismatch,
+                        "misplaced `else without matching `ifdef", loc, 5);
     }
     CondFrame& top = cond_stack_.back();
     top.seen_else = true;
@@ -429,8 +451,8 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
   }
   if (name == "endif") {
     if (cond_stack_.empty()) {
-      return std::unexpected(
-          Error::Make(ErrorCode::kCompile, "misplaced `endif without matching `ifdef", loc));
+      return EmitOrFail(DiagnosticCode::kPpConditionalMismatch,
+                        "misplaced `endif without matching `ifdef", loc, 6);
     }
     cond_stack_.pop_back();
     return OkStatus();
@@ -484,8 +506,8 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
   if (name == "include") {
     SkipSpacesNoNewline(text, pos);
     if (pos >= text.size() || (text[pos] != '"' && text[pos] != '<')) {
-      return std::unexpected(
-          Error::Make(ErrorCode::kCompile, "expected \"filename\" after `include", loc));
+      return EmitOrFail(DiagnosticCode::kPpDirectiveSyntax, "expected \"filename\" after `include",
+                        loc, 8);
     }
     const char close = (text[pos] == '"') ? '"' : '>';
     ++pos;
@@ -497,20 +519,30 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
     if (pos < text.size() && text[pos] == close) {
       ++pos;
     }
-    SVPP_ASSIGN_OR_RETURN(const uint32_t inc_fid, sources_.LoadInclude(fname, file_id, loc));
-    return ProcessFile(inc_fid, include_depth + 1, out);
+    auto inc_fid = sources_.LoadInclude(fname, file_id, loc);
+    if (!inc_fid.has_value()) {
+      return EmitOrFail(DiagnosticCode::kPpIncludeNotFound, inc_fid.error().message, loc,
+                        static_cast<uint32_t>(8 + fname.size()));
+    }
+    return ProcessFile(*inc_fid, include_depth + 1, out);
   }
 
   // Macro invocation (`NAME or `NAME(arg1, arg2)).
   const auto it = macros_.find(std::string(name));
   if (it == macros_.end()) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kCompile,
-                    fmt::format("undefined preprocessor macro or directive '`{}'", name), loc));
+    std::vector<std::string_view> defined;
+    defined.reserve(macros_.size());
+    for (const auto& [mname, _] : macros_) {
+      defined.push_back(mname);
+    }
+    return EmitOrFail(DiagnosticCode::kPpUndefinedMacro,
+                      fmt::format("undefined preprocessor macro or directive '`{}'", name), loc,
+                      static_cast<uint32_t>(1 + name.size()), DidYouMean(name, defined));
   }
   if (macro_depth >= options_.max_macro_depth) {
-    return std::unexpected(Error::Make(
-        ErrorCode::kCompile, fmt::format("macro expansion depth exceeded for '`{}'", name), loc));
+    return EmitOrFail(DiagnosticCode::kPpMacroDepth,
+                      fmt::format("macro expansion depth exceeded for '`{}'", name), loc,
+                      static_cast<uint32_t>(1 + name.size()));
   }
 
   const MacroDef def = it->second;  // Copy so recursive macros cannot invalidate references.
@@ -518,9 +550,9 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
   if (def.function_like) {
     SkipSpacesNoNewline(text, pos);
     if (pos >= text.size() || text[pos] != '(') {
-      return std::unexpected(
-          Error::Make(ErrorCode::kCompile,
-                      fmt::format("expected '(' after function-like macro '`{}'", name), loc));
+      return EmitOrFail(DiagnosticCode::kPpMacroArgs,
+                        fmt::format("expected '(' after function-like macro '`{}'", name), loc,
+                        static_cast<uint32_t>(1 + name.size()));
     }
     ++pos;  // consume '('
     int paren_depth = 1;
@@ -558,25 +590,33 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
       }
     }
     if (paren_depth != 0) {
-      return std::unexpected(
-          Error::Make(ErrorCode::kCompile,
-                      fmt::format("unterminated argument list for macro '`{}'", name), loc));
+      return EmitOrFail(DiagnosticCode::kPpMacroArgs,
+                        fmt::format("unterminated argument list for macro '`{}'", name), loc,
+                        static_cast<uint32_t>(1 + name.size()));
     }
   }
 
-  SVPP_ASSIGN_OR_RETURN(std::string expanded, SubstituteMacro(def, args, loc));
+  auto expanded = SubstituteMacro(def, args, loc);
+  if (!expanded.has_value()) {
+    return EmitOrFail(DiagnosticCode::kPpMacroArgs, expanded.error().message, loc,
+                      static_cast<uint32_t>(1 + name.size()));
+  }
   const uint32_t next_exp_file = (exp_file != 0) ? exp_file : loc.file;
   const uint32_t next_exp_line = (exp_line != 0) ? exp_line : loc.line;
-  return ExpandText(expanded, def.def_loc.file, 0, include_depth, macro_depth + 1, next_exp_file,
-                    next_exp_line, out);
+  const uint32_t prev_exp_id = current_expansion_id_;
+  current_expansion_id_ = sources_.AddMacroExpansion(def.name, loc, def.def_loc, prev_exp_id);
+  const Status st = ExpandText(*expanded, def.def_loc.file, 0, include_depth, macro_depth + 1,
+                               next_exp_file, next_exp_line, def.def_loc, out);
+  current_expansion_id_ = prev_exp_id;
+  return st;
 }
 
 Status Preprocessor::ParseDefine(std::string_view text, size_t& pos, SourceLoc loc) {
   SkipSpacesNoNewline(text, pos);
   const size_t id_start = pos;
   if (pos >= text.size() || !IsIdentStart(text[pos])) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kCompile, "expected macro name after `define", loc));
+    return EmitOrFail(DiagnosticCode::kPpDirectiveSyntax, "expected macro name after `define", loc,
+                      7);
   }
   while (pos < text.size() && IsIdentCont(text[pos])) {
     ++pos;
@@ -634,6 +674,22 @@ Status Preprocessor::ParseDefine(std::string_view text, size_t& pos, SourceLoc l
 
   SkipSpacesNoNewline(text, pos);
   def.body = std::string(Trim(ReadLogicalLine(text, pos)));
+  if (options_.diagnostics != nullptr) {
+    if (const auto prev = macros_.find(def.name);
+        prev != macros_.end() && prev->second.body != def.body) {
+      Diagnostic w = Diagnostic::MakeWarning(
+          DiagnosticCode::kPpRedefinedMacro, fmt::format("macro '{}' redefined", def.name),
+          sources_.MakeSpan(loc, static_cast<uint32_t>(7 + def.name.size())));
+      if (prev->second.def_loc.IsKnown()) {
+        w.notes.push_back(DiagnosticNote{
+            .message = fmt::format("previous definition of '{}' was here", def.name),
+            .span =
+                sources_.MakeSpan(prev->second.def_loc, static_cast<uint32_t>(7 + def.name.size())),
+        });
+      }
+      options_.diagnostics->Emit(std::move(w));
+    }
+  }
   macros_.insert_or_assign(def.name, std::move(def));
   return OkStatus();
 }
@@ -642,18 +698,22 @@ Status Preprocessor::ParseTimescale(std::string_view text, size_t& pos, SourceLo
   const std::string line = ReadLogicalLine(text, pos);
   const size_t slash = line.find('/');
   if (slash == std::string::npos) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kCompile, "expected '/' in `timescale directive", loc));
+    return EmitOrFail(DiagnosticCode::kPpTimescale, "expected '/' in `timescale directive", loc,
+                      10);
   }
-  SVPP_ASSIGN_OR_RETURN(const int32_t unit_exp,
-                        ParseTimeUnitSpec(std::string_view(line).substr(0, slash), loc));
-  SVPP_ASSIGN_OR_RETURN(const int32_t prec_exp,
-                        ParseTimeUnitSpec(std::string_view(line).substr(slash + 1), loc));
-  if (prec_exp > unit_exp) {
-    return std::unexpected(Error::Make(
-        ErrorCode::kCompile, "`timescale precision must not be coarser than time unit", loc));
+  auto unit_exp = ParseTimeUnitSpec(std::string_view(line).substr(0, slash), loc);
+  if (!unit_exp.has_value()) {
+    return EmitOrFail(DiagnosticCode::kPpTimescale, unit_exp.error().message, loc, 10);
   }
-  timescale_ = Timescale{.unit_exp = unit_exp, .precision_exp = prec_exp};
+  auto prec_exp = ParseTimeUnitSpec(std::string_view(line).substr(slash + 1), loc);
+  if (!prec_exp.has_value()) {
+    return EmitOrFail(DiagnosticCode::kPpTimescale, prec_exp.error().message, loc, 10);
+  }
+  if (*prec_exp > *unit_exp) {
+    return EmitOrFail(DiagnosticCode::kPpTimescale,
+                      "`timescale precision must not be coarser than time unit", loc, 10);
+  }
+  timescale_ = Timescale{.unit_exp = *unit_exp, .precision_exp = *prec_exp};
   return OkStatus();
 }
 

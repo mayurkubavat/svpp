@@ -10,7 +10,8 @@ add_library(
   src/parser_crv_cov.cpp
   src/parser_stmt.cpp
   src/parser_expr.cpp
-  src/elab.cpp)
+  src/elab.cpp
+  src/elab_eval.cpp)
 
 add_library(svpp::lang ALIAS svpp_lang)
 

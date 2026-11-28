@@ -17,13 +17,13 @@
 //   sv++ mcp         [--ui-bridge-dir <dir>]  — 28-tool stdio JSON-RPC 2.0 MCP server
 //   sv++ -gui        [file.sv]                — Launch native SV++ Studio GUI host
 //
-// Exit codes (stable contract):
-//   0 = success
-//   1 = runtime simulation error / `$fatal`
-//   2 = invalid CLI usage / unknown option
-//   3 = compile / elaboration error
+// Exit codes (frozen v0.9.0 contract):
+//   0 = pass
+//   1 = compile / elaboration / lowering error
+//   2 = runtime simulation error, `$fatal`, or SVA assertion failure
+//   3 = invalid CLI usage, unknown option, or filesystem I/O error
 //   4 = unsupported LRM construct (e.g. `rand`/`covergroup` in `--sim-only` builds/mode)
-//   5 = reached `--max-time` with `--strict-time-limit`
+//   5 = watchdog / time-limit / resource-cap / internal error
 // =============================================================================
 
 #include <fmt/format.h>
@@ -116,7 +116,7 @@ int HandleCosimSubcommand(int argc, char** argv) {
         b.sv_path = parts[0];
         b.sc_port = (parts.size() > 1 && !parts[1].empty()) ? parts[1] : parts[0];
         b.sv_to_sc = (parts.size() > 2 && parts[2] == "in");
-        b.sc_is_2state = !(parts.size() > 3 && parts[3] == "4state");
+        b.sc_is_2state = (parts.size() <= 3 || parts[3] != "4state");
         bindings.push_back(std::move(b));
       }
     } else if (!arg.empty() && arg[0] == '-') {
@@ -332,6 +332,9 @@ int main(int argc, char** argv) {
       svpp::mcp::McpServer server(std::move(bridge_dir), std::move(factories));
       return server.RunStdio(std::cin, std::cout);
     }
+    if (sub == "check") {
+      return HandleCheckSubcommand(argc, argv);
+    }
     if (sub == "cov-merge") {
       return HandleCovMergeSubcommand(argc, argv);
     }
@@ -435,17 +438,15 @@ int main(int argc, char** argv) {
     svpp::Status st = svpp::OkStatus();
     if (TryConsumeCommonOption(argc, argv, i, in, run_opts.max_time, st)) {
       if (!st.has_value()) {
-        if (json_mode || stats_json) {
-          fmt::print("{}\n", FormatErrorJson(st.error()));
-        } else {
-          fmt::print(stderr, "{}\n", st.error().Format());
-        }
+        PrintCliError(st.error(), in.diag_opts, json_mode || stats_json);
         return static_cast<int>(st.error().CliExitCode());
       }
       continue;
     }
     if (!arg.empty() && arg[0] == '-') {
-      fmt::print(stderr, "error: unknown option '{}'\n", arg);
+      const svpp::Error err = svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                                                fmt::format("unknown option '{}'", arg));
+      PrintCliError(err, in.diag_opts, json_mode || stats_json);
       return static_cast<int>(svpp::ExitCode::kUsage);
     }
     in.files.emplace_back(arg);
@@ -489,25 +490,23 @@ int main(int argc, char** argv) {
 #endif
   }
 
-  auto design = svpp::frontend::CompileFiles(in.files, in.comp_opts);
-  if (!design.has_value()) {
-    if (json_mode || stats_json) {
-      fmt::print("{}\n", FormatErrorJson(design.error()));
-    } else {
-      fmt::print(stderr, "{}\n", design.error().Format());
-    }
-    return static_cast<int>(design.error().CliExitCode());
+  svpp::frontend::CompileResult comp =
+      svpp::frontend::CompileFilesWithDiagnostics(in.files, in.comp_opts);
+  if (!comp.design.has_value() || comp.diagnostics.HasErrors()) {
+    PrintDiagnostics(comp.diagnostics, comp.sources.get(), in.diag_opts, json_mode || stats_json,
+                     true);
+    return static_cast<int>(comp.CliExitCode());
   }
+  if (!comp.diagnostics.Empty()) {
+    PrintDiagnostics(comp.diagnostics, comp.sources.get(), in.diag_opts, false, false);
+  }
+  svpp::ir::SimDesign design = std::move(*comp.design);
 
-  svpp::sim::Kernel kernel(*design, run_opts);
+  svpp::sim::Kernel kernel(design, run_opts);
 
   auto lp_engine_res = MakePowerEngineIfConfigured(in);
   if (!lp_engine_res.has_value()) {
-    if (json_mode || stats_json) {
-      fmt::print("{}\n", FormatErrorJson(lp_engine_res.error()));
-    } else {
-      fmt::print(stderr, "{}\n", lp_engine_res.error().Format());
-    }
+    PrintCliError(lp_engine_res.error(), in.diag_opts, json_mode || stats_json);
     return static_cast<int>(lp_engine_res.error().CliExitCode());
   }
   std::unique_ptr<svpp::sim::PowerIntentEngine> lp_engine = std::move(*lp_engine_res);
@@ -542,28 +541,20 @@ int main(int argc, char** argv) {
   if (!in.sv_libs.empty()) {
     for (const auto& lib : in.sv_libs) {
       if (auto st = dpi.LoadLibrary(lib); !st.has_value()) {
-        if (json_mode || stats_json) {
-          fmt::print("{}\n", FormatErrorJson(st.error()));
-        } else {
-          fmt::print(stderr, "{}\n", st.error().Format());
-        }
+        PrintCliError(st.error(), in.diag_opts, json_mode || stats_json);
         return static_cast<int>(st.error().CliExitCode());
       }
     }
-    dpi.Attach(*design, kernel);
+    dpi.Attach(design, kernel);
   }
 
   svpp::Result<svpp::sim::RunResult> res = svpp::sim::RunResult{};
   std::string vpi_log;
   if (!in.vpi_libs.empty()) {
-    svpp::vpi::VpiSession vpi(*design, kernel);
+    svpp::vpi::VpiSession vpi(design, kernel);
     for (const auto& vlib : in.vpi_libs) {
       if (auto st = vpi.LoadPlugin(vlib); !st.has_value()) {
-        if (json_mode || stats_json) {
-          fmt::print("{}\n", FormatErrorJson(st.error()));
-        } else {
-          fmt::print(stderr, "{}\n", st.error().Format());
-        }
+        PrintCliError(st.error(), in.diag_opts, json_mode || stats_json);
         return static_cast<int>(st.error().CliExitCode());
       }
     }
@@ -574,11 +565,7 @@ int main(int argc, char** argv) {
   }
 
   if (!res.has_value()) {
-    if (json_mode || stats_json) {
-      fmt::print("{}\n", FormatErrorJson(res.error()));
-    } else {
-      fmt::print(stderr, "{}\n", res.error().Format());
-    }
+    PrintCliError(res.error(), in.diag_opts, json_mode || stats_json);
     return static_cast<int>(res.error().CliExitCode());
   }
 
@@ -590,13 +577,13 @@ int main(int argc, char** argv) {
       return static_cast<int>(svpp::ExitCode::kUnsupported);
     }
     if (auto st = cov_collector->SaveUcis(cov_out_path->string()); !st.has_value()) {
-      fmt::print(stderr, "{}\n", st.error().Format());
+      PrintCliError(st.error(), in.diag_opts, json_mode || stats_json);
       return static_cast<int>(st.error().CliExitCode());
     }
   }
 
   if (stats_json) {
-    fmt::print("{}\n", FormatStatsJson(*design, *res, backend_name));
+    fmt::print("{}\n", FormatStatsJson(design, *res, backend_name));
   } else if (json_mode) {
     fmt::print("{}\n", FormatRunJson(*res, backend_name));
   } else {
@@ -604,6 +591,9 @@ int main(int argc, char** argv) {
     if (!vpi_log.empty()) {
       fmt::print("{}", vpi_log);
     }
+  }
+  if (res->assertions_failed > 0) {
+    return static_cast<int>(svpp::ExitCode::kRuntime);
   }
   return static_cast<int>(svpp::ExitCode::kOk);
 }

@@ -36,8 +36,19 @@ Status Parser::ParseConstraintBlockItems(std::vector<AstConstraintItem>& out) {
     if (Match(TokenKind::kSemicolon)) {
       continue;
     }
-    SVPP_ASSIGN_OR_RETURN(AstConstraintItem item, ParseConstraintItem());
-    out.push_back(std::move(item));
+    auto item = ParseConstraintItem();
+    if (!item.has_value()) {
+      if (!Recovering()) {
+        return std::unexpected(std::move(item).error());
+      }
+      RecordError(item.error());
+      Synchronize(SyncScope::kBraceBlock);
+      if (Check(TokenKind::kKwEndclass) || Check(TokenKind::kKwEndmodule)) {
+        break;
+      }
+      continue;
+    }
+    out.push_back(std::move(*item));
   }
   SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRBrace, "'}' in constraint block"));
   return OkStatus();

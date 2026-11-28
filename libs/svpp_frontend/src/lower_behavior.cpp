@@ -74,27 +74,50 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
 
       if (port.port_dir == lang::PortDir::kInput) {
         // `child.port = parent_expr;`
-        SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr rhs,
-                              LowerExpr(parent_expr, sidx, nullptr, &port.type, ""));
-        AddDirectContAssign(ctx.scope_id, child_sig, std::move(rhs), iast.loc);
+        auto rhs = LowerExpr(parent_expr, sidx, nullptr, &port.type, "");
+        if (!rhs.has_value()) {
+          if (!Recovering()) {
+            return std::unexpected(std::move(rhs).error());
+          }
+          RecordLowerError(rhs.error());
+          continue;
+        }
+        AddDirectContAssign(ctx.scope_id, child_sig, std::move(*rhs), iast.loc);
       } else if (port.port_dir == lang::PortDir::kOutput) {
         // `parent_lval = child.port;`
-        SVPP_ASSIGN_OR_RETURN(ir::IrLvalue lhs, LowerLvalue(parent_expr, sidx, nullptr));
+        auto lhs = LowerLvalue(parent_expr, sidx, nullptr);
+        if (!lhs.has_value()) {
+          if (!Recovering()) {
+            return std::unexpected(std::move(lhs).error());
+          }
+          RecordLowerError(lhs.error());
+          continue;
+        }
         auto rhs = std::make_unique<ir::IrExpr>(
             ir::IrExpr{.node = ir::SignalReadExpr{.signal = child_sig}, .loc = iast.loc});
-        AddLvalContAssign(ctx.scope_id, std::move(lhs), std::move(rhs), iast.loc);
+        AddLvalContAssign(ctx.scope_id, std::move(*lhs), std::move(rhs), iast.loc);
       }
     }
   }
 
   // 3. Lower continuous `assign` declarations.
   for (const lang::ContinuousAssignDecl* ca : elab.assigns) {
-    SVPP_RETURN_IF_ERROR(LowerContinuousAssign(sidx, *ca));
+    if (auto st = LowerContinuousAssign(sidx, *ca); !st.has_value()) {
+      if (!Recovering()) {
+        return std::unexpected(std::move(st).error());
+      }
+      RecordLowerError(st.error());
+    }
   }
 
   // 4. Lower gate primitives (`bufif1`, `bufif0`, `notif1`, `notif0`, `and`, `or`, ...).
   for (const lang::GateInstDecl* gate : elab.gates) {
-    SVPP_RETURN_IF_ERROR(LowerGateInst(sidx, *gate));
+    if (auto st = LowerGateInst(sidx, *gate); !st.has_value()) {
+      if (!Recovering()) {
+        return std::unexpected(std::move(st).error());
+      }
+      RecordLowerError(st.error());
+    }
   }
 
   // 5. Lower procedural processes (`initial`, `final`, `always`, `always_ff`, `always_comb`).
@@ -125,7 +148,15 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
     }
     LocalFrameBuilder fb;
     fb.slots = &proc.locals;
-    SVPP_ASSIGN_OR_RETURN(proc.body, LowerStmt(*p->body, sidx, &fb, ""));
+    auto body = LowerStmt(*p->body, sidx, &fb, "");
+    if (!body.has_value()) {
+      if (!Recovering()) {
+        return std::unexpected(std::move(body).error());
+      }
+      RecordLowerError(body.error());
+      continue;
+    }
+    proc.body = std::move(*body);
     design_.processes.push_back(std::move(proc));
   }
 

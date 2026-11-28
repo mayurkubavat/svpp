@@ -34,6 +34,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "svpp/base/diagnostic.hpp"
 #include "svpp/base/error.hpp"
 #include "svpp/lang/source.hpp"
 #include "svpp/lang/token.hpp"
@@ -64,6 +65,7 @@ struct PreprocessOptions {
   std::unordered_map<std::string, std::string> initial_defines;
   uint32_t max_include_depth = 64;
   uint32_t max_macro_depth = 64;
+  DiagnosticBag* diagnostics = nullptr;  ///< Optional multi-diagnostic collector.
 };
 
 /// Output of preprocessing one or more source files.
@@ -100,13 +102,15 @@ class Preprocessor {
     return cond_stack_.empty() || cond_stack_.back().current_active;
   }
 
+  Status EmitOrFail(DiagnosticCode code, std::string message, SourceLoc loc, uint32_t span_len = 1,
+                    std::vector<std::string> suggestions = {}) const;
   Status ProcessFile(uint32_t file_id, uint32_t include_depth, std::vector<Token>& out);
   Status ExpandText(std::string_view text, uint32_t file_id, uint32_t base_offset,
                     uint32_t include_depth, uint32_t macro_depth, uint32_t exp_file,
-                    uint32_t exp_line, std::vector<Token>& out);
+                    uint32_t exp_line, SourceLoc macro_def_loc, std::vector<Token>& out);
   Status HandleDirective(std::string_view text, size_t& pos, uint32_t file_id, uint32_t base_offset,
                          uint32_t include_depth, uint32_t macro_depth, uint32_t exp_file,
-                         uint32_t exp_line, std::vector<Token>& out);
+                         uint32_t exp_line, SourceLoc macro_def_loc, std::vector<Token>& out);
   Status ParseDefine(std::string_view text, size_t& pos, SourceLoc loc);
   Status ParseTimescale(std::string_view text, size_t& pos, SourceLoc loc);
   Result<std::string> SubstituteMacro(const MacroDef& def, const std::vector<std::string>& args,
@@ -118,6 +122,7 @@ class Preprocessor {
   std::vector<CondFrame> cond_stack_;
   Timescale timescale_{};
   std::string default_nettype_ = "wire";
+  uint32_t current_expansion_id_ = 0;
 };
 
 }  // namespace svpp::lang

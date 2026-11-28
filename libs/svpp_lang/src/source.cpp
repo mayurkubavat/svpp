@@ -139,4 +139,109 @@ std::string SourceManager::FormatLoc(SourceLoc loc) const {
   return out;
 }
 
+uint32_t SourceManager::AddMacroExpansion(std::string macro_name, SourceLoc call_loc,
+                                          SourceLoc def_loc, uint32_t parent_id) {
+  uint32_t top_file = call_loc.file;
+  uint32_t top_line = call_loc.line;
+  if (parent_id > 0 && parent_id <= expansions_.size()) {
+    top_file = expansions_[parent_id - 1].top_file;
+    top_line = expansions_[parent_id - 1].top_line;
+  }
+  expansions_.push_back(MacroExpansionRecord{
+      .macro_name = std::move(macro_name),
+      .call_loc = call_loc,
+      .def_loc = def_loc,
+      .parent_id = parent_id,
+      .top_file = top_file,
+      .top_line = top_line,
+  });
+  return static_cast<uint32_t>(expansions_.size());
+}
+
+std::vector<MacroExpansionFrame> SourceManager::GetMacroStack(uint32_t expansion_id) const {
+  std::vector<MacroExpansionFrame> frames;
+  uint32_t cur = expansion_id;
+  uint32_t guard = 0;
+  while (cur > 0 && cur <= expansions_.size() && guard++ < 64u) {
+    const MacroExpansionRecord& rec = expansions_[cur - 1];
+    const auto name_len = static_cast<uint32_t>(std::max<size_t>(1u, rec.macro_name.size() + 1u));
+    frames.push_back(MacroExpansionFrame{
+        .macro_name = rec.macro_name,
+        .call_site = MakeSpan(rec.call_loc, name_len),
+        .def_site = MakeSpan(rec.def_loc,
+                             static_cast<uint32_t>(std::max<size_t>(1u, rec.macro_name.size()))),
+    });
+    cur = rec.parent_id;
+  }
+  return frames;
+}
+
+std::vector<MacroExpansionFrame> SourceManager::GetMacroStackForLoc(SourceLoc loc) const {
+  if (!loc.HasExpansion()) {
+    return {};
+  }
+  // Prefer an exact match on both top-level expansion site and macro definition file/line.
+  for (size_t i = expansions_.size(); i > 0; --i) {
+    const MacroExpansionRecord& rec = expansions_[i - 1];
+    if (rec.top_file == loc.expansion_file && rec.top_line == loc.expansion_line &&
+        rec.def_loc.file == loc.file && rec.def_loc.line == loc.line) {
+      return GetMacroStack(static_cast<uint32_t>(i));
+    }
+  }
+  // Fallback: match top-level expansion site.
+  for (size_t i = expansions_.size(); i > 0; --i) {
+    const MacroExpansionRecord& rec = expansions_[i - 1];
+    if (rec.top_file == loc.expansion_file && rec.top_line == loc.expansion_line) {
+      return GetMacroStack(static_cast<uint32_t>(i));
+    }
+  }
+  return {MacroExpansionFrame{
+      .macro_name = "<macro>",
+      .call_site =
+          MakeSpan(SourceLoc{.file = loc.expansion_file, .line = loc.expansion_line, .column = 1}),
+      .def_site = {},
+  }};
+}
+
+DiagnosticSpan SourceManager::MakeSpan(SourceLoc loc, uint32_t length, std::string label) const {
+  DiagnosticSpan span = DiagnosticSpan::FromSourceLoc(loc, length, std::move(label));
+  if (const SourceFile* f = GetFile(loc.file); f != nullptr) {
+    span.file_path = f->path;
+  }
+  return span;
+}
+
+void SourceManager::EnrichDiagnostic(Diagnostic& diag, SourceLoc loc, uint32_t expansion_id) const {
+  if (loc.IsKnown()) {
+    if (!diag.span.IsKnown()) {
+      diag.span = MakeSpan(loc, diag.span.length);
+    } else if (diag.span.file_path.empty()) {
+      if (const SourceFile* f = GetFile(diag.span.file_id); f != nullptr) {
+        diag.span.file_path = f->path;
+      }
+    }
+  }
+  std::vector<MacroExpansionFrame> frames;
+  if (expansion_id != 0) {
+    frames = GetMacroStack(expansion_id);
+  } else if (loc.HasExpansion()) {
+    frames = GetMacroStackForLoc(loc);
+  }
+  if (!frames.empty()) {
+    diag.AttachMacroStack(frames);
+  }
+}
+
+SourceLookup SourceManager::MakeSourceLookup() const {
+  return SourceLookup{
+      .file_path = [this](uint32_t fid) -> std::string_view {
+        const SourceFile* f = GetFile(fid);
+        return (f != nullptr) ? std::string_view(f->path) : std::string_view{};
+      },
+      .line_text = [this](uint32_t fid, uint32_t line) -> std::string_view {
+        return LineText(fid, line);
+      },
+  };
+}
+
 }  // namespace svpp::lang

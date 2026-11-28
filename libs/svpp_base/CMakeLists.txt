@@ -1,6 +1,8 @@
 add_library(
   svpp_base STATIC
   src/error.cpp
+  src/diagnostic.cpp
+  src/diagnostic_render.cpp
   src/arena.cpp
   src/logic4.cpp
   src/state_buffer.cpp

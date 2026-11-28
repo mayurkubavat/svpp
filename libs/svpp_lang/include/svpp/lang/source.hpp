@@ -28,6 +28,7 @@
 #include <string_view>
 #include <vector>
 
+#include "svpp/base/diagnostic.hpp"
 #include "svpp/base/error.hpp"
 
 namespace svpp::lang {
@@ -38,6 +39,16 @@ struct SourceFile {
   std::string path;
   std::string content;
   std::vector<uint32_t> line_offsets;  ///< Sorted byte offsets where each 1-based line begins.
+};
+
+/// Single preprocessor macro expansion frame stored in `SourceManager` for backtraces.
+struct MacroExpansionRecord {
+  std::string macro_name;
+  SourceLoc call_loc = SourceLoc::Unknown();
+  SourceLoc def_loc = SourceLoc::Unknown();
+  uint32_t parent_id = 0;  ///< 1-based parent expansion ID (`0` = top-level call).
+  uint32_t top_file = 0;   ///< Outermost file ID where expansion began.
+  uint32_t top_line = 0;   ///< Outermost 1-based line where expansion began.
 };
 
 /// Owns all loaded SystemVerilog source buffers and resolves `` `include `` paths.
@@ -75,11 +86,32 @@ class SourceManager {
   /// Formats `loc` as `"path:line:col"` (plus macro expansion chain if present).
   [[nodiscard]] std::string FormatLoc(SourceLoc loc) const;
 
+  /// Records a macro expansion step and returns its 1-based expansion ID.
+  [[nodiscard]] uint32_t AddMacroExpansion(std::string macro_name, SourceLoc call_loc,
+                                           SourceLoc def_loc, uint32_t parent_id = 0);
+
+  /// Returns the ordered macro expansion stack (innermost -> outermost) for `expansion_id`.
+  [[nodiscard]] std::vector<MacroExpansionFrame> GetMacroStack(uint32_t expansion_id) const;
+
+  /// Returns the macro expansion stack associated with `loc` (best match when no `expansion_id`).
+  [[nodiscard]] std::vector<MacroExpansionFrame> GetMacroStackForLoc(SourceLoc loc) const;
+
+  /// Constructs a `DiagnosticSpan` with resolved file path for `loc`.
+  [[nodiscard]] DiagnosticSpan MakeSpan(SourceLoc loc, uint32_t length = 1,
+                                        std::string label = {}) const;
+
+  /// Populates resolved path and macro-expansion backtrace notes on `diag`.
+  void EnrichDiagnostic(Diagnostic& diag, SourceLoc loc, uint32_t expansion_id = 0) const;
+
+  /// Builds a non-owning `SourceLookup` backed by this `SourceManager` for diagnostic renderers.
+  [[nodiscard]] SourceLookup MakeSourceLookup() const;
+
  private:
   static std::vector<uint32_t> BuildLineOffsets(std::string_view text);
 
   std::vector<SourceFile> files_;
   std::vector<std::filesystem::path> include_dirs_;
+  std::vector<MacroExpansionRecord> expansions_;
 };
 
 }  // namespace svpp::lang

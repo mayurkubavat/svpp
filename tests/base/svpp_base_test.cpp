@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <yyjson.h>
 
 #include <atomic>
 #include <chrono>
@@ -14,6 +15,7 @@
 #endif
 
 #include "svpp/base/arena.hpp"
+#include "svpp/base/diagnostic.hpp"
 #include "svpp/base/error.hpp"
 #include "svpp/base/ids.hpp"
 #include "svpp/base/logic4.hpp"
@@ -255,6 +257,147 @@ TEST(UiBridgeTest, JsonRoundTripAndAtomicFileMailbox) {
   responder.join();
   std::error_code ec;
   std::filesystem::remove_all(tmp_dir, ec);
+}
+
+TEST(DiagnosticTest, FrozenExitCodeContractAndFiltering) {
+  EXPECT_EQ(static_cast<int>(ExitCode::kOk), 0);
+  EXPECT_EQ(static_cast<int>(ExitCode::kCompile), 1);
+  EXPECT_EQ(static_cast<int>(ExitCode::kRuntime), 2);
+  EXPECT_EQ(static_cast<int>(ExitCode::kUsage), 3);
+  EXPECT_EQ(static_cast<int>(ExitCode::kUnsupported), 4);
+  EXPECT_EQ(static_cast<int>(ExitCode::kWatchdog), 5);
+
+  EXPECT_EQ(ErrorCodeToExitCode(ErrorCode::kCompile), ExitCode::kCompile);
+  EXPECT_EQ(ErrorCodeToExitCode(ErrorCode::kElaboration), ExitCode::kCompile);
+  EXPECT_EQ(ErrorCodeToExitCode(ErrorCode::kRuntime), ExitCode::kRuntime);
+  EXPECT_EQ(ErrorCodeToExitCode(ErrorCode::kInvalidOption), ExitCode::kUsage);
+  EXPECT_EQ(ErrorCodeToExitCode(ErrorCode::kIo), ExitCode::kUsage);
+  EXPECT_EQ(ErrorCodeToExitCode(ErrorCode::kUnsupportedConstruct), ExitCode::kUnsupported);
+  EXPECT_EQ(ErrorCodeToExitCode(ErrorCode::kTimeLimit), ExitCode::kWatchdog);
+  EXPECT_EQ(ErrorCodeToExitCode(ErrorCode::kMemoryBudgetExceeded), ExitCode::kWatchdog);
+  EXPECT_EQ(ErrorCodeToExitCode(ErrorCode::kInternal), ExitCode::kWatchdog);
+
+  // `-Werror` promotes warnings to errors unless suppressed by `-Wno-<id>`.
+  DiagnosticFilter werror;
+  werror.warnings_as_errors = true;
+  DiagnosticBag bag_werr(werror);
+  bag_werr.EmitWarning(DiagnosticCode::kPpRedefinedMacro, "macro 'FOO' redefined");
+  EXPECT_TRUE(bag_werr.HasErrors());
+  EXPECT_EQ(bag_werr.ErrorCount(), 1u);
+  EXPECT_EQ(bag_werr.WarningCount(), 0u);
+  EXPECT_TRUE(bag_werr.Diagnostics()[0].promoted_from_warning);
+  EXPECT_EQ(bag_werr.DetermineExitCode(), ExitCode::kCompile);
+
+  DiagnosticFilter suppressed = werror;
+  suppressed.AddSuppress("macro-redefined");
+  DiagnosticBag bag_sup(suppressed);
+  bag_sup.EmitWarning(DiagnosticCode::kPpRedefinedMacro, "macro 'FOO' redefined");
+  EXPECT_FALSE(bag_sup.HasErrors());
+  EXPECT_EQ(bag_sup.SuppressedCount(), 1u);
+  EXPECT_EQ(bag_sup.DetermineExitCode(), ExitCode::kOk);
+
+  // Max-error truncation appends a single note.
+  DiagnosticBag bag_cap;
+  bag_cap.SetMaxErrors(2);
+  bag_cap.EmitError(DiagnosticCode::kParseUnexpectedToken, "err 1");
+  bag_cap.EmitError(DiagnosticCode::kParseUnexpectedToken, "err 2");
+  bag_cap.EmitError(DiagnosticCode::kParseUnexpectedToken, "err 3");
+  EXPECT_EQ(bag_cap.ErrorCount(), 2u);
+  EXPECT_TRUE(bag_cap.Truncated());
+  ASSERT_EQ(bag_cap.Size(), 3u);
+  EXPECT_EQ(bag_cap.Diagnostics().back().severity, DiagnosticSeverity::kNote);
+}
+
+TEST(DiagnosticTest, HumanJsonAndSarifRenderersWithSnippetsCaretsAndMacroStack) {
+  const std::vector<std::string> lines = {
+      "`define INNER(v) assign y = bad_sig + (v);",
+      "`define OUTER(v) `INNER(v)",
+      "module top;",
+      "  logic [7:0] data_out, y;",
+      "  `OUTER(1)",
+      "endmodule",
+  };
+  const SourceLookup lookup{
+      .file_path = [](uint32_t fid) -> std::string_view { return fid == 1 ? "design.sv" : ""; },
+      .line_text = [&lines](uint32_t fid, uint32_t line) -> std::string_view {
+        if (fid == 1 && line >= 1 && line <= lines.size()) {
+          return lines[line - 1];
+        }
+        return {};
+      },
+  };
+
+  DiagnosticBag bag;
+  Diagnostic d =
+      Diagnostic::MakeError(DiagnosticCode::kElabUnknownIdent, "unknown identifier 'bad_sig'",
+                            DiagnosticSpan{
+                                .file_id = 1,
+                                .file_path = "design.sv",
+                                .line = 1,
+                                .column = 29,
+                                .length = 7,
+                            })
+          .WithSuggestions({"data_out"});
+  const std::vector<MacroExpansionFrame> frames = {
+      MacroExpansionFrame{
+          .macro_name = "INNER",
+          .call_site =
+              {.file_id = 1, .file_path = "design.sv", .line = 2, .column = 18, .length = 6},
+          .def_site = {.file_id = 1, .file_path = "design.sv", .line = 1, .column = 1, .length = 5},
+      },
+      MacroExpansionFrame{
+          .macro_name = "OUTER",
+          .call_site =
+              {.file_id = 1, .file_path = "design.sv", .line = 5, .column = 3, .length = 6},
+          .def_site = {.file_id = 1, .file_path = "design.sv", .line = 2, .column = 1, .length = 5},
+      },
+  };
+  d.AttachMacroStack(frames);
+  bag.Emit(std::move(d));
+
+  const std::string human = RenderHuman(bag, lookup, false);
+  EXPECT_NE(human.find("design.sv:1:29: error[E3005]: unknown identifier 'bad_sig'"),
+            std::string::npos)
+      << human;
+  EXPECT_NE(human.find("~~~~~~^"), std::string::npos) << human;
+  EXPECT_NE(human.find("help: did you mean 'data_out'?"), std::string::npos) << human;
+  EXPECT_NE(human.find("in expansion of macro 'INNER'"), std::string::npos) << human;
+  EXPECT_NE(human.find("in expansion of macro 'OUTER'"), std::string::npos) << human;
+
+  // Validate JSON schema with yyjson.
+  const std::string json_str = RenderJson(bag, lookup);
+  yyjson_doc* jdoc = yyjson_read(json_str.data(), json_str.size(), 0);
+  ASSERT_NE(jdoc, nullptr) << json_str;
+  yyjson_val* jroot = yyjson_doc_get_root(jdoc);
+  EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(jroot, "schema")), "svpp.diagnostics/1");
+  EXPECT_EQ(yyjson_get_uint(yyjson_obj_get(jroot, "error_count")), 1u);
+  yyjson_val* jdiags = yyjson_obj_get(jroot, "diagnostics");
+  ASSERT_EQ(yyjson_arr_size(jdiags), 1u);
+  yyjson_val* j0 = yyjson_arr_get_first(jdiags);
+  EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(j0, "code")), "E3005");
+  EXPECT_EQ(yyjson_arr_size(yyjson_obj_get(j0, "suggestions")), 1u);
+  EXPECT_GE(yyjson_arr_size(yyjson_obj_get(j0, "notes")), 2u);
+  yyjson_doc_free(jdoc);
+
+  // Validate OASIS SARIF v2.1.0 schema with yyjson.
+  const std::string sarif_str = RenderSarif(bag, lookup, "0.9.0");
+  yyjson_doc* sdoc = yyjson_read(sarif_str.data(), sarif_str.size(), 0);
+  ASSERT_NE(sdoc, nullptr) << sarif_str;
+  yyjson_val* sroot = yyjson_doc_get_root(sdoc);
+  EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(sroot, "version")), "2.1.0");
+  yyjson_val* runs = yyjson_obj_get(sroot, "runs");
+  ASSERT_EQ(yyjson_arr_size(runs), 1u);
+  yyjson_val* run0 = yyjson_arr_get_first(runs);
+  yyjson_val* driver = yyjson_obj_get(yyjson_obj_get(run0, "tool"), "driver");
+  EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(driver, "name")), "sv++");
+  EXPECT_EQ(yyjson_arr_size(yyjson_obj_get(driver, "rules")), 1u);
+  yyjson_val* results = yyjson_obj_get(run0, "results");
+  ASSERT_EQ(yyjson_arr_size(results), 1u);
+  yyjson_val* res0 = yyjson_arr_get_first(results);
+  EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(res0, "ruleId")), "E3005");
+  EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(res0, "level")), "error");
+  EXPECT_GE(yyjson_arr_size(yyjson_obj_get(res0, "relatedLocations")), 2u);
+  yyjson_doc_free(sdoc);
 }
 
 }  // namespace

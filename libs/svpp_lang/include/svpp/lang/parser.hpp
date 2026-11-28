@@ -31,9 +31,11 @@
 
 #pragma once
 
+#include "svpp/base/diagnostic.hpp"
 #include "svpp/base/error.hpp"
 #include "svpp/lang/ast.hpp"
 #include "svpp/lang/preprocessor.hpp"
+#include "svpp/lang/source.hpp"
 
 namespace svpp::lang {
 
@@ -48,14 +50,18 @@ struct FeatureFlags {
 };
 
 /// Parses a preprocessed token stream into a `CompilationUnit` AST.
+///
+/// When `diags != nullptr`, enables panic-mode error recovery synchronizing at
+/// `;`, `endmodule`, `endclass`, `endpackage`, `endfunction`, `endtask`, and `}`
+/// so multiple syntax errors per file are collected into `*diags`.
 [[nodiscard]] Result<CompilationUnit> ParseTokens(const PreprocessOutput& preprocessed,
-                                                  FeatureFlags features = {});
+                                                  FeatureFlags features = {},
+                                                  const SourceManager* sources = nullptr,
+                                                  DiagnosticBag* diags = nullptr);
 
 /// Convenience helper: lexes, preprocesses, and parses a single in-memory buffer.
-[[nodiscard]] Result<CompilationUnit> ParseSourceString(SourceManager& sources,
-                                                        std::string virtual_path,
-                                                        std::string content,
-                                                        PreprocessOptions pp_opts = {},
-                                                        FeatureFlags features = {});
+[[nodiscard]] Result<CompilationUnit> ParseSourceString(
+    SourceManager& sources, std::string virtual_path, std::string content,
+    PreprocessOptions pp_opts = {}, FeatureFlags features = {}, DiagnosticBag* diags = nullptr);
 
 }  // namespace svpp::lang

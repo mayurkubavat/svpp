@@ -32,9 +32,11 @@
 #include <variant>
 #include <vector>
 
+#include "svpp/base/diagnostic.hpp"
 #include "svpp/base/error.hpp"
 #include "svpp/base/logic4.hpp"
 #include "svpp/lang/ast.hpp"
+#include "svpp/lang/source.hpp"
 
 namespace svpp::lang {
 
@@ -142,6 +144,8 @@ struct ElaborateOptions {
   std::unordered_map<std::string, std::string> param_overrides;
   uint32_t max_hierarchy_depth = 64;
   uint32_t max_generate_iters = 4096;
+  const SourceManager* sources = nullptr;  ///< Optional source table for span/macro enrichment.
+  DiagnosticBag* diagnostics = nullptr;    ///< Optional multi-diagnostic collector.
 };
 
 /// Result of elaborating a `CompilationUnit` from its top module(s).

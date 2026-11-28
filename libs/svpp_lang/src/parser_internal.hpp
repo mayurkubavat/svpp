@@ -28,14 +28,30 @@ struct InfixInfo {
 
 std::optional<InfixInfo> LookupInfix(TokenKind k) noexcept;
 
+enum class SyncScope : uint8_t {
+  kTopLevel,
+  kModule,
+  kGenerate,
+  kPackage,
+  kClass,
+  kSubprogram,
+  kStmtBlock,
+  kBraceBlock,
+};
+
 class Parser {
  public:
-  explicit Parser(std::span<const Token> tokens, FeatureFlags features = {})
-      : tokens_(tokens), features_(features) {}
+  explicit Parser(std::span<const Token> tokens, FeatureFlags features = {},
+                  const SourceManager* sources = nullptr, DiagnosticBag* diags = nullptr)
+      : tokens_(tokens), features_(features), sources_(sources), diags_(diags) {}
 
   Result<CompilationUnit> ParseCompilationUnit(Timescale timescale);
 
  private:
+  [[nodiscard]] bool Recovering() const noexcept { return diags_ != nullptr; }
+  void RecordError(const Error& err);
+  void Synchronize(SyncScope scope) noexcept;
+  [[nodiscard]] bool IsOuterClosingToken(SyncScope scope, TokenKind k) const noexcept;
   [[nodiscard]] const Token& Peek(size_t offset = 0) const noexcept {
     const size_t idx = pos_ + offset;
     if (idx >= tokens_.size()) {
@@ -139,6 +155,9 @@ class Parser {
   std::span<const Token> tokens_;
   size_t pos_ = 0;
   FeatureFlags features_{};
+  const SourceManager* sources_ = nullptr;
+  DiagnosticBag* diags_ = nullptr;
+  size_t last_error_pos_ = static_cast<size_t>(-1);
 };
 
 }  // namespace svpp::lang::detail

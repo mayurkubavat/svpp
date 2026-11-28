@@ -239,9 +239,9 @@ TEST(SvppLpEvidenceTest, CliUpfSimulationXOriginAndUcisEndToEnd) {
   EXPECT_NE(xres.output.find(R"("x_origin_power_event":"ENTER_CORRUPT")"), std::string::npos)
       << xres.output;
 
-  // 3. Verify `--lp-lint=error` fails elaboration (exit code 3) on missing isolation!
+  // 3. Verify `--lp-lint=error` fails elaboration (exit code 1) on missing isolation!
   const auto lerr = RunSvppCli({"--upf", upf_path.string(), "--lp-lint=error", sv_path.string()});
-  EXPECT_EQ(lerr.exit_code, 3) << lerr.output;
+  EXPECT_EQ(lerr.exit_code, 1) << lerr.output;
   EXPECT_NE(lerr.output.find("LINT_ISO_MISSING"), std::string::npos) << lerr.output;
 
   std::filesystem::remove_all(tmp_dir);

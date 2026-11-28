@@ -406,7 +406,8 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
     }
     return std::unexpected(Error::Make(ErrorCode::kElaboration,
                                        fmt::format("unknown lvalue identifier '{}'", id->name),
-                                       expr.loc));
+                                       expr.loc)
+                               .WithSuggestions(SuggestIdentifier(id->name, sidx, fb)));
   }
 
   return std::unexpected(
