@@ -48,18 +48,23 @@
 #include "svl/base/state_buffer.hpp"
 #include "svl/ir/design.hpp"
 #include "svl/ir/partition.hpp"
+#include "svl/sim/cov_port.hpp"
+#include "svl/sim/crv_port.hpp"
 #include "svl/sim/hvl_heap.hpp"
 
 namespace svl::sim {
 
 /// Complete copyable simulation state snapshot (supports `what_if` speculative rollback
-/// across both packed RTL `StateBuffer` and dynamic HVL/OOP `HvlHeap`).
+/// across packed RTL `StateBuffer`, dynamic HVL/OOP `HvlHeap`, solver PRNG/`randc`,
+/// and functional coverage hit counts).
 struct KernelSnapshot {
   uint64_t time = 0;
   StateBuffer state;
   HvlHeap hvl_heap;
   std::vector<std::string> string_signals;
   std::vector<std::vector<Logic4>> net_drivers;
+  std::shared_ptr<const SolverSnapshotData> solver_snapshot;
+  std::shared_ptr<const CoverageSnapshotData> coverage_snapshot;
 };
 
 enum class BackendKind : uint8_t {
@@ -126,6 +131,7 @@ class PhaseHook {
   }
   virtual void OnBranchDecision(const BranchDecision& decision) { (void)decision; }
   virtual void OnAssertionEvent(const AssertionEvent& event) { (void)event; }
+  virtual void OnIllegalBinHit(const IllegalBinHit& hit) { (void)hit; }
   virtual void OnPostponed(uint64_t time, const StateBuffer& state) {
     (void)time;
     (void)state;
@@ -176,6 +182,10 @@ class Kernel {
 
   void SetPhaseHook(PhaseHook* hook) noexcept { hook_ = hook; }
   void SetDpiDispatcher(DpiDispatcher* dpi) noexcept { dpi_ = dpi; }
+  void SetConstraintSolver(ConstraintSolver* solver) noexcept { solver_ = solver; }
+  void SetCoverageCollector(CoverageCollector* coverage) noexcept { coverage_ = coverage; }
+  [[nodiscard]] ConstraintSolver* GetConstraintSolver() const noexcept { return solver_; }
+  [[nodiscard]] CoverageCollector* GetCoverageCollector() const noexcept { return coverage_; }
 
   /// Runs the simulation until `$finish`, event exhaustion, or `max_time`.
   [[nodiscard]] Result<RunResult> Run();
@@ -208,6 +218,8 @@ class Kernel {
   uint64_t now_ = 0;
   PhaseHook* hook_ = nullptr;
   DpiDispatcher* dpi_ = nullptr;
+  ConstraintSolver* solver_ = nullptr;
+  CoverageCollector* coverage_ = nullptr;
   std::unique_ptr<Impl> impl_;
 };
 

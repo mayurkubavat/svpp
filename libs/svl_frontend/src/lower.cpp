@@ -4338,7 +4338,7 @@ Result<ir::SimDesign> CompileFiles(const std::vector<std::filesystem::path>& fil
   pp_opts.initial_defines = options.defines;
   lang::Preprocessor pp(sm, std::move(pp_opts));
   SVL_ASSIGN_OR_RETURN(lang::PreprocessOutput pp_out, pp.PreprocessFiles(fids));
-  SVL_ASSIGN_OR_RETURN(lang::CompilationUnit cu, lang::ParseTokens(pp_out));
+  SVL_ASSIGN_OR_RETURN(lang::CompilationUnit cu, lang::ParseTokens(pp_out, options.features));
   lang::ElaborateOptions elab_opts;
   elab_opts.top_module = options.top_module;
   elab_opts.param_overrides = options.param_overrides;
@@ -4357,7 +4357,7 @@ Result<ir::SimDesign> CompileString(std::string virtual_path, std::string conten
   pp_opts.initial_defines = options.defines;
   lang::Preprocessor pp(sm, std::move(pp_opts));
   SVL_ASSIGN_OR_RETURN(lang::PreprocessOutput pp_out, pp.PreprocessFiles({fid}));
-  SVL_ASSIGN_OR_RETURN(lang::CompilationUnit cu, lang::ParseTokens(pp_out));
+  SVL_ASSIGN_OR_RETURN(lang::CompilationUnit cu, lang::ParseTokens(pp_out, options.features));
   lang::ElaborateOptions elab_opts;
   elab_opts.top_module = options.top_module;
   elab_opts.param_overrides = options.param_overrides;

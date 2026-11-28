@@ -4566,6 +4566,8 @@ KernelSnapshot Kernel::CaptureSnapshot() const {
       .hvl_heap = impl_->hvl_heap,
       .string_signals = impl_->string_signals,
       .net_drivers = impl_->net_drivers,
+      .solver_snapshot = solver_ != nullptr ? solver_->CaptureSnapshot() : nullptr,
+      .coverage_snapshot = coverage_ != nullptr ? coverage_->CaptureSnapshot() : nullptr,
   };
 }
 
@@ -4576,6 +4578,12 @@ void Kernel::RestoreSnapshot(const KernelSnapshot& snap) {
   impl_->string_signals = snap.string_signals;
   impl_->net_drivers = snap.net_drivers;
   impl_->preponed_state = snap.state;
+  if (solver_ != nullptr && snap.solver_snapshot != nullptr) {
+    solver_->RestoreSnapshot(snap.solver_snapshot);
+  }
+  if (coverage_ != nullptr && snap.coverage_snapshot != nullptr) {
+    coverage_->RestoreSnapshot(snap.coverage_snapshot);
+  }
 }
 
 Result<Logic4> Kernel::InvokeSubprogram(uint32_t subprogram_id, std::vector<Logic4> args) {

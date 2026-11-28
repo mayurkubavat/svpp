@@ -33,17 +33,19 @@
 #include "svl/base/error.hpp"
 #include "svl/ir/design.hpp"
 #include "svl/lang/elab.hpp"
+#include "svl/lang/parser.hpp"
 #include "svl/lang/preprocessor.hpp"
 #include "svl/lang/source.hpp"
 
 namespace svl::frontend {
 
-/// End-to-end compile options (preprocessor + elaboration).
+/// End-to-end compile options (preprocessor + parser feature flags + elaboration).
 struct CompileOptions {
   std::vector<std::filesystem::path> include_dirs;
   std::unordered_map<std::string, std::string> defines;
   std::optional<std::string> top_module;
   std::unordered_map<std::string, std::string> param_overrides;
+  lang::FeatureFlags features{};
 };
 
 /// Lowers an already-elaborated `ElaboratedDesign` into an immutable `SimDesign`.

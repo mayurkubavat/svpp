@@ -31,6 +31,8 @@ option(SVL_ENABLE_WARNINGS_AS_ERRORS "Treat compiler warnings as errors (-Werror
 option(SVL_ENABLE_PARALLEL "Enable Taskflow multi-core execution backend" ON)
 option(SVL_ENABLE_FST "Enable FST waveform support" OFF)
 option(SVL_ENABLE_SYSTEMC "Enable optional IEEE 1666 SystemC 3.0 / TLM-2.0 library" OFF)
+set(SVL_ENABLE_CRAVE "AUTO" CACHE STRING "Enable optional Accellera CRAVE CRV adapter (AUTO, ON, OFF)")
+set(SVL_ENABLE_FC4SC "AUTO" CACHE STRING "Enable optional Accellera FC4SC coverage adapter (AUTO, ON, OFF)")
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(CompilerWarnings)

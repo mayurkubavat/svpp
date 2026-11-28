@@ -251,7 +251,8 @@ std::optional<InfixInfo> LookupInfix(TokenKind k) noexcept {
 
 class Parser {
  public:
-  explicit Parser(std::span<const Token> tokens) : tokens_(tokens) {}
+  explicit Parser(std::span<const Token> tokens, FeatureFlags features = {})
+      : tokens_(tokens), features_(features) {}
 
   Result<CompilationUnit> ParseCompilationUnit(Timescale timescale) {
     CompilationUnit cu;
@@ -324,13 +325,22 @@ class Parser {
 
   Status CheckUnsupportedGuard() const {
     const Token& t = Peek();
-    if (t.Is(TokenKind::kKwRand) || t.Is(TokenKind::kKwRandc) || t.Is(TokenKind::kKwConstraint) ||
-        t.Is(TokenKind::kKwCovergroup) || t.Is(TokenKind::kKwCoverpoint) ||
-        t.Is(TokenKind::kKwCross)) {
+    if (!features_.enable_crv &&
+        (t.Is(TokenKind::kKwRand) || t.Is(TokenKind::kKwRandc) || t.Is(TokenKind::kKwConstraint))) {
       return std::unexpected(Error::Make(
           ErrorCode::kUnsupportedConstruct,
-          fmt::format("'{}' is outside svl's simulation-only IEEE 1800-2023 scope "
-                      "(randomization and functional coverage are deferred to a later milestone)",
+          fmt::format("'{}' requires CRV support (disabled in --sim-only mode or built with "
+                      "SVL_ENABLE_CRAVE=OFF)",
+                      t.text),
+          t.loc));
+    }
+    if (!features_.enable_coverage &&
+        (t.Is(TokenKind::kKwCovergroup) || t.Is(TokenKind::kKwCoverpoint) ||
+         t.Is(TokenKind::kKwCross))) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kUnsupportedConstruct,
+          fmt::format("'{}' requires functional coverage support (disabled in --sim-only mode "
+                      "or built with SVL_ENABLE_FC4SC=OFF)",
                       t.text),
           t.loc));
     }
@@ -2943,21 +2953,23 @@ class Parser {
 
   std::span<const Token> tokens_;
   size_t pos_ = 0;
+  FeatureFlags features_{};
 };
 
 }  // namespace
 
-Result<CompilationUnit> ParseTokens(const PreprocessOutput& preprocessed) {
-  Parser parser(preprocessed.tokens);
+Result<CompilationUnit> ParseTokens(const PreprocessOutput& preprocessed, FeatureFlags features) {
+  Parser parser(preprocessed.tokens, features);
   return parser.ParseCompilationUnit(preprocessed.timescale);
 }
 
 Result<CompilationUnit> ParseSourceString(SourceManager& sources, std::string virtual_path,
-                                          std::string content, PreprocessOptions pp_opts) {
+                                          std::string content, PreprocessOptions pp_opts,
+                                          FeatureFlags features) {
   const uint32_t fid = sources.AddBuffer(std::move(virtual_path), std::move(content));
   Preprocessor pp(sources, std::move(pp_opts));
   SVL_ASSIGN_OR_RETURN(PreprocessOutput out, pp.PreprocessFiles({fid}));
-  return ParseTokens(out);
+  return ParseTokens(out, features);
 }
 
 }  // namespace svl::lang

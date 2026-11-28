@@ -37,13 +37,25 @@
 
 namespace svl::lang {
 
+/// Optional HVL feature gates controlling IEEE 1800-2023 §18 (CRV) and §19 (Coverage).
+///
+/// Defaults to simulation-only (`false`/`false`) so core parser unit tests and
+/// `--sim-only` invocations continue to reject `rand`/`constraint`/`covergroup`
+/// with `ErrorCode::kUnsupportedConstruct` (CLI exit code 4).
+struct FeatureFlags {
+  bool enable_crv = false;
+  bool enable_coverage = false;
+};
+
 /// Parses a preprocessed token stream into a `CompilationUnit` AST.
-[[nodiscard]] Result<CompilationUnit> ParseTokens(const PreprocessOutput& preprocessed);
+[[nodiscard]] Result<CompilationUnit> ParseTokens(const PreprocessOutput& preprocessed,
+                                                  FeatureFlags features = {});
 
 /// Convenience helper: lexes, preprocesses, and parses a single in-memory buffer.
 [[nodiscard]] Result<CompilationUnit> ParseSourceString(SourceManager& sources,
                                                         std::string virtual_path,
                                                         std::string content,
-                                                        PreprocessOptions pp_opts = {});
+                                                        PreprocessOptions pp_opts = {},
+                                                        FeatureFlags features = {});
 
 }  // namespace svl::lang

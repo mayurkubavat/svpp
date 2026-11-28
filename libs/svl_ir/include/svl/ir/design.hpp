@@ -31,6 +31,8 @@
 #include "svl/base/error.hpp"
 #include "svl/base/ids.hpp"
 #include "svl/base/logic4.hpp"
+#include "svl/ir/cov.hpp"
+#include "svl/ir/crv.hpp"
 
 namespace svl::ir {
 
