@@ -13,15 +13,22 @@
 
 ## Current Milestone
 
-**`v0.3.0` + `crates/svrun-sc` + `apps/svrun-studio` (Phase 3A Deterministic Evidence Engine `svrun-wavedb`, `apps/svrun-ai` Local Ollama Companion, Optional SystemC 3.0 / TLM-2.0 Rung 3 Lockstep Co-Sim Adapter, and Early Native Metal `apps/svrun-studio` Desktop App) is complete on `main`** (`svrun` `0.3.0`, `crates/svrun-wavedb` `0.3.0`, `apps/svrun-ai` `0.3.0` with `publish = false`, `apps/svrun-studio` `0.3.0` with `publish = false`, `crates/svrun-sc` `0.3.0` with `publish = false` and `links = "svrun_sc"`, `rust-version = "1.85"`, `svlang = "0.6.2"` from `crates.io`; `crates.io` publish intentionally deferred).
+**`v0.4.0-dev` (Phase 3A Deterministic Evidence Engine `svrun-wavedb`, `apps/svrun-ai` Local Ollama Companion, Optional SystemC 3.0 / TLM-2.0 Rung 3 Lockstep Co-Sim Adapter, Simulation-Only SV/HVL Runtime, and `InFormal.app`-Style Tauri 2 `apps/svrun-studio` Workbench) is complete on `main`** (`svrun` `0.3.0`, `crates/svrun-wavedb` `0.3.0`, `apps/svrun-ai` `0.3.0` with `publish = false`, `apps/svrun-studio/src-tauri` `0.3.0` with `publish = false`, `crates/svrun-sc` `0.3.0` with `publish = false` and `links = "svrun_sc"`, `rust-version = "1.85"`, `svlang = "0.6.2"` from `crates.io`; `crates.io` publish intentionally deferred).
 
-### Early Native Metal Desktop Studio (`apps/svrun-studio`, `publish = false`)
+### Simulation-Only SV/HVL Runtime (`v0.4.0` — Zero Coverage / Zero Randomization)
 
-- **Native Rust `egui` + `wgpu` Metal GUI (`apps/svrun-studio/src/{app,controller,demo,driver,lib,main}.rs`):**
-  - Zero-copy in-process access to `svrun::Simulator`, `svrun_wavedb::WaveDb`, `svrun::UiBridge`, and `svrun_ai` (`#![forbid(unsafe_code)]`; `svrun` and `svrun-wavedb` remain 100% zero-GUI).
-  - Launches with 3 built-in live-simulated SystemVerilog demos (`X-Origin Pipeline Bug`, `4-bit Sync Counter`, `Tri-State Bus`) plus direct `.sv`/`.v`/`.vcd`/`.fst` loading, 4-state waveform rendering (`0`/`1`/`X`/`Z`, `C1`/`C2` delta cursors, pan/zoom, causal-cone highlight, timeline `UiAnnotation` markers), `file:line` RTL source preview, interactive HITL `UiDecision` cards, and async local Ollama copilot (`http://localhost:11434`).
-  - Chrome-DevTools-style loopback `--driver <port>` HTTP/JSON control server (default `127.0.0.1:7474`, pure-`std` `TcpListener`): `GET /health`, `GET /ui/state` (`svrun.ui_state/1`), `POST /ui/command`, `POST /evidence/{inspect,cone,x-origin}` with live repaint wakeups.
-  - macOS `.app` bundle installer (`scripts/install_macos_app.sh`) packaging `/Applications/SVRun Studio.app` with generated native icon + `Info.plist`.
+- **`interface`, `modport`, `virtual interface`, and `clocking` (`src/{ir,frontend,scheduler}.rs`, `tests/v04_sim_hvl.rs`):**
+  - Full interface declarations/instances, internal signals/nets/HVL vars, interface functions/blocking tasks, hierarchical `intf.sig`, interface & `modport` module port binding, `virtual interface` handles (`null` checks, rebinding, member access, `vif.cb`).
+  - `clocking cb @(posedge clk); ... endclocking` with `@(cb)`/`@(vif.cb)`, `default clocking` + `##N`, Preponed `#1step` input sampling, explicit positive `#N` input skew historical reads, and `#0` NBA / `#N` output drives.
+- **Concurrency & Synchronization:** `fork..join` / `join_any` / `join_none` with lexical heap-cell capture, `wait fork`, recursive descendant `disable fork`, named `event` (`->`, `->>`, `@(e)`, level-sensitive `wait(e.triggered)` per IEEE 1800-2023 §15.5.3), built-in `semaphore` and bounded/unbounded `mailbox`.
+- **Dynamic Containers & `string`:** Queues (`[$]`), dynamic arrays (`[]`), associative arrays (`[K]` for integer/bit-vector/string keys with `first`/`next`/`last`/`prev`), and `string` operators/methods + `%s` formatting.
+- **Core OOP `class` Runtime (Simulation-Only):** Heap-allocated handles (`new`, `new src`, `null` runtime errors, aliasing), instance & `static` members, blocking class tasks, `this`/`super`, single inheritance (`extends`), `virtual` vtable dispatch, `extern` methods, parameterized classes, and `$cast`. Explicitly rejects `rand`/`randc`, `constraint`, `covergroup`, and `.randomize()` with `SimError::UnsupportedConstruct`. All HVL heap state lives in `Kernel::hvl` (`KernelSnapshot` / `what_if` rollback + `CpuScalar == CpuParallel` preserved; `14/14` tests in `tests/v04_sim_hvl.rs`).
+
+### `InFormal.app`-Style Tauri 2 Workbench (`apps/svrun-studio`, `publish = false`)
+
+- **Tauri 2.5 + React 18 + TypeScript + Dockview 8 + CodeMirror 6 + ELK.js + SEP-1865 MCP App (`apps/svrun-studio/`):**
+  - Replaced the initial `egui` prototype with an `InFormal.app`-grade dockable workbench (`MenuBar`, `ContextBar`, `WelcomePane`, `CommandPalette` `Cmd+K`, `ShortcutSheet` `?`, Dark/Light theme, `DesignTree`, HiDPI Canvas `TraceView` with radix switching + `C1`/`C2` delta cursors + annotations, CodeMirror 6 `SourceView` with inline `@ C1` value widgets, ELK.js `ConeSchematic`, HITL `ProposalsCopilot` + local Ollama, `EvidenceConsole` + `diff_traces`, and single-file MCP App bundle via `vite.mcp-app.config.ts`).
+  - Rust Tauri 2.5 backend (`apps/svrun-studio/src-tauri`, `#![forbid(unsafe_code)]`) exposes 15 Tauri commands directly over `svrun`, `svrun-wavedb`, and `svrun-ai`, retains the pure-`std` `127.0.0.1:7474` loopback AI `--driver` server, and pushes live `svrun://ui-state` events to React (`scripts/install_macos_app.sh` packages `/Applications/SVRun Studio.app`).
 
 ### Phase 3A & `apps/svrun-ai` Capabilities (`v0.3.0`, M1–M6)
 
