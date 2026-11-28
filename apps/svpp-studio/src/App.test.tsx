@@ -175,4 +175,50 @@ describe("SV++ Studio workbench", () => {
       expect(screen.queryByTestId("whatif-drawer")).not.toBeInTheDocument();
     });
   });
+
+  it("renders native C++23 flat svpp.evidence/1 packets (without .payload) without crashing", async () => {
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId("design-tree")).toBeInTheDocument());
+
+    const ws = useStudioStore.getState().workspace!;
+    const flatCppEvidence = {
+      schema: "svpp.evidence/1",
+      kind: "find_x_origin",
+      summary: "X origin at x_origin_pipe.stage1_q",
+      x_origin_signal: "x_origin_pipe.stage1_q",
+      x_origin_time: 15,
+      x_origin_loc: "demo/x_origin_pipe.sv:23",
+      cone: [
+        {
+          signal: "x_origin_pipe.data_out",
+          depth: 0,
+          value: "8'hxx",
+          last_change_time: 25,
+          source_loc: "demo/x_origin_pipe.sv:43",
+          inputs: ["x_origin_pipe.stage2_q"],
+        },
+        {
+          signal: "x_origin_pipe.stage1_q",
+          depth: 1,
+          value: "8'hxx",
+          last_change_time: 15,
+          source_loc: "demo/x_origin_pipe.sv:41",
+          inputs: [],
+        },
+      ],
+    };
+
+    useStudioStore.setState({
+      workspace: {
+        ...ws,
+        last_evidence: flatCppEvidence as unknown as typeof ws.last_evidence,
+      },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("cone-schematic")).toHaveTextContent(
+        "X-Origin: x_origin_pipe.data_out ← x_origin_pipe.stage1_q",
+      );
+    });
+  });
 });

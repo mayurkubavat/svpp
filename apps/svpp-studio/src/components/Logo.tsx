@@ -1,5 +1,5 @@
-// Crisp Apple Calendar–style `sv++` SVG mark (pure white squircle, coral-red
-// top bar `#FF3B30`, bold black `#1D1D1F` centerpiece `sv++`).
+// Crisp clean-white macOS squircle `sv++` SVG mark (pure white background,
+// centered bold black `#1D1D1F` `sv++` wordmark).
 
 export function Logo({ size = 18 }: { size?: number }) {
   const clipId = `svpp-cal-clip-${size}`;
@@ -19,29 +19,16 @@ export function Logo({ size = 18 }: { size?: number }) {
       </defs>
       <g clipPath={`url(#${clipId})`}>
         <rect x="3" y="3" width="58" height="58" fill="#FFFFFF" />
-        <rect x="3" y="3" width="58" height="17" fill="#FF3B30" />
-        <rect x="3" y="19.5" width="58" height="1" fill="#D92D20" fillOpacity="0.35" />
         <text
           x="32"
-          y="14.5"
+          y="32"
           textAnchor="middle"
-          fill="#FFFFFF"
-          fontFamily="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif"
-          fontSize="8"
-          fontWeight="700"
-          letterSpacing="1.2"
-        >
-          SIM
-        </text>
-        <text
-          x="32"
-          y="46.5"
-          textAnchor="middle"
+          dominantBaseline="central"
           fill="#1D1D1F"
           fontFamily="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif"
-          fontSize="22"
+          fontSize="11.5"
           fontWeight="800"
-          letterSpacing="-0.8"
+          letterSpacing="-0.3"
         >
           sv++
         </text>

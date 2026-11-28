@@ -25,10 +25,39 @@ export function EvidenceConsole({
   const [clockSig, setClockSig] = useState("");
   const [copied, setCopied] = useState(false);
 
-  const diffPayload =
-    evidence?.kind === "diff_traces"
-      ? (evidence.payload as unknown as DiffTracesPayload)
-      : null;
+  const diffPayload: DiffTracesPayload | null = (() => {
+    if (evidence?.kind !== "diff_traces") return null;
+    if (evidence.payload && typeof evidence.payload === "object") {
+      const p = evidence.payload as unknown as Partial<DiffTracesPayload>;
+      return {
+        equivalent: p.equivalent ?? (p.divergences?.length ?? 0) === 0,
+        compared_ports: p.compared_ports ?? 0,
+        t_div: p.t_div ?? null,
+        divergences: Array.isArray(p.divergences) ? p.divergences : [],
+        x_guard_violations: Array.isArray(p.x_guard_violations) ? p.x_guard_violations : [],
+        local_causal_cone: Array.isArray(p.local_causal_cone) ? p.local_causal_cone : [],
+      };
+    }
+    const raw = evidence as unknown as {
+      first_divergence_time?: number;
+      diffs?: { path?: string; time?: number; lhs?: string; rhs?: string; classification?: string }[];
+    };
+    const diffs = Array.isArray(raw.diffs) ? raw.diffs : [];
+    return {
+      equivalent: diffs.length === 0,
+      compared_ports: diffs.length,
+      t_div: raw.first_divergence_time ?? (diffs[0]?.time ?? null),
+      divergences: diffs.map((d) => ({
+        time: d.time ?? 0,
+        ref_signal: d.path ?? "",
+        dut_signal: d.path ?? "",
+        ref_value: d.lhs ?? "",
+        dut_value: d.rhs ?? "",
+      })),
+      x_guard_violations: [],
+      local_causal_cone: [],
+    };
+  })();
 
   const prettyJson = evidence ? JSON.stringify(evidence, null, 2) : "";
 
@@ -65,7 +94,10 @@ export function EvidenceConsole({
         {tab === "evidence" && evidence && (
           <>
             <span className="muted small mono">
-              {evidence.kind} · ~{evidence.token_estimate}/{evidence.max_tokens} tok
+              {evidence.kind}
+              {evidence.token_estimate != null
+                ? ` · ~${evidence.token_estimate}/${evidence.max_tokens ?? 1024} tok`
+                : ""}
             </span>
             <button
               type="button"

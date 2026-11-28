@@ -494,7 +494,11 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
       // Execute built-in studio convenience options automatically.
       const ws = get().workspace;
       if (optionId === "focus_origin" && ws?.last_evidence?.kind === "find_x_origin") {
-        const originT = Number(ws.last_evidence.payload.origin_time ?? 0);
+        const rawEv = ws.last_evidence as unknown as {
+          x_origin_time?: number;
+          payload?: { origin_time?: number };
+        };
+        const originT = Number(rawEv.payload?.origin_time ?? rawEv.x_origin_time ?? 0);
         const endMax = Math.max(20, ws.end_time);
         const ns = Math.max(0, originT - 15);
         const ne = Math.min(endMax, Math.max(ns + 40, originT + 45));

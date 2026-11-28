@@ -20,13 +20,9 @@ from pathlib import Path
 MACOS_MASTER_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
   <defs>
     <filter id="cardShadow" x="56" y="64" width="912" height="920" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
-      <feDropShadow dx="0" dy="18" stdDeviation="22" flood-color="#000000" flood-opacity="0.18"/>
+      <feDropShadow dx="0" dy="18" stdDeviation="22" flood-color="#000000" flood-opacity="0.16"/>
     </filter>
-    <linearGradient id="headerRed" x1="512" y1="96" x2="512" y2="332" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FF453A"/>
-      <stop offset="100%" stop-color="#FF3B30"/>
-    </linearGradient>
-    <linearGradient id="bodyWhite" x1="512" y1="332" x2="512" y2="928" gradientUnits="userSpaceOnUse">
+    <linearGradient id="bodyWhite" x1="512" y1="96" x2="512" y2="928" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#FFFFFF"/>
       <stop offset="100%" stop-color="#F7F7F9"/>
     </linearGradient>
@@ -35,37 +31,21 @@ MACOS_MASTER_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="1024" heigh
     </clipPath>
   </defs>
 
-  <!-- macOS Apple Calendar squircle body with soft depth shadow -->
+  <!-- Clean white macOS squircle body with subtle depth shadow -->
   <g filter="url(#cardShadow)">
     <g clip-path="url(#squircleClip)">
       <rect x="96" y="96" width="832" height="832" fill="url(#bodyWhite)"/>
-      <!-- Signature Apple Calendar coral-red top header band -->
-      <rect x="96" y="96" width="832" height="236" fill="url(#headerRed)"/>
-      <!-- Crisp top glass specular hairline -->
-      <rect x="96" y="96" width="832" height="6" fill="#FFFFFF" fill-opacity="0.22"/>
-      <!-- Header separator hairline -->
-      <rect x="96" y="330" width="832" height="4" fill="#D92D20" fill-opacity="0.35"/>
-      <!-- Compact Apple Calendar uppercase header label -->
+      <!-- Centered bold black centerpiece: sv++ (50% compact scale) -->
       <text
         x="512"
-        y="250"
+        y="512"
         text-anchor="middle"
-        fill="#FFFFFF"
-        font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif"
-        font-size="94"
-        font-weight="700"
-        letter-spacing="14"
-      >SIM</text>
-      <!-- Bold black centerpiece: sv++ -->
-      <text
-        x="512"
-        y="712"
-        text-anchor="middle"
+        dominant-baseline="central"
         fill="#1D1D1F"
         font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif"
-        font-size="318"
+        font-size="160"
         font-weight="800"
-        letter-spacing="-12"
+        letter-spacing="-5"
       >sv++</text>
     </g>
     <!-- Crisp macOS hairline border -->
@@ -92,27 +72,16 @@ COMPACT_FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="64" heig
   </defs>
   <g clip-path="url(#favClip)">
     <rect x="3" y="3" width="58" height="58" fill="#FFFFFF"/>
-    <rect x="3" y="3" width="58" height="17" fill="#FF3B30"/>
-    <rect x="3" y="19.5" width="58" height="1" fill="#D92D20" fill-opacity="0.35"/>
     <text
       x="32"
-      y="14.5"
+      y="32"
       text-anchor="middle"
-      fill="#FFFFFF"
-      font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif"
-      font-size="8"
-      font-weight="700"
-      letter-spacing="1.2"
-    >SIM</text>
-    <text
-      x="32"
-      y="46.5"
-      text-anchor="middle"
+      dominant-baseline="central"
       fill="#1D1D1F"
       font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif"
-      font-size="22"
+      font-size="11.5"
       font-weight="800"
-      letter-spacing="-0.8"
+      letter-spacing="-0.3"
     >sv++</text>
   </g>
   <rect x="3.5" y="3.5" width="57" height="57" rx="13.5" ry="13.5" stroke="#D1D1D6" stroke-width="1"/>
