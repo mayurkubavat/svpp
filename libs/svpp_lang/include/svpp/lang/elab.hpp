@@ -25,6 +25,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -42,6 +43,13 @@ namespace svpp::lang {
 
 /// Compile-time parameter value (either arbitrary-width 4-state `Logic4` or `std::string`).
 using ConstValue = std::variant<Logic4, std::string>;
+
+/// Lexical scope bindings captured for items elaborated inside a `generate` block
+/// (enclosing generate block prefix + active `genvar` / generate-local parameter values).
+struct GenerateContext {
+  std::string prefix;
+  std::unordered_map<std::string, ConstValue> params;
+};
 
 /// Resolved bit layout of a single packed struct field (LSB-zero bit offset).
 struct ResolvedStructField {
@@ -101,6 +109,7 @@ struct ElaboratedSignal {
   std::vector<ResolvedUnpackedDim> unpacked_dims;
   const Expr* init_expr = nullptr;  ///< Non-owning pointer into `CompilationUnit` AST.
   bool is_static = false;
+  std::shared_ptr<const GenerateContext> gen_ctx;  ///< Non-null inside `generate` blocks.
   SourceLoc loc = SourceLoc::Unknown();
 };
 
@@ -119,8 +128,11 @@ struct ElaboratedInstance {
   std::vector<ElaboratedSignal> ports;
   std::vector<ElaboratedSignal> signals;
   std::vector<const ContinuousAssignDecl*> assigns;
+  std::vector<std::shared_ptr<const GenerateContext>> assign_gen_ctxs;
   std::vector<const ProcessDecl*> processes;
+  std::vector<std::shared_ptr<const GenerateContext>> process_gen_ctxs;
   std::vector<const GateInstDecl*> gates;
+  std::vector<std::shared_ptr<const GenerateContext>> gate_gen_ctxs;
   std::vector<const SubprogramDecl*> subprograms;
   std::vector<const DpiImportDecl*> dpi_decls;
   std::vector<const ModportDecl*> modports;
@@ -135,6 +147,8 @@ struct ElaboratedInstance {
   std::vector<ElaboratedInstance> children;
   /// Port connections binding this instance's ports to its parent scope (`nullptr` for top).
   const ModuleInstDecl* inst_ast = nullptr;
+  /// Generate block context in the parent scope where this instance was elaborated.
+  std::shared_ptr<const GenerateContext> gen_ctx;
   SourceLoc loc = SourceLoc::Unknown();
 };
 

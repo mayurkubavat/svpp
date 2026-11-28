@@ -57,12 +57,22 @@ struct alignas(128) SimWriteLog {
     DriverId driver = DriverId::Invalid();
     Logic4 value;
   };
+  struct ArrayWrite {
+    ProcessId proc = ProcessId::Invalid();
+    ArrayId arr = ArrayId::Invalid();
+    uint32_t linear_idx = 0;
+    std::optional<int64_t> slice_lsb;
+    uint32_t slice_width = 0;
+    Logic4 value;
+  };
   std::vector<DirectWrite> direct_writes;
   std::vector<NetDriverWrite> net_writes;
+  std::vector<ArrayWrite> array_writes;
 
   void Clear() noexcept {
     direct_writes.clear();
     net_writes.clear();
+    array_writes.clear();
   }
 };
 
@@ -72,8 +82,9 @@ struct Kernel::Impl {
   // Multi-driver net state: `net_drivers[net_idx][drv_idx]` holds the driver's slice value.
   std::vector<std::vector<Logic4>> net_drivers;
 
-  // Signal -> sensitive processes waiting on it (static continuous/gate + dynamic event waiters).
+  // Signal / unpacked array -> sensitive processes waiting on it (static continuous/gate/comb).
   std::vector<std::vector<ProcessId>> static_fanout;
+  std::vector<std::vector<ProcessId>> array_fanout;
 
   struct DynamicWaiter {
     ProcessId proc = ProcessId::Invalid();
@@ -321,6 +332,8 @@ struct Kernel::Impl {
                       uint32_t rec_depth);
   void CommitSignalWrite(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
                          const Logic4& new_val, ProcessId driver);
+  void CommitArrayWrite(StateBuffer& state, ArrayId arr, uint32_t linear_idx, const Logic4& val,
+                        std::optional<int64_t> slice_lsb = std::nullopt, uint32_t slice_width = 0);
   void CommitNetDriverWrite(const ir::SimDesign& design, StateBuffer& state, NetId net_id,
                             DriverId drv_id, const Logic4& slice_val, ProcessId driver);
   void OnSignalChanged(SignalId sig, const Logic4& old_val, const Logic4& new_val,

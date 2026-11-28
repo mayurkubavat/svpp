@@ -299,9 +299,8 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
     // Check if `base` is an unpacked array!
     if (const auto* bid = std::get_if<lang::IdentExpr>(&base->node);
         bid != nullptr && sidx.has_value()) {
-      if (const auto ait = scopes_[*sidx].arrays.find(bid->name);
-          ait != scopes_[*sidx].arrays.end()) {
-        const ir::SimArray& arr = design_.arrays[ait->second.Index()];
+      if (const auto arr_id = LookupScopeArray(*sidx, bid->name); arr_id.has_value()) {
+        const ir::SimArray& arr = design_.arrays[arr_id->Index()];
         const size_t ndims = arr.dims.size();
         if (idx_exprs.size() >= ndims) {
           std::vector<ir::IrExprPtr> ir_indices;
@@ -311,9 +310,9 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
             ir_indices.push_back(std::move(ie));
           }
           ir::IrLvalue lv{
-              .target = ir::ArrayLval{.array = ait->second,
-                                      .indices = std::move(ir_indices),
-                                      .slice = std::nullopt},
+              .target =
+                  ir::ArrayLval{
+                      .array = *arr_id, .indices = std::move(ir_indices), .slice = std::nullopt},
               .width = arr.elem_width,
               .is_signed = arr.elem_signed,
               .four_state = arr.elem_four_state,
@@ -373,11 +372,10 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
       }
     }
     if (sidx.has_value()) {
-      if (const auto sit = scopes_[*sidx].signals.find(id->name);
-          sit != scopes_[*sidx].signals.end()) {
-        const ir::SimSignal& s = design_.signals[sit->second.Index()];
+      if (const auto sig = LookupScopeSignal(*sidx, id->name); sig.has_value()) {
+        const ir::SimSignal& s = design_.signals[sig->Index()];
         return ir::IrLvalue{
-            .target = ir::SignalLval{.signal = sit->second, .slice = std::nullopt},
+            .target = ir::SignalLval{.signal = *sig, .slice = std::nullopt},
             .width = s.width,
             .is_signed = s.is_signed,
             .four_state = s.four_state,

@@ -891,6 +891,7 @@ struct SimProcess {
   std::optional<NetDriverTarget> cont_net_target;
   std::optional<GateEvalSpec> gate_spec;
   std::vector<SignalId> read_signals;
+  std::vector<ArrayId> read_arrays;
   std::vector<SignalId> write_signals;
   SourceLoc loc = SourceLoc::Unknown();
 };

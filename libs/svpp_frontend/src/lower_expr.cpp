@@ -116,9 +116,9 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                 ait != ctx.inout_aliases.end()) {
               return BuildInoutReadExpr(ait->second, expr.loc);
             }
-            if (const auto sit = ctx.signals.find(node.name); sit != ctx.signals.end()) {
+            if (const auto sig = LookupScopeSignal(*sidx, node.name); sig.has_value()) {
               return std::make_unique<ir::IrExpr>(ir::IrExpr{
-                  .node = ir::SignalReadExpr{.signal = sit->second},
+                  .node = ir::SignalReadExpr{.signal = *sig},
                   .loc = expr.loc,
               });
             }
@@ -129,12 +129,12 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                   .loc = expr.loc,
               });
             }
-            if (const auto pit = ctx.elab->params.find(node.name); pit != ctx.elab->params.end()) {
-              if (const auto* lv = std::get_if<Logic4>(&pit->second)) {
+            if (const lang::ConstValue* pv = LookupScopeParam(*sidx, node.name); pv != nullptr) {
+              if (const auto* lv = std::get_if<Logic4>(pv)) {
                 return std::make_unique<ir::IrExpr>(
                     ir::IrExpr{.node = ir::ConstExpr{.value = *lv}, .loc = expr.loc});
               }
-              if (const auto* sv = std::get_if<std::string>(&pit->second)) {
+              if (const auto* sv = std::get_if<std::string>(pv)) {
                 return std::make_unique<ir::IrExpr>(
                     ir::IrExpr{.node = ir::StringConstExpr{.value = *sv}, .loc = expr.loc});
               }
@@ -421,9 +421,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
           std::ranges::reverse(idxs);
           if (const auto* bid = std::get_if<lang::IdentExpr>(&base->node);
               bid != nullptr && sidx.has_value()) {
-            if (const auto ait = scopes_[*sidx].arrays.find(bid->name);
-                ait != scopes_[*sidx].arrays.end()) {
-              const ir::SimArray& arr = design_.arrays[ait->second.Index()];
+            if (const auto arr_id = LookupScopeArray(*sidx, bid->name); arr_id.has_value()) {
+              const ir::SimArray& arr = design_.arrays[arr_id->Index()];
               const size_t ndims = arr.dims.size();
               if (idxs.size() >= ndims) {
                 std::vector<ir::IrExprPtr> ir_idxs;
@@ -433,7 +432,7 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                   ir_idxs.push_back(std::move(ie));
                 }
                 ir::IrExprPtr arr_e = std::make_unique<ir::IrExpr>(ir::IrExpr{
-                    .node = ir::ArrayReadExpr{.array = ait->second, .indices = std::move(ir_idxs)},
+                    .node = ir::ArrayReadExpr{.array = *arr_id, .indices = std::move(ir_idxs)},
                     .loc = expr.loc,
                 });
                 if (idxs.size() > ndims) {

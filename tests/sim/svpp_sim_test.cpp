@@ -102,5 +102,62 @@ endmodule
   std::filesystem::remove(vcd_path);
 }
 
+TEST(SimKernelTest, NetDeclAssignGenForArrayContAssignAndWidthFormat) {
+  const auto design = frontend::CompileString("rtl_diff_reg.sv", R"(
+module lane #(parameter int ID = 0) (
+  input  logic [7:0] din,
+  output logic [7:0] dout
+);
+  wire [7:0] shifted = din + ID[7:0];
+  assign dout = shifted ^ 8'h0F;
+endmodule
+
+module rtl_diff_reg;
+  logic [15:0] bus = 16'h0201;
+  logic  [7:0] arr [0:1];
+  logic  [7:0] mem [0:1];
+  logic        idx = 1'b0;
+  wire   [7:0] mem_rd = mem[idx];
+
+  genvar g;
+  generate
+    for (g = 0; g < 2; g = g + 1) begin : gen_l
+      wire [7:0] slice_g = bus[g * 8 +: 8];
+      lane #(.ID(g + 1)) u_lane (
+        .din(slice_g),
+        .dout(arr[g])
+      );
+    end
+  endgenerate
+
+  initial begin
+    #1;
+    mem[0] <= 8'h5A;
+    #1;
+    $display("ARR=%02h_%02h MEM=%02h PAD=%04h", arr[1], arr[0], mem_rd, 16'h00EC);
+    bus = 16'h1020;
+    #1;
+    $display("ARR2=%02h_%02h", arr[1], arr[0]);
+    $finish;
+  end
+endmodule
+)");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  Kernel scalar_k(*design, RunOptions{.backend = BackendKind::kCpuScalar});
+  const auto sres = scalar_k.Run();
+  ASSERT_TRUE(sres.has_value()) << sres.error().Format();
+  // lane 0: (0x01 + 1) ^ 0x0F = 0x0D; lane 1: (0x02 + 2) ^ 0x0F = 0x0B
+  // bus=0x1020 -> lane 0: (0x20 + 1) ^ 0x0F = 0x2E; lane 1: (0x10 + 2) ^ 0x0F = 0x1D
+  EXPECT_EQ(sres->stdout_text,
+            "ARR=0b_0d MEM=5a PAD=00ec\n"
+            "ARR2=1d_2e\n");
+
+  Kernel par_k(*design, RunOptions{.backend = BackendKind::kCpuParallel, .threads = 4});
+  const auto pres = par_k.Run();
+  ASSERT_TRUE(pres.has_value()) << pres.error().Format();
+  EXPECT_EQ(pres->stdout_text, sres->stdout_text);
+}
+
 }  // namespace
 }  // namespace svpp::sim
