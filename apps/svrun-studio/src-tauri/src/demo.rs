@@ -8,8 +8,10 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Sender};
+use std::thread::{self, JoinHandle};
 
-use svrun::{SimOptions, Simulator};
+use svrun::{DebugSession, Logic4, SimOptions, Simulator, StopReason, WhatIfReport};
 use svrun_wavedb::WaveDb;
 
 /// Identifier for a built-in runnable demo design.
@@ -223,13 +225,388 @@ pub struct LoadedWorkspace {
     pub initial_focus: Option<(String, u64)>,
 }
 
-/// Compiles and simulates a built-in [`DemoKind`] live through `svrun`.
-pub fn load_demo(kind: DemoKind) -> Result<LoadedWorkspace, String> {
-    let opts = SimOptions::from_source(kind.file_name(), kind.source(), kind.max_time())
-        .with_trace_index(true);
-    let mut sim = Simulator::from_options(&opts).map_err(|e| e.to_string())?;
-    let out = sim.run(kind.max_time()).map_err(|e| e.to_string())?;
-    let db = sim.wavedb();
+/// Origin configuration allowing [`crate::controller::StudioController`] to reset or spin up
+/// zero-side-effect scratch simulators for counterfactual `what_if` probes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SimOrigin {
+    /// Built-in runnable SystemVerilog demo.
+    Demo(DemoKind),
+    /// Disk `.sv` / `.v` / `.svh` source file with configured simulation end time.
+    File {
+        /// Source file path on disk.
+        path: PathBuf,
+        /// Default simulation end time in ticks.
+        max_time: u64,
+    },
+}
+
+impl SimOrigin {
+    /// Compiles a fresh [`Simulator`] at `t=0` with trace indexing and attribution enabled.
+    pub fn build_simulator(&self) -> Result<Simulator, String> {
+        match self {
+            Self::Demo(kind) => {
+                let opts =
+                    SimOptions::from_source(kind.file_name(), kind.source(), kind.max_time())
+                        .with_trace_index(true);
+                Simulator::from_options(&opts).map_err(|e| e.to_string())
+            }
+            Self::File { path, max_time } => {
+                let opts = SimOptions {
+                    max_time: *max_time,
+                    ..SimOptions::default()
+                }
+                .with_file(path)
+                .with_trace_index(true);
+                Simulator::from_options(&opts).map_err(|e| e.to_string())
+            }
+        }
+    }
+
+    /// Configured default simulation end time in ticks.
+    #[must_use]
+    pub const fn max_time(&self) -> u64 {
+        match self {
+            Self::Demo(kind) => kind.max_time(),
+            Self::File { max_time, .. } => *max_time,
+        }
+    }
+}
+
+/// Snapshot of live simulator counters returned by [`LiveSimHandle`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveSimStatus {
+    /// Current simulation timestamp in ticks.
+    pub time: u64,
+    /// Total delta cycles executed.
+    pub delta_count: u64,
+    /// Active execution backend name.
+    pub backend: String,
+    /// True if interactive force/deposit modified live state.
+    pub under_ai: bool,
+    /// Number of signals currently forced.
+    pub forced_count: usize,
+    /// Most recent stop reason.
+    pub stop_reason: StopReason,
+    /// True when the simulation reached `$finish` or drained all events.
+    pub finished: bool,
+}
+
+/// Snapshot returned after an interactive simulation step/reset/run command.
+#[derive(Clone, Debug)]
+pub struct LiveSimStepOutput {
+    /// Updated planar 4-state `WaveDb`.
+    pub db: WaveDb,
+    /// Captured simulation `$display` / `$strobe` stdout.
+    pub stdout: String,
+    /// Updated live simulator counters.
+    pub status: LiveSimStatus,
+}
+
+enum SimActorCmd {
+    Reset {
+        reply: Sender<Result<LiveSimStepOutput, String>>,
+    },
+    StepDelta {
+        reply: Sender<Result<LiveSimStepOutput, String>>,
+    },
+    StepTime {
+        reply: Sender<Result<LiveSimStepOutput, String>>,
+    },
+    RunTicks {
+        ticks: u64,
+        reply: Sender<Result<LiveSimStepOutput, String>>,
+    },
+    RunToEnd {
+        max_time: u64,
+        reply: Sender<Result<LiveSimStepOutput, String>>,
+    },
+    WhatIf {
+        forces: Vec<(String, Logic4)>,
+        ticks: u64,
+        at_time: Option<u64>,
+        fallback_time: u64,
+        reply: Sender<Result<(WhatIfReport, Option<u64>), String>>,
+    },
+}
+
+/// Safe `Send` actor handle owning a live [`svrun::Simulator`] on a dedicated background thread.
+///
+/// Because [`svrun::Simulator`] contains non-`Send` trait objects (`TraceSink`, `ExecutionBackend`,
+/// `PhaseHook`), confining the simulator to its own OS thread keeps `StudioController: Send` with
+/// `#![forbid(unsafe_code)]`.
+pub struct LiveSimHandle {
+    origin: SimOrigin,
+    tx: Option<Sender<SimActorCmd>>,
+    handle: Option<JoinHandle<()>>,
+    last_status: LiveSimStatus,
+}
+
+impl std::fmt::Debug for LiveSimHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveSimHandle")
+            .field("origin", &self.origin)
+            .field("last_status", &self.last_status)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LiveSimHandle {
+    /// Spawns a live simulator actor for `origin`, runs it up to `origin.max_time()`, and returns
+    /// the handle plus initial `WaveDb` and stdout.
+    pub fn spawn_and_run(origin: SimOrigin) -> Result<(Self, LiveSimStepOutput), String> {
+        let (tx, rx) = mpsc::channel::<SimActorCmd>();
+        let (init_tx, init_rx) = mpsc::channel::<Result<LiveSimStepOutput, String>>();
+        let thread_origin = origin.clone();
+
+        let handle = thread::Builder::new()
+            .name("svrun-studio-sim".to_string())
+            .spawn(move || {
+                let mut sim = match thread_origin.build_simulator() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e));
+                        return;
+                    }
+                };
+                let initial_reason = match sim.run(thread_origin.max_time()) {
+                    Ok(out) => out.stop_reason,
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e.to_string()));
+                        return;
+                    }
+                };
+                let mut finished =
+                    matches!(initial_reason, StopReason::Finished | StopReason::NoEvents);
+                let _ = init_tx.send(Ok(snapshot_sim(&sim, initial_reason, finished)));
+
+                for msg in rx {
+                    match msg {
+                        SimActorCmd::Reset { reply } => {
+                            let res = thread_origin.build_simulator().map(|fresh| {
+                                sim = fresh;
+                                finished = false;
+                                snapshot_sim(&sim, StopReason::StepComplete, false)
+                            });
+                            let _ = reply.send(res);
+                        }
+                        SimActorCmd::StepDelta { reply } => {
+                            let res = sim.step_delta().map_err(|e| e.to_string()).map(|r| {
+                                finished = matches!(r, StopReason::Finished | StopReason::NoEvents);
+                                snapshot_sim(&sim, r, finished)
+                            });
+                            let _ = reply.send(res);
+                        }
+                        SimActorCmd::StepTime { reply } => {
+                            let res = sim.step_time().map_err(|e| e.to_string()).map(|r| {
+                                finished = matches!(r, StopReason::Finished | StopReason::NoEvents);
+                                snapshot_sim(&sim, r, finished)
+                            });
+                            let _ = reply.send(res);
+                        }
+                        SimActorCmd::RunTicks { ticks, reply } => {
+                            let target = sim.status().time.saturating_add(ticks.max(1));
+                            let res = sim.run_until(target).map_err(|e| e.to_string()).map(|r| {
+                                finished = matches!(r, StopReason::Finished | StopReason::NoEvents);
+                                snapshot_sim(&sim, r, finished)
+                            });
+                            let _ = reply.send(res);
+                        }
+                        SimActorCmd::RunToEnd { max_time, reply } => {
+                            let target = max_time.max(sim.status().time.saturating_add(50));
+                            let res = sim.run_until(target).map_err(|e| e.to_string()).map(|r| {
+                                finished = matches!(r, StopReason::Finished | StopReason::NoEvents);
+                                snapshot_sim(&sim, r, finished)
+                            });
+                            let _ = reply.send(res);
+                        }
+                        SimActorCmd::WhatIf {
+                            forces,
+                            ticks,
+                            at_time,
+                            fallback_time,
+                            reply,
+                        } => {
+                            let res = run_actor_what_if(
+                                &mut sim,
+                                &thread_origin,
+                                finished,
+                                &forces,
+                                ticks,
+                                at_time,
+                                fallback_time,
+                            );
+                            let _ = reply.send(res);
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("failed to spawn simulator thread: {e}"))?;
+
+        let initial = init_rx
+            .recv()
+            .map_err(|_| "simulator thread exited during startup".to_string())??;
+        let last_status = initial.status.clone();
+        Ok((
+            Self {
+                origin,
+                tx: Some(tx),
+                handle: Some(handle),
+                last_status,
+            },
+            initial,
+        ))
+    }
+
+    /// Returns the configured [`SimOrigin`].
+    #[must_use]
+    pub const fn origin(&self) -> &SimOrigin {
+        &self.origin
+    }
+
+    /// Returns the most recently observed [`LiveSimStatus`].
+    #[must_use]
+    pub const fn status(&self) -> &LiveSimStatus {
+        &self.last_status
+    }
+
+    /// Resets the live simulator back to `t=0`.
+    pub fn reset(&mut self) -> Result<LiveSimStepOutput, String> {
+        let out = self.call(|reply| SimActorCmd::Reset { reply })?;
+        self.last_status = out.status.clone();
+        Ok(out)
+    }
+
+    /// Advances the live simulator by one IEEE 1800 delta cycle.
+    pub fn step_delta(&mut self) -> Result<LiveSimStepOutput, String> {
+        let out = self.call(|reply| SimActorCmd::StepDelta { reply })?;
+        self.last_status = out.status.clone();
+        Ok(out)
+    }
+
+    /// Advances the live simulator through the next simulation timestamp.
+    pub fn step_time(&mut self) -> Result<LiveSimStepOutput, String> {
+        let out = self.call(|reply| SimActorCmd::StepTime { reply })?;
+        self.last_status = out.status.clone();
+        Ok(out)
+    }
+
+    /// Advances the live simulator by `ticks` ticks.
+    pub fn run_ticks(&mut self, ticks: u64) -> Result<LiveSimStepOutput, String> {
+        let out = self.call(|reply| SimActorCmd::RunTicks { ticks, reply })?;
+        self.last_status = out.status.clone();
+        Ok(out)
+    }
+
+    /// Runs the live simulator until `$finish`, empty event queue, or `max_time`.
+    pub fn run_to_end(&mut self, max_time: u64) -> Result<LiveSimStepOutput, String> {
+        let out = self.call(|reply| SimActorCmd::RunToEnd { max_time, reply })?;
+        self.last_status = out.status.clone();
+        Ok(out)
+    }
+
+    /// Runs a zero-side-effect counterfactual `what_if` probe on the live simulator (or on a
+    /// fresh scratch replay if `at_time` is specified or the live simulator already finished).
+    pub fn what_if(
+        &self,
+        forces: Vec<(String, Logic4)>,
+        ticks: u64,
+        at_time: Option<u64>,
+        fallback_time: u64,
+    ) -> Result<(WhatIfReport, Option<u64>), String> {
+        self.call(|reply| SimActorCmd::WhatIf {
+            forces,
+            ticks,
+            at_time,
+            fallback_time,
+            reply,
+        })
+    }
+
+    fn call<T>(
+        &self,
+        make_msg: impl FnOnce(Sender<Result<T, String>>) -> SimActorCmd,
+    ) -> Result<T, String> {
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or_else(|| "simulator actor has stopped".to_string())?;
+        let (reply_tx, reply_rx) = mpsc::channel();
+        tx.send(make_msg(reply_tx))
+            .map_err(|_| "simulator actor channel closed".to_string())?;
+        reply_rx
+            .recv()
+            .map_err(|_| "simulator actor failed to reply".to_string())?
+    }
+}
+
+impl Drop for LiveSimHandle {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn snapshot_sim(sim: &Simulator, stop_reason: StopReason, finished: bool) -> LiveSimStepOutput {
+    let st = sim.status();
+    LiveSimStepOutput {
+        db: sim.wavedb(),
+        stdout: sim.stdout().to_string(),
+        status: LiveSimStatus {
+            time: st.time,
+            delta_count: st.delta_count,
+            backend: st.backend.to_string(),
+            under_ai: st.under_ai,
+            forced_count: st.forced_count,
+            stop_reason,
+            finished,
+        },
+    }
+}
+
+fn run_actor_what_if(
+    live_sim: &mut Simulator,
+    origin: &SimOrigin,
+    finished: bool,
+    forces: &[(String, Logic4)],
+    ticks: u64,
+    at_time: Option<u64>,
+    fallback_time: u64,
+) -> Result<(WhatIfReport, Option<u64>), String> {
+    if at_time.is_none() && !finished {
+        let mut resolved = Vec::with_capacity(forces.len());
+        for (path, lit) in forces {
+            let sig = live_sim.resolve_signal(path).map_err(|e| e.to_string())?;
+            resolved.push((sig, lit.clone()));
+        }
+        let rep = live_sim
+            .what_if(&resolved, ticks)
+            .map_err(|e| e.to_string())?;
+        Ok((rep, None))
+    } else {
+        let probe_t = at_time.unwrap_or(fallback_time);
+        let mut scratch = origin.build_simulator()?;
+        if probe_t > 0 {
+            let _ = scratch.run_until(probe_t).map_err(|e| e.to_string())?;
+        }
+        let mut resolved = Vec::with_capacity(forces.len());
+        for (path, lit) in forces {
+            let sig = scratch.resolve_signal(path).map_err(|e| e.to_string())?;
+            resolved.push((sig, lit.clone()));
+        }
+        let rep = scratch
+            .what_if(&resolved, ticks)
+            .map_err(|e| e.to_string())?;
+        Ok((rep, Some(probe_t)))
+    }
+}
+
+/// Compiles and simulates a built-in [`DemoKind`] live through `svrun`, returning both the
+/// [`LoadedWorkspace`] and the safe [`LiveSimHandle`] actor.
+pub fn load_demo_with_sim(kind: DemoKind) -> Result<(LoadedWorkspace, LiveSimHandle), String> {
+    let origin = SimOrigin::Demo(kind);
+    let (handle, initial) = LiveSimHandle::spawn_and_run(origin)?;
 
     let mut source_texts = BTreeMap::new();
     source_texts.insert(kind.file_name().to_string(), kind.source().to_string());
@@ -240,19 +617,30 @@ pub fn load_demo(kind: DemoKind) -> Result<LoadedWorkspace, String> {
         DemoKind::TristateBus => Some(("tristate_bus.sampled".to_string(), 75)),
     };
 
-    Ok(LoadedWorkspace {
+    let ws = LoadedWorkspace {
         title: format!("Demo: {}", kind.label()),
         demo_key: Some(kind.key().to_string()),
         source_path: None,
-        db,
-        sim_stdout: out.stdout,
+        db: initial.db,
+        sim_stdout: initial.stdout,
         source_texts,
         initial_focus,
-    })
+    };
+    Ok((ws, handle))
 }
 
-/// Loads a `.sv`, `.v`, `.vcd`, or `.fst` file from disk into a [`LoadedWorkspace`].
-pub fn load_path(path: &Path, max_time: u64) -> Result<LoadedWorkspace, String> {
+/// Compiles and simulates a built-in [`DemoKind`] live through `svrun`.
+pub fn load_demo(kind: DemoKind) -> Result<LoadedWorkspace, String> {
+    let (ws, _handle) = load_demo_with_sim(kind)?;
+    Ok(ws)
+}
+
+/// Loads a `.sv`, `.v`, `.vcd`, or `.fst` file from disk, also retaining a [`LiveSimHandle`]
+/// when the input is SystemVerilog RTL.
+pub fn load_path_with_sim(
+    path: &Path,
+    max_time: u64,
+) -> Result<(LoadedWorkspace, Option<LiveSimHandle>), String> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -268,29 +656,35 @@ pub fn load_path(path: &Path, max_time: u64) -> Result<LoadedWorkspace, String> 
     match ext.as_str() {
         "vcd" => {
             let db = WaveDb::from_vcd_file(path).map_err(|e| e.to_string())?;
-            Ok(LoadedWorkspace {
-                title: format!("VCD: {title}"),
-                demo_key: None,
-                source_path: Some(path.to_path_buf()),
-                db,
-                sim_stdout: String::new(),
-                source_texts: BTreeMap::new(),
-                initial_focus: None,
-            })
-        }
-        "fst" => {
-            #[cfg(feature = "fst")]
-            {
-                let db = WaveDb::from_fst_file(path).map_err(|e| e.to_string())?;
-                Ok(LoadedWorkspace {
-                    title: format!("FST: {title}"),
+            Ok((
+                LoadedWorkspace {
+                    title: format!("VCD: {title}"),
                     demo_key: None,
                     source_path: Some(path.to_path_buf()),
                     db,
                     sim_stdout: String::new(),
                     source_texts: BTreeMap::new(),
                     initial_focus: None,
-                })
+                },
+                None,
+            ))
+        }
+        "fst" => {
+            #[cfg(feature = "fst")]
+            {
+                let db = WaveDb::from_fst_file(path).map_err(|e| e.to_string())?;
+                Ok((
+                    LoadedWorkspace {
+                        title: format!("FST: {title}"),
+                        demo_key: None,
+                        source_path: Some(path.to_path_buf()),
+                        db,
+                        sim_stdout: String::new(),
+                        source_texts: BTreeMap::new(),
+                        initial_focus: None,
+                    },
+                    None,
+                ))
             }
             #[cfg(not(feature = "fst"))]
             {
@@ -301,29 +695,34 @@ pub fn load_path(path: &Path, max_time: u64) -> Result<LoadedWorkspace, String> 
         "sv" | "v" | "svh" => {
             let text = std::fs::read_to_string(path)
                 .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-            let opts = SimOptions {
+            let origin = SimOrigin::File {
+                path: path.to_path_buf(),
                 max_time,
-                ..SimOptions::default()
-            }
-            .with_file(path)
-            .with_trace_index(true);
-            let mut sim = Simulator::from_options(&opts).map_err(|e| e.to_string())?;
-            let out = sim.run(max_time).map_err(|e| e.to_string())?;
-            let db = sim.wavedb();
+            };
+            let (handle, initial) = LiveSimHandle::spawn_and_run(origin)?;
             let mut source_texts = BTreeMap::new();
             source_texts.insert(path.display().to_string(), text);
-            Ok(LoadedWorkspace {
-                title: format!("SV: {title}"),
-                demo_key: None,
-                source_path: Some(path.to_path_buf()),
-                db,
-                sim_stdout: out.stdout,
-                source_texts,
-                initial_focus: None,
-            })
+            Ok((
+                LoadedWorkspace {
+                    title: format!("SV: {title}"),
+                    demo_key: None,
+                    source_path: Some(path.to_path_buf()),
+                    db: initial.db,
+                    sim_stdout: initial.stdout,
+                    source_texts,
+                    initial_focus: None,
+                },
+                Some(handle),
+            ))
         }
         _ => Err(format!(
             "unsupported file extension '.{ext}' (expected .sv, .v, .vcd, or .fst)"
         )),
     }
+}
+
+/// Loads a `.sv`, `.v`, `.vcd`, or `.fst` file from disk into a [`LoadedWorkspace`].
+pub fn load_path(path: &Path, max_time: u64) -> Result<LoadedWorkspace, String> {
+    let (ws, _handle) = load_path_with_sim(path, max_time)?;
+    Ok(ws)
 }

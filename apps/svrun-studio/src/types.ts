@@ -230,6 +230,58 @@ export interface EvidencePacket {
   payload: Record<string, unknown>;
 }
 
+export type SimControlAction =
+  | "reset"
+  | "step_delta"
+  | "step_time"
+  | "run_ticks"
+  | "run_to_end";
+
+export interface SimControlStatus {
+  available: boolean;
+  time: number;
+  delta_count: number;
+  stop_reason: string;
+  finished: boolean;
+  max_time: number;
+  backend: string;
+  under_ai: boolean;
+  forced_count: number;
+}
+
+export interface McpBridgeStatus {
+  enabled: boolean;
+  dir: string | null;
+  commands_processed: number;
+  last_command: string | null;
+}
+
+export interface WhatIfForceInput {
+  path: string;
+  value: string;
+}
+
+export interface WhatIfSignalDiff {
+  path: string;
+  before: string;
+  after: string;
+  before_has_x: boolean;
+  after_has_x: boolean;
+}
+
+export interface WhatIfResponse {
+  start_time: number;
+  end_time: number;
+  ticks: number;
+  stop_reason: string;
+  under_ai: boolean;
+  rolled_back: boolean;
+  used_probe_time: number | null;
+  stdout_delta: string;
+  forces: WhatIfForceInput[];
+  changed_signals: WhatIfSignalDiff[];
+}
+
 export interface WorkspaceSummary {
   title: string;
   demo_key: string | null;
@@ -237,6 +289,9 @@ export interface WorkspaceSummary {
   end_time: number;
   signal_count: number;
   driver_port: number | null;
+  mcp_bridge: McpBridgeStatus;
+  sim_control: SimControlStatus;
+  mcp_decision_ids: number[];
   ollama_url: string;
   ai_busy: boolean;
   sim_stdout: string;

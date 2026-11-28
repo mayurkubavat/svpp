@@ -58,4 +58,33 @@ describe("backend mock transport & svrun.ui_state/1", () => {
     expect(ai.citations.length).toBeGreaterThan(0);
     expect(ai.citations[0]).toMatch(/\.sv:\d+$/);
   });
+
+  it("supports live simControl stepping, counterfactual runWhatIf, and MCP decision origin tagging", async () => {
+    const resetWs = await backend.simControl("reset");
+    expect(resetWs.sim_control.time).toBe(0);
+    expect(resetWs.sim_control.finished).toBe(false);
+
+    const steppedWs = await backend.simControl("step_time");
+    expect(steppedWs.sim_control.time).toBeGreaterThan(0);
+
+    const wi = await backend.runWhatIf(
+      [{ path: "x_origin_pipe.stage1_q", value: "8'h00" }],
+      20,
+    );
+    expect(wi.rolled_back).toBe(true);
+    expect(wi.under_ai).toBe(true);
+    expect(wi.changed_signals.some((d) => d.path === "x_origin_pipe.data_out")).toBe(true);
+
+    const afterPropose = await backend.applyUiCommand({
+      action: "propose_decision",
+      _from_mcp: true,
+      title: "MCP Proposal",
+      summary: "Reset flop",
+      options: [{ id: "ok", label: "OK", description: "Apply" }],
+    });
+    const ws = await backend.getWorkspaceSummary();
+    const newId = afterPropose.decisions[afterPropose.decisions.length - 1].id;
+    expect(ws.mcp_decision_ids).toContain(newId);
+    expect(ws.mcp_bridge.commands_processed).toBe(1);
+  });
 });

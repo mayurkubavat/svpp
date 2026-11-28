@@ -9,10 +9,13 @@ import type {
   DemoKey,
   LayoutPreset,
   Radix,
+  SimControlAction,
   SourceFocus,
   ThemeMode,
   UiState,
   WaveformWindowPayload,
+  WhatIfForceInput,
+  WhatIfResponse,
   WorkspaceSummary,
 } from "../types";
 
@@ -30,6 +33,11 @@ export interface StudioStore {
   paletteOpen: boolean;
   shortcutsOpen: boolean;
   diffModalOpen: boolean;
+  whatIfOpen: boolean;
+  whatIfTargetSignal: string | null;
+  whatIfLoading: boolean;
+  whatIfResult: WhatIfResponse | null;
+  simBusy: boolean;
   aiLoading: boolean;
   copilotMessages: CopilotMessage[];
   statusMessage: string | null;
@@ -55,7 +63,13 @@ export interface StudioStore {
   setPaletteOpen: (open: boolean) => void;
   setShortcutsOpen: (open: boolean) => void;
   setDiffModalOpen: (open: boolean) => void;
+  openWhatIf: (signal?: string | null) => void;
+  setWhatIfOpen: (open: boolean) => void;
   clearBanner: () => void;
+
+  simControl: (action: SimControlAction, ticks?: number) => Promise<void>;
+  runWhatIf: (forces: WhatIfForceInput[], ticks: number, atTime?: number) => Promise<void>;
+  jumpToWhatIfSignal: (path: string, tStart: number, tEnd: number) => Promise<void>;
 
   focusTime: (
     tStart: number,
@@ -117,6 +131,11 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   paletteOpen: false,
   shortcutsOpen: false,
   diffModalOpen: false,
+  whatIfOpen: false,
+  whatIfTargetSignal: null,
+  whatIfLoading: false,
+  whatIfResult: null,
+  simBusy: false,
   aiLoading: false,
   copilotMessages: [],
   statusMessage: null,
@@ -272,8 +291,62 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
     set({ diffModalOpen });
   },
 
+  openWhatIf(signal) {
+    set((s) => ({
+      whatIfOpen: true,
+      whatIfTargetSignal: signal ?? s.selectedSignal ?? s.whatIfTargetSignal,
+    }));
+  },
+
+  setWhatIfOpen(whatIfOpen) {
+    set({ whatIfOpen });
+  },
+
   clearBanner() {
     set({ statusMessage: null, errorMessage: null });
+  },
+
+  async simControl(action, ticks) {
+    set({ simBusy: true, errorMessage: null });
+    try {
+      const ws = await backend.simControl(action, ticks);
+      const wave = await backend.getWaveformWindow();
+      set({
+        simBusy: false,
+        workspace: ws,
+        waveform: wave,
+        statusMessage: `Sim ${action} → t=${ws.sim_control.time} (Δ=${ws.sim_control.delta_count}, ${ws.sim_control.stop_reason})`,
+      });
+    } catch (e) {
+      set({ simBusy: false, errorMessage: String(e) });
+    }
+  },
+
+  async runWhatIf(forces, ticks, atTime) {
+    set({ whatIfLoading: true, errorMessage: null });
+    try {
+      const res = await backend.runWhatIf(forces, ticks, atTime);
+      set({
+        whatIfLoading: false,
+        whatIfResult: res,
+        statusMessage: `What-If probe (${res.start_time}→${res.end_time}): ${res.changed_signals.length} changed signals (rolled back)`,
+      });
+      await get().refreshAll();
+    } catch (e) {
+      set({ whatIfLoading: false, errorMessage: String(e) });
+    }
+  },
+
+  async jumpToWhatIfSignal(path, tStart, tEnd) {
+    const ws = get().workspace;
+    if (ws && !ws.ui_state.watched_signals.includes(path)) {
+      await backend.applyUiCommand({ action: "add_signals", signals: [path] });
+    }
+    set({ selectedSignal: path, activeDockPanel: "waveform" });
+    const endMax = Math.max(20, ws?.end_time ?? tEnd);
+    const ns = Math.max(0, Math.min(tStart, endMax - 1));
+    const ne = Math.max(ns + 1, Math.min(Math.max(tEnd, ns + 20), endMax));
+    await get().focusTime(ns, ne, Math.min(tEnd, endMax), ws?.ui_state.viewport.cursor_secondary ?? null);
   },
 
   async focusTime(tStart, tEnd, c1, c2) {

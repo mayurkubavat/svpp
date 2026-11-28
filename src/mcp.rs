@@ -183,7 +183,8 @@ impl McpServer {
             "find_x_origin" => self.tool_find_x_origin(args),
             "query_wave_window" => self.tool_query_wave_window(args),
             "diff_traces" => self.tool_diff_traces(args),
-            "ui_snapshot" => Ok(ui_state_to_json(&self.ui.snapshot())),
+            "ui_snapshot" => Ok(self.tool_ui_snapshot(args)),
+            "ui_wait_decision" => self.tool_ui_wait_decision(args),
             "ui_control" => self.tool_ui_control(args),
             "ui_propose_decision" => self.tool_ui_propose_decision(args),
             "ui_resolve_decision" => self.tool_ui_resolve_decision(args),
@@ -793,6 +794,87 @@ impl McpServer {
             "under_ai": sim.status().under_ai,
             "entries": entries
         }))
+    }
+
+    fn tool_ui_snapshot(&self, args: &Value) -> Value {
+        let wait_decision_id = args
+            .get("wait_decision_id")
+            .or_else(|| args.get("decision_id"))
+            .and_then(Value::as_u64);
+        let wait_revision_gt = args.get("wait_revision_gt").and_then(Value::as_u64);
+
+        if wait_decision_id.is_none() && wait_revision_gt.is_none() {
+            return ui_state_to_json(&self.ui.snapshot());
+        }
+
+        let timeout_ms = args
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(30_000)
+            .min(300_000);
+        let poll_ms = args
+            .get("poll_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(40)
+            .clamp(10, 1_000);
+
+        let started = std::time::Instant::now();
+        let deadline = started + std::time::Duration::from_millis(timeout_ms);
+        let mut timed_out = false;
+        let state = loop {
+            let snap = self.ui.snapshot();
+            let decision_done = wait_decision_id.is_some_and(|target_id| {
+                snap.decisions
+                    .iter()
+                    .find(|d| d.id == target_id)
+                    .is_some_and(|d| !matches!(d.status, DecisionStatus::Pending))
+            });
+            let revision_advanced = wait_revision_gt.is_some_and(|rev| snap.revision > rev);
+            if decision_done || revision_advanced {
+                break snap;
+            }
+            if std::time::Instant::now() >= deadline {
+                timed_out = true;
+                break snap;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(poll_ms));
+        };
+
+        let mut payload = ui_state_to_json(&state);
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "waited_ms".to_string(),
+                json!(started.elapsed().as_millis() as u64),
+            );
+            obj.insert("timed_out".to_string(), json!(timed_out));
+            if let Some(target_id) = wait_decision_id {
+                let matched = obj
+                    .get("decisions")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| {
+                        arr.iter()
+                            .find(|d| d.get("id").and_then(Value::as_u64) == Some(target_id))
+                            .cloned()
+                    });
+                obj.insert("decision".to_string(), matched.unwrap_or(Value::Null));
+            }
+        }
+        payload
+    }
+
+    fn tool_ui_wait_decision(&self, args: &Value) -> SimResult<Value> {
+        let decision_id = args
+            .get("decision_id")
+            .or_else(|| args.get("wait_decision_id"))
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                SimError::InvalidOption("ui_wait_decision requires `decision_id`".to_string())
+            })?;
+        let mut forwarded = args.clone();
+        if let Some(obj) = forwarded.as_object_mut() {
+            obj.insert("wait_decision_id".to_string(), json!(decision_id));
+        }
+        Ok(self.tool_ui_snapshot(&forwarded))
     }
 
     fn tool_ui_control(&mut self, args: &Value) -> SimResult<Value> {
@@ -1610,8 +1692,16 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "ui_snapshot",
-            "description": "Return the structured semantic state of the live svrun UI (panel, viewport, cursors, watched signals, cone highlights, annotations, and decisions).",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "Return the structured semantic state of the live svrun UI (panel, viewport, cursors, watched signals, cone highlights, annotations, and decisions). Optionally waits until a HITL decision card is resolved (`wait_decision_id`) or UI revision advances (`wait_revision_gt`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "wait_decision_id": { "type": "integer", "description": "Wait/poll until this HITL decision ID is resolved or dismissed in SVRun Studio." },
+                    "wait_revision_gt": { "type": "integer", "description": "Wait/poll until UiState.revision exceeds this value." },
+                    "timeout_ms": { "type": "integer", "description": "Maximum wait time in milliseconds (default 30000 when waiting, max 300000)." },
+                    "poll_ms": { "type": "integer", "description": "Polling interval in milliseconds (default 40, range 10..1000)." }
+                }
+            }
         },
         {
             "name": "ui_control",

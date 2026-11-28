@@ -113,9 +113,16 @@ struct DiffTracesCmd {
     json_out: bool,
 }
 
+#[allow(dead_code)]
+enum McpBridgeMode {
+    Auto,
+    Disabled,
+    ExplicitDir(PathBuf),
+}
+
 enum ParsedCli {
     ExitOk,
-    ServeMcp,
+    ServeMcp(McpBridgeMode),
     Run(Box<CliAction>),
     Inspect(Box<InspectCmd>),
     Cone(Box<ConeCmd>),
@@ -126,9 +133,60 @@ enum ParsedCli {
     Cosim(Vec<String>),
 }
 
+fn parse_mcp_cli(args: &[String]) -> Result<ParsedCli, String> {
+    let mut mode = McpBridgeMode::Auto;
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        match arg {
+            "-h" | "--help" => {
+                println!(
+                    "svrun mcp — Stdio JSON-RPC 2.0 MCP server with optional live SVRun Studio bridge\n\n\
+                     USAGE:\n  svrun mcp [OPTIONS]\n\n\
+                     OPTIONS:\n  \
+                       --studio-bridge [DIR]   Attach to live SVRun Studio atomic mailbox (default: ~/.svrun/live-bridge)\n  \
+                       --no-studio-bridge      Run strictly headless (ignore SVRUN_STUDIO_BRIDGE_DIR and live Studio)\n  \
+                       -h, --help              Print this help message"
+                );
+                return Ok(ParsedCli::ExitOk);
+            }
+            "--no-studio-bridge" => {
+                mode = McpBridgeMode::Disabled;
+            }
+            "--studio-bridge" => {
+                if let Some(next) = args.get(idx + 1) {
+                    if !next.starts_with('-') {
+                        idx += 1;
+                        mode = McpBridgeMode::ExplicitDir(PathBuf::from(next));
+                        idx += 1;
+                        continue;
+                    }
+                }
+                mode = McpBridgeMode::ExplicitDir(svrun::ui::default_studio_bridge_dir());
+            }
+            other if other.starts_with("--studio-bridge=") => {
+                let raw = other.trim_start_matches("--studio-bridge=");
+                let dir = if raw.is_empty() {
+                    svrun::ui::default_studio_bridge_dir()
+                } else {
+                    PathBuf::from(raw)
+                };
+                mode = McpBridgeMode::ExplicitDir(dir);
+            }
+            other => {
+                return Err(format!(
+                    "unknown option '{other}' for `svrun mcp` (try `svrun mcp --help`)"
+                ));
+            }
+        }
+        idx += 1;
+    }
+    Ok(ParsedCli::ServeMcp(mode))
+}
+
 fn parse_cli(args: &[String]) -> Result<ParsedCli, String> {
     match args.first().map(String::as_str) {
-        Some("mcp") => return Ok(ParsedCli::ServeMcp),
+        Some("mcp") => return parse_mcp_cli(&args[1..]),
         Some("inspect") => return parse_inspect(&args[1..]),
         Some("cone") => return parse_cone(&args[1..]),
         Some("x-origin") => return parse_x_origin(&args[1..]),
@@ -385,10 +443,36 @@ fn main() -> ExitCode {
 
     match parsed {
         ParsedCli::ExitOk => ExitCode::from(exit_code::OK),
-        ParsedCli::ServeMcp => {
+        ParsedCli::ServeMcp(bridge_mode) => {
             #[cfg(feature = "mcp")]
             {
-                let mut srv = svrun::mcp::McpServer::new();
+                let ui_bridge: Box<dyn svrun::UiBridge> = match bridge_mode {
+                    McpBridgeMode::Disabled => Box::new(svrun::HeadlessUiBridge::new(None)),
+                    McpBridgeMode::ExplicitDir(dir) => {
+                        let mb = svrun::ui::FileMailboxUiBridge::new(dir);
+                        let _ = mb.ensure_dirs();
+                        Box::new(mb)
+                    }
+                    McpBridgeMode::Auto => {
+                        let env_dir = std::env::var(svrun::ui::STUDIO_BRIDGE_ENV_VAR).ok();
+                        match env_dir.as_deref().map(str::trim) {
+                            Some(raw)
+                                if raw.eq_ignore_ascii_case("off")
+                                    || raw.eq_ignore_ascii_case("none")
+                                    || raw == "0" =>
+                            {
+                                Box::new(svrun::HeadlessUiBridge::new(None))
+                            }
+                            Some(raw) if !raw.is_empty() => {
+                                Box::new(svrun::ui::FileMailboxUiBridge::new(PathBuf::from(raw)))
+                            }
+                            _ => Box::new(svrun::ui::FileMailboxUiBridge::new(
+                                svrun::ui::default_home_studio_bridge_dir(),
+                            )),
+                        }
+                    }
+                };
+                let mut srv = svrun::mcp::McpServer::with_ui_bridge(ui_bridge);
                 match srv.serve_stdio() {
                     Ok(()) => ExitCode::from(exit_code::OK),
                     Err(err) => {
@@ -399,6 +483,7 @@ fn main() -> ExitCode {
             }
             #[cfg(not(feature = "mcp"))]
             {
+                let _ = bridge_mode;
                 eprintln!(
                     "svrun: `svrun mcp` requires building with `--features mcp` (e.g. `cargo build --features mcp`)"
                 );

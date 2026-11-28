@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use svrun_ai::DEFAULT_OLLAMA_URL;
 use svrun_studio::{
-    run_tauri_studio, DemoKind, DriverServer, StudioController, DEFAULT_DRIVER_PORT,
+    default_bridge_dir, run_tauri_studio, DemoKind, DriverServer, MailboxBridge, StudioController,
+    DEFAULT_DRIVER_PORT,
 };
 
 struct CliArgs {
@@ -17,6 +18,7 @@ struct CliArgs {
     demo: DemoKind,
     max_time: u64,
     driver_port: Option<u16>,
+    bridge_dir: Option<PathBuf>,
     ollama_url: String,
     show_help: bool,
 }
@@ -26,6 +28,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut demo = DemoKind::XOriginPipeline;
     let mut max_time = 200u64;
     let mut driver_port = Some(DEFAULT_DRIVER_PORT);
+    let mut bridge_dir = Some(default_bridge_dir());
     let mut ollama_url = std::env::var("SVRUN_AI_OLLAMA_URL")
         .or_else(|_| std::env::var("OLLAMA_HOST"))
         .unwrap_or_else(|_| DEFAULT_OLLAMA_URL.to_string());
@@ -36,6 +39,13 @@ fn parse_args() -> Result<CliArgs, String> {
         match arg.as_str() {
             "-h" | "--help" => show_help = true,
             "--no-driver" => driver_port = None,
+            "--no-bridge" => bridge_dir = None,
+            "--bridge-dir" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "--bridge-dir expects a directory path".to_string())?;
+                bridge_dir = Some(PathBuf::from(raw));
+            }
             "--driver" => {
                 let raw = iter
                     .next()
@@ -82,6 +92,7 @@ fn parse_args() -> Result<CliArgs, String> {
         demo,
         max_time,
         driver_port,
+        bridge_dir,
         ollama_url,
         show_help,
     })
@@ -96,6 +107,8 @@ fn print_help() {
            --max-time <TICKS>                   Simulation end time for .sv inputs (default: 200)\n  \
            --driver <PORT>                      Loopback AI UI driver port (default: {DEFAULT_DRIVER_PORT})\n  \
            --no-driver                          Disable the loopback AI UI driver server\n  \
+           --bridge-dir <DIR>                   Atomic MCP mailbox bridge directory (default: ~/.svrun/live-bridge)\n  \
+           --no-bridge                          Disable the live MCP mailbox bridge watcher\n  \
            --ollama-url <URL>                   Local Ollama URL (default: {DEFAULT_OLLAMA_URL})\n  \
            -h, --help                           Print this help message"
     );
@@ -139,6 +152,17 @@ fn main() -> ExitCode {
             }
         }
     });
+
+    let _bridge =
+        args.bridge_dir.and_then(
+            |dir| match MailboxBridge::start(dir, Arc::clone(&controller)) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    eprintln!("warning: failed to start MCP mailbox bridge: {e}");
+                    None
+                }
+            },
+        );
 
     if let Err(e) = run_tauri_studio(controller, args.max_time) {
         eprintln!("error: {e}");

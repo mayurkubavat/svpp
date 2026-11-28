@@ -584,7 +584,84 @@ select {
 .console-row { padding: 3px 4px; border-bottom: 1px solid var(--border); }
 .console-tag { color: var(--accent); margin-right: 6px; }
 .console-row.src-error .console-tag { color: var(--st-error); }
+.console-row.src-mcp .console-tag { color: var(--st-covered); font-weight: 600; }
+.console-row.src-sim .console-tag { color: var(--st-one); font-weight: 600; }
+.console-row.src-what-if .console-tag { color: var(--st-z); font-weight: 600; }
 .console-detail { margin: 2px 0 0 12px; white-space: pre-wrap; }
+
+/* ---- MCP Bridge Pill, Sim Transport, and What-If Drawer ---- */
+.mcp-pill { border-color: rgba(95, 179, 171, 0.45); }
+.pill-mcp {
+  color: var(--st-covered);
+  border-color: rgba(143, 168, 240, 0.55);
+  background: rgba(143, 168, 240, 0.1);
+}
+.decision-card.from-mcp { background: rgba(143, 168, 240, 0.05); }
+.mcp-wait-hint {
+  margin: 0;
+  padding: 3px 6px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.sim-clock-pill {
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--accent);
+  font-weight: 600;
+}
+.whatif-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 15, 14, 0.42);
+  display: flex;
+  justify-content: flex-end;
+  z-index: 1000;
+}
+.whatif-drawer {
+  width: min(520px, 94vw);
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  border-left: 1px solid var(--border-strong);
+  box-shadow: -12px 0 36px rgba(0, 0, 0, 0.28);
+  overflow: hidden;
+}
+.whatif-form {
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+}
+.whatif-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.whatif-forces-list { display: flex; flex-direction: column; gap: 6px; }
+.whatif-force-row { display: flex; align-items: center; gap: 6px; }
+.whatif-sig-select { flex: 1.5; min-width: 0; height: 24px; }
+.whatif-val-input { flex: 0.9; min-width: 90px; }
+.whatif-presets { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.whatif-window-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 2px; }
+.whatif-results { padding: 12px 14px; }
+.whatif-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 8px;
+  margin-bottom: 10px;
+  border-radius: 5px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
 
 /* ---- Modals (CommandPalette, ShortcutSheet, Diff) ---- */
 .palette-backdrop {

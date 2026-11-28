@@ -16,7 +16,8 @@ use crate::controller::SharedController;
 use crate::demo::DemoKind;
 use crate::driver::parse_ui_command;
 use crate::waveform::{
-    build_workspace_summary, extract_waveform_window, WaveformWindowPayload, WorkspaceSummary,
+    build_workspace_summary, extract_waveform_window, WaveformWindowPayload, WhatIfForceInput,
+    WhatIfResponsePayload, WorkspaceSummary,
 };
 
 /// Tauri event name pushed to the frontend whenever `StudioController` state updates.
@@ -280,6 +281,55 @@ fn run_diff_traces(
 
 #[tauri::command]
 #[allow(clippy::needless_pass_by_value)]
+fn sim_control(
+    state: State<'_, StudioTauriState>,
+    action: String,
+    ticks: Option<u64>,
+) -> Result<WorkspaceSummary, String> {
+    let mut guard = state
+        .controller
+        .lock()
+        .map_err(|_| "studio state lock poisoned".to_string())?;
+    match action.as_str() {
+        "reset" => guard.sim_reset()?,
+        "step_delta" => {
+            let _ = guard.sim_step_delta()?;
+        }
+        "step_time" => {
+            let _ = guard.sim_step_time()?;
+        }
+        "run_ticks" => {
+            let _ = guard.sim_run_ticks(ticks.unwrap_or(50))?;
+        }
+        "run_to_end" => {
+            let _ = guard.sim_run_to_end()?;
+        }
+        other => {
+            return Err(format!(
+                "unknown sim_control action '{other}' (expected reset|step_delta|step_time|run_ticks|run_to_end)"
+            ));
+        }
+    }
+    Ok(build_workspace_summary(&guard))
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
+fn run_what_if(
+    state: State<'_, StudioTauriState>,
+    forces: Vec<WhatIfForceInput>,
+    ticks: Option<u64>,
+    at_time: Option<u64>,
+) -> Result<WhatIfResponsePayload, String> {
+    let mut guard = state
+        .controller
+        .lock()
+        .map_err(|_| "studio state lock poisoned".to_string())?;
+    guard.run_what_if(&forces, ticks.unwrap_or(20), at_time)
+}
+
+#[tauri::command]
+#[allow(clippy::needless_pass_by_value)]
 fn get_source_file(
     state: State<'_, StudioTauriState>,
     path: String,
@@ -529,6 +579,8 @@ pub fn run_tauri_studio(controller: SharedController, max_time_default: u64) -> 
             run_find_x_origin,
             run_wave_window,
             run_diff_traces,
+            sim_control,
+            run_what_if,
             get_source_file,
             ask_ollama,
             diagnose_ollama,

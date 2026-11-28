@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use svrun::UiBridge;
 use svrun_wavedb::{WaveBit4, WaveDb, WaveSignalId, WaveValue};
 
@@ -131,6 +131,91 @@ pub struct ScopeNode {
     pub signals: Vec<SignalSummary>,
 }
 
+/// Live interactive simulation transport status exposed in [`WorkspaceSummary`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SimControlStatus {
+    /// True when a live [`svrun::Simulator`] is attached (`.sv`/`.v` or built-in demo).
+    pub available: bool,
+    /// Current live simulator timestamp in ticks.
+    pub time: u64,
+    /// Total delta cycles executed by the live simulator.
+    pub delta_count: u64,
+    /// Most recent stop reason (`"ready"`, `"step_complete"`, `"time_limit"`, `"finished"`, etc.).
+    pub stop_reason: String,
+    /// True if the simulation reached `$finish` or drained all events.
+    pub finished: bool,
+    /// Default max simulation time for `Run to End`.
+    pub max_time: u64,
+    /// Active execution backend name.
+    pub backend: String,
+    /// D17 truthfulness flag (`true` if interactive force/deposit modified live state).
+    pub under_ai: bool,
+    /// Number of signals currently forced.
+    pub forced_count: usize,
+}
+
+/// Live atomic filesystem MCP mailbox bridge status exposed in [`WorkspaceSummary`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct McpBridgeStatus {
+    /// True when [`crate::bridge::MailboxBridge`] is actively watching the mailbox directory.
+    pub enabled: bool,
+    /// Mailbox directory path (e.g. `~/.svrun/live-bridge`).
+    pub dir: Option<String>,
+    /// Total commands applied from external `svrun mcp` clients.
+    pub commands_processed: u64,
+    /// Summary of the most recent MCP command received.
+    pub last_command: Option<String>,
+}
+
+/// Single force input `(signal path, 4-state SystemVerilog literal)` for `run_what_if`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhatIfForceInput {
+    /// Hierarchical signal path (e.g. `"x_origin_pipe.stage1_q"`).
+    pub path: String,
+    /// SystemVerilog 4-state literal (e.g. `"8'h00"`, `"1'b1"`, `"'x"`).
+    pub value: String,
+}
+
+/// One changed signal entry returned by `run_what_if`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WhatIfSignalDiffPayload {
+    /// Full hierarchical signal path.
+    pub path: String,
+    /// Baseline value before the counterfactual force window.
+    pub before: String,
+    /// Counterfactual value after advancing `ticks` with forces active.
+    pub after: String,
+    /// True if `before` contains `X` or `Z`.
+    pub before_has_x: bool,
+    /// True if `after` contains `X` or `Z`.
+    pub after_has_x: bool,
+}
+
+/// Structured counterfactual probe report returned by `run_what_if`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WhatIfResponsePayload {
+    /// Simulation timestamp where the counterfactual probe started.
+    pub start_time: u64,
+    /// Simulation timestamp reached at the end of the counterfactual probe.
+    pub end_time: u64,
+    /// Requested tick window.
+    pub ticks: u64,
+    /// Stop reason observed during the probe.
+    pub stop_reason: String,
+    /// D17 truthfulness flag (always `true` for counterfactual probes).
+    pub under_ai: bool,
+    /// Always `true`: baseline simulator state and `WaveDb` remain untouched.
+    pub rolled_back: bool,
+    /// Probe start time if executed via scratch replay from `SimOrigin`, else `None` (live rollback).
+    pub used_probe_time: Option<u64>,
+    /// Any `$display` / `$strobe` text emitted during the counterfactual probe.
+    pub stdout_delta: String,
+    /// Applied force specifications.
+    pub forces: Vec<WhatIfForceInput>,
+    /// Signals whose values differed after the counterfactual window.
+    pub changed_signals: Vec<WhatIfSignalDiffPayload>,
+}
+
 /// Complete workspace summary snapshot sent to the React frontend.
 #[derive(Clone, Debug, Serialize)]
 pub struct WorkspaceSummary {
@@ -146,6 +231,12 @@ pub struct WorkspaceSummary {
     pub signal_count: usize,
     /// Bound live loopback `--driver` TCP port (if enabled).
     pub driver_port: Option<u16>,
+    /// Live atomic filesystem MCP mailbox bridge status.
+    pub mcp_bridge: McpBridgeStatus,
+    /// Live interactive simulation transport status.
+    pub sim_control: SimControlStatus,
+    /// Decision IDs proposed by external MCP / `--driver` agents.
+    pub mcp_decision_ids: Vec<u64>,
     /// Configured local Ollama base URL.
     pub ollama_url: String,
     /// True while a background Ollama request is executing.
@@ -285,6 +376,9 @@ pub fn build_workspace_summary(ctrl: &StudioController) -> WorkspaceSummary {
         end_time: db.end_time(),
         signal_count: db.signal_count(),
         driver_port: ctrl.driver_port,
+        mcp_bridge: ctrl.mcp_bridge_status(),
+        sim_control: ctrl.sim_control_status(),
+        mcp_decision_ids: ctrl.mcp_decision_ids().to_vec(),
         ollama_url: ctrl.ollama_url.clone(),
         ai_busy: ctrl.ai_busy,
         sim_stdout: ctrl.workspace.sim_stdout.clone(),
