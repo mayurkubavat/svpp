@@ -321,6 +321,22 @@ select {
   background: var(--muted);
 }
 .driver-dot.online { background: var(--st-one); }
+.driver-dot.busy { background: var(--st-z); }
+.driver-dot.offline { background: var(--st-error); }
+.ollama-pill, .ollama-inline-pill { cursor: pointer; }
+.ollama-pill:hover, .ollama-inline-pill:hover { border-color: var(--accent); color: var(--text); }
+.ollama-inline-pill { max-width: 190px; }
+.copilot-head-meta { display: inline-flex; align-items: center; gap: 6px; }
+.copilot-chat-pill { color: var(--text-2); border-color: var(--border-strong); }
+.copilot-msg.is-streaming { border-color: var(--accent); }
+.copilot-msg.is-cancelled { opacity: 0.85; border-style: dashed; }
+.btn-danger {
+  border-color: rgba(242, 118, 107, 0.7);
+  color: var(--st-error);
+}
+.btn-danger:hover:not(:disabled) {
+  background: rgba(242, 118, 107, 0.14);
+}
 
 .theme-select {
   margin-left: 6px;

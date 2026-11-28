@@ -4,13 +4,23 @@
 //
 // Owns the active simulation workspace (`SimDesign`, `Kernel`, `WaveDb`,
 // `HeadlessUiBridge`, `AiCompanion`), exposes the JSON RPC contract consumed by
-// `apps/svpp-studio/src/backend.ts`, and synchronizes live `FileMailboxUiBridge`
-// commands arriving from `sv++ mcp`.
+// `apps/svpp-studio/src/backend.ts`, broadcasts live SSE events (`/ui/events`),
+// manages non-blocking/cancellable local Ollama jobs, and synchronizes live
+// `FileMailboxUiBridge` commands arriving from `sv++ mcp`.
+//
+// Lock ordering invariant (strict DAG, zero deadlocks):
+//   `ai_join_mu_` (top-level only, never held with any other lock)
+//   `mu_` -> `ai_mu_` -> `event_mu_`
+//   Network I/O (Ollama HTTP / streaming) NEVER holds `mu_` or `ai_mu_`.
 // =============================================================================
 
 #pragma once
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -18,6 +28,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -29,15 +40,59 @@
 #include "svpp/sim/kernel.hpp"
 #include "svpp/wavedb/wavedb.hpp"
 
+struct yyjson_val;
+
 namespace svpp::studio {
 
-/// Thread-safe backend controller serving both the GUI webview and HTTP driver.
+/// Single event published to Server-Sent Events (`/ui/events`) subscribers.
+struct StudioEvent {
+  uint64_t id = 0;
+  std::string event;  ///< "ui_state" | "ollama_status" | "ollama_chunk" | "ollama_job"
+  std::string data_json;
+};
+
+/// Snapshot of the active or most recent Ollama job (sync or async).
+struct OllamaJobSnapshot {
+  std::string job_id;
+  std::string status = "idle";  ///< "idle" | "running" | "completed" | "cancelled" | "error"
+  std::string mode = "ask";     ///< "ask" | "diagnose"
+  std::string intent = "conversational";
+  bool attach_evidence = false;
+  std::string model;
+  std::string headline;
+  std::string detail;
+  std::string partial_text;
+  std::vector<std::string> citations;
+  std::string error;
+  bool cancelled = false;
+  uint64_t updated_at_ms = 0;
+};
+
+/// Cached local Ollama reachability & model resolution snapshot.
+struct CachedOllamaStatus {
+  bool checked = false;
+  bool reachable = false;
+  std::string url = "http://127.0.0.1:11434";
+  std::string host = "127.0.0.1";
+  uint16_t port = 11434;
+  std::vector<std::string> models;
+  std::optional<std::string> fast_model;
+  std::optional<std::string> coder_model;
+  std::string error;
+  uint64_t checked_at_ms = 0;
+};
+
+/// Thread-safe backend controller serving both the GUI webview and HTTP/SSE driver.
 class StudioController {
  public:
   using NativeFilePicker = std::function<std::optional<std::string>()>;
 
   explicit StudioController(std::optional<std::filesystem::path> mailbox_dir = std::nullopt,
                             uint16_t driver_port = 7474);
+  ~StudioController();
+
+  StudioController(const StudioController&) = delete;
+  StudioController& operator=(const StudioController&) = delete;
 
   /// Installs an optional platform native file picker (`NSOpenPanel` / GTK) for `pick_native_file`.
   void SetNativeFilePicker(NativeFilePicker picker);
@@ -55,6 +110,9 @@ class StudioController {
   /// Returns current `svpp.ui_state/1` JSON snapshot.
   [[nodiscard]] std::string GetUiStateJson();
 
+  /// Returns cached Ollama health/model status JSON without performing blocking network I/O.
+  [[nodiscard]] std::string GetOllamaStatusJson();
+
   /// Applies a `UiCommand` wire JSON payload and returns the updated `UiState` JSON.
   [[nodiscard]] Result<std::string> ApplyUiCommandJson(std::string_view cmd_json);
 
@@ -65,11 +123,51 @@ class StudioController {
   /// Polls the filesystem atomic mailbox (`inbox/` -> `outbox/`) for live `sv++ mcp` commands.
   void PollMailboxOnce();
 
+  // --- Server-Sent Events (`/ui/events`) Hub ---
+
+  /// Returns the latest published SSE event sequence ID.
+  [[nodiscard]] uint64_t LatestEventId() const;
+
+  /// Blocks until at least one event with `id > after_id` is published, `running` becomes false,
+  /// or `timeout` elapses. Returns all matching buffered events in sequence order.
+  [[nodiscard]] std::vector<StudioEvent> WaitForEvents(uint64_t after_id,
+                                                       const std::atomic<bool>& running,
+                                                       std::chrono::milliseconds timeout) const;
+
+  /// Wakes all SSE subscriber threads (called during `DriverServer::Stop()`).
+  void NotifyEventWaiters() const;
+
  private:
   struct ConsoleLine {
     std::string source;
     std::string headline;
     std::string detail;
+  };
+
+  struct SourceFocus {
+    std::string file;
+    uint32_t line = 0;
+  };
+
+  struct OllamaRunParams {
+    std::string mode = "ask";  ///< "ask" | "diagnose"
+    std::string question;
+    std::string signal;
+    std::optional<uint64_t> time;
+    bool explicit_evidence = false;
+  };
+
+  struct OllamaExecutionResult {
+    std::string job_id;
+    std::string status;
+    std::string intent;
+    bool used_evidence = false;
+    bool cancelled = false;
+    std::string model;
+    std::string headline;
+    std::string detail;
+    std::vector<std::string> citations;
+    std::string error;
   };
 
   Status LoadFromSourceUnlocked(std::string title, std::optional<std::string> demo_key,
@@ -80,6 +178,16 @@ class StudioController {
                                               std::optional<uint64_t> t_start,
                                               std::optional<uint64_t> t_end) const;
   void PublishMailboxStateUnlocked();
+  void PublishEvent(std::string event, std::string data_json);
+
+  // AI / Ollama RPC handlers (`studio_controller_ai.cpp`).
+  [[nodiscard]] std::optional<Result<std::string>> TryHandleAiRpc(std::string_view method,
+                                                                  yyjson_val* args);
+  [[nodiscard]] CachedOllamaStatus ProbeOllamaStatus(bool force_refresh);
+  [[nodiscard]] OllamaExecutionResult ExecuteOllamaJob(
+      const OllamaRunParams& params, const std::string& job_id,
+      const std::shared_ptr<std::atomic<bool>>& cancel_token);
+  void CancelActiveOllamaJobLocked();
 
   mutable std::mutex mu_;
   std::optional<std::filesystem::path> mailbox_dir_;
@@ -95,11 +203,6 @@ class StudioController {
   sim::RunResult last_run_;
   uint64_t max_time_ = 100;
 
-  struct SourceFocus {
-    std::string file;
-    uint32_t line = 0;
-  };
-
   HeadlessUiBridge ui_;
   std::vector<ConsoleLine> console_;
   std::optional<std::string> last_evidence_json_;
@@ -108,6 +211,23 @@ class StudioController {
   NativeFilePicker native_file_picker_;
   uint64_t mcp_commands_processed_ = 0;
   std::optional<std::string> mcp_last_command_;
+
+  // Async/cancellable Ollama state (lock order: `mu_` -> `ai_mu_`).
+  mutable std::mutex ai_mu_;
+  CachedOllamaStatus ollama_status_;
+  OllamaJobSnapshot active_job_;
+  std::shared_ptr<std::atomic<bool>> active_cancel_;
+  uint64_t job_seq_ = 0;
+
+  // Serializes background Ollama worker thread creation/joining (never held with `mu_`/`ai_mu_`).
+  std::mutex ai_join_mu_;
+  std::thread ai_worker_;
+
+  // Server-Sent Events ring buffer (leaf lock: never acquires `mu_` or `ai_mu_`).
+  mutable std::mutex event_mu_;
+  mutable std::condition_variable event_cv_;
+  std::deque<StudioEvent> event_log_;
+  uint64_t next_event_id_ = 0;
 };
 
 }  // namespace svpp::studio

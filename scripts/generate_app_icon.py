@@ -24,29 +24,30 @@ MACOS_MASTER_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="1024" heigh
     </filter>
     <linearGradient id="bodyWhite" x1="512" y1="96" x2="512" y2="928" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#FFFFFF"/>
-      <stop offset="100%" stop-color="#F7F7F9"/>
+      <stop offset="100%" stop-color="#F5F5F7"/>
     </linearGradient>
     <clipPath id="squircleClip">
       <rect x="96" y="96" width="832" height="832" rx="188" ry="188"/>
     </clipPath>
   </defs>
 
-  <!-- Clean white macOS squircle body with subtle depth shadow -->
+  <!-- Clean white macOS squircle body with subtle depth shadow (D3 Die Keyline + Silicon Indigo) -->
   <g filter="url(#cardShadow)">
     <g clip-path="url(#squircleClip)">
       <rect x="96" y="96" width="832" height="832" fill="url(#bodyWhite)"/>
-      <!-- Centered bold black centerpiece: sv++ (50% compact scale) -->
+      <!-- Subtle graphite inner die keyline -->
+      <rect x="148" y="148" width="728" height="728" rx="142" ry="142" fill="none" stroke="#1D1D1F" stroke-opacity="0.11" stroke-width="7"/>
+      <!-- Centered bold centerpiece: sv++ at 150% scale with Silicon Indigo ++ -->
       <text
         x="512"
-        y="512"
+        y="518"
         text-anchor="middle"
         dominant-baseline="central"
-        fill="#1D1D1F"
         font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif"
-        font-size="160"
+        font-size="240"
         font-weight="800"
-        letter-spacing="-5"
-      >sv++</text>
+        letter-spacing="-8.4"
+      ><tspan fill="#1D1D1F">sv</tspan><tspan fill="#5856D6">++</tspan></text>
     </g>
     <!-- Crisp macOS hairline border -->
     <rect
@@ -72,17 +73,17 @@ COMPACT_FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="64" heig
   </defs>
   <g clip-path="url(#favClip)">
     <rect x="3" y="3" width="58" height="58" fill="#FFFFFF"/>
+    <rect x="7" y="7" width="50" height="50" rx="10.5" ry="10.5" fill="none" stroke="#1D1D1F" stroke-opacity="0.12" stroke-width="0.75"/>
     <text
       x="32"
-      y="32"
+      y="32.5"
       text-anchor="middle"
       dominant-baseline="central"
-      fill="#1D1D1F"
       font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif"
-      font-size="11.5"
+      font-size="17.25"
       font-weight="800"
-      letter-spacing="-0.3"
-    >sv++</text>
+      letter-spacing="-0.6"
+    ><tspan fill="#1D1D1F">sv</tspan><tspan fill="#5856D6">++</tspan></text>
   </g>
   <rect x="3.5" y="3.5" width="57" height="57" rx="13.5" ry="13.5" stroke="#D1D1D6" stroke-width="1"/>
 </svg>

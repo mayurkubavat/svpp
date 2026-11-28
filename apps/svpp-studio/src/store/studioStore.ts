@@ -1,17 +1,22 @@
 // Central Zustand workbench store synchronizing `WorkspaceSummary`,
 // `WaveformWindowPayload`, CodeMirror source text, Dockview layout presets,
-// HITL decisions, Ollama copilot messages, and live `svpp://ui-state` pushes.
+// HITL decisions, intent-aware streaming Ollama copilot messages, Ollama health,
+// and live `/ui/events` SSE pushes (with graceful polling fallback).
 
 import { create } from "zustand";
-import { backend } from "../backend";
+import { backend, isTauriRuntime } from "../backend";
 import { applyTheme, DEFAULT_THEME_ID, loadSavedTheme, STUDIO_THEMES, type ThemeId } from "../themes";
 import type {
   CopilotMessage,
   DemoKey,
   LayoutPreset,
+  OllamaChunkEvent,
+  OllamaJobStatus,
+  OllamaStatusPayload,
   Radix,
   SimControlAction,
   SourceFocus,
+  SseTransportMode,
   ThemeMode,
   UiState,
   WaveformWindowPayload,
@@ -40,6 +45,10 @@ export interface StudioStore {
   whatIfResult: WhatIfResponse | null;
   simBusy: boolean;
   aiLoading: boolean;
+  activeAiJobId: string | null;
+  aiProgressLabel: string | null;
+  ollamaStatus: OllamaStatusPayload | null;
+  sseMode: SseTransportMode;
   copilotMessages: CopilotMessage[];
   statusMessage: string | null;
   errorMessage: string | null;
@@ -49,6 +58,10 @@ export interface StudioStore {
   refreshAll: () => Promise<void>;
   refreshWaveform: () => Promise<void>;
   handleLiveUiState: (state: UiState) => Promise<void>;
+  handleOllamaStatus: (status: OllamaStatusPayload) => void;
+  handleOllamaChunk: (chunk: OllamaChunkEvent) => void;
+  handleOllamaJob: (job: OllamaJobStatus) => Promise<void>;
+  setSseMode: (mode: SseTransportMode) => void;
 
   loadDemo: (demo: DemoKey) => Promise<void>;
   loadFile: (path: string, maxTime?: number) => Promise<void>;
@@ -92,8 +105,10 @@ export interface StudioStore {
   resolveDecision: (decisionId: number, optionId: string, note?: string) => Promise<void>;
   dismissDecision: (decisionId: number) => Promise<void>;
 
+  checkOllamaStatus: (refresh?: boolean) => Promise<void>;
   askOllama: (question: string) => Promise<void>;
   diagnoseOllama: (signal?: string, time?: number) => Promise<void>;
+  cancelOllama: () => Promise<void>;
 }
 
 function initialTheme(): ThemeId {
@@ -102,6 +117,14 @@ function initialTheme(): ThemeId {
 
 function applyThemeAttr(theme: ThemeId) {
   applyTheme(theme, true);
+}
+
+let aiFallbackPollTimer: ReturnType<typeof setInterval> | null = null;
+function stopAiFallbackPoller() {
+  if (aiFallbackPollTimer !== null) {
+    clearInterval(aiFallbackPollTimer);
+    aiFallbackPollTimer = null;
+  }
 }
 
 export const useStudioStore = create<StudioStore>((set, get) => ({
@@ -124,6 +147,10 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   whatIfResult: null,
   simBusy: false,
   aiLoading: false,
+  activeAiJobId: null,
+  aiProgressLabel: null,
+  ollamaStatus: null,
+  sseMode: isTauriRuntime() ? "sse" : "mock",
   copilotMessages: [],
   statusMessage: null,
   errorMessage: null,
@@ -132,13 +159,19 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   async init() {
     applyThemeAttr(get().theme);
     await get().refreshAll();
+    void get().checkOllamaStatus(true);
   },
 
   async refreshAll() {
     try {
       const ws = await backend.getWorkspaceSummary();
       const wave = await backend.getWaveformWindow();
-      set({ workspace: ws, waveform: wave, errorMessage: null });
+      set((s) => ({
+        workspace: ws,
+        waveform: wave,
+        ollamaStatus: ws.ollama_status?.checked ? ws.ollama_status : s.ollamaStatus,
+        errorMessage: null,
+      }));
 
       const focus: SourceFocus | null =
         ws.focused_source ??
@@ -169,6 +202,77 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
     if (state.active_panel) {
       set({ activeDockPanel: state.active_panel });
     }
+  },
+
+  handleOllamaStatus(status) {
+    set({ ollamaStatus: status });
+  },
+
+  handleOllamaChunk(chunk) {
+    set((s) => {
+      const idx = s.copilotMessages.findIndex((m) => m.jobId === chunk.job_id);
+      if (idx < 0) return s;
+      const next = [...s.copilotMessages];
+      const cur = next[idx];
+      next[idx] = {
+        ...cur,
+        detail: cur.detail + chunk.delta,
+        streaming: true,
+      };
+      return {
+        copilotMessages: next,
+        aiProgressLabel: `Streaming… (${chunk.accumulated_len} chars)`,
+      };
+    });
+  },
+
+  async handleOllamaJob(job) {
+    const terminal = job.status === "completed" || job.status === "cancelled" || job.status === "error";
+    if (terminal) {
+      stopAiFallbackPoller();
+    }
+    set((s) => {
+      const idx = s.copilotMessages.findIndex((m) => m.jobId === job.job_id);
+      const nextMsgs = [...s.copilotMessages];
+      const msg: CopilotMessage = {
+        id: idx >= 0 ? nextMsgs[idx].id : `job-${job.job_id}`,
+        jobId: job.job_id,
+        role: job.status === "error" ? "error" : "assistant",
+        headline: job.headline || (job.used_evidence ? "Ollama Answer" : "Ollama Assistant"),
+        detail: terminal ? job.detail : (job.partial_text || (idx >= 0 ? nextMsgs[idx].detail : "")),
+        model: job.model || undefined,
+        intent: job.intent,
+        usedEvidence: job.used_evidence,
+        streaming: job.status === "running",
+        cancelled: job.cancelled,
+        citations: job.citations ?? [],
+      };
+      if (idx >= 0) {
+        nextMsgs[idx] = msg;
+      } else if (job.job_id) {
+        nextMsgs.push(msg);
+      }
+
+      const isActive = s.activeAiJobId === job.job_id || s.activeAiJobId === null;
+      return {
+        copilotMessages: nextMsgs,
+        aiLoading: isActive ? !terminal : s.aiLoading,
+        activeAiJobId: isActive && terminal ? null : (job.status === "running" ? job.job_id : s.activeAiJobId),
+        aiProgressLabel: terminal
+          ? null
+          : job.used_evidence
+            ? "Analyzing svpp.evidence/1…"
+            : "Generating reply…",
+      };
+    });
+
+    if (terminal && job.used_evidence) {
+      await get().refreshAll();
+    }
+  },
+
+  setSseMode(sseMode) {
+    set({ sseMode });
   },
 
   async loadDemo(demo) {
@@ -472,7 +576,7 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
       const pkt = await backend.runDiffTraces(refPath, dutPath, undefined, clockSignal, true);
       set({
         diffModalOpen: false,
-        statusMessage: `diff_traces completed (${pkt.status})`,
+        statusMessage: `diff_traces completed (${pkt.status ?? "ok"})`,
         errorMessage: null,
       });
       await get().refreshAll();
@@ -491,7 +595,6 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
       });
       await get().refreshAll();
 
-      // Execute built-in studio convenience options automatically.
       const ws = get().workspace;
       if (optionId === "focus_origin" && ws?.last_evidence?.kind === "find_x_origin") {
         const rawEv = ws.last_evidence as unknown as {
@@ -525,39 +628,114 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
     }
   },
 
+  async checkOllamaStatus(refresh = true) {
+    try {
+      const st = await backend.checkOllamaStatus(refresh);
+      set({ ollamaStatus: st });
+    } catch {
+      // Keep previous status; never crash UI on probe failure.
+    }
+  },
+
   async askOllama(question) {
     const trimmed = question.trim();
     if (!trimmed) return;
     set((s) => ({
       aiLoading: true,
+      aiProgressLabel: "Thinking…",
       errorMessage: null,
       copilotMessages: [
         ...s.copilotMessages,
         { id: `u-${Date.now()}`, role: "user", headline: "You", detail: trimmed, citations: [] },
       ],
     }));
+
+    if (isTauriRuntime()) {
+      try {
+        const job = await backend.startOllamaJob({ mode: "ask", question: trimmed });
+        set((s) => ({
+          activeAiJobId: job.job_id,
+          copilotMessages: [
+            ...s.copilotMessages,
+            {
+              id: `job-${job.job_id}`,
+              jobId: job.job_id,
+              role: "assistant",
+              headline: job.headline || "Ollama Assistant",
+              detail: job.partial_text || "",
+              intent: job.intent,
+              usedEvidence: job.used_evidence,
+              streaming: true,
+              citations: [],
+            },
+          ],
+        }));
+        // Safety poll in case SSE is degraded to polling mode.
+        stopAiFallbackPoller();
+        aiFallbackPollTimer = setInterval(async () => {
+          const curId = get().activeAiJobId;
+          if (!curId) {
+            stopAiFallbackPoller();
+            return;
+          }
+          try {
+            const latest = await backend.getOllamaJob(curId);
+            if (latest.job_id === curId && latest.status !== "running") {
+              await get().handleOllamaJob(latest);
+            }
+          } catch {
+            // Ignore transient polling errors.
+          }
+        }, 600);
+        return;
+      } catch (e) {
+        const msg = String(e);
+        set((s) => ({
+          aiLoading: false,
+          activeAiJobId: null,
+          aiProgressLabel: null,
+          errorMessage: msg,
+          copilotMessages: [
+            ...s.copilotMessages,
+            { id: `e-${Date.now()}`, role: "error", headline: "Ollama Error", detail: msg, citations: [] },
+          ],
+        }));
+        return;
+      }
+    }
+
     try {
       const res = await backend.askOllama(trimmed);
       set((s) => ({
         aiLoading: false,
+        activeAiJobId: null,
+        aiProgressLabel: null,
         workspace: res.workspace,
         copilotMessages: [
           ...s.copilotMessages,
           {
             id: `a-${Date.now()}`,
+            jobId: res.job_id,
             role: "assistant",
             headline: res.headline,
             detail: res.detail,
             model: res.model,
+            intent: res.intent,
+            usedEvidence: res.used_evidence,
+            cancelled: res.cancelled,
             citations: res.citations,
           },
         ],
       }));
-      await get().refreshWaveform();
+      if (res.used_evidence) {
+        await get().refreshWaveform();
+      }
     } catch (e) {
       const msg = String(e);
       set((s) => ({
         aiLoading: false,
+        activeAiJobId: null,
+        aiProgressLabel: null,
         errorMessage: msg,
         copilotMessages: [
           ...s.copilotMessages,
@@ -568,20 +746,85 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   },
 
   async diagnoseOllama(signal, time) {
-    set({ aiLoading: true, errorMessage: null });
+    set({ aiLoading: true, aiProgressLabel: "Collecting svpp.evidence/1…", errorMessage: null });
+
+    if (isTauriRuntime()) {
+      try {
+        const job = await backend.startOllamaJob({
+          mode: "diagnose",
+          signal: signal ?? null,
+          time: time ?? null,
+          includeEvidence: true,
+        });
+        set((s) => ({
+          activeAiJobId: job.job_id,
+          copilotMessages: [
+            ...s.copilotMessages,
+            {
+              id: `job-${job.job_id}`,
+              jobId: job.job_id,
+              role: "assistant",
+              headline: job.headline || "Diagnosis",
+              detail: job.partial_text || "",
+              intent: job.intent,
+              usedEvidence: true,
+              streaming: true,
+              citations: [],
+            },
+          ],
+        }));
+        stopAiFallbackPoller();
+        aiFallbackPollTimer = setInterval(async () => {
+          const curId = get().activeAiJobId;
+          if (!curId) {
+            stopAiFallbackPoller();
+            return;
+          }
+          try {
+            const latest = await backend.getOllamaJob(curId);
+            if (latest.job_id === curId && latest.status !== "running") {
+              await get().handleOllamaJob(latest);
+            }
+          } catch {
+            // Ignore transient polling errors.
+          }
+        }, 600);
+        return;
+      } catch (e) {
+        const msg = String(e);
+        set((s) => ({
+          aiLoading: false,
+          activeAiJobId: null,
+          aiProgressLabel: null,
+          errorMessage: msg,
+          copilotMessages: [
+            ...s.copilotMessages,
+            { id: `e-${Date.now()}`, role: "error", headline: "Ollama Diagnose Error", detail: msg, citations: [] },
+          ],
+        }));
+        return;
+      }
+    }
+
     try {
       const res = await backend.diagnoseOllama(signal, time);
       set((s) => ({
         aiLoading: false,
+        activeAiJobId: null,
+        aiProgressLabel: null,
         workspace: res.workspace,
         copilotMessages: [
           ...s.copilotMessages,
           {
             id: `d-${Date.now()}`,
+            jobId: res.job_id,
             role: "assistant",
             headline: res.headline,
             detail: res.detail,
             model: res.model,
+            intent: res.intent,
+            usedEvidence: true,
+            cancelled: res.cancelled,
             citations: res.citations,
           },
         ],
@@ -591,6 +834,8 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
       const msg = String(e);
       set((s) => ({
         aiLoading: false,
+        activeAiJobId: null,
+        aiProgressLabel: null,
         errorMessage: msg,
         copilotMessages: [
           ...s.copilotMessages,
@@ -598,5 +843,30 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
         ],
       }));
     }
+  },
+
+  async cancelOllama() {
+    const jobId = get().activeAiJobId;
+    stopAiFallbackPoller();
+    try {
+      await backend.cancelOllamaJob(jobId ?? undefined);
+    } catch {
+      // Ignore cancel RPC errors if already finished.
+    }
+    set((s) => ({
+      aiLoading: false,
+      activeAiJobId: null,
+      aiProgressLabel: null,
+      copilotMessages: s.copilotMessages.map((m) =>
+        m.streaming
+          ? {
+              ...m,
+              streaming: false,
+              cancelled: true,
+              detail: m.detail ? `${m.detail}\n\n[cancelled]` : "Ollama request cancelled.",
+            }
+          : m,
+      ),
+    }));
   },
 }));

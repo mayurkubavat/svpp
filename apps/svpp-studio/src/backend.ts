@@ -1,9 +1,11 @@
 // Unified zero-Rust backend transport:
 // - Native C++23 `svpp-studio` host (`WKWebView` on macOS, `WebKitGTK` on Linux,
-//   or headless SSH `--web` mode) via loopback `POST /api/rpc` & `GET /ui/state`
+//   or headless SSH `--web` mode) via loopback `POST /api/rpc`, `GET /ui/state`,
+//   and live Server-Sent Events `GET /ui/events` (with automatic polling fallback)
 // - SEP-1865 MCP App iframe (`mcpBridge`)
 // - Stateful deterministic browser / Vitest fallback (`mockData`)
 
+import { parseOllamaJob, parseOllamaStatus } from "./contracts/evidenceContract";
 import { isMcpAppSurface, mcpBridge } from "./mcpApp";
 import {
   createMockWaveformWindow,
@@ -12,11 +14,18 @@ import {
   DEMO_SOURCES,
 } from "./mockData";
 import type {
+  CancelOllamaJobResponse,
   DemoKey,
   EvidencePacket,
+  OllamaChunkEvent,
+  OllamaJobStatus,
   OllamaResponsePayload,
+  OllamaStatusPayload,
+  PromptIntentKind,
   SimControlAction,
   SourceFilePayload,
+  SseTransportMode,
+  StartOllamaJobRequest,
   UiState,
   WaveformWindowPayload,
   WhatIfForceInput,
@@ -25,6 +34,14 @@ import type {
 } from "./types";
 
 export type UnlistenFn = () => void;
+
+export interface StudioEventHandlers {
+  onUiState?: (state: UiState) => void;
+  onOllamaStatus?: (status: OllamaStatusPayload) => void;
+  onOllamaChunk?: (chunk: OllamaChunkEvent) => void;
+  onOllamaJob?: (job: OllamaJobStatus) => void;
+  onTransportChange?: (mode: SseTransportMode) => void;
+}
 
 export const isTauriRuntime = (): boolean =>
   typeof window !== "undefined" &&
@@ -46,34 +63,213 @@ async function invoke<T>(method: string, args: Record<string, unknown> = {}): Pr
   return (await resp.json()) as T;
 }
 
-async function listen<T>(_event: string, cb: (evt: { payload: T }) => void): Promise<UnlistenFn> {
+/**
+ * Connects to the C++23 host `/ui/events` SSE stream with automatic fallback to
+ * `/ui/state` polling when EventSource is unavailable or disconnects.
+ */
+export function connectLiveEventStream(
+  handlers: StudioEventHandlers,
+  options?: {
+    eventsUrl?: string;
+    stateUrl?: string;
+    pollIntervalMs?: number;
+    EventSourceCtor?: typeof EventSource;
+    fetchImpl?: typeof fetch;
+  },
+): UnlistenFn {
+  const eventsUrl = options?.eventsUrl ?? "/ui/events";
+  const stateUrl = options?.stateUrl ?? "/ui/state";
+  const pollIntervalMs = options?.pollIntervalMs ?? 500;
+  const ESCtor =
+    options?.EventSourceCtor ?? (typeof EventSource !== "undefined" ? EventSource : undefined);
+  const fetchFn = options?.fetchImpl ?? fetch;
+
+  let closed = false;
   let lastRev = -1;
-  const timer = window.setInterval(async () => {
-    try {
-      const resp = await fetch("/ui/state");
-      if (!resp.ok) return;
-      const st = (await resp.json()) as UiState;
-      if (st.revision !== lastRev) {
-        lastRev = st.revision;
-        cb({ payload: st as unknown as T });
-      }
-    } catch {
-      // Ignore transient poll errors while host shuts down.
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let es: EventSource | null = null;
+
+  const emitUiState = (st: UiState) => {
+    if (st && typeof st.revision === "number" && st.revision !== lastRev) {
+      lastRev = st.revision;
+      handlers.onUiState?.(st);
     }
-  }, 500);
-  return () => window.clearInterval(timer);
+  };
+
+  const pollOnce = async () => {
+    if (closed) return;
+    try {
+      const resp = await fetchFn(stateUrl);
+      if (!resp.ok || closed) return;
+      const st = (await resp.json()) as UiState;
+      emitUiState(st);
+    } catch {
+      // Ignore transient poll errors while host restarts or shuts down.
+    }
+  };
+
+  const startPolling = () => {
+    if (closed || pollTimer !== null) return;
+    handlers.onTransportChange?.("polling");
+    void pollOnce();
+    pollTimer = setInterval(() => {
+      void pollOnce();
+    }, pollIntervalMs);
+  };
+
+  const stopPolling = () => {
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  };
+
+  if (ESCtor) {
+    try {
+      es = new ESCtor(eventsUrl);
+      es.onopen = () => {
+        if (closed) return;
+        stopPolling();
+        handlers.onTransportChange?.("sse");
+      };
+      es.addEventListener("ui_state", (ev: Event) => {
+        if (closed) return;
+        const raw = (ev as MessageEvent).data;
+        if (typeof raw !== "string") return;
+        try {
+          emitUiState(JSON.parse(raw) as UiState);
+        } catch {
+          // Ignore malformed frame.
+        }
+      });
+      es.addEventListener("ollama_status", (ev: Event) => {
+        if (closed) return;
+        const raw = (ev as MessageEvent).data;
+        if (typeof raw !== "string") return;
+        try {
+          const parsed = parseOllamaStatus(JSON.parse(raw));
+          if (parsed) handlers.onOllamaStatus?.(parsed);
+        } catch {
+          // Ignore malformed frame.
+        }
+      });
+      es.addEventListener("ollama_chunk", (ev: Event) => {
+        if (closed) return;
+        const raw = (ev as MessageEvent).data;
+        if (typeof raw !== "string") return;
+        try {
+          const parsed = JSON.parse(raw) as OllamaChunkEvent;
+          if (parsed && typeof parsed.delta === "string") {
+            handlers.onOllamaChunk?.(parsed);
+          }
+        } catch {
+          // Ignore malformed frame.
+        }
+      });
+      es.addEventListener("ollama_job", (ev: Event) => {
+        if (closed) return;
+        const raw = (ev as MessageEvent).data;
+        if (typeof raw !== "string") return;
+        try {
+          const parsed = parseOllamaJob(JSON.parse(raw));
+          if (parsed) handlers.onOllamaJob?.(parsed);
+        } catch {
+          // Ignore malformed frame.
+        }
+      });
+      es.onerror = () => {
+        if (closed) return;
+        startPolling();
+      };
+    } catch {
+      startPolling();
+    }
+  } else {
+    startPolling();
+  }
+
+  return () => {
+    closed = true;
+    stopPolling();
+    es?.close();
+    es = null;
+  };
 }
 
-// Stateful in-memory mock controller used outside Tauri (browser preview / Vitest).
+// Stateful in-memory mock controller used outside live host (browser preview / Vitest).
 let mockState: WorkspaceSummary = createMockWorkspace("x-origin");
 const mockListeners = new Set<(state: UiState) => void>();
+const mockEventListeners = new Set<StudioEventHandlers>();
+let mockJobSeq = 0;
+let mockActiveJob: OllamaJobStatus | null = null;
+let mockCancelRequested = false;
+
+let mockOllamaStatus: OllamaStatusPayload = {
+  checked: true,
+  reachable: true,
+  url: "http://127.0.0.1:11434",
+  host: "127.0.0.1",
+  port: 11434,
+  models: ["gemma3:12b", "qwen2.5-coder:7b"],
+  fast_model: "gemma3:12b",
+  coder_model: "qwen2.5-coder:7b",
+  active_model: "qwen2.5-coder:7b",
+  error: null,
+  checked_at_ms: Date.now(),
+};
 
 function notifyMock() {
   for (const cb of mockListeners) cb(mockState.ui_state);
+  for (const h of mockEventListeners) h.onUiState?.(mockState.ui_state);
+}
+
+function classifyMockIntent(question: string): { intent: PromptIntentKind; usedEvidence: boolean } {
+  const lower = question.trim().toLowerCase().replace(/[!?.]+$/g, "");
+  if (
+    !lower ||
+    ["hi", "hello", "hey", "thanks", "thank you", "help"].includes(lower) ||
+    lower.includes("what is sv++") ||
+    lower.includes("who are you")
+  ) {
+    return { intent: "conversational", usedEvidence: false };
+  }
+  const hasDebugCue =
+    /\b(x-origin|x origin|x-prop|stage1_q|stage2_q|data_out|bus|count|driver|cone|waveform|trace|diff|t_div|assertion|reset|why is|why did|value of|inspect|diagnose)\b/.test(
+      lower,
+    );
+  if (!hasDebugCue) {
+    if (/\b(systemverilog|verilog|always_ff|always_comb|uvm|sva|systemc|upf)\b/.test(lower)) {
+      return { intent: "general_sv", usedEvidence: false };
+    }
+    return { intent: "conversational", usedEvidence: false };
+  }
+  if (/\b(driver|cone|drives)\b/.test(lower)) {
+    return { intent: "driver_cone_debug", usedEvidence: true };
+  }
+  if (/\b(x-origin|x origin|stage1_q|data_out|\bx\b)\b/.test(lower)) {
+    return { intent: "x_origin_debug", usedEvidence: true };
+  }
+  return { intent: "signal_debug", usedEvidence: true };
 }
 
 export function resetMockBackend(demo: DemoKey = "x-origin"): void {
   mockState = createMockWorkspace(demo);
+  mockJobSeq = 0;
+  mockActiveJob = null;
+  mockCancelRequested = false;
+  mockOllamaStatus = {
+    checked: true,
+    reachable: true,
+    url: "http://127.0.0.1:11434",
+    host: "127.0.0.1",
+    port: 11434,
+    models: ["gemma3:12b", "qwen2.5-coder:7b"],
+    fast_model: "gemma3:12b",
+    coder_model: "qwen2.5-coder:7b",
+    active_model: "qwen2.5-coder:7b",
+    error: null,
+    checked_at_ms: Date.now(),
+  };
 }
 
 function applyMockUiCommand(cmd: Record<string, unknown>): UiState {
@@ -209,7 +405,12 @@ export const backend = {
     if (isTauriRuntime()) {
       return invoke<WorkspaceSummary>("get_workspace_summary");
     }
-    return structuredClone(mockState);
+    return structuredClone({
+      ...mockState,
+      ollama_status: mockOllamaStatus,
+      ai_job: mockActiveJob,
+      ai_busy: mockActiveJob?.status === "running",
+    });
   },
 
   async loadDemo(demo: DemoKey): Promise<WorkspaceSummary> {
@@ -686,20 +887,144 @@ export const backend = {
     return { path, text };
   },
 
+  async checkOllamaStatus(refresh = true): Promise<OllamaStatusPayload> {
+    if (isTauriRuntime()) {
+      return invoke<OllamaStatusPayload>("check_ollama_status", { refresh });
+    }
+    mockOllamaStatus = { ...mockOllamaStatus, checked_at_ms: Date.now() };
+    for (const h of mockEventListeners) h.onOllamaStatus?.(mockOllamaStatus);
+    return structuredClone(mockOllamaStatus);
+  },
+
+  async startOllamaJob(req: StartOllamaJobRequest): Promise<OllamaJobStatus> {
+    if (isTauriRuntime()) {
+      return invoke<OllamaJobStatus>("start_ollama_job", {
+        mode: req.mode,
+        question: req.question ?? "",
+        signal: req.signal ?? null,
+        time: req.time ?? null,
+        includeEvidence: req.includeEvidence ?? false,
+      });
+    }
+    const jobId = `mock-ai-${++mockJobSeq}`;
+    mockCancelRequested = false;
+    const cls =
+      req.mode === "diagnose" || req.includeEvidence
+        ? { intent: "x_origin_debug" as PromptIntentKind, usedEvidence: true }
+        : classifyMockIntent(req.question ?? "");
+
+    const running: OllamaJobStatus = {
+      job_id: jobId,
+      status: "running",
+      mode: req.mode,
+      intent: cls.intent,
+      used_evidence: cls.usedEvidence,
+      model: cls.usedEvidence ? "qwen2.5-coder:7b (preview)" : "gemma3:12b (preview)",
+      headline: cls.usedEvidence ? "Ollama Answer (find_x_origin)" : "Ollama Assistant",
+      detail: "",
+      partial_text: "",
+      citations: [],
+      error: null,
+      cancelled: false,
+      updated_at_ms: Date.now(),
+    };
+    mockActiveJob = running;
+    for (const h of mockEventListeners) h.onOllamaJob?.(structuredClone(running));
+    return structuredClone(running);
+  },
+
+  async cancelOllamaJob(jobId?: string): Promise<CancelOllamaJobResponse> {
+    if (isTauriRuntime()) {
+      return invoke<CancelOllamaJobResponse>("cancel_ollama_job", { job_id: jobId ?? null });
+    }
+    const wasRunning = mockActiveJob?.status === "running";
+    mockCancelRequested = true;
+    if (mockActiveJob && (!jobId || mockActiveJob.job_id === jobId) && wasRunning) {
+      mockActiveJob = {
+        ...mockActiveJob,
+        status: "cancelled",
+        cancelled: true,
+        detail: mockActiveJob.partial_text
+          ? `${mockActiveJob.partial_text}\n\n[cancelled]`
+          : "Ollama request cancelled.",
+        updated_at_ms: Date.now(),
+      };
+      for (const h of mockEventListeners) h.onOllamaJob?.(structuredClone(mockActiveJob));
+    }
+    return {
+      cancelled: wasRunning,
+      job_id: mockActiveJob?.job_id ?? jobId ?? "",
+      status: mockActiveJob?.status ?? "idle",
+    };
+  },
+
+  async getOllamaJob(jobId?: string): Promise<OllamaJobStatus> {
+    if (isTauriRuntime()) {
+      return invoke<OllamaJobStatus>("get_ollama_job", { job_id: jobId ?? null });
+    }
+    return structuredClone(
+      mockActiveJob ?? {
+        job_id: "",
+        status: "idle",
+        mode: "ask",
+        intent: "conversational",
+        used_evidence: false,
+        model: "",
+        headline: "",
+        detail: "",
+        partial_text: "",
+        citations: [],
+        error: null,
+        cancelled: false,
+        updated_at_ms: Date.now(),
+      },
+    );
+  },
+
   async askOllama(question: string): Promise<OllamaResponsePayload> {
     if (isTauriRuntime()) {
       return invoke<OllamaResponsePayload>("ask_ollama", { question });
     }
+    const cls = classifyMockIntent(question);
+    if (!cls.usedEvidence) {
+      const detail =
+        "Hi! I'm the local SV++ Studio assistant. SV++ is a pure C++23 IEEE 1800-2023 SystemVerilog & SystemC simulator/debugger. Ask any general SV question, or mention a signal, waveform, or X-origin to inspect deterministic svpp.evidence/1 context.";
+      mockState = {
+        ...mockState,
+        console: [...mockState.console, { source: "ollama", headline: "Ollama Assistant", detail }],
+      };
+      return {
+        job_id: `mock-ai-${++mockJobSeq}`,
+        intent: cls.intent,
+        used_evidence: false,
+        cancelled: mockCancelRequested,
+        model: "gemma3:12b (preview)",
+        headline: "Ollama Assistant",
+        detail,
+        citations: [],
+        workspace: structuredClone(mockState),
+      };
+    }
+
     const detail = `Grounded in svpp.evidence/1: x_origin_pipe.stage1_q is left uninitialized during !rst_n at demo/x_origin_pipe.sv:6 and propagates into stage2_q at demo/x_origin_pipe.sv:33 and data_out at demo/x_origin_pipe.sv:34. Add \`stage1_q <= 8'h00;\` inside the reset branch at demo/x_origin_pipe.sv:15.`;
     mockState = {
       ...mockState,
       console: [...mockState.console, { source: "ollama", headline: "Ollama Answer (find_x_origin)", detail }],
     };
     return {
-      model: "gemma3:4b (preview)",
+      job_id: `mock-ai-${++mockJobSeq}`,
+      intent: cls.intent,
+      used_evidence: true,
+      cancelled: false,
+      model: "qwen2.5-coder:7b (preview)",
       headline: "Ollama Answer (find_x_origin)",
       detail,
-      citations: ["demo/x_origin_pipe.sv:6", "demo/x_origin_pipe.sv:15", "demo/x_origin_pipe.sv:33", "demo/x_origin_pipe.sv:34"],
+      citations: [
+        "demo/x_origin_pipe.sv:6",
+        "demo/x_origin_pipe.sv:15",
+        "demo/x_origin_pipe.sv:33",
+        "demo/x_origin_pipe.sv:34",
+      ],
       workspace: structuredClone(mockState),
     };
   },
@@ -712,9 +1037,13 @@ export const backend = {
       });
     }
     const target = signal ?? "x_origin_pipe.data_out";
-    const detail = `Model: gemma3:4b (preview) | Confidence: high\nRoot Cause: Uninitialized register stage1_q omitted from reset branch (demo/x_origin_pipe.sv:6, demo/x_origin_pipe.sv:15)\nExplanation: At t=${time ?? 35}, ${target} samples X from stage2_q (demo/x_origin_pipe.sv:33).\nRecommended Fix: Reset stage1_q <= 8'h00 when !rst_n at demo/x_origin_pipe.sv:15.`;
+    const detail = `Model: qwen2.5-coder:7b (preview) | Confidence: high\nRoot Cause: Uninitialized register stage1_q omitted from reset branch (demo/x_origin_pipe.sv:6, demo/x_origin_pipe.sv:15)\nExplanation: At t=${time ?? 35}, ${target} samples X from stage2_q (demo/x_origin_pipe.sv:33).\nRecommended Fix: Reset stage1_q <= 8'h00 when !rst_n at demo/x_origin_pipe.sv:15.`;
     return {
-      model: "gemma3:4b (preview)",
+      job_id: `mock-ai-${++mockJobSeq}`,
+      intent: "x_origin_debug",
+      used_evidence: true,
+      cancelled: false,
+      model: "qwen2.5-coder:7b (preview)",
       headline: `Diagnosis (${target})`,
       detail,
       citations: ["demo/x_origin_pipe.sv:6", "demo/x_origin_pipe.sv:15", "demo/x_origin_pipe.sv:33"],
@@ -722,11 +1051,20 @@ export const backend = {
     };
   },
 
+  async subscribeStudioEvents(handlers: StudioEventHandlers): Promise<UnlistenFn> {
+    if (isTauriRuntime()) {
+      return connectLiveEventStream(handlers);
+    }
+    handlers.onTransportChange?.("mock");
+    mockEventListeners.add(handlers);
+    return () => {
+      mockEventListeners.delete(handlers);
+    };
+  },
+
   async subscribeUiState(onEvent: (state: UiState) => void): Promise<UnlistenFn> {
     if (isTauriRuntime()) {
-      return listen<UiState>("svpp://ui-state", (evt) => {
-        onEvent(evt.payload);
-      });
+      return connectLiveEventStream({ onUiState: onEvent });
     }
     mockListeners.add(onEvent);
     return () => {

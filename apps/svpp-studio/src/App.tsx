@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { backend, isTauriRuntime } from "./backend";
+import { extractBranchOutcomes } from "./contracts/evidenceContract";
 import { CommandPalette, type PaletteCommand } from "./components/CommandPalette";
 import { ConeSchematic } from "./components/ConeSchematic";
 import { ContextBar } from "./components/ContextBar";
@@ -45,6 +46,9 @@ export function App() {
     whatIfResult,
     simBusy,
     aiLoading,
+    aiProgressLabel,
+    ollamaStatus,
+    sseMode,
     copilotMessages,
     statusMessage,
     errorMessage,
@@ -58,11 +62,27 @@ export function App() {
   useEffect(() => {
     void store.init();
     let unlisten: (() => void) | null = null;
-    void backend.subscribeUiState((nextState) => {
-      void useStudioStore.getState().handleLiveUiState(nextState);
-    }).then((fn) => {
-      unlisten = fn;
-    });
+    void backend
+      .subscribeStudioEvents({
+        onUiState: (nextState) => {
+          void useStudioStore.getState().handleLiveUiState(nextState);
+        },
+        onOllamaStatus: (st) => {
+          useStudioStore.getState().handleOllamaStatus(st);
+        },
+        onOllamaChunk: (chunk) => {
+          useStudioStore.getState().handleOllamaChunk(chunk);
+        },
+        onOllamaJob: (job) => {
+          void useStudioStore.getState().handleOllamaJob(job);
+        },
+        onTransportChange: (mode) => {
+          useStudioStore.getState().setSseMode(mode);
+        },
+      })
+      .then((fn) => {
+        unlisten = fn;
+      });
 
     const unsubMcp = isMcpAppSurface
       ? mcpBridge.onToolResult(() => {
@@ -278,27 +298,7 @@ export function App() {
           focusLine={sourceLine}
           sourceFiles={workspace?.source_files ?? []}
           causalSignals={workspace?.ui_state.highlighted_cone ?? []}
-          branchOutcomes={(() => {
-            const ev = workspace?.last_evidence as
-              | {
-                  cone?: { branches?: import("./types").PacketBranchOutcome[] }[];
-                  payload?: {
-                    chain?: { branches?: import("./types").PacketBranchOutcome[] }[];
-                    origin_branches?: import("./types").PacketBranchOutcome[];
-                  };
-                }
-              | null
-              | undefined;
-            const out: import("./types").PacketBranchOutcome[] = [];
-            if (ev?.payload?.origin_branches) out.push(...ev.payload.origin_branches);
-            for (const n of ev?.payload?.chain ?? []) {
-              if (n.branches) out.push(...n.branches);
-            }
-            for (const n of ev?.cone ?? []) {
-              if (n.branches) out.push(...n.branches);
-            }
-            return out;
-          })()}
+          branchOutcomes={extractBranchOutcomes(workspace?.last_evidence ?? null)}
           liveSignals={allSignals}
           c1={workspace?.ui_state.viewport.cursor_primary ?? null}
           theme={theme}
@@ -335,12 +335,16 @@ export function App() {
           mcpBridgeEnabled={workspace?.mcp_bridge.enabled ?? false}
           messages={copilotMessages}
           ollamaUrl={workspace?.ollama_url ?? "http://localhost:11434"}
+          ollamaStatus={ollamaStatus}
           aiLoading={aiLoading}
+          aiProgressLabel={aiProgressLabel}
           c1={workspace?.ui_state.viewport.cursor_primary ?? null}
           onResolveDecision={(id, opt, note) => void store.resolveDecision(id, opt, note)}
           onDismissDecision={(id) => void store.dismissDecision(id)}
           onAskOllama={(q) => void store.askOllama(q)}
           onDiagnoseOllama={() => void store.diagnoseOllama()}
+          onCancelOllama={() => void store.cancelOllama()}
+          onRefreshOllamaStatus={() => void store.checkOllamaStatus(true)}
           onJumpSource={(f, ln) => void store.focusSource(f, ln)}
         />
       ),
@@ -357,7 +361,7 @@ export function App() {
         />
       ),
     }),
-    [workspace, waveform, sourcePath, sourceText, sourceLine, selectedSignal, radix, theme, allSignals, copilotMessages, aiLoading],
+    [workspace, waveform, sourcePath, sourceText, sourceLine, selectedSignal, radix, theme, allSignals, copilotMessages, aiLoading, aiProgressLabel, ollamaStatus],
   );
 
   const rev = workspace?.ui_state.revision ?? 0;
@@ -370,13 +374,42 @@ export function App() {
       ? `MCP: live (${mcpMailbox.commands_processed})`
       : "MCP: live"
     : "MCP: off";
+  const ollamaDotClass = aiLoading
+    ? "busy"
+    : ollamaStatus?.reachable
+      ? "online"
+      : ollamaStatus?.checked
+        ? "offline"
+        : "";
+  const ollamaPillLabel = aiLoading
+    ? "Ollama: thinking…"
+    : ollamaStatus?.reachable
+      ? `Ollama: ${ollamaStatus.active_model ?? ollamaStatus.models[0] ?? "online"}`
+      : ollamaStatus?.checked
+        ? "Ollama: offline"
+        : "Ollama: checking…";
 
   return (
     <div className={`app ${isMcpAppSurface ? "mcp-app-mode" : ""}`}>
       <MenuBar menus={menus} macOverlay={isTauriRuntime()}>
+        <button
+          type="button"
+          className="driver-pill ollama-pill mono small"
+          data-testid="ollama-status-pill"
+          onClick={() => void store.checkOllamaStatus(true)}
+          title={
+            ollamaStatus?.reachable
+              ? `Local Ollama (${ollamaStatus.url}) · models: ${ollamaStatus.models.join(", ") || "none"}. Click to refresh.`
+              : `Local Ollama (${workspace?.ollama_url ?? "http://127.0.0.1:11434"})${ollamaStatus?.error ? ` · ${ollamaStatus.error}` : ""}. Click to re-check.`
+          }
+        >
+          <span className={`driver-dot ${ollamaDotClass}`} />
+          {ollamaPillLabel}
+        </button>
         <span
           className="driver-pill mcp-pill mono small"
           data-testid="mcp-bridge-pill"
+          style={{ marginLeft: 5 }}
           title={
             mcpMailbox?.enabled
               ? `Live atomic MCP mailbox bridge: ${mcpMailbox.dir ?? "~/.svpp/live-bridge"}${mcpMailbox.last_command ? ` · last: ${mcpMailbox.last_command}` : ""}`
@@ -482,7 +515,11 @@ export function App() {
         </span>
         <span className="spacer" />
         <span className="muted">
-          {isTauriRuntime() ? "Tauri 2 Native" : isMcpAppSurface ? "MCP App (SEP-1865)" : "Web Preview"}
+          {isTauriRuntime()
+            ? `C++23 Native Host (${sseMode.toUpperCase()})`
+            : isMcpAppSurface
+              ? "MCP App (SEP-1865)"
+              : "Web Preview"}
         </span>
       </footer>
 

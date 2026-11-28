@@ -1,5 +1,6 @@
-// Crisp clean-white macOS squircle `sv++` SVG mark (pure white background,
-// centered bold black `#1D1D1F` `sv++` wordmark).
+// Crisp clean-white macOS squircle `sv++` SVG mark — D3 (Die Keyline +
+// Silicon Indigo `++`, 150% scale): pure-white squircle, subtle graphite inner
+// keyline, centered bold `#1D1D1F` `sv` + `#5856D6` `++`.
 
 export function Logo({ size = 18 }: { size?: number }) {
   const clipId = `svpp-cal-clip-${size}`;
@@ -19,18 +20,30 @@ export function Logo({ size = 18 }: { size?: number }) {
       </defs>
       <g clipPath={`url(#${clipId})`}>
         <rect x="3" y="3" width="58" height="58" fill="#FFFFFF" />
+        <rect
+          x="7"
+          y="7"
+          width="50"
+          height="50"
+          rx="10.5"
+          ry="10.5"
+          fill="none"
+          stroke="#1D1D1F"
+          strokeOpacity="0.12"
+          strokeWidth="0.75"
+        />
         <text
           x="32"
-          y="32"
+          y="32.5"
           textAnchor="middle"
           dominantBaseline="central"
-          fill="#1D1D1F"
           fontFamily="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif"
-          fontSize="11.5"
+          fontSize="17.25"
           fontWeight="800"
-          letterSpacing="-0.3"
+          letterSpacing="-0.6"
         >
-          sv++
+          <tspan fill="#1D1D1F">sv</tspan>
+          <tspan fill="#5856D6">++</tspan>
         </text>
       </g>
       <rect

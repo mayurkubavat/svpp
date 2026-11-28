@@ -47,6 +47,7 @@ describe("SV++ Studio workbench", () => {
     });
 
     expect(screen.getByText(/127\.0\.0\.1:7474/)).toBeInTheDocument();
+    expect(screen.getByTestId("ollama-status-pill")).toHaveTextContent(/Ollama:/);
     expect(screen.getByTestId("mcp-bridge-pill")).toHaveTextContent(/MCP: live/);
     expect(screen.getByTestId("sim-transport")).toBeInTheDocument();
     expect(screen.getByText(/X-propagation detected on x_origin_pipe\.data_out/)).toBeInTheDocument();
