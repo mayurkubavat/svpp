@@ -545,6 +545,14 @@ TEST(SvppStudioReliabilityTest, HealthCheckAndConversationalPromptSkipsXOriginDu
   EXPECT_NE(health_off.find("200 OK"), std::string::npos);
   EXPECT_NE(health_off.find("\"reachable\":false"), std::string::npos);
 
+  // 4. Static-file path traversal hardening (`//etc/passwd`, `/../CMakeLists.txt` -> 403).
+  const std::string trav_abs = HttpRequest(server.Port(), "GET", "//etc/passwd");
+  EXPECT_NE(trav_abs.find("403 Forbidden"), std::string::npos);
+  const std::string trav_dot = HttpRequest(server.Port(), "GET", "/../CMakeLists.txt");
+  EXPECT_NE(trav_dot.find("403 Forbidden"), std::string::npos);
+  const std::string trav_bs = HttpRequest(server.Port(), "GET", R"(/\etc\passwd)");
+  EXPECT_NE(trav_bs.find("403 Forbidden"), std::string::npos);
+
   server.Stop();
   mock_ollama.Stop();
 }

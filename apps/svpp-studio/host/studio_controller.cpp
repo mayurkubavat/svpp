@@ -265,6 +265,9 @@ std::vector<StudioEvent> StudioController::WaitForEvents(uint64_t after_id,
 }
 
 void StudioController::NotifyEventWaiters() const {
+  {
+    const std::scoped_lock lk(event_mu_);
+  }
   event_cv_.notify_all();
 }
 

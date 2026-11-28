@@ -232,6 +232,9 @@ void DriverServer::Stop() {
   if (!running_.exchange(false, std::memory_order_acq_rel)) {
     return;
   }
+  {
+    const std::scoped_lock lk(queue_mu_);
+  }
   queue_cv_.notify_all();
   controller_.NotifyEventWaiters();
 
@@ -528,10 +531,11 @@ bool DriverServer::HandleClient(int client_fd) {
     return false;
   }
 
-  // Static asset serving from `dist_dir_` (prevents path traversal).
+  // Static asset serving from `dist_dir_` (prevents path traversal & absolute-path override).
   if (method == "GET") {
     std::string rel = (path == "/" || path.empty()) ? "index.html" : std::string(path.substr(1));
-    if (rel.find("..") != std::string::npos) {
+    if (rel.empty() || rel.front() == '/' || rel.find("..") != std::string::npos ||
+        rel.find('\\') != std::string::npos || !std::filesystem::path(rel).is_relative()) {
       SendHttpResponse(client_fd, "403 Forbidden", "text/plain", "forbidden");
       return false;
     }
