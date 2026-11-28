@@ -1214,6 +1214,30 @@ fn walk_stmt_reads(
         | Stmt::CycleDelay { body, .. } => {
             walk_stmt_reads(design, body, enclosing_reads, None, out);
         }
+        Stmt::DpiCall { args, .. } => {
+            for a in args {
+                if let Some(e) = &a.expr {
+                    let _ = expr_flags_and_cond_reads(
+                        design,
+                        e,
+                        enclosing_reads,
+                        &mut out.index_stmts,
+                        &mut out.local_stmts,
+                        &mut out.stmt_reads,
+                    );
+                }
+                if let Some(t) = &a.target {
+                    let _ = lhs_flags_and_cond_reads(
+                        design,
+                        t,
+                        enclosing_reads,
+                        &mut out.index_stmts,
+                        &mut out.local_stmts,
+                        &mut out.stmt_reads,
+                    );
+                }
+            }
+        }
     }
 }
 

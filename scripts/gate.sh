@@ -29,6 +29,10 @@ cargo clippy -p svrun-sc --all-targets -- -D warnings
 cargo clippy -p svrun-sc --all-targets --all-features -- -D warnings
 SVRUN_SC_NO_SYSTEMC=1 cargo check -p svrun-sc --all-targets
 SVRUN_SC_NO_SYSTEMC=1 cargo clippy -p svrun-sc --all-targets -- -D warnings
+cargo clippy -p svrun-dpi --all-targets -- -D warnings
+cargo clippy -p svrun-dpi --all-targets --all-features -- -D warnings
+cargo clippy -p svrun-vpi --all-targets -- -D warnings
+cargo clippy -p svrun-vpi --all-targets --all-features -- -D warnings
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 echo "==> [3/6] Checking rustdoc (-D warnings)"
@@ -92,6 +96,22 @@ if grep -rnE "(^|[^[:alnum:]_])unsafe([^[:alnum:]_]|$)" crates/svrun-sc/src/ --e
     echo "ERROR: unsafe code in crates/svrun-sc must live strictly inside src/ffi.rs!"
     exit 1
 fi
+if grep -En "^[[:space:]]*svrun[-_](dpi|vpi)[[:space:]]*=" Cargo.toml crates/svrun-wavedb/Cargo.toml ; then
+    echo "ERROR: Cargo.toml and crates/svrun-wavedb/Cargo.toml must not depend on svrun-dpi or svrun-vpi!"
+    exit 1
+fi
+if grep -En "svrun[-_](dpi|vpi)" crates/svrun-wavedb/Cargo.toml src/*.rs crates/svrun-wavedb/src/*.rs | grep -v "^[^:]*:[0-9]*:[[:space:]]*//" ; then
+    echo "ERROR: default svrun / svrun-wavedb must have zero dependency on svrun-dpi or svrun-vpi!"
+    exit 1
+fi
+if grep -rnE "(^|[^[:alnum:]_])unsafe([^[:alnum:]_]|$)" crates/svrun-dpi/src/ --exclude="ffi.rs" | grep -v "^[^:]*:[0-9]*:[[:space:]]*//" ; then
+    echo "ERROR: unsafe code in crates/svrun-dpi must live strictly inside src/ffi.rs!"
+    exit 1
+fi
+if grep -rnE "(^|[^[:alnum:]_])unsafe([^[:alnum:]_]|$)" crates/svrun-vpi/src/ --exclude="ffi.rs" | grep -v "^[^:]*:[0-9]*:[[:space:]]*//" ; then
+    echo "ERROR: unsafe code in crates/svrun-vpi must live strictly inside src/ffi.rs!"
+    exit 1
+fi
 echo "Module DAG & purity boundaries clean."
 
 echo "==> [5/6] Running tests (svrun 5 features, svrun-wavedb 4 features, workspace)"
@@ -111,6 +131,8 @@ cargo test -p svrun-studio --all-features
 cargo test -p svrun-sc
 cargo test -p svrun-sc --all-features
 SVRUN_SC_NO_SYSTEMC=1 cargo test -p svrun -p svrun-wavedb -p svrun-sc
+cargo test -p svrun-dpi --all-features
+cargo test -p svrun-vpi --all-features
 cargo test --workspace --all-features
 
 echo "==> [6/6] Checking crates.io package manifests"

@@ -7,6 +7,7 @@
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::backend::{build_backend, ExecutionConfig};
@@ -22,7 +23,7 @@ use crate::query::{
     why_changed, why_x, ActionEntry, ActionJournal, CausalReport, SharedWaveDbSink, SignalDiff,
     SimStats, TraceIndex, WhatIfReport,
 };
-use crate::scheduler::{Kernel, KernelSnapshot, PhaseHook, StopReason};
+use crate::scheduler::{DpiDispatcher, Kernel, KernelSnapshot, PhaseHook, StopReason};
 #[cfg(feature = "fst")]
 use crate::trace::FstSink;
 use crate::trace::{NullSink, SharedMemorySink, TeeSink, TraceSink, VcdSink};
@@ -246,6 +247,99 @@ impl Simulator {
     /// Detaches and returns the currently installed [`PhaseHook`], if any.
     pub fn take_phase_hook(&mut self) -> Option<Box<dyn PhaseHook>> {
         self.kernel.take_phase_hook()
+    }
+
+    /// Installs an optional safe [`DpiDispatcher`] for IEEE 1800-2023 §35 DPI-C calls.
+    pub fn set_dpi_dispatcher(&mut self, dispatcher: Option<Arc<dyn DpiDispatcher>>) {
+        self.kernel.set_dpi_dispatcher(dispatcher);
+    }
+
+    /// Detaches and returns the currently installed [`DpiDispatcher`], if any.
+    pub fn take_dpi_dispatcher(&mut self) -> Option<Arc<dyn DpiDispatcher>> {
+        self.kernel.take_dpi_dispatcher()
+    }
+
+    /// Initializes time-0 state, trace headers, and initial process queuing (idempotent).
+    pub fn initialize(&mut self) -> SimResult<()> {
+        self.kernel.initialize(self.sink.as_mut())
+    }
+
+    /// Returns the current simulation timestamp in ticks.
+    #[must_use]
+    pub const fn current_time(&self) -> u64 {
+        self.kernel.current_time()
+    }
+
+    /// Advances the active timestamp to `time` (`>= current_time`) and emits trace time.
+    pub fn advance_time_to(&mut self, time: u64) -> SimResult<()> {
+        self.kernel.advance_time_to(time, self.sink.as_mut())
+    }
+
+    /// Returns `true` if the event wheel currently has queued work at `current_time()`.
+    #[must_use]
+    pub fn has_events_at_current_time(&self) -> bool {
+        self.kernel.has_events_at_current_time()
+    }
+
+    /// Runs a single IEEE 1800 Active/Inactive/NBA delta cycle at `current_time()` without
+    /// entering Postponed (safe VPI host stepping seam).
+    pub fn step_single_delta_at_current_time(&mut self) -> SimResult<StopReason> {
+        self.kernel
+            .step_single_delta_at_current_time(self.sink.as_mut())
+    }
+
+    /// Runs the IEEE 1800 Postponed region (`$strobe` & hooks) at `current_time()`.
+    pub fn run_postponed_at_current_time(&mut self) -> SimResult<StopReason> {
+        self.kernel.run_postponed_at_current_time()
+    }
+
+    /// Requests `$finish` termination from an external VPI or co-sim host.
+    pub fn request_finish(&mut self) {
+        self.kernel.request_finish();
+    }
+
+    /// Requests `$stop` pause from an external VPI or co-sim host.
+    pub fn request_stop(&mut self) {
+        self.kernel.request_stop();
+    }
+
+    /// Returns `true` if `$finish` (or external `request_finish`) has ended the simulation.
+    #[must_use]
+    pub const fn is_finished(&self) -> bool {
+        self.kernel.is_finished()
+    }
+
+    /// Finalizes and flushes the attached [`TraceSink`] at `current_time()`.
+    pub fn finish_trace(&mut self) -> SimResult<()> {
+        self.kernel.finish_trace(self.sink.as_mut())
+    }
+
+    /// Deposits `value` onto `signal` from an external VPI/co-sim host (without setting `under_ai`).
+    pub fn write_signal_external(&mut self, signal: SignalId, value: &Logic4) -> SimResult<bool> {
+        self.kernel
+            .commit_external_writes(&[(signal, value.clone())], self.sink.as_mut())
+    }
+
+    /// Forces `signal` to `value` from an external VPI/co-sim host (without setting `under_ai`).
+    pub fn force_signal_external(&mut self, signal: SignalId, value: &Logic4) -> SimResult<()> {
+        self.kernel
+            .force_signal_external(signal, value, self.sink.as_mut())
+    }
+
+    /// Releases an active `force` on `signal` from an external VPI/co-sim host.
+    pub fn release_signal_external(&mut self, signal: SignalId) -> SimResult<()> {
+        self.kernel.release_signal(signal, self.sink.as_mut())
+    }
+
+    /// Writes one flattened element of unpacked array `array` from an external VPI/co-sim host.
+    pub fn write_array_elem_external(
+        &mut self,
+        array: ArrayId,
+        flat_idx: usize,
+        value: &Logic4,
+    ) -> SimResult<bool> {
+        self.kernel
+            .write_array_elem_external(array, flat_idx, value, self.sink.as_mut())
     }
 
     /// Returns the earliest pending simulation timestamp in the event wheel, if any.

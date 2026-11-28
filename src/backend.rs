@@ -1740,6 +1740,7 @@ fn exec_func_stmt(
         | Stmt::DynamicEventWait { .. }
         | Stmt::MethodCall { .. }
         | Stmt::VifMethodCall { .. }
+        | Stmt::DpiCall { .. }
         | Stmt::BuiltinStmt { .. }
         | Stmt::CastStmt { .. }
         | Stmt::Sformat { .. }

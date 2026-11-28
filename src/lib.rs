@@ -61,6 +61,9 @@ pub mod value;
 pub use backend::{BackendKind, DeterminismMode, ExecutionConfig};
 pub use debug::{DebugSession, SessionStatus, SignalSnapshot};
 pub use error::{exit_code, SimError, SimResult};
+pub use ir::{
+    DpiExportDecl, DpiExportId, DpiImportDecl, DpiImportId, DpiParam, DpiSpecKind, DpiType,
+};
 pub use query::{
     build_live_wavedb, build_wavedb, build_wavedb_with_event_counts, logic4_to_wave_value,
     map_wavedb_error, register_design_into_wavedb, sync_ui_from_evidence, to_wavedb_branch_kind,
@@ -68,7 +71,7 @@ pub use query::{
     CausalReport, FirstXHit, SharedWaveDbSink, SignalDiff, SimStats, TraceIndex, WhatIfReport,
     WindowResult,
 };
-pub use scheduler::{KernelSnapshot, PhaseHook, StopReason};
+pub use scheduler::{DpiContext, DpiDispatcher, DpiValue, KernelSnapshot, PhaseHook, StopReason};
 #[cfg(feature = "parallel")]
 pub use session::simulate_batch_parallel;
 pub use session::{simulate, simulate_with, SimOptions, SimOutput, Simulator};
