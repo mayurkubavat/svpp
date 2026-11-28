@@ -204,9 +204,10 @@ Logic4 DecodeVpiValue(const p_vpi_value value_p, uint32_t width, bool is_signed)
         for (size_t i = 0; i < len; ++i) {
           const auto ch = static_cast<uint8_t>(value_p->value.str[len - 1u - i]);
           for (uint32_t k = 0; k < 8u; ++k) {
-            const uint32_t bit = static_cast<uint32_t>(i * 8u + k);
+            const auto bit = static_cast<uint32_t>(i * 8u + k);
             if (bit < width) {
-              lv.SetBit(bit, ((ch >> k) & 1u) != 0u ? Bit4::kOne : Bit4::kZero);
+              const auto shifted = static_cast<uint32_t>(ch) >> k;
+              lv.SetBit(bit, (shifted & 1u) != 0u ? Bit4::kOne : Bit4::kZero);
             }
           }
         }
@@ -411,7 +412,7 @@ Status VpiSession::LoadCocotb(const CocotbEnv& env, std::string_view test_module
   if (pythonpath.has_value()) {
     std::string pp = pythonpath->string();
     if (const char* cur = std::getenv("PYTHONPATH"); cur != nullptr && cur[0] != '\0') {
-      pp += ":";
+      pp += ':';
       pp += cur;
     }
     (void)::setenv("PYTHONPATH", pp.c_str(), 1);
@@ -874,7 +875,11 @@ vpiHandle vpi_put_value(vpiHandle object, p_vpi_value value_p, p_vpi_time time_p
   if (obj->kind == svl::vpi::HandleKind::kArrayWord && obj->index < ctx->design.arrays.size()) {
     const svl::ir::SimArray& arr = ctx->design.arrays[obj->index];
     const svl::Logic4 lv = svl::vpi::DecodeVpiValue(value_p, arr.elem_width, arr.elem_signed);
-    (void)ctx->kernel.MutableState().WriteArrayElem(svl::ArrayId(obj->index), obj->sub_index, lv);
+    if (const auto wr =
+            ctx->kernel.MutableState().WriteArrayElem(svl::ArrayId(obj->index), obj->sub_index, lv);
+        !wr.has_value()) {
+      return nullptr;
+    }
     return object;
   }
   if (obj->kind != svl::vpi::HandleKind::kSignal || obj->index >= ctx->design.signals.size()) {
@@ -882,7 +887,7 @@ vpiHandle vpi_put_value(vpiHandle object, p_vpi_value value_p, p_vpi_time time_p
   }
   const svl::SignalId sid(obj->index);
   const svl::ir::SimSignal& meta = ctx->design.signals[obj->index];
-  const PLI_INT32 base_flag = flags & 0x0FFF;
+  const auto base_flag = static_cast<PLI_INT32>(static_cast<uint32_t>(flags) & 0x0FFFu);
 
   if (base_flag == vpiReleaseFlag) {
     if (const auto r = ctx->kernel.ExternalRelease(sid); !r.has_value()) {
@@ -901,8 +906,10 @@ vpiHandle vpi_put_value(vpiHandle object, p_vpi_value value_p, p_vpi_time time_p
                              : 0u;
 
   if (delay > 0u) {
-    ctx->kernel.ScheduleAfterDelay(
-        delay, [ctx, sid, lv]() { (void)ctx->kernel.ExternalDeposit(sid, lv); });
+    ctx->kernel.ScheduleAfterDelay(delay, [ctx, sid, lv]() {
+      const auto dep = ctx->kernel.ExternalDeposit(sid, lv);
+      (void)dep;
+    });
     return object;
   }
 

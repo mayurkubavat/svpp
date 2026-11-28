@@ -288,9 +288,9 @@ std::string StudioController::BuildWorkspaceSummaryJsonUnlocked() const {
   yyjson_mut_obj_add_val(doc, root, "sim_control", sc);
 
   yyjson_mut_obj_add_val(doc, root, "mcp_decision_ids", yyjson_mut_arr(doc));
-  yyjson_mut_obj_add_str(
-      doc, root, "ollama_url",
-      fmt::format("http://{}:{}", ollama_endpoint_.host, ollama_endpoint_.port).c_str());
+  const std::string ollama_url =
+      fmt::format("http://{}:{}", ollama_endpoint_.host, ollama_endpoint_.port);
+  yyjson_mut_obj_add_strncpy(doc, root, "ollama_url", ollama_url.data(), ollama_url.size());
   yyjson_mut_obj_add_bool(doc, root, "ai_busy", false);
   yyjson_mut_obj_add_strncpy(doc, root, "sim_stdout", last_run_.stdout_text.data(),
                              last_run_.stdout_text.size());

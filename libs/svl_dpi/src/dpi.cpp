@@ -318,7 +318,7 @@ Result<sim::DpiArgVal> DpiRuntime::CallImport(const ir::SimSubprogram& sub,
       case ir::DpiTypeKind::kLogicVec: {
         storage[i].logic_vec = Logic4ToSvLogicVec(av.bits.Resize(meta.width, meta.is_signed));
         if (storage[i].logic_vec.empty()) {
-          storage[i].logic_vec.push_back(svLogicVecVal{0u, 0u});
+          storage[i].logic_vec.push_back(svLogicVecVal{.aval = 0u, .bval = 0u});
         }
         raw_args[i] = reinterpret_cast<uintptr_t>(storage[i].logic_vec.data());
         break;
@@ -376,6 +376,7 @@ Result<sim::DpiArgVal> DpiRuntime::CallImport(const ir::SimSubprogram& sub,
   } else {
     const uint64_t raw_ret = InvokeCAbi64(sym, sub.args.size(), raw_args);
     if (sub.return_dpi_type == ir::DpiTypeKind::kString) {
+      // NOLINTNEXTLINE(performance-no-int-to-ptr)
       const auto* s = reinterpret_cast<const char*>(static_cast<uintptr_t>(raw_ret));
       ret.is_string = true;
       ret.str = (s != nullptr) ? std::string(s) : std::string{};

@@ -600,7 +600,7 @@ class Elaborator {
             for (size_t ai = 0; ai < dt.class_param_args.size(); ++ai) {
               const ClassParamArg& arg = dt.class_param_args[ai];
               if (ai > 0) {
-                mangled += ",";
+                mangled += ',';
               }
               if (!arg.param_name.empty()) {
                 mangled += "." + arg.param_name + "=";
@@ -633,7 +633,7 @@ class Elaborator {
               }
               spec.args.push_back(std::move(sa));
             }
-            mangled += ")";
+            mangled += ')';
             spec.mangled_name = mangled;
             rt.type_name = mangled;
             class_specializations_.emplace(mangled, std::move(spec));
@@ -687,7 +687,8 @@ class Elaborator {
           if constexpr (std::is_same_v<T, BlockStmt>) {
             for (const VarDecl& lv : node.local_vars) {
               if (!lv.type.class_param_args.empty()) {
-                (void)ResolveType(lv.type, env);
+                const auto resolved = ResolveType(lv.type, env);
+                (void)resolved;
               }
             }
             for (const StmtPtr& sub : node.stmts) {

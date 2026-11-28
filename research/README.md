@@ -1,6 +1,6 @@
 ---
-date: 2026-11-27
-milestone: v0.3.0
+date: 2026-11-28
+milestone: v0.6.0
 tags: [svl, research, index, moc]
 status: active
 ---
@@ -28,6 +28,7 @@ Obsidian-compatible Map of Content (MOC) for `svl` engineering decisions, IEEE 1
 - [[2026-11-27-cpp23-c4-wavedb-mcp-ai]] — C++23 Migration Milestone `C4` (completed): `libs/svl_wavedb` (5 `svl.evidence/1` seams + 4-stage compaction + VCD loader), `libs/svl_query` (`TraceIndex`, speculative `what_if`, `ActionJournal`, UI sync), `libs/svl_mcp` (25-tool stdio JSON-RPC 2.0 `svl mcp` + `FileMailboxUiBridge`), and isolated loopback-only `libs/svl_ai` Ollama companion (26/26 GoogleTests across all sanitizers).
 - [[2026-11-27-cpp23-c5-cosim-sc-dpi-vpi]] — C++23 Migration Milestone `C5` (completed): zero-FFI native in-process Accellera SystemC 3.0 + TLM-2.0 (`libs/svl_sc`, `XGuard`, lockstep `DiffTraces`), IEEE 1800 §35 DPI-C (`libs/svl_dpi` + compiled-C `svLogicVecVal` shared lib), and §36–§38 VPI + `cocotb 2.1.0` (`libs/svl_vpi` + compiled-C `vlog_startup_routines` plugin).
 - [[2026-11-27-cpp23-c6-zero-rust-studio]] — C++23 Migration Milestone `C6` (completed): zero-Rust cross-platform `SVL.app` Studio host (`apps/svl-studio/host/`: C++23 `StudioController`, loopback `DriverServer` `127.0.0.1:7474`, macOS ObjC++ `WKWebView`, Linux `WebKitGTK` + `--web`, zero Tauri/Rust, React 18 + Dockview 8 + CodeMirror 6 + ELK.js preserved).
+- [[2026-11-28-v06-tracks-1-2-runtime-and-verification]] — `v0.6.0` Track 1 & Track 2 (completed): live DPI-C + VPI / real Python `cocotb 2.1.0`, full `svl` CLI + filelists, Studio host RPCs (`ask_ollama`, `diagnose_ollama`, `run_diff_traces`, macOS `NSOpenPanel`), full 10-fixture (18/18 sub-run) Accellera SystemC 3.0.3 Rung-3 suite, runtime branch-decision provenance, IEEE 1800-2023 immediate & concurrent SVA monitors, and Track 2.4 HVL/OOP/file-I/O constructs.
 
 ## Conventions
 

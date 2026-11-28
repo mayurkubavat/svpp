@@ -1056,8 +1056,7 @@ class Lowerer {
     }
 
     // 4. Resolve `export "DPI-C"` declarations to their lowered SV subprogram IDs.
-    for (size_t sidx = 0; sidx < scopes_.size(); ++sidx) {
-      ScopeContext& ctx = scopes_[sidx];
+    for (ScopeContext& ctx : scopes_) {
       for (const lang::DpiImportDecl* dpi : ctx.elab->dpi_decls) {
         if (dpi->is_export) {
           if (const auto fit = ctx.subprograms.find(dpi->sv_name); fit != ctx.subprograms.end()) {
@@ -4118,7 +4117,7 @@ class Lowerer {
       for (size_t ai = 0; ai < dt.class_param_args.size(); ++ai) {
         const lang::ClassParamArg& arg = dt.class_param_args[ai];
         if (ai > 0) {
-          mangled += ",";
+          mangled += ',';
         }
         if (!arg.param_name.empty()) {
           mangled += "." + arg.param_name + "=";
@@ -4141,7 +4140,7 @@ class Lowerer {
           }
         }
       }
-      mangled += ")";
+      mangled += ')';
       rt.type_name = std::move(mangled);
     }
     switch (dt.kind) {

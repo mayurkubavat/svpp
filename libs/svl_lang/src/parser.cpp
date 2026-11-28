@@ -787,7 +787,8 @@ class Parser {
       if (!Check(TokenKind::kRParen)) {
         do {
           if (IsBuiltinTypeStart(Peek().kind)) {
-            (void)ParseDataType();
+            SVL_ASSIGN_OR_RETURN(DataType ignored_dt, ParseDataType());
+            (void)ignored_dt;
           }
           SVL_ASSIGN_OR_RETURN(std::string arg_name, ExpectIdent("formal arg name"));
           decl.formal_args.push_back(std::move(arg_name));
@@ -804,7 +805,8 @@ class Parser {
       SVL_RETURN_IF_ERROR(Expect(TokenKind::kKwEndproperty, "'endproperty'"));
     }
     if (Match(TokenKind::kColon)) {
-      (void)ExpectIdent("end label");
+      SVL_ASSIGN_OR_RETURN(std::string end_lbl, ExpectIdent("end label"));
+      (void)end_lbl;
     }
     items.push_back(ModuleItem{.node = std::move(decl), .loc = kw.loc});
     return OkStatus();

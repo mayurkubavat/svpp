@@ -220,7 +220,7 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
     yyjson_mut_obj_add_val(rdoc, res, "capabilities", caps);
     yyjson_mut_val* info = yyjson_mut_obj(rdoc);
     yyjson_mut_obj_add_str(rdoc, info, "name", "svl");
-    yyjson_mut_obj_add_str(rdoc, info, "version", "0.5.0");
+    yyjson_mut_obj_add_str(rdoc, info, "version", "0.6.0");
     yyjson_mut_obj_add_val(rdoc, res, "serverInfo", info);
     yyjson_mut_obj_add_val(rdoc, rroot, "result", res);
     yyjson_doc_free(doc);

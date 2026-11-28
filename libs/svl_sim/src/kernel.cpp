@@ -8,6 +8,7 @@
 #include <deque>
 #include <fstream>
 #include <map>
+#include <ranges>
 #include <sstream>
 #include <unordered_set>
 #include <utility>
@@ -2245,7 +2246,7 @@ struct Kernel::Impl {
 
   void ScheduleClockingSkewWrite(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
                                  Logic4 val, uint64_t delay, uint64_t now, ProcessId driver) {
-    time_wheel[now + delay].ext_callbacks.push_back(
+    time_wheel[now + delay].ext_callbacks.emplace_back(
         [this, &design, &state, sig, v = std::move(val), driver]() {
           CommitSignalWrite(design, state, sig, v, driver);
         });
@@ -2922,9 +2923,10 @@ struct Kernel::Impl {
   const std::vector<ir::LocalSlotMeta>* ActiveLocalMetasForProc(const ir::SimDesign& design,
                                                                 ProcessId pid) const {
     const auto& frames = procs[pid.Index()].frames;
-    for (auto it = frames.rbegin(); it != frames.rend(); ++it) {
-      if (it->kind == ExecFrame::Kind::kTaskCall && it->subprogram_id < design.subprograms.size()) {
-        return &design.subprograms[it->subprogram_id].locals;
+    for (const auto& frame : std::views::reverse(frames)) {
+      if (frame.kind == ExecFrame::Kind::kTaskCall &&
+          frame.subprogram_id < design.subprograms.size()) {
+        return &design.subprograms[frame.subprogram_id].locals;
       }
     }
     ProcessId cur = pid;
@@ -3429,9 +3431,9 @@ struct Kernel::Impl {
               // IEEE 1800-2023 §9.6.2: unwind execution stack out of named `begin : lbl` block.
               auto& fstack = procs[pid.Index()].frames;
               bool found = false;
-              for (auto it = fstack.rbegin(); it != fstack.rend(); ++it) {
-                if (it->kind == ExecFrame::Kind::kBlock && it->stmt != nullptr) {
-                  if (const auto* blk = std::get_if<ir::BlockIrStmt>(&it->stmt->node);
+              for (const auto& frame : std::views::reverse(fstack)) {
+                if (frame.kind == ExecFrame::Kind::kBlock && frame.stmt != nullptr) {
+                  if (const auto* blk = std::get_if<ir::BlockIrStmt>(&frame.stmt->node);
                       blk != nullptr && blk->label == node.target_block) {
                     found = true;
                     break;
