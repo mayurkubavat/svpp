@@ -33,14 +33,25 @@
 
 namespace svpp {
 
-/// Semantic CLI exit codes shared across `svl`, `svl mcp`, and automation scripts.
+/// Semantic CLI exit codes frozen for `sv++` (`v0.9.0`), `sv++ mcp`, and automation scripts.
+///
+/// Frozen contract:
+///   0 = pass
+///   1 = compile / elaboration / lowering error
+///   2 = runtime error, `$fatal`, or SVA assertion failure
+///   3 = CLI usage error, bad option, unknown signal, or filesystem I/O error
+///   4 = explicitly unsupported LRM construct (e.g. `rand`/`covergroup` in `--sim-only`)
+///   5 = watchdog / time-limit / resource-cap / internal error
 enum class ExitCode : uint8_t {
-  kOk = 0,           ///< Simulation or query succeeded cleanly.
-  kRuntimeIo = 1,    ///< Runtime fault, null dereference, or filesystem I/O error.
-  kUsage = 2,        ///< Invalid CLI flag, malformed option, or unknown signal.
-  kCompile = 3,      ///< SystemVerilog lex/parse/elaboration error.
+  kOk = 0,           ///< Simulation or check succeeded cleanly.
+  kCompile = 1,      ///< SystemVerilog lex/preprocess/parse/elaboration/lowering error.
+  kRuntime = 2,      ///< Runtime fault, `$fatal`, or SVA assertion failure.
+  kUsage = 3,        ///< Invalid CLI flag, malformed option, unknown signal, or I/O error.
   kUnsupported = 4,  ///< Explicitly unsupported LRM construct (e.g. `rand`/`covergroup`).
-  kTimeLimit = 5,    ///< Simulation reached `--max-time` under `--strict-time-limit`.
+  kWatchdog = 5,     ///< Watchdog, time-limit, resource-cap, or internal error.
+  // Backward-compatible aliases:
+  kRuntimeIo = kRuntime,
+  kTimeLimit = kWatchdog,
 };
 
 /// Machine-readable error category emitted in JSON diagnostics (`svpp.error/1`).

@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "svpp/base/diagnostic.hpp"
 #include "svpp/base/error.hpp"
 #include "svpp/frontend/lower.hpp"
 #include "svpp/ir/design.hpp"
@@ -22,8 +23,14 @@ namespace svpp::cli {
 
 inline constexpr std::string_view kSvppVersion = "0.8.0";
 
+struct DiagCliOptions {
+  svpp::DiagnosticFormat format = svpp::DiagnosticFormat::kHuman;
+  bool explicit_format = false;
+};
+
 struct ParsedInputs {
   svpp::frontend::CompileOptions comp_opts;
+  DiagCliOptions diag_opts;
   std::vector<std::filesystem::path> files;
   std::vector<std::filesystem::path> sv_libs;
   std::vector<std::filesystem::path> vpi_libs;
@@ -57,9 +64,15 @@ svpp::Result<RecordedSim> CompileAndRecord(const ParsedInputs& in,
 svpp::Result<svpp::wavedb::WaveDb> LoadWaveDbFromPath(const std::filesystem::path& p,
                                                       const svpp::frontend::CompileOptions& copts,
                                                       std::optional<uint64_t> max_time);
+bool TryConsumeDiagOption(int argc, char** argv, int& i, ParsedInputs& in, svpp::Status& err_out);
+void PrintDiagnostics(const svpp::DiagnosticBag& bag, const svpp::lang::SourceManager* sources,
+                      const DiagCliOptions& opts, bool legacy_json_mode,
+                      bool to_stdout_on_structured);
+void PrintCliError(const svpp::Error& err, const DiagCliOptions& opts, bool legacy_json_mode);
 bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
                             std::optional<uint64_t>& max_time, svpp::Status& err_out);
 
+int HandleCheckSubcommand(int argc, char** argv);
 int HandleEvidenceSubcommand(std::string_view subcmd, int argc, char** argv);
 int HandleDiagnoseSubcommand(int argc, char** argv);
 int HandleCosimSubcommand(int argc, char** argv);

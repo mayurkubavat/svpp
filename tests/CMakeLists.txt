@@ -1,7 +1,7 @@
 include(GoogleTest)
 
 add_executable(svpp_base_test base/svpp_base_test.cpp)
-target_link_libraries(svpp_base_test PRIVATE svpp::base GTest::gtest_main)
+target_link_libraries(svpp_base_test PRIVATE svpp::base yyjson::yyjson GTest::gtest_main)
 if(SVPP_ENABLE_PARALLEL)
   target_link_libraries(svpp_base_test PRIVATE Taskflow::Taskflow)
   target_compile_definitions(svpp_base_test PRIVATE SVPP_HAS_TASKFLOW=1)
@@ -10,7 +10,7 @@ svpp_apply_test_cxx(svpp_base_test)
 gtest_discover_tests(svpp_base_test)
 
 add_executable(svpp_lang_test lang/svpp_lang_test.cpp)
-target_link_libraries(svpp_lang_test PRIVATE svpp::lang GTest::gtest_main)
+target_link_libraries(svpp_lang_test PRIVATE svpp::lang svpp::frontend GTest::gtest_main)
 target_compile_definitions(svpp_lang_test PRIVATE SVPP_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 svpp_apply_test_cxx(svpp_lang_test)
 gtest_discover_tests(svpp_lang_test)
@@ -82,7 +82,7 @@ svpp_apply_test_cxx(svpp_studio_reliability_test)
 gtest_discover_tests(svpp_studio_reliability_test)
 
 add_executable(svpp_cli_test cli/svpp_cli_test.cpp)
-target_link_libraries(svpp_cli_test PRIVATE svpp::vpi GTest::gtest_main)
+target_link_libraries(svpp_cli_test PRIVATE svpp::vpi yyjson::yyjson GTest::gtest_main)
 target_compile_definitions(svpp_cli_test PRIVATE
   SVPP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
   SVPP_CLI_BIN_PATH="$<TARGET_FILE:svpp>"

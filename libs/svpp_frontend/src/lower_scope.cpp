@@ -182,6 +182,7 @@ Logic4 DefaultInitForType(const lang::ResolvedType& rt) {
 }
 
 Result<ir::SimDesign> Lowerer::Run() {
+  const size_t errs_before = (diags_ != nullptr) ? diags_->ErrorCount() : 0u;
   design_.timescale = ir::TimescaleInfo{
       .unit_exp = elab_.timescale.unit_exp,
       .precision_exp = elab_.timescale.precision_exp,
@@ -198,7 +199,12 @@ Result<ir::SimDesign> Lowerer::Run() {
   // Pass 1: Allocate all scopes, signals, arrays, and backing nets top-down
   // so parent signals exist before child `inout` aliases resolve to them.
   for (const lang::ElaboratedInstance& root : elab_.roots) {
-    SVPP_RETURN_IF_ERROR(AllocateScopeTree(root, ScopeId::Invalid(), std::nullopt));
+    if (auto st = AllocateScopeTree(root, ScopeId::Invalid(), std::nullopt); !st.has_value()) {
+      if (!Recovering()) {
+        return std::unexpected(std::move(st).error());
+      }
+      RecordLowerError(st.error());
+    }
   }
 
   // Pass 1b: Pre-register all `clocking` blocks across all scopes so parent modules,
@@ -206,24 +212,53 @@ Result<ir::SimDesign> Lowerer::Run() {
   RegisterAllClockingBlocks();
 
   // Pass 1c: Lower all `covergroup` bodies (now that scopes & signals are allocated).
-  SVPP_RETURN_IF_ERROR(LowerAllCovergroupBodies());
+  if (auto st = LowerAllCovergroupBodies(); !st.has_value()) {
+    if (!Recovering()) {
+      return std::unexpected(std::move(st).error());
+    }
+    RecordLowerError(st.error());
+  }
 
   // Pass 2: Pre-register all package, class & instance subprogram signatures so
   // mutually recursive and cross-instance calls resolve cleanly.
-  SVPP_RETURN_IF_ERROR(RegisterAllSubprogramSignatures());
+  if (auto st = RegisterAllSubprogramSignatures(); !st.has_value()) {
+    if (!Recovering()) {
+      return std::unexpected(std::move(st).error());
+    }
+    RecordLowerError(st.error());
+  }
 
   // Pass 3: Lower all subprogram bodies.
-  SVPP_RETURN_IF_ERROR(LowerAllSubprogramBodies());
+  if (auto st = LowerAllSubprogramBodies(); !st.has_value()) {
+    if (!Recovering()) {
+      return std::unexpected(std::move(st).error());
+    }
+    RecordLowerError(st.error());
+  }
 
   // Pass 4: Lower port connections (input/output), initializers, continuous assigns,
   // gate primitives, clocking blocks, and procedural processes across all scopes.
   for (size_t sidx = 0; sidx < scopes_.size(); ++sidx) {
-    SVPP_RETURN_IF_ERROR(LowerScopeBehavior(sidx));
+    if (auto st = LowerScopeBehavior(sidx); !st.has_value()) {
+      if (!Recovering()) {
+        return std::unexpected(std::move(st).error());
+      }
+      RecordLowerError(st.error());
+    }
   }
 
   // Pass 4b: Lower concurrent SVA assertions (`assert/assume/cover property`).
   for (size_t sidx = 0; sidx < scopes_.size(); ++sidx) {
-    SVPP_RETURN_IF_ERROR(LowerScopeAssertions(sidx));
+    if (auto st = LowerScopeAssertions(sidx); !st.has_value()) {
+      if (!Recovering()) {
+        return std::unexpected(std::move(st).error());
+      }
+      RecordLowerError(st.error());
+    }
+  }
+
+  if (diags_ != nullptr && diags_->ErrorCount() > errs_before) {
+    return std::unexpected(diags_->FirstError());
   }
 
   // Pass 5: Compute complete read-signal sensitivity lists (including transitive
@@ -494,7 +529,8 @@ Status Lowerer::ResolveParentInoutByName(size_t parent_idx, const std::string& n
   }
   return std::unexpected(
       Error::Make(ErrorCode::kElaboration,
-                  fmt::format("inout port connection '{}' not found in parent scope", name), loc));
+                  fmt::format("inout port connection '{}' not found in parent scope", name), loc)
+          .WithSuggestions(SuggestParentSignal(name, parent_idx)));
 }
 
 Status Lowerer::ResolveParentInoutExpr(size_t parent_idx, const lang::Expr& expr,
@@ -564,52 +600,126 @@ Status Lowerer::ResolveParentInoutExpr(size_t parent_idx, const lang::Expr& expr
 }  // namespace detail
 
 Result<ir::SimDesign> LowerToIr(const lang::SourceManager& sources,
-                                const lang::ElaboratedDesign& elaborated) {
-  detail::Lowerer lowerer(sources, elaborated);
+                                const lang::ElaboratedDesign& elaborated, DiagnosticBag* diags) {
+  detail::Lowerer lowerer(sources, elaborated, diags);
   return lowerer.Run();
+}
+
+namespace {
+
+CompileResult RunCompilePipeline(std::shared_ptr<lang::SourceManager> sm,
+                                 const std::vector<uint32_t>& fids, const CompileOptions& options,
+                                 DiagnosticBag diags) {
+  CompileResult res;
+  res.sources = std::move(sm);
+  res.diagnostics = std::move(diags);
+  if (res.diagnostics.HasErrors()) {
+    return res;
+  }
+
+  lang::PreprocessOptions pp_opts;
+  pp_opts.initial_defines = options.defines;
+  pp_opts.diagnostics = &res.diagnostics;
+  lang::Preprocessor pp(*res.sources, std::move(pp_opts));
+  auto pp_out = pp.PreprocessFiles(fids);
+  if (!pp_out.has_value()) {
+    if (!res.diagnostics.HasErrors()) {
+      Diagnostic d = Diagnostic::FromError(pp_out.error());
+      res.sources->EnrichDiagnostic(d, pp_out.error().loc);
+      res.diagnostics.Emit(std::move(d));
+    }
+    return res;
+  }
+
+  auto cu = lang::ParseTokens(*pp_out, options.features, res.sources.get(), &res.diagnostics);
+  if (!cu.has_value() || res.diagnostics.HasErrors()) {
+    if (!res.diagnostics.HasErrors() && !cu.has_value()) {
+      Diagnostic d = Diagnostic::FromError(cu.error());
+      res.sources->EnrichDiagnostic(d, cu.error().loc);
+      res.diagnostics.Emit(std::move(d));
+    }
+    return res;
+  }
+
+  lang::ElaborateOptions elab_opts;
+  elab_opts.top_module = options.top_module;
+  elab_opts.param_overrides = options.param_overrides;
+  elab_opts.sources = res.sources.get();
+  elab_opts.diagnostics = &res.diagnostics;
+  auto elab = lang::Elaborate(*cu, elab_opts);
+  if (!elab.has_value() || res.diagnostics.HasErrors()) {
+    if (!res.diagnostics.HasErrors() && !elab.has_value()) {
+      Diagnostic d = Diagnostic::FromError(elab.error());
+      res.sources->EnrichDiagnostic(d, elab.error().loc);
+      res.diagnostics.Emit(std::move(d));
+    }
+    return res;
+  }
+
+  auto design = LowerToIr(*res.sources, *elab, &res.diagnostics);
+  if (!design.has_value() || res.diagnostics.HasErrors()) {
+    if (!res.diagnostics.HasErrors() && !design.has_value()) {
+      Diagnostic d = Diagnostic::FromError(design.error());
+      res.sources->EnrichDiagnostic(d, design.error().loc);
+      res.diagnostics.Emit(std::move(d));
+    }
+    return res;
+  }
+
+  res.design = std::move(*design);
+  return res;
+}
+
+}  // namespace
+
+CompileResult CompileFilesWithDiagnostics(const std::vector<std::filesystem::path>& files,
+                                          const CompileOptions& options) {
+  auto sm = std::make_shared<lang::SourceManager>();
+  for (const auto& dir : options.include_dirs) {
+    sm->AddIncludeDir(dir);
+  }
+  DiagnosticBag diags(options.diag_filter);
+  std::vector<uint32_t> fids;
+  fids.reserve(files.size());
+  for (const auto& path : files) {
+    auto fid = sm->LoadFile(path);
+    if (!fid.has_value()) {
+      diags.EmitError(DiagnosticCode::kIoError, fid.error().message,
+                      DiagnosticSpan{.file_path = path.string()});
+      continue;
+    }
+    fids.push_back(*fid);
+  }
+  return RunCompilePipeline(std::move(sm), fids, options, std::move(diags));
+}
+
+CompileResult CompileStringWithDiagnostics(std::string virtual_path, std::string content,
+                                           const CompileOptions& options) {
+  auto sm = std::make_shared<lang::SourceManager>();
+  for (const auto& dir : options.include_dirs) {
+    sm->AddIncludeDir(dir);
+  }
+  const uint32_t fid = sm->AddBuffer(std::move(virtual_path), std::move(content));
+  return RunCompilePipeline(std::move(sm), {fid}, options, DiagnosticBag(options.diag_filter));
 }
 
 Result<ir::SimDesign> CompileFiles(const std::vector<std::filesystem::path>& files,
                                    const CompileOptions& options) {
-  lang::SourceManager sm;
-  for (const auto& dir : options.include_dirs) {
-    sm.AddIncludeDir(dir);
+  CompileResult res = CompileFilesWithDiagnostics(files, options);
+  if (!res.design.has_value() || res.diagnostics.HasErrors()) {
+    return std::unexpected(res.diagnostics.FirstError());
   }
-  std::vector<uint32_t> fids;
-  fids.reserve(files.size());
-  for (const auto& path : files) {
-    SVPP_ASSIGN_OR_RETURN(const uint32_t fid, sm.LoadFile(path));
-    fids.push_back(fid);
-  }
-  lang::PreprocessOptions pp_opts;
-  pp_opts.initial_defines = options.defines;
-  lang::Preprocessor pp(sm, std::move(pp_opts));
-  SVPP_ASSIGN_OR_RETURN(lang::PreprocessOutput pp_out, pp.PreprocessFiles(fids));
-  SVPP_ASSIGN_OR_RETURN(lang::CompilationUnit cu, lang::ParseTokens(pp_out, options.features));
-  lang::ElaborateOptions elab_opts;
-  elab_opts.top_module = options.top_module;
-  elab_opts.param_overrides = options.param_overrides;
-  SVPP_ASSIGN_OR_RETURN(lang::ElaboratedDesign elab, lang::Elaborate(cu, elab_opts));
-  return LowerToIr(sm, elab);
+  return std::move(*res.design);
 }
 
 Result<ir::SimDesign> CompileString(std::string virtual_path, std::string content,
                                     const CompileOptions& options) {
-  lang::SourceManager sm;
-  for (const auto& dir : options.include_dirs) {
-    sm.AddIncludeDir(dir);
+  CompileResult res =
+      CompileStringWithDiagnostics(std::move(virtual_path), std::move(content), options);
+  if (!res.design.has_value() || res.diagnostics.HasErrors()) {
+    return std::unexpected(res.diagnostics.FirstError());
   }
-  const uint32_t fid = sm.AddBuffer(std::move(virtual_path), std::move(content));
-  lang::PreprocessOptions pp_opts;
-  pp_opts.initial_defines = options.defines;
-  lang::Preprocessor pp(sm, std::move(pp_opts));
-  SVPP_ASSIGN_OR_RETURN(lang::PreprocessOutput pp_out, pp.PreprocessFiles({fid}));
-  SVPP_ASSIGN_OR_RETURN(lang::CompilationUnit cu, lang::ParseTokens(pp_out, options.features));
-  lang::ElaborateOptions elab_opts;
-  elab_opts.top_module = options.top_module;
-  elab_opts.param_overrides = options.param_overrides;
-  SVPP_ASSIGN_OR_RETURN(lang::ElaboratedDesign elab, lang::Elaborate(cu, elab_opts));
-  return LowerToIr(sm, elab);
+  return std::move(*res.design);
 }
 
 }  // namespace svpp::frontend

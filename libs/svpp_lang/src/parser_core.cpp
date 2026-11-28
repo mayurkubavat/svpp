@@ -240,24 +240,175 @@ std::optional<InfixInfo> LookupInfix(TokenKind k) noexcept {
   }
 }
 
+void Parser::RecordError(const Error& err) {
+  if (diags_ == nullptr) {
+    return;
+  }
+  if (pos_ == last_error_pos_ && err.code != ErrorCode::kUnsupportedConstruct) {
+    return;
+  }
+  last_error_pos_ = pos_;
+
+  DiagnosticCode code = DiagnosticCode::kParseUnexpectedToken;
+  if (err.code == ErrorCode::kUnsupportedConstruct) {
+    code = DiagnosticCode::kParseUnsupportedConstruct;
+  } else if (err.message.starts_with("expected identifier")) {
+    code = DiagnosticCode::kParseExpectedIdent;
+  } else if (err.message.starts_with("expected ")) {
+    code = DiagnosticCode::kParseExpectedToken;
+  }
+
+  const Token& tok = Peek();
+  uint32_t span_len = 1;
+  uint32_t exp_id = tok.expansion_id;
+  if (tok.loc == err.loc && !tok.text.empty()) {
+    span_len = static_cast<uint32_t>(tok.text.size());
+  } else if (pos_ > 0 && tokens_[pos_ - 1].loc == err.loc) {
+    const Token& prev = tokens_[pos_ - 1];
+    span_len = static_cast<uint32_t>(std::max<size_t>(1u, prev.text.size()));
+    exp_id = prev.expansion_id;
+  }
+
+  Diagnostic d =
+      Diagnostic::MakeError(code, err.message,
+                            sources_ != nullptr ? sources_->MakeSpan(err.loc, span_len)
+                                                : DiagnosticSpan::FromSourceLoc(err.loc, span_len));
+  d.suggestions = err.suggestions;
+  if (sources_ != nullptr) {
+    sources_->EnrichDiagnostic(d, err.loc, exp_id);
+  }
+  diags_->Emit(std::move(d));
+}
+
+bool Parser::IsOuterClosingToken(SyncScope scope, TokenKind k) const noexcept {
+  switch (scope) {
+    case SyncScope::kTopLevel:
+      return false;
+    case SyncScope::kModule:
+      return k == TokenKind::kKwEndmodule || k == TokenKind::kKwEndinterface ||
+             k == TokenKind::kKwEndprogram;
+    case SyncScope::kGenerate:
+      return k == TokenKind::kKwEndgenerate || k == TokenKind::kKwEndmodule ||
+             k == TokenKind::kKwEndinterface || k == TokenKind::kKwEndprogram;
+    case SyncScope::kPackage:
+      return k == TokenKind::kKwEndpackage;
+    case SyncScope::kClass:
+      return k == TokenKind::kKwEndclass;
+    case SyncScope::kSubprogram:
+      return k == TokenKind::kKwEndfunction || k == TokenKind::kKwEndtask ||
+             k == TokenKind::kKwEndmodule || k == TokenKind::kKwEndclass ||
+             k == TokenKind::kKwEndpackage;
+    case SyncScope::kStmtBlock:
+      return k == TokenKind::kKwEnd || k == TokenKind::kKwEndmodule ||
+             k == TokenKind::kKwEndfunction || k == TokenKind::kKwEndtask ||
+             k == TokenKind::kKwEndclass || k == TokenKind::kKwEndpackage;
+    case SyncScope::kBraceBlock:
+      return k == TokenKind::kKwEndclass || k == TokenKind::kKwEndmodule;
+  }
+  return false;
+}
+
+void Parser::Synchronize(SyncScope scope) noexcept {
+  const size_t start_pos = pos_;
+  while (!AtEof()) {
+    const TokenKind k = Peek().kind;
+    if (k == TokenKind::kSemicolon) {
+      Advance();
+      return;
+    }
+    if (k == TokenKind::kRBrace) {
+      if (scope == SyncScope::kBraceBlock) {
+        return;
+      }
+      Advance();
+      return;
+    }
+    if (IsOuterClosingToken(scope, k)) {
+      return;
+    }
+    if (pos_ > start_pos) {
+      switch (k) {
+        case TokenKind::kKwModule:
+        case TokenKind::kKwInterface:
+        case TokenKind::kKwProgram:
+        case TokenKind::kKwPackage:
+        case TokenKind::kKwClass:
+        case TokenKind::kKwFunction:
+        case TokenKind::kKwTask:
+        case TokenKind::kKwInitial:
+        case TokenKind::kKwFinal:
+        case TokenKind::kKwAlways:
+        case TokenKind::kKwAlwaysComb:
+        case TokenKind::kKwAlwaysFf:
+        case TokenKind::kKwAlwaysLatch:
+        case TokenKind::kKwAssign:
+        case TokenKind::kKwParameter:
+        case TokenKind::kKwLocalparam:
+        case TokenKind::kKwTypedef:
+        case TokenKind::kKwCovergroup:
+        case TokenKind::kKwConstraint:
+          return;
+        default:
+          break;
+      }
+    }
+    Advance();
+  }
+}
+
 Result<CompilationUnit> Parser::ParseCompilationUnit(Timescale timescale) {
   CompilationUnit cu;
   cu.timescale = timescale;
+  const size_t errs_before = (diags_ != nullptr) ? diags_->ErrorCount() : 0u;
 
   while (!AtEof()) {
-    SVPP_RETURN_IF_ERROR(CheckUnsupportedGuard());
+    if (auto g = CheckUnsupportedGuard(); !g.has_value()) {
+      if (!Recovering()) {
+        return std::unexpected(std::move(g).error());
+      }
+      RecordError(g.error());
+      Synchronize(SyncScope::kTopLevel);
+      continue;
+    }
     if (Check(TokenKind::kKwModule) || Check(TokenKind::kKwInterface) ||
         Check(TokenKind::kKwProgram)) {
-      SVPP_ASSIGN_OR_RETURN(ModuleDecl mod, ParseModuleDecl());
-      cu.modules.push_back(std::move(mod));
+      auto mod = ParseModuleDecl();
+      if (!mod.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(mod).error());
+        }
+        RecordError(mod.error());
+        Synchronize(SyncScope::kTopLevel);
+        continue;
+      }
+      cu.modules.push_back(std::move(*mod));
     } else if (Check(TokenKind::kKwPackage)) {
-      SVPP_ASSIGN_OR_RETURN(PackageDecl pkg, ParsePackageDecl());
-      cu.packages.push_back(std::move(pkg));
+      auto pkg = ParsePackageDecl();
+      if (!pkg.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(pkg).error());
+        }
+        RecordError(pkg.error());
+        Synchronize(SyncScope::kTopLevel);
+        continue;
+      }
+      cu.packages.push_back(std::move(*pkg));
     } else if (Match(TokenKind::kSemicolon)) {
       continue;
     } else {
-      SVPP_RETURN_IF_ERROR(ParseModuleItem(cu.unit_items));
+      auto st = ParseModuleItem(cu.unit_items);
+      if (!st.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(st).error());
+        }
+        RecordError(st.error());
+        Synchronize(SyncScope::kTopLevel);
+        continue;
+      }
     }
+  }
+  if (diags_ != nullptr && diags_->ErrorCount() > errs_before) {
+    return std::unexpected(diags_->FirstError());
   }
   return cu;
 }
@@ -326,11 +477,25 @@ Result<PackageDecl> Parser::ParsePackageDecl() {
   pkg.loc = kw.loc;
 
   while (!AtEof() && !Check(TokenKind::kKwEndpackage)) {
-    SVPP_RETURN_IF_ERROR(CheckUnsupportedGuard());
+    if (auto g = CheckUnsupportedGuard(); !g.has_value()) {
+      if (!Recovering()) {
+        return std::unexpected(std::move(g).error());
+      }
+      RecordError(g.error());
+      Synchronize(SyncScope::kPackage);
+      continue;
+    }
     if (Match(TokenKind::kSemicolon)) {
       continue;
     }
-    SVPP_RETURN_IF_ERROR(ParseModuleItem(pkg.items));
+    if (auto st = ParseModuleItem(pkg.items); !st.has_value()) {
+      if (!Recovering()) {
+        return std::unexpected(std::move(st).error());
+      }
+      RecordError(st.error());
+      Synchronize(SyncScope::kPackage);
+      continue;
+    }
   }
   SVPP_RETURN_IF_ERROR(Expect(TokenKind::kKwEndpackage, "'endpackage'"));
   ConsumeOptionalEndLabel();
@@ -349,43 +514,90 @@ Result<ModuleDecl> Parser::ParseModuleDecl() {
   }
   SVPP_ASSIGN_OR_RETURN(mod.name, ExpectIdent("module/interface name"));
 
-  // Optional package imports in header: `module m import pkg::*; #(...) (...);`
-  while (Check(TokenKind::kKwImport)) {
-    SVPP_RETURN_IF_ERROR(ParseImportDecl(mod.items));
-  }
-
-  // Optional parameter port list: `#(parameter ...)`
-  if (Match(TokenKind::kHash)) {
-    SVPP_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
-    SVPP_RETURN_IF_ERROR(ParseParamPortList(mod.params));
-    SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
-  }
-
-  // Optional port list: `(...)`
-  if (Match(TokenKind::kLParen)) {
-    if (!Check(TokenKind::kRParen)) {
-      SVPP_RETURN_IF_ERROR(ParsePortList(mod.ports));
-    }
-    SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
-  }
-  SVPP_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
-
   const TokenKind end_kw =
       mod.is_interface ? TokenKind::kKwEndinterface
                        : (mod.is_program ? TokenKind::kKwEndprogram : TokenKind::kKwEndmodule);
+
+  auto parse_header = [&]() -> Status {
+    // Optional package imports in header: `module m import pkg::*; #(...) (...);`
+    while (Check(TokenKind::kKwImport)) {
+      SVPP_RETURN_IF_ERROR(ParseImportDecl(mod.items));
+    }
+    // Optional parameter port list: `#(parameter ...)`
+    if (Match(TokenKind::kHash)) {
+      SVPP_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
+      SVPP_RETURN_IF_ERROR(ParseParamPortList(mod.params));
+      SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+    }
+    // Optional port list: `(...)`
+    if (Match(TokenKind::kLParen)) {
+      if (!Check(TokenKind::kRParen)) {
+        SVPP_RETURN_IF_ERROR(ParsePortList(mod.ports));
+      }
+      SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+    }
+    SVPP_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+    return OkStatus();
+  };
+
+  if (auto hst = parse_header(); !hst.has_value()) {
+    if (!Recovering()) {
+      return std::unexpected(std::move(hst).error());
+    }
+    RecordError(hst.error());
+    Synchronize(SyncScope::kModule);
+  }
+
   while (!AtEof() && !Check(end_kw)) {
-    SVPP_RETURN_IF_ERROR(CheckUnsupportedGuard());
+    const size_t loop_pos = pos_;
+    if (auto g = CheckUnsupportedGuard(); !g.has_value()) {
+      if (!Recovering()) {
+        return std::unexpected(std::move(g).error());
+      }
+      RecordError(g.error());
+      Synchronize(SyncScope::kModule);
+      if (pos_ == loop_pos && !Check(end_kw)) {
+        Advance();
+      }
+      continue;
+    }
     if (Match(TokenKind::kSemicolon)) {
       continue;
     }
     // Handle non-ANSI port declarations inside module body (`input logic a;`).
     if (IsDirectionToken(Peek().kind)) {
-      SVPP_RETURN_IF_ERROR(ParseNonAnsiPortDecl(mod));
+      if (auto pst = ParseNonAnsiPortDecl(mod); !pst.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(pst).error());
+        }
+        RecordError(pst.error());
+        Synchronize(SyncScope::kModule);
+        if (pos_ == loop_pos && !Check(end_kw)) {
+          Advance();
+        }
+      }
       continue;
     }
-    SVPP_RETURN_IF_ERROR(ParseModuleItem(mod.items));
+    if (auto ist = ParseModuleItem(mod.items); !ist.has_value()) {
+      if (!Recovering()) {
+        return std::unexpected(std::move(ist).error());
+      }
+      RecordError(ist.error());
+      Synchronize(SyncScope::kModule);
+      if (pos_ == loop_pos && !Check(end_kw)) {
+        Advance();
+      }
+      continue;
+    }
   }
-  SVPP_RETURN_IF_ERROR(Expect(end_kw, mod.is_interface ? "'endinterface'" : "'endmodule'"));
+  if (auto est = Expect(end_kw, mod.is_interface ? "'endinterface'" : "'endmodule'");
+      !est.has_value()) {
+    if (!Recovering()) {
+      return std::unexpected(std::move(est).error());
+    }
+    RecordError(est.error());
+    return mod;
+  }
   ConsumeOptionalEndLabel();
   return mod;
 }
@@ -606,7 +818,17 @@ Status Parser::ParseModuleItem(std::vector<ModuleItem>& items) {
       if (Match(TokenKind::kSemicolon)) {
         continue;
       }
-      SVPP_RETURN_IF_ERROR(ParseModuleItem(items));
+      if (auto gst = ParseModuleItem(items); !gst.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(gst).error());
+        }
+        RecordError(gst.error());
+        Synchronize(SyncScope::kGenerate);
+        if (Check(TokenKind::kKwEndmodule) || Check(TokenKind::kKwEndinterface) ||
+            Check(TokenKind::kKwEndprogram)) {
+          break;
+        }
+      }
     }
     SVPP_RETURN_IF_ERROR(Expect(TokenKind::kKwEndgenerate, "'endgenerate'"));
     return OkStatus();
@@ -653,18 +875,26 @@ Status Parser::ParseModuleItem(std::vector<ModuleItem>& items) {
 
 }  // namespace detail
 
-Result<CompilationUnit> ParseTokens(const PreprocessOutput& preprocessed, FeatureFlags features) {
-  detail::Parser parser(preprocessed.tokens, features);
+Result<CompilationUnit> ParseTokens(const PreprocessOutput& preprocessed, FeatureFlags features,
+                                    const SourceManager* sources, DiagnosticBag* diags) {
+  detail::Parser parser(preprocessed.tokens, features, sources, diags);
   return parser.ParseCompilationUnit(preprocessed.timescale);
 }
 
 Result<CompilationUnit> ParseSourceString(SourceManager& sources, std::string virtual_path,
                                           std::string content, PreprocessOptions pp_opts,
-                                          FeatureFlags features) {
+                                          FeatureFlags features, DiagnosticBag* diags) {
   const uint32_t fid = sources.AddBuffer(std::move(virtual_path), std::move(content));
+  if (diags != nullptr && pp_opts.diagnostics == nullptr) {
+    pp_opts.diagnostics = diags;
+  }
   Preprocessor pp(sources, std::move(pp_opts));
   SVPP_ASSIGN_OR_RETURN(PreprocessOutput out, pp.PreprocessFiles({fid}));
-  return ParseTokens(out, features);
+  auto cu = ParseTokens(out, features, &sources, diags);
+  if (diags != nullptr && diags->HasErrors()) {
+    return std::unexpected(diags->FirstError());
+  }
+  return cu;
 }
 
 }  // namespace svpp::lang

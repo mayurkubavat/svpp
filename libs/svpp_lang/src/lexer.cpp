@@ -42,13 +42,16 @@ bool IsTimeUnitStart(std::string_view s) noexcept {
 class Scanner {
  public:
   Scanner(std::string_view src, const SourceManager* sources, uint32_t file_id,
-          uint32_t expansion_file, uint32_t expansion_line, SourceLoc fixed_origin)
+          uint32_t expansion_file, uint32_t expansion_line, SourceLoc fixed_origin,
+          DiagnosticBag* diags = nullptr, uint32_t expansion_id = 0)
       : src_(src),
         sources_(sources),
         file_id_(file_id),
         expansion_file_(expansion_file),
         expansion_line_(expansion_line),
-        fixed_origin_(fixed_origin) {}
+        fixed_origin_(fixed_origin),
+        diags_(diags),
+        expansion_id_(expansion_id) {}
 
   Result<std::vector<Token>> Run() {
     std::vector<Token> out;
@@ -119,12 +122,20 @@ class Scanner {
 
       // String literal.
       if (c == '"') {
-        SVPP_ASSIGN_OR_RETURN(std::string lit, ScanString(loc));
+        auto lit = ScanString(loc);
+        if (!lit.has_value()) {
+          if (diags_ == nullptr) {
+            return std::unexpected(std::move(lit).error());
+          }
+          EmitLexDiag(DiagnosticCode::kLexUnterminatedString, lit.error().message, loc, 1);
+          continue;
+        }
         out.push_back(Token{
             .kind = TokenKind::kStringLiteral,
-            .text = std::move(lit),
+            .text = std::move(*lit),
             .loc = loc,
             .at_line_start = at_bol,
+            .expansion_id = expansion_id_,
         });
         continue;
       }
@@ -197,14 +208,31 @@ class Scanner {
 
       // Numeric literal (integer, sized based literal, real, or time literal).
       if (IsDigit(c)) {
-        SVPP_ASSIGN_OR_RETURN(Token num_tok, ScanNumber(loc, at_bol));
-        out.push_back(std::move(num_tok));
+        auto num_tok = ScanNumber(loc, at_bol);
+        if (!num_tok.has_value()) {
+          if (diags_ == nullptr) {
+            return std::unexpected(std::move(num_tok).error());
+          }
+          EmitLexDiag(DiagnosticCode::kLexInvalidNumber, num_tok.error().message, loc,
+                      static_cast<uint32_t>(std::max<size_t>(1u, pos_ - start)));
+          continue;
+        }
+        num_tok->expansion_id = expansion_id_;
+        out.push_back(std::move(*num_tok));
         continue;
       }
 
       // Operators and punctuation (longest match first).
-      SVPP_ASSIGN_OR_RETURN(Token op_tok, ScanOperator(loc, at_bol));
-      out.push_back(std::move(op_tok));
+      auto op_tok = ScanOperator(loc, at_bol);
+      if (!op_tok.has_value()) {
+        if (diags_ == nullptr) {
+          return std::unexpected(std::move(op_tok).error());
+        }
+        EmitLexDiag(DiagnosticCode::kLexUnexpectedChar, op_tok.error().message, loc, 1);
+        continue;
+      }
+      op_tok->expansion_id = expansion_id_;
+      out.push_back(std::move(*op_tok));
     }
 
     out.push_back(Token{
@@ -222,7 +250,27 @@ class Scanner {
       return sources_->LookupLoc(file_id_, static_cast<uint32_t>(offset), expansion_file_,
                                  expansion_line_);
     }
-    return fixed_origin_;
+    if (!fixed_origin_.IsKnown() || offset == 0) {
+      return fixed_origin_;
+    }
+    uint32_t line = fixed_origin_.line;
+    uint32_t col = fixed_origin_.column > 0 ? fixed_origin_.column : 1u;
+    const size_t limit = std::min(offset, src_.size());
+    for (size_t i = 0; i < limit; ++i) {
+      if (src_[i] == '\n') {
+        ++line;
+        col = 1;
+      } else {
+        ++col;
+      }
+    }
+    return SourceLoc{
+        .file = fixed_origin_.file,
+        .line = line,
+        .column = col,
+        .expansion_file = fixed_origin_.expansion_file,
+        .expansion_line = fixed_origin_.expansion_line,
+    };
   }
 
   void SkipWhitespaceAndComments() noexcept {
@@ -264,12 +312,17 @@ class Scanner {
   }
 
   Result<std::string> ScanString(SourceLoc loc) {
+    const size_t open_pos = pos_;
     ++pos_;  // consume opening '"'
+    std::optional<size_t> first_nl;
     std::string val;
     while (pos_ < src_.size()) {
       const char c = src_[pos_++];
       if (c == '"') {
         return val;
+      }
+      if (c == '\n' && !first_nl.has_value()) {
+        first_nl = pos_;
       }
       if (c == '\\' && pos_ < src_.size()) {
         const char esc = src_[pos_++];
@@ -299,6 +352,12 @@ class Scanner {
       } else {
         val.push_back(c);
       }
+    }
+    if (diags_ != nullptr && first_nl.has_value()) {
+      pos_ = *first_nl;
+      at_line_start_ = true;
+    } else if (pos_ <= open_pos) {
+      pos_ = src_.size();
     }
     return std::unexpected(Error::Make(ErrorCode::kCompile, "unterminated string literal", loc));
   }
@@ -384,6 +443,7 @@ class Scanner {
           ++p;
         }
         if (p == dstart) {
+          pos_ = p;
           return std::unexpected(
               Error::Make(ErrorCode::kCompile, "expected digits after base specifier", loc));
         }
@@ -624,12 +684,28 @@ class Scanner {
     }
   }
 
+  void EmitLexDiag(DiagnosticCode code, std::string msg, SourceLoc loc, uint32_t len) const {
+    if (diags_ == nullptr) {
+      return;
+    }
+    Diagnostic d =
+        Diagnostic::MakeError(code, std::move(msg),
+                              sources_ != nullptr ? sources_->MakeSpan(loc, len)
+                                                  : DiagnosticSpan::FromSourceLoc(loc, len));
+    if (sources_ != nullptr) {
+      sources_->EnrichDiagnostic(d, loc, expansion_id_);
+    }
+    diags_->Emit(std::move(d));
+  }
+
   std::string_view src_;
   const SourceManager* sources_ = nullptr;
   uint32_t file_id_ = 0;
   uint32_t expansion_file_ = 0;
   uint32_t expansion_line_ = 0;
   SourceLoc fixed_origin_ = SourceLoc::Unknown();
+  DiagnosticBag* diags_ = nullptr;
+  uint32_t expansion_id_ = 0;
   size_t pos_ = 0;
   bool at_line_start_ = true;
 };
@@ -841,19 +917,22 @@ std::string_view TokenKindName(TokenKind kind) noexcept {
 }
 
 Result<std::vector<Token>> LexBuffer(const SourceManager& sources, uint32_t file_id,
-                                     uint32_t expansion_file, uint32_t expansion_line) {
+                                     uint32_t expansion_file, uint32_t expansion_line,
+                                     DiagnosticBag* diags) {
   const SourceFile* f = sources.GetFile(file_id);
   if (f == nullptr) {
     return std::unexpected(
         Error::Make(ErrorCode::kInternal, fmt::format("invalid file_id {}", file_id)));
   }
   Scanner scanner(f->content, &sources, file_id, expansion_file, expansion_line,
-                  SourceLoc::Unknown());
+                  SourceLoc::Unknown(), diags, 0);
   return scanner.Run();
 }
 
-Result<std::vector<Token>> LexSnippet(std::string_view text, SourceLoc origin) {
-  Scanner scanner(text, nullptr, 0, origin.expansion_file, origin.expansion_line, origin);
+Result<std::vector<Token>> LexSnippet(std::string_view text, SourceLoc origin, DiagnosticBag* diags,
+                                      const SourceManager* sources, uint32_t expansion_id) {
+  Scanner scanner(text, sources, 0, origin.expansion_file, origin.expansion_line, origin, diags,
+                  expansion_id);
   return scanner.Run();
 }
 

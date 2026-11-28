@@ -24,13 +24,49 @@ Result<StmtPtr> Parser::ParseStmt() {
       SVPP_ASSIGN_OR_RETURN(blk.label, ExpectIdent("block label"));
     }
     while (!AtEof() && !Check(TokenKind::kKwEnd)) {
-      SVPP_RETURN_IF_ERROR(CheckUnsupportedGuard());
-      if (LooksLikeLocalVarDecl()) {
-        SVPP_RETURN_IF_ERROR(ParseLocalVarDeclList(blk.local_vars));
+      if (auto g = CheckUnsupportedGuard(); !g.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(g).error());
+        }
+        RecordError(g.error());
+        Synchronize(SyncScope::kStmtBlock);
+        if (Check(TokenKind::kKwEndmodule) || Check(TokenKind::kKwEndfunction) ||
+            Check(TokenKind::kKwEndtask) || Check(TokenKind::kKwEndclass) ||
+            Check(TokenKind::kKwEndpackage)) {
+          break;
+        }
         continue;
       }
-      SVPP_ASSIGN_OR_RETURN(StmtPtr s, ParseStmt());
-      blk.stmts.push_back(std::move(s));
+      if (LooksLikeLocalVarDecl()) {
+        if (auto vst = ParseLocalVarDeclList(blk.local_vars); !vst.has_value()) {
+          if (!Recovering()) {
+            return std::unexpected(std::move(vst).error());
+          }
+          RecordError(vst.error());
+          Synchronize(SyncScope::kStmtBlock);
+          if (Check(TokenKind::kKwEndmodule) || Check(TokenKind::kKwEndfunction) ||
+              Check(TokenKind::kKwEndtask) || Check(TokenKind::kKwEndclass) ||
+              Check(TokenKind::kKwEndpackage)) {
+            break;
+          }
+        }
+        continue;
+      }
+      auto s = ParseStmt();
+      if (!s.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(s).error());
+        }
+        RecordError(s.error());
+        Synchronize(SyncScope::kStmtBlock);
+        if (Check(TokenKind::kKwEndmodule) || Check(TokenKind::kKwEndfunction) ||
+            Check(TokenKind::kKwEndtask) || Check(TokenKind::kKwEndclass) ||
+            Check(TokenKind::kKwEndpackage)) {
+          break;
+        }
+        continue;
+      }
+      blk.stmts.push_back(std::move(*s));
     }
     SVPP_RETURN_IF_ERROR(Expect(TokenKind::kKwEnd, "'end'"));
     ConsumeOptionalEndLabel();

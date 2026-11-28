@@ -65,39 +65,84 @@ Result<SubprogramDecl> Parser::ParseSubprogramDecl(bool is_virtual, bool is_stat
 
   const TokenKind end_kw = sub.is_task ? TokenKind::kKwEndtask : TokenKind::kKwEndfunction;
   while (!AtEof() && !Check(end_kw)) {
-    SVPP_RETURN_IF_ERROR(CheckUnsupportedGuard());
-    if (IsDirectionToken(Peek().kind)) {
-      // Non-ANSI task/function arg declaration inside body.
-      const PortDir dir = TokenToPortDir(Advance().kind);
-      DataType dt;
-      if (IsBuiltinTypeStart(Peek().kind) || IsNamedTypeBeforeIdent()) {
-        SVPP_ASSIGN_OR_RETURN(dt, ParseDataType());
-      } else if (Check(TokenKind::kLBracket)) {
-        SVPP_RETURN_IF_ERROR(ParsePackedDims(dt.packed_dims));
+    const size_t loop_pos = pos_;
+    if (auto g = CheckUnsupportedGuard(); !g.has_value()) {
+      if (!Recovering()) {
+        return std::unexpected(std::move(g).error());
       }
-      do {
-        const SourceLoc aloc = Peek().loc;
-        SVPP_ASSIGN_OR_RETURN(std::string aname, ExpectIdent("argument name"));
-        std::vector<RangeDim> unpacked;
-        SVPP_RETURN_IF_ERROR(ParseUnpackedDims(unpacked));
-        sub.args.push_back(SubprogramArg{
-            .dir = dir,
-            .type = CloneDataType(dt),
-            .name = std::move(aname),
-            .unpacked_dims = std::move(unpacked),
-            .default_value = nullptr,
-            .loc = aloc,
-        });
-      } while (Match(TokenKind::kComma));
-      SVPP_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+      RecordError(g.error());
+      Synchronize(SyncScope::kSubprogram);
+      if (Check(TokenKind::kKwEndmodule) || Check(TokenKind::kKwEndclass) ||
+          Check(TokenKind::kKwEndpackage)) {
+        break;
+      }
+      if (pos_ == loop_pos && !Check(end_kw)) {
+        Advance();
+      }
+      continue;
+    }
+    if (IsDirectionToken(Peek().kind)) {
+      auto parse_arg = [&]() -> Status {
+        const PortDir dir = TokenToPortDir(Advance().kind);
+        DataType dt;
+        if (IsBuiltinTypeStart(Peek().kind) || IsNamedTypeBeforeIdent()) {
+          SVPP_ASSIGN_OR_RETURN(dt, ParseDataType());
+        } else if (Check(TokenKind::kLBracket)) {
+          SVPP_RETURN_IF_ERROR(ParsePackedDims(dt.packed_dims));
+        }
+        do {
+          const SourceLoc aloc = Peek().loc;
+          SVPP_ASSIGN_OR_RETURN(std::string aname, ExpectIdent("argument name"));
+          std::vector<RangeDim> unpacked;
+          SVPP_RETURN_IF_ERROR(ParseUnpackedDims(unpacked));
+          sub.args.push_back(SubprogramArg{
+              .dir = dir,
+              .type = CloneDataType(dt),
+              .name = std::move(aname),
+              .unpacked_dims = std::move(unpacked),
+              .default_value = nullptr,
+              .loc = aloc,
+          });
+        } while (Match(TokenKind::kComma));
+        SVPP_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+        return OkStatus();
+      };
+      if (auto ast = parse_arg(); !ast.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(ast).error());
+        }
+        RecordError(ast.error());
+        Synchronize(SyncScope::kSubprogram);
+      }
       continue;
     }
     if (LooksLikeLocalVarDecl()) {
-      SVPP_RETURN_IF_ERROR(ParseLocalVarDeclList(sub.local_vars));
+      if (auto vst = ParseLocalVarDeclList(sub.local_vars); !vst.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(vst).error());
+        }
+        RecordError(vst.error());
+        Synchronize(SyncScope::kSubprogram);
+      }
       continue;
     }
-    SVPP_ASSIGN_OR_RETURN(StmtPtr stmt, ParseStmt());
-    sub.body.push_back(std::move(stmt));
+    auto stmt = ParseStmt();
+    if (!stmt.has_value()) {
+      if (!Recovering()) {
+        return std::unexpected(std::move(stmt).error());
+      }
+      RecordError(stmt.error());
+      Synchronize(SyncScope::kSubprogram);
+      if (Check(TokenKind::kKwEndmodule) || Check(TokenKind::kKwEndclass) ||
+          Check(TokenKind::kKwEndpackage)) {
+        break;
+      }
+      if (pos_ == loop_pos && !Check(end_kw)) {
+        Advance();
+      }
+      continue;
+    }
+    sub.body.push_back(std::move(*stmt));
   }
   SVPP_RETURN_IF_ERROR(Expect(end_kw, sub.is_task ? "'endtask'" : "'endfunction'"));
   ConsumeOptionalEndLabel();
@@ -173,7 +218,14 @@ Result<ClassDecl> Parser::ParseClassDecl() {
   SVPP_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
 
   while (!AtEof() && !Check(TokenKind::kKwEndclass)) {
-    SVPP_RETURN_IF_ERROR(CheckUnsupportedGuard());
+    if (auto g = CheckUnsupportedGuard(); !g.has_value()) {
+      if (!Recovering()) {
+        return std::unexpected(std::move(g).error());
+      }
+      RecordError(g.error());
+      Synchronize(SyncScope::kClass);
+      continue;
+    }
     if (Match(TokenKind::kSemicolon)) {
       continue;
     }
@@ -184,8 +236,17 @@ Result<ClassDecl> Parser::ParseClassDecl() {
     bool is_protected = false;
     bool is_const = false;
     AstRandQual rand_qual = AstRandQual::kNone;
+    bool hit_unsupported = false;
     while (true) {
-      SVPP_RETURN_IF_ERROR(CheckUnsupportedGuard());
+      if (auto g = CheckUnsupportedGuard(); !g.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(g).error());
+        }
+        RecordError(g.error());
+        Synchronize(SyncScope::kClass);
+        hit_unsupported = true;
+        break;
+      }
       if (Match(TokenKind::kKwVirtual)) {
         // Careful: `virtual bus_if vif;` is a virtual interface field, not a virtual method!
         if (Check(TokenKind::kKwFunction) || Check(TokenKind::kKwTask)) {
@@ -214,19 +275,52 @@ Result<ClassDecl> Parser::ParseClassDecl() {
         break;
       }
     }
+    if (hit_unsupported) {
+      continue;
+    }
     if (Check(TokenKind::kKwConstraint)) {
-      SVPP_ASSIGN_OR_RETURN(ConstraintDecl cdecl, ParseConstraintDecl(is_static, is_extern));
-      cls.constraints.push_back(std::move(cdecl));
+      auto cdecl = ParseConstraintDecl(is_static, is_extern);
+      if (!cdecl.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(cdecl).error());
+        }
+        RecordError(cdecl.error());
+        Synchronize(SyncScope::kClass);
+        continue;
+      }
+      cls.constraints.push_back(std::move(*cdecl));
     } else if (Check(TokenKind::kKwCovergroup)) {
-      SVPP_ASSIGN_OR_RETURN(CovergroupDecl cg, ParseCovergroupDecl());
-      cls.covergroups.push_back(std::move(cg));
+      auto cg = ParseCovergroupDecl();
+      if (!cg.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(cg).error());
+        }
+        RecordError(cg.error());
+        Synchronize(SyncScope::kClass);
+        continue;
+      }
+      cls.covergroups.push_back(std::move(*cg));
     } else if (Check(TokenKind::kKwFunction) || Check(TokenKind::kKwTask)) {
-      SVPP_ASSIGN_OR_RETURN(SubprogramDecl method,
-                            ParseSubprogramDecl(is_virtual, is_static, is_extern));
-      cls.methods.push_back(std::move(method));
+      auto method = ParseSubprogramDecl(is_virtual, is_static, is_extern);
+      if (!method.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(method).error());
+        }
+        RecordError(method.error());
+        Synchronize(SyncScope::kClass);
+        continue;
+      }
+      cls.methods.push_back(std::move(*method));
     } else {
       std::vector<VarDecl> decls;
-      SVPP_RETURN_IF_ERROR(ParseLocalVarDeclList(decls));
+      if (auto dst = ParseLocalVarDeclList(decls); !dst.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(dst).error());
+        }
+        RecordError(dst.error());
+        Synchronize(SyncScope::kClass);
+        continue;
+      }
       for (VarDecl& d : decls) {
         d.rand_qual = rand_qual;
         d.is_static = d.is_static || is_static;

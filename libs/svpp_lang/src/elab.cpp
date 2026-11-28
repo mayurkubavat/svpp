@@ -8,22 +8,13 @@
 #include <unordered_set>
 #include <utility>
 
+#include "elab_eval.hpp"
+
 namespace svpp::lang {
 
 namespace {
 
-uint32_t Clog2U64(uint64_t v) noexcept {
-  if (v <= 1u) {
-    return 0u;
-  }
-  uint64_t x = v - 1u;
-  uint32_t bits = 0;
-  while (x > 0u) {
-    x >>= 1u;
-    ++bits;
-  }
-  return bits;
-}
+using ScopeEnv = detail::ElabScopeEnv;
 
 class Elaborator {
  public:
@@ -33,25 +24,52 @@ class Elaborator {
   Result<ElaboratedDesign> Run() {
     ElaboratedDesign design;
     design.timescale = unit_.timescale;
+    const size_t errs_before =
+        (opts_.diagnostics != nullptr) ? opts_.diagnostics->ErrorCount() : 0u;
 
     // 1. Index packages, modules, interfaces, and $unit declarations.
     for (const PackageDecl& pkg : unit_.packages) {
       packages_.emplace(pkg.name, &pkg);
       design.packages.emplace(pkg.name, &pkg);
-      SVPP_RETURN_IF_ERROR(CollectPackageSymbols(pkg));
+      if (auto st = CollectPackageSymbols(pkg); !st.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(st).error());
+        }
+        RecordElabError(DiagnosticCode::kElabGeneral, st.error());
+      }
     }
 
     for (const ModuleItem& item : unit_.unit_items) {
       if (const auto* td = std::get_if<TypedefDecl>(&item.node); td != nullptr) {
-        SVPP_ASSIGN_OR_RETURN(ResolvedType rt, ResolveType(td->type, unit_scope_));
-        unit_scope_.typedefs.insert_or_assign(td->name, std::move(rt));
+        auto rt = ResolveType(td->type, unit_scope_);
+        if (!rt.has_value()) {
+          if (!Recovering()) {
+            return std::unexpected(std::move(rt).error());
+          }
+          RecordElabError(DiagnosticCode::kElabGeneral, rt.error());
+        } else {
+          unit_scope_.typedefs.insert_or_assign(td->name, std::move(*rt));
+        }
       } else if (const auto* p = std::get_if<ParamDecl>(&item.node); p != nullptr) {
         if (p->default_value != nullptr) {
-          SVPP_ASSIGN_OR_RETURN(ConstValue cv, EvalConst(*p->default_value, unit_scope_));
-          unit_scope_.params.insert_or_assign(p->name, std::move(cv));
+          auto cv = EvalConst(*p->default_value, unit_scope_);
+          if (!cv.has_value()) {
+            if (!Recovering()) {
+              return std::unexpected(std::move(cv).error());
+            }
+            RecordElabError(DiagnosticCode::kElabConstExpr, cv.error());
+          } else {
+            unit_scope_.params.insert_or_assign(p->name, std::move(*cv));
+          }
         }
       } else if (const auto* imp = std::get_if<ImportDecl>(&item.node); imp != nullptr) {
-        SVPP_RETURN_IF_ERROR(ApplyImport(*imp, unit_scope_));
+        if (auto st = ApplyImport(*imp, unit_scope_); !st.has_value()) {
+          if (!Recovering()) {
+            return std::unexpected(std::move(st).error());
+          }
+          RecordElabError(DiagnosticCode::kElabUnknownPackage, st.error(),
+                          static_cast<uint32_t>(imp->package_name.size()));
+        }
       } else if (const auto* cls = std::get_if<ClassDecl>(&item.node); cls != nullptr) {
         design.unit_classes.emplace(cls->name, cls);
       } else if (const auto* cdecl = std::get_if<ConstraintDecl>(&item.node); cdecl != nullptr) {
@@ -70,8 +88,10 @@ class Elaborator {
     }
 
     if (unit_.modules.empty()) {
-      return std::unexpected(
-          Error::Make(ErrorCode::kElaboration, "no module declarations found in compilation unit"));
+      const Error err =
+          Error::Make(ErrorCode::kElaboration, "no module declarations found in compilation unit");
+      RecordElabError(DiagnosticCode::kElabNoModules, err);
+      return std::unexpected(err);
     }
 
     // 2. Determine top module(s).
@@ -84,10 +104,11 @@ class Elaborator {
         for (const ModuleDecl& m : unit_.modules) {
           names.push_back(m.name);
         }
-        return std::unexpected(
-            Error::Make(ErrorCode::kElaboration,
-                        fmt::format("top module '{}' not found", *opts_.top_module))
-                .WithSuggestions(DidYouMean(*opts_.top_module, names)));
+        const Error err = Error::Make(ErrorCode::kElaboration,
+                                      fmt::format("top module '{}' not found", *opts_.top_module))
+                              .WithSuggestions(DidYouMean(*opts_.top_module, names));
+        RecordElabError(DiagnosticCode::kElabUnknownTop, err);
+        return std::unexpected(err);
       }
       tops.push_back(it->second);
     } else {
@@ -117,21 +138,58 @@ class Elaborator {
     }
 
     for (const ModuleDecl* top : tops) {
-      SVPP_ASSIGN_OR_RETURN(ElaboratedInstance inst,
-                            ElaborateModule(*top, top->name, top->name, top_overrides, nullptr, 0));
-      design.roots.push_back(std::move(inst));
+      auto inst = ElaborateModule(*top, top->name, top->name, top_overrides, nullptr, 0);
+      if (!inst.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(inst).error());
+        }
+        RecordElabError(DiagnosticCode::kElabGeneral, inst.error());
+        continue;
+      }
+      design.roots.push_back(std::move(*inst));
     }
     design.class_specializations = std::move(class_specializations_);
 
+    if (opts_.diagnostics != nullptr && opts_.diagnostics->ErrorCount() > errs_before) {
+      return std::unexpected(opts_.diagnostics->FirstError());
+    }
     return design;
   }
 
  private:
-  struct ScopeEnv {
-    std::unordered_map<std::string, ConstValue> params;
-    std::unordered_map<std::string, ResolvedType> typedefs;
-    std::unordered_map<std::string, Logic4> enums;
-  };
+  [[nodiscard]] bool Recovering() const noexcept { return opts_.diagnostics != nullptr; }
+
+  void RecordElabError(DiagnosticCode code, const Error& err, uint32_t span_len = 1) const {
+    if (opts_.diagnostics == nullptr) {
+      return;
+    }
+    const uint32_t len = span_len > 0 ? span_len : 1u;
+    Diagnostic d = Diagnostic::MakeError(code, err.message,
+                                         opts_.sources != nullptr
+                                             ? opts_.sources->MakeSpan(err.loc, len)
+                                             : DiagnosticSpan::FromSourceLoc(err.loc, len));
+    d.suggestions = err.suggestions;
+    if (opts_.sources != nullptr) {
+      opts_.sources->EnrichDiagnostic(d, err.loc, 0);
+    }
+    opts_.diagnostics->Emit(std::move(d));
+  }
+
+  void RecordElabWarning(DiagnosticCode code, std::string msg, SourceLoc loc,
+                         uint32_t span_len = 1) const {
+    if (opts_.diagnostics == nullptr) {
+      return;
+    }
+    const uint32_t len = span_len > 0 ? span_len : 1u;
+    Diagnostic d =
+        Diagnostic::MakeWarning(code, std::move(msg),
+                                opts_.sources != nullptr ? opts_.sources->MakeSpan(loc, len)
+                                                         : DiagnosticSpan::FromSourceLoc(loc, len));
+    if (opts_.sources != nullptr) {
+      opts_.sources->EnrichDiagnostic(d, loc, 0);
+    }
+    opts_.diagnostics->Emit(std::move(d));
+  }
 
   void CollectInstantiatedNames(const std::vector<ModuleItem>& items,
                                 std::unordered_set<std::string_view>& out) const {
@@ -172,8 +230,15 @@ class Elaborator {
   Status ApplyImport(const ImportDecl& imp, ScopeEnv& env) {
     const auto it = pkg_envs_.find(imp.package_name);
     if (it == pkg_envs_.end()) {
-      return std::unexpected(Error::Make(
-          ErrorCode::kElaboration, fmt::format("unknown package '{}'", imp.package_name), imp.loc));
+      std::vector<std::string_view> pkg_names;
+      pkg_names.reserve(pkg_envs_.size());
+      for (const auto& [pname, _] : pkg_envs_) {
+        pkg_names.push_back(pname);
+      }
+      return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                         fmt::format("unknown package '{}'", imp.package_name),
+                                         imp.loc)
+                                 .WithSuggestions(DidYouMean(imp.package_name, pkg_names)));
     }
     const ScopeEnv& src = it->second;
     if (imp.symbol_name == "*") {
@@ -235,7 +300,13 @@ class Elaborator {
     // 1. Apply any header imports first.
     for (const ModuleItem& item : mod.items) {
       if (const auto* imp = std::get_if<ImportDecl>(&item.node); imp != nullptr) {
-        SVPP_RETURN_IF_ERROR(ApplyImport(*imp, env));
+        if (auto st = ApplyImport(*imp, env); !st.has_value()) {
+          if (!Recovering()) {
+            return std::unexpected(std::move(st).error());
+          }
+          RecordElabError(DiagnosticCode::kElabUnknownPackage, st.error(),
+                          static_cast<uint32_t>(imp->package_name.size()));
+        }
       }
     }
 
@@ -249,8 +320,16 @@ class Elaborator {
       if (const auto oit = overrides.find(p.name); oit != overrides.end()) {
         env.params.insert_or_assign(p.name, oit->second);
       } else if (p.default_value != nullptr) {
-        SVPP_ASSIGN_OR_RETURN(ConstValue cv, EvalConst(*p.default_value, env));
-        env.params.insert_or_assign(p.name, std::move(cv));
+        auto cv = EvalConst(*p.default_value, env);
+        if (!cv.has_value()) {
+          if (!Recovering()) {
+            return std::unexpected(std::move(cv).error());
+          }
+          RecordElabError(DiagnosticCode::kElabConstExpr, cv.error());
+          env.params.insert_or_assign(p.name, Logic4::Zero(32, true));
+        } else {
+          env.params.insert_or_assign(p.name, std::move(*cv));
+        }
       } else {
         env.params.insert_or_assign(p.name, Logic4::Zero(32, true));
       }
@@ -258,13 +337,25 @@ class Elaborator {
 
     // 3. Resolve ports.
     for (const PortDecl& port : mod.ports) {
-      SVPP_ASSIGN_OR_RETURN(ResolvedType rt, ResolveType(port.type, env));
+      auto rt = ResolveType(port.type, env);
+      if (!rt.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(rt).error());
+        }
+        RecordElabError(DiagnosticCode::kElabGeneral, rt.error());
+        continue;
+      }
       std::vector<ResolvedUnpackedDim> udims;
-      SVPP_RETURN_IF_ERROR(ResolveUnpackedDims(port.unpacked_dims, env, udims));
+      if (auto ust = ResolveUnpackedDims(port.unpacked_dims, env, udims); !ust.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(ust).error());
+        }
+        RecordElabError(DiagnosticCode::kElabConstExpr, ust.error());
+      }
       out.ports.push_back(ElaboratedSignal{
           .name = port.name,
           .port_dir = port.dir,
-          .type = std::move(rt),
+          .type = std::move(*rt),
           .unpacked_dims = std::move(udims),
           .init_expr = port.default_value.get(),
           .is_static = true,
@@ -273,7 +364,7 @@ class Elaborator {
     }
 
     // 4. Process module body items (including generate expansion).
-    SVPP_RETURN_IF_ERROR(ElaborateItems(mod.items, env, out, "", depth));
+    SVPP_RETURN_IF_ERROR(ElaborateItems(mod.items, env, out, "", depth, /*skip_imports=*/true));
 
     out.params = std::move(env.params);
     out.typedefs = std::move(env.typedefs);
@@ -282,12 +373,16 @@ class Elaborator {
   }
 
   Status ElaborateItems(const std::vector<ModuleItem>& items, ScopeEnv& env,
-                        ElaboratedInstance& out, const std::string& gen_prefix, uint32_t depth) {
+                        ElaboratedInstance& out, const std::string& gen_prefix, uint32_t depth,
+                        bool skip_imports = false) {
     for (const ModuleItem& item : items) {
-      SVPP_RETURN_IF_ERROR(std::visit(
+      auto item_st = std::visit(
           [&](const auto& node) -> Status {
             using T = std::decay_t<decltype(node)>;
             if constexpr (std::is_same_v<T, ImportDecl>) {
+              if (skip_imports) {
+                return OkStatus();
+              }
               return ApplyImport(node, env);
             } else if constexpr (std::is_same_v<T, ParamDecl>) {
               if (node.is_type_param) {
@@ -420,6 +515,19 @@ class Elaborator {
               }
               return OkStatus();
             } else if constexpr (std::is_same_v<T, ModuleInstDecl>) {
+              // Warn if the same named port is connected more than once on this instance.
+              if (Recovering()) {
+                std::unordered_set<std::string_view> seen_ports;
+                for (const NamedConn& nc : node.port_conns) {
+                  if (!nc.port_name.empty() && !seen_ports.insert(nc.port_name).second) {
+                    RecordElabWarning(
+                        DiagnosticCode::kWarnDuplicatePortConn,
+                        fmt::format("duplicate port connection '.{}' on instance '{}'",
+                                    nc.port_name, node.inst_name),
+                        node.loc, static_cast<uint32_t>(node.inst_name.size()));
+                  }
+                }
+              }
               const auto mit = modules_.find(node.module_type);
               if (mit == modules_.end()) {
                 std::vector<std::string_view> names;
@@ -427,11 +535,17 @@ class Elaborator {
                 for (const ModuleDecl& m : unit_.modules) {
                   names.push_back(m.name);
                 }
-                return std::unexpected(
+                const Error err =
                     Error::Make(ErrorCode::kElaboration,
                                 fmt::format("unknown module or interface '{}'", node.module_type),
                                 node.loc)
-                        .WithSuggestions(DidYouMean(node.module_type, names)));
+                        .WithSuggestions(DidYouMean(node.module_type, names));
+                if (Recovering()) {
+                  RecordElabError(DiagnosticCode::kElabUnknownModule, err,
+                                  static_cast<uint32_t>(node.module_type.size()));
+                  return OkStatus();
+                }
+                return std::unexpected(err);
               }
               const ModuleDecl& child_mod = *mit->second;
               std::unordered_map<std::string, ConstValue> child_overrides;
@@ -458,7 +572,13 @@ class Elaborator {
             }
             return OkStatus();
           },
-          item.node));
+          item.node);
+      if (!item_st.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(item_st).error());
+        }
+        RecordElabError(DiagnosticCode::kElabGeneral, item_st.error());
+      }
     }
     return OkStatus();
   }
@@ -750,193 +870,15 @@ class Elaborator {
   }
 
   // ===========================================================================
-  // Compile-Time Constant Evaluator
+  // Compile-Time Constant Evaluator (delegated to elab_eval.cpp)
   // ===========================================================================
 
-  Result<int64_t> EvalConstI64(const Expr& e, const ScopeEnv& env) {
-    SVPP_ASSIGN_OR_RETURN(ConstValue cv, EvalConst(e, env));
-    const auto* lv = std::get_if<Logic4>(&cv);
-    if (lv == nullptr) {
-      return std::unexpected(
-          Error::Make(ErrorCode::kElaboration, "expected integer constant expression", e.loc));
-    }
-    const auto wide = lv->Resize(64, lv->IsSigned()).ToU64();
-    if (!wide.has_value()) {
-      return std::unexpected(
-          Error::Make(ErrorCode::kElaboration, "constant expression contains X/Z", e.loc));
-    }
-    return static_cast<int64_t>(*wide);
+  Result<int64_t> EvalConstI64(const Expr& e, const ScopeEnv& env) const {
+    return detail::EvalElabConstI64(e, env, pkg_envs_);
   }
 
-  Result<ConstValue> EvalConst(const Expr& e, const ScopeEnv& env) {
-    return std::visit(
-        [&](const auto& node) -> Result<ConstValue> {
-          using T = std::decay_t<decltype(node)>;
-          if constexpr (std::is_same_v<T, IntLiteralExpr>) {
-            auto parsed = Logic4::ParseSvLiteral(node.raw);
-            if (!parsed.has_value()) {
-              return std::unexpected(Error::Make(
-                  ErrorCode::kCompile,
-                  fmt::format("invalid SystemVerilog integer literal '{}'", node.raw), e.loc));
-            }
-            return ConstValue{std::move(*parsed)};
-          } else if constexpr (std::is_same_v<T, StringLiteralExpr>) {
-            return ConstValue{node.value};
-          } else if constexpr (std::is_same_v<T, IdentExpr>) {
-            const ScopeEnv* lookup = &env;
-            if (!node.package_scope.empty()) {
-              const auto pit = pkg_envs_.find(node.package_scope);
-              if (pit != pkg_envs_.end()) {
-                lookup = &pit->second;
-              }
-            }
-            if (const auto pit = lookup->params.find(node.name); pit != lookup->params.end()) {
-              return pit->second;
-            }
-            if (const auto eit = lookup->enums.find(node.name); eit != lookup->enums.end()) {
-              return ConstValue{eit->second};
-            }
-            return std::unexpected(
-                Error::Make(ErrorCode::kElaboration,
-                            fmt::format("unknown constant identifier '{}'", node.name), e.loc));
-          } else if constexpr (std::is_same_v<T, UnaryExpr>) {
-            SVPP_ASSIGN_OR_RETURN(const int64_t v, EvalConstI64(*node.operand, env));
-            switch (node.op) {
-              case UnaryOp::kPlus:
-                return ConstValue{Logic4::FromI64(32, v, true)};
-              case UnaryOp::kMinus:
-                return ConstValue{Logic4::FromI64(32, -v, true)};
-              case UnaryOp::kBitNot:
-                return ConstValue{
-                    Logic4::FromI64(32, static_cast<int64_t>(~static_cast<uint64_t>(v)), true)};
-              case UnaryOp::kLogNot:
-                return ConstValue{Logic4::FromU64(1, v == 0 ? 1u : 0u)};
-              default:
-                return ConstValue{Logic4::FromI64(32, v, true)};
-            }
-          } else if constexpr (std::is_same_v<T, BinaryExpr>) {
-            SVPP_ASSIGN_OR_RETURN(const int64_t a, EvalConstI64(*node.lhs, env));
-            SVPP_ASSIGN_OR_RETURN(const int64_t b, EvalConstI64(*node.rhs, env));
-            int64_t r = 0;
-            switch (node.op) {
-              case BinaryOp::kAdd:
-                r = a + b;
-                break;
-              case BinaryOp::kSub:
-                r = a - b;
-                break;
-              case BinaryOp::kMul:
-                r = a * b;
-                break;
-              case BinaryOp::kDiv:
-                r = (b != 0) ? (a / b) : 0;
-                break;
-              case BinaryOp::kMod:
-                r = (b != 0) ? (a % b) : 0;
-                break;
-              case BinaryOp::kPow: {
-                r = 1;
-                for (int64_t k = 0; k < b && k < 63; ++k) {
-                  r *= a;
-                }
-                break;
-              }
-              case BinaryOp::kBitAnd:
-                r = static_cast<int64_t>(static_cast<uint64_t>(a) & static_cast<uint64_t>(b));
-                break;
-              case BinaryOp::kBitOr:
-                r = static_cast<int64_t>(static_cast<uint64_t>(a) | static_cast<uint64_t>(b));
-                break;
-              case BinaryOp::kBitXor:
-                r = static_cast<int64_t>(static_cast<uint64_t>(a) ^ static_cast<uint64_t>(b));
-                break;
-              case BinaryOp::kBitXnor:
-                r = static_cast<int64_t>(~(static_cast<uint64_t>(a) ^ static_cast<uint64_t>(b)));
-                break;
-              case BinaryOp::kLogAnd:
-                r = (a != 0 && b != 0) ? 1 : 0;
-                break;
-              case BinaryOp::kLogOr:
-                r = (a != 0 || b != 0) ? 1 : 0;
-                break;
-              case BinaryOp::kEq:
-              case BinaryOp::kCaseEq:
-              case BinaryOp::kWildEq:
-                r = (a == b) ? 1 : 0;
-                break;
-              case BinaryOp::kNeq:
-              case BinaryOp::kCaseNeq:
-              case BinaryOp::kWildNeq:
-                r = (a != b) ? 1 : 0;
-                break;
-              case BinaryOp::kLt:
-                r = (a < b) ? 1 : 0;
-                break;
-              case BinaryOp::kLe:
-                r = (a <= b) ? 1 : 0;
-                break;
-              case BinaryOp::kGt:
-                r = (a > b) ? 1 : 0;
-                break;
-              case BinaryOp::kGe:
-                r = (a >= b) ? 1 : 0;
-                break;
-              case BinaryOp::kShl:
-              case BinaryOp::kAShl: {
-                const auto sh = static_cast<uint32_t>(static_cast<uint64_t>(b) & 63u);
-                r = static_cast<int64_t>(static_cast<uint64_t>(a) << sh);
-                break;
-              }
-              case BinaryOp::kShr: {
-                const auto sh = static_cast<uint32_t>(static_cast<uint64_t>(b) & 63u);
-                r = static_cast<int64_t>(static_cast<uint64_t>(a) >> sh);
-                break;
-              }
-              case BinaryOp::kAShr: {
-                const auto sh = static_cast<uint32_t>(static_cast<uint64_t>(b) & 63u);
-                const auto ua = static_cast<uint64_t>(a);
-                const uint64_t fill = (a < 0 && sh > 0) ? (~uint64_t{0} << (64u - sh)) : 0u;
-                r = static_cast<int64_t>((ua >> sh) | fill);
-                break;
-              }
-              case BinaryOp::kImplies:
-                r = (a == 0 || b != 0) ? 1 : 0;
-                break;
-              case BinaryOp::kIff:
-                r = ((a != 0) == (b != 0)) ? 1 : 0;
-                break;
-            }
-            return ConstValue{Logic4::FromI64(32, r, true)};
-          } else if constexpr (std::is_same_v<T, TernaryExpr>) {
-            SVPP_ASSIGN_OR_RETURN(const int64_t c, EvalConstI64(*node.cond, env));
-            return EvalConst(c != 0 ? *node.then_expr : *node.else_expr, env);
-          } else if constexpr (std::is_same_v<T, CallExpr>) {
-            if (const auto* id = std::get_if<IdentExpr>(&node.callee->node); id != nullptr) {
-              if (id->name == "$clog2" && node.args.size() == 1) {
-                SVPP_ASSIGN_OR_RETURN(const int64_t v, EvalConstI64(*node.args[0], env));
-                const uint32_t res = (v <= 1) ? 0u : Clog2U64(static_cast<uint64_t>(v));
-                return ConstValue{Logic4::FromU64(32, res, true)};
-              }
-              if (id->name == "$bits" && node.args.size() == 1) {
-                if (const auto* tid = std::get_if<IdentExpr>(&node.args[0]->node); tid != nullptr) {
-                  if (const auto tit = env.typedefs.find(tid->name); tit != env.typedefs.end()) {
-                    return ConstValue{Logic4::FromU64(32, tit->second.width, true)};
-                  }
-                }
-                return ConstValue{Logic4::FromU64(32, 32, true)};
-              }
-            }
-            return std::unexpected(Error::Make(ErrorCode::kElaboration,
-                                               "unsupported function call in constant expression",
-                                               e.loc));
-          } else if constexpr (std::is_same_v<T, CastExpr>) {
-            return EvalConst(*node.operand, env);
-          } else {
-            return std::unexpected(Error::Make(ErrorCode::kElaboration,
-                                               "non-constant expression in elaboration", e.loc));
-          }
-        },
-        e.node);
+  Result<ConstValue> EvalConst(const Expr& e, const ScopeEnv& env) const {
+    return detail::EvalElabConst(e, env, pkg_envs_);
   }
 
   const CompilationUnit& unit_;

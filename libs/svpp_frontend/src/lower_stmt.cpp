@@ -62,8 +62,15 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
             }
           }
           for (const lang::StmtPtr& s : node.stmts) {
-            SVPP_ASSIGN_OR_RETURN(ir::IrStmtPtr ir_s, LowerStmt(*s, sidx, fb, pkg_ctx));
-            blk.stmts.push_back(std::move(ir_s));
+            auto ir_s = LowerStmt(*s, sidx, fb, pkg_ctx);
+            if (!ir_s.has_value()) {
+              if (!Recovering()) {
+                return std::unexpected(std::move(ir_s).error());
+              }
+              RecordLowerError(ir_s.error());
+              continue;
+            }
+            blk.stmts.push_back(std::move(*ir_s));
           }
           if (fb != nullptr) {
             fb->slot_by_name = std::move(saved_slots);

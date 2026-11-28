@@ -25,11 +25,13 @@
 #pragma once
 
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include "svpp/base/diagnostic.hpp"
 #include "svpp/base/error.hpp"
 #include "svpp/ir/design.hpp"
 #include "svpp/lang/elab.hpp"
@@ -39,18 +41,41 @@
 
 namespace svpp::frontend {
 
-/// End-to-end compile options (preprocessor + parser feature flags + elaboration).
+/// End-to-end compile options (preprocessor + parser feature flags + elaboration + diagnostics).
 struct CompileOptions {
   std::vector<std::filesystem::path> include_dirs;
   std::unordered_map<std::string, std::string> defines;
   std::optional<std::string> top_module;
   std::unordered_map<std::string, std::string> param_overrides;
   lang::FeatureFlags features{};
+  DiagnosticFilter diag_filter{};
+};
+
+/// Multi-diagnostic compilation output retaining `SourceManager` for snippet/caret rendering.
+struct CompileResult {
+  std::optional<ir::SimDesign> design;
+  DiagnosticBag diagnostics;
+  std::shared_ptr<lang::SourceManager> sources;
+
+  [[nodiscard]] bool Ok() const noexcept { return design.has_value() && !diagnostics.HasErrors(); }
+  [[nodiscard]] ExitCode CliExitCode() const noexcept {
+    return Ok() ? ExitCode::kOk : diagnostics.DetermineExitCode();
+  }
 };
 
 /// Lowers an already-elaborated `ElaboratedDesign` into an immutable `SimDesign`.
 [[nodiscard]] Result<ir::SimDesign> LowerToIr(const lang::SourceManager& sources,
-                                              const lang::ElaboratedDesign& elaborated);
+                                              const lang::ElaboratedDesign& elaborated,
+                                              DiagnosticBag* diags = nullptr);
+
+/// Compiles one or more SystemVerilog source files on disk collecting multi-error diagnostics.
+[[nodiscard]] CompileResult CompileFilesWithDiagnostics(
+    const std::vector<std::filesystem::path>& files, const CompileOptions& options = {});
+
+/// Compiles an in-memory SystemVerilog source string collecting multi-error diagnostics.
+[[nodiscard]] CompileResult CompileStringWithDiagnostics(std::string virtual_path,
+                                                         std::string content,
+                                                         const CompileOptions& options = {});
 
 /// Compiles one or more SystemVerilog source files on disk directly into `SimDesign`.
 [[nodiscard]] Result<ir::SimDesign> CompileFiles(const std::vector<std::filesystem::path>& files,

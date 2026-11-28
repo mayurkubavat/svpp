@@ -39,25 +39,25 @@ std::string_view ErrorCodeName(ErrorCode code) noexcept {
 
 ExitCode ErrorCodeToExitCode(ErrorCode code) noexcept {
   switch (code) {
-    case ErrorCode::kIo:
+    case ErrorCode::kCompile:
+    case ErrorCode::kElaboration:
+      return ExitCode::kCompile;
     case ErrorCode::kRuntime:
-    case ErrorCode::kMemoryBudgetExceeded:
-    case ErrorCode::kInternal:
-      return ExitCode::kRuntimeIo;
+      return ExitCode::kRuntime;
+    case ErrorCode::kIo:
     case ErrorCode::kInvalidOption:
     case ErrorCode::kSignalNotFound:
     case ErrorCode::kScopeNotFound:
     case ErrorCode::kInvalidWidth:
       return ExitCode::kUsage;
-    case ErrorCode::kCompile:
-    case ErrorCode::kElaboration:
-      return ExitCode::kCompile;
     case ErrorCode::kUnsupportedConstruct:
       return ExitCode::kUnsupported;
     case ErrorCode::kTimeLimit:
-      return ExitCode::kTimeLimit;
+    case ErrorCode::kMemoryBudgetExceeded:
+    case ErrorCode::kInternal:
+      return ExitCode::kWatchdog;
   }
-  return ExitCode::kRuntimeIo;
+  return ExitCode::kWatchdog;
 }
 
 std::string Error::Format() const {

@@ -23,6 +23,7 @@
 #include <string_view>
 #include <vector>
 
+#include "svpp/base/diagnostic.hpp"
 #include "svpp/base/error.hpp"
 #include "svpp/lang/source.hpp"
 #include "svpp/lang/token.hpp"
@@ -30,11 +31,16 @@
 namespace svpp::lang {
 
 /// Scans a source buffer from `SourceManager` into raw tokens (including `` `directives ``).
+/// When `diags != nullptr`, lexical errors are recorded and scanning recovers to continue.
 [[nodiscard]] Result<std::vector<Token>> LexBuffer(const SourceManager& sources, uint32_t file_id,
                                                    uint32_t expansion_file = 0,
-                                                   uint32_t expansion_line = 0);
+                                                   uint32_t expansion_line = 0,
+                                                   DiagnosticBag* diags = nullptr);
 
 /// Scans an ad-hoc string slice (used by the preprocessor for macro bodies).
-[[nodiscard]] Result<std::vector<Token>> LexSnippet(std::string_view text, SourceLoc origin);
+[[nodiscard]] Result<std::vector<Token>> LexSnippet(std::string_view text, SourceLoc origin,
+                                                    DiagnosticBag* diags = nullptr,
+                                                    const SourceManager* sources = nullptr,
+                                                    uint32_t expansion_id = 0);
 
 }  // namespace svpp::lang

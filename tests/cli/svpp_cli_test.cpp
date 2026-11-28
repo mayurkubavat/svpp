@@ -9,6 +9,7 @@
 #include <gtest/gtest.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <yyjson.h>
 
 #include <array>
 #include <cstdlib>
@@ -312,5 +313,175 @@ endmodule
   std::filesystem::remove_all(dir);
 }
 #endif
+
+TEST(SvppCliTest, NegativeMatrixExitCodesDiagFormatsAndWarningFlags) {
+  const auto dir = std::filesystem::temp_directory_path() / "svpp_cli_v09_diag_matrix";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+
+  // 1. Exit 0: clean SV via `sv++` and `sv++ check` with JSON & SARIF formats.
+  const auto clean_sv = dir / "clean.sv";
+  {
+    std::ofstream out(clean_sv);
+    out << "module top; initial begin $display(\"CLEAN_OK\"); $finish; end endmodule\n";
+  }
+  const auto r_ok = RunSvpp({clean_sv.string()});
+  EXPECT_EQ(r_ok.exit_code, 0) << r_ok.output;
+  EXPECT_NE(r_ok.output.find("CLEAN_OK"), std::string::npos);
+
+  const auto r_chk_json = RunSvpp({"check", "--diag-format=json", clean_sv.string()});
+  EXPECT_EQ(r_chk_json.exit_code, 0) << r_chk_json.output;
+  {
+    yyjson_doc* doc = yyjson_read(r_chk_json.output.data(), r_chk_json.output.size(), 0);
+    ASSERT_NE(doc, nullptr) << r_chk_json.output;
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(root, "schema")), "svpp.diagnostics/1");
+    EXPECT_EQ(yyjson_get_uint(yyjson_obj_get(root, "error_count")), 0u);
+    yyjson_doc_free(doc);
+  }
+
+  // 2. Exit 1: malformed SV with multiple syntax errors -> human snippets+carets, JSON, SARIF.
+  const auto bad_sv = dir / "multi_syntax_err.sv";
+  {
+    std::ofstream out(bad_sv);
+    out << "module bad1;\n"
+           "  logic [7:0] x;\n"
+           "  assign x = ;\n"
+           "  initial begin\n"
+           "    x = ;\n"
+           "  end\n"
+           "endmodule\n"
+           "module bad2;\n"
+           "  logic [7:0] y = ;\n"
+           "endmodule\n";
+  }
+  const auto r_bad_human = RunSvpp({"check", "--diag-format=human", bad_sv.string()});
+  EXPECT_EQ(r_bad_human.exit_code, 1) << r_bad_human.output;
+  EXPECT_NE(r_bad_human.output.find("error["), std::string::npos) << r_bad_human.output;
+  EXPECT_NE(r_bad_human.output.find("^"), std::string::npos) << r_bad_human.output;
+  EXPECT_NE(r_bad_human.output.find("errors generated."), std::string::npos) << r_bad_human.output;
+
+  const auto r_bad_json = RunSvpp({"--diag-format=json", bad_sv.string()});
+  EXPECT_EQ(r_bad_json.exit_code, 1) << r_bad_json.output;
+  {
+    yyjson_doc* doc = yyjson_read(r_bad_json.output.data(), r_bad_json.output.size(), 0);
+    ASSERT_NE(doc, nullptr) << r_bad_json.output;
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(root, "schema")), "svpp.diagnostics/1");
+    EXPECT_GE(yyjson_get_uint(yyjson_obj_get(root, "error_count")), 3u) << r_bad_json.output;
+    yyjson_doc_free(doc);
+  }
+
+  const auto r_bad_sarif = RunSvpp({"check", "--diag-format=sarif", bad_sv.string()});
+  EXPECT_EQ(r_bad_sarif.exit_code, 1) << r_bad_sarif.output;
+  {
+    yyjson_doc* doc = yyjson_read(r_bad_sarif.output.data(), r_bad_sarif.output.size(), 0);
+    ASSERT_NE(doc, nullptr) << r_bad_sarif.output;
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(root, "version")), "2.1.0");
+    yyjson_val* runs = yyjson_obj_get(root, "runs");
+    ASSERT_EQ(yyjson_arr_size(runs), 1u);
+    yyjson_val* results = yyjson_obj_get(yyjson_arr_get_first(runs), "results");
+    EXPECT_GE(yyjson_arr_size(results), 3u) << r_bad_sarif.output;
+    yyjson_doc_free(doc);
+  }
+
+  // 3. `-Werror` & `-Wno-<id>` warning control on macro redefinition.
+  const auto warn_sv = dir / "warn_macro.sv";
+  {
+    std::ofstream out(warn_sv);
+    out << "`define FOO 1\n"
+           "`define FOO 2\n"
+           "module top;\n"
+           "  initial begin $display(\"FOO=%0d\", `FOO); $finish; end\n"
+           "endmodule\n";
+  }
+  const auto r_warn_default = RunSvpp({warn_sv.string()});
+  EXPECT_EQ(r_warn_default.exit_code, 0) << r_warn_default.output;
+  EXPECT_NE(r_warn_default.output.find("warning[W1501]"), std::string::npos)
+      << r_warn_default.output;
+
+  const auto r_werror = RunSvpp({"-Werror", warn_sv.string()});
+  EXPECT_EQ(r_werror.exit_code, 1) << r_werror.output;
+  EXPECT_NE(r_werror.output.find("[-Werror=macro-redefined]"), std::string::npos)
+      << r_werror.output;
+
+  const auto r_wno_slug = RunSvpp({"-Werror", "-Wno-macro-redefined", warn_sv.string()});
+  EXPECT_EQ(r_wno_slug.exit_code, 0) << r_wno_slug.output;
+  EXPECT_EQ(r_wno_slug.output.find("W1501"), std::string::npos) << r_wno_slug.output;
+
+  const auto r_wno_code = RunSvpp({"-Werror", "-Wno-W1501", warn_sv.string()});
+  EXPECT_EQ(r_wno_code.exit_code, 0) << r_wno_code.output;
+
+  // 4. Exit 2: runtime fault (task-form `$cast` mismatch) and SVA assertion failure.
+  const auto runtime_err_sv = dir / "runtime_err.sv";
+  {
+    std::ofstream out(runtime_err_sv);
+    out << "module top;\n"
+           "  typedef enum int { A = 0, B = 1 } mode_e;\n"
+           "  mode_e m;\n"
+           "  initial begin $cast(m, 99); $finish; end\n"
+           "endmodule\n";
+  }
+  const auto r_runtime = RunSvpp({runtime_err_sv.string()});
+  EXPECT_EQ(r_runtime.exit_code, 2) << r_runtime.output;
+
+  const auto sva_fail_sv = dir / "sva_fail.sv";
+  {
+    std::ofstream out(sva_fail_sv);
+    out << "module top;\n"
+           "  logic clk = 0, a = 0;\n"
+           "  always #5 clk = ~clk;\n"
+           "  assert property (@(posedge clk) a == 1'b1);\n"
+           "  initial begin #12; $finish; end\n"
+           "endmodule\n";
+  }
+  const auto r_sva = RunSvpp({sva_fail_sv.string()});
+  EXPECT_EQ(r_sva.exit_code, 2) << r_sva.output;
+
+  // 5. Exit 3: bad CLI flags, bad --diag-format, missing file, broken filelists, missing DPI/VPI.
+  EXPECT_EQ(RunSvpp({"--totally-bogus-flag", clean_sv.string()}).exit_code, 3);
+  EXPECT_EQ(RunSvpp({"--diag-format=xml", clean_sv.string()}).exit_code, 3);
+  EXPECT_EQ(RunSvpp({"--top"}).exit_code, 3);
+  EXPECT_EQ(RunSvpp({(dir / "does_not_exist.sv").string()}).exit_code, 3);
+  EXPECT_EQ(RunSvpp({"-f", (dir / "missing_filelist.f").string()}).exit_code, 3);
+
+  const auto bad_fl = dir / "broken.f";
+  {
+    std::ofstream out(bad_fl);
+    out << "--unknown-filelist-opt\n" << clean_sv.string() << "\n";
+  }
+  EXPECT_EQ(RunSvpp({"-f", bad_fl.string()}).exit_code, 3);
+
+  const auto r_missing_dpi =
+      RunSvpp({"-sv_lib", (dir / "libmissing_dpi.so").string(), clean_sv.string()});
+  EXPECT_EQ(r_missing_dpi.exit_code, 3) << r_missing_dpi.output;
+
+  const auto r_missing_vpi =
+      RunSvpp({"--vpi", (dir / "missing_vpi.so").string(), clean_sv.string()});
+  EXPECT_EQ(r_missing_vpi.exit_code, 3) << r_missing_vpi.output;
+
+  // 6. Exit 4: `--sim-only` with `--diag-format=json` emits E2004 cleanly.
+  const auto simonly_sv = dir / "simonly_crv.sv";
+  {
+    std::ofstream out(simonly_sv);
+    out << "class P; rand int x; endclass module top; endmodule\n";
+  }
+  const auto r_simonly =
+      RunSvpp({"check", "--sim-only", "--diag-format=json", simonly_sv.string()});
+  EXPECT_EQ(r_simonly.exit_code, 4) << r_simonly.output;
+  EXPECT_NE(r_simonly.output.find("\"code\":\"E2004\""), std::string::npos) << r_simonly.output;
+
+  // 7. Exit 5: `--strict-time-limit` reached.
+  const auto inf_clk_sv = dir / "inf_clk.sv";
+  {
+    std::ofstream out(inf_clk_sv);
+    out << "module top; logic clk = 0; always #5 clk = ~clk; endmodule\n";
+  }
+  const auto r_tlim = RunSvpp({"--max-time", "20", "--strict-time-limit", inf_clk_sv.string()});
+  EXPECT_EQ(r_tlim.exit_code, 5) << r_tlim.output;
+
+  std::filesystem::remove_all(dir);
+}
 
 }  // namespace

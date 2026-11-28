@@ -223,7 +223,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
           }
           return std::unexpected(Error::Make(ErrorCode::kElaboration,
                                              fmt::format("unknown identifier '{}'", node.name),
-                                             expr.loc));
+                                             expr.loc)
+                                     .WithSuggestions(SuggestIdentifier(node.name, sidx, fb)));
         } else if constexpr (std::is_same_v<T, lang::MemberExpr>) {
           // Packed struct member read (`p1.s8`, `o2.inner.tag`, `tbl[2].data`)!
           if (const auto chain = TryResolveStructMemberChain(expr, sidx, fb); chain.has_value()) {

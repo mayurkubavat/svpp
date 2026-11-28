@@ -75,12 +75,24 @@ struct LocalFrameBuilder {
 
 class Lowerer {
  public:
-  Lowerer(const lang::SourceManager& sources, const lang::ElaboratedDesign& elab)
-      : sources_(sources), elab_(elab) {}
+  Lowerer(const lang::SourceManager& sources, const lang::ElaboratedDesign& elab,
+          DiagnosticBag* diags = nullptr)
+      : sources_(sources), elab_(elab), diags_(diags) {}
 
   Result<ir::SimDesign> Run();
 
  private:
+  [[nodiscard]] bool Recovering() const noexcept { return diags_ != nullptr; }
+  void RecordLowerError(const Error& err, DiagnosticCode code = DiagnosticCode::kElabGeneral,
+                        uint32_t span_len = 1) const;
+  [[nodiscard]] std::vector<std::string> SuggestIdentifier(std::string_view needle,
+                                                           std::optional<size_t> sidx,
+                                                           const LocalFrameBuilder* fb) const;
+  [[nodiscard]] std::vector<std::string> SuggestSubprogram(std::string_view needle,
+                                                           std::optional<size_t> sidx,
+                                                           const std::string& pkg_ctx) const;
+  [[nodiscard]] std::vector<std::string> SuggestParentSignal(std::string_view needle,
+                                                             size_t parent_idx) const;
   struct PendingCovergroup {
     uint32_t id = 0;
     const lang::CovergroupDecl* decl = nullptr;
@@ -229,6 +241,7 @@ class Lowerer {
 
   const lang::SourceManager& sources_;
   const lang::ElaboratedDesign& elab_;
+  DiagnosticBag* diags_ = nullptr;
   ir::SimDesign design_;
   std::vector<ScopeContext> scopes_;
   std::vector<const lang::ClassDecl*> class_decls_;

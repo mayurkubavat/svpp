@@ -280,6 +280,7 @@ struct Token {
   std::string text;
   SourceLoc loc = SourceLoc::Unknown();
   bool at_line_start = false;
+  uint32_t expansion_id = 0;  ///< 1-based `SourceManager` macro expansion chain ID (`0` = none).
 
   [[nodiscard]] bool Is(TokenKind k) const noexcept { return kind == k; }
   [[nodiscard]] bool IsEof() const noexcept { return kind == TokenKind::kEof; }

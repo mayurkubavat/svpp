@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "svpp/base/diagnostic.hpp"
+#include "svpp/frontend/lower.hpp"
 #include "svpp/lang/ast.hpp"
 #include "svpp/lang/elab.hpp"
 #include "svpp/lang/lexer.hpp"
@@ -441,6 +443,156 @@ endmodule
   ASSERT_NE(it, child.params.end());
   ASSERT_TRUE(std::holds_alternative<std::string>(it->second));
   EXPECT_EQ(std::get<std::string>(it->second), "bank0.bin");
+}
+
+TEST(DiagnosticsRecoveryTest, LexerAndPreprocessorMultiErrorAndMacroBacktrace) {
+  // 1. Lexer recovers across multiple lexical faults in a single buffer.
+  SourceManager sm_lex;
+  const uint32_t fid = sm_lex.AddBuffer("lex_bad.sv",
+                                        "module top;\n"
+                                        "  logic [7:0] a = 8'h;\n"
+                                        "  logic [7:0] b = 8'h55;\n"
+                                        "  string s = \"unterminated\n"
+                                        "  logic [7:0] c = 8'hAA;\n"
+                                        "endmodule\n");
+  DiagnosticBag lex_diags;
+  const auto toks = LexBuffer(sm_lex, fid, 0, 0, &lex_diags);
+  ASSERT_TRUE(toks.has_value());
+  EXPECT_GE(lex_diags.ErrorCount(), 2u) << RenderHuman(lex_diags, sm_lex.MakeSourceLookup());
+
+  // 2. Preprocessor collects multiple errors + DidYouMean on undefined macro + W1501 warning.
+  const std::string pp_src = R"sv(
+`define DATA_WIDTH 8
+`define DATA_WIDTH 16
+`include "nonexistent_header_xyz.svh"
+module top;
+  logic [`DATA_WIDT-1:0] x;
+endmodule
+`endif
+)sv";
+  const auto pp_res = frontend::CompileStringWithDiagnostics("pp_bad.sv", pp_src);
+  ASSERT_FALSE(pp_res.Ok());
+  EXPECT_GE(pp_res.diagnostics.ErrorCount(), 3u)
+      << RenderHuman(pp_res.diagnostics, pp_res.sources->MakeSourceLookup());
+  EXPECT_GE(pp_res.diagnostics.WarningCount(), 1u);
+  bool saw_macro_sugg = false;
+  for (const Diagnostic& d : pp_res.diagnostics.Diagnostics()) {
+    if (d.code == DiagnosticCode::kPpUndefinedMacro && !d.suggestions.empty() &&
+        d.suggestions[0] == "DATA_WIDTH") {
+      saw_macro_sugg = true;
+    }
+  }
+  EXPECT_TRUE(saw_macro_sugg) << RenderHuman(pp_res.diagnostics,
+                                             pp_res.sources->MakeSourceLookup());
+
+  // 3. Nested macro expansion produces a multi-frame macro-expansion backtrace.
+  const std::string macro_src = R"sv(
+`define INNER_ASSIGN(dst) assign dst = missing_sig;
+`define OUTER_ASSIGN(dst) `INNER_ASSIGN(dst)
+module top;
+  logic [7:0] data_bus, out_y;
+  `OUTER_ASSIGN(out_y)
+endmodule
+)sv";
+  const auto m_res = frontend::CompileStringWithDiagnostics("macro_bt.sv", macro_src);
+  ASSERT_FALSE(m_res.Ok());
+  const std::string rendered = RenderHuman(m_res.diagnostics, m_res.sources->MakeSourceLookup());
+  EXPECT_NE(rendered.find("unknown identifier 'missing_sig'"), std::string::npos) << rendered;
+  EXPECT_NE(rendered.find("in expansion of macro 'INNER_ASSIGN'"), std::string::npos) << rendered;
+  EXPECT_NE(rendered.find("in expansion of macro 'OUTER_ASSIGN'"), std::string::npos) << rendered;
+}
+
+TEST(DiagnosticsRecoveryTest, ParserPanicModeRecoversAcrossModulesClassesPackagesAndBlocks) {
+  const std::string multi_err_sv = R"sv(
+package broken_pkg;
+  localparam int A = ;
+  localparam int OK_P = 4;
+endpackage
+
+class broken_cls;
+  int good_f;
+  int = 5;
+  function int bad_fn(input int x);
+    x = ;
+    return x + 1;
+  endfunction
+endclass
+
+module mod_a;
+  logic [7:0] a, b;
+  assign a = ;
+  initial begin
+    b = ;
+    a = 8'h01;
+  end
+endmodule
+
+module mod_b;
+  logic [7:0] c = ;
+  logic [7:0] ok_c;
+endmodule
+)sv";
+  const auto res = frontend::CompileStringWithDiagnostics("multi_parse.sv", multi_err_sv);
+  ASSERT_FALSE(res.Ok());
+  const std::string human = RenderHuman(res.diagnostics, res.sources->MakeSourceLookup());
+  EXPECT_GE(res.diagnostics.ErrorCount(), 5u) << human;
+  EXPECT_EQ(res.CliExitCode(), ExitCode::kCompile);
+  EXPECT_NE(human.find("^"), std::string::npos) << human;
+}
+
+TEST(DiagnosticsRecoveryTest, ElaboratorAndLowererMultiErrorAndDidYouMean) {
+  // 1. Multiple unknown modules + unknown package + duplicate port warning in one pass.
+  const std::string elab_bad = R"sv(
+package math_pkg;
+  localparam int K = 1;
+endpackage
+
+module leaf(input logic a);
+endmodule
+
+module child(input logic a);
+endmodule
+
+module top;
+  import math_pk::*;
+  logic sig_a;
+  leaff u1 (.a(sig_a));
+  childd u2 (.a(sig_a));
+  leaf u3 (.a(sig_a), .a(sig_a));
+endmodule
+)sv";
+  const auto elab_res = frontend::CompileStringWithDiagnostics("elab_bad.sv", elab_bad);
+  ASSERT_FALSE(elab_res.Ok());
+  const std::string elab_human =
+      RenderHuman(elab_res.diagnostics, elab_res.sources->MakeSourceLookup());
+  EXPECT_GE(elab_res.diagnostics.ErrorCount(), 3u) << elab_human;
+  EXPECT_GE(elab_res.diagnostics.WarningCount(), 1u) << elab_human;
+  EXPECT_NE(elab_human.find("did you mean 'math_pkg'?"), std::string::npos) << elab_human;
+  EXPECT_NE(elab_human.find("did you mean 'leaf'?"), std::string::npos) << elab_human;
+  EXPECT_NE(elab_human.find("did you mean 'child'?"), std::string::npos) << elab_human;
+
+  // 2. Multiple undefined signals & functions in lowering reported together with DidYouMean.
+  const std::string lower_bad = R"sv(
+module top;
+  logic [7:0] data_out, cnt_val;
+  function automatic logic [7:0] comp_sum(input logic [7:0] x);
+    return x + 8'd1;
+  endfunction
+  assign data_out = cnt_vl;
+  initial begin
+    data_otu = 8'h11;
+    cnt_val = comp_sm(8'h02);
+  end
+endmodule
+)sv";
+  const auto low_res = frontend::CompileStringWithDiagnostics("lower_bad.sv", lower_bad);
+  ASSERT_FALSE(low_res.Ok());
+  const std::string low_human =
+      RenderHuman(low_res.diagnostics, low_res.sources->MakeSourceLookup());
+  EXPECT_GE(low_res.diagnostics.ErrorCount(), 3u) << low_human;
+  EXPECT_NE(low_human.find("did you mean 'cnt_val'?"), std::string::npos) << low_human;
+  EXPECT_NE(low_human.find("did you mean 'data_out'?"), std::string::npos) << low_human;
+  EXPECT_NE(low_human.find("did you mean 'comp_sum'?"), std::string::npos) << low_human;
 }
 
 }  // namespace

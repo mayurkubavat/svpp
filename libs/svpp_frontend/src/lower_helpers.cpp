@@ -153,6 +153,116 @@ std::optional<uint32_t> Lowerer::ResolveSubprogram(const std::string& pkg_scope,
   return std::nullopt;
 }
 
+void Lowerer::RecordLowerError(const Error& err, DiagnosticCode code, uint32_t span_len) const {
+  if (diags_ == nullptr) {
+    return;
+  }
+  DiagnosticCode resolved = code;
+  if (resolved == DiagnosticCode::kElabGeneral) {
+    if (err.message.starts_with("unknown identifier") ||
+        err.message.starts_with("unknown lvalue identifier") ||
+        err.message.starts_with("inout port connection")) {
+      resolved = DiagnosticCode::kElabUnknownIdent;
+    } else if (err.message.starts_with("unknown function/task") ||
+               err.message.starts_with("unknown hierarchical task/function")) {
+      resolved = DiagnosticCode::kElabUnknownSubprogram;
+    } else if (err.message.starts_with("unsupported assignment target")) {
+      resolved = DiagnosticCode::kElabUnsupportedTarget;
+    }
+  }
+  uint32_t len = span_len;
+  if (len <= 1u) {
+    const size_t q1 = err.message.find('\'');
+    if (q1 != std::string::npos) {
+      const size_t q2 = err.message.find('\'', q1 + 1);
+      if (q2 != std::string::npos && q2 > q1 + 1) {
+        len = static_cast<uint32_t>(q2 - q1 - 1);
+      }
+    }
+  }
+  Diagnostic d = Diagnostic::MakeError(resolved, err.message, sources_.MakeSpan(err.loc, len));
+  d.suggestions = err.suggestions;
+  sources_.EnrichDiagnostic(d, err.loc, 0);
+  diags_->Emit(std::move(d));
+}
+
+std::vector<std::string> Lowerer::SuggestIdentifier(std::string_view needle,
+                                                    std::optional<size_t> sidx,
+                                                    const LocalFrameBuilder* fb) const {
+  std::vector<std::string_view> cands;
+  if (fb != nullptr) {
+    for (const auto& [k, _] : fb->slot_by_name) {
+      cands.push_back(k);
+    }
+    for (const auto& [k, _] : fb->static_signals) {
+      cands.push_back(k);
+    }
+  }
+  if (sidx.has_value() && *sidx < scopes_.size()) {
+    const ScopeContext& sc = scopes_[*sidx];
+    for (const auto& [k, _] : sc.signals) {
+      cands.push_back(k);
+    }
+    for (const auto& [k, _] : sc.arrays) {
+      cands.push_back(k);
+    }
+    for (const auto& [k, _] : sc.inout_aliases) {
+      cands.push_back(k);
+    }
+    if (sc.elab != nullptr) {
+      for (const auto& [k, _] : sc.elab->params) {
+        cands.push_back(k);
+      }
+      for (const auto& [k, _] : sc.elab->enum_constants) {
+        cands.push_back(k);
+      }
+    }
+  }
+  if (current_class_.IsValid() && current_class_.Index() < design_.classes.size()) {
+    for (const auto& [k, _] : design_.classes[current_class_.Index()].field_index) {
+      cands.push_back(k);
+    }
+  }
+  return DidYouMean(needle, cands);
+}
+
+std::vector<std::string> Lowerer::SuggestSubprogram(std::string_view needle,
+                                                    std::optional<size_t> sidx,
+                                                    const std::string& pkg_ctx) const {
+  std::vector<std::string_view> cands;
+  if (!pkg_ctx.empty()) {
+    if (const auto pit = pkg_subprograms_.find(pkg_ctx); pit != pkg_subprograms_.end()) {
+      for (const auto& [k, _] : pit->second) {
+        cands.push_back(k);
+      }
+    }
+  }
+  if (sidx.has_value() && *sidx < scopes_.size()) {
+    for (const auto& [k, _] : scopes_[*sidx].subprograms) {
+      cands.push_back(k);
+    }
+  }
+  for (const auto& [k, _] : unit_subprograms_) {
+    cands.push_back(k);
+  }
+  return DidYouMean(needle, cands);
+}
+
+std::vector<std::string> Lowerer::SuggestParentSignal(std::string_view needle,
+                                                      size_t parent_idx) const {
+  if (parent_idx >= scopes_.size()) {
+    return {};
+  }
+  std::vector<std::string_view> cands;
+  for (const auto& [k, _] : scopes_[parent_idx].signals) {
+    cands.push_back(k);
+  }
+  for (const auto& [k, _] : scopes_[parent_idx].inout_aliases) {
+    cands.push_back(k);
+  }
+  return DidYouMean(needle, cands);
+}
+
 Result<uint32_t> Lowerer::ResolveCallee(const lang::Expr& callee, std::optional<size_t> sidx,
                                         const std::string& pkg_ctx) const {
   if (const auto* id = std::get_if<lang::IdentExpr>(&callee.node); id != nullptr) {
@@ -160,8 +270,10 @@ Result<uint32_t> Lowerer::ResolveCallee(const lang::Expr& callee, std::optional<
         sid.has_value()) {
       return *sid;
     }
-    return std::unexpected(Error::Make(
-        ErrorCode::kElaboration, fmt::format("unknown function/task '{}'", id->name), callee.loc));
+    return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                       fmt::format("unknown function/task '{}'", id->name),
+                                       callee.loc)
+                               .WithSuggestions(SuggestSubprogram(id->name, sidx, pkg_ctx)));
   }
   // Hierarchical task/function call: `s1.latch_write()`, `u_b0.do_write(...)`!
   if (const auto* mem = std::get_if<lang::MemberExpr>(&callee.node); mem != nullptr) {
@@ -173,6 +285,15 @@ Result<uint32_t> Lowerer::ResolveCallee(const lang::Expr& callee, std::optional<
             fit != scopes_[cit->second].subprograms.end()) {
           return fit->second;
         }
+        std::vector<std::string_view> cands;
+        for (const auto& [k, _] : scopes_[cit->second].subprograms) {
+          cands.push_back(k);
+        }
+        return std::unexpected(
+            Error::Make(ErrorCode::kElaboration,
+                        fmt::format("unknown hierarchical task/function '.{}'", mem->member),
+                        callee.loc)
+                .WithSuggestions(DidYouMean(mem->member, cands)));
       }
     }
     return std::unexpected(Error::Make(
