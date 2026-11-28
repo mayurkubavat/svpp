@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::value::{Logic4, NetKind};
+use crate::value::{Logic4, NetKind, SimValue};
 
 /// Dense identifier for a signal in [`SimDesign::signals`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -16,6 +16,18 @@ pub struct SignalId(pub u32);
 /// Dense identifier for a fixed-size unpacked array in [`SimDesign::arrays`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ArrayId(pub u32);
+
+/// Dense identifier for a module/interface/package-level HVL variable in [`SimDesign::hvl_vars`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HvlVarId(pub u32);
+
+/// Dense identifier for an elaborated/specialized class declaration in [`SimDesign::classes`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ClassId(pub u32);
+
+/// Dense identifier for an elaborated clocking block in [`SimDesign::clockings`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ClockingId(pub u32);
 
 /// Dense identifier for a subroutine (`function` or `task`) in [`SimDesign::subroutines`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -250,6 +262,347 @@ pub enum ParamDir {
     Ref,
 }
 
+/// Static HVL type descriptor for dynamic SystemVerilog variables, class fields, and containers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HvlType {
+    /// Packed 2-state or 4-state bit-vector (`logic`, `bit`, `int`, `byte`, packed struct, enum).
+    Packed {
+        /// Bit width (`>= 1`).
+        width: u32,
+        /// Two's-complement signedness.
+        signed: bool,
+        /// Four-state (`logic`/`reg`/`integer`) vs two-state (`bit`/`int`).
+        four_state: bool,
+    },
+    /// Dynamic IEEE 1800-2023 §6.16 `string`.
+    String,
+    /// Named IEEE 1800-2023 §15.5 `event`.
+    Event,
+    /// Built-in IEEE 1800-2023 §15.3 `semaphore`.
+    Semaphore,
+    /// Built-in IEEE 1800-2023 §15.4 `mailbox` (untyped or parameterized).
+    Mailbox,
+    /// Virtual interface handle (`virtual [interface] def_name[.modport]`).
+    VirtualInterface {
+        /// Interface definition name.
+        def_name: String,
+        /// Optional modport qualifier.
+        modport: Option<String>,
+    },
+    /// Class object handle referencing [`SimDesign::classes`].
+    Class(ClassId),
+    /// Queue (`T q[$]`, IEEE 1800-2023 §7.10).
+    Queue(Box<HvlType>),
+    /// Dynamic array (`T arr[]`, IEEE 1800-2023 §7.5).
+    DynArray(Box<HvlType>),
+    /// Associative array (`T aa[K]`, IEEE 1800-2023 §7.8).
+    AssocArray {
+        /// `true` when the key type is `string`, `false` for integral/`*` keys.
+        key_is_string: bool,
+        /// Integral key bit width (ignored when `key_is_string`).
+        key_width: u32,
+        /// Integral key signedness (ignored when `key_is_string`).
+        key_signed: bool,
+        /// Element value type.
+        elem: Box<HvlType>,
+    },
+    /// `void` return type.
+    Void,
+}
+
+impl HvlType {
+    /// Default uninitialized value for this type per IEEE 1800-2023 Table 6-7.
+    #[must_use]
+    pub fn default_value(&self) -> SimValue {
+        match self {
+            Self::Packed {
+                width,
+                signed,
+                four_state,
+            } => {
+                if *four_state {
+                    SimValue::Logic(Logic4::all_x(*width, *signed))
+                } else {
+                    SimValue::Logic(Logic4::zero(*width, *signed))
+                }
+            }
+            Self::String => SimValue::Str(String::new()),
+            Self::Event => SimValue::Event(None),
+            Self::Semaphore | Self::Mailbox | Self::Class(_) => SimValue::Handle(None),
+            Self::VirtualInterface { .. } => SimValue::Vif(None),
+            Self::Queue(_) | Self::DynArray(_) => SimValue::Seq(Vec::new()),
+            Self::AssocArray { .. } => SimValue::Assoc(BTreeMap::new()),
+            Self::Void => SimValue::Logic(Logic4::zero(1, false)),
+        }
+    }
+
+    /// Returns `true` if `self` is a non-packed HVL type.
+    #[must_use]
+    pub const fn is_hvl(&self) -> bool {
+        !matches!(self, Self::Packed { .. } | Self::Void)
+    }
+}
+
+/// Static declaration metadata for one module/interface/package-level HVL variable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HvlVarDecl {
+    /// Arena index in [`SimDesign::hvl_vars`].
+    pub id: HvlVarId,
+    /// Local variable name.
+    pub name: String,
+    /// Full hierarchical path (`"top.mbx"`).
+    pub full_path: String,
+    /// Owning scope.
+    pub scope: ScopeId,
+    /// Declared HVL type.
+    pub ty: HvlType,
+    /// Optional declaration initializer expression evaluated at time 0.
+    pub init: Option<SimExpr>,
+}
+
+/// Clocking block input or output skew specification (IEEE 1800-2023 §14.3 / §14.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ClockingSkew {
+    /// `#1step` — Preponed-region sampling immediately prior to the clocking event (default input skew).
+    Step1,
+    /// `#0` — zero skew (default output skew, updates in NBA/Re-NBA region).
+    Zero,
+    /// Explicit positive tick delay `#N`.
+    Ticks(u64),
+}
+
+/// One signal declaration inside a [`ClockingDecl`] (`input`/`output`/`inout`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClockingSignal {
+    /// Clocking signal name (`cb.<name>`).
+    pub name: String,
+    /// Underlying design signal sampled and/or driven by this clocking signal.
+    pub target: SignalId,
+    /// `true` for `input` or `inout` clocking signals.
+    pub is_input: bool,
+    /// `true` for `output` or `inout` clocking signals.
+    pub is_output: bool,
+    /// Effective input skew.
+    pub input_skew: ClockingSkew,
+    /// Effective output skew.
+    pub output_skew: ClockingSkew,
+}
+
+/// Elaborated SystemVerilog `clocking ... endclocking` block (IEEE 1800-2023 Clause 14).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClockingDecl {
+    /// Arena index in [`SimDesign::clockings`].
+    pub id: ClockingId,
+    /// Clocking block name (`"cb"`).
+    pub name: String,
+    /// Full hierarchical path (`"top.bus_if.cb"`).
+    pub full_path: String,
+    /// Owning module or interface scope.
+    pub scope: ScopeId,
+    /// Clocking event sensitivity list (`@(posedge clk)`).
+    pub event: Vec<SensitivityItem>,
+    /// Default input skew (`ClockingSkew::Step1` per IEEE 1800-2023 §14.3).
+    pub default_input_skew: ClockingSkew,
+    /// Default output skew (`ClockingSkew::Zero` per IEEE 1800-2023 §14.3).
+    pub default_output_skew: ClockingSkew,
+    /// Clocking signals keyed by clocking member name.
+    pub signals: BTreeMap<String, ClockingSignal>,
+}
+
+/// Elaborated interface instance metadata supporting `modport`s and `virtual interface` dispatch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InterfaceInfo {
+    /// Scope ID of this interface instance in [`SimDesign::scopes`].
+    pub scope: ScopeId,
+    /// Interface definition name.
+    pub def_name: String,
+    /// Member packed signals (`member_name -> SignalId`).
+    pub signals: BTreeMap<String, SignalId>,
+    /// Member unpacked arrays (`member_name -> ArrayId`).
+    pub arrays: BTreeMap<String, ArrayId>,
+    /// Member HVL variables (`member_name -> HvlVarId`).
+    pub hvl_vars: BTreeMap<String, HvlVarId>,
+    /// Member functions/tasks (`member_name -> SubroutineId`).
+    pub subroutines: BTreeMap<String, SubroutineId>,
+    /// Member clocking blocks (`cb_name -> ClockingId`).
+    pub clockings: BTreeMap<String, ClockingId>,
+    /// Modport declarations (`modport_name -> Vec<(signal_name, ParamDir)>`).
+    pub modports: BTreeMap<String, Vec<(String, ParamDir)>>,
+}
+
+/// One instance or static property declared on a [`ClassDecl`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClassFieldDecl {
+    /// Property name.
+    pub name: String,
+    /// Declared HVL/packed type.
+    pub ty: HvlType,
+    /// Optional declaration initializer expression.
+    pub init: Option<SimExpr>,
+}
+
+/// One method entry declared on a [`ClassDecl`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClassMethodEntry {
+    /// Lowered subroutine ID in [`SimDesign::subroutines`].
+    pub sub: SubroutineId,
+    /// `true` when virtual (explicitly declared `virtual` or overriding a base `virtual` method).
+    pub is_virtual: bool,
+    /// `true` for `static` class methods.
+    pub is_static: bool,
+}
+
+/// Elaborated SystemVerilog `class` declaration (IEEE 1800-2023 Clause 8, simulation-only subset).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClassDecl {
+    /// Arena index in [`SimDesign::classes`].
+    pub id: ClassId,
+    /// Canonical class name (including specialization parameters when parameterized).
+    pub name: String,
+    /// Immediate base class (`extends`), if any.
+    pub base: Option<ClassId>,
+    /// `true` for `virtual class` (abstract base).
+    pub is_virtual: bool,
+    /// Flattened instance properties (base fields first, then derived fields).
+    pub fields: Vec<ClassFieldDecl>,
+    /// Lookup from property name to index in `fields` (derived shadows base).
+    pub field_index: BTreeMap<String, u32>,
+    /// Static properties declared directly on this class.
+    pub static_fields: Vec<ClassFieldDecl>,
+    /// Lookup from static property name to index in `static_fields`.
+    pub static_field_index: BTreeMap<String, u32>,
+    /// Constructor `new(...)` subroutine, if explicitly declared.
+    pub constructor: Option<SubroutineId>,
+    /// Methods declared directly in this class (keyed by method name).
+    pub methods: BTreeMap<String, ClassMethodEntry>,
+    /// Virtual dispatch table mapping virtual method names to this class's overriding [`SubroutineId`].
+    pub vtable: BTreeMap<String, SubroutineId>,
+}
+
+/// Synchronization join policy for `fork ... join*` blocks (IEEE 1800-2023 §9.3.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ForkKind {
+    /// `fork ... join` — parent resumes after ALL branches complete.
+    Join,
+    /// `fork ... join_any` — parent resumes after ANY ONE branch completes.
+    JoinAny,
+    /// `fork ... join_none` — parent continues immediately without waiting.
+    JoinNone,
+}
+
+/// Built-in IEEE 1800-2023 method operations on `string`, queues, dynamic/associative arrays,
+/// `semaphore`, and `mailbox`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BuiltinMethodOp {
+    // String methods (§6.16)
+    /// `s.len()`
+    StrLen,
+    /// `s.toupper()`
+    StrToUpper,
+    /// `s.tolower()`
+    StrToLower,
+    /// `s.substr(i, j)`
+    StrSubstr,
+    /// `s.compare(t)`
+    StrCompare,
+    /// `s.icompare(t)`
+    StrICompare,
+    /// `s.itoa(n)`
+    StrItoa,
+    /// `s.hextoa(n)`
+    StrHextoa,
+    /// `s.bintoa(n)`
+    StrBintoa,
+    /// `s.octtoa(n)`
+    StrOcttoa,
+    /// `s.atoi()`
+    StrAtoi,
+    /// `s.atohex()`
+    StrAtohex,
+    /// `s.atobin()`
+    StrAtobin,
+    /// `s.atooct()`
+    StrAtooct,
+    /// `s.getc(i)`
+    StrGetc,
+    /// `s.putc(i, c)`
+    StrPutc,
+    // Queue / Dynamic / Associative array methods (§7.5, §7.9, §7.10)
+    /// `c.size()` / `aa.num()`
+    Size,
+    /// `q.push_back(v)`
+    PushBack,
+    /// `q.push_front(v)`
+    PushFront,
+    /// `q.pop_back()`
+    PopBack,
+    /// `q.pop_front()`
+    PopFront,
+    /// `q.insert(i, v)`
+    Insert,
+    /// `c.delete()` / `q.delete(i)` / `aa.delete(k)`
+    Delete,
+    /// `aa.exists(k)`
+    Exists,
+    /// `aa.first(k)`
+    First,
+    /// `aa.last(k)`
+    Last,
+    /// `aa.next(k)`
+    Next,
+    /// `aa.prev(k)`
+    Prev,
+    // Semaphore methods (§15.3)
+    /// `sem.put([n])`
+    SemPut,
+    /// `sem.get([n])` (blocking task)
+    SemGet,
+    /// `sem.try_get([n])`
+    SemTryGet,
+    // Mailbox methods (§15.4)
+    /// `mbx.num()`
+    MbxNum,
+    /// `mbx.put(msg)` (blocking task when bounded & full)
+    MbxPut,
+    /// `mbx.try_put(msg)`
+    MbxTryPut,
+    /// `mbx.get(var)` (blocking task when empty)
+    MbxGet,
+    /// `mbx.try_get(var)`
+    MbxTryGet,
+    /// `mbx.peek(var)` (blocking task when empty)
+    MbxPeek,
+    /// `mbx.try_peek(var)`
+    MbxTryPeek,
+}
+
+/// One event wait item inside [`Stmt::DynamicEventWait`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DynWaitItem {
+    /// Static signal edge sensitivity (`@(posedge sig)`).
+    Signal(SensitivityItem),
+    /// Named `event` variable trigger wait (`@(e)`).
+    NamedEvent(SimExpr),
+    /// Static `clocking` block event (`@(cb)`).
+    Clocking(ClockingId),
+    /// Virtual interface clocking block event (`@(vif.cb)`).
+    VifClocking {
+        /// Virtual interface expression.
+        vif: SimExpr,
+        /// Clocking block name inside the interface.
+        clocking: String,
+    },
+    /// Virtual interface signal edge event (`@(posedge vif.clk)`).
+    VifSignal {
+        /// Virtual interface expression.
+        vif: SimExpr,
+        /// Signal name inside the interface.
+        member: String,
+        /// Edge sensitivity qualifier.
+        edge: EdgeKind,
+    },
+}
+
 /// Formal parameter metadata for a [`SubroutineDecl`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubroutineParam {
@@ -265,6 +618,9 @@ pub struct SubroutineParam {
     pub signed: bool,
     /// Four-state vs two-state flag.
     pub four_state: bool,
+    /// Optional HVL type when this parameter is a `string`, class handle, `virtual interface`,
+    /// `event`, `semaphore`, `mailbox`, queue, dynamic array, or associative array.
+    pub hvl_ty: Option<HvlType>,
 }
 
 /// Elaborated SystemVerilog `function` or `task` declaration (IEEE 1800-2023 §13).
@@ -288,6 +644,12 @@ pub struct SubroutineDecl {
     pub ret_signed: bool,
     /// Return value four-state flag.
     pub ret_four_state: bool,
+    /// Optional HVL return type for non-packed function return values.
+    pub ret_hvl_ty: Option<HvlType>,
+    /// Owning class when this subroutine is a class method.
+    pub owner_class: Option<ClassId>,
+    /// `true` when this subroutine is a class constructor (`function new(...)`).
+    pub is_constructor: bool,
     /// Static local variable slots `(slot, width, signed, four_state)` retained across calls.
     pub static_locals: Vec<(LocalSlot, u32, bool, bool)>,
     /// Subroutine body statement.
@@ -496,10 +858,182 @@ pub enum SimExpr {
         /// Index expressions from outermost to innermost dimension.
         indices: Vec<SimExpr>,
     },
+    /// Dynamic `string` literal in HVL context.
+    StrLit(String),
+    /// `null` literal for class handles, virtual interfaces, and events.
+    Null,
+    /// `this` handle inside a non-static class method.
+    This,
+    /// Constant elaborated interface instance reference (for `virtual interface` binding).
+    VifConst(ScopeId),
+    /// Read of a module/interface/package-level HVL variable.
+    HvlVar(HvlVarId),
+    /// Read of a clocking block sampled input (`cb.sig`).
+    ClockingRead {
+        /// Target clocking block.
+        clocking: ClockingId,
+        /// Clocking signal name.
+        signal: String,
+    },
+    /// Dynamic read of a `virtual interface` member (`vif.sig` or `vif.hvl_var`).
+    VifMemberRead {
+        /// Virtual interface expression.
+        vif: Box<SimExpr>,
+        /// Member name inside the interface.
+        member: String,
+    },
+    /// Dynamic read of a `virtual interface` clocking signal (`vif.cb.sig`).
+    VifClockingRead {
+        /// Virtual interface expression.
+        vif: Box<SimExpr>,
+        /// Clocking block name inside the interface.
+        clocking: String,
+        /// Clocking signal name.
+        signal: String,
+    },
+    /// Class instance field read (`obj.field`, `this.field`, or `super.field`).
+    FieldRead {
+        /// Object handle expression.
+        obj: Box<SimExpr>,
+        /// Static class containing the field.
+        class_id: ClassId,
+        /// Flattened field index in [`ClassDecl::fields`].
+        field_idx: u32,
+    },
+    /// Static class property read (`C::prop` or `obj.static_prop`).
+    StaticFieldRead {
+        /// Declaring class ID.
+        class_id: ClassId,
+        /// Index into [`ClassDecl::static_fields`].
+        field_idx: u32,
+    },
+    /// Value-returning class method call (supports `virtual` dispatch, `this`, `super`, `static`).
+    MethodCall {
+        /// Receiver object handle (`None` for `static` class methods).
+        obj: Option<Box<SimExpr>>,
+        /// Static receiver class ID.
+        static_class: ClassId,
+        /// Method name.
+        method: String,
+        /// `true` for `super.method(...)` static base dispatch.
+        is_super: bool,
+        /// Ordered actual arguments.
+        args: Vec<CallArg>,
+    },
+    /// Value-returning interface function call via `virtual interface` (`vif.fn(args)`).
+    VifMethodCall {
+        /// Virtual interface expression.
+        vif: Box<SimExpr>,
+        /// Function name inside the interface.
+        method: String,
+        /// Ordered actual arguments.
+        args: Vec<CallArg>,
+    },
+    /// Heap allocation and constructor invocation `new(...)` for a class.
+    NewObject {
+        /// Concrete class to instantiate.
+        class_id: ClassId,
+        /// Constructor arguments.
+        args: Vec<CallArg>,
+    },
+    /// Shallow object copy `new src` (IEEE 1800-2023 §8.12).
+    ShallowCopy(Box<SimExpr>),
+    /// Dynamic array allocation `new[size]` or `new[size](init_from)` (IEEE 1800-2023 §7.5.1).
+    NewDynArray {
+        /// Requested element count expression.
+        size: Box<SimExpr>,
+        /// Optional source array to copy existing elements from.
+        init_from: Option<Box<SimExpr>>,
+        /// Element type for default-filling newly grown slots.
+        elem_ty: HvlType,
+    },
+    /// Semaphore constructor `new([keyCount])` (IEEE 1800-2023 §15.3.1).
+    NewSemaphore(Option<Box<SimExpr>>),
+    /// Mailbox constructor `new([bound])` (IEEE 1800-2023 §15.4.1).
+    NewMailbox(Option<Box<SimExpr>>),
+    /// Queue or dynamic array assignment-pattern literal `'{e0, e1, ...}`.
+    SeqLit {
+        /// Element expressions in order.
+        elems: Vec<SimExpr>,
+        /// Element type for coercion.
+        elem_ty: HvlType,
+    },
+    /// Queue concatenation `{q, elem}` / `{elem, q}` / `{q1, q2}`.
+    QueueConcat {
+        /// Concatenated parts (each either a queue or a single element).
+        parts: Vec<SimExpr>,
+        /// Queue element type.
+        elem_ty: HvlType,
+    },
+    /// Dynamic container or string element read `q[i]`, `arr[i]`, `aa[k]`, `s[i]`.
+    IndexRead {
+        /// Container or string expression.
+        target: Box<SimExpr>,
+        /// Index or key expression.
+        index: Box<SimExpr>,
+        /// Element type (determines OOB / missing-key default value).
+        elem_ty: HvlType,
+        /// `true` when indexing a `string`-keyed associative array.
+        key_is_string: bool,
+    },
+    /// Queue slice `q[lo:hi]` returning a sub-queue (IEEE 1800-2023 §7.10.1).
+    SliceRead {
+        /// Queue expression.
+        target: Box<SimExpr>,
+        /// Inclusive lower bound expression (may contain [`SimExpr::QueueEnd`]).
+        lo: Box<SimExpr>,
+        /// Inclusive upper bound expression (may contain [`SimExpr::QueueEnd`]).
+        hi: Box<SimExpr>,
+    },
+    /// `$` last-element index inside a queue index or slice expression.
+    QueueEnd,
+    /// `e.triggered` level-sensitive event query (IEEE 1800-2023 §15.5.3).
+    EventTriggered(Box<SimExpr>),
+    /// Value-returning built-in HVL method (`s.len()`, `q.pop_front()`, `aa.first(k)`, `sem.try_get()`, ...).
+    BuiltinCall {
+        /// Receiver value expression.
+        receiver: Box<SimExpr>,
+        /// Optional mutable receiver target (for mutating methods like `pop_front`/`pop_back`).
+        receiver_lhs: Option<Box<LhsTarget>>,
+        /// Built-in method operation.
+        op: BuiltinMethodOp,
+        /// Ordered actual arguments.
+        args: Vec<CallArg>,
+    },
+    /// `$sformatf(fmt, args...)` returning a dynamic `string`.
+    Sformatf(Vec<FormatArg>),
+    /// Function form of `$cast(dest, src)` returning `1` on success, `0` on failure (IEEE 1800-2023 §6.24.2).
+    Cast {
+        /// Destination LHS updated on successful cast.
+        dest: Box<LhsTarget>,
+        /// Static destination type.
+        dest_ty: HvlType,
+        /// Source expression.
+        src: Box<SimExpr>,
+    },
+    /// String concatenation `{s1, s2, ...}` (IEEE 1800-2023 §6.16).
+    StringConcat(Vec<SimExpr>),
+    /// String replication `{count{expr}}` (IEEE 1800-2023 §6.16).
+    StringReplicate {
+        /// Repetition count expression.
+        count: Box<SimExpr>,
+        /// Repeated string expression.
+        expr: Box<SimExpr>,
+    },
+    /// Dynamic HVL comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) on strings, handles, vifs, or events.
+    HvlCmp {
+        /// Comparison operator.
+        op: SimBinaryOp,
+        /// Left operand.
+        lhs: Box<SimExpr>,
+        /// Right operand.
+        rhs: Box<SimExpr>,
+    },
 }
 
 impl SimExpr {
     /// Appends every [`SignalId`] read by `self` into `out`.
+    #[allow(clippy::match_same_arms)]
     pub fn collect_reads(&self, out: &mut Vec<SignalId>) {
         match self {
             Self::Const(_) | Self::Local(_) | Self::SysTime => {}
@@ -539,7 +1073,16 @@ impl SimExpr {
                     p.collect_reads(out);
                 }
             }
-            Self::Call { args, .. } => {
+            Self::Call { args, .. }
+            | Self::MethodCall { args, .. }
+            | Self::VifMethodCall { args, .. }
+            | Self::NewObject { args, .. } => {
+                if let Self::MethodCall { obj: Some(o), .. } = self {
+                    o.collect_reads(out);
+                }
+                if let Self::VifMethodCall { vif, .. } = self {
+                    vif.collect_reads(out);
+                }
                 for arg in args {
                     if let Some(e) = &arg.expr {
                         e.collect_reads(out);
@@ -549,10 +1092,159 @@ impl SimExpr {
                     }
                 }
             }
+            Self::StrLit(_)
+            | Self::Null
+            | Self::This
+            | Self::VifConst(_)
+            | Self::HvlVar(_)
+            | Self::ClockingRead { .. }
+            | Self::StaticFieldRead { .. }
+            | Self::QueueEnd => {}
+            Self::VifMemberRead { vif: e, .. }
+            | Self::VifClockingRead { vif: e, .. }
+            | Self::FieldRead { obj: e, .. }
+            | Self::ShallowCopy(e)
+            | Self::EventTriggered(e) => e.collect_reads(out),
+            Self::NewSemaphore(opt) | Self::NewMailbox(opt) => {
+                if let Some(e) = opt {
+                    e.collect_reads(out);
+                }
+            }
+            Self::NewDynArray {
+                size, init_from, ..
+            } => {
+                size.collect_reads(out);
+                if let Some(f) = init_from {
+                    f.collect_reads(out);
+                }
+            }
+            Self::SeqLit { elems: parts, .. }
+            | Self::QueueConcat { parts, .. }
+            | Self::StringConcat(parts) => {
+                for p in parts {
+                    p.collect_reads(out);
+                }
+            }
+            Self::IndexRead { target, index, .. }
+            | Self::StringReplicate {
+                count: target,
+                expr: index,
+            }
+            | Self::HvlCmp {
+                lhs: target,
+                rhs: index,
+                ..
+            } => {
+                target.collect_reads(out);
+                index.collect_reads(out);
+            }
+            Self::SliceRead { target, lo, hi } => {
+                target.collect_reads(out);
+                lo.collect_reads(out);
+                hi.collect_reads(out);
+            }
+            Self::BuiltinCall {
+                receiver,
+                receiver_lhs,
+                args,
+                ..
+            } => {
+                receiver.collect_reads(out);
+                if let Some(lhs) = receiver_lhs {
+                    lhs.collect_reads(out);
+                }
+                for arg in args {
+                    if let Some(e) = &arg.expr {
+                        e.collect_reads(out);
+                    }
+                    if let Some(t) = &arg.target {
+                        t.collect_reads(out);
+                    }
+                }
+            }
+            Self::Sformatf(args) => {
+                for a in args {
+                    if let FormatArg::Expr(e) = a {
+                        e.collect_reads(out);
+                    }
+                }
+            }
+            Self::Cast { dest, src, .. } => {
+                dest.collect_reads(out);
+                src.collect_reads(out);
+            }
+        }
+    }
+
+    /// Returns `true` if `self` contains any dynamic HVL expression node.
+    #[must_use]
+    pub fn has_hvl(&self) -> bool {
+        match self {
+            Self::Const(_) | Self::Signal(_) | Self::Local(_) | Self::SysTime => false,
+            Self::Unary { arg, .. }
+            | Self::Replicate { expr: arg, .. }
+            | Self::Slice { base: arg, .. }
+            | Self::Resize { arg, .. }
+            | Self::CastSign { arg, .. }
+            | Self::CastFourState { arg, .. } => arg.has_hvl(),
+            Self::Binary { lhs, rhs, .. }
+            | Self::DynSelect {
+                base: lhs,
+                index: rhs,
+                ..
+            }
+            | Self::TriBuf {
+                data: lhs,
+                enable: rhs,
+                ..
+            } => lhs.has_hvl() || rhs.has_hvl(),
+            Self::Cond {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => cond.has_hvl() || then_val.has_hvl() || else_val.has_hvl(),
+            Self::Concat(parts) | Self::ArrayRead { indices: parts, .. } => {
+                parts.iter().any(Self::has_hvl)
+            }
+            Self::Call { args, .. } => args.iter().any(|a| {
+                a.expr.as_ref().is_some_and(Self::has_hvl)
+                    || a.target.as_ref().is_some_and(LhsTarget::has_hvl)
+            }),
+            Self::StrLit(_)
+            | Self::Null
+            | Self::This
+            | Self::VifConst(_)
+            | Self::HvlVar(_)
+            | Self::ClockingRead { .. }
+            | Self::VifMemberRead { .. }
+            | Self::VifClockingRead { .. }
+            | Self::FieldRead { .. }
+            | Self::StaticFieldRead { .. }
+            | Self::MethodCall { .. }
+            | Self::VifMethodCall { .. }
+            | Self::NewObject { .. }
+            | Self::ShallowCopy(_)
+            | Self::NewDynArray { .. }
+            | Self::NewSemaphore(_)
+            | Self::NewMailbox(_)
+            | Self::SeqLit { .. }
+            | Self::QueueConcat { .. }
+            | Self::IndexRead { .. }
+            | Self::SliceRead { .. }
+            | Self::QueueEnd
+            | Self::EventTriggered(_)
+            | Self::BuiltinCall { .. }
+            | Self::Sformatf(_)
+            | Self::Cast { .. }
+            | Self::StringConcat(_)
+            | Self::StringReplicate { .. }
+            | Self::HvlCmp { .. } => true,
         }
     }
 
     /// Appends every [`ArrayId`] read by `self` into `out`.
+    #[allow(clippy::match_same_arms)]
     pub fn collect_array_reads(&self, out: &mut Vec<ArrayId>) {
         match self {
             Self::Const(_) | Self::Signal(_) | Self::Local(_) | Self::SysTime => {}
@@ -597,7 +1289,16 @@ impl SimExpr {
                     idx.collect_array_reads(out);
                 }
             }
-            Self::Call { args, .. } => {
+            Self::Call { args, .. }
+            | Self::MethodCall { args, .. }
+            | Self::VifMethodCall { args, .. }
+            | Self::NewObject { args, .. } => {
+                if let Self::MethodCall { obj: Some(o), .. } = self {
+                    o.collect_array_reads(out);
+                }
+                if let Self::VifMethodCall { vif, .. } = self {
+                    vif.collect_array_reads(out);
+                }
                 for arg in args {
                     if let Some(e) = &arg.expr {
                         e.collect_array_reads(out);
@@ -606,6 +1307,87 @@ impl SimExpr {
                         t.collect_array_reads(out);
                     }
                 }
+            }
+            Self::StrLit(_)
+            | Self::Null
+            | Self::This
+            | Self::VifConst(_)
+            | Self::HvlVar(_)
+            | Self::ClockingRead { .. }
+            | Self::StaticFieldRead { .. }
+            | Self::QueueEnd => {}
+            Self::VifMemberRead { vif: e, .. }
+            | Self::VifClockingRead { vif: e, .. }
+            | Self::FieldRead { obj: e, .. }
+            | Self::ShallowCopy(e)
+            | Self::EventTriggered(e) => e.collect_array_reads(out),
+            Self::NewSemaphore(opt) | Self::NewMailbox(opt) => {
+                if let Some(e) = opt {
+                    e.collect_array_reads(out);
+                }
+            }
+            Self::NewDynArray {
+                size, init_from, ..
+            } => {
+                size.collect_array_reads(out);
+                if let Some(f) = init_from {
+                    f.collect_array_reads(out);
+                }
+            }
+            Self::SeqLit { elems: parts, .. }
+            | Self::QueueConcat { parts, .. }
+            | Self::StringConcat(parts) => {
+                for p in parts {
+                    p.collect_array_reads(out);
+                }
+            }
+            Self::IndexRead { target, index, .. }
+            | Self::StringReplicate {
+                count: target,
+                expr: index,
+            }
+            | Self::HvlCmp {
+                lhs: target,
+                rhs: index,
+                ..
+            } => {
+                target.collect_array_reads(out);
+                index.collect_array_reads(out);
+            }
+            Self::SliceRead { target, lo, hi } => {
+                target.collect_array_reads(out);
+                lo.collect_array_reads(out);
+                hi.collect_array_reads(out);
+            }
+            Self::BuiltinCall {
+                receiver,
+                receiver_lhs,
+                args,
+                ..
+            } => {
+                receiver.collect_array_reads(out);
+                if let Some(lhs) = receiver_lhs {
+                    lhs.collect_array_reads(out);
+                }
+                for arg in args {
+                    if let Some(e) = &arg.expr {
+                        e.collect_array_reads(out);
+                    }
+                    if let Some(t) = &arg.target {
+                        t.collect_array_reads(out);
+                    }
+                }
+            }
+            Self::Sformatf(args) => {
+                for a in args {
+                    if let FormatArg::Expr(e) = a {
+                        e.collect_array_reads(out);
+                    }
+                }
+            }
+            Self::Cast { dest, src, .. } => {
+                dest.collect_array_reads(out);
+                src.collect_array_reads(out);
             }
         }
     }
@@ -758,6 +1540,86 @@ impl SimExpr {
                     .collect();
                 format!("{name}{}", idx_strs.join(""))
             }
+            Self::StrLit(s) => format!("\"{s}\""),
+            Self::Null => "null".to_string(),
+            Self::This => "this".to_string(),
+            Self::VifConst(sc) => design
+                .and_then(|d| d.scope(*sc))
+                .map_or_else(|| format!("vif#{}", sc.0), |s| s.name.clone()),
+            Self::HvlVar(id) => design
+                .and_then(|d| d.hvl_var(*id))
+                .map_or_else(|| format!("hvl#{}", id.0), |v| v.name.clone()),
+            Self::ClockingRead { clocking, signal } => {
+                design.and_then(|d| d.clocking(*clocking)).map_or_else(
+                    || format!("cb#{}.{signal}", clocking.0),
+                    |c| format!("{}.{signal}", c.name),
+                )
+            }
+            Self::VifMemberRead { vif, member } => {
+                format!("{}.{member}", vif.format_compact_inner(design))
+            }
+            Self::VifClockingRead {
+                vif,
+                clocking,
+                signal,
+            } => format!("{}.{clocking}.{signal}", vif.format_compact_inner(design)),
+            Self::FieldRead { obj, field_idx, .. } => {
+                format!("{}.field#{field_idx}", obj.format_compact_inner(design))
+            }
+            Self::StaticFieldRead {
+                class_id,
+                field_idx,
+            } => format!("class#{}::static#{field_idx}", class_id.0),
+            Self::MethodCall { obj, method, .. } => match obj {
+                Some(o) => format!("{}.{method}(...)", o.format_compact_inner(design)),
+                None => format!("{method}(...)"),
+            },
+            Self::VifMethodCall { vif, method, .. } => {
+                format!("{}.{method}(...)", vif.format_compact_inner(design))
+            }
+            Self::NewObject { class_id, .. } => {
+                design.and_then(|d| d.class(*class_id)).map_or_else(
+                    || format!("new class#{}", class_id.0),
+                    |c| format!("new {}", c.name),
+                )
+            }
+            Self::ShallowCopy(src) => format!("new {}", src.format_compact_inner(design)),
+            Self::NewDynArray { size, .. } => {
+                format!("new[{}]", size.format_compact_inner(design))
+            }
+            Self::NewSemaphore(_) => "new semaphore".to_string(),
+            Self::NewMailbox(_) => "new mailbox".to_string(),
+            Self::SeqLit { elems, .. } => format!("'{{{} items}}", elems.len()),
+            Self::QueueConcat { parts, .. } => format!("{{{} queue parts}}", parts.len()),
+            Self::IndexRead { target, index, .. } => format!(
+                "{}[{}]",
+                target.format_compact_inner(design),
+                index.format_compact_inner(design)
+            ),
+            Self::SliceRead { target, lo, hi } => format!(
+                "{}[{}:{}]",
+                target.format_compact_inner(design),
+                lo.format_compact_inner(design),
+                hi.format_compact_inner(design)
+            ),
+            Self::QueueEnd => "$".to_string(),
+            Self::EventTriggered(e) => format!("{}.triggered", e.format_compact_inner(design)),
+            Self::BuiltinCall { receiver, op, .. } => {
+                format!("{}.{op:?}(...)", receiver.format_compact_inner(design))
+            }
+            Self::Sformatf(_) => "$sformatf(...)".to_string(),
+            Self::Cast { .. } => "$cast(...)".to_string(),
+            Self::StringConcat(parts) => format!("{{{} str parts}}", parts.len()),
+            Self::StringReplicate { count, expr } => format!(
+                "{{{}{{{}}}}}",
+                count.format_compact_inner(design),
+                expr.format_compact_inner(design)
+            ),
+            Self::HvlCmp { lhs, rhs, .. } => format!(
+                "{} cmp {}",
+                lhs.format_compact_inner(design),
+                rhs.format_compact_inner(design)
+            ),
         }
     }
 }
@@ -800,16 +1662,101 @@ pub enum LhsTarget {
     },
     /// Concatenation LHS `{msb, ..., lsb}` (MSB first).
     Concat(Vec<LhsTarget>),
+    /// Whole module/interface/package-level HVL variable.
+    HvlVar(HvlVarId),
+    /// Whole HVL local variable (or fork-captured shared cell local).
+    HvlLocal(LocalSlot),
+    /// Clocking block output drive (`cb.sig <= expr`).
+    ClockingDrive {
+        /// Target clocking block.
+        clocking: ClockingId,
+        /// Clocking output signal name.
+        signal: String,
+    },
+    /// Virtual interface member target (`vif.sig`, `vif.sig[lo+:w]`, or `vif.hvl_var`).
+    VifMember {
+        /// Virtual interface expression.
+        vif: Box<SimExpr>,
+        /// Member name inside the interface.
+        member: String,
+        /// Optional packed bit-slice `(lo, width)`.
+        slice: Option<(u32, u32)>,
+    },
+    /// Virtual interface clocking drive (`vif.cb.sig <= expr`).
+    VifClockingDrive {
+        /// Virtual interface expression.
+        vif: Box<SimExpr>,
+        /// Clocking block name inside the interface.
+        clocking: String,
+        /// Clocking output signal name.
+        signal: String,
+    },
+    /// Class instance property target (`obj.field`, `this.field`, `super.field`).
+    Field {
+        /// Object handle expression.
+        obj: Box<SimExpr>,
+        /// Static class containing the field.
+        class_id: ClassId,
+        /// Flattened field index in [`ClassDecl::fields`].
+        field_idx: u32,
+        /// Optional packed bit-slice `(lo, width)`.
+        slice: Option<(u32, u32)>,
+    },
+    /// Static class property target (`C::prop` or `obj.static_prop`).
+    StaticField {
+        /// Declaring class ID.
+        class_id: ClassId,
+        /// Index into [`ClassDecl::static_fields`].
+        field_idx: u32,
+        /// Optional packed bit-slice `(lo, width)`.
+        slice: Option<(u32, u32)>,
+    },
+    /// Dynamic container element target (`q[i]`, `arr[i]`, `aa[k]`).
+    ContainerElem {
+        /// Enclosing container LHS.
+        container: Box<LhsTarget>,
+        /// Index or key expression.
+        index: Box<SimExpr>,
+        /// Element type for coercion.
+        elem_ty: HvlType,
+        /// `true` when indexing a `string`-keyed associative array.
+        key_is_string: bool,
+    },
 }
 
 impl LhsTarget {
+    /// Returns `true` if `self` references any dynamic HVL target or expression.
+    #[must_use]
+    pub fn has_hvl(&self) -> bool {
+        match self {
+            Self::Signal(_)
+            | Self::SignalSlice { .. }
+            | Self::Local(_)
+            | Self::LocalSlice { .. } => false,
+            Self::ArrayElem { indices, .. } => indices.iter().any(SimExpr::has_hvl),
+            Self::Concat(parts) => parts.iter().any(Self::has_hvl),
+            Self::HvlVar(_)
+            | Self::HvlLocal(_)
+            | Self::ClockingDrive { .. }
+            | Self::VifMember { .. }
+            | Self::VifClockingDrive { .. }
+            | Self::Field { .. }
+            | Self::StaticField { .. }
+            | Self::ContainerElem { .. } => true,
+        }
+    }
+
     /// Appends every [`SignalId`] read by index subexpressions inside `self` into `out`.
     pub fn collect_reads(&self, out: &mut Vec<SignalId>) {
         match self {
             Self::Signal(_)
             | Self::SignalSlice { .. }
             | Self::Local(_)
-            | Self::LocalSlice { .. } => {}
+            | Self::LocalSlice { .. }
+            | Self::HvlVar(_)
+            | Self::HvlLocal(_)
+            | Self::ClockingDrive { .. }
+            | Self::StaticField { .. } => {}
             Self::ArrayElem { indices, .. } => {
                 for idx in indices {
                     idx.collect_reads(out);
@@ -820,6 +1767,15 @@ impl LhsTarget {
                     p.collect_reads(out);
                 }
             }
+            Self::VifMember { vif: e, .. }
+            | Self::VifClockingDrive { vif: e, .. }
+            | Self::Field { obj: e, .. } => e.collect_reads(out),
+            Self::ContainerElem {
+                container, index, ..
+            } => {
+                container.collect_reads(out);
+                index.collect_reads(out);
+            }
         }
     }
 
@@ -827,7 +1783,17 @@ impl LhsTarget {
     pub fn collect_writes(&self, out: &mut Vec<SignalId>) {
         match self {
             Self::Signal(id) | Self::SignalSlice { sig: id, .. } => out.push(*id),
-            Self::Local(_) | Self::LocalSlice { .. } | Self::ArrayElem { .. } => {}
+            Self::Local(_)
+            | Self::LocalSlice { .. }
+            | Self::ArrayElem { .. }
+            | Self::HvlVar(_)
+            | Self::HvlLocal(_)
+            | Self::ClockingDrive { .. }
+            | Self::VifMember { .. }
+            | Self::VifClockingDrive { .. }
+            | Self::Field { .. }
+            | Self::StaticField { .. }
+            | Self::ContainerElem { .. } => {}
             Self::Concat(parts) => {
                 for p in parts {
                     p.collect_writes(out);
@@ -842,7 +1808,11 @@ impl LhsTarget {
             Self::Signal(_)
             | Self::SignalSlice { .. }
             | Self::Local(_)
-            | Self::LocalSlice { .. } => {}
+            | Self::LocalSlice { .. }
+            | Self::HvlVar(_)
+            | Self::HvlLocal(_)
+            | Self::ClockingDrive { .. }
+            | Self::StaticField { .. } => {}
             Self::ArrayElem { indices, .. } => {
                 for idx in indices {
                     idx.collect_array_reads(out);
@@ -853,6 +1823,15 @@ impl LhsTarget {
                     p.collect_array_reads(out);
                 }
             }
+            Self::VifMember { vif: e, .. }
+            | Self::VifClockingDrive { vif: e, .. }
+            | Self::Field { obj: e, .. } => e.collect_array_reads(out),
+            Self::ContainerElem {
+                container, index, ..
+            } => {
+                container.collect_array_reads(out);
+                index.collect_array_reads(out);
+            }
         }
     }
 
@@ -862,7 +1841,15 @@ impl LhsTarget {
             Self::Signal(_)
             | Self::SignalSlice { .. }
             | Self::Local(_)
-            | Self::LocalSlice { .. } => {}
+            | Self::LocalSlice { .. }
+            | Self::HvlVar(_)
+            | Self::HvlLocal(_)
+            | Self::ClockingDrive { .. }
+            | Self::VifMember { .. }
+            | Self::VifClockingDrive { .. }
+            | Self::Field { .. }
+            | Self::StaticField { .. }
+            | Self::ContainerElem { .. } => {}
             Self::ArrayElem { array, .. } => out.push(*array),
             Self::Concat(parts) => {
                 for p in parts {
@@ -1058,6 +2045,137 @@ pub enum Stmt {
         /// Wrapped statement.
         inner: Box<Stmt>,
     },
+    /// Procedural HVL or fork-captured local variable declaration.
+    HvlLocalDecl {
+        /// Local variable slot.
+        slot: LocalSlot,
+        /// Declared HVL/packed type.
+        ty: HvlType,
+        /// Optional initializer expression.
+        init: Option<SimExpr>,
+        /// `true` to allocate a fresh heap cell on each declaration (for `fork` lexical capture).
+        shared_cell: bool,
+    },
+    /// Parallel `fork ... join` / `join_any` / `join_none` block (IEEE 1800-2023 §9.3.2).
+    Fork {
+        /// Join synchronization policy.
+        kind: ForkKind,
+        /// Child branch statements spawned concurrently.
+        branches: Vec<Stmt>,
+    },
+    /// `wait fork;` — suspend until all active child processes complete (IEEE 1800-2023 §9.6.1).
+    WaitFork,
+    /// `disable fork;` — terminate all active child and descendant processes (IEEE 1800-2023 §9.6.3).
+    DisableFork,
+    /// Level-sensitive `wait (cond) body` (IEEE 1800-2023 §9.4.3 / §15.5.3 `wait(e.triggered)`).
+    WaitCond {
+        /// Condition expression polled until truthy.
+        cond: SimExpr,
+        /// Guarded statement executed once `cond` is truthy.
+        body: Box<Stmt>,
+    },
+    /// Event trigger `-> e;` (blocking) or `->> [#delay] e;` (non-blocking, IEEE 1800-2023 §15.5.1).
+    EventTrigger {
+        /// Named `event` expression.
+        target: SimExpr,
+        /// `true` for `->>` (NBA region), `false` for `->` (Active region).
+        nonblocking: bool,
+        /// Optional intra-trigger delay expression (`->> #d e;`).
+        delay: Option<SimExpr>,
+    },
+    /// Dynamic event wait (`@(e)`, `@(cb)`, `@(vif.cb)`, `@(posedge vif.clk)`).
+    DynamicEventWait {
+        /// Ordered wait items (wakes when any item triggers).
+        items: Vec<DynWaitItem>,
+        /// Statement executed after waking.
+        body: Box<Stmt>,
+    },
+    /// Procedural class `task` or `void function` call (supports `virtual`, `this`, `super`, `static`).
+    MethodCall {
+        /// Receiver object handle (`None` for `static` class methods).
+        obj: Option<Box<SimExpr>>,
+        /// Static receiver class ID.
+        static_class: ClassId,
+        /// Method name.
+        method: String,
+        /// `true` for `super.method(...)`.
+        is_super: bool,
+        /// Ordered actual arguments.
+        args: Vec<CallArg>,
+    },
+    /// Procedural interface `task` or `void function` call via `virtual interface` (`vif.task(args)`).
+    VifMethodCall {
+        /// Virtual interface expression.
+        vif: Box<SimExpr>,
+        /// Subroutine name inside the interface.
+        method: String,
+        /// Ordered actual arguments.
+        args: Vec<CallArg>,
+    },
+    /// Procedural built-in HVL method (`q.push_back`, `sem.get`, `mbx.put`, `mbx.get`, `s.itoa`, ...).
+    BuiltinStmt {
+        /// Receiver value expression.
+        receiver: SimExpr,
+        /// Optional mutable receiver LHS (for `q.push_back`, `q.delete`, `aa.delete`, `s.itoa`, ...).
+        receiver_lhs: Option<LhsTarget>,
+        /// Built-in operation.
+        op: BuiltinMethodOp,
+        /// Ordered actual arguments.
+        args: Vec<CallArg>,
+    },
+    /// Task form of `$cast(dest, src);` (raises runtime error on failure, IEEE 1800-2023 §6.24.2).
+    CastStmt {
+        /// Destination LHS.
+        dest: LhsTarget,
+        /// Static destination type.
+        dest_ty: HvlType,
+        /// Source expression.
+        src: SimExpr,
+    },
+    /// `$sformat(dest, fmt, args...)` writing a formatted `string` into `dest`.
+    Sformat {
+        /// Target string LHS.
+        dest: LhsTarget,
+        /// Ordered format and value arguments.
+        args: Vec<FormatArg>,
+    },
+    /// `foreach (container[iter]) body` over queues, dynamic arrays, or associative arrays.
+    Foreach {
+        /// Container expression evaluated once on entry.
+        container: SimExpr,
+        /// `true` for associative arrays (yields sorted keys), `false` for 0..len integer indices.
+        is_assoc: bool,
+        /// Key bit width when `is_assoc` with integral keys.
+        key_width: u32,
+        /// Key signedness when `is_assoc` with integral keys.
+        key_signed: bool,
+        /// Loop index/key local variable slot.
+        iter_slot: LocalSlot,
+        /// `true` to allocate a fresh cell per iteration when the loop contains `fork`.
+        shared_cell: bool,
+        /// Loop body statement.
+        body: Box<Stmt>,
+    },
+    /// `do body while (cond);` loop (IEEE 1800-2023 §12.7.5).
+    DoWhile {
+        /// Loop body executed at least once.
+        body: Box<Stmt>,
+        /// Continuation condition tested after each iteration.
+        cond: SimExpr,
+    },
+    /// Loop `break;` (IEEE 1800-2023 §12.8).
+    Break,
+    /// Loop `continue;` (IEEE 1800-2023 §12.8).
+    Continue,
+    /// Clocking cycle delay `##cycles body` against a clocking block (IEEE 1800-2023 §14.11).
+    CycleDelay {
+        /// Target clocking block.
+        clocking: ClockingId,
+        /// Cycle count expression.
+        cycles: SimExpr,
+        /// Guarded statement executed after `cycles` clocking events.
+        body: Box<Stmt>,
+    },
 }
 
 impl Stmt {
@@ -1072,6 +2190,7 @@ impl Stmt {
     }
 
     /// Collects all statically referenced read and write [`SignalId`]s inside `self`.
+    #[allow(clippy::match_same_arms)]
     pub fn collect_io(&self, reads: &mut Vec<SignalId>, writes: &mut Vec<SignalId>) {
         match self {
             Self::Noop | Self::Finish | Self::Stop | Self::DumpFile(_) | Self::DumpVars => {}
@@ -1185,10 +2304,119 @@ impl Stmt {
                 }
             }
             Self::Meta { inner, .. } => inner.collect_io(reads, writes),
+            Self::WaitFork | Self::DisableFork | Self::Break | Self::Continue => {}
+            Self::HvlLocalDecl { init, .. } => {
+                if let Some(e) = init {
+                    e.collect_reads(reads);
+                }
+            }
+            Self::Fork { branches, .. } => {
+                for b in branches {
+                    b.collect_io(reads, writes);
+                }
+            }
+            Self::WaitCond { cond, body } => {
+                cond.collect_reads(reads);
+                body.collect_io(reads, writes);
+            }
+            Self::EventTrigger { target, delay, .. } => {
+                target.collect_reads(reads);
+                if let Some(d) = delay {
+                    d.collect_reads(reads);
+                }
+            }
+            Self::DynamicEventWait { items, body } => {
+                for it in items {
+                    match it {
+                        DynWaitItem::Signal(s) => reads.push(s.signal),
+                        DynWaitItem::NamedEvent(e)
+                        | DynWaitItem::VifClocking { vif: e, .. }
+                        | DynWaitItem::VifSignal { vif: e, .. } => e.collect_reads(reads),
+                        DynWaitItem::Clocking(_) => {}
+                    }
+                }
+                body.collect_io(reads, writes);
+            }
+            Self::MethodCall { obj, args, .. } => {
+                if let Some(o) = obj {
+                    o.collect_reads(reads);
+                }
+                for arg in args {
+                    if let Some(e) = &arg.expr {
+                        e.collect_reads(reads);
+                    }
+                    if let Some(t) = &arg.target {
+                        t.collect_writes(writes);
+                        t.collect_reads(reads);
+                    }
+                }
+            }
+            Self::VifMethodCall { vif, args, .. } => {
+                vif.collect_reads(reads);
+                for arg in args {
+                    if let Some(e) = &arg.expr {
+                        e.collect_reads(reads);
+                    }
+                    if let Some(t) = &arg.target {
+                        t.collect_writes(writes);
+                        t.collect_reads(reads);
+                    }
+                }
+            }
+            Self::BuiltinStmt {
+                receiver,
+                receiver_lhs,
+                args,
+                ..
+            } => {
+                receiver.collect_reads(reads);
+                if let Some(lhs) = receiver_lhs {
+                    lhs.collect_writes(writes);
+                    lhs.collect_reads(reads);
+                }
+                for arg in args {
+                    if let Some(e) = &arg.expr {
+                        e.collect_reads(reads);
+                    }
+                    if let Some(t) = &arg.target {
+                        t.collect_writes(writes);
+                        t.collect_reads(reads);
+                    }
+                }
+            }
+            Self::CastStmt { dest, src, .. } => {
+                dest.collect_writes(writes);
+                dest.collect_reads(reads);
+                src.collect_reads(reads);
+            }
+            Self::Sformat { dest, args } => {
+                dest.collect_writes(writes);
+                dest.collect_reads(reads);
+                for a in args {
+                    if let FormatArg::Expr(e) = a {
+                        e.collect_reads(reads);
+                    }
+                }
+            }
+            Self::Foreach {
+                container, body, ..
+            } => {
+                container.collect_reads(reads);
+                body.collect_io(reads, writes);
+            }
+            Self::DoWhile { body, cond } => {
+                body.collect_io(reads, writes);
+                cond.collect_reads(reads);
+            }
+            Self::CycleDelay { cycles, body, .. } => {
+                cycles.collect_reads(reads);
+                body.collect_io(reads, writes);
+            }
         }
     }
 
     /// Collects all statically referenced read and write [`ArrayId`]s inside `self`.
+    #[allow(clippy::match_same_arms)]
     pub fn collect_array_io(
         &self,
         array_reads: &mut Vec<ArrayId>,
@@ -1309,6 +2537,115 @@ impl Stmt {
                 }
             }
             Self::Meta { inner, .. } => inner.collect_array_io(array_reads, array_writes),
+            Self::WaitFork | Self::DisableFork | Self::Break | Self::Continue => {}
+            Self::HvlLocalDecl { init, .. } => {
+                if let Some(e) = init {
+                    e.collect_array_reads(array_reads);
+                }
+            }
+            Self::Fork { branches, .. } => {
+                for b in branches {
+                    b.collect_array_io(array_reads, array_writes);
+                }
+            }
+            Self::WaitCond { cond, body } => {
+                cond.collect_array_reads(array_reads);
+                body.collect_array_io(array_reads, array_writes);
+            }
+            Self::EventTrigger { target, delay, .. } => {
+                target.collect_array_reads(array_reads);
+                if let Some(d) = delay {
+                    d.collect_array_reads(array_reads);
+                }
+            }
+            Self::DynamicEventWait { items, body } => {
+                for it in items {
+                    match it {
+                        DynWaitItem::NamedEvent(e)
+                        | DynWaitItem::VifClocking { vif: e, .. }
+                        | DynWaitItem::VifSignal { vif: e, .. } => {
+                            e.collect_array_reads(array_reads);
+                        }
+                        DynWaitItem::Signal(_) | DynWaitItem::Clocking(_) => {}
+                    }
+                }
+                body.collect_array_io(array_reads, array_writes);
+            }
+            Self::MethodCall { obj, args, .. } => {
+                if let Some(o) = obj {
+                    o.collect_array_reads(array_reads);
+                }
+                for arg in args {
+                    if let Some(e) = &arg.expr {
+                        e.collect_array_reads(array_reads);
+                    }
+                    if let Some(t) = &arg.target {
+                        t.collect_array_writes(array_writes);
+                        t.collect_array_reads(array_reads);
+                    }
+                }
+            }
+            Self::VifMethodCall { vif, args, .. } => {
+                vif.collect_array_reads(array_reads);
+                for arg in args {
+                    if let Some(e) = &arg.expr {
+                        e.collect_array_reads(array_reads);
+                    }
+                    if let Some(t) = &arg.target {
+                        t.collect_array_writes(array_writes);
+                        t.collect_array_reads(array_reads);
+                    }
+                }
+            }
+            Self::BuiltinStmt {
+                receiver,
+                receiver_lhs,
+                args,
+                ..
+            } => {
+                receiver.collect_array_reads(array_reads);
+                if let Some(lhs) = receiver_lhs {
+                    lhs.collect_array_writes(array_writes);
+                    lhs.collect_array_reads(array_reads);
+                }
+                for arg in args {
+                    if let Some(e) = &arg.expr {
+                        e.collect_array_reads(array_reads);
+                    }
+                    if let Some(t) = &arg.target {
+                        t.collect_array_writes(array_writes);
+                        t.collect_array_reads(array_reads);
+                    }
+                }
+            }
+            Self::CastStmt { dest, src, .. } => {
+                dest.collect_array_writes(array_writes);
+                dest.collect_array_reads(array_reads);
+                src.collect_array_reads(array_reads);
+            }
+            Self::Sformat { dest, args } => {
+                dest.collect_array_writes(array_writes);
+                dest.collect_array_reads(array_reads);
+                for a in args {
+                    if let FormatArg::Expr(e) = a {
+                        e.collect_array_reads(array_reads);
+                    }
+                }
+            }
+            Self::Foreach {
+                container, body, ..
+            } => {
+                container.collect_array_reads(array_reads);
+                body.collect_array_io(array_reads, array_writes);
+            }
+            Self::DoWhile { body, cond } => {
+                body.collect_array_io(array_reads, array_writes);
+                cond.collect_array_reads(array_reads);
+            }
+            Self::CycleDelay { cycles, body, .. } => {
+                cycles.collect_array_reads(array_reads);
+                body.collect_array_io(array_reads, array_writes);
+            }
         }
     }
 
@@ -1327,7 +2664,24 @@ impl Stmt {
             | Self::DumpFile(_)
             | Self::DumpVars
             | Self::Call { .. }
-            | Self::ReadMem { .. } => true,
+            | Self::ReadMem { .. }
+            | Self::HvlLocalDecl { .. }
+            | Self::Fork { .. }
+            | Self::WaitFork
+            | Self::DisableFork
+            | Self::WaitCond { .. }
+            | Self::EventTrigger { .. }
+            | Self::DynamicEventWait { .. }
+            | Self::MethodCall { .. }
+            | Self::VifMethodCall { .. }
+            | Self::BuiltinStmt { .. }
+            | Self::CastStmt { .. }
+            | Self::Sformat { .. }
+            | Self::Foreach { .. }
+            | Self::DoWhile { .. }
+            | Self::Break
+            | Self::Continue
+            | Self::CycleDelay { .. } => true,
             Self::Block(stmts) => stmts.iter().any(Self::has_behavioral_effects),
             Self::If {
                 then_branch,
@@ -1420,6 +2774,14 @@ pub struct SimDesign {
     pub signals: Vec<SignalDecl>,
     /// Elaborated fixed-size unpacked arrays.
     pub arrays: Vec<ArrayDecl>,
+    /// Elaborated module/interface/package-level HVL variables (`string`, `event`, `class`, containers).
+    pub hvl_vars: Vec<HvlVarDecl>,
+    /// Elaborated `class` declarations (including parameterized specializations).
+    pub classes: Vec<ClassDecl>,
+    /// Elaborated `clocking` blocks (IEEE 1800-2023 Clause 14).
+    pub clockings: Vec<ClockingDecl>,
+    /// Elaborated interface instance metadata keyed by interface [`ScopeId`].
+    pub interfaces: BTreeMap<ScopeId, InterfaceInfo>,
     /// Elaborated `function` and `task` subroutines.
     pub subroutines: Vec<SubroutineDecl>,
     /// Per-[`LocalSlot`] 4-state flag (`true` = 4-state `logic`/`reg`, `false` = 2-state `bit`/`int`).
@@ -1430,6 +2792,8 @@ pub struct SimDesign {
     pub signal_by_path: BTreeMap<String, SignalId>,
     /// Deterministic path lookup (`"top.u_dut.mem"` -> [`ArrayId`]).
     pub array_by_path: BTreeMap<String, ArrayId>,
+    /// Deterministic path lookup (`"top.mbx"` -> [`HvlVarId`]).
+    pub hvl_var_by_path: BTreeMap<String, HvlVarId>,
     /// Optional per-bit [`NetKind`] overrides for heterogeneous nets (e.g. partial-slice
     /// `pullup`/`pulldown` or mixed `alias` slices); absent entries use [`SignalDecl::net_kind`].
     pub per_bit_net_kind: BTreeMap<SignalId, Vec<NetKind>>,
@@ -1567,6 +2931,54 @@ impl SimDesign {
         self.arrays.get(id.0 as usize)
     }
 
+    /// Returns HVL variable declaration metadata for `id`.
+    #[must_use]
+    pub fn hvl_var(&self, id: HvlVarId) -> Option<&HvlVarDecl> {
+        self.hvl_vars.get(id.0 as usize)
+    }
+
+    /// Looks up an HVL variable by its full hierarchical path (`"top.mbx"`).
+    #[must_use]
+    pub fn hvl_var_by_path(&self, path: &str) -> Option<HvlVarId> {
+        self.hvl_var_by_path.get(path).copied()
+    }
+
+    /// Returns class declaration metadata for `id`.
+    #[must_use]
+    pub fn class(&self, id: ClassId) -> Option<&ClassDecl> {
+        self.classes.get(id.0 as usize)
+    }
+
+    /// Returns `true` if `derived` is equal to `base` or inherits from `base` via `extends`.
+    #[must_use]
+    pub fn is_subclass_of(&self, derived: ClassId, base: ClassId) -> bool {
+        let mut cur = Some(derived);
+        let mut hops = 0usize;
+        while let Some(cid) = cur {
+            if cid == base {
+                return true;
+            }
+            hops += 1;
+            if hops > self.classes.len() {
+                break;
+            }
+            cur = self.class(cid).and_then(|c| c.base);
+        }
+        false
+    }
+
+    /// Returns clocking block metadata for `id`.
+    #[must_use]
+    pub fn clocking(&self, id: ClockingId) -> Option<&ClockingDecl> {
+        self.clockings.get(id.0 as usize)
+    }
+
+    /// Returns interface instance metadata for interface scope `scope`.
+    #[must_use]
+    pub fn interface_info(&self, scope: ScopeId) -> Option<&InterfaceInfo> {
+        self.interfaces.get(&scope)
+    }
+
     /// Returns subroutine metadata for `id`.
     #[must_use]
     pub fn subroutine(&self, id: SubroutineId) -> Option<&SubroutineDecl> {
@@ -1636,6 +3048,7 @@ impl SimDesign {
         self.stmt_has_effects_rec(stmt, &mut visited)
     }
 
+    #[allow(clippy::match_same_arms)]
     fn collect_io_stmt_rec(
         &self,
         stmt: &Stmt,
@@ -1799,6 +3212,180 @@ impl SimDesign {
             Stmt::Meta { inner, .. } => {
                 self.collect_io_stmt_rec(inner, reads, writes, array_reads, array_writes, visited);
             }
+            Stmt::WaitFork | Stmt::DisableFork | Stmt::Break | Stmt::Continue => {}
+            Stmt::HvlLocalDecl { init, .. } => {
+                if let Some(e) = init {
+                    self.collect_io_expr_rec(e, reads, writes, array_reads, array_writes, visited);
+                }
+            }
+            Stmt::Fork { branches, .. } => {
+                for b in branches {
+                    self.collect_io_stmt_rec(b, reads, writes, array_reads, array_writes, visited);
+                }
+            }
+            Stmt::WaitCond { cond, body } => {
+                self.collect_io_expr_rec(cond, reads, writes, array_reads, array_writes, visited);
+                self.collect_io_stmt_rec(body, reads, writes, array_reads, array_writes, visited);
+            }
+            Stmt::EventTrigger { target, delay, .. } => {
+                self.collect_io_expr_rec(target, reads, writes, array_reads, array_writes, visited);
+                if let Some(d) = delay {
+                    self.collect_io_expr_rec(d, reads, writes, array_reads, array_writes, visited);
+                }
+            }
+            Stmt::DynamicEventWait { items, body } => {
+                for it in items {
+                    match it {
+                        DynWaitItem::Signal(s) => reads.push(s.signal),
+                        DynWaitItem::NamedEvent(e)
+                        | DynWaitItem::VifClocking { vif: e, .. }
+                        | DynWaitItem::VifSignal { vif: e, .. } => {
+                            self.collect_io_expr_rec(
+                                e,
+                                reads,
+                                writes,
+                                array_reads,
+                                array_writes,
+                                visited,
+                            );
+                        }
+                        DynWaitItem::Clocking(_) => {}
+                    }
+                }
+                self.collect_io_stmt_rec(body, reads, writes, array_reads, array_writes, visited);
+            }
+            Stmt::MethodCall { obj, args, .. } => {
+                if let Some(o) = obj {
+                    self.collect_io_expr_rec(o, reads, writes, array_reads, array_writes, visited);
+                }
+                for arg in args {
+                    if let Some(e) = &arg.expr {
+                        self.collect_io_expr_rec(
+                            e,
+                            reads,
+                            writes,
+                            array_reads,
+                            array_writes,
+                            visited,
+                        );
+                    }
+                    if let Some(t) = &arg.target {
+                        self.collect_io_lhs_rec(
+                            t,
+                            reads,
+                            writes,
+                            array_reads,
+                            array_writes,
+                            visited,
+                        );
+                    }
+                }
+            }
+            Stmt::VifMethodCall { vif, args, .. } => {
+                self.collect_io_expr_rec(vif, reads, writes, array_reads, array_writes, visited);
+                for arg in args {
+                    if let Some(e) = &arg.expr {
+                        self.collect_io_expr_rec(
+                            e,
+                            reads,
+                            writes,
+                            array_reads,
+                            array_writes,
+                            visited,
+                        );
+                    }
+                    if let Some(t) = &arg.target {
+                        self.collect_io_lhs_rec(
+                            t,
+                            reads,
+                            writes,
+                            array_reads,
+                            array_writes,
+                            visited,
+                        );
+                    }
+                }
+            }
+            Stmt::BuiltinStmt {
+                receiver,
+                receiver_lhs,
+                args,
+                ..
+            } => {
+                self.collect_io_expr_rec(
+                    receiver,
+                    reads,
+                    writes,
+                    array_reads,
+                    array_writes,
+                    visited,
+                );
+                if let Some(lhs) = receiver_lhs {
+                    self.collect_io_lhs_rec(lhs, reads, writes, array_reads, array_writes, visited);
+                }
+                for arg in args {
+                    if let Some(e) = &arg.expr {
+                        self.collect_io_expr_rec(
+                            e,
+                            reads,
+                            writes,
+                            array_reads,
+                            array_writes,
+                            visited,
+                        );
+                    }
+                    if let Some(t) = &arg.target {
+                        self.collect_io_lhs_rec(
+                            t,
+                            reads,
+                            writes,
+                            array_reads,
+                            array_writes,
+                            visited,
+                        );
+                    }
+                }
+            }
+            Stmt::CastStmt { dest, src, .. } => {
+                self.collect_io_lhs_rec(dest, reads, writes, array_reads, array_writes, visited);
+                self.collect_io_expr_rec(src, reads, writes, array_reads, array_writes, visited);
+            }
+            Stmt::Sformat { dest, args } => {
+                self.collect_io_lhs_rec(dest, reads, writes, array_reads, array_writes, visited);
+                for a in args {
+                    if let FormatArg::Expr(e) = a {
+                        self.collect_io_expr_rec(
+                            e,
+                            reads,
+                            writes,
+                            array_reads,
+                            array_writes,
+                            visited,
+                        );
+                    }
+                }
+            }
+            Stmt::Foreach {
+                container, body, ..
+            } => {
+                self.collect_io_expr_rec(
+                    container,
+                    reads,
+                    writes,
+                    array_reads,
+                    array_writes,
+                    visited,
+                );
+                self.collect_io_stmt_rec(body, reads, writes, array_reads, array_writes, visited);
+            }
+            Stmt::DoWhile { body, cond } => {
+                self.collect_io_stmt_rec(body, reads, writes, array_reads, array_writes, visited);
+                self.collect_io_expr_rec(cond, reads, writes, array_reads, array_writes, visited);
+            }
+            Stmt::CycleDelay { cycles, body, .. } => {
+                self.collect_io_expr_rec(cycles, reads, writes, array_reads, array_writes, visited);
+                self.collect_io_stmt_rec(body, reads, writes, array_reads, array_writes, visited);
+            }
         }
     }
 
@@ -1835,6 +3422,7 @@ impl SimDesign {
         }
     }
 
+    #[allow(clippy::match_same_arms)]
     fn collect_io_lhs_rec(
         &self,
         lhs: &LhsTarget,
@@ -1865,9 +3453,32 @@ impl SimDesign {
                     self.collect_io_lhs_rec(p, reads, writes, array_reads, array_writes, visited);
                 }
             }
+            LhsTarget::HvlVar(_)
+            | LhsTarget::HvlLocal(_)
+            | LhsTarget::ClockingDrive { .. }
+            | LhsTarget::StaticField { .. } => {}
+            LhsTarget::VifMember { vif: e, .. }
+            | LhsTarget::VifClockingDrive { vif: e, .. }
+            | LhsTarget::Field { obj: e, .. } => {
+                self.collect_io_expr_rec(e, reads, writes, array_reads, array_writes, visited);
+            }
+            LhsTarget::ContainerElem {
+                container, index, ..
+            } => {
+                self.collect_io_lhs_rec(
+                    container,
+                    reads,
+                    writes,
+                    array_reads,
+                    array_writes,
+                    visited,
+                );
+                self.collect_io_expr_rec(index, reads, writes, array_reads, array_writes, visited);
+            }
         }
     }
 
+    #[allow(clippy::match_same_arms)]
     fn collect_io_expr_rec(
         &self,
         expr: &SimExpr,
@@ -1955,6 +3566,193 @@ impl SimDesign {
                     visited,
                 );
             }
+            SimExpr::StrLit(_)
+            | SimExpr::Null
+            | SimExpr::This
+            | SimExpr::VifConst(_)
+            | SimExpr::HvlVar(_)
+            | SimExpr::ClockingRead { .. }
+            | SimExpr::StaticFieldRead { .. }
+            | SimExpr::QueueEnd => {}
+            SimExpr::VifMemberRead { vif: e, .. }
+            | SimExpr::VifClockingRead { vif: e, .. }
+            | SimExpr::FieldRead { obj: e, .. }
+            | SimExpr::ShallowCopy(e)
+            | SimExpr::EventTriggered(e) => {
+                self.collect_io_expr_rec(e, reads, writes, array_reads, array_writes, visited);
+            }
+            SimExpr::NewSemaphore(opt) | SimExpr::NewMailbox(opt) => {
+                if let Some(e) = opt {
+                    self.collect_io_expr_rec(e, reads, writes, array_reads, array_writes, visited);
+                }
+            }
+            SimExpr::NewDynArray {
+                size, init_from, ..
+            } => {
+                self.collect_io_expr_rec(size, reads, writes, array_reads, array_writes, visited);
+                if let Some(f) = init_from {
+                    self.collect_io_expr_rec(f, reads, writes, array_reads, array_writes, visited);
+                }
+            }
+            SimExpr::SeqLit { elems: parts, .. }
+            | SimExpr::QueueConcat { parts, .. }
+            | SimExpr::StringConcat(parts) => {
+                for p in parts {
+                    self.collect_io_expr_rec(p, reads, writes, array_reads, array_writes, visited);
+                }
+            }
+            SimExpr::IndexRead { target, index, .. }
+            | SimExpr::StringReplicate {
+                count: target,
+                expr: index,
+            }
+            | SimExpr::HvlCmp {
+                lhs: target,
+                rhs: index,
+                ..
+            } => {
+                self.collect_io_expr_rec(target, reads, writes, array_reads, array_writes, visited);
+                self.collect_io_expr_rec(index, reads, writes, array_reads, array_writes, visited);
+            }
+            SimExpr::SliceRead { target, lo, hi } => {
+                self.collect_io_expr_rec(target, reads, writes, array_reads, array_writes, visited);
+                self.collect_io_expr_rec(lo, reads, writes, array_reads, array_writes, visited);
+                self.collect_io_expr_rec(hi, reads, writes, array_reads, array_writes, visited);
+            }
+            SimExpr::MethodCall { obj, args, .. } => {
+                if let Some(o) = obj {
+                    self.collect_io_expr_rec(o, reads, writes, array_reads, array_writes, visited);
+                }
+                for arg in args {
+                    if let Some(e) = &arg.expr {
+                        self.collect_io_expr_rec(
+                            e,
+                            reads,
+                            writes,
+                            array_reads,
+                            array_writes,
+                            visited,
+                        );
+                    }
+                    if let Some(t) = &arg.target {
+                        self.collect_io_lhs_rec(
+                            t,
+                            reads,
+                            writes,
+                            array_reads,
+                            array_writes,
+                            visited,
+                        );
+                    }
+                }
+            }
+            SimExpr::VifMethodCall { vif, args, .. } => {
+                self.collect_io_expr_rec(vif, reads, writes, array_reads, array_writes, visited);
+                for arg in args {
+                    if let Some(e) = &arg.expr {
+                        self.collect_io_expr_rec(
+                            e,
+                            reads,
+                            writes,
+                            array_reads,
+                            array_writes,
+                            visited,
+                        );
+                    }
+                    if let Some(t) = &arg.target {
+                        self.collect_io_lhs_rec(
+                            t,
+                            reads,
+                            writes,
+                            array_reads,
+                            array_writes,
+                            visited,
+                        );
+                    }
+                }
+            }
+            SimExpr::NewObject { args, .. } => {
+                for arg in args {
+                    if let Some(e) = &arg.expr {
+                        self.collect_io_expr_rec(
+                            e,
+                            reads,
+                            writes,
+                            array_reads,
+                            array_writes,
+                            visited,
+                        );
+                    }
+                    if let Some(t) = &arg.target {
+                        self.collect_io_lhs_rec(
+                            t,
+                            reads,
+                            writes,
+                            array_reads,
+                            array_writes,
+                            visited,
+                        );
+                    }
+                }
+            }
+            SimExpr::BuiltinCall {
+                receiver,
+                receiver_lhs,
+                args,
+                ..
+            } => {
+                self.collect_io_expr_rec(
+                    receiver,
+                    reads,
+                    writes,
+                    array_reads,
+                    array_writes,
+                    visited,
+                );
+                if let Some(lhs) = receiver_lhs {
+                    self.collect_io_lhs_rec(lhs, reads, writes, array_reads, array_writes, visited);
+                }
+                for arg in args {
+                    if let Some(e) = &arg.expr {
+                        self.collect_io_expr_rec(
+                            e,
+                            reads,
+                            writes,
+                            array_reads,
+                            array_writes,
+                            visited,
+                        );
+                    }
+                    if let Some(t) = &arg.target {
+                        self.collect_io_lhs_rec(
+                            t,
+                            reads,
+                            writes,
+                            array_reads,
+                            array_writes,
+                            visited,
+                        );
+                    }
+                }
+            }
+            SimExpr::Sformatf(args) => {
+                for a in args {
+                    if let FormatArg::Expr(e) = a {
+                        self.collect_io_expr_rec(
+                            e,
+                            reads,
+                            writes,
+                            array_reads,
+                            array_writes,
+                            visited,
+                        );
+                    }
+                }
+            }
+            SimExpr::Cast { dest, src, .. } => {
+                self.collect_io_lhs_rec(dest, reads, writes, array_reads, array_writes, visited);
+                self.collect_io_expr_rec(src, reads, writes, array_reads, array_writes, visited);
+            }
         }
     }
 
@@ -1977,7 +3775,24 @@ impl SimDesign {
             | Stmt::Stop
             | Stmt::DumpFile(_)
             | Stmt::DumpVars
-            | Stmt::ReadMem { .. } => true,
+            | Stmt::ReadMem { .. }
+            | Stmt::HvlLocalDecl { .. }
+            | Stmt::Fork { .. }
+            | Stmt::WaitFork
+            | Stmt::DisableFork
+            | Stmt::WaitCond { .. }
+            | Stmt::EventTrigger { .. }
+            | Stmt::DynamicEventWait { .. }
+            | Stmt::MethodCall { .. }
+            | Stmt::VifMethodCall { .. }
+            | Stmt::BuiltinStmt { .. }
+            | Stmt::CastStmt { .. }
+            | Stmt::Sformat { .. }
+            | Stmt::Foreach { .. }
+            | Stmt::DoWhile { .. }
+            | Stmt::Break
+            | Stmt::Continue
+            | Stmt::CycleDelay { .. } => true,
             Stmt::Block(stmts) => stmts.iter().any(|s| self.stmt_has_effects_rec(s, visited)),
             Stmt::If {
                 cond,
@@ -2078,6 +3893,14 @@ impl SimDesign {
                 .iter()
                 .any(|idx| self.expr_has_effects_rec(idx, visited)),
             LhsTarget::Concat(parts) => parts.iter().any(|p| self.lhs_has_effects_rec(p, visited)),
+            LhsTarget::HvlVar(_)
+            | LhsTarget::HvlLocal(_)
+            | LhsTarget::ClockingDrive { .. }
+            | LhsTarget::VifMember { .. }
+            | LhsTarget::VifClockingDrive { .. }
+            | LhsTarget::Field { .. }
+            | LhsTarget::StaticField { .. }
+            | LhsTarget::ContainerElem { .. } => true,
         }
     }
 
@@ -2115,6 +3938,35 @@ impl SimDesign {
                 parts.iter().any(|p| self.expr_has_effects_rec(p, visited))
             }
             SimExpr::Call { sub, args } => self.call_has_effects_rec(*sub, args, visited),
+            SimExpr::StrLit(_)
+            | SimExpr::Null
+            | SimExpr::This
+            | SimExpr::VifConst(_)
+            | SimExpr::HvlVar(_)
+            | SimExpr::ClockingRead { .. }
+            | SimExpr::VifMemberRead { .. }
+            | SimExpr::VifClockingRead { .. }
+            | SimExpr::FieldRead { .. }
+            | SimExpr::StaticFieldRead { .. }
+            | SimExpr::MethodCall { .. }
+            | SimExpr::VifMethodCall { .. }
+            | SimExpr::NewObject { .. }
+            | SimExpr::ShallowCopy(_)
+            | SimExpr::NewDynArray { .. }
+            | SimExpr::NewSemaphore(_)
+            | SimExpr::NewMailbox(_)
+            | SimExpr::SeqLit { .. }
+            | SimExpr::QueueConcat { .. }
+            | SimExpr::IndexRead { .. }
+            | SimExpr::SliceRead { .. }
+            | SimExpr::QueueEnd
+            | SimExpr::EventTriggered(_)
+            | SimExpr::BuiltinCall { .. }
+            | SimExpr::Sformatf(_)
+            | SimExpr::Cast { .. }
+            | SimExpr::StringConcat(_)
+            | SimExpr::StringReplicate { .. }
+            | SimExpr::HvlCmp { .. } => true,
         }
     }
 }
@@ -2159,6 +4011,9 @@ mod tests {
             ret_width: 8,
             ret_signed: false,
             ret_four_state: true,
+            ret_hvl_ty: None,
+            owner_class: None,
+            is_constructor: false,
             static_locals: Vec::new(),
             body: Stmt::Block(vec![
                 Stmt::Assign {
@@ -2194,6 +4049,9 @@ mod tests {
             ret_width: 1,
             ret_signed: false,
             ret_four_state: false,
+            ret_hvl_ty: None,
+            owner_class: None,
+            is_constructor: false,
             static_locals: Vec::new(),
             body: Stmt::Noop,
         };
@@ -2264,6 +4122,9 @@ mod tests {
             ret_width: 32,
             ret_signed: true,
             ret_four_state: false,
+            ret_hvl_ty: None,
+            owner_class: None,
+            is_constructor: false,
             static_locals: vec![(LocalSlot(1), 32, true, false)],
             body: Stmt::Return(Some(SimExpr::Local(LocalSlot(1)))),
         };

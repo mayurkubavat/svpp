@@ -21,6 +21,7 @@
 //! Per-partition staging logs are aligned to 128 bytes to avoid false sharing across
 //! Apple Silicon performance cores.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// Single IEEE 1800-2023 four-state logic bit.
@@ -1966,6 +1967,213 @@ impl PartitionWriteLog {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.writes.is_empty() && self.array_writes.is_empty()
+    }
+}
+
+/// Deterministic ordered key for IEEE 1800-2023 §7.8 associative arrays (`T aa[K]`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AssocKey {
+    /// Integral key fitting in signed 128 bits (`int`, `integer`, `bit [N:0]`, `logic [N:0]`).
+    Int(i128),
+    /// String key (`T aa[string]`).
+    Str(String),
+    /// Arbitrary-width integral key (>128 bits) stored MSB-word-first for lexicographical ordering.
+    Bits(Vec<u32>),
+}
+
+impl AssocKey {
+    /// Converts a [`SimValue`] into an [`AssocKey`], coercing to `string` when `key_is_string` is `true`.
+    #[must_use]
+    pub fn from_sim_value(val: &SimValue, key_is_string: bool) -> Option<Self> {
+        if key_is_string {
+            return Some(Self::Str(val.to_sv_string()));
+        }
+        match val {
+            SimValue::Str(s) => Some(Self::Str(s.clone())),
+            SimValue::Logic(l) => {
+                if !l.is_known() {
+                    return None;
+                }
+                if l.width() <= 128 {
+                    l.to_i128().map(Self::Int)
+                } else {
+                    let mut words = l.val_words().to_vec();
+                    words.reverse();
+                    Some(Self::Bits(words))
+                }
+            }
+            SimValue::Handle(h) | SimValue::Vif(h) | SimValue::Event(h) => {
+                Some(Self::Int(i128::from(h.unwrap_or(0))))
+            }
+            SimValue::Seq(_) | SimValue::Assoc(_) => None,
+        }
+    }
+
+    /// Converts this key back into a [`SimValue`] matching the declared key shape.
+    #[must_use]
+    pub fn to_sim_value(&self, width: u32, signed: bool) -> SimValue {
+        match self {
+            Self::Str(s) => SimValue::Str(s.clone()),
+            Self::Int(n) => {
+                let w = width.max(1);
+                if signed {
+                    let mut l = Logic4::from_u128(w, true, *n as u128);
+                    if w > 128 && *n < 0 {
+                        let mut vw = l.val_words().to_vec();
+                        for word in vw.iter_mut().skip(4) {
+                            *word = u32::MAX;
+                        }
+                        l = Logic4::from_planes(w, true, vw, vec![0; word_count(w)]);
+                    }
+                    SimValue::Logic(l)
+                } else {
+                    SimValue::Logic(Logic4::from_u128(w, false, *n as u128))
+                }
+            }
+            Self::Bits(msb_words) => {
+                let mut lsb = msb_words.clone();
+                lsb.reverse();
+                let w = width.max((lsb.len() as u32).saturating_mul(32)).max(1);
+                SimValue::Logic(Logic4::from_planes(w, signed, lsb, vec![0; word_count(w)]))
+            }
+        }
+    }
+}
+
+/// Unified runtime value for IEEE 1800-2023 RTL packed vectors and dynamic HVL objects.
+///
+/// RTL signals and fixed unpacked arrays remain in the flat planar [`StateBuffer`] arenas;
+/// [`SimValue`] is used by behavioral HVL expressions, `string`s, dynamic containers,
+/// `virtual interface` handles, named `event`s, `semaphore`s, `mailbox`es, and `class` objects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SimValue {
+    /// Four-state packed bit-vector (`logic`, `bit`, `int`, `byte`, packed struct, enum).
+    Logic(Logic4),
+    /// Dynamic IEEE 1800-2023 §6.16 `string`.
+    Str(String),
+    /// Heap-allocated dynamic handle (class object, `semaphore`, `mailbox`; `None` is `null`).
+    Handle(Option<u32>),
+    /// Virtual interface handle (`None` is `null`, `Some(scope_id)` is an elaborated interface scope).
+    Vif(Option<u32>),
+    /// Named `event` handle (`None` is `null`, `Some(event_id)` indexes the kernel event table).
+    Event(Option<u32>),
+    /// Dynamic queue (`T q[$]`, §7.10) or dynamic array (`T arr[]`, §7.5).
+    Seq(Vec<SimValue>),
+    /// Associative array (`T aa[K]`, §7.8) with deterministic sorted key iteration.
+    Assoc(BTreeMap<AssocKey, SimValue>),
+}
+
+impl SimValue {
+    /// Converts a packed [`Logic4`] to a SystemVerilog string by unpacking non-zero ASCII bytes
+    /// MSB-first per IEEE 1800-2023 §6.16 and §21.2.1.6.
+    #[must_use]
+    pub fn logic_to_sv_string(val: &Logic4) -> String {
+        let num_bytes = val.width().div_ceil(8);
+        let mut bytes = Vec::with_capacity(num_bytes as usize);
+        for b in (0..num_bytes).rev() {
+            let mut ch = 0u8;
+            for bit in 0..8u32 {
+                let idx = b * 8 + bit;
+                if idx < val.width() && val.bit(idx) == Bit4::One {
+                    ch |= 1u8 << bit;
+                }
+            }
+            if ch != 0 {
+                bytes.push(ch);
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// Packs a SystemVerilog `string` into an unsigned 2-state [`Logic4`] (8 bits per byte, MSB first).
+    #[must_use]
+    pub fn sv_string_to_logic(s: &str) -> Logic4 {
+        let bytes = s.as_bytes();
+        if bytes.is_empty() {
+            return Logic4::zero(8, false);
+        }
+        let width = (bytes.len() as u32).saturating_mul(8).max(8);
+        let mut out = Logic4::zero(width, false);
+        for (i, &byte) in bytes.iter().enumerate() {
+            let byte_lsb = ((bytes.len() - 1 - i) as u32) * 8;
+            for bit in 0..8u32 {
+                if (byte >> bit) & 1 != 0 {
+                    out.set_bit(byte_lsb + bit, Bit4::One);
+                }
+            }
+        }
+        out
+    }
+
+    /// Converts `self` to a [`Logic4`] value (coercing strings and handles cleanly when needed).
+    #[must_use]
+    pub fn to_logic(&self) -> Logic4 {
+        match self {
+            Self::Logic(l) => l.clone(),
+            Self::Str(s) => Self::sv_string_to_logic(s),
+            Self::Handle(h) | Self::Vif(h) | Self::Event(h) => Logic4::from_bool(h.is_some()),
+            Self::Seq(v) => Logic4::from_u64(32, true, v.len() as u64),
+            Self::Assoc(m) => Logic4::from_u64(32, true, m.len() as u64),
+        }
+    }
+
+    /// Converts `self` to a SystemVerilog string representation (for `%s` and string coercion).
+    #[must_use]
+    pub fn to_sv_string(&self) -> String {
+        match self {
+            Self::Str(s) => s.clone(),
+            Self::Logic(l) => Self::logic_to_sv_string(l),
+            Self::Handle(None) | Self::Vif(None) | Self::Event(None) => "null".to_string(),
+            Self::Handle(Some(id)) => format!("obj@{id}"),
+            Self::Vif(Some(id)) => format!("vif@{id}"),
+            Self::Event(Some(id)) => format!("event@{id}"),
+            Self::Seq(v) => {
+                let parts: Vec<String> = v.iter().map(Self::format_pattern_elem).collect();
+                format!("'{{{}}}", parts.join(", "))
+            }
+            Self::Assoc(m) => {
+                let parts: Vec<String> = m
+                    .iter()
+                    .map(|(k, v)| match k {
+                        AssocKey::Str(s) => format!("\"{s}\":{}", v.format_pattern_elem()),
+                        AssocKey::Int(n) => format!("{n}:{}", v.format_pattern_elem()),
+                        AssocKey::Bits(w) => format!("{w:?}:{}", v.format_pattern_elem()),
+                    })
+                    .collect();
+                format!("'{{{}}}", parts.join(", "))
+            }
+        }
+    }
+
+    /// Formats one element for `%p` assignment-pattern display.
+    #[must_use]
+    pub fn format_pattern_elem(&self) -> String {
+        match self {
+            Self::Logic(l) => l.format_dec(),
+            Self::Str(s) => format!("\"{s}\""),
+            _ => self.to_sv_string(),
+        }
+    }
+
+    /// Evaluates IEEE 1800-2023 §12.4 truthiness on `self`.
+    #[must_use]
+    pub fn is_truthy(&self) -> bool {
+        match self {
+            Self::Logic(l) => l.is_truthy(),
+            Self::Str(s) => !s.is_empty(),
+            Self::Handle(h) | Self::Vif(h) | Self::Event(h) => h.is_some(),
+            Self::Seq(v) => !v.is_empty(),
+            Self::Assoc(m) => !m.is_empty(),
+        }
+    }
+
+    /// Returns `true` if `self` is a `null` handle, `null` virtual interface, or `null` event.
+    #[must_use]
+    pub const fn is_null(&self) -> bool {
+        matches!(
+            self,
+            Self::Handle(None) | Self::Vif(None) | Self::Event(None)
+        )
     }
 }
 

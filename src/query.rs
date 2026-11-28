@@ -652,7 +652,6 @@ fn expr_flags_and_cond_reads(
 ) -> (bool, bool) {
     match expr {
         SimExpr::Const(_) | SimExpr::Signal(_) | SimExpr::SysTime => (false, false),
-        SimExpr::Local(_) => (false, true),
         SimExpr::Unary { arg, .. }
         | SimExpr::Replicate { expr: arg, .. }
         | SimExpr::Slice { base: arg, .. }
@@ -821,6 +820,7 @@ fn expr_flags_and_cond_reads(
             }
             (has_idx, uses_local)
         }
+        _ => (false, true),
     }
 }
 
@@ -834,7 +834,6 @@ fn lhs_flags_and_cond_reads(
 ) -> (bool, bool) {
     match lhs {
         LhsTarget::Signal(_) | LhsTarget::SignalSlice { .. } => (false, false),
-        LhsTarget::Local(_) | LhsTarget::LocalSlice { .. } => (false, true),
         LhsTarget::ArrayElem { indices, .. } => {
             let mut uses_local = false;
             for idx in indices {
@@ -867,6 +866,7 @@ fn lhs_flags_and_cond_reads(
             }
             (has_idx, uses_local)
         }
+        _ => (false, true),
     }
 }
 
@@ -881,7 +881,22 @@ fn walk_stmt_reads(
         Stmt::Meta { id, inner } => {
             walk_stmt_reads(design, inner, enclosing_reads, Some(*id), out);
         }
-        Stmt::Noop | Stmt::Finish | Stmt::Stop | Stmt::DumpFile(_) | Stmt::DumpVars => {}
+        Stmt::Noop
+        | Stmt::Finish
+        | Stmt::Stop
+        | Stmt::DumpFile(_)
+        | Stmt::DumpVars
+        | Stmt::HvlLocalDecl { .. }
+        | Stmt::WaitFork
+        | Stmt::DisableFork
+        | Stmt::EventTrigger { .. }
+        | Stmt::MethodCall { .. }
+        | Stmt::VifMethodCall { .. }
+        | Stmt::BuiltinStmt { .. }
+        | Stmt::CastStmt { .. }
+        | Stmt::Sformat { .. }
+        | Stmt::Break
+        | Stmt::Continue => {}
         Stmt::Block(stmts) => {
             for s in stmts {
                 walk_stmt_reads(design, s, enclosing_reads, None, out);
@@ -1186,6 +1201,18 @@ fn walk_stmt_reads(
                     &mut out.stmt_reads,
                 );
             }
+        }
+        Stmt::Fork { branches, .. } => {
+            for b in branches {
+                walk_stmt_reads(design, b, enclosing_reads, None, out);
+            }
+        }
+        Stmt::WaitCond { body, .. }
+        | Stmt::DynamicEventWait { body, .. }
+        | Stmt::Foreach { body, .. }
+        | Stmt::DoWhile { body, .. }
+        | Stmt::CycleDelay { body, .. } => {
+            walk_stmt_reads(design, body, enclosing_reads, None, out);
         }
     }
 }
