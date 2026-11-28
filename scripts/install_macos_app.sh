@@ -18,7 +18,7 @@ echo "==> Building SVRun Studio React/Vite frontend (dist/)"
 )
 
 echo "==> Building release binary (svrun-studio, Tauri 2 + bundled dist/)"
-cargo build --release -p svrun-studio
+cargo build --release -p svrun-studio --features custom-protocol
 
 BIN_PATH="target/release/svrun-studio"
 if [[ ! -x "${BIN_PATH}" ]]; then
