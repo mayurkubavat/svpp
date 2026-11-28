@@ -895,6 +895,9 @@ fn eval_expr_core(
             eval_array_read(*array, indices, locals, rt, depth)
         }
         SimExpr::Call { sub, args } => eval_subroutine_call(*sub, args, locals, rt, depth),
+        _ => Err(SimError::Runtime(
+            "dynamic HVL expression requires behavioral kernel evaluation".to_string(),
+        )),
     }
 }
 
@@ -1173,6 +1176,9 @@ fn read_lhs_value(
             }
             Ok(Logic4::concat(&vals))
         }
+        _ => Err(SimError::Runtime(
+            "dynamic HVL LHS read requires behavioral kernel evaluation".to_string(),
+        )),
     }
 }
 
@@ -1328,6 +1334,9 @@ fn write_lhs_in_rt(
             }
             Ok(())
         }
+        _ => Err(SimError::Runtime(
+            "dynamic HVL LHS write requires behavioral kernel evaluation".to_string(),
+        )),
     }
 }
 
@@ -1722,6 +1731,25 @@ fn exec_func_stmt(
                     .to_string(),
             ))
         }
+        Stmt::HvlLocalDecl { .. }
+        | Stmt::Fork { .. }
+        | Stmt::WaitFork
+        | Stmt::DisableFork
+        | Stmt::WaitCond { .. }
+        | Stmt::EventTrigger { .. }
+        | Stmt::DynamicEventWait { .. }
+        | Stmt::MethodCall { .. }
+        | Stmt::VifMethodCall { .. }
+        | Stmt::BuiltinStmt { .. }
+        | Stmt::CastStmt { .. }
+        | Stmt::Sformat { .. }
+        | Stmt::Foreach { .. }
+        | Stmt::DoWhile { .. }
+        | Stmt::Break
+        | Stmt::Continue
+        | Stmt::CycleDelay { .. } => Err(SimError::Runtime(
+            "dynamic HVL statement requires behavioral kernel evaluation".to_string(),
+        )),
         Stmt::Meta { id, inner } => {
             if let Some(a) = rt.attr.state_mut() {
                 let prev_stmt = a.current_stmt;
@@ -2566,6 +2594,7 @@ pub fn lhs_width_with_design(
             }
             Ok(sum)
         }
+        _ => Ok(32),
     }
 }
 
@@ -3143,11 +3172,15 @@ mod tests {
                 width: 32,
                 signed: true,
                 four_state: true,
+                hvl_ty: None,
             }],
             ret_slot: None,
             ret_width: 32,
             ret_signed: true,
             ret_four_state: true,
+            ret_hvl_ty: None,
+            owner_class: None,
+            is_constructor: false,
             static_locals: Vec::new(),
             body: Stmt::Return(Some(SimExpr::Cond {
                 cond: Box::new(SimExpr::Binary {
@@ -3285,6 +3318,7 @@ mod tests {
                     width: 16,
                     signed: true,
                     four_state: true,
+                    hvl_ty: None,
                 },
                 SubroutineParam {
                     slot: out_slot,
@@ -3293,12 +3327,16 @@ mod tests {
                     width: 16,
                     signed: true,
                     four_state: true,
+                    hvl_ty: None,
                 },
             ],
             ret_slot: Some(ret_slot),
             ret_width: 16,
             ret_signed: true,
             ret_four_state: true,
+            ret_hvl_ty: None,
+            owner_class: None,
+            is_constructor: false,
             static_locals: vec![(total_slot, 16, true, true)],
             body: Stmt::Block(vec![
                 Stmt::LocalDecl {
@@ -3555,6 +3593,7 @@ mod tests {
                     width: 16,
                     signed: false,
                     four_state: true,
+                    hvl_ty: None,
                 },
                 SubroutineParam {
                     slot: LocalSlot(1),
@@ -3563,6 +3602,7 @@ mod tests {
                     width: 16,
                     signed: false,
                     four_state: true,
+                    hvl_ty: None,
                 },
                 SubroutineParam {
                     slot: LocalSlot(2),
@@ -3571,12 +3611,16 @@ mod tests {
                     width: 16,
                     signed: false,
                     four_state: true,
+                    hvl_ty: None,
                 },
             ],
             ret_slot: None,
             ret_width: 16,
             ret_signed: false,
             ret_four_state: true,
+            ret_hvl_ty: None,
+            owner_class: None,
+            is_constructor: false,
             static_locals: Vec::new(),
             body: Stmt::Block(vec![
                 Stmt::Assign {
@@ -3616,6 +3660,9 @@ mod tests {
             ret_width: 32,
             ret_signed: false,
             ret_four_state: true,
+            ret_hvl_ty: None,
+            owner_class: None,
+            is_constructor: false,
             static_locals: vec![
                 (z_slot, 16, false, true),
                 (packed_slot, 32, false, true),
@@ -3703,11 +3750,15 @@ mod tests {
                 width: 16,
                 signed: false,
                 four_state: true,
+                hvl_ty: None,
             }],
             ret_slot: None,
             ret_width: 16,
             ret_signed: false,
             ret_four_state: true,
+            ret_hvl_ty: None,
+            owner_class: None,
+            is_constructor: false,
             static_locals: Vec::new(),
             body: Stmt::Block(vec![
                 Stmt::Assign {
@@ -3744,11 +3795,15 @@ mod tests {
                 width: 1,
                 signed: false,
                 four_state: true,
+                hvl_ty: None,
             }],
             ret_slot: None,
             ret_width: 32,
             ret_signed: false,
             ret_four_state: true,
+            ret_hvl_ty: None,
+            owner_class: None,
+            is_constructor: false,
             static_locals: vec![(m_z, 16, false, true), (m_side, 16, false, true)],
             body: Stmt::Block(vec![
                 Stmt::LocalDecl {

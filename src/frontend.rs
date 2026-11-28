@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use svlang::semantic::expr::{
     enclosing_package, extract_subroutine_formals, map_bit_offset, parse_arg_list_slots,
-    resolve_call_arg_map, subroutine_decl_name,
+    resolve_call_arg_map, resolve_interface_port, subroutine_decl_name,
 };
 use svlang::syntax::{parse_source, Child, TokenKind};
 use svlang::{
@@ -22,10 +22,12 @@ use svlang::{
 
 use crate::error::{SimError, SimResult};
 use crate::ir::{
-    ArrayDecl, ArrayId, CallArg, CaseKind, DisplayKind, EdgeKind, ExecDomain, FormatArg, LhsTarget,
-    LocalSlot, ParamDir, ProcessDecl, ProcessId, ProcessKind, ScopeId, ScopeInfo, SensitivityItem,
-    SignalDecl, SignalId, SimBinaryOp, SimDesign, SimExpr, SimUnaryOp, SourceLoc, Stmt, StmtId,
-    StmtMeta, SubroutineDecl, SubroutineId, SubroutineParam,
+    ArrayDecl, ArrayId, BuiltinMethodOp, CallArg, CaseKind, ClassDecl, ClassFieldDecl, ClassId,
+    ClassMethodEntry, ClockingDecl, ClockingId, ClockingSignal, ClockingSkew, DisplayKind,
+    DynWaitItem, EdgeKind, ExecDomain, ForkKind, FormatArg, HvlType, HvlVarDecl, HvlVarId,
+    InterfaceInfo, LhsTarget, LocalSlot, ParamDir, ProcessDecl, ProcessId, ProcessKind, ScopeId,
+    ScopeInfo, SensitivityItem, SignalDecl, SignalId, SimBinaryOp, SimDesign, SimExpr, SimUnaryOp,
+    SourceLoc, Stmt, StmtId, StmtMeta, SubroutineDecl, SubroutineId, SubroutineParam,
 };
 use crate::value::{Bit4, Logic4, NetKind};
 
@@ -105,6 +107,15 @@ fn lower_compilation(comp: &Compilation) -> SimResult<SimDesign> {
     Ok(lowerer.finish())
 }
 
+#[derive(Clone, Debug)]
+struct ClassDefEntry {
+    canon_name: String,
+    tree: usize,
+    node: NodeId,
+    inst: Option<InstanceId>,
+    is_parameterized: bool,
+}
+
 struct IrLowerer<'a> {
     trees: &'a [Tree],
     elab: &'a ElaboratedDesign,
@@ -114,6 +125,20 @@ struct IrLowerer<'a> {
     inst_to_scope: BTreeMap<InstanceId, ScopeId>,
     sym_to_signal: BTreeMap<SymbolId, SignalId>,
     sym_to_array: BTreeMap<SymbolId, ArrayId>,
+    sym_to_hvl_var: BTreeMap<SymbolId, HvlVarId>,
+    hvl_var_by_inst: BTreeMap<(InstanceId, String), HvlVarId>,
+    hvl_var_init_nodes: Vec<(HvlVarId, InstanceId, String, usize, NodeId)>,
+    clocking_by_inst: BTreeMap<(InstanceId, String), ClockingId>,
+    default_clocking_by_inst: BTreeMap<InstanceId, ClockingId>,
+    class_defs: BTreeMap<String, ClassDefEntry>,
+    extern_methods: BTreeMap<(String, String), (ElabItemKind, usize, NodeId)>,
+    class_cache: BTreeMap<String, ClassId>,
+    class_param_consts: BTreeMap<ClassId, Vec<(String, CVal)>>,
+    class_type_params: BTreeMap<ClassId, BTreeMap<String, HvlType>>,
+    hvl_typedefs: BTreeMap<String, HvlType>,
+    current_class: Option<ClassId>,
+    current_type_params: BTreeMap<String, HvlType>,
+    in_fork_scope: bool,
     net_alias_segments: BTreeMap<SymbolId, Vec<(SignalId, u32, u32)>>,
     sub_cache: BTreeMap<(Option<InstanceId>, String, usize, u32), SubroutineId>,
     next_local_slot: u32,
@@ -179,6 +204,7 @@ impl UnionFind {
 struct SubLoweringCtx {
     is_automatic: bool,
     ret_ty: Option<RtlType>,
+    ret_hvl_ty: Option<HvlType>,
     static_locals: Vec<(LocalSlot, u32, bool, bool)>,
 }
 
@@ -219,6 +245,20 @@ impl<'a> IrLowerer<'a> {
             inst_to_scope: BTreeMap::new(),
             sym_to_signal: BTreeMap::new(),
             sym_to_array: BTreeMap::new(),
+            sym_to_hvl_var: BTreeMap::new(),
+            hvl_var_by_inst: BTreeMap::new(),
+            hvl_var_init_nodes: Vec::new(),
+            clocking_by_inst: BTreeMap::new(),
+            default_clocking_by_inst: BTreeMap::new(),
+            class_defs: BTreeMap::new(),
+            extern_methods: BTreeMap::new(),
+            class_cache: BTreeMap::new(),
+            class_param_consts: BTreeMap::new(),
+            class_type_params: BTreeMap::new(),
+            hvl_typedefs: BTreeMap::new(),
+            current_class: None,
+            current_type_params: BTreeMap::new(),
+            in_fork_scope: false,
             net_alias_segments: BTreeMap::new(),
             sub_cache: BTreeMap::new(),
             next_local_slot: 0,
@@ -1101,6 +1141,19 @@ impl<'a> IrLowerer<'a> {
             );
         }
 
+        // Pass 1D: discover HVL classes/typedefs, lower clocking blocks, populate interface
+        // structure (signals/arrays/clockings/modports) BEFORE HVL vars/classes so classes
+        // lowered during `lower_hvl_vars` can resolve `vif.cb` / `vif.sig`, then finish
+        // interface HVL vars/subroutines, non-param classes, and HVL var initializers.
+        self.collect_class_defs_and_externs();
+        self.collect_hvl_typedefs();
+        self.lower_clocking_blocks()?;
+        self.populate_interface_infos_structure();
+        self.lower_hvl_vars()?;
+        self.populate_interface_infos_hvl_and_subs()?;
+        self.lower_non_param_classes()?;
+        self.lower_hvl_var_inits()?;
+
         // Pass 2: lower dynamic declaration initializers (e.g. `wire y = a & b;` or array inits).
         for sym in &self.elab.symbols {
             let Some((tree_idx, init_node)) = sym.init_node else {
@@ -1964,7 +2017,9 @@ impl<'a> IrLowerer<'a> {
 
         let mut locals = BTreeMap::new();
         let mut local_typedefs = BTreeMap::new();
-        let body = self.lower_stmt(
+        let prev_fork = self.in_fork_scope;
+        self.in_fork_scope = subtree_has_par_block(&self.trees[item.tree], body_node);
+        let body_res = self.lower_stmt(
             inst_id,
             &item.scope_prefix,
             &item.gen_consts,
@@ -1973,7 +2028,9 @@ impl<'a> IrLowerer<'a> {
             None,
             item.tree,
             body_node,
-        )?;
+        );
+        self.in_fork_scope = prev_fork;
+        let body = body_res?;
 
         let idx = self.design.processes.len();
         let path = self.elab.instances[inst_id.0 as usize].path.clone();
@@ -2086,6 +2143,44 @@ impl<'a> IrLowerer<'a> {
         let empty_typedefs = BTreeMap::new();
 
         for formal in &formals {
+            let hvl_ty_opt = self.try_resolve_hvl_type_from_nodes(
+                effective_inst,
+                fn_scope_prefix,
+                &gen_consts,
+                &empty_typedefs,
+                fn_tree,
+                formal.dtype,
+                formal.decl,
+            )?;
+            let dir = match formal.dir {
+                PortDir::Input => ParamDir::Input,
+                PortDir::Output => ParamDir::Output,
+                PortDir::Inout => ParamDir::Inout,
+                PortDir::Ref => ParamDir::Ref,
+            };
+            if let Some(hvl_ty) = hvl_ty_opt.filter(HvlType::is_hvl) {
+                let slot = self.alloc_local_slot(32, false);
+                sub_locals.insert(
+                    formal.name.clone(),
+                    LocalInfo {
+                        slot,
+                        ty: RtlType::NonSynthesizable("hvl".to_string()),
+                        hvl_ty: Some(hvl_ty.clone()),
+                        packed_bounds: None,
+                        cval: None,
+                    },
+                );
+                params.push(SubroutineParam {
+                    slot,
+                    name: formal.name.clone(),
+                    dir,
+                    width: 32,
+                    signed: false,
+                    four_state: false,
+                    hvl_ty: Some(hvl_ty),
+                });
+                continue;
+            }
             let mut arena = ExprArena::new();
             let mut binder = ExprBinder::new(
                 self.trees,
@@ -2150,16 +2245,11 @@ impl<'a> IrLowerer<'a> {
                 LocalInfo {
                     slot,
                     ty: fty,
+                    hvl_ty: None,
                     packed_bounds,
                     cval: None,
                 },
             );
-            let dir = match formal.dir {
-                PortDir::Input => ParamDir::Input,
-                PortDir::Output => ParamDir::Output,
-                PortDir::Inout => ParamDir::Inout,
-                PortDir::Ref => ParamDir::Ref,
-            };
             params.push(SubroutineParam {
                 slot,
                 name: formal.name.clone(),
@@ -2167,79 +2257,112 @@ impl<'a> IrLowerer<'a> {
                 width,
                 signed,
                 four_state,
+                hvl_ty: None,
             });
         }
 
-        let (ret_slot, ret_width, ret_signed, ret_four_state, ret_ty_opt) = if is_task {
-            (None, 1, false, false, None)
-        } else {
-            let mut arena = ExprArena::new();
-            let mut binder = ExprBinder::new(
-                self.trees,
-                self.elab,
-                effective_inst,
-                fn_scope_prefix,
-                &gen_consts,
-                &mut arena,
-            );
-            let ret_ty = binder
-                .resolve_function_return_type(fn_tree, fn_node, fn_inst, fn_scope_prefix)
-                .ok_or_else(|| {
-                    let msg = binder
-                        .diags
-                        .into_iter()
-                        .map(|d| d.message)
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    SimError::UnsupportedConstruct(format!(
-                        "failed to resolve return type of '{sub_name}': {msg}"
-                    ))
-                })?;
-            if ret_ty == RtlType::Void {
-                (None, 1, false, false, None)
+        let (ret_slot, ret_width, ret_signed, ret_four_state, ret_ty_opt, ret_hvl_ty_opt) =
+            if is_task {
+                (None, 1, false, false, None, None)
             } else {
-                let Some((rw, rs, r4)) = ret_ty.integral_shape() else {
-                    return Err(SimError::UnsupportedConstruct(format!(
-                        "non-packed return type in '{sub_name}' is not supported"
-                    )));
-                };
-                let ret_bounds = if matches!(ret_ty, RtlType::Integral { .. }) {
-                    let t = &self.trees[fn_tree];
-                    t.child(fn_node, SyntaxKind::ReturnType).and_then(|rt| {
-                        let dt_or_rt = t.child(rt, SyntaxKind::DataType).unwrap_or(rt);
-                        let dims: Vec<NodeId> = t
-                            .children(dt_or_rt)
-                            .filter(|&c| t.kind(c) == SyntaxKind::Dim)
-                            .collect();
-                        match dims.as_slice() {
-                            [dim] => self.eval_dim_bounds(
-                                effective_inst,
-                                fn_scope_prefix,
-                                &gen_consts,
-                                &empty_locals,
-                                &empty_typedefs,
-                                fn_tree,
-                                *dim,
-                            ),
-                            _ => None,
-                        }
-                    })
+                let rt_node = self.trees[fn_tree].child(fn_node, SyntaxKind::ReturnType);
+                let rt_dt = rt_node.and_then(|rt| {
+                    self.trees[fn_tree]
+                        .child(rt, SyntaxKind::DataType)
+                        .or(Some(rt))
+                });
+                let hvl_ret = self.try_resolve_hvl_type_from_nodes(
+                    effective_inst,
+                    fn_scope_prefix,
+                    &gen_consts,
+                    &empty_typedefs,
+                    fn_tree,
+                    rt_dt,
+                    None,
+                )?;
+                if let Some(hvl_ty) = hvl_ret.filter(HvlType::is_hvl) {
+                    let rslot = self.alloc_local_slot(32, false);
+                    sub_locals.insert(
+                        raw_name,
+                        LocalInfo {
+                            slot: rslot,
+                            ty: RtlType::NonSynthesizable("hvl".to_string()),
+                            hvl_ty: Some(hvl_ty.clone()),
+                            packed_bounds: None,
+                            cval: None,
+                        },
+                    );
+                    (Some(rslot), 32, false, false, None, Some(hvl_ty))
                 } else {
-                    None
-                };
-                let rslot = self.alloc_local_slot(rw, r4);
-                sub_locals.insert(
-                    raw_name,
-                    LocalInfo {
-                        slot: rslot,
-                        ty: ret_ty.clone(),
-                        packed_bounds: ret_bounds,
-                        cval: None,
-                    },
-                );
-                (Some(rslot), rw, rs, r4, Some(ret_ty))
-            }
-        };
+                    let mut arena = ExprArena::new();
+                    let mut binder = ExprBinder::new(
+                        self.trees,
+                        self.elab,
+                        effective_inst,
+                        fn_scope_prefix,
+                        &gen_consts,
+                        &mut arena,
+                    );
+                    let ret_ty = binder
+                        .resolve_function_return_type(fn_tree, fn_node, fn_inst, fn_scope_prefix)
+                        .ok_or_else(|| {
+                            let msg = binder
+                                .diags
+                                .into_iter()
+                                .map(|d| d.message)
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            SimError::UnsupportedConstruct(format!(
+                                "failed to resolve return type of '{sub_name}': {msg}"
+                            ))
+                        })?;
+                    if ret_ty == RtlType::Void {
+                        (None, 1, false, false, None, None)
+                    } else {
+                        let Some((rw, rs, r4)) = ret_ty.integral_shape() else {
+                            return Err(SimError::UnsupportedConstruct(format!(
+                                "non-packed return type in '{sub_name}' is not supported"
+                            )));
+                        };
+                        let ret_bounds = if matches!(ret_ty, RtlType::Integral { .. }) {
+                            let t = &self.trees[fn_tree];
+                            t.child(fn_node, SyntaxKind::ReturnType).and_then(|rt| {
+                                let dt_or_rt = t.child(rt, SyntaxKind::DataType).unwrap_or(rt);
+                                let dims: Vec<NodeId> = t
+                                    .children(dt_or_rt)
+                                    .filter(|&c| t.kind(c) == SyntaxKind::Dim)
+                                    .collect();
+                                match dims.as_slice() {
+                                    [dim] => self.eval_dim_bounds(
+                                        effective_inst,
+                                        fn_scope_prefix,
+                                        &gen_consts,
+                                        &empty_locals,
+                                        &empty_typedefs,
+                                        fn_tree,
+                                        *dim,
+                                    ),
+                                    _ => None,
+                                }
+                            })
+                        } else {
+                            None
+                        };
+                        let rslot = self.alloc_local_slot(rw, r4);
+                        sub_locals.insert(
+                            raw_name,
+                            LocalInfo {
+                                slot: rslot,
+                                ty: ret_ty.clone(),
+                                hvl_ty: None,
+                                packed_bounds: ret_bounds,
+                                cval: None,
+                            },
+                        );
+                        (Some(rslot), rw, rs, r4, Some(ret_ty), None)
+                    }
+                }
+            };
 
         let sub_id = SubroutineId(self.design.subroutines.len() as u32);
         self.sub_cache.insert(cache_key, sub_id);
@@ -2255,6 +2378,9 @@ impl<'a> IrLowerer<'a> {
             ret_width,
             ret_signed,
             ret_four_state,
+            ret_hvl_ty: ret_hvl_ty_opt.clone(),
+            owner_class: None,
+            is_constructor: false,
             static_locals: Vec::new(),
             body: Stmt::Noop,
         });
@@ -2262,12 +2388,15 @@ impl<'a> IrLowerer<'a> {
         let mut sub_ctx = SubLoweringCtx {
             is_automatic,
             ret_ty: ret_ty_opt,
+            ret_hvl_ty: ret_hvl_ty_opt,
             static_locals: Vec::new(),
         };
         let mut local_typedefs = BTreeMap::new();
         let body_node = self.trees[fn_tree].child(fn_node, SyntaxKind::Body);
         let body = if let Some(bn) = body_node {
-            self.lower_stmt(
+            let prev_fork = self.in_fork_scope;
+            self.in_fork_scope = subtree_has_par_block(&self.trees[fn_tree], bn);
+            let res = self.lower_stmt(
                 effective_inst,
                 fn_scope_prefix,
                 &gen_consts,
@@ -2276,7 +2405,9 @@ impl<'a> IrLowerer<'a> {
                 Some(&mut sub_ctx),
                 fn_tree,
                 bn,
-            )?
+            );
+            self.in_fork_scope = prev_fork;
+            res?
         } else {
             Stmt::Noop
         };
@@ -2390,9 +2521,22 @@ impl<'a> IrLowerer<'a> {
                     .find(|&c| tree.kind(c) != SyntaxKind::Attribute);
                 let val_opt = match expr_opt {
                     Some(en) => {
+                        let ret_hvl_ty = sub_ctx.as_ref().and_then(|s| s.ret_hvl_ty.clone());
                         let ret_ty = sub_ctx.as_ref().and_then(|s| s.ret_ty.clone());
-                        Some(match ret_ty {
-                            Some(ref ty) => self.bind_and_lower_assigned_expr(
+                        Some(if let Some(ref hty) = ret_hvl_ty {
+                            self.lower_expr_hvl(
+                                inst_id,
+                                scope_prefix,
+                                gen_consts,
+                                locals,
+                                local_typedefs,
+                                tree_idx,
+                                en,
+                                Some(hty),
+                            )?
+                            .0
+                        } else if let Some(ref ty) = ret_ty {
+                            self.bind_and_lower_assigned_expr(
                                 inst_id,
                                 scope_prefix,
                                 gen_consts,
@@ -2401,8 +2545,9 @@ impl<'a> IrLowerer<'a> {
                                 tree_idx,
                                 en,
                                 ty,
-                            )?,
-                            None => self.bind_and_lower_self_expr(
+                            )?
+                        } else {
+                            self.bind_and_lower_self_expr(
                                 inst_id,
                                 scope_prefix,
                                 gen_consts,
@@ -2410,7 +2555,7 @@ impl<'a> IrLowerer<'a> {
                                 local_typedefs,
                                 tree_idx,
                                 en,
-                            )?,
+                            )?
                         })
                     }
                     None => None,
@@ -2535,6 +2680,149 @@ impl<'a> IrLowerer<'a> {
                 tree_idx,
                 node,
             ),
+            SyntaxKind::ParBlock => self.lower_par_block(
+                inst_id,
+                scope_prefix,
+                gen_consts,
+                locals,
+                local_typedefs,
+                sub_ctx,
+                tree_idx,
+                node,
+            ),
+            SyntaxKind::WaitStmt => self.lower_wait_stmt(
+                inst_id,
+                scope_prefix,
+                gen_consts,
+                locals,
+                local_typedefs,
+                sub_ctx,
+                tree_idx,
+                node,
+            ),
+            SyntaxKind::DisableStmt => {
+                let own = own_toks(tree, node);
+                if own.contains(&"fork") {
+                    Ok(Stmt::DisableFork)
+                } else {
+                    Err(SimError::UnsupportedConstruct(format!(
+                        "disable statement '{}' is not supported (only `disable fork;`)",
+                        bare_text(tree, node).trim()
+                    )))
+                }
+            }
+            SyntaxKind::EventTrigger => self.lower_event_trigger(
+                inst_id,
+                scope_prefix,
+                gen_consts,
+                locals,
+                local_typedefs,
+                tree_idx,
+                node,
+            ),
+            SyntaxKind::DoWhileStmt => {
+                let kids: Vec<NodeId> = tree
+                    .children(node)
+                    .filter(|&c| {
+                        !matches!(tree.kind(c), SyntaxKind::Attribute | SyntaxKind::StmtLabel)
+                    })
+                    .collect();
+                if kids.len() < 2 {
+                    return Err(SimError::UnsupportedConstruct(
+                        "malformed do..while statement".to_string(),
+                    ));
+                }
+                let body = self.lower_stmt(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    sub_ctx,
+                    tree_idx,
+                    kids[0],
+                )?;
+                let cond = self.bind_and_lower_cond_expr(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    kids[1],
+                )?;
+                Ok(Stmt::DoWhile {
+                    body: Box::new(body),
+                    cond,
+                })
+            }
+            SyntaxKind::JumpStmt => {
+                let kw = first_keyword_text(tree, node).unwrap_or("");
+                match kw {
+                    "break" => Ok(Stmt::Break),
+                    "continue" => Ok(Stmt::Continue),
+                    other => Err(SimError::UnsupportedConstruct(format!(
+                        "jump statement '{other}' is not supported"
+                    ))),
+                }
+            }
+            SyntaxKind::AssertStmt => {
+                let kids: Vec<NodeId> = tree
+                    .children(node)
+                    .filter(|&c| {
+                        !matches!(tree.kind(c), SyntaxKind::Attribute | SyntaxKind::StmtLabel)
+                    })
+                    .collect();
+                let Some(&cond_n) = kids.first() else {
+                    return Ok(Stmt::Noop);
+                };
+                let cond = self.bind_and_lower_cond_expr(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    cond_n,
+                )?;
+                let mut then_branch = Stmt::Noop;
+                let mut else_branch = None;
+                for &k in kids.iter().skip(1) {
+                    if self.trees[tree_idx].kind(k) == SyntaxKind::ElseClause {
+                        if let Some(en) = self.trees[tree_idx]
+                            .children(k)
+                            .find(|&c| self.trees[tree_idx].kind(c) != SyntaxKind::Attribute)
+                        {
+                            else_branch = Some(Box::new(self.lower_stmt(
+                                inst_id,
+                                scope_prefix,
+                                gen_consts,
+                                locals,
+                                local_typedefs,
+                                sub_ctx.as_deref_mut(),
+                                tree_idx,
+                                en,
+                            )?));
+                        }
+                    } else {
+                        then_branch = self.lower_stmt(
+                            inst_id,
+                            scope_prefix,
+                            gen_consts,
+                            locals,
+                            local_typedefs,
+                            sub_ctx.as_deref_mut(),
+                            tree_idx,
+                            k,
+                        )?;
+                    }
+                }
+                Ok(Stmt::If {
+                    cond,
+                    then_branch: Box::new(then_branch),
+                    else_branch,
+                })
+            }
             other => Err(SimError::UnsupportedConstruct(format!(
                 "statement kind {other:?} is not supported"
             ))),
@@ -2581,6 +2869,59 @@ impl<'a> IrLowerer<'a> {
             }
             let clean_name = name.strip_prefix('\\').unwrap_or(&name).to_string();
 
+            let hvl_ty_opt = self.try_resolve_hvl_type_from_nodes(
+                inst_id,
+                scope_prefix,
+                gen_consts,
+                local_typedefs,
+                tree_idx,
+                explicit_dt,
+                Some(decl),
+            )?;
+            let init_node = self.trees[tree_idx].children(decl).find(|&c| {
+                !matches!(
+                    self.trees[tree_idx].kind(c),
+                    SyntaxKind::Name | SyntaxKind::Dim | SyntaxKind::Attribute
+                )
+            });
+
+            if let Some(hvl_ty) = hvl_ty_opt.filter(HvlType::is_hvl) {
+                let init = match init_node {
+                    Some(en) => Some(
+                        self.lower_expr_hvl(
+                            inst_id,
+                            scope_prefix,
+                            gen_consts,
+                            locals,
+                            local_typedefs,
+                            tree_idx,
+                            en,
+                            Some(&hvl_ty),
+                        )?
+                        .0,
+                    ),
+                    None => None,
+                };
+                let slot = self.alloc_local_slot(32, false);
+                locals.insert(
+                    clean_name,
+                    LocalInfo {
+                        slot,
+                        ty: RtlType::NonSynthesizable("hvl".to_string()),
+                        hvl_ty: Some(hvl_ty.clone()),
+                        packed_bounds: None,
+                        cval: None,
+                    },
+                );
+                stmts.push(Stmt::HvlLocalDecl {
+                    slot,
+                    ty: hvl_ty,
+                    init,
+                    shared_cell: self.in_fork_scope,
+                });
+                continue;
+            }
+
             let mut arena = ExprArena::new();
             let mut binder = ExprBinder::new(
                 self.trees,
@@ -2619,9 +2960,10 @@ impl<'a> IrLowerer<'a> {
             };
             let packed_bounds = if matches!(ty, RtlType::Integral { .. }) {
                 explicit_dt.and_then(|dt| {
-                    let dt_dims: Vec<NodeId> = tree
+                    let t = &self.trees[tree_idx];
+                    let dt_dims: Vec<NodeId> = t
                         .children(dt)
-                        .filter(|&c| tree.kind(c) == SyntaxKind::Dim)
+                        .filter(|&c| t.kind(c) == SyntaxKind::Dim)
                         .collect();
                     match dt_dims.as_slice() {
                         [dim] => self.eval_dim_bounds(
@@ -2640,9 +2982,6 @@ impl<'a> IrLowerer<'a> {
                 None
             };
 
-            let init_node = tree
-                .children(decl)
-                .find(|&c| !matches!(tree.kind(c), SyntaxKind::Name | SyntaxKind::Dim));
             let init = match init_node {
                 Some(en) => Some(self.bind_and_lower_assigned_expr(
                     inst_id,
@@ -2662,6 +3001,7 @@ impl<'a> IrLowerer<'a> {
                 LocalInfo {
                     slot,
                     ty,
+                    hvl_ty: None,
                     packed_bounds,
                     cval: None,
                 },
@@ -2673,13 +3013,26 @@ impl<'a> IrLowerer<'a> {
                     ctx.static_locals.push((slot, width, signed, four_state));
                 }
             }
-            stmts.push(Stmt::LocalDecl {
-                slot,
-                width,
-                signed,
-                four_state,
-                init,
-            });
+            if self.in_fork_scope {
+                stmts.push(Stmt::HvlLocalDecl {
+                    slot,
+                    ty: HvlType::Packed {
+                        width,
+                        signed,
+                        four_state,
+                    },
+                    init,
+                    shared_cell: true,
+                });
+            } else {
+                stmts.push(Stmt::LocalDecl {
+                    slot,
+                    width,
+                    signed,
+                    four_state,
+                    init,
+                });
+            }
         }
 
         let raw = if stmts.len() == 1 {
@@ -2785,6 +3138,7 @@ impl<'a> IrLowerer<'a> {
                 LocalInfo {
                     slot,
                     ty,
+                    hvl_ty: None,
                     packed_bounds: None,
                     cval,
                 },
@@ -2849,6 +3203,46 @@ impl<'a> IrLowerer<'a> {
         };
 
         let first_tok = first_token_text(tree, tc_node).unwrap_or("");
+        if first_tok == "##" {
+            let cb_id = self
+                .default_clocking_by_inst
+                .get(&inst_id)
+                .copied()
+                .ok_or_else(|| {
+                    SimError::Elaborate(
+                        "cycle delay `##` requires a `default clocking` block in scope".to_string(),
+                    )
+                })?;
+            let delay_expr_node = tree
+                .children(tc_node)
+                .find(|&c| tree.kind(c) != SyntaxKind::Attribute);
+            let count = if let Some(dn) = delay_expr_node {
+                self.bind_and_lower_self_expr(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    dn,
+                )?
+            } else {
+                let num_text = second_token_text(tree, tc_node).unwrap_or("0");
+                let parsed = num_text.trim().parse::<u64>().unwrap_or(0);
+                SimExpr::Const(Logic4::from_u64(64, false, parsed))
+            };
+            let loc = self.node_loc(tree_idx, node);
+            return Ok(self.wrap_stmt(
+                loc,
+                readable_node_text(&self.trees[tree_idx], node),
+                Stmt::CycleDelay {
+                    clocking: cb_id,
+                    cycles: count,
+                    body: Box::new(body),
+                },
+            ));
+        }
+
         if first_tok == "#" {
             let delay_expr_node = tree
                 .children(tc_node)
@@ -2881,6 +3275,8 @@ impl<'a> IrLowerer<'a> {
 
         if first_tok == "@" {
             let mut events = Vec::new();
+            let mut dyn_items: Vec<DynWaitItem> = Vec::new();
+            let mut has_dynamic = false;
             let tc_text = bare_text(tree, tc_node);
             if tc_text.contains('*') && tree.child(tc_node, SyntaxKind::EventExpr).is_none() {
                 // `@*` / `@(*)` implicit combinational sensitivity: every signal read transitively.
@@ -2928,6 +3324,7 @@ impl<'a> IrLowerer<'a> {
             }
 
             for ev_n in ev_nodes {
+                let tree = &self.trees[tree_idx];
                 let (edge, expr_n) = if tree.kind(ev_n) == SyntaxKind::EventExpr {
                     let edge_kw = first_token_text(tree, ev_n).unwrap_or("");
                     let edge = match edge_kw {
@@ -2947,6 +3344,21 @@ impl<'a> IrLowerer<'a> {
                     (EdgeKind::Any, ev_n)
                 };
 
+                if let Some(dyn_item) = self.try_lower_dyn_event_item(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    expr_n,
+                    edge,
+                ) {
+                    has_dynamic = true;
+                    dyn_items.push(dyn_item);
+                    continue;
+                }
+
                 let lowered = self.bind_and_lower_self_expr(
                     inst_id,
                     scope_prefix,
@@ -2961,10 +3373,22 @@ impl<'a> IrLowerer<'a> {
                 sigs.sort_unstable();
                 sigs.dedup();
                 for sig in sigs {
-                    events.push(SensitivityItem { signal: sig, edge });
+                    let item = SensitivityItem { signal: sig, edge };
+                    events.push(item);
+                    dyn_items.push(DynWaitItem::Signal(item));
                 }
             }
             let loc = self.node_loc(tree_idx, node);
+            if has_dynamic {
+                return Ok(self.wrap_stmt(
+                    loc,
+                    readable_node_text(&self.trees[tree_idx], tc_node),
+                    Stmt::DynamicEventWait {
+                        items: dyn_items,
+                        body: Box::new(body),
+                    },
+                ));
+            }
             return Ok(self.wrap_stmt(
                 loc,
                 readable_node_text(&self.trees[tree_idx], tc_node),
@@ -3000,6 +3424,61 @@ impl<'a> IrLowerer<'a> {
                         "<=" => true,
                         "=" => false,
                         "+=" | "-=" | "&=" | "|=" | "^=" => {
+                            if let Some((lhs, hvl_ty)) = self.try_lower_hvl_lhs(
+                                inst_id,
+                                scope_prefix,
+                                gen_consts,
+                                locals,
+                                local_typedefs,
+                                tree_idx,
+                                lhs_node,
+                            )? {
+                                let lhs_read = self
+                                    .lower_expr_hvl(
+                                        inst_id,
+                                        scope_prefix,
+                                        gen_consts,
+                                        locals,
+                                        local_typedefs,
+                                        tree_idx,
+                                        lhs_node,
+                                        Some(&hvl_ty),
+                                    )?
+                                    .0;
+                                let rhs_val = self
+                                    .lower_expr_hvl(
+                                        inst_id,
+                                        scope_prefix,
+                                        gen_consts,
+                                        locals,
+                                        local_typedefs,
+                                        tree_idx,
+                                        rhs_node,
+                                        Some(&hvl_ty),
+                                    )?
+                                    .0;
+                                let bin = match op {
+                                    "+=" => SimBinaryOp::Add,
+                                    "-=" => SimBinaryOp::Sub,
+                                    "&=" => SimBinaryOp::BitAnd,
+                                    "|=" => SimBinaryOp::BitOr,
+                                    _ => SimBinaryOp::BitXor,
+                                };
+                                let loc = self.node_loc(tree_idx, node);
+                                return Ok(self.wrap_stmt(
+                                    loc,
+                                    readable_node_text(&self.trees[tree_idx], node),
+                                    Stmt::Assign {
+                                        lhs,
+                                        rhs: SimExpr::Binary {
+                                            op: bin,
+                                            lhs: Box::new(lhs_read),
+                                            rhs: Box::new(rhs_val),
+                                        },
+                                        nonblocking: false,
+                                    },
+                                ));
+                            }
                             let (lhs, lhs_ty) = self.lower_lhs_node(
                                 inst_id,
                                 scope_prefix,
@@ -3057,6 +3536,36 @@ impl<'a> IrLowerer<'a> {
                             )));
                         }
                     };
+                    if let Some((lhs, hvl_ty)) = self.try_lower_hvl_lhs(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        lhs_node,
+                    )? {
+                        let (rhs, _) = self.lower_expr_hvl(
+                            inst_id,
+                            scope_prefix,
+                            gen_consts,
+                            locals,
+                            local_typedefs,
+                            tree_idx,
+                            rhs_node,
+                            Some(&hvl_ty),
+                        )?;
+                        let loc = self.node_loc(tree_idx, node);
+                        return Ok(self.wrap_stmt(
+                            loc,
+                            readable_node_text(&self.trees[tree_idx], node),
+                            Stmt::Assign {
+                                lhs,
+                                rhs,
+                                nonblocking,
+                            },
+                        ));
+                    }
                     // Check if LHS is a whole unpacked array (`mem = '{...}` or `mem = other_mem`).
                     if let Some(stmt) = self.try_lower_whole_array_assign(
                         inst_id,
@@ -3116,6 +3625,50 @@ impl<'a> IrLowerer<'a> {
                     let target_node = tree.children(node).next().ok_or_else(|| {
                         SimError::UnsupportedConstruct("malformed ++/--".to_string())
                     })?;
+                    let op = if is_inc {
+                        SimBinaryOp::Add
+                    } else {
+                        SimBinaryOp::Sub
+                    };
+                    if let Some((lhs, hvl_ty)) = self.try_lower_hvl_lhs(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        target_node,
+                    )? {
+                        let (cur, _) = self.lower_expr_hvl(
+                            inst_id,
+                            scope_prefix,
+                            gen_consts,
+                            locals,
+                            local_typedefs,
+                            tree_idx,
+                            target_node,
+                            Some(&hvl_ty),
+                        )?;
+                        let (w, s) = match hvl_ty {
+                            HvlType::Packed { width, signed, .. } => (width, signed),
+                            _ => (32, true),
+                        };
+                        let one = SimExpr::Const(Logic4::from_u64(w, s, 1));
+                        let loc = self.node_loc(tree_idx, node);
+                        return Ok(self.wrap_stmt(
+                            loc,
+                            readable_node_text(&self.trees[tree_idx], node),
+                            Stmt::Assign {
+                                lhs,
+                                rhs: SimExpr::Binary {
+                                    op,
+                                    lhs: Box::new(cur),
+                                    rhs: Box::new(one),
+                                },
+                                nonblocking: false,
+                            },
+                        ));
+                    }
                     let (lhs, lhs_ty) = self.lower_lhs_node(
                         inst_id,
                         scope_prefix,
@@ -3137,11 +3690,6 @@ impl<'a> IrLowerer<'a> {
                     )?;
                     let (w, s, _) = lhs_ty.integral_shape().unwrap_or((32, true, false));
                     let one = SimExpr::Const(Logic4::from_u64(w, s, 1));
-                    let op = if is_inc {
-                        SimBinaryOp::Add
-                    } else {
-                        SimBinaryOp::Sub
-                    };
                     let loc = self.node_loc(tree_idx, node);
                     return Ok(self.wrap_stmt(
                         loc,
@@ -3188,6 +3736,34 @@ impl<'a> IrLowerer<'a> {
                             break;
                         }
                     }
+                    // `void'($cast(dest, src))` uses the non-throwing function form of `$cast`.
+                    if tree.kind(inner) == SyntaxKind::CallExpr {
+                        if let Some(cn) = tree.children(inner).next() {
+                            if bare_text(tree, cn).trim() == "$cast" {
+                                let (expr, _) = self.lower_expr_hvl(
+                                    inst_id,
+                                    scope_prefix,
+                                    gen_consts,
+                                    locals,
+                                    local_typedefs,
+                                    tree_idx,
+                                    inner,
+                                    None,
+                                )?;
+                                let dummy = self.alloc_local_slot(32, false);
+                                let loc = self.node_loc(tree_idx, node);
+                                return Ok(self.wrap_stmt(
+                                    loc,
+                                    readable_node_text(&self.trees[tree_idx], node),
+                                    Stmt::Assign {
+                                        lhs: LhsTarget::Local(dummy),
+                                        rhs: expr,
+                                        nonblocking: false,
+                                    },
+                                ));
+                            }
+                        }
+                    }
                     if matches!(
                         tree.kind(inner),
                         SyntaxKind::CallExpr
@@ -3214,15 +3790,43 @@ impl<'a> IrLowerer<'a> {
                         tree_idx,
                         inner,
                     )?;
-                    if let SimExpr::Call { sub, args } = expr {
-                        let loc = self.node_loc(tree_idx, node);
-                        return Ok(self.wrap_stmt(
-                            loc,
-                            readable_node_text(&self.trees[tree_idx], node),
-                            Stmt::Call { sub, args },
-                        ));
-                    }
-                    return Ok(Stmt::Noop);
+                    let loc = self.node_loc(tree_idx, node);
+                    let stmt = match expr {
+                        SimExpr::Call { sub, args } => Stmt::Call { sub, args },
+                        SimExpr::MethodCall {
+                            obj,
+                            static_class,
+                            method,
+                            is_super,
+                            args,
+                        } => Stmt::MethodCall {
+                            obj,
+                            static_class,
+                            method,
+                            is_super,
+                            args,
+                        },
+                        SimExpr::VifMethodCall { vif, method, args } => {
+                            Stmt::VifMethodCall { vif, method, args }
+                        }
+                        SimExpr::BuiltinCall {
+                            receiver,
+                            receiver_lhs,
+                            op,
+                            args,
+                        } => Stmt::BuiltinStmt {
+                            receiver: *receiver,
+                            receiver_lhs: receiver_lhs.map(|b| *b),
+                            op,
+                            args,
+                        },
+                        _ => Stmt::Noop,
+                    };
+                    return Ok(self.wrap_stmt(
+                        loc,
+                        readable_node_text(&self.trees[tree_idx], node),
+                        stmt,
+                    ));
                 }
                 Err(SimError::UnsupportedConstruct(
                     "cast expression statement requires void'(...)".to_string(),
@@ -3482,228 +4086,198 @@ impl<'a> IrLowerer<'a> {
                     finish,
                 })
             }
+            "$sformat" => {
+                if arg_nodes.len() < 2 {
+                    return Err(SimError::Elaborate(
+                        "$sformat requires at least 2 arguments (dest, format, ...)".to_string(),
+                    ));
+                }
+                let (dest, _) = self.lower_lhs_any(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    arg_nodes[0],
+                )?;
+                let fmt_args = self.lower_format_args(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    &arg_nodes[1..],
+                )?;
+                Ok(Stmt::Sformat {
+                    dest,
+                    args: fmt_args,
+                })
+            }
+            "$cast" => {
+                if arg_nodes.len() != 2 {
+                    return Err(SimError::Elaborate(
+                        "$cast requires exactly 2 arguments (dest, src)".to_string(),
+                    ));
+                }
+                let (dest, dest_ty) = self.lower_lhs_any(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    arg_nodes[0],
+                )?;
+                let (src, _) = self.lower_expr_hvl(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    arg_nodes[1],
+                    None,
+                )?;
+                Ok(Stmt::CastStmt { dest, dest_ty, src })
+            }
+            "$fatal" | "$error" | "$warning" | "$info" => {
+                if callee == "$fatal" {
+                    let start = usize::from(arg_nodes.first().is_some_and(|&n| {
+                        self.trees[tree_idx].kind(n) == SyntaxKind::Literal
+                            && !bare_text(&self.trees[tree_idx], n).trim().starts_with('"')
+                    }));
+                    let args = self.lower_format_args(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        &arg_nodes[start..],
+                    )?;
+                    Ok(Stmt::Block(vec![
+                        Stmt::Display {
+                            kind: DisplayKind::Display,
+                            args,
+                        },
+                        Stmt::Finish,
+                    ]))
+                } else {
+                    let args = self.lower_format_args(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        &arg_nodes,
+                    )?;
+                    Ok(Stmt::Display {
+                        kind: DisplayKind::Display,
+                        args,
+                    })
+                }
+            }
             _ if callee.starts_with('$') => Err(SimError::UnsupportedConstruct(format!(
                 "system task '{callee}' is not supported"
             ))),
             _ => {
-                // User-defined `task` or `function` call statement (`ExprBinder::bind_self` rejects tasks).
-                let resolved = match tree.kind(callee_node) {
-                    SyntaxKind::NameExpr => {
-                        let clean = callee.strip_prefix('\\').unwrap_or(&callee);
-                        if let Some(home) = enclosing_package(tree, callee_node) {
-                            self.elab.resolve_subroutine_in_package(&home, clean)
-                        } else {
-                            self.elab
-                                .resolve_subroutine(inst_id, scope_prefix, None, clean)
-                        }
-                    }
-                    SyntaxKind::ScopedExpr => {
-                        let toks: Vec<&str> = tree
-                            .token_range(callee_node)
-                            .into_iter()
-                            .map(|ti| &*tree.tokens[ti as usize].text)
-                            .collect();
-                        if let [pkg, "::", nm] = toks.as_slice() {
-                            let clean = nm.strip_prefix('\\').unwrap_or(nm);
-                            self.elab
-                                .resolve_subroutine(inst_id, scope_prefix, Some(pkg), clean)
-                        } else {
-                            None
-                        }
-                    }
-                    SyntaxKind::MemberExpr => {
-                        if let Some(full_path) = self.eval_hier_member_path(
-                            inst_id,
-                            scope_prefix,
-                            gen_consts,
-                            locals,
-                            local_typedefs,
-                            tree_idx,
-                            callee_node,
-                        ) {
-                            self.resolve_hier_subroutine(inst_id, scope_prefix, &full_path)
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                };
-                let Some((sub_kind, sub_tree, sub_node, sub_inst, sub_prefix)) = resolved else {
-                    return Err(SimError::UnsupportedConstruct(format!(
-                        "undeclared subroutine '{callee}'"
-                    )));
-                };
-
-                let sub_id = self.ensure_subroutine_lowered(
-                    sub_kind,
-                    sub_tree,
-                    sub_node,
-                    sub_inst,
-                    &sub_prefix,
-                )?;
-                let formals = extract_subroutine_formals(&self.trees[sub_tree], sub_node);
-                let formal_names: Vec<&str> = formals.iter().map(|f| f.name.as_str()).collect();
-                let slots = parse_arg_list_slots(tree, arg_list);
-                let mut diags = Vec::new();
-                let tok = tree.token_bounds(node).map_or(0, |(t, _)| t);
-                let loc = svlang::semantic::Locator::default().loc(tree_idx, tree, tok);
-                let Some(mapped) = resolve_call_arg_map(
-                    &slots,
-                    &formal_names,
-                    &format!("subroutine '{callee}'"),
-                    loc,
-                    &mut diags,
-                ) else {
-                    let msg = diags
-                        .into_iter()
-                        .map(|d| d.message)
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    return Err(SimError::Elaborate(format!(
-                        "invalid arguments in call to '{callee}': {msg}"
-                    )));
-                };
-
-                let sub_effective_inst = sub_inst.unwrap_or(self.elab.tops[0]);
-                let sub_gen_consts: Vec<(String, CVal)> = if let Some(si) = sub_inst {
-                    self.elab.instances[si.0 as usize]
-                        .items
-                        .iter()
-                        .find(|it| {
-                            it.kind == sub_kind
-                                && it.tree == sub_tree
-                                && it.node == sub_node
-                                && it.scope_prefix == sub_prefix
-                        })
-                        .map(|it| it.gen_consts.clone())
-                        .unwrap_or_default()
+                if let Some(hvl_stmt) = self.try_lower_hvl_call_stmt(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    node,
+                )? {
+                    Ok(hvl_stmt)
                 } else {
-                    Vec::new()
-                };
-
-                let mut call_args = Vec::with_capacity(formals.len());
-                for (i, formal) in formals.iter().enumerate() {
-                    let mut fty_arena = ExprArena::new();
-                    let mut fty_binder = ExprBinder::new(
-                        self.trees,
-                        self.elab,
-                        sub_effective_inst,
-                        &sub_prefix,
-                        &sub_gen_consts,
-                        &mut fty_arena,
-                    );
-                    let fty = fty_binder
-                        .resolve_subroutine_dtype(
-                            sub_tree,
-                            formal.dtype,
-                            formal.decl,
-                            sub_inst,
-                            &sub_prefix,
-                        )
-                        .ok_or_else(|| {
-                            SimError::UnsupportedConstruct(format!(
-                                "failed to resolve formal '{}' type in '{callee}'",
-                                formal.name
-                            ))
-                        })?;
-
-                    let arg = match formal.dir {
-                        PortDir::Input => {
-                            let expr = if let Some(arg_n) = mapped[i] {
-                                self.bind_and_lower_assigned_expr(
-                                    inst_id,
-                                    scope_prefix,
-                                    gen_consts,
-                                    locals,
-                                    local_typedefs,
-                                    tree_idx,
-                                    arg_n,
-                                    &fty,
-                                )?
-                            } else if let Some(def_n) = formal.default_expr {
-                                self.bind_and_lower_assigned_expr(
-                                    sub_effective_inst,
-                                    &sub_prefix,
-                                    &sub_gen_consts,
-                                    &BTreeMap::new(),
-                                    &BTreeMap::new(),
-                                    sub_tree,
-                                    def_n,
-                                    &fty,
-                                )?
+                    // User-defined `task` or `function` call statement (`ExprBinder::bind_self` rejects tasks).
+                    let resolved = match tree.kind(callee_node) {
+                        SyntaxKind::NameExpr => {
+                            let clean = callee.strip_prefix('\\').unwrap_or(&callee);
+                            if let Some(home) = enclosing_package(tree, callee_node) {
+                                self.elab.resolve_subroutine_in_package(&home, clean)
                             } else {
-                                return Err(SimError::Elaborate(format!(
-                                    "missing argument '{}' in call to '{callee}'",
-                                    formal.name
-                                )));
-                            };
-                            CallArg {
-                                expr: Some(expr),
-                                target: None,
+                                self.elab
+                                    .resolve_subroutine(inst_id, scope_prefix, None, clean)
                             }
                         }
-                        PortDir::Output => {
-                            let target = if let Some(arg_n) = mapped[i] {
-                                let (lhs, _) = self.lower_lhs_node(
+                        SyntaxKind::ScopedExpr => {
+                            let toks: Vec<&str> = tree
+                                .token_range(callee_node)
+                                .into_iter()
+                                .map(|ti| &*tree.tokens[ti as usize].text)
+                                .collect();
+                            if let [pkg, "::", nm] = toks.as_slice() {
+                                let clean = nm.strip_prefix('\\').unwrap_or(nm);
+                                self.elab.resolve_subroutine(
                                     inst_id,
                                     scope_prefix,
-                                    gen_consts,
-                                    locals,
-                                    local_typedefs,
-                                    tree_idx,
-                                    arg_n,
-                                )?;
-                                Some(lhs)
-                            } else if formal.default_expr.is_some() {
+                                    Some(pkg),
+                                    clean,
+                                )
+                            } else {
                                 None
-                            } else {
-                                return Err(SimError::Elaborate(format!(
-                                    "missing output argument '{}' in call to '{callee}'",
-                                    formal.name
-                                )));
-                            };
-                            CallArg { expr: None, target }
-                        }
-                        PortDir::Inout | PortDir::Ref => {
-                            let Some(arg_n) = mapped[i] else {
-                                return Err(SimError::Elaborate(format!(
-                                    "missing {} argument '{}' in call to '{callee}'",
-                                    formal.dir.as_str(),
-                                    formal.name
-                                )));
-                            };
-                            let (lhs, _) = self.lower_lhs_node(
-                                inst_id,
-                                scope_prefix,
-                                gen_consts,
-                                locals,
-                                local_typedefs,
-                                tree_idx,
-                                arg_n,
-                            )?;
-                            let expr = self.bind_and_lower_assigned_expr(
-                                inst_id,
-                                scope_prefix,
-                                gen_consts,
-                                locals,
-                                local_typedefs,
-                                tree_idx,
-                                arg_n,
-                                &fty,
-                            )?;
-                            CallArg {
-                                expr: Some(expr),
-                                target: Some(lhs),
                             }
                         }
+                        SyntaxKind::MemberExpr => {
+                            if let Some(full_path) = self.eval_hier_member_path(
+                                inst_id,
+                                scope_prefix,
+                                gen_consts,
+                                locals,
+                                local_typedefs,
+                                tree_idx,
+                                callee_node,
+                            ) {
+                                self.resolve_hier_subroutine(inst_id, scope_prefix, &full_path)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
                     };
-                    call_args.push(arg);
-                }
+                    let Some((sub_kind, sub_tree, sub_node, sub_inst, sub_prefix)) = resolved
+                    else {
+                        return Err(SimError::UnsupportedConstruct(format!(
+                            "undeclared subroutine '{callee}'"
+                        )));
+                    };
 
-                Ok(Stmt::Call {
-                    sub: sub_id,
-                    args: call_args,
-                })
+                    let sub_id = self.ensure_subroutine_lowered(
+                        sub_kind,
+                        sub_tree,
+                        sub_node,
+                        sub_inst,
+                        &sub_prefix,
+                    )?;
+                    let call_args = self.lower_subroutine_call_args(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        node,
+                        arg_list,
+                        &callee,
+                        sub_id,
+                        sub_kind,
+                        sub_tree,
+                        sub_node,
+                        sub_inst,
+                        &sub_prefix,
+                    )?;
+
+                    Ok(Stmt::Call {
+                        sub: sub_id,
+                        args: call_args,
+                    })
+                }
             }
         }?;
         let loc = self.node_loc(tree_idx, node);
@@ -4064,6 +4638,16 @@ impl<'a> IrLowerer<'a> {
                     body,
                 }
             }
+            "foreach" => self.lower_foreach_stmt(
+                inst_id,
+                scope_prefix,
+                gen_consts,
+                locals,
+                local_typedefs,
+                sub_ctx,
+                tree_idx,
+                node,
+            )?,
             other => {
                 return Err(SimError::UnsupportedConstruct(format!(
                     "loop kind '{other}' is not supported"
@@ -4317,6 +4901,43 @@ impl<'a> IrLowerer<'a> {
                     Ok(LhsTarget::Concat(selected))
                 }
             }
+            LhsTarget::VifMember { vif, member, slice } => {
+                let lo = slice.map_or(sub_lo, |(base_lo, _)| base_lo + sub_lo);
+                Ok(LhsTarget::VifMember {
+                    vif,
+                    member,
+                    slice: Some((lo, sub_width)),
+                })
+            }
+            LhsTarget::Field {
+                obj,
+                class_id,
+                field_idx,
+                slice,
+            } => {
+                let lo = slice.map_or(sub_lo, |(base_lo, _)| base_lo + sub_lo);
+                Ok(LhsTarget::Field {
+                    obj,
+                    class_id,
+                    field_idx,
+                    slice: Some((lo, sub_width)),
+                })
+            }
+            LhsTarget::StaticField {
+                class_id,
+                field_idx,
+                slice,
+            } => {
+                let lo = slice.map_or(sub_lo, |(base_lo, _)| base_lo + sub_lo);
+                Ok(LhsTarget::StaticField {
+                    class_id,
+                    field_idx,
+                    slice: Some((lo, sub_width)),
+                })
+            }
+            other => Err(SimError::UnsupportedConstruct(format!(
+                "bit-slice on HVL LHS {other:?} is not supported"
+            ))),
         }
     }
 
@@ -4328,7 +4949,7 @@ impl<'a> IrLowerer<'a> {
                 .get(sig.0 as usize)
                 .map_or(1, |s| s.width),
             LhsTarget::SignalSlice { width, .. } | LhsTarget::LocalSlice { width, .. } => *width,
-            LhsTarget::Local(slot) => self
+            LhsTarget::Local(slot) | LhsTarget::HvlLocal(slot) => self
                 .local_widths
                 .get(slot.0 as usize)
                 .copied()
@@ -4338,6 +4959,19 @@ impl<'a> IrLowerer<'a> {
                 |(_, w)| w,
             ),
             LhsTarget::Concat(parts) => parts.iter().map(|p| self.lhs_target_width(p)).sum(),
+            LhsTarget::VifMember {
+                slice: Some((_, w)),
+                ..
+            }
+            | LhsTarget::Field {
+                slice: Some((_, w)),
+                ..
+            }
+            | LhsTarget::StaticField {
+                slice: Some((_, w)),
+                ..
+            } => *w,
+            _ => 32,
         }
     }
 
@@ -4376,11 +5010,30 @@ impl<'a> IrLowerer<'a> {
         node: NodeId,
     ) -> SimResult<(SimExpr, u32)> {
         let raw = bare_text(&self.trees[tree_idx], node);
-        if raw.trim() == "$time" || raw.trim() == "$stime" {
+        if raw.trim() == "$time" || raw.trim() == "$stime" || raw.trim() == "$realtime" {
             return Ok((SimExpr::SysTime, 64));
         }
+        if self.current_class.is_some()
+            || self.expr_needs_hvl(inst_id, scope_prefix, locals, tree_idx, node)
+        {
+            let (expr, ty) = self.lower_expr_hvl(
+                inst_id,
+                scope_prefix,
+                gen_consts,
+                locals,
+                local_typedefs,
+                tree_idx,
+                node,
+                None,
+            )?;
+            let w = match ty {
+                HvlType::Packed { width, .. } => width,
+                _ => 32,
+            };
+            return Ok((expr, w));
+        }
         let mut arena = ExprArena::new();
-        let eid = self.bind_expr_into_arena(
+        match self.bind_expr_into_arena(
             inst_id,
             scope_prefix,
             gen_consts,
@@ -4390,10 +5043,33 @@ impl<'a> IrLowerer<'a> {
             node,
             BindMode::SelfExpr,
             &mut arena,
-        )?;
-        let w = arena.get(eid).ty.bit_width().unwrap_or(1);
-        let expr = self.lower_bound_expr(&arena, eid)?;
-        Ok((expr, w))
+        ) {
+            Ok(eid) => {
+                let w = arena.get(eid).ty.bit_width().unwrap_or(1);
+                let expr = self.lower_bound_expr(&arena, eid)?;
+                Ok((expr, w))
+            }
+            Err(rtl_err) => {
+                if let Ok((expr, ty)) = self.lower_expr_hvl(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    node,
+                    None,
+                ) {
+                    let w = match ty {
+                        HvlType::Packed { width, .. } => width,
+                        _ => 32,
+                    };
+                    Ok((expr, w))
+                } else {
+                    Err(rtl_err)
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4407,8 +5083,24 @@ impl<'a> IrLowerer<'a> {
         tree_idx: usize,
         node: NodeId,
     ) -> SimResult<SimExpr> {
+        if self.current_class.is_some()
+            || self.expr_needs_hvl(inst_id, scope_prefix, locals, tree_idx, node)
+        {
+            return Ok(self
+                .lower_expr_hvl(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    node,
+                    None,
+                )?
+                .0);
+        }
         let mut arena = ExprArena::new();
-        let eid = self.bind_expr_into_arena(
+        match self.bind_expr_into_arena(
             inst_id,
             scope_prefix,
             gen_consts,
@@ -4418,8 +5110,22 @@ impl<'a> IrLowerer<'a> {
             node,
             BindMode::Cond,
             &mut arena,
-        )?;
-        self.lower_bound_expr(&arena, eid)
+        ) {
+            Ok(eid) => self.lower_bound_expr(&arena, eid),
+            Err(rtl_err) => self
+                .lower_expr_hvl(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    node,
+                    None,
+                )
+                .map(|(e, _)| e)
+                .map_err(|_| rtl_err),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4435,11 +5141,28 @@ impl<'a> IrLowerer<'a> {
         lhs_ty: &RtlType,
     ) -> SimResult<SimExpr> {
         let raw = bare_text(&self.trees[tree_idx], node);
-        if raw.trim() == "$time" || raw.trim() == "$stime" {
+        if raw.trim() == "$time" || raw.trim() == "$stime" || raw.trim() == "$realtime" {
             return Ok(SimExpr::SysTime);
         }
+        if self.current_class.is_some()
+            || self.expr_needs_hvl(inst_id, scope_prefix, locals, tree_idx, node)
+        {
+            let expected = rtl_type_to_hvl_type(lhs_ty);
+            return Ok(self
+                .lower_expr_hvl(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    node,
+                    expected.as_ref(),
+                )?
+                .0);
+        }
         let mut arena = ExprArena::new();
-        let eid = self.bind_expr_into_arena(
+        match self.bind_expr_into_arena(
             inst_id,
             scope_prefix,
             gen_consts,
@@ -4449,8 +5172,24 @@ impl<'a> IrLowerer<'a> {
             node,
             BindMode::Assigned(lhs_ty),
             &mut arena,
-        )?;
-        self.lower_bound_expr(&arena, eid)
+        ) {
+            Ok(eid) => self.lower_bound_expr(&arena, eid),
+            Err(rtl_err) => {
+                let expected = rtl_type_to_hvl_type(lhs_ty);
+                self.lower_expr_hvl(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    node,
+                    expected.as_ref(),
+                )
+                .map(|(e, _)| e)
+                .map_err(|_| rtl_err)
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5053,6 +5792,34 @@ impl<'a> IrLowerer<'a> {
                     Some(i) => &prefix[..i],
                     None => "",
                 };
+            }
+        }
+
+        // 4. Interface/modport port subroutine call (`bus.do_write(...)` inside a module with interface port `bus`).
+        if let Some(first_seg) = hier_inst_path.split('.').next() {
+            let inst = &self.elab.instances[inst_id.0 as usize];
+            if let Some(port_sym) = inst.symbol(first_seg) {
+                if let Some((target_inst, _mp)) =
+                    resolve_interface_port(self.trees, self.elab, inst_id, port_sym)
+                {
+                    let rest = hier_inst_path
+                        .strip_prefix(first_seg)
+                        .unwrap_or("")
+                        .trim_start_matches('.');
+                    if rest.is_empty() {
+                        if let Some((sp, _, k, t, n)) = self.elab.instances[target_inst.0 as usize]
+                            .subroutines
+                            .iter()
+                            .find(|(sp, nm, _, _, _)| sp.is_empty() && nm == clean)
+                        {
+                            return Some((*k, *t, *n, Some(target_inst), sp.clone()));
+                        }
+                    } else if let Some(found) =
+                        self.resolve_hier_subroutine(target_inst, "", &format!("{rest}.{clean}"))
+                    {
+                        return Some(found);
+                    }
+                }
             }
         }
 
@@ -5685,12 +6452,6904 @@ impl<'a> IrLowerer<'a> {
             None
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Pass 1D & HVL type / class / clocking / interface lowering (v0.4.0)
+    // -----------------------------------------------------------------------
+
+    fn collect_class_defs_and_externs(&mut self) {
+        let register_item = |tree_idx: usize,
+                             child: NodeId,
+                             pkg: Option<&str>,
+                             inst: Option<InstanceId>,
+                             class_defs: &mut BTreeMap<String, ClassDefEntry>,
+                             extern_methods: &mut BTreeMap<
+            (String, String),
+            (ElabItemKind, usize, NodeId),
+        >| {
+            let tree = &self.trees[tree_idx];
+            match tree.kind(child) {
+                SyntaxKind::ClassDecl => {
+                    let Some(nm_node) = tree.child(child, SyntaxKind::Name) else {
+                        return;
+                    };
+                    let raw = bare_text(tree, nm_node);
+                    let cname = raw
+                        .trim()
+                        .strip_prefix('\\')
+                        .unwrap_or(raw.trim())
+                        .to_string();
+                    if cname.is_empty() {
+                        return;
+                    }
+                    let is_parameterized = tree
+                        .child(child, SyntaxKind::Header)
+                        .and_then(|h| tree.child(h, SyntaxKind::ParamList))
+                        .is_some();
+                    let canon_name = match pkg {
+                        Some(p) => format!("{p}::{cname}"),
+                        None => cname.clone(),
+                    };
+                    let entry = ClassDefEntry {
+                        canon_name: canon_name.clone(),
+                        tree: tree_idx,
+                        node: child,
+                        inst,
+                        is_parameterized,
+                    };
+                    if pkg.is_some() {
+                        class_defs.insert(canon_name, entry.clone());
+                    }
+                    class_defs.entry(cname).or_insert(entry);
+                }
+                SyntaxKind::FunctionDecl | SyntaxKind::TaskDecl => {
+                    if let Some(nm_node) = tree.child(child, SyntaxKind::Name) {
+                        let raw = bare_text(tree, nm_node);
+                        if let Some((lhs, rhs)) = raw.rsplit_once("::") {
+                            let cls_base = lhs
+                                .split('#')
+                                .next()
+                                .unwrap_or(lhs)
+                                .trim()
+                                .rsplit("::")
+                                .next()
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            let meth = rhs
+                                .trim()
+                                .strip_prefix('\\')
+                                .unwrap_or(rhs.trim())
+                                .to_string();
+                            if !cls_base.is_empty() && !meth.is_empty() {
+                                let kind = if tree.kind(child) == SyntaxKind::TaskDecl {
+                                    ElabItemKind::TaskDecl
+                                } else {
+                                    ElabItemKind::FunctionDecl
+                                };
+                                extern_methods.insert((cls_base, meth), (kind, tree_idx, child));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        };
+
+        let mut class_defs = BTreeMap::new();
+        let mut extern_methods = BTreeMap::new();
+        for (tree_idx, tree) in self.trees.iter().enumerate() {
+            for child in tree.children(tree.root) {
+                match tree.kind(child) {
+                    SyntaxKind::PackageDecl => {
+                        let pkg_name = tree
+                            .child(child, SyntaxKind::Name)
+                            .map(|n| bare_text(tree, n).trim().to_string())
+                            .unwrap_or_default();
+                        for sub in tree.children(child) {
+                            register_item(
+                                tree_idx,
+                                sub,
+                                (!pkg_name.is_empty()).then_some(pkg_name.as_str()),
+                                None,
+                                &mut class_defs,
+                                &mut extern_methods,
+                            );
+                        }
+                    }
+                    SyntaxKind::ClassDecl | SyntaxKind::FunctionDecl | SyntaxKind::TaskDecl => {
+                        register_item(
+                            tree_idx,
+                            child,
+                            None,
+                            None,
+                            &mut class_defs,
+                            &mut extern_methods,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for inst in &self.elab.instances {
+            let (tree_idx, def_node) = inst.def_node;
+            if let Some(tree) = self.trees.get(tree_idx) {
+                for child in tree.children(def_node) {
+                    register_item(
+                        tree_idx,
+                        child,
+                        None,
+                        Some(inst.id),
+                        &mut class_defs,
+                        &mut extern_methods,
+                    );
+                }
+            }
+        }
+        self.class_defs = class_defs;
+        self.extern_methods = extern_methods;
+    }
+
+    fn collect_hvl_typedefs(&mut self) {
+        let top_inst = self.elab.tops[0];
+        let mut td_nodes: Vec<(InstanceId, Option<String>, usize, NodeId)> = Vec::new();
+        for (tree_idx, tree) in self.trees.iter().enumerate() {
+            for child in tree.children(tree.root) {
+                match tree.kind(child) {
+                    SyntaxKind::TypedefDecl => {
+                        td_nodes.push((top_inst, None, tree_idx, child));
+                    }
+                    SyntaxKind::PackageDecl => {
+                        let pkg = tree
+                            .child(child, SyntaxKind::Name)
+                            .map(|n| bare_text(tree, n).trim().to_string());
+                        for sub in tree.children(child) {
+                            if tree.kind(sub) == SyntaxKind::TypedefDecl {
+                                td_nodes.push((top_inst, pkg.clone(), tree_idx, sub));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for inst in &self.elab.instances {
+            let (tree_idx, def_node) = inst.def_node;
+            if let Some(tree) = self.trees.get(tree_idx) {
+                for child in tree.children(def_node) {
+                    if tree.kind(child) == SyntaxKind::TypedefDecl {
+                        td_nodes.push((inst.id, None, tree_idx, child));
+                    }
+                }
+            }
+        }
+        let empty_td = BTreeMap::new();
+        for (inst_id, pkg, tree_idx, node) in td_nodes {
+            let tree = &self.trees[tree_idx];
+            let Some(nm_node) = tree.child(node, SyntaxKind::Name) else {
+                continue;
+            };
+            let name = bare_text(tree, nm_node).trim().to_string();
+            let dt = tree.child(node, SyntaxKind::DataType);
+            if dt.is_none() {
+                continue;
+            }
+            if let Ok(Some(ty)) = self.try_resolve_hvl_type_from_nodes(
+                inst_id,
+                "",
+                &[],
+                &empty_td,
+                tree_idx,
+                dt,
+                Some(node),
+            ) {
+                if ty.is_hvl() {
+                    if let Some(p) = pkg {
+                        self.hvl_typedefs.insert(format!("{p}::{name}"), ty.clone());
+                    }
+                    self.hvl_typedefs.entry(name).or_insert(ty);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn lower_clocking_blocks(&mut self) -> SimResult<()> {
+        let mut default_refs: Vec<(InstanceId, String)> = Vec::new();
+        for inst_idx in 0..self.elab.instances.len() {
+            let inst_id = InstanceId(inst_idx as u32);
+            let scope_id = self.inst_to_scope[&inst_id];
+            let inst_path = self.elab.instances[inst_idx].path.clone();
+
+            let mut cb_items: Vec<(usize, NodeId, String, Vec<(String, CVal)>)> = Vec::new();
+            for item in &self.elab.instances[inst_idx].items {
+                if item.kind == ElabItemKind::ClockingDecl {
+                    cb_items.push((
+                        item.tree,
+                        item.node,
+                        item.scope_prefix.clone(),
+                        item.gen_consts.clone(),
+                    ));
+                }
+            }
+            let (def_tree, def_node) = self.elab.instances[inst_idx].def_node;
+            if let Some(tree) = self.trees.get(def_tree) {
+                for child in tree.children(def_node) {
+                    if tree.kind(child) == SyntaxKind::ClockingDecl
+                        && !cb_items
+                            .iter()
+                            .any(|(t, n, _, _)| *t == def_tree && *n == child)
+                    {
+                        cb_items.push((def_tree, child, String::new(), Vec::new()));
+                    }
+                }
+            }
+
+            for (tree_idx, cb_node, scope_prefix, gen_consts) in cb_items {
+                let tree = &self.trees[tree_idx];
+                let own = own_toks(tree, cb_node);
+                let is_default = own.contains(&"default") || own.contains(&"global");
+                let cb_name = tree
+                    .child(cb_node, SyntaxKind::Name)
+                    .map(|n| bare_text(tree, n).trim().to_string())
+                    .unwrap_or_default();
+
+                let tc_node = tree.child(cb_node, SyntaxKind::TimingControl);
+                let item_nodes: Vec<NodeId> = tree
+                    .children(cb_node)
+                    .filter(|&c| tree.kind(c) == SyntaxKind::ClockingItem)
+                    .collect();
+                if tc_node.is_none() && item_nodes.is_empty() && !cb_name.is_empty() && is_default {
+                    default_refs.push((inst_id, cb_name));
+                    continue;
+                }
+
+                // Parse clocking event sensitivity (`@(posedge clk)`).
+                let mut event = Vec::new();
+                if let Some(tc) = tc_node {
+                    let empty_locals = BTreeMap::new();
+                    let empty_td = BTreeMap::new();
+                    let mut ev_nodes: Vec<NodeId> = tree
+                        .children(tc)
+                        .filter(|&c| tree.kind(c) == SyntaxKind::EventExpr)
+                        .collect();
+                    if ev_nodes.is_empty() {
+                        if let Some(expr_n) = tree
+                            .children(tc)
+                            .find(|&c| tree.kind(c) != SyntaxKind::Attribute)
+                        {
+                            ev_nodes.push(expr_n);
+                        }
+                    }
+                    for ev_n in ev_nodes {
+                        let tree = &self.trees[tree_idx];
+                        let (edge, expr_n) = if tree.kind(ev_n) == SyntaxKind::EventExpr {
+                            let edge_kw = first_token_text(tree, ev_n).unwrap_or("");
+                            let edge = match edge_kw {
+                                "posedge" => EdgeKind::Posedge,
+                                "negedge" => EdgeKind::Negedge,
+                                "edge" => EdgeKind::Edge,
+                                _ => EdgeKind::Any,
+                            };
+                            let Some(ec) = tree
+                                .children(ev_n)
+                                .find(|&c| tree.kind(c) != SyntaxKind::Attribute)
+                            else {
+                                continue;
+                            };
+                            (edge, ec)
+                        } else {
+                            (EdgeKind::Any, ev_n)
+                        };
+                        let lowered = self.bind_and_lower_self_expr(
+                            inst_id,
+                            &scope_prefix,
+                            &gen_consts,
+                            &empty_locals,
+                            &empty_td,
+                            tree_idx,
+                            expr_n,
+                        )?;
+                        let mut sigs = Vec::new();
+                        lowered.collect_reads(&mut sigs);
+                        sigs.sort_unstable();
+                        sigs.dedup();
+                        for sig in sigs {
+                            event.push(SensitivityItem { signal: sig, edge });
+                        }
+                    }
+                }
+
+                let mut default_input_skew = ClockingSkew::Step1;
+                let mut default_output_skew = ClockingSkew::Zero;
+                for &ci in &item_nodes {
+                    let tree = &self.trees[tree_idx];
+                    if first_keyword_text(tree, ci) == Some("default") {
+                        let (in_sk, out_sk) = parse_clocking_item_skews(tree, ci);
+                        if let Some(sk) = in_sk {
+                            default_input_skew = sk;
+                        }
+                        if let Some(sk) = out_sk {
+                            default_output_skew = sk;
+                        }
+                    }
+                }
+
+                let mut signals: BTreeMap<String, ClockingSignal> = BTreeMap::new();
+                for &ci in &item_nodes {
+                    let tree = &self.trees[tree_idx];
+                    let kw = first_keyword_text(tree, ci).unwrap_or("");
+                    if !matches!(kw, "input" | "output" | "inout") {
+                        continue;
+                    }
+                    let (in_sk_opt, out_sk_opt) = parse_clocking_item_skews(tree, ci);
+                    let item_in_skew = in_sk_opt.unwrap_or(default_input_skew);
+                    let item_out_skew = out_sk_opt.unwrap_or(default_output_skew);
+                    let item_is_in = matches!(kw, "input" | "inout");
+                    let item_is_out = matches!(kw, "output" | "inout");
+
+                    let decls: Vec<NodeId> = tree
+                        .children(ci)
+                        .filter(|&c| tree.kind(c) == SyntaxKind::Declarator)
+                        .collect();
+                    for decl in decls {
+                        let tree = &self.trees[tree_idx];
+                        let Some(nm_node) = tree.child(decl, SyntaxKind::Name) else {
+                            continue;
+                        };
+                        let sig_name = bare_text(tree, nm_node).trim().to_string();
+                        let rhs_expr_node = tree.children(decl).find(|&c| {
+                            !matches!(
+                                tree.kind(c),
+                                SyntaxKind::Name | SyntaxKind::Dim | SyntaxKind::Attribute
+                            )
+                        });
+                        let target_sig = if let Some(en) = rhs_expr_node {
+                            let empty_locals = BTreeMap::new();
+                            let empty_td = BTreeMap::new();
+                            let expr = self.bind_and_lower_self_expr(
+                                inst_id,
+                                &scope_prefix,
+                                &gen_consts,
+                                &empty_locals,
+                                &empty_td,
+                                tree_idx,
+                                en,
+                            )?;
+                            if let SimExpr::Signal(s) = expr {
+                                s
+                            } else {
+                                let mut reads = Vec::new();
+                                expr.collect_reads(&mut reads);
+                                reads.first().copied().ok_or_else(|| {
+                                    SimError::Elaborate(format!(
+                                        "clocking signal '{sig_name}' target expression must reference a signal"
+                                    ))
+                                })?
+                            }
+                        } else {
+                            let sym_id = self.elab.instances[inst_idx]
+                                .resolve_lexical(&scope_prefix, &sig_name)
+                                .ok_or_else(|| {
+                                    SimError::Elaborate(format!(
+                                        "clocking signal '{sig_name}' not found in '{inst_path}'"
+                                    ))
+                                })?;
+                            self.sym_to_signal.get(&sym_id).copied().ok_or_else(|| {
+                                SimError::Elaborate(format!(
+                                    "clocking signal '{sig_name}' in '{inst_path}' is not a packed signal"
+                                ))
+                            })?
+                        };
+
+                        if let Some(existing) = signals.get_mut(&sig_name) {
+                            if item_is_in {
+                                existing.is_input = true;
+                                existing.input_skew = item_in_skew;
+                            }
+                            if item_is_out {
+                                existing.is_output = true;
+                                existing.output_skew = item_out_skew;
+                            }
+                        } else {
+                            signals.insert(
+                                sig_name.clone(),
+                                ClockingSignal {
+                                    name: sig_name,
+                                    target: target_sig,
+                                    is_input: item_is_in,
+                                    is_output: item_is_out,
+                                    input_skew: item_in_skew,
+                                    output_skew: item_out_skew,
+                                },
+                            );
+                        }
+                    }
+                }
+
+                let cb_id = ClockingId(self.design.clockings.len() as u32);
+                let effective_name = if cb_name.is_empty() {
+                    format!("__default_cb_{}", cb_id.0)
+                } else {
+                    cb_name.clone()
+                };
+                let full_path = format!("{inst_path}.{effective_name}");
+                self.design.clockings.push(ClockingDecl {
+                    id: cb_id,
+                    name: effective_name.clone(),
+                    full_path,
+                    scope: scope_id,
+                    event,
+                    default_input_skew,
+                    default_output_skew,
+                    signals,
+                });
+                self.clocking_by_inst
+                    .insert((inst_id, effective_name), cb_id);
+                if is_default {
+                    self.default_clocking_by_inst.insert(inst_id, cb_id);
+                }
+            }
+        }
+        for (inst_id, cb_name) in default_refs {
+            if let Some(&cb_id) = self.clocking_by_inst.get(&(inst_id, cb_name)) {
+                self.default_clocking_by_inst.insert(inst_id, cb_id);
+            }
+        }
+        Ok(())
+    }
+
+    fn lower_hvl_vars(&mut self) -> SimResult<()> {
+        let empty_td = BTreeMap::new();
+        for sym_idx in 0..self.elab.symbols.len() {
+            let sym_id = SymbolId(sym_idx as u32);
+            if self.sym_to_signal.contains_key(&sym_id)
+                || self.sym_to_array.contains_key(&sym_id)
+                || self.net_alias_segments.contains_key(&sym_id)
+            {
+                continue;
+            }
+            let sym = &self.elab.symbols[sym_idx];
+            if matches!(
+                sym.kind,
+                SymbolKind::Param { .. } | SymbolKind::Genvar | SymbolKind::Net { .. }
+            ) {
+                continue;
+            }
+            if matches!(sym.ty, RtlType::Interface { .. }) {
+                continue;
+            }
+            let inst_id = sym.instance;
+            let Some(&scope_id) = self.inst_to_scope.get(&inst_id) else {
+                continue;
+            };
+            let (tree_idx, dnode) = sym.decl_node;
+            let parent_idx = self
+                .parents
+                .get(tree_idx)
+                .and_then(|p| p.get(dnode.0 as usize))
+                .copied()
+                .unwrap_or(u32::MAX);
+            let dt_node = if parent_idx == u32::MAX {
+                None
+            } else {
+                self.trees[tree_idx].child(NodeId(parent_idx), SyntaxKind::DataType)
+            };
+            let scope_prefix = sym.init_scope_prefix.clone();
+            let sym_name = sym.rel_path.clone();
+            let sym_full_path = sym.full_path.clone();
+            let init_node = sym.init_node.or_else(|| {
+                let tree = &self.trees[tree_idx];
+                if tree.kind(dnode) == SyntaxKind::Declarator {
+                    tree.children(dnode)
+                        .find(|&c| {
+                            !matches!(
+                                tree.kind(c),
+                                SyntaxKind::Name | SyntaxKind::Dim | SyntaxKind::Attribute
+                            )
+                        })
+                        .map(|n| (tree_idx, n))
+                } else {
+                    None
+                }
+            });
+
+            let hvl_ty = self.try_resolve_hvl_type_from_nodes(
+                inst_id,
+                &scope_prefix,
+                &[],
+                &empty_td,
+                tree_idx,
+                dt_node,
+                Some(dnode),
+            )?;
+            let Some(ty) = hvl_ty.filter(HvlType::is_hvl) else {
+                continue;
+            };
+
+            let var_id = HvlVarId(self.design.hvl_vars.len() as u32);
+            self.design.hvl_vars.push(HvlVarDecl {
+                id: var_id,
+                name: sym_name.clone(),
+                full_path: sym_full_path.clone(),
+                scope: scope_id,
+                ty,
+                init: None,
+            });
+            self.design.hvl_var_by_path.insert(sym_full_path, var_id);
+            self.sym_to_hvl_var.insert(sym_id, var_id);
+            self.hvl_var_by_inst.insert((inst_id, sym_name), var_id);
+            if let Some((it, in_node)) = init_node {
+                self.hvl_var_init_nodes
+                    .push((var_id, inst_id, scope_prefix, it, in_node));
+            }
+        }
+
+        // Also lower package-level and `$unit`-level HVL variables.
+        let top_inst = self.elab.tops[0];
+        let top_scope = self.inst_to_scope[&top_inst];
+        let mut pkg_decls: Vec<(Option<String>, usize, NodeId)> = Vec::new();
+        for (tree_idx, tree) in self.trees.iter().enumerate() {
+            for child in tree.children(tree.root) {
+                match tree.kind(child) {
+                    SyntaxKind::DataDecl => {
+                        pkg_decls.push((None, tree_idx, child));
+                    }
+                    SyntaxKind::PackageDecl => {
+                        let pkg = tree
+                            .child(child, SyntaxKind::Name)
+                            .map(|n| bare_text(tree, n).trim().to_string());
+                        for sub in tree.children(child) {
+                            if tree.kind(sub) == SyntaxKind::DataDecl {
+                                pkg_decls.push((pkg.clone(), tree_idx, sub));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (pkg, tree_idx, dd) in pkg_decls {
+            let tree = &self.trees[tree_idx];
+            let dt = tree.child(dd, SyntaxKind::DataType);
+            let decls: Vec<NodeId> = tree
+                .children(dd)
+                .filter(|&c| tree.kind(c) == SyntaxKind::Declarator)
+                .collect();
+            for decl in decls {
+                let tree = &self.trees[tree_idx];
+                let Some(nm_node) = tree.child(decl, SyntaxKind::Name) else {
+                    continue;
+                };
+                let name = bare_text(tree, nm_node).trim().to_string();
+                let init_node = tree.children(decl).find(|&c| {
+                    !matches!(
+                        tree.kind(c),
+                        SyntaxKind::Name | SyntaxKind::Dim | SyntaxKind::Attribute
+                    )
+                });
+                let hvl_ty = self.try_resolve_hvl_type_from_nodes(
+                    top_inst,
+                    "",
+                    &[],
+                    &empty_td,
+                    tree_idx,
+                    dt,
+                    Some(decl),
+                )?;
+                let Some(ty) = hvl_ty.filter(HvlType::is_hvl) else {
+                    continue;
+                };
+                let full_path = match &pkg {
+                    Some(p) => format!("{p}::{name}"),
+                    None => format!("$unit::{name}"),
+                };
+                if self.design.hvl_var_by_path.contains_key(&full_path) {
+                    continue;
+                }
+                let var_id = HvlVarId(self.design.hvl_vars.len() as u32);
+                self.design.hvl_vars.push(HvlVarDecl {
+                    id: var_id,
+                    name: name.clone(),
+                    full_path: full_path.clone(),
+                    scope: top_scope,
+                    ty,
+                    init: None,
+                });
+                self.design.hvl_var_by_path.insert(full_path, var_id);
+                if let Some(in_n) = init_node {
+                    self.hvl_var_init_nodes
+                        .push((var_id, top_inst, String::new(), tree_idx, in_n));
+                }
+            }
+        }
+
+        // Also scan direct `DataDecl` children of instances in case `svlang` omitted any
+        // non-synthesizable declaration (e.g., `virtual interface` or parameterized class handle).
+        for inst_idx in 0..self.elab.instances.len() {
+            let inst_id = InstanceId(inst_idx as u32);
+            let scope_id = self.inst_to_scope[&inst_id];
+            let inst_path = self.elab.instances[inst_idx].path.clone();
+            let (tree_idx, def_node) = self.elab.instances[inst_idx].def_node;
+            let Some(tree) = self.trees.get(tree_idx) else {
+                continue;
+            };
+            let dds: Vec<NodeId> = tree
+                .children(def_node)
+                .filter(|&c| tree.kind(c) == SyntaxKind::DataDecl)
+                .collect();
+            for dd in dds {
+                let tree = &self.trees[tree_idx];
+                let own = own_toks(tree, dd);
+                if own
+                    .iter()
+                    .any(|&t| matches!(t, "input" | "output" | "inout" | "ref"))
+                {
+                    continue;
+                }
+                let dt = tree.child(dd, SyntaxKind::DataType);
+                let decls: Vec<NodeId> = tree
+                    .children(dd)
+                    .filter(|&c| tree.kind(c) == SyntaxKind::Declarator)
+                    .collect();
+                for decl in decls {
+                    let tree = &self.trees[tree_idx];
+                    let Some(nm_node) = tree.child(decl, SyntaxKind::Name) else {
+                        continue;
+                    };
+                    let name = bare_text(tree, nm_node).trim().to_string();
+                    if self.hvl_var_by_inst.contains_key(&(inst_id, name.clone())) {
+                        continue;
+                    }
+                    if let Some(sym_id) = self.elab.instances[inst_idx].symbol(&name) {
+                        if self.sym_to_signal.contains_key(&sym_id)
+                            || self.sym_to_array.contains_key(&sym_id)
+                            || self.net_alias_segments.contains_key(&sym_id)
+                        {
+                            continue;
+                        }
+                    }
+                    let init_node = tree.children(decl).find(|&c| {
+                        !matches!(
+                            tree.kind(c),
+                            SyntaxKind::Name | SyntaxKind::Dim | SyntaxKind::Attribute
+                        )
+                    });
+                    let hvl_ty = self.try_resolve_hvl_type_from_nodes(
+                        inst_id,
+                        "",
+                        &[],
+                        &empty_td,
+                        tree_idx,
+                        dt,
+                        Some(decl),
+                    )?;
+                    let Some(ty) = hvl_ty.filter(HvlType::is_hvl) else {
+                        continue;
+                    };
+                    let full_path = format!("{inst_path}.{name}");
+                    let var_id = HvlVarId(self.design.hvl_vars.len() as u32);
+                    self.design.hvl_vars.push(HvlVarDecl {
+                        id: var_id,
+                        name: name.clone(),
+                        full_path: full_path.clone(),
+                        scope: scope_id,
+                        ty,
+                        init: None,
+                    });
+                    self.design.hvl_var_by_path.insert(full_path, var_id);
+                    self.hvl_var_by_inst.insert((inst_id, name), var_id);
+                    if let Some(in_n) = init_node {
+                        self.hvl_var_init_nodes.push((
+                            var_id,
+                            inst_id,
+                            String::new(),
+                            tree_idx,
+                            in_n,
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn populate_interface_infos_structure(&mut self) {
+        for inst_idx in 0..self.elab.instances.len() {
+            if !self.elab.instances[inst_idx].is_interface {
+                continue;
+            }
+            let inst_id = InstanceId(inst_idx as u32);
+            let scope_id = self.inst_to_scope[&inst_id];
+            let def_name = self.elab.instances[inst_idx].definition.clone();
+
+            let mut signals = BTreeMap::new();
+            let mut arrays = BTreeMap::new();
+            for &sym_id in &self.elab.instances[inst_idx].symbols {
+                let name = self.elab.symbols[sym_id.0 as usize].rel_path.clone();
+                if let Some(&sig_id) = self.sym_to_signal.get(&sym_id) {
+                    signals.insert(name, sig_id);
+                } else if let Some(&arr_id) = self.sym_to_array.get(&sym_id) {
+                    arrays.insert(name, arr_id);
+                }
+            }
+
+            let mut clockings = BTreeMap::new();
+            for ((ii, nm), &cid) in &self.clocking_by_inst {
+                if *ii == inst_id {
+                    clockings.insert(nm.clone(), cid);
+                }
+            }
+
+            let mut modports = BTreeMap::new();
+            for (mp_name, mp_ports) in &self.elab.instances[inst_idx].modports {
+                let converted: Vec<(String, ParamDir)> = mp_ports
+                    .iter()
+                    .map(|(n, d)| {
+                        let pd = match d {
+                            PortDir::Input => ParamDir::Input,
+                            PortDir::Output => ParamDir::Output,
+                            PortDir::Inout => ParamDir::Inout,
+                            PortDir::Ref => ParamDir::Ref,
+                        };
+                        (n.clone(), pd)
+                    })
+                    .collect();
+                modports.insert(mp_name.clone(), converted);
+            }
+
+            self.design.interfaces.insert(
+                scope_id,
+                InterfaceInfo {
+                    scope: scope_id,
+                    def_name,
+                    signals,
+                    arrays,
+                    hvl_vars: BTreeMap::new(),
+                    subroutines: BTreeMap::new(),
+                    clockings,
+                    modports,
+                },
+            );
+        }
+    }
+
+    fn populate_interface_infos_hvl_and_subs(&mut self) -> SimResult<()> {
+        for inst_idx in 0..self.elab.instances.len() {
+            if !self.elab.instances[inst_idx].is_interface {
+                continue;
+            }
+            let inst_id = InstanceId(inst_idx as u32);
+            let scope_id = self.inst_to_scope[&inst_id];
+
+            let mut hvl_vars = BTreeMap::new();
+            for ((ii, nm), &vid) in &self.hvl_var_by_inst {
+                if *ii == inst_id {
+                    hvl_vars.insert(nm.clone(), vid);
+                }
+            }
+
+            let sub_list = self.elab.instances[inst_idx].subroutines.clone();
+            let mut subroutines = BTreeMap::new();
+            for (sp, nm, kind, tree, node) in sub_list {
+                if sp.is_empty() {
+                    let sub_id =
+                        self.ensure_subroutine_lowered(kind, tree, node, Some(inst_id), &sp)?;
+                    subroutines.insert(nm, sub_id);
+                }
+            }
+
+            if let Some(info) = self.design.interfaces.get_mut(&scope_id) {
+                info.hvl_vars = hvl_vars;
+                info.subroutines = subroutines;
+            }
+        }
+        Ok(())
+    }
+
+    fn lower_non_param_classes(&mut self) -> SimResult<()> {
+        let names: Vec<String> = self
+            .class_defs
+            .iter()
+            .filter(|(_, e)| !e.is_parameterized)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for name in names {
+            let _ = self.ensure_class_lowered(&name, &[], &BTreeMap::new())?;
+        }
+        Ok(())
+    }
+
+    fn lower_hvl_var_inits(&mut self) -> SimResult<()> {
+        let pending = std::mem::take(&mut self.hvl_var_init_nodes);
+        let empty_locals = BTreeMap::new();
+        let empty_td = BTreeMap::new();
+        for (var_id, inst_id, scope_prefix, tree_idx, init_node) in pending {
+            let expected = self.design.hvl_vars[var_id.0 as usize].ty.clone();
+            let (expr, _) = self.lower_expr_hvl(
+                inst_id,
+                &scope_prefix,
+                &[],
+                &empty_locals,
+                &empty_td,
+                tree_idx,
+                init_node,
+                Some(&expected),
+            )?;
+            self.design.hvl_vars[var_id.0 as usize].init = Some(expr);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_resolve_hvl_type_from_nodes(
+        &mut self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        gen_consts: &[(String, CVal)],
+        local_typedefs: &BTreeMap<String, RtlType>,
+        tree_idx: usize,
+        dt_opt: Option<NodeId>,
+        decl_opt: Option<NodeId>,
+    ) -> SimResult<Option<HvlType>> {
+        let tree = &self.trees[tree_idx];
+        let unpacked_dims: Vec<NodeId> = decl_opt
+            .map(|dn| {
+                tree.children(dn)
+                    .filter(|&c| tree.kind(c) == SyntaxKind::Dim)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let base_ty_opt: Option<HvlType> = if let Some(dt) = dt_opt {
+            self.resolve_base_hvl_dtype(
+                inst_id,
+                scope_prefix,
+                gen_consts,
+                local_typedefs,
+                tree_idx,
+                dt,
+            )?
+        } else {
+            None
+        };
+
+        if unpacked_dims.is_empty() {
+            return Ok(base_ty_opt);
+        }
+
+        // Check if any unpacked dimension is dynamic (`[]`, `[$]`, `[*]`, `[type]`).
+        let mut has_hvl_dim = false;
+        for &dim in &unpacked_dims {
+            if self
+                .classify_unpacked_dim(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    local_typedefs,
+                    tree_idx,
+                    dim,
+                )
+                .is_some()
+            {
+                has_hvl_dim = true;
+                break;
+            }
+        }
+        if !has_hvl_dim {
+            if base_ty_opt.as_ref().is_some_and(HvlType::is_hvl) {
+                // Fixed-size unpacked array of HVL elements: model as DynArray or reject.
+                return Ok(base_ty_opt.map(|e| HvlType::DynArray(Box::new(e))));
+            }
+            return Ok(None);
+        }
+
+        let mut cur = match base_ty_opt {
+            Some(t) => t,
+            None => HvlType::Packed {
+                width: 1,
+                signed: false,
+                four_state: true,
+            },
+        };
+        for &dim in unpacked_dims.iter().rev() {
+            match self.classify_unpacked_dim(
+                inst_id,
+                scope_prefix,
+                gen_consts,
+                local_typedefs,
+                tree_idx,
+                dim,
+            ) {
+                Some(UnpackedDimKind::Queue) => {
+                    cur = HvlType::Queue(Box::new(cur));
+                }
+                Some(UnpackedDimKind::DynArray) | None => {
+                    cur = HvlType::DynArray(Box::new(cur));
+                }
+                Some(UnpackedDimKind::Assoc {
+                    key_is_string,
+                    key_width,
+                    key_signed,
+                }) => {
+                    cur = HvlType::AssocArray {
+                        key_is_string,
+                        key_width,
+                        key_signed,
+                        elem: Box::new(cur),
+                    };
+                }
+            }
+        }
+        Ok(Some(cur))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_base_hvl_dtype(
+        &mut self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        gen_consts: &[(String, CVal)],
+        local_typedefs: &BTreeMap<String, RtlType>,
+        tree_idx: usize,
+        dt: NodeId,
+    ) -> SimResult<Option<HvlType>> {
+        let tree = &self.trees[tree_idx];
+        let own = own_toks(tree, dt);
+        let first = own.first().copied().unwrap_or("");
+        match first {
+            "string" => return Ok(Some(HvlType::String)),
+            "event" => return Ok(Some(HvlType::Event)),
+            "void" => return Ok(Some(HvlType::Void)),
+            "virtual" => {
+                let names: Vec<String> = tree
+                    .children(dt)
+                    .filter(|&c| tree.kind(c) == SyntaxKind::Name)
+                    .map(|n| bare_text(tree, n).trim().to_string())
+                    .collect();
+                let def_name = names.first().cloned().unwrap_or_default();
+                let modport = names.get(1).cloned();
+                return Ok(Some(HvlType::VirtualInterface { def_name, modport }));
+            }
+            "semaphore" => return Ok(Some(HvlType::Semaphore)),
+            "mailbox" => return Ok(Some(HvlType::Mailbox)),
+            _ => {}
+        }
+
+        // Check `type_name` (possibly scoped `pkg::Name` or parameterized `Name#(args)`).
+        let raw_head = extract_dtype_head_name(tree, dt);
+        if raw_head == "semaphore" {
+            return Ok(Some(HvlType::Semaphore));
+        }
+        if raw_head == "mailbox" {
+            return Ok(Some(HvlType::Mailbox));
+        }
+        if raw_head == "string" {
+            return Ok(Some(HvlType::String));
+        }
+        if let Some(tp) = self.current_type_params.get(&raw_head).cloned() {
+            return Ok(Some(tp));
+        }
+        if let Some(td) = self.hvl_typedefs.get(&raw_head).cloned() {
+            return Ok(Some(td));
+        }
+
+        // Class type (non-parameterized or parameterized `C#(args)`).
+        if self.class_defs.contains_key(&raw_head) {
+            let cid = self.resolve_class_type_spec(
+                inst_id,
+                scope_prefix,
+                gen_consts,
+                local_typedefs,
+                tree_idx,
+                dt,
+                &raw_head,
+            )?;
+            return Ok(Some(HvlType::Class(cid)));
+        }
+
+        // Try resolving packed type via `ExprBinder` (with active class params merged in).
+        let mut combined_consts = gen_consts.to_vec();
+        if let Some(cid) = self.current_class {
+            if let Some(cp) = self.class_param_consts.get(&cid) {
+                combined_consts.extend(cp.iter().cloned());
+            }
+        }
+        let mut arena = ExprArena::new();
+        let mut binder = ExprBinder::new(
+            self.trees,
+            self.elab,
+            inst_id,
+            scope_prefix,
+            &combined_consts,
+            &mut arena,
+        );
+        for (k, v) in local_typedefs {
+            binder.local_typedefs.insert(k.clone(), v.clone());
+        }
+        if let Some(rtl_ty) = binder.eval_simple_dtype(tree_idx, dt, Some(inst_id), scope_prefix) {
+            if let Some((width, signed, four_state)) = rtl_ty.integral_shape() {
+                return Ok(Some(HvlType::Packed {
+                    width,
+                    signed,
+                    four_state,
+                }));
+            }
+        }
+
+        // Fast fallback for standard integral keywords with optional packed `[hi:lo]` dim.
+        if let Some(packed) = self.fallback_packed_dtype(
+            inst_id,
+            scope_prefix,
+            &combined_consts,
+            local_typedefs,
+            tree_idx,
+            dt,
+        ) {
+            return Ok(Some(packed));
+        }
+
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fallback_packed_dtype(
+        &mut self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        gen_consts: &[(String, CVal)],
+        local_typedefs: &BTreeMap<String, RtlType>,
+        tree_idx: usize,
+        dt: NodeId,
+    ) -> Option<HvlType> {
+        let tree = &self.trees[tree_idx];
+        let own = own_toks(tree, dt);
+        let first = own.first().copied().unwrap_or("");
+        let (base_w, base_s, four_state) = match first {
+            "bit" => (1u32, false, false),
+            "logic" | "reg" => (1, false, true),
+            "byte" => (8, true, false),
+            "shortint" => (16, true, false),
+            "int" => (32, true, false),
+            "longint" => (64, true, false),
+            "integer" => (32, true, true),
+            "time" => (64, false, true),
+            _ => return None,
+        };
+        let signed = if own.contains(&"unsigned") {
+            false
+        } else if own.contains(&"signed") {
+            true
+        } else {
+            base_s
+        };
+        let dims: Vec<NodeId> = tree
+            .children(dt)
+            .filter(|&c| tree.kind(c) == SyntaxKind::Dim)
+            .collect();
+        let mut width = base_w;
+        let empty_locals = BTreeMap::new();
+        for dim in dims {
+            if let Some((l, r)) = self.eval_dim_bounds(
+                inst_id,
+                scope_prefix,
+                gen_consts,
+                &empty_locals,
+                local_typedefs,
+                tree_idx,
+                dim,
+            ) {
+                width = width.saturating_mul((l.abs_diff(r) + 1) as u32);
+            }
+        }
+        Some(HvlType::Packed {
+            width: width.max(1),
+            signed,
+            four_state,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn classify_unpacked_dim(
+        &mut self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        gen_consts: &[(String, CVal)],
+        local_typedefs: &BTreeMap<String, RtlType>,
+        tree_idx: usize,
+        dim: NodeId,
+    ) -> Option<UnpackedDimKind> {
+        let tree = &self.trees[tree_idx];
+        let toks: Vec<&str> = tree
+            .token_range(dim)
+            .into_iter()
+            .filter(|&ti| !tree.tokens[ti as usize].kind.is_trivia())
+            .map(|ti| &*tree.tokens[ti as usize].text)
+            .collect();
+        let inner = toks
+            .strip_prefix(&["["])
+            .and_then(|s| s.strip_suffix(&["]"]))
+            .unwrap_or(&toks);
+        if inner.is_empty() {
+            return Some(UnpackedDimKind::DynArray);
+        }
+        if inner[0] == "$" {
+            return Some(UnpackedDimKind::Queue);
+        }
+        if inner == ["*"] {
+            return Some(UnpackedDimKind::Assoc {
+                key_is_string: false,
+                key_width: 64,
+                key_signed: true,
+            });
+        }
+        if inner == ["string"] {
+            return Some(UnpackedDimKind::Assoc {
+                key_is_string: true,
+                key_width: 32,
+                key_signed: false,
+            });
+        }
+        if let Some(dt) = tree.child(dim, SyntaxKind::DataType) {
+            if let Ok(Some(kty)) = self.resolve_base_hvl_dtype(
+                inst_id,
+                scope_prefix,
+                gen_consts,
+                local_typedefs,
+                tree_idx,
+                dt,
+            ) {
+                return Some(match kty {
+                    HvlType::String => UnpackedDimKind::Assoc {
+                        key_is_string: true,
+                        key_width: 32,
+                        key_signed: false,
+                    },
+                    HvlType::Packed { width, signed, .. } => UnpackedDimKind::Assoc {
+                        key_is_string: false,
+                        key_width: width,
+                        key_signed: signed,
+                    },
+                    _ => UnpackedDimKind::Assoc {
+                        key_is_string: false,
+                        key_width: 32,
+                        key_signed: true,
+                    },
+                });
+            }
+        }
+        if matches!(
+            inner[0],
+            "int" | "integer" | "byte" | "shortint" | "longint" | "bit" | "logic" | "reg" | "time"
+        ) {
+            let (kw, ks) = match inner[0] {
+                "byte" => (8, true),
+                "shortint" => (16, true),
+                "longint" => (64, true),
+                "time" => (64, false),
+                "bit" | "logic" | "reg" => (32, false),
+                _ => (32, true),
+            };
+            return Some(UnpackedDimKind::Assoc {
+                key_is_string: false,
+                key_width: kw,
+                key_signed: ks,
+            });
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_class_type_spec(
+        &mut self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        gen_consts: &[(String, CVal)],
+        local_typedefs: &BTreeMap<String, RtlType>,
+        tree_idx: usize,
+        dt: NodeId,
+        class_name: &str,
+    ) -> SimResult<ClassId> {
+        let entry = self
+            .class_defs
+            .get(class_name)
+            .cloned()
+            .ok_or_else(|| SimError::Elaborate(format!("unknown class '{class_name}'")))?;
+        let pv_node = self.trees[tree_idx].child(dt, SyntaxKind::ParamList);
+        if !entry.is_parameterized || pv_node.is_none() {
+            return self.ensure_class_lowered(class_name, &[], &BTreeMap::new());
+        }
+        let pv_node = pv_node.unwrap_or(dt);
+
+        // Parse formal parameters from the class header's `ParamPortList`.
+        let formal_params = self.extract_class_formal_params(&entry);
+        let mut val_overrides: Vec<(String, CVal)> = Vec::new();
+        let mut type_overrides: BTreeMap<String, HvlType> = BTreeMap::new();
+
+        let arg_container = self.trees[tree_idx]
+            .child(pv_node, SyntaxKind::ArgList)
+            .unwrap_or(pv_node);
+        let arg_nodes: Vec<NodeId> = self.trees[tree_idx]
+            .children(arg_container)
+            .filter(|&c| self.trees[tree_idx].kind(c) != SyntaxKind::Attribute)
+            .collect();
+        let mut pos_idx = 0usize;
+        for arg_n in arg_nodes {
+            let tree = &self.trees[tree_idx];
+            let (named, inner_n) = if tree.kind(arg_n) == SyntaxKind::Arg {
+                let nm = tree
+                    .child(arg_n, SyntaxKind::Name)
+                    .map(|n| bare_text(tree, n).trim().to_string());
+                let val_n = tree
+                    .children(arg_n)
+                    .find(|&c| !matches!(tree.kind(c), SyntaxKind::Name | SyntaxKind::Attribute));
+                (nm, val_n)
+            } else {
+                (None, Some(arg_n))
+            };
+            let Some(val_n) = inner_n else {
+                continue;
+            };
+            let formal = if let Some(ref nm) = named {
+                formal_params.iter().find(|p| p.name == *nm)
+            } else {
+                let p = formal_params.get(pos_idx);
+                pos_idx += 1;
+                p
+            };
+            let Some(formal) = formal else {
+                continue;
+            };
+            if formal.is_type {
+                let dt_arg = if self.trees[tree_idx].kind(val_n) == SyntaxKind::DataType {
+                    Some(val_n)
+                } else {
+                    self.trees[tree_idx].child(val_n, SyntaxKind::DataType)
+                };
+                if let Some(resolved) = if let Some(dt_n) = dt_arg {
+                    self.resolve_base_hvl_dtype(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        local_typedefs,
+                        tree_idx,
+                        dt_n,
+                    )?
+                } else {
+                    // `val_n` may be parsed as `NameExpr` (e.g. `int`, `string`, `Tx`).
+                    self.resolve_type_arg_expr_node(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        local_typedefs,
+                        tree_idx,
+                        val_n,
+                    )?
+                } {
+                    type_overrides.insert(formal.name.clone(), resolved);
+                }
+            } else {
+                let mut combined = gen_consts.to_vec();
+                if let Some(cid) = self.current_class {
+                    if let Some(cp) = self.class_param_consts.get(&cid) {
+                        combined.extend(cp.iter().cloned());
+                    }
+                }
+                let mut arena = ExprArena::new();
+                let mut binder = ExprBinder::new(
+                    self.trees,
+                    self.elab,
+                    inst_id,
+                    scope_prefix,
+                    &combined,
+                    &mut arena,
+                );
+                if let Some(eid) = binder.bind_self(tree_idx, val_n) {
+                    if let Some(cv) = arena.get(eid).cval.clone() {
+                        val_overrides.push((formal.name.clone(), cv));
+                    }
+                }
+            }
+        }
+
+        self.ensure_class_lowered(class_name, &val_overrides, &type_overrides)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_type_arg_expr_node(
+        &mut self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        gen_consts: &[(String, CVal)],
+        local_typedefs: &BTreeMap<String, RtlType>,
+        tree_idx: usize,
+        node: NodeId,
+    ) -> SimResult<Option<HvlType>> {
+        let raw = bare_text(&self.trees[tree_idx], node);
+        let trimmed = raw.trim();
+        let wrap = format!("module __svrun_t; {trimmed} __x; endmodule\n");
+        let t = parse_source(&wrap, "__svrun_t.sv", svlang::syntax::Options::default());
+        if let Some(m) = t.child(t.root, SyntaxKind::ModuleDecl) {
+            if let Some(dd) = t.child(m, SyntaxKind::DataDecl) {
+                if let Some(dt) = t.child(dd, SyntaxKind::DataType) {
+                    let head = extract_dtype_head_name(&t, dt);
+                    match head.as_str() {
+                        "string" => return Ok(Some(HvlType::String)),
+                        "event" => return Ok(Some(HvlType::Event)),
+                        "semaphore" => return Ok(Some(HvlType::Semaphore)),
+                        "mailbox" => return Ok(Some(HvlType::Mailbox)),
+                        "int" => {
+                            return Ok(Some(HvlType::Packed {
+                                width: 32,
+                                signed: true,
+                                four_state: false,
+                            }));
+                        }
+                        "integer" => {
+                            return Ok(Some(HvlType::Packed {
+                                width: 32,
+                                signed: true,
+                                four_state: true,
+                            }));
+                        }
+                        "byte" => {
+                            return Ok(Some(HvlType::Packed {
+                                width: 8,
+                                signed: true,
+                                four_state: false,
+                            }));
+                        }
+                        "shortint" => {
+                            return Ok(Some(HvlType::Packed {
+                                width: 16,
+                                signed: true,
+                                four_state: false,
+                            }));
+                        }
+                        "longint" => {
+                            return Ok(Some(HvlType::Packed {
+                                width: 64,
+                                signed: true,
+                                four_state: false,
+                            }));
+                        }
+                        "bit" => {
+                            return Ok(Some(HvlType::Packed {
+                                width: 1,
+                                signed: false,
+                                four_state: false,
+                            }));
+                        }
+                        "logic" | "reg" => {
+                            return Ok(Some(HvlType::Packed {
+                                width: 1,
+                                signed: false,
+                                four_state: true,
+                            }));
+                        }
+                        _ => {}
+                    }
+                    if let Some(tp) = self.current_type_params.get(&head).cloned() {
+                        return Ok(Some(tp));
+                    }
+                    if let Some(td) = self.hvl_typedefs.get(&head).cloned() {
+                        return Ok(Some(td));
+                    }
+                    if self.class_defs.contains_key(&head) {
+                        let cid = self.ensure_class_lowered(&head, &[], &BTreeMap::new())?;
+                        return Ok(Some(HvlType::Class(cid)));
+                    }
+                }
+            }
+        }
+        let _ = (inst_id, scope_prefix, gen_consts, local_typedefs);
+        Ok(None)
+    }
+
+    fn extract_class_formal_params(&self, entry: &ClassDefEntry) -> Vec<ClassFormalParam> {
+        let tree = &self.trees[entry.tree];
+        let Some(hdr) = tree.child(entry.node, SyntaxKind::Header) else {
+            return Vec::new();
+        };
+        let Some(ppl) = tree.child(hdr, SyntaxKind::ParamList) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for p in tree
+            .children(ppl)
+            .filter(|&c| tree.kind(c) == SyntaxKind::ParamDecl)
+        {
+            let own = own_toks(tree, p);
+            let is_type = own.contains(&"type");
+            if is_type {
+                let name = tree
+                    .child(p, SyntaxKind::Name)
+                    .map(|n| bare_text(tree, n).trim().to_string())
+                    .unwrap_or_default();
+                let default_dt = tree.child(p, SyntaxKind::DataType);
+                if !name.is_empty() {
+                    out.push(ClassFormalParam {
+                        name,
+                        is_type: true,
+                        default_dt,
+                        default_expr: None,
+                    });
+                }
+            } else {
+                for decl in tree
+                    .children(p)
+                    .filter(|&c| tree.kind(c) == SyntaxKind::Declarator)
+                {
+                    let name = tree
+                        .child(decl, SyntaxKind::Name)
+                        .map(|n| bare_text(tree, n).trim().to_string())
+                        .unwrap_or_default();
+                    let def_e = tree.children(decl).find(|&c| {
+                        !matches!(
+                            tree.kind(c),
+                            SyntaxKind::Name | SyntaxKind::Dim | SyntaxKind::Attribute
+                        )
+                    });
+                    if !name.is_empty() {
+                        out.push(ClassFormalParam {
+                            name,
+                            is_type: false,
+                            default_dt: None,
+                            default_expr: def_e,
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn ensure_class_lowered(
+        &mut self,
+        class_name: &str,
+        val_overrides: &[(String, CVal)],
+        type_overrides: &BTreeMap<String, HvlType>,
+    ) -> SimResult<ClassId> {
+        let entry =
+            self.class_defs.get(class_name).cloned().ok_or_else(|| {
+                SimError::Elaborate(format!("class '{class_name}' is not declared"))
+            })?;
+        let effective_inst = entry.inst.unwrap_or(self.elab.tops[0]);
+        let empty_td = BTreeMap::new();
+
+        // Fill default values for any formal parameters not overridden.
+        let formals = self.extract_class_formal_params(&entry);
+        let mut final_vals: Vec<(String, CVal)> = Vec::new();
+        let mut final_types: BTreeMap<String, HvlType> = BTreeMap::new();
+        for f in &formals {
+            if f.is_type {
+                if let Some(ty) = type_overrides.get(&f.name) {
+                    final_types.insert(f.name.clone(), ty.clone());
+                } else if let Some(dt) = f.default_dt {
+                    if let Some(ty) = self.resolve_base_hvl_dtype(
+                        effective_inst,
+                        "",
+                        &final_vals,
+                        &empty_td,
+                        entry.tree,
+                        dt,
+                    )? {
+                        final_types.insert(f.name.clone(), ty);
+                    }
+                }
+            } else if let Some((_, cv)) = val_overrides.iter().find(|(k, _)| *k == f.name) {
+                final_vals.push((f.name.clone(), cv.clone()));
+            } else if let Some(def_e) = f.default_expr {
+                let mut arena = ExprArena::new();
+                let mut binder = ExprBinder::new(
+                    self.trees,
+                    self.elab,
+                    effective_inst,
+                    "",
+                    &final_vals,
+                    &mut arena,
+                );
+                if let Some(eid) = binder.bind_self(entry.tree, def_e) {
+                    if let Some(cv) = arena.get(eid).cval.clone() {
+                        final_vals.push((f.name.clone(), cv));
+                    }
+                }
+            }
+        }
+
+        // Canonical specialization key (always uses the definition's canonical name so
+        // `Counter` and `tb_pkg::Counter` share a single `ClassId` and static storage).
+        let base_canon = &entry.canon_name;
+        let canon_name = if formals.is_empty() {
+            base_canon.clone()
+        } else {
+            let mut parts = Vec::new();
+            for f in &formals {
+                if f.is_type {
+                    if let Some(t) = final_types.get(&f.name) {
+                        parts.push(format!("{}={t:?}", f.name));
+                    }
+                } else if let Some((_, cv)) = final_vals.iter().find(|(k, _)| *k == f.name) {
+                    parts.push(format!("{}={}", f.name, cval_to_logic4(cv).format_dec()));
+                }
+            }
+            format!("{base_canon}#({})", parts.join(","))
+        };
+
+        if let Some(&cid) = self.class_cache.get(&canon_name) {
+            return Ok(cid);
+        }
+
+        // Check `extends` clause and lower base class first.
+        let (base_id, extends_arg_list) = {
+            let tree = &self.trees[entry.tree];
+            let ext_node = tree
+                .child(entry.node, SyntaxKind::Header)
+                .and_then(|h| tree.child(h, SyntaxKind::Extends));
+            if let Some(ext) = ext_node {
+                if first_keyword_text(tree, ext) == Some("extends") {
+                    let base_dt = tree.child(ext, SyntaxKind::DataType);
+                    let al = tree.child(ext, SyntaxKind::ArgList);
+                    if let Some(bdt) = base_dt {
+                        let base_raw = extract_dtype_head_name(tree, bdt);
+                        let prev_tp =
+                            std::mem::replace(&mut self.current_type_params, final_types.clone());
+                        let bid_res = self.resolve_class_type_spec(
+                            effective_inst,
+                            "",
+                            &final_vals,
+                            &empty_td,
+                            entry.tree,
+                            bdt,
+                            &base_raw,
+                        );
+                        self.current_type_params = prev_tp;
+                        (Some(bid_res?), al)
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            }
+        };
+
+        let is_virtual = own_toks(&self.trees[entry.tree], entry.node).contains(&"virtual");
+        let cid = ClassId(self.design.classes.len() as u32);
+        self.class_cache.insert(canon_name.clone(), cid);
+        self.class_param_consts.insert(cid, final_vals.clone());
+        self.class_type_params.insert(cid, final_types.clone());
+
+        let (mut fields, mut field_index, mut vtable) = if let Some(bid) = base_id {
+            let base = &self.design.classes[bid.0 as usize];
+            (
+                base.fields.clone(),
+                base.field_index.clone(),
+                base.vtable.clone(),
+            )
+        } else {
+            (Vec::new(), BTreeMap::new(), BTreeMap::new())
+        };
+
+        self.design.classes.push(ClassDecl {
+            id: cid,
+            name: canon_name.clone(),
+            base: base_id,
+            is_virtual,
+            fields: Vec::new(),
+            field_index: BTreeMap::new(),
+            static_fields: Vec::new(),
+            static_field_index: BTreeMap::new(),
+            constructor: None,
+            methods: BTreeMap::new(),
+            vtable: BTreeMap::new(),
+        });
+
+        let prev_class = self.current_class.replace(cid);
+        let prev_tp = std::mem::replace(&mut self.current_type_params, final_types.clone());
+
+        let class_children: Vec<NodeId> = self.trees[entry.tree].children(entry.node).collect();
+        let mut static_fields: Vec<ClassFieldDecl> = Vec::new();
+        let mut static_field_index: BTreeMap<String, u32> = BTreeMap::new();
+        let mut pending_field_inits: Vec<(bool, usize, NodeId)> = Vec::new();
+        let mut pending_methods: Vec<(String, ElabItemKind, usize, NodeId, bool, bool, bool)> =
+            Vec::new();
+
+        for child in class_children {
+            let tree = &self.trees[entry.tree];
+            match tree.kind(child) {
+                SyntaxKind::ConstraintDecl | SyntaxKind::CovergroupDecl => {
+                    self.current_class = prev_class;
+                    self.current_type_params = prev_tp;
+                    return Err(SimError::UnsupportedConstruct(
+                        "constraints and covergroups are out of scope for simulation-only v0.4.0"
+                            .to_string(),
+                    ));
+                }
+                SyntaxKind::DataDecl => {
+                    let own = own_toks(tree, child);
+                    if own.contains(&"rand") || own.contains(&"randc") {
+                        self.current_class = prev_class;
+                        self.current_type_params = prev_tp;
+                        return Err(SimError::UnsupportedConstruct(
+                            "rand/randc properties are out of scope for simulation-only v0.4.0"
+                                .to_string(),
+                        ));
+                    }
+                    let is_static = own.contains(&"static");
+                    let dt = tree.child(child, SyntaxKind::DataType);
+                    let decls: Vec<NodeId> = tree
+                        .children(child)
+                        .filter(|&c| tree.kind(c) == SyntaxKind::Declarator)
+                        .collect();
+                    for decl in decls {
+                        let tree = &self.trees[entry.tree];
+                        let Some(nm_node) = tree.child(decl, SyntaxKind::Name) else {
+                            continue;
+                        };
+                        let fname = bare_text(tree, nm_node).trim().to_string();
+                        let init_n = tree.children(decl).find(|&c| {
+                            !matches!(
+                                tree.kind(c),
+                                SyntaxKind::Name | SyntaxKind::Dim | SyntaxKind::Attribute
+                            )
+                        });
+                        let fty = self
+                            .try_resolve_hvl_type_from_nodes(
+                                effective_inst,
+                                "",
+                                &final_vals,
+                                &empty_td,
+                                entry.tree,
+                                dt,
+                                Some(decl),
+                            )?
+                            .unwrap_or(HvlType::Packed {
+                                width: 32,
+                                signed: true,
+                                four_state: false,
+                            });
+                        if is_static {
+                            let idx = static_fields.len();
+                            static_field_index.insert(fname.clone(), idx as u32);
+                            static_fields.push(ClassFieldDecl {
+                                name: fname,
+                                ty: fty,
+                                init: None,
+                            });
+                            if let Some(in_n) = init_n {
+                                pending_field_inits.push((true, idx, in_n));
+                            }
+                        } else {
+                            let idx = fields.len();
+                            field_index.insert(fname.clone(), idx as u32);
+                            fields.push(ClassFieldDecl {
+                                name: fname,
+                                ty: fty,
+                                init: None,
+                            });
+                            if let Some(in_n) = init_n {
+                                pending_field_inits.push((false, idx, in_n));
+                            }
+                        }
+                    }
+                }
+                SyntaxKind::FunctionDecl | SyntaxKind::TaskDecl | SyntaxKind::MethodPrototype => {
+                    let own = own_toks(tree, child);
+                    let is_extern =
+                        own.contains(&"extern") || tree.kind(child) == SyntaxKind::MethodPrototype;
+                    let is_pure = own.contains(&"pure");
+                    let is_virtual_m = own.contains(&"virtual");
+                    let is_static_m = own.contains(&"static");
+                    let is_task = tree.kind(child) == SyntaxKind::TaskDecl || own.contains(&"task");
+                    let mname = subroutine_decl_name(tree, child).unwrap_or_default();
+                    if mname.is_empty() || is_pure {
+                        continue;
+                    }
+                    let is_ctor = mname == "new";
+                    let (m_kind, m_tree, m_node) = if is_extern {
+                        let short_cls = class_name.rsplit("::").next().unwrap_or(class_name);
+                        if let Some(&(ek, et, en)) = self
+                            .extern_methods
+                            .get(&(short_cls.to_string(), mname.clone()))
+                        {
+                            (ek, et, en)
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        (
+                            if is_task {
+                                ElabItemKind::TaskDecl
+                            } else {
+                                ElabItemKind::FunctionDecl
+                            },
+                            entry.tree,
+                            child,
+                        )
+                    };
+                    pending_methods.push((
+                        mname,
+                        m_kind,
+                        m_tree,
+                        m_node,
+                        is_virtual_m,
+                        is_static_m,
+                        is_ctor,
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        // Commit fields & placeholders before lowering method bodies so methods can see
+        // every property and call any sibling/recursive method.
+        self.design.classes[cid.0 as usize].fields = fields;
+        self.design.classes[cid.0 as usize].field_index = field_index;
+        self.design.classes[cid.0 as usize].static_fields = static_fields;
+        self.design.classes[cid.0 as usize].static_field_index = static_field_index;
+
+        let mut method_stubs: Vec<(
+            String,
+            SubroutineId,
+            ElabItemKind,
+            usize,
+            NodeId,
+            bool,
+            BTreeMap<String, LocalInfo>,
+            Option<RtlType>,
+            Option<HvlType>,
+        )> = Vec::new();
+        let mut explicit_ctor: Option<SubroutineId> = None;
+
+        for (mname, m_kind, m_tree, m_node, is_virtual_m, is_static_m, is_ctor) in pending_methods {
+            let (sub_id, sub_locals, ret_ty_opt, ret_hvl_ty_opt) = self.create_class_method_stub(
+                cid,
+                &canon_name,
+                &mname,
+                m_kind,
+                m_tree,
+                m_node,
+                effective_inst,
+                &final_vals,
+                is_ctor,
+            )?;
+            let inherited_virtual = vtable.contains_key(&mname);
+            let effective_virtual = is_virtual_m || inherited_virtual;
+            if is_ctor {
+                explicit_ctor = Some(sub_id);
+                self.design.classes[cid.0 as usize].constructor = Some(sub_id);
+            } else {
+                self.design.classes[cid.0 as usize].methods.insert(
+                    mname.clone(),
+                    ClassMethodEntry {
+                        sub: sub_id,
+                        is_virtual: effective_virtual,
+                        is_static: is_static_m,
+                    },
+                );
+                if effective_virtual {
+                    vtable.insert(mname.clone(), sub_id);
+                }
+            }
+            method_stubs.push((
+                mname,
+                sub_id,
+                m_kind,
+                m_tree,
+                m_node,
+                is_ctor,
+                sub_locals,
+                ret_ty_opt,
+                ret_hvl_ty_opt,
+            ));
+        }
+        self.design.classes[cid.0 as usize].vtable = vtable;
+
+        // Lower field initializers.
+        let empty_locals = BTreeMap::new();
+        for (is_static, idx, init_n) in pending_field_inits {
+            let expected = if is_static {
+                self.design.classes[cid.0 as usize].static_fields[idx]
+                    .ty
+                    .clone()
+            } else {
+                self.design.classes[cid.0 as usize].fields[idx].ty.clone()
+            };
+            let (expr, _) = self.lower_expr_hvl(
+                effective_inst,
+                "",
+                &final_vals,
+                &empty_locals,
+                &empty_td,
+                entry.tree,
+                init_n,
+                Some(&expected),
+            )?;
+            if is_static {
+                self.design.classes[cid.0 as usize].static_fields[idx].init = Some(expr);
+            } else {
+                self.design.classes[cid.0 as usize].fields[idx].init = Some(expr);
+            }
+        }
+
+        // Lower method bodies.
+        for (
+            _mname,
+            sub_id,
+            _m_kind,
+            m_tree,
+            m_node,
+            is_ctor,
+            mut sub_locals,
+            ret_ty,
+            ret_hvl_ty,
+        ) in method_stubs
+        {
+            let mut sub_ctx = SubLoweringCtx {
+                is_automatic: true,
+                ret_ty,
+                ret_hvl_ty,
+                static_locals: Vec::new(),
+            };
+            let mut local_typedefs = BTreeMap::new();
+            let body_node = self.trees[m_tree].child(m_node, SyntaxKind::Body);
+            let mut body = if let Some(bn) = body_node {
+                let prev_fork = self.in_fork_scope;
+                self.in_fork_scope = subtree_has_par_block(&self.trees[m_tree], bn);
+                let res = self.lower_stmt(
+                    effective_inst,
+                    "",
+                    &final_vals,
+                    &mut sub_locals,
+                    &mut local_typedefs,
+                    Some(&mut sub_ctx),
+                    m_tree,
+                    bn,
+                );
+                self.in_fork_scope = prev_fork;
+                res?
+            } else {
+                Stmt::Noop
+            };
+
+            // If constructor has a base class with a constructor and didn't call `super.new(...)`,
+            // prepend an implicit `super.new(...)` call (IEEE 1800-2023 §8.15).
+            if is_ctor {
+                if let Some(bid) = base_id {
+                    if self.class_has_constructor(bid) && !stmt_has_super_new(&body) {
+                        let super_args = if let Some(al) = extends_arg_list {
+                            self.lower_class_ctor_args(
+                                effective_inst,
+                                "",
+                                &final_vals,
+                                &sub_locals,
+                                &local_typedefs,
+                                entry.tree,
+                                Some(al),
+                                bid,
+                            )?
+                        } else {
+                            self.lower_class_ctor_args(
+                                effective_inst,
+                                "",
+                                &final_vals,
+                                &sub_locals,
+                                &local_typedefs,
+                                entry.tree,
+                                None,
+                                bid,
+                            )?
+                        };
+                        let super_call = Stmt::MethodCall {
+                            obj: Some(Box::new(SimExpr::This)),
+                            static_class: bid,
+                            method: "new".to_string(),
+                            is_super: true,
+                            args: super_args,
+                        };
+                        body = Stmt::Block(vec![super_call, body]);
+                    }
+                }
+            }
+            self.design.subroutines[sub_id.0 as usize].body = body;
+        }
+
+        // If no explicit constructor was declared on derived class, synthesize one calling `super.new(...)`.
+        if explicit_ctor.is_none() {
+            if let Some(bid) = base_id {
+                if self.class_has_constructor(bid) {
+                    let super_args = self.lower_class_ctor_args(
+                        effective_inst,
+                        "",
+                        &final_vals,
+                        &empty_locals,
+                        &empty_td,
+                        entry.tree,
+                        extends_arg_list,
+                        bid,
+                    )?;
+                    let sub_id = SubroutineId(self.design.subroutines.len() as u32);
+                    self.design.subroutine_locs.push(SourceLoc::UNKNOWN);
+                    self.design.subroutines.push(SubroutineDecl {
+                        id: sub_id,
+                        name: format!("{canon_name}::new"),
+                        is_task: false,
+                        is_automatic: true,
+                        params: Vec::new(),
+                        ret_slot: None,
+                        ret_width: 1,
+                        ret_signed: false,
+                        ret_four_state: false,
+                        ret_hvl_ty: None,
+                        owner_class: Some(cid),
+                        is_constructor: true,
+                        static_locals: Vec::new(),
+                        body: Stmt::MethodCall {
+                            obj: Some(Box::new(SimExpr::This)),
+                            static_class: bid,
+                            method: "new".to_string(),
+                            is_super: true,
+                            args: super_args,
+                        },
+                    });
+                    self.design.classes[cid.0 as usize].constructor = Some(sub_id);
+                }
+            }
+        }
+
+        self.current_class = prev_class;
+        self.current_type_params = prev_tp;
+        Ok(cid)
+    }
+
+    fn class_has_constructor(&self, cid: ClassId) -> bool {
+        let mut cur = Some(cid);
+        while let Some(id) = cur {
+            if let Some(cls) = self.design.class(id) {
+                if cls.constructor.is_some() {
+                    return true;
+                }
+                cur = cls.base;
+            } else {
+                break;
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn create_class_method_stub(
+        &mut self,
+        cid: ClassId,
+        canon_class: &str,
+        mname: &str,
+        kind: ElabItemKind,
+        m_tree: usize,
+        m_node: NodeId,
+        effective_inst: InstanceId,
+        gen_consts: &[(String, CVal)],
+        is_ctor: bool,
+    ) -> SimResult<(
+        SubroutineId,
+        BTreeMap<String, LocalInfo>,
+        Option<RtlType>,
+        Option<HvlType>,
+    )> {
+        let is_task = kind == ElabItemKind::TaskDecl;
+        let formals = extract_subroutine_formals(&self.trees[m_tree], m_node);
+        let empty_td = BTreeMap::new();
+        let mut sub_locals = BTreeMap::new();
+        let mut params = Vec::with_capacity(formals.len());
+
+        for formal in &formals {
+            let dir = match formal.dir {
+                PortDir::Input => ParamDir::Input,
+                PortDir::Output => ParamDir::Output,
+                PortDir::Inout => ParamDir::Inout,
+                PortDir::Ref => ParamDir::Ref,
+            };
+            let hvl_ty = self
+                .try_resolve_hvl_type_from_nodes(
+                    effective_inst,
+                    "",
+                    gen_consts,
+                    &empty_td,
+                    m_tree,
+                    formal.dtype,
+                    formal.decl,
+                )?
+                .unwrap_or(HvlType::Packed {
+                    width: 32,
+                    signed: true,
+                    four_state: false,
+                });
+            let (width, signed, four_state, rtl_ty, stored_hvl) = match &hvl_ty {
+                HvlType::Packed {
+                    width,
+                    signed,
+                    four_state,
+                } => (
+                    *width,
+                    *signed,
+                    *four_state,
+                    RtlType::Integral {
+                        width: *width,
+                        signed: *signed,
+                        four_state: *four_state,
+                    },
+                    None,
+                ),
+                _ => (
+                    32,
+                    false,
+                    false,
+                    RtlType::NonSynthesizable("hvl".to_string()),
+                    Some(hvl_ty.clone()),
+                ),
+            };
+            let slot = self.alloc_local_slot(width, four_state);
+            sub_locals.insert(
+                formal.name.clone(),
+                LocalInfo {
+                    slot,
+                    ty: rtl_ty,
+                    hvl_ty: stored_hvl.clone(),
+                    packed_bounds: None,
+                    cval: None,
+                },
+            );
+            params.push(SubroutineParam {
+                slot,
+                name: formal.name.clone(),
+                dir,
+                width,
+                signed,
+                four_state,
+                hvl_ty: stored_hvl,
+            });
+        }
+
+        let (ret_slot, ret_width, ret_signed, ret_four_state, ret_ty_opt, ret_hvl_ty_opt) =
+            if is_task || is_ctor {
+                (None, 1, false, false, None, None)
+            } else {
+                let rt_node = self.trees[m_tree].child(m_node, SyntaxKind::ReturnType);
+                let rt_dt = rt_node.and_then(|rt| {
+                    self.trees[m_tree]
+                        .child(rt, SyntaxKind::DataType)
+                        .or(Some(rt))
+                });
+                let hvl_ret = self.try_resolve_hvl_type_from_nodes(
+                    effective_inst,
+                    "",
+                    gen_consts,
+                    &empty_td,
+                    m_tree,
+                    rt_dt,
+                    None,
+                )?;
+                match hvl_ret {
+                    None | Some(HvlType::Void) => (None, 1, false, false, None, None),
+                    Some(HvlType::Packed {
+                        width,
+                        signed,
+                        four_state,
+                    }) => {
+                        let rslot = self.alloc_local_slot(width, four_state);
+                        let rty = RtlType::Integral {
+                            width,
+                            signed,
+                            four_state,
+                        };
+                        sub_locals.insert(
+                            mname.to_string(),
+                            LocalInfo {
+                                slot: rslot,
+                                ty: rty.clone(),
+                                hvl_ty: None,
+                                packed_bounds: None,
+                                cval: None,
+                            },
+                        );
+                        (Some(rslot), width, signed, four_state, Some(rty), None)
+                    }
+                    Some(hvl_ty) => {
+                        let rslot = self.alloc_local_slot(32, false);
+                        sub_locals.insert(
+                            mname.to_string(),
+                            LocalInfo {
+                                slot: rslot,
+                                ty: RtlType::NonSynthesizable("hvl".to_string()),
+                                hvl_ty: Some(hvl_ty.clone()),
+                                packed_bounds: None,
+                                cval: None,
+                            },
+                        );
+                        (Some(rslot), 32, false, false, None, Some(hvl_ty))
+                    }
+                }
+            };
+
+        let sub_id = SubroutineId(self.design.subroutines.len() as u32);
+        let sub_loc = self.node_loc(m_tree, m_node);
+        self.design.subroutine_locs.push(sub_loc);
+        self.design.subroutines.push(SubroutineDecl {
+            id: sub_id,
+            name: format!("{canon_class}::{mname}"),
+            is_task,
+            is_automatic: true,
+            params,
+            ret_slot,
+            ret_width,
+            ret_signed,
+            ret_four_state,
+            ret_hvl_ty: ret_hvl_ty_opt.clone(),
+            owner_class: Some(cid),
+            is_constructor: is_ctor,
+            static_locals: Vec::new(),
+            body: Stmt::Noop,
+        });
+        Ok((sub_id, sub_locals, ret_ty_opt, ret_hvl_ty_opt))
+    }
+
+    // -----------------------------------------------------------------------
+    // HVL statement, call, LHS, and expression lowering (v0.4.0)
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_par_block(
+        &mut self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        gen_consts: &[(String, CVal)],
+        locals: &mut BTreeMap<String, LocalInfo>,
+        local_typedefs: &mut BTreeMap<String, RtlType>,
+        mut sub_ctx: Option<&mut SubLoweringCtx>,
+        tree_idx: usize,
+        node: NodeId,
+    ) -> SimResult<Stmt> {
+        let tree = &self.trees[tree_idx];
+        let own = own_toks(tree, node);
+        let kind = if own.contains(&"join_none") {
+            ForkKind::JoinNone
+        } else if own.contains(&"join_any") {
+            ForkKind::JoinAny
+        } else {
+            ForkKind::Join
+        };
+        let kids: Vec<NodeId> = tree
+            .children(node)
+            .filter(|&c| {
+                !matches!(
+                    tree.kind(c),
+                    SyntaxKind::Attribute
+                        | SyntaxKind::Name
+                        | SyntaxKind::EndLabel
+                        | SyntaxKind::StmtLabel
+                )
+            })
+            .collect();
+        let mut branches = Vec::with_capacity(kids.len());
+        let prev_fork = self.in_fork_scope;
+        self.in_fork_scope = true;
+        for child in kids {
+            let mut branch_locals = locals.clone();
+            let mut branch_td = local_typedefs.clone();
+            let stmt = self.lower_stmt(
+                inst_id,
+                scope_prefix,
+                gen_consts,
+                &mut branch_locals,
+                &mut branch_td,
+                sub_ctx.as_deref_mut(),
+                tree_idx,
+                child,
+            )?;
+            branches.push(stmt);
+        }
+        self.in_fork_scope = prev_fork;
+        let loc = self.node_loc(tree_idx, node);
+        let summary = readable_node_text(&self.trees[tree_idx], node);
+        Ok(self.wrap_stmt(loc, summary, Stmt::Fork { kind, branches }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_wait_stmt(
+        &mut self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        gen_consts: &[(String, CVal)],
+        locals: &mut BTreeMap<String, LocalInfo>,
+        local_typedefs: &mut BTreeMap<String, RtlType>,
+        sub_ctx: Option<&mut SubLoweringCtx>,
+        tree_idx: usize,
+        node: NodeId,
+    ) -> SimResult<Stmt> {
+        let tree = &self.trees[tree_idx];
+        let own = own_toks(tree, node);
+        if own.contains(&"fork") {
+            let loc = self.node_loc(tree_idx, node);
+            return Ok(self.wrap_stmt(loc, "wait fork".to_string(), Stmt::WaitFork));
+        }
+        let kids: Vec<NodeId> = tree
+            .children(node)
+            .filter(|&c| !matches!(tree.kind(c), SyntaxKind::Attribute | SyntaxKind::StmtLabel))
+            .collect();
+        let cond_node = kids.first().copied().ok_or_else(|| {
+            SimError::UnsupportedConstruct("malformed wait statement".to_string())
+        })?;
+        let cond = self.bind_and_lower_cond_expr(
+            inst_id,
+            scope_prefix,
+            gen_consts,
+            locals,
+            local_typedefs,
+            tree_idx,
+            cond_node,
+        )?;
+        let body = match kids.get(1) {
+            Some(&bn) => self.lower_stmt(
+                inst_id,
+                scope_prefix,
+                gen_consts,
+                locals,
+                local_typedefs,
+                sub_ctx,
+                tree_idx,
+                bn,
+            )?,
+            None => Stmt::Noop,
+        };
+        let loc = self.node_loc(tree_idx, node);
+        let summary = readable_node_text(&self.trees[tree_idx], node);
+        Ok(self.wrap_stmt(
+            loc,
+            summary,
+            Stmt::WaitCond {
+                cond,
+                body: Box::new(body),
+            },
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_event_trigger(
+        &mut self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        gen_consts: &[(String, CVal)],
+        locals: &BTreeMap<String, LocalInfo>,
+        local_typedefs: &BTreeMap<String, RtlType>,
+        tree_idx: usize,
+        node: NodeId,
+    ) -> SimResult<Stmt> {
+        let tree = &self.trees[tree_idx];
+        let own = own_toks(tree, node);
+        let nonblocking = own.contains(&"->>");
+        let tc_opt = tree.child(node, SyntaxKind::TimingControl);
+        let target_node = tree
+            .children(node)
+            .find(|&c| {
+                !matches!(
+                    tree.kind(c),
+                    SyntaxKind::Attribute | SyntaxKind::StmtLabel | SyntaxKind::TimingControl
+                )
+            })
+            .ok_or_else(|| {
+                SimError::UnsupportedConstruct("missing target in event trigger".to_string())
+            })?;
+        let delay = if let Some(tc) = tc_opt {
+            let tree = &self.trees[tree_idx];
+            if first_token_text(tree, tc) == Some("#") {
+                if let Some(dn) = tree
+                    .children(tc)
+                    .find(|&c| tree.kind(c) != SyntaxKind::Attribute)
+                {
+                    Some(self.bind_and_lower_self_expr(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        dn,
+                    )?)
+                } else {
+                    let parsed = second_token_text(tree, tc)
+                        .unwrap_or("0")
+                        .trim()
+                        .parse::<u64>()
+                        .unwrap_or(0);
+                    Some(SimExpr::Const(Logic4::from_u64(64, false, parsed)))
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (target, _) = self.lower_expr_hvl(
+            inst_id,
+            scope_prefix,
+            gen_consts,
+            locals,
+            local_typedefs,
+            tree_idx,
+            target_node,
+            Some(&HvlType::Event),
+        )?;
+        let loc = self.node_loc(tree_idx, node);
+        let summary = readable_node_text(&self.trees[tree_idx], node);
+        Ok(self.wrap_stmt(
+            loc,
+            summary,
+            Stmt::EventTrigger {
+                target,
+                nonblocking,
+                delay,
+            },
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_foreach_stmt(
+        &mut self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        gen_consts: &[(String, CVal)],
+        locals: &mut BTreeMap<String, LocalInfo>,
+        local_typedefs: &mut BTreeMap<String, RtlType>,
+        sub_ctx: Option<&mut SubLoweringCtx>,
+        tree_idx: usize,
+        node: NodeId,
+    ) -> SimResult<Stmt> {
+        let tree = &self.trees[tree_idx];
+        let body_node = tree
+            .children(node)
+            .find(|&c| !matches!(tree.kind(c), SyntaxKind::Attribute | SyntaxKind::StmtLabel))
+            .ok_or_else(|| {
+                SimError::UnsupportedConstruct("missing body in foreach loop".to_string())
+            })?;
+
+        // Extract tokens between `(` and `)` in `foreach (container[iter])`.
+        let mut header_toks: Vec<String> = Vec::new();
+        let mut depth = 0i32;
+        for c in &tree.node(node).children {
+            if let Child::Token(ti) = *c {
+                if tree.tokens[ti as usize].kind.is_trivia() {
+                    continue;
+                }
+                let t = &*tree.tokens[ti as usize].text;
+                if t == "(" {
+                    depth += 1;
+                    if depth == 1 {
+                        continue;
+                    }
+                } else if t == ")" {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                if depth >= 1 {
+                    header_toks.push(t.to_string());
+                }
+            }
+        }
+        let Some(lb_idx) = header_toks.iter().rposition(|t| t == "[") else {
+            return Err(SimError::UnsupportedConstruct(
+                "malformed foreach header (missing `[iter]`)".to_string(),
+            ));
+        };
+        let Some(rb_idx) = header_toks.iter().rposition(|t| t == "]") else {
+            return Err(SimError::UnsupportedConstruct(
+                "malformed foreach header (missing `]`)".to_string(),
+            ));
+        };
+        if rb_idx <= lb_idx + 1 {
+            return Err(SimError::UnsupportedConstruct(
+                "empty iterator in foreach header".to_string(),
+            ));
+        }
+        let container_str = header_toks[..lb_idx].join("");
+        let iter_name = header_toks[lb_idx + 1].clone();
+
+        // Check if container is a fixed-size unpacked array first.
+        if let Some(sym_id) =
+            self.elab.instances[inst_id.0 as usize].resolve_lexical(scope_prefix, &container_str)
+        {
+            if let Some(&arr_id) = self.sym_to_array.get(&sym_id) {
+                let (left, right) = self.design.arrays[arr_id.0 as usize].dims[0];
+                let iter_slot = self.alloc_local_slot(32, false);
+                let mut loop_locals = locals.clone();
+                loop_locals.insert(
+                    iter_name,
+                    LocalInfo {
+                        slot: iter_slot,
+                        ty: RtlType::Integral {
+                            width: 32,
+                            signed: true,
+                            four_state: false,
+                        },
+                        hvl_ty: None,
+                        packed_bounds: None,
+                        cval: None,
+                    },
+                );
+                let body = self.lower_stmt(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    &mut loop_locals,
+                    local_typedefs,
+                    sub_ctx,
+                    tree_idx,
+                    body_node,
+                )?;
+                let step_op = if left <= right {
+                    SimBinaryOp::Add
+                } else {
+                    SimBinaryOp::Sub
+                };
+                let cmp_op = if left <= right {
+                    SimBinaryOp::Le
+                } else {
+                    SimBinaryOp::Ge
+                };
+                return Ok(Stmt::For {
+                    init: Some(Box::new(Stmt::LocalDecl {
+                        slot: iter_slot,
+                        width: 32,
+                        signed: true,
+                        four_state: false,
+                        init: Some(SimExpr::Const(Logic4::from_i64(32, true, left as i64))),
+                    })),
+                    cond: Some(SimExpr::Binary {
+                        op: cmp_op,
+                        lhs: Box::new(SimExpr::Local(iter_slot)),
+                        rhs: Box::new(SimExpr::Const(Logic4::from_i64(32, true, right as i64))),
+                    }),
+                    step: Some(Box::new(Stmt::Assign {
+                        lhs: LhsTarget::Local(iter_slot),
+                        rhs: SimExpr::Binary {
+                            op: step_op,
+                            lhs: Box::new(SimExpr::Local(iter_slot)),
+                            rhs: Box::new(SimExpr::Const(Logic4::from_i64(32, true, 1))),
+                        },
+                        nonblocking: false,
+                    })),
+                    body: Box::new(body),
+                });
+            }
+        }
+
+        // Resolve HVL container (`q`, `arr`, `aa`, `this.q`, `obj.aa`, etc.).
+        let (container_expr, container_ty) =
+            self.resolve_foreach_hvl_container(inst_id, scope_prefix, locals, &container_str)?;
+        let (is_assoc, key_is_string, key_width, key_signed) = match &container_ty {
+            HvlType::Queue(_) | HvlType::DynArray(_) => (false, false, 32u32, true),
+            HvlType::AssocArray {
+                key_is_string,
+                key_width,
+                key_signed,
+                ..
+            } => (true, *key_is_string, *key_width, *key_signed),
+            other => {
+                return Err(SimError::UnsupportedConstruct(format!(
+                    "foreach container '{container_str}' has non-iterable type {other:?}"
+                )));
+            }
+        };
+
+        let iter_slot = self.alloc_local_slot(key_width, false);
+        let mut loop_locals = locals.clone();
+        loop_locals.insert(
+            iter_name,
+            LocalInfo {
+                slot: iter_slot,
+                ty: if key_is_string {
+                    RtlType::NonSynthesizable("string".to_string())
+                } else {
+                    RtlType::Integral {
+                        width: key_width,
+                        signed: key_signed,
+                        four_state: false,
+                    }
+                },
+                hvl_ty: if key_is_string {
+                    Some(HvlType::String)
+                } else {
+                    None
+                },
+                packed_bounds: None,
+                cval: None,
+            },
+        );
+        let body = self.lower_stmt(
+            inst_id,
+            scope_prefix,
+            gen_consts,
+            &mut loop_locals,
+            local_typedefs,
+            sub_ctx,
+            tree_idx,
+            body_node,
+        )?;
+        Ok(Stmt::Foreach {
+            container: container_expr,
+            is_assoc,
+            key_width,
+            key_signed,
+            iter_slot,
+            shared_cell: self.in_fork_scope,
+            body: Box::new(body),
+        })
+    }
+
+    fn resolve_foreach_hvl_container(
+        &self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        locals: &BTreeMap<String, LocalInfo>,
+        path: &str,
+    ) -> SimResult<(SimExpr, HvlType)> {
+        let parts: Vec<&str> = path.split('.').collect();
+        let first = parts.first().copied().unwrap_or("");
+        let (mut expr, mut ty) = if first == "this" {
+            let cid = self.current_class.ok_or_else(|| {
+                SimError::Elaborate("`this` used outside class in foreach".to_string())
+            })?;
+            (SimExpr::This, HvlType::Class(cid))
+        } else if let Some(info) = locals.get(first) {
+            let t = info.hvl_ty.clone().unwrap_or_else(|| {
+                rtl_type_to_hvl_type(&info.ty).unwrap_or(HvlType::Packed {
+                    width: 32,
+                    signed: true,
+                    four_state: false,
+                })
+            });
+            (SimExpr::Local(info.slot), t)
+        } else if let Some((cid, fidx, fty)) = self.lookup_current_class_field(first) {
+            (
+                SimExpr::FieldRead {
+                    obj: Box::new(SimExpr::This),
+                    class_id: cid,
+                    field_idx: fidx,
+                },
+                fty,
+            )
+        } else if let Some((vid, vty)) = self.resolve_hvl_var_by_name(inst_id, scope_prefix, first)
+        {
+            (SimExpr::HvlVar(vid), vty)
+        } else {
+            return Err(SimError::UnsupportedConstruct(format!(
+                "unknown foreach container '{path}'"
+            )));
+        };
+
+        for &member in parts.iter().skip(1) {
+            match ty {
+                HvlType::Class(cid) => {
+                    if let Some((fidx, fty)) = self.lookup_class_field(cid, member) {
+                        expr = SimExpr::FieldRead {
+                            obj: Box::new(expr),
+                            class_id: cid,
+                            field_idx: fidx,
+                        };
+                        ty = fty;
+                    } else {
+                        return Err(SimError::Elaborate(format!(
+                            "class field '{member}' not found in foreach container '{path}'"
+                        )));
+                    }
+                }
+                HvlType::VirtualInterface { ref def_name, .. } => {
+                    let mty = self
+                        .lookup_interface_member_type(def_name, member)
+                        .unwrap_or(HvlType::Packed {
+                            width: 32,
+                            signed: false,
+                            four_state: true,
+                        });
+                    expr = SimExpr::VifMemberRead {
+                        vif: Box::new(expr),
+                        member: member.to_string(),
+                    };
+                    ty = mty;
+                }
+                _ => {
+                    return Err(SimError::UnsupportedConstruct(format!(
+                        "cannot access member '.{member}' in foreach container '{path}'"
+                    )));
+                }
+            }
+        }
+        Ok((expr, ty))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_lower_dyn_event_item(
+        &mut self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        gen_consts: &[(String, CVal)],
+        locals: &BTreeMap<String, LocalInfo>,
+        local_typedefs: &BTreeMap<String, RtlType>,
+        tree_idx: usize,
+        expr_n: NodeId,
+        edge: EdgeKind,
+    ) -> Option<DynWaitItem> {
+        let tree = &self.trees[tree_idx];
+        // 1. Static clocking block `@(cb)` or `@(intf.cb)`.
+        if edge == EdgeKind::Any {
+            if let Some(cb_id) =
+                self.resolve_static_clocking(inst_id, scope_prefix, tree_idx, expr_n)
+            {
+                return Some(DynWaitItem::Clocking(cb_id));
+            }
+        }
+        // 2. Virtual interface clocking `@(vif.cb)` or signal edge `@(posedge vif.clk)`.
+        if tree.kind(expr_n) == SyntaxKind::MemberExpr {
+            let base_n = tree
+                .children(expr_n)
+                .find(|&c| tree.kind(c) != SyntaxKind::Attribute);
+            let member = own_toks(tree, expr_n)
+                .last()
+                .copied()
+                .unwrap_or("")
+                .to_string();
+            if let Some(bn) = base_n {
+                if let Ok((base_expr, HvlType::VirtualInterface { def_name, .. })) = self
+                    .lower_expr_hvl(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        bn,
+                        None,
+                    )
+                {
+                    let is_cb = self
+                        .design
+                        .interfaces
+                        .values()
+                        .any(|i| i.def_name == def_name && i.clockings.contains_key(&member));
+                    if is_cb && edge == EdgeKind::Any {
+                        return Some(DynWaitItem::VifClocking {
+                            vif: base_expr,
+                            clocking: member,
+                        });
+                    }
+                    let is_ev = matches!(
+                        self.lookup_interface_member_type(&def_name, &member),
+                        Some(HvlType::Event)
+                    );
+                    if is_ev && edge == EdgeKind::Any {
+                        return Some(DynWaitItem::NamedEvent(SimExpr::VifMemberRead {
+                            vif: Box::new(base_expr),
+                            member,
+                        }));
+                    }
+                    return Some(DynWaitItem::VifSignal {
+                        vif: base_expr,
+                        member,
+                        edge,
+                    });
+                }
+            }
+        }
+        // 3. Named `event` variable (`@(e)`, `@(this.ev)`, `@(obj.ev)`).
+        if edge == EdgeKind::Any {
+            if let Ok((ev_expr, HvlType::Event)) = self.lower_expr_hvl(
+                inst_id,
+                scope_prefix,
+                gen_consts,
+                locals,
+                local_typedefs,
+                tree_idx,
+                expr_n,
+                None,
+            ) {
+                return Some(DynWaitItem::NamedEvent(ev_expr));
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_format_args(
+        &mut self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        gen_consts: &[(String, CVal)],
+        locals: &BTreeMap<String, LocalInfo>,
+        local_typedefs: &BTreeMap<String, RtlType>,
+        tree_idx: usize,
+        arg_nodes: &[NodeId],
+    ) -> SimResult<Vec<FormatArg>> {
+        let mut args = Vec::with_capacity(arg_nodes.len());
+        for &an in arg_nodes {
+            let tree = &self.trees[tree_idx];
+            let raw = bare_text(tree, an);
+            let trimmed = raw.trim();
+            if tree.kind(an) == SyntaxKind::Literal && trimmed.starts_with('"') {
+                args.push(FormatArg::Literal(unquote_sv_string(trimmed)));
+            } else if trimmed == "$time" || trimmed == "$stime" || trimmed == "$realtime" {
+                args.push(FormatArg::Expr(SimExpr::SysTime));
+            } else {
+                let expr = self.bind_and_lower_self_expr(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    an,
+                )?;
+                args.push(FormatArg::Expr(expr));
+            }
+        }
+        Ok(args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_subroutine_call_args(
+        &mut self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        gen_consts: &[(String, CVal)],
+        locals: &BTreeMap<String, LocalInfo>,
+        local_typedefs: &BTreeMap<String, RtlType>,
+        tree_idx: usize,
+        node: NodeId,
+        arg_list: Option<NodeId>,
+        callee: &str,
+        sub_id: SubroutineId,
+        sub_kind: ElabItemKind,
+        sub_tree: usize,
+        sub_node: NodeId,
+        sub_inst: Option<InstanceId>,
+        sub_prefix: &str,
+    ) -> SimResult<Vec<CallArg>> {
+        let tree = &self.trees[tree_idx];
+        let formals = extract_subroutine_formals(&self.trees[sub_tree], sub_node);
+        let formal_names: Vec<&str> = formals.iter().map(|f| f.name.as_str()).collect();
+        let slots = parse_arg_list_slots(tree, arg_list);
+        let mut diags = Vec::new();
+        let tok = tree.token_bounds(node).map_or(0, |(t, _)| t);
+        let loc = svlang::semantic::Locator::default().loc(tree_idx, tree, tok);
+        let Some(mapped) = resolve_call_arg_map(
+            &slots,
+            &formal_names,
+            &format!("subroutine '{callee}'"),
+            loc,
+            &mut diags,
+        ) else {
+            let msg = diags
+                .into_iter()
+                .map(|d| d.message)
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(SimError::Elaborate(format!(
+                "invalid arguments in call to '{callee}': {msg}"
+            )));
+        };
+
+        let sub_effective_inst = sub_inst.unwrap_or(self.elab.tops[0]);
+        let sub_gen_consts: Vec<(String, CVal)> = if let Some(si) = sub_inst {
+            self.elab.instances[si.0 as usize]
+                .items
+                .iter()
+                .find(|it| {
+                    it.kind == sub_kind
+                        && it.tree == sub_tree
+                        && it.node == sub_node
+                        && it.scope_prefix == sub_prefix
+                })
+                .map(|it| it.gen_consts.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let sub_params = self.design.subroutines[sub_id.0 as usize].params.clone();
+
+        let mut call_args = Vec::with_capacity(formals.len());
+        for (i, formal) in formals.iter().enumerate() {
+            let hvl_formal_ty = sub_params.get(i).and_then(|p| p.hvl_ty.clone());
+            if let Some(hty) = hvl_formal_ty {
+                let arg = match formal.dir {
+                    PortDir::Input => {
+                        let expr = if let Some(arg_n) = mapped[i] {
+                            self.lower_expr_hvl(
+                                inst_id,
+                                scope_prefix,
+                                gen_consts,
+                                locals,
+                                local_typedefs,
+                                tree_idx,
+                                arg_n,
+                                Some(&hty),
+                            )?
+                            .0
+                        } else if let Some(def_n) = formal.default_expr {
+                            self.lower_expr_hvl(
+                                sub_effective_inst,
+                                sub_prefix,
+                                &sub_gen_consts,
+                                &BTreeMap::new(),
+                                &BTreeMap::new(),
+                                sub_tree,
+                                def_n,
+                                Some(&hty),
+                            )?
+                            .0
+                        } else {
+                            return Err(SimError::Elaborate(format!(
+                                "missing argument '{}' in call to '{callee}'",
+                                formal.name
+                            )));
+                        };
+                        CallArg {
+                            expr: Some(expr),
+                            target: None,
+                        }
+                    }
+                    PortDir::Output => {
+                        let target = if let Some(arg_n) = mapped[i] {
+                            Some(
+                                self.lower_lhs_any(
+                                    inst_id,
+                                    scope_prefix,
+                                    gen_consts,
+                                    locals,
+                                    local_typedefs,
+                                    tree_idx,
+                                    arg_n,
+                                )?
+                                .0,
+                            )
+                        } else if formal.default_expr.is_some() {
+                            None
+                        } else {
+                            return Err(SimError::Elaborate(format!(
+                                "missing output argument '{}' in call to '{callee}'",
+                                formal.name
+                            )));
+                        };
+                        CallArg { expr: None, target }
+                    }
+                    PortDir::Inout | PortDir::Ref => {
+                        let Some(arg_n) = mapped[i] else {
+                            return Err(SimError::Elaborate(format!(
+                                "missing {} argument '{}' in call to '{callee}'",
+                                formal.dir.as_str(),
+                                formal.name
+                            )));
+                        };
+                        let (lhs, _) = self.lower_lhs_any(
+                            inst_id,
+                            scope_prefix,
+                            gen_consts,
+                            locals,
+                            local_typedefs,
+                            tree_idx,
+                            arg_n,
+                        )?;
+                        let (expr, _) = self.lower_expr_hvl(
+                            inst_id,
+                            scope_prefix,
+                            gen_consts,
+                            locals,
+                            local_typedefs,
+                            tree_idx,
+                            arg_n,
+                            Some(&hty),
+                        )?;
+                        CallArg {
+                            expr: Some(expr),
+                            target: Some(lhs),
+                        }
+                    }
+                };
+                call_args.push(arg);
+                continue;
+            }
+
+            let mut fty_arena = ExprArena::new();
+            let mut fty_binder = ExprBinder::new(
+                self.trees,
+                self.elab,
+                sub_effective_inst,
+                sub_prefix,
+                &sub_gen_consts,
+                &mut fty_arena,
+            );
+            let fty = fty_binder
+                .resolve_subroutine_dtype(sub_tree, formal.dtype, formal.decl, sub_inst, sub_prefix)
+                .unwrap_or_else(|| {
+                    let sp = &sub_params[i];
+                    RtlType::Integral {
+                        width: sp.width,
+                        signed: sp.signed,
+                        four_state: sp.four_state,
+                    }
+                });
+
+            let arg = match formal.dir {
+                PortDir::Input => {
+                    let expr = if let Some(arg_n) = mapped[i] {
+                        self.bind_and_lower_assigned_expr(
+                            inst_id,
+                            scope_prefix,
+                            gen_consts,
+                            locals,
+                            local_typedefs,
+                            tree_idx,
+                            arg_n,
+                            &fty,
+                        )?
+                    } else if let Some(def_n) = formal.default_expr {
+                        self.bind_and_lower_assigned_expr(
+                            sub_effective_inst,
+                            sub_prefix,
+                            &sub_gen_consts,
+                            &BTreeMap::new(),
+                            &BTreeMap::new(),
+                            sub_tree,
+                            def_n,
+                            &fty,
+                        )?
+                    } else {
+                        return Err(SimError::Elaborate(format!(
+                            "missing argument '{}' in call to '{callee}'",
+                            formal.name
+                        )));
+                    };
+                    CallArg {
+                        expr: Some(expr),
+                        target: None,
+                    }
+                }
+                PortDir::Output => {
+                    let target = if let Some(arg_n) = mapped[i] {
+                        Some(
+                            self.lower_lhs_any(
+                                inst_id,
+                                scope_prefix,
+                                gen_consts,
+                                locals,
+                                local_typedefs,
+                                tree_idx,
+                                arg_n,
+                            )?
+                            .0,
+                        )
+                    } else if formal.default_expr.is_some() {
+                        None
+                    } else {
+                        return Err(SimError::Elaborate(format!(
+                            "missing output argument '{}' in call to '{callee}'",
+                            formal.name
+                        )));
+                    };
+                    CallArg { expr: None, target }
+                }
+                PortDir::Inout | PortDir::Ref => {
+                    let Some(arg_n) = mapped[i] else {
+                        return Err(SimError::Elaborate(format!(
+                            "missing {} argument '{}' in call to '{callee}'",
+                            formal.dir.as_str(),
+                            formal.name
+                        )));
+                    };
+                    let (lhs, _) = self.lower_lhs_any(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        arg_n,
+                    )?;
+                    let expr = self.bind_and_lower_assigned_expr(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        arg_n,
+                        &fty,
+                    )?;
+                    CallArg {
+                        expr: Some(expr),
+                        target: Some(lhs),
+                    }
+                }
+            };
+            call_args.push(arg);
+        }
+        Ok(call_args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_class_ctor_args(
+        &mut self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        gen_consts: &[(String, CVal)],
+        locals: &BTreeMap<String, LocalInfo>,
+        local_typedefs: &BTreeMap<String, RtlType>,
+        tree_idx: usize,
+        arg_list: Option<NodeId>,
+        cid: ClassId,
+    ) -> SimResult<Vec<CallArg>> {
+        let mut cur = Some(cid);
+        let mut ctor_sub = None;
+        while let Some(id) = cur {
+            if let Some(cls) = self.design.class(id) {
+                if let Some(sid) = cls.constructor {
+                    ctor_sub = Some(sid);
+                    break;
+                }
+                cur = cls.base;
+            } else {
+                break;
+            }
+        }
+        let Some(sub_id) = ctor_sub else {
+            return Ok(Vec::new());
+        };
+        self.lower_sub_decl_args(
+            inst_id,
+            scope_prefix,
+            gen_consts,
+            locals,
+            local_typedefs,
+            tree_idx,
+            arg_list,
+            sub_id,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_sub_decl_args(
+        &mut self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        gen_consts: &[(String, CVal)],
+        locals: &BTreeMap<String, LocalInfo>,
+        local_typedefs: &BTreeMap<String, RtlType>,
+        tree_idx: usize,
+        arg_list: Option<NodeId>,
+        sub_id: SubroutineId,
+    ) -> SimResult<Vec<CallArg>> {
+        let params = self.design.subroutines[sub_id.0 as usize].params.clone();
+        let tree = &self.trees[tree_idx];
+        let slots = parse_arg_list_slots(tree, arg_list);
+        let formal_names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
+        let mut diags = Vec::new();
+        let loc = Loc::default();
+        let mapped = resolve_call_arg_map(&slots, &formal_names, "method", loc, &mut diags)
+            .unwrap_or_else(|| vec![None; params.len()]);
+
+        let mut out = Vec::with_capacity(params.len());
+        for (i, p) in params.iter().enumerate() {
+            let expected = p.hvl_ty.clone().unwrap_or(HvlType::Packed {
+                width: p.width,
+                signed: p.signed,
+                four_state: p.four_state,
+            });
+            let arg_n = mapped.get(i).copied().flatten();
+            let call_arg = match p.dir {
+                ParamDir::Input => {
+                    let expr = if let Some(an) = arg_n {
+                        self.lower_expr_hvl(
+                            inst_id,
+                            scope_prefix,
+                            gen_consts,
+                            locals,
+                            local_typedefs,
+                            tree_idx,
+                            an,
+                            Some(&expected),
+                        )?
+                        .0
+                    } else {
+                        SimExpr::Const(Logic4::zero(p.width.max(1), p.signed))
+                    };
+                    CallArg {
+                        expr: Some(expr),
+                        target: None,
+                    }
+                }
+                ParamDir::Output => {
+                    let target = if let Some(an) = arg_n {
+                        Some(
+                            self.lower_lhs_any(
+                                inst_id,
+                                scope_prefix,
+                                gen_consts,
+                                locals,
+                                local_typedefs,
+                                tree_idx,
+                                an,
+                            )?
+                            .0,
+                        )
+                    } else {
+                        None
+                    };
+                    CallArg { expr: None, target }
+                }
+                ParamDir::Inout | ParamDir::Ref => {
+                    if let Some(an) = arg_n {
+                        let (lhs, _) = self.lower_lhs_any(
+                            inst_id,
+                            scope_prefix,
+                            gen_consts,
+                            locals,
+                            local_typedefs,
+                            tree_idx,
+                            an,
+                        )?;
+                        let (expr, _) = self.lower_expr_hvl(
+                            inst_id,
+                            scope_prefix,
+                            gen_consts,
+                            locals,
+                            local_typedefs,
+                            tree_idx,
+                            an,
+                            Some(&expected),
+                        )?;
+                        CallArg {
+                            expr: Some(expr),
+                            target: Some(lhs),
+                        }
+                    } else {
+                        CallArg {
+                            expr: None,
+                            target: None,
+                        }
+                    }
+                }
+            };
+            out.push(call_arg);
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_lower_hvl_call_stmt(
+        &mut self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        gen_consts: &[(String, CVal)],
+        locals: &BTreeMap<String, LocalInfo>,
+        local_typedefs: &BTreeMap<String, RtlType>,
+        tree_idx: usize,
+        node: NodeId,
+    ) -> SimResult<Option<Stmt>> {
+        let tree = &self.trees[tree_idx];
+        let (callee_node, arg_list) = if tree.kind(node) == SyntaxKind::CallExpr {
+            let cn = tree.children(node).next().unwrap_or(node);
+            (cn, tree.child(node, SyntaxKind::ArgList))
+        } else {
+            (node, None)
+        };
+        let arg_nodes: Vec<NodeId> = arg_list
+            .map(|al| {
+                tree.children(al)
+                    .filter(|&a| tree.kind(a) == SyntaxKind::Arg)
+                    .filter_map(|a| tree.children(a).next())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        match tree.kind(callee_node) {
+            SyntaxKind::MemberExpr => {
+                let base_n = tree
+                    .children(callee_node)
+                    .find(|&c| tree.kind(c) != SyntaxKind::Attribute);
+                let method = own_toks(tree, callee_node)
+                    .last()
+                    .copied()
+                    .unwrap_or("")
+                    .strip_prefix('\\')
+                    .unwrap_or_else(|| own_toks(tree, callee_node).last().copied().unwrap_or(""))
+                    .to_string();
+                if method == "randomize" {
+                    return Err(SimError::UnsupportedConstruct(
+                        "randomization (.randomize()) is out of scope for simulation-only v0.4.0"
+                            .to_string(),
+                    ));
+                }
+                let Some(bn) = base_n else {
+                    return Ok(None);
+                };
+                // `super.new(...)` or `super.method(...)` inside class method.
+                if bare_text(tree, bn).trim() == "super" {
+                    let cur_cid = self.current_class.ok_or_else(|| {
+                        SimError::Elaborate("`super` used outside class".to_string())
+                    })?;
+                    let base_cid =
+                        self.design.classes[cur_cid.0 as usize]
+                            .base
+                            .ok_or_else(|| {
+                                SimError::Elaborate(
+                                    "`super` used in class without base class".to_string(),
+                                )
+                            })?;
+                    let args = if method == "new" {
+                        self.lower_class_ctor_args(
+                            inst_id,
+                            scope_prefix,
+                            gen_consts,
+                            locals,
+                            local_typedefs,
+                            tree_idx,
+                            arg_list,
+                            base_cid,
+                        )?
+                    } else if let Some((_, sub_id)) = self.lookup_class_method(base_cid, &method) {
+                        self.lower_sub_decl_args(
+                            inst_id,
+                            scope_prefix,
+                            gen_consts,
+                            locals,
+                            local_typedefs,
+                            tree_idx,
+                            arg_list,
+                            sub_id,
+                        )?
+                    } else {
+                        return Err(SimError::Elaborate(format!(
+                            "base class has no method '{method}'"
+                        )));
+                    };
+                    return Ok(Some(Stmt::MethodCall {
+                        obj: Some(Box::new(SimExpr::This)),
+                        static_class: base_cid,
+                        method,
+                        is_super: true,
+                        args,
+                    }));
+                }
+
+                // If receiver is a static instance/interface path (`u0.task()` or `bus.task()`),
+                // let standard hierarchical resolution handle it (unless receiver is an HVL value).
+                if let Ok((recv_expr, recv_ty)) = self.lower_expr_hvl(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    bn,
+                    None,
+                ) {
+                    if let Some(op) = map_builtin_method_op(&recv_ty, &method) {
+                        let recv_lhs = self
+                            .try_lower_hvl_lhs(
+                                inst_id,
+                                scope_prefix,
+                                gen_consts,
+                                locals,
+                                local_typedefs,
+                                tree_idx,
+                                bn,
+                            )?
+                            .map(|(l, _)| l);
+                        let call_args = self.lower_builtin_method_args(
+                            inst_id,
+                            scope_prefix,
+                            gen_consts,
+                            locals,
+                            local_typedefs,
+                            tree_idx,
+                            op,
+                            &recv_ty,
+                            &arg_nodes,
+                        )?;
+                        return Ok(Some(Stmt::BuiltinStmt {
+                            receiver: recv_expr,
+                            receiver_lhs: recv_lhs,
+                            op,
+                            args: call_args,
+                        }));
+                    }
+                    match recv_ty {
+                        HvlType::Class(cid) => {
+                            if let Some((decl_cid, sub_id)) = self.lookup_class_method(cid, &method)
+                            {
+                                let is_static = self.design.classes[decl_cid.0 as usize]
+                                    .methods
+                                    .get(&method)
+                                    .is_some_and(|m| m.is_static);
+                                let call_args = self.lower_sub_decl_args(
+                                    inst_id,
+                                    scope_prefix,
+                                    gen_consts,
+                                    locals,
+                                    local_typedefs,
+                                    tree_idx,
+                                    arg_list,
+                                    sub_id,
+                                )?;
+                                return Ok(Some(Stmt::MethodCall {
+                                    obj: (!is_static).then(|| Box::new(recv_expr)),
+                                    static_class: cid,
+                                    method,
+                                    is_super: false,
+                                    args: call_args,
+                                }));
+                            }
+                        }
+                        HvlType::VirtualInterface { def_name, .. } => {
+                            if matches!(recv_expr, SimExpr::VifConst(_)) {
+                                // Static interface instance/port: let static subroutine call handle it.
+                                return Ok(None);
+                            }
+                            let sub_opt = self.lookup_interface_method_sub(&def_name, &method);
+                            let call_args = if let Some(sub_id) = sub_opt {
+                                self.lower_sub_decl_args(
+                                    inst_id,
+                                    scope_prefix,
+                                    gen_consts,
+                                    locals,
+                                    local_typedefs,
+                                    tree_idx,
+                                    arg_list,
+                                    sub_id,
+                                )?
+                            } else {
+                                let mut args = Vec::with_capacity(arg_nodes.len());
+                                for &an in &arg_nodes {
+                                    let (e, _) = self.lower_expr_hvl(
+                                        inst_id,
+                                        scope_prefix,
+                                        gen_consts,
+                                        locals,
+                                        local_typedefs,
+                                        tree_idx,
+                                        an,
+                                        None,
+                                    )?;
+                                    args.push(CallArg {
+                                        expr: Some(e),
+                                        target: None,
+                                    });
+                                }
+                                args
+                            };
+                            return Ok(Some(Stmt::VifMethodCall {
+                                vif: Box::new(recv_expr),
+                                method,
+                                args: call_args,
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(None)
+            }
+            SyntaxKind::ScopedExpr => {
+                // Static class method call: `C::fn(args)` or `pkg::C::fn(args)`.
+                if let Some((cid, method)) = self.resolve_scoped_class_member(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    local_typedefs,
+                    tree_idx,
+                    callee_node,
+                )? {
+                    if let Some((_, sub_id)) = self.lookup_class_method(cid, &method) {
+                        let call_args = self.lower_sub_decl_args(
+                            inst_id,
+                            scope_prefix,
+                            gen_consts,
+                            locals,
+                            local_typedefs,
+                            tree_idx,
+                            arg_list,
+                            sub_id,
+                        )?;
+                        return Ok(Some(Stmt::MethodCall {
+                            obj: None,
+                            static_class: cid,
+                            method,
+                            is_super: false,
+                            args: call_args,
+                        }));
+                    }
+                }
+                Ok(None)
+            }
+            SyntaxKind::NameExpr => {
+                // Unqualified method call inside a class method (`foo(x)` -> `this.foo(x)`).
+                if let Some(cur_cid) = self.current_class {
+                    let raw = bare_text(tree, callee_node);
+                    let mname = raw
+                        .trim()
+                        .strip_prefix('\\')
+                        .unwrap_or(raw.trim())
+                        .to_string();
+                    if let Some((decl_cid, sub_id)) = self.lookup_class_method(cur_cid, &mname) {
+                        let is_static = self.design.classes[decl_cid.0 as usize]
+                            .methods
+                            .get(&mname)
+                            .is_some_and(|m| m.is_static);
+                        let call_args = self.lower_sub_decl_args(
+                            inst_id,
+                            scope_prefix,
+                            gen_consts,
+                            locals,
+                            local_typedefs,
+                            tree_idx,
+                            arg_list,
+                            sub_id,
+                        )?;
+                        return Ok(Some(Stmt::MethodCall {
+                            obj: (!is_static).then(|| Box::new(SimExpr::This)),
+                            static_class: cur_cid,
+                            method: mname,
+                            is_super: false,
+                            args: call_args,
+                        }));
+                    }
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_builtin_method_args(
+        &mut self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        gen_consts: &[(String, CVal)],
+        locals: &BTreeMap<String, LocalInfo>,
+        local_typedefs: &BTreeMap<String, RtlType>,
+        tree_idx: usize,
+        op: BuiltinMethodOp,
+        recv_ty: &HvlType,
+        arg_nodes: &[NodeId],
+    ) -> SimResult<Vec<CallArg>> {
+        let mut out = Vec::with_capacity(arg_nodes.len());
+        let expected_elem = match recv_ty {
+            HvlType::Queue(e) | HvlType::DynArray(e) | HvlType::AssocArray { elem: e, .. } => {
+                Some((**e).clone())
+            }
+            _ => None,
+        };
+        let expected_key = match recv_ty {
+            HvlType::AssocArray {
+                key_is_string: true,
+                ..
+            } => Some(HvlType::String),
+            _ => None,
+        };
+
+        for (i, &an) in arg_nodes.iter().enumerate() {
+            match op {
+                BuiltinMethodOp::First
+                | BuiltinMethodOp::Last
+                | BuiltinMethodOp::Next
+                | BuiltinMethodOp::Prev => {
+                    let (lhs, _) = self.lower_lhs_any(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        an,
+                    )?;
+                    let expr = if matches!(op, BuiltinMethodOp::Next | BuiltinMethodOp::Prev) {
+                        Some(
+                            self.lower_expr_hvl(
+                                inst_id,
+                                scope_prefix,
+                                gen_consts,
+                                locals,
+                                local_typedefs,
+                                tree_idx,
+                                an,
+                                expected_key.as_ref(),
+                            )?
+                            .0,
+                        )
+                    } else {
+                        None
+                    };
+                    out.push(CallArg {
+                        expr,
+                        target: Some(lhs),
+                    });
+                }
+                BuiltinMethodOp::MbxGet
+                | BuiltinMethodOp::MbxTryGet
+                | BuiltinMethodOp::MbxPeek
+                | BuiltinMethodOp::MbxTryPeek => {
+                    let (lhs, _) = self.lower_lhs_any(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        an,
+                    )?;
+                    out.push(CallArg {
+                        expr: None,
+                        target: Some(lhs),
+                    });
+                }
+                BuiltinMethodOp::PushBack | BuiltinMethodOp::PushFront => {
+                    let (e, _) = self.lower_expr_hvl(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        an,
+                        expected_elem.as_ref(),
+                    )?;
+                    out.push(CallArg {
+                        expr: Some(e),
+                        target: None,
+                    });
+                }
+                BuiltinMethodOp::Insert => {
+                    let exp = if i == 1 { expected_elem.as_ref() } else { None };
+                    let (e, _) = self.lower_expr_hvl(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        an,
+                        exp,
+                    )?;
+                    out.push(CallArg {
+                        expr: Some(e),
+                        target: None,
+                    });
+                }
+                BuiltinMethodOp::Exists | BuiltinMethodOp::Delete => {
+                    let (e, _) = self.lower_expr_hvl(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        an,
+                        expected_key.as_ref(),
+                    )?;
+                    out.push(CallArg {
+                        expr: Some(e),
+                        target: None,
+                    });
+                }
+                BuiltinMethodOp::StrCompare | BuiltinMethodOp::StrICompare => {
+                    let (e, _) = self.lower_expr_hvl(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        an,
+                        Some(&HvlType::String),
+                    )?;
+                    out.push(CallArg {
+                        expr: Some(e),
+                        target: None,
+                    });
+                }
+                _ => {
+                    let (e, _) = self.lower_expr_hvl(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        an,
+                        None,
+                    )?;
+                    out.push(CallArg {
+                        expr: Some(e),
+                        target: None,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn expr_needs_hvl(
+        &self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        locals: &BTreeMap<String, LocalInfo>,
+        tree_idx: usize,
+        node: NodeId,
+    ) -> bool {
+        let tree = &self.trees[tree_idx];
+        match tree.kind(node) {
+            SyntaxKind::NewExpr => return true,
+            SyntaxKind::NameExpr => {
+                let raw = bare_text(tree, node);
+                let t = raw.trim();
+                if matches!(t, "null" | "this" | "super" | "$" | "$sformatf" | "$cast") {
+                    return true;
+                }
+                if let Some(info) = locals.get(t) {
+                    if info.hvl_ty.as_ref().is_some_and(HvlType::is_hvl) {
+                        return true;
+                    }
+                }
+                if self
+                    .resolve_hvl_var_by_name(inst_id, scope_prefix, t)
+                    .is_some()
+                    || self
+                        .clocking_by_inst
+                        .contains_key(&(inst_id, t.to_string()))
+                {
+                    return true;
+                }
+            }
+            SyntaxKind::ScopedExpr => {
+                let toks: Vec<&str> = tree
+                    .token_range(node)
+                    .into_iter()
+                    .filter(|&ti| !tree.tokens[ti as usize].kind.is_trivia())
+                    .map(|ti| &*tree.tokens[ti as usize].text)
+                    .collect();
+                if let Some(&first) = toks.first() {
+                    if self.class_defs.contains_key(first) {
+                        return true;
+                    }
+                    if toks.len() >= 3
+                        && self
+                            .class_defs
+                            .contains_key(&format!("{first}::{}", toks[2]))
+                    {
+                        return true;
+                    }
+                }
+            }
+            SyntaxKind::CallExpr => {
+                if let Some(cn) = tree.children(node).next() {
+                    let raw = bare_text(tree, cn);
+                    let t = raw.trim();
+                    if matches!(t, "$sformatf" | "$cast") {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        for c in tree.children(node) {
+            if tree.kind(c) != SyntaxKind::Attribute
+                && self.expr_needs_hvl(inst_id, scope_prefix, locals, tree_idx, c)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_lhs_any(
+        &mut self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        gen_consts: &[(String, CVal)],
+        locals: &BTreeMap<String, LocalInfo>,
+        local_typedefs: &BTreeMap<String, RtlType>,
+        tree_idx: usize,
+        node: NodeId,
+    ) -> SimResult<(LhsTarget, HvlType)> {
+        if let Some(res) = self.try_lower_hvl_lhs(
+            inst_id,
+            scope_prefix,
+            gen_consts,
+            locals,
+            local_typedefs,
+            tree_idx,
+            node,
+        )? {
+            return Ok(res);
+        }
+        let (lhs, rty) = self.lower_lhs_node(
+            inst_id,
+            scope_prefix,
+            gen_consts,
+            locals,
+            local_typedefs,
+            tree_idx,
+            node,
+        )?;
+        let hty = rtl_type_to_hvl_type(&rty).unwrap_or(HvlType::Packed {
+            width: 32,
+            signed: false,
+            four_state: true,
+        });
+        Ok((lhs, hty))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_lower_hvl_lhs(
+        &mut self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        gen_consts: &[(String, CVal)],
+        locals: &BTreeMap<String, LocalInfo>,
+        local_typedefs: &BTreeMap<String, RtlType>,
+        tree_idx: usize,
+        node: NodeId,
+    ) -> SimResult<Option<(LhsTarget, HvlType)>> {
+        let tree = &self.trees[tree_idx];
+        match tree.kind(node) {
+            SyntaxKind::ParenExpr => {
+                if let Some(inner) = tree
+                    .children(node)
+                    .find(|&c| tree.kind(c) != SyntaxKind::Attribute)
+                {
+                    return self.try_lower_hvl_lhs(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        inner,
+                    );
+                }
+                Ok(None)
+            }
+            SyntaxKind::NameExpr => {
+                let raw = bare_text(tree, node);
+                let nm = raw.trim().strip_prefix('\\').unwrap_or(raw.trim());
+                if let Some(info) = locals.get(nm) {
+                    if let Some(hty) = &info.hvl_ty {
+                        return Ok(Some((LhsTarget::HvlLocal(info.slot), hty.clone())));
+                    }
+                    if self.current_class.is_some() {
+                        let pty = rtl_type_to_hvl_type(&info.ty).unwrap_or(HvlType::Packed {
+                            width: 32,
+                            signed: true,
+                            four_state: false,
+                        });
+                        return Ok(Some((LhsTarget::Local(info.slot), pty)));
+                    }
+                    return Ok(None);
+                }
+                if let Some((cid, fidx, fty)) = self.lookup_current_class_field(nm) {
+                    return Ok(Some((
+                        LhsTarget::Field {
+                            obj: Box::new(SimExpr::This),
+                            class_id: cid,
+                            field_idx: fidx,
+                            slice: None,
+                        },
+                        fty,
+                    )));
+                }
+                if let Some((cid, sidx, fty)) = self.lookup_current_class_static_field(nm) {
+                    return Ok(Some((
+                        LhsTarget::StaticField {
+                            class_id: cid,
+                            field_idx: sidx,
+                            slice: None,
+                        },
+                        fty,
+                    )));
+                }
+                if let Some((vid, vty)) = self.resolve_hvl_var_by_name(inst_id, scope_prefix, nm) {
+                    return Ok(Some((LhsTarget::HvlVar(vid), vty)));
+                }
+                Ok(None)
+            }
+            SyntaxKind::ScopedExpr => {
+                if let Some((cid, member)) = self.resolve_scoped_class_member(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    local_typedefs,
+                    tree_idx,
+                    node,
+                )? {
+                    if let Some((decl_cid, sidx, fty)) =
+                        self.lookup_class_static_field(cid, &member)
+                    {
+                        return Ok(Some((
+                            LhsTarget::StaticField {
+                                class_id: decl_cid,
+                                field_idx: sidx,
+                                slice: None,
+                            },
+                            fty,
+                        )));
+                    }
+                }
+                let raw = bare_text(tree, node).replace(' ', "");
+                if let Some(&vid) = self.design.hvl_var_by_path.get(&raw) {
+                    let ty = self.design.hvl_vars[vid.0 as usize].ty.clone();
+                    return Ok(Some((LhsTarget::HvlVar(vid), ty)));
+                }
+                Ok(None)
+            }
+            SyntaxKind::MemberExpr => {
+                let base_n = tree
+                    .children(node)
+                    .find(|&c| tree.kind(c) != SyntaxKind::Attribute);
+                let member = own_toks(tree, node)
+                    .last()
+                    .copied()
+                    .unwrap_or("")
+                    .strip_prefix('\\')
+                    .unwrap_or_else(|| own_toks(tree, node).last().copied().unwrap_or(""))
+                    .to_string();
+                let Some(bn) = base_n else {
+                    return Ok(None);
+                };
+
+                // 1. Static clocking block drive `cb.sig <= expr` or `intf.cb.sig <= expr`.
+                if let Some(cb_id) =
+                    self.resolve_static_clocking(inst_id, scope_prefix, tree_idx, bn)
+                {
+                    let target_ty = self.design.clockings[cb_id.0 as usize]
+                        .signals
+                        .get(&member)
+                        .and_then(|cs| self.design.signals.get(cs.target.0 as usize))
+                        .map_or(
+                            HvlType::Packed {
+                                width: 32,
+                                signed: false,
+                                four_state: true,
+                            },
+                            |s| HvlType::Packed {
+                                width: s.width,
+                                signed: s.signed,
+                                four_state: s.four_state,
+                            },
+                        );
+                    return Ok(Some((
+                        LhsTarget::ClockingDrive {
+                            clocking: cb_id,
+                            signal: member,
+                        },
+                        target_ty,
+                    )));
+                }
+
+                // 2. Virtual interface clocking drive `vif.cb.sig <= expr`.
+                if self.trees[tree_idx].kind(bn) == SyntaxKind::MemberExpr {
+                    let grand_base = self.trees[tree_idx]
+                        .children(bn)
+                        .find(|&c| self.trees[tree_idx].kind(c) != SyntaxKind::Attribute);
+                    let cb_name = own_toks(&self.trees[tree_idx], bn)
+                        .last()
+                        .copied()
+                        .unwrap_or("")
+                        .to_string();
+                    if let Some(gb) = grand_base {
+                        if let Ok((vif_expr, HvlType::VirtualInterface { def_name, .. })) = self
+                            .lower_expr_hvl(
+                                inst_id,
+                                scope_prefix,
+                                gen_consts,
+                                locals,
+                                local_typedefs,
+                                tree_idx,
+                                gb,
+                                None,
+                            )
+                        {
+                            let is_cb = self.design.interfaces.values().any(|i| {
+                                i.def_name == def_name && i.clockings.contains_key(&cb_name)
+                            });
+                            if is_cb {
+                                let sig_ty = self
+                                    .lookup_interface_clocking_sig_type(
+                                        &def_name, &cb_name, &member,
+                                    )
+                                    .unwrap_or(HvlType::Packed {
+                                        width: 32,
+                                        signed: false,
+                                        four_state: true,
+                                    });
+                                return Ok(Some((
+                                    LhsTarget::VifClockingDrive {
+                                        vif: Box::new(vif_expr),
+                                        clocking: cb_name,
+                                        signal: member,
+                                    },
+                                    sig_ty,
+                                )));
+                            }
+                        }
+                    }
+                }
+
+                // 3. `super.field` inside class method.
+                if bare_text(&self.trees[tree_idx], bn).trim() == "super" {
+                    if let Some(cur_cid) = self.current_class {
+                        if let Some(base_cid) = self.design.classes[cur_cid.0 as usize].base {
+                            if let Some((fidx, fty)) = self.lookup_class_field(base_cid, &member) {
+                                return Ok(Some((
+                                    LhsTarget::Field {
+                                        obj: Box::new(SimExpr::This),
+                                        class_id: base_cid,
+                                        field_idx: fidx,
+                                        slice: None,
+                                    },
+                                    fty,
+                                )));
+                            }
+                        }
+                    }
+                }
+
+                // 4. Static interface instance/port HVL member (`bus.hvl_var`).
+                if self.trees[tree_idx].kind(bn) == SyntaxKind::NameExpr {
+                    let bname = bare_text(&self.trees[tree_idx], bn);
+                    if let Some(target_inst) =
+                        self.resolve_static_interface_inst(inst_id, scope_prefix, bname.trim())
+                    {
+                        if let Some(&vid) = self.hvl_var_by_inst.get(&(target_inst, member.clone()))
+                        {
+                            let ty = self.design.hvl_vars[vid.0 as usize].ty.clone();
+                            return Ok(Some((LhsTarget::HvlVar(vid), ty)));
+                        }
+                        return Ok(None);
+                    }
+                }
+
+                // 5. Class field (`obj.field`, `this.field`) or virtual interface member (`vif.sig`).
+                if let Ok((base_expr, base_ty)) = self.lower_expr_hvl(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    bn,
+                    None,
+                ) {
+                    match base_ty {
+                        HvlType::Class(cid) => {
+                            if let Some((fidx, fty)) = self.lookup_class_field(cid, &member) {
+                                return Ok(Some((
+                                    LhsTarget::Field {
+                                        obj: Box::new(base_expr),
+                                        class_id: cid,
+                                        field_idx: fidx,
+                                        slice: None,
+                                    },
+                                    fty,
+                                )));
+                            }
+                            if let Some((decl_cid, sidx, fty)) =
+                                self.lookup_class_static_field(cid, &member)
+                            {
+                                return Ok(Some((
+                                    LhsTarget::StaticField {
+                                        class_id: decl_cid,
+                                        field_idx: sidx,
+                                        slice: None,
+                                    },
+                                    fty,
+                                )));
+                            }
+                        }
+                        HvlType::VirtualInterface { def_name, .. } => {
+                            if matches!(base_expr, SimExpr::VifConst(_)) {
+                                return Ok(None);
+                            }
+                            let mty = self
+                                .lookup_interface_member_type(&def_name, &member)
+                                .unwrap_or(HvlType::Packed {
+                                    width: 32,
+                                    signed: false,
+                                    four_state: true,
+                                });
+                            return Ok(Some((
+                                LhsTarget::VifMember {
+                                    vif: Box::new(base_expr),
+                                    member,
+                                    slice: None,
+                                },
+                                mty,
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(None)
+            }
+            SyntaxKind::SelectExpr => {
+                let kids: Vec<NodeId> = tree
+                    .children(node)
+                    .filter(|&c| tree.kind(c) != SyntaxKind::Attribute)
+                    .collect();
+                let Some(&base_n) = kids.first() else {
+                    return Ok(None);
+                };
+                if let Some((container_lhs, container_ty)) = self.try_lower_hvl_lhs(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    base_n,
+                )? {
+                    match container_ty {
+                        HvlType::Queue(elem) | HvlType::DynArray(elem) => {
+                            let idx_n = kids.get(1).copied().ok_or_else(|| {
+                                SimError::UnsupportedConstruct(
+                                    "missing index on container LHS".to_string(),
+                                )
+                            })?;
+                            let (index, _) = self.lower_expr_hvl(
+                                inst_id,
+                                scope_prefix,
+                                gen_consts,
+                                locals,
+                                local_typedefs,
+                                tree_idx,
+                                idx_n,
+                                None,
+                            )?;
+                            return Ok(Some((
+                                LhsTarget::ContainerElem {
+                                    container: Box::new(container_lhs),
+                                    index: Box::new(index),
+                                    elem_ty: (*elem).clone(),
+                                    key_is_string: false,
+                                },
+                                *elem,
+                            )));
+                        }
+                        HvlType::AssocArray {
+                            key_is_string,
+                            elem,
+                            ..
+                        } => {
+                            let idx_n = kids.get(1).copied().ok_or_else(|| {
+                                SimError::UnsupportedConstruct(
+                                    "missing key on assoc array LHS".to_string(),
+                                )
+                            })?;
+                            let exp_key = key_is_string.then_some(HvlType::String);
+                            let (index, _) = self.lower_expr_hvl(
+                                inst_id,
+                                scope_prefix,
+                                gen_consts,
+                                locals,
+                                local_typedefs,
+                                tree_idx,
+                                idx_n,
+                                exp_key.as_ref(),
+                            )?;
+                            return Ok(Some((
+                                LhsTarget::ContainerElem {
+                                    container: Box::new(container_lhs),
+                                    index: Box::new(index),
+                                    elem_ty: (*elem).clone(),
+                                    key_is_string,
+                                },
+                                *elem,
+                            )));
+                        }
+                        HvlType::Packed {
+                            signed, four_state, ..
+                        } => {
+                            // Constant bit/part select on an HVL packed target (`this.data[3:0]`, `vif.bus[0]`).
+                            if kids.len() == 2 {
+                                if let Some(idx) = self.eval_const_i128(
+                                    inst_id,
+                                    scope_prefix,
+                                    gen_consts,
+                                    locals,
+                                    local_typedefs,
+                                    tree_idx,
+                                    kids[1],
+                                ) {
+                                    let sliced =
+                                        self.apply_lhs_slice(container_lhs, idx.max(0) as u32, 1)?;
+                                    return Ok(Some((
+                                        sliced,
+                                        HvlType::Packed {
+                                            width: 1,
+                                            signed: false,
+                                            four_state,
+                                        },
+                                    )));
+                                }
+                            } else if kids.len() == 3 {
+                                if let (Some(hi), Some(lo)) = (
+                                    self.eval_const_i128(
+                                        inst_id,
+                                        scope_prefix,
+                                        gen_consts,
+                                        locals,
+                                        local_typedefs,
+                                        tree_idx,
+                                        kids[1],
+                                    ),
+                                    self.eval_const_i128(
+                                        inst_id,
+                                        scope_prefix,
+                                        gen_consts,
+                                        locals,
+                                        local_typedefs,
+                                        tree_idx,
+                                        kids[2],
+                                    ),
+                                ) {
+                                    let min_b = hi.min(lo).max(0) as u32;
+                                    let width = (hi.abs_diff(lo) + 1) as u32;
+                                    let sliced =
+                                        self.apply_lhs_slice(container_lhs, min_b, width)?;
+                                    return Ok(Some((
+                                        sliced,
+                                        HvlType::Packed {
+                                            width,
+                                            signed,
+                                            four_state,
+                                        },
+                                    )));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_expr_hvl(
+        &mut self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        gen_consts: &[(String, CVal)],
+        locals: &BTreeMap<String, LocalInfo>,
+        local_typedefs: &BTreeMap<String, RtlType>,
+        tree_idx: usize,
+        node: NodeId,
+        expected: Option<&HvlType>,
+    ) -> SimResult<(SimExpr, HvlType)> {
+        let tree = &self.trees[tree_idx];
+        match tree.kind(node) {
+            SyntaxKind::ParenExpr => {
+                let inner = tree
+                    .children(node)
+                    .find(|&c| tree.kind(c) != SyntaxKind::Attribute)
+                    .ok_or_else(|| {
+                        SimError::UnsupportedConstruct("empty parenthesized expression".to_string())
+                    })?;
+                self.lower_expr_hvl(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    inner,
+                    expected,
+                )
+            }
+            SyntaxKind::Literal => {
+                let raw = bare_text(tree, node);
+                let trimmed = raw.trim();
+                if trimmed.starts_with('"') {
+                    let s = unquote_sv_string(trimmed);
+                    if let Some(HvlType::Packed { width, signed, .. }) = expected {
+                        let l4 = crate::value::SimValue::sv_string_to_logic(&s)
+                            .resize(*width, false)
+                            .with_signed(*signed);
+                        return Ok((
+                            SimExpr::Const(l4),
+                            HvlType::Packed {
+                                width: *width,
+                                signed: *signed,
+                                four_state: false,
+                            },
+                        ));
+                    }
+                    return Ok((SimExpr::StrLit(s), HvlType::String));
+                }
+                if let Some(l4) = parse_sv_literal_logic4(trimmed) {
+                    let ty = HvlType::Packed {
+                        width: l4.width(),
+                        signed: l4.is_signed(),
+                        four_state: !l4.is_known(),
+                    };
+                    return Ok((SimExpr::Const(l4), ty));
+                }
+                self.bind_rtl_fallback_expr(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    node,
+                )
+            }
+            SyntaxKind::NameExpr => {
+                let raw = bare_text(tree, node);
+                let nm = raw.trim().strip_prefix('\\').unwrap_or(raw.trim());
+                match nm {
+                    "null" => {
+                        let ty = expected.cloned().unwrap_or(HvlType::VirtualInterface {
+                            def_name: String::new(),
+                            modport: None,
+                        });
+                        return Ok((SimExpr::Null, ty));
+                    }
+                    "this" => {
+                        let cid = self.current_class.ok_or_else(|| {
+                            SimError::Elaborate("`this` used outside class method".to_string())
+                        })?;
+                        return Ok((SimExpr::This, HvlType::Class(cid)));
+                    }
+                    "$" => {
+                        return Ok((
+                            SimExpr::QueueEnd,
+                            HvlType::Packed {
+                                width: 32,
+                                signed: true,
+                                four_state: false,
+                            },
+                        ));
+                    }
+                    "$time" | "$stime" | "$realtime" => {
+                        return Ok((
+                            SimExpr::SysTime,
+                            HvlType::Packed {
+                                width: 64,
+                                signed: false,
+                                four_state: false,
+                            },
+                        ));
+                    }
+                    _ => {}
+                }
+                if let Some(info) = locals.get(nm) {
+                    let ty = info.hvl_ty.clone().unwrap_or_else(|| {
+                        rtl_type_to_hvl_type(&info.ty).unwrap_or(HvlType::Packed {
+                            width: 32,
+                            signed: true,
+                            four_state: false,
+                        })
+                    });
+                    return Ok((SimExpr::Local(info.slot), ty));
+                }
+                if let Some((cid, fidx, fty)) = self.lookup_current_class_field(nm) {
+                    return Ok((
+                        SimExpr::FieldRead {
+                            obj: Box::new(SimExpr::This),
+                            class_id: cid,
+                            field_idx: fidx,
+                        },
+                        fty,
+                    ));
+                }
+                if let Some((cid, sidx, fty)) = self.lookup_current_class_static_field(nm) {
+                    return Ok((
+                        SimExpr::StaticFieldRead {
+                            class_id: cid,
+                            field_idx: sidx,
+                        },
+                        fty,
+                    ));
+                }
+                if let Some(cur_cid) = self.current_class {
+                    if let Some(cp) = self.class_param_consts.get(&cur_cid) {
+                        if let Some((_, cv)) = cp.iter().find(|(k, _)| k == nm) {
+                            let l4 = cval_to_logic4(cv);
+                            let ty = HvlType::Packed {
+                                width: l4.width(),
+                                signed: l4.is_signed(),
+                                four_state: false,
+                            };
+                            return Ok((SimExpr::Const(l4), ty));
+                        }
+                    }
+                }
+                if let Some((_, cv)) = gen_consts.iter().find(|(k, _)| k == nm) {
+                    let l4 = cval_to_logic4(cv);
+                    let ty = HvlType::Packed {
+                        width: l4.width(),
+                        signed: l4.is_signed(),
+                        four_state: false,
+                    };
+                    return Ok((SimExpr::Const(l4), ty));
+                }
+                if let Some((vid, vty)) = self.resolve_hvl_var_by_name(inst_id, scope_prefix, nm) {
+                    return Ok((SimExpr::HvlVar(vid), vty));
+                }
+                if let Some(target_inst) =
+                    self.resolve_static_interface_inst(inst_id, scope_prefix, nm)
+                {
+                    let scope = self.inst_to_scope[&target_inst];
+                    let def_name = self.elab.instances[target_inst.0 as usize]
+                        .definition
+                        .clone();
+                    return Ok((
+                        SimExpr::VifConst(scope),
+                        HvlType::VirtualInterface {
+                            def_name,
+                            modport: None,
+                        },
+                    ));
+                }
+                self.bind_rtl_fallback_expr(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    node,
+                )
+            }
+            SyntaxKind::ScopedExpr => {
+                if let Some((cid, member)) = self.resolve_scoped_class_member(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    local_typedefs,
+                    tree_idx,
+                    node,
+                )? {
+                    if let Some((decl_cid, sidx, fty)) =
+                        self.lookup_class_static_field(cid, &member)
+                    {
+                        return Ok((
+                            SimExpr::StaticFieldRead {
+                                class_id: decl_cid,
+                                field_idx: sidx,
+                            },
+                            fty,
+                        ));
+                    }
+                }
+                let raw = bare_text(tree, node).replace(' ', "");
+                if let Some(&vid) = self.design.hvl_var_by_path.get(&raw) {
+                    let ty = self.design.hvl_vars[vid.0 as usize].ty.clone();
+                    return Ok((SimExpr::HvlVar(vid), ty));
+                }
+                self.bind_rtl_fallback_expr(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    node,
+                )
+            }
+            SyntaxKind::NewExpr => self.lower_new_expr(
+                inst_id,
+                scope_prefix,
+                gen_consts,
+                locals,
+                local_typedefs,
+                tree_idx,
+                node,
+                expected,
+            ),
+            SyntaxKind::AssignPattern => {
+                let kids: Vec<NodeId> = tree
+                    .children(node)
+                    .filter(|&c| tree.kind(c) != SyntaxKind::Attribute)
+                    .collect();
+                match expected {
+                    Some(HvlType::Queue(elem)) => {
+                        let mut elems = Vec::with_capacity(kids.len());
+                        for k in kids {
+                            let (e, _) = self.lower_expr_hvl(
+                                inst_id,
+                                scope_prefix,
+                                gen_consts,
+                                locals,
+                                local_typedefs,
+                                tree_idx,
+                                k,
+                                Some(elem),
+                            )?;
+                            elems.push(e);
+                        }
+                        Ok((
+                            SimExpr::SeqLit {
+                                elems,
+                                elem_ty: (**elem).clone(),
+                            },
+                            HvlType::Queue(elem.clone()),
+                        ))
+                    }
+                    Some(HvlType::DynArray(elem)) => {
+                        let mut elems = Vec::with_capacity(kids.len());
+                        for k in kids {
+                            let (e, _) = self.lower_expr_hvl(
+                                inst_id,
+                                scope_prefix,
+                                gen_consts,
+                                locals,
+                                local_typedefs,
+                                tree_idx,
+                                k,
+                                Some(elem),
+                            )?;
+                            elems.push(e);
+                        }
+                        Ok((
+                            SimExpr::SeqLit {
+                                elems,
+                                elem_ty: (**elem).clone(),
+                            },
+                            HvlType::DynArray(elem.clone()),
+                        ))
+                    }
+                    _ => {
+                        if kids.is_empty() {
+                            return Ok((
+                                SimExpr::SeqLit {
+                                    elems: Vec::new(),
+                                    elem_ty: HvlType::Packed {
+                                        width: 32,
+                                        signed: true,
+                                        four_state: false,
+                                    },
+                                },
+                                HvlType::Queue(Box::new(HvlType::Packed {
+                                    width: 32,
+                                    signed: true,
+                                    four_state: false,
+                                })),
+                            ));
+                        }
+                        self.bind_rtl_fallback_expr(
+                            inst_id,
+                            scope_prefix,
+                            gen_consts,
+                            locals,
+                            local_typedefs,
+                            tree_idx,
+                            node,
+                        )
+                    }
+                }
+            }
+            SyntaxKind::ConcatExpr => {
+                let kids: Vec<NodeId> = tree
+                    .children(node)
+                    .filter(|&c| tree.kind(c) != SyntaxKind::Attribute)
+                    .collect();
+                // Check for replication `{count{inner}}`: two children where second is `ConcatExpr`
+                // and own tokens contain `{` without `,` between count and inner `{`.
+                let own = own_toks(tree, node);
+                let is_rep = kids.len() == 2
+                    && self.trees[tree_idx].kind(kids[1]) == SyntaxKind::ConcatExpr
+                    && !own.contains(&",");
+                if is_rep {
+                    let (cnt_e, _) = self.lower_expr_hvl(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        kids[0],
+                        None,
+                    )?;
+                    let inner_kids: Vec<NodeId> = self.trees[tree_idx]
+                        .children(kids[1])
+                        .filter(|&c| self.trees[tree_idx].kind(c) != SyntaxKind::Attribute)
+                        .collect();
+                    let (inner_e, inner_ty) = if inner_kids.len() == 1 {
+                        self.lower_expr_hvl(
+                            inst_id,
+                            scope_prefix,
+                            gen_consts,
+                            locals,
+                            local_typedefs,
+                            tree_idx,
+                            inner_kids[0],
+                            expected,
+                        )?
+                    } else {
+                        self.lower_expr_hvl(
+                            inst_id,
+                            scope_prefix,
+                            gen_consts,
+                            locals,
+                            local_typedefs,
+                            tree_idx,
+                            kids[1],
+                            expected,
+                        )?
+                    };
+                    if matches!(expected, Some(HvlType::String))
+                        || matches!(inner_ty, HvlType::String)
+                    {
+                        return Ok((
+                            SimExpr::StringReplicate {
+                                count: Box::new(cnt_e),
+                                expr: Box::new(inner_e),
+                            },
+                            HvlType::String,
+                        ));
+                    }
+                    let count_u32 = self
+                        .eval_const_i128(
+                            inst_id,
+                            scope_prefix,
+                            gen_consts,
+                            locals,
+                            local_typedefs,
+                            tree_idx,
+                            kids[0],
+                        )
+                        .unwrap_or(1)
+                        .max(1) as u32;
+                    let elem_w = match inner_ty {
+                        HvlType::Packed { width, .. } => width,
+                        _ => 1,
+                    };
+                    return Ok((
+                        SimExpr::Replicate {
+                            count: count_u32,
+                            expr: Box::new(inner_e),
+                        },
+                        HvlType::Packed {
+                            width: elem_w.saturating_mul(count_u32),
+                            signed: false,
+                            four_state: true,
+                        },
+                    ));
+                }
+
+                let mut parts = Vec::with_capacity(kids.len());
+                let mut part_tys = Vec::with_capacity(kids.len());
+                let part_exp = match expected {
+                    Some(HvlType::String) => Some(HvlType::String),
+                    _ => None,
+                };
+                for k in kids {
+                    let (e, t) = self.lower_expr_hvl(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        k,
+                        part_exp.as_ref(),
+                    )?;
+                    parts.push(e);
+                    part_tys.push(t);
+                }
+                if matches!(expected, Some(HvlType::String))
+                    || part_tys.iter().any(|t| matches!(t, HvlType::String))
+                {
+                    return Ok((SimExpr::StringConcat(parts), HvlType::String));
+                }
+                if let Some(HvlType::Queue(elem)) = expected {
+                    return Ok((
+                        SimExpr::QueueConcat {
+                            parts,
+                            elem_ty: (**elem).clone(),
+                        },
+                        HvlType::Queue(elem.clone()),
+                    ));
+                }
+                if let Some(HvlType::Queue(elem)) =
+                    part_tys.iter().find(|t| matches!(t, HvlType::Queue(_)))
+                {
+                    return Ok((
+                        SimExpr::QueueConcat {
+                            parts,
+                            elem_ty: (**elem).clone(),
+                        },
+                        HvlType::Queue(elem.clone()),
+                    ));
+                }
+                let total_w: u32 = part_tys
+                    .iter()
+                    .map(|t| match t {
+                        HvlType::Packed { width, .. } => *width,
+                        _ => 32,
+                    })
+                    .sum();
+                Ok((
+                    SimExpr::Concat(parts),
+                    HvlType::Packed {
+                        width: total_w.max(1),
+                        signed: false,
+                        four_state: true,
+                    },
+                ))
+            }
+            SyntaxKind::MemberExpr => self.lower_member_expr_hvl(
+                inst_id,
+                scope_prefix,
+                gen_consts,
+                locals,
+                local_typedefs,
+                tree_idx,
+                node,
+            ),
+            SyntaxKind::SelectExpr => self.lower_select_expr_hvl(
+                inst_id,
+                scope_prefix,
+                gen_consts,
+                locals,
+                local_typedefs,
+                tree_idx,
+                node,
+            ),
+            SyntaxKind::CallExpr => self.lower_call_expr_hvl(
+                inst_id,
+                scope_prefix,
+                gen_consts,
+                locals,
+                local_typedefs,
+                tree_idx,
+                node,
+            ),
+            SyntaxKind::BinaryExpr => {
+                let Some((lhs_n, op_str, rhs_n)) = split_binary_expr(tree, node) else {
+                    return Err(SimError::UnsupportedConstruct(
+                        "malformed binary expression".to_string(),
+                    ));
+                };
+                let op = match op_str {
+                    "+" => SimBinaryOp::Add,
+                    "-" => SimBinaryOp::Sub,
+                    "*" => SimBinaryOp::Mul,
+                    "/" => SimBinaryOp::Div,
+                    "%" => SimBinaryOp::Mod,
+                    "&" => SimBinaryOp::BitAnd,
+                    "|" => SimBinaryOp::BitOr,
+                    "^" => SimBinaryOp::BitXor,
+                    "~^" | "^~" => SimBinaryOp::BitXnor,
+                    "&&" => SimBinaryOp::LogAnd,
+                    "||" => SimBinaryOp::LogOr,
+                    "<<" | "<<<" => SimBinaryOp::Shl,
+                    ">>" => SimBinaryOp::LShr,
+                    ">>>" => SimBinaryOp::AShr,
+                    "==" => SimBinaryOp::Eq,
+                    "!=" => SimBinaryOp::Neq,
+                    "===" => SimBinaryOp::CaseEq,
+                    "!==" => SimBinaryOp::CaseNeq,
+                    "==?" => SimBinaryOp::WildEq,
+                    "!=?" => SimBinaryOp::WildNeq,
+                    "<" => SimBinaryOp::Lt,
+                    "<=" => SimBinaryOp::Le,
+                    ">" => SimBinaryOp::Gt,
+                    ">=" => SimBinaryOp::Ge,
+                    other => {
+                        return Err(SimError::UnsupportedConstruct(format!(
+                            "binary operator '{other}' in HVL expression"
+                        )));
+                    }
+                };
+                let (lhs_e, lhs_ty) = self.lower_expr_hvl(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    lhs_n,
+                    None,
+                )?;
+                let rhs_exp = if matches!(
+                    lhs_ty,
+                    HvlType::String
+                        | HvlType::Class(_)
+                        | HvlType::VirtualInterface { .. }
+                        | HvlType::Event
+                ) {
+                    Some(lhs_ty.clone())
+                } else {
+                    None
+                };
+                let (rhs_e, rhs_ty) = self.lower_expr_hvl(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    rhs_n,
+                    rhs_exp.as_ref(),
+                )?;
+                let is_cmp = matches!(
+                    op,
+                    SimBinaryOp::Eq
+                        | SimBinaryOp::Neq
+                        | SimBinaryOp::CaseEq
+                        | SimBinaryOp::CaseNeq
+                        | SimBinaryOp::Lt
+                        | SimBinaryOp::Le
+                        | SimBinaryOp::Gt
+                        | SimBinaryOp::Ge
+                );
+                if is_cmp && (lhs_ty.is_hvl() || rhs_ty.is_hvl()) {
+                    return Ok((
+                        SimExpr::HvlCmp {
+                            op,
+                            lhs: Box::new(lhs_e),
+                            rhs: Box::new(rhs_e),
+                        },
+                        HvlType::Packed {
+                            width: 1,
+                            signed: false,
+                            four_state: false,
+                        },
+                    ));
+                }
+                let out_ty = if is_cmp || matches!(op, SimBinaryOp::LogAnd | SimBinaryOp::LogOr) {
+                    HvlType::Packed {
+                        width: 1,
+                        signed: false,
+                        four_state: false,
+                    }
+                } else {
+                    match (&lhs_ty, &rhs_ty) {
+                        (
+                            HvlType::Packed {
+                                width: lw,
+                                signed: ls,
+                                four_state: l4,
+                            },
+                            HvlType::Packed {
+                                width: rw,
+                                signed: rs,
+                                four_state: r4,
+                            },
+                        ) => HvlType::Packed {
+                            width: (*lw).max(*rw),
+                            signed: *ls && *rs,
+                            four_state: *l4 || *r4,
+                        },
+                        _ => HvlType::Packed {
+                            width: 32,
+                            signed: true,
+                            four_state: false,
+                        },
+                    }
+                };
+                Ok((
+                    SimExpr::Binary {
+                        op,
+                        lhs: Box::new(lhs_e),
+                        rhs: Box::new(rhs_e),
+                    },
+                    out_ty,
+                ))
+            }
+            SyntaxKind::PrefixExpr => {
+                let op_str = first_token_text(tree, node).unwrap_or("");
+                let arg_n = tree
+                    .children(node)
+                    .find(|&c| tree.kind(c) != SyntaxKind::Attribute)
+                    .ok_or_else(|| {
+                        SimError::UnsupportedConstruct("malformed unary expression".to_string())
+                    })?;
+                let op = match op_str {
+                    "+" => SimUnaryOp::Plus,
+                    "-" => SimUnaryOp::Neg,
+                    "~" => SimUnaryOp::BitNot,
+                    "!" => SimUnaryOp::LogNot,
+                    "&" => SimUnaryOp::RedAnd,
+                    "~&" => SimUnaryOp::RedNand,
+                    "|" => SimUnaryOp::RedOr,
+                    "~|" => SimUnaryOp::RedNor,
+                    "^" => SimUnaryOp::RedXor,
+                    "~^" | "^~" => SimUnaryOp::RedXnor,
+                    other => {
+                        return Err(SimError::UnsupportedConstruct(format!(
+                            "unary operator '{other}'"
+                        )));
+                    }
+                };
+                let (arg_e, arg_ty) = self.lower_expr_hvl(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    arg_n,
+                    None,
+                )?;
+                let res_ty = if matches!(
+                    op,
+                    SimUnaryOp::LogNot
+                        | SimUnaryOp::RedAnd
+                        | SimUnaryOp::RedNand
+                        | SimUnaryOp::RedOr
+                        | SimUnaryOp::RedNor
+                        | SimUnaryOp::RedXor
+                        | SimUnaryOp::RedXnor
+                ) {
+                    HvlType::Packed {
+                        width: 1,
+                        signed: false,
+                        four_state: false,
+                    }
+                } else {
+                    arg_ty
+                };
+                Ok((
+                    SimExpr::Unary {
+                        op,
+                        arg: Box::new(arg_e),
+                    },
+                    res_ty,
+                ))
+            }
+            SyntaxKind::CondExpr => {
+                let kids: Vec<NodeId> = tree
+                    .children(node)
+                    .filter(|&c| tree.kind(c) != SyntaxKind::Attribute)
+                    .collect();
+                if kids.len() < 3 {
+                    return Err(SimError::UnsupportedConstruct(
+                        "malformed conditional expression".to_string(),
+                    ));
+                }
+                let (cond_e, _) = self.lower_expr_hvl(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    kids[0],
+                    None,
+                )?;
+                let (t_e, t_ty) = self.lower_expr_hvl(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    kids[1],
+                    expected,
+                )?;
+                let (f_e, _) = self.lower_expr_hvl(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    kids[2],
+                    expected.or(Some(&t_ty)),
+                )?;
+                Ok((
+                    SimExpr::Cond {
+                        cond: Box::new(cond_e),
+                        then_val: Box::new(t_e),
+                        else_val: Box::new(f_e),
+                        meta: None,
+                    },
+                    t_ty,
+                ))
+            }
+            SyntaxKind::CastExpr => {
+                let kids: Vec<NodeId> = tree
+                    .children(node)
+                    .filter(|&c| tree.kind(c) != SyntaxKind::Attribute)
+                    .collect();
+                if kids.len() < 2 {
+                    return Err(SimError::UnsupportedConstruct(
+                        "malformed cast expression".to_string(),
+                    ));
+                }
+                let cast_txt = bare_text(tree, kids[0]).trim().to_string();
+                let (inner_e, inner_ty) = self.lower_expr_hvl(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    kids[1],
+                    None,
+                )?;
+                match cast_txt.as_str() {
+                    "signed" => Ok((
+                        SimExpr::CastSign {
+                            arg: Box::new(inner_e),
+                            signed: true,
+                        },
+                        inner_ty,
+                    )),
+                    "unsigned" => Ok((
+                        SimExpr::CastSign {
+                            arg: Box::new(inner_e),
+                            signed: false,
+                        },
+                        inner_ty,
+                    )),
+                    "string" => Ok((SimExpr::StringConcat(vec![inner_e]), HvlType::String)),
+                    "int" => Ok((
+                        SimExpr::Resize {
+                            arg: Box::new(inner_e),
+                            width: 32,
+                            signed: true,
+                        },
+                        HvlType::Packed {
+                            width: 32,
+                            signed: true,
+                            four_state: false,
+                        },
+                    )),
+                    "byte" => Ok((
+                        SimExpr::Resize {
+                            arg: Box::new(inner_e),
+                            width: 8,
+                            signed: true,
+                        },
+                        HvlType::Packed {
+                            width: 8,
+                            signed: true,
+                            four_state: false,
+                        },
+                    )),
+                    _ => {
+                        if let Ok(w) = cast_txt.parse::<u32>() {
+                            return Ok((
+                                SimExpr::Resize {
+                                    arg: Box::new(inner_e),
+                                    width: w.max(1),
+                                    signed: false,
+                                },
+                                HvlType::Packed {
+                                    width: w.max(1),
+                                    signed: false,
+                                    four_state: true,
+                                },
+                            ));
+                        }
+                        Ok((inner_e, inner_ty))
+                    }
+                }
+            }
+            _ => self.bind_rtl_fallback_expr(
+                inst_id,
+                scope_prefix,
+                gen_consts,
+                locals,
+                local_typedefs,
+                tree_idx,
+                node,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_new_expr(
+        &mut self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        gen_consts: &[(String, CVal)],
+        locals: &BTreeMap<String, LocalInfo>,
+        local_typedefs: &BTreeMap<String, RtlType>,
+        tree_idx: usize,
+        node: NodeId,
+        expected: Option<&HvlType>,
+    ) -> SimResult<(SimExpr, HvlType)> {
+        let tree = &self.trees[tree_idx];
+        let own = own_toks(tree, node);
+        // 1. Dynamic array allocation `new[size]` or `new[size](src)`.
+        if own.contains(&"[") {
+            let kids: Vec<NodeId> = tree
+                .children(node)
+                .filter(|&c| tree.kind(c) != SyntaxKind::Attribute)
+                .collect();
+            let size_n = kids.first().copied().ok_or_else(|| {
+                SimError::Elaborate("missing size in dynamic array `new[size]`".to_string())
+            })?;
+            let (size_e, _) = self.lower_expr_hvl(
+                inst_id,
+                scope_prefix,
+                gen_consts,
+                locals,
+                local_typedefs,
+                tree_idx,
+                size_n,
+                None,
+            )?;
+            let init_from = match kids.get(1) {
+                Some(&src_n) => Some(Box::new(
+                    self.lower_expr_hvl(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        src_n,
+                        expected,
+                    )?
+                    .0,
+                )),
+                None => None,
+            };
+            let elem_ty = match expected {
+                Some(HvlType::DynArray(e)) => (**e).clone(),
+                _ => HvlType::Packed {
+                    width: 32,
+                    signed: true,
+                    four_state: false,
+                },
+            };
+            return Ok((
+                SimExpr::NewDynArray {
+                    size: Box::new(size_e),
+                    init_from,
+                    elem_ty: elem_ty.clone(),
+                },
+                HvlType::DynArray(Box::new(elem_ty)),
+            ));
+        }
+
+        // 2. Shallow copy `new src` (no `ArgList`, has an expression child).
+        let arg_list = tree.child(node, SyntaxKind::ArgList);
+        if arg_list.is_none() {
+            if let Some(src_n) = tree
+                .children(node)
+                .find(|&c| tree.kind(c) != SyntaxKind::Attribute)
+            {
+                let (src_e, src_ty) = self.lower_expr_hvl(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    src_n,
+                    expected,
+                )?;
+                return Ok((SimExpr::ShallowCopy(Box::new(src_e)), src_ty));
+            }
+        }
+
+        let arg_nodes: Vec<NodeId> = arg_list
+            .map(|al| {
+                tree.children(al)
+                    .filter(|&a| tree.kind(a) == SyntaxKind::Arg)
+                    .filter_map(|a| tree.children(a).next())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        match expected {
+            Some(HvlType::Semaphore) => {
+                let init_k = match arg_nodes.first() {
+                    Some(&an) => Some(Box::new(
+                        self.lower_expr_hvl(
+                            inst_id,
+                            scope_prefix,
+                            gen_consts,
+                            locals,
+                            local_typedefs,
+                            tree_idx,
+                            an,
+                            None,
+                        )?
+                        .0,
+                    )),
+                    None => None,
+                };
+                Ok((SimExpr::NewSemaphore(init_k), HvlType::Semaphore))
+            }
+            Some(HvlType::Mailbox) => {
+                let bound = match arg_nodes.first() {
+                    Some(&an) => Some(Box::new(
+                        self.lower_expr_hvl(
+                            inst_id,
+                            scope_prefix,
+                            gen_consts,
+                            locals,
+                            local_typedefs,
+                            tree_idx,
+                            an,
+                            None,
+                        )?
+                        .0,
+                    )),
+                    None => None,
+                };
+                Ok((SimExpr::NewMailbox(bound), HvlType::Mailbox))
+            }
+            Some(HvlType::Class(cid)) => {
+                let cid = *cid;
+                if self.design.classes[cid.0 as usize].is_virtual {
+                    return Err(SimError::Elaborate(format!(
+                        "cannot instantiate abstract `virtual class` '{}'",
+                        self.design.classes[cid.0 as usize].name
+                    )));
+                }
+                let args = self.lower_class_ctor_args(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    arg_list,
+                    cid,
+                )?;
+                Ok((SimExpr::NewObject { class_id: cid, args }, HvlType::Class(cid)))
+            }
+            _ => Err(SimError::UnsupportedConstruct(
+                "`new` expression requires a class, semaphore, mailbox, or dynamic array target type"
+                    .to_string(),
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_member_expr_hvl(
+        &mut self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        gen_consts: &[(String, CVal)],
+        locals: &BTreeMap<String, LocalInfo>,
+        local_typedefs: &BTreeMap<String, RtlType>,
+        tree_idx: usize,
+        node: NodeId,
+    ) -> SimResult<(SimExpr, HvlType)> {
+        let tree = &self.trees[tree_idx];
+        let base_n = tree
+            .children(node)
+            .find(|&c| tree.kind(c) != SyntaxKind::Attribute)
+            .ok_or_else(|| {
+                SimError::UnsupportedConstruct("malformed member expression".to_string())
+            })?;
+        let member = own_toks(tree, node)
+            .last()
+            .copied()
+            .unwrap_or("")
+            .strip_prefix('\\')
+            .unwrap_or_else(|| own_toks(tree, node).last().copied().unwrap_or(""))
+            .to_string();
+
+        // 1. Static clocking read `cb.sig` or `intf.cb.sig`.
+        if let Some(cb_id) = self.resolve_static_clocking(inst_id, scope_prefix, tree_idx, base_n) {
+            let sig_ty = self.design.clockings[cb_id.0 as usize]
+                .signals
+                .get(&member)
+                .and_then(|cs| self.design.signals.get(cs.target.0 as usize))
+                .map_or(
+                    HvlType::Packed {
+                        width: 32,
+                        signed: false,
+                        four_state: true,
+                    },
+                    |s| HvlType::Packed {
+                        width: s.width,
+                        signed: s.signed,
+                        four_state: s.four_state,
+                    },
+                );
+            return Ok((
+                SimExpr::ClockingRead {
+                    clocking: cb_id,
+                    signal: member,
+                },
+                sig_ty,
+            ));
+        }
+
+        // 2. Virtual interface clocking read `vif.cb.sig`.
+        if self.trees[tree_idx].kind(base_n) == SyntaxKind::MemberExpr {
+            let grand_base = self.trees[tree_idx]
+                .children(base_n)
+                .find(|&c| self.trees[tree_idx].kind(c) != SyntaxKind::Attribute);
+            let cb_name = own_toks(&self.trees[tree_idx], base_n)
+                .last()
+                .copied()
+                .unwrap_or("")
+                .to_string();
+            if let Some(gb) = grand_base {
+                if let Ok((vif_expr, HvlType::VirtualInterface { def_name, .. })) = self
+                    .lower_expr_hvl(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        gb,
+                        None,
+                    )
+                {
+                    let is_cb = self
+                        .design
+                        .interfaces
+                        .values()
+                        .any(|i| i.def_name == def_name && i.clockings.contains_key(&cb_name));
+                    if is_cb {
+                        let sig_ty = self
+                            .lookup_interface_clocking_sig_type(&def_name, &cb_name, &member)
+                            .unwrap_or(HvlType::Packed {
+                                width: 32,
+                                signed: false,
+                                four_state: true,
+                            });
+                        return Ok((
+                            SimExpr::VifClockingRead {
+                                vif: Box::new(vif_expr),
+                                clocking: cb_name,
+                                signal: member,
+                            },
+                            sig_ty,
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 3. `super.field` inside class method.
+        if bare_text(&self.trees[tree_idx], base_n).trim() == "super" {
+            let cur_cid = self
+                .current_class
+                .ok_or_else(|| SimError::Elaborate("`super` used outside class".to_string()))?;
+            let base_cid = self.design.classes[cur_cid.0 as usize]
+                .base
+                .ok_or_else(|| {
+                    SimError::Elaborate("`super` used in class without base class".to_string())
+                })?;
+            if let Some((fidx, fty)) = self.lookup_class_field(base_cid, &member) {
+                return Ok((
+                    SimExpr::FieldRead {
+                        obj: Box::new(SimExpr::This),
+                        class_id: base_cid,
+                        field_idx: fidx,
+                    },
+                    fty,
+                ));
+            }
+        }
+
+        // 4. Static interface instance/port member (`bus.sig` or `bus.hvl_var`).
+        if self.trees[tree_idx].kind(base_n) == SyntaxKind::NameExpr {
+            let bname = bare_text(&self.trees[tree_idx], base_n);
+            if let Some(target_inst) =
+                self.resolve_static_interface_inst(inst_id, scope_prefix, bname.trim())
+            {
+                if let Some(&vid) = self.hvl_var_by_inst.get(&(target_inst, member.clone())) {
+                    let ty = self.design.hvl_vars[vid.0 as usize].ty.clone();
+                    return Ok((SimExpr::HvlVar(vid), ty));
+                }
+                if let Some(sym_id) = self.elab.instances[target_inst.0 as usize].symbol(&member) {
+                    if let Ok(e) = self.sym_read_expr(sym_id) {
+                        let ty = rtl_type_to_hvl_type(&self.elab.symbols[sym_id.0 as usize].ty)
+                            .unwrap_or(HvlType::Packed {
+                                width: 32,
+                                signed: false,
+                                four_state: true,
+                            });
+                        return Ok((e, ty));
+                    }
+                }
+            }
+        }
+
+        // 5. Lower base expression and inspect HVL type.
+        if let Ok((base_expr, base_ty)) = self.lower_expr_hvl(
+            inst_id,
+            scope_prefix,
+            gen_consts,
+            locals,
+            local_typedefs,
+            tree_idx,
+            base_n,
+            None,
+        ) {
+            if matches!(base_ty, HvlType::Event) && member == "triggered" {
+                return Ok((
+                    SimExpr::EventTriggered(Box::new(base_expr)),
+                    HvlType::Packed {
+                        width: 1,
+                        signed: false,
+                        four_state: false,
+                    },
+                ));
+            }
+            if let Some(op) = map_builtin_method_op(&base_ty, &member) {
+                let recv_lhs = self
+                    .try_lower_hvl_lhs(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        base_n,
+                    )?
+                    .map(|(l, _)| Box::new(l));
+                let ret_ty = builtin_return_type(op, &base_ty);
+                return Ok((
+                    SimExpr::BuiltinCall {
+                        receiver: Box::new(base_expr),
+                        receiver_lhs: recv_lhs,
+                        op,
+                        args: Vec::new(),
+                    },
+                    ret_ty,
+                ));
+            }
+            match base_ty {
+                HvlType::Class(cid) => {
+                    if let Some((fidx, fty)) = self.lookup_class_field(cid, &member) {
+                        return Ok((
+                            SimExpr::FieldRead {
+                                obj: Box::new(base_expr),
+                                class_id: cid,
+                                field_idx: fidx,
+                            },
+                            fty,
+                        ));
+                    }
+                    if let Some((decl_cid, sidx, fty)) =
+                        self.lookup_class_static_field(cid, &member)
+                    {
+                        return Ok((
+                            SimExpr::StaticFieldRead {
+                                class_id: decl_cid,
+                                field_idx: sidx,
+                            },
+                            fty,
+                        ));
+                    }
+                    if let Some((decl_cid, sub_id)) = self.lookup_class_method(cid, &member) {
+                        let sub = &self.design.subroutines[sub_id.0 as usize];
+                        if sub.is_task {
+                            return Err(SimError::UnsupportedConstruct(format!(
+                                "cannot call task '{member}' in expression"
+                            )));
+                        }
+                        let is_static = self.design.classes[decl_cid.0 as usize]
+                            .methods
+                            .get(&member)
+                            .is_some_and(|m| m.is_static);
+                        let ret_ty = sub_return_hvl_type(sub);
+                        return Ok((
+                            SimExpr::MethodCall {
+                                obj: (!is_static).then(|| Box::new(base_expr)),
+                                static_class: cid,
+                                method: member,
+                                is_super: false,
+                                args: Vec::new(),
+                            },
+                            ret_ty,
+                        ));
+                    }
+                }
+                HvlType::VirtualInterface { def_name, .. } => {
+                    let mty = self
+                        .lookup_interface_member_type(&def_name, &member)
+                        .unwrap_or(HvlType::Packed {
+                            width: 32,
+                            signed: false,
+                            four_state: true,
+                        });
+                    return Ok((
+                        SimExpr::VifMemberRead {
+                            vif: Box::new(base_expr),
+                            member,
+                        },
+                        mty,
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        self.bind_rtl_fallback_expr(
+            inst_id,
+            scope_prefix,
+            gen_consts,
+            locals,
+            local_typedefs,
+            tree_idx,
+            node,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_select_expr_hvl(
+        &mut self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        gen_consts: &[(String, CVal)],
+        locals: &BTreeMap<String, LocalInfo>,
+        local_typedefs: &BTreeMap<String, RtlType>,
+        tree_idx: usize,
+        node: NodeId,
+    ) -> SimResult<(SimExpr, HvlType)> {
+        let tree = &self.trees[tree_idx];
+        let kids: Vec<NodeId> = tree
+            .children(node)
+            .filter(|&c| tree.kind(c) != SyntaxKind::Attribute)
+            .collect();
+        let Some(&base_n) = kids.first() else {
+            return Err(SimError::UnsupportedConstruct(
+                "malformed select expression".to_string(),
+            ));
+        };
+        if self.trees[tree_idx].kind(base_n) == SyntaxKind::NameExpr && kids.len() == 2 {
+            let bname = bare_text(&self.trees[tree_idx], base_n);
+            if let Some(sym_id) =
+                self.elab.instances[inst_id.0 as usize].resolve_lexical(scope_prefix, bname.trim())
+            {
+                if let Some(&arr_id) = self.sym_to_array.get(&sym_id) {
+                    let (idx_e, _) = self.lower_expr_hvl(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        kids[1],
+                        None,
+                    )?;
+                    let adecl = &self.design.arrays[arr_id.0 as usize];
+                    let elem_ty = HvlType::Packed {
+                        width: adecl.elem_width,
+                        signed: adecl.signed,
+                        four_state: adecl.four_state,
+                    };
+                    return Ok((
+                        SimExpr::ArrayRead {
+                            array: arr_id,
+                            indices: vec![idx_e],
+                        },
+                        elem_ty,
+                    ));
+                }
+            }
+        }
+        let (base_e, base_ty) = self.lower_expr_hvl(
+            inst_id,
+            scope_prefix,
+            gen_consts,
+            locals,
+            local_typedefs,
+            tree_idx,
+            base_n,
+            None,
+        )?;
+        match base_ty {
+            HvlType::Queue(elem) => {
+                if kids.len() >= 3 {
+                    let (lo_e, _) = self.lower_expr_hvl(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        kids[1],
+                        None,
+                    )?;
+                    let (hi_e, _) = self.lower_expr_hvl(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        kids[2],
+                        None,
+                    )?;
+                    Ok((
+                        SimExpr::SliceRead {
+                            target: Box::new(base_e),
+                            lo: Box::new(lo_e),
+                            hi: Box::new(hi_e),
+                        },
+                        HvlType::Queue(elem),
+                    ))
+                } else {
+                    let idx_n = kids.get(1).copied().ok_or_else(|| {
+                        SimError::UnsupportedConstruct("missing queue index".to_string())
+                    })?;
+                    let (idx_e, _) = self.lower_expr_hvl(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        idx_n,
+                        None,
+                    )?;
+                    Ok((
+                        SimExpr::IndexRead {
+                            target: Box::new(base_e),
+                            index: Box::new(idx_e),
+                            elem_ty: (*elem).clone(),
+                            key_is_string: false,
+                        },
+                        *elem,
+                    ))
+                }
+            }
+            HvlType::DynArray(elem) => {
+                let idx_n = kids.get(1).copied().ok_or_else(|| {
+                    SimError::UnsupportedConstruct("missing dynamic array index".to_string())
+                })?;
+                let (idx_e, _) = self.lower_expr_hvl(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    idx_n,
+                    None,
+                )?;
+                Ok((
+                    SimExpr::IndexRead {
+                        target: Box::new(base_e),
+                        index: Box::new(idx_e),
+                        elem_ty: (*elem).clone(),
+                        key_is_string: false,
+                    },
+                    *elem,
+                ))
+            }
+            HvlType::AssocArray {
+                key_is_string,
+                elem,
+                ..
+            } => {
+                let idx_n = kids.get(1).copied().ok_or_else(|| {
+                    SimError::UnsupportedConstruct("missing associative array key".to_string())
+                })?;
+                let exp_k = key_is_string.then_some(HvlType::String);
+                let (idx_e, _) = self.lower_expr_hvl(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    idx_n,
+                    exp_k.as_ref(),
+                )?;
+                Ok((
+                    SimExpr::IndexRead {
+                        target: Box::new(base_e),
+                        index: Box::new(idx_e),
+                        elem_ty: (*elem).clone(),
+                        key_is_string,
+                    },
+                    *elem,
+                ))
+            }
+            HvlType::String => {
+                let idx_n = kids.get(1).copied().ok_or_else(|| {
+                    SimError::UnsupportedConstruct("missing string index".to_string())
+                })?;
+                let (idx_e, _) = self.lower_expr_hvl(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    idx_n,
+                    None,
+                )?;
+                let byte_ty = HvlType::Packed {
+                    width: 8,
+                    signed: false,
+                    four_state: false,
+                };
+                Ok((
+                    SimExpr::IndexRead {
+                        target: Box::new(base_e),
+                        index: Box::new(idx_e),
+                        elem_ty: byte_ty.clone(),
+                        key_is_string: false,
+                    },
+                    byte_ty,
+                ))
+            }
+            HvlType::Packed {
+                width, four_state, ..
+            } => {
+                if kids.len() == 2 {
+                    let (idx_e, _) = self.lower_expr_hvl(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        kids[1],
+                        None,
+                    )?;
+                    Ok((
+                        SimExpr::DynSelect {
+                            base: Box::new(base_e),
+                            index: Box::new(idx_e),
+                            bounds: (i128::from(width.saturating_sub(1)), 0),
+                            elem_width: 1,
+                        },
+                        HvlType::Packed {
+                            width: 1,
+                            signed: false,
+                            four_state,
+                        },
+                    ))
+                } else if kids.len() >= 3 {
+                    let hi = self
+                        .eval_const_i128(
+                            inst_id,
+                            scope_prefix,
+                            gen_consts,
+                            locals,
+                            local_typedefs,
+                            tree_idx,
+                            kids[1],
+                        )
+                        .unwrap_or(0);
+                    let lo = self
+                        .eval_const_i128(
+                            inst_id,
+                            scope_prefix,
+                            gen_consts,
+                            locals,
+                            local_typedefs,
+                            tree_idx,
+                            kids[2],
+                        )
+                        .unwrap_or(0);
+                    let min_b = hi.min(lo).max(0) as u32;
+                    let w = (hi.abs_diff(lo) + 1) as u32;
+                    Ok((
+                        SimExpr::Slice {
+                            base: Box::new(base_e),
+                            lo: min_b,
+                            width: w,
+                        },
+                        HvlType::Packed {
+                            width: w,
+                            signed: false,
+                            four_state,
+                        },
+                    ))
+                } else {
+                    Ok((base_e, base_ty))
+                }
+            }
+            _ => self.bind_rtl_fallback_expr(
+                inst_id,
+                scope_prefix,
+                gen_consts,
+                locals,
+                local_typedefs,
+                tree_idx,
+                node,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_call_expr_hvl(
+        &mut self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        gen_consts: &[(String, CVal)],
+        locals: &BTreeMap<String, LocalInfo>,
+        local_typedefs: &BTreeMap<String, RtlType>,
+        tree_idx: usize,
+        node: NodeId,
+    ) -> SimResult<(SimExpr, HvlType)> {
+        let tree = &self.trees[tree_idx];
+        let callee_node = tree
+            .children(node)
+            .find(|&c| tree.kind(c) != SyntaxKind::Attribute)
+            .ok_or_else(|| {
+                SimError::UnsupportedConstruct("missing callee in call expression".to_string())
+            })?;
+        let callee_txt = bare_text(tree, callee_node).trim().to_string();
+        let arg_list = tree.child(node, SyntaxKind::ArgList);
+        let arg_nodes: Vec<NodeId> = arg_list
+            .map(|al| {
+                tree.children(al)
+                    .filter(|&a| tree.kind(a) == SyntaxKind::Arg)
+                    .filter_map(|a| tree.children(a).next())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if callee_txt == "$sformatf" {
+            let fmt_args = self.lower_format_args(
+                inst_id,
+                scope_prefix,
+                gen_consts,
+                locals,
+                local_typedefs,
+                tree_idx,
+                &arg_nodes,
+            )?;
+            return Ok((SimExpr::Sformatf(fmt_args), HvlType::String));
+        }
+        if callee_txt == "$cast" {
+            if arg_nodes.len() != 2 {
+                return Err(SimError::Elaborate(
+                    "$cast requires exactly 2 arguments (dest, src)".to_string(),
+                ));
+            }
+            let (dest, dest_ty) = self.lower_lhs_any(
+                inst_id,
+                scope_prefix,
+                gen_consts,
+                locals,
+                local_typedefs,
+                tree_idx,
+                arg_nodes[0],
+            )?;
+            let (src, _) = self.lower_expr_hvl(
+                inst_id,
+                scope_prefix,
+                gen_consts,
+                locals,
+                local_typedefs,
+                tree_idx,
+                arg_nodes[1],
+                None,
+            )?;
+            return Ok((
+                SimExpr::Cast {
+                    dest: Box::new(dest),
+                    dest_ty,
+                    src: Box::new(src),
+                },
+                HvlType::Packed {
+                    width: 32,
+                    signed: true,
+                    four_state: false,
+                },
+            ));
+        }
+        if matches!(callee_txt.as_str(), "$time" | "$stime" | "$realtime") {
+            return Ok((
+                SimExpr::SysTime,
+                HvlType::Packed {
+                    width: 64,
+                    signed: false,
+                    four_state: false,
+                },
+            ));
+        }
+
+        match tree.kind(callee_node) {
+            SyntaxKind::MemberExpr => {
+                let base_n = tree
+                    .children(callee_node)
+                    .find(|&c| tree.kind(c) != SyntaxKind::Attribute)
+                    .ok_or_else(|| {
+                        SimError::UnsupportedConstruct("malformed method call".to_string())
+                    })?;
+                let method = own_toks(tree, callee_node)
+                    .last()
+                    .copied()
+                    .unwrap_or("")
+                    .strip_prefix('\\')
+                    .unwrap_or_else(|| own_toks(tree, callee_node).last().copied().unwrap_or(""))
+                    .to_string();
+                if method == "randomize" {
+                    return Err(SimError::UnsupportedConstruct(
+                        "randomization (.randomize()) is out of scope for simulation-only v0.4.0"
+                            .to_string(),
+                    ));
+                }
+                // `super.fn(args)`
+                if bare_text(tree, base_n).trim() == "super" {
+                    let cur_cid = self.current_class.ok_or_else(|| {
+                        SimError::Elaborate("`super` used outside class".to_string())
+                    })?;
+                    let base_cid =
+                        self.design.classes[cur_cid.0 as usize]
+                            .base
+                            .ok_or_else(|| {
+                                SimError::Elaborate(
+                                    "`super` used in class without base class".to_string(),
+                                )
+                            })?;
+                    let (_, sub_id) =
+                        self.lookup_class_method(base_cid, &method).ok_or_else(|| {
+                            SimError::Elaborate(format!("base class has no method '{method}'"))
+                        })?;
+                    if self.design.subroutines[sub_id.0 as usize].is_task {
+                        return Err(SimError::UnsupportedConstruct(format!(
+                            "cannot call task '{method}' in expression"
+                        )));
+                    }
+                    let ret_ty = sub_return_hvl_type(&self.design.subroutines[sub_id.0 as usize]);
+                    let call_args = self.lower_sub_decl_args(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        arg_list,
+                        sub_id,
+                    )?;
+                    return Ok((
+                        SimExpr::MethodCall {
+                            obj: Some(Box::new(SimExpr::This)),
+                            static_class: base_cid,
+                            method,
+                            is_super: true,
+                            args: call_args,
+                        },
+                        ret_ty,
+                    ));
+                }
+
+                if let Ok((recv_expr, recv_ty)) = self.lower_expr_hvl(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    base_n,
+                    None,
+                ) {
+                    if let Some(op) = map_builtin_method_op(&recv_ty, &method) {
+                        let recv_lhs = self
+                            .try_lower_hvl_lhs(
+                                inst_id,
+                                scope_prefix,
+                                gen_consts,
+                                locals,
+                                local_typedefs,
+                                tree_idx,
+                                base_n,
+                            )?
+                            .map(|(l, _)| Box::new(l));
+                        let call_args = self.lower_builtin_method_args(
+                            inst_id,
+                            scope_prefix,
+                            gen_consts,
+                            locals,
+                            local_typedefs,
+                            tree_idx,
+                            op,
+                            &recv_ty,
+                            &arg_nodes,
+                        )?;
+                        let ret_ty = builtin_return_type(op, &recv_ty);
+                        return Ok((
+                            SimExpr::BuiltinCall {
+                                receiver: Box::new(recv_expr),
+                                receiver_lhs: recv_lhs,
+                                op,
+                                args: call_args,
+                            },
+                            ret_ty,
+                        ));
+                    }
+                    match recv_ty {
+                        HvlType::Class(cid) => {
+                            if let Some((decl_cid, sub_id)) = self.lookup_class_method(cid, &method)
+                            {
+                                let sub = &self.design.subroutines[sub_id.0 as usize];
+                                if sub.is_task {
+                                    return Err(SimError::UnsupportedConstruct(format!(
+                                        "cannot call task '{method}' in expression"
+                                    )));
+                                }
+                                let ret_ty = sub_return_hvl_type(sub);
+                                let is_static = self.design.classes[decl_cid.0 as usize]
+                                    .methods
+                                    .get(&method)
+                                    .is_some_and(|m| m.is_static);
+                                let call_args = self.lower_sub_decl_args(
+                                    inst_id,
+                                    scope_prefix,
+                                    gen_consts,
+                                    locals,
+                                    local_typedefs,
+                                    tree_idx,
+                                    arg_list,
+                                    sub_id,
+                                )?;
+                                return Ok((
+                                    SimExpr::MethodCall {
+                                        obj: (!is_static).then(|| Box::new(recv_expr)),
+                                        static_class: cid,
+                                        method,
+                                        is_super: false,
+                                        args: call_args,
+                                    },
+                                    ret_ty,
+                                ));
+                            }
+                        }
+                        HvlType::VirtualInterface { def_name, .. }
+                            if !matches!(recv_expr, SimExpr::VifConst(_)) =>
+                        {
+                            let sub_opt = self.lookup_interface_method_sub(&def_name, &method);
+                            let (call_args, ret_ty) = if let Some(sub_id) = sub_opt {
+                                let sub = &self.design.subroutines[sub_id.0 as usize];
+                                if sub.is_task {
+                                    return Err(SimError::UnsupportedConstruct(format!(
+                                        "cannot call interface task '{method}' in expression"
+                                    )));
+                                }
+                                let rt = sub_return_hvl_type(sub);
+                                let ca = self.lower_sub_decl_args(
+                                    inst_id,
+                                    scope_prefix,
+                                    gen_consts,
+                                    locals,
+                                    local_typedefs,
+                                    tree_idx,
+                                    arg_list,
+                                    sub_id,
+                                )?;
+                                (ca, rt)
+                            } else {
+                                let mut ca = Vec::with_capacity(arg_nodes.len());
+                                for &an in &arg_nodes {
+                                    let (e, _) = self.lower_expr_hvl(
+                                        inst_id,
+                                        scope_prefix,
+                                        gen_consts,
+                                        locals,
+                                        local_typedefs,
+                                        tree_idx,
+                                        an,
+                                        None,
+                                    )?;
+                                    ca.push(CallArg {
+                                        expr: Some(e),
+                                        target: None,
+                                    });
+                                }
+                                (
+                                    ca,
+                                    HvlType::Packed {
+                                        width: 32,
+                                        signed: true,
+                                        four_state: false,
+                                    },
+                                )
+                            };
+                            return Ok((
+                                SimExpr::VifMethodCall {
+                                    vif: Box::new(recv_expr),
+                                    method,
+                                    args: call_args,
+                                },
+                                ret_ty,
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                // Static hierarchical/interface function call with potential HVL args/return.
+                if let Some(full_path) = self.eval_hier_member_path(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    locals,
+                    local_typedefs,
+                    tree_idx,
+                    callee_node,
+                ) {
+                    if let Some((sub_kind, sub_tree, sub_node, sub_inst, sub_prefix)) =
+                        self.resolve_hier_subroutine(inst_id, scope_prefix, &full_path)
+                    {
+                        if sub_kind != ElabItemKind::FunctionDecl {
+                            return Err(SimError::UnsupportedConstruct(format!(
+                                "cannot call task '{callee_txt}' in expression"
+                            )));
+                        }
+                        let sub_id = self.ensure_subroutine_lowered(
+                            sub_kind,
+                            sub_tree,
+                            sub_node,
+                            sub_inst,
+                            &sub_prefix,
+                        )?;
+                        let ret_ty =
+                            sub_return_hvl_type(&self.design.subroutines[sub_id.0 as usize]);
+                        let call_args = self.lower_subroutine_call_args(
+                            inst_id,
+                            scope_prefix,
+                            gen_consts,
+                            locals,
+                            local_typedefs,
+                            tree_idx,
+                            node,
+                            arg_list,
+                            &callee_txt,
+                            sub_id,
+                            sub_kind,
+                            sub_tree,
+                            sub_node,
+                            sub_inst,
+                            &sub_prefix,
+                        )?;
+                        return Ok((
+                            SimExpr::Call {
+                                sub: sub_id,
+                                args: call_args,
+                            },
+                            ret_ty,
+                        ));
+                    }
+                }
+            }
+            SyntaxKind::ScopedExpr => {
+                if let Some((cid, method)) = self.resolve_scoped_class_member(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    local_typedefs,
+                    tree_idx,
+                    callee_node,
+                )? {
+                    if let Some((_, sub_id)) = self.lookup_class_method(cid, &method) {
+                        let sub = &self.design.subroutines[sub_id.0 as usize];
+                        if sub.is_task {
+                            return Err(SimError::UnsupportedConstruct(format!(
+                                "cannot call static task '{method}' in expression"
+                            )));
+                        }
+                        let ret_ty = sub_return_hvl_type(sub);
+                        let call_args = self.lower_sub_decl_args(
+                            inst_id,
+                            scope_prefix,
+                            gen_consts,
+                            locals,
+                            local_typedefs,
+                            tree_idx,
+                            arg_list,
+                            sub_id,
+                        )?;
+                        return Ok((
+                            SimExpr::MethodCall {
+                                obj: None,
+                                static_class: cid,
+                                method,
+                                is_super: false,
+                                args: call_args,
+                            },
+                            ret_ty,
+                        ));
+                    }
+                }
+            }
+            SyntaxKind::NameExpr => {
+                let clean = callee_txt.strip_prefix('\\').unwrap_or(&callee_txt);
+                if let Some(cur_cid) = self.current_class {
+                    if let Some((decl_cid, sub_id)) = self.lookup_class_method(cur_cid, clean) {
+                        let sub = &self.design.subroutines[sub_id.0 as usize];
+                        if sub.is_task {
+                            return Err(SimError::UnsupportedConstruct(format!(
+                                "cannot call task '{clean}' in expression"
+                            )));
+                        }
+                        let ret_ty = sub_return_hvl_type(sub);
+                        let is_static = self.design.classes[decl_cid.0 as usize]
+                            .methods
+                            .get(clean)
+                            .is_some_and(|m| m.is_static);
+                        let call_args = self.lower_sub_decl_args(
+                            inst_id,
+                            scope_prefix,
+                            gen_consts,
+                            locals,
+                            local_typedefs,
+                            tree_idx,
+                            arg_list,
+                            sub_id,
+                        )?;
+                        return Ok((
+                            SimExpr::MethodCall {
+                                obj: (!is_static).then(|| Box::new(SimExpr::This)),
+                                static_class: cur_cid,
+                                method: clean.to_string(),
+                                is_super: false,
+                                args: call_args,
+                            },
+                            ret_ty,
+                        ));
+                    }
+                }
+                let resolved = if let Some(home) = enclosing_package(tree, callee_node) {
+                    self.elab.resolve_subroutine_in_package(&home, clean)
+                } else {
+                    self.elab
+                        .resolve_subroutine(inst_id, scope_prefix, None, clean)
+                };
+                if let Some((sub_kind, sub_tree, sub_node, sub_inst, sub_prefix)) = resolved {
+                    if sub_kind != ElabItemKind::FunctionDecl {
+                        return Err(SimError::UnsupportedConstruct(format!(
+                            "cannot call task '{clean}' in expression"
+                        )));
+                    }
+                    let sub_id = self.ensure_subroutine_lowered(
+                        sub_kind,
+                        sub_tree,
+                        sub_node,
+                        sub_inst,
+                        &sub_prefix,
+                    )?;
+                    let ret_ty = sub_return_hvl_type(&self.design.subroutines[sub_id.0 as usize]);
+                    let call_args = self.lower_subroutine_call_args(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        node,
+                        arg_list,
+                        clean,
+                        sub_id,
+                        sub_kind,
+                        sub_tree,
+                        sub_node,
+                        sub_inst,
+                        &sub_prefix,
+                    )?;
+                    return Ok((
+                        SimExpr::Call {
+                            sub: sub_id,
+                            args: call_args,
+                        },
+                        ret_ty,
+                    ));
+                }
+            }
+            _ => {}
+        }
+
+        self.bind_rtl_fallback_expr(
+            inst_id,
+            scope_prefix,
+            gen_consts,
+            locals,
+            local_typedefs,
+            tree_idx,
+            node,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_rtl_fallback_expr(
+        &mut self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        gen_consts: &[(String, CVal)],
+        locals: &BTreeMap<String, LocalInfo>,
+        local_typedefs: &BTreeMap<String, RtlType>,
+        tree_idx: usize,
+        node: NodeId,
+    ) -> SimResult<(SimExpr, HvlType)> {
+        let mut combined = gen_consts.to_vec();
+        if let Some(cid) = self.current_class {
+            if let Some(cp) = self.class_param_consts.get(&cid) {
+                combined.extend(cp.iter().cloned());
+            }
+        }
+        let mut arena = ExprArena::new();
+        let eid = self.bind_expr_into_arena(
+            inst_id,
+            scope_prefix,
+            &combined,
+            locals,
+            local_typedefs,
+            tree_idx,
+            node,
+            BindMode::SelfExpr,
+            &mut arena,
+        )?;
+        let ty = rtl_type_to_hvl_type(&arena.get(eid).ty).unwrap_or(HvlType::Packed {
+            width: 32,
+            signed: false,
+            four_state: true,
+        });
+        let expr = self.lower_bound_expr(&arena, eid)?;
+        Ok((expr, ty))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_const_i128(
+        &self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        gen_consts: &[(String, CVal)],
+        locals: &BTreeMap<String, LocalInfo>,
+        local_typedefs: &BTreeMap<String, RtlType>,
+        tree_idx: usize,
+        node: NodeId,
+    ) -> Option<i128> {
+        let mut combined = gen_consts.to_vec();
+        if let Some(cid) = self.current_class {
+            if let Some(cp) = self.class_param_consts.get(&cid) {
+                combined.extend(cp.iter().cloned());
+            }
+        }
+        let mut arena = ExprArena::new();
+        let mut binder = ExprBinder::new(
+            self.trees,
+            self.elab,
+            inst_id,
+            scope_prefix,
+            &combined,
+            &mut arena,
+        );
+        populate_binder_locals(&mut binder, locals, local_typedefs);
+        let eid = binder.bind_self(tree_idx, node)?;
+        arena.get(eid).cval.as_ref().and_then(cval_to_i128)
+    }
+
+    // --- HVL resolution helpers ---
+
+    fn resolve_hvl_var_by_name(
+        &self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        name: &str,
+    ) -> Option<(HvlVarId, HvlType)> {
+        let mut prefix = scope_prefix;
+        loop {
+            let cand = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}.{name}")
+            };
+            if let Some(&vid) = self.hvl_var_by_inst.get(&(inst_id, cand)) {
+                return Some((vid, self.design.hvl_vars[vid.0 as usize].ty.clone()));
+            }
+            if prefix.is_empty() {
+                break;
+            }
+            prefix = prefix.rsplit_once('.').map_or("", |(p, _)| p);
+        }
+        if let Some(&vid) = self.design.hvl_var_by_path.get(&format!("$unit::{name}")) {
+            return Some((vid, self.design.hvl_vars[vid.0 as usize].ty.clone()));
+        }
+        for (_, pkg, item) in &self.elab.instances[inst_id.0 as usize].imports {
+            if item.is_none() || item.as_deref() == Some(name) {
+                if let Some(&vid) = self.design.hvl_var_by_path.get(&format!("{pkg}::{name}")) {
+                    return Some((vid, self.design.hvl_vars[vid.0 as usize].ty.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    fn resolve_static_interface_inst(
+        &self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        name: &str,
+    ) -> Option<InstanceId> {
+        let inst = &self.elab.instances[inst_id.0 as usize];
+        // 1. Interface / modport port on current module.
+        if let Some(port_sym) = inst.symbol(name) {
+            if let Some((target, _mp)) =
+                resolve_interface_port(self.trees, self.elab, inst_id, port_sym)
+            {
+                if self.elab.instances[target.0 as usize].is_interface {
+                    return Some(target);
+                }
+            }
+        }
+        // 2. Direct child interface instance.
+        if let Some(target) = self.elab.resolve_instance(inst_id, scope_prefix, name) {
+            if self.elab.instances[target.0 as usize].is_interface {
+                return Some(target);
+            }
+        }
+        None
+    }
+
+    fn resolve_static_clocking(
+        &self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        tree_idx: usize,
+        node: NodeId,
+    ) -> Option<ClockingId> {
+        let tree = &self.trees[tree_idx];
+        match tree.kind(node) {
+            SyntaxKind::NameExpr => {
+                let raw = bare_text(tree, node);
+                let nm = raw.trim().strip_prefix('\\').unwrap_or(raw.trim());
+                self.clocking_by_inst
+                    .get(&(inst_id, nm.to_string()))
+                    .copied()
+            }
+            SyntaxKind::MemberExpr => {
+                let base_n = tree
+                    .children(node)
+                    .find(|&c| tree.kind(c) != SyntaxKind::Attribute)?;
+                let cb_name = own_toks(tree, node).last().copied()?.to_string();
+                let bname = bare_text(tree, base_n);
+                let target_inst =
+                    self.resolve_static_interface_inst(inst_id, scope_prefix, bname.trim())?;
+                self.clocking_by_inst.get(&(target_inst, cb_name)).copied()
+            }
+            _ => None,
+        }
+    }
+
+    fn lookup_current_class_field(&self, name: &str) -> Option<(ClassId, u32, HvlType)> {
+        let cid = self.current_class?;
+        let (idx, ty) = self.lookup_class_field(cid, name)?;
+        Some((cid, idx, ty))
+    }
+
+    fn lookup_current_class_static_field(&self, name: &str) -> Option<(ClassId, u32, HvlType)> {
+        let cid = self.current_class?;
+        self.lookup_class_static_field(cid, name)
+    }
+
+    fn lookup_class_field(&self, cid: ClassId, name: &str) -> Option<(u32, HvlType)> {
+        let cls = self.design.class(cid)?;
+        let &idx = cls.field_index.get(name)?;
+        let ty = cls.fields.get(idx as usize)?.ty.clone();
+        Some((idx, ty))
+    }
+
+    fn lookup_class_static_field(
+        &self,
+        cid: ClassId,
+        name: &str,
+    ) -> Option<(ClassId, u32, HvlType)> {
+        let mut cur = Some(cid);
+        while let Some(id) = cur {
+            let cls = self.design.class(id)?;
+            if let Some(&idx) = cls.static_field_index.get(name) {
+                let ty = cls.static_fields.get(idx as usize)?.ty.clone();
+                return Some((id, idx, ty));
+            }
+            cur = cls.base;
+        }
+        None
+    }
+
+    fn lookup_class_method(&self, cid: ClassId, name: &str) -> Option<(ClassId, SubroutineId)> {
+        let mut cur = Some(cid);
+        while let Some(id) = cur {
+            let cls = self.design.class(id)?;
+            if let Some(m) = cls.methods.get(name) {
+                return Some((id, m.sub));
+            }
+            cur = cls.base;
+        }
+        None
+    }
+
+    fn lookup_interface_member_type(&self, def_name: &str, member: &str) -> Option<HvlType> {
+        for info in self.design.interfaces.values() {
+            if info.def_name != def_name {
+                continue;
+            }
+            if let Some(&sig_id) = info.signals.get(member) {
+                let s = &self.design.signals[sig_id.0 as usize];
+                return Some(HvlType::Packed {
+                    width: s.width,
+                    signed: s.signed,
+                    four_state: s.four_state,
+                });
+            }
+            if let Some(&vid) = info.hvl_vars.get(member) {
+                return Some(self.design.hvl_vars[vid.0 as usize].ty.clone());
+            }
+        }
+        None
+    }
+
+    fn lookup_interface_clocking_sig_type(
+        &self,
+        def_name: &str,
+        cb_name: &str,
+        sig_name: &str,
+    ) -> Option<HvlType> {
+        for info in self.design.interfaces.values() {
+            if info.def_name != def_name {
+                continue;
+            }
+            if let Some(&cb_id) = info.clockings.get(cb_name) {
+                if let Some(cs) = self.design.clockings[cb_id.0 as usize]
+                    .signals
+                    .get(sig_name)
+                {
+                    let s = &self.design.signals[cs.target.0 as usize];
+                    return Some(HvlType::Packed {
+                        width: s.width,
+                        signed: s.signed,
+                        four_state: s.four_state,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    fn lookup_interface_method_sub(&self, def_name: &str, method: &str) -> Option<SubroutineId> {
+        for info in self.design.interfaces.values() {
+            if info.def_name == def_name {
+                if let Some(&sub_id) = info.subroutines.get(method) {
+                    return Some(sub_id);
+                }
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_scoped_class_member(
+        &mut self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        gen_consts: &[(String, CVal)],
+        local_typedefs: &BTreeMap<String, RtlType>,
+        tree_idx: usize,
+        node: NodeId,
+    ) -> SimResult<Option<(ClassId, String)>> {
+        let tree = &self.trees[tree_idx];
+        let kids: Vec<NodeId> = tree
+            .children(node)
+            .filter(|&c| tree.kind(c) != SyntaxKind::Attribute)
+            .collect();
+        let own = own_toks(tree, node);
+        let member = own.last().copied().unwrap_or("").to_string();
+        if member.is_empty() {
+            return Ok(None);
+        }
+        // Check `C#(params)::member` or `C::member` or `pkg::C::member`.
+        let mut base_name = String::new();
+        let mut pv_owner = None;
+        if let Some(&first_child) = kids.first() {
+            if tree.kind(first_child) == SyntaxKind::NameExpr {
+                base_name = first_token_text(tree, first_child)
+                    .unwrap_or("")
+                    .to_string();
+                pv_owner = Some(first_child);
+            } else if tree.kind(first_child) == SyntaxKind::ScopedExpr {
+                base_name = bare_text(tree, first_child).replace(' ', "");
+                pv_owner = Some(first_child);
+            }
+        } else {
+            let raw = bare_text(tree, node).replace(' ', "");
+            if let Some((lhs, _)) = raw.rsplit_once("::") {
+                base_name = lhs.to_string();
+            }
+        }
+        if !self.class_defs.contains_key(&base_name) {
+            return Ok(None);
+        }
+        let cid = if let Some(owner) = pv_owner {
+            if self.trees[tree_idx]
+                .child(owner, SyntaxKind::ParamList)
+                .is_some()
+            {
+                self.resolve_class_type_spec(
+                    inst_id,
+                    scope_prefix,
+                    gen_consts,
+                    local_typedefs,
+                    tree_idx,
+                    owner,
+                    &base_name,
+                )?
+            } else {
+                self.ensure_class_lowered(&base_name, &[], &BTreeMap::new())?
+            }
+        } else {
+            self.ensure_class_lowered(&base_name, &[], &BTreeMap::new())?
+        };
+        Ok(Some((cid, member)))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ClassFormalParam {
+    name: String,
+    is_type: bool,
+    default_dt: Option<NodeId>,
+    default_expr: Option<NodeId>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum UnpackedDimKind {
+    Queue,
+    DynArray,
+    Assoc {
+        key_is_string: bool,
+        key_width: u32,
+        key_signed: bool,
+    },
+}
+
+fn subtree_has_par_block(tree: &Tree, node: NodeId) -> bool {
+    if tree.kind(node) == SyntaxKind::ParBlock {
+        return true;
+    }
+    for c in tree.children(node) {
+        if subtree_has_par_block(tree, c) {
+            return true;
+        }
+    }
+    false
+}
+
+fn stmt_has_super_new(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::MethodCall {
+            method,
+            is_super: true,
+            ..
+        } => method == "new",
+        Stmt::Block(ss) => ss.iter().any(stmt_has_super_new),
+        Stmt::Meta { inner, .. } => stmt_has_super_new(inner),
+        _ => false,
+    }
+}
+
+fn extract_dtype_head_name(tree: &Tree, dt: NodeId) -> String {
+    let mut out = String::new();
+    let mut skip_depth = 0i32;
+    for ti in tree.token_range(dt) {
+        if tree.tokens[ti as usize].kind.is_trivia() {
+            continue;
+        }
+        let t = &*tree.tokens[ti as usize].text;
+        if t == "#" || t == "(" {
+            if t == "(" {
+                skip_depth += 1;
+            }
+            continue;
+        }
+        if t == ")" {
+            skip_depth = (skip_depth - 1).max(0);
+            continue;
+        }
+        if skip_depth > 0 {
+            continue;
+        }
+        if matches!(t, "[" | "." | "signed" | "unsigned") {
+            break;
+        }
+        if t == "::" {
+            out.push_str("::");
+        } else if out.is_empty() || out.ends_with("::") {
+            out.push_str(t.strip_prefix('\\').unwrap_or(t));
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn parse_clocking_item_skews(
+    tree: &Tree,
+    ci: NodeId,
+) -> (Option<ClockingSkew>, Option<ClockingSkew>) {
+    let mut in_skew = None;
+    let mut out_skew = None;
+    let mut cur_dir: Option<&str> = None;
+    for c in &tree.node(ci).children {
+        match *c {
+            Child::Token(ti) => {
+                if tree.tokens[ti as usize].kind.is_trivia() {
+                    continue;
+                }
+                let t = &*tree.tokens[ti as usize].text;
+                if matches!(t, "input" | "output" | "inout") {
+                    cur_dir = Some(t);
+                }
+            }
+            Child::Node(n) if tree.kind(n) == SyntaxKind::TimingControl => {
+                let sk = parse_skew_timing_control(tree, n);
+                match cur_dir {
+                    Some("input") => in_skew = Some(sk),
+                    Some("output") => out_skew = Some(sk),
+                    Some("inout") => {
+                        in_skew = Some(sk);
+                        out_skew = Some(sk);
+                    }
+                    _ => {}
+                }
+            }
+            Child::Node(_) => {}
+        }
+    }
+    (in_skew, out_skew)
+}
+
+fn parse_skew_timing_control(tree: &Tree, tc: NodeId) -> ClockingSkew {
+    let raw = bare_text(tree, tc).replace(' ', "");
+    let rest = raw.strip_prefix('#').unwrap_or(&raw);
+    if rest.eq_ignore_ascii_case("1step") {
+        return ClockingSkew::Step1;
+    }
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    match digits.parse::<u64>() {
+        Ok(n) if n > 0 => ClockingSkew::Ticks(n),
+        Ok(_) | Err(_) => ClockingSkew::Zero,
+    }
+}
+
+fn rtl_type_to_hvl_type(ty: &RtlType) -> Option<HvlType> {
+    if let Some((width, signed, four_state)) = ty.integral_shape() {
+        return Some(HvlType::Packed {
+            width,
+            signed,
+            four_state,
+        });
+    }
+    match ty {
+        RtlType::Event => Some(HvlType::Event),
+        RtlType::Void => Some(HvlType::Void),
+        _ => None,
+    }
+}
+
+fn sub_return_hvl_type(sub: &SubroutineDecl) -> HvlType {
+    if let Some(hty) = &sub.ret_hvl_ty {
+        hty.clone()
+    } else if sub.ret_slot.is_none() {
+        HvlType::Void
+    } else {
+        HvlType::Packed {
+            width: sub.ret_width,
+            signed: sub.ret_signed,
+            four_state: sub.ret_four_state,
+        }
+    }
+}
+
+fn map_builtin_method_op(ty: &HvlType, method: &str) -> Option<BuiltinMethodOp> {
+    match ty {
+        HvlType::String => match method {
+            "len" => Some(BuiltinMethodOp::StrLen),
+            "toupper" => Some(BuiltinMethodOp::StrToUpper),
+            "tolower" => Some(BuiltinMethodOp::StrToLower),
+            "substr" => Some(BuiltinMethodOp::StrSubstr),
+            "compare" => Some(BuiltinMethodOp::StrCompare),
+            "icompare" => Some(BuiltinMethodOp::StrICompare),
+            "itoa" => Some(BuiltinMethodOp::StrItoa),
+            "hextoa" => Some(BuiltinMethodOp::StrHextoa),
+            "bintoa" => Some(BuiltinMethodOp::StrBintoa),
+            "octtoa" => Some(BuiltinMethodOp::StrOcttoa),
+            "atoi" => Some(BuiltinMethodOp::StrAtoi),
+            "atohex" => Some(BuiltinMethodOp::StrAtohex),
+            "atobin" => Some(BuiltinMethodOp::StrAtobin),
+            "atooct" => Some(BuiltinMethodOp::StrAtooct),
+            "getc" => Some(BuiltinMethodOp::StrGetc),
+            "putc" => Some(BuiltinMethodOp::StrPutc),
+            _ => None,
+        },
+        HvlType::Queue(_) => match method {
+            "size" => Some(BuiltinMethodOp::Size),
+            "push_back" => Some(BuiltinMethodOp::PushBack),
+            "push_front" => Some(BuiltinMethodOp::PushFront),
+            "pop_back" => Some(BuiltinMethodOp::PopBack),
+            "pop_front" => Some(BuiltinMethodOp::PopFront),
+            "insert" => Some(BuiltinMethodOp::Insert),
+            "delete" => Some(BuiltinMethodOp::Delete),
+            _ => None,
+        },
+        HvlType::DynArray(_) => match method {
+            "size" => Some(BuiltinMethodOp::Size),
+            "delete" => Some(BuiltinMethodOp::Delete),
+            _ => None,
+        },
+        HvlType::AssocArray { .. } => match method {
+            "size" | "num" => Some(BuiltinMethodOp::Size),
+            "delete" => Some(BuiltinMethodOp::Delete),
+            "exists" => Some(BuiltinMethodOp::Exists),
+            "first" => Some(BuiltinMethodOp::First),
+            "last" => Some(BuiltinMethodOp::Last),
+            "next" => Some(BuiltinMethodOp::Next),
+            "prev" => Some(BuiltinMethodOp::Prev),
+            _ => None,
+        },
+        HvlType::Semaphore => match method {
+            "put" => Some(BuiltinMethodOp::SemPut),
+            "get" => Some(BuiltinMethodOp::SemGet),
+            "try_get" => Some(BuiltinMethodOp::SemTryGet),
+            _ => None,
+        },
+        HvlType::Mailbox => match method {
+            "num" => Some(BuiltinMethodOp::MbxNum),
+            "put" => Some(BuiltinMethodOp::MbxPut),
+            "try_put" => Some(BuiltinMethodOp::MbxTryPut),
+            "get" => Some(BuiltinMethodOp::MbxGet),
+            "try_get" => Some(BuiltinMethodOp::MbxTryGet),
+            "peek" => Some(BuiltinMethodOp::MbxPeek),
+            "try_peek" => Some(BuiltinMethodOp::MbxTryPeek),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn builtin_return_type(op: BuiltinMethodOp, recv_ty: &HvlType) -> HvlType {
+    match op {
+        BuiltinMethodOp::StrToUpper | BuiltinMethodOp::StrToLower | BuiltinMethodOp::StrSubstr => {
+            HvlType::String
+        }
+        BuiltinMethodOp::PopBack | BuiltinMethodOp::PopFront => match recv_ty {
+            HvlType::Queue(e) => (**e).clone(),
+            _ => HvlType::Packed {
+                width: 32,
+                signed: true,
+                four_state: false,
+            },
+        },
+        BuiltinMethodOp::StrGetc => HvlType::Packed {
+            width: 8,
+            signed: false,
+            four_state: false,
+        },
+        _ => HvlType::Packed {
+            width: 32,
+            signed: true,
+            four_state: false,
+        },
+    }
+}
+
+fn parse_sv_literal_logic4(raw: &str) -> Option<Logic4> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '_')
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    match cleaned.as_str() {
+        "'0" => return Some(Logic4::zero(1, false)),
+        "'1" => return Some(Logic4::from_u64(1, false, 1)),
+        "'x" | "'X" => return Some(Logic4::all_x(1, false)),
+        "'z" | "'Z" => return Some(Logic4::all_z(1, false)),
+        _ => {}
+    }
+    if let Some((size_part, base_part)) = cleaned.split_once('\'') {
+        let mut chars = base_part.chars().peekable();
+        let signed = if matches!(chars.peek(), Some('s' | 'S')) {
+            let _ = chars.next();
+            true
+        } else {
+            false
+        };
+        let base_ch = chars.next()?.to_ascii_lowercase();
+        let digits: String = chars.collect();
+        let width: u32 = if size_part.is_empty() {
+            32
+        } else {
+            size_part.parse().ok()?
+        };
+        match base_ch {
+            'd' => {
+                if digits.eq_ignore_ascii_case("x") {
+                    return Some(Logic4::all_x(width, signed));
+                }
+                if digits.eq_ignore_ascii_case("z") || digits == "?" {
+                    return Some(Logic4::all_z(width, signed));
+                }
+                let val = digits.parse::<u128>().ok()?;
+                let mut l4 = Logic4::zero(width.max(1), signed);
+                for b in 0..width.min(128) {
+                    if (val >> b) & 1 != 0 {
+                        l4.set_bit(b, Bit4::One);
+                    }
+                }
+                return Some(l4);
+            }
+            'h' | 'b' | 'o' => {
+                let bits_per_digit = match base_ch {
+                    'h' => 4u32,
+                    'o' => 3u32,
+                    _ => 1u32,
+                };
+                let mut l4 = Logic4::zero(width.max(1), signed);
+                let dchars: Vec<char> = digits.chars().collect();
+                let mut bit_pos = 0u32;
+                for &ch in dchars.iter().rev() {
+                    let lc = ch.to_ascii_lowercase();
+                    for k in 0..bits_per_digit {
+                        if bit_pos >= width {
+                            break;
+                        }
+                        let b4 = match lc {
+                            'x' => Bit4::X,
+                            'z' | '?' => Bit4::Z,
+                            _ => {
+                                let d = lc.to_digit(16)?;
+                                if (d >> k) & 1 != 0 {
+                                    Bit4::One
+                                } else {
+                                    Bit4::Zero
+                                }
+                            }
+                        };
+                        l4.set_bit(bit_pos, b4);
+                        bit_pos += 1;
+                    }
+                }
+                // Fill remaining MSBs with X/Z if MSB digit was X/Z per IEEE 1800-2023 §5.7.1.
+                if let Some(&first_ch) = dchars.first() {
+                    let fill = match first_ch.to_ascii_lowercase() {
+                        'x' => Some(Bit4::X),
+                        'z' | '?' => Some(Bit4::Z),
+                        _ => None,
+                    };
+                    if let Some(f) = fill {
+                        while bit_pos < width {
+                            l4.set_bit(bit_pos, f);
+                            bit_pos += 1;
+                        }
+                    }
+                }
+                return Some(l4);
+            }
+            _ => return None,
+        }
+    }
+    if let Ok(v) = cleaned.parse::<i64>() {
+        return Some(Logic4::from_i64(32, true, v));
+    }
+    None
 }
 
 #[derive(Clone, Debug)]
 struct LocalInfo {
     slot: LocalSlot,
     ty: RtlType,
+    hvl_ty: Option<HvlType>,
     packed_bounds: Option<(i128, i128)>,
     cval: Option<CVal>,
 }
@@ -5701,6 +13360,9 @@ fn populate_binder_locals(
     local_typedefs: &BTreeMap<String, RtlType>,
 ) {
     for (name, info) in locals {
+        if info.hvl_ty.as_ref().is_some_and(HvlType::is_hvl) {
+            continue;
+        }
         binder.insert_local(
             name.clone(),
             LocalBinding {

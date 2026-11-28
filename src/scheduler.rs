@@ -20,13 +20,14 @@ use crate::backend::{
 };
 use crate::error::{SimError, SimResult};
 use crate::ir::{
-    ArrayId, BranchKind, CallArg, CaseKind, DisplayKind, EdgeKind, ExecDomain, FormatArg,
-    LhsTarget, LocalSlot, ParamDir, ProcessId, ProcessKind, SensitivityItem, SignalId, SimDesign,
-    SimExpr, SourceLoc, Stmt, StmtId, SubroutineId,
+    ArrayId, BranchKind, BuiltinMethodOp, CallArg, CaseKind, ClassId, ClockingId, ClockingSkew,
+    DisplayKind, DynWaitItem, EdgeKind, ExecDomain, ForkKind, FormatArg, HvlType, HvlVarId,
+    LhsTarget, LocalSlot, ParamDir, ProcessId, ProcessKind, SensitivityItem, SignalId, SimBinaryOp,
+    SimDesign, SimExpr, SimUnaryOp, SourceLoc, Stmt, StmtId, SubroutineId,
 };
 use crate::partition::PartitionPlan;
 use crate::trace::{BranchDecision, TraceSink, WriteAttribution};
-use crate::value::{Bit4, Logic4, StagedBranch, StagedLoc, StateBuffer};
+use crate::value::{AssocKey, Bit4, Logic4, SimValue, StagedBranch, StagedLoc, StateBuffer};
 
 /// Maximum delta cycles allowed within a single simulation timestamp before aborting as a zero-delay loop.
 const MAX_DELTA_CYCLES: u32 = 100_000;
@@ -165,6 +166,9 @@ struct NbaUpdate {
 struct StrobeItem {
     args: Vec<FormatArg>,
     locals: BTreeMap<LocalSlot, Logic4>,
+    hvl_locals: BTreeMap<LocalSlot, SimValue>,
+    local_cells: BTreeMap<LocalSlot, u32>,
+    current_this: Option<u32>,
     caller_sub: Option<SubroutineId>,
 }
 
@@ -174,6 +178,8 @@ struct TimeSlot {
     active_dataflow: BTreeSet<ProcessId>,
     inactive_procs: VecDeque<ProcessId>,
     nba_updates: Vec<NbaUpdate>,
+    nba_events: Vec<u32>,
+    delayed_clocking_drives: Vec<(SignalId, Logic4)>,
     strobes: Vec<StrobeItem>,
 }
 
@@ -183,12 +189,95 @@ impl TimeSlot {
             && self.active_dataflow.is_empty()
             && self.inactive_procs.is_empty()
             && self.nba_updates.is_empty()
+            && self.nba_events.is_empty()
+            && self.delayed_clocking_drives.is_empty()
             && self.strobes.is_empty()
+    }
+}
+
+/// Heap-allocated dynamic HVL object stored inside [`HvlHeap`] (zero globals, snapshot-safe).
+#[derive(Clone, Debug)]
+enum HeapObject {
+    Class {
+        class_id: ClassId,
+        fields: Vec<SimValue>,
+    },
+    Semaphore {
+        keys: i64,
+        waiters: VecDeque<(ProcessId, i64)>,
+    },
+    Mailbox {
+        bound: usize,
+        items: VecDeque<SimValue>,
+        put_waiters: VecDeque<(ProcessId, SimValue)>,
+        get_waiters: VecDeque<(ProcessId, bool)>,
+    },
+}
+
+#[derive(Clone, Debug, Default)]
+struct EventState {
+    last_triggered: Option<u64>,
+    edge_waiters: Vec<ProcessId>,
+    triggered_waiters: Vec<ProcessId>,
+}
+
+#[derive(Clone, Debug)]
+struct ForkGroupState {
+    parent: ProcessId,
+    kind: ForkKind,
+    remaining: usize,
+    parent_resumed: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct HvlHeap {
+    vars: Vec<SimValue>,
+    static_props: BTreeMap<(ClassId, u32), SimValue>,
+    objects: Vec<HeapObject>,
+    events: Vec<EventState>,
+    cells: Vec<SimValue>,
+    fork_groups: BTreeMap<u64, ForkGroupState>,
+    next_fork_group: u64,
+    clocking_preponed: Vec<BTreeMap<String, Logic4>>,
+    clocking_sampled: Vec<BTreeMap<String, Logic4>>,
+    clocking_history: Vec<BTreeMap<String, VecDeque<(u64, Logic4)>>>,
+    clocking_waiters: Vec<Vec<ProcessId>>,
+}
+
+impl HvlHeap {
+    fn alloc_event(&mut self) -> u32 {
+        let id = self.events.len() as u32;
+        self.events.push(EventState::default());
+        id
+    }
+
+    fn alloc_object(&mut self, obj: HeapObject) -> u32 {
+        self.objects.push(obj);
+        self.objects.len() as u32 // 1-based handle
+    }
+
+    fn get_object(&self, handle: u32) -> Option<&HeapObject> {
+        handle
+            .checked_sub(1)
+            .and_then(|idx| self.objects.get(idx as usize))
+    }
+
+    fn get_object_mut(&mut self, handle: u32) -> Option<&mut HeapObject> {
+        handle
+            .checked_sub(1)
+            .and_then(|idx| self.objects.get_mut(idx as usize))
+    }
+
+    fn alloc_cell(&mut self, val: SimValue) -> u32 {
+        let id = self.cells.len() as u32;
+        self.cells.push(val);
+        id
     }
 }
 
 /// Continuation stack frame allowing arbitrary suspension on `#delay` and `@(event)`.
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 enum Frame {
     /// Execute `stmts[idx..]` sequentially.
     Seq { stmts: Vec<Stmt>, idx: usize },
@@ -196,6 +285,8 @@ enum Frame {
     Repeat { remaining: usize, body: Stmt },
     /// Re-check `cond` before running `body` again.
     While { cond: SimExpr, body: Stmt },
+    /// `do body while (cond);` continuation.
+    DoWhile { body: Stmt, cond: SimExpr },
     /// `for` loop continuation: run `step` (if `run_step`), then test `cond`, then run `body`.
     For {
         cond: Option<SimExpr>,
@@ -203,12 +294,33 @@ enum Frame {
         body: Stmt,
         run_step: bool,
     },
+    /// `foreach` loop continuation over pre-snapshotted indices/keys.
+    Foreach {
+        iter_slot: LocalSlot,
+        shared_cell: bool,
+        items: Vec<SimValue>,
+        idx: usize,
+        body: Stmt,
+    },
+    /// Re-check level-sensitive `wait (cond) body` upon wakeup.
+    WaitCond { cond: SimExpr, body: Stmt },
+    /// Clocking cycle delay `##N body` continuation.
+    CycleDelay {
+        clocking: ClockingId,
+        remaining: usize,
+        body: Stmt,
+    },
+    /// Receive delivered mailbox item into `target` upon waking from `mbx.get`/`mbx.peek`.
+    MailboxRecv { target: LhsTarget },
     /// Restart an `always` / `always_ff` / `always_comb` / `always_latch` process body.
     AlwaysLoop { body: Stmt },
     /// Restore caller local frame and apply `output`/`inout`/`ref` writebacks upon subroutine exit.
     CallReturn {
         sub: SubroutineId,
         caller_locals: BTreeMap<LocalSlot, Logic4>,
+        caller_hvl_locals: BTreeMap<LocalSlot, SimValue>,
+        caller_local_cells: BTreeMap<LocalSlot, u32>,
+        caller_this: Option<u32>,
         caller_sub: Option<SubroutineId>,
         caller_call_id: Option<u64>,
         writebacks: Vec<(LocalSlot, LhsTarget)>,
@@ -234,8 +346,9 @@ enum Frame {
     /// Resume `Stmt::Call` argument evaluation after a mid-argument `$stop` / watchpoint pause.
     CallEvalArgs {
         sub: SubroutineId,
+        receiver_this: Option<u32>,
         args: Vec<CallArg>,
-        in_vals: Vec<Option<Logic4>>,
+        in_vals: Vec<Option<SimValue>>,
         next_arg: usize,
     },
 }
@@ -245,8 +358,20 @@ struct ProcRuntime {
     domain: ExecDomain,
     stack: Vec<Frame>,
     locals: BTreeMap<LocalSlot, Logic4>,
+    hvl_locals: BTreeMap<LocalSlot, SimValue>,
+    local_cells: BTreeMap<LocalSlot, u32>,
+    current_this: Option<u32>,
     waiting: Vec<SensitivityItem>,
     waiting_arrays: Vec<ArrayId>,
+    waiting_events: Vec<(u32, bool)>,
+    waiting_clockings: Vec<ClockingId>,
+    waiting_sem: Option<u32>,
+    waiting_mbx: Option<u32>,
+    waiting_wait_fork: bool,
+    mailbox_delivered: Option<SimValue>,
+    parent_pid: Option<ProcessId>,
+    fork_group: Option<u64>,
+    active_children: Vec<ProcessId>,
     current_sub: Option<SubroutineId>,
     active_call_id: Option<u64>,
     next_call_id: u64,
@@ -318,6 +443,7 @@ pub trait PhaseHook {
 #[derive(Clone, Debug)]
 pub struct KernelSnapshot {
     state: StateBuffer,
+    hvl: HvlHeap,
     procs: Vec<ProcRuntime>,
     net_drivers: Vec<BTreeMap<u32, Logic4>>,
     waiters: Vec<Vec<(ProcessId, EdgeKind)>>,
@@ -345,6 +471,7 @@ pub struct Kernel {
     plan: PartitionPlan,
     backend: Box<dyn ExecutionBackend>,
     state: StateBuffer,
+    hvl: HvlHeap,
     procs: Vec<ProcRuntime>,
     /// Per-net driver table (`SignalId` -> `driver_id -> contributed Logic4`), resolved via `Logic4::resolve_tri`.
     net_drivers: Vec<BTreeMap<u32, Logic4>>,
@@ -466,8 +593,20 @@ impl Kernel {
                 domain: p.domain,
                 stack,
                 locals: BTreeMap::new(),
+                hvl_locals: BTreeMap::new(),
+                local_cells: BTreeMap::new(),
+                current_this: None,
                 waiting: Vec::new(),
                 waiting_arrays: Vec::new(),
+                waiting_events: Vec::new(),
+                waiting_clockings: Vec::new(),
+                waiting_sem: None,
+                waiting_mbx: None,
+                waiting_wait_fork: false,
+                mailbox_delivered: None,
+                parent_pid: None,
+                fork_group: None,
+                active_children: Vec::new(),
                 current_sub: None,
                 active_call_id: None,
                 next_call_id: 1,
@@ -476,6 +615,47 @@ impl Kernel {
                 branch_stack: Vec::new(),
                 current_stmt: None,
             });
+        }
+
+        let mut hvl = HvlHeap::default();
+        for hv in &design.hvl_vars {
+            let val = if matches!(hv.ty, HvlType::Event) {
+                SimValue::Event(Some(hvl.alloc_event()))
+            } else {
+                hv.ty.default_value()
+            };
+            hvl.vars.push(val);
+        }
+        for cls in &design.classes {
+            for (fidx, sf) in cls.static_fields.iter().enumerate() {
+                let val = if matches!(sf.ty, HvlType::Event) {
+                    SimValue::Event(Some(hvl.alloc_event()))
+                } else {
+                    sf.ty.default_value()
+                };
+                hvl.static_props.insert((cls.id, fidx as u32), val);
+            }
+        }
+        for cb in &design.clockings {
+            let mut preponed = BTreeMap::new();
+            let mut sampled = BTreeMap::new();
+            let mut history = BTreeMap::new();
+            for (name, cs) in &cb.signals {
+                if cs.is_input {
+                    let init_v = state
+                        .read(cs.target.0 as usize)
+                        .unwrap_or_else(|| Logic4::all_x(1, false));
+                    preponed.insert(name.clone(), init_v.clone());
+                    sampled.insert(name.clone(), init_v.clone());
+                    let mut dq = VecDeque::new();
+                    dq.push_back((0u64, init_v));
+                    history.insert(name.clone(), dq);
+                }
+            }
+            hvl.clocking_preponed.push(preponed);
+            hvl.clocking_sampled.push(sampled);
+            hvl.clocking_history.push(history);
+            hvl.clocking_waiters.push(Vec::new());
         }
 
         for bucket in &mut dataflow_fanout {
@@ -514,6 +694,7 @@ impl Kernel {
             plan,
             backend,
             state,
+            hvl,
             procs,
             net_drivers,
             dataflow_fanout,
@@ -636,6 +817,7 @@ impl Kernel {
     pub fn snapshot(&self) -> KernelSnapshot {
         KernelSnapshot {
             state: self.state.clone(),
+            hvl: self.hvl.clone(),
             procs: self.procs.clone(),
             net_drivers: self.net_drivers.clone(),
             waiters: self.waiters.clone(),
@@ -661,6 +843,7 @@ impl Kernel {
     /// Restores the kernel to a previously captured [`KernelSnapshot`].
     pub fn restore(&mut self, snap: &KernelSnapshot) {
         self.state.clone_from(&snap.state);
+        self.hvl.clone_from(&snap.hvl);
         self.procs.clone_from(&snap.procs);
         self.net_drivers.clone_from(&snap.net_drivers);
         self.waiters.clone_from(&snap.waiters);
@@ -840,6 +1023,8 @@ impl Kernel {
                 || !s.active_dataflow.is_empty()
                 || !s.inactive_procs.is_empty()
                 || !s.nba_updates.is_empty()
+                || !s.nba_events.is_empty()
+                || !s.delayed_clocking_drives.is_empty()
         })
     }
 
@@ -950,6 +1135,9 @@ impl Kernel {
             let _ = self.commit_external_writes(&init_writes, sink)?;
         }
 
+        self.init_hvl_declarations(sink)?;
+        self.snapshot_clocking_preponed();
+
         self.initialized = true;
         Ok(())
     }
@@ -1024,6 +1212,7 @@ impl Kernel {
         if next_time != self.current_time {
             self.current_time = next_time;
             self.time_delta = 0;
+            self.snapshot_clocking_preponed();
         }
         self.emit_trace_time(next_time, sink)?;
 
@@ -1098,15 +1287,29 @@ impl Kernel {
                     }
                 }
             }
-            let line = format_strobe_with_design(
-                &st.args,
-                &self.design,
-                &self.state,
-                &locals,
-                &mut self.static_subroutine_locals,
-                &mut self.static_locals_inited,
-                self.current_time,
-            )?;
+            let line = if !st.hvl_locals.is_empty()
+                || !st.local_cells.is_empty()
+                || st.current_this.is_some()
+                || self.format_args_need_hvl(&st.args)
+            {
+                self.format_strobe_hvl(
+                    &st.args,
+                    &locals,
+                    &st.hvl_locals,
+                    &st.local_cells,
+                    st.current_this,
+                )?
+            } else {
+                format_strobe_with_design(
+                    &st.args,
+                    &self.design,
+                    &self.state,
+                    &locals,
+                    &mut self.static_subroutine_locals,
+                    &mut self.static_locals_inited,
+                    self.current_time,
+                )?
+            };
             self.stdout.push_str(&line);
             self.stdout.push('\n');
         }
@@ -1131,6 +1334,7 @@ impl Kernel {
         if next_time != self.current_time {
             self.current_time = next_time;
             self.time_delta = 0;
+            self.snapshot_clocking_preponed();
         }
         let allow_mid_delta_drain =
             resume_empty_mid_delta && !self.slot_has_work(self.current_time);
@@ -1181,6 +1385,19 @@ impl Kernel {
     fn step_delta_inner(&mut self, sink: &mut dyn TraceSink) -> SimResult<bool> {
         let mut did_work = false;
 
+        // 0. Commit any delayed clocking output drives scheduled for `current_time`.
+        let delayed_drives: Vec<(SignalId, Logic4)> = self
+            .wheel
+            .get_mut(&self.current_time)
+            .map(|slot| std::mem::take(&mut slot.delayed_clocking_drives))
+            .unwrap_or_default();
+        if !delayed_drives.is_empty() {
+            did_work = true;
+            for (sig, val) in delayed_drives {
+                self.commit_signal_write_attr(sig, &val, &[], sink)?;
+            }
+        }
+
         // 1. Active behavioral processes.
         while let Some(pid) = self
             .wheel
@@ -1192,9 +1409,17 @@ impl Kernel {
             self.run_behavioral_process(pid, sink)?;
             if self.stopped && !self.finished {
                 let p = &mut self.procs[pid.0 as usize];
-                if !p.done && !p.queued && p.waiting.is_empty() && p.waiting_arrays.is_empty() {
+                let is_waiting = !p.waiting.is_empty()
+                    || !p.waiting_arrays.is_empty()
+                    || !p.waiting_events.is_empty()
+                    || !p.waiting_clockings.is_empty()
+                    || p.waiting_sem.is_some()
+                    || p.waiting_mbx.is_some()
+                    || p.waiting_wait_fork;
+                if !p.done && !p.queued && !is_waiting {
                     if p.stack.is_empty() {
                         p.done = true;
+                        self.on_process_done(pid);
                     } else {
                         p.queued = true;
                         self.wheel
@@ -1372,13 +1597,18 @@ impl Kernel {
             return Ok(true);
         }
 
-        // 4. NBA region (`<=` commits).
-        let nbas = self
+        // 4. NBA region (`<=` commits and `->> e` non-blocking event triggers).
+        let (nbas, nba_events) = self
             .wheel
             .get_mut(&self.current_time)
-            .map(|s| std::mem::take(&mut s.nba_updates))
+            .map(|s| {
+                (
+                    std::mem::take(&mut s.nba_updates),
+                    std::mem::take(&mut s.nba_events),
+                )
+            })
             .unwrap_or_default();
-        if !nbas.is_empty() {
+        if !nbas.is_empty() || !nba_events.is_empty() {
             let mut dirty_nets = BTreeSet::<SignalId>::new();
             let mut dirty_net_attrs = BTreeMap::<SignalId, Vec<PendingWriteAttr>>::new();
             for upd in nbas {
@@ -1387,6 +1617,9 @@ impl Kernel {
             for sig in dirty_nets {
                 let attrs = dirty_net_attrs.remove(&sig).unwrap_or_default();
                 self.resolve_and_commit_net_attr(sig, &attrs, sink)?;
+            }
+            for ev_id in nba_events {
+                self.trigger_event_id(ev_id);
             }
             self.delta_count += 1;
             self.time_delta = self.time_delta.saturating_add(1);
@@ -1428,6 +1661,7 @@ impl Kernel {
         loop {
             let Some(frame) = self.procs[idx].stack.pop() else {
                 self.procs[idx].done = true;
+                self.on_process_done(pid);
                 return Ok(());
             };
             match frame {
@@ -1492,6 +1726,25 @@ impl Kernel {
                         return Ok(());
                     }
                 }
+                Frame::DoWhile { body, cond } => {
+                    let c = self.eval_stmt_expr(pid, &cond, sink)?;
+                    if self.finished {
+                        return Ok(());
+                    }
+                    if c.is_truthy() {
+                        self.procs[idx].stack.push(Frame::DoWhile {
+                            body: body.clone(),
+                            cond,
+                        });
+                        self.procs[idx].stack.push(Frame::Seq {
+                            stmts: vec![body],
+                            idx: 0,
+                        });
+                    }
+                    if self.stopped {
+                        return Ok(());
+                    }
+                }
                 Frame::For {
                     cond,
                     step,
@@ -1539,9 +1792,78 @@ impl Kernel {
                         return Ok(());
                     }
                 }
+                Frame::Foreach {
+                    iter_slot,
+                    shared_cell,
+                    items,
+                    idx: item_idx,
+                    body,
+                } => {
+                    if item_idx < items.len() {
+                        let cur_val = items[item_idx].clone();
+                        self.write_local_sim_value(pid, iter_slot, cur_val, shared_cell);
+                        self.procs[idx].stack.push(Frame::Foreach {
+                            iter_slot,
+                            shared_cell,
+                            items,
+                            idx: item_idx + 1,
+                            body: body.clone(),
+                        });
+                        self.procs[idx].stack.push(Frame::Seq {
+                            stmts: vec![body],
+                            idx: 0,
+                        });
+                    }
+                }
+                Frame::WaitCond { cond, body } => {
+                    let cv = self.eval_hvl_expr(pid, &cond, None, sink)?;
+                    if self.finished {
+                        return Ok(());
+                    }
+                    if cv.is_truthy() {
+                        self.procs[idx].stack.push(Frame::Seq {
+                            stmts: vec![body],
+                            idx: 0,
+                        });
+                    } else {
+                        self.suspend_on_wait_cond(pid, cond, body, sink)?;
+                        return Ok(());
+                    }
+                }
+                Frame::CycleDelay {
+                    clocking,
+                    remaining,
+                    body,
+                } => {
+                    if remaining == 0 {
+                        self.procs[idx].stack.push(Frame::Seq {
+                            stmts: vec![body],
+                            idx: 0,
+                        });
+                    } else {
+                        self.procs[idx].stack.push(Frame::CycleDelay {
+                            clocking,
+                            remaining: remaining - 1,
+                            body,
+                        });
+                        self.register_clocking_waiter(pid, clocking);
+                        return Ok(());
+                    }
+                }
+                Frame::MailboxRecv { target } => {
+                    if let Some(val) = self.procs[idx].mailbox_delivered.take() {
+                        self.apply_blocking_hvl_lhs(pid, &target, val, None, sink)?;
+                        if self.finished || self.stopped {
+                            return Ok(());
+                        }
+                    }
+                }
                 Frame::CallReturn {
                     sub,
                     caller_locals,
+                    caller_hvl_locals,
+                    caller_local_cells,
+                    caller_this,
                     caller_sub,
                     caller_call_id,
                     writebacks,
@@ -1553,6 +1875,9 @@ impl Kernel {
                         pid,
                         sub,
                         caller_locals,
+                        caller_hvl_locals,
+                        caller_local_cells,
+                        caller_this,
                         caller_sub,
                         caller_call_id,
                         &writebacks,
@@ -1588,12 +1913,20 @@ impl Kernel {
                 }
                 Frame::CallEvalArgs {
                     sub,
+                    receiver_this,
                     args,
                     in_vals,
                     next_arg,
                 } => {
-                    if self.step_call_eval_args(pid, sub, args, in_vals, next_arg, sink)?
-                        || self.finished
+                    if self.step_call_eval_args(
+                        pid,
+                        sub,
+                        receiver_this,
+                        args,
+                        in_vals,
+                        next_arg,
+                        sink,
+                    )? || self.finished
                         || self.stopped
                     {
                         return Ok(());
@@ -1629,12 +1962,21 @@ impl Kernel {
         Ok(val)
     }
 
+    fn proc_needs_hvl_eval(&self, pid: ProcessId) -> bool {
+        let p = &self.procs[pid.0 as usize];
+        !p.hvl_locals.is_empty() || !p.local_cells.is_empty() || p.current_this.is_some()
+    }
+
     fn eval_stmt_expr_attr(
         &mut self,
         pid: ProcessId,
         expr: &SimExpr,
         sink: &mut dyn TraceSink,
     ) -> SimResult<(Logic4, Vec<BranchDecision>)> {
+        if expr.has_hvl() || self.proc_needs_hvl_eval(pid) {
+            let val = self.eval_hvl_expr(pid, expr, None, sink)?;
+            return Ok((val.to_logic(), Vec::new()));
+        }
         let idx = pid.0 as usize;
         let wants_attr = self.wants_attr(sink);
         let caller_sub = self.procs[idx].current_sub;
@@ -1733,6 +2075,9 @@ impl Kernel {
                 slot.strobes.push(StrobeItem {
                     args,
                     locals,
+                    hvl_locals: BTreeMap::new(),
+                    local_cells: BTreeMap::new(),
+                    current_this: None,
                     caller_sub: None,
                 });
             }
@@ -1810,6 +2155,28 @@ impl Kernel {
                 rhs,
                 nonblocking,
             } => {
+                if lhs.has_hvl() || rhs.has_hvl() || self.proc_needs_hvl_eval(pid) {
+                    let val = self.eval_hvl_expr(pid, &rhs, None, sink)?;
+                    if self.finished {
+                        return Ok(true);
+                    }
+                    let pending = if self.wants_attr(sink) {
+                        Some(PendingWriteAttr {
+                            process: pid,
+                            stmt_id: self.procs[idx].current_stmt.and_then(|(id, _)| id),
+                            loc: self.procs[idx].current_stmt.and_then(|(_, l)| l),
+                            branches: self.procs[idx].branch_stack.clone(),
+                        })
+                    } else {
+                        None
+                    };
+                    if nonblocking {
+                        self.schedule_nba_hvl_lhs(pid, &lhs, val, pending.as_ref(), sink)?;
+                    } else {
+                        self.apply_blocking_hvl_lhs(pid, &lhs, val, pending.as_ref(), sink)?;
+                    }
+                    return Ok(false);
+                }
                 let (val, rhs_branches) = self.eval_stmt_expr_attr(pid, &rhs, sink)?;
                 if self.finished {
                     return Ok(true);
@@ -1998,36 +2365,50 @@ impl Kernel {
             Stmt::Display { kind, args } => {
                 match kind {
                     DisplayKind::Display | DisplayKind::Write => {
-                        let caller_sub = self.procs[idx].current_sub;
-                        if let Some(sub) = caller_sub {
-                            self.save_proc_static_locals(pid, sub);
-                        }
-                        let wants_attr = self.wants_attr(sink);
-                        let (line, effects) = format_display_with_effects_in_sub_attr(
-                            &args,
-                            &self.design,
-                            &self.state,
-                            &mut self.procs[idx].locals,
-                            caller_sub,
-                            &mut self.static_subroutine_locals,
-                            &mut self.static_locals_inited,
-                            self.current_time,
-                            wants_attr,
-                        )?;
-                        if let Some(sub) = caller_sub {
-                            self.save_proc_static_locals(pid, sub);
-                        }
-                        self.apply_expr_side_effects(pid, effects, sink)?;
-                        if self.finished {
-                            return Ok(true);
-                        }
-                        self.stdout.push_str(&line);
-                        if matches!(kind, DisplayKind::Display) {
-                            self.stdout.push('\n');
+                        if self.proc_needs_hvl_eval(pid) || self.format_args_need_hvl(&args) {
+                            let line = self.format_hvl_display(pid, &args, sink)?;
+                            if self.finished {
+                                return Ok(true);
+                            }
+                            self.stdout.push_str(&line);
+                            if matches!(kind, DisplayKind::Display) {
+                                self.stdout.push('\n');
+                            }
+                        } else {
+                            let caller_sub = self.procs[idx].current_sub;
+                            if let Some(sub) = caller_sub {
+                                self.save_proc_static_locals(pid, sub);
+                            }
+                            let wants_attr = self.wants_attr(sink);
+                            let (line, effects) = format_display_with_effects_in_sub_attr(
+                                &args,
+                                &self.design,
+                                &self.state,
+                                &mut self.procs[idx].locals,
+                                caller_sub,
+                                &mut self.static_subroutine_locals,
+                                &mut self.static_locals_inited,
+                                self.current_time,
+                                wants_attr,
+                            )?;
+                            if let Some(sub) = caller_sub {
+                                self.save_proc_static_locals(pid, sub);
+                            }
+                            self.apply_expr_side_effects(pid, effects, sink)?;
+                            if self.finished {
+                                return Ok(true);
+                            }
+                            self.stdout.push_str(&line);
+                            if matches!(kind, DisplayKind::Display) {
+                                self.stdout.push('\n');
+                            }
                         }
                     }
                     DisplayKind::Strobe => {
                         let locals = self.procs[idx].locals.clone();
+                        let hvl_locals = self.procs[idx].hvl_locals.clone();
+                        let local_cells = self.procs[idx].local_cells.clone();
+                        let current_this = self.procs[idx].current_this;
                         let caller_sub = self.procs[idx].current_sub;
                         self.wheel
                             .entry(self.current_time)
@@ -2036,6 +2417,9 @@ impl Kernel {
                             .push(StrobeItem {
                                 args,
                                 locals,
+                                hvl_locals,
+                                local_cells,
+                                current_this,
                                 caller_sub,
                             });
                     }
@@ -2058,28 +2442,10 @@ impl Kernel {
                 self.trace_enabled = true;
                 Ok(false)
             }
-            Stmt::Call { sub, args } => {
-                let call_depth = self.procs[idx]
-                    .stack
-                    .iter()
-                    .filter(|f| matches!(f, Frame::CallReturn { .. }))
-                    .count();
-                if call_depth >= MAX_CALL_DEPTH {
-                    return Err(SimError::Runtime(format!(
-                        "subroutine call depth exceeded {MAX_CALL_DEPTH}"
-                    )));
-                }
-                let arg_count = self
-                    .design
-                    .subroutine(sub)
-                    .map(|d| d.params.len().min(args.len()))
-                    .ok_or_else(|| SimError::Runtime(format!("invalid subroutine id {}", sub.0)))?;
-                let in_vals = Vec::with_capacity(arg_count);
-                self.step_call_eval_args(pid, sub, args, in_vals, 0, sink)
-            }
+            Stmt::Call { sub, args } => self.start_subroutine_call(pid, sub, None, args, sink),
             Stmt::Return(opt_expr) => {
                 let ret_val = if let Some(expr) = opt_expr {
-                    let v = self.eval_stmt_expr(pid, &expr, sink)?;
+                    let v = self.eval_hvl_expr(pid, &expr, None, sink)?;
                     if self.finished {
                         return Ok(true);
                     }
@@ -2098,6 +2464,9 @@ impl Kernel {
                         Frame::CallReturn {
                             sub,
                             caller_locals,
+                            caller_hvl_locals,
+                            caller_local_cells,
+                            caller_this,
                             caller_sub,
                             caller_call_id,
                             writebacks,
@@ -2106,20 +2475,27 @@ impl Kernel {
                             call_branch_len,
                         } => {
                             if let (Some(rv), Some(rs)) = (ret_val, ret_slot) {
-                                if let Some(decl) = self.design.subroutine(sub) {
-                                    let coerced = coerce_logic4(
-                                        &rv,
-                                        decl.ret_width,
-                                        decl.ret_signed,
-                                        decl.ret_four_state,
-                                    );
-                                    self.procs[idx].locals.insert(rs, coerced);
+                                if let Some(decl) = self.design.subroutine(sub).cloned() {
+                                    if decl.ret_hvl_ty.is_some() {
+                                        self.procs[idx].hvl_locals.insert(rs, rv);
+                                    } else {
+                                        let coerced = coerce_logic4(
+                                            &rv.to_logic(),
+                                            decl.ret_width,
+                                            decl.ret_signed,
+                                            decl.ret_four_state,
+                                        );
+                                        self.procs[idx].locals.insert(rs, coerced);
+                                    }
                                 }
                             }
                             self.finish_call_return(
                                 pid,
                                 sub,
                                 caller_locals,
+                                caller_hvl_locals,
+                                caller_local_cells,
+                                caller_this,
                                 caller_sub,
                                 caller_call_id,
                                 &writebacks,
@@ -2133,6 +2509,7 @@ impl Kernel {
                     }
                 }
                 self.procs[idx].done = true;
+                self.on_process_done(pid);
                 Ok(true)
             }
             Stmt::ReadMem {
@@ -2152,6 +2529,295 @@ impl Kernel {
                     sink,
                 )?;
                 Ok(false)
+            }
+            Stmt::HvlLocalDecl {
+                slot,
+                ty,
+                init,
+                shared_cell,
+            } => {
+                let val = if let Some(expr) = init {
+                    let raw = self.eval_hvl_expr(pid, &expr, None, sink)?;
+                    if self.finished {
+                        return Ok(true);
+                    }
+                    Self::coerce_sim_value(raw, &ty)
+                } else if matches!(ty, HvlType::Event) {
+                    SimValue::Event(Some(self.hvl.alloc_event()))
+                } else {
+                    ty.default_value()
+                };
+                self.write_local_sim_value(pid, slot, val, shared_cell);
+                Ok(false)
+            }
+            Stmt::Fork { kind, branches } => {
+                self.exec_fork(pid, kind, branches);
+                Ok(matches!(kind, ForkKind::Join | ForkKind::JoinAny)
+                    && !self.procs[idx].done
+                    && !self.procs[idx].queued
+                    && self.fork_parent_should_suspend(pid))
+            }
+            Stmt::WaitFork => {
+                if self.procs[idx].active_children.is_empty() {
+                    Ok(false)
+                } else {
+                    self.procs[idx].waiting_wait_fork = true;
+                    Ok(true)
+                }
+            }
+            Stmt::DisableFork => {
+                self.disable_fork_children(pid);
+                Ok(false)
+            }
+            Stmt::WaitCond { cond, body } => {
+                let cv = self.eval_hvl_expr(pid, &cond, None, sink)?;
+                if self.finished {
+                    return Ok(true);
+                }
+                if cv.is_truthy() {
+                    self.procs[idx].stack.push(Frame::Seq {
+                        stmts: vec![*body],
+                        idx: 0,
+                    });
+                    Ok(false)
+                } else {
+                    self.suspend_on_wait_cond(pid, cond, *body, sink)?;
+                    Ok(true)
+                }
+            }
+            Stmt::EventTrigger {
+                target,
+                nonblocking,
+                delay,
+            } => {
+                let tv = self.eval_hvl_expr(pid, &target, None, sink)?;
+                if self.finished {
+                    return Ok(true);
+                }
+                let SimValue::Event(Some(ev_id)) = tv else {
+                    return Err(SimError::Runtime(
+                        "attempted to trigger a null or non-event handle".to_string(),
+                    ));
+                };
+                if nonblocking {
+                    let delta = if let Some(d_expr) = delay {
+                        let dv = self.eval_hvl_expr(pid, &d_expr, None, sink)?;
+                        if self.finished {
+                            return Ok(true);
+                        }
+                        dv.to_logic().to_u64().unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let target_time = self.current_time.saturating_add(delta);
+                    self.wheel
+                        .entry(target_time)
+                        .or_default()
+                        .nba_events
+                        .push(ev_id);
+                } else {
+                    self.trigger_event_id(ev_id);
+                }
+                Ok(false)
+            }
+            Stmt::DynamicEventWait { items, body } => {
+                self.exec_dynamic_event_wait(pid, items, *body, sink)
+            }
+            Stmt::MethodCall {
+                obj,
+                static_class,
+                method,
+                is_super,
+                args,
+            } => {
+                let receiver_this = if let Some(obj_expr) = obj {
+                    let ov = self.eval_hvl_expr(pid, &obj_expr, None, sink)?;
+                    if self.finished {
+                        return Ok(true);
+                    }
+                    let SimValue::Handle(Some(h)) = ov else {
+                        return Err(SimError::Runtime(format!(
+                            "null object handle dereference calling method '{method}'"
+                        )));
+                    };
+                    Some(h)
+                } else {
+                    None
+                };
+                let sub =
+                    self.resolve_class_method(receiver_this, static_class, &method, is_super)?;
+                self.start_subroutine_call(pid, sub, receiver_this, args, sink)
+            }
+            Stmt::VifMethodCall { vif, method, args } => {
+                let vv = self.eval_hvl_expr(pid, &vif, None, sink)?;
+                if self.finished {
+                    return Ok(true);
+                }
+                let SimValue::Vif(Some(scope_raw)) = vv else {
+                    return Err(SimError::Runtime(format!(
+                        "null virtual interface dereference calling '{method}'"
+                    )));
+                };
+                let scope_id = crate::ir::ScopeId(scope_raw);
+                let sub = self
+                    .design
+                    .interface_info(scope_id)
+                    .and_then(|info| info.subroutines.get(&method).copied())
+                    .ok_or_else(|| {
+                        SimError::Runtime(format!(
+                            "interface method '{method}' not found on virtual interface scope {scope_raw}"
+                        ))
+                    })?;
+                self.start_subroutine_call(pid, sub, None, args, sink)
+            }
+            Stmt::BuiltinStmt {
+                receiver,
+                receiver_lhs,
+                op,
+                args,
+            } => self.exec_builtin_stmt(pid, &receiver, receiver_lhs.as_ref(), op, &args, sink),
+            Stmt::CastStmt { dest, dest_ty, src } => {
+                let sv = self.eval_hvl_expr(pid, &src, None, sink)?;
+                if self.finished {
+                    return Ok(true);
+                }
+                if let Some(casted) = self.try_cast_value(&sv, &dest_ty) {
+                    self.apply_blocking_hvl_lhs(pid, &dest, casted, None, sink)?;
+                    Ok(false)
+                } else {
+                    Err(SimError::Runtime(format!(
+                        "$cast failed: incompatible runtime type for target {dest_ty:?}"
+                    )))
+                }
+            }
+            Stmt::Sformat { dest, args } => {
+                let formatted = self.format_hvl_display(pid, &args, sink)?;
+                if self.finished {
+                    return Ok(true);
+                }
+                self.apply_blocking_hvl_lhs(pid, &dest, SimValue::Str(formatted), None, sink)?;
+                Ok(false)
+            }
+            Stmt::Foreach {
+                container,
+                is_assoc,
+                key_width,
+                key_signed,
+                iter_slot,
+                shared_cell,
+                body,
+            } => {
+                let cv = self.eval_hvl_expr(pid, &container, None, sink)?;
+                if self.finished {
+                    return Ok(true);
+                }
+                let items: Vec<SimValue> = if is_assoc {
+                    match cv {
+                        SimValue::Assoc(map) => map
+                            .keys()
+                            .map(|k| k.to_sim_value(key_width, key_signed))
+                            .collect(),
+                        _ => Vec::new(),
+                    }
+                } else {
+                    match cv {
+                        SimValue::Seq(vec) => (0..vec.len())
+                            .map(|i| SimValue::Logic(Logic4::from_i64(32, true, i as i64)))
+                            .collect(),
+                        SimValue::Str(s) => (0..s.len())
+                            .map(|i| SimValue::Logic(Logic4::from_i64(32, true, i as i64)))
+                            .collect(),
+                        _ => Vec::new(),
+                    }
+                };
+                if !items.is_empty() {
+                    self.procs[idx].stack.push(Frame::Foreach {
+                        iter_slot,
+                        shared_cell,
+                        items,
+                        idx: 0,
+                        body: *body,
+                    });
+                }
+                Ok(false)
+            }
+            Stmt::DoWhile { body, cond } => {
+                self.procs[idx].stack.push(Frame::DoWhile {
+                    body: (*body).clone(),
+                    cond,
+                });
+                self.procs[idx].stack.push(Frame::Seq {
+                    stmts: vec![*body],
+                    idx: 0,
+                });
+                Ok(false)
+            }
+            Stmt::Break => {
+                while let Some(frame) = self.procs[idx].stack.pop() {
+                    match frame {
+                        Frame::PopBranch { target_len } => {
+                            self.procs[idx].branch_stack.truncate(target_len);
+                        }
+                        Frame::PopStmt { prev } => {
+                            self.procs[idx].current_stmt = prev;
+                        }
+                        Frame::Repeat { .. }
+                        | Frame::While { .. }
+                        | Frame::DoWhile { .. }
+                        | Frame::For { .. }
+                        | Frame::Foreach { .. } => break,
+                        _ => {}
+                    }
+                }
+                Ok(false)
+            }
+            Stmt::Continue => {
+                while let Some(frame) = self.procs[idx].stack.pop() {
+                    match frame {
+                        Frame::PopBranch { target_len } => {
+                            self.procs[idx].branch_stack.truncate(target_len);
+                        }
+                        Frame::PopStmt { prev } => {
+                            self.procs[idx].current_stmt = prev;
+                        }
+                        f @ (Frame::Repeat { .. }
+                        | Frame::While { .. }
+                        | Frame::DoWhile { .. }
+                        | Frame::For { .. }
+                        | Frame::Foreach { .. }) => {
+                            self.procs[idx].stack.push(f);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(false)
+            }
+            Stmt::CycleDelay {
+                clocking,
+                cycles,
+                body,
+            } => {
+                let cv = self.eval_hvl_expr(pid, &cycles, None, sink)?;
+                if self.finished {
+                    return Ok(true);
+                }
+                let n = cv.to_logic().to_i128().unwrap_or(0).max(0) as usize;
+                if n == 0 {
+                    self.procs[idx].stack.push(Frame::Seq {
+                        stmts: vec![*body],
+                        idx: 0,
+                    });
+                    Ok(false)
+                } else {
+                    self.procs[idx].stack.push(Frame::CycleDelay {
+                        clocking,
+                        remaining: n - 1,
+                        body: *body,
+                    });
+                    self.register_clocking_waiter(pid, clocking);
+                    Ok(true)
+                }
             }
         }
     }
@@ -2262,12 +2928,42 @@ impl Kernel {
         Ok(self.stopped)
     }
 
+    fn start_subroutine_call(
+        &mut self,
+        pid: ProcessId,
+        sub: SubroutineId,
+        receiver_this: Option<u32>,
+        args: Vec<CallArg>,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<bool> {
+        let idx = pid.0 as usize;
+        let call_depth = self.procs[idx]
+            .stack
+            .iter()
+            .filter(|f| matches!(f, Frame::CallReturn { .. }))
+            .count();
+        if call_depth >= MAX_CALL_DEPTH {
+            return Err(SimError::Runtime(format!(
+                "subroutine call depth exceeded {MAX_CALL_DEPTH}"
+            )));
+        }
+        let arg_count = self
+            .design
+            .subroutine(sub)
+            .map(|d| d.params.len().min(args.len()))
+            .ok_or_else(|| SimError::Runtime(format!("invalid subroutine id {}", sub.0)))?;
+        let in_vals = Vec::with_capacity(arg_count);
+        self.step_call_eval_args(pid, sub, receiver_this, args, in_vals, 0, sink)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn step_call_eval_args(
         &mut self,
         pid: ProcessId,
         sub: SubroutineId,
+        receiver_this: Option<u32>,
         args: Vec<CallArg>,
-        mut in_vals: Vec<Option<Logic4>>,
+        mut in_vals: Vec<Option<SimValue>>,
         mut next_arg: usize,
         sink: &mut dyn TraceSink,
     ) -> SimResult<bool> {
@@ -2284,21 +2980,32 @@ impl Kernel {
             let val_opt = if matches!(param.dir, ParamDir::Input | ParamDir::Inout | ParamDir::Ref)
             {
                 let raw = if let Some(expr) = &arg.expr {
-                    self.eval_stmt_expr(pid, expr, sink)?
+                    if param.hvl_ty.is_some() || expr.has_hvl() || self.proc_needs_hvl_eval(pid) {
+                        self.eval_hvl_expr(pid, expr, None, sink)?
+                    } else {
+                        SimValue::Logic(self.eval_stmt_expr(pid, expr, sink)?)
+                    }
                 } else if let Some(target) = &arg.target {
-                    self.read_lhs_value(pid, target, sink)?
+                    self.read_hvl_lhs(pid, target, sink)?
+                } else if let Some(ht) = &param.hvl_ty {
+                    ht.default_value()
                 } else {
-                    default_logic4(param.width, param.signed, param.four_state)
+                    SimValue::Logic(default_logic4(param.width, param.signed, param.four_state))
                 };
                 if self.finished {
                     return Ok(true);
                 }
-                Some(coerce_logic4(
-                    &raw,
-                    param.width,
-                    param.signed,
-                    param.four_state,
-                ))
+                let coerced = if let Some(ht) = &param.hvl_ty {
+                    Self::coerce_sim_value(raw, ht)
+                } else {
+                    SimValue::Logic(coerce_logic4(
+                        &raw.to_logic(),
+                        param.width,
+                        param.signed,
+                        param.four_state,
+                    ))
+                };
+                Some(coerced)
             } else {
                 None
             };
@@ -2307,6 +3014,7 @@ impl Kernel {
             if self.stopped && next_arg < arg_count {
                 self.procs[idx].stack.push(Frame::CallEvalArgs {
                     sub,
+                    receiver_this,
                     args,
                     in_vals,
                     next_arg,
@@ -2320,11 +3028,15 @@ impl Kernel {
         }
 
         let caller_locals = std::mem::take(&mut self.procs[idx].locals);
+        let caller_hvl_locals = std::mem::take(&mut self.procs[idx].hvl_locals);
+        let caller_local_cells = std::mem::take(&mut self.procs[idx].local_cells);
+        let caller_this = self.procs[idx].current_this;
         let caller_sub = self.procs[idx].current_sub.take();
         let caller_call_id = self.procs[idx].active_call_id.take();
         let call_id = self.procs[idx].next_call_id;
         self.procs[idx].next_call_id = call_id.wrapping_add(1);
         self.procs[idx].active_call_id = Some(call_id);
+        self.procs[idx].current_this = receiver_this;
 
         if decl.is_automatic {
             for &(slot, _, _, _) in &decl.static_locals {
@@ -2333,10 +3045,14 @@ impl Kernel {
                 }
             }
             if let Some(rs) = decl.ret_slot {
-                self.procs[idx].locals.insert(
-                    rs,
-                    default_logic4(decl.ret_width, decl.ret_signed, decl.ret_four_state),
-                );
+                if let Some(ht) = &decl.ret_hvl_ty {
+                    self.procs[idx].hvl_locals.insert(rs, ht.default_value());
+                } else {
+                    self.procs[idx].locals.insert(
+                        rs,
+                        default_logic4(decl.ret_width, decl.ret_signed, decl.ret_four_state),
+                    );
+                }
             }
             self.procs[idx].current_sub = Some(sub);
         } else {
@@ -2347,14 +3063,24 @@ impl Kernel {
         for (param, val_opt) in decl.params.iter().zip(in_vals) {
             match val_opt {
                 Some(v) => {
-                    self.procs[idx].locals.insert(param.slot, v);
+                    if param.hvl_ty.is_some() {
+                        self.procs[idx].hvl_locals.insert(param.slot, v);
+                    } else {
+                        self.procs[idx].locals.insert(param.slot, v.to_logic());
+                    }
                 }
                 None => {
                     if decl.is_automatic {
-                        self.procs[idx].locals.insert(
-                            param.slot,
-                            default_logic4(param.width, param.signed, param.four_state),
-                        );
+                        if let Some(ht) = &param.hvl_ty {
+                            self.procs[idx]
+                                .hvl_locals
+                                .insert(param.slot, ht.default_value());
+                        } else {
+                            self.procs[idx].locals.insert(
+                                param.slot,
+                                default_logic4(param.width, param.signed, param.four_state),
+                            );
+                        }
                     }
                 }
             }
@@ -2381,6 +3107,9 @@ impl Kernel {
         self.procs[idx].stack.push(Frame::CallReturn {
             sub,
             caller_locals,
+            caller_hvl_locals,
+            caller_local_cells,
+            caller_this,
             caller_sub,
             caller_call_id,
             writebacks,
@@ -2401,6 +3130,9 @@ impl Kernel {
         pid: ProcessId,
         sub: SubroutineId,
         caller_locals: BTreeMap<LocalSlot, Logic4>,
+        caller_hvl_locals: BTreeMap<LocalSlot, SimValue>,
+        caller_local_cells: BTreeMap<LocalSlot, u32>,
+        caller_this: Option<u32>,
         caller_sub: Option<SubroutineId>,
         caller_call_id: Option<u64>,
         writebacks: &[(LocalSlot, LhsTarget)],
@@ -2409,14 +3141,12 @@ impl Kernel {
         sink: &mut dyn TraceSink,
     ) -> SimResult<()> {
         let idx = pid.0 as usize;
-        let wb_vals: Vec<(Logic4, &LhsTarget)> = writebacks
+        let wb_vals: Vec<(SimValue, &LhsTarget)> = writebacks
             .iter()
             .map(|(slot, target)| {
-                let v = self.procs[idx]
-                    .locals
-                    .get(slot)
-                    .cloned()
-                    .unwrap_or_else(|| Logic4::all_x(1, false));
+                let v = self
+                    .read_local_sim_value(pid, *slot)
+                    .unwrap_or_else(|| SimValue::Logic(Logic4::all_x(1, false)));
                 (v, target)
             })
             .collect();
@@ -2424,6 +3154,9 @@ impl Kernel {
         self.save_proc_static_locals(pid, sub);
 
         self.procs[idx].locals = caller_locals;
+        self.procs[idx].hvl_locals = caller_hvl_locals;
+        self.procs[idx].local_cells = caller_local_cells;
+        self.procs[idx].current_this = caller_this;
         self.procs[idx].current_sub = caller_sub;
         self.procs[idx].active_call_id = caller_call_id;
         if let Some(prev_sub) = caller_sub {
@@ -2447,34 +3180,20 @@ impl Kernel {
             None
         };
 
-        let mut dirty_nets = BTreeSet::new();
-        let mut dirty_net_attrs = BTreeMap::<SignalId, Vec<PendingWriteAttr>>::new();
-        let wb_attrs: &[PendingWriteAttr] = pending.as_slice();
         for (val, target) in wb_vals {
-            let mut dirty_vars = Vec::<(SignalId, Logic4)>::new();
-            self.apply_blocking_lhs_inner(
-                pid,
-                target,
-                &val,
-                pending.as_ref(),
-                &mut dirty_nets,
-                &mut dirty_net_attrs,
-                &mut dirty_vars,
-                sink,
-            )?;
-            if self.finished {
-                return Ok(());
-            }
-            self.flush_dirty_vars(&mut dirty_vars, wb_attrs, sink)?;
-            if self.finished {
-                return Ok(());
-            }
-        }
-        for sig in dirty_nets {
-            let attrs = dirty_net_attrs.remove(&sig).unwrap_or_default();
-            self.resolve_and_commit_net_attr(sig, &attrs, sink)?;
-            if self.finished {
-                return Ok(());
+            if target.has_hvl()
+                || !matches!(val, SimValue::Logic(_))
+                || self.proc_needs_hvl_eval(pid)
+            {
+                self.apply_blocking_hvl_lhs(pid, target, val, pending.as_ref(), sink)?;
+                if self.finished {
+                    return Ok(());
+                }
+            } else {
+                self.apply_blocking_lhs_attr(pid, target, &val.to_logic(), pending.as_ref(), sink)?;
+                if self.finished {
+                    return Ok(());
+                }
             }
         }
         if let Some(prev_sub) = caller_sub {
@@ -2559,6 +3278,7 @@ impl Kernel {
                 }
                 Ok(Logic4::concat(&vals))
             }
+            _ => Ok(self.read_hvl_lhs(pid, target, sink)?.to_logic()),
         }
     }
 
@@ -2714,6 +3434,7 @@ impl Kernel {
                     .extend(staged);
                 Ok(())
             }
+            _ => self.schedule_nba_hvl_lhs(pid, lhs, SimValue::Logic(val.clone()), attr, sink),
         }
     }
 
@@ -2897,6 +3618,7 @@ impl Kernel {
                 }
                 Ok(())
             }
+            _ => self.schedule_nba_hvl_lhs(pid, lhs, SimValue::Logic(val.clone()), attr, sink),
         }
     }
 
@@ -3350,6 +4072,7 @@ impl Kernel {
                 }
                 Ok(())
             }
+            _ => self.apply_blocking_hvl_lhs(pid, lhs, SimValue::Logic(val.clone()), attr, sink),
         }
     }
 
@@ -3526,6 +4249,11 @@ impl Kernel {
             }
         }
 
+        // Update clocking block input histories and fire matching clocking block events.
+        if !self.design.clockings.is_empty() {
+            self.on_signal_change_clockings(sig, prev_lsb, next_lsb, next);
+        }
+
         Ok(())
     }
 
@@ -3563,6 +4291,39 @@ impl Kernel {
                 bucket.retain(|&p| p != pid);
             }
         }
+        let old_evs = std::mem::take(&mut self.procs[pid.0 as usize].waiting_events);
+        for (ev_id, is_trig) in old_evs {
+            if let Some(ev) = self.hvl.events.get_mut(ev_id as usize) {
+                if is_trig {
+                    ev.triggered_waiters.retain(|&p| p != pid);
+                } else {
+                    ev.edge_waiters.retain(|&p| p != pid);
+                }
+            }
+        }
+        let old_cbs = std::mem::take(&mut self.procs[pid.0 as usize].waiting_clockings);
+        for cb in old_cbs {
+            if let Some(bucket) = self.hvl.clocking_waiters.get_mut(cb.0 as usize) {
+                bucket.retain(|&p| p != pid);
+            }
+        }
+        if let Some(sem_h) = self.procs[pid.0 as usize].waiting_sem.take() {
+            if let Some(HeapObject::Semaphore { waiters, .. }) = self.hvl.get_object_mut(sem_h) {
+                waiters.retain(|&(p, _)| p != pid);
+            }
+        }
+        if let Some(mbx_h) = self.procs[pid.0 as usize].waiting_mbx.take() {
+            if let Some(HeapObject::Mailbox {
+                put_waiters,
+                get_waiters,
+                ..
+            }) = self.hvl.get_object_mut(mbx_h)
+            {
+                put_waiters.retain(|(p, _)| *p != pid);
+                get_waiters.retain(|&(p, _)| p != pid);
+            }
+        }
+        self.procs[pid.0 as usize].waiting_wait_fork = false;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3701,6 +4462,3633 @@ impl Kernel {
             self.notify_array_change(array);
         }
         Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // v0.4.0 Simulation-Only SV/HVL Runtime
+    // -------------------------------------------------------------------------
+
+    fn init_hvl_declarations(&mut self, sink: &mut dyn TraceSink) -> SimResult<()> {
+        // Use a temporary scratch process if needed when design has no processes.
+        let scratch_needed = self.procs.is_empty()
+            && (self.design.hvl_vars.iter().any(|v| v.init.is_some())
+                || self
+                    .design
+                    .classes
+                    .iter()
+                    .any(|c| c.static_fields.iter().any(|f| f.init.is_some())));
+        if scratch_needed {
+            self.procs.push(ProcRuntime {
+                domain: ExecDomain::Behavioral,
+                stack: Vec::new(),
+                locals: BTreeMap::new(),
+                hvl_locals: BTreeMap::new(),
+                local_cells: BTreeMap::new(),
+                current_this: None,
+                waiting: Vec::new(),
+                waiting_arrays: Vec::new(),
+                waiting_events: Vec::new(),
+                waiting_clockings: Vec::new(),
+                waiting_sem: None,
+                waiting_mbx: None,
+                waiting_wait_fork: false,
+                mailbox_delivered: None,
+                parent_pid: None,
+                fork_group: None,
+                active_children: Vec::new(),
+                current_sub: None,
+                active_call_id: None,
+                next_call_id: 1,
+                queued: false,
+                done: true,
+                branch_stack: Vec::new(),
+                current_stmt: None,
+            });
+        }
+        let pid = ProcessId(0);
+        let static_inits: Vec<(ClassId, u32, HvlType, SimExpr)> = self
+            .design
+            .classes
+            .iter()
+            .flat_map(|cls| {
+                cls.static_fields
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(i, f)| {
+                        f.init
+                            .as_ref()
+                            .map(|e| (cls.id, i as u32, f.ty.clone(), e.clone()))
+                    })
+            })
+            .collect();
+        for (cid, fidx, ty, expr) in static_inits {
+            let val = self.eval_hvl_expr(pid, &expr, None, sink)?;
+            let coerced = Self::coerce_sim_value(val, &ty);
+            self.hvl.static_props.insert((cid, fidx), coerced);
+        }
+        let var_inits: Vec<(HvlVarId, HvlType, SimExpr)> = self
+            .design
+            .hvl_vars
+            .iter()
+            .filter_map(|v| v.init.as_ref().map(|e| (v.id, v.ty.clone(), e.clone())))
+            .collect();
+        for (vid, ty, expr) in var_inits {
+            let val = self.eval_hvl_expr(pid, &expr, None, sink)?;
+            let coerced = Self::coerce_sim_value(val, &ty);
+            if let Some(slot) = self.hvl.vars.get_mut(vid.0 as usize) {
+                *slot = coerced;
+            }
+        }
+        Ok(())
+    }
+
+    fn snapshot_clocking_preponed(&mut self) {
+        for (cb_idx, cb) in self.design.clockings.iter().enumerate() {
+            let Some(preponed) = self.hvl.clocking_preponed.get_mut(cb_idx) else {
+                continue;
+            };
+            for (name, cs) in &cb.signals {
+                if cs.is_input {
+                    if let Some(v) = self.state.read(cs.target.0 as usize) {
+                        preponed.insert(name.clone(), v);
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_signal_change_clockings(
+        &mut self,
+        sig: SignalId,
+        prev_lsb: Bit4,
+        next_lsb: Bit4,
+        next: &Logic4,
+    ) {
+        let cb_count = self.design.clockings.len();
+        let mut fired_cbs = Vec::new();
+        for cb_idx in 0..cb_count {
+            let cb = &self.design.clockings[cb_idx];
+            // Record history for any clocking input bound to `sig`.
+            for (name, cs) in &cb.signals {
+                if cs.is_input && cs.target == sig {
+                    if let Some(hist_map) = self.hvl.clocking_history.get_mut(cb_idx) {
+                        let dq = hist_map.entry(name.clone()).or_default();
+                        if dq.back().is_some_and(|(t, _)| *t == self.current_time) {
+                            if let Some(last) = dq.back_mut() {
+                                last.1 = next.clone();
+                            }
+                        } else {
+                            dq.push_back((self.current_time, next.clone()));
+                            while dq.len() > 64 {
+                                let _ = dq.pop_front();
+                            }
+                        }
+                    }
+                }
+            }
+            // Check whether this signal transition triggers the clocking event.
+            if cb
+                .event
+                .iter()
+                .any(|ev| ev.signal == sig && edge_matches(ev.edge, prev_lsb, next_lsb))
+            {
+                fired_cbs.push(ClockingId(cb_idx as u32));
+            }
+        }
+
+        for cb_id in fired_cbs {
+            let cb_idx = cb_id.0 as usize;
+            let sig_specs: Vec<(String, SignalId, ClockingSkew)> = self.design.clockings[cb_idx]
+                .signals
+                .iter()
+                .filter(|(_, cs)| cs.is_input)
+                .map(|(n, cs)| (n.clone(), cs.target, cs.input_skew))
+                .collect();
+            for (name, target, skew) in sig_specs {
+                let sampled_val = match skew {
+                    ClockingSkew::Step1 => self
+                        .hvl
+                        .clocking_preponed
+                        .get(cb_idx)
+                        .and_then(|m| m.get(&name))
+                        .cloned()
+                        .or_else(|| self.state.read(target.0 as usize))
+                        .unwrap_or_else(|| Logic4::all_x(1, false)),
+                    ClockingSkew::Zero => self
+                        .state
+                        .read(target.0 as usize)
+                        .unwrap_or_else(|| Logic4::all_x(1, false)),
+                    ClockingSkew::Ticks(n) => {
+                        let sample_t = self.current_time.saturating_sub(n);
+                        self.hvl
+                            .clocking_history
+                            .get(cb_idx)
+                            .and_then(|m| m.get(&name))
+                            .and_then(|dq| {
+                                dq.iter()
+                                    .rev()
+                                    .find(|(t, _)| *t <= sample_t)
+                                    .or_else(|| dq.front())
+                                    .map(|(_, v)| v.clone())
+                            })
+                            .or_else(|| self.state.read(target.0 as usize))
+                            .unwrap_or_else(|| Logic4::all_x(1, false))
+                    }
+                };
+                if let Some(sampled_map) = self.hvl.clocking_sampled.get_mut(cb_idx) {
+                    sampled_map.insert(name, sampled_val);
+                }
+            }
+            let waiters = self
+                .hvl
+                .clocking_waiters
+                .get_mut(cb_idx)
+                .map(std::mem::take)
+                .unwrap_or_default();
+            for wpid in waiters {
+                self.clear_waiters(wpid);
+                self.wake_process_now(wpid);
+            }
+        }
+    }
+
+    fn register_clocking_waiter(&mut self, pid: ProcessId, cb: ClockingId) {
+        self.clear_waiters(pid);
+        if let Some(bucket) = self.hvl.clocking_waiters.get_mut(cb.0 as usize) {
+            bucket.push(pid);
+        }
+        self.procs[pid.0 as usize].waiting_clockings.push(cb);
+    }
+
+    fn wake_process_now(&mut self, pid: ProcessId) {
+        let p = &mut self.procs[pid.0 as usize];
+        if !p.queued && !p.done {
+            p.queued = true;
+            self.wheel
+                .entry(self.current_time)
+                .or_default()
+                .active_procs
+                .push_back(pid);
+        }
+    }
+
+    fn schedule_clocking_drive(
+        &mut self,
+        pid: ProcessId,
+        cb_id: ClockingId,
+        sig_name: &str,
+        val: &Logic4,
+        attr: Option<&PendingWriteAttr>,
+    ) -> SimResult<()> {
+        let cs = self
+            .design
+            .clocking(cb_id)
+            .and_then(|cb| cb.signals.get(sig_name))
+            .cloned()
+            .ok_or_else(|| {
+                SimError::Runtime(format!(
+                    "unknown clocking output signal '{sig_name}' on clocking block {}",
+                    cb_id.0
+                ))
+            })?;
+        if !cs.is_output {
+            return Err(SimError::Runtime(format!(
+                "cannot drive input-only clocking signal '{sig_name}'"
+            )));
+        }
+        let target_sig = cs.target;
+        let coerced = self.design.signal(target_sig).map_or_else(
+            || val.clone(),
+            |decl| coerce_logic4(val, decl.width, decl.signed, decl.four_state),
+        );
+        match cs.output_skew {
+            ClockingSkew::Zero | ClockingSkew::Step1 => {
+                // IEEE 1800-2023 §14.16: default #0 clocking drive updates in NBA/Re-NBA region.
+                self.wheel
+                    .entry(self.current_time)
+                    .or_default()
+                    .nba_updates
+                    .push(NbaUpdate {
+                        driver: pid.0,
+                        target: NbaTarget::Signal {
+                            sig: target_sig,
+                            slice: None,
+                        },
+                        value: coerced,
+                        attr: attr.cloned().map(Box::new),
+                    });
+            }
+            ClockingSkew::Ticks(d) => {
+                let target_t = self.current_time.saturating_add(d);
+                self.wheel
+                    .entry(target_t)
+                    .or_default()
+                    .delayed_clocking_drives
+                    .push((target_sig, coerced));
+            }
+        }
+        Ok(())
+    }
+
+    fn exec_fork(&mut self, parent: ProcessId, kind: ForkKind, branches: Vec<Stmt>) {
+        if branches.is_empty() {
+            return;
+        }
+        let fg_id = self.hvl.next_fork_group;
+        self.hvl.next_fork_group = self.hvl.next_fork_group.wrapping_add(1);
+        let parent_idx = parent.0 as usize;
+        let parent_locals = self.procs[parent_idx].locals.clone();
+        let parent_hvl_locals = self.procs[parent_idx].hvl_locals.clone();
+        let parent_local_cells = self.procs[parent_idx].local_cells.clone();
+        let parent_this = self.procs[parent_idx].current_this;
+        let parent_sub = self.procs[parent_idx].current_sub;
+        let parent_call_id = self.procs[parent_idx].active_call_id;
+
+        let count = branches.len();
+        let mut child_pids = Vec::with_capacity(count);
+        for branch in branches {
+            let child_pid = ProcessId(self.procs.len() as u32);
+            self.procs.push(ProcRuntime {
+                domain: ExecDomain::Behavioral,
+                stack: vec![Frame::Seq {
+                    stmts: vec![branch],
+                    idx: 0,
+                }],
+                locals: parent_locals.clone(),
+                hvl_locals: parent_hvl_locals.clone(),
+                local_cells: parent_local_cells.clone(),
+                current_this: parent_this,
+                waiting: Vec::new(),
+                waiting_arrays: Vec::new(),
+                waiting_events: Vec::new(),
+                waiting_clockings: Vec::new(),
+                waiting_sem: None,
+                waiting_mbx: None,
+                waiting_wait_fork: false,
+                mailbox_delivered: None,
+                parent_pid: Some(parent),
+                fork_group: Some(fg_id),
+                active_children: Vec::new(),
+                current_sub: parent_sub,
+                active_call_id: parent_call_id,
+                next_call_id: 1,
+                queued: true,
+                done: false,
+                branch_stack: Vec::new(),
+                current_stmt: None,
+            });
+            child_pids.push(child_pid);
+            self.wheel
+                .entry(self.current_time)
+                .or_default()
+                .active_procs
+                .push_back(child_pid);
+        }
+        self.procs[parent_idx].active_children.extend(child_pids);
+        self.hvl.fork_groups.insert(
+            fg_id,
+            ForkGroupState {
+                parent,
+                kind,
+                remaining: count,
+                parent_resumed: kind == ForkKind::JoinNone,
+            },
+        );
+    }
+
+    fn fork_parent_should_suspend(&self, parent: ProcessId) -> bool {
+        self.hvl
+            .fork_groups
+            .values()
+            .any(|fg| fg.parent == parent && !fg.parent_resumed)
+    }
+
+    fn on_process_done(&mut self, pid: ProcessId) {
+        let idx = pid.0 as usize;
+        let fg_opt = self.procs[idx].fork_group.take();
+        let parent_opt = self.procs[idx].parent_pid;
+        if let Some(fg_id) = fg_opt {
+            let wake_parent = if let Some(fg) = self.hvl.fork_groups.get_mut(&fg_id) {
+                fg.remaining = fg.remaining.saturating_sub(1);
+                let should_resume = !fg.parent_resumed
+                    && match fg.kind {
+                        ForkKind::Join => fg.remaining == 0,
+                        ForkKind::JoinAny => true,
+                        ForkKind::JoinNone => false,
+                    };
+                if should_resume {
+                    fg.parent_resumed = true;
+                    Some(fg.parent)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(parent) = wake_parent {
+                self.wake_process_now(parent);
+            }
+            if self
+                .hvl
+                .fork_groups
+                .get(&fg_id)
+                .is_some_and(|fg| fg.remaining == 0)
+            {
+                self.hvl.fork_groups.remove(&fg_id);
+            }
+        }
+        if let Some(parent) = parent_opt {
+            let pidx = parent.0 as usize;
+            self.procs[pidx].active_children.retain(|&c| c != pid);
+            if self.procs[pidx].waiting_wait_fork && self.procs[pidx].active_children.is_empty() {
+                self.procs[pidx].waiting_wait_fork = false;
+                self.wake_process_now(parent);
+            }
+        }
+    }
+
+    fn disable_fork_children(&mut self, parent: ProcessId) {
+        let children = std::mem::take(&mut self.procs[parent.0 as usize].active_children);
+        for child in children {
+            self.disable_process_recursive(child);
+        }
+        if self.procs[parent.0 as usize].waiting_wait_fork {
+            self.procs[parent.0 as usize].waiting_wait_fork = false;
+            self.wake_process_now(parent);
+        }
+    }
+
+    fn disable_process_recursive(&mut self, pid: ProcessId) {
+        let idx = pid.0 as usize;
+        if self.procs[idx].done {
+            return;
+        }
+        let grand_children = std::mem::take(&mut self.procs[idx].active_children);
+        for gc in grand_children {
+            self.disable_process_recursive(gc);
+        }
+        self.clear_waiters(pid);
+        self.procs[idx].done = true;
+        self.procs[idx].queued = false;
+        self.procs[idx].stack.clear();
+        for slot in self.wheel.values_mut() {
+            slot.active_procs.retain(|&p| p != pid);
+            slot.inactive_procs.retain(|&p| p != pid);
+        }
+        self.on_process_done(pid);
+    }
+
+    fn trigger_event_id(&mut self, ev_id: u32) {
+        let (edge_w, trig_w) = if let Some(ev) = self.hvl.events.get_mut(ev_id as usize) {
+            ev.last_triggered = Some(self.current_time);
+            (
+                std::mem::take(&mut ev.edge_waiters),
+                std::mem::take(&mut ev.triggered_waiters),
+            )
+        } else {
+            return;
+        };
+        for wpid in edge_w.into_iter().chain(trig_w) {
+            self.clear_waiters(wpid);
+            self.wake_process_now(wpid);
+        }
+    }
+
+    fn exec_dynamic_event_wait(
+        &mut self,
+        pid: ProcessId,
+        items: Vec<DynWaitItem>,
+        body: Stmt,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<bool> {
+        let mut sig_events = Vec::new();
+        let mut named_events = Vec::new();
+        let mut clockings = Vec::new();
+        for item in items {
+            match item {
+                DynWaitItem::Signal(s) => sig_events.push(s),
+                DynWaitItem::NamedEvent(ev_expr) => {
+                    let ev_val = self.eval_hvl_expr(pid, &ev_expr, None, sink)?;
+                    if self.finished {
+                        return Ok(true);
+                    }
+                    if let SimValue::Event(Some(ev_id)) = ev_val {
+                        named_events.push(ev_id);
+                    } else {
+                        return Err(SimError::Runtime(
+                            "attempted to wait on a null event handle".to_string(),
+                        ));
+                    }
+                }
+                DynWaitItem::Clocking(cb) => clockings.push(cb),
+                DynWaitItem::VifClocking { vif, clocking } => {
+                    let vv = self.eval_hvl_expr(pid, &vif, None, sink)?;
+                    if self.finished {
+                        return Ok(true);
+                    }
+                    let SimValue::Vif(Some(scope_raw)) = vv else {
+                        return Err(SimError::Runtime(format!(
+                            "null virtual interface dereference waiting on '@(vif.{clocking})'"
+                        )));
+                    };
+                    let cb_id = self
+                        .design
+                        .interface_info(crate::ir::ScopeId(scope_raw))
+                        .and_then(|info| info.clockings.get(&clocking).copied())
+                        .ok_or_else(|| {
+                            SimError::Runtime(format!(
+                                "clocking block '{clocking}' not found on virtual interface"
+                            ))
+                        })?;
+                    clockings.push(cb_id);
+                }
+                DynWaitItem::VifSignal { vif, member, edge } => {
+                    let vv = self.eval_hvl_expr(pid, &vif, None, sink)?;
+                    if self.finished {
+                        return Ok(true);
+                    }
+                    let SimValue::Vif(Some(scope_raw)) = vv else {
+                        return Err(SimError::Runtime(format!(
+                            "null virtual interface dereference waiting on 'vif.{member}'"
+                        )));
+                    };
+                    let scope_id = crate::ir::ScopeId(scope_raw);
+                    if let Some(sig_id) = self
+                        .design
+                        .interface_info(scope_id)
+                        .and_then(|info| info.signals.get(&member).copied())
+                    {
+                        sig_events.push(SensitivityItem {
+                            signal: sig_id,
+                            edge,
+                        });
+                    } else if let Some(hvl_id) = self
+                        .design
+                        .interface_info(scope_id)
+                        .and_then(|info| info.hvl_vars.get(&member).copied())
+                    {
+                        if let Some(SimValue::Event(Some(ev_id))) =
+                            self.hvl.vars.get(hvl_id.0 as usize).copied_event()
+                        {
+                            named_events.push(ev_id);
+                        }
+                    } else {
+                        return Err(SimError::Runtime(format!(
+                            "signal or event '{member}' not found on virtual interface"
+                        )));
+                    }
+                }
+            }
+        }
+        let idx = pid.0 as usize;
+        self.procs[idx].stack.push(Frame::Seq {
+            stmts: vec![body],
+            idx: 0,
+        });
+        if let Some(sub) = self.procs[idx].current_sub {
+            self.save_proc_static_locals(pid, sub);
+        }
+        self.clear_waiters(pid);
+        for ev in &sig_events {
+            if let Some(bucket) = self.waiters.get_mut(ev.signal.0 as usize) {
+                bucket.push((pid, ev.edge));
+            }
+        }
+        self.procs[idx].waiting = sig_events;
+        for ev_id in named_events {
+            if let Some(ev) = self.hvl.events.get_mut(ev_id as usize) {
+                ev.edge_waiters.push(pid);
+            }
+            self.procs[idx].waiting_events.push((ev_id, false));
+        }
+        for cb_id in clockings {
+            if let Some(bucket) = self.hvl.clocking_waiters.get_mut(cb_id.0 as usize) {
+                bucket.push(pid);
+            }
+            self.procs[idx].waiting_clockings.push(cb_id);
+        }
+        Ok(true)
+    }
+
+    fn suspend_on_wait_cond(
+        &mut self,
+        pid: ProcessId,
+        cond: SimExpr,
+        body: Stmt,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<()> {
+        let mut sig_reads = Vec::new();
+        cond.collect_reads(&mut sig_reads);
+        sig_reads.sort_unstable();
+        sig_reads.dedup();
+        let mut arr_reads = Vec::new();
+        cond.collect_array_reads(&mut arr_reads);
+        arr_reads.sort_unstable();
+        arr_reads.dedup();
+        let mut trig_events = Vec::new();
+        self.collect_triggered_events(pid, &cond, &mut trig_events, sink)?;
+        let mut vif_sigs = Vec::new();
+        self.collect_vif_read_signals(pid, &cond, &mut vif_sigs, sink)?;
+        for s in vif_sigs {
+            if !sig_reads.contains(&s) {
+                sig_reads.push(s);
+            }
+        }
+
+        let idx = pid.0 as usize;
+        self.procs[idx].stack.push(Frame::WaitCond { cond, body });
+        if let Some(sub) = self.procs[idx].current_sub {
+            self.save_proc_static_locals(pid, sub);
+        }
+        let events: Vec<SensitivityItem> = sig_reads
+            .into_iter()
+            .map(|signal| SensitivityItem {
+                signal,
+                edge: EdgeKind::Any,
+            })
+            .collect();
+        self.register_waiters(pid, events, arr_reads);
+        for ev_id in trig_events {
+            if let Some(ev) = self.hvl.events.get_mut(ev_id as usize) {
+                ev.triggered_waiters.push(pid);
+            }
+            self.procs[idx].waiting_events.push((ev_id, true));
+        }
+        Ok(())
+    }
+
+    fn collect_triggered_events(
+        &mut self,
+        pid: ProcessId,
+        expr: &SimExpr,
+        out: &mut Vec<u32>,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<()> {
+        match expr {
+            SimExpr::EventTriggered(inner) => {
+                if let SimValue::Event(Some(ev_id)) = self.eval_hvl_expr(pid, inner, None, sink)? {
+                    if !out.contains(&ev_id) {
+                        out.push(ev_id);
+                    }
+                }
+            }
+            SimExpr::Unary { arg, .. }
+            | SimExpr::Resize { arg, .. }
+            | SimExpr::CastSign { arg, .. }
+            | SimExpr::CastFourState { arg, .. } => {
+                self.collect_triggered_events(pid, arg, out, sink)?;
+            }
+            SimExpr::Binary { lhs, rhs, .. } | SimExpr::HvlCmp { lhs, rhs, .. } => {
+                self.collect_triggered_events(pid, lhs, out, sink)?;
+                self.collect_triggered_events(pid, rhs, out, sink)?;
+            }
+            SimExpr::Cond {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => {
+                self.collect_triggered_events(pid, cond, out, sink)?;
+                self.collect_triggered_events(pid, then_val, out, sink)?;
+                self.collect_triggered_events(pid, else_val, out, sink)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn collect_vif_read_signals(
+        &mut self,
+        pid: ProcessId,
+        expr: &SimExpr,
+        out: &mut Vec<SignalId>,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<()> {
+        match expr {
+            SimExpr::VifMemberRead { vif, member } => {
+                if let SimValue::Vif(Some(sc)) = self.eval_hvl_expr(pid, vif, None, sink)? {
+                    if let Some(sig) = self
+                        .design
+                        .interface_info(crate::ir::ScopeId(sc))
+                        .and_then(|info| info.signals.get(member).copied())
+                    {
+                        out.push(sig);
+                    }
+                }
+            }
+            SimExpr::Unary { arg, .. }
+            | SimExpr::Slice { base: arg, .. }
+            | SimExpr::Resize { arg, .. }
+            | SimExpr::CastSign { arg, .. }
+            | SimExpr::CastFourState { arg, .. } => {
+                self.collect_vif_read_signals(pid, arg, out, sink)?;
+            }
+            SimExpr::Binary { lhs, rhs, .. } | SimExpr::HvlCmp { lhs, rhs, .. } => {
+                self.collect_vif_read_signals(pid, lhs, out, sink)?;
+                self.collect_vif_read_signals(pid, rhs, out, sink)?;
+            }
+            SimExpr::Cond {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => {
+                self.collect_vif_read_signals(pid, cond, out, sink)?;
+                self.collect_vif_read_signals(pid, then_val, out, sink)?;
+                self.collect_vif_read_signals(pid, else_val, out, sink)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn read_local_sim_value(&self, pid: ProcessId, slot: LocalSlot) -> Option<SimValue> {
+        let p = &self.procs[pid.0 as usize];
+        if let Some(&cell_id) = p.local_cells.get(&slot) {
+            return self.hvl.cells.get(cell_id as usize).cloned();
+        }
+        if let Some(v) = p.hvl_locals.get(&slot) {
+            return Some(v.clone());
+        }
+        p.locals.get(&slot).cloned().map(SimValue::Logic)
+    }
+
+    fn write_local_sim_value(
+        &mut self,
+        pid: ProcessId,
+        slot: LocalSlot,
+        val: SimValue,
+        alloc_fresh_cell: bool,
+    ) {
+        let idx = pid.0 as usize;
+        if alloc_fresh_cell {
+            let cell_id = self.hvl.alloc_cell(val);
+            self.procs[idx].local_cells.insert(slot, cell_id);
+            return;
+        }
+        if let Some(&cell_id) = self.procs[idx].local_cells.get(&slot) {
+            if let Some(c) = self.hvl.cells.get_mut(cell_id as usize) {
+                *c = val;
+            }
+            return;
+        }
+        if matches!(val, SimValue::Logic(_)) && !self.procs[idx].hvl_locals.contains_key(&slot) {
+            self.procs[idx].locals.insert(slot, val.to_logic());
+        } else {
+            self.procs[idx].hvl_locals.insert(slot, val);
+        }
+    }
+
+    fn coerce_sim_value(val: SimValue, ty: &HvlType) -> SimValue {
+        match ty {
+            HvlType::Packed {
+                width,
+                signed,
+                four_state,
+            } => {
+                let l = val.to_logic();
+                SimValue::Logic(coerce_logic4(&l, *width, *signed, *four_state))
+            }
+            HvlType::String => SimValue::Str(val.to_sv_string()),
+            HvlType::Event => match val {
+                SimValue::Event(_) => val,
+                _ => SimValue::Event(None),
+            },
+            HvlType::VirtualInterface { .. } => match val {
+                SimValue::Vif(_) => val,
+                _ => SimValue::Vif(None),
+            },
+            HvlType::Semaphore | HvlType::Mailbox | HvlType::Class(_) => match val {
+                SimValue::Handle(_) => val,
+                _ => SimValue::Handle(None),
+            },
+            HvlType::Queue(elem_ty) | HvlType::DynArray(elem_ty) => match val {
+                SimValue::Seq(items) => SimValue::Seq(
+                    items
+                        .into_iter()
+                        .map(|v| Self::coerce_sim_value(v, elem_ty))
+                        .collect(),
+                ),
+                _ => SimValue::Seq(Vec::new()),
+            },
+            HvlType::AssocArray { elem, .. } => match val {
+                SimValue::Assoc(map) => SimValue::Assoc(
+                    map.into_iter()
+                        .map(|(k, v)| (k, Self::coerce_sim_value(v, elem)))
+                        .collect(),
+                ),
+                _ => SimValue::Assoc(BTreeMap::new()),
+            },
+            HvlType::Void => val,
+        }
+    }
+
+    fn read_hvl_lhs(
+        &mut self,
+        pid: ProcessId,
+        target: &LhsTarget,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<SimValue> {
+        match target {
+            LhsTarget::Signal(_)
+            | LhsTarget::SignalSlice { .. }
+            | LhsTarget::ArrayElem { .. }
+            | LhsTarget::Concat(_) => Ok(SimValue::Logic(self.read_lhs_value(pid, target, sink)?)),
+            LhsTarget::Local(slot) | LhsTarget::HvlLocal(slot) => self
+                .read_local_sim_value(pid, *slot)
+                .ok_or_else(|| SimError::Runtime(format!("uninitialized local slot {}", slot.0))),
+            LhsTarget::LocalSlice {
+                slot, lo, width, ..
+            } => {
+                let base = self
+                    .read_local_sim_value(pid, *slot)
+                    .ok_or_else(|| {
+                        SimError::Runtime(format!("uninitialized local slot {}", slot.0))
+                    })?
+                    .to_logic();
+                Ok(SimValue::Logic(base.slice(*lo, *width)))
+            }
+            LhsTarget::HvlVar(vid) => self
+                .hvl
+                .vars
+                .get(vid.0 as usize)
+                .cloned()
+                .ok_or_else(|| SimError::Runtime(format!("invalid HVL variable id {}", vid.0))),
+            LhsTarget::ClockingDrive { clocking, signal } => self
+                .hvl
+                .clocking_sampled
+                .get(clocking.0 as usize)
+                .and_then(|m| m.get(signal))
+                .cloned()
+                .map(SimValue::Logic)
+                .ok_or_else(|| {
+                    SimError::Runtime(format!(
+                        "unknown clocking signal '{signal}' on clocking block {}",
+                        clocking.0
+                    ))
+                }),
+            LhsTarget::VifMember { vif, member, slice } => {
+                let val = self.eval_vif_member_read(pid, vif, member, sink)?;
+                if let Some((lo, w)) = *slice {
+                    Ok(SimValue::Logic(val.to_logic().slice(lo, w)))
+                } else {
+                    Ok(val)
+                }
+            }
+            LhsTarget::VifClockingDrive {
+                vif,
+                clocking,
+                signal,
+            } => self.eval_vif_clocking_read(pid, vif, clocking, signal, sink),
+            LhsTarget::Field {
+                obj,
+                field_idx,
+                slice,
+                ..
+            } => {
+                let ov = self.eval_hvl_expr(pid, obj, None, sink)?;
+                let SimValue::Handle(Some(h)) = ov else {
+                    return Err(SimError::Runtime(
+                        "null object handle dereference reading class property".to_string(),
+                    ));
+                };
+                let field_val = match self.hvl.get_object(h) {
+                    Some(HeapObject::Class { fields, .. }) => {
+                        fields.get(*field_idx as usize).cloned().ok_or_else(|| {
+                            SimError::Runtime(format!("invalid class field index {field_idx}"))
+                        })?
+                    }
+                    _ => {
+                        return Err(SimError::Runtime(format!(
+                            "handle {h} is not a class instance"
+                        )));
+                    }
+                };
+                if let Some((lo, w)) = *slice {
+                    Ok(SimValue::Logic(field_val.to_logic().slice(lo, w)))
+                } else {
+                    Ok(field_val)
+                }
+            }
+            LhsTarget::StaticField {
+                class_id,
+                field_idx,
+                slice,
+            } => {
+                let val = self
+                    .hvl
+                    .static_props
+                    .get(&(*class_id, *field_idx))
+                    .cloned()
+                    .ok_or_else(|| {
+                        SimError::Runtime(format!(
+                            "invalid static property ({}, {})",
+                            class_id.0, field_idx
+                        ))
+                    })?;
+                if let Some((lo, w)) = *slice {
+                    Ok(SimValue::Logic(val.to_logic().slice(lo, w)))
+                } else {
+                    Ok(val)
+                }
+            }
+            LhsTarget::ContainerElem {
+                container,
+                index,
+                elem_ty,
+                key_is_string,
+            } => {
+                let cont = self.read_hvl_lhs(pid, container, sink)?;
+                let q_len = match &cont {
+                    SimValue::Seq(v) => Some(v.len()),
+                    _ => None,
+                };
+                let idx_val = self.eval_hvl_expr(pid, index, q_len, sink)?;
+                Ok(Self::index_container_read(
+                    &cont,
+                    &idx_val,
+                    elem_ty,
+                    *key_is_string,
+                ))
+            }
+        }
+    }
+
+    fn apply_blocking_hvl_lhs(
+        &mut self,
+        pid: ProcessId,
+        lhs: &LhsTarget,
+        val: SimValue,
+        attr: Option<&PendingWriteAttr>,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<()> {
+        match lhs {
+            LhsTarget::Signal(_)
+            | LhsTarget::SignalSlice { .. }
+            | LhsTarget::ArrayElem { .. }
+            | LhsTarget::Concat(_) => {
+                self.apply_blocking_lhs_attr(pid, lhs, &val.to_logic(), attr, sink)
+            }
+            LhsTarget::Local(slot) => {
+                let idx = pid.0 as usize;
+                let four_state = self.design.local_four_state(*slot);
+                let lval = val.to_logic();
+                if let Some(&cell_id) = self.procs[idx].local_cells.get(slot) {
+                    let prev_logic = self.hvl.cells.get(cell_id as usize).map(SimValue::to_logic);
+                    let mut updated = if let Some(prev) = prev_logic {
+                        lval.resize(prev.width(), lval.is_signed())
+                            .with_signed(prev.is_signed())
+                    } else {
+                        lval
+                    };
+                    if !four_state {
+                        updated = updated.to_two_state();
+                    }
+                    if let Some(c) = self.hvl.cells.get_mut(cell_id as usize) {
+                        *c = SimValue::Logic(updated);
+                    }
+                    Ok(())
+                } else {
+                    self.apply_blocking_lhs_attr(pid, lhs, &lval, attr, sink)
+                }
+            }
+            LhsTarget::LocalSlice {
+                slot,
+                lo,
+                width,
+                four_state,
+            } => {
+                let idx = pid.0 as usize;
+                let lval = val.to_logic();
+                if let Some(&cell_id) = self.procs[idx].local_cells.get(slot) {
+                    if let Some(cell) = self.hvl.cells.get_mut(cell_id as usize) {
+                        let mut cur = cell.to_logic();
+                        cur.write_slice(*lo, *width, &lval);
+                        if !*four_state {
+                            cur = cur.to_two_state();
+                        }
+                        *cell = SimValue::Logic(cur);
+                        return Ok(());
+                    }
+                }
+                self.apply_blocking_lhs_attr(pid, lhs, &lval, attr, sink)
+            }
+            LhsTarget::HvlLocal(slot) => {
+                self.write_local_sim_value(pid, *slot, val, false);
+                Ok(())
+            }
+            LhsTarget::HvlVar(vid) => {
+                let ty = self
+                    .design
+                    .hvl_var(*vid)
+                    .map(|d| d.ty.clone())
+                    .ok_or_else(|| {
+                        SimError::Runtime(format!("invalid HVL variable id {}", vid.0))
+                    })?;
+                let coerced = Self::coerce_sim_value(val, &ty);
+                if let Some(slot) = self.hvl.vars.get_mut(vid.0 as usize) {
+                    *slot = coerced;
+                }
+                Ok(())
+            }
+            LhsTarget::ClockingDrive { clocking, signal } => {
+                self.schedule_clocking_drive(pid, *clocking, signal, &val.to_logic(), attr)
+            }
+            LhsTarget::VifMember { vif, member, slice } => {
+                let vv = self.eval_hvl_expr(pid, vif, None, sink)?;
+                if self.finished {
+                    return Ok(());
+                }
+                let SimValue::Vif(Some(scope_raw)) = vv else {
+                    return Err(SimError::Runtime(format!(
+                        "null virtual interface dereference writing 'vif.{member}'"
+                    )));
+                };
+                let scope_id = crate::ir::ScopeId(scope_raw);
+                if let Some(sig) = self
+                    .design
+                    .interface_info(scope_id)
+                    .and_then(|info| info.signals.get(member).copied())
+                {
+                    let target = match *slice {
+                        Some((lo, width)) => LhsTarget::SignalSlice { sig, lo, width },
+                        None => LhsTarget::Signal(sig),
+                    };
+                    self.apply_blocking_lhs_attr(pid, &target, &val.to_logic(), attr, sink)
+                } else if let Some(vid) = self
+                    .design
+                    .interface_info(scope_id)
+                    .and_then(|info| info.hvl_vars.get(member).copied())
+                {
+                    self.apply_blocking_hvl_lhs(pid, &LhsTarget::HvlVar(vid), val, attr, sink)
+                } else {
+                    Err(SimError::Runtime(format!(
+                        "member '{member}' not found on virtual interface"
+                    )))
+                }
+            }
+            LhsTarget::VifClockingDrive {
+                vif,
+                clocking,
+                signal,
+            } => {
+                let vv = self.eval_hvl_expr(pid, vif, None, sink)?;
+                if self.finished {
+                    return Ok(());
+                }
+                let SimValue::Vif(Some(scope_raw)) = vv else {
+                    return Err(SimError::Runtime(format!(
+                        "null virtual interface dereference driving 'vif.{clocking}.{signal}'"
+                    )));
+                };
+                let cb_id = self
+                    .design
+                    .interface_info(crate::ir::ScopeId(scope_raw))
+                    .and_then(|info| info.clockings.get(clocking).copied())
+                    .ok_or_else(|| {
+                        SimError::Runtime(format!(
+                            "clocking block '{clocking}' not found on virtual interface"
+                        ))
+                    })?;
+                self.schedule_clocking_drive(pid, cb_id, signal, &val.to_logic(), attr)
+            }
+            LhsTarget::Field {
+                obj,
+                class_id,
+                field_idx,
+                slice,
+            } => {
+                let ov = self.eval_hvl_expr(pid, obj, None, sink)?;
+                if self.finished {
+                    return Ok(());
+                }
+                let SimValue::Handle(Some(h)) = ov else {
+                    return Err(SimError::Runtime(
+                        "null object handle dereference writing class property".to_string(),
+                    ));
+                };
+                let fty = self
+                    .design
+                    .class(*class_id)
+                    .and_then(|c| c.fields.get(*field_idx as usize))
+                    .map(|f| f.ty.clone());
+                let coerced = match &fty {
+                    Some(ty) if slice.is_none() => Self::coerce_sim_value(val, ty),
+                    _ => val,
+                };
+                match self.hvl.get_object_mut(h) {
+                    Some(HeapObject::Class { fields, .. }) => {
+                        let slot = fields.get_mut(*field_idx as usize).ok_or_else(|| {
+                            SimError::Runtime(format!("invalid class field index {field_idx}"))
+                        })?;
+                        if let Some((lo, w)) = *slice {
+                            let mut cur = slot.to_logic();
+                            cur.write_slice(lo, w, &coerced.to_logic());
+                            if let Some(HvlType::Packed {
+                                four_state: false, ..
+                            }) = fty
+                            {
+                                cur = cur.to_two_state();
+                            }
+                            *slot = SimValue::Logic(cur);
+                        } else {
+                            *slot = coerced;
+                        }
+                        Ok(())
+                    }
+                    _ => Err(SimError::Runtime(format!(
+                        "handle {h} is not a class instance"
+                    ))),
+                }
+            }
+            LhsTarget::StaticField {
+                class_id,
+                field_idx,
+                slice,
+            } => {
+                let fty = self
+                    .design
+                    .class(*class_id)
+                    .and_then(|c| c.static_fields.get(*field_idx as usize))
+                    .map(|f| f.ty.clone());
+                let coerced = match &fty {
+                    Some(ty) if slice.is_none() => Self::coerce_sim_value(val, ty),
+                    _ => val,
+                };
+                let slot = self
+                    .hvl
+                    .static_props
+                    .entry((*class_id, *field_idx))
+                    .or_insert_with(|| {
+                        fty.as_ref()
+                            .map_or_else(|| coerced.clone(), HvlType::default_value)
+                    });
+                if let Some((lo, w)) = *slice {
+                    let mut cur = slot.to_logic();
+                    cur.write_slice(lo, w, &coerced.to_logic());
+                    if let Some(HvlType::Packed {
+                        four_state: false, ..
+                    }) = fty
+                    {
+                        cur = cur.to_two_state();
+                    }
+                    *slot = SimValue::Logic(cur);
+                } else {
+                    *slot = coerced;
+                }
+                Ok(())
+            }
+            LhsTarget::ContainerElem {
+                container,
+                index,
+                elem_ty,
+                key_is_string,
+            } => {
+                let mut cont = self.read_hvl_lhs(pid, container, sink)?;
+                if self.finished {
+                    return Ok(());
+                }
+                let q_len = match &cont {
+                    SimValue::Seq(v) => Some(v.len()),
+                    _ => None,
+                };
+                let idx_val = self.eval_hvl_expr(pid, index, q_len, sink)?;
+                if self.finished {
+                    return Ok(());
+                }
+                let coerced = Self::coerce_sim_value(val, elem_ty);
+                match &mut cont {
+                    SimValue::Seq(vec) => {
+                        if let Some(i) = idx_val.to_logic().to_i128() {
+                            if let Ok(u) = usize::try_from(i) {
+                                if u < vec.len() {
+                                    vec[u] = coerced;
+                                }
+                            }
+                        }
+                    }
+                    SimValue::Assoc(map) => {
+                        if let Some(k) = AssocKey::from_sim_value(&idx_val, *key_is_string) {
+                            map.insert(k, coerced);
+                        }
+                    }
+                    SimValue::Str(s) => {
+                        if let Some(i) = idx_val.to_logic().to_i128() {
+                            if let Ok(u) = usize::try_from(i) {
+                                let ch = coerced.to_logic().to_u64().unwrap_or(0) as u8;
+                                let mut bytes = s.as_bytes().to_vec();
+                                if u < bytes.len() && ch != 0 {
+                                    bytes[u] = ch;
+                                    *s = String::from_utf8_lossy(&bytes).into_owned();
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                self.apply_blocking_hvl_lhs(pid, container, cont, attr, sink)
+            }
+        }
+    }
+
+    fn schedule_nba_hvl_lhs(
+        &mut self,
+        pid: ProcessId,
+        lhs: &LhsTarget,
+        val: SimValue,
+        attr: Option<&PendingWriteAttr>,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<()> {
+        match lhs {
+            LhsTarget::ClockingDrive { clocking, signal } => {
+                self.schedule_clocking_drive(pid, *clocking, signal, &val.to_logic(), attr)
+            }
+            LhsTarget::VifClockingDrive {
+                vif,
+                clocking,
+                signal,
+            } => {
+                let vv = self.eval_hvl_expr(pid, vif, None, sink)?;
+                if self.finished {
+                    return Ok(());
+                }
+                let SimValue::Vif(Some(scope_raw)) = vv else {
+                    return Err(SimError::Runtime(format!(
+                        "null virtual interface dereference driving 'vif.{clocking}.{signal}'"
+                    )));
+                };
+                let cb_id = self
+                    .design
+                    .interface_info(crate::ir::ScopeId(scope_raw))
+                    .and_then(|info| info.clockings.get(clocking).copied())
+                    .ok_or_else(|| {
+                        SimError::Runtime(format!(
+                            "clocking block '{clocking}' not found on virtual interface"
+                        ))
+                    })?;
+                self.schedule_clocking_drive(pid, cb_id, signal, &val.to_logic(), attr)
+            }
+            LhsTarget::VifMember { vif, member, slice } => {
+                let vv = self.eval_hvl_expr(pid, vif, None, sink)?;
+                if self.finished {
+                    return Ok(());
+                }
+                let SimValue::Vif(Some(scope_raw)) = vv else {
+                    return Err(SimError::Runtime(format!(
+                        "null virtual interface dereference writing 'vif.{member}'"
+                    )));
+                };
+                let scope_id = crate::ir::ScopeId(scope_raw);
+                if let Some(sig) = self
+                    .design
+                    .interface_info(scope_id)
+                    .and_then(|info| info.signals.get(member).copied())
+                {
+                    let target = match *slice {
+                        Some((lo, width)) => LhsTarget::SignalSlice { sig, lo, width },
+                        None => LhsTarget::Signal(sig),
+                    };
+                    self.schedule_nba_lhs(pid, &target, &val.to_logic(), attr, sink)
+                } else {
+                    self.apply_blocking_hvl_lhs(pid, lhs, val, attr, sink)
+                }
+            }
+            LhsTarget::Signal(_)
+            | LhsTarget::SignalSlice { .. }
+            | LhsTarget::ArrayElem { .. }
+            | LhsTarget::Concat(_) => self.schedule_nba_lhs(pid, lhs, &val.to_logic(), attr, sink),
+            _ => self.apply_blocking_hvl_lhs(pid, lhs, val, attr, sink),
+        }
+    }
+
+    fn eval_vif_member_read(
+        &mut self,
+        pid: ProcessId,
+        vif: &SimExpr,
+        member: &str,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<SimValue> {
+        let vv = self.eval_hvl_expr(pid, vif, None, sink)?;
+        let SimValue::Vif(Some(scope_raw)) = vv else {
+            return Err(SimError::Runtime(format!(
+                "null virtual interface dereference reading 'vif.{member}'"
+            )));
+        };
+        let scope_id = crate::ir::ScopeId(scope_raw);
+        let info = self.design.interface_info(scope_id).ok_or_else(|| {
+            SimError::Runtime(format!("invalid virtual interface scope {scope_raw}"))
+        })?;
+        if let Some(&sig) = info.signals.get(member) {
+            self.state
+                .read(sig.0 as usize)
+                .map(SimValue::Logic)
+                .ok_or_else(|| SimError::Runtime(format!("invalid signal id {}", sig.0)))
+        } else if let Some(&vid) = info.hvl_vars.get(member) {
+            self.hvl
+                .vars
+                .get(vid.0 as usize)
+                .cloned()
+                .ok_or_else(|| SimError::Runtime(format!("invalid HVL variable id {}", vid.0)))
+        } else {
+            Err(SimError::Runtime(format!(
+                "member '{member}' not found on virtual interface '{}'",
+                info.def_name
+            )))
+        }
+    }
+
+    fn eval_vif_clocking_read(
+        &mut self,
+        pid: ProcessId,
+        vif: &SimExpr,
+        clocking: &str,
+        signal: &str,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<SimValue> {
+        let vv = self.eval_hvl_expr(pid, vif, None, sink)?;
+        let SimValue::Vif(Some(scope_raw)) = vv else {
+            return Err(SimError::Runtime(format!(
+                "null virtual interface dereference reading 'vif.{clocking}.{signal}'"
+            )));
+        };
+        let cb_id = self
+            .design
+            .interface_info(crate::ir::ScopeId(scope_raw))
+            .and_then(|info| info.clockings.get(clocking).copied())
+            .ok_or_else(|| {
+                SimError::Runtime(format!(
+                    "clocking block '{clocking}' not found on virtual interface"
+                ))
+            })?;
+        self.hvl
+            .clocking_sampled
+            .get(cb_id.0 as usize)
+            .and_then(|m| m.get(signal))
+            .cloned()
+            .map(SimValue::Logic)
+            .ok_or_else(|| {
+                SimError::Runtime(format!(
+                    "clocking input signal '{signal}' not found on '{clocking}'"
+                ))
+            })
+    }
+
+    fn index_container_read(
+        cont: &SimValue,
+        idx_val: &SimValue,
+        elem_ty: &HvlType,
+        key_is_string: bool,
+    ) -> SimValue {
+        match cont {
+            SimValue::Seq(vec) => {
+                if let Some(i) = idx_val.to_logic().to_i128() {
+                    if let Ok(u) = usize::try_from(i) {
+                        if let Some(v) = vec.get(u) {
+                            return v.clone();
+                        }
+                    }
+                }
+                elem_ty.default_value()
+            }
+            SimValue::Assoc(map) => AssocKey::from_sim_value(idx_val, key_is_string)
+                .and_then(|k| map.get(&k).cloned())
+                .unwrap_or_else(|| elem_ty.default_value()),
+            SimValue::Str(s) => {
+                let b = idx_val
+                    .to_logic()
+                    .to_i128()
+                    .and_then(|i| usize::try_from(i).ok())
+                    .and_then(|u| s.as_bytes().get(u).copied())
+                    .unwrap_or(0);
+                SimValue::Logic(Logic4::from_u64(8, false, u64::from(b)))
+            }
+            _ => elem_ty.default_value(),
+        }
+    }
+
+    fn eval_hvl_expr(
+        &mut self,
+        pid: ProcessId,
+        expr: &SimExpr,
+        queue_len_ctx: Option<usize>,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<SimValue> {
+        match expr {
+            SimExpr::Const(v) => Ok(SimValue::Logic(v.clone())),
+            SimExpr::Signal(id) => self
+                .state
+                .read(id.0 as usize)
+                .map(SimValue::Logic)
+                .ok_or_else(|| SimError::Runtime(format!("invalid signal id {}", id.0))),
+            SimExpr::Local(slot) => self
+                .read_local_sim_value(pid, *slot)
+                .ok_or_else(|| SimError::Runtime(format!("uninitialized local slot {}", slot.0))),
+            SimExpr::SysTime => Ok(SimValue::Logic(Logic4::from_u64(
+                64,
+                false,
+                self.current_time,
+            ))),
+            SimExpr::StrLit(s) => Ok(SimValue::Str(s.clone())),
+            SimExpr::Null => Ok(SimValue::Handle(None)),
+            SimExpr::This => Ok(SimValue::Handle(self.procs[pid.0 as usize].current_this)),
+            SimExpr::VifConst(scope) => Ok(SimValue::Vif(Some(scope.0))),
+            SimExpr::HvlVar(vid) => self
+                .hvl
+                .vars
+                .get(vid.0 as usize)
+                .cloned()
+                .ok_or_else(|| SimError::Runtime(format!("invalid HVL variable id {}", vid.0))),
+            SimExpr::ClockingRead { clocking, signal } => self
+                .hvl
+                .clocking_sampled
+                .get(clocking.0 as usize)
+                .and_then(|m| m.get(signal))
+                .cloned()
+                .map(SimValue::Logic)
+                .ok_or_else(|| {
+                    SimError::Runtime(format!(
+                        "clocking input signal '{signal}' not found on clocking block {}",
+                        clocking.0
+                    ))
+                }),
+            SimExpr::VifMemberRead { vif, member } => {
+                self.eval_vif_member_read(pid, vif, member, sink)
+            }
+            SimExpr::VifClockingRead {
+                vif,
+                clocking,
+                signal,
+            } => self.eval_vif_clocking_read(pid, vif, clocking, signal, sink),
+            SimExpr::FieldRead { obj, field_idx, .. } => {
+                let ov = self.eval_hvl_expr(pid, obj, queue_len_ctx, sink)?;
+                let SimValue::Handle(Some(h)) = ov else {
+                    return Err(SimError::Runtime(
+                        "null object handle dereference reading class property".to_string(),
+                    ));
+                };
+                match self.hvl.get_object(h) {
+                    Some(HeapObject::Class { fields, .. }) => {
+                        fields.get(*field_idx as usize).cloned().ok_or_else(|| {
+                            SimError::Runtime(format!("invalid class field index {field_idx}"))
+                        })
+                    }
+                    _ => Err(SimError::Runtime(format!(
+                        "handle {h} is not a class instance"
+                    ))),
+                }
+            }
+            SimExpr::StaticFieldRead {
+                class_id,
+                field_idx,
+            } => self
+                .hvl
+                .static_props
+                .get(&(*class_id, *field_idx))
+                .cloned()
+                .ok_or_else(|| {
+                    SimError::Runtime(format!(
+                        "invalid static property ({}, {})",
+                        class_id.0, field_idx
+                    ))
+                }),
+            SimExpr::Unary { op, arg } => {
+                let v = self
+                    .eval_hvl_expr(pid, arg, queue_len_ctx, sink)?
+                    .to_logic();
+                Ok(SimValue::Logic(eval_unary_logic(*op, v)))
+            }
+            SimExpr::Binary { op, lhs, rhs } => {
+                let a = self.eval_hvl_expr(pid, lhs, queue_len_ctx, sink)?;
+                let b = self.eval_hvl_expr(pid, rhs, queue_len_ctx, sink)?;
+                if matches!(
+                    a,
+                    SimValue::Str(_) | SimValue::Handle(_) | SimValue::Vif(_) | SimValue::Event(_)
+                ) || matches!(
+                    b,
+                    SimValue::Str(_) | SimValue::Handle(_) | SimValue::Vif(_) | SimValue::Event(_)
+                ) {
+                    return Ok(SimValue::Logic(eval_hvl_cmp(*op, &a, &b)));
+                }
+                Ok(SimValue::Logic(eval_binary_logic(
+                    *op,
+                    &a.to_logic(),
+                    &b.to_logic(),
+                )))
+            }
+            SimExpr::HvlCmp { op, lhs, rhs } => {
+                let a = self.eval_hvl_expr(pid, lhs, queue_len_ctx, sink)?;
+                let b = self.eval_hvl_expr(pid, rhs, queue_len_ctx, sink)?;
+                Ok(SimValue::Logic(eval_hvl_cmp(*op, &a, &b)))
+            }
+            SimExpr::Cond {
+                cond,
+                then_val,
+                else_val,
+                ..
+            } => {
+                let cv = self.eval_hvl_expr(pid, cond, queue_len_ctx, sink)?;
+                if cv.is_truthy() {
+                    self.eval_hvl_expr(pid, then_val, queue_len_ctx, sink)
+                } else {
+                    self.eval_hvl_expr(pid, else_val, queue_len_ctx, sink)
+                }
+            }
+            SimExpr::Concat(parts) => {
+                let mut vals = Vec::with_capacity(parts.len());
+                for p in parts {
+                    vals.push(self.eval_hvl_expr(pid, p, queue_len_ctx, sink)?.to_logic());
+                }
+                Ok(SimValue::Logic(Logic4::concat(&vals)))
+            }
+            SimExpr::StringConcat(parts) => {
+                let mut out = String::new();
+                for p in parts {
+                    let v = self.eval_hvl_expr(pid, p, queue_len_ctx, sink)?;
+                    out.push_str(&v.to_sv_string());
+                }
+                Ok(SimValue::Str(out))
+            }
+            SimExpr::Replicate { count, expr } => {
+                let v = self
+                    .eval_hvl_expr(pid, expr, queue_len_ctx, sink)?
+                    .to_logic();
+                Ok(SimValue::Logic(v.replicate(*count)))
+            }
+            SimExpr::StringReplicate { count, expr } => {
+                let cv = self
+                    .eval_hvl_expr(pid, count, queue_len_ctx, sink)?
+                    .to_logic();
+                let sv = self
+                    .eval_hvl_expr(pid, expr, queue_len_ctx, sink)?
+                    .to_sv_string();
+                let n = cv.to_i128().unwrap_or(0).max(0) as usize;
+                Ok(SimValue::Str(sv.repeat(n)))
+            }
+            SimExpr::Slice { base, lo, width } => {
+                let v = self
+                    .eval_hvl_expr(pid, base, queue_len_ctx, sink)?
+                    .to_logic();
+                Ok(SimValue::Logic(v.slice(*lo, *width)))
+            }
+            SimExpr::DynSelect {
+                base,
+                index,
+                bounds,
+                elem_width,
+            } => {
+                let b = self
+                    .eval_hvl_expr(pid, base, queue_len_ctx, sink)?
+                    .to_logic();
+                let idx_v = self
+                    .eval_hvl_expr(pid, index, queue_len_ctx, sink)?
+                    .to_logic();
+                let Some(idx) = idx_v.to_i128() else {
+                    return Ok(SimValue::Logic(Logic4::all_x(*elem_width, false)));
+                };
+                let (left, right) = *bounds;
+                let offset = if left >= right {
+                    if idx < right || idx > left {
+                        return Ok(SimValue::Logic(Logic4::all_x(*elem_width, false)));
+                    }
+                    (idx - right) as u32 * *elem_width
+                } else {
+                    if idx < left || idx > right {
+                        return Ok(SimValue::Logic(Logic4::all_x(*elem_width, false)));
+                    }
+                    (right - idx) as u32 * *elem_width
+                };
+                Ok(SimValue::Logic(b.slice(offset, *elem_width)))
+            }
+            SimExpr::Resize { arg, width, signed } => {
+                let v = self.eval_hvl_expr(pid, arg, queue_len_ctx, sink)?;
+                if matches!(v, SimValue::Logic(_)) {
+                    Ok(SimValue::Logic(v.to_logic().resize(*width, *signed)))
+                } else {
+                    Ok(v)
+                }
+            }
+            SimExpr::CastSign { arg, signed } => {
+                let v = self
+                    .eval_hvl_expr(pid, arg, queue_len_ctx, sink)?
+                    .to_logic();
+                Ok(SimValue::Logic(v.with_signed(*signed)))
+            }
+            SimExpr::CastFourState { arg, four_state } => {
+                let v = self
+                    .eval_hvl_expr(pid, arg, queue_len_ctx, sink)?
+                    .to_logic();
+                Ok(SimValue::Logic(if *four_state {
+                    v
+                } else {
+                    v.to_two_state()
+                }))
+            }
+            SimExpr::TriBuf {
+                invert_data,
+                active_low,
+                data,
+                enable,
+            } => {
+                let d = self
+                    .eval_hvl_expr(pid, data, queue_len_ctx, sink)?
+                    .to_logic();
+                let en = self
+                    .eval_hvl_expr(pid, enable, queue_len_ctx, sink)?
+                    .to_logic();
+                let w = d.width();
+                let per_bit = en.width() == w;
+                let mut out = Logic4::zero(w, false);
+                for i in 0..w {
+                    let eb = if per_bit { en.bit(i) } else { en.bit(0) };
+                    let active = match (*active_low, eb) {
+                        (false, Bit4::One) | (true, Bit4::Zero) => Some(true),
+                        (false, Bit4::Zero) | (true, Bit4::One) => Some(false),
+                        _ => None,
+                    };
+                    let bit = match active {
+                        Some(false) => Bit4::Z,
+                        None => Bit4::X,
+                        Some(true) => match (d.bit(i), *invert_data) {
+                            (Bit4::Zero, false) | (Bit4::One, true) => Bit4::Zero,
+                            (Bit4::One, false) | (Bit4::Zero, true) => Bit4::One,
+                            (Bit4::X | Bit4::Z, _) => Bit4::X,
+                        },
+                    };
+                    out.set_bit(i, bit);
+                }
+                Ok(SimValue::Logic(out))
+            }
+            SimExpr::ArrayRead { array, indices } => {
+                let decl =
+                    self.design.array(*array).cloned().ok_or_else(|| {
+                        SimError::Runtime(format!("invalid array id {}", array.0))
+                    })?;
+                let mut idx_vals: Option<Vec<i128>> = Some(Vec::with_capacity(indices.len()));
+                for idx_e in indices {
+                    let v = self
+                        .eval_hvl_expr(pid, idx_e, queue_len_ctx, sink)?
+                        .to_logic();
+                    if let (Some(vec), Some(n)) = (&mut idx_vals, v.to_i128()) {
+                        vec.push(n);
+                    } else {
+                        idx_vals = None;
+                    }
+                }
+                let val = idx_vals
+                    .and_then(|v| decl.flat_index(&v))
+                    .and_then(|fi| self.state.read_array_elem(array.0, fi))
+                    .map_or_else(
+                        || default_logic4(decl.elem_width, decl.signed, decl.four_state),
+                        |v| v.with_signed(decl.signed),
+                    );
+                Ok(SimValue::Logic(val))
+            }
+            SimExpr::Call { sub, args } => {
+                self.eval_sync_subroutine(pid, *sub, None, args, 0, sink)
+            }
+            SimExpr::MethodCall {
+                obj,
+                static_class,
+                method,
+                is_super,
+                args,
+            } => {
+                let receiver_this = if let Some(obj_expr) = obj {
+                    let ov = self.eval_hvl_expr(pid, obj_expr, queue_len_ctx, sink)?;
+                    let SimValue::Handle(Some(h)) = ov else {
+                        return Err(SimError::Runtime(format!(
+                            "null object handle dereference calling method '{method}'"
+                        )));
+                    };
+                    Some(h)
+                } else {
+                    None
+                };
+                let sub =
+                    self.resolve_class_method(receiver_this, *static_class, method, *is_super)?;
+                self.eval_sync_subroutine(pid, sub, receiver_this, args, 0, sink)
+            }
+            SimExpr::VifMethodCall { vif, method, args } => {
+                let vv = self.eval_hvl_expr(pid, vif, queue_len_ctx, sink)?;
+                let SimValue::Vif(Some(scope_raw)) = vv else {
+                    return Err(SimError::Runtime(format!(
+                        "null virtual interface dereference calling '{method}'"
+                    )));
+                };
+                let sub = self
+                    .design
+                    .interface_info(crate::ir::ScopeId(scope_raw))
+                    .and_then(|info| info.subroutines.get(method).copied())
+                    .ok_or_else(|| {
+                        SimError::Runtime(format!(
+                            "interface method '{method}' not found on virtual interface"
+                        ))
+                    })?;
+                self.eval_sync_subroutine(pid, sub, None, args, 0, sink)
+            }
+            SimExpr::NewObject { class_id, args } => {
+                self.alloc_and_construct_class(pid, *class_id, args, 0, sink)
+            }
+            SimExpr::ShallowCopy(src) => {
+                let sv = self.eval_hvl_expr(pid, src, queue_len_ctx, sink)?;
+                let SimValue::Handle(Some(src_h)) = sv else {
+                    return Err(SimError::Runtime(
+                        "shallow copy 'new src' requires a non-null class handle".to_string(),
+                    ));
+                };
+                let cloned = self
+                    .hvl
+                    .get_object(src_h)
+                    .cloned()
+                    .ok_or_else(|| SimError::Runtime(format!("invalid handle {src_h}")))?;
+                let new_h = self.hvl.alloc_object(cloned);
+                Ok(SimValue::Handle(Some(new_h)))
+            }
+            SimExpr::NewDynArray {
+                size,
+                init_from,
+                elem_ty,
+            } => {
+                let sv = self
+                    .eval_hvl_expr(pid, size, queue_len_ctx, sink)?
+                    .to_logic();
+                let n = sv.to_i128().unwrap_or(0).max(0) as usize;
+                let mut vec = vec![elem_ty.default_value(); n];
+                if let Some(src_expr) = init_from {
+                    let src_val = self.eval_hvl_expr(pid, src_expr, queue_len_ctx, sink)?;
+                    if let SimValue::Seq(src_items) = src_val {
+                        for (dst, item) in vec.iter_mut().zip(src_items) {
+                            *dst = Self::coerce_sim_value(item, elem_ty);
+                        }
+                    }
+                }
+                Ok(SimValue::Seq(vec))
+            }
+            SimExpr::NewSemaphore(key_expr) => {
+                let keys = if let Some(ke) = key_expr {
+                    self.eval_hvl_expr(pid, ke, queue_len_ctx, sink)?
+                        .to_logic()
+                        .to_i128()
+                        .unwrap_or(0)
+                        .max(0) as i64
+                } else {
+                    0
+                };
+                let h = self.hvl.alloc_object(HeapObject::Semaphore {
+                    keys,
+                    waiters: VecDeque::new(),
+                });
+                Ok(SimValue::Handle(Some(h)))
+            }
+            SimExpr::NewMailbox(bound_expr) => {
+                let bound = if let Some(be) = bound_expr {
+                    self.eval_hvl_expr(pid, be, queue_len_ctx, sink)?
+                        .to_logic()
+                        .to_i128()
+                        .unwrap_or(0)
+                        .max(0) as usize
+                } else {
+                    0
+                };
+                let h = self.hvl.alloc_object(HeapObject::Mailbox {
+                    bound,
+                    items: VecDeque::new(),
+                    put_waiters: VecDeque::new(),
+                    get_waiters: VecDeque::new(),
+                });
+                Ok(SimValue::Handle(Some(h)))
+            }
+            SimExpr::SeqLit { elems, elem_ty } => {
+                let mut out = Vec::with_capacity(elems.len());
+                for e in elems {
+                    let v = self.eval_hvl_expr(pid, e, queue_len_ctx, sink)?;
+                    out.push(Self::coerce_sim_value(v, elem_ty));
+                }
+                Ok(SimValue::Seq(out))
+            }
+            SimExpr::QueueConcat { parts, elem_ty } => {
+                let mut out = Vec::new();
+                for p in parts {
+                    let v = self.eval_hvl_expr(pid, p, queue_len_ctx, sink)?;
+                    match v {
+                        SimValue::Seq(items) => {
+                            for item in items {
+                                out.push(Self::coerce_sim_value(item, elem_ty));
+                            }
+                        }
+                        single => out.push(Self::coerce_sim_value(single, elem_ty)),
+                    }
+                }
+                Ok(SimValue::Seq(out))
+            }
+            SimExpr::IndexRead {
+                target,
+                index,
+                elem_ty,
+                key_is_string,
+            } => {
+                let cont = self.eval_hvl_expr(pid, target, queue_len_ctx, sink)?;
+                let q_len = match &cont {
+                    SimValue::Seq(v) => Some(v.len()),
+                    _ => queue_len_ctx,
+                };
+                let idx_val = self.eval_hvl_expr(pid, index, q_len, sink)?;
+                Ok(Self::index_container_read(
+                    &cont,
+                    &idx_val,
+                    elem_ty,
+                    *key_is_string,
+                ))
+            }
+            SimExpr::SliceRead { target, lo, hi } => {
+                let cont = self.eval_hvl_expr(pid, target, queue_len_ctx, sink)?;
+                let SimValue::Seq(vec) = cont else {
+                    return Ok(SimValue::Seq(Vec::new()));
+                };
+                let q_len = Some(vec.len());
+                let lo_i = self
+                    .eval_hvl_expr(pid, lo, q_len, sink)?
+                    .to_logic()
+                    .to_i128()
+                    .unwrap_or(0);
+                let hi_i = self
+                    .eval_hvl_expr(pid, hi, q_len, sink)?
+                    .to_logic()
+                    .to_i128()
+                    .unwrap_or(-1);
+                if vec.is_empty() || lo_i > hi_i || hi_i < 0 || lo_i >= vec.len() as i128 {
+                    return Ok(SimValue::Seq(Vec::new()));
+                }
+                let start = lo_i.max(0) as usize;
+                let end = (hi_i as usize).min(vec.len() - 1);
+                Ok(SimValue::Seq(vec[start..=end].to_vec()))
+            }
+            SimExpr::QueueEnd => {
+                let last = queue_len_ctx.map_or(-1i64, |len| (len as i64) - 1);
+                Ok(SimValue::Logic(Logic4::from_i64(32, true, last)))
+            }
+            SimExpr::EventTriggered(inner) => {
+                let ev_val = self.eval_hvl_expr(pid, inner, queue_len_ctx, sink)?;
+                let triggered = match ev_val {
+                    SimValue::Event(Some(ev_id)) => self
+                        .hvl
+                        .events
+                        .get(ev_id as usize)
+                        .is_some_and(|e| e.last_triggered == Some(self.current_time)),
+                    _ => false,
+                };
+                Ok(SimValue::Logic(Logic4::from_bool(triggered)))
+            }
+            SimExpr::BuiltinCall {
+                receiver,
+                receiver_lhs,
+                op,
+                args,
+            } => self.eval_builtin_call(pid, receiver, receiver_lhs.as_deref(), *op, args, sink),
+            SimExpr::Sformatf(args) => {
+                let s = self.format_hvl_display(pid, args, sink)?;
+                Ok(SimValue::Str(s))
+            }
+            SimExpr::Cast { dest, dest_ty, src } => {
+                let sv = self.eval_hvl_expr(pid, src, queue_len_ctx, sink)?;
+                if let Some(casted) = self.try_cast_value(&sv, dest_ty) {
+                    self.apply_blocking_hvl_lhs(pid, dest, casted, None, sink)?;
+                    Ok(SimValue::Logic(Logic4::from_i64(32, true, 1)))
+                } else {
+                    Ok(SimValue::Logic(Logic4::from_i64(32, true, 0)))
+                }
+            }
+        }
+    }
+
+    fn resolve_class_method(
+        &self,
+        receiver_this: Option<u32>,
+        static_class: ClassId,
+        method: &str,
+        is_super: bool,
+    ) -> SimResult<SubroutineId> {
+        if is_super {
+            // `frontend` sets `static_class` to the immediate base class of the caller.
+            let mut cur = Some(static_class);
+            while let Some(cid) = cur {
+                if let Some(cdecl) = self.design.class(cid) {
+                    if method == "new" {
+                        if let Some(ctor) = cdecl.constructor {
+                            return Ok(ctor);
+                        }
+                    } else if let Some(entry) = cdecl.methods.get(method) {
+                        return Ok(entry.sub);
+                    }
+                    cur = cdecl.base;
+                } else {
+                    break;
+                }
+            }
+            return Err(SimError::Runtime(format!(
+                "super method '{method}' not found in base chain of class {}",
+                static_class.0
+            )));
+        }
+
+        // Determine if static_class (or any ancestor) declares `method` as virtual.
+        let mut is_virtual = false;
+        let mut static_sub: Option<SubroutineId> = None;
+        let mut cur = Some(static_class);
+        while let Some(cid) = cur {
+            if let Some(cdecl) = self.design.class(cid) {
+                if let Some(entry) = cdecl.methods.get(method) {
+                    if static_sub.is_none() {
+                        static_sub = Some(entry.sub);
+                    }
+                    if entry.is_virtual {
+                        is_virtual = true;
+                        break;
+                    }
+                }
+                if cdecl.vtable.contains_key(method) {
+                    is_virtual = true;
+                    break;
+                }
+                cur = cdecl.base;
+            } else {
+                break;
+            }
+        }
+
+        if is_virtual {
+            if let Some(h) = receiver_this {
+                if let Some(HeapObject::Class { class_id, .. }) = self.hvl.get_object(h) {
+                    if let Some(&vsub) = self
+                        .design
+                        .class(*class_id)
+                        .and_then(|c| c.vtable.get(method))
+                    {
+                        return Ok(vsub);
+                    }
+                }
+            }
+        }
+
+        static_sub.ok_or_else(|| {
+            SimError::Runtime(format!(
+                "method '{method}' not found on class {}",
+                static_class.0
+            ))
+        })
+    }
+
+    fn alloc_and_construct_class(
+        &mut self,
+        pid: ProcessId,
+        class_id: ClassId,
+        args: &[CallArg],
+        depth: usize,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<SimValue> {
+        let cls = self
+            .design
+            .class(class_id)
+            .cloned()
+            .ok_or_else(|| SimError::Runtime(format!("invalid class id {}", class_id.0)))?;
+        let mut fields = Vec::with_capacity(cls.fields.len());
+        for f in &cls.fields {
+            let val = if matches!(f.ty, HvlType::Event) {
+                SimValue::Event(Some(self.hvl.alloc_event()))
+            } else {
+                f.ty.default_value()
+            };
+            fields.push(val);
+        }
+        let handle = self
+            .hvl
+            .alloc_object(HeapObject::Class { class_id, fields });
+
+        // Initialize fields with declaration initializers in base-to-derived order.
+        let idx = pid.0 as usize;
+        let saved_this = self.procs[idx].current_this;
+        self.procs[idx].current_this = Some(handle);
+        for (fidx, f) in cls.fields.iter().enumerate() {
+            if let Some(init_expr) = &f.init {
+                let raw = self.eval_hvl_expr(pid, init_expr, None, sink)?;
+                let coerced = Self::coerce_sim_value(raw, &f.ty);
+                if let Some(HeapObject::Class { fields, .. }) = self.hvl.get_object_mut(handle) {
+                    if let Some(slot) = fields.get_mut(fidx) {
+                        *slot = coerced;
+                    }
+                }
+            }
+        }
+        self.procs[idx].current_this = saved_this;
+
+        if let Some(ctor) = cls.constructor {
+            let _ = self.eval_sync_subroutine(pid, ctor, Some(handle), args, depth + 1, sink)?;
+        } else if let Some(base_id) = cls.base {
+            // Walk up to run inherited constructor when derived has no explicit `new`.
+            let mut cur = Some(base_id);
+            while let Some(bid) = cur {
+                if let Some(bcls) = self.design.class(bid).cloned() {
+                    if let Some(bctor) = bcls.constructor {
+                        let _ = self.eval_sync_subroutine(
+                            pid,
+                            bctor,
+                            Some(handle),
+                            args,
+                            depth + 1,
+                            sink,
+                        )?;
+                        break;
+                    }
+                    cur = bcls.base;
+                } else {
+                    break;
+                }
+            }
+        }
+        Ok(SimValue::Handle(Some(handle)))
+    }
+
+    fn try_cast_value(&self, src: &SimValue, dest_ty: &HvlType) -> Option<SimValue> {
+        match dest_ty {
+            HvlType::Class(dest_cls) => match src {
+                SimValue::Handle(None) => Some(SimValue::Handle(None)),
+                SimValue::Handle(Some(h)) => match self.hvl.get_object(*h) {
+                    Some(HeapObject::Class { class_id, .. })
+                        if self.design.is_subclass_of(*class_id, *dest_cls) =>
+                    {
+                        Some(SimValue::Handle(Some(*h)))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+            HvlType::VirtualInterface { .. } => match src {
+                SimValue::Vif(_) => Some(src.clone()),
+                SimValue::Handle(None) => Some(SimValue::Vif(None)),
+                _ => None,
+            },
+            _ => Some(Self::coerce_sim_value(src.clone(), dest_ty)),
+        }
+    }
+
+    fn eval_sync_subroutine(
+        &mut self,
+        pid: ProcessId,
+        sub: SubroutineId,
+        receiver_this: Option<u32>,
+        args: &[CallArg],
+        depth: usize,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<SimValue> {
+        if depth >= MAX_CALL_DEPTH {
+            return Err(SimError::Runtime(format!(
+                "subroutine call depth exceeded {MAX_CALL_DEPTH}"
+            )));
+        }
+        let decl = self
+            .design
+            .subroutine(sub)
+            .cloned()
+            .ok_or_else(|| SimError::Runtime(format!("invalid subroutine id {}", sub.0)))?;
+        let mut in_vals = Vec::with_capacity(decl.params.len());
+        for (p_idx, param) in decl.params.iter().enumerate() {
+            let arg_opt = args.get(p_idx);
+            let val = if matches!(param.dir, ParamDir::Input | ParamDir::Inout | ParamDir::Ref) {
+                let raw = match arg_opt {
+                    Some(arg) if arg.expr.is_some() => {
+                        if let Some(e) = &arg.expr {
+                            self.eval_hvl_expr(pid, e, None, sink)?
+                        } else {
+                            SimValue::Logic(Logic4::zero(1, false))
+                        }
+                    }
+                    Some(arg) if arg.target.is_some() => {
+                        if let Some(t) = &arg.target {
+                            self.read_hvl_lhs(pid, t, sink)?
+                        } else {
+                            SimValue::Logic(Logic4::zero(1, false))
+                        }
+                    }
+                    _ => {
+                        if let Some(ht) = &param.hvl_ty {
+                            ht.default_value()
+                        } else {
+                            SimValue::Logic(default_logic4(
+                                param.width,
+                                param.signed,
+                                param.four_state,
+                            ))
+                        }
+                    }
+                };
+                if let Some(ht) = &param.hvl_ty {
+                    Self::coerce_sim_value(raw, ht)
+                } else {
+                    SimValue::Logic(coerce_logic4(
+                        &raw.to_logic(),
+                        param.width,
+                        param.signed,
+                        param.four_state,
+                    ))
+                }
+            } else if let Some(ht) = &param.hvl_ty {
+                ht.default_value()
+            } else {
+                SimValue::Logic(default_logic4(param.width, param.signed, param.four_state))
+            };
+            in_vals.push(val);
+        }
+
+        let idx = pid.0 as usize;
+        if let Some(prev_sub) = self.procs[idx].current_sub {
+            self.save_proc_static_locals(pid, prev_sub);
+        }
+        let saved_locals = std::mem::take(&mut self.procs[idx].locals);
+        let saved_hvl_locals = std::mem::take(&mut self.procs[idx].hvl_locals);
+        let saved_local_cells = std::mem::take(&mut self.procs[idx].local_cells);
+        let saved_this = self.procs[idx].current_this;
+        let saved_sub = self.procs[idx].current_sub;
+
+        self.procs[idx].current_this = receiver_this;
+        self.procs[idx].current_sub = Some(sub);
+        if decl.is_automatic {
+            for &(slot, _, _, _) in &decl.static_locals {
+                if let Some(v) = self.static_subroutine_locals[sub.0 as usize].get(&slot) {
+                    self.procs[idx].locals.insert(slot, v.clone());
+                }
+            }
+        } else {
+            self.procs[idx].locals = self.static_subroutine_locals[sub.0 as usize].clone();
+        }
+        if let Some(rs) = decl.ret_slot {
+            if let Some(ht) = &decl.ret_hvl_ty {
+                self.procs[idx].hvl_locals.insert(rs, ht.default_value());
+            } else {
+                self.procs[idx].locals.insert(
+                    rs,
+                    default_logic4(decl.ret_width, decl.ret_signed, decl.ret_four_state),
+                );
+            }
+        }
+        for (param, val) in decl.params.iter().zip(in_vals) {
+            if param.hvl_ty.is_some() {
+                self.procs[idx].hvl_locals.insert(param.slot, val);
+            } else {
+                self.procs[idx].locals.insert(param.slot, val.to_logic());
+            }
+        }
+
+        let flow = self.exec_sync_stmt(pid, &decl.body, depth + 1, sink);
+
+        let ret_val = match &flow {
+            Ok(SyncFlow::Return(Some(v))) => {
+                if let Some(ht) = &decl.ret_hvl_ty {
+                    Self::coerce_sim_value(v.clone(), ht)
+                } else {
+                    SimValue::Logic(coerce_logic4(
+                        &v.to_logic(),
+                        decl.ret_width,
+                        decl.ret_signed,
+                        decl.ret_four_state,
+                    ))
+                }
+            }
+            _ => decl.ret_slot.map_or_else(
+                || SimValue::Logic(Logic4::zero(1, false)),
+                |rs| {
+                    self.read_local_sim_value(pid, rs).unwrap_or_else(|| {
+                        decl.ret_hvl_ty.as_ref().map_or_else(
+                            || {
+                                SimValue::Logic(default_logic4(
+                                    decl.ret_width,
+                                    decl.ret_signed,
+                                    decl.ret_four_state,
+                                ))
+                            },
+                            HvlType::default_value,
+                        )
+                    })
+                },
+            ),
+        };
+
+        let mut wb_vals = Vec::new();
+        for (param, arg) in decl.params.iter().zip(args.iter()) {
+            if matches!(
+                param.dir,
+                ParamDir::Output | ParamDir::Inout | ParamDir::Ref
+            ) {
+                if let Some(target) = &arg.target {
+                    let v = self
+                        .read_local_sim_value(pid, param.slot)
+                        .unwrap_or_else(|| SimValue::Logic(Logic4::all_x(1, false)));
+                    wb_vals.push((v, target.clone()));
+                }
+            }
+        }
+
+        self.save_proc_static_locals(pid, sub);
+        self.procs[idx].locals = saved_locals;
+        self.procs[idx].hvl_locals = saved_hvl_locals;
+        self.procs[idx].local_cells = saved_local_cells;
+        self.procs[idx].current_this = saved_this;
+        self.procs[idx].current_sub = saved_sub;
+
+        let _ = flow?;
+        for (v, target) in wb_vals {
+            self.apply_blocking_hvl_lhs(pid, &target, v, None, sink)?;
+        }
+        Ok(ret_val)
+    }
+
+    fn exec_sync_stmt(
+        &mut self,
+        pid: ProcessId,
+        stmt: &Stmt,
+        depth: usize,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<SyncFlow> {
+        let idx = pid.0 as usize;
+        match stmt {
+            Stmt::Noop => Ok(SyncFlow::Continue),
+            Stmt::Meta { inner, .. } => self.exec_sync_stmt(pid, inner, depth, sink),
+            Stmt::Block(stmts) => {
+                for s in stmts {
+                    let f = self.exec_sync_stmt(pid, s, depth, sink)?;
+                    if !matches!(f, SyncFlow::Continue) {
+                        return Ok(f);
+                    }
+                }
+                Ok(SyncFlow::Continue)
+            }
+            Stmt::LocalDecl {
+                slot,
+                width,
+                signed,
+                four_state,
+                init,
+            } => {
+                let val = if let Some(e) = init {
+                    let raw = self.eval_hvl_expr(pid, e, None, sink)?.to_logic();
+                    coerce_logic4(&raw, *width, *signed, *four_state)
+                } else {
+                    default_logic4(*width, *signed, *four_state)
+                };
+                self.procs[idx].locals.insert(*slot, val);
+                Ok(SyncFlow::Continue)
+            }
+            Stmt::HvlLocalDecl {
+                slot,
+                ty,
+                init,
+                shared_cell,
+            } => {
+                let val = if let Some(e) = init {
+                    let raw = self.eval_hvl_expr(pid, e, None, sink)?;
+                    Self::coerce_sim_value(raw, ty)
+                } else if matches!(ty, HvlType::Event) {
+                    SimValue::Event(Some(self.hvl.alloc_event()))
+                } else {
+                    ty.default_value()
+                };
+                self.write_local_sim_value(pid, *slot, val, *shared_cell);
+                Ok(SyncFlow::Continue)
+            }
+            Stmt::Assign {
+                lhs,
+                rhs,
+                nonblocking,
+            } => {
+                let val = self.eval_hvl_expr(pid, rhs, None, sink)?;
+                if *nonblocking {
+                    self.schedule_nba_hvl_lhs(pid, lhs, val, None, sink)?;
+                } else {
+                    self.apply_blocking_hvl_lhs(pid, lhs, val, None, sink)?;
+                }
+                Ok(SyncFlow::Continue)
+            }
+            Stmt::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                let c = self.eval_hvl_expr(pid, cond, None, sink)?;
+                if c.is_truthy() {
+                    self.exec_sync_stmt(pid, then_branch, depth, sink)
+                } else if let Some(eb) = else_branch {
+                    self.exec_sync_stmt(pid, eb, depth, sink)
+                } else {
+                    Ok(SyncFlow::Continue)
+                }
+            }
+            Stmt::Case {
+                kind,
+                expr,
+                arms,
+                default,
+            } => {
+                let disc = self.eval_hvl_expr(pid, expr, None, sink)?.to_logic();
+                for (pats, body) in arms {
+                    for p in pats {
+                        let pv = self.eval_hvl_expr(pid, p, None, sink)?.to_logic();
+                        if case_matches(*kind, &disc, &pv) {
+                            return self.exec_sync_stmt(pid, body, depth, sink);
+                        }
+                    }
+                }
+                if let Some(def) = default {
+                    self.exec_sync_stmt(pid, def, depth, sink)
+                } else {
+                    Ok(SyncFlow::Continue)
+                }
+            }
+            Stmt::Repeat { count, body } => {
+                let n = self
+                    .eval_hvl_expr(pid, count, None, sink)?
+                    .to_logic()
+                    .to_i128()
+                    .unwrap_or(0)
+                    .max(0) as usize;
+                for _ in 0..n {
+                    match self.exec_sync_stmt(pid, body, depth, sink)? {
+                        SyncFlow::Continue | SyncFlow::LoopContinue => {}
+                        SyncFlow::LoopBreak => break,
+                        SyncFlow::Return(v) => return Ok(SyncFlow::Return(v)),
+                    }
+                }
+                Ok(SyncFlow::Continue)
+            }
+            Stmt::While { cond, body } => {
+                let mut iters = 0u32;
+                while self.eval_hvl_expr(pid, cond, None, sink)?.is_truthy() {
+                    iters += 1;
+                    if iters > 1_000_000 {
+                        return Err(SimError::Runtime(
+                            "function while loop exceeded iteration limit".to_string(),
+                        ));
+                    }
+                    match self.exec_sync_stmt(pid, body, depth, sink)? {
+                        SyncFlow::Continue | SyncFlow::LoopContinue => {}
+                        SyncFlow::LoopBreak => break,
+                        SyncFlow::Return(v) => return Ok(SyncFlow::Return(v)),
+                    }
+                }
+                Ok(SyncFlow::Continue)
+            }
+            Stmt::DoWhile { body, cond } => {
+                let mut iters = 0u32;
+                loop {
+                    iters += 1;
+                    if iters > 1_000_000 {
+                        return Err(SimError::Runtime(
+                            "function do-while loop exceeded iteration limit".to_string(),
+                        ));
+                    }
+                    match self.exec_sync_stmt(pid, body, depth, sink)? {
+                        SyncFlow::Continue | SyncFlow::LoopContinue => {}
+                        SyncFlow::LoopBreak => break,
+                        SyncFlow::Return(v) => return Ok(SyncFlow::Return(v)),
+                    }
+                    if !self.eval_hvl_expr(pid, cond, None, sink)?.is_truthy() {
+                        break;
+                    }
+                }
+                Ok(SyncFlow::Continue)
+            }
+            Stmt::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                if let Some(i) = init {
+                    let f = self.exec_sync_stmt(pid, i, depth, sink)?;
+                    if !matches!(f, SyncFlow::Continue) {
+                        return Ok(f);
+                    }
+                }
+                let mut iters = 0u32;
+                loop {
+                    if let Some(c) = cond {
+                        if !self.eval_hvl_expr(pid, c, None, sink)?.is_truthy() {
+                            break;
+                        }
+                    }
+                    iters += 1;
+                    if iters > 1_000_000 {
+                        return Err(SimError::Runtime(
+                            "function for loop exceeded iteration limit".to_string(),
+                        ));
+                    }
+                    match self.exec_sync_stmt(pid, body, depth, sink)? {
+                        SyncFlow::Continue | SyncFlow::LoopContinue => {}
+                        SyncFlow::LoopBreak => break,
+                        SyncFlow::Return(v) => return Ok(SyncFlow::Return(v)),
+                    }
+                    if let Some(st) = step {
+                        let f = self.exec_sync_stmt(pid, st, depth, sink)?;
+                        if !matches!(f, SyncFlow::Continue) {
+                            return Ok(f);
+                        }
+                    }
+                }
+                Ok(SyncFlow::Continue)
+            }
+            Stmt::Foreach {
+                container,
+                is_assoc,
+                key_width,
+                key_signed,
+                iter_slot,
+                shared_cell,
+                body,
+            } => {
+                let cv = self.eval_hvl_expr(pid, container, None, sink)?;
+                let items: Vec<SimValue> = if *is_assoc {
+                    match cv {
+                        SimValue::Assoc(map) => map
+                            .keys()
+                            .map(|k| k.to_sim_value(*key_width, *key_signed))
+                            .collect(),
+                        _ => Vec::new(),
+                    }
+                } else {
+                    match cv {
+                        SimValue::Seq(vec) => (0..vec.len())
+                            .map(|i| SimValue::Logic(Logic4::from_i64(32, true, i as i64)))
+                            .collect(),
+                        _ => Vec::new(),
+                    }
+                };
+                for item in items {
+                    self.write_local_sim_value(pid, *iter_slot, item, *shared_cell);
+                    match self.exec_sync_stmt(pid, body, depth, sink)? {
+                        SyncFlow::Continue | SyncFlow::LoopContinue => {}
+                        SyncFlow::LoopBreak => break,
+                        SyncFlow::Return(v) => return Ok(SyncFlow::Return(v)),
+                    }
+                }
+                Ok(SyncFlow::Continue)
+            }
+            Stmt::Break => Ok(SyncFlow::LoopBreak),
+            Stmt::Continue => Ok(SyncFlow::LoopContinue),
+            Stmt::Return(opt_e) => {
+                let val = match opt_e {
+                    Some(e) => Some(self.eval_hvl_expr(pid, e, None, sink)?),
+                    None => None,
+                };
+                Ok(SyncFlow::Return(val))
+            }
+            Stmt::Call { sub, args } => {
+                let _ = self.eval_sync_subroutine(pid, *sub, None, args, depth + 1, sink)?;
+                Ok(SyncFlow::Continue)
+            }
+            Stmt::MethodCall {
+                obj,
+                static_class,
+                method,
+                is_super,
+                args,
+            } => {
+                let receiver_this = if let Some(obj_expr) = obj {
+                    let ov = self.eval_hvl_expr(pid, obj_expr, None, sink)?;
+                    let SimValue::Handle(Some(h)) = ov else {
+                        return Err(SimError::Runtime(format!(
+                            "null object handle dereference calling method '{method}'"
+                        )));
+                    };
+                    Some(h)
+                } else {
+                    None
+                };
+                let sub =
+                    self.resolve_class_method(receiver_this, *static_class, method, *is_super)?;
+                let _ =
+                    self.eval_sync_subroutine(pid, sub, receiver_this, args, depth + 1, sink)?;
+                Ok(SyncFlow::Continue)
+            }
+            Stmt::VifMethodCall { vif, method, args } => {
+                let vv = self.eval_hvl_expr(pid, vif, None, sink)?;
+                let SimValue::Vif(Some(scope_raw)) = vv else {
+                    return Err(SimError::Runtime(format!(
+                        "null virtual interface dereference calling '{method}'"
+                    )));
+                };
+                let sub = self
+                    .design
+                    .interface_info(crate::ir::ScopeId(scope_raw))
+                    .and_then(|info| info.subroutines.get(method).copied())
+                    .ok_or_else(|| {
+                        SimError::Runtime(format!(
+                            "interface method '{method}' not found on virtual interface"
+                        ))
+                    })?;
+                let _ = self.eval_sync_subroutine(pid, sub, None, args, depth + 1, sink)?;
+                Ok(SyncFlow::Continue)
+            }
+            Stmt::BuiltinStmt {
+                receiver,
+                receiver_lhs,
+                op,
+                args,
+            } => {
+                let _ =
+                    self.eval_builtin_call(pid, receiver, receiver_lhs.as_ref(), *op, args, sink)?;
+                Ok(SyncFlow::Continue)
+            }
+            Stmt::CastStmt { dest, dest_ty, src } => {
+                let sv = self.eval_hvl_expr(pid, src, None, sink)?;
+                if let Some(casted) = self.try_cast_value(&sv, dest_ty) {
+                    self.apply_blocking_hvl_lhs(pid, dest, casted, None, sink)?;
+                    Ok(SyncFlow::Continue)
+                } else {
+                    Err(SimError::Runtime(format!(
+                        "$cast failed: incompatible runtime type for target {dest_ty:?}"
+                    )))
+                }
+            }
+            Stmt::Sformat { dest, args } => {
+                let formatted = self.format_hvl_display(pid, args, sink)?;
+                self.apply_blocking_hvl_lhs(pid, dest, SimValue::Str(formatted), None, sink)?;
+                Ok(SyncFlow::Continue)
+            }
+            Stmt::Display { kind, args } => {
+                match kind {
+                    DisplayKind::Display | DisplayKind::Write => {
+                        let line = self.format_hvl_display(pid, args, sink)?;
+                        self.stdout.push_str(&line);
+                        if matches!(kind, DisplayKind::Display) {
+                            self.stdout.push('\n');
+                        }
+                    }
+                    DisplayKind::Strobe => {
+                        let locals = self.procs[idx].locals.clone();
+                        let hvl_locals = self.procs[idx].hvl_locals.clone();
+                        let local_cells = self.procs[idx].local_cells.clone();
+                        let current_this = self.procs[idx].current_this;
+                        let caller_sub = self.procs[idx].current_sub;
+                        self.wheel
+                            .entry(self.current_time)
+                            .or_default()
+                            .strobes
+                            .push(StrobeItem {
+                                args: args.clone(),
+                                locals,
+                                hvl_locals,
+                                local_cells,
+                                current_this,
+                                caller_sub,
+                            });
+                    }
+                }
+                Ok(SyncFlow::Continue)
+            }
+            Stmt::EventTrigger {
+                target,
+                nonblocking,
+                delay,
+            } => {
+                let tv = self.eval_hvl_expr(pid, target, None, sink)?;
+                if let SimValue::Event(Some(ev_id)) = tv {
+                    if *nonblocking {
+                        let d = match delay {
+                            Some(de) => self
+                                .eval_hvl_expr(pid, de, None, sink)?
+                                .to_logic()
+                                .to_u64()
+                                .unwrap_or(0),
+                            None => 0,
+                        };
+                        self.wheel
+                            .entry(self.current_time.saturating_add(d))
+                            .or_default()
+                            .nba_events
+                            .push(ev_id);
+                    } else {
+                        self.trigger_event_id(ev_id);
+                    }
+                }
+                Ok(SyncFlow::Continue)
+            }
+            Stmt::Finish => {
+                self.finished = true;
+                Ok(SyncFlow::Return(None))
+            }
+            Stmt::Stop => {
+                self.stopped = true;
+                Ok(SyncFlow::Return(None))
+            }
+            Stmt::DumpFile(p) => {
+                self.dumpfile_override = Some(p.clone());
+                Ok(SyncFlow::Continue)
+            }
+            Stmt::DumpVars => {
+                self.trace_enabled = true;
+                Ok(SyncFlow::Continue)
+            }
+            _ => Err(SimError::Runtime(
+                "blocking timing or concurrency statement is not allowed inside a function"
+                    .to_string(),
+            )),
+        }
+    }
+
+    fn eval_builtin_call(
+        &mut self,
+        pid: ProcessId,
+        receiver: &SimExpr,
+        receiver_lhs: Option<&LhsTarget>,
+        op: BuiltinMethodOp,
+        args: &[CallArg],
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<SimValue> {
+        let mut recv = self.eval_hvl_expr(pid, receiver, None, sink)?;
+        match op {
+            BuiltinMethodOp::StrLen => {
+                let len = recv.to_sv_string().len() as i64;
+                Ok(SimValue::Logic(Logic4::from_i64(32, true, len)))
+            }
+            BuiltinMethodOp::StrToUpper => {
+                Ok(SimValue::Str(recv.to_sv_string().to_ascii_uppercase()))
+            }
+            BuiltinMethodOp::StrToLower => {
+                Ok(SimValue::Str(recv.to_sv_string().to_ascii_lowercase()))
+            }
+            BuiltinMethodOp::StrSubstr => {
+                let s = recv.to_sv_string();
+                let i = args
+                    .first()
+                    .and_then(|a| a.expr.as_ref())
+                    .map(|e| self.eval_hvl_expr(pid, e, None, sink))
+                    .transpose()?
+                    .and_then(|v| v.to_logic().to_i128())
+                    .unwrap_or(0);
+                let j = args
+                    .get(1)
+                    .and_then(|a| a.expr.as_ref())
+                    .map(|e| self.eval_hvl_expr(pid, e, None, sink))
+                    .transpose()?
+                    .and_then(|v| v.to_logic().to_i128())
+                    .unwrap_or(-1);
+                let bytes = s.as_bytes();
+                if i < 0 || j < i || j >= bytes.len() as i128 {
+                    Ok(SimValue::Str(String::new()))
+                } else {
+                    let sub = String::from_utf8_lossy(&bytes[i as usize..=j as usize]).into_owned();
+                    Ok(SimValue::Str(sub))
+                }
+            }
+            BuiltinMethodOp::StrCompare | BuiltinMethodOp::StrICompare => {
+                let a = recv.to_sv_string();
+                let b = args
+                    .first()
+                    .and_then(|a| a.expr.as_ref())
+                    .map(|e| self.eval_hvl_expr(pid, e, None, sink))
+                    .transpose()?
+                    .map(|v| v.to_sv_string())
+                    .unwrap_or_default();
+                let ord = if op == BuiltinMethodOp::StrICompare {
+                    a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())
+                } else {
+                    a.cmp(&b)
+                };
+                let res = match ord {
+                    std::cmp::Ordering::Less => -1i64,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                };
+                Ok(SimValue::Logic(Logic4::from_i64(32, true, res)))
+            }
+            BuiltinMethodOp::StrItoa
+            | BuiltinMethodOp::StrHextoa
+            | BuiltinMethodOp::StrBintoa
+            | BuiltinMethodOp::StrOcttoa => {
+                let val = args
+                    .first()
+                    .and_then(|a| a.expr.as_ref())
+                    .map(|e| self.eval_hvl_expr(pid, e, None, sink))
+                    .transpose()?
+                    .map_or_else(|| Logic4::zero(32, true), |v| v.to_logic());
+                let formatted = match op {
+                    BuiltinMethodOp::StrItoa => val
+                        .to_i128()
+                        .map_or_else(|| "0".to_string(), |n| n.to_string()),
+                    BuiltinMethodOp::StrHextoa => trim_leading_zero_digits(&val.format_hex()),
+                    BuiltinMethodOp::StrBintoa => trim_leading_zero_digits(&val.format_bin()),
+                    BuiltinMethodOp::StrOcttoa => {
+                        format!("{:o}", val.to_u64().unwrap_or(0))
+                    }
+                    _ => String::new(),
+                };
+                if let Some(lhs) = receiver_lhs {
+                    self.apply_blocking_hvl_lhs(pid, lhs, SimValue::Str(formatted), None, sink)?;
+                }
+                Ok(SimValue::Logic(Logic4::zero(1, false)))
+            }
+            BuiltinMethodOp::StrAtoi
+            | BuiltinMethodOp::StrAtohex
+            | BuiltinMethodOp::StrAtobin
+            | BuiltinMethodOp::StrAtooct => {
+                let s = recv.to_sv_string();
+                let radix = match op {
+                    BuiltinMethodOp::StrAtohex => 16,
+                    BuiltinMethodOp::StrAtobin => 2,
+                    BuiltinMethodOp::StrAtooct => 8,
+                    _ => 10,
+                };
+                let n = parse_sv_atoi(&s, radix);
+                Ok(SimValue::Logic(Logic4::from_i64(32, true, n)))
+            }
+            BuiltinMethodOp::StrGetc => {
+                let s = recv.to_sv_string();
+                let idx_i = args
+                    .first()
+                    .and_then(|a| a.expr.as_ref())
+                    .map(|e| self.eval_hvl_expr(pid, e, None, sink))
+                    .transpose()?
+                    .and_then(|v| v.to_logic().to_i128())
+                    .unwrap_or(-1);
+                let byte = usize::try_from(idx_i)
+                    .ok()
+                    .and_then(|u| s.as_bytes().get(u).copied())
+                    .unwrap_or(0);
+                Ok(SimValue::Logic(Logic4::from_u64(8, false, u64::from(byte))))
+            }
+            BuiltinMethodOp::StrPutc => {
+                let mut s = recv.to_sv_string();
+                let idx_i = args
+                    .first()
+                    .and_then(|a| a.expr.as_ref())
+                    .map(|e| self.eval_hvl_expr(pid, e, None, sink))
+                    .transpose()?
+                    .and_then(|v| v.to_logic().to_i128())
+                    .unwrap_or(-1);
+                let ch = args
+                    .get(1)
+                    .and_then(|a| a.expr.as_ref())
+                    .map(|e| self.eval_hvl_expr(pid, e, None, sink))
+                    .transpose()?
+                    .and_then(|v| v.to_logic().to_u64())
+                    .unwrap_or(0) as u8;
+                if let Ok(u) = usize::try_from(idx_i) {
+                    let mut bytes = s.as_bytes().to_vec();
+                    if u < bytes.len() && ch != 0 {
+                        bytes[u] = ch;
+                        s = String::from_utf8_lossy(&bytes).into_owned();
+                    }
+                }
+                if let Some(lhs) = receiver_lhs {
+                    self.apply_blocking_hvl_lhs(pid, lhs, SimValue::Str(s), None, sink)?;
+                }
+                Ok(SimValue::Logic(Logic4::zero(1, false)))
+            }
+            BuiltinMethodOp::Size => {
+                let n = match &recv {
+                    SimValue::Seq(v) => v.len() as i64,
+                    SimValue::Assoc(m) => m.len() as i64,
+                    SimValue::Str(s) => s.len() as i64,
+                    SimValue::Handle(Some(h)) => match self.hvl.get_object(*h) {
+                        Some(HeapObject::Mailbox { items, .. }) => items.len() as i64,
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+                Ok(SimValue::Logic(Logic4::from_i64(32, true, n)))
+            }
+            BuiltinMethodOp::PushBack => {
+                let item = args
+                    .first()
+                    .and_then(|a| a.expr.as_ref())
+                    .map(|e| self.eval_hvl_expr(pid, e, None, sink))
+                    .transpose()?
+                    .unwrap_or_else(|| SimValue::Logic(Logic4::zero(32, true)));
+                if let SimValue::Seq(vec) = &mut recv {
+                    vec.push(item);
+                }
+                if let Some(lhs) = receiver_lhs {
+                    self.apply_blocking_hvl_lhs(pid, lhs, recv, None, sink)?;
+                }
+                Ok(SimValue::Logic(Logic4::zero(1, false)))
+            }
+            BuiltinMethodOp::PushFront => {
+                let item = args
+                    .first()
+                    .and_then(|a| a.expr.as_ref())
+                    .map(|e| self.eval_hvl_expr(pid, e, None, sink))
+                    .transpose()?
+                    .unwrap_or_else(|| SimValue::Logic(Logic4::zero(32, true)));
+                if let SimValue::Seq(vec) = &mut recv {
+                    vec.insert(0, item);
+                }
+                if let Some(lhs) = receiver_lhs {
+                    self.apply_blocking_hvl_lhs(pid, lhs, recv, None, sink)?;
+                }
+                Ok(SimValue::Logic(Logic4::zero(1, false)))
+            }
+            BuiltinMethodOp::PopBack => {
+                let popped = match &mut recv {
+                    SimValue::Seq(vec) => vec
+                        .pop()
+                        .unwrap_or_else(|| SimValue::Logic(Logic4::zero(32, true))),
+                    _ => SimValue::Logic(Logic4::zero(32, true)),
+                };
+                if let Some(lhs) = receiver_lhs {
+                    self.apply_blocking_hvl_lhs(pid, lhs, recv, None, sink)?;
+                }
+                Ok(popped)
+            }
+            BuiltinMethodOp::PopFront => {
+                let popped = match &mut recv {
+                    SimValue::Seq(vec) if !vec.is_empty() => vec.remove(0),
+                    _ => SimValue::Logic(Logic4::zero(32, true)),
+                };
+                if let Some(lhs) = receiver_lhs {
+                    self.apply_blocking_hvl_lhs(pid, lhs, recv, None, sink)?;
+                }
+                Ok(popped)
+            }
+            BuiltinMethodOp::Insert => {
+                let q_len = match &recv {
+                    SimValue::Seq(v) => Some(v.len()),
+                    _ => None,
+                };
+                let idx_i = args
+                    .first()
+                    .and_then(|a| a.expr.as_ref())
+                    .map(|e| self.eval_hvl_expr(pid, e, q_len, sink))
+                    .transpose()?
+                    .and_then(|v| v.to_logic().to_i128())
+                    .unwrap_or(-1);
+                let item = args
+                    .get(1)
+                    .and_then(|a| a.expr.as_ref())
+                    .map(|e| self.eval_hvl_expr(pid, e, q_len, sink))
+                    .transpose()?
+                    .unwrap_or_else(|| SimValue::Logic(Logic4::zero(32, true)));
+                if let SimValue::Seq(vec) = &mut recv {
+                    if let Ok(u) = usize::try_from(idx_i) {
+                        if u <= vec.len() {
+                            vec.insert(u, item);
+                        }
+                    }
+                }
+                if let Some(lhs) = receiver_lhs {
+                    self.apply_blocking_hvl_lhs(pid, lhs, recv, None, sink)?;
+                }
+                Ok(SimValue::Logic(Logic4::zero(1, false)))
+            }
+            BuiltinMethodOp::Delete => {
+                let arg_val = args
+                    .first()
+                    .and_then(|a| a.expr.as_ref())
+                    .map(|e| {
+                        let q_len = match &recv {
+                            SimValue::Seq(v) => Some(v.len()),
+                            _ => None,
+                        };
+                        self.eval_hvl_expr(pid, e, q_len, sink)
+                    })
+                    .transpose()?;
+                match (&mut recv, arg_val) {
+                    (SimValue::Seq(vec), None) => vec.clear(),
+                    (SimValue::Seq(vec), Some(iv)) => {
+                        if let Some(i) = iv.to_logic().to_i128() {
+                            if let Ok(u) = usize::try_from(i) {
+                                if u < vec.len() {
+                                    vec.remove(u);
+                                }
+                            }
+                        }
+                    }
+                    (SimValue::Assoc(map), None) => map.clear(),
+                    (SimValue::Assoc(map), Some(kv)) => {
+                        let is_str = matches!(kv, SimValue::Str(_))
+                            || map
+                                .keys()
+                                .next()
+                                .is_some_and(|k| matches!(k, AssocKey::Str(_)));
+                        if let Some(k) = AssocKey::from_sim_value(&kv, is_str) {
+                            map.remove(&k);
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(lhs) = receiver_lhs {
+                    self.apply_blocking_hvl_lhs(pid, lhs, recv, None, sink)?;
+                }
+                Ok(SimValue::Logic(Logic4::zero(1, false)))
+            }
+            BuiltinMethodOp::Exists => {
+                let kv = args
+                    .first()
+                    .and_then(|a| a.expr.as_ref())
+                    .map(|e| self.eval_hvl_expr(pid, e, None, sink))
+                    .transpose()?
+                    .unwrap_or_else(|| SimValue::Logic(Logic4::zero(32, true)));
+                let found = if let SimValue::Assoc(map) = &recv {
+                    let is_str = matches!(kv, SimValue::Str(_))
+                        || map
+                            .keys()
+                            .next()
+                            .is_some_and(|k| matches!(k, AssocKey::Str(_)));
+                    AssocKey::from_sim_value(&kv, is_str).is_some_and(|k| map.contains_key(&k))
+                } else {
+                    false
+                };
+                Ok(SimValue::Logic(Logic4::from_i64(
+                    32,
+                    true,
+                    i64::from(found),
+                )))
+            }
+            BuiltinMethodOp::First
+            | BuiltinMethodOp::Last
+            | BuiltinMethodOp::Next
+            | BuiltinMethodOp::Prev => {
+                let target_lhs = args.first().and_then(|a| a.target.as_ref());
+                let SimValue::Assoc(map) = &recv else {
+                    return Ok(SimValue::Logic(Logic4::from_i64(32, true, 0)));
+                };
+                let found_key = match op {
+                    BuiltinMethodOp::First => map.keys().next().cloned(),
+                    BuiltinMethodOp::Last => map.keys().next_back().cloned(),
+                    BuiltinMethodOp::Next => {
+                        let cur_val = if let Some(t) = target_lhs {
+                            self.read_hvl_lhs(pid, t, sink)?
+                        } else {
+                            SimValue::Logic(Logic4::zero(32, true))
+                        };
+                        let is_str = matches!(cur_val, SimValue::Str(_))
+                            || map
+                                .keys()
+                                .next()
+                                .is_some_and(|k| matches!(k, AssocKey::Str(_)));
+                        AssocKey::from_sim_value(&cur_val, is_str).and_then(|ck| {
+                            map.range((std::ops::Bound::Excluded(ck), std::ops::Bound::Unbounded))
+                                .next()
+                                .map(|(k, _)| k.clone())
+                        })
+                    }
+                    BuiltinMethodOp::Prev => {
+                        let cur_val = if let Some(t) = target_lhs {
+                            self.read_hvl_lhs(pid, t, sink)?
+                        } else {
+                            SimValue::Logic(Logic4::zero(32, true))
+                        };
+                        let is_str = matches!(cur_val, SimValue::Str(_))
+                            || map
+                                .keys()
+                                .next()
+                                .is_some_and(|k| matches!(k, AssocKey::Str(_)));
+                        AssocKey::from_sim_value(&cur_val, is_str).and_then(|ck| {
+                            map.range((std::ops::Bound::Unbounded, std::ops::Bound::Excluded(ck)))
+                                .next_back()
+                                .map(|(k, _)| k.clone())
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(k) = found_key {
+                    if let Some(t) = target_lhs {
+                        let key_sv = k.to_sim_value(32, true);
+                        self.apply_blocking_hvl_lhs(pid, t, key_sv, None, sink)?;
+                    }
+                    Ok(SimValue::Logic(Logic4::from_i64(32, true, 1)))
+                } else {
+                    Ok(SimValue::Logic(Logic4::from_i64(32, true, 0)))
+                }
+            }
+            BuiltinMethodOp::SemPut => {
+                let SimValue::Handle(Some(h)) = recv else {
+                    return Err(SimError::Runtime(
+                        "null semaphore handle on put()".to_string(),
+                    ));
+                };
+                let n = args
+                    .first()
+                    .and_then(|a| a.expr.as_ref())
+                    .map(|e| self.eval_hvl_expr(pid, e, None, sink))
+                    .transpose()?
+                    .and_then(|v| v.to_logic().to_i128())
+                    .unwrap_or(1)
+                    .max(0) as i64;
+                if let Some(HeapObject::Semaphore { keys, .. }) = self.hvl.get_object_mut(h) {
+                    *keys = keys.saturating_add(n);
+                } else {
+                    return Err(SimError::Runtime(format!("handle {h} is not a semaphore")));
+                }
+                self.wake_semaphore_waiters(h);
+                Ok(SimValue::Logic(Logic4::zero(1, false)))
+            }
+            BuiltinMethodOp::SemTryGet => {
+                let SimValue::Handle(Some(h)) = recv else {
+                    return Err(SimError::Runtime(
+                        "null semaphore handle on try_get()".to_string(),
+                    ));
+                };
+                let n = args
+                    .first()
+                    .and_then(|a| a.expr.as_ref())
+                    .map(|e| self.eval_hvl_expr(pid, e, None, sink))
+                    .transpose()?
+                    .and_then(|v| v.to_logic().to_i128())
+                    .unwrap_or(1)
+                    .max(0) as i64;
+                let ok = match self.hvl.get_object_mut(h) {
+                    Some(HeapObject::Semaphore { keys, waiters }) => {
+                        if waiters.is_empty() && *keys >= n {
+                            *keys -= n;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => {
+                        return Err(SimError::Runtime(format!("handle {h} is not a semaphore")));
+                    }
+                };
+                Ok(SimValue::Logic(Logic4::from_i64(32, true, i64::from(ok))))
+            }
+            BuiltinMethodOp::MbxNum => {
+                let SimValue::Handle(Some(h)) = recv else {
+                    return Err(SimError::Runtime(
+                        "null mailbox handle on num()".to_string(),
+                    ));
+                };
+                let n = match self.hvl.get_object(h) {
+                    Some(HeapObject::Mailbox { items, .. }) => items.len() as i64,
+                    _ => return Err(SimError::Runtime(format!("handle {h} is not a mailbox"))),
+                };
+                Ok(SimValue::Logic(Logic4::from_i64(32, true, n)))
+            }
+            BuiltinMethodOp::MbxTryPut => {
+                let SimValue::Handle(Some(h)) = recv else {
+                    return Err(SimError::Runtime(
+                        "null mailbox handle on try_put()".to_string(),
+                    ));
+                };
+                let msg = args
+                    .first()
+                    .and_then(|a| a.expr.as_ref())
+                    .map(|e| self.eval_hvl_expr(pid, e, None, sink))
+                    .transpose()?
+                    .unwrap_or_else(|| SimValue::Logic(Logic4::zero(32, true)));
+                let ok = match self.hvl.get_object_mut(h) {
+                    Some(HeapObject::Mailbox { bound, items, .. }) => {
+                        if *bound == 0 || items.len() < *bound {
+                            items.push_back(msg);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => return Err(SimError::Runtime(format!("handle {h} is not a mailbox"))),
+                };
+                if ok {
+                    self.drain_mailbox_waiters(h);
+                }
+                Ok(SimValue::Logic(Logic4::from_i64(32, true, i64::from(ok))))
+            }
+            BuiltinMethodOp::MbxTryGet | BuiltinMethodOp::MbxTryPeek => {
+                let SimValue::Handle(Some(h)) = recv else {
+                    return Err(SimError::Runtime(
+                        "null mailbox handle on try_get/try_peek()".to_string(),
+                    ));
+                };
+                let is_peek = op == BuiltinMethodOp::MbxTryPeek;
+                let item_opt = match self.hvl.get_object_mut(h) {
+                    Some(HeapObject::Mailbox { items, .. }) => {
+                        if is_peek {
+                            items.front().cloned()
+                        } else {
+                            items.pop_front()
+                        }
+                    }
+                    _ => return Err(SimError::Runtime(format!("handle {h} is not a mailbox"))),
+                };
+                if let Some(item) = item_opt {
+                    if let Some(target) = args.first().and_then(|a| a.target.as_ref()) {
+                        self.apply_blocking_hvl_lhs(pid, target, item, None, sink)?;
+                    }
+                    if !is_peek {
+                        self.drain_mailbox_waiters(h);
+                    }
+                    Ok(SimValue::Logic(Logic4::from_i64(32, true, 1)))
+                } else {
+                    Ok(SimValue::Logic(Logic4::from_i64(32, true, 0)))
+                }
+            }
+            BuiltinMethodOp::SemGet
+            | BuiltinMethodOp::MbxPut
+            | BuiltinMethodOp::MbxGet
+            | BuiltinMethodOp::MbxPeek => Err(SimError::Runtime(format!(
+                "blocking task method {op:?} cannot be called inside an expression"
+            ))),
+        }
+    }
+
+    fn exec_builtin_stmt(
+        &mut self,
+        pid: ProcessId,
+        receiver: &SimExpr,
+        receiver_lhs: Option<&LhsTarget>,
+        op: BuiltinMethodOp,
+        args: &[CallArg],
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<bool> {
+        match op {
+            BuiltinMethodOp::SemGet => {
+                let recv = self.eval_hvl_expr(pid, receiver, None, sink)?;
+                let SimValue::Handle(Some(h)) = recv else {
+                    return Err(SimError::Runtime(
+                        "null semaphore handle on get()".to_string(),
+                    ));
+                };
+                let n = args
+                    .first()
+                    .and_then(|a| a.expr.as_ref())
+                    .map(|e| self.eval_hvl_expr(pid, e, None, sink))
+                    .transpose()?
+                    .and_then(|v| v.to_logic().to_i128())
+                    .unwrap_or(1)
+                    .max(0) as i64;
+                let acquired = match self.hvl.get_object_mut(h) {
+                    Some(HeapObject::Semaphore { keys, waiters }) => {
+                        if waiters.is_empty() && *keys >= n {
+                            *keys -= n;
+                            true
+                        } else {
+                            waiters.push_back((pid, n));
+                            false
+                        }
+                    }
+                    _ => return Err(SimError::Runtime(format!("handle {h} is not a semaphore"))),
+                };
+                if acquired {
+                    Ok(false)
+                } else {
+                    self.procs[pid.0 as usize].waiting_sem = Some(h);
+                    Ok(true)
+                }
+            }
+            BuiltinMethodOp::MbxPut => {
+                let recv = self.eval_hvl_expr(pid, receiver, None, sink)?;
+                let SimValue::Handle(Some(h)) = recv else {
+                    return Err(SimError::Runtime(
+                        "null mailbox handle on put()".to_string(),
+                    ));
+                };
+                let msg = args
+                    .first()
+                    .and_then(|a| a.expr.as_ref())
+                    .map(|e| self.eval_hvl_expr(pid, e, None, sink))
+                    .transpose()?
+                    .unwrap_or_else(|| SimValue::Logic(Logic4::zero(32, true)));
+                let pushed = match self.hvl.get_object_mut(h) {
+                    Some(HeapObject::Mailbox {
+                        bound,
+                        items,
+                        put_waiters,
+                        ..
+                    }) => {
+                        if *bound == 0 || items.len() < *bound {
+                            items.push_back(msg);
+                            true
+                        } else {
+                            put_waiters.push_back((pid, msg));
+                            false
+                        }
+                    }
+                    _ => return Err(SimError::Runtime(format!("handle {h} is not a mailbox"))),
+                };
+                if pushed {
+                    self.drain_mailbox_waiters(h);
+                    Ok(false)
+                } else {
+                    self.procs[pid.0 as usize].waiting_mbx = Some(h);
+                    Ok(true)
+                }
+            }
+            BuiltinMethodOp::MbxGet | BuiltinMethodOp::MbxPeek => {
+                let recv = self.eval_hvl_expr(pid, receiver, None, sink)?;
+                let SimValue::Handle(Some(h)) = recv else {
+                    return Err(SimError::Runtime(
+                        "null mailbox handle on get()/peek()".to_string(),
+                    ));
+                };
+                let is_peek = op == BuiltinMethodOp::MbxPeek;
+                let item_opt = match self.hvl.get_object_mut(h) {
+                    Some(HeapObject::Mailbox {
+                        items, get_waiters, ..
+                    }) => {
+                        if let Some(v) = if is_peek {
+                            items.front().cloned()
+                        } else {
+                            items.pop_front()
+                        } {
+                            Some(v)
+                        } else {
+                            get_waiters.push_back((pid, is_peek));
+                            None
+                        }
+                    }
+                    _ => return Err(SimError::Runtime(format!("handle {h} is not a mailbox"))),
+                };
+                if let Some(item) = item_opt {
+                    if let Some(target) = args.first().and_then(|a| a.target.as_ref()) {
+                        self.apply_blocking_hvl_lhs(pid, target, item, None, sink)?;
+                    }
+                    if !is_peek {
+                        self.drain_mailbox_waiters(h);
+                    }
+                    Ok(false)
+                } else {
+                    if let Some(target) = args.first().and_then(|a| a.target.clone()) {
+                        self.procs[pid.0 as usize]
+                            .stack
+                            .push(Frame::MailboxRecv { target });
+                    }
+                    self.procs[pid.0 as usize].waiting_mbx = Some(h);
+                    Ok(true)
+                }
+            }
+            _ => {
+                let _ = self.eval_builtin_call(pid, receiver, receiver_lhs, op, args, sink)?;
+                Ok(false)
+            }
+        }
+    }
+
+    fn wake_semaphore_waiters(&mut self, handle: u32) {
+        let mut to_wake = Vec::new();
+        if let Some(HeapObject::Semaphore { keys, waiters }) = self.hvl.get_object_mut(handle) {
+            while let Some(&(wpid, req)) = waiters.front() {
+                if *keys >= req {
+                    *keys -= req;
+                    let _ = waiters.pop_front();
+                    to_wake.push(wpid);
+                } else {
+                    break;
+                }
+            }
+        }
+        for wpid in to_wake {
+            self.procs[wpid.0 as usize].waiting_sem = None;
+            self.wake_process_now(wpid);
+        }
+    }
+
+    fn drain_mailbox_waiters(&mut self, handle: u32) {
+        let mut wake_getters: Vec<(ProcessId, SimValue)> = Vec::new();
+        let mut wake_putters: Vec<ProcessId> = Vec::new();
+        if let Some(HeapObject::Mailbox {
+            bound,
+            items,
+            put_waiters,
+            get_waiters,
+        }) = self.hvl.get_object_mut(handle)
+        {
+            loop {
+                let mut progressed = false;
+                while let Some(&(wpid, is_peek)) = get_waiters.front() {
+                    if let Some(val) = if is_peek {
+                        items.front().cloned()
+                    } else {
+                        items.pop_front()
+                    } {
+                        let _ = get_waiters.pop_front();
+                        wake_getters.push((wpid, val));
+                        progressed = true;
+                    } else {
+                        break;
+                    }
+                }
+                while (*bound == 0 || items.len() < *bound) && !put_waiters.is_empty() {
+                    if let Some((ppid, pmsg)) = put_waiters.pop_front() {
+                        items.push_back(pmsg);
+                        wake_putters.push(ppid);
+                        progressed = true;
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+            }
+        }
+        for (wpid, val) in wake_getters {
+            let p = &mut self.procs[wpid.0 as usize];
+            p.waiting_mbx = None;
+            p.mailbox_delivered = Some(val);
+            self.wake_process_now(wpid);
+        }
+        for ppid in wake_putters {
+            self.procs[ppid.0 as usize].waiting_mbx = None;
+            self.wake_process_now(ppid);
+        }
+    }
+
+    fn format_args_need_hvl(&self, args: &[FormatArg]) -> bool {
+        let _ = self;
+        for a in args {
+            match a {
+                FormatArg::Literal(s) => {
+                    if s.contains("%s")
+                        || s.contains("%S")
+                        || s.contains("%p")
+                        || s.contains("%P")
+                        || s.contains("%c")
+                        || s.contains("%C")
+                        || s.contains("%x")
+                        || s.contains("%X")
+                        || s.contains("%o")
+                        || s.contains("%O")
+                    {
+                        return true;
+                    }
+                }
+                FormatArg::Expr(e) => {
+                    if e.has_hvl() {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn format_hvl_display(
+        &mut self,
+        pid: ProcessId,
+        args: &[FormatArg],
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<String> {
+        let mut evaluated = Vec::with_capacity(args.len());
+        for a in args {
+            match a {
+                FormatArg::Literal(s) => evaluated.push(EvalFormatItem::Literal(s.clone())),
+                FormatArg::Expr(e) => {
+                    let v = self.eval_hvl_expr(pid, e, None, sink)?;
+                    evaluated.push(EvalFormatItem::Value(v));
+                }
+            }
+        }
+        Ok(format_evaluated_items(&evaluated, self.current_time))
+    }
+
+    fn format_strobe_hvl(
+        &mut self,
+        args: &[FormatArg],
+        locals: &BTreeMap<LocalSlot, Logic4>,
+        hvl_locals: &BTreeMap<LocalSlot, SimValue>,
+        local_cells: &BTreeMap<LocalSlot, u32>,
+        current_this: Option<u32>,
+    ) -> SimResult<String> {
+        let tmp_pid = ProcessId(self.procs.len() as u32);
+        self.procs.push(ProcRuntime {
+            domain: ExecDomain::Behavioral,
+            stack: Vec::new(),
+            locals: locals.clone(),
+            hvl_locals: hvl_locals.clone(),
+            local_cells: local_cells.clone(),
+            current_this,
+            waiting: Vec::new(),
+            waiting_arrays: Vec::new(),
+            waiting_events: Vec::new(),
+            waiting_clockings: Vec::new(),
+            waiting_sem: None,
+            waiting_mbx: None,
+            waiting_wait_fork: false,
+            mailbox_delivered: None,
+            parent_pid: None,
+            fork_group: None,
+            active_children: Vec::new(),
+            current_sub: None,
+            active_call_id: None,
+            next_call_id: 1,
+            queued: false,
+            done: true,
+            branch_stack: Vec::new(),
+            current_stmt: None,
+        });
+        let mut null_sink = crate::trace::NullSink;
+        let res = self.format_hvl_display(tmp_pid, args, &mut null_sink);
+        self.procs.pop();
+        res
+    }
+}
+
+enum SyncFlow {
+    Continue,
+    LoopBreak,
+    LoopContinue,
+    Return(Option<SimValue>),
+}
+
+enum EvalFormatItem {
+    Literal(String),
+    Value(SimValue),
+}
+
+trait SimValueEventExt {
+    fn copied_event(&self) -> Option<SimValue>;
+}
+
+impl SimValueEventExt for Option<&SimValue> {
+    fn copied_event(&self) -> Option<SimValue> {
+        match self {
+            Some(SimValue::Event(e)) => Some(SimValue::Event(*e)),
+            _ => None,
+        }
+    }
+}
+
+fn eval_unary_logic(op: SimUnaryOp, v: Logic4) -> Logic4 {
+    match op {
+        SimUnaryOp::Plus => v,
+        SimUnaryOp::Neg => v.neg(),
+        SimUnaryOp::BitNot => v.bit_not(),
+        SimUnaryOp::LogNot => v.log_not(),
+        SimUnaryOp::RedAnd => v.red_and(),
+        SimUnaryOp::RedNand => v.red_and().log_not(),
+        SimUnaryOp::RedOr => v.red_or(),
+        SimUnaryOp::RedNor => v.red_or().log_not(),
+        SimUnaryOp::RedXor => v.red_xor(),
+        SimUnaryOp::RedXnor => v.red_xor().log_not(),
+    }
+}
+
+fn eval_binary_logic(op: SimBinaryOp, a: &Logic4, b: &Logic4) -> Logic4 {
+    match op {
+        SimBinaryOp::Add => a.add(b),
+        SimBinaryOp::Sub => a.sub(b),
+        SimBinaryOp::Mul => a.mul(b),
+        SimBinaryOp::Div => a.div(b),
+        SimBinaryOp::Mod => a.rem(b),
+        SimBinaryOp::BitAnd => a.bit_and(b),
+        SimBinaryOp::BitOr => a.bit_or(b),
+        SimBinaryOp::BitXor => a.bit_xor(b),
+        SimBinaryOp::BitXnor => a.bit_xnor(b),
+        SimBinaryOp::LogAnd => a.log_and(b),
+        SimBinaryOp::LogOr => a.log_or(b),
+        SimBinaryOp::Shl => a.shl(b),
+        SimBinaryOp::LShr => a.lshr(b),
+        SimBinaryOp::AShr => a.ashr(b),
+        SimBinaryOp::Eq => a.log_eq(b),
+        SimBinaryOp::Neq => a.log_eq(b).log_not(),
+        SimBinaryOp::CaseEq => a.case_eq(b),
+        SimBinaryOp::CaseNeq => a.case_eq(b).log_not(),
+        SimBinaryOp::WildEq => a.wild_eq(b),
+        SimBinaryOp::WildNeq => a.wild_eq(b).log_not(),
+        SimBinaryOp::Lt => match a.cmp_ord(b) {
+            Some(o) => Logic4::from_bool(o.is_lt()),
+            None => Logic4::all_x(1, false),
+        },
+        SimBinaryOp::Le => match a.cmp_ord(b) {
+            Some(o) => Logic4::from_bool(o.is_le()),
+            None => Logic4::all_x(1, false),
+        },
+        SimBinaryOp::Gt => match a.cmp_ord(b) {
+            Some(o) => Logic4::from_bool(o.is_gt()),
+            None => Logic4::all_x(1, false),
+        },
+        SimBinaryOp::Ge => match a.cmp_ord(b) {
+            Some(o) => Logic4::from_bool(o.is_ge()),
+            None => Logic4::all_x(1, false),
+        },
+    }
+}
+
+fn eval_hvl_cmp(op: SimBinaryOp, a: &SimValue, b: &SimValue) -> Logic4 {
+    // Handle null / handle / vif / event equality.
+    if a.is_null() || b.is_null() {
+        let eq = match (a, b) {
+            (SimValue::Handle(x), SimValue::Handle(y))
+            | (SimValue::Vif(x), SimValue::Vif(y))
+            | (SimValue::Event(x), SimValue::Event(y)) => x == y,
+            _ => a.is_null() && b.is_null(),
+        };
+        return match op {
+            SimBinaryOp::Eq | SimBinaryOp::CaseEq => Logic4::from_bool(eq),
+            SimBinaryOp::Neq | SimBinaryOp::CaseNeq => Logic4::from_bool(!eq),
+            _ => Logic4::from_bool(false),
+        };
+    }
+    match (a, b) {
+        (SimValue::Handle(x), SimValue::Handle(y))
+        | (SimValue::Vif(x), SimValue::Vif(y))
+        | (SimValue::Event(x), SimValue::Event(y)) => {
+            let eq = x == y;
+            match op {
+                SimBinaryOp::Eq | SimBinaryOp::CaseEq => Logic4::from_bool(eq),
+                SimBinaryOp::Neq | SimBinaryOp::CaseNeq => Logic4::from_bool(!eq),
+                _ => Logic4::from_bool(false),
+            }
+        }
+        (SimValue::Str(_), _) | (_, SimValue::Str(_)) => {
+            let sa = a.to_sv_string();
+            let sb = b.to_sv_string();
+            let res = match op {
+                SimBinaryOp::Eq | SimBinaryOp::CaseEq => sa == sb,
+                SimBinaryOp::Neq | SimBinaryOp::CaseNeq => sa != sb,
+                SimBinaryOp::Lt => sa < sb,
+                SimBinaryOp::Le => sa <= sb,
+                SimBinaryOp::Gt => sa > sb,
+                SimBinaryOp::Ge => sa >= sb,
+                _ => false,
+            };
+            Logic4::from_bool(res)
+        }
+        _ => eval_binary_logic(op, &a.to_logic(), &b.to_logic()),
+    }
+}
+
+fn parse_sv_atoi(s: &str, radix: u32) -> i64 {
+    let trimmed = s.trim_start();
+    let (neg, rest) = if let Some(r) = trimmed.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, trimmed)
+    };
+    let mut digits = String::new();
+    for ch in rest.chars() {
+        if ch == '_' {
+            continue;
+        }
+        if ch.is_digit(radix) {
+            digits.push(ch);
+        } else {
+            break;
+        }
+    }
+    if digits.is_empty() {
+        return 0;
+    }
+    let val = u64::from_str_radix(&digits, radix).unwrap_or(0) as i64;
+    if neg {
+        val.wrapping_neg()
+    } else {
+        val
+    }
+}
+
+fn format_evaluated_items(items: &[EvalFormatItem], current_time: u64) -> String {
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < items.len() {
+        match &items[i] {
+            EvalFormatItem::Literal(fmt_str) => {
+                let mut chars = fmt_str.chars().peekable();
+                while let Some(ch) = chars.next() {
+                    if ch != '%' {
+                        out.push(ch);
+                        continue;
+                    }
+                    if chars.peek() == Some(&'%') {
+                        chars.next();
+                        out.push('%');
+                        continue;
+                    }
+                    // Parse optional width / zero-pad prefix (e.g., `0`, `02`, `4`).
+                    let mut width_str = String::new();
+                    while let Some(&d) = chars.peek() {
+                        if d.is_ascii_digit() {
+                            width_str.push(d);
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    let compact = width_str == "0";
+                    let pad_zero = width_str.starts_with('0') && width_str.len() > 1;
+                    let min_width = width_str.parse::<usize>().unwrap_or(0);
+                    let spec = chars.next().unwrap_or('d');
+                    let next_val = if i + 1 < items.len() {
+                        i += 1;
+                        match &items[i] {
+                            EvalFormatItem::Value(v) => Some(v),
+                            EvalFormatItem::Literal(s) => {
+                                out.push_str(s);
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(val) = next_val {
+                        let rendered = match spec {
+                            's' | 'S' => val.to_sv_string(),
+                            'h' | 'H' | 'x' | 'X' => {
+                                let raw = val.to_logic().format_hex();
+                                let raw = if compact {
+                                    trim_leading_zero_digits(&raw)
+                                } else {
+                                    raw
+                                };
+                                if spec.is_ascii_uppercase() {
+                                    raw.to_ascii_uppercase()
+                                } else {
+                                    raw
+                                }
+                            }
+                            'b' | 'B' => {
+                                let raw = val.to_logic().format_bin();
+                                if compact {
+                                    trim_leading_zero_digits(&raw)
+                                } else {
+                                    raw
+                                }
+                            }
+                            'o' | 'O' => {
+                                let l = val.to_logic();
+                                if l.is_known() {
+                                    format!("{:o}", l.to_u64().unwrap_or(0))
+                                } else {
+                                    "x".to_string()
+                                }
+                            }
+                            't' | 'T' => {
+                                let t = val.to_logic().to_u64().unwrap_or(current_time);
+                                if compact {
+                                    t.to_string()
+                                } else {
+                                    format!("{t:>20}")
+                                }
+                            }
+                            'c' | 'C' => {
+                                let byte = val.to_logic().to_u64().unwrap_or(0) as u8;
+                                (byte as char).to_string()
+                            }
+                            'p' | 'P' => val.format_pattern_elem(),
+                            _ => val.to_logic().format_dec(),
+                        };
+                        if min_width > 0 && rendered.len() < min_width {
+                            let pad_ch = if pad_zero { '0' } else { ' ' };
+                            for _ in 0..(min_width - rendered.len()) {
+                                out.push(pad_ch);
+                            }
+                        }
+                        out.push_str(&rendered);
+                    }
+                }
+            }
+            EvalFormatItem::Value(val) => match val {
+                SimValue::Str(s) => out.push_str(s),
+                _ => out.push_str(&val.to_logic().format_dec()),
+            },
+        }
+        i += 1;
+    }
+    out
+}
+
+fn trim_leading_zero_digits(s: &str) -> String {
+    let trimmed = s.trim_start_matches('0');
+    if trimmed.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -4185,6 +8573,7 @@ mod tests {
                     width: 32,
                     signed: false,
                     four_state: true,
+                    hvl_ty: None,
                 },
                 SubroutineParam {
                     slot: acc_slot,
@@ -4193,12 +8582,16 @@ mod tests {
                     width: 32,
                     signed: false,
                     four_state: true,
+                    hvl_ty: None,
                 },
             ],
             ret_slot: None,
             ret_width: 1,
             ret_signed: false,
             ret_four_state: true,
+            ret_hvl_ty: None,
+            owner_class: None,
+            is_constructor: false,
             static_locals: Vec::new(),
             body: Stmt::Block(vec![
                 Stmt::If {
@@ -4260,11 +8653,15 @@ mod tests {
                 width: 32,
                 signed: false,
                 four_state: true,
+                hvl_ty: None,
             }],
             ret_slot: None,
             ret_width: 1,
             ret_signed: false,
             ret_four_state: true,
+            ret_hvl_ty: None,
+            owner_class: None,
+            is_constructor: false,
             static_locals: vec![(c_slot, 32, false, true)],
             body: Stmt::Block(vec![
                 Stmt::LocalDecl {
@@ -4796,6 +9193,9 @@ mod tests {
             ret_width: 1,
             ret_signed: false,
             ret_four_state: true,
+            ret_hvl_ty: None,
+            owner_class: None,
+            is_constructor: false,
             static_locals: vec![(s_slot, 8, false, true)],
             body: Stmt::Block(vec![
                 Stmt::LocalDecl {
@@ -4949,6 +9349,7 @@ mod tests {
                     width: 16,
                     signed: false,
                     four_state: true,
+                    hvl_ty: None,
                 },
                 SubroutineParam {
                     slot: LocalSlot(1),
@@ -4957,6 +9358,7 @@ mod tests {
                     width: 16,
                     signed: false,
                     four_state: true,
+                    hvl_ty: None,
                 },
                 SubroutineParam {
                     slot: LocalSlot(2),
@@ -4965,12 +9367,16 @@ mod tests {
                     width: 8,
                     signed: false,
                     four_state: true,
+                    hvl_ty: None,
                 },
             ],
             ret_slot: None,
             ret_width: 16,
             ret_signed: false,
             ret_four_state: true,
+            ret_hvl_ty: None,
+            owner_class: None,
+            is_constructor: false,
             static_locals: Vec::new(),
             body: Stmt::Block(vec![
                 Stmt::Assign {
@@ -5011,6 +9417,9 @@ mod tests {
             ret_width: 1,
             ret_signed: false,
             ret_four_state: true,
+            ret_hvl_ty: None,
+            owner_class: None,
+            is_constructor: false,
             static_locals: vec![
                 (t_z, 16, false, true),
                 (t_io, 16, false, true),
@@ -5188,6 +9597,7 @@ mod tests {
                     width: 4,
                     signed: false,
                     four_state: true,
+                    hvl_ty: None,
                 },
                 SubroutineParam {
                     slot: LocalSlot(1),
@@ -5196,12 +9606,16 @@ mod tests {
                     width: 4,
                     signed: false,
                     four_state: true,
+                    hvl_ty: None,
                 },
             ],
             ret_slot: None,
             ret_width: 1,
             ret_signed: false,
             ret_four_state: true,
+            ret_hvl_ty: None,
+            owner_class: None,
+            is_constructor: false,
             static_locals: Vec::new(),
             body: Stmt::Block(vec![
                 Stmt::Assign {
@@ -5471,11 +9885,15 @@ mod tests {
                 width: 32,
                 signed: true,
                 four_state: true,
+                hvl_ty: None,
             }],
             ret_slot: None,
             ret_width: 16,
             ret_signed: true,
             ret_four_state: true,
+            ret_hvl_ty: None,
+            owner_class: None,
+            is_constructor: false,
             static_locals: Vec::new(),
             body: Stmt::Return(Some(SimExpr::ArrayRead {
                 array: ArrayId(0),
@@ -6026,6 +10444,9 @@ mod tests {
             ret_width: 32,
             ret_signed: true,
             ret_four_state: false,
+            ret_hvl_ty: None,
+            owner_class: None,
+            is_constructor: false,
             static_locals: vec![(LocalSlot(0), 32, true, false)],
             body: Stmt::Block(vec![
                 Stmt::LocalDecl {
@@ -6059,6 +10480,9 @@ mod tests {
             ret_width: 32,
             ret_signed: true,
             ret_four_state: false,
+            ret_hvl_ty: None,
+            owner_class: None,
+            is_constructor: false,
             static_locals: vec![(LocalSlot(0), 32, true, false)],
             body: Stmt::Block(vec![
                 Stmt::LocalDecl {
