@@ -1,7 +1,7 @@
 /* Real compiled-C DPI-C shared library fixture for Milestone C5 tests. */
 #include <string.h>
 
-#include "svl/dpi/svdpi.h"
+#include "svpp/dpi/svdpi.h"
 
 int32_t dpi_add_i32(int32_t a, int32_t b) {
   return a + b;
@@ -30,11 +30,11 @@ int32_t dpi_check_scope(const char* expected_name) {
   return (actual != NULL && strcmp(actual, expected_name) == 0) ? 1 : 0;
 }
 
-/* C->SV callback bridge declared by libs/svl_dpi. */
-extern int64_t svl_dpi_invoke_export(const char* name, int64_t arg);
+/* C->SV callback bridge declared by libs/svpp_dpi. */
+extern int64_t svpp_dpi_invoke_export(const char* name, int64_t arg);
 
 /* Invokes an SV `export "DPI-C"` function `sv_triple` from C and adds 1. */
 int32_t dpi_call_sv_export(int32_t x) {
-  int64_t r = svl_dpi_invoke_export("sv_triple", (int64_t)x);
+  int64_t r = svpp_dpi_invoke_export("sv_triple", (int64_t)x);
   return (int32_t)(r + 1);
 }

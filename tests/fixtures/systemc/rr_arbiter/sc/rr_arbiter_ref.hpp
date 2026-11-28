@@ -1,10 +1,10 @@
-#ifndef SVL_SC_FIXTURE_RR_ARBITER_REF_HPP
-#define SVL_SC_FIXTURE_RR_ARBITER_REF_HPP
+#ifndef SVPP_SC_FIXTURE_RR_ARBITER_REF_HPP
+#define SVPP_SC_FIXTURE_RR_ARBITER_REF_HPP
 
 #include <cstdint>
 #include <systemc>
 
-namespace svl_sc_fixtures {
+namespace svpp_sc_fixtures {
 
 struct RrArbiterRef : sc_core::sc_module {
     sc_core::sc_in<bool>              clk{"clk"};
@@ -79,9 +79,9 @@ struct RrArbiterRef : sc_core::sc_module {
     }
 };
 
-} // namespace svl_sc_fixtures
+} // namespace svpp_sc_fixtures
 
-#ifdef SVL_SC_STANDALONE_TEST
+#ifdef SVPP_SC_STANDALONE_TEST
 #include <iostream>
 
 int sc_main(int, char**) {
@@ -92,7 +92,7 @@ int sc_main(int, char**) {
     sc_core::sc_signal<sc_dt::sc_uint<4>> gnt{"gnt"};
     sc_core::sc_signal<sc_dt::sc_uint<2>> last_ptr{"last_ptr"};
 
-    svl_sc_fixtures::RrArbiterRef dut("rr_arbiter_ref");
+    svpp_sc_fixtures::RrArbiterRef dut("rr_arbiter_ref");
     dut.clk(clk);
     dut.rst_n(rst_n);
     dut.req(req);
@@ -159,6 +159,6 @@ int sc_main(int, char**) {
     std::cout << "PASS rr_arbiter_ref\n";
     return 0;
 }
-#endif // SVL_SC_STANDALONE_TEST
+#endif // SVPP_SC_STANDALONE_TEST
 
-#endif // SVL_SC_FIXTURE_RR_ARBITER_REF_HPP
+#endif // SVPP_SC_FIXTURE_RR_ARBITER_REF_HPP

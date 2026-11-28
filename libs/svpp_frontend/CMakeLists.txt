@@ -1,0 +1,22 @@
+add_library(
+  svpp_frontend STATIC
+  src/lower_scope.cpp
+  src/lower_behavior.cpp
+  src/lower_class.cpp
+  src/lower_crv.cpp
+  src/lower_cov.cpp
+  src/lower_stmt.cpp
+  src/lower_lvalue.cpp
+  src/lower_expr.cpp
+  src/lower_sva.cpp
+  src/lower_helpers.cpp)
+
+add_library(svpp::frontend ALIAS svpp_frontend)
+
+target_include_directories(
+  svpp_frontend
+  PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+         $<INSTALL_INTERFACE:include>)
+
+target_link_libraries(svpp_frontend PUBLIC svpp::lang svpp::ir)
+svpp_apply_strict_cxx(svpp_frontend)

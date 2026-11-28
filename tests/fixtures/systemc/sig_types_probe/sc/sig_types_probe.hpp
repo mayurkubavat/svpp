@@ -1,11 +1,11 @@
-#ifndef SVL_SC_FIXTURE_SIG_TYPES_PROBE_HPP
-#define SVL_SC_FIXTURE_SIG_TYPES_PROBE_HPP
+#ifndef SVPP_SC_FIXTURE_SIG_TYPES_PROBE_HPP
+#define SVPP_SC_FIXTURE_SIG_TYPES_PROBE_HPP
 
 #include <cstdint>
 #include <limits>
 #include <systemc>
 
-namespace svl_sc_fixtures {
+namespace svpp_sc_fixtures {
 
 struct SigTypesProbe : sc_core::sc_module {
     sc_core::sc_in<bool>               in_bool{"in_bool"};
@@ -60,9 +60,9 @@ struct SigTypesProbe : sc_core::sc_module {
     }
 };
 
-} // namespace svl_sc_fixtures
+} // namespace svpp_sc_fixtures
 
-#ifdef SVL_SC_STANDALONE_TEST
+#ifdef SVPP_SC_STANDALONE_TEST
 #include <cassert>
 #include <iostream>
 
@@ -77,7 +77,7 @@ int sc_main(int, char**) {
     sc_core::sc_signal<sc_dt::sc_lv<72>>   in_lv72{"in_lv72"}, out_lv72{"out_lv72"};
     sc_core::sc_signal<sc_dt::sc_logic>    in_l{"in_l"}, out_l{"out_l"};
 
-    svl_sc_fixtures::SigTypesProbe dut("sig_types_probe");
+    svpp_sc_fixtures::SigTypesProbe dut("sig_types_probe");
     dut.in_bool(in_bool);
     dut.out_bool(out_bool);
     dut.in_u1(in_u1);
@@ -171,6 +171,6 @@ int sc_main(int, char**) {
     std::cout << "PASS sig_types_probe_standalone\n";
     return 0;
 }
-#endif // SVL_SC_STANDALONE_TEST
+#endif // SVPP_SC_STANDALONE_TEST
 
-#endif // SVL_SC_FIXTURE_SIG_TYPES_PROBE_HPP
+#endif // SVPP_SC_FIXTURE_SIG_TYPES_PROBE_HPP

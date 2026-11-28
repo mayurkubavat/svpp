@@ -1,5 +1,5 @@
-#ifndef SVL_SC_FIXTURE_DMA_QUANTUM_REF_HPP
-#define SVL_SC_FIXTURE_DMA_QUANTUM_REF_HPP
+#ifndef SVPP_SC_FIXTURE_DMA_QUANTUM_REF_HPP
+#define SVPP_SC_FIXTURE_DMA_QUANTUM_REF_HPP
 
 #include <array>
 #include <cstdint>
@@ -10,7 +10,7 @@
 #include <tlm_utils/simple_target_socket.h>
 #include <tlm_utils/tlm_quantumkeeper.h>
 
-namespace svl_sc_fixtures {
+namespace svpp_sc_fixtures {
 
 struct SramTlmTarget : sc_core::sc_module {
     tlm_utils::simple_target_socket<SramTlmTarget, 32> target{"target"};
@@ -184,9 +184,9 @@ struct DmaQuantumSystem : sc_core::sc_module {
     }
 };
 
-} // namespace svl_sc_fixtures
+} // namespace svpp_sc_fixtures
 
-#ifdef SVL_SC_STANDALONE_TEST
+#ifdef SVPP_SC_STANDALONE_TEST
 #include <iostream>
 
 int sc_main(int, char**) {
@@ -199,7 +199,7 @@ int sc_main(int, char**) {
     sc_core::sc_signal<sc_dt::sc_uint<32>> beats_done{"beats_done"};
     sc_core::sc_signal<sc_dt::sc_uint<32>> last_word{"last_word"};
 
-    svl_sc_fixtures::DmaQuantumSystem sys("dma_sys");
+    svpp_sc_fixtures::DmaQuantumSystem sys("dma_sys");
     sys.clk(clk);
     sys.rst_n(rst_n);
     sys.start(start);
@@ -277,6 +277,6 @@ int sc_main(int, char**) {
     std::cout << "PASS dma_quantum_ref\n";
     return 0;
 }
-#endif // SVL_SC_STANDALONE_TEST
+#endif // SVPP_SC_STANDALONE_TEST
 
-#endif // SVL_SC_FIXTURE_DMA_QUANTUM_REF_HPP
+#endif // SVPP_SC_FIXTURE_DMA_QUANTUM_REF_HPP

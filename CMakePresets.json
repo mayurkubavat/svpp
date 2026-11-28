@@ -15,8 +15,8 @@
         "CMAKE_CXX_STANDARD": "23",
         "CMAKE_CXX_EXTENSIONS": "OFF",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
-        "SVL_BUILD_TESTS": "ON",
-        "SVL_ENABLE_WARNINGS_AS_ERRORS": "ON"
+        "SVPP_BUILD_TESTS": "ON",
+        "SVPP_ENABLE_WARNINGS_AS_ERRORS": "ON"
       }
     },
     {
@@ -41,7 +41,7 @@
       "inherits": "base",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
-        "SVL_ENABLE_ASAN_UBSAN": "ON"
+        "SVPP_ENABLE_ASAN_UBSAN": "ON"
       }
     },
     {
@@ -50,7 +50,7 @@
       "inherits": "base",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
-        "SVL_ENABLE_TSAN": "ON"
+        "SVPP_ENABLE_TSAN": "ON"
       }
     },
     {

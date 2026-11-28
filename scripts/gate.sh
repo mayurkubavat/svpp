@@ -26,7 +26,7 @@ echo "==> [1/6] Checking C++23 formatting (clang-format)"
 CPP_FILES=()
 while IFS= read -r -d '' f; do
     CPP_FILES+=("$f")
-done < <(find libs apps/svl tests -path 'tests/fixtures' -prune -o -type f \( -name '*.hpp' -o -name '*.cpp' \) -print0 2>/dev/null)
+done < <(find libs apps/svpp tests -path 'tests/fixtures' -prune -o -type f \( -name '*.hpp' -o -name '*.cpp' \) -print0 2>/dev/null)
 
 if [[ ${#CPP_FILES[@]} -gt 0 ]]; then
     if [[ -n "${CLANG_FORMAT}" ]]; then
@@ -60,43 +60,43 @@ else
 fi
 
 echo "==> [4/6] Checking strict acyclic #include DAG & purity boundaries"
-# svl_base must never include higher-layer svl headers or HTTP/socket/LLM headers.
-if grep -rnE '#include[[:space:]]*[<"]svl/(lang|ir|frontend|sim|wavedb|query|sc|dpi|vpi|mcp|ai|crave|fc4sc|lp)/' libs/svl_base/ ; then
-    echo "ERROR: libs/svl_base violates acyclic include DAG!"
+# svpp_base must never include higher-layer svpp headers or HTTP/socket/LLM headers.
+if grep -rnE '#include[[:space:]]*[<"]svpp/(lang|ir|frontend|sim|wavedb|query|sc|dpi|vpi|mcp|ai|crave|fc4sc|lp)/' libs/svpp_base/ ; then
+    echo "ERROR: libs/svpp_base violates acyclic include DAG!"
     exit 1
 fi
-if grep -rnE '#include[[:space:]]*[<"]svl/(ir|frontend|sim|wavedb|query|sc|dpi|vpi|mcp|ai|crave|fc4sc|lp)/' libs/svl_lang/ ; then
-    echo "ERROR: libs/svl_lang violates acyclic include DAG!"
+if grep -rnE '#include[[:space:]]*[<"]svpp/(ir|frontend|sim|wavedb|query|sc|dpi|vpi|mcp|ai|crave|fc4sc|lp)/' libs/svpp_lang/ ; then
+    echo "ERROR: libs/svpp_lang violates acyclic include DAG!"
     exit 1
 fi
-if grep -rnE '#include[[:space:]]*[<"]svl/(lang|frontend|sim|wavedb|query|sc|dpi|vpi|mcp|ai|crave|fc4sc|lp)/' libs/svl_ir/ ; then
-    echo "ERROR: libs/svl_ir must never depend on svl_lang or higher layers!"
+if grep -rnE '#include[[:space:]]*[<"]svpp/(lang|frontend|sim|wavedb|query|sc|dpi|vpi|mcp|ai|crave|fc4sc|lp)/' libs/svpp_ir/ ; then
+    echo "ERROR: libs/svpp_ir must never depend on svpp_lang or higher layers!"
     exit 1
 fi
-if grep -rnE '#include[[:space:]]*[<"]svl/(lang|frontend|wavedb|query|sc|dpi|vpi|mcp|ai|crave|fc4sc|lp)/' libs/svl_sim/ ; then
-    echo "ERROR: libs/svl_sim must never depend on svl_lang or higher layers!"
+if grep -rnE '#include[[:space:]]*[<"]svpp/(lang|frontend|wavedb|query|sc|dpi|vpi|mcp|ai|crave|fc4sc|lp)/' libs/svpp_sim/ ; then
+    echo "ERROR: libs/svpp_sim must never depend on svpp_lang or higher layers!"
     exit 1
 fi
-if grep -rnE '#include[[:space:]]*[<"]svl/(crave|fc4sc|lp)/' libs/svl_base/ libs/svl_lang/ libs/svl_ir/ libs/svl_frontend/ libs/svl_sim/ libs/svl_wavedb/ libs/svl_query/ libs/svl_mcp/ libs/svl_sc/ libs/svl_dpi/ libs/svl_vpi/ libs/svl_ai/ ; then
-    echo "ERROR: core/cosim libraries must NEVER depend on leaf adapters svl_crave, svl_fc4sc, or svl_lp!"
+if grep -rnE '#include[[:space:]]*[<"]svpp/(crave|fc4sc|lp)/' libs/svpp_base/ libs/svpp_lang/ libs/svpp_ir/ libs/svpp_frontend/ libs/svpp_sim/ libs/svpp_wavedb/ libs/svpp_query/ libs/svpp_mcp/ libs/svpp_sc/ libs/svpp_dpi/ libs/svpp_vpi/ libs/svpp_ai/ ; then
+    echo "ERROR: core/cosim libraries must NEVER depend on leaf adapters svpp_crave, svpp_fc4sc, or svpp_lp!"
     exit 1
 fi
-if grep -rnE '#include[[:space:]]*[<"](crave/|fc4sc|z3|cudd|boost/|systemc|sysc_lp/|systemc-lp|uvm|tcl\.h)' libs/svl_base/ libs/svl_lang/ libs/svl_ir/ libs/svl_frontend/ libs/svl_sim/ libs/svl_wavedb/ libs/svl_query/ libs/svl_mcp/ libs/svl_sc/ libs/svl_dpi/ libs/svl_vpi/ ; then
+if grep -rnE '#include[[:space:]]*[<"](crave/|fc4sc|z3|cudd|boost/|systemc|sysc_lp/|systemc-lp|uvm|tcl\.h)' libs/svpp_base/ libs/svpp_lang/ libs/svpp_ir/ libs/svpp_frontend/ libs/svpp_sim/ libs/svpp_wavedb/ libs/svpp_query/ libs/svpp_mcp/ libs/svpp_sc/ libs/svpp_dpi/ libs/svpp_vpi/ ; then
     echo "ERROR: core/cosim libraries must have ZERO CRAVE/FC4SC/Z3/CUDD/Boost/SystemC/systemc-lp/UVM/Tcl header dependencies!"
     exit 1
 fi
-if grep -rnE '#include[[:space:]]*<(sys/socket\.h|netdb\.h|arpa/inet\.h|curl/|boost/beast|httplib\.h)' libs/svl_base/ libs/svl_lang/ libs/svl_ir/ libs/svl_frontend/ libs/svl_sim/ libs/svl_wavedb/ libs/svl_query/ libs/svl_mcp/ libs/svl_sc/ libs/svl_dpi/ libs/svl_vpi/ ; then
+if grep -rnE '#include[[:space:]]*<(sys/socket\.h|netdb\.h|arpa/inet\.h|curl/|boost/beast|httplib\.h)' libs/svpp_base/ libs/svpp_lang/ libs/svpp_ir/ libs/svpp_frontend/ libs/svpp_sim/ libs/svpp_wavedb/ libs/svpp_query/ libs/svpp_mcp/ libs/svpp_sc/ libs/svpp_dpi/ libs/svpp_vpi/ ; then
     echo "ERROR: core/cosim libraries must have zero HTTP/network socket dependencies!"
     exit 1
 fi
-if grep -rnE '#include[[:space:]]*[<"]svl/(lang|frontend|mcp|ai)/' libs/svl_wavedb/ libs/svl_query/ libs/svl_sc/ libs/svl_dpi/ libs/svl_vpi/ ; then
-    echo "ERROR: svl_wavedb/svl_query/svl_sc/svl_dpi/svl_vpi violate acyclic include DAG!"
+if grep -rnE '#include[[:space:]]*[<"]svpp/(lang|frontend|mcp|ai)/' libs/svpp_wavedb/ libs/svpp_query/ libs/svpp_sc/ libs/svpp_dpi/ libs/svpp_vpi/ ; then
+    echo "ERROR: svpp_wavedb/svpp_query/svpp_sc/svpp_dpi/svpp_vpi violate acyclic include DAG!"
     exit 1
 fi
-# Optional leaf adapters svl_crave, svl_fc4sc & svl_lp must never pull frontend/HTTP/MCP/AI headers.
-for adapter_dir in libs/svl_crave libs/svl_fc4sc libs/svl_lp; do
+# Optional leaf adapters svpp_crave, svpp_fc4sc & svpp_lp must never pull frontend/HTTP/MCP/AI headers.
+for adapter_dir in libs/svpp_crave libs/svpp_fc4sc libs/svpp_lp; do
     if [[ -d "${adapter_dir}" ]]; then
-        if grep -rnE '#include[[:space:]]*[<"]svl/(lang|frontend|mcp|ai)/' "${adapter_dir}" ; then
+        if grep -rnE '#include[[:space:]]*[<"]svpp/(lang|frontend|mcp|ai)/' "${adapter_dir}" ; then
             echo "ERROR: ${adapter_dir} violates leaf adapter DAG boundary!"
             exit 1
         fi
@@ -107,7 +107,7 @@ for adapter_dir in libs/svl_crave libs/svl_fc4sc libs/svl_lp; do
     fi
 done
 # Ensure zero Rust files remain in the C++23 tree.
-if find libs apps/svl tests -name '*.rs' | grep -q . ; then
+if find libs apps/svpp tests -name '*.rs' | grep -q . ; then
     echo "ERROR: Rust source file found inside C++23 tree!"
     exit 1
 fi
@@ -140,4 +140,4 @@ cmake --preset release
 cmake --build --preset release
 ctest --preset release --output-on-failure
 
-echo "svl C++23 gate: ALL CHECKS PASSED"
+echo "svpp C++23 gate: ALL CHECKS PASSED"

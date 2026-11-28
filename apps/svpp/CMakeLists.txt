@@ -1,0 +1,47 @@
+add_executable(svpp cli_args.cpp cli_evidence.cpp main.cpp)
+
+target_link_libraries(svpp PRIVATE
+  svpp::frontend
+  svpp::sim
+  svpp::wavedb
+  svpp::query
+  svpp::mcp
+  svpp::ai
+  svpp::sc
+  svpp::dpi
+  svpp::vpi
+  yyjson::yyjson
+)
+set(_svpp_rpath_dirs "")
+if(SVPP_HAS_CRAVE)
+  target_link_libraries(svpp PRIVATE svpp::crave)
+  target_compile_definitions(svpp PRIVATE SVPP_HAS_CRAVE=1)
+  if(SVPP_CRAVE_RPATH_DIRS)
+    list(APPEND _svpp_rpath_dirs ${SVPP_CRAVE_RPATH_DIRS})
+  endif()
+endif()
+if(SVPP_HAS_FC4SC)
+  target_link_libraries(svpp PRIVATE svpp::fc4sc)
+  target_compile_definitions(svpp PRIVATE SVPP_HAS_FC4SC=1)
+endif()
+if(SVPP_HAS_LP)
+  target_link_libraries(svpp PRIVATE svpp::lp)
+  target_compile_definitions(svpp PRIVATE SVPP_HAS_LP=1)
+  if(SVPP_LP_RPATH_DIRS)
+    list(APPEND _svpp_rpath_dirs ${SVPP_LP_RPATH_DIRS})
+  endif()
+endif()
+if(_svpp_rpath_dirs)
+  list(REMOVE_DUPLICATES _svpp_rpath_dirs)
+  set_target_properties(svpp PROPERTIES BUILD_RPATH "${_svpp_rpath_dirs}")
+endif()
+set_target_properties(svpp PROPERTIES ENABLE_EXPORTS ON)
+svpp_apply_strict_cxx(svpp)
+
+# Provide user-facing `sv++` command symlink right beside canonical `svpp` binary.
+add_custom_command(
+  TARGET svpp
+  POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E create_symlink svpp "$<TARGET_FILE_DIR:svpp>/sv++"
+  COMMENT "Creating sv++ -> svpp symlink"
+)

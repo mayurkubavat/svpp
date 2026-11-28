@@ -1,0 +1,20 @@
+add_library(svpp_ai STATIC
+  src/ollama.cpp
+)
+add_library(svpp::ai ALIAS svpp_ai)
+
+target_include_directories(svpp_ai
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+)
+
+target_link_libraries(svpp_ai
+  PUBLIC
+    svpp::base
+    svpp::wavedb
+  PRIVATE
+    yyjson::yyjson
+    fmt::fmt
+)
+
+svpp_apply_strict_cxx(svpp_ai)

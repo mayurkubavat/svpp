@@ -1,0 +1,586 @@
+import { useEffect, useMemo, useState } from "react";
+import { backend, isTauriRuntime } from "./backend";
+import { CommandPalette, type PaletteCommand } from "./components/CommandPalette";
+import { ConeSchematic } from "./components/ConeSchematic";
+import { ContextBar } from "./components/ContextBar";
+import { DesignTree } from "./components/DesignTree";
+import { EvidenceConsole } from "./components/EvidenceConsole";
+import { MenuBar, type MenuDef } from "./components/MenuBar";
+import { ProposalsCopilot } from "./components/ProposalsCopilot";
+import { ShortcutSheet } from "./components/ShortcutSheet";
+import { SourceView } from "./components/SourceView";
+import { TraceView } from "./components/TraceView";
+import { WelcomePane } from "./components/WelcomePane";
+import { WhatIfDrawer } from "./components/WhatIfDrawer";
+import { WorkbenchDock, type DockSlots } from "./components/WorkbenchDock";
+import { isMcpAppSurface, mcpBridge } from "./mcpApp";
+import { useStudioStore } from "./store/studioStore";
+import { getThemeById, STUDIO_THEMES, type ThemeId } from "./themes";
+
+function isTypingTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+}
+
+export function App() {
+  const store = useStudioStore();
+  const {
+    workspace,
+    waveform,
+    sourcePath,
+    sourceText,
+    sourceLine,
+    selectedSignal,
+    radix,
+    layoutPreset,
+    theme,
+    showWelcome,
+    paletteOpen,
+    shortcutsOpen,
+    diffModalOpen,
+    whatIfOpen,
+    whatIfTargetSignal,
+    whatIfLoading,
+    whatIfResult,
+    simBusy,
+    aiLoading,
+    copilotMessages,
+    statusMessage,
+    errorMessage,
+    activeDockPanel,
+  } = store;
+
+  const [diffRef, setDiffRef] = useState("");
+  const [diffDut, setDiffDut] = useState("");
+  const [diffClk, setDiffClk] = useState("");
+
+  useEffect(() => {
+    void store.init();
+    let unlisten: (() => void) | null = null;
+    void backend.subscribeUiState((nextState) => {
+      void useStudioStore.getState().handleLiveUiState(nextState);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+
+    const unsubMcp = isMcpAppSurface
+      ? mcpBridge.onToolResult(() => {
+          void useStudioStore.getState().refreshAll();
+        })
+      : () => {};
+
+    return () => {
+      unlisten?.();
+      unsubMcp();
+    };
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.metaKey || e.ctrlKey;
+      if (mod && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        store.setPaletteOpen(!useStudioStore.getState().paletteOpen);
+        return;
+      }
+      if (mod && e.key.toLowerCase() === "o") {
+        e.preventDefault();
+        void store.pickAndLoadFile();
+        return;
+      }
+      if (isTypingTarget(e.target)) return;
+      if (e.key === "?") {
+        e.preventDefault();
+        store.setShortcutsOpen(!useStudioStore.getState().shortcutsOpen);
+      } else if (e.key === "+" || e.key === "=") {
+        e.preventDefault();
+        void store.zoomBy(0.65);
+      } else if (e.key === "-") {
+        e.preventDefault();
+        void store.zoomBy(1.5);
+      } else if (e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        void store.fitAll();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const allSignals = useMemo(
+    () => (workspace?.scopes ?? []).flatMap((sc) => sc.signals),
+    [workspace],
+  );
+
+  const menus: MenuDef[] = useMemo(
+    () => [
+      {
+        label: "File",
+        items: [
+          { label: "Open File (.sv / .vcd / .fst)…", keys: "⌘O", onClick: () => void store.pickAndLoadFile() },
+          { label: "Compare Traces (diff_traces)…", onClick: () => store.setDiffModalOpen(true) },
+          { sep: true },
+          { label: "Launchpad / Welcome", checked: showWelcome, onClick: () => store.setShowWelcome(!showWelcome) },
+          { label: "Refresh Workspace", onClick: () => void store.refreshAll() },
+        ],
+      },
+      {
+        label: "Demos",
+        items: [
+          {
+            label: "X-Origin Pipeline Bug",
+            hint: "demo/x_origin_pipe.sv",
+            checked: workspace?.demo_key === "x-origin",
+            onClick: () => void store.loadDemo("x-origin"),
+          },
+          {
+            label: "4-bit Sync Counter",
+            hint: "demo/sync_counter.sv",
+            checked: workspace?.demo_key === "counter",
+            onClick: () => void store.loadDemo("counter"),
+          },
+          {
+            label: "Tri-State Bus Contention",
+            hint: "demo/tristate_bus.sv",
+            checked: workspace?.demo_key === "tristate",
+            onClick: () => void store.loadDemo("tristate"),
+          },
+        ],
+      },
+      {
+        label: "View",
+        items: [
+          { label: "Layout: Debug", checked: layoutPreset === "debug", onClick: () => store.setLayoutPreset("debug") },
+          { label: "Layout: Wave + Source", checked: layoutPreset === "wave-source", onClick: () => store.setLayoutPreset("wave-source") },
+          { label: "Layout: Full (6 Panes)", checked: layoutPreset === "full", onClick: () => store.setLayoutPreset("full") },
+          { sep: true },
+          { label: "Zoom In", keys: "+", onClick: () => void store.zoomBy(0.65) },
+          { label: "Zoom Out", keys: "-", onClick: () => void store.zoomBy(1.5) },
+          { label: "Fit Full Trace", keys: "F", onClick: () => void store.fitAll() },
+          { sep: true },
+          ...STUDIO_THEMES.map((t) => ({
+            label: `Theme: ${t.label}`,
+            checked: theme === t.id,
+            onClick: () => store.setTheme(t.id),
+          })),
+        ],
+      },
+      {
+        label: "Evidence",
+        items: [
+          { label: "Inspect Full Scope @ C1", onClick: () => void store.runInspectAll() },
+          {
+            label: "Trace Driver Cone (Selected)",
+            disabled: !selectedSignal,
+            onClick: () => selectedSignal && void store.runCone(selectedSignal),
+          },
+          {
+            label: "Find X-Origin (Selected)",
+            disabled: !selectedSignal,
+            onClick: () => selectedSignal && void store.runXOrigin(selectedSignal),
+          },
+          {
+            label: "What-If Counterfactual Force Probe…",
+            disabled: !workspace?.sim_control.available,
+            onClick: () => store.openWhatIf(selectedSignal),
+          },
+          { sep: true },
+          { label: "Diagnose @ C1 with Ollama", onClick: () => void store.diagnoseOllama() },
+        ],
+      },
+      {
+        label: "Help",
+        items: [
+          { label: "Command Palette", keys: "⌘K", onClick: () => store.setPaletteOpen(true) },
+          { label: "Keyboard & Workflow Guide", keys: "?", onClick: () => store.setShortcutsOpen(true) },
+        ],
+      },
+    ],
+    [workspace, layoutPreset, theme, showWelcome, selectedSignal],
+  );
+
+  const paletteCommands: PaletteCommand[] = useMemo(
+    () => [
+      { id: "demo-x", group: "Demo", label: "Load X-Origin Pipeline Bug", detail: "demo/x_origin_pipe.sv", run: () => void store.loadDemo("x-origin") },
+      { id: "demo-c", group: "Demo", label: "Load 4-bit Sync Counter", detail: "demo/sync_counter.sv", run: () => void store.loadDemo("counter") },
+      { id: "demo-t", group: "Demo", label: "Load Tri-State Bus", detail: "demo/tristate_bus.sv", run: () => void store.loadDemo("tristate") },
+      { id: "file-open", group: "File", label: "Open .sv / .vcd / .fst File…", shortcut: "⌘O", run: () => void store.pickAndLoadFile() },
+      { id: "diff-open", group: "Evidence", label: "Run SC↔RTL Diff Traces", detail: "Seam 5 diff_traces", run: () => store.setDiffModalOpen(true) },
+      { id: "whatif-open", group: "Sim", label: "Open What-If Counterfactual Force Probe", detail: "Zero side-effect snapshot + rollback", run: () => store.openWhatIf(selectedSignal) },
+      { id: "sim-reset", group: "Sim", label: "Simulation: Reset to t=0", run: () => void store.simControl("reset") },
+      { id: "sim-step-delta", group: "Sim", label: "Simulation: Step Δ Cycle", run: () => void store.simControl("step_delta") },
+      { id: "sim-step-time", group: "Sim", label: "Simulation: Step Time", run: () => void store.simControl("step_time") },
+      { id: "sim-run-50", group: "Sim", label: "Simulation: Run +50t", run: () => void store.simControl("run_ticks", 50) },
+      { id: "sim-run-end", group: "Sim", label: "Simulation: Run to End", run: () => void store.simControl("run_to_end") },
+      { id: "inspect-all", group: "Evidence", label: "Inspect Full Scope @ C1", detail: "Seam 1 inspect_state", run: () => void store.runInspectAll() },
+      { id: "ollama-diag", group: "Copilot", label: "Diagnose @ C1 with Ollama", detail: workspace?.ollama_url, run: () => void store.diagnoseOllama() },
+      { id: "layout-debug", group: "Layout", label: "Preset: Debug", run: () => store.setLayoutPreset("debug") },
+      { id: "layout-ws", group: "Layout", label: "Preset: Wave + Source", run: () => store.setLayoutPreset("wave-source") },
+      { id: "layout-full", group: "Layout", label: "Preset: Full (6 Panes)", run: () => store.setLayoutPreset("full") },
+      { id: "zoom-in", group: "Wave", label: "Zoom In", shortcut: "+", run: () => void store.zoomBy(0.65) },
+      { id: "zoom-out", group: "Wave", label: "Zoom Out", shortcut: "-", run: () => void store.zoomBy(1.5) },
+      { id: "zoom-fit", group: "Wave", label: "Fit All Waveforms", shortcut: "F", run: () => void store.fitAll() },
+      ...STUDIO_THEMES.map((t) => ({
+        id: `theme-${t.id}`,
+        group: "Theme",
+        label: `Theme: ${t.label}`,
+        run: () => store.setTheme(t.id),
+      })),
+      { id: "welcome", group: "View", label: "Toggle Welcome Launchpad", run: () => store.setShowWelcome(!showWelcome) },
+      { id: "shortcuts", group: "Help", label: "Open Keyboard & Workflow Guide", shortcut: "?", run: () => store.setShortcutsOpen(true) },
+      ...allSignals.slice(0, 24).map((sig) => ({
+        id: `sig-x-${sig.path}`,
+        group: "Signal",
+        label: `Trace X-Origin: ${sig.name}`,
+        detail: `${sig.path} (${sig.value_at_c1})`,
+        run: () => void store.runXOrigin(sig.path),
+      })),
+    ],
+    [workspace, theme, showWelcome, allSignals],
+  );
+
+  const slots: DockSlots = useMemo(
+    () => ({
+      tree: (
+        <DesignTree
+          scopes={workspace?.scopes ?? []}
+          selectedSignal={selectedSignal}
+          c1={workspace?.ui_state.viewport.cursor_primary ?? null}
+          simAvailable={workspace?.sim_control.available ?? false}
+          onSelectSignal={(p) => store.selectSignal(p)}
+          onToggleWatch={(p) => void store.toggleWatchSignal(p)}
+          onRunCone={(p) => void store.runCone(p)}
+          onRunXOrigin={(p) => void store.runXOrigin(p)}
+          onOpenWhatIf={(p) => store.openWhatIf(p)}
+        />
+      ),
+      trace: (
+        <TraceView
+          waveform={waveform}
+          annotations={workspace?.ui_state.annotations ?? []}
+          radix={radix}
+          theme={theme}
+          selectedSignal={selectedSignal}
+          onSelectSignal={(p) => store.selectSignal(p)}
+          onFocusTime={(s, e, c1, c2) => void store.focusTime(s, e, c1, c2)}
+          onZoomBy={(f, a) => void store.zoomBy(f, a)}
+          onReorderSignal={(p, d) => void store.reorderWatchedSignal(p, d)}
+          onRemoveSignal={(p) => void store.removeWatchedSignal(p)}
+          onRunCone={(p) => void store.runCone(p)}
+          onRunXOrigin={(p) => void store.runXOrigin(p)}
+        />
+      ),
+      source: (
+        <SourceView
+          file={sourcePath}
+          text={sourceText}
+          focusLine={sourceLine}
+          sourceFiles={workspace?.source_files ?? []}
+          causalSignals={workspace?.ui_state.highlighted_cone ?? []}
+          branchOutcomes={(() => {
+            const ev = workspace?.last_evidence as
+              | {
+                  cone?: { branches?: import("./types").PacketBranchOutcome[] }[];
+                  payload?: {
+                    chain?: { branches?: import("./types").PacketBranchOutcome[] }[];
+                    origin_branches?: import("./types").PacketBranchOutcome[];
+                  };
+                }
+              | null
+              | undefined;
+            const out: import("./types").PacketBranchOutcome[] = [];
+            if (ev?.payload?.origin_branches) out.push(...ev.payload.origin_branches);
+            for (const n of ev?.payload?.chain ?? []) {
+              if (n.branches) out.push(...n.branches);
+            }
+            for (const n of ev?.cone ?? []) {
+              if (n.branches) out.push(...n.branches);
+            }
+            return out;
+          })()}
+          liveSignals={allSignals}
+          c1={workspace?.ui_state.viewport.cursor_primary ?? null}
+          theme={theme}
+          onSelectFile={(f) => void store.focusSource(f, 1)}
+          onJumpBranch={(f, ln) => void store.focusSource(f, ln)}
+        />
+      ),
+      schematic: (
+        <ConeSchematic
+          evidence={workspace?.last_evidence ?? null}
+          onFocusNode={(sig, time, loc) => {
+            store.selectSignal(sig);
+            const vp = workspace?.ui_state.viewport;
+            if (vp) {
+              void store.focusTime(vp.t_start, vp.t_end, time, vp.cursor_secondary);
+            }
+            if (loc) {
+              const idx = loc.lastIndexOf(":");
+              if (idx > 0) {
+                const f = loc.slice(0, idx);
+                const ln = Number(loc.slice(idx + 1));
+                if (Number.isFinite(ln) && ln > 0) {
+                  void store.focusSource(f, ln);
+                }
+              }
+            }
+          }}
+        />
+      ),
+      proposals: (
+        <ProposalsCopilot
+          decisions={workspace?.ui_state.decisions ?? []}
+          mcpDecisionIds={workspace?.mcp_decision_ids ?? []}
+          mcpBridgeEnabled={workspace?.mcp_bridge.enabled ?? false}
+          messages={copilotMessages}
+          ollamaUrl={workspace?.ollama_url ?? "http://localhost:11434"}
+          aiLoading={aiLoading}
+          c1={workspace?.ui_state.viewport.cursor_primary ?? null}
+          onResolveDecision={(id, opt, note) => void store.resolveDecision(id, opt, note)}
+          onDismissDecision={(id) => void store.dismissDecision(id)}
+          onAskOllama={(q) => void store.askOllama(q)}
+          onDiagnoseOllama={() => void store.diagnoseOllama()}
+          onJumpSource={(f, ln) => void store.focusSource(f, ln)}
+        />
+      ),
+      evidence: (
+        <EvidenceConsole
+          evidence={workspace?.last_evidence ?? null}
+          consoleEntries={workspace?.console ?? []}
+          simStdout={workspace?.sim_stdout ?? ""}
+          onRunDiff={(refP, dutP, clk) => void store.runDiff(refP, dutP, clk)}
+          onJumpTime={(t) => {
+            const vp = workspace?.ui_state.viewport;
+            if (vp) void store.focusTime(vp.t_start, vp.t_end, t, vp.cursor_secondary);
+          }}
+        />
+      ),
+    }),
+    [workspace, waveform, sourcePath, sourceText, sourceLine, selectedSignal, radix, theme, allSignals, copilotMessages, aiLoading],
+  );
+
+  const rev = workspace?.ui_state.revision ?? 0;
+  const driverLabel = workspace?.driver_port
+    ? `127.0.0.1:${workspace.driver_port} • rev #${rev}`
+    : `driver: off • rev #${rev}`;
+  const mcpMailbox = workspace?.mcp_bridge;
+  const mcpLabel = mcpMailbox?.enabled
+    ? mcpMailbox.commands_processed > 0
+      ? `MCP: live (${mcpMailbox.commands_processed})`
+      : "MCP: live"
+    : "MCP: off";
+
+  return (
+    <div className={`app ${isMcpAppSurface ? "mcp-app-mode" : ""}`}>
+      <MenuBar menus={menus} macOverlay={isTauriRuntime()}>
+        <span
+          className="driver-pill mcp-pill mono small"
+          data-testid="mcp-bridge-pill"
+          title={
+            mcpMailbox?.enabled
+              ? `Live atomic MCP mailbox bridge: ${mcpMailbox.dir ?? "~/.svpp/live-bridge"}${mcpMailbox.last_command ? ` · last: ${mcpMailbox.last_command}` : ""}`
+              : "MCP mailbox bridge disabled (--no-bridge)"
+          }
+        >
+          <span className={`driver-dot ${mcpMailbox?.enabled ? "online" : ""}`} />
+          {mcpLabel}
+        </span>
+        <span
+          className="driver-pill mono small"
+          title="Live loopback AI UI driver status"
+          style={{ marginLeft: 5 }}
+        >
+          <span className={`driver-dot ${workspace?.driver_port ? "online" : ""}`} />
+          {driverLabel}
+        </span>
+        <select
+          className="theme-select small"
+          data-testid="theme-switcher"
+          aria-label="Theme preset"
+          title="Switch Studio color theme"
+          value={theme}
+          onChange={(e) => store.setTheme(e.target.value as ThemeId)}
+        >
+          {STUDIO_THEMES.map((t) => (
+            <option key={t.id} value={t.id}>
+              {t.label}
+            </option>
+          ))}
+        </select>
+        <button
+          type="button"
+          className="btn small palette-trigger"
+          onClick={() => store.setPaletteOpen(true)}
+          title="Open Command Palette (Cmd+K / Ctrl+K)"
+        >
+          ⌘K
+        </button>
+        <button
+          type="button"
+          className="btn small help-trigger"
+          onClick={() => store.setShortcutsOpen(true)}
+          title="Keyboard & Workflow Guide (?)"
+          aria-label="Keyboard shortcuts"
+        >
+          ?
+        </button>
+      </MenuBar>
+
+      <ContextBar
+        workspace={workspace}
+        radix={radix}
+        layoutPreset={layoutPreset}
+        simBusy={simBusy}
+        onLoadDemo={(d) => void store.loadDemo(d)}
+        onLoadFile={(p, m) => void store.loadFile(p, m)}
+        onPickFile={() => void store.pickAndLoadFile()}
+        onSimControl={(act, ticks) => void store.simControl(act, ticks)}
+        onOpenWhatIf={() => store.openWhatIf(selectedSignal)}
+        onZoomIn={() => void store.zoomBy(0.65)}
+        onZoomOut={() => void store.zoomBy(1.5)}
+        onFitAll={() => void store.fitAll()}
+        onRadixChange={(r) => store.setRadix(r)}
+        onLayoutChange={(p) => store.setLayoutPreset(p)}
+        onOpenDiff={() => store.setDiffModalOpen(true)}
+      />
+
+      {(statusMessage || errorMessage) && (
+        <div className={`banner ${errorMessage ? "banner-err" : "banner-ok"} small`}>
+          <span className="mono">{errorMessage ?? statusMessage}</span>
+          <span className="spacer" />
+          <button type="button" className="btn small" onClick={() => store.clearBanner()}>
+            ×
+          </button>
+        </div>
+      )}
+
+      <main className="workbench-host">
+        {showWelcome ? (
+          <WelcomePane
+            driverPort={workspace?.driver_port ?? null}
+            onLoadDemo={(d) => void store.loadDemo(d)}
+            onLoadFile={(p) => void store.loadFile(p)}
+            onPickFile={() => void store.pickAndLoadFile()}
+            onReturnToWorkbench={() => store.setShowWelcome(false)}
+            onOpenPalette={() => store.setPaletteOpen(true)}
+          />
+        ) : (
+          <WorkbenchDock
+            preset={layoutPreset}
+            slots={slots}
+            dark={getThemeById(theme).colorScheme === "dark"}
+            activePanel={activeDockPanel}
+          />
+        )}
+      </main>
+
+      <footer className="statusbar small mono">
+        <span className="strong">{workspace?.title ?? "SV++"}</span>
+        <span className="muted">
+          {workspace ? `${workspace.signal_count} signals · end_time=${workspace.end_time} ticks` : "Initializing…"}
+        </span>
+        <span className="spacer" />
+        <span className="muted">
+          {isTauriRuntime() ? "Tauri 2 Native" : isMcpAppSurface ? "MCP App (SEP-1865)" : "Web Preview"}
+        </span>
+      </footer>
+
+      <CommandPalette
+        open={paletteOpen}
+        commands={paletteCommands}
+        onClose={() => store.setPaletteOpen(false)}
+      />
+
+      <ShortcutSheet
+        open={shortcutsOpen}
+        onClose={() => store.setShortcutsOpen(false)}
+      />
+
+      <WhatIfDrawer
+        open={whatIfOpen}
+        signals={allSignals}
+        initialSignal={whatIfTargetSignal}
+        defaultStartTime={
+          workspace?.sim_control.finished
+            ? (workspace?.ui_state.viewport.cursor_primary ?? 0)
+            : (workspace?.sim_control.time ?? 0)
+        }
+        simFinished={workspace?.sim_control.finished ?? true}
+        simAvailable={workspace?.sim_control.available ?? false}
+        loading={whatIfLoading}
+        result={whatIfResult}
+        onClose={() => store.setWhatIfOpen(false)}
+        onRun={(forces, ticks, atTime) => void store.runWhatIf(forces, ticks, atTime)}
+        onJumpSignal={(path, tStart, tEnd) => void store.jumpToWhatIfSignal(path, tStart, tEnd)}
+      />
+
+      {diffModalOpen && (
+        <div
+          className="palette-backdrop"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) store.setDiffModalOpen(false);
+          }}
+        >
+          <div className="diff-modal" role="dialog" aria-modal="true" aria-label="Diff Traces">
+            <div className="shortcut-head">
+              <div>
+                <h2 className="shortcut-title">Compare Traces (Seam 5: diff_traces)</h2>
+                <p className="shortcut-sub dim small">
+                  Detect T_div divergence and SV→SC 2-state X-guard violations.
+                </p>
+              </div>
+              <button type="button" className="btn small" onClick={() => store.setDiffModalOpen(false)}>
+                Esc
+              </button>
+            </div>
+            <form
+              className="diff-modal-body"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!diffRef.trim()) return;
+                void store.runDiff(diffRef.trim(), diffDut.trim() || undefined, diffClk.trim() || undefined);
+              }}
+            >
+              <label className="modal-field small">
+                <span>Reference Trace (.vcd / .fst / .sv)</span>
+                <input
+                  className="welcome-input mono"
+                  placeholder="/path/to/golden_ref.vcd"
+                  value={diffRef}
+                  onChange={(e) => setDiffRef(e.target.value)}
+                />
+              </label>
+              <label className="modal-field small">
+                <span>DUT Trace (optional — defaults to active workspace)</span>
+                <input
+                  className="welcome-input mono"
+                  placeholder="Leave blank to compare against active workspace"
+                  value={diffDut}
+                  onChange={(e) => setDiffDut(e.target.value)}
+                />
+              </label>
+              <label className="modal-field small">
+                <span>Clock Signal (optional posedge sampling)</span>
+                <input
+                  className="welcome-input mono"
+                  placeholder="e.g. top.clk"
+                  value={diffClk}
+                  onChange={(e) => setDiffClk(e.target.value)}
+                />
+              </label>
+              <div className="diff-modal-actions">
+                <button type="button" className="btn" onClick={() => store.setDiffModalOpen(false)}>
+                  Cancel
+                </button>
+                <button type="submit" className="btn welcome-primary-btn" disabled={!diffRef.trim()}>
+                  Run diff_traces
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,10 +1,10 @@
-#ifndef SVL_SC_FIXTURE_COMB_ALU_REF_HPP
-#define SVL_SC_FIXTURE_COMB_ALU_REF_HPP
+#ifndef SVPP_SC_FIXTURE_COMB_ALU_REF_HPP
+#define SVPP_SC_FIXTURE_COMB_ALU_REF_HPP
 
 #include <cstdint>
 #include <systemc>
 
-namespace svl_sc_fixtures {
+namespace svpp_sc_fixtures {
 
 struct CombAluRef : sc_core::sc_module {
     sc_core::sc_in<sc_dt::sc_uint<32>>  a{"a"};
@@ -37,9 +37,9 @@ struct CombAluRef : sc_core::sc_module {
     }
 };
 
-} // namespace svl_sc_fixtures
+} // namespace svpp_sc_fixtures
 
-#ifdef SVL_SC_STANDALONE_TEST
+#ifdef SVPP_SC_STANDALONE_TEST
 #include <cassert>
 #include <iostream>
 
@@ -48,7 +48,7 @@ int sc_main(int, char**) {
     sc_core::sc_signal<sc_dt::sc_uint<3>>  op{"op"};
     sc_core::sc_signal<bool>               zero{"zero"};
 
-    svl_sc_fixtures::CombAluRef dut("comb_alu_ref");
+    svpp_sc_fixtures::CombAluRef dut("comb_alu_ref");
     dut.a(a);
     dut.b(b);
     dut.op(op);
@@ -90,6 +90,6 @@ int sc_main(int, char**) {
     std::cout << "PASS comb_alu_ref_standalone\n";
     return 0;
 }
-#endif // SVL_SC_STANDALONE_TEST
+#endif // SVPP_SC_STANDALONE_TEST
 
-#endif // SVL_SC_FIXTURE_COMB_ALU_REF_HPP
+#endif // SVPP_SC_FIXTURE_COMB_ALU_REF_HPP

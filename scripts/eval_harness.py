@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""AlphaEvolve-style automated evaluation & differential oracle harness for svl.
+"""AlphaEvolve-style automated evaluation & differential oracle harness for sv++ (svpp).
 
-Scores the current svl build on three objective axes and emits JSON (`schema: svl.eval/1`):
+Scores the current sv++ build on three objective axes and emits JSON (`schema: svpp.eval/1`):
   1. Conformance parity against an optional local reference simulator (default: ~/Silicon/git/active/insim).
   2. Bit-exact determinism between `--backend scalar` and `--backend parallel`.
   3. Throughput telemetry (`deltas_per_sec`, `wall_us`) on Apple Silicon / host CPU.
@@ -1232,7 +1232,7 @@ endmodule
 ]
 
 
-def run_svl(bin_path: Path, sv_file: Path, backend: str, threads: int | None) -> dict:
+def run_svpp(bin_path: Path, sv_file: Path, backend: str, threads: int | None) -> dict:
     cmd = [str(bin_path), sv_file.name, "--json", "--backend", backend]
     if threads is not None and backend == "parallel":
         cmd.extend(["--threads", str(threads)])
@@ -1240,7 +1240,7 @@ def run_svl(bin_path: Path, sv_file: Path, backend: str, threads: int | None) ->
     try:
         payload = json.loads(proc.stdout.strip())
     except json.JSONDecodeError:
-        payload = {"schema": "svl.raw/1", "stdout": proc.stdout, "stderr": proc.stderr}
+        payload = {"schema": "svpp.raw/1", "stdout": proc.stdout, "stderr": proc.stderr}
     payload["returncode"] = proc.returncode
     return payload
 
@@ -1349,12 +1349,20 @@ def materialize_case(base_dir: Path, case: EvalCase) -> Path:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="svl automated evaluation & differential harness")
+    parser = argparse.ArgumentParser(description="sv++ automated evaluation & differential harness")
     parser.add_argument(
+        "--svpp",
         "--svl",
+        dest="svpp",
         type=Path,
-        default=Path(__file__).resolve().parent.parent / "target" / "release" / "svl",
-        help="Path to svl binary (default: target/release/svl)",
+        default=Path(__file__).resolve().parent.parent
+        / "out"
+        / "build"
+        / "release"
+        / "apps"
+        / "svpp"
+        / "sv++",
+        help="Path to sv++ / svpp binary (default: out/build/release/apps/svpp/sv++)",
     )
     parser.add_argument(
         "--oracle",
@@ -1371,12 +1379,12 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    if not args.svl.exists():
+    if not args.svpp.exists():
         print(
             json.dumps(
                 {
-                    "schema": "svl.eval/1",
-                    "error": f"svl binary not found at {args.svl}; build with `cargo build --release --all-features`",
+                    "schema": "svpp.eval/1",
+                    "error": f"sv++ binary not found at {args.svpp}; build with `cmake --preset release && cmake --build --preset release`",
                 }
             )
         )
@@ -1389,7 +1397,7 @@ def main() -> int:
             print(
                 json.dumps(
                     {
-                        "schema": "svl.eval/1",
+                        "schema": "svpp.eval/1",
                         "error": f"--cases-dir does not exist or is not a directory: {args.cases_dir}",
                     }
                 )
@@ -1405,13 +1413,13 @@ def main() -> int:
     total_deltas = 0
     total_wall_us = 0
 
-    with tempfile.TemporaryDirectory(prefix="svl_eval_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="svpp_eval_") as tmp:
         tmp_root = Path(tmp)
         for case in cases:
             sv_path = materialize_case(tmp_root, case)
 
-            scalar = run_svl(args.svl, sv_path, "scalar", None)
-            parallel = run_svl(args.svl, sv_path, "parallel", args.threads)
+            scalar = run_svpp(args.svpp, sv_path, "scalar", None)
+            parallel = run_svpp(args.svpp, sv_path, "parallel", args.threads)
 
             ok = scalar.get("returncode") == 0 and parallel.get("returncode") == 0
             det = (
@@ -1462,7 +1470,7 @@ def main() -> int:
 
     deltas_per_sec = (total_deltas * 1_000_000.0 / total_wall_us) if total_wall_us > 0 else 0.0
     summary = {
-        "schema": "svl.eval/1",
+        "schema": "svpp.eval/1",
         "total_cases": len(cases),
         "passed": passed,
         "determinism_passed": determinism_ok,

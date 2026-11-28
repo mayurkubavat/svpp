@@ -1,12 +1,12 @@
-#ifndef SVL_SC_FIXTURE_PIPELINED_ALU_REF_HPP
-#define SVL_SC_FIXTURE_PIPELINED_ALU_REF_HPP
+#ifndef SVPP_SC_FIXTURE_PIPELINED_ALU_REF_HPP
+#define SVPP_SC_FIXTURE_PIPELINED_ALU_REF_HPP
 
 #include <cstdint>
 #include <limits>
 #include <systemc>
 #include <utility>
 
-namespace svl_sc_fixtures {
+namespace svpp_sc_fixtures {
 
 struct PipelinedAluRef : sc_core::sc_module {
     sc_core::sc_in<bool>                 clk{"clk"};
@@ -109,9 +109,9 @@ struct PipelinedAluRef : sc_core::sc_module {
     }
 };
 
-} // namespace svl_sc_fixtures
+} // namespace svpp_sc_fixtures
 
-#ifdef SVL_SC_STANDALONE_TEST
+#ifdef SVPP_SC_STANDALONE_TEST
 #include <iostream>
 #include <vector>
 
@@ -133,7 +133,7 @@ int sc_main(int, char**) {
     sc_core::sc_signal<sc_dt::sc_int<64>> res{"res"};
     sc_core::sc_signal<bool> ovf{"ovf"};
 
-    svl_sc_fixtures::PipelinedAluRef dut("pipelined_alu_ref");
+    svpp_sc_fixtures::PipelinedAluRef dut("pipelined_alu_ref");
     dut.clk(clk);
     dut.rst_n(rst_n);
     dut.valid_in(valid_in);
@@ -193,7 +193,7 @@ int sc_main(int, char**) {
         int64_t exp_res = 0;
         bool exp_ovf = false;
         if (exp_s1_valid) {
-            auto [r, o] = svl_sc_fixtures::PipelinedAluRef::compute_alu(exp_s1_op, exp_s1_a, exp_s1_b);
+            auto [r, o] = svpp_sc_fixtures::PipelinedAluRef::compute_alu(exp_s1_op, exp_s1_a, exp_s1_b);
             exp_res = r;
             exp_ovf = o;
         }
@@ -214,6 +214,6 @@ int sc_main(int, char**) {
     std::cout << "PASS pipelined_alu_ref\n";
     return 0;
 }
-#endif // SVL_SC_STANDALONE_TEST
+#endif // SVPP_SC_STANDALONE_TEST
 
-#endif // SVL_SC_FIXTURE_PIPELINED_ALU_REF_HPP
+#endif // SVPP_SC_FIXTURE_PIPELINED_ALU_REF_HPP

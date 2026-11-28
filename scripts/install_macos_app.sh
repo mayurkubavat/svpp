@@ -3,26 +3,32 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-APP_NAME="SVL"
+APP_NAME="SV++"
 BUNDLE_DIR="/Applications/${APP_NAME}.app"
 MACOS_DIR="${BUNDLE_DIR}/Contents/MacOS"
 RESOURCES_DIR="${BUNDLE_DIR}/Contents/Resources"
+LOCAL_BIN_DIR="${HOME}/.local/bin"
 
-echo "==> Building SVL React/Vite frontend (apps/svl-studio/dist/)"
+echo "==> Generating Apple Calendar–style SV++ AppIcon.icns & SVG assets"
+ICON_TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "${ICON_TMP_DIR}"' EXIT
+python3 scripts/generate_app_icon.py --icns "${ICON_TMP_DIR}/AppIcon.icns"
+
+echo "==> Building SV++ React/Vite frontend (apps/svpp-studio/dist/)"
 (
-    cd apps/svl-studio
+    cd apps/svpp-studio
     if [[ ! -d node_modules ]]; then
         npm ci
     fi
     npm run build
 )
 
-echo "==> Building pure-C++23 release binaries (svl & svl-studio)"
+echo "==> Building pure-C++23 release binaries (svpp & svpp-studio)"
 cmake --preset release
-cmake --build --preset release --target svl svl-studio
+cmake --build --preset release --target svpp svpp-studio
 
-BIN_PATH="out/build/release/apps/svl-studio/host/svl-studio"
-CLI_PATH="out/build/release/apps/svl/svl"
+BIN_PATH="out/build/release/apps/svpp-studio/host/svpp-studio"
+CLI_PATH="out/build/release/apps/svpp/svpp"
 if [[ ! -x "${BIN_PATH}" || ! -x "${CLI_PATH}" ]]; then
     echo "ERROR: expected release binaries at ${BIN_PATH} and ${CLI_PATH}"
     exit 1
@@ -31,13 +37,14 @@ fi
 echo "==> Packaging ${BUNDLE_DIR} (zero Rust, native macOS WKWebView)"
 rm -rf "${BUNDLE_DIR}"
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}/dist"
-cp "${BIN_PATH}" "${MACOS_DIR}/svl-studio"
-cp "${CLI_PATH}" "${MACOS_DIR}/svl"
-cp -R apps/svl-studio/dist/. "${RESOURCES_DIR}/dist/"
-chmod +x "${MACOS_DIR}/svl-studio" "${MACOS_DIR}/svl"
+cp "${BIN_PATH}" "${MACOS_DIR}/svpp-studio"
+cp "${CLI_PATH}" "${MACOS_DIR}/svpp"
+ln -sf svpp "${MACOS_DIR}/sv++"
+cp -R apps/svpp-studio/dist/. "${RESOURCES_DIR}/dist/"
+chmod +x "${MACOS_DIR}/svpp-studio" "${MACOS_DIR}/svpp"
 
-if [[ -f "apps/svl-studio/assets/icons/icon.icns" ]]; then
-    cp "apps/svl-studio/assets/icons/icon.icns" "${RESOURCES_DIR}/AppIcon.icns"
+if [[ -f "${ICON_TMP_DIR}/AppIcon.icns" ]]; then
+    cp "${ICON_TMP_DIR}/AppIcon.icns" "${RESOURCES_DIR}/AppIcon.icns"
 fi
 
 cat > "${BUNDLE_DIR}/Contents/Info.plist" <<'PLIST'
@@ -46,17 +53,17 @@ cat > "${BUNDLE_DIR}/Contents/Info.plist" <<'PLIST'
 <plist version="1.0">
 <dict>
   <key>CFBundleName</key>
-  <string>SVL</string>
+  <string>SV++</string>
   <key>CFBundleDisplayName</key>
-  <string>SVL</string>
+  <string>SV++</string>
   <key>CFBundleIdentifier</key>
-  <string>dev.svl.studio</string>
+  <string>com.mayurkubavat.svpp</string>
   <key>CFBundleVersion</key>
-  <string>0.5.0</string>
+  <string>0.8.0</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.5.0</string>
+  <string>0.8.0</string>
   <key>CFBundleExecutable</key>
-  <string>svl-studio</string>
+  <string>svpp-studio</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundlePackageType</key>
@@ -67,4 +74,10 @@ cat > "${BUNDLE_DIR}/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-echo "Installed ${BUNDLE_DIR} cleanly."
+echo "==> Installing CLI into ${LOCAL_BIN_DIR} (svpp + sv++ symlink)"
+mkdir -p "${LOCAL_BIN_DIR}"
+cp "${CLI_PATH}" "${LOCAL_BIN_DIR}/svpp"
+chmod +x "${LOCAL_BIN_DIR}/svpp"
+ln -sf svpp "${LOCAL_BIN_DIR}/sv++"
+
+echo "Installed ${BUNDLE_DIR} and ${LOCAL_BIN_DIR}/sv++ cleanly."

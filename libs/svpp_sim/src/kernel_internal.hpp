@@ -1,0 +1,365 @@
+#pragma once
+
+#include <cstdint>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "svpp/sim/kernel.hpp"
+#include "svpp/sim/vcd.hpp"
+#ifdef SVPP_HAS_TASKFLOW
+#include <taskflow/taskflow.hpp>
+#endif
+
+namespace svpp::sim {
+
+namespace detail {
+
+Bit4 InvertBit4(Bit4 b) noexcept;
+Bit4 EvalTriBufBit(Bit4 d, Bit4 en, bool invert_data, bool invert_en) noexcept;
+Logic4 FillBits(uint32_t width, Bit4 bit, bool is_signed = false);
+Logic4 Bit1(Bit4 b);
+Logic4 Bool1(bool v);
+std::optional<int> CompareLogic4(const Logic4& a, const Logic4& b, bool as_signed);
+Logic4 EvalLogicalEq(const Logic4& a, const Logic4& b, bool negate);
+Logic4 EvalCaseEq(const Logic4& a, const Logic4& b, bool negate);
+Logic4 EvalWildEq(const Logic4& a, const Logic4& b, bool negate);
+Logic4 EvalShift(const Logic4& lhs, const Logic4& rhs, ir::IrBinaryOp op);
+Logic4 EvalUnary(ir::IrUnaryOp op, const Logic4& v);
+Logic4 EvalBinary(ir::IrBinaryOp op, const Logic4& a, const Logic4& b);
+Logic4 ExtractSlice(const Logic4& base, int64_t lsb, uint32_t width, bool result_signed);
+Logic4 ApplySliceWrite(const Logic4& current, const Logic4& rhs, int64_t lsb, uint32_t width);
+std::string FormatBinary(const Logic4& v, bool trim_zeros);
+std::string FormatHex(const Logic4& v, bool trim_zeros);
+std::string FormatDecimal(const Logic4& v, bool zero_width);
+bool MatchesEdge(ir::IrEdge edge, Bit4 old_lsb, Bit4 new_lsb) noexcept;
+
+/// Cache-line-isolated write log for lock-free parallel wave evaluation.
+struct alignas(128) SimWriteLog {
+  struct DirectWrite {
+    ProcessId proc = ProcessId::Invalid();
+    SignalId sig = SignalId::Invalid();
+    std::optional<int64_t> slice_lsb;
+    uint32_t slice_width = 0;
+    Logic4 value;
+  };
+  struct NetDriverWrite {
+    ProcessId proc = ProcessId::Invalid();
+    NetId net = NetId::Invalid();
+    DriverId driver = DriverId::Invalid();
+    Logic4 value;
+  };
+  std::vector<DirectWrite> direct_writes;
+  std::vector<NetDriverWrite> net_writes;
+
+  void Clear() noexcept {
+    direct_writes.clear();
+    net_writes.clear();
+  }
+};
+
+}  // namespace detail
+
+struct Kernel::Impl {
+  // Multi-driver net state: `net_drivers[net_idx][drv_idx]` holds the driver's slice value.
+  std::vector<std::vector<Logic4>> net_drivers;
+
+  // Signal -> sensitive processes waiting on it (static continuous/gate + dynamic event waiters).
+  std::vector<std::vector<ProcessId>> static_fanout;
+
+  struct DynamicWaiter {
+    ProcessId proc = ProcessId::Invalid();
+    ir::IrEdge edge = ir::IrEdge::kLevel;
+  };
+  std::vector<std::vector<DynamicWaiter>> dynamic_waiters;
+
+  // Procedural execution stack frame (supports arbitrary suspension inside tasks & loops).
+  struct ExecFrame {
+    enum class Kind : uint8_t {
+      kStmt,
+      kBlock,
+      kFor,
+      kWhile,
+      kRepeat,
+      kForever,
+      kAlwaysLoop,
+      kTaskCall,
+      kCycleDelay,
+    };
+    Kind kind = Kind::kStmt;
+    const ir::IrStmt* stmt = nullptr;
+    size_t index = 0;            ///< Next statement index in block/task, or phase in `For`/`While`.
+    int64_t remaining = 0;       ///< Remaining count for `Repeat` or `CycleDelay` (`##N`).
+    uint32_t subprogram_id = 0;  ///< For `kTaskCall`.
+    const std::vector<std::optional<ir::IrLvalue>>* out_lvals = nullptr;
+    std::vector<Logic4> saved_locals;           ///< Caller locals restored on task return.
+    ObjectId saved_this = ObjectId::Invalid();  ///< Caller `this` handle restored on method return.
+    SignalId cycle_clk = SignalId::Invalid();
+    ir::IrEdge cycle_edge = ir::IrEdge::kPosedge;
+  };
+
+  struct ProcRuntime {
+    std::vector<ExecFrame> frames;
+    std::vector<Logic4> locals;
+    bool active = false;
+    bool finished = false;
+    bool suspended = false;
+    bool killed = false;
+    bool waiting_event = false;
+    bool waiting_delay = false;
+    bool queued_active = false;
+    ProcessId parent_proc = ProcessId::Invalid();
+    uint32_t fork_group_id = 0;
+    bool waiting_fork = false;
+    uint32_t waiting_fork_group = 0;  ///< 0 = any group (`wait fork`), >0 = specific `fork..join`.
+    bool wait_any_mode = false;
+    ObjectId current_this = ObjectId::Invalid();
+    std::vector<ProcessId> await_waiters;
+  };
+
+  std::vector<ProcRuntime> procs;
+  HvlHeap hvl_heap;
+  std::vector<std::string> string_signals;
+  StateBuffer preponed_state;
+  std::vector<uint32_t> nba_event_triggers;
+  uint32_t next_fork_group_id = 1;
+
+  struct NbaSignalWrite {
+    SignalId sig = SignalId::Invalid();
+    std::optional<int64_t> slice_lsb;
+    uint32_t slice_width = 0;
+    Logic4 value;
+    ProcessId driver = ProcessId::Invalid();
+  };
+
+  struct NbaArrayWrite {
+    ArrayId arr = ArrayId::Invalid();
+    uint32_t linear_idx = 0;
+    std::optional<int64_t> slice_lsb;
+    uint32_t slice_width = 0;
+    Logic4 value;
+  };
+
+  struct StrobeEntry {
+    const ir::DisplayIrStmt* stmt = nullptr;
+    std::vector<Logic4> locals_snapshot;
+  };
+
+  struct TimeSlot {
+    std::vector<ProcessId> wake_procs;
+    std::vector<Kernel::ExternalCallback> ext_callbacks;
+  };
+
+  std::deque<ProcessId> active_queue;
+  std::deque<ProcessId> inactive_queue;
+  std::vector<NbaSignalWrite> nba_signal_queue;
+  std::vector<NbaArrayWrite> nba_array_queue;
+  std::vector<StrobeEntry> strobe_queue;
+  std::vector<Kernel::ExternalCallback> rw_synch_callbacks;
+  std::vector<Kernel::ExternalCallback> ro_synch_callbacks;
+  std::vector<Kernel::ExternalCallback> next_sim_time_callbacks;
+  std::map<uint64_t, TimeSlot> time_wheel;
+  std::optional<Error> runtime_error;
+
+  ir::PartitionPlan plan;
+  std::vector<detail::SimWriteLog> parallel_logs;
+#ifdef SVPP_HAS_TASKFLOW
+  std::unique_ptr<tf::Executor> executor;
+#endif
+
+  // IEEE 1800-2023 §16 Concurrent & Immediate SVA Runtime State
+  struct SvaNfaState {
+    bool in_consequent = false;
+    uint32_t step_idx = 0;
+    uint32_t wait_min = 0;  ///< Remaining minimum cycles before evaluating `step_idx`.
+    uint32_t wait_max = 0;  ///< Remaining maximum cycles before `step_idx` expires.
+  };
+
+  struct SvaAttempt {
+    uint32_t start_cycle = 0;
+    uint64_t start_time = 0;
+    bool ante_ever_matched = false;
+    std::vector<SvaNfaState> frontier;
+  };
+
+  struct SvaMonitorState {
+    uint32_t cycle = 0;
+    std::deque<StateBuffer>
+        history;  ///< Preponed state snapshots at prior clock ticks (back=prev).
+    std::vector<SvaAttempt> attempts;
+  };
+
+  std::vector<SvaMonitorState> sva_monitors;
+  std::vector<std::vector<uint32_t>> sva_by_clock;
+  std::vector<uint32_t> pending_sva_ticks;
+  const std::deque<StateBuffer>* active_sva_history_ = nullptr;
+  uint64_t assertions_passed = 0;
+  uint64_t assertions_failed = 0;
+  uint64_t assertions_vacuous = 0;
+  uint64_t assertions_covered = 0;
+  std::vector<AssertionEvent> assertion_events;
+  std::vector<IllegalBinHit> illegal_bin_hits;
+  std::vector<PowerDomainEvent> power_events;
+  std::vector<PstTransitionEvent> pst_transitions;
+  std::vector<Logic4> lp_prev_state;
+  struct EventCovTrigger {
+    uint32_t cg_handle = 0;
+    uint32_t cg_id = 0;
+  };
+  std::vector<EventCovTrigger> event_cov_triggers;
+  std::vector<uint32_t> pending_cov_samples;
+
+  VcdWriter vcd;
+  std::string stdout_buf;
+  bool stop_requested = false;
+  uint64_t delta_count = 0;
+  uint32_t current_delta = 0;
+
+  // Local string pool, file I/O descriptors, and positive clocking input-skew history.
+  const std::vector<ir::LocalSlotMeta>* current_local_metas_ = nullptr;
+  std::unordered_map<uint64_t, std::string> local_string_pool;
+  uint64_t next_local_str_id = 1;
+  struct OpenFile {
+    std::fstream stream;
+    std::string mode;
+  };
+  std::unordered_map<int32_t, std::unique_ptr<OpenFile>> open_files;
+  int32_t next_fd = 1;
+  std::filesystem::path active_work_dir;
+  bool track_clocking_history = false;
+  std::vector<std::vector<std::pair<uint64_t, Logic4>>> sig_history;
+
+  struct EvalVal {
+    bool is_string = false;
+    bool is_real = false;
+    double real_val = 0.0;
+    Logic4 logic = Logic4::Zero(1);
+    std::string str;
+  };
+
+  StateBuffer* mut_state_for_calls_ = nullptr;
+  std::vector<Logic4>* caller_locals_for_calls_ = nullptr;
+  Kernel* owner_kernel_ = nullptr;
+  ProcessId current_proc_ = ProcessId::Invalid();
+  ObjectId current_this_ = ObjectId::Invalid();
+
+  void RecordClockingHistory(uint64_t t, const StateBuffer& st);
+  uint64_t InternLocalString(std::string_view sv);
+  std::string LookupLocalString(uint64_t id) const;
+  int32_t ExecFopen(std::string_view path_str, std::string_view mode_str);
+  int32_t ExecFscanfImpl(const ir::SimDesign& design, int32_t fd, std::string_view fmt_str,
+                         const std::vector<std::optional<ir::IrLvalue>>& out_lvals,
+                         size_t lval_offset, std::vector<Logic4>& target_locs, uint64_t now);
+  bool PerformCheckedCast(const ir::SimDesign& design, StateBuffer& state,
+                          const ir::IrLvalue& dest_lv, const Logic4& src_bits,
+                          std::optional<std::string_view> src_str, std::vector<Logic4>& target_locs,
+                          uint64_t now, ProcessId driver);
+  static double EvalValAsDouble(const EvalVal& v) noexcept;
+  EvalVal EvalExpr(const ir::SimDesign& design, const StateBuffer& state, const ir::IrExpr& expr,
+                   const std::vector<Logic4>& locals, uint64_t now, uint32_t rec_depth,
+                   std::optional<uint32_t> ctx_width = std::nullopt);
+  std::optional<uint32_t> EvalArrayLinearIndex(const ir::SimDesign& design,
+                                               const StateBuffer& state, const ir::SimArray& arr,
+                                               const std::vector<ir::IrExprPtr>& idx_exprs,
+                                               const std::vector<Logic4>& locals, uint64_t now,
+                                               uint32_t rec_depth);
+  EvalVal EvalHvlNew(const ir::SimDesign& design, const StateBuffer& state,
+                     const ir::HvlNewIrExpr& ne, const std::vector<Logic4>& locals, uint64_t now,
+                     uint32_t rec_depth);
+  ir::HvlKind InferReceiverHvlKind(const ir::SimDesign& design, const ir::IrExpr& recv) const;
+  std::optional<uint32_t> InferReceiverEnumId(const ir::SimDesign& design,
+                                              const ir::IrExpr& recv) const;
+  EvalVal EvalHvlIndexRead(const ir::SimDesign& design, const StateBuffer& state,
+                           const ir::HvlIndexReadIrExpr& rd, const std::vector<Logic4>& locals,
+                           uint64_t now, uint32_t rec_depth);
+  EvalVal EvalObjFieldRead(const ir::SimDesign& design, const StateBuffer& state,
+                           const ir::ObjFieldReadIrExpr& rd, const std::vector<Logic4>& locals,
+                           uint64_t now, uint32_t rec_depth);
+  EvalVal EvalHvlMethodExpr(const ir::SimDesign& design, const StateBuffer& state,
+                            const ir::HvlMethodCallIrExpr& mc, const std::vector<Logic4>& locals,
+                            uint64_t now, uint32_t rec_depth);
+  void SampleCovergroupInstance(const ir::SimDesign& design, const StateBuffer& state,
+                                uint32_t cg_handle, const std::vector<ir::IrExprPtr>& args,
+                                const std::vector<Logic4>& caller_locals, uint64_t now,
+                                uint32_t rec_depth);
+  void ExecCovDbStmt(const ir::SimDesign& design, const StateBuffer& state,
+                     const ir::CovDbIrStmt& stmt, const std::vector<Logic4>& locals, uint64_t now,
+                     uint32_t rec_depth);
+  EvalVal EvalRandomizeExpr(const ir::SimDesign& design, const StateBuffer& state,
+                            const ir::RandomizeIrExpr& re, const std::vector<Logic4>& locals,
+                            uint64_t now, uint32_t rec_depth);
+  EvalVal EvalCrvModeExpr(const ir::SimDesign& design, const StateBuffer& state,
+                          const ir::CrvModeIrExpr& mq, const std::vector<Logic4>& locals,
+                          uint64_t now, uint32_t rec_depth);
+  void ExecCrvModeStmt(const ir::SimDesign& design, const StateBuffer& state,
+                       const ir::CrvModeIrStmt& ms, const std::vector<Logic4>& locals, uint64_t now,
+                       uint32_t rec_depth);
+  EvalVal EvalDpiCall(const ir::SimDesign& design, const StateBuffer& state,
+                      const ir::SimSubprogram& sub, const std::vector<ir::IrExprPtr>& args,
+                      const std::vector<std::optional<ir::IrLvalue>>& arg_lvals,
+                      const std::vector<Logic4>& caller_locals, uint64_t now, uint32_t rec_depth);
+  EvalVal EvalPureOrMutatingFunc(const ir::SimDesign& design, const StateBuffer& state,
+                                 const ir::FuncCallIrExpr& call,
+                                 const std::vector<Logic4>& caller_locals, uint64_t now,
+                                 uint32_t rec_depth);
+  void ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& state, const ir::IrStmt& stmt,
+                    const ir::SimSubprogram& sub, std::vector<Logic4>& locals, uint64_t now,
+                    uint32_t rec_depth, bool& returned, bool& broke, bool& continued);
+  void WriteLocalLval(const ir::LocalLval& lv, const Logic4& rhs, std::vector<Logic4>& locals,
+                      const ir::SimDesign& design, const StateBuffer& state, uint64_t now,
+                      uint32_t rec_depth);
+  void CommitSignalWrite(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
+                         const Logic4& new_val, ProcessId driver);
+  void CommitNetDriverWrite(const ir::SimDesign& design, StateBuffer& state, NetId net_id,
+                            DriverId drv_id, const Logic4& slice_val, ProcessId driver);
+  void OnSignalChanged(SignalId sig, const Logic4& old_val, const Logic4& new_val,
+                       ProcessId driver);
+  void EnqueueActive(ProcessId pid);
+  void ScheduleClockingSkewWrite(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
+                                 Logic4 val, uint64_t delay, uint64_t now, ProcessId driver);
+  void CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer& state, const ir::IrLvalue& lv,
+                            const Logic4& rhs, std::vector<Logic4>& locals, uint64_t now,
+                            ProcessId driver,
+                            std::optional<std::string_view> rhs_str = std::nullopt);
+  void ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuffer& state,
+                         const ir::IrLvalue& lv, const Logic4& rhs,
+                         const std::vector<Logic4>& locals, uint64_t now, ProcessId driver);
+  Logic4 EvalGateOutput(const ir::SimDesign& design, const StateBuffer& state,
+                        const ir::GateEvalSpec& spec, uint64_t now);
+  void EvalCombinationalIntoLog(const ir::SimDesign& design, const StateBuffer& state,
+                                const ir::SimProcess& proc, uint64_t now, detail::SimWriteLog& log);
+  std::string FormatDisplayArgs(const ir::SimDesign& design, const StateBuffer& state,
+                                const std::vector<ir::IrExprPtr>& args,
+                                const std::vector<Logic4>& locals, uint64_t now);
+  std::string FormatDisplay(const ir::SimDesign& design, const StateBuffer& state,
+                            const ir::DisplayIrStmt& ds, const std::vector<Logic4>& locals,
+                            uint64_t now);
+  Status ExecReadMem(const ir::SimDesign& design, StateBuffer& state, const ir::ReadMemIrStmt& rm,
+                     const std::vector<Logic4>& locals, uint64_t now,
+                     const std::filesystem::path& work_dir);
+  void DisableDescendants(ProcessId parent_id);
+  void NotifyForkChildFinished(ProcessId child_id);
+  void TriggerEventHandle(uint32_t handle, uint64_t now);
+  void NotifyProcessFinished(ProcessId pid);
+  void KillProcess(ProcessId target);
+  const std::vector<ir::LocalSlotMeta>* ActiveLocalMetasForProc(const ir::SimDesign& design,
+                                                                ProcessId pid) const;
+  Status RunProceduralProcess(const ir::SimDesign& design, StateBuffer& state, ProcessId pid,
+                              uint64_t now, const std::filesystem::path& work_dir);
+  void RecordAssertionEvent(AssertionEvent ev);
+  void ExecSvaActionStmt(const ir::SimDesign& design, StateBuffer& state, const ir::IrStmt* stmt,
+                         uint64_t now);
+  void EvaluatePendingSvaTicks(const ir::SimDesign& design, StateBuffer& state, uint64_t now);
+  void FinishTaskCallFrame(const ir::SimDesign& design, StateBuffer& state, ProcRuntime& pr,
+                           uint64_t now, ProcessId pid);
+};
+
+}  // namespace svpp::sim

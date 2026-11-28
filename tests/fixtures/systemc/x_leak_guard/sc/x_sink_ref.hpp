@@ -1,10 +1,10 @@
-#ifndef SVL_SC_FIXTURE_X_SINK_REF_HPP
-#define SVL_SC_FIXTURE_X_SINK_REF_HPP
+#ifndef SVPP_SC_FIXTURE_X_SINK_REF_HPP
+#define SVPP_SC_FIXTURE_X_SINK_REF_HPP
 
 #include <cstdint>
 #include <systemc>
 
-namespace svl_sc_fixtures {
+namespace svpp_sc_fixtures {
 
 // 2-state SystemC reference model for x_pipe_dut (clean known-data behavior)
 struct XSinkRef : sc_core::sc_module {
@@ -68,9 +68,9 @@ struct XSinkConsumer : sc_core::sc_module {
     }
 };
 
-} // namespace svl_sc_fixtures
+} // namespace svpp_sc_fixtures
 
-#ifdef SVL_SC_STANDALONE_TEST
+#ifdef SVPP_SC_STANDALONE_TEST
 #include <cassert>
 #include <iostream>
 
@@ -81,7 +81,7 @@ int sc_main(int, char**) {
     sc_core::sc_signal<sc_dt::sc_uint<8>> din{"din"}, rtl_bus{"rtl_bus"}, dout{"dout"};
     sc_core::sc_signal<bool>           parity{"parity"};
 
-    svl_sc_fixtures::XSinkRef ref("x_sink_ref");
+    svpp_sc_fixtures::XSinkRef ref("x_sink_ref");
     ref.clk(clk);
     ref.rst_n(rst_n);
     ref.inject_x(inject_x);
@@ -92,7 +92,7 @@ int sc_main(int, char**) {
 
     sc_core::sc_signal<sc_dt::sc_uint<8>> c_out{"c_out"};
     sc_core::sc_signal<bool>              c_nz{"c_nz"};
-    svl_sc_fixtures::XSinkConsumer consumer("x_sink_consumer");
+    svpp_sc_fixtures::XSinkConsumer consumer("x_sink_consumer");
     consumer.bus_in(rtl_bus);
     consumer.bus_out(c_out);
     consumer.nonzero(c_nz);
@@ -122,6 +122,6 @@ int sc_main(int, char**) {
     std::cout << "PASS x_sink_ref_standalone\n";
     return 0;
 }
-#endif // SVL_SC_STANDALONE_TEST
+#endif // SVPP_SC_STANDALONE_TEST
 
-#endif // SVL_SC_FIXTURE_X_SINK_REF_HPP
+#endif // SVPP_SC_FIXTURE_X_SINK_REF_HPP

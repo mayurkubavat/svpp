@@ -1,0 +1,152 @@
+// =============================================================================
+// svpp/dpi/dpi.hpp — IEEE 1800-2023 §35 DPI-C Runtime & Dynamic Loader
+// =============================================================================
+//
+// HOW THIS MODULE WORKS
+// ---------------------
+// Implements the IEEE 1800-2023 §35 Direct Programming Interface (DPI-C):
+//   - Bit-exact planar marshaling (`Logic4ToSvLogicVec` / `SvLogicVecToLogic4`
+//     using `aval = val ^ xz, bval = xz` per IEEE 1800 §35.5.5).
+//   - Active DPI scope context (`svGetScope`, `svSetScope`, `svGetScopeFromName`,
+//     `svGetNameFromScope`, `svPutUserData`, `svGetUserData`).
+//   - Portable POSIX `dlopen`/`dlsym`/`dlclose` shared-library loader (macOS &
+//     Linux) for compiled C/C++ DPI libraries (`-sv_lib <path>`).
+//   - `DpiRuntime`: implements `svpp::sim::DpiDispatcher` so live SV `import "DPI-C"`
+//     calls execute directly inside `svpp::sim::Kernel` and `export "DPI-C"`
+//     callbacks dispatch from C back into live SV subprograms.
+// =============================================================================
+
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include "svpp/base/error.hpp"
+#include "svpp/base/logic4.hpp"
+#include "svpp/dpi/svdpi.h"
+#include "svpp/ir/design.hpp"
+#include "svpp/sim/kernel.hpp"
+
+namespace svpp::dpi {
+
+/// Converts `svpp::Logic4` to IEEE 1800 §35.5.5 `svLogicVecVal` words (`aval`/`bval`).
+[[nodiscard]] std::vector<svLogicVecVal> Logic4ToSvLogicVec(const Logic4& v);
+
+/// Converts IEEE 1800 §35.5.5 `svLogicVecVal` words back to `svpp::Logic4`.
+[[nodiscard]] Logic4 SvLogicVecToLogic4(const svLogicVecVal* vec, uint32_t width,
+                                        bool is_signed = false);
+
+/// RAII wrapper around a dynamically loaded C/C++ DPI-C shared library (`dlopen`).
+class DpiLibrary {
+ public:
+  DpiLibrary() = default;
+  ~DpiLibrary();
+
+  DpiLibrary(const DpiLibrary&) = delete;
+  DpiLibrary& operator=(const DpiLibrary&) = delete;
+  DpiLibrary(DpiLibrary&& other) noexcept;
+  DpiLibrary& operator=(DpiLibrary&& other) noexcept;
+
+  [[nodiscard]] static Result<DpiLibrary> Open(const std::filesystem::path& path);
+
+  /// Looks up a C symbol by name and casts it to function pointer `Fn`.
+  template <typename Fn>
+  [[nodiscard]] Result<Fn> Lookup(std::string_view symbol) const {
+    SVPP_ASSIGN_OR_RETURN(void* raw, LookupRaw(symbol));
+    return reinterpret_cast<Fn>(raw);
+  }
+
+  /// Raw symbol lookup (used by `DpiRuntime`).
+  [[nodiscard]] Result<void*> LookupSymbol(std::string_view symbol) const {
+    return LookupRaw(symbol);
+  }
+
+  [[nodiscard]] bool IsOpen() const noexcept { return handle_ != nullptr; }
+
+ private:
+  [[nodiscard]] Result<void*> LookupRaw(std::string_view symbol) const;
+
+  void* handle_ = nullptr;
+};
+
+/// Registers named hierarchical scopes for `svGetScopeFromName` / `svSetScope` / `svGetScope`.
+class DpiScopeTable {
+ public:
+  DpiScopeTable() = default;
+  ~DpiScopeTable();
+
+  svScope RegisterScope(std::string full_path);
+  void Activate();
+  void Deactivate();
+
+ private:
+  struct ScopeEntry {
+    std::string name;
+    std::unordered_map<void*, void*> user_data;
+  };
+
+  std::vector<std::unique_ptr<ScopeEntry>> scopes_;
+};
+
+/// C->SV `export "DPI-C"` callback registry.
+using ExportCallback = std::function<int64_t(int64_t)>;
+
+void RegisterExportCallback(std::string name, ExportCallback cb);
+[[nodiscard]] Result<int64_t> InvokeExportCallback(std::string_view name, int64_t arg);
+void ClearExportCallbacks();
+
+/// Live DPI-C runtime attaching one or more `-sv_lib` libraries to a `Kernel`.
+class DpiRuntime final : public sim::DpiDispatcher {
+ public:
+  DpiRuntime() = default;
+  ~DpiRuntime() override;
+
+  DpiRuntime(const DpiRuntime&) = delete;
+  DpiRuntime& operator=(const DpiRuntime&) = delete;
+
+  /// Registers an in-process built-in DPI-C handler (e.g., `sclp_dpi_*` from `svpp_lp`)
+  /// without requiring an external `-sv_lib` dynamic library.
+  using BuiltinHandler = std::function<Result<sim::DpiArgVal>(std::string_view scope_path,
+                                                              std::vector<sim::DpiArgVal>& args)>;
+  void RegisterBuiltinHandler(std::string c_name, BuiltinHandler handler);
+
+  /// Loads a compiled C/C++ shared library (`.dylib`/`.so`) for `import "DPI-C"` resolution.
+  [[nodiscard]] Status LoadLibrary(const std::filesystem::path& path);
+
+  /// Binds all design scopes, registers `export "DPI-C"` callbacks into `kernel`,
+  /// and installs this runtime as `kernel.SetDpiDispatcher(this)`.
+  void Attach(const ir::SimDesign& design, sim::Kernel& kernel);
+
+  /// Detaches from the kernel and clears registered export callbacks.
+  void Detach();
+
+  [[nodiscard]] Result<sim::DpiArgVal> CallImport(const ir::SimSubprogram& sub,
+                                                  std::string_view scope_path,
+                                                  std::vector<sim::DpiArgVal>& args) override;
+
+ private:
+  [[nodiscard]] Result<void*> ResolveImportSymbol(std::string_view c_name) const;
+
+  std::vector<DpiLibrary> libs_;
+  std::unordered_map<std::string, BuiltinHandler> builtins_;
+  DpiScopeTable scopes_;
+  sim::Kernel* kernel_ = nullptr;
+  std::unordered_map<std::string, svScope> scope_handles_;
+};
+
+/// Ensures all `extern "C"` IEEE 1800 §35 `svdpi.h` symbols are retained in linked binaries.
+void RetainDpiAbiSymbols() noexcept;
+
+}  // namespace svpp::dpi
+
+extern "C" {
+/// C-callable trampoline allowing loaded DPI libraries to invoke registered `export "DPI-C"` SV
+/// functions (`int64_t` scalar bridge).
+int64_t svpp_dpi_invoke_export(const char* name, int64_t arg);
+}

@@ -1,0 +1,539 @@
+#include <fmt/format.h>
+
+#include <algorithm>
+#include <bit>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <ranges>
+#include <sstream>
+#include <unordered_set>
+
+#include "kernel_internal.hpp"
+
+namespace svpp::sim {
+
+using namespace detail;
+
+void Kernel::Impl::RecordClockingHistory(uint64_t t, const StateBuffer& st) {
+  if (!track_clocking_history) {
+    return;
+  }
+  const size_t n = st.SignalCount();
+  if (sig_history.size() != n) {
+    sig_history.resize(n);
+  }
+  for (size_t i = 0; i < n; ++i) {
+    const auto v = st.ReadEffective(SignalId(static_cast<uint32_t>(i)));
+    if (!v.has_value()) {
+      continue;
+    }
+    auto& hist = sig_history[i];
+    if (!hist.empty() && hist.back().first == t) {
+      hist.back().second = *v;
+    } else if (hist.empty() || !EvalCaseEq(hist.back().second, *v, false).IsTrue()) {
+      hist.emplace_back(t, *v);
+    }
+  }
+}
+
+void Kernel::Impl::CommitSignalWrite(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
+                                     const Logic4& new_val, ProcessId driver) {
+  const ir::SimSignal& meta = design.signals[sig.Index()];
+  const auto prev = state.ReadEffective(sig);
+  Logic4 sized = new_val.Resize(meta.width, meta.is_signed);
+  if (!meta.four_state) {
+    sized = sized.ToTwoState();
+  }
+  const auto changed = state.Deposit(sig, sized);
+  if (!changed.has_value() || !*changed) {
+    return;
+  }
+  const auto cur = state.ReadEffective(sig);
+  if (!cur.has_value() || !prev.has_value()) {
+    return;
+  }
+  OnSignalChanged(sig, *prev, *cur, driver);
+}
+
+void Kernel::Impl::CommitNetDriverWrite(const ir::SimDesign& design, StateBuffer& state,
+                                        NetId net_id, DriverId drv_id, const Logic4& slice_val,
+                                        ProcessId driver) {
+  const ir::SimNet& net = design.nets[net_id.Index()];
+  if (drv_id.Index() >= net.drivers.size()) {
+    return;
+  }
+  const ir::NetDriverSlot& slot = net.drivers[drv_id.Index()];
+  net_drivers[net_id.Index()][drv_id.Index()] = slice_val.Resize(slot.width, false);
+
+  // Build full-width driver vectors padded with Z outside each driver's bit slice.
+  std::vector<Logic4> full_drivers;
+  full_drivers.reserve(net.drivers.size());
+  for (size_t i = 0; i < net.drivers.size(); ++i) {
+    const ir::NetDriverSlot& ds = net.drivers[i];
+    if (ds.bit_lsb == 0u && ds.width == net.width) {
+      full_drivers.push_back(net_drivers[net_id.Index()][i]);
+    } else {
+      Logic4 padded = Logic4::AllZ(net.width, false);
+      const Logic4& dv = net_drivers[net_id.Index()][i];
+      for (uint32_t b = 0; b < ds.width && (ds.bit_lsb + b) < net.width; ++b) {
+        padded.SetBit(ds.bit_lsb + b, dv.Bit(b));
+      }
+      full_drivers.push_back(std::move(padded));
+    }
+  }
+  const Logic4 resolved = Logic4::ResolveTri(full_drivers, net.width, net.kind);
+  CommitSignalWrite(design, state, net.signal, resolved, driver);
+}
+
+void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Logic4& new_val,
+                                   ProcessId driver) {
+  if (sig.Index() < lp_prev_state.size()) {
+    lp_prev_state[sig.Index()] = new_val;
+  }
+  if (owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr) {
+    owner_kernel_->hook_->OnValueChange(owner_kernel_->now_, current_delta, sig, new_val, driver);
+  }
+  if (vcd.IsOpen() && owner_kernel_ != nullptr) {
+    vcd.RecordChange(owner_kernel_->now_, sig, new_val);
+  }
+
+  // Wake static fanout (continuous assigns, gates, always_comb).
+  // IEEE 1800-2023 §9.2.2.2: an `always_comb` process does not self-trigger on its own
+  // intermediate blocking writes within the same activation.
+  for (ProcessId pid : static_fanout[sig.Index()]) {
+    if (pid == driver) {
+      continue;
+    }
+    EnqueueActive(pid);
+  }
+
+  // Schedule concurrent SVA monitors triggered by this clock edge (evaluated in Observed region).
+  if (sig.Index() < sva_by_clock.size() && !sva_by_clock[sig.Index()].empty() &&
+      owner_kernel_ != nullptr) {
+    const Bit4 old_lsb = old_val.Bit(0);
+    const Bit4 new_lsb = new_val.Bit(0);
+    for (uint32_t aid : sva_by_clock[sig.Index()]) {
+      if (MatchesEdge(owner_kernel_->design_.assertions[aid].clock_edge, old_lsb, new_lsb)) {
+        if (std::ranges::find(pending_sva_ticks, aid) == pending_sva_ticks.end()) {
+          pending_sva_ticks.push_back(aid);
+        }
+      }
+    }
+  }
+
+  // Schedule event-triggered `covergroup @(event)` instances (sampled in Observed region).
+  if (!event_cov_triggers.empty() && owner_kernel_ != nullptr) {
+    const Bit4 old_lsb = old_val.Bit(0);
+    const Bit4 new_lsb = new_val.Bit(0);
+    for (const EventCovTrigger& trig : event_cov_triggers) {
+      if (trig.cg_id >= owner_kernel_->design_.covergroups.size()) {
+        continue;
+      }
+      const ir::SimCovergroup& scg = owner_kernel_->design_.covergroups[trig.cg_id];
+      for (const ir::Sensitivity& sens : scg.event_sensitivity) {
+        if (sens.signal == sig && MatchesEdge(sens.edge, old_lsb, new_lsb)) {
+          if (std::ranges::find(pending_cov_samples, trig.cg_handle) == pending_cov_samples.end()) {
+            pending_cov_samples.push_back(trig.cg_handle);
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  // Wake dynamic event waiters (`@(posedge clk)`, `@(negedge rst)`, `@(*)`).
+  if (!dynamic_waiters[sig.Index()].empty()) {
+    const Bit4 old_lsb = old_val.Bit(0);
+    const Bit4 new_lsb = new_val.Bit(0);
+    std::vector<DynamicWaiter> remaining;
+    for (const DynamicWaiter& w : dynamic_waiters[sig.Index()]) {
+      if (MatchesEdge(w.edge, old_lsb, new_lsb)) {
+        if (procs[w.proc.Index()].waiting_event) {
+          procs[w.proc.Index()].waiting_event = false;
+          EnqueueActive(w.proc);
+        }
+      } else if (procs[w.proc.Index()].waiting_event) {
+        remaining.push_back(w);
+      }
+    }
+    dynamic_waiters[sig.Index()] = std::move(remaining);
+  }
+}
+
+void Kernel::Impl::EnqueueActive(ProcessId pid) {
+  ProcRuntime& pr = procs[pid.Index()];
+  if (!pr.queued_active && !pr.finished && !pr.suspended && !pr.killed) {
+    pr.queued_active = true;
+    active_queue.push_back(pid);
+  }
+}
+
+void Kernel::Impl::ScheduleClockingSkewWrite(const ir::SimDesign& design, StateBuffer& state,
+                                             SignalId sig, Logic4 val, uint64_t delay, uint64_t now,
+                                             ProcessId driver) {
+  time_wheel[now + delay].ext_callbacks.emplace_back(
+      [this, &design, &state, sig, v = std::move(val), driver]() {
+        CommitSignalWrite(design, state, sig, v, driver);
+      });
+}
+
+void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer& state,
+                                        const ir::IrLvalue& lv, const Logic4& rhs,
+                                        std::vector<Logic4>& locals, uint64_t now, ProcessId driver,
+                                        std::optional<std::string_view> rhs_str) {
+  std::visit(
+      [&](const auto& target) {
+        using T = std::decay_t<decltype(target)>;
+        if constexpr (std::is_same_v<T, ir::SignalLval>) {
+          if (rhs_str.has_value() && target.signal.Index() < design.signals.size() &&
+              design.signals[target.signal.Index()].hvl_kind == ir::HvlKind::kString) {
+            if (target.signal.Index() >= string_signals.size()) {
+              string_signals.resize(design.signals.size());
+            }
+            string_signals[target.signal.Index()] = std::string(*rhs_str);
+            return;
+          }
+          if (!target.slice.has_value()) {
+            if (target.clocking_skew > 0) {
+              ScheduleClockingSkewWrite(design, state, target.signal, rhs, target.clocking_skew,
+                                        now, driver);
+            } else {
+              CommitSignalWrite(design, state, target.signal, rhs, driver);
+            }
+          } else {
+            const auto cur = state.ReadDriven(target.signal);
+            if (!cur.has_value())
+              return;
+            int64_t lsb = target.slice->const_lsb;
+            if (target.slice->lsb_expr != nullptr) {
+              const EvalVal iv = EvalExpr(design, state, *target.slice->lsb_expr, locals, now, 0);
+              if (!iv.logic.IsKnown())
+                return;
+              lsb = static_cast<int64_t>(
+                  iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
+            }
+            const Logic4 updated = ApplySliceWrite(*cur, rhs, lsb, target.slice->width);
+            CommitSignalWrite(design, state, target.signal, updated, driver);
+          }
+        } else if constexpr (std::is_same_v<T, ir::ArrayLval>) {
+          const ir::SimArray& arr = design.arrays[target.array.Index()];
+          const auto lin = EvalArrayLinearIndex(design, state, arr, target.indices, locals, now, 0);
+          if (!lin.has_value()) {
+            return;  // IEEE 1800 §7.4.6: OOB / X-index array writes are ignored!
+          }
+          if (!target.slice.has_value()) {
+            const auto wr = state.WriteArrayElem(target.array, *lin, rhs);
+            (void)wr;
+          } else {
+            const auto cur = state.ReadArrayElem(target.array, *lin);
+            if (!cur.has_value())
+              return;
+            int64_t lsb = target.slice->const_lsb;
+            if (target.slice->lsb_expr != nullptr) {
+              const EvalVal iv = EvalExpr(design, state, *target.slice->lsb_expr, locals, now, 0);
+              if (!iv.logic.IsKnown())
+                return;
+              lsb = static_cast<int64_t>(
+                  iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
+            }
+            const Logic4 updated = ApplySliceWrite(*cur, rhs, lsb, target.slice->width);
+            const auto wr = state.WriteArrayElem(target.array, *lin, updated);
+            (void)wr;
+          }
+        } else if constexpr (std::is_same_v<T, ir::LocalLval>) {
+          if (rhs_str.has_value() && lv.hvl_kind == ir::HvlKind::kString) {
+            const uint64_t sid = InternLocalString(*rhs_str);
+            WriteLocalLval(target, Logic4::FromU64(64, sid, false), locals, design, state, now, 0);
+          } else {
+            WriteLocalLval(target, rhs, locals, design, state, now, 0);
+          }
+        } else if constexpr (std::is_same_v<T, ir::ConcatLval>) {
+          const Logic4 sized = rhs.Resize(lv.width, false);
+          uint32_t cursor = lv.width;
+          for (const ir::IrLvalue& part : target.parts) {
+            cursor -= part.width;
+            const Logic4 slice = ExtractSlice(sized, cursor, part.width, part.is_signed);
+            CommitBlockingLvalue(design, state, part, slice, locals, now, driver);
+          }
+        } else if constexpr (std::is_same_v<T, ir::HvlIndexLval>) {
+          uint32_t h = 0u;
+          if (target.handle_expr != nullptr) {
+            const EvalVal hv = EvalExpr(design, state, *target.handle_expr, locals, now, 0);
+            h = static_cast<uint32_t>(hv.logic.ToU64().value_or(0));
+          } else if (target.handle_sig.IsValid()) {
+            h = static_cast<uint32_t>(state.ReadEffective(target.handle_sig)
+                                          .value_or(Logic4::Zero(64))
+                                          .ToU64()
+                                          .value_or(0));
+          } else if (target.local_slot.has_value() && *target.local_slot < locals.size()) {
+            h = static_cast<uint32_t>(locals[*target.local_slot].ToU64().value_or(0));
+          }
+          const EvalVal kv = EvalExpr(design, state, *target.key_expr, locals, now, 0);
+          const HvlValue hv = rhs_str.has_value() ? HvlValue::FromString(std::string(*rhs_str))
+                                                  : HvlValue::FromLogic(rhs);
+          if (target.kind == ir::HvlKind::kQueue) {
+            if (auto* q = hvl_heap.GetQueue(h); q != nullptr && !q->elems.empty()) {
+              const uint64_t idx = kv.logic.ToU64().value_or(0);
+              const size_t pos =
+                  (idx == 0xFFFF'FFFFu) ? (q->elems.size() - 1u) : static_cast<size_t>(idx);
+              if (pos < q->elems.size()) {
+                q->elems[pos] = hv;
+              }
+            }
+          } else if (target.kind == ir::HvlKind::kDynArray) {
+            if (auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
+              const auto pos = static_cast<size_t>(kv.logic.ToU64().value_or(0));
+              if (pos < da->elems.size()) {
+                da->elems[pos] = hv;
+              }
+            }
+          } else if (target.kind == ir::HvlKind::kAssocArray) {
+            if (auto* aa = hvl_heap.GetAssocArray(h); aa != nullptr) {
+              if (aa->key_is_string) {
+                aa->str_map.insert_or_assign(kv.str, hv);
+              } else {
+                const auto key = static_cast<int64_t>(
+                    kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
+                aa->int_map.insert_or_assign(key, hv);
+              }
+            }
+          }
+        } else if constexpr (std::is_same_v<T, ir::ObjFieldLval>) {
+          const EvalVal base = EvalExpr(design, state, *target.obj_expr, locals, now, 0);
+          const auto raw_h = static_cast<uint32_t>(base.logic.ToU64().value_or(0));
+          const ir::HvlKind rkind = InferReceiverHvlKind(design, *target.obj_expr);
+          if (std::holds_alternative<ir::ScopeHandleIrExpr>(target.obj_expr->node) ||
+              rkind == ir::HvlKind::kVirtualInterface) {
+            if (raw_h > 0u && (raw_h - 1u) < design.scopes.size()) {
+              const ir::SimScope& sc = design.scopes[raw_h - 1u];
+              for (SignalId sid : sc.signals) {
+                if (design.signals[sid.Index()].name == target.field_name) {
+                  if (target.clocking_skew > 0) {
+                    ScheduleClockingSkewWrite(design, state, sid, rhs, target.clocking_skew, now,
+                                              driver);
+                  } else {
+                    CommitSignalWrite(design, state, sid, rhs, driver);
+                  }
+                  break;
+                }
+              }
+            }
+          } else if (auto* obj = hvl_heap.GetObject(ObjectId(raw_h)); obj != nullptr) {
+            const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
+            if (const auto fit = cdef.field_index.find(target.field_name);
+                fit != cdef.field_index.end()) {
+              obj->fields[fit->second] = rhs_str.has_value()
+                                             ? HvlValue::FromString(std::string(*rhs_str))
+                                             : HvlValue::FromLogic(rhs);
+            }
+          }
+        }
+      },
+      lv.target);
+}
+
+void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuffer& state,
+                                     const ir::IrLvalue& lv, const Logic4& rhs,
+                                     const std::vector<Logic4>& locals, uint64_t now,
+                                     ProcessId driver) {
+  std::visit(
+      [&](const auto& target) {
+        using T = std::decay_t<decltype(target)>;
+        if constexpr (std::is_same_v<T, ir::SignalLval>) {
+          std::optional<int64_t> slice_lsb;
+          uint32_t slice_w = 0;
+          if (target.slice.has_value()) {
+            int64_t lsb = target.slice->const_lsb;
+            if (target.slice->lsb_expr != nullptr) {
+              const EvalVal iv = EvalExpr(design, state, *target.slice->lsb_expr, locals, now, 0);
+              if (!iv.logic.IsKnown())
+                return;
+              lsb = static_cast<int64_t>(
+                  iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
+            }
+            slice_lsb = lsb;
+            slice_w = target.slice->width;
+          }
+          if (target.clocking_skew > 0 && mut_state_for_calls_ != nullptr) {
+            ScheduleClockingSkewWrite(design, *mut_state_for_calls_, target.signal, rhs,
+                                      target.clocking_skew, now, driver);
+            return;
+          }
+          nba_signal_queue.push_back(NbaSignalWrite{
+              .sig = target.signal,
+              .slice_lsb = slice_lsb,
+              .slice_width = slice_w,
+              .value = rhs,
+              .driver = driver,
+          });
+        } else if constexpr (std::is_same_v<T, ir::ObjFieldLval>) {
+          const EvalVal base = EvalExpr(design, state, *target.obj_expr, locals, now, 0);
+          const auto raw_h = static_cast<uint32_t>(base.logic.ToU64().value_or(0));
+          const ir::HvlKind rkind = InferReceiverHvlKind(design, *target.obj_expr);
+          if (std::holds_alternative<ir::ScopeHandleIrExpr>(target.obj_expr->node) ||
+              rkind == ir::HvlKind::kVirtualInterface) {
+            if (raw_h > 0u && (raw_h - 1u) < design.scopes.size()) {
+              const ir::SimScope& sc = design.scopes[raw_h - 1u];
+              for (SignalId sid : sc.signals) {
+                if (design.signals[sid.Index()].name == target.field_name) {
+                  if (target.clocking_skew > 0 && mut_state_for_calls_ != nullptr) {
+                    ScheduleClockingSkewWrite(design, *mut_state_for_calls_, sid, rhs,
+                                              target.clocking_skew, now, driver);
+                  } else {
+                    nba_signal_queue.push_back(NbaSignalWrite{
+                        .sig = sid,
+                        .slice_lsb = std::nullopt,
+                        .slice_width = 0,
+                        .value = rhs,
+                        .driver = driver,
+                    });
+                  }
+                  break;
+                }
+              }
+            }
+          }
+        } else if constexpr (std::is_same_v<T, ir::ArrayLval>) {
+          const ir::SimArray& arr = design.arrays[target.array.Index()];
+          const auto lin = EvalArrayLinearIndex(design, state, arr, target.indices, locals, now, 0);
+          if (!lin.has_value())
+            return;
+          std::optional<int64_t> slice_lsb;
+          uint32_t slice_w = 0;
+          if (target.slice.has_value()) {
+            slice_lsb = target.slice->const_lsb;
+            slice_w = target.slice->width;
+          }
+          nba_array_queue.push_back(NbaArrayWrite{
+              .arr = target.array,
+              .linear_idx = *lin,
+              .slice_lsb = slice_lsb,
+              .slice_width = slice_w,
+              .value = rhs,
+          });
+        } else if constexpr (std::is_same_v<T, ir::ConcatLval>) {
+          const Logic4 sized = rhs.Resize(lv.width, false);
+          uint32_t cursor = lv.width;
+          for (const ir::IrLvalue& part : target.parts) {
+            cursor -= part.width;
+            const Logic4 slice = ExtractSlice(sized, cursor, part.width, part.is_signed);
+            ScheduleNbaLvalue(design, state, part, slice, locals, now, driver);
+          }
+        }
+      },
+      lv.target);
+}
+
+void Kernel::Impl::DisableDescendants(ProcessId parent_id) {
+  for (size_t i = 0; i < procs.size(); ++i) {
+    if (procs[i].parent_proc == parent_id && !procs[i].finished) {
+      const ProcessId cid(static_cast<uint32_t>(i));
+      procs[i].finished = true;
+      procs[i].frames.clear();
+      procs[i].waiting_event = false;
+      procs[i].waiting_delay = false;
+      procs[i].waiting_fork = false;
+      hvl_heap.CancelWaiter(cid);
+      DisableDescendants(cid);
+    }
+  }
+}
+
+void Kernel::Impl::NotifyForkChildFinished(ProcessId child_id) {
+  const ProcessId parent_id = procs[child_id.Index()].parent_proc;
+  if (!parent_id.IsValid() || parent_id.Index() >= procs.size()) {
+    return;
+  }
+  ProcRuntime& parent = procs[parent_id.Index()];
+  if (!parent.waiting_fork || parent.finished) {
+    return;
+  }
+  const uint32_t group = parent.waiting_fork_group;
+  if (parent.wait_any_mode) {
+    if (group == 0u || procs[child_id.Index()].fork_group_id == group) {
+      parent.waiting_fork = false;
+      EnqueueActive(parent_id);
+    }
+    return;
+  }
+  bool any_running = false;
+  for (const ProcRuntime& c : procs) {
+    if (c.parent_proc == parent_id && !c.finished && (group == 0u || c.fork_group_id == group)) {
+      any_running = true;
+      break;
+    }
+  }
+  if (!any_running) {
+    parent.waiting_fork = false;
+    EnqueueActive(parent_id);
+  }
+}
+
+void Kernel::Impl::TriggerEventHandle(uint32_t handle, uint64_t now) {
+  if (auto* ev = hvl_heap.GetEvent(handle); ev != nullptr) {
+    ev->last_triggered_time = now;
+    std::vector<ProcessId> waiters = std::move(ev->waiters);
+    ev->waiters.clear();
+    for (ProcessId w : waiters) {
+      if (w.Index() < procs.size() && !procs[w.Index()].finished) {
+        procs[w.Index()].waiting_event = false;
+        EnqueueActive(w);
+      }
+    }
+  }
+}
+
+void Kernel::Impl::NotifyProcessFinished(ProcessId pid) {
+  if (pid.Index() < procs.size()) {
+    std::vector<ProcessId> waiters = std::move(procs[pid.Index()].await_waiters);
+    procs[pid.Index()].await_waiters.clear();
+    for (ProcessId w : waiters) {
+      if (w.Index() < procs.size() && !procs[w.Index()].finished && !procs[w.Index()].killed) {
+        EnqueueActive(w);
+      }
+    }
+  }
+  NotifyForkChildFinished(pid);
+}
+
+void Kernel::Impl::KillProcess(ProcessId target) {
+  if (target.Index() >= procs.size()) {
+    return;
+  }
+  ProcRuntime& pr = procs[target.Index()];
+  if (pr.finished) {
+    return;
+  }
+  pr.killed = true;
+  pr.finished = true;
+  pr.suspended = false;
+  pr.waiting_event = false;
+  pr.waiting_delay = false;
+  pr.waiting_fork = false;
+  pr.frames.clear();
+  NotifyProcessFinished(target);
+}
+
+const std::vector<ir::LocalSlotMeta>* Kernel::Impl::ActiveLocalMetasForProc(
+    const ir::SimDesign& design, ProcessId pid) const {
+  const auto& frames = procs[pid.Index()].frames;
+  for (const auto& frame : std::views::reverse(frames)) {
+    if (frame.kind == ExecFrame::Kind::kTaskCall &&
+        frame.subprogram_id < design.subprograms.size()) {
+      return &design.subprograms[frame.subprogram_id].locals;
+    }
+  }
+  ProcessId cur = pid;
+  for (uint32_t guard = 0; guard < 32u && cur.IsValid(); ++guard) {
+    if (cur.Index() < design.processes.size()) {
+      return &design.processes[cur.Index()].locals;
+    }
+    cur = procs[cur.Index()].parent_proc;
+  }
+  return nullptr;
+}
+
+}  // namespace svpp::sim

@@ -1,5 +1,5 @@
-#ifndef SVL_SC_FIXTURE_TLM_REGBANK_REF_HPP
-#define SVL_SC_FIXTURE_TLM_REGBANK_REF_HPP
+#ifndef SVPP_SC_FIXTURE_TLM_REGBANK_REF_HPP
+#define SVPP_SC_FIXTURE_TLM_REGBANK_REF_HPP
 
 #include <cstdint>
 #include <systemc>
@@ -7,7 +7,7 @@
 #include <tlm_utils/simple_initiator_socket.h>
 #include <tlm_utils/simple_target_socket.h>
 
-namespace svl_sc_fixtures {
+namespace svpp_sc_fixtures {
 
 struct TlmRegBankTarget : sc_core::sc_module {
     tlm_utils::simple_target_socket<TlmRegBankTarget, 32> target_socket{"target_socket"};
@@ -255,9 +255,9 @@ struct AxiLiteRegBankRef : sc_core::sc_module {
     }
 };
 
-} // namespace svl_sc_fixtures
+} // namespace svpp_sc_fixtures
 
-#ifdef SVL_SC_STANDALONE_TEST
+#ifdef SVPP_SC_STANDALONE_TEST
 #include <cassert>
 #include <iostream>
 
@@ -277,7 +277,7 @@ int sc_main(int, char**) {
     sc_core::sc_signal<sc_dt::sc_uint<32>> rdata{"rdata"};
     sc_core::sc_signal<sc_dt::sc_uint<2>>  rresp{"rresp"};
 
-    svl_sc_fixtures::AxiLiteRegBankRef dut("axi_lite_regbank_ref");
+    svpp_sc_fixtures::AxiLiteRegBankRef dut("axi_lite_regbank_ref");
     dut.clk(clk);
     dut.rst_n(rst_n);
     dut.awvalid(awvalid);
@@ -363,6 +363,6 @@ int sc_main(int, char**) {
     std::cout << "PASS tlm_regbank_ref_standalone\n";
     return 0;
 }
-#endif // SVL_SC_STANDALONE_TEST
+#endif // SVPP_SC_STANDALONE_TEST
 
-#endif // SVL_SC_FIXTURE_TLM_REGBANK_REF_HPP
+#endif // SVPP_SC_FIXTURE_TLM_REGBANK_REF_HPP

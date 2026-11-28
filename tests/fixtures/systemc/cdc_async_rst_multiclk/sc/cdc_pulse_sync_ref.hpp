@@ -1,10 +1,10 @@
-#ifndef SVL_SC_FIXTURE_CDC_PULSE_SYNC_REF_HPP
-#define SVL_SC_FIXTURE_CDC_PULSE_SYNC_REF_HPP
+#ifndef SVPP_SC_FIXTURE_CDC_PULSE_SYNC_REF_HPP
+#define SVPP_SC_FIXTURE_CDC_PULSE_SYNC_REF_HPP
 
 #include <cstdint>
 #include <systemc>
 
-namespace svl_sc_fixtures {
+namespace svpp_sc_fixtures {
 
 struct CdcPulseSyncRef : sc_core::sc_module {
     sc_core::sc_in<bool>               clk_a{"clk_a"};
@@ -71,9 +71,9 @@ struct CdcPulseSyncRef : sc_core::sc_module {
     }
 };
 
-} // namespace svl_sc_fixtures
+} // namespace svpp_sc_fixtures
 
-#ifdef SVL_SC_STANDALONE_TEST
+#ifdef SVPP_SC_STANDALONE_TEST
 #include <iostream>
 
 int sc_main(int, char**) {
@@ -87,7 +87,7 @@ int sc_main(int, char**) {
     sc_core::sc_signal<bool> toggle_dbg{"toggle_dbg"};
     sc_core::sc_signal<sc_dt::sc_lv<8>> data_out{"data_out"};
 
-    svl_sc_fixtures::CdcPulseSyncRef dut("cdc_pulse_sync_ref");
+    svpp_sc_fixtures::CdcPulseSyncRef dut("cdc_pulse_sync_ref");
     dut.clk_a(clk_a);
     dut.clk_b(clk_b);
     dut.rst_n(rst_n);
@@ -161,6 +161,6 @@ int sc_main(int, char**) {
     std::cout << "PASS cdc_pulse_sync_ref\n";
     return 0;
 }
-#endif // SVL_SC_STANDALONE_TEST
+#endif // SVPP_SC_STANDALONE_TEST
 
-#endif // SVL_SC_FIXTURE_CDC_PULSE_SYNC_REF_HPP
+#endif // SVPP_SC_FIXTURE_CDC_PULSE_SYNC_REF_HPP

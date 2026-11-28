@@ -1,0 +1,245 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "svpp/frontend/lower.hpp"
+
+namespace svpp::frontend::detail {
+
+ir::IrUnaryOp ConvertUnaryOp(lang::UnaryOp op) noexcept;
+ir::IrBinaryOp ConvertBinaryOp(lang::BinaryOp op) noexcept;
+ir::SimGateKind ConvertGateKind(lang::GateKind k) noexcept;
+NetKind ConvertNetKind(lang::NetKind nk) noexcept;
+NetKind MergeNetKind(NetKind a, NetKind b) noexcept;
+Logic4 DefaultInitForType(const lang::ResolvedType& rt);
+
+/// One physical slice backing a child `inout` port (ordered MSB-first).
+struct InoutSlice {
+  SignalId phys_sig = SignalId::Invalid();
+  uint32_t phys_lsb = 0;   ///< 0-based LSB bit offset in `phys_sig`.
+  uint32_t child_lsb = 0;  ///< 0-based LSB bit offset in the child port.
+  uint32_t width = 1;
+};
+
+struct ScopeContext {
+  ScopeId scope_id = ScopeId::Invalid();
+  const lang::ElaboratedInstance* elab = nullptr;
+  std::unordered_map<std::string, SignalId> signals;
+  std::unordered_map<std::string, ArrayId> arrays;
+  std::unordered_map<std::string, lang::ResolvedType> signal_types;
+  std::unordered_map<std::string, lang::ResolvedType> array_elem_types;
+  /// Non-empty when a child `inout` port is aliased directly to parent physical net slices.
+  std::unordered_map<std::string, std::vector<InoutSlice>> inout_aliases;
+  /// Child instance name -> ScopeContext index.
+  std::unordered_map<std::string, size_t> child_scopes;
+  /// Local or imported subprogram name -> subprogram ID.
+  std::unordered_map<std::string, uint32_t> subprograms;
+};
+
+struct LocalFrameBuilder {
+  std::vector<ir::LocalSlotMeta>* slots = nullptr;
+  std::unordered_map<std::string, uint32_t> slot_by_name;
+  std::unordered_map<std::string, lang::ResolvedType> type_by_name;
+  /// Static locals inside a non-automatic/static subprogram map to real `SignalId`s.
+  std::unordered_map<std::string, SignalId> static_signals;
+  std::unordered_map<std::string, lang::ResolvedType> static_types;
+
+  uint32_t AddSlot(std::string name, const lang::ResolvedType& rt, Logic4 init,
+                   ir::HvlKind hk = ir::HvlKind::kNone, ClassId cid = ClassId::Invalid(),
+                   std::optional<uint32_t> enum_id = std::nullopt,
+                   std::optional<uint32_t> covergroup_id = std::nullopt) {
+    const auto idx = static_cast<uint32_t>(slots->size());
+    slots->push_back(ir::LocalSlotMeta{
+        .name = name,
+        .width = (hk != ir::HvlKind::kNone) ? 64u : rt.width,
+        .is_signed = rt.is_signed,
+        .four_state = (hk != ir::HvlKind::kNone) ? false : rt.four_state,
+        .hvl_kind = hk,
+        .class_id = cid,
+        .covergroup_id = covergroup_id,
+        .enum_id = enum_id,
+        .init_val = (hk != ir::HvlKind::kNone) ? Logic4::Zero(64, false) : std::move(init),
+    });
+    slot_by_name.insert_or_assign(name, idx);
+    type_by_name.insert_or_assign(std::move(name), rt);
+    return idx;
+  }
+};
+
+class Lowerer {
+ public:
+  Lowerer(const lang::SourceManager& sources, const lang::ElaboratedDesign& elab)
+      : sources_(sources), elab_(elab) {}
+
+  Result<ir::SimDesign> Run();
+
+ private:
+  struct PendingCovergroup {
+    uint32_t id = 0;
+    const lang::CovergroupDecl* decl = nullptr;
+    const lang::ElaboratedInstance* owner_inst = nullptr;
+    ClassId owner_class = ClassId::Invalid();
+  };
+
+  struct PendingSubprogram {
+    uint32_t id = 0;
+    std::optional<size_t> scope_idx;  ///< `std::nullopt` for package/class subprogram.
+    std::string pkg_name;
+    ClassId owner_class = ClassId::Invalid();
+    const lang::SubprogramDecl* decl = nullptr;
+  };
+
+  struct StructFieldChain {
+    const lang::Expr* root_expr = nullptr;
+    uint32_t lsb_offset = 0;
+    uint32_t width = 1;
+    bool is_signed = false;
+    bool four_state = true;
+    const lang::ResolvedStructField* leaf_field = nullptr;
+  };
+
+  struct ClassParamEnv {
+    std::unordered_map<std::string, lang::ResolvedType> type_params;
+    std::unordered_map<std::string, Logic4> val_params;
+  };
+
+  void CollectClassesFromInstance(const lang::ElaboratedInstance& inst);
+  void RegisterAllClassDefinitions();
+  void CollectOutOfBlockConstraints(const lang::ElaboratedInstance& inst,
+                                    std::vector<const lang::ConstraintDecl*>& out) const;
+  void BuildAllConstraintClassIrs();
+  Result<ir::ConstraintExprPtr> LowerConstraintExpr(
+      const lang::Expr& expr, const ir::SimClassDef* target_cls,
+      const std::unordered_map<std::string, ir::RandFieldDecl>* adhoc_fields,
+      std::optional<size_t> sidx, LocalFrameBuilder* fb, const std::string& pkg_ctx,
+      const std::unordered_map<std::string, std::pair<uint32_t, bool>>& iter_vars,
+      std::vector<std::pair<std::string, ir::IrExprPtr>>& captures);
+  Result<ir::ConstraintItem> LowerConstraintItem(
+      const lang::AstConstraintItem& item, const ir::SimClassDef* target_cls,
+      const std::unordered_map<std::string, ir::RandFieldDecl>* adhoc_fields,
+      std::optional<size_t> sidx, LocalFrameBuilder* fb, const std::string& pkg_ctx,
+      std::unordered_map<std::string, std::pair<uint32_t, bool>>& iter_vars,
+      std::vector<std::pair<std::string, ir::IrExprPtr>>& captures);
+  const ir::SimClassDef* InferClassDefOfExpr(const lang::Expr& e, std::optional<size_t> sidx,
+                                             const LocalFrameBuilder* fb) const;
+  Result<ir::RandomizeIrExpr> LowerRandomizeCall(const lang::CallExpr& call,
+                                                 std::optional<size_t> sidx, LocalFrameBuilder* fb,
+                                                 const std::string& pkg_ctx);
+  void BindDefaultClassParams(ClassId cid, const lang::ClassDecl& cls);
+  std::optional<uint32_t> RegisterEnumType(const lang::ResolvedType& rt);
+  uint32_t AddLocalSlot(LocalFrameBuilder& fb, std::string name, const lang::ResolvedType& rt,
+                        Logic4 init);
+  ir::HvlKind ClassifyHvlKind(const lang::ResolvedType& rt,
+                              const std::vector<lang::ResolvedUnpackedDim>& udims) const;
+  void CollectCovergroupsFromInstance(const lang::ElaboratedInstance& inst);
+  void RegisterCovergroupEntry(const lang::CovergroupDecl* cg,
+                               const lang::ElaboratedInstance* owner_inst, ClassId owner_class);
+  void PreRegisterAllCovergroups();
+  void ApplyCovOptions(const std::vector<lang::AstCovOptionAssign>& ast_opts,
+                       std::optional<size_t> sidx, ir::CoverageOptionsIR& inst_opts,
+                       ir::CoverageOptionsIR& type_opts);
+  ir::BinRangeIR LowerBinRange(const lang::AstBinRange& r, std::optional<size_t> sidx);
+  ir::CrossSelectExprPtr LowerCrossSelect(const lang::AstCrossSelectExpr& sel,
+                                          std::optional<size_t> sidx);
+  Status LowerAllCovergroupBodies();
+  Result<size_t> AllocateScopeTree(const lang::ElaboratedInstance& inst, ScopeId parent_scope,
+                                   std::optional<size_t> parent_ctx_idx);
+  void AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal& esig, bool is_port);
+  NetId EnsureBackingNet(SignalId sig_id);
+  ir::NetDriverTarget AllocNetDriver(SignalId phys_sig, uint32_t slice_lsb, uint32_t width,
+                                     SourceLoc loc);
+  Status ResolveParentInoutByName(size_t parent_idx, const std::string& name, uint32_t child_lsb,
+                                  uint32_t width, SourceLoc loc, std::vector<InoutSlice>& out);
+  Status ResolveParentInoutExpr(size_t parent_idx, const lang::Expr& expr, uint32_t child_lsb,
+                                uint32_t expected_width, std::vector<InoutSlice>& out);
+  static uint64_t ParseClockingSkewText(std::string_view text);
+  void RegisterAllClockingBlocks();
+  Status RegisterAllSubprogramSignatures();
+  static ir::DpiTypeKind ClassifyDpiType(const lang::DataType& dt, const lang::ResolvedType& rt);
+  uint32_t RegisterDpiImportStub(std::string full_path, std::optional<size_t> scope_idx,
+                                 const lang::DpiImportDecl& dpi);
+  uint32_t RegisterSubprogramStub(std::string full_path, std::optional<size_t> scope_idx,
+                                  const lang::SubprogramDecl& sub);
+  Status LowerAllSubprogramBodies();
+  Status LowerScopeBehavior(size_t sidx);
+  void AddDirectContAssign(ScopeId scope, SignalId target_sig, ir::IrExprPtr rhs, SourceLoc loc);
+  void AddLvalContAssign(ScopeId scope, ir::IrLvalue lhs, ir::IrExprPtr rhs, SourceLoc loc);
+  Status LowerContinuousAssign(size_t sidx, const lang::ContinuousAssignDecl& ca);
+  Status LowerGateInst(size_t sidx, const lang::GateInstDecl& gate);
+  Result<ir::IrStmtPtr> LowerStmt(const lang::Stmt& stmt, std::optional<size_t> sidx,
+                                  LocalFrameBuilder* fb, const std::string& pkg_ctx);
+  Result<ir::IrStmtPtr> LowerExprAsStmt(const lang::Expr& expr, std::optional<size_t> sidx,
+                                        LocalFrameBuilder* fb, const std::string& pkg_ctx);
+  std::optional<StructFieldChain> TryResolveStructMemberChain(const lang::Expr& expr,
+                                                              std::optional<size_t> sidx,
+                                                              const LocalFrameBuilder* fb) const;
+  const lang::ResolvedType* InferBaseStructType(const lang::Expr& expr, std::optional<size_t> sidx,
+                                                const LocalFrameBuilder* fb) const;
+  const lang::ResolvedType* InferLhsStructType(const lang::Expr& lhs, std::optional<size_t> sidx,
+                                               const LocalFrameBuilder* fb) const;
+  const lang::ResolvedType* LookupSubprogramArgType(uint32_t sub_id, size_t arg_idx) const;
+  Result<ir::IrLvalue> LowerLvalue(const lang::Expr& expr, std::optional<size_t> sidx,
+                                   LocalFrameBuilder* fb);
+  void ComposeSliceOntoLval(ir::IrLvalue& lv, uint32_t add_lsb, uint32_t new_width,
+                            ir::IrExprPtr dyn_lsb) const;
+  Result<ir::IrExprPtr> LowerExpr(const lang::Expr& expr, std::optional<size_t> sidx,
+                                  LocalFrameBuilder* fb, const lang::ResolvedType* struct_hint,
+                                  const std::string& pkg_ctx);
+  Result<ir::IrExprPtr> LowerNewExpr(const lang::NewExpr& ne, const ir::IrLvalue& lhs,
+                                     const lang::Expr& lhs_ast, std::optional<size_t> sidx,
+                                     LocalFrameBuilder* fb, const std::string& pkg_ctx,
+                                     SourceLoc loc);
+  Result<ir::IrExprPtr> LowerStructAssignPattern(const lang::AssignPatternExpr& pat,
+                                                 const lang::ResolvedType& struct_type,
+                                                 std::optional<size_t> sidx, LocalFrameBuilder* fb,
+                                                 const std::string& pkg_ctx, SourceLoc loc);
+  ir::IrExprPtr BuildInoutReadExpr(const std::vector<InoutSlice>& slices, SourceLoc loc) const;
+  Status LowerSvaStepList(
+      const std::vector<lang::SvaSeqStep>& steps, size_t sidx,
+      const std::unordered_map<std::string, const lang::SvaNamedDecl*>& named_decls,
+      const std::unordered_map<std::string, const lang::Expr*>& arg_subst,
+      std::vector<ir::SimSvaSeqStep>& out, uint32_t depth = 0);
+  Status LowerScopeAssertions(size_t sidx);
+  void FinalizeProcessSensitivities();
+  void CollectExprReads(const ir::IrExpr& e, std::vector<SignalId>& out,
+                        const std::vector<std::vector<SignalId>>* sub_reads = nullptr) const;
+  void CollectStmtReads(const ir::IrStmt& s, std::vector<SignalId>& out,
+                        const std::vector<std::vector<SignalId>>* sub_reads = nullptr) const;
+  void CollectLvalWrites(const ir::IrLvalue& lv, std::vector<SignalId>& out) const;
+  void CollectStmtWrites(const ir::IrStmt& s, std::vector<SignalId>& out) const;
+  static std::string FormatAstExpr(const lang::Expr& expr, uint32_t depth = 0);
+  static ir::IrExprPtr MakeConstU32(uint32_t v, SourceLoc loc);
+  std::optional<uint32_t> ResolveSubprogram(const std::string& pkg_scope, const std::string& name,
+                                            std::optional<size_t> sidx,
+                                            const std::string& pkg_ctx) const;
+  Result<uint32_t> ResolveCallee(const lang::Expr& callee, std::optional<size_t> sidx,
+                                 const std::string& pkg_ctx) const;
+  lang::ResolvedType ResolveAstTypeQuick(const lang::DataType& dt,
+                                         std::optional<size_t> sidx) const;
+  Result<Logic4> EvalStaticLogic(const lang::Expr& e, size_t sidx) const;
+  Result<int64_t> EvalStaticI64(const lang::Expr& e, size_t sidx) const;
+  uint32_t InferAstExprWidth(const lang::Expr& e, size_t sidx, const LocalFrameBuilder* fb) const;
+
+  const lang::SourceManager& sources_;
+  const lang::ElaboratedDesign& elab_;
+  ir::SimDesign design_;
+  std::vector<ScopeContext> scopes_;
+  std::vector<const lang::ClassDecl*> class_decls_;
+  std::vector<const lang::ClassDecl*> class_ast_by_id_;
+  std::vector<PendingCovergroup> pending_covergroups_;
+  std::vector<ClassParamEnv> class_param_envs_;
+  std::unordered_map<std::string, uint32_t> enum_by_key_;
+  ClassId current_class_ = ClassId::Invalid();
+  std::unordered_map<std::string, std::unordered_map<std::string, uint32_t>> pkg_subprograms_;
+  std::unordered_map<std::string, uint32_t> unit_subprograms_;
+  std::vector<PendingSubprogram> pending_subprograms_;
+};
+
+}  // namespace svpp::frontend::detail

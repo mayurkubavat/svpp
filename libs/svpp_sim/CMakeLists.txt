@@ -1,0 +1,27 @@
+add_library(
+  svpp_sim STATIC
+  src/vcd.cpp
+  src/hvl_heap.cpp
+  src/kernel_ops.cpp
+  src/kernel_scheduler.cpp
+  src/kernel_state.cpp
+  src/kernel_expr.cpp
+  src/kernel_hvl.cpp
+  src/kernel_crv_cov.cpp
+  src/kernel_systasks.cpp
+  src/kernel_stmt.cpp
+  src/kernel_sva.cpp)
+
+add_library(svpp::sim ALIAS svpp_sim)
+
+target_include_directories(
+  svpp_sim
+  PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+         $<INSTALL_INTERFACE:include>)
+
+target_link_libraries(svpp_sim PUBLIC svpp::ir)
+if(SVPP_ENABLE_PARALLEL)
+  target_link_libraries(svpp_sim PRIVATE Taskflow::Taskflow)
+  target_compile_definitions(svpp_sim PRIVATE SVPP_HAS_TASKFLOW=1)
+endif()
+svpp_apply_strict_cxx(svpp_sim)

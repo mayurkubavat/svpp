@@ -1,0 +1,21 @@
+add_library(svpp_dpi STATIC
+  src/dpi.cpp
+)
+add_library(svpp::dpi ALIAS svpp_dpi)
+
+target_include_directories(svpp_dpi
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+)
+
+target_link_libraries(svpp_dpi
+  PUBLIC
+    svpp::base
+    svpp::ir
+    svpp::sim
+  PRIVATE
+    fmt::fmt
+    ${CMAKE_DL_LIBS}
+)
+
+svpp_apply_strict_cxx(svpp_dpi)

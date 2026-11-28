@@ -1,0 +1,70 @@
+#pragma once
+
+#include <yyjson.h>
+
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include "svpp/base/error.hpp"
+#include "svpp/frontend/lower.hpp"
+#include "svpp/ir/design.hpp"
+#include "svpp/sim/kernel.hpp"
+#include "svpp/sim/lp_port.hpp"
+#include "svpp/wavedb/wavedb.hpp"
+
+namespace svpp::cli {
+
+inline constexpr std::string_view kSvppVersion = "0.8.0";
+
+struct ParsedInputs {
+  svpp::frontend::CompileOptions comp_opts;
+  std::vector<std::filesystem::path> files;
+  std::vector<std::filesystem::path> sv_libs;
+  std::vector<std::filesystem::path> vpi_libs;
+  std::optional<std::filesystem::path> upf_path;
+  std::string lp_lint_str = "warn";
+  std::string lp_corrupt_str = "x";
+  uint64_t lp_seed = 0x5EED1801ULL;
+  std::optional<std::filesystem::path> lp_ucis_path;
+};
+
+struct RecordedSim {
+  svpp::ir::SimDesign design;
+  svpp::wavedb::WaveDb wavedb;
+  svpp::sim::RunResult run_result;
+};
+
+void PrintHelp();
+std::string WriteMut(yyjson_mut_doc* doc);
+std::string FormatRunJson(const svpp::sim::RunResult& res, std::string_view backend_name);
+std::string FormatStatsJson(const svpp::ir::SimDesign& design, const svpp::sim::RunResult& res,
+                            std::string_view backend_name);
+std::string FormatErrorJson(const svpp::Error& err);
+void ParseKeyValue(std::string_view kv, std::unordered_map<std::string, std::string>& out);
+
+svpp::Result<std::unique_ptr<svpp::sim::PowerIntentEngine>> MakePowerEngineIfConfigured(
+    const ParsedInputs& in);
+svpp::Status ParseFilelist(const std::filesystem::path& fl_path, bool relative_to_filelist,
+                           ParsedInputs& out, uint32_t depth = 0);
+svpp::Result<RecordedSim> CompileAndRecord(const ParsedInputs& in,
+                                           std::optional<uint64_t> max_time);
+svpp::Result<svpp::wavedb::WaveDb> LoadWaveDbFromPath(const std::filesystem::path& p,
+                                                      const svpp::frontend::CompileOptions& copts,
+                                                      std::optional<uint64_t> max_time);
+bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
+                            std::optional<uint64_t>& max_time, svpp::Status& err_out);
+
+int HandleEvidenceSubcommand(std::string_view subcmd, int argc, char** argv);
+int HandleDiagnoseSubcommand(int argc, char** argv);
+int HandleCosimSubcommand(int argc, char** argv);
+int HandleCocotbSubcommand(int argc, char** argv);
+int HandleCovMergeSubcommand(int argc, char** argv);
+int HandleCovReportSubcommand(int argc, char** argv);
+
+}  // namespace svpp::cli

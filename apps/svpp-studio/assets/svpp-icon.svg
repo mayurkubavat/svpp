@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <filter id="cardShadow" x="56" y="64" width="912" height="920" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="18" stdDeviation="22" flood-color="#000000" flood-opacity="0.18"/>
+    </filter>
+    <linearGradient id="headerRed" x1="512" y1="96" x2="512" y2="332" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF453A"/>
+      <stop offset="100%" stop-color="#FF3B30"/>
+    </linearGradient>
+    <linearGradient id="bodyWhite" x1="512" y1="332" x2="512" y2="928" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F7F7F9"/>
+    </linearGradient>
+    <clipPath id="squircleClip">
+      <rect x="96" y="96" width="832" height="832" rx="188" ry="188"/>
+    </clipPath>
+  </defs>
+
+  <!-- macOS Apple Calendar squircle body with soft depth shadow -->
+  <g filter="url(#cardShadow)">
+    <g clip-path="url(#squircleClip)">
+      <rect x="96" y="96" width="832" height="832" fill="url(#bodyWhite)"/>
+      <!-- Signature Apple Calendar coral-red top header band -->
+      <rect x="96" y="96" width="832" height="236" fill="url(#headerRed)"/>
+      <!-- Crisp top glass specular hairline -->
+      <rect x="96" y="96" width="832" height="6" fill="#FFFFFF" fill-opacity="0.22"/>
+      <!-- Header separator hairline -->
+      <rect x="96" y="330" width="832" height="4" fill="#D92D20" fill-opacity="0.35"/>
+      <!-- Compact Apple Calendar uppercase header label -->
+      <text
+        x="512"
+        y="250"
+        text-anchor="middle"
+        fill="#FFFFFF"
+        font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif"
+        font-size="94"
+        font-weight="700"
+        letter-spacing="14"
+      >SIM</text>
+      <!-- Bold black centerpiece: sv++ -->
+      <text
+        x="512"
+        y="712"
+        text-anchor="middle"
+        fill="#1D1D1F"
+        font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif"
+        font-size="318"
+        font-weight="800"
+        letter-spacing="-12"
+      >sv++</text>
+    </g>
+    <!-- Crisp macOS hairline border -->
+    <rect
+      x="98"
+      y="98"
+      width="828"
+      height="828"
+      rx="186"
+      ry="186"
+      stroke="#000000"
+      stroke-opacity="0.09"
+      stroke-width="4"
+    />
+  </g>
+</svg>

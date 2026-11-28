@@ -1,5 +1,5 @@
 /* Real compiled-C VPI plugin fixture for Milestone C5 tests. */
-#include "svl/vpi/vpi_user.h"
+#include "svpp/vpi/vpi_user.h"
 
 #include <string.h>
 

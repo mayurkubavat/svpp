@@ -1,10 +1,10 @@
-#ifndef SVL_SC_FIXTURE_SYNC_FIFO_REF_HPP
-#define SVL_SC_FIXTURE_SYNC_FIFO_REF_HPP
+#ifndef SVPP_SC_FIXTURE_SYNC_FIFO_REF_HPP
+#define SVPP_SC_FIXTURE_SYNC_FIFO_REF_HPP
 
 #include <cstdint>
 #include <systemc>
 
-namespace svl_sc_fixtures {
+namespace svpp_sc_fixtures {
 
 struct SyncFifoRef : sc_core::sc_module {
     sc_core::sc_in<bool>               clk{"clk"};
@@ -60,9 +60,9 @@ struct SyncFifoRef : sc_core::sc_module {
     }
 };
 
-} // namespace svl_sc_fixtures
+} // namespace svpp_sc_fixtures
 
-#ifdef SVL_SC_STANDALONE_TEST
+#ifdef SVPP_SC_STANDALONE_TEST
 #include <cassert>
 #include <iostream>
 
@@ -73,7 +73,7 @@ int sc_main(int, char**) {
     sc_core::sc_signal<bool>           full{"full"}, empty{"empty"};
     sc_core::sc_signal<sc_dt::sc_uint<4>> count{"count"};
 
-    svl_sc_fixtures::SyncFifoRef dut("sync_fifo_ref");
+    svpp_sc_fixtures::SyncFifoRef dut("sync_fifo_ref");
     dut.clk(clk);
     dut.rst_n(rst_n);
     dut.wr_en(wr_en);
@@ -147,6 +147,6 @@ int sc_main(int, char**) {
     std::cout << "PASS sync_fifo_ref_standalone\n";
     return 0;
 }
-#endif // SVL_SC_STANDALONE_TEST
+#endif // SVPP_SC_STANDALONE_TEST
 
-#endif // SVL_SC_FIXTURE_SYNC_FIFO_REF_HPP
+#endif // SVPP_SC_FIXTURE_SYNC_FIFO_REF_HPP

@@ -1,10 +1,10 @@
-#ifndef SVL_SC_FIXTURE_WIDE_CRYPTO_CRC_REF_HPP
-#define SVL_SC_FIXTURE_WIDE_CRYPTO_CRC_REF_HPP
+#ifndef SVPP_SC_FIXTURE_WIDE_CRYPTO_CRC_REF_HPP
+#define SVPP_SC_FIXTURE_WIDE_CRYPTO_CRC_REF_HPP
 
 #include <cstdint>
 #include <systemc>
 
-namespace svl_sc_fixtures {
+namespace svpp_sc_fixtures {
 
 inline sc_dt::sc_lv<128> make_lv128_from_words(uint32_t w3, uint32_t w2, uint32_t w1, uint32_t w0) {
     sc_dt::sc_lv<128> v(0);
@@ -107,9 +107,9 @@ struct WideCryptoCrcRef : sc_core::sc_module {
     }
 };
 
-} // namespace svl_sc_fixtures
+} // namespace svpp_sc_fixtures
 
-#ifdef SVL_SC_STANDALONE_TEST
+#ifdef SVPP_SC_STANDALONE_TEST
 #include <iostream>
 
 static sc_dt::sc_lv<128> expected_ref_comb(const sc_dt::sc_lv<128>& d, const sc_dt::sc_bv<128>& k) {
@@ -118,7 +118,7 @@ static sc_dt::sc_lv<128> expected_ref_comb(const sc_dt::sc_lv<128>& d, const sc_
     for (int i = 0; i < 128; ++i) {
         rot[i] = s0[(i + 128 - 13) % 128];
     }
-    const sc_dt::sc_lv<128> rconst = svl_sc_fixtures::make_lv128_from_words(
+    const sc_dt::sc_lv<128> rconst = svpp_sc_fixtures::make_lv128_from_words(
         0x9E3779B9u, 0x7F4A7C15u, 0xF39CC060u, 0x5CEDC834u);
     const sc_dt::sc_lv<128> s1 = rot ^ rconst;
     sc_dt::sc_lv<32> mask32(0);
@@ -147,7 +147,7 @@ int sc_main(int, char**) {
     sc_core::sc_signal<sc_dt::sc_lv<128>> digest_out{"digest_out"};
     sc_core::sc_signal<bool> delta_ack{"delta_ack"};
 
-    svl_sc_fixtures::WideCryptoCrcRef dut("wide_crypto_crc_ref");
+    svpp_sc_fixtures::WideCryptoCrcRef dut("wide_crypto_crc_ref");
     dut.clk(clk);
     dut.rst_n(rst_n);
     dut.valid_in(valid_in);
@@ -170,9 +170,9 @@ int sc_main(int, char**) {
     sc_core::sc_start(2, sc_core::SC_NS); // t = 10ns (negedge)
 
     // Vector 1: all 4 u32 words active
-    const sc_dt::sc_lv<128> d1 = svl_sc_fixtures::make_lv128_from_words(
+    const sc_dt::sc_lv<128> d1 = svpp_sc_fixtures::make_lv128_from_words(
         0x11223344u, 0x55667788u, 0x99AABBCCu, 0xDDEEFF00u);
-    const sc_dt::sc_bv<128> k1 = svl_sc_fixtures::make_bv128_from_words(
+    const sc_dt::sc_bv<128> k1 = svpp_sc_fixtures::make_bv128_from_words(
         0xCAFEBABEu, 0xDEAD10CCu, 0x01234567u, 0x89ABCDEFu);
     valid_in.write(true);
     data_in.write(d1);
@@ -206,7 +206,7 @@ int sc_main(int, char**) {
     }
 
     // Vector 2: 4-state X bit in word 3 (bit 127 = X) propagates cleanly in sc_lv<128>
-    sc_dt::sc_lv<128> d2 = svl_sc_fixtures::make_lv128_from_words(
+    sc_dt::sc_lv<128> d2 = svpp_sc_fixtures::make_lv128_from_words(
         0x80000000u, 0x00000000u, 0x00000000u, 0x00000001u);
     d2.set_bit(127, sc_dt::Log_X);
     data_in.write(d2);
@@ -219,6 +219,6 @@ int sc_main(int, char**) {
     std::cout << "PASS wide_crypto_crc_ref\n";
     return 0;
 }
-#endif // SVL_SC_STANDALONE_TEST
+#endif // SVPP_SC_STANDALONE_TEST
 
-#endif // SVL_SC_FIXTURE_WIDE_CRYPTO_CRC_REF_HPP
+#endif // SVPP_SC_FIXTURE_WIDE_CRYPTO_CRC_REF_HPP

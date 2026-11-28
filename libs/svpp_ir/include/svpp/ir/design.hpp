@@ -1,0 +1,975 @@
+// =============================================================================
+// svpp/ir/design.hpp — Format-Neutral Immutable Simulation IR (`SimDesign`)
+// =============================================================================
+//
+// HOW THIS MODULE WORKS
+// ---------------------
+// `svpp_ir` is the strict architectural seam between the compiler frontend
+// (`svpp_lang` + `svpp_frontend`) and the simulation/debug backends (`svpp_sim`,
+// `svpp_wavedb`, `svpp_query`, `svpp_sc`, `svpp_vpi`, `svpp_dpi`):
+//
+//   svpp_lang (AST/Elab) ──► svpp_frontend ──► svpp_ir::SimDesign ──► svpp_sim
+//                                                 │
+//                                                 ├── Zero dependency on svpp_lang!
+//                                                 ├── Dense uint32_t IDs everywhere
+//                                                 └── Immutable after elaboration
+//
+// Because `SimDesign` is completely immutable once constructed, Taskflow worker
+// threads in `svpp_sim` read it concurrently with zero synchronization overhead.
+// =============================================================================
+
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <variant>
+#include <vector>
+
+#include "svpp/base/error.hpp"
+#include "svpp/base/ids.hpp"
+#include "svpp/base/logic4.hpp"
+#include "svpp/ir/cov.hpp"
+#include "svpp/ir/crv.hpp"
+
+namespace svpp::ir {
+
+// =============================================================================
+// 1. Metadata & Dense Structural Declarations
+// =============================================================================
+
+struct TimescaleInfo {
+  int32_t unit_exp = -9;
+  int32_t precision_exp = -9;
+};
+
+struct SourceFileInfo {
+  uint32_t id = 0;
+  std::string path;
+};
+
+struct StructFieldInfo {
+  std::string name;
+  uint32_t lsb_offset = 0;
+  uint32_t width = 1;
+  bool is_signed = false;
+  bool four_state = true;
+};
+
+/// Dynamic HVL handle category for simulation-only IEEE 1800-2023 types.
+enum class HvlKind : uint8_t {
+  kNone = 0,
+  kEvent,
+  kSemaphore,
+  kMailbox,
+  kQueue,
+  kDynArray,
+  kAssocArray,
+  kString,
+  kClassObject,
+  kVirtualInterface,
+  kProcess,
+  kCovergroup,
+};
+
+struct SimEnumDef {
+  uint32_t id = 0;
+  std::string name;
+  uint32_t width = 32;
+  bool is_signed = true;
+  std::vector<std::pair<std::string, Logic4>> members;
+};
+
+struct SimSignal {
+  SignalId id = SignalId::Invalid();
+  ScopeId scope = ScopeId::Invalid();
+  std::string name;
+  std::string full_path;
+  uint32_t width = 1;
+  int32_t msb = 0;
+  int32_t lsb = 0;
+  bool is_signed = false;
+  bool four_state = true;
+  NetKind net_kind = NetKind::kVar;
+  HvlKind hvl_kind = HvlKind::kNone;
+  ClassId class_id = ClassId::Invalid();
+  std::optional<uint32_t> covergroup_id;
+  std::optional<uint32_t> enum_id;
+  bool hvl_key_is_string = false;   ///< For `kAssocArray`: true if keyed by `string`.
+  bool hvl_elem_is_string = false;  ///< For `kQueue`/`kDynArray`: true if element type is `string`.
+  uint32_t hvl_elem_width = 32;
+  bool hvl_elem_signed = true;
+  bool is_port = false;
+  bool is_input_port = false;
+  bool is_inout = false;
+  Logic4 init_val = Logic4::AllX(1);
+  NetId backing_net = NetId::Invalid();  ///< Non-invalid when driven via multi-driver `SimNet`.
+  std::vector<StructFieldInfo> struct_fields;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct ArrayDimInfo {
+  int32_t left = 0;
+  int32_t right = 0;
+  uint32_t count = 0;
+};
+
+struct SimArray {
+  ArrayId id = ArrayId::Invalid();
+  ScopeId scope = ScopeId::Invalid();
+  std::string name;
+  std::string full_path;
+  uint32_t elem_width = 1;
+  bool elem_signed = false;
+  bool elem_four_state = true;
+  std::vector<ArrayDimInfo> dims;
+  uint32_t total_elems = 0;
+  Logic4 elem_init = Logic4::AllX(1);
+  SourceLoc loc = SourceLoc::Unknown();
+
+  /// Converts a user SV index `idx` along dimension `dim_idx` into a 0-based
+  /// normalized offset (`std::nullopt` if out of bounds).
+  [[nodiscard]] std::optional<uint32_t> NormalizeIndex(size_t dim_idx, int64_t idx) const noexcept {
+    if (dim_idx >= dims.size()) {
+      return std::nullopt;
+    }
+    const ArrayDimInfo& d = dims[dim_idx];
+    if (d.left <= d.right) {
+      if (idx < d.left || idx > d.right) {
+        return std::nullopt;
+      }
+      return static_cast<uint32_t>(idx - d.left);
+    }
+    if (idx > d.left || idx < d.right) {
+      return std::nullopt;
+    }
+    return static_cast<uint32_t>(d.left - idx);
+  }
+};
+
+struct NetDriverSlot {
+  DriverId id = DriverId::Invalid();
+  uint32_t bit_lsb = 0;  ///< Slice LSB on target net (`0` for full-net driver).
+  uint32_t width = 1;    ///< Slice width on target net.
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+/// Multi-driver resolved net (IEEE 1800-2023 §6.6: `wire`/`tri`/`tri0`/`tri1`).
+struct SimNet {
+  NetId id = NetId::Invalid();
+  SignalId signal = SignalId::Invalid();
+  NetKind kind = NetKind::kWire;
+  uint32_t width = 1;
+  std::vector<NetDriverSlot> drivers;
+};
+
+struct SimScope {
+  ScopeId id = ScopeId::Invalid();
+  ScopeId parent = ScopeId::Invalid();
+  std::string name;
+  std::string full_path;
+  std::string module_name;
+  std::vector<ScopeId> children;
+  std::vector<SignalId> signals;
+  std::vector<ArrayId> arrays;
+};
+
+// =============================================================================
+// 2. Expression IR
+// =============================================================================
+
+struct IrExpr;
+struct IrStmt;
+using IrExprPtr = std::unique_ptr<IrExpr>;
+using IrStmtPtr = std::unique_ptr<IrStmt>;
+
+enum class IrUnaryOp : uint8_t {
+  kPlus,
+  kMinus,
+  kBitNot,
+  kLogNot,
+  kRedAnd,
+  kRedNand,
+  kRedOr,
+  kRedNor,
+  kRedXor,
+  kRedXnor,
+};
+
+enum class IrBinaryOp : uint8_t {
+  kAdd,
+  kSub,
+  kMul,
+  kDiv,
+  kMod,
+  kPow,
+  kBitAnd,
+  kBitOr,
+  kBitXor,
+  kBitXnor,
+  kLogAnd,
+  kLogOr,
+  kEq,
+  kNeq,
+  kCaseEq,
+  kCaseNeq,
+  kWildEq,
+  kWildNeq,
+  kLt,
+  kLe,
+  kGt,
+  kGe,
+  kShl,
+  kShr,
+  kAShl,
+  kAShr,
+  kImplies,
+  kIff,
+};
+
+struct ConstExpr {
+  Logic4 value;
+  bool is_unsized_fill = false;  ///< True for `'0`, `'1`, `'x`, `'z` (adapts to context width).
+  Bit4 fill_bit = Bit4::kZero;
+  bool is_real = false;  ///< True for IEEE-754 `double` bit-pattern stored in 64-bit `value`.
+};
+
+struct StringConstExpr {
+  std::string value;
+};
+
+struct SignalReadExpr {
+  SignalId signal = SignalId::Invalid();
+};
+
+struct ArrayReadExpr {
+  ArrayId array = ArrayId::Invalid();
+  std::vector<IrExprPtr> indices;
+};
+
+struct LocalReadExpr {
+  uint32_t slot = 0;  ///< Index into active function/task/block local frame.
+  uint32_t width = 32;
+  bool is_signed = true;
+  bool four_state = false;
+};
+
+struct UnaryIrExpr {
+  IrUnaryOp op = IrUnaryOp::kPlus;
+  IrExprPtr operand;
+};
+
+struct BinaryIrExpr {
+  IrBinaryOp op = IrBinaryOp::kAdd;
+  IrExprPtr lhs;
+  IrExprPtr rhs;
+};
+
+struct TernaryIrExpr {
+  IrExprPtr cond;
+  IrExprPtr then_expr;
+  IrExprPtr else_expr;
+};
+
+struct ConcatIrExpr {
+  std::vector<IrExprPtr> parts;
+};
+
+struct ReplicateIrExpr {
+  uint32_t count = 1;
+  std::vector<IrExprPtr> parts;
+};
+
+/// Bit-select or part-select on any expression (with optional dynamic LSB/index).
+struct SliceIrExpr {
+  IrExprPtr base;
+  IrExprPtr lsb_expr;  ///< Normalized 0-based bit offset from LSB of `base`.
+  uint32_t width = 1;  ///< Constant slice width.
+  bool result_signed = false;
+  int32_t base_lsb = 0;         ///< Base vector's declared LSB (subtracted when dynamic index).
+  bool base_descending = true;  ///< True for `[msb:lsb]` with `msb >= lsb`.
+  bool raw_zero_based =
+      false;  ///< True when `lsb_expr` is already 0-based (e.g. packed struct field).
+};
+
+struct CastIrExpr {
+  uint32_t target_width = 0;  ///< `0` means preserve width (e.g. `signed'(x)`).
+  std::optional<bool> target_signed;
+  bool to_real = false;
+  bool from_real_to_int = false;
+  IrExprPtr operand;
+};
+
+enum class SysFuncKind : uint8_t {
+  kTime,
+  kStime,
+  kSigned,
+  kUnsigned,
+  kClog2,
+  kBits,
+  kOneHot,
+  kOneHot0,
+  kCountOnes,
+  kSformatf,
+  kCast,
+  kPast,
+  kRose,
+  kFell,
+  kStable,
+  kProcessSelf,
+  kFopen,
+  kFeof,
+  kFgets,
+  kFscanf,
+  kGetCoverage,
+};
+
+struct SysFuncIrExpr {
+  SysFuncKind kind = SysFuncKind::kTime;
+  std::vector<IrExprPtr> args;
+  std::vector<std::optional<struct IrLvalue>> arg_lvals;
+};
+
+struct FuncCallIrExpr {
+  uint32_t subprogram_id = 0;
+  bool preserve_this = false;  ///< True for `super.method(...)` direct base dispatch.
+  std::vector<IrExprPtr> args;
+  /// Optional out/inout/ref writeback targets matching `args` by index.
+  std::vector<std::optional<struct IrLvalue>> arg_lvals;
+};
+
+struct HvlNewIrExpr {
+  HvlKind kind = HvlKind::kNone;
+  ClassId class_id = ClassId::Invalid();
+  std::optional<uint32_t> covergroup_id;
+  std::string inst_name;
+  IrExprPtr size_or_bound;
+  std::vector<IrExprPtr> args;
+};
+
+struct HvlMethodCallIrExpr {
+  IrExprPtr receiver;
+  std::string method;
+  std::vector<IrExprPtr> args;
+  std::vector<std::optional<struct IrLvalue>> arg_lvals;
+};
+
+struct HvlIndexReadIrExpr {
+  SignalId handle_sig = SignalId::Invalid();
+  std::optional<uint32_t> local_slot;
+  IrExprPtr handle_expr;  ///< Optional dynamic base expression (e.g. `obj.arr[i]`).
+  HvlKind kind = HvlKind::kQueue;
+  IrExprPtr key_expr;
+};
+
+struct ObjFieldReadIrExpr {
+  IrExprPtr obj_expr;
+  std::string field_name;
+  bool preponed_sample = false;  ///< True when reading via a `clocking` block (`#1step`).
+  uint64_t input_skew = 0;       ///< Positive clocking input skew `#N` (0 = `#1step` / `#0`).
+};
+
+struct ThisIrExpr {};
+struct NullIrExpr {};
+struct DollarIrExpr {};
+
+struct ScopeHandleIrExpr {
+  ScopeId interface_scope = ScopeId::Invalid();
+};
+
+/// `obj.randomize() [with { ... }]` or `std::randomize(vars...) [with { ... }]` (IEEE 1800 §18).
+struct RandomizeIrExpr {
+  bool is_std_randomize = false;
+  IrExprPtr receiver;
+  std::vector<struct IrLvalue> std_targets;
+  std::vector<std::string> std_target_names;
+  std::vector<RandFieldDecl> std_target_decls;
+  std::optional<ConstraintBlockIR> inline_constraint;
+  std::vector<std::pair<std::string, IrExprPtr>> captured_state;
+};
+
+/// Query form of `obj.field.rand_mode()` / `obj.cname.constraint_mode()` (returns 0/1).
+struct CrvModeIrExpr {
+  bool is_constraint_mode = false;
+  IrExprPtr obj_expr;
+  std::string target_name;
+};
+
+/// Static `cg_type::get_coverage()` query (IEEE 1800 §19.8).
+struct CovTypeQueryIrExpr {
+  std::string covergroup_type;
+};
+
+using IrExprVariant =
+    std::variant<ConstExpr, StringConstExpr, SignalReadExpr, ArrayReadExpr, LocalReadExpr,
+                 UnaryIrExpr, BinaryIrExpr, TernaryIrExpr, ConcatIrExpr, ReplicateIrExpr,
+                 SliceIrExpr, CastIrExpr, SysFuncIrExpr, FuncCallIrExpr, HvlNewIrExpr,
+                 HvlMethodCallIrExpr, HvlIndexReadIrExpr, ObjFieldReadIrExpr, ThisIrExpr,
+                 NullIrExpr, DollarIrExpr, ScopeHandleIrExpr, RandomizeIrExpr, CrvModeIrExpr,
+                 CovTypeQueryIrExpr>;
+
+struct IrExpr {
+  IrExprVariant node;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+// =============================================================================
+// 3. Lvalues & Statements
+// =============================================================================
+
+struct BitSliceTarget {
+  IrExprPtr lsb_expr;  ///< Normalized 0-based bit offset (null = constant `const_lsb`).
+  uint32_t const_lsb = 0;
+  uint32_t width = 1;
+  int32_t base_lsb = 0;
+  bool base_descending = true;
+  bool raw_zero_based = false;
+};
+
+struct SignalLval {
+  SignalId signal = SignalId::Invalid();
+  std::optional<BitSliceTarget> slice;
+  uint64_t clocking_skew = 0;  ///< Non-zero when driving through a `clocking` block with `#N`.
+};
+
+struct ArrayLval {
+  ArrayId array = ArrayId::Invalid();
+  std::vector<IrExprPtr> indices;
+  std::optional<BitSliceTarget> slice;
+};
+
+struct LocalLval {
+  uint32_t slot = 0;
+  uint32_t width = 32;
+  bool is_signed = true;
+  bool four_state = false;
+  std::optional<BitSliceTarget> slice;
+};
+
+struct ConcatLval {
+  std::vector<struct IrLvalue> parts;  ///< MSB-first elements.
+};
+
+struct HvlIndexLval {
+  SignalId handle_sig = SignalId::Invalid();
+  std::optional<uint32_t> local_slot;
+  IrExprPtr handle_expr;  ///< Optional dynamic base expression (e.g. `obj.arr[i]`).
+  HvlKind kind = HvlKind::kQueue;
+  IrExprPtr key_expr;
+};
+
+struct ObjFieldLval {
+  IrExprPtr obj_expr;
+  std::string field_name;
+  uint64_t clocking_skew = 0;  ///< Non-zero when driving through a `clocking` block.
+};
+
+struct IrLvalue {
+  std::variant<SignalLval, ArrayLval, LocalLval, ConcatLval, HvlIndexLval, ObjFieldLval> target;
+  uint32_t width = 1;
+  bool is_signed = false;
+  bool four_state = true;
+  HvlKind hvl_kind = HvlKind::kNone;
+  ClassId class_id = ClassId::Invalid();
+  std::optional<uint32_t> covergroup_id;
+  std::optional<uint32_t> enum_id;
+};
+
+enum class IrEdge : uint8_t {
+  kLevel,
+  kPosedge,
+  kNegedge,
+  kEdge,
+};
+
+struct Sensitivity {
+  SignalId signal = SignalId::Invalid();
+  IrEdge edge = IrEdge::kLevel;
+};
+
+struct NopStmt {};
+
+struct BlockIrStmt {
+  std::string label;
+  std::vector<IrStmtPtr> stmts;
+};
+
+struct AssignIrStmt {
+  bool non_blocking = false;
+  IrLvalue lhs;
+  IrExprPtr rhs;
+  IrExprPtr intra_delay;
+};
+
+struct ForceReleaseIrStmt {
+  bool is_force = true;
+  SignalId signal = SignalId::Invalid();
+  IrExprPtr rhs;
+};
+
+struct IfIrStmt {
+  IrExprPtr cond;
+  std::string cond_text;  ///< Pretty-printed source condition for branch provenance.
+  IrStmtPtr then_branch;
+  IrStmtPtr else_branch;
+};
+
+enum class IrCaseKind : uint8_t {
+  kCase,
+  kCasex,
+  kCasez,
+};
+
+struct CaseIrItem {
+  bool is_default = false;
+  std::vector<IrExprPtr> patterns;
+  IrStmtPtr body;
+};
+
+struct CaseIrStmt {
+  IrCaseKind kind = IrCaseKind::kCase;
+  IrExprPtr selector;
+  std::string selector_text;  ///< Pretty-printed source selector for branch provenance.
+  std::vector<CaseIrItem> items;
+};
+
+struct ForIrStmt {
+  std::vector<IrStmtPtr> init;
+  IrExprPtr cond;
+  std::vector<IrStmtPtr> step;
+  IrStmtPtr body;
+};
+
+struct WhileIrStmt {
+  bool is_do_while = false;
+  IrExprPtr cond;
+  IrStmtPtr body;
+};
+
+struct RepeatIrStmt {
+  IrExprPtr count;
+  IrStmtPtr body;
+};
+
+struct ForeverIrStmt {
+  IrStmtPtr body;
+};
+
+struct DelayIrStmt {
+  IrExprPtr delay;
+  IrStmtPtr body;
+};
+
+struct EventWaitIrStmt {
+  std::vector<Sensitivity> events;
+  IrStmtPtr body;
+};
+
+struct WaitCondIrStmt {
+  IrExprPtr cond;
+  IrStmtPtr body;
+};
+
+struct TaskCallIrStmt {
+  uint32_t subprogram_id = 0;
+  bool preserve_this = false;  ///< True for `super.new(...)` / `super.task(...)`.
+  std::vector<IrExprPtr> args;
+  std::vector<std::optional<IrLvalue>> arg_lvals;
+};
+
+struct ReturnIrStmt {
+  IrExprPtr value;
+};
+struct BreakIrStmt {};
+struct ContinueIrStmt {};
+
+enum class DisplayKind : uint8_t {
+  kDisplay,
+  kWrite,
+  kStrobe,
+  kInfo,
+  kWarning,
+  kError,
+  kFatal,
+};
+
+struct DisplayIrStmt {
+  DisplayKind kind = DisplayKind::kDisplay;
+  std::vector<IrExprPtr> args;
+};
+
+struct ReadMemIrStmt {
+  bool is_hex = true;
+  IrExprPtr filename_expr;
+  ArrayId array = ArrayId::Invalid();
+  IrExprPtr start_expr;
+  IrExprPtr finish_expr;
+};
+
+struct FinishIrStmt {
+  bool is_stop = false;
+};
+
+enum class AssertKind : uint8_t {
+  kAssert,
+  kAssume,
+  kCover,
+};
+
+struct AssertIrStmt {
+  AssertKind kind = AssertKind::kAssert;
+  std::string label;
+  std::string cond_text;
+  IrExprPtr cond;
+  IrStmtPtr pass_stmt;
+  IrStmtPtr fail_stmt;
+};
+
+enum class IrForkJoinKind : uint8_t {
+  kJoin,
+  kJoinAny,
+  kJoinNone,
+};
+
+struct ForkIrStmt {
+  IrForkJoinKind join_kind = IrForkJoinKind::kJoin;
+  std::vector<IrStmtPtr> branches;
+};
+
+struct WaitForkIrStmt {};
+struct DisableForkIrStmt {};
+struct DisableBlockIrStmt {
+  std::string target_block;
+};
+struct CastIrStmt {
+  IrLvalue dest;
+  IrExprPtr src;
+};
+struct FileIoIrStmt {
+  enum class Kind : uint8_t {
+    kFclose,
+    kFwrite,
+    kFdisplay,
+    kFscanf,
+    kFgets,
+  };
+  Kind kind = Kind::kFdisplay;
+  IrExprPtr fd_expr;
+  std::vector<IrExprPtr> args;
+  std::vector<std::optional<IrLvalue>> arg_lvals;
+};
+
+struct TriggerEventIrStmt {
+  bool non_blocking = false;
+  SignalId event_sig = SignalId::Invalid();
+  std::optional<uint32_t> local_slot;
+};
+
+struct WaitEventHandleIrStmt {
+  SignalId event_sig = SignalId::Invalid();
+  std::optional<uint32_t> local_slot;
+  IrStmtPtr body;
+};
+
+struct HvlMethodCallIrStmt {
+  IrExprPtr receiver;
+  std::string method;
+  std::vector<IrExprPtr> args;
+  std::vector<std::optional<IrLvalue>> arg_lvals;
+};
+
+struct CycleDelayIrStmt {
+  IrExprPtr cycles;
+  SignalId clock_sig = SignalId::Invalid();
+  IrEdge clock_edge = IrEdge::kPosedge;
+  IrStmtPtr body;
+};
+
+/// Statement form of `obj.randomize() [with { ... }]` / `std::randomize(...) [with { ... }]`.
+struct RandomizeIrStmt {
+  RandomizeIrExpr expr;
+};
+
+/// Setter form of `obj[.field].rand_mode(v)` / `obj[.cname].constraint_mode(v)`.
+struct CrvModeIrStmt {
+  bool is_constraint_mode = false;
+  IrExprPtr obj_expr;
+  std::string target_name;  ///< Empty = whole object; non-empty = specific field/constraint.
+  IrExprPtr value_expr;
+};
+
+/// Coverage database system task (`$set_coverage_db_name` / `$load_coverage_db`).
+struct CovDbIrStmt {
+  bool is_load = false;  ///< `false` = `$set_coverage_db_name`, `true` = `$load_coverage_db`.
+  IrExprPtr path_expr;
+};
+
+using IrStmtVariant =
+    std::variant<NopStmt, BlockIrStmt, AssignIrStmt, ForceReleaseIrStmt, IfIrStmt, CaseIrStmt,
+                 ForIrStmt, WhileIrStmt, RepeatIrStmt, ForeverIrStmt, DelayIrStmt, EventWaitIrStmt,
+                 WaitCondIrStmt, TaskCallIrStmt, ReturnIrStmt, BreakIrStmt, ContinueIrStmt,
+                 DisplayIrStmt, ReadMemIrStmt, FinishIrStmt, AssertIrStmt, ForkIrStmt,
+                 WaitForkIrStmt, DisableForkIrStmt, DisableBlockIrStmt, CastIrStmt, FileIoIrStmt,
+                 TriggerEventIrStmt, WaitEventHandleIrStmt, HvlMethodCallIrStmt, CycleDelayIrStmt,
+                 RandomizeIrStmt, CrvModeIrStmt, CovDbIrStmt>;
+
+struct IrStmt {
+  IrStmtVariant node;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+// =============================================================================
+// 4. Subprograms, Processes & Top-Level `SimDesign`
+// =============================================================================
+
+enum class ArgDir : uint8_t {
+  kInput,
+  kOutput,
+  kInout,
+  kRef,
+};
+
+enum class DpiTypeKind : uint8_t {
+  kVoid = 0,
+  kInt32,
+  kUint32,
+  kInt64,
+  kReal,
+  kString,
+  kLogicVec,
+  kBitVec,
+  kChandle,
+};
+
+struct SubprogramArgMeta {
+  std::string name;
+  ArgDir dir = ArgDir::kInput;
+  uint32_t local_slot = 0;
+  uint32_t width = 32;
+  bool is_signed = false;
+  bool four_state = true;
+  bool is_real = false;
+  DpiTypeKind dpi_type = DpiTypeKind::kInt32;
+};
+
+struct LocalSlotMeta {
+  std::string name;
+  uint32_t width = 32;
+  bool is_signed = true;
+  bool four_state = false;
+  bool is_real = false;
+  HvlKind hvl_kind = HvlKind::kNone;
+  ClassId class_id = ClassId::Invalid();
+  std::optional<uint32_t> covergroup_id;
+  std::optional<uint32_t> enum_id;
+  Logic4 init_val = Logic4::Zero(32, true);
+};
+
+struct ClassFieldMeta {
+  std::string name;
+  uint32_t field_index = 0;
+  uint32_t width = 32;
+  bool is_signed = true;
+  bool four_state = false;
+  HvlKind hvl_kind = HvlKind::kNone;
+  ClassId class_id = ClassId::Invalid();
+  std::optional<uint32_t> covergroup_id;
+  RandQualifier rand_qual = RandQualifier::kNone;
+  bool is_array = false;
+  bool is_dynamic_array = false;
+  uint32_t fixed_array_size = 0;
+  uint32_t elem_width = 32;
+  bool elem_signed = true;
+  Logic4 init_val = Logic4::Zero(32, true);
+};
+
+struct SimClassDef {
+  ClassId id = ClassId::Invalid();
+  std::string name;
+  ClassId base_class = ClassId::Invalid();
+  std::vector<ClassFieldMeta> fields;
+  std::unordered_map<std::string, uint32_t> field_index;
+  std::unordered_map<std::string, uint32_t> vtable;  ///< Method name -> `SubprogramId`.
+  std::optional<uint32_t> constructor_id;
+};
+
+struct SimClockingBlock {
+  std::string name;
+  ScopeId owner_scope = ScopeId::Invalid();
+  SignalId clock_sig = SignalId::Invalid();
+  IrEdge clock_edge = IrEdge::kPosedge;
+  uint64_t input_skew = 0;   ///< Default positive input skew (0 = `#1step`).
+  uint64_t output_skew = 0;  ///< Default positive output skew (`#0` = 0).
+  std::unordered_map<std::string, SignalId> signals;
+  std::unordered_map<std::string, uint64_t> input_skews;
+  std::unordered_map<std::string, uint64_t> output_skews;
+};
+
+struct SimSubprogram {
+  uint32_t id = 0;
+  std::string full_path;
+  bool is_task = false;
+  bool is_automatic = false;
+  bool returns_void = true;
+  uint32_t return_slot = 0;  ///< Slot `0` holds implicit function-name return value.
+  uint32_t return_width = 1;
+  bool return_signed = false;
+  bool return_four_state = true;
+  bool return_is_real = false;
+  bool is_dpi_import = false;
+  bool dpi_is_context = false;
+  std::string dpi_c_name;
+  ScopeId dpi_scope = ScopeId::Invalid();
+  DpiTypeKind return_dpi_type = DpiTypeKind::kVoid;
+  std::vector<SubprogramArgMeta> args;
+  std::vector<LocalSlotMeta> locals;
+  std::vector<IrStmtPtr> body;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct SimDpiExport {
+  std::string c_name;
+  std::string sv_name;
+  uint32_t subprogram_id = 0;
+  ScopeId scope = ScopeId::Invalid();
+};
+
+enum class SimProcessKind : uint8_t {
+  kInitial,
+  kFinal,
+  kAlways,
+  kAlwaysComb,
+  kAlwaysFf,
+  kAlwaysLatch,
+  kContinuousAssign,
+  kGatePrimitive,
+};
+
+enum class SimGateKind : uint8_t {
+  kAnd,
+  kNand,
+  kOr,
+  kNor,
+  kXor,
+  kXnor,
+  kBuf,
+  kNot,
+  kBufif0,
+  kBufif1,
+  kNotif0,
+  kNotif1,
+};
+
+/// Continuous-assign or tri-state gate driver target into a `SimNet`.
+struct NetDriverTarget {
+  NetId net = NetId::Invalid();
+  DriverId driver = DriverId::Invalid();
+  uint32_t slice_lsb = 0;
+  uint32_t width = 1;
+};
+
+struct GateEvalSpec {
+  SimGateKind kind = SimGateKind::kBufif1;
+  uint32_t width = 1;
+  IrExprPtr data_expr;
+  IrExprPtr ctrl_expr;  ///< For `bufif*` / `notif*` (scalar broadcast or per-bit vector).
+  std::vector<IrExprPtr> extra_inputs;  ///< For multi-input `and`/`or`/`xor`/etc.
+  std::optional<NetDriverTarget> net_target;
+  std::optional<IrLvalue> direct_target;
+};
+
+struct SimProcess {
+  ProcessId id = ProcessId::Invalid();
+  ScopeId scope = ScopeId::Invalid();
+  SimProcessKind kind = SimProcessKind::kInitial;
+  std::vector<Sensitivity> sensitivity;
+  std::vector<LocalSlotMeta> locals;  ///< Block-local automatic variables (e.g. `for (int i = 0)`).
+  IrStmtPtr body;                     ///< Used by procedural processes & direct continuous assigns.
+  IrExprPtr cont_rhs;                 ///< Used by net-driving continuous assigns.
+  std::optional<NetDriverTarget> cont_net_target;
+  std::optional<GateEvalSpec> gate_spec;
+  std::vector<SignalId> read_signals;
+  std::vector<SignalId> write_signals;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+enum class SvaImplication : uint8_t {
+  kNone = 0,
+  kOverlap,     ///< `|->`
+  kNonOverlap,  ///< `|=>`
+};
+
+struct SimSvaSeqStep {
+  uint32_t min_delay = 0;
+  uint32_t max_delay = 0;
+  IrExprPtr expr;
+};
+
+struct SimConcurrentAssert {
+  uint32_t id = 0;
+  std::string label;
+  ScopeId scope = ScopeId::Invalid();
+  AssertKind kind = AssertKind::kAssert;
+  SignalId clock_sig = SignalId::Invalid();
+  IrEdge clock_edge = IrEdge::kPosedge;
+  IrExprPtr disable_iff;
+  SvaImplication implication = SvaImplication::kNone;
+  std::vector<SimSvaSeqStep> antecedent;
+  std::vector<SimSvaSeqStep> consequent;
+  IrStmtPtr pass_stmt;
+  IrStmtPtr fail_stmt;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct SimCoverpointRuntime {
+  std::string name;
+  uint32_t width = 32;
+  bool is_signed = false;
+  IrExprPtr expr;
+  IrExprPtr iff_expr;
+};
+
+struct SimCovergroup {
+  uint32_t id = 0;
+  std::string name;
+  ScopeId owner_scope = ScopeId::Invalid();
+  ClassId owner_class = ClassId::Invalid();
+  CovergroupIR spec;
+  std::vector<Sensitivity> event_sensitivity;
+  std::vector<LocalSlotMeta> sample_arg_slots;
+  std::vector<SimCoverpointRuntime> runtime_coverpoints;
+};
+
+/// Immutable, dense-indexed design representation consumed by `svpp_sim` & `svpp_wavedb`.
+struct SimDesign {
+  TimescaleInfo timescale{};
+  std::vector<SourceFileInfo> files;
+  std::vector<SimScope> scopes;
+  std::vector<SimSignal> signals;
+  std::vector<SimArray> arrays;
+  std::vector<SimNet> nets;
+  std::vector<SimEnumDef> enums;
+  std::vector<SimClassDef> classes;
+  std::vector<ConstraintClassIR> constraint_classes;
+  std::vector<SimCovergroup> covergroups;
+  std::vector<SimClockingBlock> clockings;
+  std::vector<SimSubprogram> subprograms;
+  std::vector<SimDpiExport> dpi_exports;
+  std::vector<SimConcurrentAssert> assertions;
+  std::vector<SimProcess> processes;
+
+  std::unordered_map<std::string, SignalId> signal_by_path;
+  std::unordered_map<std::string, ArrayId> array_by_path;
+  std::unordered_map<std::string, ScopeId> scope_by_path;
+  std::unordered_map<std::string, ClassId> class_by_name;
+  std::unordered_map<std::string, uint32_t> covergroup_by_name;
+
+  [[nodiscard]] std::optional<SignalId> FindSignal(std::string_view path) const {
+    const auto it = signal_by_path.find(std::string(path));
+    return it != signal_by_path.end() ? std::optional<SignalId>(it->second) : std::nullopt;
+  }
+};
+
+}  // namespace svpp::ir

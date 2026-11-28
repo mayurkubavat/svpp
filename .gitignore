@@ -3,11 +3,11 @@
 *.vcd
 *.fst
 .DS_Store
-apps/svl-studio/node_modules
-apps/svl-studio/dist
-apps/svl-studio/dist-mcp-app
-apps/svl-studio/src-tauri/gen
-apps/svl-studio/src-tauri/target
+apps/svpp-studio/node_modules
+apps/svpp-studio/dist
+apps/svpp-studio/dist-mcp-app
+apps/svpp-studio/src-tauri/gen
+apps/svpp-studio/src-tauri/target
 
 # C++23 CMake / Ninja build directories
 out/

@@ -1,0 +1,11 @@
+add_library(svpp_ir STATIC src/partition.cpp)
+
+add_library(svpp::ir ALIAS svpp_ir)
+
+target_include_directories(
+  svpp_ir
+  PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+         $<INSTALL_INTERFACE:include>)
+
+target_link_libraries(svpp_ir PUBLIC svpp::base)
+svpp_apply_strict_cxx(svpp_ir)

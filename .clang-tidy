@@ -16,5 +16,5 @@ Checks: >
   readability-redundant-string-cstr,
   readability-simplify-boolean-expr
 WarningsAsErrors: '*'
-HeaderFilterRegex: '(libs|apps)/svl.*/(include|src)/.*\.(hpp|h)$'
+HeaderFilterRegex: '(libs|apps)/svpp.*/(include|src)/.*\.(hpp|h)$'
 FormatStyle: file
