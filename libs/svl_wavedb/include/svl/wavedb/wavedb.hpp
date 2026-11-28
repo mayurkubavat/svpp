@@ -185,12 +185,26 @@ class WaveDb {
   /// Records a structured IEEE 1800-2023 §19.5.4 functional coverage `illegal_bins` hit.
   void RecordIllegalBinHit(const sim::IllegalBinHit& hit);
 
+  /// Records a structured IEEE 1801 UPF power-domain event for causal X-origin attribution.
+  void RecordPowerDomainEvent(const sim::PowerDomainEvent& event);
+
+  /// Records a structured IEEE 1801 UPF Power State Table (PST) state transition.
+  void RecordPstTransitionEvent(const sim::PstTransitionEvent& event);
+
   [[nodiscard]] const std::vector<AssertionRecord>& Assertions() const noexcept {
     return assertions_;
   }
 
   [[nodiscard]] const std::vector<sim::IllegalBinHit>& IllegalBinHits() const noexcept {
     return illegal_bin_hits_;
+  }
+
+  [[nodiscard]] const std::vector<sim::PowerDomainEvent>& PowerEvents() const noexcept {
+    return power_events_;
+  }
+
+  [[nodiscard]] const std::vector<sim::PstTransitionEvent>& PstTransitions() const noexcept {
+    return pst_transitions_;
   }
 
   /// Returns recorded branch decisions for a process at (or most recently at/before) `time`.
@@ -246,6 +260,8 @@ class WaveDb {
   std::unordered_map<uint32_t, std::vector<BranchProvenance>> branches_by_proc_;
   std::vector<AssertionRecord> assertions_;
   std::vector<sim::IllegalBinHit> illegal_bin_hits_;
+  std::vector<sim::PowerDomainEvent> power_events_;
+  std::vector<sim::PstTransitionEvent> pst_transitions_;
   uint64_t max_time_ = 0;
 };
 
@@ -263,6 +279,8 @@ class WaveDbRecorder final : public sim::PhaseHook {
   void OnBranchDecision(const sim::BranchDecision& decision) override;
   void OnAssertionEvent(const sim::AssertionEvent& event) override;
   void OnIllegalBinHit(const sim::IllegalBinHit& hit) noexcept override;
+  void OnPowerDomainEvent(const sim::PowerDomainEvent& event) override;
+  void OnPstTransitionEvent(const sim::PstTransitionEvent& event) override;
 
  private:
   WaveDb& db_;

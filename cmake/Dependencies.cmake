@@ -153,3 +153,79 @@ if(NOT _svl_fc4sc_mode MATCHES "^(OFF|0|FALSE|NO)$")
 else()
   message(STATUS "svl: Accellera FC4SC explicitly disabled (SVL_ENABLE_FC4SC=OFF)")
 endif()
+
+# 7. Optional Accellera systemc-lp (IEEE 1801 UPF 3.1) — leaf adapter svl_lp only.
+set(SVL_HAS_LP FALSE)
+set(SVL_LP_RPATH_DIRS "")
+set(SVL_HAS_UVM_SYSTEMC FALSE)
+set(SVL_UVM_RPATH_DIRS "")
+string(TOUPPER "${SVL_ENABLE_LP}" _svl_lp_mode)
+if(NOT _svl_lp_mode MATCHES "^(OFF|0|FALSE|NO)$")
+  set(_lp_prefixes "")
+  foreach(_p
+      "$ENV{SYSTEMC_LP_HOME}"
+      "$ENV{HOME}/.local/opt/accellera/systemc-lp"
+      "$ENV{SYSTEMC_HOME}"
+      "$ENV{HOME}/.local/opt/accellera/systemc")
+    if(_p AND EXISTS "${_p}")
+      list(APPEND _lp_prefixes "${_p}")
+    endif()
+  endforeach()
+  set(_saved_prefix_path "${CMAKE_PREFIX_PATH}")
+  list(PREPEND CMAKE_PREFIX_PATH ${_lp_prefixes})
+  find_package(SystemCLP CONFIG QUIET)
+  set(CMAKE_PREFIX_PATH "${_saved_prefix_path}")
+  if(SystemCLP_FOUND AND TARGET SystemCLP::systemc-lp)
+    set(SVL_HAS_LP TRUE)
+    foreach(_t SystemCLP::systemc-lp SystemC::systemc)
+      _svl_mark_target_system("${_t}")
+    endforeach()
+    foreach(_rdir
+        "$ENV{SYSTEMC_LP_HOME}/lib"
+        "$ENV{HOME}/.local/opt/accellera/systemc-lp/lib"
+        "$ENV{SYSTEMC_HOME}/lib"
+        "$ENV{HOME}/.local/opt/accellera/systemc/lib")
+      if(EXISTS "${_rdir}")
+        list(APPEND SVL_LP_RPATH_DIRS "${_rdir}")
+      endif()
+    endforeach()
+    list(REMOVE_DUPLICATES SVL_LP_RPATH_DIRS)
+    message(STATUS "svl: Found Accellera systemc-lp at ${SystemCLP_DIR} (SVL_HAS_LP=ON)")
+
+    # Optional UVM-SystemC discovery (for SV + SystemC + UVM-SystemC + systemc-lp co-sim testbed).
+    set(_uvm_prefixes "")
+    foreach(_p
+        "$ENV{UVM_SYSTEMC_HOME}"
+        "$ENV{HOME}/.local/opt/accellera/uvm-systemc"
+        "$ENV{SYSTEMC_HOME}"
+        "$ENV{HOME}/.local/opt/accellera/systemc")
+      if(_p AND EXISTS "${_p}")
+        list(APPEND _uvm_prefixes "${_p}")
+      endif()
+    endforeach()
+    set(_saved_prefix_path "${CMAKE_PREFIX_PATH}")
+    list(PREPEND CMAKE_PREFIX_PATH ${_uvm_prefixes})
+    find_package(UVMSystemC CONFIG QUIET)
+    set(CMAKE_PREFIX_PATH "${_saved_prefix_path}")
+    if(UVMSystemC_FOUND AND TARGET UVMSystemC::uvm-systemc)
+      set(SVL_HAS_UVM_SYSTEMC TRUE)
+      _svl_mark_target_system(UVMSystemC::uvm-systemc)
+      foreach(_rdir
+          "$ENV{UVM_SYSTEMC_HOME}/lib"
+          "$ENV{HOME}/.local/opt/accellera/uvm-systemc/lib"
+          ${SVL_LP_RPATH_DIRS})
+        if(EXISTS "${_rdir}")
+          list(APPEND SVL_UVM_RPATH_DIRS "${_rdir}")
+        endif()
+      endforeach()
+      list(REMOVE_DUPLICATES SVL_UVM_RPATH_DIRS)
+      message(STATUS "svl: Found Accellera UVM-SystemC at ${UVMSystemC_DIR} (SVL_HAS_UVM_SYSTEMC=ON)")
+    endif()
+  elseif(_svl_lp_mode MATCHES "^(ON|1|TRUE|YES)$")
+    message(FATAL_ERROR "SVL_ENABLE_LP=ON requested, but Accellera systemc-lp package was not found.")
+  else()
+    message(STATUS "svl: Accellera systemc-lp not found (SVL_HAS_LP=OFF; UPF low-power disabled)")
+  endif()
+else()
+  message(STATUS "svl: Accellera systemc-lp explicitly disabled (SVL_ENABLE_LP=OFF)")
+endif()

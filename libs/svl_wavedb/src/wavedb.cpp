@@ -272,6 +272,9 @@ void WaveDb::RegisterDesign(const ir::SimDesign& design) {
   source_files_.clear();
   branches_by_proc_.clear();
   assertions_.clear();
+  illegal_bin_hits_.clear();
+  power_events_.clear();
+  pst_transitions_.clear();
   max_time_ = 0;
 
   source_files_.reserve(design.files.size());
@@ -931,8 +934,26 @@ void WaveDb::RecordIllegalBinHit(const sim::IllegalBinHit& hit) {
   illegal_bin_hits_.push_back(hit);
 }
 
+void WaveDb::RecordPowerDomainEvent(const sim::PowerDomainEvent& event) {
+  max_time_ = std::max(max_time_, event.time);
+  power_events_.push_back(event);
+}
+
+void WaveDb::RecordPstTransitionEvent(const sim::PstTransitionEvent& event) {
+  max_time_ = std::max(max_time_, event.time);
+  pst_transitions_.push_back(event);
+}
+
 void WaveDbRecorder::OnIllegalBinHit(const sim::IllegalBinHit& hit) noexcept {
   db_.RecordIllegalBinHit(hit);
+}
+
+void WaveDbRecorder::OnPowerDomainEvent(const sim::PowerDomainEvent& event) {
+  db_.RecordPowerDomainEvent(event);
+}
+
+void WaveDbRecorder::OnPstTransitionEvent(const sim::PstTransitionEvent& event) {
+  db_.RecordPstTransitionEvent(event);
 }
 
 }  // namespace svl::wavedb

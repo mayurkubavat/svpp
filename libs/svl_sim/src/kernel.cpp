@@ -695,6 +695,9 @@ struct Kernel::Impl {
   uint64_t assertions_covered = 0;
   std::vector<AssertionEvent> assertion_events;
   std::vector<IllegalBinHit> illegal_bin_hits;
+  std::vector<PowerDomainEvent> power_events;
+  std::vector<PstTransitionEvent> pst_transitions;
+  std::vector<Logic4> lp_prev_state;
   struct EventCovTrigger {
     uint32_t cg_handle = 0;
     uint32_t cg_id = 0;
@@ -2697,6 +2700,9 @@ struct Kernel::Impl {
 
   void OnSignalChanged(SignalId sig, const Logic4& old_val, const Logic4& new_val,
                        ProcessId driver) {
+    if (sig.Index() < lp_prev_state.size()) {
+      lp_prev_state[sig.Index()] = new_val;
+    }
     if (owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr) {
       owner_kernel_->hook_->OnValueChange(owner_kernel_->now_, current_delta, sig, new_val, driver);
     }
@@ -4769,6 +4775,61 @@ Result<RunResult> Kernel::Run() {
     }
   }
 
+  auto drain_lp_events = [&]() {
+    if (lp_ == nullptr) {
+      return;
+    }
+    auto pevs = lp_->DrainPendingEvents();
+    for (auto& ev : pevs) {
+      if (hook_ != nullptr) {
+        hook_->OnPowerDomainEvent(ev);
+      }
+      impl_->power_events.push_back(std::move(ev));
+    }
+    auto psts = lp_->DrainPendingPstTransitions();
+    for (auto& tr : psts) {
+      if (hook_ != nullptr) {
+        hook_->OnPstTransitionEvent(tr);
+      }
+      impl_->pst_transitions.push_back(std::move(tr));
+    }
+  };
+
+  auto notify_lp_changes = [&](const std::vector<SignalId>& changed) {
+    for (SignalId sig : changed) {
+      if (!sig.IsValid() || sig.Index() >= design_.signals.size()) {
+        continue;
+      }
+      const auto cur = state_.ReadEffective(sig);
+      if (!cur.has_value()) {
+        continue;
+      }
+      const Logic4 prev =
+          (sig.Index() < impl_->lp_prev_state.size()) ? impl_->lp_prev_state[sig.Index()] : *cur;
+      impl_->OnSignalChanged(sig, prev, *cur, ProcessId::Invalid());
+    }
+  };
+
+  if (lp_ != nullptr) {
+    impl_->lp_prev_state.clear();
+    impl_->lp_prev_state.reserve(design_.signals.size());
+    for (size_t i = 0; i < design_.signals.size(); ++i) {
+      impl_->lp_prev_state.push_back(
+          state_.ReadEffective(SignalId(static_cast<uint32_t>(i))).value_or(Logic4::AllX(1)));
+    }
+    SVL_RETURN_IF_ERROR(lp_->OnElaborate(design_, state_));
+    drain_lp_events();
+    for (size_t i = 0; i < design_.signals.size(); ++i) {
+      const SignalId sid(static_cast<uint32_t>(i));
+      if (const auto cur = state_.ReadEffective(sid); cur.has_value()) {
+        if (!EvalCaseEq(impl_->lp_prev_state[i], *cur, false).IsTrue()) {
+          const Logic4 prev = impl_->lp_prev_state[i];
+          impl_->OnSignalChanged(sid, prev, *cur, ProcessId::Invalid());
+        }
+      }
+    }
+  }
+
   if (options_.vcd_path.has_value()) {
     SVL_RETURN_IF_ERROR(impl_->vcd.Open(*options_.vcd_path, design_));
     std::vector<Logic4> init_vals;
@@ -5017,12 +5078,36 @@ Result<RunResult> Kernel::Run() {
         }
       }
 
+      // 3c. IEEE 1801 UPF POWER NETWORK EVALUATION (post-delta convergence)
+      if (lp_ != nullptr) {
+        std::vector<SignalId> lp_changed;
+        SVL_RETURN_IF_ERROR(lp_->OnPostDelta(now_, impl_->current_delta, state_, lp_changed));
+        drain_lp_events();
+        if (!lp_changed.empty()) {
+          notify_lp_changes(lp_changed);
+          if (!impl_->active_queue.empty() || !impl_->inactive_queue.empty() ||
+              !impl_->nba_signal_queue.empty() || !impl_->nba_array_queue.empty() ||
+              !impl_->nba_event_triggers.empty()) {
+            continue;
+          }
+        }
+      }
+
       // All Active, Inactive, NBA, and ReadWriteSynch regions empty -> converge to Postponed!
       break;
     }
 
     if (impl_->runtime_error.has_value()) {
       return std::unexpected(*impl_->runtime_error);
+    }
+
+    if (lp_ != nullptr && !impl_->stop_requested) {
+      std::vector<SignalId> lp_changed;
+      SVL_RETURN_IF_ERROR(lp_->OnPreTimestep(now_, state_, lp_changed));
+      drain_lp_events();
+      if (!lp_changed.empty()) {
+        notify_lp_changes(lp_changed);
+      }
     }
 
     // 4. POSTPONED / READ-ONLY SYNCH REGION (`$strobe` + VPI `cbReadOnlySynch` + PhaseHook)
@@ -5109,6 +5194,11 @@ Result<RunResult> Kernel::Run() {
 
   impl_->vcd.Flush();
 
+  if (lp_ != nullptr) {
+    SVL_RETURN_IF_ERROR(lp_->OnPostStop(state_));
+    drain_lp_events();
+  }
+
   if (hit_time_limit && options_.strict_time_limit) {
     return std::unexpected(
         Error::Make(ErrorCode::kTimeLimit,
@@ -5132,6 +5222,8 @@ Result<RunResult> Kernel::Run() {
       .assertions_covered = impl_->assertions_covered,
       .assertion_events = std::move(impl_->assertion_events),
       .illegal_bin_hits = std::move(impl_->illegal_bin_hits),
+      .power_events = std::move(impl_->power_events),
+      .pst_transitions = std::move(impl_->pst_transitions),
   };
 }
 

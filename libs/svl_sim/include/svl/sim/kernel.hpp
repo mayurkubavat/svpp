@@ -51,6 +51,7 @@
 #include "svl/sim/cov_port.hpp"
 #include "svl/sim/crv_port.hpp"
 #include "svl/sim/hvl_heap.hpp"
+#include "svl/sim/lp_port.hpp"
 
 namespace svl::sim {
 
@@ -132,6 +133,8 @@ class PhaseHook {
   virtual void OnBranchDecision(const BranchDecision& decision) { (void)decision; }
   virtual void OnAssertionEvent(const AssertionEvent& event) { (void)event; }
   virtual void OnIllegalBinHit(const IllegalBinHit& hit) { (void)hit; }
+  virtual void OnPowerDomainEvent(const PowerDomainEvent& event) { (void)event; }
+  virtual void OnPstTransitionEvent(const PstTransitionEvent& event) { (void)event; }
   virtual void OnPostponed(uint64_t time, const StateBuffer& state) {
     (void)time;
     (void)state;
@@ -151,6 +154,8 @@ struct RunResult {
   uint64_t assertions_covered = 0;
   std::vector<AssertionEvent> assertion_events;
   std::vector<IllegalBinHit> illegal_bin_hits;
+  std::vector<PowerDomainEvent> power_events;
+  std::vector<PstTransitionEvent> pst_transitions;
 };
 
 /// Value passed across the `svl_sim` <-> `svl_dpi` runtime boundary (keeps `svl_sim` free of
@@ -185,8 +190,10 @@ class Kernel {
   void SetDpiDispatcher(DpiDispatcher* dpi) noexcept { dpi_ = dpi; }
   void SetConstraintSolver(ConstraintSolver* solver) noexcept { solver_ = solver; }
   void SetCoverageCollector(CoverageCollector* coverage) noexcept { coverage_ = coverage; }
+  void SetPowerIntentEngine(PowerIntentEngine* lp) noexcept { lp_ = lp; }
   [[nodiscard]] ConstraintSolver* GetConstraintSolver() const noexcept { return solver_; }
   [[nodiscard]] CoverageCollector* GetCoverageCollector() const noexcept { return coverage_; }
+  [[nodiscard]] PowerIntentEngine* GetPowerIntentEngine() const noexcept { return lp_; }
 
   /// Runs the simulation until `$finish`, event exhaustion, or `max_time`.
   [[nodiscard]] Result<RunResult> Run();
@@ -221,6 +228,7 @@ class Kernel {
   DpiDispatcher* dpi_ = nullptr;
   ConstraintSolver* solver_ = nullptr;
   CoverageCollector* coverage_ = nullptr;
+  PowerIntentEngine* lp_ = nullptr;
   std::unique_ptr<Impl> impl_;
 };
 

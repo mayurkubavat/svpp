@@ -61,28 +61,28 @@ fi
 
 echo "==> [4/6] Checking strict acyclic #include DAG & purity boundaries"
 # svl_base must never include higher-layer svl headers or HTTP/socket/LLM headers.
-if grep -rnE '#include[[:space:]]*[<"]svl/(lang|ir|frontend|sim|wavedb|query|sc|dpi|vpi|mcp|ai|crave|fc4sc)/' libs/svl_base/ ; then
+if grep -rnE '#include[[:space:]]*[<"]svl/(lang|ir|frontend|sim|wavedb|query|sc|dpi|vpi|mcp|ai|crave|fc4sc|lp)/' libs/svl_base/ ; then
     echo "ERROR: libs/svl_base violates acyclic include DAG!"
     exit 1
 fi
-if grep -rnE '#include[[:space:]]*[<"]svl/(ir|frontend|sim|wavedb|query|sc|dpi|vpi|mcp|ai|crave|fc4sc)/' libs/svl_lang/ ; then
+if grep -rnE '#include[[:space:]]*[<"]svl/(ir|frontend|sim|wavedb|query|sc|dpi|vpi|mcp|ai|crave|fc4sc|lp)/' libs/svl_lang/ ; then
     echo "ERROR: libs/svl_lang violates acyclic include DAG!"
     exit 1
 fi
-if grep -rnE '#include[[:space:]]*[<"]svl/(lang|frontend|sim|wavedb|query|sc|dpi|vpi|mcp|ai|crave|fc4sc)/' libs/svl_ir/ ; then
+if grep -rnE '#include[[:space:]]*[<"]svl/(lang|frontend|sim|wavedb|query|sc|dpi|vpi|mcp|ai|crave|fc4sc|lp)/' libs/svl_ir/ ; then
     echo "ERROR: libs/svl_ir must never depend on svl_lang or higher layers!"
     exit 1
 fi
-if grep -rnE '#include[[:space:]]*[<"]svl/(lang|frontend|wavedb|query|sc|dpi|vpi|mcp|ai|crave|fc4sc)/' libs/svl_sim/ ; then
+if grep -rnE '#include[[:space:]]*[<"]svl/(lang|frontend|wavedb|query|sc|dpi|vpi|mcp|ai|crave|fc4sc|lp)/' libs/svl_sim/ ; then
     echo "ERROR: libs/svl_sim must never depend on svl_lang or higher layers!"
     exit 1
 fi
-if grep -rnE '#include[[:space:]]*[<"]svl/(crave|fc4sc)/' libs/svl_base/ libs/svl_lang/ libs/svl_ir/ libs/svl_frontend/ libs/svl_sim/ libs/svl_wavedb/ libs/svl_query/ libs/svl_mcp/ libs/svl_sc/ libs/svl_dpi/ libs/svl_vpi/ libs/svl_ai/ ; then
-    echo "ERROR: core/cosim libraries must NEVER depend on leaf adapters svl_crave or svl_fc4sc!"
+if grep -rnE '#include[[:space:]]*[<"]svl/(crave|fc4sc|lp)/' libs/svl_base/ libs/svl_lang/ libs/svl_ir/ libs/svl_frontend/ libs/svl_sim/ libs/svl_wavedb/ libs/svl_query/ libs/svl_mcp/ libs/svl_sc/ libs/svl_dpi/ libs/svl_vpi/ libs/svl_ai/ ; then
+    echo "ERROR: core/cosim libraries must NEVER depend on leaf adapters svl_crave, svl_fc4sc, or svl_lp!"
     exit 1
 fi
-if grep -rnE '#include[[:space:]]*[<"](crave/|fc4sc|z3|cudd|boost/|systemc)' libs/svl_base/ libs/svl_lang/ libs/svl_ir/ libs/svl_frontend/ libs/svl_sim/ libs/svl_wavedb/ libs/svl_query/ libs/svl_mcp/ libs/svl_sc/ libs/svl_dpi/ libs/svl_vpi/ ; then
-    echo "ERROR: core/cosim libraries must have ZERO CRAVE/FC4SC/Z3/CUDD/Boost/SystemC header dependencies!"
+if grep -rnE '#include[[:space:]]*[<"](crave/|fc4sc|z3|cudd|boost/|systemc|sysc_lp/|systemc-lp|uvm|tcl\.h)' libs/svl_base/ libs/svl_lang/ libs/svl_ir/ libs/svl_frontend/ libs/svl_sim/ libs/svl_wavedb/ libs/svl_query/ libs/svl_mcp/ libs/svl_sc/ libs/svl_dpi/ libs/svl_vpi/ ; then
+    echo "ERROR: core/cosim libraries must have ZERO CRAVE/FC4SC/Z3/CUDD/Boost/SystemC/systemc-lp/UVM/Tcl header dependencies!"
     exit 1
 fi
 if grep -rnE '#include[[:space:]]*<(sys/socket\.h|netdb\.h|arpa/inet\.h|curl/|boost/beast|httplib\.h)' libs/svl_base/ libs/svl_lang/ libs/svl_ir/ libs/svl_frontend/ libs/svl_sim/ libs/svl_wavedb/ libs/svl_query/ libs/svl_mcp/ libs/svl_sc/ libs/svl_dpi/ libs/svl_vpi/ ; then
@@ -93,8 +93,8 @@ if grep -rnE '#include[[:space:]]*[<"]svl/(lang|frontend|mcp|ai)/' libs/svl_wave
     echo "ERROR: svl_wavedb/svl_query/svl_sc/svl_dpi/svl_vpi violate acyclic include DAG!"
     exit 1
 fi
-# Optional leaf adapters svl_crave & svl_fc4sc must never pull frontend/HTTP/MCP/AI headers.
-for adapter_dir in libs/svl_crave libs/svl_fc4sc; do
+# Optional leaf adapters svl_crave, svl_fc4sc & svl_lp must never pull frontend/HTTP/MCP/AI headers.
+for adapter_dir in libs/svl_crave libs/svl_fc4sc libs/svl_lp; do
     if [[ -d "${adapter_dir}" ]]; then
         if grep -rnE '#include[[:space:]]*[<"]svl/(lang|frontend|mcp|ai)/' "${adapter_dir}" ; then
             echo "ERROR: ${adapter_dir} violates leaf adapter DAG boundary!"
