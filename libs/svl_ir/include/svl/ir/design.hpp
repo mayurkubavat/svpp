@@ -291,6 +291,10 @@ enum class SysFuncKind : uint8_t {
   kBits,
   kSformatf,
   kCast,
+  kPast,
+  kRose,
+  kFell,
+  kStable,
 };
 
 struct SysFuncIrExpr {
@@ -542,7 +546,16 @@ struct FinishIrStmt {
   bool is_stop = false;
 };
 
+enum class AssertKind : uint8_t {
+  kAssert,
+  kAssume,
+  kCover,
+};
+
 struct AssertIrStmt {
+  AssertKind kind = AssertKind::kAssert;
+  std::string label;
+  std::string cond_text;
   IrExprPtr cond;
   IrStmtPtr pass_stmt;
   IrStmtPtr fail_stmt;
@@ -760,6 +773,34 @@ struct SimProcess {
   SourceLoc loc = SourceLoc::Unknown();
 };
 
+enum class SvaImplication : uint8_t {
+  kNone = 0,
+  kOverlap,     ///< `|->`
+  kNonOverlap,  ///< `|=>`
+};
+
+struct SimSvaSeqStep {
+  uint32_t min_delay = 0;
+  uint32_t max_delay = 0;
+  IrExprPtr expr;
+};
+
+struct SimConcurrentAssert {
+  uint32_t id = 0;
+  std::string label;
+  ScopeId scope = ScopeId::Invalid();
+  AssertKind kind = AssertKind::kAssert;
+  SignalId clock_sig = SignalId::Invalid();
+  IrEdge clock_edge = IrEdge::kPosedge;
+  IrExprPtr disable_iff;
+  SvaImplication implication = SvaImplication::kNone;
+  std::vector<SimSvaSeqStep> antecedent;
+  std::vector<SimSvaSeqStep> consequent;
+  IrStmtPtr pass_stmt;
+  IrStmtPtr fail_stmt;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
 /// Immutable, dense-indexed design representation consumed by `svl_sim` & `svl_wavedb`.
 struct SimDesign {
   TimescaleInfo timescale{};
@@ -772,6 +813,7 @@ struct SimDesign {
   std::vector<SimClockingBlock> clockings;
   std::vector<SimSubprogram> subprograms;
   std::vector<SimDpiExport> dpi_exports;
+  std::vector<SimConcurrentAssert> assertions;
   std::vector<SimProcess> processes;
 
   std::unordered_map<std::string, SignalId> signal_by_path;

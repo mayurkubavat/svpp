@@ -153,6 +153,17 @@ struct EvidencePacket {
 /// Glob pattern matcher supporting `*` and `?` over hierarchical paths.
 [[nodiscard]] bool MatchGlob(std::string_view pattern, std::string_view text) noexcept;
 
+struct AssertionRecord {
+  uint64_t time = 0;
+  uint32_t cycle = 0;
+  std::string label;
+  std::string kind;
+  std::string outcome;  ///< `"pass"` | `"fail"` | `"vacuous"` | `"cover"` | `"disabled"`
+  bool is_concurrent = false;
+  std::string source_loc;
+  std::string message;
+};
+
 /// Time-indexed 4-state waveform database with optional `SimDesign` driver metadata.
 class WaveDb {
  public:
@@ -167,6 +178,13 @@ class WaveDb {
 
   /// Records a runtime `if`/`case` branch decision for causal provenance attribution.
   void RecordBranchDecision(const sim::BranchDecision& decision);
+
+  /// Records a structured IEEE 1800-2023 immediate or concurrent SVA assertion event.
+  void RecordAssertionEvent(const sim::AssertionEvent& event);
+
+  [[nodiscard]] const std::vector<AssertionRecord>& Assertions() const noexcept {
+    return assertions_;
+  }
 
   /// Returns recorded branch decisions for a process at (or most recently at/before) `time`.
   [[nodiscard]] std::vector<BranchProvenance> BranchesForProcessAt(ProcessId proc,
@@ -219,6 +237,7 @@ class WaveDb {
   std::vector<std::vector<ProcessId>> writers_of_signal_;
   std::vector<std::string> source_files_;
   std::unordered_map<uint32_t, std::vector<BranchProvenance>> branches_by_proc_;
+  std::vector<AssertionRecord> assertions_;
   uint64_t max_time_ = 0;
 };
 
@@ -234,6 +253,7 @@ class WaveDbRecorder final : public sim::PhaseHook {
   void OnValueChange(uint64_t time, uint32_t delta, SignalId sig, const Logic4& value,
                      ProcessId driver) override;
   void OnBranchDecision(const sim::BranchDecision& decision) override;
+  void OnAssertionEvent(const sim::AssertionEvent& event) override;
 
  private:
   WaveDb& db_;

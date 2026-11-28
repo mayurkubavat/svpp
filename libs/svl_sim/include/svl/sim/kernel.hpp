@@ -91,6 +91,27 @@ struct BranchDecision {
       -1;  ///< `0`=then/`1`=else for `if`; matched arm index (`-1`=default) for `case`
 };
 
+/// Outcome of an IEEE 1800-2023 immediate or concurrent SVA assertion evaluation.
+enum class AssertionOutcome : uint8_t {
+  kPass,
+  kFail,
+  kVacuous,
+  kCover,
+  kDisabled,
+};
+
+/// Structured assertion event emitted into `WaveDb`, `RunResult`, `svl_mcp`, and Studio.
+struct AssertionEvent {
+  uint64_t time = 0;
+  uint32_t cycle = 0;
+  std::string label;
+  std::string kind;  ///< `"assert"` | `"assume"` | `"cover"`
+  AssertionOutcome outcome = AssertionOutcome::kPass;
+  bool is_concurrent = false;
+  SourceLoc loc = SourceLoc::Unknown();
+  std::string message;
+};
+
 /// Optional observation/co-simulation hook (used by `svl_wavedb`, `svl_sc`, `svl_vpi`).
 class PhaseHook {
  public:
@@ -104,6 +125,7 @@ class PhaseHook {
     (void)driver;
   }
   virtual void OnBranchDecision(const BranchDecision& decision) { (void)decision; }
+  virtual void OnAssertionEvent(const AssertionEvent& event) { (void)event; }
   virtual void OnPostponed(uint64_t time, const StateBuffer& state) {
     (void)time;
     (void)state;
@@ -117,6 +139,11 @@ struct RunResult {
   bool finished_by_system_task = false;
   bool hit_time_limit = false;
   std::string stdout_text;
+  uint64_t assertions_passed = 0;
+  uint64_t assertions_failed = 0;
+  uint64_t assertions_vacuous = 0;
+  uint64_t assertions_covered = 0;
+  std::vector<AssertionEvent> assertion_events;
 };
 
 /// Value passed across the `svl_sim` <-> `svl_dpi` runtime boundary (keeps `svl_sim` free of

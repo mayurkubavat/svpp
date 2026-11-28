@@ -488,6 +488,10 @@ class Scanner {
       return emit(3, TokenKind::kDoubleArrow);
     if (rem.starts_with("<->"))
       return emit(3, TokenKind::kEquiv);
+    if (rem.starts_with("|->"))
+      return emit(3, TokenKind::kPipeArrow);
+    if (rem.starts_with("|=>"))
+      return emit(3, TokenKind::kPipeEqArrow);
 
     // 2-char operators
     if (rem.starts_with("::"))

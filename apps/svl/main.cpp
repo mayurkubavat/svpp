@@ -136,6 +136,11 @@ std::string FormatStatsJson(const svl::ir::SimDesign& design, const svl::sim::Ru
   yyjson_mut_obj_add_uint(doc, root, "processes", design.processes.size());
   yyjson_mut_obj_add_uint(doc, root, "subprograms", design.subprograms.size());
   yyjson_mut_obj_add_uint(doc, root, "dpi_exports", design.dpi_exports.size());
+  yyjson_mut_obj_add_uint(doc, root, "concurrent_assertions", design.assertions.size());
+  yyjson_mut_obj_add_uint(doc, root, "assertions_passed", res.assertions_passed);
+  yyjson_mut_obj_add_uint(doc, root, "assertions_failed", res.assertions_failed);
+  yyjson_mut_obj_add_uint(doc, root, "assertions_vacuous", res.assertions_vacuous);
+  yyjson_mut_obj_add_uint(doc, root, "assertions_covered", res.assertions_covered);
   yyjson_mut_obj_add_uint(doc, root, "end_time", res.end_time);
   yyjson_mut_obj_add_uint(doc, root, "delta_count", res.delta_count);
   yyjson_mut_obj_add_uint(doc, root, "wall_us", res.wall_us);

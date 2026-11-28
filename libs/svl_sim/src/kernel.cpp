@@ -646,6 +646,38 @@ struct Kernel::Impl {
   std::unique_ptr<tf::Executor> executor;
 #endif
 
+  // IEEE 1800-2023 §16 Concurrent & Immediate SVA Runtime State
+  struct SvaNfaState {
+    bool in_consequent = false;
+    uint32_t step_idx = 0;
+    uint32_t wait_min = 0;  ///< Remaining minimum cycles before evaluating `step_idx`.
+    uint32_t wait_max = 0;  ///< Remaining maximum cycles before `step_idx` expires.
+  };
+
+  struct SvaAttempt {
+    uint32_t start_cycle = 0;
+    uint64_t start_time = 0;
+    bool ante_ever_matched = false;
+    std::vector<SvaNfaState> frontier;
+  };
+
+  struct SvaMonitorState {
+    uint32_t cycle = 0;
+    std::deque<StateBuffer>
+        history;  ///< Preponed state snapshots at prior clock ticks (back=prev).
+    std::vector<SvaAttempt> attempts;
+  };
+
+  std::vector<SvaMonitorState> sva_monitors;
+  std::vector<std::vector<uint32_t>> sva_by_clock;
+  std::vector<uint32_t> pending_sva_ticks;
+  const std::deque<StateBuffer>* active_sva_history_ = nullptr;
+  uint64_t assertions_passed = 0;
+  uint64_t assertions_failed = 0;
+  uint64_t assertions_vacuous = 0;
+  uint64_t assertions_covered = 0;
+  std::vector<AssertionEvent> assertion_events;
+
   VcdWriter vcd;
   std::string stdout_buf;
   bool stop_requested = false;
@@ -858,6 +890,50 @@ struct Kernel::Impl {
               }
               case ir::SysFuncKind::kCast: {
                 return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, 1, true)};
+              }
+              case ir::SysFuncKind::kPast: {
+                if (node.args.empty()) {
+                  return EvalVal{.is_string = false, .logic = Logic4::AllX(1)};
+                }
+                uint32_t n = 1u;
+                if (node.args.size() >= 2u) {
+                  const EvalVal nv =
+                      EvalExpr(design, state, *node.args[1], locals, now, rec_depth + 1);
+                  n = std::max<uint32_t>(1u, static_cast<uint32_t>(nv.logic.ToU64().value_or(1)));
+                }
+                if (active_sva_history_ != nullptr && !active_sva_history_->empty()) {
+                  const size_t hsz = active_sva_history_->size();
+                  const size_t idx = (hsz >= n) ? (hsz - n) : 0u;
+                  const StateBuffer& past_st = (*active_sva_history_)[idx];
+                  return EvalExpr(design, past_st, *node.args[0], locals, now, rec_depth + 1);
+                }
+                return EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
+              }
+              case ir::SysFuncKind::kRose:
+              case ir::SysFuncKind::kFell:
+              case ir::SysFuncKind::kStable: {
+                if (node.args.empty()) {
+                  return EvalVal{.is_string = false, .logic = Bool1(false)};
+                }
+                const EvalVal cur_v =
+                    EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
+                EvalVal prev_v = cur_v;
+                if (active_sva_history_ != nullptr && !active_sva_history_->empty()) {
+                  prev_v = EvalExpr(design, active_sva_history_->back(), *node.args[0], locals, now,
+                                    rec_depth + 1);
+                }
+                if (node.kind == ir::SysFuncKind::kStable) {
+                  return EvalVal{.is_string = false,
+                                 .logic = EvalCaseEq(prev_v.logic, cur_v.logic, false)};
+                }
+                const Bit4 pb = prev_v.logic.Bit(0);
+                const Bit4 cb = cur_v.logic.Bit(0);
+                if (node.kind == ir::SysFuncKind::kRose) {
+                  return EvalVal{.is_string = false,
+                                 .logic = Bool1(pb != Bit4::kOne && cb == Bit4::kOne)};
+                }
+                return EvalVal{.is_string = false,
+                               .logic = Bool1(pb != Bit4::kZero && cb == Bit4::kZero)};
               }
             }
             return EvalVal{};
@@ -1676,6 +1752,20 @@ struct Kernel::Impl {
         continue;
       }
       EnqueueActive(pid);
+    }
+
+    // Schedule concurrent SVA monitors triggered by this clock edge (evaluated in Observed region).
+    if (sig.Index() < sva_by_clock.size() && !sva_by_clock[sig.Index()].empty() &&
+        owner_kernel_ != nullptr) {
+      const Bit4 old_lsb = old_val.Bit(0);
+      const Bit4 new_lsb = new_val.Bit(0);
+      for (uint32_t aid : sva_by_clock[sig.Index()]) {
+        if (MatchesEdge(owner_kernel_->design_.assertions[aid].clock_edge, old_lsb, new_lsb)) {
+          if (std::ranges::find(pending_sva_ticks, aid) == pending_sva_ticks.end()) {
+            pending_sva_ticks.push_back(aid);
+          }
+        }
+      }
     }
 
     // Wake dynamic event waiters (`@(posedge clk)`, `@(negedge rst)`, `@(*)`).
@@ -2690,7 +2780,40 @@ struct Kernel::Impl {
             } else if constexpr (std::is_same_v<T, ir::AssertIrStmt>) {
               const EvalVal c =
                   EvalExpr(design, state, *node.cond, procs[pid.Index()].locals, now, 0);
-              if (c.logic.IsTrue()) {
+              const bool ok = c.logic.IsTrue();
+              const char* kstr = "assert";
+              if (node.kind == ir::AssertKind::kAssume) {
+                kstr = "assume";
+              } else if (node.kind == ir::AssertKind::kCover) {
+                kstr = "cover";
+              }
+              AssertionOutcome outcome = AssertionOutcome::kPass;
+              if (node.kind == ir::AssertKind::kCover) {
+                outcome = ok ? AssertionOutcome::kCover : AssertionOutcome::kVacuous;
+                if (ok) {
+                  ++assertions_covered;
+                }
+              } else if (ok) {
+                outcome = AssertionOutcome::kPass;
+                ++assertions_passed;
+              } else {
+                outcome = AssertionOutcome::kFail;
+                ++assertions_failed;
+              }
+              RecordAssertionEvent(AssertionEvent{
+                  .time = now,
+                  .cycle = 0,
+                  .label = node.label.empty() ? fmt::format("imm_assert_L{}", cur_stmt->loc.line)
+                                              : node.label,
+                  .kind = kstr,
+                  .outcome = outcome,
+                  .is_concurrent = false,
+                  .loc = cur_stmt->loc,
+                  .message = ok ? fmt::format("({}) passed", node.cond_text)
+                                : fmt::format("({}) failed (evaluated {})", node.cond_text,
+                                              c.logic.FormatCompactSv()),
+              });
+              if (ok) {
                 if (node.pass_stmt != nullptr) {
                   procs[pid.Index()].frames.push_back(
                       ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = node.pass_stmt.get()});
@@ -3002,6 +3125,269 @@ struct Kernel::Impl {
     return OkStatus();
   }
 
+  void RecordAssertionEvent(AssertionEvent ev) {
+    if (owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr) {
+      owner_kernel_->hook_->OnAssertionEvent(ev);
+    }
+    assertion_events.push_back(std::move(ev));
+  }
+
+  void ExecSvaActionStmt(const ir::SimDesign& design, StateBuffer& state, const ir::IrStmt* stmt,
+                         uint64_t now) {
+    if (stmt == nullptr) {
+      return;
+    }
+    const std::vector<Logic4> empty_locs;
+    if (const auto* disp = std::get_if<ir::DisplayIrStmt>(&stmt->node); disp != nullptr) {
+      stdout_buf += FormatDisplay(design, state, *disp, empty_locs, now);
+      if (disp->kind == ir::DisplayKind::kFatal) {
+        stop_requested = true;
+      }
+    } else if (const auto* blk = std::get_if<ir::BlockIrStmt>(&stmt->node); blk != nullptr) {
+      for (const ir::IrStmtPtr& s : blk->stmts) {
+        ExecSvaActionStmt(design, state, s.get(), now);
+      }
+    } else if (const auto* asgn = std::get_if<ir::AssignIrStmt>(&stmt->node); asgn != nullptr) {
+      std::vector<Logic4> locs;
+      const EvalVal rv = EvalExpr(design, state, *asgn->rhs, locs, now, 0, asgn->lhs.width);
+      CommitBlockingLvalue(design, state, asgn->lhs, rv.logic, locs, now, ProcessId::Invalid());
+    }
+  }
+
+  void EvaluatePendingSvaTicks(const ir::SimDesign& design, StateBuffer& state, uint64_t now) {
+    if (pending_sva_ticks.empty()) {
+      return;
+    }
+    std::vector<uint32_t> ticks = std::move(pending_sva_ticks);
+    pending_sva_ticks.clear();
+    const std::vector<Logic4> empty_locs;
+
+    for (uint32_t aid : ticks) {
+      if (aid >= design.assertions.size() || aid >= sva_monitors.size()) {
+        continue;
+      }
+      const ir::SimConcurrentAssert& a = design.assertions[aid];
+      SvaMonitorState& mon = sva_monitors[aid];
+      ++mon.cycle;
+
+      active_sva_history_ = &mon.history;
+      const char* kstr = "assert";
+      if (a.kind == ir::AssertKind::kAssume) {
+        kstr = "assume";
+      } else if (a.kind == ir::AssertKind::kCover) {
+        kstr = "cover";
+      }
+
+      // Check `disable iff` using preponed sampled values (IEEE 1800 §16.12.1).
+      bool disabled = false;
+      if (a.disable_iff != nullptr) {
+        const EvalVal dv = EvalExpr(design, preponed_state, *a.disable_iff, empty_locs, now, 0);
+        disabled = dv.logic.IsTrue();
+      }
+      if (disabled) {
+        if (!mon.attempts.empty()) {
+          mon.attempts.clear();
+          RecordAssertionEvent(AssertionEvent{
+              .time = now,
+              .cycle = mon.cycle,
+              .label = a.label,
+              .kind = kstr,
+              .outcome = AssertionOutcome::kDisabled,
+              .is_concurrent = true,
+              .loc = a.loc,
+              .message = "disabled via disable iff",
+          });
+        }
+        mon.history.push_back(preponed_state);
+        if (mon.history.size() > 64u) {
+          mon.history.pop_front();
+        }
+        active_sva_history_ = nullptr;
+        continue;
+      }
+
+      // Spawn a fresh attempt at this clock tick.
+      SvaAttempt fresh;
+      fresh.start_cycle = mon.cycle;
+      fresh.start_time = now;
+      if (a.implication == ir::SvaImplication::kNone) {
+        if (!a.consequent.empty()) {
+          fresh.ante_ever_matched = true;
+          fresh.frontier.push_back(SvaNfaState{
+              .in_consequent = true,
+              .step_idx = 0,
+              .wait_min = a.consequent[0].min_delay,
+              .wait_max = a.consequent[0].max_delay,
+          });
+        }
+      } else if (!a.antecedent.empty()) {
+        fresh.frontier.push_back(SvaNfaState{
+            .in_consequent = false,
+            .step_idx = 0,
+            .wait_min = a.antecedent[0].min_delay,
+            .wait_max = a.antecedent[0].max_delay,
+        });
+      }
+      if (!fresh.frontier.empty()) {
+        mon.attempts.push_back(std::move(fresh));
+      }
+
+      // Advance every live attempt across this clock tick (NFA frontier expansion).
+      std::vector<SvaAttempt> surviving;
+      for (SvaAttempt& att : mon.attempts) {
+        bool attempt_passed = false;
+        std::vector<SvaNfaState> next_frontier;
+        std::vector<SvaNfaState> work = std::move(att.frontier);
+
+        for (size_t wi = 0; wi < work.size(); ++wi) {
+          const SvaNfaState st = work[wi];
+          const auto& seq = st.in_consequent ? a.consequent : a.antecedent;
+          if (st.step_idx >= seq.size()) {
+            continue;
+          }
+
+          // If this state can STILL wait to evaluate at a future cycle, preserve a decremented
+          // copy.
+          if (st.wait_max > 0u) {
+            next_frontier.push_back(SvaNfaState{
+                .in_consequent = st.in_consequent,
+                .step_idx = st.step_idx,
+                .wait_min = (st.wait_min > 0u) ? (st.wait_min - 1u) : 0u,
+                .wait_max = st.wait_max - 1u,
+            });
+          }
+
+          // If `wait_min == 0`, evaluate `seq[st.step_idx]` at this cycle!
+          if (st.wait_min == 0u) {
+            const EvalVal ev =
+                EvalExpr(design, preponed_state, *seq[st.step_idx].expr, empty_locs, now, 0);
+            if (ev.logic.IsTrue()) {
+              const uint32_t next_idx = st.step_idx + 1u;
+              if (next_idx < seq.size()) {
+                const uint32_t dmin = seq[next_idx].min_delay;
+                const uint32_t dmax = seq[next_idx].max_delay;
+                if (dmin == 0u) {
+                  // Zero-delay `##0` evaluates in the SAME cycle.
+                  work.push_back(SvaNfaState{
+                      .in_consequent = st.in_consequent,
+                      .step_idx = next_idx,
+                      .wait_min = 0,
+                      .wait_max = 0,
+                  });
+                  if (dmax > 0u) {
+                    next_frontier.push_back(SvaNfaState{
+                        .in_consequent = st.in_consequent,
+                        .step_idx = next_idx,
+                        .wait_min = 0,
+                        .wait_max = dmax - 1u,
+                    });
+                  }
+                } else {
+                  next_frontier.push_back(SvaNfaState{
+                      .in_consequent = st.in_consequent,
+                      .step_idx = next_idx,
+                      .wait_min = dmin - 1u,
+                      .wait_max = dmax - 1u,
+                  });
+                }
+              } else if (!st.in_consequent) {
+                // Antecedent matched! Transition into consequent (`|->` same cycle, `|=>` next).
+                att.ante_ever_matched = true;
+                if (a.consequent.empty()) {
+                  attempt_passed = true;
+                } else if (a.implication == ir::SvaImplication::kOverlap) {
+                  work.push_back(SvaNfaState{
+                      .in_consequent = true,
+                      .step_idx = 0,
+                      .wait_min = a.consequent[0].min_delay,
+                      .wait_max = a.consequent[0].max_delay,
+                  });
+                } else {
+                  next_frontier.push_back(SvaNfaState{
+                      .in_consequent = true,
+                      .step_idx = 0,
+                      .wait_min = a.consequent[0].min_delay,
+                      .wait_max = a.consequent[0].max_delay,
+                  });
+                }
+              } else {
+                // Consequent sequence completed!
+                attempt_passed = true;
+              }
+            }
+          }
+        }
+
+        if (attempt_passed) {
+          if (a.kind == ir::AssertKind::kCover) {
+            ++assertions_covered;
+            RecordAssertionEvent(AssertionEvent{
+                .time = now,
+                .cycle = mon.cycle,
+                .label = a.label,
+                .kind = kstr,
+                .outcome = AssertionOutcome::kCover,
+                .is_concurrent = true,
+                .loc = a.loc,
+                .message = fmt::format("covered (started cycle {})", att.start_cycle),
+            });
+          } else {
+            ++assertions_passed;
+            RecordAssertionEvent(AssertionEvent{
+                .time = now,
+                .cycle = mon.cycle,
+                .label = a.label,
+                .kind = kstr,
+                .outcome = AssertionOutcome::kPass,
+                .is_concurrent = true,
+                .loc = a.loc,
+                .message = fmt::format("passed (started cycle {})", att.start_cycle),
+            });
+          }
+          ExecSvaActionStmt(design, state, a.pass_stmt.get(), now);
+        } else if (!next_frontier.empty()) {
+          att.frontier = std::move(next_frontier);
+          surviving.push_back(std::move(att));
+        } else if (!att.ante_ever_matched && a.implication != ir::SvaImplication::kNone) {
+          if (a.kind != ir::AssertKind::kCover) {
+            ++assertions_vacuous;
+            RecordAssertionEvent(AssertionEvent{
+                .time = now,
+                .cycle = mon.cycle,
+                .label = a.label,
+                .kind = kstr,
+                .outcome = AssertionOutcome::kVacuous,
+                .is_concurrent = true,
+                .loc = a.loc,
+                .message = "vacuous pass (antecedent false)",
+            });
+          }
+        } else if (a.kind != ir::AssertKind::kCover) {
+          ++assertions_failed;
+          RecordAssertionEvent(AssertionEvent{
+              .time = now,
+              .cycle = mon.cycle,
+              .label = a.label,
+              .kind = kstr,
+              .outcome = AssertionOutcome::kFail,
+              .is_concurrent = true,
+              .loc = a.loc,
+              .message = fmt::format("assertion '{}' failed at t={} cycle={} (started cycle {})",
+                                     a.label, now, mon.cycle, att.start_cycle),
+          });
+          ExecSvaActionStmt(design, state, a.fail_stmt.get(), now);
+        }
+      }
+      mon.attempts = std::move(surviving);
+
+      mon.history.push_back(preponed_state);
+      if (mon.history.size() > 64u) {
+        mon.history.pop_front();
+      }
+      active_sva_history_ = nullptr;
+    }
+  }
+
   void FinishTaskCallFrame(const ir::SimDesign& design, StateBuffer& state, ProcRuntime& pr,
                            uint64_t now, ProcessId pid) {
     ExecFrame tf = std::move(pr.frames.back());
@@ -3069,10 +3455,18 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
     }
   }
 
-  // 3. Build static fanout & partition plan.
+  // 3. Build static fanout, concurrent SVA clock map & partition plan.
   impl_->static_fanout.resize(design_.signals.size());
   impl_->dynamic_waiters.resize(design_.signals.size());
   impl_->procs.resize(design_.processes.size());
+  impl_->sva_monitors.resize(design_.assertions.size());
+  impl_->sva_by_clock.resize(design_.signals.size());
+  for (uint32_t i = 0; i < design_.assertions.size(); ++i) {
+    const SignalId clk = design_.assertions[i].clock_sig;
+    if (clk.IsValid() && clk.Index() < impl_->sva_by_clock.size()) {
+      impl_->sva_by_clock[clk.Index()].push_back(i);
+    }
+  }
 
   const uint32_t parts = (options_.backend == BackendKind::kCpuParallel)
                              ? std::max<uint32_t>(1, options_.threads)
@@ -3326,6 +3720,16 @@ Result<RunResult> Kernel::Run() {
         continue;
       }
 
+      // 3a. OBSERVED REGION (IEEE 1800-2023 §4.4.2.5 — Concurrent SVA evaluation using Preponed
+      //     sampled values after Active/Inactive/NBA converge!)
+      if (!impl_->pending_sva_ticks.empty()) {
+        impl_->EvaluatePendingSvaTicks(design_, state_, now_);
+        if (!impl_->active_queue.empty() || !impl_->inactive_queue.empty() ||
+            !impl_->nba_signal_queue.empty()) {
+          continue;
+        }
+      }
+
       // 3b. READ-WRITE SYNCH REGION (IEEE 1800 §38.4.2 / VPI `cbReadWriteSynch`)
       if (!impl_->rw_synch_callbacks.empty()) {
         std::vector<ExternalCallback> cbs = std::move(impl_->rw_synch_callbacks);
@@ -3453,6 +3857,11 @@ Result<RunResult> Kernel::Run() {
       .finished_by_system_task = impl_->stop_requested,
       .hit_time_limit = hit_time_limit,
       .stdout_text = std::move(impl_->stdout_buf),
+      .assertions_passed = impl_->assertions_passed,
+      .assertions_failed = impl_->assertions_failed,
+      .assertions_vacuous = impl_->assertions_vacuous,
+      .assertions_covered = impl_->assertions_covered,
+      .assertion_events = std::move(impl_->assertion_events),
   };
 }
 

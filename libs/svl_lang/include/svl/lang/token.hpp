@@ -76,6 +76,8 @@ enum class TokenKind : uint8_t {
   kTildeCaret,   ///< ~^ or ^~
   kAmpAmp,       ///< &&
   kPipePipe,     ///< ||
+  kPipeArrow,    ///< |-> (SVA overlapping implication)
+  kPipeEqArrow,  ///< |=> (SVA non-overlapping implication)
   kEqEq,         ///< ==
   kBangEq,       ///< !=
   kEqEqEq,       ///< ===

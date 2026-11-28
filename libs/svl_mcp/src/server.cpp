@@ -389,6 +389,10 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
       yyjson_mut_obj_add_uint(d, r, "end_time", s->last_result.end_time);
       yyjson_mut_obj_add_uint(d, r, "delta_count", s->last_result.delta_count);
       yyjson_mut_obj_add_uint(d, r, "wall_us", s->last_result.wall_us);
+      yyjson_mut_obj_add_uint(d, r, "assertions_passed", s->last_result.assertions_passed);
+      yyjson_mut_obj_add_uint(d, r, "assertions_failed", s->last_result.assertions_failed);
+      yyjson_mut_obj_add_uint(d, r, "assertions_vacuous", s->last_result.assertions_vacuous);
+      yyjson_mut_obj_add_uint(d, r, "assertions_covered", s->last_result.assertions_covered);
       yyjson_mut_obj_add_strncpy(d, r, "stdout", s->last_result.stdout_text.data(),
                                  s->last_result.stdout_text.size());
       return WriteMutDoc(d);

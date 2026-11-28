@@ -466,6 +466,7 @@ struct ContinueStmt {};
 struct ImmediateAssertStmt {
   enum class Kind : uint8_t { kAssert, kAssume, kCover };
   Kind kind = Kind::kAssert;
+  std::string label;
   ExprPtr cond;
   StmtPtr pass_stmt;
   StmtPtr fail_stmt;
@@ -672,10 +673,54 @@ struct ClassDecl {
   SourceLoc loc = SourceLoc::Unknown();
 };
 
+/// One step in an SVA sequence expression (`expr`, `##N expr`, `##[m:n] expr`).
+struct SvaSeqStep {
+  uint32_t min_delay = 0;  ///< Cycle delay from previous step (`0` for first step).
+  uint32_t max_delay = 0;  ///< Equal to `min_delay` for fixed `##N`.
+  ExprPtr expr;
+  std::string seq_ref;  ///< Non-empty when referencing a named `sequence`.
+  std::vector<ExprPtr> seq_args;
+};
+
+enum class SvaImplicationKind : uint8_t {
+  kNone = 0,
+  kOverlap,     ///< `|->`
+  kNonOverlap,  ///< `|=>`
+};
+
+struct SvaPropertyExpr {
+  std::optional<EventControl> clock_event;
+  ExprPtr disable_iff;
+  std::string ref_name;  ///< Non-empty when invoking a named `property` / `sequence`.
+  std::vector<ExprPtr> ref_args;
+  SvaImplicationKind implication = SvaImplicationKind::kNone;
+  std::vector<SvaSeqStep> antecedent;
+  std::vector<SvaSeqStep> consequent;
+};
+
+struct SvaNamedDecl {
+  bool is_sequence = false;  ///< `true` = `sequence`, `false` = `property`.
+  std::string name;
+  std::vector<std::string> formal_args;
+  SvaPropertyExpr body;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct ConcurrentAssertDecl {
+  enum class Kind : uint8_t { kAssert, kAssume, kCover };
+  Kind kind = Kind::kAssert;
+  std::string label;
+  SvaPropertyExpr prop;
+  StmtPtr pass_stmt;
+  StmtPtr fail_stmt;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
 using ModuleItemVariant =
     std::variant<ParamDecl, VarDecl, TypedefDecl, ImportDecl, SubprogramDecl, DpiImportDecl,
                  ProcessDecl, ContinuousAssignDecl, GateInstDecl, ModuleInstDecl, GenvarDecl,
-                 GenerateIfDecl, GenerateForDecl, ModportDecl, ClockingDecl, ClassDecl>;
+                 GenerateIfDecl, GenerateForDecl, ModportDecl, ClockingDecl, ClassDecl,
+                 SvaNamedDecl, ConcurrentAssertDecl>;
 
 struct ModuleItem {
   ModuleItemVariant node;

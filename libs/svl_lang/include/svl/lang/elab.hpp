@@ -107,6 +107,8 @@ struct ElaboratedInstance {
   std::vector<const ModportDecl*> modports;
   std::vector<const ClockingDecl*> clockings;
   std::vector<const ClassDecl*> classes;
+  std::vector<const SvaNamedDecl*> sva_decls;
+  std::vector<const ConcurrentAssertDecl*> concurrent_asserts;
 
   /// Child instances (including `generate` unrolled instances).
   std::vector<ElaboratedInstance> children;

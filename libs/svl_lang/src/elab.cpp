@@ -343,6 +343,12 @@ class Elaborator {
             } else if constexpr (std::is_same_v<T, ClassDecl>) {
               out.classes.push_back(&node);
               return OkStatus();
+            } else if constexpr (std::is_same_v<T, SvaNamedDecl>) {
+              out.sva_decls.push_back(&node);
+              return OkStatus();
+            } else if constexpr (std::is_same_v<T, ConcurrentAssertDecl>) {
+              out.concurrent_asserts.push_back(&node);
+              return OkStatus();
             } else if constexpr (std::is_same_v<T, GenvarDecl>) {
               return OkStatus();
             } else if constexpr (std::is_same_v<T, GenerateIfDecl>) {

@@ -250,6 +250,9 @@ std::string StudioController::BuildWorkspaceSummaryJsonUnlocked() const {
   yyjson_mut_obj_add_strncpy(doc, root, "source_path", source_path_.data(), source_path_.size());
   yyjson_mut_obj_add_uint(doc, root, "end_time", last_run_.end_time);
   yyjson_mut_obj_add_uint(doc, root, "signal_count", design_.signals.size());
+  yyjson_mut_obj_add_uint(doc, root, "assertions_passed", last_run_.assertions_passed);
+  yyjson_mut_obj_add_uint(doc, root, "assertions_failed", last_run_.assertions_failed);
+  yyjson_mut_obj_add_uint(doc, root, "assertions_covered", last_run_.assertions_covered);
   yyjson_mut_obj_add_uint(doc, root, "driver_port", driver_port_);
 
   // mcp_bridge

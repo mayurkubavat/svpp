@@ -1,0 +1,160 @@
+/// @file svl_sva_test.cpp
+/// @brief Comprehensive IEEE 1800-2023 §16 SVA Runtime Monitor test suite:
+///   - Immediate `assert` / `assume` / `cover` with pass/fail action blocks & labels
+///   - Concurrent `assert property` / `assume property` / `cover property`
+///   - Named `property ... endproperty` & `sequence ... endsequence` (with formal args)
+///   - `disable iff`, overlapping `|->`, non-overlapping `|=>`, `##N`, `##[m:n]`
+///   - Sampled-value functions `$past`, `$rose`, `$fell`, `$stable`
+///   - Structured `AssertionEvent` emission into `RunResult` and `WaveDb`
+
+#include <gtest/gtest.h>
+
+#include <string>
+#include <string_view>
+
+#include "svl/frontend/lower.hpp"
+#include "svl/sim/kernel.hpp"
+#include "svl/wavedb/wavedb.hpp"
+
+namespace {
+
+TEST(SvlSvaTest, ImmediateAssertAssumeCoverAndActionBlocks) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      logic [7:0] a;
+      int pass_cnt, fail_cnt, cov_cnt;
+      initial begin
+        pass_cnt = 0; fail_cnt = 0; cov_cnt = 0;
+        a = 8'd10;
+        chk_ok: assert (a == 8'd10) pass_cnt = pass_cnt + 1; else fail_cnt = fail_cnt + 1;
+        chk_bad: assert (a == 8'd99) pass_cnt = pass_cnt + 1; else fail_cnt = fail_cnt + 1;
+        cov_hit: cover (a > 8'd5) cov_cnt = cov_cnt + 1;
+        assume (a != 8'd0);
+        $display("IMM p=%0d f=%0d c=%0d", pass_cnt, fail_cnt, cov_cnt);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svl::frontend::CompileString("imm_sva.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svl::wavedb::WaveDb db;
+  svl::wavedb::WaveDbRecorder rec(db, *design);
+  svl::sim::Kernel kernel(*design);
+  kernel.SetPhaseHook(&rec);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+
+  EXPECT_NE(res->stdout_text.find("IMM p=1 f=1 c=1"), std::string::npos) << res->stdout_text;
+  EXPECT_EQ(res->assertions_passed, 2u);
+  EXPECT_EQ(res->assertions_failed, 1u);
+  EXPECT_EQ(res->assertions_covered, 1u);
+  ASSERT_EQ(db.Assertions().size(), 4u);
+  EXPECT_EQ(db.Assertions()[1].label, "chk_bad");
+  EXPECT_EQ(db.Assertions()[1].outcome, "fail");
+}
+
+TEST(SvlSvaTest, ConcurrentImplicationRangeDelaysDisableIffAndSampledFuncs) {
+  constexpr std::string_view kSv = R"sv(
+    module sva_dut;
+      logic clk = 1'b0;
+      logic rst_n = 1'b0;
+      logic req = 1'b0;
+      logic ack = 1'b0;
+      logic [7:0] cnt = 8'd0;
+
+      always #5 clk = ~clk;
+
+      sequence s_ack_win(sig);
+        ##[1:2] sig;
+      endsequence
+
+      property p_req_ack;
+        @(posedge clk) disable iff (!rst_n)
+          req |-> s_ack_win(ack);
+      endproperty
+
+      // 1. Named property + named sequence with `|-> ##[1:2]` + `disable iff`
+      p_handshake: assert property (p_req_ack)
+        else $display("HANDSHAKE_FAIL t=%0t", $time);
+
+      // 2. Non-overlapping `|=>` + `$past` monotonicity check
+      p_inc: assert property (@(posedge clk) disable iff (!rst_n)
+        $rose(req) |=> (cnt == $past(cnt) + 8'd1));
+
+      // 3. `$fell` cover property
+      c_req_fell: cover property (@(posedge clk) disable iff (!rst_n) $fell(req));
+
+      // 4. `$stable` check when req is low
+      p_stable_low: assert property (@(posedge clk) disable iff (!rst_n)
+        (!req && $past(!req)) |-> $stable(cnt));
+
+      initial begin
+        // During reset: req=1 with no ack must be disabled by `disable iff (!rst_n)`!
+        rst_n = 1'b0; req = 1'b1; ack = 1'b0;
+        #12;
+        rst_n = 1'b1; req = 1'b0; ack = 1'b0;
+        @(negedge clk);
+        // Cycle A: req rises, cnt increments next cycle, ack arrives 2 cycles later (PASS!)
+        req = 1'b1;
+        @(negedge clk);
+        req = 1'b0; cnt = 8'd1;
+        @(negedge clk);
+        ack = 1'b1;
+        @(negedge clk);
+        ack = 1'b0;
+        // Cycle B: req pulses again, cnt increments, ack NEVER arrives -> p_handshake MUST FAIL!
+        @(negedge clk);
+        req = 1'b1;
+        @(negedge clk);
+        req = 1'b0; cnt = 8'd2;
+        @(negedge clk);
+        @(negedge clk);
+        @(negedge clk);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svl::frontend::CompileString("conc_sva.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  EXPECT_EQ(design->assertions.size(), 4u);
+
+  svl::wavedb::WaveDb db;
+  svl::wavedb::WaveDbRecorder rec(db, *design);
+  svl::sim::Kernel kernel(*design);
+  kernel.SetPhaseHook(&rec);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+
+  // `p_handshake` passed once (Cycle A) and failed once (Cycle B) with fail action block!
+  uint32_t hs_pass = 0;
+  uint32_t hs_fail = 0;
+  uint32_t inc_pass = 0;
+  uint32_t inc_fail = 0;
+  uint32_t fell_cov = 0;
+  for (const auto& ev : db.Assertions()) {
+    if (ev.label == "sva_dut.p_handshake") {
+      if (ev.outcome == "pass")
+        ++hs_pass;
+      if (ev.outcome == "fail")
+        ++hs_fail;
+    } else if (ev.label == "sva_dut.p_inc") {
+      if (ev.outcome == "pass")
+        ++inc_pass;
+      if (ev.outcome == "fail")
+        ++inc_fail;
+    } else if (ev.label == "sva_dut.c_req_fell" && ev.outcome == "cover") {
+      ++fell_cov;
+    }
+  }
+  EXPECT_EQ(hs_pass, 1u);
+  EXPECT_EQ(hs_fail, 1u);
+  EXPECT_GE(inc_pass, 2u);
+  EXPECT_EQ(inc_fail, 0u);
+  EXPECT_GE(fell_cov, 2u);
+  EXPECT_NE(res->stdout_text.find("HANDSHAKE_FAIL"), std::string::npos) << res->stdout_text;
+}
+
+}  // namespace

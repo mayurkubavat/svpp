@@ -25,6 +25,11 @@ target_link_libraries(svl_hvl_test PRIVATE svl::frontend svl::sim GTest::gtest_m
 svl_apply_test_cxx(svl_hvl_test)
 gtest_discover_tests(svl_hvl_test)
 
+add_executable(svl_sva_test sim/svl_sva_test.cpp)
+target_link_libraries(svl_sva_test PRIVATE svl::frontend svl::sim svl::wavedb GTest::gtest_main)
+svl_apply_test_cxx(svl_sva_test)
+gtest_discover_tests(svl_sva_test)
+
 add_executable(svl_c4_test wavedb/svl_c4_test.cpp)
 target_link_libraries(svl_c4_test PRIVATE svl::frontend svl::sim svl::wavedb svl::query svl::mcp svl::ai GTest::gtest_main)
 svl_apply_test_cxx(svl_c4_test)

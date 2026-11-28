@@ -271,6 +271,7 @@ void WaveDb::RegisterDesign(const ir::SimDesign& design) {
   writers_of_signal_.clear();
   source_files_.clear();
   branches_by_proc_.clear();
+  assertions_.clear();
   max_time_ = 0;
 
   source_files_.reserve(design.files.size());
@@ -369,6 +370,46 @@ void WaveDb::RecordBranchDecision(const sim::BranchDecision& decision) {
       .arm_index = decision.arm_index,
       .time = decision.time,
       .delta = decision.delta,
+  });
+}
+
+void WaveDb::RecordAssertionEvent(const sim::AssertionEvent& event) {
+  max_time_ = std::max(max_time_, event.time);
+  std::string loc_str;
+  if (event.loc.IsKnown()) {
+    if (event.loc.file >= 1u && (event.loc.file - 1u) < source_files_.size()) {
+      loc_str = fmt::format("{}:{}", source_files_[event.loc.file - 1u], event.loc.line);
+    } else {
+      loc_str = fmt::format("file{}:{}", event.loc.file, event.loc.line);
+    }
+  }
+  const char* ostr = "pass";
+  switch (event.outcome) {
+    case sim::AssertionOutcome::kPass:
+      ostr = "pass";
+      break;
+    case sim::AssertionOutcome::kFail:
+      ostr = "fail";
+      break;
+    case sim::AssertionOutcome::kVacuous:
+      ostr = "vacuous";
+      break;
+    case sim::AssertionOutcome::kCover:
+      ostr = "cover";
+      break;
+    case sim::AssertionOutcome::kDisabled:
+      ostr = "disabled";
+      break;
+  }
+  assertions_.push_back(AssertionRecord{
+      .time = event.time,
+      .cycle = event.cycle,
+      .label = event.label,
+      .kind = event.kind,
+      .outcome = ostr,
+      .is_concurrent = event.is_concurrent,
+      .source_loc = std::move(loc_str),
+      .message = event.message,
   });
 }
 
@@ -880,6 +921,10 @@ void WaveDbRecorder::OnValueChange(uint64_t time, uint32_t delta, SignalId sig, 
 
 void WaveDbRecorder::OnBranchDecision(const sim::BranchDecision& decision) {
   db_.RecordBranchDecision(decision);
+}
+
+void WaveDbRecorder::OnAssertionEvent(const sim::AssertionEvent& event) {
+  db_.RecordAssertionEvent(event);
 }
 
 }  // namespace svl::wavedb
