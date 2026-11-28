@@ -29,3 +29,63 @@ add_executable(svl_c4_test wavedb/svl_c4_test.cpp)
 target_link_libraries(svl_c4_test PRIVATE svl::frontend svl::sim svl::wavedb svl::query svl::mcp svl::ai GTest::gtest_main)
 svl_apply_test_cxx(svl_c4_test)
 gtest_discover_tests(svl_c4_test)
+
+# Milestone C5: compiled-C DPI-C & VPI shared library fixtures + co-sim GoogleTest suite
+add_library(svl_dpi_sample_lib MODULE cosim/dpi_sample_lib.c)
+target_include_directories(svl_dpi_sample_lib PRIVATE "${CMAKE_SOURCE_DIR}/libs/svl_dpi/include")
+if(APPLE)
+  target_link_options(svl_dpi_sample_lib PRIVATE "-Wl,-undefined,dynamic_lookup")
+endif()
+
+add_library(svl_vpi_sample_plugin MODULE cosim/vpi_sample_plugin.c)
+target_include_directories(svl_vpi_sample_plugin PRIVATE "${CMAKE_SOURCE_DIR}/libs/svl_vpi/include")
+if(APPLE)
+  target_link_options(svl_vpi_sample_plugin PRIVATE "-Wl,-undefined,dynamic_lookup")
+endif()
+
+add_executable(svl_c5_test cosim/svl_c5_test.cpp)
+target_link_libraries(svl_c5_test PRIVATE svl::frontend svl::sim svl::sc svl::dpi svl::vpi GTest::gtest_main)
+set_target_properties(svl_c5_test PROPERTIES ENABLE_EXPORTS ON)
+target_compile_definitions(svl_c5_test PRIVATE
+  SVL_DPI_SAMPLE_LIB_PATH="$<TARGET_FILE:svl_dpi_sample_lib>"
+  SVL_VPI_SAMPLE_PLUGIN_PATH="$<TARGET_FILE:svl_vpi_sample_plugin>"
+)
+add_dependencies(svl_c5_test svl_dpi_sample_lib svl_vpi_sample_plugin)
+svl_apply_test_cxx(svl_c5_test)
+gtest_discover_tests(svl_c5_test)
+
+# Optional zero-FFI Accellera SystemC 3.0 + TLM-2.0 in-process co-sim test (when installed on host)
+if(NOT SVL_ENABLE_ASAN_UBSAN AND NOT SVL_ENABLE_TSAN)
+  set(_sc_candidates
+    "$ENV{SYSTEMC_HOME}"
+    "$ENV{HOME}/.local/opt/accellera/systemc"
+    "/usr/local/systemc-3.0.0"
+  )
+  set(_sc_root "")
+  foreach(_cand IN LISTS _sc_candidates)
+    if(_cand AND EXISTS "${_cand}/include/systemc.h")
+      set(_sc_root "${_cand}")
+      break()
+    endif()
+  endforeach()
+  if(_sc_root)
+    find_library(_sc_lib NAMES systemc HINTS "${_sc_root}/lib" "${_sc_root}/lib-macosxarm64" "${_sc_root}/lib-linux64" NO_DEFAULT_PATH)
+    if(_sc_lib)
+      message(STATUS "svl: Found Accellera SystemC 3.0 at ${_sc_root} (${_sc_lib})")
+      add_executable(svl_sc_accellera_test cosim/svl_sc_accellera_test.cpp)
+      target_include_directories(svl_sc_accellera_test SYSTEM PRIVATE
+        "${_sc_root}/include"
+        "${CMAKE_SOURCE_DIR}/tests/fixtures/systemc/comb_alu/sc"
+        "${CMAKE_SOURCE_DIR}/tests/fixtures/systemc/dma_quantum_tlm/sc"
+      )
+      target_link_libraries(svl_sc_accellera_test PRIVATE svl::frontend svl::sc "${_sc_lib}")
+      target_compile_definitions(svl_sc_accellera_test PRIVATE
+        SVL_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+        SC_CPLUSPLUS=201703L
+      )
+      get_filename_component(_sc_lib_dir "${_sc_lib}" DIRECTORY)
+      set_target_properties(svl_sc_accellera_test PROPERTIES BUILD_RPATH "${_sc_lib_dir}")
+      add_test(NAME SvlScAccelleraNativeCosim COMMAND svl_sc_accellera_test)
+    endif()
+  endif()
+endif()

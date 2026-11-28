@@ -1,0 +1,95 @@
+// =============================================================================
+// svl/dpi/dpi.hpp — IEEE 1800-2023 §35 DPI-C Runtime & Dynamic Loader
+// =============================================================================
+//
+// HOW THIS MODULE WORKS
+// ---------------------
+// Implements the IEEE 1800-2023 §35 Direct Programming Interface (DPI-C):
+//   - Bit-exact planar marshaling (`Logic4ToSvLogicVec` / `SvLogicVecToLogic4`
+//     using `aval = val ^ xz, bval = xz` per IEEE 1800 §35.5.5).
+//   - Active DPI scope context (`svGetScope`, `svSetScope`, `svGetScopeFromName`,
+//     `svGetNameFromScope`, `svPutUserData`, `svGetUserData`).
+//   - Portable POSIX `dlopen`/`dlsym`/`dlclose` shared-library loader (macOS &
+//     Linux) for compiled C/C++ DPI libraries.
+//   - C->SV `export "DPI-C"` trampoline registry so loaded C code can invoke SV
+//     tasks/functions cleanly.
+// =============================================================================
+
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include "svl/base/error.hpp"
+#include "svl/base/logic4.hpp"
+#include "svl/dpi/svdpi.h"
+
+namespace svl::dpi {
+
+/// Converts `svl::Logic4` to IEEE 1800 §35.5.5 `svLogicVecVal` words (`aval`/`bval`).
+[[nodiscard]] std::vector<svLogicVecVal> Logic4ToSvLogicVec(const Logic4& v);
+
+/// Converts IEEE 1800 §35.5.5 `svLogicVecVal` words back to `svl::Logic4`.
+[[nodiscard]] Logic4 SvLogicVecToLogic4(const svLogicVecVal* vec, uint32_t width,
+                                        bool is_signed = false);
+
+/// RAII wrapper around a dynamically loaded C/C++ DPI-C shared library (`dlopen`).
+class DpiLibrary {
+ public:
+  DpiLibrary() = default;
+  ~DpiLibrary();
+
+  DpiLibrary(const DpiLibrary&) = delete;
+  DpiLibrary& operator=(const DpiLibrary&) = delete;
+  DpiLibrary(DpiLibrary&& other) noexcept;
+  DpiLibrary& operator=(DpiLibrary&& other) noexcept;
+
+  [[nodiscard]] static Result<DpiLibrary> Open(const std::filesystem::path& path);
+
+  /// Looks up a C symbol by name and casts it to function pointer `Fn`.
+  template <typename Fn>
+  [[nodiscard]] Result<Fn> Lookup(std::string_view symbol) const {
+    SVL_ASSIGN_OR_RETURN(void* raw, LookupRaw(symbol));
+    return reinterpret_cast<Fn>(raw);
+  }
+
+  [[nodiscard]] bool IsOpen() const noexcept { return handle_ != nullptr; }
+
+ private:
+  [[nodiscard]] Result<void*> LookupRaw(std::string_view symbol) const;
+
+  void* handle_ = nullptr;
+};
+
+/// Registers named hierarchical scopes for `svGetScopeFromName` / `svSetScope` / `svGetScope`.
+class DpiScopeTable {
+ public:
+  DpiScopeTable() = default;
+  ~DpiScopeTable();
+
+  svScope RegisterScope(std::string full_path);
+  void Activate();
+  void Deactivate();
+
+ private:
+  struct ScopeEntry {
+    std::string name;
+    std::unordered_map<void*, void*> user_data;
+  };
+
+  std::vector<std::unique_ptr<ScopeEntry>> scopes_;
+};
+
+/// C->SV `export "DPI-C"` callback registry.
+using ExportCallback = std::function<int64_t(int64_t)>;
+
+void RegisterExportCallback(std::string name, ExportCallback cb);
+[[nodiscard]] Result<int64_t> InvokeExportCallback(std::string_view name, int64_t arg);
+void ClearExportCallbacks();
+
+}  // namespace svl::dpi

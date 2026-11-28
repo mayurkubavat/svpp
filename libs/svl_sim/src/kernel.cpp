@@ -2855,8 +2855,13 @@ struct Kernel::Impl {
     }
 
     if (procs[pid.Index()].frames.empty() && !procs[pid.Index()].finished) {
-      procs[pid.Index()].finished = true;
-      NotifyForkChildFinished(pid);
+      const bool is_always_comb =
+          pid.Index() < design.processes.size() &&
+          design.processes[pid.Index()].kind == ir::SimProcessKind::kAlwaysComb;
+      if (!is_always_comb) {
+        procs[pid.Index()].finished = true;
+        NotifyForkChildFinished(pid);
+      }
     }
     mut_state_for_calls_ = nullptr;
     caller_locals_for_calls_ = nullptr;
