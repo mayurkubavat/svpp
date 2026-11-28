@@ -19,29 +19,25 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(feature = "fst")]
 use fst_reader::{FstFilter, FstHierarchyEntry, FstReader, FstSignalValue};
 #[cfg(feature = "parallel")]
-use svrun::backend::BackendKind;
-use svrun::backend::ExecutionConfig;
-use svrun::debug::DebugSession;
+use svl::backend::BackendKind;
+use svl::backend::ExecutionConfig;
+use svl::debug::DebugSession;
 #[cfg(not(feature = "fst"))]
-use svrun::exit_code;
-use svrun::frontend::{compile_to_ir, FrontendInputs};
-use svrun::trace::MemoryTraceSink;
-use svrun::{simulate, simulate_with, Logic4, SimOptions, Simulator, StopReason};
+use svl::exit_code;
+use svl::frontend::{compile_to_ir, FrontendInputs};
+use svl::trace::MemoryTraceSink;
+use svl::{simulate, simulate_with, Logic4, SimOptions, Simulator, StopReason};
 
 static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 fn unique_temp_path(tag: &str, ext: &str) -> PathBuf {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "svrun_v02_{tag}_{}_{seq}.{ext}",
-        std::process::id()
-    ))
+    std::env::temp_dir().join(format!("svl_v02_{tag}_{}_{seq}.{ext}", std::process::id()))
 }
 
 fn unique_temp_dir(tag: &str) -> PathBuf {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir =
-        std::env::temp_dir().join(format!("svrun_v02_dir_{tag}_{}_{seq}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("svl_v02_dir_{tag}_{}_{seq}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -2423,7 +2419,7 @@ endmodule
     )
     .unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_svrun");
+    let bin = env!("CARGO_BIN_EXE_svl");
     let out = Command::new(bin)
         .current_dir(&case_dir)
         .args(["top.sv", "--json"])
@@ -2638,7 +2634,7 @@ endmodule
     )
     .unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_svrun");
+    let bin = env!("CARGO_BIN_EXE_svl");
     let out = Command::new(bin)
         .args([
             sv_path.to_str().unwrap(),
@@ -2652,7 +2648,7 @@ endmodule
 
     assert!(out.status.success());
     let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(stdout.contains("\"schema\":\"svrun.run/1\""));
+    assert!(stdout.contains("\"schema\":\"svl.run/1\""));
 
     let parsed = read_fst_summary(&fst_path);
     let _ = std::fs::remove_file(&fst_path);
@@ -2792,7 +2788,7 @@ endmodule
 #[cfg(feature = "fst")]
 #[test]
 fn f9_t2_fst_unwritable_path_returns_error() {
-    let bad_path = PathBuf::from("/nonexistent_svrun_fst_dir_xyz/nested/out.fst");
+    let bad_path = PathBuf::from("/nonexistent_svl_fst_dir_xyz/nested/out.fst");
     let opts = SimOptions::from_source("m.sv", "module m; initial $finish; endmodule", 10)
         .with_fst(&bad_path);
     let err = simulate_with(&opts).unwrap_err();
@@ -2818,7 +2814,7 @@ fn f9_disabled_cli_fst_exits_with_usage() {
     let fst_path = unique_temp_path("f9_disabled_cli", "fst");
     std::fs::write(&sv_path, "module m; initial $finish; endmodule\n").unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_svrun");
+    let bin = env!("CARGO_BIN_EXE_svl");
     let out = Command::new(bin)
         .args([
             sv_path.to_str().unwrap(),
@@ -2840,7 +2836,7 @@ fn f9_disabled_cli_fst_json_emits_error_schema() {
     let fst_path = unique_temp_path("f9_disabled_json", "fst");
     std::fs::write(&sv_path, "module m; initial $finish; endmodule\n").unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_svrun");
+    let bin = env!("CARGO_BIN_EXE_svl");
     let out = Command::new(bin)
         .args([
             sv_path.to_str().unwrap(),
@@ -2855,7 +2851,7 @@ fn f9_disabled_cli_fst_json_emits_error_schema() {
 
     assert_eq!(out.status.code(), Some(i32::from(exit_code::USAGE)));
     let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(stdout.contains("\"schema\":\"svrun.error/1\""));
+    assert!(stdout.contains("\"schema\":\"svl.error/1\""));
 }
 
 // ============================================================================
@@ -3912,7 +3908,7 @@ fn parallel_parity_tier4_soc_bus() {
 
 #[cfg(all(feature = "parallel", feature = "fst"))]
 #[test]
-fn tier5_parallel_fst_content_roundtrip_parity() -> svrun::SimResult<()> {
+fn tier5_parallel_fst_content_roundtrip_parity() -> svl::SimResult<()> {
     let src = r"
 module top;
   logic [15:0] a = 16'h0001;
@@ -3977,10 +3973,10 @@ endmodule
 }
 
 #[test]
-fn tier5_kernel_snapshot_and_what_if_rollback_completeness() -> svrun::SimResult<()> {
-    use svrun::backend::CpuScalarBackend;
-    use svrun::partition::PartitionPlan;
-    use svrun::scheduler::Kernel;
+fn tier5_kernel_snapshot_and_what_if_rollback_completeness() -> svl::SimResult<()> {
+    use svl::backend::CpuScalarBackend;
+    use svl::partition::PartitionPlan;
+    use svl::scheduler::Kernel;
 
     let src = r#"
 module top;
@@ -4077,7 +4073,7 @@ endmodule
 }
 
 #[test]
-fn tier5_force_release_preserves_unforced_driven_slices() -> svrun::SimResult<()> {
+fn tier5_force_release_preserves_unforced_driven_slices() -> svl::SimResult<()> {
     let src = r"
 module top;
   logic [3:0] a = 4'h1;
@@ -4129,7 +4125,7 @@ endmodule
 }
 
 #[test]
-fn tier5_task_slice_writebacks_and_two_state_local_coercion() -> svrun::SimResult<()> {
+fn tier5_task_slice_writebacks_and_two_state_local_coercion() -> svl::SimResult<()> {
     let src = r#"
 module top;
   typedef struct packed {
@@ -4201,7 +4197,7 @@ endmodule
 }
 
 #[test]
-fn tier5_static_fn_without_local_vars_retains_state_in_comb_and_assign() -> svrun::SimResult<()> {
+fn tier5_static_fn_without_local_vars_retains_state_in_comb_and_assign() -> svl::SimResult<()> {
     let src = r#"
 module top;
   logic [7:0] a = 8'd5;
@@ -4242,7 +4238,7 @@ endmodule
 }
 
 #[test]
-fn tier5_nested_packed_struct_arrays_and_inout_slice_tri_gates() -> svrun::SimResult<()> {
+fn tier5_nested_packed_struct_arrays_and_inout_slice_tri_gates() -> svl::SimResult<()> {
     let src = r#"
 module pad_cell (
   inout wire [1:0] p,
@@ -4327,7 +4323,7 @@ endmodule
 
 #[cfg(feature = "fst")]
 #[test]
-fn tier5_fst_timelimit_resumption_returns_error() -> svrun::SimResult<()> {
+fn tier5_fst_timelimit_resumption_returns_error() -> svl::SimResult<()> {
     let fst_path = unique_temp_path("tier5_fst_tl", "fst");
     let src = "module top; logic clk = 0; always #5 clk = ~clk; initial #20 $finish; endmodule";
     let opts = SimOptions::from_source("tl.sv", src, 5).with_fst(&fst_path);
@@ -4335,15 +4331,15 @@ fn tier5_fst_timelimit_resumption_returns_error() -> svrun::SimResult<()> {
     assert_eq!(sim.run_until(5)?, StopReason::TimeLimit);
     let res = sim.run_until(15);
     let _ = std::fs::remove_file(&fst_path);
-    assert!(matches!(res, Err(svrun::SimError::Runtime(_))));
+    assert!(matches!(res, Err(svl::SimError::Runtime(_))));
     Ok(())
 }
 
 #[cfg(all(feature = "mcp", feature = "fst"))]
 #[test]
-fn tier5_mcp_session_open_unwritable_fst_path_errors() -> svrun::SimResult<()> {
+fn tier5_mcp_session_open_unwritable_fst_path_errors() -> svl::SimResult<()> {
     use serde_json::json;
-    use svrun::mcp::McpServer;
+    use svl::mcp::McpServer;
 
     let mut srv = McpServer::new();
     let req = json!({
@@ -4354,20 +4350,20 @@ fn tier5_mcp_session_open_unwritable_fst_path_errors() -> svrun::SimResult<()> {
             "name": "session_open",
             "arguments": {
                 "source": "module top; initial $finish; endmodule",
-                "fst_path": "/nonexistent_svrun_mcp_dir_xyz/nested/out.fst"
+                "fst_path": "/nonexistent_svl_mcp_dir_xyz/nested/out.fst"
             }
         }
     });
     let resp = srv
         .handle_message(&req)
-        .ok_or_else(|| svrun::SimError::Runtime("expected MCP response".to_string()))?;
+        .ok_or_else(|| svl::SimError::Runtime("expected MCP response".to_string()))?;
     assert_eq!(resp["result"]["isError"], true);
     assert_eq!(resp["result"]["structuredContent"]["code"], "E_IO");
     Ok(())
 }
 
 #[test]
-fn tier5_force_signal_overlay_raw_and_concat_local_widths() -> svrun::SimResult<()> {
+fn tier5_force_signal_overlay_raw_and_concat_local_widths() -> svl::SimResult<()> {
     let overlay_src = r"
 module top;
   logic [7:0] a = 8'h21;
@@ -4416,9 +4412,9 @@ module top;
 endmodule
 ";
     let backends = [
-        svrun::backend::BackendKind::CpuScalar,
+        svl::backend::BackendKind::CpuScalar,
         #[cfg(feature = "parallel")]
-        svrun::backend::BackendKind::CpuParallel { threads: Some(2) },
+        svl::backend::BackendKind::CpuParallel { threads: Some(2) },
     ];
 
     for backend in backends {
@@ -4535,13 +4531,13 @@ endmodule
 }
 
 #[test]
-fn tier5_vcd_four_state_and_tristate_compaction() -> svrun::SimResult<()> {
+fn tier5_vcd_four_state_and_tristate_compaction() -> svl::SimResult<()> {
     use std::collections::BTreeMap;
-    use svrun::backend::CpuScalarBackend;
-    use svrun::partition::PartitionPlan;
-    use svrun::scheduler::Kernel;
-    use svrun::trace::VcdSink;
-    use svrun::SimError;
+    use svl::backend::CpuScalarBackend;
+    use svl::partition::PartitionPlan;
+    use svl::scheduler::Kernel;
+    use svl::trace::VcdSink;
+    use svl::SimError;
 
     let src = r"
 module top;
@@ -4565,7 +4561,7 @@ module top;
 endmodule
 ";
 
-    let assert_vcd_compaction = |vcd: &str| -> svrun::SimResult<()> {
+    let assert_vcd_compaction = |vcd: &str| -> svl::SimResult<()> {
         let mut ids = BTreeMap::<String, String>::new();
         for line in vcd.lines() {
             let parts: Vec<&str> = line.split_whitespace().collect();
@@ -4573,7 +4569,7 @@ endmodule
                 ids.insert(parts[4].to_string(), parts[3].to_string());
             }
         }
-        let has_line = |name: &str, token: &str| -> svrun::SimResult<()> {
+        let has_line = |name: &str, token: &str| -> svl::SimResult<()> {
             let id = ids
                 .get(name)
                 .ok_or_else(|| SimError::Runtime(format!("missing $var for {name}")))?;
@@ -4619,9 +4615,9 @@ endmodule
 
     // 2. SimOptions::with_vcd across CpuScalar and (when enabled) CpuParallel.
     let backends = [
-        svrun::backend::BackendKind::CpuScalar,
+        svl::backend::BackendKind::CpuScalar,
         #[cfg(feature = "parallel")]
-        svrun::backend::BackendKind::CpuParallel { threads: Some(2) },
+        svl::backend::BackendKind::CpuParallel { threads: Some(2) },
     ];
     for (idx, backend) in backends.into_iter().enumerate() {
         let vcd_path = unique_temp_path(&format!("tier5_vcd_comp_{idx}"), "vcd");
@@ -4651,7 +4647,7 @@ endmodule
     let cli_vcd_str = cli_vcd_path
         .to_str()
         .ok_or_else(|| SimError::Runtime("non-UTF-8 vcd path".to_string()))?;
-    let bin = env!("CARGO_BIN_EXE_svrun");
+    let bin = env!("CARGO_BIN_EXE_svl");
     let cli_out = Command::new(bin)
         .args([sv_str, "--vcd", cli_vcd_str])
         .output();
@@ -4661,7 +4657,7 @@ endmodule
     let cli_out = cli_out?;
     assert!(
         cli_out.status.success(),
-        "svrun --vcd failed: {}",
+        "svl --vcd failed: {}",
         String::from_utf8_lossy(&cli_out.stderr)
     );
     let cli_vcd = vcd_res?;

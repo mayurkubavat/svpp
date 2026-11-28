@@ -30,7 +30,7 @@ use crate::trace::{NullSink, SharedMemorySink, TeeSink, TraceSink, VcdSink};
 use crate::ui::{UiBridge, UiState};
 use crate::value::Logic4;
 
-/// Complete, self-contained configuration for one `svrun` simulation run.
+/// Complete, self-contained configuration for one `svl` simulation run.
 #[derive(Clone, Debug)]
 pub struct SimOptions {
     /// Front-end source inputs (files, in-memory buffers, defines, `-f` args, tops, params).
@@ -177,7 +177,7 @@ impl Simulator {
         #[cfg(not(feature = "fst"))]
         if options.fst_path.is_some() {
             return Err(SimError::InvalidOption(
-                "FST waveform output (`--fst`) requires building svrun with `--features fst`"
+                "FST waveform output (`--fst`) requires building svl with `--features fst`"
                     .to_string(),
             ));
         }
@@ -414,10 +414,10 @@ impl Simulator {
         why_x(self.kernel.design(), &index, signal, time, max_depth)
     }
 
-    /// Returns a consistent [`svrun_wavedb::WaveDb`] snapshot of the session's recorded waveform
+    /// Returns a consistent [`svl_wavedb::WaveDb`] snapshot of the session's recorded waveform
     /// and dynamic write/branch attributions, overlaid with live `force` flags.
     #[must_use]
-    pub fn wavedb(&self) -> svrun_wavedb::WaveDb {
+    pub fn wavedb(&self) -> svl_wavedb::WaveDb {
         let cur_time = self.kernel.current_time();
         if let Some(ws) = &self.wave_sink {
             return ws.snapshot_with_live_state(cur_time, self.kernel.state());
@@ -441,7 +441,7 @@ impl Simulator {
         scope_or_glob: &str,
         time: Option<u64>,
         max_signals: usize,
-    ) -> svrun_wavedb::EvidencePacket {
+    ) -> svl_wavedb::EvidencePacket {
         let db = self.wavedb();
         db.inspect_state(
             scope_or_glob,
@@ -458,7 +458,7 @@ impl Simulator {
         time: Option<u64>,
         max_signals: usize,
         max_tokens: usize,
-    ) -> svrun_wavedb::EvidencePacket {
+    ) -> svl_wavedb::EvidencePacket {
         let db = self.wavedb();
         db.inspect_state_with_budget(
             scope_or_glob,
@@ -475,8 +475,8 @@ impl Simulator {
         signal: &str,
         time: Option<u64>,
         max_depth: usize,
-        what_if: Option<&svrun_wavedb::WhatIfSummary>,
-    ) -> svrun_wavedb::EvidencePacket {
+        what_if: Option<&svl_wavedb::WhatIfSummary>,
+    ) -> svl_wavedb::EvidencePacket {
         let db = self.wavedb();
         db.active_driver_cone(
             signal,
@@ -493,9 +493,9 @@ impl Simulator {
         signal: &str,
         time: Option<u64>,
         max_depth: usize,
-        what_if: Option<&svrun_wavedb::WhatIfSummary>,
+        what_if: Option<&svl_wavedb::WhatIfSummary>,
         max_tokens: usize,
-    ) -> svrun_wavedb::EvidencePacket {
+    ) -> svl_wavedb::EvidencePacket {
         let db = self.wavedb();
         db.active_driver_cone_with_budget(
             signal,
@@ -514,7 +514,7 @@ impl Simulator {
         max_depth: usize,
         forces: &[(SignalId, Logic4)],
         ticks: u64,
-    ) -> SimResult<svrun_wavedb::EvidencePacket> {
+    ) -> SimResult<svl_wavedb::EvidencePacket> {
         let report = self.what_if(forces, ticks)?;
         let summary = what_if_to_summary(&report);
         Ok(self.active_driver_cone(signal, time, max_depth, Some(&summary)))
@@ -523,7 +523,7 @@ impl Simulator {
     /// Seam 3: Walks backward over planar `xz_words != 0` to pinpoint the exact cycle and
     /// statement that injected `X` into `signal`.
     #[must_use]
-    pub fn find_x_origin(&self, signal: &str, time: Option<u64>) -> svrun_wavedb::EvidencePacket {
+    pub fn find_x_origin(&self, signal: &str, time: Option<u64>) -> svl_wavedb::EvidencePacket {
         let db = self.wavedb();
         db.find_x_origin(signal, time.unwrap_or_else(|| db.end_time()))
     }
@@ -535,7 +535,7 @@ impl Simulator {
         signal: &str,
         time: Option<u64>,
         max_tokens: usize,
-    ) -> svrun_wavedb::EvidencePacket {
+    ) -> svl_wavedb::EvidencePacket {
         let db = self.wavedb();
         db.find_x_origin_with_budget(signal, time.unwrap_or_else(|| db.end_time()), max_tokens)
     }
@@ -547,8 +547,8 @@ impl Simulator {
         signals: &[String],
         t_start: u64,
         t_end: Option<u64>,
-        options: &svrun_wavedb::WindowQueryOptions,
-    ) -> svrun_wavedb::EvidencePacket {
+        options: &svl_wavedb::WindowQueryOptions,
+    ) -> svl_wavedb::EvidencePacket {
         let db = self.wavedb();
         db.query_wave_window(
             signals,
@@ -562,19 +562,19 @@ impl Simulator {
     #[must_use]
     pub fn diff_traces(
         &self,
-        ref_trace: &svrun_wavedb::WaveDb,
-        mapping: &svrun_wavedb::TraceMapping,
-    ) -> svrun_wavedb::EvidencePacket {
+        ref_trace: &svl_wavedb::WaveDb,
+        mapping: &svl_wavedb::TraceMapping,
+    ) -> svl_wavedb::EvidencePacket {
         let dut_db = self.wavedb();
-        svrun_wavedb::diff_traces(ref_trace, &dut_db, mapping)
+        svl_wavedb::diff_traces(ref_trace, &dut_db, mapping)
     }
 
     /// Synchronizes a [`UiBridge`] viewport, watched signals, cone highlights, and annotations
-    /// from an [`svrun_wavedb::EvidencePacket`].
+    /// from an [`svl_wavedb::EvidencePacket`].
     pub fn sync_ui_evidence(
         &self,
         ui: &mut dyn UiBridge,
-        packet: &svrun_wavedb::EvidencePacket,
+        packet: &svl_wavedb::EvidencePacket,
     ) -> UiState {
         sync_ui_from_evidence(ui, packet)
     }

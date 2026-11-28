@@ -1,7 +1,7 @@
 //! Immutable, format-neutral simulation intermediate representation (`SimDesign`).
 //!
 //! This module depends **only** on [`crate::value`] (zero dependency on `svlang`),
-//! so it can be extracted cleanly into a standalone `svrun-ir` crate shared by
+//! so it can be extracted cleanly into a standalone `svl-ir` crate shared by
 //! interpreters, multi-core partitioners, JIT/AOT compilers, GPU codegens, and
 //! GUI/MCP debug browsers.
 

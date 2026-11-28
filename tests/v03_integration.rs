@@ -1,23 +1,23 @@
-//! Milestone 3 (`v0.3.0`) integration tests for `svrun-wavedb`, `Simulator` Evidence seams,
-//! `UiBridge`, CLI Evidence subcommands & `svrun diagnose` delegation, and `svrun mcp` Evidence tools.
+//! Milestone 3 (`v0.3.0`) integration tests for `svl-wavedb`, `Simulator` Evidence seams,
+//! `UiBridge`, CLI Evidence subcommands & `svl diagnose` delegation, and `svl mcp` Evidence tools.
 
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use svrun::debug::DebugSession;
+use svl::debug::DebugSession;
 #[cfg(feature = "parallel")]
-use svrun::svrun_wavedb::WaveDb;
-use svrun::svrun_wavedb::{
+use svl::svl_wavedb::WaveDb;
+use svl::svl_wavedb::{
     EvidenceKind, EvidencePacket, EvidencePayload, PortMapping, TraceMapping, WindowQueryOptions,
 };
-use svrun::{
+use svl::{
     build_live_wavedb, build_wavedb, exit_code, sync_ui_from_evidence, AnnotationSeverity,
     DecisionOption, DecisionStatus, HeadlessUiBridge, Logic4, SimOptions, Simulator, UiBridge,
     UiCommand,
 };
 #[cfg(feature = "parallel")]
-use svrun::{BackendKind, ExecutionConfig};
+use svl::{BackendKind, ExecutionConfig};
 
 struct TempWorkspace {
     dir: PathBuf,
@@ -28,7 +28,7 @@ impl TempWorkspace {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir =
-            std::env::temp_dir().join(format!("svrun_v03_m3_{tag}_{}_{}", std::process::id(), id));
+            std::env::temp_dir().join(format!("svl_v03_m3_{tag}_{}_{}", std::process::id(), id));
         std::fs::create_dir_all(&dir).expect("create temp workspace");
         Self { dir }
     }
@@ -102,7 +102,7 @@ endmodule
 }
 
 fn verify_packet_budget(pkt: &EvidencePacket, expected_kind: EvidenceKind) {
-    assert_eq!(pkt.schema, "svrun.evidence/1");
+    assert_eq!(pkt.schema, "svl.evidence/1");
     assert_eq!(pkt.kind, expected_kind);
     let json = pkt.to_json();
     assert_eq!(pkt.token_estimate, json.len().div_ceil(4));
@@ -296,11 +296,8 @@ endmodule
         .iter()
         .map(|s| (s.width, s.signed, s.four_state, s.init.clone()))
         .collect();
-    let direct_live = build_live_wavedb(
-        live_only.design(),
-        &svrun::StateBuffer::from_inits(&inits),
-        0,
-    );
+    let direct_live =
+        build_live_wavedb(live_only.design(), &svl::StateBuffer::from_inits(&inits), 0);
     assert_eq!(direct_live.signal_count(), live_only.design().signals.len());
 }
 
@@ -308,7 +305,7 @@ trait InspectTimeHelper {
     fn status_check(&self) -> u64;
 }
 
-impl InspectTimeHelper for svrun::svrun_wavedb::InspectStatePayload {
+impl InspectTimeHelper for svl::svl_wavedb::InspectStatePayload {
     fn status_check(&self) -> u64 {
         self.time
     }
@@ -398,7 +395,7 @@ fn ui_bridge_commands_json_and_evidence_sync() {
     let s4 = ui.apply(UiCommand::DismissDecision { decision_id: 1 });
     assert_eq!(s4.decisions[0].status, DecisionStatus::Dismissed);
     let json = s4.to_json();
-    assert!(json.contains("\"schema\":\"svrun.ui_state/1\""));
+    assert!(json.contains("\"schema\":\"svl.ui_state/1\""));
     assert!(json.contains("\"state\":\"dismissed\""));
 
     let opts = SimOptions::from_source("rtl/m3_ui.sv", pipe_design_sv(), 40).with_trace_index(true);
@@ -420,9 +417,9 @@ fn cli_evidence_subcommands_vcd_sv_and_diagnose_delegation() {
     let sv_path = ws.write("pipe.sv", pipe_design_sv());
     let oob_path = ws.write("oob.sv", oob_array_x_sv());
     let vcd_path = ws.path("trace.vcd");
-    let bin = env!("CARGO_BIN_EXE_svrun");
+    let bin = env!("CARGO_BIN_EXE_svl");
 
-    // 1. Backward-compatible `svrun <file> --vcd ... --json`
+    // 1. Backward-compatible `svl <file> --vcd ... --json`
     let run_out = Command::new(bin)
         .args([
             sv_path.to_str().expect("utf8"),
@@ -431,13 +428,13 @@ fn cli_evidence_subcommands_vcd_sv_and_diagnose_delegation() {
             "--json",
         ])
         .output()
-        .expect("run svrun");
+        .expect("run svl");
     assert_eq!(run_out.status.code(), Some(i32::from(exit_code::OK)));
     let run_stdout = String::from_utf8(run_out.stdout).expect("utf8");
-    assert!(run_stdout.contains("\"schema\":\"svrun.run/1\""));
+    assert!(run_stdout.contains("\"schema\":\"svl.run/1\""));
     assert!(vcd_path.is_file());
 
-    // 2. `svrun inspect` over VCD
+    // 2. `svl inspect` over VCD
     let insp_out = Command::new(bin)
         .args([
             "inspect",
@@ -453,10 +450,10 @@ fn cli_evidence_subcommands_vcd_sv_and_diagnose_delegation() {
         .expect("run inspect");
     assert_eq!(insp_out.status.code(), Some(i32::from(exit_code::OK)));
     let insp_stdout = String::from_utf8(insp_out.stdout).expect("utf8");
-    assert!(insp_stdout.contains("\"schema\":\"svrun.evidence/1\""));
+    assert!(insp_stdout.contains("\"schema\":\"svl.evidence/1\""));
     assert!(insp_stdout.contains("\"kind\":\"inspect_state\""));
 
-    // 3. `svrun cone` over live SV with `--what-if`
+    // 3. `svl cone` over live SV with `--what-if`
     let cone_out = Command::new(bin)
         .args([
             "cone",
@@ -478,7 +475,7 @@ fn cli_evidence_subcommands_vcd_sv_and_diagnose_delegation() {
     assert!(cone_stdout.contains("\"kind\":\"active_driver_cone\""));
     assert!(cone_stdout.contains("\"under_ai\":true"));
 
-    // 4. `svrun x-origin` over live SV OOB array read
+    // 4. `svl x-origin` over live SV OOB array read
     let xo_out = Command::new(bin)
         .args([
             "x-origin",
@@ -496,7 +493,7 @@ fn cli_evidence_subcommands_vcd_sv_and_diagnose_delegation() {
     assert!(xo_stdout.contains("\"kind\":\"find_x_origin\""));
     assert!(xo_stdout.contains("\"injection_kind\":\"x_index\""));
 
-    // 5. `svrun wave-window`
+    // 5. `svl wave-window`
     let win_out = Command::new(bin)
         .args([
             "wave-window",
@@ -518,7 +515,7 @@ fn cli_evidence_subcommands_vcd_sv_and_diagnose_delegation() {
     let win_stdout = String::from_utf8(win_out.stdout).expect("utf8");
     assert!(win_stdout.contains("\"kind\":\"query_wave_window\""));
 
-    // 6. `svrun diff-traces`
+    // 6. `svl diff-traces`
     let ref_vcd = ws.write(
         "ref.vcd",
         "$timescale 1ns $end\n$scope module ref_top $end\n$var reg 4 ! out_bus $end\n$upscope $end\n$enddefinitions $end\n#0\nb0000 !\n#20\nb0000 !\n",
@@ -543,9 +540,9 @@ fn cli_evidence_subcommands_vcd_sv_and_diagnose_delegation() {
     assert!(diff_stdout.contains("\"t_div\":5"));
     assert!(diff_stdout.contains("\"x_guard_violated\":true"));
 
-    // 7. `svrun diagnose` missing companion returns exit_code::USAGE (2) and svrun.error/1 with --json
+    // 7. `svl diagnose` missing companion returns exit_code::USAGE (2) and svl.error/1 with --json
     let diag_missing = Command::new(bin)
-        .env("SVRUN_AI_BIN", ws.path("missing-svrun-ai"))
+        .env("SVL_AI_BIN", ws.path("missing-svl-ai"))
         .args(["diagnose", "--json"])
         .output()
         .expect("run diagnose missing");
@@ -554,19 +551,19 @@ fn cli_evidence_subcommands_vcd_sv_and_diagnose_delegation() {
         Some(i32::from(exit_code::USAGE))
     );
     let diag_stdout = String::from_utf8(diag_missing.stdout).expect("utf8");
-    assert!(diag_stdout.contains("\"schema\":\"svrun.error/1\""));
+    assert!(diag_stdout.contains("\"schema\":\"svl.error/1\""));
 
-    // 8. `svrun diagnose` delegates to SVRUN_AI_BIN and forwards exit code + args
+    // 8. `svl diagnose` delegates to SVL_AI_BIN and forwards exit code + args
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mock_ai = ws.write("mock-svrun-ai.sh", "#!/bin/sh\necho \"MOCK:$*\"\nexit 7\n");
+        let mock_ai = ws.write("mock-svl-ai.sh", "#!/bin/sh\necho \"MOCK:$*\"\nexit 7\n");
         let mut perms = std::fs::metadata(&mock_ai).expect("meta").permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&mock_ai, perms).expect("chmod");
 
         let diag_ok = Command::new(bin)
-            .env("SVRUN_AI_BIN", &mock_ai)
+            .env("SVL_AI_BIN", &mock_ai)
             .args(["diagnose", "pipe.sv", "--signal", "m3_pipe.out_bus"])
             .output()
             .expect("run diagnose mock");
@@ -584,7 +581,7 @@ fn cli_evidence_subcommands_vcd_sv_and_diagnose_delegation() {
 fn cli_fst_evidence_subcommand_rejected_without_fst_feature() {
     let ws = TempWorkspace::new("no_fst");
     let dummy_fst = ws.path("dummy.fst");
-    let bin = env!("CARGO_BIN_EXE_svrun");
+    let bin = env!("CARGO_BIN_EXE_svl");
     let out = Command::new(bin)
         .args([
             "inspect",
@@ -596,7 +593,7 @@ fn cli_fst_evidence_subcommand_rejected_without_fst_feature() {
         .expect("run inspect --fst");
     assert_eq!(out.status.code(), Some(i32::from(exit_code::USAGE)));
     let stdout = String::from_utf8(out.stdout).expect("utf8");
-    assert!(stdout.contains("\"schema\":\"svrun.error/1\""));
+    assert!(stdout.contains("\"schema\":\"svl.error/1\""));
 }
 
 #[cfg(feature = "fst")]
@@ -605,7 +602,7 @@ fn cli_fst_evidence_subcommands_round_trip() {
     let ws = TempWorkspace::new("fst");
     let sv_path = ws.write("pipe.sv", pipe_design_sv());
     let fst_path = ws.path("trace.fst");
-    let bin = env!("CARGO_BIN_EXE_svrun");
+    let bin = env!("CARGO_BIN_EXE_svl");
 
     let run_out = Command::new(bin)
         .args([
@@ -615,7 +612,7 @@ fn cli_fst_evidence_subcommands_round_trip() {
             "--json",
         ])
         .output()
-        .expect("run svrun --fst");
+        .expect("run svl --fst");
     assert_eq!(run_out.status.code(), Some(i32::from(exit_code::OK)));
     assert!(fst_path.is_file());
 
@@ -634,7 +631,7 @@ fn cli_fst_evidence_subcommands_round_trip() {
         .expect("inspect --fst");
     assert_eq!(insp_out.status.code(), Some(i32::from(exit_code::OK)));
     let stdout = String::from_utf8(insp_out.stdout).expect("utf8");
-    assert!(stdout.contains("\"schema\":\"svrun.evidence/1\""));
+    assert!(stdout.contains("\"schema\":\"svl.evidence/1\""));
     assert!(stdout.contains("m3_pipe.stg1"));
 }
 
@@ -651,14 +648,14 @@ fn mcp_evidence_tools_end_to_end_and_error_paths() {
         "$timescale 1ns $end\n$scope module ref_top $end\n$var reg 4 ! out_bus $end\n$upscope $end\n$enddefinitions $end\n#0\nb0000 !\n#20\nb0000 !\n",
     );
 
-    let bin = env!("CARGO_BIN_EXE_svrun");
+    let bin = env!("CARGO_BIN_EXE_svl");
     let mut child = Command::new(bin)
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn svrun mcp");
+        .expect("spawn svl mcp");
 
     let requests = vec![
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
@@ -765,7 +762,7 @@ fn mcp_evidence_tools_end_to_end_and_error_paths() {
             "unexpected error at reply {idx}: {res}"
         );
         let sc = &res["structuredContent"];
-        assert_eq!(sc["schema"], "svrun.evidence/1");
+        assert_eq!(sc["schema"], "svl.evidence/1");
         let text = res["content"][0]["text"].as_str().expect("text");
         let est = sc["token_estimate"].as_u64().expect("token_estimate") as usize;
         assert_eq!(est, text.len().div_ceil(4));
@@ -800,11 +797,11 @@ fn mcp_evidence_tools_end_to_end_and_error_paths() {
         "m3_pipe.stg1"
     );
 
-    // Error replies carry svrun.error/1
+    // Error replies carry svl.error/1
     assert_eq!(replies[9]["result"]["isError"], true);
     assert_eq!(
         replies[9]["result"]["structuredContent"]["schema"],
-        "svrun.error/1"
+        "svl.error/1"
     );
     assert_eq!(replies[10]["result"]["isError"], true);
 
@@ -866,10 +863,10 @@ endmodule
         panic!("expected FindXOrigin payload");
     }
 
-    // Also verify via CLI `svrun x-origin`.
+    // Also verify via CLI `svl x-origin`.
     let ws = TempWorkspace::new("cont_z2x");
     let sv_path = ws.write("cont_z2x.sv", cont_z2x_sv);
-    let bin = env!("CARGO_BIN_EXE_svrun");
+    let bin = env!("CARGO_BIN_EXE_svl");
     let cli_out = Command::new(bin)
         .args([
             "x-origin",
@@ -881,7 +878,7 @@ endmodule
             "--json",
         ])
         .output()
-        .expect("run svrun x-origin");
+        .expect("run svl x-origin");
     assert_eq!(cli_out.status.code(), Some(i32::from(exit_code::OK)));
     let stdout = String::from_utf8(cli_out.stdout).expect("utf8");
     assert!(stdout.contains("\"origin_time\":10"));
@@ -902,14 +899,14 @@ fn mcp_inspect_state_control_chars_token_estimate_matches_serialized_text() {
         "$timescale 1ns $end\n$scope module top $end\n$var reg 4 ! q $end\n$upscope $end\n$enddefinitions $end\n#0\nb0000 !\n",
     );
 
-    let bin = env!("CARGO_BIN_EXE_svrun");
+    let bin = env!("CARGO_BIN_EXE_svl");
     let mut child = Command::new(bin)
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn svrun mcp");
+        .expect("spawn svl mcp");
 
     let requests = vec![
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),

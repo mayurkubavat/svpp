@@ -2,9 +2,9 @@
 //!
 //! # Architectural Boundary
 //!
-//! **This is the ONLY module in `svrun` permitted to import `svlang`.**
+//! **This is the ONLY module in `svl` permitted to import `svlang`.**
 //! Every downstream module (`value`, `ir`, `partition`, `backend`, `scheduler`,
-//! `trace`, `debug`, `session`) operates solely on `svrun`'s own IR types.
+//! `trace`, `debug`, `session`) operates solely on `svl`'s own IR types.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -5301,7 +5301,7 @@ impl<'a> IrLowerer<'a> {
         let mut hcall_spans = Vec::with_capacity(outer_hcalls.len());
         let mut substs = BTreeMap::new();
         for (idx, call_node) in outer_hcalls.into_iter().enumerate() {
-            let placeholder = format!("__svrun_hcall_{idx}");
+            let placeholder = format!("__svl_hcall_{idx}");
             let bounds = self.trees[tree_idx]
                 .token_bounds(call_node)
                 .ok_or_else(|| {
@@ -5331,7 +5331,7 @@ impl<'a> IrLowerer<'a> {
             (format!("package {pkg}; logic __x = "), "; endpackage\n")
         } else {
             (
-                "module __svrun_wrap; logic __x = ".to_string(),
+                "module __svl_wrap; logic __x = ".to_string(),
                 "; endmodule\n",
             )
         };
@@ -5372,7 +5372,7 @@ impl<'a> IrLowerer<'a> {
         let wrap_src = format!("{wrap_prefix}{spliced}{wrap_suffix}");
         let syn_tree = parse_source(
             &wrap_src,
-            "__svrun_wrap.sv",
+            "__svl_wrap.sv",
             svlang::syntax::Options::default(),
         );
         if !syn_tree.errors.is_empty() {
@@ -5422,7 +5422,7 @@ impl<'a> IrLowerer<'a> {
                 .join("; ");
             SimError::UnsupportedConstruct(format!("{ctx_label} binding failed: {msg}"))
         })?;
-        // Remap synthetic `__svrun_wrap.sv` locations back to the original CST tree so
+        // Remap synthetic `__svl_wrap.sv` locations back to the original CST tree so
         // `SimExpr::Cond` (and any nested expressions) preserve real file/line/macro spans.
         let min_syn_file = self.elab.files.len().max(1);
         for be in &mut arena.exprs[pre_syn_len..] {
@@ -7822,8 +7822,8 @@ impl<'a> IrLowerer<'a> {
     ) -> SimResult<Option<HvlType>> {
         let raw = bare_text(&self.trees[tree_idx], node);
         let trimmed = raw.trim();
-        let wrap = format!("module __svrun_t; {trimmed} __x; endmodule\n");
-        let t = parse_source(&wrap, "__svrun_t.sv", svlang::syntax::Options::default());
+        let wrap = format!("module __svl_t; {trimmed} __x; endmodule\n");
+        let t = parse_source(&wrap, "__svl_t.sv", svlang::syntax::Options::default());
         if let Some(m) = t.child(t.root, SyntaxKind::ModuleDecl) {
             if let Some(dd) = t.child(m, SyntaxKind::DataDecl) {
                 if let Some(dt) = t.child(dd, SyntaxKind::DataType) {

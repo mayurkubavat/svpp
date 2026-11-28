@@ -4,9 +4,9 @@
 
 use std::process::Command;
 
-use svrun::debug::DebugSession;
-use svrun::ir::{EdgeKind, SignalId};
-use svrun::{exit_code, Logic4, PhaseHook, SimError, SimOptions, Simulator, StopReason};
+use svl::debug::DebugSession;
+use svl::ir::{EdgeKind, SignalId};
+use svl::{exit_code, Logic4, PhaseHook, SimError, SimOptions, Simulator, StopReason};
 
 #[test]
 fn force_release_deposit_and_unknown_guard() {
@@ -174,18 +174,18 @@ endmodule
 
 #[test]
 fn cli_json_output_and_semantic_exit_codes() {
-    let bin = env!("CARGO_BIN_EXE_svrun");
+    let bin = env!("CARGO_BIN_EXE_svl");
     let dir = std::env::temp_dir();
 
     // Exit code 2: usage error with --json.
     let usage = Command::new(bin).arg("--json").output().unwrap();
     assert_eq!(usage.status.code(), Some(i32::from(exit_code::USAGE)));
     let usage_out = String::from_utf8(usage.stdout).unwrap();
-    assert!(usage_out.contains("\"schema\":\"svrun.error/1\""));
+    assert!(usage_out.contains("\"schema\":\"svl.error/1\""));
     assert!(usage_out.contains("\"code\":\"E_INVALID_OPTION\""));
 
     // Exit code 3: syntax/compile error.
-    let bad_sv = dir.join(format!("svrun_bad_{}.sv", std::process::id()));
+    let bad_sv = dir.join(format!("svl_bad_{}.sv", std::process::id()));
     std::fs::write(&bad_sv, "module broken( input logic a ; endmodule\n").unwrap();
     let comp = Command::new(bin)
         .args([bad_sv.to_str().unwrap(), "--json"])
@@ -194,8 +194,8 @@ fn cli_json_output_and_semantic_exit_codes() {
     let _ = std::fs::remove_file(&bad_sv);
     assert_eq!(comp.status.code(), Some(i32::from(exit_code::COMPILE)));
 
-    // Exit code 0 + schema svrun.run/1 on clean run; exit code 5 on --strict-time-limit.
-    let ok_sv = dir.join(format!("svrun_ok_{}.sv", std::process::id()));
+    // Exit code 0 + schema svl.run/1 on clean run; exit code 5 on --strict-time-limit.
+    let ok_sv = dir.join(format!("svl_ok_{}.sv", std::process::id()));
     std::fs::write(
         &ok_sv,
         "module ok; logic clk = 0; always #5 clk = ~clk; initial begin #20 $display(\"hi\"); $finish; end endmodule\n",
@@ -207,7 +207,7 @@ fn cli_json_output_and_semantic_exit_codes() {
         .unwrap();
     assert_eq!(ok_run.status.code(), Some(i32::from(exit_code::OK)));
     let ok_stdout = String::from_utf8(ok_run.stdout).unwrap();
-    assert!(ok_stdout.contains("\"schema\":\"svrun.run/1\""));
+    assert!(ok_stdout.contains("\"schema\":\"svl.run/1\""));
     assert!(ok_stdout.contains("\"stop_reason\":\"finished\""));
 
     let tl_run = Command::new(bin)
@@ -231,7 +231,7 @@ fn mcp_stdio_end_to_end_session() {
     use std::io::Write;
     use std::process::Stdio;
 
-    let bin = env!("CARGO_BIN_EXE_svrun");
+    let bin = env!("CARGO_BIN_EXE_svl");
     let mut child = Command::new(bin)
         .arg("mcp")
         .stdin(Stdio::piped())
@@ -390,10 +390,10 @@ endmodule
             "missing expected MCP tool '{expected}'"
         );
     }
-    // session_open returns s1 with svrun.session/1.
+    // session_open returns s1 with svl.session/1.
     assert_eq!(
         replies[2]["result"]["structuredContent"]["schema"],
-        "svrun.session/1"
+        "svl.session/1"
     );
     assert_eq!(
         replies[2]["result"]["structuredContent"]["session_id"],
@@ -406,7 +406,7 @@ endmodule
     assert!(roots.iter().any(|v| v == "mcp_dut.bad"));
     // what_if shows q becoming 4'b1001 under_ai=true and rolled_back=true.
     let wi = &replies[5]["result"]["structuredContent"];
-    assert_eq!(wi["schema"], "svrun.what_if/1");
+    assert_eq!(wi["schema"], "svl.what_if/1");
     assert_eq!(wi["under_ai"], true);
     assert_eq!(wi["rolled_back"], true);
     assert!(wi["changed_signals"]
@@ -416,7 +416,7 @@ endmodule
         .any(|d| d["path"] == "mcp_dut.q" && d["after"] == "4'b1001"));
     // sim_script read q == 3 after forcing bad=3 and running to t=20.
     let script = &replies[6]["result"]["structuredContent"];
-    assert_eq!(script["schema"], "svrun.script/1");
+    assert_eq!(script["schema"], "svl.script/1");
     assert_eq!(script["results"][2]["dec"], "3");
     assert_eq!(script["status"]["under_ai"], true);
     // journal_export contains recorded actions.

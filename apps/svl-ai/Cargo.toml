@@ -1,0 +1,47 @@
+[package]
+name = "svl-ai"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Local Ollama companion (Gemma 3 + Qwen) for svl bounded Evidence Packets"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "svl_ai"
+path = "src/lib.rs"
+
+[[bin]]
+name = "svl-ai"
+path = "src/main.rs"
+
+[features]
+default = []
+# Fast Signal Trace (FST) waveform reader support (`--fst`).
+fst = ["svl/fst", "svl-wavedb/fst"]
+# Multi-core CPU execution backend forwarding for live SystemVerilog runs.
+parallel = ["svl/parallel"]
+
+[dependencies]
+svl = { path = "../.." }
+svl-wavedb = { path = "../../crates/svl-wavedb", features = ["serde"] }
+serde_json = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
+too_many_lines = "allow"
+struct_excessive_bools = "allow"

@@ -1,6 +1,6 @@
-//! End-to-end opaque-box MCP tests for `svrun` `v0.3.0` Evidence Engine and `UiBridge` control.
+//! End-to-end opaque-box MCP tests for `svl` `v0.3.0` Evidence Engine and `UiBridge` control.
 //!
-//! Exercises `svrun mcp` over stdio JSON-RPC 2.0 using `WaveDb` Evidence tools (`inspect_state`,
+//! Exercises `svl mcp` over stdio JSON-RPC 2.0 using `WaveDb` Evidence tools (`inspect_state`,
 //! `active_driver_cone`, `find_x_origin`, `query_wave_window`, `diff_traces`), `what_if`
 //! counterfactual rollback & `under_ai` truthfulness, `sync_ui` propagation into `UiBridge`,
 //! `ui_control` actions (`set_watched_signals`, `clear_annotations`, `dismiss_decision`),
@@ -24,11 +24,8 @@ struct TempWorkspace {
 impl TempWorkspace {
     fn new(tag: &str) -> Self {
         let seq = WORKSPACE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "svrun_v03_mcp_{tag}_{}_{}",
-            std::process::id(),
-            seq
-        ));
+        let root =
+            std::env::temp_dir().join(format!("svl_v03_mcp_{tag}_{}_{}", std::process::id(), seq));
         std::fs::create_dir_all(&root).expect("create temp workspace");
         Self { root }
     }
@@ -63,14 +60,14 @@ struct McpTestClient {
 
 impl McpTestClient {
     fn spawn() -> Self {
-        let bin = env!("CARGO_BIN_EXE_svrun");
+        let bin = env!("CARGO_BIN_EXE_svl");
         let mut child = Command::new(bin)
             .arg("mcp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("spawn svrun mcp");
+            .expect("spawn svl mcp");
         let stdin = child.stdin.take().expect("take child stdin");
         let stdout = BufReader::new(child.stdout.take().expect("take child stdout"));
         Self {
@@ -86,8 +83,8 @@ impl McpTestClient {
         let n = self
             .stdout
             .read_line(&mut line)
-            .expect("read line from svrun mcp");
-        assert!(n > 0, "unexpected EOF from svrun mcp stdout");
+            .expect("read line from svl mcp");
+        assert!(n > 0, "unexpected EOF from svl mcp stdout");
         serde_json::from_str(line.trim_end()).expect("valid JSON-RPC reply line")
     }
 
@@ -114,7 +111,7 @@ impl McpTestClient {
         let result = &reply["result"];
         assert_eq!(result["protocolVersion"], "2024-11-05");
         assert!(result["capabilities"]["tools"].is_object());
-        assert_eq!(result["serverInfo"]["name"], "svrun");
+        assert_eq!(result["serverInfo"]["name"], "svl");
         reply
     }
 
@@ -203,10 +200,10 @@ impl McpTestClient {
     fn shutdown(mut self) {
         drop(self.stdin.take());
         let child = self.child.take().expect("child present");
-        let output = child.wait_with_output().expect("wait svrun mcp");
+        let output = child.wait_with_output().expect("wait svl mcp");
         assert!(
             output.status.success(),
-            "svrun mcp exited with {:?}, stderr: {}",
+            "svl mcp exited with {:?}, stderr: {}",
             output.status.code(),
             String::from_utf8_lossy(&output.stderr)
         );
@@ -264,7 +261,7 @@ fn assert_evidence_packet_bounds(
     max_tokens: usize,
     expect_truncated: Option<bool>,
 ) {
-    assert_eq!(structured["schema"], "svrun.evidence/1");
+    assert_eq!(structured["schema"], "svl.evidence/1");
     assert_eq!(structured["kind"], expected_kind);
     let est = structured["token_estimate"]
         .as_u64()
@@ -296,7 +293,7 @@ fn assert_evidence_packet_bounds(
 }
 
 fn assert_ui_state_schema(val: &Value) -> u64 {
-    assert_eq!(val["schema"], "svrun.ui_state/1");
+    assert_eq!(val["schema"], "svl.ui_state/1");
     assert!(val["viewport"].is_object());
     assert!(val["watched_signals"].is_array());
     assert!(val["highlighted_cone"].is_array());
@@ -306,7 +303,7 @@ fn assert_ui_state_schema(val: &Value) -> u64 {
 }
 
 fn assert_error_schema(val: &Value, expected_code: &str) {
-    assert_eq!(val["schema"], "svrun.error/1");
+    assert_eq!(val["schema"], "svl.error/1");
     assert_eq!(val["code"], expected_code);
     assert!(
         val["message"]
@@ -483,7 +480,7 @@ fn t1_f10_03_mcp_evidence_tools_all_five_seams_and_under_ai() {
         }),
     );
     assert!(!err);
-    assert_eq!(open_res["schema"], "svrun.session/1");
+    assert_eq!(open_res["schema"], "svl.session/1");
     assert_eq!(open_res["session_id"], "s1");
     assert_eq!(open_res["status"]["under_ai"], false);
 
@@ -495,7 +492,7 @@ fn t1_f10_03_mcp_evidence_tools_all_five_seams_and_under_ai() {
         }),
     );
     assert!(!err);
-    assert_eq!(run_res["schema"], "svrun.run/1");
+    assert_eq!(run_res["schema"], "svl.run/1");
     assert_eq!(run_res["under_ai"], false);
     assert_eq!(run_res["end_time"], 80);
 
@@ -706,7 +703,7 @@ fn t1_f10_03_mcp_evidence_tools_all_five_seams_and_under_ai() {
         }),
     );
     assert!(!err);
-    assert_eq!(force_res["schema"], "svrun.force/1");
+    assert_eq!(force_res["schema"], "svl.force/1");
     assert_eq!(force_res["under_ai"], true);
 
     let (err, rel_res) = client.call_tool(
@@ -717,7 +714,7 @@ fn t1_f10_03_mcp_evidence_tools_all_five_seams_and_under_ai() {
         }),
     );
     assert!(!err);
-    assert_eq!(rel_res["schema"], "svrun.release/1");
+    assert_eq!(rel_res["schema"], "svl.release/1");
     // D17 truthfulness: once an AI force/deposit occurs, `under_ai` stays latched `true`.
     assert_eq!(rel_res["under_ai"], true);
 
@@ -737,7 +734,7 @@ fn t1_f10_03_mcp_evidence_tools_all_five_seams_and_under_ai() {
 
     let (err, close_res) = client.call_tool("session_close", json!({ "session_id": "s1" }));
     assert!(!err);
-    assert_eq!(close_res["schema"], "svrun.closed/1");
+    assert_eq!(close_res["schema"], "svl.closed/1");
     assert_eq!(close_res["closed"], true);
 
     client.shutdown();
@@ -963,7 +960,7 @@ fn t2_f10_04_mcp_evidence_and_ui_error_paths() {
     assert!(!err);
 
     // 1. Unknown signal in Evidence seam (`active_driver_cone` / `find_x_origin`) ->
-    //    returns bounded `svrun.evidence/1` with status == "not_found" and `did you mean:` hint.
+    //    returns bounded `svl.evidence/1` with status == "not_found" and `did you mean:` hint.
     let cone_missing = client.call_evidence(
         "active_driver_cone",
         json!({
@@ -999,7 +996,7 @@ fn t2_f10_04_mcp_evidence_and_ui_error_paths() {
         .is_some_and(|w| w.contains("did you mean:") && w.contains("ev_dut.out_bus")));
 
     // 2. Typoed signal in `what_if.forces` and `signal_read` ->
-    //    `isError: true`, `svrun.error/1`, `E_UNKNOWN_SIGNAL` + `did_you_mean`.
+    //    `isError: true`, `svl.error/1`, `E_UNKNOWN_SIGNAL` + `did_you_mean`.
     let (err, wi_sig_err) = client.call_tool(
         "active_driver_cone",
         json!({
@@ -1031,7 +1028,7 @@ fn t2_f10_04_mcp_evidence_and_ui_error_paths() {
         .iter()
         .any(|s| s == "ev_dut.out_bus"));
 
-    // 3. Invalid `ui_control` action -> `isError: true`, `svrun.error/1`, `E_INVALID_OPTION`.
+    // 3. Invalid `ui_control` action -> `isError: true`, `svl.error/1`, `E_INVALID_OPTION`.
     let (err, ui_bad) = client.call_tool("ui_control", json!({ "action": "bogus_ui_action" }));
     assert!(err);
     assert_error_schema(&ui_bad, "E_INVALID_OPTION");
@@ -1168,11 +1165,11 @@ endmodule
         }),
     );
     assert!(!err);
-    assert_eq!(open["schema"], "svrun.session/1");
+    assert_eq!(open["schema"], "svl.session/1");
 
     let (err, run) = client.call_tool("sim_run", json!({ "session_id": "s1", "max_time": 30 }));
     assert!(!err);
-    assert_eq!(run["schema"], "svrun.run/1");
+    assert_eq!(run["schema"], "svl.run/1");
     assert_eq!(run["under_ai"], false);
 
     // Inspect state confirms dout latched X from uninitialized seed.
@@ -1346,7 +1343,7 @@ endmodule
         }),
     );
     assert!(!err);
-    assert_eq!(open["schema"], "svrun.session/1");
+    assert_eq!(open["schema"], "svl.session/1");
 
     // Step 1: Run to t=12 (IDLE, before GRANT_A) -> shared_bus is tri-stated Z (`8'bzzzzzzzz`).
     let (err, run_idle) =

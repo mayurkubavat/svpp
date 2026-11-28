@@ -3,24 +3,24 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-APP_NAME="SVRun Studio"
+APP_NAME="SVL"
 BUNDLE_DIR="/Applications/${APP_NAME}.app"
 MACOS_DIR="${BUNDLE_DIR}/Contents/MacOS"
 RESOURCES_DIR="${BUNDLE_DIR}/Contents/Resources"
 
-echo "==> Building SVRun Studio React/Vite frontend (dist/)"
+echo "==> Building SVL React/Vite frontend (dist/)"
 (
-    cd apps/svrun-studio
+    cd apps/svl-studio
     if [[ ! -d node_modules ]]; then
         npm ci
     fi
     npm run build
 )
 
-echo "==> Building release binary (svrun-studio, Tauri 2 + bundled dist/)"
-cargo build --release -p svrun-studio --features custom-protocol
+echo "==> Building release binary (svl-studio, Tauri 2 + bundled dist/)"
+cargo build --release -p svl-studio --features custom-protocol
 
-BIN_PATH="target/release/svrun-studio"
+BIN_PATH="target/release/svl-studio"
 if [[ ! -x "${BIN_PATH}" ]]; then
     echo "ERROR: expected release binary at ${BIN_PATH}"
     exit 1
@@ -29,12 +29,12 @@ fi
 echo "==> Packaging ${BUNDLE_DIR}"
 rm -rf "${BUNDLE_DIR}"
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
-cp "${BIN_PATH}" "${MACOS_DIR}/svrun-studio"
-chmod +x "${MACOS_DIR}/svrun-studio"
+cp "${BIN_PATH}" "${MACOS_DIR}/svl-studio"
+chmod +x "${MACOS_DIR}/svl-studio"
 
 # Copy pre-generated .icns icon or synthesize one cleanly via iconutil.
-if [[ -f "apps/svrun-studio/src-tauri/icons/icon.icns" ]]; then
-    cp "apps/svrun-studio/src-tauri/icons/icon.icns" "${RESOURCES_DIR}/AppIcon.icns"
+if [[ -f "apps/svl-studio/src-tauri/icons/icon.icns" ]]; then
+    cp "apps/svl-studio/src-tauri/icons/icon.icns" "${RESOURCES_DIR}/AppIcon.icns"
 else
     ICONSET_DIR="$(mktemp -d)/AppIcon.iconset"
     mkdir -p "${ICONSET_DIR}"
@@ -97,17 +97,17 @@ cat > "${BUNDLE_DIR}/Contents/Info.plist" <<'PLIST'
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>SVRun Studio</string>
+    <string>SVL</string>
     <key>CFBundleExecutable</key>
-    <string>svrun-studio</string>
+    <string>svl-studio</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>dev.svrun.studio</string>
+    <string>dev.svl.app</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>SVRun Studio</string>
+    <string>SVL</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

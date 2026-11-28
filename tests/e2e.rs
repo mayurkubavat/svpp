@@ -1,10 +1,10 @@
 //! End-to-end simulation, IEEE 1800 scheduling, VCD, debug session, and parallel parity tests.
 
-use svrun::backend::{BackendKind, ExecutionConfig};
-use svrun::debug::DebugSession;
-use svrun::frontend::{compile_to_ir, FrontendInputs};
-use svrun::trace::MemoryTraceSink;
-use svrun::{simulate, simulate_with, Logic4, SimOptions, Simulator, StopReason};
+use svl::backend::{BackendKind, ExecutionConfig};
+use svl::debug::DebugSession;
+use svl::frontend::{compile_to_ir, FrontendInputs};
+use svl::trace::MemoryTraceSink;
+use svl::{simulate, simulate_with, Logic4, SimOptions, Simulator, StopReason};
 
 #[test]
 fn clocked_counter_and_reset() {
@@ -163,7 +163,7 @@ endmodule
     assert_eq!(sim.drivers_of(cnt_id).len(), 1);
 
     // Test file-backed streaming VcdSink via SimOptions::with_vcd.
-    let vcd_path = std::env::temp_dir().join(format!("svrun_e2e_{}.vcd", std::process::id()));
+    let vcd_path = std::env::temp_dir().join(format!("svl_e2e_{}.vcd", std::process::id()));
     let opts = SimOptions::from_source("dbg.sv", src, 50).with_vcd(&vcd_path);
     let res = simulate_with(&opts).unwrap();
     assert_eq!(res.stop_reason, StopReason::Finished);
@@ -239,7 +239,7 @@ endmodule
 
     // Batch-parallel multi-seed execution preserves exact input ordering.
     let batch = vec![scalar_opts.clone(), par_opts.clone(), scalar_opts];
-    let results = svrun::simulate_batch_parallel(&batch);
+    let results = svl::simulate_batch_parallel(&batch);
     assert_eq!(results.len(), 3);
     for r in results {
         let out = r.unwrap();
@@ -247,5 +247,5 @@ endmodule
     }
 
     // Confirm Bit4 export stays clean.
-    assert_eq!(svrun::Bit4::One.to_char(), '1');
+    assert_eq!(svl::Bit4::One.to_char(), '1');
 }

@@ -1,9 +1,9 @@
 //! Agentic temporal query, causality cone backtracing, counterfactual probing,
-//! action journal, and `svrun-wavedb` Evidence Packet adapters.
+//! action journal, and `svl-wavedb` Evidence Packet adapters.
 //!
 //! This module has **zero dependency on `svlang`** and zero dependency on `frontend`,
-//! `session`, or `mcp`, operating solely on `svrun`'s own IR/trace/UI types and
-//! `svrun_wavedb`.
+//! `session`, or `mcp`, operating solely on `svl`'s own IR/trace/UI types and
+//! `svl_wavedb`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -522,13 +522,13 @@ pub struct SimStats {
 }
 
 // ============================================================================
-// `svrun-wavedb` Evidence Engine adapters, live sink, and `UiBridge` sync
+// `svl-wavedb` Evidence Engine adapters, live sink, and `UiBridge` sync
 // ============================================================================
 
-/// Converts a 4-state [`Logic4`] value into a [`svrun_wavedb::WaveValue`].
+/// Converts a 4-state [`Logic4`] value into a [`svl_wavedb::WaveValue`].
 #[must_use]
-pub fn logic4_to_wave_value(val: &Logic4, forced: bool) -> svrun_wavedb::WaveValue {
-    svrun_wavedb::WaveValue::from_planes(
+pub fn logic4_to_wave_value(val: &Logic4, forced: bool) -> svl_wavedb::WaveValue {
+    svl_wavedb::WaveValue::from_planes(
         val.width(),
         val.is_signed(),
         val.val_words().to_vec(),
@@ -537,10 +537,10 @@ pub fn logic4_to_wave_value(val: &Logic4, forced: bool) -> svrun_wavedb::WaveVal
     )
 }
 
-/// Converts a [`SourceLoc`] into a [`svrun_wavedb::SourceLoc`].
+/// Converts a [`SourceLoc`] into a [`svl_wavedb::SourceLoc`].
 #[must_use]
-pub const fn to_wavedb_loc(loc: SourceLoc) -> svrun_wavedb::SourceLoc {
-    svrun_wavedb::SourceLoc {
+pub const fn to_wavedb_loc(loc: SourceLoc) -> svl_wavedb::SourceLoc {
+    svl_wavedb::SourceLoc {
         file: loc.file,
         line: loc.line,
         column: loc.column,
@@ -548,9 +548,9 @@ pub const fn to_wavedb_loc(loc: SourceLoc) -> svrun_wavedb::SourceLoc {
     }
 }
 
-/// Converts a [`SourceLoc`] into `Option<svrun_wavedb::SourceLoc>`, returning `None` when unknown.
+/// Converts a [`SourceLoc`] into `Option<svl_wavedb::SourceLoc>`, returning `None` when unknown.
 #[must_use]
-pub const fn to_wavedb_loc_opt(loc: SourceLoc) -> Option<svrun_wavedb::SourceLoc> {
+pub const fn to_wavedb_loc_opt(loc: SourceLoc) -> Option<svl_wavedb::SourceLoc> {
     if loc.is_unknown() || loc.line == 0 {
         None
     } else {
@@ -558,13 +558,13 @@ pub const fn to_wavedb_loc_opt(loc: SourceLoc) -> Option<svrun_wavedb::SourceLoc
     }
 }
 
-/// Converts a [`BranchKind`] into a [`svrun_wavedb::BranchKind`].
+/// Converts a [`BranchKind`] into a [`svl_wavedb::BranchKind`].
 #[must_use]
-pub const fn to_wavedb_branch_kind(kind: BranchKind) -> svrun_wavedb::BranchKind {
+pub const fn to_wavedb_branch_kind(kind: BranchKind) -> svl_wavedb::BranchKind {
     match kind {
-        BranchKind::If => svrun_wavedb::BranchKind::If,
-        BranchKind::Case => svrun_wavedb::BranchKind::Case,
-        BranchKind::Ternary => svrun_wavedb::BranchKind::Ternary,
+        BranchKind::If => svl_wavedb::BranchKind::If,
+        BranchKind::Case => svl_wavedb::BranchKind::Case,
+        BranchKind::Ternary => svl_wavedb::BranchKind::Ternary,
     }
 }
 
@@ -578,9 +578,9 @@ const fn stop_reason_to_wire(reason: StopReason) -> &'static str {
     }
 }
 
-/// Converts a [`WhatIfReport`] into a bounded [`svrun_wavedb::WhatIfSummary`].
+/// Converts a [`WhatIfReport`] into a bounded [`svl_wavedb::WhatIfSummary`].
 #[must_use]
-pub fn what_if_to_summary(report: &WhatIfReport) -> svrun_wavedb::WhatIfSummary {
+pub fn what_if_to_summary(report: &WhatIfReport) -> svl_wavedb::WhatIfSummary {
     let changed_signals = report
         .changed_signals
         .iter()
@@ -597,7 +597,7 @@ pub fn what_if_to_summary(report: &WhatIfReport) -> svrun_wavedb::WhatIfSummary 
                 .iter()
                 .zip(diff.after.xz_words())
                 .any(|(&v, &x)| (v & x) != 0);
-            svrun_wavedb::WhatIfSignalDiff {
+            svl_wavedb::WhatIfSignalDiff {
                 path: diff.full_path.clone(),
                 before: diff.before.to_string(),
                 after: diff.after.to_string(),
@@ -606,7 +606,7 @@ pub fn what_if_to_summary(report: &WhatIfReport) -> svrun_wavedb::WhatIfSummary 
             }
         })
         .collect();
-    svrun_wavedb::WhatIfSummary {
+    svl_wavedb::WhatIfSummary {
         under_ai: report.under_ai,
         start_time: report.start_time,
         end_time: report.end_time,
@@ -616,20 +616,20 @@ pub fn what_if_to_summary(report: &WhatIfReport) -> svrun_wavedb::WhatIfSummary 
     }
 }
 
-/// Maps a [`svrun_wavedb::WaveDbError`] onto the closest [`SimError`] code and exit semantics.
+/// Maps a [`svl_wavedb::WaveDbError`] onto the closest [`SimError`] code and exit semantics.
 #[must_use]
-pub fn map_wavedb_error(err: svrun_wavedb::WaveDbError) -> SimError {
+pub fn map_wavedb_error(err: svl_wavedb::WaveDbError) -> SimError {
     match err {
-        svrun_wavedb::WaveDbError::Io(io_err) => SimError::Io(io_err),
-        svrun_wavedb::WaveDbError::UnknownSignal {
+        svl_wavedb::WaveDbError::Io(io_err) => SimError::Io(io_err),
+        svl_wavedb::WaveDbError::UnknownSignal {
             query,
             did_you_mean,
         } => SimError::UnknownSignal {
             path: query,
             did_you_mean,
         },
-        svrun_wavedb::WaveDbError::InvalidQuery(msg)
-        | svrun_wavedb::WaveDbError::InvalidWidth { message: msg, .. } => {
+        svl_wavedb::WaveDbError::InvalidQuery(msg)
+        | svl_wavedb::WaveDbError::InvalidWidth { message: msg, .. } => {
             SimError::InvalidOption(msg)
         }
         other => SimError::Runtime(other.to_string()),
@@ -1256,16 +1256,16 @@ fn build_stmt_attribution_index(design: &SimDesign) -> StmtAttributionIndex {
     out
 }
 
-/// Registers [`SimDesign`] files, signals, declaration spans, and static drivers into a [`svrun_wavedb::WaveDb`].
+/// Registers [`SimDesign`] files, signals, declaration spans, and static drivers into a [`svl_wavedb::WaveDb`].
 pub fn register_design_into_wavedb(
     design: &SimDesign,
-    db: &mut svrun_wavedb::WaveDb,
-) -> svrun_wavedb::WaveDbResult<()> {
-    db.set_version(format!("svrun {}", env!("CARGO_PKG_VERSION")));
+    db: &mut svl_wavedb::WaveDb,
+) -> svl_wavedb::WaveDbResult<()> {
+    db.set_version(format!("svl {}", env!("CARGO_PKG_VERSION")));
     db.set_files_with_unknown_slot(design.files.clone());
 
     for sig in &design.signals {
-        let spec = svrun_wavedb::WaveSignalSpec::new(&sig.full_path, sig.width)
+        let spec = svl_wavedb::WaveSignalSpec::new(&sig.full_path, sig.width)
             .with_signed(sig.signed)
             .with_four_state(sig.four_state)
             .with_is_net(sig.is_net)
@@ -1275,7 +1275,7 @@ pub fn register_design_into_wavedb(
     }
 
     for sig in &design.signals {
-        let wave_sig = svrun_wavedb::WaveSignalId(sig.id.0);
+        let wave_sig = svl_wavedb::WaveSignalId(sig.id.0);
         for pid in design.drivers_of(sig.id) {
             if let Some(proc_decl) = design.process(pid) {
                 let reads = proc_decl
@@ -1283,9 +1283,9 @@ pub fn register_design_into_wavedb(
                     .iter()
                     .copied()
                     .filter(|&r| r != sig.id)
-                    .map(|r| svrun_wavedb::WaveSignalId(r.0))
+                    .map(|r| svl_wavedb::WaveSignalId(r.0))
                     .collect();
-                let driver = svrun_wavedb::StaticDriver {
+                let driver = svl_wavedb::StaticDriver {
                     process: proc_decl.name.clone(),
                     loc: to_wavedb_loc_opt(design.process_loc(pid)),
                     reads,
@@ -1299,14 +1299,14 @@ pub fn register_design_into_wavedb(
 }
 
 fn convert_write_attribution(
-    db: &svrun_wavedb::WaveDb,
+    db: &svl_wavedb::WaveDb,
     proc_names: &[String],
     proc_reads: &[Vec<SignalId>],
     stmt_index: &StmtAttributionIndex,
     signal_is_net: &[bool],
     attr: &WriteAttribution,
-    value_at_write: Option<&svrun_wavedb::WaveValue>,
-) -> svrun_wavedb::DriverAttribution {
+    value_at_write: Option<&svl_wavedb::WaveValue>,
+) -> svl_wavedb::DriverAttribution {
     let is_external = attr.process.0 == u32::MAX;
     let process = if is_external {
         "<external>".to_string()
@@ -1335,15 +1335,15 @@ fn convert_write_attribution(
     read_ids.retain(|&r| r != attr.signal);
     read_ids.sort_unstable();
     read_ids.dedup();
-    let reads: Vec<svrun_wavedb::WaveSignalId> = read_ids
+    let reads: Vec<svl_wavedb::WaveSignalId> = read_ids
         .into_iter()
-        .map(|r| svrun_wavedb::WaveSignalId(r.0))
+        .map(|r| svl_wavedb::WaveSignalId(r.0))
         .collect();
 
     let branches = attr
         .branches
         .iter()
-        .map(|b| svrun_wavedb::BranchOutcome {
+        .map(|b| svl_wavedb::BranchOutcome {
             loc: to_wavedb_loc(b.loc),
             kind: to_wavedb_branch_kind(b.kind),
             condition: b.condition.clone(),
@@ -1352,7 +1352,7 @@ fn convert_write_attribution(
         })
         .collect();
 
-    let sig_id = svrun_wavedb::WaveSignalId(attr.signal.0);
+    let sig_id = svl_wavedb::WaveSignalId(attr.signal.0);
     let wave_val = value_at_write
         .cloned()
         .or_else(|| db.value_at_delta(sig_id, attr.time, attr.delta));
@@ -1361,10 +1361,10 @@ fn convert_write_attribution(
             return None;
         }
         if is_external {
-            return Some(svrun_wavedb::XInjectionKind::ForceX);
+            return Some(svl_wavedb::XInjectionKind::ForceX);
         }
         if val.has_z() && !val.has_x() {
-            return Some(svrun_wavedb::XInjectionKind::UndrivenZ);
+            return Some(svl_wavedb::XInjectionKind::UndrivenZ);
         }
         if let Some(sid) = attr.stmt_id {
             if stmt_index.index_stmts.contains(&sid) {
@@ -1373,7 +1373,7 @@ fn convert_write_attribution(
                         .is_none_or(|v| v.is_known())
                 });
                 if all_reads_known {
-                    return Some(svrun_wavedb::XInjectionKind::XIndex);
+                    return Some(svl_wavedb::XInjectionKind::XIndex);
                 }
             }
         }
@@ -1387,13 +1387,13 @@ fn convert_write_attribution(
                     .is_none_or(|v| v.is_known())
             });
             if all_reads_known {
-                return Some(svrun_wavedb::XInjectionKind::TristateContention);
+                return Some(svl_wavedb::XInjectionKind::TristateContention);
             }
         }
         None
     });
 
-    svrun_wavedb::DriverAttribution {
+    svl_wavedb::DriverAttribution {
         time: attr.time,
         delta: attr.delta,
         signal: sig_id,
@@ -1407,12 +1407,12 @@ fn convert_write_attribution(
 }
 
 fn record_or_merge_attribution(
-    db: &mut svrun_wavedb::WaveDb,
-    mut attr: svrun_wavedb::DriverAttribution,
+    db: &mut svl_wavedb::WaveDb,
+    mut attr: svl_wavedb::DriverAttribution,
     is_net: bool,
     val_has_x: bool,
     overwrite_var: bool,
-) -> svrun_wavedb::WaveDbResult<()> {
+) -> svl_wavedb::WaveDbResult<()> {
     if !is_net && overwrite_var {
         return db.record_attribution(attr);
     }
@@ -1450,7 +1450,7 @@ fn record_or_merge_attribution(
         prev.reads.sort_unstable();
         prev.reads.dedup();
         if is_net && val_has_x {
-            prev.x_injection = Some(svrun_wavedb::XInjectionKind::TristateContention);
+            prev.x_injection = Some(svl_wavedb::XInjectionKind::TristateContention);
         } else if prev.x_injection.is_none() {
             prev.x_injection = attr.x_injection;
         }
@@ -1463,12 +1463,12 @@ fn record_or_merge_attribution(
 struct PendingSample {
     time: u64,
     signal: SignalId,
-    value: svrun_wavedb::WaveValue,
+    value: svl_wavedb::WaveValue,
     committed_delta: Option<u32>,
 }
 
 struct WaveDbSinkInner {
-    db: svrun_wavedb::WaveDb,
+    db: svl_wavedb::WaveDb,
     initialized: bool,
     current_time: u64,
     collect_attribution: bool,
@@ -1485,7 +1485,7 @@ struct WaveDbSinkInner {
 impl Default for WaveDbSinkInner {
     fn default() -> Self {
         Self {
-            db: svrun_wavedb::WaveDb::new(),
+            db: svl_wavedb::WaveDb::new(),
             initialized: false,
             current_time: 0,
             collect_attribution: false,
@@ -1526,12 +1526,12 @@ impl WaveDbSinkInner {
         }
     }
 
-    fn flush_pending(&mut self) -> svrun_wavedb::WaveDbResult<()> {
+    fn flush_pending(&mut self) -> svl_wavedb::WaveDbResult<()> {
         if let Some(p) = self.pending.take() {
             if p.committed_delta.is_none() {
                 let delta = self.alloc_fallback_delta(p.signal, p.time);
                 self.db.record_sample(
-                    svrun_wavedb::WaveSignalId(p.signal.0),
+                    svl_wavedb::WaveSignalId(p.signal.0),
                     p.time,
                     delta,
                     p.value,
@@ -1542,7 +1542,7 @@ impl WaveDbSinkInner {
     }
 }
 
-/// Thread-safe live [`TraceSink`] populating a [`svrun_wavedb::WaveDb`] with exact `(time, delta)`
+/// Thread-safe live [`TraceSink`] populating a [`svl_wavedb::WaveDb`] with exact `(time, delta)`
 /// samples and dynamic write/branch attributions.
 #[derive(Clone, Default)]
 pub struct SharedWaveDbSink {
@@ -1581,24 +1581,24 @@ impl SharedWaveDbSink {
         }
     }
 
-    /// Returns a consistent [`svrun_wavedb::WaveDb`] snapshot overlaid with live `force` flags from `state`.
+    /// Returns a consistent [`svl_wavedb::WaveDb`] snapshot overlaid with live `force` flags from `state`.
     #[must_use]
     pub fn snapshot_with_live_state(
         &self,
         current_time: u64,
         state: &StateBuffer,
-    ) -> svrun_wavedb::WaveDb {
+    ) -> svl_wavedb::WaveDb {
         let mut db = match self.inner.lock() {
             Ok(mut guard) => {
                 let _ = guard.flush_pending();
                 guard.db.clone()
             }
-            Err(_) => return svrun_wavedb::WaveDb::new(),
+            Err(_) => return svl_wavedb::WaveDb::new(),
         };
         db.set_end_time(current_time);
         for sig_idx in 0..db.signal_count() {
             if state.is_forced(sig_idx) {
-                let wave_id = svrun_wavedb::WaveSignalId(sig_idx as u32);
+                let wave_id = svl_wavedb::WaveSignalId(sig_idx as u32);
                 let live_val = state
                     .read(sig_idx)
                     .map(|v| logic4_to_wave_value(&v, true))
@@ -1653,7 +1653,7 @@ impl TraceSink for SharedWaveDbSink {
             if differs {
                 g.note_delta(*sig, 0, 0);
                 g.db.record_sample(
-                    svrun_wavedb::WaveSignalId(sig.0),
+                    svl_wavedb::WaveSignalId(sig.0),
                     0,
                     0,
                     logic4_to_wave_value(val, false),
@@ -1713,7 +1713,7 @@ impl TraceSink for SharedWaveDbSink {
             return;
         }
 
-        let mut val_for_attr: Option<svrun_wavedb::WaveValue> = None;
+        let mut val_for_attr: Option<svl_wavedb::WaveValue> = None;
         let mut overwrite_var = true;
         let floor = g
             .fallback_floor
@@ -1730,7 +1730,7 @@ impl TraceSink for SharedWaveDbSink {
                 let first_for_change = p.committed_delta.is_none();
                 if first_for_change {
                     let _ = g.db.record_sample(
-                        svrun_wavedb::WaveSignalId(p.signal.0),
+                        svl_wavedb::WaveSignalId(p.signal.0),
                         p.time,
                         effective_delta,
                         p.value.clone(),
@@ -1765,7 +1765,7 @@ impl TraceSink for SharedWaveDbSink {
         converted.delta = effective_delta;
         let val_has_x = val_for_attr
             .as_ref()
-            .is_some_and(svrun_wavedb::WaveValue::has_x)
+            .is_some_and(svl_wavedb::WaveValue::has_x)
             || g.db
                 .value_at_delta(converted.signal, attr.time, effective_delta)
                 .is_some_and(|v| v.has_x());
@@ -1773,7 +1773,7 @@ impl TraceSink for SharedWaveDbSink {
     }
 }
 
-/// Stateless converter building a [`svrun_wavedb::WaveDb`] from recorded [`TraceEvent`]s and
+/// Stateless converter building a [`svl_wavedb::WaveDb`] from recorded [`TraceEvent`]s and
 /// [`WriteAttribution`]s alongside [`SimDesign`] metadata.
 #[must_use]
 pub fn build_wavedb(
@@ -1781,11 +1781,11 @@ pub fn build_wavedb(
     events: &[TraceEvent],
     attributions: &[WriteAttribution],
     end_time: u64,
-) -> svrun_wavedb::WaveDb {
+) -> svl_wavedb::WaveDb {
     build_wavedb_impl(design, events, attributions, None, end_time)
 }
 
-/// Stateless converter building a [`svrun_wavedb::WaveDb`] using exact per-event attribution
+/// Stateless converter building a [`svl_wavedb::WaveDb`] using exact per-event attribution
 /// counts recorded by [`crate::trace::MemoryTraceSink::event_attr_counts`].
 #[must_use]
 pub fn build_wavedb_with_event_counts(
@@ -1794,7 +1794,7 @@ pub fn build_wavedb_with_event_counts(
     attributions: &[WriteAttribution],
     event_attr_counts: &[usize],
     end_time: u64,
-) -> svrun_wavedb::WaveDb {
+) -> svl_wavedb::WaveDb {
     build_wavedb_impl(
         design,
         events,
@@ -1810,8 +1810,8 @@ fn build_wavedb_impl(
     attributions: &[WriteAttribution],
     event_attr_counts: Option<&[usize]>,
     end_time: u64,
-) -> svrun_wavedb::WaveDb {
-    let mut db = svrun_wavedb::WaveDb::new();
+) -> svl_wavedb::WaveDb {
+    let mut db = svl_wavedb::WaveDb::new();
     let _ = register_design_into_wavedb(design, &mut db);
     db.set_end_time(end_time);
 
@@ -1831,7 +1831,7 @@ fn build_wavedb_impl(
         let ev = &events[init_prefix];
         if ev.value != design.signals[init_prefix].init {
             let _ = db.record_sample(
-                svrun_wavedb::WaveSignalId(ev.signal.0),
+                svl_wavedb::WaveSignalId(ev.signal.0),
                 0,
                 0,
                 logic4_to_wave_value(&ev.value, false),
@@ -1951,7 +1951,7 @@ fn build_wavedb_impl(
 
         let wval = logic4_to_wave_value(&ev.value, false);
         let _ = db.record_sample(
-            svrun_wavedb::WaveSignalId(ev.signal.0),
+            svl_wavedb::WaveSignalId(ev.signal.0),
             ev.time,
             delta,
             wval.clone(),
@@ -1995,15 +1995,15 @@ fn build_wavedb_impl(
     db
 }
 
-/// Builds a [`svrun_wavedb::WaveDb`] purely from live [`StateBuffer`] values and [`SimDesign`]
+/// Builds a [`svl_wavedb::WaveDb`] purely from live [`StateBuffer`] values and [`SimDesign`]
 /// static metadata (used when trace recording was disabled).
 #[must_use]
 pub fn build_live_wavedb(
     design: &SimDesign,
     state: &StateBuffer,
     current_time: u64,
-) -> svrun_wavedb::WaveDb {
-    let mut db = svrun_wavedb::WaveDb::new();
+) -> svl_wavedb::WaveDb {
+    let mut db = svl_wavedb::WaveDb::new();
     let _ = register_design_into_wavedb(design, &mut db);
     db.set_end_time(current_time);
     for (idx, sig) in design.signals.iter().enumerate() {
@@ -2011,7 +2011,7 @@ pub fn build_live_wavedb(
         if let Some(val) = state.read(idx) {
             if forced || val != sig.init {
                 let _ = db.record_sample(
-                    svrun_wavedb::WaveSignalId(sig.id.0),
+                    svl_wavedb::WaveSignalId(sig.id.0),
                     current_time,
                     0,
                     logic4_to_wave_value(&val, forced),
@@ -2023,13 +2023,13 @@ pub fn build_live_wavedb(
 }
 
 /// Synchronizes a [`UiBridge`] viewport, watched signals, cone highlight, and annotations
-/// from any [`svrun_wavedb::EvidencePacket`].
+/// from any [`svl_wavedb::EvidencePacket`].
 pub fn sync_ui_from_evidence(
     ui: &mut dyn UiBridge,
-    packet: &svrun_wavedb::EvidencePacket,
+    packet: &svl_wavedb::EvidencePacket,
 ) -> UiState {
     match &packet.payload {
-        svrun_wavedb::EvidencePayload::InspectState(p) => {
+        svl_wavedb::EvidencePayload::InspectState(p) => {
             let paths: Vec<String> = p.signals.iter().map(|s| s.path.clone()).collect();
             let ann = p.signals.iter().find(|s| s.has_x || s.has_z).map(|s| {
                 (
@@ -2050,7 +2050,7 @@ pub fn sync_ui_from_evidence(
                 ann,
             )
         }
-        svrun_wavedb::EvidencePayload::ActiveDriverCone(p) => {
+        svl_wavedb::EvidencePayload::ActiveDriverCone(p) => {
             let chain_paths: Vec<String> = p.chain.iter().map(|n| n.path.clone()).collect();
             let min_t = p
                 .chain
@@ -2091,7 +2091,7 @@ pub fn sync_ui_from_evidence(
                 )),
             )
         }
-        svrun_wavedb::EvidencePayload::FindXOrigin(p) => {
+        svl_wavedb::EvidencePayload::FindXOrigin(p) => {
             if !p.found {
                 return ui.focus_causal_evidence(
                     Some("cone"),
@@ -2129,7 +2129,7 @@ pub fn sync_ui_from_evidence(
                 Some((origin_t, Some(origin_sig), label, AnnotationSeverity::Error)),
             )
         }
-        svrun_wavedb::EvidencePayload::QueryWaveWindow(p) => {
+        svl_wavedb::EvidencePayload::QueryWaveWindow(p) => {
             let sig_paths: Vec<String> = p.signals.iter().map(|s| s.path.clone()).collect();
             let first_stall = p.stall_intervals.first();
             let mut state = ui.focus_causal_evidence(
@@ -2155,7 +2155,7 @@ pub fn sync_ui_from_evidence(
             }
             state
         }
-        svrun_wavedb::EvidencePayload::DiffTraces(p) => {
+        svl_wavedb::EvidencePayload::DiffTraces(p) => {
             let Some(td) = p.t_div else {
                 return ui.apply(UiCommand::SetPanel("waveform".to_string()));
             };

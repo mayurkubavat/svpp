@@ -1,4 +1,4 @@
-//! Interactive debug & introspection seam for GUI (`apps/svrun-studio`) and MCP agents.
+//! Interactive debug & introspection seam for GUI (`apps/svl-studio`) and MCP agents.
 //!
 //! Exposes stepping (`step_delta`, `step_time`, `run_until`), live signal reads,
 //! `force`/`deposit`/`release`, hierarchical scope browsing, and static driver/load

@@ -1,19 +1,19 @@
-# svrun — Agent & Contributor Engineering Guide
+# svl — Agent & Contributor Engineering Guide
 
 Read `STATUS.md` and `docs/architecture.md` first. Update `STATUS.md` before ending any session that changes this repository.
 
 ## Mission & Scope
 
-`svrun` is a modular, deterministic Rust simulation kernel targeting **industry-standard verification languages only**:
+`svl` is a modular, deterministic Rust simulation kernel targeting **industry-standard verification languages only**:
 - **IEEE 1800-2023**: SystemVerilog RTL, gate-level/SDF, UPF, SVA, coverage, UVM 1800.2 (front end via `svlang`).
-- **IEEE 1666**: SystemC 3.0, TLM-2.0, UVM-SystemC, CRAVE, FC4SC (via future optional C++17 `svrun-sc` adapter crate).
+- **IEEE 1666**: SystemC 3.0, TLM-2.0, UVM-SystemC, CRAVE, FC4SC (via future optional C++17 `svl-sc` adapter crate).
 - **No bespoke Rust testbench/UVM DSL.**
 
 ## Tool+AI-First Engineering Principles
 
-Every feature in `svrun` must be designed simultaneously for human DV engineers, the future GUI (`apps/svrun-studio`), and autonomous AI agents (`svrun mcp` / CLI `--json`):
+Every feature in `svl` must be designed simultaneously for human DV engineers, the future GUI (`apps/svl-studio`), and autonomous AI agents (`svl mcp` / CLI `--json`):
 
-1. **Structured, Schema-Versioned Contracts:** Every JSON/MCP payload includes `"schema": "svrun.<kind>/1"`. Never require callers to scrape free-form console text.
+1. **Structured, Schema-Versioned Contracts:** Every JSON/MCP payload includes `"schema": "svl.<kind>/1"`. Never require callers to scrape free-form console text.
 2. **Agent-First CLI Discipline:** Zero interactive prompts; native `--json` / `--stats-json` output; deterministic semantic exit codes (`0` ok, `1` runtime/sim failure, `2` CLI usage error, `3` compile/elaboration error, `4` unsupported SV construct, `5` time/delta limit).
 3. **Self-Healing Diagnostics:** Every `SimError` exposes a stable machine code (`E_*`), optional closest-match suggestions (`did_you_mean`), and an actionable recovery hint (`suggested_action`).
 4. **D17 Truthfulness (`under_ai` Tainting):** AI agents may inspect anything and test counterfactuals (`what_if`), but any session with active AI forces/deposits is explicitly tagged `"under_ai": true` and every mutating action is recorded in the replayable `ActionJournal`.
@@ -41,10 +41,10 @@ Every feature in `svrun` must be designed simultaneously for human DV engineers,
    - **Never** add internal `crate::` imports to `src/value.rs` or `src/error.rs`.
    - **Never** add process-global or thread-local mutable state.
 2. **Apple Silicon M5 Max & Accelerator Seams:**
-   - Keep `StateBuffer` backed by flat contiguous planar `u32` arenas (`val_words`, `xz_words`, `force_*`) for zero-copy Metal `MTLStorageModeShared` and `svrun-sc` C++17 bindings.
+   - Keep `StateBuffer` backed by flat contiguous planar `u32` arenas (`val_words`, `xz_words`, `force_*`) for zero-copy Metal `MTLStorageModeShared` and `svl-sc` C++17 bindings.
    - Keep `PartitionWriteLog` aligned to 128 bytes (`#[repr(align(128))]`).
    - Every parallel optimization must prove **bit-exact parity** between `CpuScalar` and `CpuParallel`.
-3. **Preserved IEEE 1666 (`svrun-sc`) Seams:**
+3. **Preserved IEEE 1666 (`svl-sc`) Seams:**
    - Keep `StateBuffer::has_unknown` / `force` / `deposit` / `release` planes intact.
    - Keep `Kernel` `PhaseHook` aligned with IEEE 1800 §4.4 ↔ IEEE 1666 phase boundaries.
 4. **Monorepo vs. `crates.io`:**
@@ -67,7 +67,7 @@ Maintain Obsidian-compatible Markdown notes inside `research/` (excluded from `c
   ---
   date: YYYY-MM-DD
   milestone: v0.2.0
-  tags: [svrun, devlog, ieee1800]
+  tags: [svl, devlog, ieee1800]
   status: active
   ---
   ```

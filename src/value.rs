@@ -3,7 +3,7 @@
 //! # Architecture & Hardware Target Notes
 //!
 //! This module has **zero dependency on `svlang`** so it can be extracted verbatim
-//! into a standalone `svrun-value` crate for reuse by waveform viewers, trace tools,
+//! into a standalone `svl-value` crate for reuse by waveform viewers, trace tools,
 //! and verification harnesses.
 //!
 //! Values use a planar two-bit encoding across contiguous `u32` words:
@@ -1378,7 +1378,7 @@ pub struct ArrayLayout {
 /// `xz_words`, `array_val_words`, `array_xz_words`, plus `force_mask`, `force_val`,
 /// `force_xz`), enabling zero-pointer-chasing CPU evaluation, direct zero-copy mapping
 /// onto GPU storage buffers (e.g., Apple Silicon `MTLStorageModeShared` / `wgpu`), and
-/// future zero-copy `svrun-sc` C++17 bindings.
+/// future zero-copy `svl-sc` C++17 bindings.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StateBuffer {
     layouts: Vec<SignalLayout>,

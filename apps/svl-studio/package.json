@@ -1,0 +1,44 @@
+{
+  "name": "svl-studio-ui",
+  "private": true,
+  "version": "0.3.0",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "build:mcp-app": "tsc --noEmit && vite build --config vite.mcp-app.config.ts",
+    "tauri": "tauri",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@codemirror/language": "^6.11.0",
+    "@codemirror/state": "^6.5.2",
+    "@codemirror/view": "^6.36.5",
+    "@lezer/highlight": "^1.2.1",
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
+    "@tauri-apps/api": "2.5.0",
+    "dockview": "^8.9.1",
+    "dockview-core": "^8.9.1",
+    "elkjs": "^0.12.1",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "zustand": "^5.0.3"
+  },
+  "devDependencies": {
+    "@testing-library/dom": "10.4.0",
+    "@testing-library/jest-dom": "6.6.3",
+    "@testing-library/react": "16.1.0",
+    "@testing-library/user-event": "14.5.2",
+    "@types/node": "22.10.2",
+    "@types/react": "18.3.12",
+    "@types/react-dom": "18.3.1",
+    "@vitejs/plugin-react": "4.3.4",
+    "jsdom": "25.0.1",
+    "typescript": "5.6.3",
+    "vite": "^5.4.21",
+    "vite-plugin-singlefile": "^2.0.2",
+    "vitest": "2.1.9"
+  }
+}

@@ -1,4 +1,4 @@
-//! Comprehensive opaque-box E2E tests (`v0.3.0`) for `svrun` core IR/attribution,
+//! Comprehensive opaque-box E2E tests (`v0.3.0`) for `svl` core IR/attribution,
 //! CLI Evidence subcommands (`inspect`, `cone`, `x-origin`, `wave-window`, `diff-traces`,
 //! `diagnose`), `HeadlessUiBridge`, `CpuScalar` vs `CpuParallel` determinism, and
 //! real-world RTL verification workloads.
@@ -9,31 +9,31 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use svrun::backend::{BackendKind, ExecutionConfig};
-use svrun::debug::DebugSession;
-use svrun::frontend::{compile_to_ir, FrontendInputs};
-use svrun::ir::{BranchKind, ProcessId, SimDesign, SourceLoc, Stmt, StmtId};
-use svrun::partition::PartitionPlan;
-use svrun::scheduler::Kernel;
+use svl::backend::{BackendKind, ExecutionConfig};
+use svl::debug::DebugSession;
+use svl::frontend::{compile_to_ir, FrontendInputs};
+use svl::ir::{BranchKind, ProcessId, SimDesign, SourceLoc, Stmt, StmtId};
+use svl::partition::PartitionPlan;
+use svl::scheduler::Kernel;
 #[cfg(all(feature = "parallel", feature = "fst"))]
-use svrun::scheduler::StopReason;
+use svl::scheduler::StopReason;
 #[cfg(all(feature = "parallel", feature = "fst"))]
-use svrun::svrun_wavedb::diff_traces;
+use svl::svl_wavedb::diff_traces;
 #[cfg(all(feature = "parallel", not(feature = "fst")))]
-use svrun::svrun_wavedb::WaveDb;
-use svrun::svrun_wavedb::{EvidenceKind, EvidencePacket, EvidencePayload, WindowQueryOptions};
+use svl::svl_wavedb::WaveDb;
+use svl::svl_wavedb::{EvidenceKind, EvidencePacket, EvidencePayload, WindowQueryOptions};
 #[cfg(feature = "fst")]
-use svrun::svrun_wavedb::{FsmSpec, WaveDb};
+use svl::svl_wavedb::{FsmSpec, WaveDb};
 #[cfg(feature = "parallel")]
-use svrun::svrun_wavedb::{PortMapping, TraceMapping};
-use svrun::trace::{
+use svl::svl_wavedb::{PortMapping, TraceMapping};
+use svl::trace::{
     MemoryTraceSink, NullSink, SharedMemorySink, TraceEvent, TraceSink, WriteAttribution,
 };
-use svrun::ui::{
+use svl::ui::{
     AnnotationSeverity, DecisionOption, DecisionStatus, HeadlessUiBridge, UiBridge, UiCommand,
 };
-use svrun::value::Logic4;
-use svrun::{exit_code, simulate_with, SimError, SimOptions, Simulator};
+use svl::value::Logic4;
+use svl::{exit_code, simulate_with, SimError, SimOptions, Simulator};
 
 // ---------------------------------------------------------------------------
 // Self-contained TempWorkspace
@@ -48,7 +48,7 @@ impl TempWorkspace {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir =
-            std::env::temp_dir().join(format!("svrun_v03_e2e_{tag}_{}_{}", std::process::id(), id));
+            std::env::temp_dir().join(format!("svl_v03_e2e_{tag}_{}_{}", std::process::id(), id));
         std::fs::create_dir_all(&dir).expect("create TempWorkspace dir");
         Self { dir }
     }
@@ -345,7 +345,7 @@ fn assert_evidence_packet_bounds(
     max_tokens: usize,
     expect_truncated: Option<bool>,
 ) -> JsonVal {
-    assert_eq!(pkt.schema, "svrun.evidence/1");
+    assert_eq!(pkt.schema, "svl.evidence/1");
     assert_eq!(pkt.kind, expected_kind);
     let json_str = pkt.to_json();
     assert_eq!(pkt.token_estimate, json_str.len().div_ceil(4));
@@ -367,7 +367,7 @@ fn assert_evidence_packet_bounds(
     let val = JsonVal::parse(&json_str).expect("valid EvidencePacket JSON");
     assert_eq!(
         val.get("schema").and_then(JsonVal::as_str),
-        Some("svrun.evidence/1")
+        Some("svl.evidence/1")
     );
     assert_eq!(
         val.get("kind").and_then(JsonVal::as_str),
@@ -380,7 +380,7 @@ fn assert_cli_evidence_json(stdout: &str, expected_kind: &str, max_tokens: u64) 
     let val = JsonVal::parse(stdout.trim()).expect("valid CLI evidence JSON");
     assert_eq!(
         val.get("schema").and_then(JsonVal::as_str),
-        Some("svrun.evidence/1")
+        Some("svl.evidence/1")
     );
     assert_eq!(
         val.get("kind").and_then(JsonVal::as_str),
@@ -398,7 +398,7 @@ fn assert_cli_error_json(stdout: &str, expected_code: &str, expected_exit: u8) -
     let val = JsonVal::parse(stdout.trim()).expect("valid CLI error JSON");
     assert_eq!(
         val.get("schema").and_then(JsonVal::as_str),
-        Some("svrun.error/1")
+        Some("svl.error/1")
     );
     assert_eq!(
         val.get("code").and_then(JsonVal::as_str),
@@ -424,8 +424,8 @@ fn run_with_attribution(
     sink.attributions
 }
 
-fn build_backend_for(backend: BackendKind) -> Box<dyn svrun::backend::ExecutionBackend> {
-    svrun::backend::build_backend(&ExecutionConfig {
+fn build_backend_for(backend: BackendKind) -> Box<dyn svl::backend::ExecutionBackend> {
+    svl::backend::build_backend(&ExecutionConfig {
         backend,
         ..ExecutionConfig::default()
     })
@@ -662,7 +662,7 @@ fn t1_f01_05_ir_unknown_sentinel_and_zero_svlang_surface() {
         );
     }
     let cargo_toml = std::fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
-    assert!(cargo_toml.contains("svrun-wavedb"));
+    assert!(cargo_toml.contains("svl-wavedb"));
 }
 
 #[test]
@@ -1035,24 +1035,17 @@ fn t1_f03_05_trace_sink_wants_attribution_false_skips_callback() {
         cur_time: u64,
     }
     impl TraceSink for NoAttrCountingSink {
-        fn on_header(&mut self, _design: &SimDesign) -> svrun::SimResult<()> {
+        fn on_header(&mut self, _design: &SimDesign) -> svl::SimResult<()> {
             Ok(())
         }
-        fn on_initial(
-            &mut self,
-            _values: &[(svrun::ir::SignalId, Logic4)],
-        ) -> svrun::SimResult<()> {
+        fn on_initial(&mut self, _values: &[(svl::ir::SignalId, Logic4)]) -> svl::SimResult<()> {
             Ok(())
         }
-        fn on_time(&mut self, time: u64) -> svrun::SimResult<()> {
+        fn on_time(&mut self, time: u64) -> svl::SimResult<()> {
             self.cur_time = time;
             Ok(())
         }
-        fn on_change(
-            &mut self,
-            signal: svrun::ir::SignalId,
-            value: &Logic4,
-        ) -> svrun::SimResult<()> {
+        fn on_change(&mut self, signal: svl::ir::SignalId, value: &Logic4) -> svl::SimResult<()> {
             self.changes.lock().expect("lock").push(TraceEvent {
                 time: self.cur_time,
                 signal,
@@ -1060,7 +1053,7 @@ fn t1_f03_05_trace_sink_wants_attribution_false_skips_callback() {
             });
             Ok(())
         }
-        fn on_finish(&mut self, _end_time: u64) -> svrun::SimResult<()> {
+        fn on_finish(&mut self, _end_time: u64) -> svl::SimResult<()> {
             Ok(())
         }
         fn wants_attribution(&self) -> bool {
@@ -1160,7 +1153,7 @@ endmodule
         "ref.vcd",
         "$timescale 1ns $end\n$scope module ref_m $end\n$var reg 4 ! out_bus $end\n$upscope $end\n$enddefinitions $end\n#0\nb0000 !\n#20\nb0000 !\n",
     );
-    let bin = env!("CARGO_BIN_EXE_svrun");
+    let bin = env!("CARGO_BIN_EXE_svl");
     let sv_s = sv_path.to_str().expect("utf8");
     let vcd_s = vcd_path.to_str().expect("utf8");
     let ref_s = ref_vcd.to_str().expect("utf8");
@@ -1168,12 +1161,12 @@ endmodule
     let run_out = Command::new(bin)
         .args([sv_s, "--vcd", vcd_s, "--json"])
         .output()
-        .expect("svrun run");
+        .expect("svl run");
     assert_eq!(run_out.status.code(), Some(i32::from(exit_code::OK)));
     let run_json = JsonVal::parse(&String::from_utf8(run_out.stdout).expect("utf8")).expect("json");
     assert_eq!(
         run_json.get("schema").and_then(JsonVal::as_str),
-        Some("svrun.run/1")
+        Some("svl.run/1")
     );
 
     // 1. inspect
@@ -1354,7 +1347,7 @@ fn t1_f10_04_headless_ui_bridge_commands_update_state_and_revision() {
     let parsed = JsonVal::parse(&json).expect("valid ui_state JSON");
     assert_eq!(
         parsed.get("schema").and_then(JsonVal::as_str),
-        Some("svrun.ui_state/1")
+        Some("svl.ui_state/1")
     );
     assert_eq!(
         parsed.get("revision").and_then(JsonVal::as_u64),
@@ -1485,7 +1478,7 @@ fn t2_f01_05_dag_boundary_src_ir_depends_only_on_crate_value() {
         "crate::debug",
         "crate::query",
         "crate::mcp",
-        "svrun_wavedb",
+        "svl_wavedb",
     ];
     for (idx, line) in ir_src.lines().enumerate() {
         let trimmed = line.trim_start();
@@ -1514,7 +1507,7 @@ fn t2_f02_01_syntax_error_returns_compile_error_and_cli_exit_3() {
 
     let ws = TempWorkspace::new("t2_f02_01");
     let bad_path = ws.write("bad.sv", bad_sv);
-    let out = Command::new(env!("CARGO_BIN_EXE_svrun"))
+    let out = Command::new(env!("CARGO_BIN_EXE_svl"))
         .args([bad_path.to_str().expect("utf8"), "--json"])
         .output()
         .expect("run bad sv");
@@ -1559,7 +1552,7 @@ fn t2_f02_03_missing_top_module_returns_elaborate_exit_3() {
 
     let ws = TempWorkspace::new("t2_f02_03");
     let p = ws.write("real_top.sv", "module real_top; endmodule\n");
-    let out = Command::new(env!("CARGO_BIN_EXE_svrun"))
+    let out = Command::new(env!("CARGO_BIN_EXE_svl"))
         .args([p.to_str().expect("utf8"), "-s", "missing_top", "--json"])
         .output()
         .expect("cli missing top");
@@ -1568,7 +1561,7 @@ fn t2_f02_03_missing_top_module_returns_elaborate_exit_3() {
         JsonVal::parse(String::from_utf8(out.stdout).expect("utf8").trim()).expect("json");
     assert_eq!(
         err_json.get("schema").and_then(JsonVal::as_str),
-        Some("svrun.error/1")
+        Some("svl.error/1")
     );
 }
 
@@ -1788,7 +1781,7 @@ fn t2_f04_04_cli_fst_rejected_without_fst_feature_exit_2() {
     let ws = TempWorkspace::new("t2_f04_04");
     let sv_path = ws.write("m.sv", "module m; initial #1 $finish; endmodule\n");
     let fst_path = ws.path("out.fst");
-    let bin = env!("CARGO_BIN_EXE_svrun");
+    let bin = env!("CARGO_BIN_EXE_svl");
 
     let run_out = Command::new(bin)
         .args([
@@ -1839,7 +1832,7 @@ fn t2_f06_02_typoed_signal_returns_unknown_signal_with_did_you_mean() {
 
     let ws = TempWorkspace::new("t2_f06_02");
     let sv_path = ws.write("typo.sv", src);
-    let out = Command::new(env!("CARGO_BIN_EXE_svrun"))
+    let out = Command::new(env!("CARGO_BIN_EXE_svl"))
         .args([
             "cone",
             sv_path.to_str().expect("utf8"),
@@ -1914,7 +1907,7 @@ endmodule
         "t.vcd",
         "$timescale 1ns $end\n$scope module m $end\n$var wire 1 ! a $end\n$upscope $end\n$enddefinitions $end\n#0\n0!\n",
     );
-    let cli_out = Command::new(env!("CARGO_BIN_EXE_svrun"))
+    let cli_out = Command::new(env!("CARGO_BIN_EXE_svl"))
         .args([
             "cone",
             "--vcd",
@@ -1937,7 +1930,7 @@ endmodule
 
 #[test]
 fn t2_f10_01_cli_invalid_flags_and_missing_diagnose_bin_exit_2() {
-    let bin = env!("CARGO_BIN_EXE_svrun");
+    let bin = env!("CARGO_BIN_EXE_svl");
     let ws = TempWorkspace::new("t2_f10_01");
 
     let bogus = Command::new(bin)
@@ -1962,9 +1955,9 @@ fn t2_f10_01_cli_invalid_flags_and_missing_diagnose_bin_exit_2() {
         exit_code::USAGE,
     );
 
-    // `svrun diagnose` with bogus SVRUN_AI_BIN -> exit 2, svrun.error/1
+    // `svl diagnose` with bogus SVL_AI_BIN -> exit 2, svl.error/1
     let diag = Command::new(bin)
-        .env("SVRUN_AI_BIN", ws.path("nonexistent_svrun_ai"))
+        .env("SVL_AI_BIN", ws.path("nonexistent_svl_ai"))
         .args(["diagnose", "--json"])
         .output()
         .expect("diagnose missing");
@@ -1983,7 +1976,7 @@ fn t2_f10_02_cli_strict_time_limit_exits_5() {
         "forever_clk.sv",
         "module forever_clk;\n  logic clk = 0;\n  always #5 clk = ~clk;\nendmodule\n",
     );
-    let out = Command::new(env!("CARGO_BIN_EXE_svrun"))
+    let out = Command::new(env!("CARGO_BIN_EXE_svl"))
         .args([
             sv.to_str().expect("utf8"),
             "--max-time",
@@ -1995,10 +1988,7 @@ fn t2_f10_02_cli_strict_time_limit_exits_5() {
         .expect("strict time limit");
     assert_eq!(out.status.code(), Some(i32::from(exit_code::TIME_LIMIT)));
     let j = JsonVal::parse(String::from_utf8(out.stdout).expect("utf8").trim()).expect("json");
-    assert_eq!(
-        j.get("schema").and_then(JsonVal::as_str),
-        Some("svrun.run/1")
-    );
+    assert_eq!(j.get("schema").and_then(JsonVal::as_str), Some("svl.run/1"));
     assert_eq!(
         j.get("stop_reason").and_then(JsonVal::as_str),
         Some("time_limit")
@@ -2041,10 +2031,10 @@ fn t2_f10_05_ui_unknown_decision_noop_and_not_mcp_rejection() {
 
     #[cfg(not(feature = "mcp"))]
     {
-        let out = Command::new(env!("CARGO_BIN_EXE_svrun"))
+        let out = Command::new(env!("CARGO_BIN_EXE_svl"))
             .arg("mcp")
             .output()
-            .expect("svrun mcp without feature");
+            .expect("svl mcp without feature");
         assert_eq!(out.status.code(), Some(i32::from(exit_code::USAGE)));
     }
 }
@@ -2143,7 +2133,7 @@ endmodule
     let mut sim = Simulator::from_options(&opts).expect("compile");
     let _ = sim.run(15).expect("run");
 
-    let vcd_db = svrun::svrun_wavedb::WaveDb::from_vcd_file(&vcd_path).expect("load vcd");
+    let vcd_db = svl::svl_wavedb::WaveDb::from_vcd_file(&vcd_path).expect("load vcd");
     let live_db = sim.wavedb();
     for t in [0u64, 5, 10, 15] {
         let v_live = live_db.value_at(live_db.signal_id("xz_sim.tri_z").expect("id"), t);
@@ -2183,7 +2173,7 @@ endmodule
     let sv_path = ws.write("fst_pw.sv", sv_src);
     let vcd_path = ws.path("pw.vcd");
     let fst_path = ws.path("pw.fst");
-    let bin = env!("CARGO_BIN_EXE_svrun");
+    let bin = env!("CARGO_BIN_EXE_svl");
 
     let r1 = Command::new(bin)
         .args([
@@ -2809,7 +2799,7 @@ endmodule
     let mut mem_sink = MemoryTraceSink::with_attribution(true);
     let mut kernel = Kernel::new(design.clone(), plan, exec, true);
     let _ = kernel.run_until(20, &mut mem_sink).expect("kernel run");
-    let built_db = svrun::query::build_wavedb(
+    let built_db = svl::query::build_wavedb(
         &design,
         &mem_sink.events,
         &mem_sink.attributions,
@@ -2893,7 +2883,7 @@ fn t5_bug5_cli_diff_traces_rejects_empty_port_sides() {
     let vcd_s = vcd.to_str().expect("utf8");
 
     for bad_port in ["=top.a", "top.a=", " = "] {
-        let out = Command::new(env!("CARGO_BIN_EXE_svrun"))
+        let out = Command::new(env!("CARGO_BIN_EXE_svl"))
             .args([
                 "diff-traces",
                 "--ref-vcd",
@@ -2905,7 +2895,7 @@ fn t5_bug5_cli_diff_traces_rejects_empty_port_sides() {
                 "--json",
             ])
             .output()
-            .expect("run svrun diff-traces");
+            .expect("run svl diff-traces");
         assert_eq!(
             out.status.code(),
             Some(i32::from(exit_code::USAGE)),
@@ -2979,13 +2969,13 @@ endmodule
     let _ = kernel.run_until(20, &mut mem_sink).expect("kernel run");
 
     for built_db in [
-        svrun::query::build_wavedb(
+        svl::query::build_wavedb(
             &design,
             &mem_sink.events,
             &mem_sink.attributions,
             mem_sink.end_time,
         ),
-        svrun::query::build_wavedb_with_event_counts(
+        svl::query::build_wavedb_with_event_counts(
             &design,
             &mem_sink.events,
             &mem_sink.attributions,
@@ -3052,7 +3042,7 @@ fn t5_bug1_build_wavedb_multi_attr_delta0_then_multi_event_delta1_aligns_final_s
     };
     design.stmt_table.clear();
     for (idx, line) in [(0u32, 9u32), (1, 10), (2, 11), (3, 20), (4, 21)] {
-        design.stmt_table.push(svrun::ir::StmtMeta {
+        design.stmt_table.push(svl::ir::StmtMeta {
             id: StmtId(idx),
             loc: loc_for(line),
             summary: format!("stmt_{idx}"),
@@ -3115,7 +3105,7 @@ fn t5_bug1_build_wavedb_multi_attr_delta0_then_multi_event_delta1_aligns_final_s
         },
     ];
 
-    let db = svrun::query::build_wavedb(&design, &events, &attributions, 10);
+    let db = svl::query::build_wavedb(&design, &events, &attributions, 10);
     let pkt = db.find_x_origin("m.q", 10);
     let _ = assert_evidence_packet_bounds(&pkt, EvidenceKind::FindXOrigin, None, 2000, None);
     if let EvidencePayload::FindXOrigin(p) = &pkt.payload {
@@ -3130,7 +3120,7 @@ fn t5_bug1_build_wavedb_multi_attr_delta0_then_multi_event_delta1_aligns_final_s
 
     // Also guard SharedWaveDbSink against chronological inversion when an unattributed
     // change precedes an attributed change at the same (signal, time).
-    let mut live_sink = svrun::query::SharedWaveDbSink::with_attribution(true);
+    let mut live_sink = svl::query::SharedWaveDbSink::with_attribution(true);
     live_sink.on_header(&design).expect("header");
     live_sink
         .on_initial(&[(q_sig, Logic4::zero(8, false))])
@@ -3153,7 +3143,7 @@ fn t5_bug1_build_wavedb_multi_attr_delta0_then_multi_event_delta1_aligns_final_s
     });
     live_sink.on_finish(10).expect("finish");
 
-    let state = svrun::value::StateBuffer::from_inits(&[(8, false, true, Logic4::zero(8, false))]);
+    let state = svl::value::StateBuffer::from_inits(&[(8, false, true, Logic4::zero(8, false))]);
     let live_db = live_sink.snapshot_with_live_state(10, &state);
     let live_inspect = live_db.inspect_state("m.q", 10, 10);
     if let EvidencePayload::InspectState(p) = &live_inspect.payload {

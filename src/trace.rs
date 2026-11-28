@@ -2,8 +2,8 @@
 //!
 //! This module depends **only** on [`crate::error`], [`crate::ir`], and [`crate::value`]
 //! (zero dependency on `svlang`), making it directly extractable to a standalone
-//! `svrun-wave` crate and directly connectable to a live GUI ring buffer (such as
-//! a future `svrun-studio` app or PulseWave Studio).
+//! `svl-wave` crate and directly connectable to a live GUI ring buffer (such as
+//! a future `svl-studio` app or PulseWave Studio).
 
 #[cfg(feature = "fst")]
 use std::fs::File;
@@ -477,7 +477,7 @@ impl<W: Write> TraceSink for VcdSink<W> {
         self.ids = (0..design.signals.len()).map(vcd_id_code).collect();
         writeln!(
             self.writer,
-            "$version svrun {} $end",
+            "$version svl {} $end",
             env!("CARGO_PKG_VERSION")
         )?;
         writeln!(self.writer, "$timescale 1ns $end")?;
@@ -858,7 +858,7 @@ impl<W: Write + Seek> TraceSink for FstSink<W> {
         let info = FstInfo {
             start_time: 0,
             timescale_exponent: -9,
-            version: format!("svrun {}", env!("CARGO_PKG_VERSION")),
+            version: format!("svl {}", env!("CARGO_PKG_VERSION")),
             date: String::new(),
             file_type: FstFileType::Verilog,
         };
@@ -1488,7 +1488,7 @@ mod fst_tests {
 
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "svrun_fst_flush_before_drop_{}_{}.fst",
+            "svl_fst_flush_before_drop_{}_{}.fst",
             std::process::id(),
             id
         ));

@@ -1,18 +1,18 @@
 //! Model Context Protocol (JSON-RPC 2.0) server for autonomous GenAI & agent control.
 //!
-//! Enabled via `--features mcp` and launched with `svrun mcp`. Every tool reply carries
-//! a versioned `"schema": "svrun.<kind>/1"` field and explicit `"under_ai"` tainting
+//! Enabled via `--features mcp` and launched with `svl mcp`. Every tool reply carries
+//! a versioned `"schema": "svl.<kind>/1"` field and explicit `"under_ai"` tainting
 //! (D17 truthfulness), operating directly over the same [`Simulator`] and [`DebugSession`]
 //! API used by the CLI and future GUI.
 //!
-//! **Zero `svlang` dependency**: this module operates purely on `svrun`'s session/query API.
+//! **Zero `svlang` dependency**: this module operates purely on `svl`'s session/query API.
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
 use serde_json::{json, Value};
-use svrun_wavedb::{
+use svl_wavedb::{
     BurstSpec, EvidencePacket, FsmSpec, PortMapping, StallCondSpec, TraceMapping, WaveDb,
     WindowQueryOptions,
 };
@@ -56,7 +56,7 @@ impl McpServer {
         Self::default()
     }
 
-    /// Creates an [`McpServer`] attached to a custom live [`UiBridge`] (e.g. `apps/svrun-studio`).
+    /// Creates an [`McpServer`] attached to a custom live [`UiBridge`] (e.g. `apps/svl-studio`).
     #[must_use]
     pub fn with_ui_bridge(ui: Box<dyn UiBridge>) -> Self {
         Self {
@@ -122,7 +122,7 @@ impl McpServer {
                     "protocolVersion": PROTOCOL_VERSION,
                     "capabilities": { "tools": {} },
                     "serverInfo": {
-                        "name": "svrun",
+                        "name": "svl",
                         "version": env!("CARGO_PKG_VERSION")
                     }
                 }
@@ -274,7 +274,7 @@ impl McpServer {
         self.sessions.insert(sid.clone(), sim);
 
         Ok(json!({
-            "schema": "svrun.session/1",
+            "schema": "svl.session/1",
             "session_id": sid,
             "top": top,
             "status": status_to_json(&st)
@@ -285,7 +285,7 @@ impl McpServer {
         let sim = self.get_session(args)?;
         let st = sim.status();
         Ok(json!({
-            "schema": "svrun.status/1",
+            "schema": "svl.status/1",
             "status": status_to_json(&st),
             "stdout": sim.stdout()
         }))
@@ -295,7 +295,7 @@ impl McpServer {
         let sid = required_str(args, "session_id")?;
         let removed = self.sessions.remove(sid).is_some();
         Ok(json!({
-            "schema": "svrun.closed/1",
+            "schema": "svl.closed/1",
             "session_id": sid,
             "closed": removed
         }))
@@ -309,7 +309,7 @@ impl McpServer {
         let sim = self.get_session_mut(args)?;
         let out = sim.run(max_time)?;
         Ok(json!({
-            "schema": "svrun.run/1",
+            "schema": "svl.run/1",
             "end_time": out.end_time,
             "delta_count": out.delta_count,
             "stop_reason": stop_reason_str(out.stop_reason),
@@ -348,7 +348,7 @@ impl McpServer {
         }
         let st = sim.status();
         Ok(json!({
-            "schema": "svrun.step/1",
+            "schema": "svl.step/1",
             "stop_reason": stop_reason_str(last_reason),
             "status": status_to_json(&st)
         }))
@@ -445,7 +445,7 @@ impl McpServer {
         }
         let st = sim.status();
         Ok(json!({
-            "schema": "svrun.script/1",
+            "schema": "svl.script/1",
             "results": results,
             "status": status_to_json(&st)
         }))
@@ -496,7 +496,7 @@ impl McpServer {
             .collect();
 
         Ok(json!({
-            "schema": "svrun.hierarchy/1",
+            "schema": "svl.hierarchy/1",
             "top": sim.design().top,
             "scopes": scopes,
             "signals": signals,
@@ -530,7 +530,7 @@ impl McpServer {
             }));
         }
         Ok(json!({
-            "schema": "svrun.signals/1",
+            "schema": "svl.signals/1",
             "time": sim.status().time,
             "under_ai": sim.status().under_ai,
             "signals": out
@@ -549,7 +549,7 @@ impl McpServer {
             .map(|v| v.to_string())
             .unwrap_or_default();
         Ok(json!({
-            "schema": "svrun.force/1",
+            "schema": "svl.force/1",
             "path": path,
             "effective_value": eff,
             "under_ai": true
@@ -566,7 +566,7 @@ impl McpServer {
             .map(|v| v.to_string())
             .unwrap_or_default();
         Ok(json!({
-            "schema": "svrun.release/1",
+            "schema": "svl.release/1",
             "path": path,
             "effective_value": eff,
             "under_ai": sim.status().under_ai
@@ -615,7 +615,7 @@ impl McpServer {
                     })
                     .collect();
                 Ok(json!({
-                    "schema": "svrun.trace/1",
+                    "schema": "svl.trace/1",
                     "mode": "window",
                     "total_matched": res.total_matched,
                     "truncated": res.truncated,
@@ -645,7 +645,7 @@ impl McpServer {
                     })
                 });
                 Ok(json!({
-                    "schema": "svrun.trace/1",
+                    "schema": "svl.trace/1",
                     "mode": "find_edge",
                     "hit": hit
                 }))
@@ -667,7 +667,7 @@ impl McpServer {
                         })
                     });
                 Ok(json!({
-                    "schema": "svrun.trace/1",
+                    "schema": "svl.trace/1",
                     "mode": "find_first_x",
                     "hit": hit
                 }))
@@ -711,7 +711,7 @@ impl McpServer {
             })
             .collect();
         Ok(json!({
-            "schema": "svrun.causal/1",
+            "schema": "svl.causal/1",
             "target": report.target_path,
             "query_time": report.query_time,
             "x_only": report.x_only,
@@ -748,7 +748,7 @@ impl McpServer {
             })
             .collect();
         Ok(json!({
-            "schema": "svrun.what_if/1",
+            "schema": "svl.what_if/1",
             "under_ai": report.under_ai,
             "rolled_back": true,
             "start_time": report.start_time,
@@ -790,7 +790,7 @@ impl McpServer {
             })
             .collect();
         Ok(json!({
-            "schema": "svrun.journal/1",
+            "schema": "svl.journal/1",
             "under_ai": sim.status().under_ai,
             "entries": entries
         }))
@@ -1152,7 +1152,7 @@ impl McpServer {
             "dut",
         )?;
         let mapping = parse_trace_mapping(args)?;
-        let pkt = svrun_wavedb::diff_traces(&ref_db, &dut_db, &mapping);
+        let pkt = svl_wavedb::diff_traces(&ref_db, &dut_db, &mapping);
         Ok(self.finish_evidence(args, &pkt))
     }
 }
@@ -1198,7 +1198,7 @@ fn resolve_named_wave_source(
         {
             let _ = path;
             return Err(SimError::InvalidOption(
-                "FST waveform input (`fst_path`) requires building svrun with `--features fst`"
+                "FST waveform input (`fst_path`) requires building svl with `--features fst`"
                     .to_string(),
             ));
         }
@@ -1418,7 +1418,7 @@ fn ui_state_to_json(st: &UiState) -> Value {
         })
         .collect();
     json!({
-        "schema": "svrun.ui_state/1",
+        "schema": "svl.ui_state/1",
         "revision": st.revision,
         "active_panel": st.active_panel,
         "session_id": st.session_id,
@@ -1475,7 +1475,7 @@ fn status_to_json(st: &crate::debug::SessionStatus) -> Value {
 
 fn error_to_json(err: &SimError) -> Value {
     json!({
-        "schema": "svrun.error/1",
+        "schema": "svl.error/1",
         "code": err.code(),
         "exit_code": err.cli_exit_code(),
         "message": err.to_string(),
@@ -1488,7 +1488,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "session_open",
-            "description": "Compile and open a deterministic svrun simulation session with indexed tracing enabled.",
+            "description": "Compile and open a deterministic svl simulation session with indexed tracing enabled.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1692,11 +1692,11 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "ui_snapshot",
-            "description": "Return the structured semantic state of the live svrun UI (panel, viewport, cursors, watched signals, cone highlights, annotations, and decisions). Optionally waits until a HITL decision card is resolved (`wait_decision_id`) or UI revision advances (`wait_revision_gt`).",
+            "description": "Return the structured semantic state of the live svl UI (panel, viewport, cursors, watched signals, cone highlights, annotations, and decisions). Optionally waits until a HITL decision card is resolved (`wait_decision_id`) or UI revision advances (`wait_revision_gt`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "wait_decision_id": { "type": "integer", "description": "Wait/poll until this HITL decision ID is resolved or dismissed in SVRun Studio." },
+                    "wait_decision_id": { "type": "integer", "description": "Wait/poll until this HITL decision ID is resolved or dismissed in SVL." },
                     "wait_revision_gt": { "type": "integer", "description": "Wait/poll until UiState.revision exceeds this value." },
                     "timeout_ms": { "type": "integer", "description": "Maximum wait time in milliseconds (default 30000 when waiting, max 300000)." },
                     "poll_ms": { "type": "integer", "description": "Polling interval in milliseconds (default 40, range 10..1000)." }
@@ -1779,7 +1779,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "inspect_state",
-            "description": "Inspect historical or live 4-state signal values with explicit X/Z/forced flags (`svrun.evidence/1`).",
+            "description": "Inspect historical or live 4-state signal values with explicit X/Z/forced flags (`svl.evidence/1`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1796,7 +1796,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "active_driver_cone",
-            "description": "Walk the backward active driver cone with file:line spans, evaluated branch conditions, and optional counterfactual what_if (`svrun.evidence/1`).",
+            "description": "Walk the backward active driver cone with file:line spans, evaluated branch conditions, and optional counterfactual what_if (`svl.evidence/1`).",
             "inputSchema": {
                 "type": "object",
                 "required": ["signal"],
@@ -1815,7 +1815,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "find_x_origin",
-            "description": "Walk backward over planar xz_words != 0 to pinpoint the exact cycle, delta, process, and file:line statement injecting X (`svrun.evidence/1`).",
+            "description": "Walk backward over planar xz_words != 0 to pinpoint the exact cycle, delta, process, and file:line statement injecting X (`svl.evidence/1`).",
             "inputSchema": {
                 "type": "object",
                 "required": ["signal"],
@@ -1832,7 +1832,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "query_wave_window",
-            "description": "Summarize transition counts, stuck-at/condition stalls, FSM timelines, and protocol bursts over a time window (`svrun.evidence/1`).",
+            "description": "Summarize transition counts, stuck-at/condition stalls, FSM timelines, and protocol bursts over a time window (`svl.evidence/1`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1851,7 +1851,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "diff_traces",
-            "description": "Diff a reference trace against a DUT trace to pinpoint T_div, diverging signals, SV->SC 2-state X-guard violations, and local causal cone (`svrun.evidence/1`).",
+            "description": "Diff a reference trace against a DUT trace to pinpoint T_div, diverging signals, SV->SC 2-state X-guard violations, and local causal cone (`svl.evidence/1`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

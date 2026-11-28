@@ -1,5 +1,5 @@
-//! End-to-end tests for the live `svrun mcp` <-> `SVRun Studio` atomic filesystem mailbox bridge,
-//! `--studio-bridge` / `SVRUN_STUDIO_BRIDGE_DIR` / `--no-studio-bridge` CLI flags, bidirectional
+//! End-to-end tests for the live `svl mcp` <-> `SVL` atomic filesystem mailbox bridge,
+//! `--studio-bridge` / `SVL_STUDIO_BRIDGE_DIR` / `--no-studio-bridge` CLI flags, bidirectional
 //! `UiCommand` execution, HITL decision card wait/resolution (`ui_snapshot` wait + `ui_wait_decision`),
 //! and clean headless fallback when Studio is offline.
 
@@ -16,7 +16,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use svrun::ui::{
+use svl::ui::{
     unix_epoch_ms, write_atomic_file, AnnotationSeverity, DecisionOption, HeadlessUiBridge,
     StudioHeartbeat, UiBridge, UiCommand,
 };
@@ -31,7 +31,7 @@ impl TempBridgeDir {
     fn new(tag: &str) -> Self {
         let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "svrun_v04_mcp_bridge_{tag}_{}_{}",
+            "svl_v04_mcp_bridge_{tag}_{}_{}",
             std::process::id(),
             seq
         ));
@@ -51,7 +51,7 @@ impl Drop for TempBridgeDir {
 }
 
 /// Minimal in-test Studio mailbox peer implementing the exact atomic protocol used by
-/// `apps/svrun-studio/src-tauri/src/bridge.rs`.
+/// `apps/svl-studio/src-tauri/src/bridge.rs`.
 struct MockStudioPeer {
     dir: PathBuf,
     state: Arc<Mutex<HeadlessUiBridge>>,
@@ -259,7 +259,7 @@ struct McpProc {
 
 impl McpProc {
     fn spawn(args: &[&str], env: &[(&str, &str)]) -> Self {
-        let bin = env!("CARGO_BIN_EXE_svrun");
+        let bin = env!("CARGO_BIN_EXE_svl");
         let mut cmd = Command::new(bin);
         cmd.arg("mcp")
             .args(args)
@@ -269,7 +269,7 @@ impl McpProc {
         for (k, v) in env {
             cmd.env(k, v);
         }
-        let mut child = cmd.spawn().expect("spawn svrun mcp");
+        let mut child = cmd.spawn().expect("spawn svl mcp");
         let stdin = child.stdin.take().expect("stdin");
         let stdout = BufReader::new(child.stdout.take().expect("stdout"));
         Self {
@@ -298,7 +298,7 @@ impl McpProc {
 
         let mut line = String::new();
         let n = self.stdout.read_line(&mut line).expect("read reply");
-        assert!(n > 0, "unexpected EOF from svrun mcp");
+        assert!(n > 0, "unexpected EOF from svl mcp");
         let reply: Value = serde_json::from_str(line.trim_end()).expect("valid json reply");
         assert_eq!(reply["id"], id);
         let is_err = reply["result"]["isError"].as_bool().unwrap_or(true);
@@ -307,8 +307,8 @@ impl McpProc {
 
     fn close(mut self) {
         drop(self.stdin.take());
-        let status = self.child.wait().expect("wait svrun mcp");
-        assert!(status.success(), "svrun mcp exited with {status}");
+        let status = self.child.wait().expect("wait svl mcp");
+        assert!(status.success(), "svl mcp exited with {status}");
     }
 }
 
@@ -323,7 +323,7 @@ fn live_mcp_studio_bridge_bidirectional_commands_and_hitl_decision_wait() {
     // 1. Initial ui_snapshot reads live Studio state directly from ui_state.json.
     let (err, snap0) = mcp.call_tool("ui_snapshot", &json!({}));
     assert!(!err);
-    assert_eq!(snap0["schema"], "svrun.ui_state/1");
+    assert_eq!(snap0["schema"], "svl.ui_state/1");
     assert_eq!(snap0["session_id"], "studio-live");
     assert_eq!(snap0["selected_scope"], "x_origin_pipe");
     assert_eq!(snap0["revision"], 1);
@@ -427,17 +427,17 @@ fn env_var_auto_attach_no_studio_bridge_opt_out_and_offline_fallback() {
     let _peer = MockStudioPeer::start(dir.path());
     let dir_str = dir.path().to_str().unwrap();
 
-    // Auto-attach via SVRUN_STUDIO_BRIDGE_DIR sees live Studio session.
-    let mut attached = McpProc::spawn(&[], &[("SVRUN_STUDIO_BRIDGE_DIR", dir_str)]);
+    // Auto-attach via SVL_STUDIO_BRIDGE_DIR sees live Studio session.
+    let mut attached = McpProc::spawn(&[], &[("SVL_STUDIO_BRIDGE_DIR", dir_str)]);
     let (err, snap) = attached.call_tool("ui_snapshot", &json!({}));
     assert!(!err);
     assert_eq!(snap["session_id"], "studio-live");
     attached.close();
 
-    // Explicit --no-studio-bridge ignores SVRUN_STUDIO_BRIDGE_DIR and runs strictly headless.
+    // Explicit --no-studio-bridge ignores SVL_STUDIO_BRIDGE_DIR and runs strictly headless.
     let mut headless = McpProc::spawn(
         &["--no-studio-bridge"],
-        &[("SVRUN_STUDIO_BRIDGE_DIR", dir_str)],
+        &[("SVL_STUDIO_BRIDGE_DIR", dir_str)],
     );
     let (err, hsnap) = headless.call_tool("ui_snapshot", &json!({}));
     assert!(!err);

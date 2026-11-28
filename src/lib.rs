@@ -1,8 +1,8 @@
-//! `svrun` — modular, deterministic IEEE 1800-2023 SystemVerilog simulator built on `svlang`.
+//! `svl` — modular, deterministic IEEE 1800-2023 SystemVerilog simulator built on `svlang`.
 //!
 //! # Module Architecture
 //!
-//! `svrun` is organized as an acyclic dependency DAG designed for clean extraction of
+//! `svl` is organized as an acyclic dependency DAG designed for clean extraction of
 //! individual components into standalone crates and integration with GUIs, AI agents,
 //! and accelerators:
 //!
@@ -17,16 +17,16 @@
 //! - [`trace`]: [`trace::TraceSink`], [`trace::VcdSink`], [`trace::MemoryTraceSink`], [`trace::TeeSink`]
 //! - [`debug`]: interactive [`debug::DebugSession`] control and fanin/fanout query trait
 //! - [`query`]: [`query::TraceIndex`], `why_changed`/`why_x`, `what_if`, [`query::ActionJournal`],
-//!   [`query::SimStats`], [`query::SharedWaveDbSink`], and `svrun-wavedb` Evidence adapters
+//!   [`query::SimStats`], [`query::SharedWaveDbSink`], and `svl-wavedb` Evidence adapters
 //! - [`ui`]: Chrome-DevTools-style AI-controlled UI protocol ([`ui::UiState`], [`ui::UiCommand`], [`ui::UiBridge`])
 //! - [`session`]: re-entrant [`session::SimOptions`] and [`session::Simulator`] entry points
-//! - `mcp` *(feature `mcp`)*: stdio JSON-RPC 2.0 MCP server (`svrun mcp`)
-//! - [`svrun_wavedb`]: standalone deterministic planar 4-state waveform database & bounded `svrun.evidence/1` engine
+//! - `mcp` *(feature `mcp`)*: stdio JSON-RPC 2.0 MCP server (`svl mcp`)
+//! - [`svl_wavedb`]: standalone deterministic planar 4-state waveform database & bounded `svl.evidence/1` engine
 //!
 //! # Example
 //!
 //! ```
-//! let out = svrun::simulate(
+//! let out = svl::simulate(
 //!     "module top;\n\
 //!        logic clk = 0;\n\
 //!        logic [3:0] q = 0;\n\
@@ -75,7 +75,7 @@ pub use scheduler::{DpiContext, DpiDispatcher, DpiValue, KernelSnapshot, PhaseHo
 #[cfg(feature = "parallel")]
 pub use session::simulate_batch_parallel;
 pub use session::{simulate, simulate_with, SimOptions, SimOutput, Simulator};
-pub use svrun_wavedb::{
+pub use svl_wavedb::{
     self, diff_traces, EvidenceKind, EvidencePacket, TraceMapping, WaveDb, WhatIfSummary,
     WindowQueryOptions,
 };

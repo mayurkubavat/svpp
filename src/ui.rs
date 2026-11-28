@@ -1,14 +1,14 @@
 //! Chrome-DevTools-style AI-controlled UI protocol and live state model.
 //!
-//! Decouples `svrun`'s simulation and MCP control plane from any concrete GUI framework
-//! (`apps/svrun-studio` Tauri 2 + React workbench). An AI agent inspects the live
+//! Decouples `svl`'s simulation and MCP control plane from any concrete GUI framework
+//! (`apps/svl-studio` Tauri 2 + React workbench). An AI agent inspects the live
 //! UI via [`UiState`] (structured semantic snapshot, analogous to Playwright's accessibility
 //! tree / Chrome DevTools CDP), drives viewport/waveform/highlight actions via [`UiCommand`],
 //! drops diagnostic [`UiAnnotation`] callouts, and presents interactive [`UiDecision`] cards
 //! so a human engineer can observe the UI live and steer decisions via clicks or prompts.
 //!
 //! Includes [`FileMailboxUiBridge`], a 100% pure-`std` atomic-rename filesystem mailbox
-//! that links `svrun mcp` to a live `SVRun Studio` desktop window with zero networking or
+//! that links `svl mcp` to a live `SVL` desktop window with zero networking or
 //! GUI crate dependencies.
 //!
 //! **Zero `svlang` and zero GUI crate dependencies.**
@@ -20,13 +20,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Environment variable overriding the live `svrun mcp` <-> `SVRun Studio` mailbox directory.
-pub const STUDIO_BRIDGE_ENV_VAR: &str = "SVRUN_STUDIO_BRIDGE_DIR";
+/// Environment variable overriding the live `svl mcp` <-> `SVL` mailbox directory.
+pub const STUDIO_BRIDGE_ENV_VAR: &str = "SVL_STUDIO_BRIDGE_DIR";
 
-/// Default maximum age (ms) of `heartbeat.json` before `SVRun Studio` is considered offline.
+/// Default maximum age (ms) of `heartbeat.json` before `SVL` is considered offline.
 pub const DEFAULT_BRIDGE_HEARTBEAT_TTL_MS: u64 = 10_000;
 
-/// Default maximum wait (ms) for `SVRun Studio` to acknowledge an inbox command.
+/// Default maximum wait (ms) for `SVL` to acknowledge an inbox command.
 pub const DEFAULT_BRIDGE_ACK_TIMEOUT_MS: u64 = 1_500;
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -135,7 +135,7 @@ pub struct UiDecision {
     pub status: DecisionStatus,
 }
 
-/// Complete, structured semantic snapshot of the live UI (`schema: svrun.ui_state/1`).
+/// Complete, structured semantic snapshot of the live UI (`schema: svl.ui_state/1`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiState {
     /// Currently focused panel (`"waveform"`, `"hierarchy"`, `"cone"`, `"console"`).
@@ -175,7 +175,7 @@ impl Default for UiState {
 }
 
 impl UiState {
-    /// Serializes this UI state snapshot into compact deterministic `svrun.ui_state/1` JSON
+    /// Serializes this UI state snapshot into compact deterministic `svl.ui_state/1` JSON
     /// using only `std` (zero external `serde` dependency).
     #[must_use]
     pub fn to_json(&self) -> String {
@@ -184,7 +184,7 @@ impl UiState {
         let mut out = String::with_capacity(512);
         let _ = write!(
             out,
-            "{{\"schema\":\"svrun.ui_state/1\",\"revision\":{},\"active_panel\":",
+            "{{\"schema\":\"svl.ui_state/1\",\"revision\":{},\"active_panel\":",
             self.revision
         );
         push_json_str(&mut out, &self.active_panel);
@@ -375,7 +375,7 @@ pub enum UiCommand {
     },
 }
 
-/// Bridge connecting `svrun` / `svrun mcp` to either a live GUI window or a headless state mirror.
+/// Bridge connecting `svl` / `svl mcp` to either a live GUI window or a headless state mirror.
 pub trait UiBridge {
     /// Returns the current structured [`UiState`] snapshot.
     fn snapshot(&self) -> UiState;
@@ -424,7 +424,7 @@ pub trait UiBridge {
 
 /// Deterministic in-memory [`UiBridge`] used when no desktop GUI is attached (and in unit/MCP tests).
 ///
-/// A future `apps/svrun-studio` GUI connects a live IPC/WebSocket bridge implementing the exact
+/// A future `apps/svl-studio` GUI connects a live IPC/WebSocket bridge implementing the exact
 /// same [`UiBridge`] trait so agents and users share one unified state machine.
 #[derive(Clone, Debug, Default)]
 pub struct HeadlessUiBridge {
@@ -580,7 +580,7 @@ impl HeadlessUiBridge {
 }
 
 impl UiState {
-    /// Parses a `svrun.ui_state/1` JSON payload back into a [`UiState`] using only `std`
+    /// Parses a `svl.ui_state/1` JSON payload back into a [`UiState`] using only `std`
     /// (zero external `serde` dependency).
     pub fn from_json(raw: &str) -> Result<Self, String> {
         let val = JsonVal::parse(raw)?;
@@ -592,7 +592,7 @@ impl UiState {
             .as_object()
             .ok_or_else(|| "expected JSON object for UiState".to_string())?;
         if let Some(schema) = obj.get("schema").and_then(JsonVal::as_str) {
-            if schema != "svrun.ui_state/1" {
+            if schema != "svl.ui_state/1" {
                 return Err(format!("unsupported UiState schema '{schema}'"));
             }
         }
@@ -742,7 +742,7 @@ impl UiState {
 }
 
 impl UiCommand {
-    /// Serializes this [`UiCommand`] into compact JSON compatible with `SVRun Studio`'s live
+    /// Serializes this [`UiCommand`] into compact JSON compatible with `SVL`'s live
     /// mailbox bridge and `--driver` command parser (`action` schema).
     #[must_use]
     pub fn to_json(&self) -> String {
@@ -875,19 +875,19 @@ fn push_json_str_array(out: &mut String, items: &[String]) {
     out.push(']');
 }
 
-/// Returns the default `~/.svrun/live-bridge` directory (ignoring [`STUDIO_BRIDGE_ENV_VAR`]).
+/// Returns the default `~/.svl/live-bridge` directory (ignoring [`STUDIO_BRIDGE_ENV_VAR`]).
 #[must_use]
 pub fn default_home_studio_bridge_dir() -> PathBuf {
     if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        return PathBuf::from(home).join(".svrun").join("live-bridge");
+        return PathBuf::from(home).join(".svl").join("live-bridge");
     }
     if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
-        return PathBuf::from(profile).join(".svrun").join("live-bridge");
+        return PathBuf::from(profile).join(".svl").join("live-bridge");
     }
-    std::env::temp_dir().join("svrun-live-bridge")
+    std::env::temp_dir().join("svl-live-bridge")
 }
 
-/// Returns the configured live bridge directory: `$SVRUN_STUDIO_BRIDGE_DIR` if set and non-empty,
+/// Returns the configured live bridge directory: `$SVL_STUDIO_BRIDGE_DIR` if set and non-empty,
 /// otherwise [`default_home_studio_bridge_dir`].
 #[must_use]
 pub fn default_studio_bridge_dir() -> PathBuf {
@@ -926,12 +926,12 @@ pub fn unix_epoch_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Heartbeat record written periodically by a live `SVRun Studio` instance to `heartbeat.json`.
+/// Heartbeat record written periodically by a live `SVL` instance to `heartbeat.json`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StudioHeartbeat {
-    /// OS process identifier of the running `SVRun Studio` process.
+    /// OS process identifier of the running `SVL` process.
     pub pid: u32,
-    /// Optional loopback HTTP `--driver` port bound by `SVRun Studio`.
+    /// Optional loopback HTTP `--driver` port bound by `SVL`.
     pub driver_port: Option<u16>,
     /// Unix epoch milliseconds when this heartbeat was last refreshed.
     pub updated_ms: u64,
@@ -950,7 +950,7 @@ impl StudioHeartbeat {
         out
     }
 
-    /// Parses a `heartbeat.json` payload written by `SVRun Studio`.
+    /// Parses a `heartbeat.json` payload written by `SVL`.
     pub fn from_json(raw: &str) -> Result<Self, String> {
         let val = JsonVal::parse(raw)?;
         let obj = val
@@ -983,16 +983,16 @@ impl StudioHeartbeat {
     }
 }
 
-/// Pure-`std` atomic filesystem mailbox [`UiBridge`] connecting `svrun mcp` to a live
-/// `SVRun Studio` desktop window without any network or HTTP dependencies.
+/// Pure-`std` atomic filesystem mailbox [`UiBridge`] connecting `svl mcp` to a live
+/// `SVL` desktop window without any network or HTTP dependencies.
 ///
 /// Protocol layout inside `dir`:
-/// - `heartbeat.json`: written by `SVRun Studio` with `pid`, `driver_port`, `updated_ms`.
-/// - `ui_state.json`: atomically updated by `SVRun Studio` on every `UiState` mutation.
+/// - `heartbeat.json`: written by `SVL` with `pid`, `driver_port`, `updated_ms`.
+/// - `ui_state.json`: atomically updated by `SVL` on every `UiState` mutation.
 /// - `inbox/cmd-<seq>-<id>.json`: atomically dropped by [`FileMailboxUiBridge::apply`].
-/// - `outbox/ack-<id>.json`: atomically written by `SVRun Studio` with the resulting `UiState`.
+/// - `outbox/ack-<id>.json`: atomically written by `SVL` with the resulting `UiState`.
 ///
-/// When `SVRun Studio` is not running (missing or stale `heartbeat.json`) or fails to ack within
+/// When `SVL` is not running (missing or stale `heartbeat.json`) or fails to ack within
 /// `ack_timeout`, [`FileMailboxUiBridge`] falls back cleanly to its local [`HeadlessUiBridge`]
 /// mirror so headless MCP workflows never break.
 #[derive(Clone, Debug)]
@@ -1054,7 +1054,7 @@ impl FileMailboxUiBridge {
         StudioHeartbeat::from_json(&raw).ok()
     }
 
-    /// Returns `true` when a live `SVRun Studio` heartbeat is fresh in `dir/heartbeat.json`.
+    /// Returns `true` when a live `SVL` heartbeat is fresh in `dir/heartbeat.json`.
     #[must_use]
     pub fn is_studio_live(&self) -> bool {
         self.read_heartbeat()
@@ -1100,7 +1100,7 @@ impl FileMailboxUiBridge {
         push_json_str(&mut envelope, &id);
         envelope.push_str(",\"seq\":");
         envelope.push_str(&self.seq.to_string());
-        envelope.push_str(",\"source\":\"svrun-mcp\",\"sent_ms\":");
+        envelope.push_str(",\"source\":\"svl-mcp\",\"sent_ms\":");
         envelope.push_str(&now_ms.to_string());
         envelope.push_str(",\"command\":");
         envelope.push_str(&cmd.to_json());
@@ -1507,7 +1507,7 @@ mod tests {
     #[test]
     fn file_mailbox_bridge_falls_back_when_offline_and_syncs_when_live() {
         let dir = std::env::temp_dir().join(format!(
-            "svrun_ui_mailbox_unit_{}_{}",
+            "svl_ui_mailbox_unit_{}_{}",
             std::process::id(),
             unix_epoch_ms()
         ));

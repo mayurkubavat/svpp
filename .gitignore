@@ -3,8 +3,8 @@
 *.vcd
 *.fst
 .DS_Store
-apps/svrun-studio/node_modules
-apps/svrun-studio/dist
-apps/svrun-studio/dist-mcp-app
-apps/svrun-studio/src-tauri/gen
-apps/svrun-studio/src-tauri/target
+apps/svl-studio/node_modules
+apps/svl-studio/dist
+apps/svl-studio/dist-mcp-app
+apps/svl-studio/src-tauri/gen
+apps/svl-studio/src-tauri/target

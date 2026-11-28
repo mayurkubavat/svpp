@@ -1,11 +1,11 @@
 [package]
-name = "svrun"
+name = "svl"
 version = "0.3.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Modular, deterministic IEEE 1800-2023 SystemVerilog event-driven simulator built on svlang"
 license = "Apache-2.0"
-repository = "https://github.com/mayurkubavat/svrun"
+repository = "https://github.com/mayurkubavat/svl"
 readme = "README.md"
 keywords = ["systemverilog", "simulator", "eda", "hdl", "verification"]
 categories = ["simulation", "development-tools", "hardware-support"]
@@ -24,29 +24,29 @@ exclude = [
 ]
 
 [workspace]
-members = [".", "crates/svrun-wavedb", "apps/svrun-ai", "apps/svrun-studio/src-tauri", "crates/svrun-sc", "crates/svrun-dpi", "crates/svrun-vpi"]
+members = [".", "crates/svl-wavedb", "apps/svl-ai", "apps/svl-studio/src-tauri", "crates/svl-sc", "crates/svl-dpi", "crates/svl-vpi"]
 resolver = "2"
 
 [lib]
-name = "svrun"
+name = "svl"
 path = "src/lib.rs"
 
 [[bin]]
-name = "svrun"
+name = "svl"
 path = "src/main.rs"
 
 [features]
 default = []
 # Multi-core CPU partition and batch-parallel execution via rayon.
 parallel = ["dep:rayon"]
-# Model Context Protocol (JSON-RPC 2.0) server (`svrun mcp`).
-mcp = ["dep:serde_json", "svrun-wavedb/serde"]
+# Model Context Protocol (JSON-RPC 2.0) server (`svl mcp`).
+mcp = ["dep:serde_json", "svl-wavedb/serde"]
 # Streaming Fast Signal Trace (FST) waveform writer and reader (`--fst`).
-fst = ["dep:fst-writer", "svrun-wavedb/fst"]
+fst = ["dep:fst-writer", "svl-wavedb/fst"]
 
 [dependencies]
 svlang = "0.6.2"
-svrun-wavedb = { path = "crates/svrun-wavedb", version = "0.3.0" }
+svl-wavedb = { path = "crates/svl-wavedb", version = "0.3.0" }
 rayon = { version = "1.10", optional = true }
 serde_json = { version = "1", optional = true }
 fst-writer = { version = "0.3.2", optional = true }

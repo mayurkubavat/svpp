@@ -1,4 +1,4 @@
-//! End-to-end integration tests for `svrun` v0.4.0 Simulation-Only SV/HVL capabilities.
+//! End-to-end integration tests for `svl` v0.4.0 Simulation-Only SV/HVL capabilities.
 //!
 //! Strictly covers simulation-only HVL (ZERO coverage, ZERO randomization/CRV/constraints):
 //! - `interface`, `modport`, `virtual interface`, `clocking` blocks
@@ -8,14 +8,14 @@
 //!   `virtual` dispatch, `static`, `extern`, parameterized classes, `$cast`)
 //! - Full directed-verification E2E testbench + `CpuScalar == CpuParallel` determinism + `what_if`.
 
-use svrun::backend::CpuScalarBackend;
-use svrun::debug::DebugSession;
-use svrun::error::{SimError, SimResult};
-use svrun::frontend::{compile_to_ir, FrontendInputs};
-use svrun::partition::PartitionPlan;
-use svrun::scheduler::Kernel;
-use svrun::session::{SimOptions, Simulator};
-use svrun::trace::NullSink;
+use svl::backend::CpuScalarBackend;
+use svl::debug::DebugSession;
+use svl::error::{SimError, SimResult};
+use svl::frontend::{compile_to_ir, FrontendInputs};
+use svl::partition::PartitionPlan;
+use svl::scheduler::Kernel;
+use svl::session::{SimOptions, Simulator};
+use svl::trace::NullSink;
 
 fn run_sv_scalar(src: &str, max_time: u64) -> SimResult<(Kernel, String)> {
     let inputs = FrontendInputs {
@@ -39,7 +39,7 @@ fn run_sv_parallel(src: &str, max_time: u64) -> SimResult<String> {
     };
     let design = compile_to_ir(&inputs)?;
     let plan = PartitionPlan::build(&design);
-    let backend = svrun::backend::CpuParallelBackend::new(Some(4), 1)?;
+    let backend = svl::backend::CpuParallelBackend::new(Some(4), 1)?;
     let mut kernel = Kernel::new(design, plan, Box::new(backend), true);
     let mut sink = NullSink;
     let _ = kernel.run_until(max_time, &mut sink)?;

@@ -387,7 +387,7 @@ struct ProcRuntime {
 ///
 /// Powers zero-overhead runtime watchpoints (`stop_on_x`, signal watch) today and
 /// deterministic IEEE 1666 SystemC phase interleaving (`Evaluate` ↔ `Active`,
-/// `Update` ↔ `NBA`, `Delta-Notify` ↔ delta loop) in `svrun-sc`.
+/// `Update` ↔ `NBA`, `Delta-Notify` ↔ delta loop) in `svl-sc`.
 pub trait PhaseHook {
     /// Called whenever a signal's effective value changes; return `true` to request an interactive stop.
     fn on_signal_change(&mut self, _time: u64, _signal: SignalId, _value: &Logic4) -> bool {
@@ -680,8 +680,8 @@ impl DpiContext<'_> {
 
 /// Safe, `unsafe`-free DPI-C dispatcher seam installed on [`Kernel`] / [`crate::Simulator`].
 ///
-/// External crates (such as `svrun-dpi`) implement this trait to load C/C++ shared libraries
-/// and marshal [`DpiValue`] arguments while keeping `svrun` core `#![forbid(unsafe_code)]`.
+/// External crates (such as `svl-dpi`) implement this trait to load C/C++ shared libraries
+/// and marshal [`DpiValue`] arguments while keeping `svl` core `#![forbid(unsafe_code)]`.
 pub trait DpiDispatcher: Send + Sync {
     /// Invokes an imported DPI-C function/task, mutating `output`/`inout` entries of `args` in place.
     fn call_import(
@@ -1109,7 +1109,7 @@ impl Kernel {
     /// Executes a single IEEE 1800 delta cycle (Active/Inactive/NBA) at `self.current_time`
     /// without advancing time or entering the Postponed region.
     ///
-    /// Designed for VPI hosts (`svrun-vpi` / `cocotb`) that interleave `cbValueChange`,
+    /// Designed for VPI hosts (`svl-vpi` / `cocotb`) that interleave `cbValueChange`,
     /// `cbReadWriteSynch`, and `cbReadOnlySynch` callbacks between deltas and Postponed.
     pub fn step_single_delta_at_current_time(
         &mut self,
@@ -9755,8 +9755,8 @@ mod tests {
     fn readmem_hex_bin_comments_wildcards_bounds_and_descending() -> SimResult<()> {
         let dir = std::env::temp_dir();
         let pid = std::process::id();
-        let hex_path = dir.join(format!("svrun_m3_test_{pid}.hex"));
-        let bin_path = dir.join(format!("svrun_m3_test_{pid}.bin"));
+        let hex_path = dir.join(format!("svl_m3_test_{pid}.hex"));
+        let bin_path = dir.join(format!("svl_m3_test_{pid}.bin"));
 
         // Hex file with //, /* */, _, @addr, ?->Z, and MSB x/z extension
         std::fs::write(
@@ -9897,7 +9897,7 @@ mod tests {
             array_writes: vec![ArrayId(0)],
             body: Stmt::ReadMem {
                 hex: true,
-                path: "/nonexistent/svrun_missing_readmem_file.hex".to_string(),
+                path: "/nonexistent/svl_missing_readmem_file.hex".to_string(),
                 array: ArrayId(0),
                 start: None,
                 finish: None,

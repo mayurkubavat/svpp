@@ -1,4 +1,4 @@
-//! Error, machine-code, and semantic exit-code types shared across `svrun`.
+//! Error, machine-code, and semantic exit-code types shared across `svl`.
 //!
 //! This module has zero external or internal dependencies so it can be extracted
 //! cleanly alongside any sub-crate. Every error carries a stable machine code
@@ -42,7 +42,7 @@ pub enum SimError {
     Compile(Vec<String>),
     /// Elaboration failed or no top module was found.
     Elaborate(String),
-    /// A valid SystemVerilog construct is not yet supported by this version of `svrun`.
+    /// A valid SystemVerilog construct is not yet supported by this version of `svl`.
     UnsupportedConstruct(String),
     /// The requested execution backend is unavailable or not enabled at compile time.
     UnsupportedBackend(String),
@@ -104,12 +104,12 @@ impl SimError {
             Self::Compile(_) => "Fix the reported syntax or semantic error in the SystemVerilog source.",
             Self::Elaborate(_) => "Verify the top module name with `-s/--top` or inspect module definitions.",
             Self::UnsupportedConstruct(_) => {
-                "Simplify the construct to the supported subset or file a reproducer against svrun."
+                "Simplify the construct to the supported subset or file a reproducer against svl."
             }
             Self::UnsupportedBackend(_) => {
                 "Use `--backend scalar`, or rebuild with `--features parallel` for `--backend parallel`."
             }
-            Self::InvalidOption(_) => "Run `svrun --help` to inspect valid flags and value ranges.",
+            Self::InvalidOption(_) => "Run `svl --help` to inspect valid flags and value ranges.",
             Self::UnknownSignal { .. } => {
                 "Call `design_hierarchy` to list valid full hierarchical signal paths."
             }

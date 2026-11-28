@@ -2905,7 +2905,7 @@ pub fn build_backend(config: &ExecutionConfig) -> SimResult<Box<dyn ExecutionBac
             {
                 let _ = threads;
                 Err(SimError::UnsupportedBackend(
-                    "CpuParallel backend requires compiling svrun with `--features parallel`"
+                    "CpuParallel backend requires compiling svl with `--features parallel`"
                         .to_string(),
                 ))
             }

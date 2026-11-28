@@ -1,0 +1,47 @@
+[package]
+name = "svl-sc"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Optional C++17 IEEE 1666 SystemC 3.0 / TLM-2.0 adapter and Rung 3 lockstep co-simulation harness for svl"
+license = "Apache-2.0"
+publish = false
+links = "svl_sc"
+
+[lib]
+name = "svl_sc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "svl-sc"
+path = "src/main.rs"
+
+[dependencies]
+svl = { path = "../.." }
+svl-wavedb = { path = "../svl-wavedb" }
+
+[dev-dependencies]
+svl-ai = { path = "../../apps/svl-ai" }
+serde_json = "1"
+
+[build-dependencies]
+cc = "1"
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
+too_many_lines = "allow"
+struct_excessive_bools = "allow"

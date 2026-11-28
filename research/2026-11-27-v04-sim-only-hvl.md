@@ -1,7 +1,7 @@
 ---
 date: 2026-11-27
 milestone: v0.4.0-sim-hvl
-tags: [svrun, devlog, ieee1800, hvl, interface, clocking, fork, oop, class, containers]
+tags: [svl, devlog, ieee1800, hvl, interface, clocking, fork, oop, class, containers]
 status: completed
 ---
 
@@ -15,7 +15,7 @@ This track adds the **simulation-only SystemVerilog HVL** subset (IEEE 1800-2023
 
 ## Architecture & Purity Guarantees
 
-All additions preserve `svrun`'s strict acyclic module DAG (`scripts/gate.sh` Stage 4), `#![forbid(unsafe_code)]`, `clippy::pedantic -D warnings`, `rustdoc -D warnings`, and zero process-global or thread-local mutable state:
+All additions preserve `svl`'s strict acyclic module DAG (`scripts/gate.sh` Stage 4), `#![forbid(unsafe_code)]`, `clippy::pedantic -D warnings`, `rustdoc -D warnings`, and zero process-global or thread-local mutable state:
 
 1. **Dynamic Value Model (`src/value.rs`, zero `crate::` imports):**
    - Added `SimValue::{Logic, Str, Handle, Vif, Event, Seq, Assoc}` and deterministic `AssocKey::{Int, Str, Bits}` (`Ord` + `BTreeMap`) so queues, dynamic arrays, associative arrays, strings, events, virtual interfaces, semaphores, mailboxes, and class handles compose orthogonally (e.g., passing `class` handles through a `mailbox` or storing them in queues/associative arrays).
@@ -57,5 +57,5 @@ All additions preserve `svrun`'s strict acyclic module DAG (`scripts/gate.sh` St
    - Stage 2 (`clippy -D warnings` across all 19 crate/feature targets): **PASS** (0 warnings)
    - Stage 3 (`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features`): **PASS** (0 warnings)
    - Stage 4 (DAG & purity boundaries + zero `unsafe`): **PASS**
-   - Stage 5 (all tests across `svrun` 5 feature sets, `svrun-wavedb` 4 feature sets, `svrun-ai` 3 feature sets, `svrun-studio`, `svrun-sc`): all `svrun`, `svrun-wavedb`, `svrun-ai`, `svrun-studio` suites **100% PASS**; `svrun-sc` `54/55` PASS (only `t1_f14_05_repo_hygiene_and_sibling_clean` fails solely because this isolated worktree is checked out on feature branch `feat/v04-sim-hvl` rather than `main`).
-   - Stage 6 (`cargo package -p svrun --list --allow-dirty` and `svrun-wavedb`): **PASS**
+   - Stage 5 (all tests across `svl` 5 feature sets, `svl-wavedb` 4 feature sets, `svl-ai` 3 feature sets, `svl-studio`, `svl-sc`): all `svl`, `svl-wavedb`, `svl-ai`, `svl-studio` suites **100% PASS**; `svl-sc` `54/55` PASS (only `t1_f14_05_repo_hygiene_and_sibling_clean` fails solely because this isolated worktree is checked out on feature branch `feat/v04-sim-hvl` rather than `main`).
+   - Stage 6 (`cargo package -p svl --list --allow-dirty` and `svl-wavedb`): **PASS**

@@ -1,14 +1,14 @@
 //! Milestone 1 (`v0.3.0`) IR source span and runtime write/branch attribution tests.
 
-use svrun::backend::{build_backend, BackendKind, DeterminismMode, ExecutionConfig};
-use svrun::frontend::{compile_to_ir, FrontendInputs};
-use svrun::ir::{BranchKind, ProcessId, ScopeId, SimDesign, Stmt};
-use svrun::partition::PartitionPlan;
-use svrun::scheduler::Kernel;
-use svrun::trace::{
+use svl::backend::{build_backend, BackendKind, DeterminismMode, ExecutionConfig};
+use svl::frontend::{compile_to_ir, FrontendInputs};
+use svl::ir::{BranchKind, ProcessId, ScopeId, SimDesign, Stmt};
+use svl::partition::PartitionPlan;
+use svl::scheduler::Kernel;
+use svl::trace::{
     MemoryTraceSink, NullSink, SharedMemorySink, TeeSink, TraceSink, VcdSink, WriteAttribution,
 };
-use svrun::value::{Logic4, PartitionWriteLog};
+use svl::value::{Logic4, PartitionWriteLog};
 
 fn compile_single(name: &str, src: &str) -> SimDesign {
     let inputs = FrontendInputs {
@@ -769,7 +769,7 @@ endmodule
 #[cfg(feature = "fst")]
 #[test]
 fn fst_sink_opts_out_and_tee_with_shared_memory_collects_attribution() {
-    use svrun::trace::FstSink;
+    use svl::trace::FstSink;
 
     let src = r"
 module fst_attr_tb;

@@ -1,34 +1,35 @@
-//! `svrun` command-line SystemVerilog simulator driver (human + agent-first CLI).
+//! `svl` command-line SystemVerilog simulator driver (human + agent-first CLI).
 
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
-use svrun::debug::DebugSession;
-use svrun::svrun_wavedb::{
+use svl::debug::DebugSession;
+use svl::svl_wavedb::{
     diff_traces, BurstSpec, EvidencePacket, EvidencePayload, FsmSpec, PortMapping, StallCondSpec,
     TraceMapping, WaveDb, WindowQueryOptions,
 };
-use svrun::{
+use svl::{
     exit_code, map_wavedb_error, simulate_with, what_if_to_summary, BackendKind, ExecutionConfig,
     Logic4, SimError, SimOptions, SimResult, Simulator, StopReason,
 };
 
 fn print_help() {
     println!(
-        "svrun {} — IEEE 1800-2023 SystemVerilog simulator (built on svlang)\n\
+        "svl {} — IEEE 1800-2023 SystemVerilog simulator (built on svlang)\n\
          \n\
          USAGE:\n\
-           svrun [OPTIONS] <FILES...>\n\
-           svrun mcp                           Start stdio JSON-RPC 2.0 MCP server (requires `--features mcp`)\n\
-           svrun inspect [OPTIONS] [FILES...]  Inspect 4-state signal values (`svrun.evidence/1`)\n\
-           svrun cone [OPTIONS] [FILES...]     Walk backward active driver cone (`svrun.evidence/1`)\n\
-           svrun x-origin [OPTIONS] [FILES...] Find exact cycle & File:line X origin (`svrun.evidence/1`)\n\
-           svrun wave-window [OPTIONS] [FILES...] Query transitions, stalls, FSMs, bursts (`svrun.evidence/1`)\n\
-           svrun diff-traces [OPTIONS]         Diff reference vs DUT traces (`svrun.evidence/1`)\n\
-           svrun diagnose [ARGS...]            Delegate AI diagnosis to `svrun-ai` companion\n\
-           svrun cosim [ARGS...]               Delegate SystemC lockstep co-simulation\n\
+           svl [OPTIONS] <FILES...>            Run simulation in CLI mode (default)\n\
+           svl -gui [FILE|OPTIONS...]          Launch the SVL desktop GUI workbench\n\
+           svl mcp                             Start stdio JSON-RPC 2.0 MCP server (requires `--features mcp`)\n\
+           svl inspect [OPTIONS] [FILES...]  Inspect 4-state signal values (`svl.evidence/1`)\n\
+           svl cone [OPTIONS] [FILES...]     Walk backward active driver cone (`svl.evidence/1`)\n\
+           svl x-origin [OPTIONS] [FILES...] Find exact cycle & File:line X origin (`svl.evidence/1`)\n\
+           svl wave-window [OPTIONS] [FILES...] Query transitions, stalls, FSMs, bursts (`svl.evidence/1`)\n\
+           svl diff-traces [OPTIONS]         Diff reference vs DUT traces (`svl.evidence/1`)\n\
+           svl diagnose [ARGS...]            Delegate AI diagnosis to `svl-ai` companion\n\
+           svl cosim [ARGS...]               Delegate SystemC lockstep co-simulation\n\
          \n\
          OPTIONS:\n\
            -s, --top <MODULE>          Explicit top module name\n\
@@ -43,8 +44,9 @@ fn print_help() {
            --fst <PATH>                Write FST waveform trace to PATH (requires `--features fst`)\n\
            --backend <MODE>            Execution backend: scalar | parallel | gpu (default: scalar)\n\
            --threads <N>               Worker threads for parallel backend\n\
-           --json                      Emit structured JSON output (`schema: svrun.run/1`)\n\
+           --json                      Emit structured JSON output (`schema: svl.run/1`)\n\
            --stats-json                Emit structured telemetry JSON to stderr (or stdout with --json)\n\
+           -gui, --gui                 Open the SVL desktop GUI (forwards remaining args to `SVL.app`)\n\
            -V, --version               Print version and exit\n\
            -h, --help                  Print help and exit\n\
          \n\
@@ -131,6 +133,7 @@ enum ParsedCli {
     DiffTraces(Box<DiffTracesCmd>),
     Diagnose(Vec<String>),
     Cosim(Vec<String>),
+    Gui(Vec<String>),
 }
 
 fn parse_mcp_cli(args: &[String]) -> Result<ParsedCli, String> {
@@ -141,11 +144,11 @@ fn parse_mcp_cli(args: &[String]) -> Result<ParsedCli, String> {
         match arg {
             "-h" | "--help" => {
                 println!(
-                    "svrun mcp — Stdio JSON-RPC 2.0 MCP server with optional live SVRun Studio bridge\n\n\
-                     USAGE:\n  svrun mcp [OPTIONS]\n\n\
+                    "svl mcp — Stdio JSON-RPC 2.0 MCP server with optional live SVL bridge\n\n\
+                     USAGE:\n  svl mcp [OPTIONS]\n\n\
                      OPTIONS:\n  \
-                       --studio-bridge [DIR]   Attach to live SVRun Studio atomic mailbox (default: ~/.svrun/live-bridge)\n  \
-                       --no-studio-bridge      Run strictly headless (ignore SVRUN_STUDIO_BRIDGE_DIR and live Studio)\n  \
+                       --studio-bridge [DIR]   Attach to live SVL atomic mailbox (default: ~/.svl/live-bridge)\n  \
+                       --no-studio-bridge      Run strictly headless (ignore SVL_STUDIO_BRIDGE_DIR and live Studio)\n  \
                        -h, --help              Print this help message"
                 );
                 return Ok(ParsedCli::ExitOk);
@@ -162,12 +165,12 @@ fn parse_mcp_cli(args: &[String]) -> Result<ParsedCli, String> {
                         continue;
                     }
                 }
-                mode = McpBridgeMode::ExplicitDir(svrun::ui::default_studio_bridge_dir());
+                mode = McpBridgeMode::ExplicitDir(svl::ui::default_studio_bridge_dir());
             }
             other if other.starts_with("--studio-bridge=") => {
                 let raw = other.trim_start_matches("--studio-bridge=");
                 let dir = if raw.is_empty() {
-                    svrun::ui::default_studio_bridge_dir()
+                    svl::ui::default_studio_bridge_dir()
                 } else {
                     PathBuf::from(raw)
                 };
@@ -175,7 +178,7 @@ fn parse_mcp_cli(args: &[String]) -> Result<ParsedCli, String> {
             }
             other => {
                 return Err(format!(
-                    "unknown option '{other}' for `svrun mcp` (try `svrun mcp --help`)"
+                    "unknown option '{other}' for `svl mcp` (try `svl mcp --help`)"
                 ));
             }
         }
@@ -197,6 +200,25 @@ fn parse_cli(args: &[String]) -> Result<ParsedCli, String> {
         _ => {}
     }
 
+    if args.iter().any(|a| a == "-gui" || a == "--gui") {
+        let forwarded: Vec<String> = args
+            .iter()
+            .filter(|a| a.as_str() != "-gui" && a.as_str() != "--gui")
+            .map(|a| {
+                if !a.starts_with('-') {
+                    let p = PathBuf::from(a);
+                    if p.exists() {
+                        if let Ok(abs) = p.canonicalize() {
+                            return abs.display().to_string();
+                        }
+                    }
+                }
+                a.clone()
+            })
+            .collect();
+        return Ok(ParsedCli::Gui(forwarded));
+    }
+
     let mut opts = SimOptions::default();
     let mut backend_str = String::from("scalar");
     let mut threads: Option<usize> = None;
@@ -213,7 +235,7 @@ fn parse_cli(args: &[String]) -> Result<ParsedCli, String> {
                 return Ok(ParsedCli::ExitOk);
             }
             "-V" | "--version" => {
-                println!("svrun {}", env!("CARGO_PKG_VERSION"));
+                println!("svl {}", env!("CARGO_PKG_VERSION"));
                 return Ok(ParsedCli::ExitOk);
             }
             "--single-unit" => {
@@ -415,7 +437,7 @@ fn format_error_json(err: &SimError) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "{{\"schema\":\"svrun.error/1\",\"code\":{},\"exit_code\":{},\"message\":{},\"did_you_mean\":[{}],\"suggested_action\":{}}}",
+        "{{\"schema\":\"svl.error/1\",\"code\":{},\"exit_code\":{},\"message\":{},\"did_you_mean\":[{}],\"suggested_action\":{}}}",
         escape_json(err.code()),
         err.cli_exit_code(),
         escape_json(&err.to_string()),
@@ -435,7 +457,7 @@ fn main() -> ExitCode {
             if wants_json {
                 println!("{}", format_error_json(&err));
             } else {
-                eprintln!("svrun: {err}");
+                eprintln!("svl: {err}");
             }
             return ExitCode::from(exit_code::USAGE);
         }
@@ -446,37 +468,37 @@ fn main() -> ExitCode {
         ParsedCli::ServeMcp(bridge_mode) => {
             #[cfg(feature = "mcp")]
             {
-                let ui_bridge: Box<dyn svrun::UiBridge> = match bridge_mode {
-                    McpBridgeMode::Disabled => Box::new(svrun::HeadlessUiBridge::new(None)),
+                let ui_bridge: Box<dyn svl::UiBridge> = match bridge_mode {
+                    McpBridgeMode::Disabled => Box::new(svl::HeadlessUiBridge::new(None)),
                     McpBridgeMode::ExplicitDir(dir) => {
-                        let mb = svrun::ui::FileMailboxUiBridge::new(dir);
+                        let mb = svl::ui::FileMailboxUiBridge::new(dir);
                         let _ = mb.ensure_dirs();
                         Box::new(mb)
                     }
                     McpBridgeMode::Auto => {
-                        let env_dir = std::env::var(svrun::ui::STUDIO_BRIDGE_ENV_VAR).ok();
+                        let env_dir = std::env::var(svl::ui::STUDIO_BRIDGE_ENV_VAR).ok();
                         match env_dir.as_deref().map(str::trim) {
                             Some(raw)
                                 if raw.eq_ignore_ascii_case("off")
                                     || raw.eq_ignore_ascii_case("none")
                                     || raw == "0" =>
                             {
-                                Box::new(svrun::HeadlessUiBridge::new(None))
+                                Box::new(svl::HeadlessUiBridge::new(None))
                             }
                             Some(raw) if !raw.is_empty() => {
-                                Box::new(svrun::ui::FileMailboxUiBridge::new(PathBuf::from(raw)))
+                                Box::new(svl::ui::FileMailboxUiBridge::new(PathBuf::from(raw)))
                             }
-                            _ => Box::new(svrun::ui::FileMailboxUiBridge::new(
-                                svrun::ui::default_home_studio_bridge_dir(),
+                            _ => Box::new(svl::ui::FileMailboxUiBridge::new(
+                                svl::ui::default_home_studio_bridge_dir(),
                             )),
                         }
                     }
                 };
-                let mut srv = svrun::mcp::McpServer::with_ui_bridge(ui_bridge);
+                let mut srv = svl::mcp::McpServer::with_ui_bridge(ui_bridge);
                 match srv.serve_stdio() {
                     Ok(()) => ExitCode::from(exit_code::OK),
                     Err(err) => {
-                        eprintln!("svrun mcp: {err}");
+                        eprintln!("svl mcp: {err}");
                         ExitCode::from(err.cli_exit_code())
                     }
                 }
@@ -485,7 +507,7 @@ fn main() -> ExitCode {
             {
                 let _ = bridge_mode;
                 eprintln!(
-                    "svrun: `svrun mcp` requires building with `--features mcp` (e.g. `cargo build --features mcp`)"
+                    "svl: `svl mcp` requires building with `--features mcp` (e.g. `cargo build --features mcp`)"
                 );
                 ExitCode::from(exit_code::USAGE)
             }
@@ -499,7 +521,7 @@ fn main() -> ExitCode {
                 };
                 if action.json_out {
                     println!(
-                        "{{\"schema\":\"svrun.run/1\",\"exit_code\":{},\"stop_reason\":{},\"end_time\":{},\"delta_count\":{},\"backend\":{},\"wall_us\":{},\"signal_count\":{},\"process_count\":{},\"partition_count\":{},\"under_ai\":{},\"stdout\":{}}}",
+                        "{{\"schema\":\"svl.run/1\",\"exit_code\":{},\"stop_reason\":{},\"end_time\":{},\"delta_count\":{},\"backend\":{},\"wall_us\":{},\"signal_count\":{},\"process_count\":{},\"partition_count\":{},\"under_ai\":{},\"stdout\":{}}}",
                         code,
                         escape_json(stop_reason_name(out.stop_reason)),
                         out.end_time,
@@ -516,7 +538,7 @@ fn main() -> ExitCode {
                     print!("{}", out.stdout);
                     if action.stats_json {
                         eprintln!(
-                            "{{\"schema\":\"svrun.stats/1\",\"stop_reason\":{},\"end_time\":{},\"delta_count\":{},\"backend\":{},\"wall_us\":{},\"signal_count\":{},\"process_count\":{},\"partition_count\":{},\"under_ai\":{}}}",
+                            "{{\"schema\":\"svl.stats/1\",\"stop_reason\":{},\"end_time\":{},\"delta_count\":{},\"backend\":{},\"wall_us\":{},\"signal_count\":{},\"process_count\":{},\"partition_count\":{},\"under_ai\":{}}}",
                             escape_json(stop_reason_name(out.stop_reason)),
                             out.end_time,
                             out.delta_count,
@@ -535,7 +557,7 @@ fn main() -> ExitCode {
                 if action.json_out {
                     println!("{}", format_error_json(&err));
                 } else {
-                    eprintln!("svrun: {err}");
+                    eprintln!("svl: {err}");
                 }
                 ExitCode::from(err.cli_exit_code())
             }
@@ -547,6 +569,7 @@ fn main() -> ExitCode {
         ParsedCli::DiffTraces(cmd) => run_evidence_cli(cmd.json_out, || exec_diff_traces(*cmd)),
         ParsedCli::Diagnose(sub_args) => exec_diagnose(&sub_args, wants_json),
         ParsedCli::Cosim(sub_args) => exec_cosim(&sub_args, wants_json),
+        ParsedCli::Gui(sub_args) => exec_gui(&sub_args, wants_json),
     }
 }
 
@@ -564,7 +587,7 @@ fn run_evidence_cli(json_out: bool, f: impl FnOnce() -> SimResult<EvidencePacket
             if json_out {
                 println!("{}", format_error_json(&err));
             } else {
-                eprintln!("svrun: {err}");
+                eprintln!("svl: {err}");
             }
             ExitCode::from(err.cli_exit_code())
         }
@@ -859,7 +882,7 @@ fn load_wave_source(src: WaveOrSvSource) -> SimResult<WaveDb> {
             {
                 let _ = path;
                 Err(SimError::InvalidOption(
-                    "FST waveform input (`--fst`) requires building svrun with `--features fst`"
+                    "FST waveform input (`--fst`) requires building svl with `--features fst`"
                         .to_string(),
                 ))
             }
@@ -889,7 +912,7 @@ fn parse_inspect(args: &[String]) -> Result<ParsedCli, String> {
         match args[idx].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "USAGE: svrun inspect [--vcd <PATH> | --fst <PATH> | <FILES...>] [--scope <PAT>] [--time <TICKS>] [--max-signals <N>] [--max-tokens <N>] [--json]"
+                    "USAGE: svl inspect [--vcd <PATH> | --fst <PATH> | <FILES...>] [--scope <PAT>] [--time <TICKS>] [--max-signals <N>] [--max-tokens <N>] [--json]"
                 );
                 return Ok(ParsedCli::ExitOk);
             }
@@ -930,7 +953,7 @@ fn parse_inspect(args: &[String]) -> Result<ParsedCli, String> {
             }
             "--json" => json_out = true,
             flag if flag.starts_with('-') => {
-                return Err(format!("unknown option '{flag}' for `svrun inspect`"));
+                return Err(format!("unknown option '{flag}' for `svl inspect`"));
             }
             path => src.opts.frontend.files.push(PathBuf::from(path)),
         }
@@ -972,7 +995,7 @@ fn parse_cone(args: &[String]) -> Result<ParsedCli, String> {
         match args[idx].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "USAGE: svrun cone [--vcd <PATH> | --fst <PATH> | <FILES...>] --signal <PATH> [--time <TICKS>] [--max-depth <N>] [--max-tokens <N>] [--what-if <SIG=LIT>] [--what-if-ticks <N>] [--json]"
+                    "USAGE: svl cone [--vcd <PATH> | --fst <PATH> | <FILES...>] --signal <PATH> [--time <TICKS>] [--max-depth <N>] [--max-tokens <N>] [--what-if <SIG=LIT>] [--what-if-ticks <N>] [--json]"
                 );
                 return Ok(ParsedCli::ExitOk);
             }
@@ -1033,13 +1056,13 @@ fn parse_cone(args: &[String]) -> Result<ParsedCli, String> {
             }
             "--json" => json_out = true,
             flag if flag.starts_with('-') => {
-                return Err(format!("unknown option '{flag}' for `svrun cone`"));
+                return Err(format!("unknown option '{flag}' for `svl cone`"));
             }
             path => src.opts.frontend.files.push(PathBuf::from(path)),
         }
         idx += 1;
     }
-    let signal = signal.ok_or_else(|| "`svrun cone` requires `--signal <PATH>`".to_string())?;
+    let signal = signal.ok_or_else(|| "`svl cone` requires `--signal <PATH>`".to_string())?;
     let (source, max_time_explicit) = src.finish()?;
     if !what_if.is_empty() && !matches!(source, WaveOrSvSource::Sv(_)) {
         return Err("`--what-if` requires live SystemVerilog input files".to_string());
@@ -1120,7 +1143,7 @@ fn parse_x_origin(args: &[String]) -> Result<ParsedCli, String> {
         match args[idx].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "USAGE: svrun x-origin [--vcd <PATH> | --fst <PATH> | <FILES...>] --signal <PATH> [--time <TICKS>] [--max-tokens <N>] [--json]"
+                    "USAGE: svl x-origin [--vcd <PATH> | --fst <PATH> | <FILES...>] --signal <PATH> [--time <TICKS>] [--max-tokens <N>] [--json]"
                 );
                 return Ok(ParsedCli::ExitOk);
             }
@@ -1153,13 +1176,13 @@ fn parse_x_origin(args: &[String]) -> Result<ParsedCli, String> {
             }
             "--json" => json_out = true,
             flag if flag.starts_with('-') => {
-                return Err(format!("unknown option '{flag}' for `svrun x-origin`"));
+                return Err(format!("unknown option '{flag}' for `svl x-origin`"));
             }
             path => src.opts.frontend.files.push(PathBuf::from(path)),
         }
         idx += 1;
     }
-    let signal = signal.ok_or_else(|| "`svrun x-origin` requires `--signal <PATH>`".to_string())?;
+    let signal = signal.ok_or_else(|| "`svl x-origin` requires `--signal <PATH>`".to_string())?;
     let (source, _) = src.finish()?;
     Ok(ParsedCli::XOrigin(Box::new(XOriginCmd {
         source,
@@ -1193,7 +1216,7 @@ fn parse_wave_window(args: &[String]) -> Result<ParsedCli, String> {
         match args[idx].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "USAGE: svrun wave-window [--vcd <PATH> | --fst <PATH> | <FILES...>] [--signal <PAT>] [--signals <CSV>] [--t-start <N>] [--t-end <N>] [--clock <SIG>] [--cycle-period <N>] [--stall-min-cycles <N>] [--stall-cond <LABEL:SIG=LIT[,...]:MIN>] [--fsm <SIG>] [--no-auto-fsm] [--burst <NAME:VALID[,READY][,DATA...]>] [--max-signals <N>] [--max-tokens <N>] [--json]"
+                    "USAGE: svl wave-window [--vcd <PATH> | --fst <PATH> | <FILES...>] [--signal <PAT>] [--signals <CSV>] [--t-start <N>] [--t-end <N>] [--clock <SIG>] [--cycle-period <N>] [--stall-min-cycles <N>] [--stall-cond <LABEL:SIG=LIT[,...]:MIN>] [--fsm <SIG>] [--no-auto-fsm] [--burst <NAME:VALID[,READY][,DATA...]>] [--max-signals <N>] [--max-tokens <N>] [--json]"
                 );
                 return Ok(ParsedCli::ExitOk);
             }
@@ -1304,7 +1327,7 @@ fn parse_wave_window(args: &[String]) -> Result<ParsedCli, String> {
             }
             "--json" => json_out = true,
             flag if flag.starts_with('-') => {
-                return Err(format!("unknown option '{flag}' for `svrun wave-window`"));
+                return Err(format!("unknown option '{flag}' for `svl wave-window`"));
             }
             path => src.opts.frontend.files.push(PathBuf::from(path)),
         }
@@ -1397,7 +1420,7 @@ fn parse_diff_traces(args: &[String]) -> Result<ParsedCli, String> {
         match args[idx].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "USAGE: svrun diff-traces (--ref-vcd <P> | --ref-fst <P> | --ref-sv <P>) (--dut-vcd <P> | --dut-fst <P> | --dut-sv <P>) [--port <REF=DUT[:2state][:ignore_x]>] [--no-auto-match] [--t-start <N>] [--t-end <N>] [--clock <SIG>] [--cone-depth <N>] [--max-tokens <N>] [--json]"
+                    "USAGE: svl diff-traces (--ref-vcd <P> | --ref-fst <P> | --ref-sv <P>) (--dut-vcd <P> | --dut-fst <P> | --dut-sv <P>) [--port <REF=DUT[:2state][:ignore_x]>] [--no-auto-match] [--t-start <N>] [--t-end <N>] [--clock <SIG>] [--cone-depth <N>] [--max-tokens <N>] [--json]"
                 );
                 return Ok(ParsedCli::ExitOk);
             }
@@ -1525,9 +1548,7 @@ fn parse_diff_traces(args: &[String]) -> Result<ParsedCli, String> {
             }
             "--json" => json_out = true,
             other => {
-                return Err(format!(
-                    "unknown argument '{other}' for `svrun diff-traces`"
-                ));
+                return Err(format!("unknown argument '{other}' for `svl diff-traces`"));
             }
         }
         idx += 1;
@@ -1607,16 +1628,16 @@ fn exec_diff_traces(cmd: DiffTracesCmd) -> SimResult<EvidencePacket> {
     Ok(diff_traces(&ref_db, &dut_db, &cmd.mapping))
 }
 
-fn find_svrun_ai_bin() -> PathBuf {
-    if let Some(val) = std::env::var_os("SVRUN_AI_BIN") {
+fn find_svl_ai_bin() -> PathBuf {
+    if let Some(val) = std::env::var_os("SVL_AI_BIN") {
         if !val.is_empty() {
             return PathBuf::from(val);
         }
     }
     let bin_name = if cfg!(windows) {
-        "svrun-ai.exe"
+        "svl-ai.exe"
     } else {
-        "svrun-ai"
+        "svl-ai"
     };
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -1630,17 +1651,17 @@ fn find_svrun_ai_bin() -> PathBuf {
 }
 
 fn exec_diagnose(sub_args: &[String], wants_json: bool) -> ExitCode {
-    let bin = find_svrun_ai_bin();
+    let bin = find_svl_ai_bin();
     match Command::new(&bin).arg("diagnose").args(sub_args).status() {
         Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
         Err(err) if err.kind() == ErrorKind::NotFound => {
             let sim_err = SimError::InvalidOption(
-                "`svrun diagnose` requires the `svrun-ai` companion binary (checked `SVRUN_AI_BIN`, sibling binary, and `PATH`). Build it with `cargo build -p svrun-ai` or place it on `PATH`.".to_string(),
+                "`svl diagnose` requires the `svl-ai` companion binary (checked `SVL_AI_BIN`, sibling binary, and `PATH`). Build it with `cargo build -p svl-ai` or place it on `PATH`.".to_string(),
             );
             if wants_json {
                 println!("{}", format_error_json(&sim_err));
             } else {
-                eprintln!("svrun: {sim_err}");
+                eprintln!("svl: {sim_err}");
             }
             ExitCode::from(exit_code::USAGE)
         }
@@ -1649,7 +1670,7 @@ fn exec_diagnose(sub_args: &[String], wants_json: bool) -> ExitCode {
             if wants_json {
                 println!("{}", format_error_json(&sim_err));
             } else {
-                eprintln!("svrun: {sim_err}");
+                eprintln!("svl: {sim_err}");
             }
             ExitCode::from(sim_err.cli_exit_code())
         }
@@ -1657,15 +1678,15 @@ fn exec_diagnose(sub_args: &[String], wants_json: bool) -> ExitCode {
 }
 
 fn find_cosim_bin() -> PathBuf {
-    if let Some(val) = std::env::var_os("SVRUN_COSIM_BIN") {
+    if let Some(val) = std::env::var_os("SVL_COSIM_BIN") {
         if !val.is_empty() {
             return PathBuf::from(val);
         }
     }
     let bin_name = if cfg!(windows) {
-        concat!("svrun-", "sc.exe")
+        concat!("svl-", "sc.exe")
     } else {
-        concat!("svrun-", "sc")
+        concat!("svl-", "sc")
     };
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -1684,12 +1705,12 @@ fn exec_cosim(sub_args: &[String], wants_json: bool) -> ExitCode {
         Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
         Err(err) if err.kind() == ErrorKind::NotFound => {
             let sim_err = SimError::InvalidOption(
-                "`svrun cosim` requires the SystemC co-simulation companion binary (checked `SVRUN_COSIM_BIN`, sibling binary, and `PATH`).".to_string(),
+                "`svl cosim` requires the SystemC co-simulation companion binary (checked `SVL_COSIM_BIN`, sibling binary, and `PATH`).".to_string(),
             );
             if wants_json {
                 println!("{}", format_error_json(&sim_err));
             } else {
-                eprintln!("svrun: {sim_err}");
+                eprintln!("svl: {sim_err}");
             }
             ExitCode::from(exit_code::USAGE)
         }
@@ -1698,7 +1719,96 @@ fn exec_cosim(sub_args: &[String], wants_json: bool) -> ExitCode {
             if wants_json {
                 println!("{}", format_error_json(&sim_err));
             } else {
-                eprintln!("svrun: {sim_err}");
+                eprintln!("svl: {sim_err}");
+            }
+            ExitCode::from(sim_err.cli_exit_code())
+        }
+    }
+}
+
+fn find_gui_bin() -> Option<PathBuf> {
+    if let Some(val) = std::env::var_os("SVL_GUI_BIN") {
+        if !val.is_empty() {
+            return Some(PathBuf::from(val));
+        }
+    }
+    let bin_name = if cfg!(windows) {
+        "svl-studio.exe"
+    } else {
+        "svl-studio"
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(bin_name);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    let app_bin = PathBuf::from("/Applications/SVL.app/Contents/MacOS/svl-studio");
+    if app_bin.is_file() {
+        return Some(app_bin);
+    }
+    None
+}
+
+fn exec_gui(sub_args: &[String], wants_json: bool) -> ExitCode {
+    // Explicit override always takes precedence (useful for dev builds and tests).
+    if let Some(val) = std::env::var_os("SVL_GUI_BIN") {
+        if !val.is_empty() {
+            let bin = PathBuf::from(val);
+            return run_gui_binary(&bin, sub_args, wants_json);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let app_bundle = PathBuf::from("/Applications/SVL.app");
+        if app_bundle.is_dir() {
+            let mut cmd = Command::new("open");
+            cmd.arg("-a").arg(&app_bundle);
+            if !sub_args.is_empty() {
+                cmd.arg("--args").args(sub_args);
+            }
+            return match cmd.status() {
+                Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
+                Err(err) => {
+                    let sim_err = SimError::Io(err);
+                    if wants_json {
+                        println!("{}", format_error_json(&sim_err));
+                    } else {
+                        eprintln!("svl: {sim_err}");
+                    }
+                    ExitCode::from(sim_err.cli_exit_code())
+                }
+            };
+        }
+    }
+
+    let bin = find_gui_bin().unwrap_or_else(|| PathBuf::from("svl-studio"));
+    run_gui_binary(&bin, sub_args, wants_json)
+}
+
+fn run_gui_binary(bin: &PathBuf, sub_args: &[String], wants_json: bool) -> ExitCode {
+    match Command::new(bin).args(sub_args).spawn() {
+        Ok(_) => ExitCode::from(exit_code::OK),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            let sim_err = SimError::InvalidOption(
+                "`svl -gui` requires the `SVL.app` desktop bundle or `svl-studio` binary (checked `SVL_GUI_BIN`, `/Applications/SVL.app`, sibling binary, and `PATH`). Install it with `./scripts/install_macos_app.sh`.".to_string(),
+            );
+            if wants_json {
+                println!("{}", format_error_json(&sim_err));
+            } else {
+                eprintln!("svl: {sim_err}");
+            }
+            ExitCode::from(exit_code::USAGE)
+        }
+        Err(err) => {
+            let sim_err = SimError::Io(err);
+            if wants_json {
+                println!("{}", format_error_json(&sim_err));
+            } else {
+                eprintln!("svl: {sim_err}");
             }
             ExitCode::from(sim_err.cli_exit_code())
         }

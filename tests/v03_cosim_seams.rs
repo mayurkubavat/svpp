@@ -1,13 +1,13 @@
-//! Milestone M1 integration tests for `svrun` Kernel & `StateBuffer` co-simulation seams.
+//! Milestone M1 integration tests for `svl` Kernel & `StateBuffer` co-simulation seams.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use svrun::backend::{BackendKind, ExecutionConfig};
-use svrun::debug::DebugSession;
-use svrun::ir::{SignalId, SimDesign};
-use svrun::svrun_wavedb::{EvidencePayload, WaveDb};
-use svrun::{
+use svl::backend::{BackendKind, ExecutionConfig};
+use svl::debug::DebugSession;
+use svl::ir::{SignalId, SimDesign};
+use svl::svl_wavedb::{EvidencePayload, WaveDb};
+use svl::{
     Logic4, PhaseHook, SignalLayout, SimError, SimOptions, SimResult, Simulator, StateBuffer,
     StopReason,
 };
@@ -463,7 +463,7 @@ endmodule
 
 #[test]
 fn simulator_what_if_detaches_and_restores_stateful_phase_hook() -> SimResult<()> {
-    use svrun::SimError;
+    use svl::SimError;
 
     const WHATIF_SV: &str = r"
 module whatif_dut;
