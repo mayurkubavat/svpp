@@ -1,5 +1,5 @@
 // =============================================================================
-// apps/svl/main.cpp — Unified Pure-C++23 `svl` Command-Line Interface (`v0.7.0`)
+// apps/svl/main.cpp — Unified Pure-C++23 `svl` Command-Line Interface (`v0.8.0`)
 // =============================================================================
 //
 // Default mode is headless CLI simulation (`svl [options] <file.sv>...`).
@@ -14,7 +14,7 @@
 //   svl cocotb      <file.sv>... --module M  — Real Python `@cocotb.test()` execution via VPI
 //   svl cov-merge   <a.xml> <b.xml> -o out   — Merge UCIS XML coverage databases
 //   svl cov-report  <db.xml> [--json]        — Summarize UCIS XML coverage database
-//   svl mcp         [--ui-bridge-dir <dir>]  — 27-tool stdio JSON-RPC 2.0 MCP server
+//   svl mcp         [--ui-bridge-dir <dir>]  — 28-tool stdio JSON-RPC 2.0 MCP server
 //   svl -gui        [file.sv]                — Launch native SVL Studio GUI host
 //
 // Exit codes (stable contract):
@@ -64,7 +64,7 @@
 
 namespace {
 
-constexpr std::string_view kSvlVersion = "0.7.0";
+constexpr std::string_view kSvlVersion = "0.8.0";
 
 void PrintHelp() {
   fmt::print(
