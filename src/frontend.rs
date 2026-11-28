@@ -24,6 +24,7 @@ use crate::error::{SimError, SimResult};
 use crate::ir::{
     ArrayDecl, ArrayId, BuiltinMethodOp, CallArg, CaseKind, ClassDecl, ClassFieldDecl, ClassId,
     ClassMethodEntry, ClockingDecl, ClockingId, ClockingSignal, ClockingSkew, DisplayKind,
+    DpiExportDecl, DpiExportId, DpiImportDecl, DpiImportId, DpiParam, DpiSpecKind, DpiType,
     DynWaitItem, EdgeKind, ExecDomain, ForkKind, FormatArg, HvlType, HvlVarDecl, HvlVarId,
     InterfaceInfo, LhsTarget, LocalSlot, ParamDir, ProcessDecl, ProcessId, ProcessKind, ScopeId,
     ScopeInfo, SensitivityItem, SignalDecl, SignalId, SimBinaryOp, SimDesign, SimExpr, SimUnaryOp,
@@ -82,7 +83,9 @@ pub fn compile_to_ir(inputs: &FrontendInputs) -> SimResult<SimDesign> {
     let comp = driver
         .compile()
         .map_err(|e| SimError::Compile(vec![e.to_string()]))?;
-    lower_compilation(&comp)
+    let mut design = lower_compilation(&comp)?;
+    design.timescale = parse_timescale_from_inputs(inputs);
+    Ok(design)
 }
 
 /// Lowers an already-built `svlang::Compilation` into [`SimDesign`].
@@ -141,6 +144,8 @@ struct IrLowerer<'a> {
     in_fork_scope: bool,
     net_alias_segments: BTreeMap<SymbolId, Vec<(SignalId, u32, u32)>>,
     sub_cache: BTreeMap<(Option<InstanceId>, String, usize, u32), SubroutineId>,
+    dpi_import_by_scope: BTreeMap<(Option<ScopeId>, String), DpiImportId>,
+    dpi_import_by_pkg: BTreeMap<(String, String), DpiImportId>,
     next_local_slot: u32,
     local_widths: Vec<u32>,
 }
@@ -261,6 +266,8 @@ impl<'a> IrLowerer<'a> {
             in_fork_scope: false,
             net_alias_segments: BTreeMap::new(),
             sub_cache: BTreeMap::new(),
+            dpi_import_by_scope: BTreeMap::new(),
+            dpi_import_by_pkg: BTreeMap::new(),
             next_local_slot: 0,
             local_widths: Vec::new(),
         }
@@ -850,6 +857,20 @@ impl<'a> IrLowerer<'a> {
                 net_kind,
                 init,
             });
+            if let SymbolKind::Port { dir, .. } = sym.kind {
+                let pdir = match dir {
+                    PortDir::Input => ParamDir::Input,
+                    PortDir::Output => ParamDir::Output,
+                    PortDir::Inout => ParamDir::Inout,
+                    PortDir::Ref => ParamDir::Ref,
+                };
+                self.design.signal_port_dirs.insert(sig_id, pdir);
+            }
+            if let Some((l, r)) =
+                extract_sym_packed_range(&self.elab.symbols[root_sym_id.0 as usize])
+            {
+                self.design.signal_ranges.insert(sig_id, (l, r));
+            }
             for &member_id in members {
                 self.sym_to_signal.insert(member_id, sig_id);
                 let member_path = &self.elab.symbols[member_id.0 as usize].full_path;
@@ -1150,6 +1171,7 @@ impl<'a> IrLowerer<'a> {
         self.lower_clocking_blocks()?;
         self.populate_interface_infos_structure();
         self.lower_hvl_vars()?;
+        self.collect_dpi_imports()?;
         self.populate_interface_infos_hvl_and_subs()?;
         self.lower_non_param_classes()?;
         self.lower_hvl_var_inits()?;
@@ -1500,6 +1522,9 @@ impl<'a> IrLowerer<'a> {
                 }
             }
         }
+
+        // Pass 5: resolve and lower `export "DPI-C"` declarations into `design.dpi_exports`.
+        self.collect_dpi_exports()?;
 
         Ok(())
     }
@@ -4243,6 +4268,34 @@ impl<'a> IrLowerer<'a> {
                     };
                     let Some((sub_kind, sub_tree, sub_node, sub_inst, sub_prefix)) = resolved
                     else {
+                        if let Some(dpi_id) =
+                            self.resolve_dpi_import(inst_id, tree_idx, callee_node)
+                        {
+                            let call_scope = self.inst_to_scope.get(&inst_id).copied();
+                            let call_args = self.lower_dpi_call_args(
+                                inst_id,
+                                scope_prefix,
+                                gen_consts,
+                                locals,
+                                local_typedefs,
+                                tree_idx,
+                                node,
+                                arg_list,
+                                &callee,
+                                dpi_id,
+                            )?;
+                            let loc = self.node_loc(tree_idx, node);
+                            let summary = readable_node_text(&self.trees[tree_idx], node);
+                            return Ok(self.wrap_stmt(
+                                loc,
+                                summary,
+                                Stmt::DpiCall {
+                                    import: dpi_id,
+                                    call_scope,
+                                    args: call_args,
+                                },
+                            ));
+                        }
                         return Err(SimError::UnsupportedConstruct(format!(
                             "undeclared subroutine '{callee}'"
                         )));
@@ -7401,6 +7454,8 @@ impl<'a> IrLowerer<'a> {
             "string" => return Ok(Some(HvlType::String)),
             "event" => return Ok(Some(HvlType::Event)),
             "void" => return Ok(Some(HvlType::Void)),
+            "real" | "shortreal" | "realtime" => return Ok(Some(HvlType::Real)),
+            "chandle" => return Ok(Some(HvlType::Chandle)),
             "virtual" => {
                 let names: Vec<String> = tree
                     .children(dt)
@@ -7776,6 +7831,8 @@ impl<'a> IrLowerer<'a> {
                     match head.as_str() {
                         "string" => return Ok(Some(HvlType::String)),
                         "event" => return Ok(Some(HvlType::Event)),
+                        "real" | "shortreal" | "realtime" => return Ok(Some(HvlType::Real)),
+                        "chandle" => return Ok(Some(HvlType::Chandle)),
                         "semaphore" => return Ok(Some(HvlType::Semaphore)),
                         "mailbox" => return Ok(Some(HvlType::Mailbox)),
                         "int" => {
@@ -10132,11 +10189,25 @@ impl<'a> IrLowerer<'a> {
                     }
                 }
             }
+            SyntaxKind::Literal => {
+                let raw = bare_text(tree, node);
+                let t = raw.trim();
+                if !t.starts_with('"')
+                    && !t.contains('\'')
+                    && (t.contains('.') || t.contains('e') || t.contains('E'))
+                    && t.replace('_', "").parse::<f64>().is_ok()
+                {
+                    return true;
+                }
+            }
             SyntaxKind::CallExpr => {
                 if let Some(cn) = tree.children(node).next() {
                     let raw = bare_text(tree, cn);
                     let t = raw.trim();
                     if matches!(t, "$sformatf" | "$cast") {
+                        return true;
+                    }
+                    if self.resolve_dpi_import(inst_id, tree_idx, cn).is_some() {
                         return true;
                     }
                 }
@@ -10679,6 +10750,13 @@ impl<'a> IrLowerer<'a> {
                         ));
                     }
                     return Ok((SimExpr::StrLit(s), HvlType::String));
+                }
+                if !trimmed.contains('\'')
+                    && (trimmed.contains('.') || trimmed.contains('e') || trimmed.contains('E'))
+                {
+                    if let Ok(fv) = trimmed.replace('_', "").parse::<f64>() {
+                        return Ok((SimExpr::RealConst(fv.to_bits()), HvlType::Real));
+                    }
                 }
                 if let Some(l4) = parse_sv_literal_logic4(trimmed) {
                     let ty = HvlType::Packed {
@@ -12563,6 +12641,36 @@ impl<'a> IrLowerer<'a> {
                         ));
                     }
                 }
+                if let Some(dpi_id) = self.resolve_dpi_import(inst_id, tree_idx, callee_node) {
+                    let decl = self.design.dpi_imports[dpi_id.0 as usize].clone();
+                    if decl.is_task {
+                        return Err(SimError::UnsupportedConstruct(format!(
+                            "cannot call DPI-C task '{}' in expression",
+                            decl.sv_name
+                        )));
+                    }
+                    let call_scope = self.inst_to_scope.get(&inst_id).copied();
+                    let call_args = self.lower_dpi_call_args(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        node,
+                        arg_list,
+                        &callee_txt,
+                        dpi_id,
+                    )?;
+                    return Ok((
+                        SimExpr::DpiCall {
+                            import: dpi_id,
+                            call_scope,
+                            args: call_args,
+                        },
+                        decl.ret_ty.to_hvl_type(),
+                    ));
+                }
             }
             SyntaxKind::NameExpr => {
                 let clean = callee_txt.strip_prefix('\\').unwrap_or(&callee_txt);
@@ -12644,6 +12752,36 @@ impl<'a> IrLowerer<'a> {
                             args: call_args,
                         },
                         ret_ty,
+                    ));
+                }
+                if let Some(dpi_id) = self.resolve_dpi_import(inst_id, tree_idx, callee_node) {
+                    let decl = self.design.dpi_imports[dpi_id.0 as usize].clone();
+                    if decl.is_task {
+                        return Err(SimError::UnsupportedConstruct(format!(
+                            "cannot call DPI-C task '{}' in expression",
+                            decl.sv_name
+                        )));
+                    }
+                    let call_scope = self.inst_to_scope.get(&inst_id).copied();
+                    let call_args = self.lower_dpi_call_args(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        node,
+                        arg_list,
+                        clean,
+                        dpi_id,
+                    )?;
+                    return Ok((
+                        SimExpr::DpiCall {
+                            import: dpi_id,
+                            call_scope,
+                            args: call_args,
+                        },
+                        decl.ret_ty.to_hvl_type(),
                     ));
                 }
             }
@@ -12991,6 +13129,696 @@ impl<'a> IrLowerer<'a> {
         };
         Ok(Some((cid, member)))
     }
+
+    fn collect_dpi_imports(&mut self) -> SimResult<()> {
+        struct RawDpiImport {
+            tree_idx: usize,
+            node: NodeId,
+            scope: Option<ScopeId>,
+            pkg_name: Option<String>,
+            scope_path: String,
+        }
+        let mut raw_imports: Vec<RawDpiImport> = Vec::new();
+        for (tree_idx, tree) in self.trees.iter().enumerate() {
+            for child in tree.children(tree.root) {
+                match tree.kind(child) {
+                    SyntaxKind::DpiImport => {
+                        raw_imports.push(RawDpiImport {
+                            tree_idx,
+                            node: child,
+                            scope: None,
+                            pkg_name: None,
+                            scope_path: "$unit".to_string(),
+                        });
+                    }
+                    SyntaxKind::PackageDecl => {
+                        let pkg_name = tree
+                            .child(child, SyntaxKind::Name)
+                            .map(|n| bare_text(tree, n).trim().to_string())
+                            .unwrap_or_default();
+                        for sub in tree.children(child) {
+                            if tree.kind(sub) == SyntaxKind::DpiImport {
+                                raw_imports.push(RawDpiImport {
+                                    tree_idx,
+                                    node: sub,
+                                    scope: None,
+                                    pkg_name: (!pkg_name.is_empty()).then_some(pkg_name.clone()),
+                                    scope_path: pkg_name.clone(),
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for inst in &self.elab.instances {
+            let Some(&scope_id) = self.inst_to_scope.get(&inst.id) else {
+                continue;
+            };
+            let (tree_idx, def_node) = inst.def_node;
+            if let Some(tree) = self.trees.get(tree_idx) {
+                for child in tree.children(def_node) {
+                    if tree.kind(child) == SyntaxKind::DpiImport {
+                        raw_imports.push(RawDpiImport {
+                            tree_idx,
+                            node: child,
+                            scope: Some(scope_id),
+                            pkg_name: None,
+                            scope_path: inst.path.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        for RawDpiImport {
+            tree_idx,
+            node,
+            scope,
+            pkg_name,
+            scope_path,
+        } in raw_imports
+        {
+            let decl = self.parse_dpi_import_node(tree_idx, node, scope, scope_path)?;
+            let id = decl.id;
+            let sv_name = decl.sv_name.clone();
+            self.design.dpi_imports.push(decl);
+            if let Some(pkg) = pkg_name {
+                self.dpi_import_by_pkg.insert((pkg, sv_name.clone()), id);
+                self.dpi_import_by_scope
+                    .entry((None, sv_name))
+                    .or_insert(id);
+            } else {
+                self.dpi_import_by_scope.insert((scope, sv_name), id);
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_dpi_import_node(
+        &mut self,
+        tree_idx: usize,
+        node: NodeId,
+        scope: Option<ScopeId>,
+        scope_path: String,
+    ) -> SimResult<DpiImportDecl> {
+        let tree = &self.trees[tree_idx];
+        let own = own_toks(tree, node);
+        let kind = if own.contains(&"pure") {
+            DpiSpecKind::Pure
+        } else if own.contains(&"context") {
+            DpiSpecKind::Context
+        } else {
+            DpiSpecKind::Standard
+        };
+        let is_task = own.contains(&"task");
+        let explicit_c_name = own
+            .iter()
+            .position(|&t| t == "=")
+            .and_then(|eq_idx| eq_idx.checked_sub(1).and_then(|i| own.get(i)))
+            .map(|s| {
+                s.trim_matches('"')
+                    .strip_prefix('\\')
+                    .unwrap_or(s)
+                    .to_string()
+            });
+        let sv_name = tree
+            .child(node, SyntaxKind::Name)
+            .map(|n| {
+                let raw = bare_text(tree, n);
+                raw.trim()
+                    .strip_prefix('\\')
+                    .unwrap_or(raw.trim())
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                SimError::Elaborate(
+                    "malformed `import \"DPI-C\"` declaration: missing name".to_string(),
+                )
+            })?;
+        let c_name = explicit_c_name.unwrap_or_else(|| sv_name.clone());
+
+        let inst_id = scope
+            .and_then(|sc| {
+                self.inst_to_scope
+                    .iter()
+                    .find_map(|(&iid, &sid)| (sid == sc).then_some(iid))
+            })
+            .unwrap_or(self.elab.tops[0]);
+
+        let ret_ty = if is_task {
+            DpiType::Void
+        } else if let Some(rt_node) = tree.child(node, SyntaxKind::ReturnType) {
+            if let Some(dt) = tree.child(rt_node, SyntaxKind::DataType) {
+                self.parse_dpi_type_node(inst_id, tree_idx, dt)?
+            } else {
+                DpiType::Int { signed: true }
+            }
+        } else {
+            DpiType::Int { signed: true }
+        };
+
+        let formals = extract_subroutine_formals(tree, node);
+        let mut params = Vec::with_capacity(formals.len());
+        for f in formals {
+            let dir = match f.dir {
+                PortDir::Input => ParamDir::Input,
+                PortDir::Output => ParamDir::Output,
+                PortDir::Inout => ParamDir::Inout,
+                PortDir::Ref => ParamDir::Ref,
+            };
+            let ty = if let Some(dt) = f.dtype {
+                self.parse_dpi_type_node(inst_id, tree_idx, dt)?
+            } else {
+                DpiType::LogicScalar
+            };
+            params.push(DpiParam {
+                name: f.name,
+                dir,
+                ty,
+            });
+        }
+
+        let id = DpiImportId(self.design.dpi_imports.len() as u32);
+        Ok(DpiImportDecl {
+            id,
+            sv_name,
+            c_name,
+            scope,
+            scope_path,
+            kind,
+            is_task,
+            params,
+            ret_ty,
+        })
+    }
+
+    fn collect_dpi_exports(&mut self) -> SimResult<()> {
+        struct RawDpiExport {
+            tree_idx: usize,
+            node: NodeId,
+            inst_opt: Option<InstanceId>,
+            scope: Option<ScopeId>,
+            pkg_name: Option<String>,
+            scope_path: String,
+        }
+        let mut raw_exports: Vec<RawDpiExport> = Vec::new();
+        for (tree_idx, tree) in self.trees.iter().enumerate() {
+            for child in tree.children(tree.root) {
+                match tree.kind(child) {
+                    SyntaxKind::DpiExport => {
+                        raw_exports.push(RawDpiExport {
+                            tree_idx,
+                            node: child,
+                            inst_opt: None,
+                            scope: None,
+                            pkg_name: None,
+                            scope_path: "$unit".to_string(),
+                        });
+                    }
+                    SyntaxKind::PackageDecl => {
+                        let pkg_name = tree
+                            .child(child, SyntaxKind::Name)
+                            .map(|n| bare_text(tree, n).trim().to_string())
+                            .unwrap_or_default();
+                        for sub in tree.children(child) {
+                            if tree.kind(sub) == SyntaxKind::DpiExport {
+                                raw_exports.push(RawDpiExport {
+                                    tree_idx,
+                                    node: sub,
+                                    inst_opt: None,
+                                    scope: None,
+                                    pkg_name: (!pkg_name.is_empty()).then_some(pkg_name.clone()),
+                                    scope_path: pkg_name.clone(),
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for inst in &self.elab.instances {
+            let Some(&scope_id) = self.inst_to_scope.get(&inst.id) else {
+                continue;
+            };
+            let (tree_idx, def_node) = inst.def_node;
+            if let Some(tree) = self.trees.get(tree_idx) {
+                for child in tree.children(def_node) {
+                    if tree.kind(child) == SyntaxKind::DpiExport {
+                        raw_exports.push(RawDpiExport {
+                            tree_idx,
+                            node: child,
+                            inst_opt: Some(inst.id),
+                            scope: Some(scope_id),
+                            pkg_name: None,
+                            scope_path: inst.path.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        for RawDpiExport {
+            tree_idx,
+            node,
+            inst_opt,
+            scope,
+            pkg_name,
+            scope_path,
+        } in raw_exports
+        {
+            let tree = &self.trees[tree_idx];
+            let own: Vec<String> = own_toks(tree, node)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            let is_task = own.iter().any(|t| t == "task");
+            let explicit_c_name = own
+                .iter()
+                .position(|t| t == "=")
+                .and_then(|eq_idx| eq_idx.checked_sub(1).and_then(|i| own.get(i)))
+                .map(|s| {
+                    s.trim_matches('"')
+                        .strip_prefix('\\')
+                        .unwrap_or(s)
+                        .to_string()
+                });
+            let kw_pos = own.iter().position(|t| t == "function" || t == "task");
+            let sv_name = kw_pos
+                .and_then(|idx| own.get(idx + 1))
+                .map(|s| s.strip_prefix('\\').unwrap_or(s).to_string())
+                .filter(|s| !s.is_empty() && s != ";")
+                .ok_or_else(|| {
+                    SimError::Elaborate(
+                        "malformed `export \"DPI-C\"` declaration: missing subroutine name"
+                            .to_string(),
+                    )
+                })?;
+            let c_name = explicit_c_name.unwrap_or_else(|| sv_name.clone());
+
+            let resolved = if let Some(pkg) = pkg_name.as_deref() {
+                self.elab.resolve_subroutine_in_package(pkg, &sv_name)
+            } else if let Some(iid) = inst_opt {
+                self.elab.resolve_subroutine(iid, "", None, &sv_name)
+            } else {
+                self.elab
+                    .resolve_subroutine(self.elab.tops[0], "", None, &sv_name)
+            };
+            let Some((sub_kind, sub_tree, sub_node, sub_inst, sub_prefix)) = resolved else {
+                return Err(SimError::Elaborate(format!(
+                    "DPI-C export '{sv_name}' does not match any declared function or task in '{scope_path}'"
+                )));
+            };
+            let sub_id = self.ensure_subroutine_lowered(
+                sub_kind,
+                sub_tree,
+                sub_node,
+                sub_inst,
+                &sub_prefix,
+            )?;
+
+            let eff_inst = inst_opt.unwrap_or(self.elab.tops[0]);
+            let formals = extract_subroutine_formals(&self.trees[sub_tree], sub_node);
+            let mut params = Vec::with_capacity(formals.len());
+            for f in formals {
+                let dir = match f.dir {
+                    PortDir::Input => ParamDir::Input,
+                    PortDir::Output => ParamDir::Output,
+                    PortDir::Inout => ParamDir::Inout,
+                    PortDir::Ref => ParamDir::Ref,
+                };
+                let ty = if let Some(dt) = f.dtype {
+                    self.parse_dpi_type_node(eff_inst, sub_tree, dt)?
+                } else {
+                    DpiType::LogicScalar
+                };
+                params.push(DpiParam {
+                    name: f.name,
+                    dir,
+                    ty,
+                });
+            }
+            let ret_ty = if is_task {
+                DpiType::Void
+            } else if let Some(rt_node) =
+                self.trees[sub_tree].child(sub_node, SyntaxKind::ReturnType)
+            {
+                if let Some(dt) = self.trees[sub_tree].child(rt_node, SyntaxKind::DataType) {
+                    self.parse_dpi_type_node(eff_inst, sub_tree, dt)?
+                } else {
+                    DpiType::Int { signed: true }
+                }
+            } else {
+                DpiType::Void
+            };
+
+            let id = DpiExportId(self.design.dpi_exports.len() as u32);
+            self.design.dpi_exports.push(DpiExportDecl {
+                id,
+                sv_name,
+                c_name,
+                scope,
+                scope_path,
+                is_task,
+                sub: sub_id,
+                params,
+                ret_ty,
+            });
+        }
+        Ok(())
+    }
+
+    fn parse_dpi_type_node(
+        &mut self,
+        inst_id: InstanceId,
+        tree_idx: usize,
+        dt: NodeId,
+    ) -> SimResult<DpiType> {
+        let tree = &self.trees[tree_idx];
+        let own = own_toks(tree, dt);
+        let first = own.first().copied().unwrap_or("");
+        let has_dim = tree.children(dt).any(|c| tree.kind(c) == SyntaxKind::Dim);
+        let is_unsigned = own.contains(&"unsigned");
+        let is_signed = own.contains(&"signed");
+
+        match first {
+            "void" => return Ok(DpiType::Void),
+            "string" => return Ok(DpiType::String),
+            "chandle" => return Ok(DpiType::Chandle),
+            "real" | "realtime" => return Ok(DpiType::Real),
+            "shortreal" => return Ok(DpiType::ShortReal),
+            "byte" if !has_dim => {
+                return Ok(DpiType::Byte {
+                    signed: !is_unsigned,
+                })
+            }
+            "shortint" if !has_dim => {
+                return Ok(DpiType::ShortInt {
+                    signed: !is_unsigned,
+                })
+            }
+            "int" if !has_dim => {
+                return Ok(DpiType::Int {
+                    signed: !is_unsigned,
+                })
+            }
+            "longint" if !has_dim => {
+                return Ok(DpiType::LongInt {
+                    signed: !is_unsigned,
+                })
+            }
+            "integer" if !has_dim => {
+                return Ok(DpiType::LogicVec {
+                    width: 32,
+                    signed: !is_unsigned,
+                });
+            }
+            "bit" if !has_dim => return Ok(DpiType::BitScalar),
+            "logic" | "reg" if !has_dim => return Ok(DpiType::LogicScalar),
+            _ => {}
+        }
+
+        let empty_typedefs = BTreeMap::new();
+        if let Some(hvl_ty) =
+            self.resolve_base_hvl_dtype(inst_id, "", &[], &empty_typedefs, tree_idx, dt)?
+        {
+            return match hvl_ty {
+                HvlType::Void => Ok(DpiType::Void),
+                HvlType::String => Ok(DpiType::String),
+                HvlType::Real => Ok(DpiType::Real),
+                HvlType::Chandle => Ok(DpiType::Chandle),
+                HvlType::Packed {
+                    width,
+                    signed,
+                    four_state,
+                } => {
+                    let s = if is_unsigned {
+                        false
+                    } else if is_signed {
+                        true
+                    } else {
+                        signed
+                    };
+                    if four_state {
+                        if width == 1 && !has_dim {
+                            Ok(DpiType::LogicScalar)
+                        } else {
+                            Ok(DpiType::LogicVec { width, signed: s })
+                        }
+                    } else if width == 1 && !has_dim {
+                        Ok(DpiType::BitScalar)
+                    } else {
+                        Ok(DpiType::BitVec { width, signed: s })
+                    }
+                }
+                _ => Err(SimError::UnsupportedConstruct(format!(
+                    "unsupported DPI-C type '{}'",
+                    bare_text(&self.trees[tree_idx], dt)
+                ))),
+            };
+        }
+
+        Err(SimError::UnsupportedConstruct(format!(
+            "unsupported DPI-C type '{}'",
+            bare_text(&self.trees[tree_idx], dt)
+        )))
+    }
+
+    fn resolve_dpi_import(
+        &self,
+        inst_id: InstanceId,
+        tree_idx: usize,
+        callee_node: NodeId,
+    ) -> Option<DpiImportId> {
+        let tree = &self.trees[tree_idx];
+        match tree.kind(callee_node) {
+            SyntaxKind::NameExpr => {
+                let raw = bare_text(tree, callee_node);
+                let clean = raw.trim().strip_prefix('\\').unwrap_or(raw.trim());
+                if let Some(&scope_id) = self.inst_to_scope.get(&inst_id) {
+                    if let Some(&id) = self
+                        .dpi_import_by_scope
+                        .get(&(Some(scope_id), clean.to_string()))
+                    {
+                        return Some(id);
+                    }
+                }
+                if let Some(pkg) = enclosing_package(tree, callee_node) {
+                    if let Some(&id) = self.dpi_import_by_pkg.get(&(pkg, clean.to_string())) {
+                        return Some(id);
+                    }
+                }
+                self.dpi_import_by_scope
+                    .get(&(None, clean.to_string()))
+                    .copied()
+            }
+            SyntaxKind::ScopedExpr => {
+                let toks: Vec<&str> = tree
+                    .token_range(callee_node)
+                    .into_iter()
+                    .filter(|&ti| !tree.tokens[ti as usize].kind.is_trivia())
+                    .map(|ti| &*tree.tokens[ti as usize].text)
+                    .collect();
+                if let [pkg, "::", nm] = toks.as_slice() {
+                    let clean = nm.strip_prefix('\\').unwrap_or(nm);
+                    self.dpi_import_by_pkg
+                        .get(&(pkg.to_string(), clean.to_string()))
+                        .copied()
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_dpi_call_args(
+        &mut self,
+        inst_id: InstanceId,
+        scope_prefix: &str,
+        gen_consts: &[(String, CVal)],
+        locals: &BTreeMap<String, LocalInfo>,
+        local_typedefs: &BTreeMap<String, RtlType>,
+        tree_idx: usize,
+        node: NodeId,
+        arg_list: Option<NodeId>,
+        callee: &str,
+        dpi_id: DpiImportId,
+    ) -> SimResult<Vec<CallArg>> {
+        let decl = self.design.dpi_imports[dpi_id.0 as usize].clone();
+        let formal_names: Vec<&str> = decl.params.iter().map(|p| p.name.as_str()).collect();
+        let tree = &self.trees[tree_idx];
+        let slots = parse_arg_list_slots(tree, arg_list);
+        let mut diags = Vec::new();
+        let tok = tree.token_bounds(node).map_or(0, |(t, _)| t);
+        let loc = svlang::semantic::Locator::default().loc(tree_idx, tree, tok);
+        let Some(mapped) = resolve_call_arg_map(
+            &slots,
+            &formal_names,
+            &format!("DPI-C import '{callee}'"),
+            loc,
+            &mut diags,
+        ) else {
+            let msg = diags
+                .into_iter()
+                .map(|d| d.message)
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(SimError::Elaborate(format!(
+                "invalid arguments in call to DPI-C import '{callee}': {msg}"
+            )));
+        };
+
+        let mut call_args = Vec::with_capacity(decl.params.len());
+        for (i, param) in decl.params.iter().enumerate() {
+            let expected_hvl = param.ty.to_hvl_type();
+            let arg = match param.dir {
+                ParamDir::Input => {
+                    let expr = if let Some(arg_n) = mapped[i] {
+                        self.lower_expr_hvl(
+                            inst_id,
+                            scope_prefix,
+                            gen_consts,
+                            locals,
+                            local_typedefs,
+                            tree_idx,
+                            arg_n,
+                            Some(&expected_hvl),
+                        )?
+                        .0
+                    } else {
+                        return Err(SimError::Elaborate(format!(
+                            "missing required argument '{}' in call to DPI-C import '{callee}'",
+                            param.name
+                        )));
+                    };
+                    CallArg {
+                        expr: Some(expr),
+                        target: None,
+                    }
+                }
+                ParamDir::Output => {
+                    let arg_n = mapped[i].ok_or_else(|| {
+                        SimError::Elaborate(format!(
+                            "missing required output argument '{}' in call to DPI-C import '{callee}'",
+                            param.name
+                        ))
+                    })?;
+                    let (target, _) = self.lower_lhs_any(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        arg_n,
+                    )?;
+                    CallArg {
+                        expr: None,
+                        target: Some(target),
+                    }
+                }
+                ParamDir::Inout | ParamDir::Ref => {
+                    let arg_n = mapped[i].ok_or_else(|| {
+                        SimError::Elaborate(format!(
+                            "missing required inout argument '{}' in call to DPI-C import '{callee}'",
+                            param.name
+                        ))
+                    })?;
+                    let expr = self
+                        .lower_expr_hvl(
+                            inst_id,
+                            scope_prefix,
+                            gen_consts,
+                            locals,
+                            local_typedefs,
+                            tree_idx,
+                            arg_n,
+                            Some(&expected_hvl),
+                        )?
+                        .0;
+                    let (target, _) = self.lower_lhs_any(
+                        inst_id,
+                        scope_prefix,
+                        gen_consts,
+                        locals,
+                        local_typedefs,
+                        tree_idx,
+                        arg_n,
+                    )?;
+                    CallArg {
+                        expr: Some(expr),
+                        target: Some(target),
+                    }
+                }
+            };
+            call_args.push(arg);
+        }
+        Ok(call_args)
+    }
+}
+
+fn extract_sym_packed_range(sym: &Symbol) -> Option<(i32, i32)> {
+    let (l, r) = sym.packed_bounds?;
+    Some((i32::try_from(l).ok()?, i32::try_from(r).ok()?))
+}
+
+fn parse_timescale_from_inputs(inputs: &FrontendInputs) -> Option<(i8, i8)> {
+    for (_, text) in &inputs.sources {
+        if let Some(ts) = parse_timescale_directive(text) {
+            return Some(ts);
+        }
+    }
+    for path in &inputs.files {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Some(ts) = parse_timescale_directive(&text) {
+                return Some(ts);
+            }
+        }
+    }
+    None
+}
+
+fn parse_timescale_directive(src: &str) -> Option<(i8, i8)> {
+    for line in src.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("`timescale") else {
+            continue;
+        };
+        let rest = rest.split("//").next().unwrap_or(rest).trim();
+        let (lhs, rhs) = rest.split_once('/')?;
+        let unit = parse_timescale_token(lhs.trim())?;
+        let prec = parse_timescale_token(rhs.trim())?;
+        return Some((unit, prec));
+    }
+    None
+}
+
+fn parse_timescale_token(tok: &str) -> Option<i8> {
+    let compact: String = tok.chars().filter(|c| !c.is_whitespace()).collect();
+    let num_end = compact
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(compact.len());
+    let mag: i8 = match &compact[..num_end] {
+        "1" => 0,
+        "10" => 1,
+        "100" => 2,
+        _ => return None,
+    };
+    let unit: i8 = match &compact[num_end..] {
+        "s" => 0,
+        "ms" => -3,
+        "us" => -6,
+        "ns" => -9,
+        "ps" => -12,
+        "fs" => -15,
+        _ => return None,
+    };
+    Some(unit + mag)
 }
 
 #[derive(Clone, Debug)]

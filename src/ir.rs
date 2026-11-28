@@ -308,6 +308,10 @@ pub enum HvlType {
     },
     /// `void` return type.
     Void,
+    /// IEEE 754 double-precision `real` / `realtime` / `shortreal`.
+    Real,
+    /// Opaque C pointer handle (`chandle`, IEEE 1800-2023 §6.14).
+    Chandle,
 }
 
 impl HvlType {
@@ -333,6 +337,8 @@ impl HvlType {
             Self::Queue(_) | Self::DynArray(_) => SimValue::Seq(Vec::new()),
             Self::AssocArray { .. } => SimValue::Assoc(BTreeMap::new()),
             Self::Void => SimValue::Logic(Logic4::zero(1, false)),
+            Self::Real => SimValue::from_f64(0.0),
+            Self::Chandle => SimValue::Chandle(0),
         }
     }
 
@@ -656,6 +662,188 @@ pub struct SubroutineDecl {
     pub body: Stmt,
 }
 
+/// Dense identifier for an elaborated IEEE 1800-2023 §35 `import "DPI-C"` declaration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DpiImportId(pub u32);
+
+/// Dense identifier for an elaborated IEEE 1800-2023 §35 `export "DPI-C"` declaration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DpiExportId(pub u32);
+
+/// DPI-C import property qualifier (IEEE 1800-2023 §35.5.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DpiSpecKind {
+    /// Standard DPI-C import (no `pure` or `context` qualifier).
+    Standard,
+    /// `pure` DPI-C function (no side effects, no SV context access).
+    Pure,
+    /// `context` DPI-C function/task (may query `svGetScope` and invoke `export "DPI-C"` callbacks).
+    Context,
+}
+
+/// IEEE 1800-2023 §35.5.6 DPI-C canonical argument/return type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DpiType {
+    /// `void` return type.
+    Void,
+    /// 8-bit `byte` / `byte unsigned`.
+    Byte {
+        /// `true` for signed `byte`, `false` for `byte unsigned`.
+        signed: bool,
+    },
+    /// 16-bit `shortint` / `shortint unsigned`.
+    ShortInt {
+        /// `true` for signed `shortint`, `false` for `shortint unsigned`.
+        signed: bool,
+    },
+    /// 32-bit `int` / `int unsigned`.
+    Int {
+        /// `true` for signed `int`, `false` for `int unsigned`.
+        signed: bool,
+    },
+    /// 64-bit `longint` / `longint unsigned`.
+    LongInt {
+        /// `true` for signed `longint`, `false` for `longint unsigned`.
+        signed: bool,
+    },
+    /// 64-bit IEEE 754 `real` (`double`).
+    Real,
+    /// 32-bit IEEE 754 `shortreal` (`float`).
+    ShortReal,
+    /// Null-terminated C string (`const char*`).
+    String,
+    /// Opaque C pointer (`void*`).
+    Chandle,
+    /// Scalar 2-state `bit` (`svBit`).
+    BitScalar,
+    /// Scalar 4-state `logic` / `reg` (`svLogic`).
+    LogicScalar,
+    /// Packed 2-state bit vector `bit [N:0]` (`svBitVecVal*`).
+    BitVec {
+        /// Packed bit width (`>= 1`).
+        width: u32,
+        /// Two's-complement signedness.
+        signed: bool,
+    },
+    /// Packed 4-state logic vector `logic [N:0]` (`svLogicVecVal*`).
+    LogicVec {
+        /// Packed bit width (`>= 1`).
+        width: u32,
+        /// Two's-complement signedness.
+        signed: bool,
+    },
+}
+
+impl DpiType {
+    /// Converts this DPI-C type into the corresponding [`HvlType`] for SV expression lowering.
+    #[must_use]
+    pub const fn to_hvl_type(&self) -> HvlType {
+        match *self {
+            Self::Void => HvlType::Void,
+            Self::Byte { signed } => HvlType::Packed {
+                width: 8,
+                signed,
+                four_state: false,
+            },
+            Self::ShortInt { signed } => HvlType::Packed {
+                width: 16,
+                signed,
+                four_state: false,
+            },
+            Self::Int { signed } => HvlType::Packed {
+                width: 32,
+                signed,
+                four_state: false,
+            },
+            Self::LongInt { signed } => HvlType::Packed {
+                width: 64,
+                signed,
+                four_state: false,
+            },
+            Self::Real | Self::ShortReal => HvlType::Real,
+            Self::String => HvlType::String,
+            Self::Chandle => HvlType::Chandle,
+            Self::BitScalar => HvlType::Packed {
+                width: 1,
+                signed: false,
+                four_state: false,
+            },
+            Self::LogicScalar => HvlType::Packed {
+                width: 1,
+                signed: false,
+                four_state: true,
+            },
+            Self::BitVec { width, signed } => HvlType::Packed {
+                width,
+                signed,
+                four_state: false,
+            },
+            Self::LogicVec { width, signed } => HvlType::Packed {
+                width,
+                signed,
+                four_state: true,
+            },
+        }
+    }
+}
+
+/// One formal parameter of a DPI-C imported or exported subroutine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DpiParam {
+    /// Formal parameter name.
+    pub name: String,
+    /// Parameter direction (`input`, `output`, `inout`).
+    pub dir: ParamDir,
+    /// Canonical DPI-C argument type.
+    pub ty: DpiType,
+}
+
+/// Elaborated `import "DPI-C"` declaration (IEEE 1800-2023 §35.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DpiImportDecl {
+    /// Arena index in [`SimDesign::dpi_imports`].
+    pub id: DpiImportId,
+    /// SystemVerilog identifier used at call sites.
+    pub sv_name: String,
+    /// C symbol name resolved in loaded shared libraries (defaults to `sv_name`).
+    pub c_name: String,
+    /// Enclosing elaborated scope (`None` for `$unit` or package-level imports).
+    pub scope: Option<ScopeId>,
+    /// Full hierarchical scope or package name (`"top"`, `"top.u_dut"`, `"pkg"`, or `"$unit"`).
+    pub scope_path: String,
+    /// `pure`, `context`, or standard qualifier.
+    pub kind: DpiSpecKind,
+    /// `true` for `task`, `false` for `function`.
+    pub is_task: bool,
+    /// Ordered formal parameters.
+    pub params: Vec<DpiParam>,
+    /// Return type (`DpiType::Void` for `void` functions and tasks).
+    pub ret_ty: DpiType,
+}
+
+/// Elaborated `export "DPI-C"` declaration (IEEE 1800-2023 §35.7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DpiExportDecl {
+    /// Arena index in [`SimDesign::dpi_exports`].
+    pub id: DpiExportId,
+    /// SystemVerilog subroutine name.
+    pub sv_name: String,
+    /// Exported C symbol name (defaults to `sv_name`).
+    pub c_name: String,
+    /// Enclosing elaborated scope (`None` for `$unit` or package-level exports).
+    pub scope: Option<ScopeId>,
+    /// Full hierarchical scope or package name (`"top"`, `"top.u_dut"`, etc.).
+    pub scope_path: String,
+    /// `true` for `task`, `false` for `function`.
+    pub is_task: bool,
+    /// Lowered SystemVerilog subroutine executed when C invokes this export.
+    pub sub: SubroutineId,
+    /// Ordered formal parameters matching `sub`.
+    pub params: Vec<DpiParam>,
+    /// Return type matching `sub`.
+    pub ret_ty: DpiType,
+}
+
 /// One actual argument passed to a [`SimExpr::Call`] or [`Stmt::Call`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallArg {
@@ -851,6 +1039,17 @@ pub enum SimExpr {
         /// Ordered actual arguments matching [`SubroutineDecl::params`].
         args: Vec<CallArg>,
     },
+    /// Value-returning `import "DPI-C" function` call expression (IEEE 1800-2023 §35.5).
+    DpiCall {
+        /// Target DPI-C import declaration ID.
+        import: DpiImportId,
+        /// Calling instance scope for `context` DPI calls (`svGetScope`).
+        call_scope: Option<ScopeId>,
+        /// Ordered actual arguments matching [`DpiImportDecl::params`].
+        args: Vec<CallArg>,
+    },
+    /// IEEE 754 `real` literal stored as raw `f64::to_bits()`.
+    RealConst(u64),
     /// Fixed-size unpacked array element read `mem[idx0][idx1]...`.
     ArrayRead {
         /// Target array ID.
@@ -1074,6 +1273,7 @@ impl SimExpr {
                 }
             }
             Self::Call { args, .. }
+            | Self::DpiCall { args, .. }
             | Self::MethodCall { args, .. }
             | Self::VifMethodCall { args, .. }
             | Self::NewObject { args, .. } => {
@@ -1093,6 +1293,7 @@ impl SimExpr {
                 }
             }
             Self::StrLit(_)
+            | Self::RealConst(_)
             | Self::Null
             | Self::This
             | Self::VifConst(_)
@@ -1212,6 +1413,8 @@ impl SimExpr {
                     || a.target.as_ref().is_some_and(LhsTarget::has_hvl)
             }),
             Self::StrLit(_)
+            | Self::RealConst(_)
+            | Self::DpiCall { .. }
             | Self::Null
             | Self::This
             | Self::VifConst(_)
@@ -1290,6 +1493,7 @@ impl SimExpr {
                 }
             }
             Self::Call { args, .. }
+            | Self::DpiCall { args, .. }
             | Self::MethodCall { args, .. }
             | Self::VifMethodCall { args, .. }
             | Self::NewObject { args, .. } => {
@@ -1309,6 +1513,7 @@ impl SimExpr {
                 }
             }
             Self::StrLit(_)
+            | Self::RealConst(_)
             | Self::Null
             | Self::This
             | Self::VifConst(_)
@@ -1620,6 +1825,13 @@ impl SimExpr {
                 lhs.format_compact_inner(design),
                 rhs.format_compact_inner(design)
             ),
+            Self::DpiCall { import, .. } => {
+                let nm = design
+                    .and_then(|d| d.dpi_import(*import))
+                    .map_or("dpi", |d| d.sv_name.as_str());
+                format!("{nm}(...)")
+            }
+            Self::RealConst(bits) => format!("{}", f64::from_bits(*bits)),
         }
     }
 }
@@ -2023,6 +2235,15 @@ pub enum Stmt {
         /// Ordered actual arguments matching [`SubroutineDecl::params`].
         args: Vec<CallArg>,
     },
+    /// Procedural `import "DPI-C"` call statement (IEEE 1800-2023 §35.5).
+    DpiCall {
+        /// Target DPI-C import declaration ID.
+        import: DpiImportId,
+        /// Calling instance scope for `context` DPI calls (`svGetScope`).
+        call_scope: Option<ScopeId>,
+        /// Ordered actual arguments matching [`DpiImportDecl::params`].
+        args: Vec<CallArg>,
+    },
     /// Early return from a `function` or `task` (`return [expr];`).
     Return(Option<SimExpr>),
     /// Memory file load (`$readmemh` / `$readmemb`, IEEE 1800-2023 §21.4).
@@ -2351,6 +2572,17 @@ impl Stmt {
                     }
                 }
             }
+            Self::DpiCall { args, .. } => {
+                for arg in args {
+                    if let Some(e) = &arg.expr {
+                        e.collect_reads(reads);
+                    }
+                    if let Some(t) = &arg.target {
+                        t.collect_writes(writes);
+                        t.collect_reads(reads);
+                    }
+                }
+            }
             Self::VifMethodCall { vif, args, .. } => {
                 vif.collect_reads(reads);
                 for arg in args {
@@ -2585,6 +2817,17 @@ impl Stmt {
                     }
                 }
             }
+            Self::DpiCall { args, .. } => {
+                for arg in args {
+                    if let Some(e) = &arg.expr {
+                        e.collect_array_reads(array_reads);
+                    }
+                    if let Some(t) = &arg.target {
+                        t.collect_array_writes(array_writes);
+                        t.collect_array_reads(array_reads);
+                    }
+                }
+            }
             Self::VifMethodCall { vif, args, .. } => {
                 vif.collect_array_reads(array_reads);
                 for arg in args {
@@ -2664,6 +2907,7 @@ impl Stmt {
             | Self::DumpFile(_)
             | Self::DumpVars
             | Self::Call { .. }
+            | Self::DpiCall { .. }
             | Self::ReadMem { .. }
             | Self::HvlLocalDecl { .. }
             | Self::Fork { .. }
@@ -2784,6 +3028,16 @@ pub struct SimDesign {
     pub interfaces: BTreeMap<ScopeId, InterfaceInfo>,
     /// Elaborated `function` and `task` subroutines.
     pub subroutines: Vec<SubroutineDecl>,
+    /// Elaborated IEEE 1800-2023 §35 `import "DPI-C"` declarations.
+    pub dpi_imports: Vec<DpiImportDecl>,
+    /// Elaborated IEEE 1800-2023 §35 `export "DPI-C"` declarations.
+    pub dpi_exports: Vec<DpiExportDecl>,
+    /// Optional module port direction for signals declared as module ports (for VPI introspection).
+    pub signal_port_dirs: BTreeMap<SignalId, ParamDir>,
+    /// Optional packed vector range `(left, right)` per signal (e.g. `[7:0]` -> `(7, 0)`).
+    pub signal_ranges: BTreeMap<SignalId, (i32, i32)>,
+    /// Optional simulation `(time_unit, time_precision)` log10 seconds (defaults to `(-9, -9)` = `1ns/1ns`).
+    pub timescale: Option<(i8, i8)>,
     /// Per-[`LocalSlot`] 4-state flag (`true` = 4-state `logic`/`reg`, `false` = 2-state `bit`/`int`).
     pub local_four_state: Vec<bool>,
     /// Elaborated processes and continuous assignments.
@@ -2818,6 +3072,80 @@ pub struct SimDesign {
 }
 
 impl SimDesign {
+    /// Looks up a DPI-C import declaration by [`DpiImportId`].
+    #[must_use]
+    pub fn dpi_import(&self, id: DpiImportId) -> Option<&DpiImportDecl> {
+        self.dpi_imports.get(id.0 as usize)
+    }
+
+    /// Looks up a DPI-C export declaration by [`DpiExportId`].
+    #[must_use]
+    pub fn dpi_export(&self, id: DpiExportId) -> Option<&DpiExportDecl> {
+        self.dpi_exports.get(id.0 as usize)
+    }
+
+    /// Looks up a DPI-C export declaration by C symbol name, preferring `scope` when supplied.
+    #[must_use]
+    pub fn dpi_export_by_c_name(
+        &self,
+        c_name: &str,
+        scope: Option<ScopeId>,
+    ) -> Option<&DpiExportDecl> {
+        if let Some(sc) = scope {
+            if let Some(found) = self
+                .dpi_exports
+                .iter()
+                .find(|e| e.c_name == c_name && e.scope == Some(sc))
+            {
+                return Some(found);
+            }
+        }
+        self.dpi_exports.iter().find(|e| e.c_name == c_name)
+    }
+
+    /// Looks up an elaborated scope by full hierarchical path (`"top.u_dut"`).
+    #[must_use]
+    pub fn scope_by_path(&self, path: &str) -> Option<ScopeId> {
+        self.scopes
+            .iter()
+            .find(|sc| sc.full_path == path)
+            .map(|sc| sc.id)
+    }
+
+    /// Returns the module port direction of `signal`, if it is a module port.
+    #[must_use]
+    pub fn signal_port_dir(&self, signal: SignalId) -> Option<ParamDir> {
+        self.signal_port_dirs.get(&signal).copied()
+    }
+
+    /// Returns the packed `(left, right)` range of `signal`, defaulting to `(width - 1, 0)`.
+    #[must_use]
+    pub fn signal_range(&self, signal: SignalId) -> Option<(i32, i32)> {
+        if let Some(&r) = self.signal_ranges.get(&signal) {
+            return Some(r);
+        }
+        let decl = self.signal(signal)?;
+        Some((decl.width.saturating_sub(1) as i32, 0))
+    }
+
+    /// Returns the simulation time unit in log10 seconds (defaults to `-9` for `1ns`).
+    #[must_use]
+    pub const fn time_unit(&self) -> i8 {
+        match self.timescale {
+            Some((u, _)) => u,
+            None => -9,
+        }
+    }
+
+    /// Returns the simulation time precision in log10 seconds (defaults to `-9` for `1ns`).
+    #[must_use]
+    pub const fn time_precision(&self) -> i8 {
+        match self.timescale {
+            Some((_, p)) => p,
+            None => -9,
+        }
+    }
+
     /// Looks up a source file path by 1-based file index (`0` returns `None`).
     #[must_use]
     pub fn file_path(&self, file_id: u32) -> Option<&str> {
@@ -3281,6 +3609,30 @@ impl SimDesign {
                     }
                 }
             }
+            Stmt::DpiCall { args, .. } => {
+                for arg in args {
+                    if let Some(e) = &arg.expr {
+                        self.collect_io_expr_rec(
+                            e,
+                            reads,
+                            writes,
+                            array_reads,
+                            array_writes,
+                            visited,
+                        );
+                    }
+                    if let Some(t) = &arg.target {
+                        self.collect_io_lhs_rec(
+                            t,
+                            reads,
+                            writes,
+                            array_reads,
+                            array_writes,
+                            visited,
+                        );
+                    }
+                }
+            }
             Stmt::VifMethodCall { vif, args, .. } => {
                 self.collect_io_expr_rec(vif, reads, writes, array_reads, array_writes, visited);
                 for arg in args {
@@ -3566,7 +3918,32 @@ impl SimDesign {
                     visited,
                 );
             }
+            SimExpr::DpiCall { args, .. } => {
+                for arg in args {
+                    if let Some(e) = &arg.expr {
+                        self.collect_io_expr_rec(
+                            e,
+                            reads,
+                            writes,
+                            array_reads,
+                            array_writes,
+                            visited,
+                        );
+                    }
+                    if let Some(t) = &arg.target {
+                        self.collect_io_lhs_rec(
+                            t,
+                            reads,
+                            writes,
+                            array_reads,
+                            array_writes,
+                            visited,
+                        );
+                    }
+                }
+            }
             SimExpr::StrLit(_)
+            | SimExpr::RealConst(_)
             | SimExpr::Null
             | SimExpr::This
             | SimExpr::VifConst(_)
@@ -3785,6 +4162,7 @@ impl SimDesign {
             | Stmt::DynamicEventWait { .. }
             | Stmt::MethodCall { .. }
             | Stmt::VifMethodCall { .. }
+            | Stmt::DpiCall { .. }
             | Stmt::BuiltinStmt { .. }
             | Stmt::CastStmt { .. }
             | Stmt::Sformat { .. }
@@ -3939,6 +4317,8 @@ impl SimDesign {
             }
             SimExpr::Call { sub, args } => self.call_has_effects_rec(*sub, args, visited),
             SimExpr::StrLit(_)
+            | SimExpr::RealConst(_)
+            | SimExpr::DpiCall { .. }
             | SimExpr::Null
             | SimExpr::This
             | SimExpr::VifConst(_)

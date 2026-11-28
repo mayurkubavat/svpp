@@ -2005,6 +2005,8 @@ impl AssocKey {
             SimValue::Handle(h) | SimValue::Vif(h) | SimValue::Event(h) => {
                 Some(Self::Int(i128::from(h.unwrap_or(0))))
             }
+            SimValue::Real(bits) => Some(Self::Int(i128::from(*bits))),
+            SimValue::Chandle(ptr) => Some(Self::Int(i128::from(*ptr))),
             SimValue::Seq(_) | SimValue::Assoc(_) => None,
         }
     }
@@ -2061,9 +2063,34 @@ pub enum SimValue {
     Seq(Vec<SimValue>),
     /// Associative array (`T aa[K]`, §7.8) with deterministic sorted key iteration.
     Assoc(BTreeMap<AssocKey, SimValue>),
+    /// IEEE 754 `real` (`double`) stored as raw `f64::to_bits()` for deterministic `Eq` semantics.
+    Real(u64),
+    /// Opaque IEEE 1800-2023 §6.14 `chandle` pointer token (`0` represents `null`).
+    Chandle(u64),
 }
 
 impl SimValue {
+    /// Constructs a [`SimValue::Real`] from an `f64`.
+    #[must_use]
+    pub const fn from_f64(value: f64) -> Self {
+        Self::Real(value.to_bits())
+    }
+
+    /// Converts `self` to an `f64` per IEEE 1800-2023 real-conversion rules.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn as_f64(&self) -> f64 {
+        match self {
+            Self::Real(bits) => f64::from_bits(*bits),
+            Self::Logic(l) => l.to_i128().map_or(0.0, |v| v as f64),
+            Self::Chandle(p) => *p as f64,
+            Self::Str(s) => s.trim().parse::<f64>().unwrap_or(0.0),
+            Self::Handle(h) | Self::Vif(h) | Self::Event(h) => f64::from(u8::from(h.is_some())),
+            Self::Seq(v) => v.len() as f64,
+            Self::Assoc(m) => m.len() as f64,
+        }
+    }
+
     /// Converts a packed [`Logic4`] to a SystemVerilog string by unpacking non-zero ASCII bytes
     /// MSB-first per IEEE 1800-2023 §6.16 and §21.2.1.6.
     #[must_use]
@@ -2114,6 +2141,12 @@ impl SimValue {
             Self::Handle(h) | Self::Vif(h) | Self::Event(h) => Logic4::from_bool(h.is_some()),
             Self::Seq(v) => Logic4::from_u64(32, true, v.len() as u64),
             Self::Assoc(m) => Logic4::from_u64(32, true, m.len() as u64),
+            Self::Real(bits) => {
+                let v = f64::from_bits(*bits).round();
+                let n = if v.is_finite() { v as i64 } else { 0 };
+                Logic4::from_i64(64, true, n)
+            }
+            Self::Chandle(ptr) => Logic4::from_u64(64, false, *ptr),
         }
     }
 
@@ -2123,10 +2156,14 @@ impl SimValue {
         match self {
             Self::Str(s) => s.clone(),
             Self::Logic(l) => Self::logic_to_sv_string(l),
-            Self::Handle(None) | Self::Vif(None) | Self::Event(None) => "null".to_string(),
+            Self::Handle(None) | Self::Vif(None) | Self::Event(None) | Self::Chandle(0) => {
+                "null".to_string()
+            }
             Self::Handle(Some(id)) => format!("obj@{id}"),
             Self::Vif(Some(id)) => format!("vif@{id}"),
             Self::Event(Some(id)) => format!("event@{id}"),
+            Self::Real(bits) => format!("{}", f64::from_bits(*bits)),
+            Self::Chandle(ptr) => format!("0x{ptr:x}"),
             Self::Seq(v) => {
                 let parts: Vec<String> = v.iter().map(Self::format_pattern_elem).collect();
                 format!("'{{{}}}", parts.join(", "))
@@ -2162,17 +2199,22 @@ impl SimValue {
             Self::Logic(l) => l.is_truthy(),
             Self::Str(s) => !s.is_empty(),
             Self::Handle(h) | Self::Vif(h) | Self::Event(h) => h.is_some(),
+            Self::Real(bits) => {
+                let v = f64::from_bits(*bits);
+                v != 0.0 && !v.is_nan()
+            }
+            Self::Chandle(ptr) => *ptr != 0,
             Self::Seq(v) => !v.is_empty(),
             Self::Assoc(m) => !m.is_empty(),
         }
     }
 
-    /// Returns `true` if `self` is a `null` handle, `null` virtual interface, or `null` event.
+    /// Returns `true` if `self` is a `null` handle, `null` virtual interface, `null` event, or `null` chandle.
     #[must_use]
     pub const fn is_null(&self) -> bool {
         matches!(
             self,
-            Self::Handle(None) | Self::Vif(None) | Self::Event(None)
+            Self::Handle(None) | Self::Vif(None) | Self::Event(None) | Self::Chandle(0)
         )
     }
 }

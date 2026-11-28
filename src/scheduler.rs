@@ -13,6 +13,7 @@
 //! 5. **Postponed**: `$strobe` read-only formatting and end-of-slot trace synchronization.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use crate::backend::{
     case_matches, eval_expr_with_effects_in_sub_attr, format_display_with_effects_in_sub_attr,
@@ -21,9 +22,10 @@ use crate::backend::{
 use crate::error::{SimError, SimResult};
 use crate::ir::{
     ArrayId, BranchKind, BuiltinMethodOp, CallArg, CaseKind, ClassId, ClockingId, ClockingSkew,
-    DisplayKind, DynWaitItem, EdgeKind, ExecDomain, ForkKind, FormatArg, HvlType, HvlVarId,
-    LhsTarget, LocalSlot, ParamDir, ProcessId, ProcessKind, SensitivityItem, SignalId, SimBinaryOp,
-    SimDesign, SimExpr, SimUnaryOp, SourceLoc, Stmt, StmtId, SubroutineId,
+    DisplayKind, DpiExportDecl, DpiImportDecl, DpiImportId, DpiType, DynWaitItem, EdgeKind,
+    ExecDomain, ForkKind, FormatArg, HvlType, HvlVarId, LhsTarget, LocalSlot, ParamDir, ProcessId,
+    ProcessKind, ScopeId, SensitivityItem, SignalId, SimBinaryOp, SimDesign, SimExpr, SimUnaryOp,
+    SourceLoc, Stmt, StmtId, SubroutineId,
 };
 use crate::partition::PartitionPlan;
 use crate::trace::{BranchDecision, TraceSink, WriteAttribution};
@@ -439,6 +441,257 @@ pub trait PhaseHook {
     }
 }
 
+/// Safe Rust representation of an IEEE 1800-2023 §35 DPI-C argument or return value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DpiValue {
+    /// `void` return value.
+    Void,
+    /// Scalar 2-state `bit` (`svBit`).
+    Bit(bool),
+    /// Scalar 4-state `logic` (`svLogic`).
+    Logic(Bit4),
+    /// Signed 8-bit `byte`.
+    Byte(i8),
+    /// Unsigned 8-bit `byte unsigned`.
+    UByte(u8),
+    /// Signed 16-bit `shortint`.
+    ShortInt(i16),
+    /// Unsigned 16-bit `shortint unsigned`.
+    UShortInt(u16),
+    /// Signed 32-bit `int`.
+    Int(i32),
+    /// Unsigned 32-bit `int unsigned`.
+    UInt(u32),
+    /// Signed 64-bit `longint`.
+    LongInt(i64),
+    /// Unsigned 64-bit `longint unsigned`.
+    ULongInt(u64),
+    /// IEEE 754 `real` (`double`), stored as `f64::to_bits()`.
+    Real(u64),
+    /// IEEE 754 `shortreal` (`float`), stored as `f32::to_bits()`.
+    ShortReal(u32),
+    /// Null-terminated UTF-8 / ASCII `string`.
+    String(String),
+    /// Opaque C pointer (`chandle`, `0` == `null`).
+    Chandle(u64),
+    /// Packed 2-state bit vector (`bit [N:0]`).
+    BitVec(Logic4),
+    /// Packed 4-state logic vector (`logic [N:0]`).
+    LogicVec(Logic4),
+}
+
+impl DpiValue {
+    /// Constructs a [`DpiValue::Real`] from an `f64`.
+    #[must_use]
+    pub const fn from_f64(value: f64) -> Self {
+        Self::Real(value.to_bits())
+    }
+
+    /// Extracts an `f64` from [`DpiValue::Real`] or [`DpiValue::ShortReal`].
+    #[must_use]
+    pub const fn as_f64(&self) -> Option<f64> {
+        match *self {
+            Self::Real(bits) => Some(f64::from_bits(bits)),
+            Self::ShortReal(bits) => Some(f32::from_bits(bits) as f64),
+            _ => None,
+        }
+    }
+
+    /// Constructs a [`DpiValue::ShortReal`] from an `f32`.
+    #[must_use]
+    pub const fn from_f32(value: f32) -> Self {
+        Self::ShortReal(value.to_bits())
+    }
+
+    /// Default zero / `x` / `null` placeholder matching `ty` (used for `output` parameters).
+    #[must_use]
+    pub fn default_for(ty: &DpiType) -> Self {
+        match *ty {
+            DpiType::Void => Self::Void,
+            DpiType::Byte { signed: true } => Self::Byte(0),
+            DpiType::Byte { signed: false } => Self::UByte(0),
+            DpiType::ShortInt { signed: true } => Self::ShortInt(0),
+            DpiType::ShortInt { signed: false } => Self::UShortInt(0),
+            DpiType::Int { signed: true } => Self::Int(0),
+            DpiType::Int { signed: false } => Self::UInt(0),
+            DpiType::LongInt { signed: true } => Self::LongInt(0),
+            DpiType::LongInt { signed: false } => Self::ULongInt(0),
+            DpiType::Real => Self::Real(0.0f64.to_bits()),
+            DpiType::ShortReal => Self::ShortReal(0.0f32.to_bits()),
+            DpiType::String => Self::String(String::new()),
+            DpiType::Chandle => Self::Chandle(0),
+            DpiType::BitScalar => Self::Bit(false),
+            DpiType::LogicScalar => Self::Logic(Bit4::X),
+            DpiType::BitVec { width, signed } => Self::BitVec(Logic4::zero(width, signed)),
+            DpiType::LogicVec { width, signed } => Self::LogicVec(Logic4::all_x(width, signed)),
+        }
+    }
+
+    /// Converts a [`SimValue`] into a canonical [`DpiValue`] matching `ty`.
+    #[must_use]
+    pub fn from_sim_value(val: &SimValue, ty: &DpiType) -> Self {
+        match *ty {
+            DpiType::Void => Self::Void,
+            DpiType::Byte { signed: true } => {
+                Self::Byte(val.to_logic().to_two_state().to_u64().unwrap_or(0) as i8)
+            }
+            DpiType::Byte { signed: false } => {
+                Self::UByte(val.to_logic().to_two_state().to_u64().unwrap_or(0) as u8)
+            }
+            DpiType::ShortInt { signed: true } => {
+                Self::ShortInt(val.to_logic().to_two_state().to_u64().unwrap_or(0) as i16)
+            }
+            DpiType::ShortInt { signed: false } => {
+                Self::UShortInt(val.to_logic().to_two_state().to_u64().unwrap_or(0) as u16)
+            }
+            DpiType::Int { signed: true } => {
+                Self::Int(val.to_logic().to_two_state().to_u64().unwrap_or(0) as i32)
+            }
+            DpiType::Int { signed: false } => {
+                Self::UInt(val.to_logic().to_two_state().to_u64().unwrap_or(0) as u32)
+            }
+            DpiType::LongInt { signed: true } => {
+                Self::LongInt(val.to_logic().to_two_state().to_u64().unwrap_or(0) as i64)
+            }
+            DpiType::LongInt { signed: false } => {
+                Self::ULongInt(val.to_logic().to_two_state().to_u64().unwrap_or(0))
+            }
+            DpiType::Real => Self::Real(val.as_f64().to_bits()),
+            DpiType::ShortReal => Self::ShortReal((val.as_f64() as f32).to_bits()),
+            DpiType::String => Self::String(val.to_sv_string()),
+            DpiType::Chandle => match *val {
+                SimValue::Chandle(p) => Self::Chandle(p),
+                SimValue::Handle(None) | SimValue::Vif(None) | SimValue::Event(None) => {
+                    Self::Chandle(0)
+                }
+                _ => Self::Chandle(val.to_logic().to_two_state().to_u64().unwrap_or(0)),
+            },
+            DpiType::BitScalar => Self::Bit(val.to_logic().bit(0) == Bit4::One),
+            DpiType::LogicScalar => Self::Logic(val.to_logic().bit(0)),
+            DpiType::BitVec { width, signed } => {
+                let l = val.to_logic();
+                Self::BitVec(
+                    l.resize(width, l.is_signed())
+                        .with_signed(signed)
+                        .to_two_state(),
+                )
+            }
+            DpiType::LogicVec { width, signed } => {
+                let l = val.to_logic();
+                Self::LogicVec(l.resize(width, l.is_signed()).with_signed(signed))
+            }
+        }
+    }
+
+    /// Converts `self` back into a [`SimValue`] matching `ty`.
+    #[must_use]
+    pub fn to_sim_value(&self, ty: &DpiType) -> SimValue {
+        match (self, *ty) {
+            (Self::Void, _) | (_, DpiType::Void) => SimValue::Logic(Logic4::zero(1, false)),
+            (Self::Bit(b), _) => SimValue::Logic(Logic4::from_bool(*b)),
+            (Self::Logic(b), _) => SimValue::Logic(Logic4::filled(1, false, *b)),
+            (Self::Byte(v), _) => SimValue::Logic(Logic4::from_i64(8, true, i64::from(*v))),
+            (Self::UByte(v), _) => SimValue::Logic(Logic4::from_u64(8, false, u64::from(*v))),
+            (Self::ShortInt(v), _) => SimValue::Logic(Logic4::from_i64(16, true, i64::from(*v))),
+            (Self::UShortInt(v), _) => SimValue::Logic(Logic4::from_u64(16, false, u64::from(*v))),
+            (Self::Int(v), _) => SimValue::Logic(Logic4::from_i64(32, true, i64::from(*v))),
+            (Self::UInt(v), _) => SimValue::Logic(Logic4::from_u64(32, false, u64::from(*v))),
+            (Self::LongInt(v), _) => SimValue::Logic(Logic4::from_i64(64, true, *v)),
+            (Self::ULongInt(v), _) => SimValue::Logic(Logic4::from_u64(64, false, *v)),
+            (Self::Real(bits), _) => SimValue::Real(*bits),
+            (Self::ShortReal(bits), _) => SimValue::from_f64(f64::from(f32::from_bits(*bits))),
+            (Self::String(s), _) => SimValue::Str(s.clone()),
+            (Self::Chandle(p), _) => SimValue::Chandle(*p),
+            (Self::BitVec(l), DpiType::BitVec { width, signed }) => SimValue::Logic(
+                l.resize(width, l.is_signed())
+                    .with_signed(signed)
+                    .to_two_state(),
+            ),
+            (Self::LogicVec(l), DpiType::LogicVec { width, signed }) => {
+                SimValue::Logic(l.resize(width, l.is_signed()).with_signed(signed))
+            }
+            (Self::BitVec(l) | Self::LogicVec(l), _) => SimValue::Logic(l.clone()),
+        }
+    }
+}
+
+/// Active simulation context passed to [`DpiDispatcher::call_import`] for IEEE 1800-2023 §35.5.3
+/// `context` scope queries (`svGetScope`/`svSetScope`) and C→SV `export "DPI-C"` callbacks.
+pub struct DpiContext<'a> {
+    kernel: &'a mut Kernel,
+    sink: &'a mut dyn TraceSink,
+    current_scope: Option<ScopeId>,
+    depth: usize,
+}
+
+impl DpiContext<'_> {
+    /// Borrows the immutable elaborated [`SimDesign`].
+    #[must_use]
+    pub fn design(&self) -> &SimDesign {
+        self.kernel.design()
+    }
+
+    /// Returns the active DPI scope ID (for `svGetScope`).
+    #[must_use]
+    pub const fn current_scope(&self) -> Option<ScopeId> {
+        self.current_scope
+    }
+
+    /// Sets the active DPI scope ID and returns the previous scope (for `svSetScope`).
+    pub fn set_current_scope(&mut self, scope: Option<ScopeId>) -> Option<ScopeId> {
+        std::mem::replace(&mut self.current_scope, scope)
+    }
+
+    /// Resolves a full hierarchical scope path to its [`ScopeId`] (for `svGetScopeFromName`).
+    #[must_use]
+    pub fn scope_by_path(&self, path: &str) -> Option<ScopeId> {
+        self.kernel.design().scope_by_path(path)
+    }
+
+    /// Returns the full hierarchical path of `scope` (for `svGetNameFromScope`).
+    #[must_use]
+    pub fn scope_path(&self, scope: ScopeId) -> Option<&str> {
+        self.kernel
+            .design()
+            .scope(scope)
+            .map(|sc| sc.full_path.as_str())
+    }
+
+    /// Returns the current simulation timestamp in ticks.
+    #[must_use]
+    pub const fn current_time(&self) -> u64 {
+        self.kernel.current_time()
+    }
+
+    /// Invokes a SystemVerilog `export "DPI-C"` function by C symbol name on the active kernel.
+    pub fn call_export(&mut self, c_name: &str, args: &mut [DpiValue]) -> SimResult<DpiValue> {
+        self.kernel
+            .eval_dpi_export(c_name, self.current_scope, args, self.depth + 1, self.sink)
+    }
+
+    /// Looks up a [`DpiExportDecl`] matching `c_name` in the current or global scope.
+    #[must_use]
+    pub fn find_export(&self, c_name: &str) -> Option<&DpiExportDecl> {
+        self.kernel
+            .design()
+            .dpi_export_by_c_name(c_name, self.current_scope)
+    }
+}
+
+/// Safe, `unsafe`-free DPI-C dispatcher seam installed on [`Kernel`] / [`crate::Simulator`].
+///
+/// External crates (such as `svrun-dpi`) implement this trait to load C/C++ shared libraries
+/// and marshal [`DpiValue`] arguments while keeping `svrun` core `#![forbid(unsafe_code)]`.
+pub trait DpiDispatcher: Send + Sync {
+    /// Invokes an imported DPI-C function/task, mutating `output`/`inout` entries of `args` in place.
+    fn call_import(
+        &self,
+        decl: &DpiImportDecl,
+        args: &mut [DpiValue],
+        ctx: &mut DpiContext<'_>,
+    ) -> SimResult<DpiValue>;
+}
+
 /// Complete, restorable snapshot of [`Kernel`] runtime state for zero-side-effect `what_if` probing.
 #[derive(Clone, Debug)]
 pub struct KernelSnapshot {
@@ -501,6 +754,7 @@ pub struct Kernel {
     last_trace_time: Option<u64>,
     under_ai: bool,
     phase_hook: Option<Box<dyn PhaseHook>>,
+    dpi_dispatcher: Option<Arc<dyn DpiDispatcher>>,
 }
 
 impl Kernel {
@@ -717,6 +971,7 @@ impl Kernel {
             last_trace_time: None,
             under_ai: false,
             phase_hook: None,
+            dpi_dispatcher: None,
         }
     }
 
@@ -798,6 +1053,171 @@ impl Kernel {
     /// Detaches and returns the currently installed [`PhaseHook`], if any.
     pub fn take_phase_hook(&mut self) -> Option<Box<dyn PhaseHook>> {
         self.phase_hook.take()
+    }
+
+    /// Installs an optional safe [`DpiDispatcher`] for IEEE 1800-2023 §35 DPI-C calls.
+    pub fn set_dpi_dispatcher(&mut self, dispatcher: Option<Arc<dyn DpiDispatcher>>) {
+        self.dpi_dispatcher = dispatcher;
+    }
+
+    /// Detaches and returns the currently installed [`DpiDispatcher`], if any.
+    pub fn take_dpi_dispatcher(&mut self) -> Option<Arc<dyn DpiDispatcher>> {
+        self.dpi_dispatcher.take()
+    }
+
+    /// Requests `$finish` termination from an external host (e.g., VPI `vpi_control(vpiFinish)`).
+    pub fn request_finish(&mut self) {
+        self.finished = true;
+    }
+
+    /// Requests `$stop` pause from an external host (e.g., VPI `vpi_control(vpiStop)`).
+    pub fn request_stop(&mut self) {
+        self.stopped = true;
+    }
+
+    /// Returns `true` if `$finish` (or external `request_finish`) has ended the simulation.
+    #[must_use]
+    pub const fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    /// Returns `true` if the event wheel currently has queued work at `self.current_time`.
+    #[must_use]
+    pub fn has_events_at_current_time(&self) -> bool {
+        self.slot_has_work(self.current_time)
+    }
+
+    /// Advances the kernel's active timestamp to `time` (`>= current_time`), resetting the
+    /// per-timestamp delta counter, snapshotting clocking preponed values, and emitting trace time.
+    pub fn advance_time_to(&mut self, time: u64, sink: &mut dyn TraceSink) -> SimResult<()> {
+        self.initialize(sink)?;
+        if time < self.current_time {
+            return Err(SimError::Runtime(format!(
+                "cannot move simulation time backward from {} to {time}",
+                self.current_time
+            )));
+        }
+        if time != self.current_time {
+            self.current_time = time;
+            self.time_delta = 0;
+            self.snapshot_clocking_preponed();
+        }
+        self.emit_trace_time(time, sink)?;
+        Ok(())
+    }
+
+    /// Executes a single IEEE 1800 delta cycle (Active/Inactive/NBA) at `self.current_time`
+    /// without advancing time or entering the Postponed region.
+    ///
+    /// Designed for VPI hosts (`svrun-vpi` / `cocotb`) that interleave `cbValueChange`,
+    /// `cbReadWriteSynch`, and `cbReadOnlySynch` callbacks between deltas and Postponed.
+    pub fn step_single_delta_at_current_time(
+        &mut self,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<StopReason> {
+        self.stopped = false;
+        self.initialize(sink)?;
+        if self.finished {
+            return Ok(StopReason::Finished);
+        }
+        if self.time_delta >= MAX_DELTA_CYCLES {
+            return Err(SimError::Runtime(format!(
+                "zero-delay combinational/event loop exceeded {MAX_DELTA_CYCLES} delta cycles at time {}",
+                self.current_time
+            )));
+        }
+        self.emit_trace_time(self.current_time, sink)?;
+        let progressed = self.step_delta_inner(sink)?;
+        if self.finished {
+            return Ok(StopReason::Finished);
+        }
+        if self.stopped {
+            return Ok(StopReason::Stopped);
+        }
+        if progressed {
+            if let Some(hook) = &mut self.phase_hook {
+                hook.on_delta_end(self.current_time, self.delta_count);
+            }
+        }
+        Ok(StopReason::StepComplete)
+    }
+
+    /// Runs the IEEE 1800 Postponed region (`$strobe` and postponed hooks) at `self.current_time`.
+    pub fn run_postponed_at_current_time(&mut self) -> SimResult<StopReason> {
+        self.run_postponed_region()
+    }
+
+    /// Finalizes and flushes the attached [`TraceSink`] at `self.current_time`.
+    pub fn finish_trace(&mut self, sink: &mut dyn TraceSink) -> SimResult<()> {
+        if self.trace_enabled {
+            sink.on_finish(self.current_time)?;
+        }
+        Ok(())
+    }
+
+    /// Forces `signal` to `value` from an external VPI/co-sim host without setting `under_ai`.
+    pub fn force_signal_external(
+        &mut self,
+        signal: SignalId,
+        value: &Logic4,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<()> {
+        let prev = self
+            .state
+            .read(signal.0 as usize)
+            .ok_or_else(|| SimError::Runtime(format!("invalid signal id {}", signal.0)))?;
+        let changed = self
+            .state
+            .force(signal.0 as usize, value)
+            .ok_or_else(|| SimError::Runtime(format!("invalid signal id {}", signal.0)))?;
+        if changed {
+            let next = self
+                .state
+                .read(signal.0 as usize)
+                .ok_or_else(|| SimError::Runtime(format!("invalid signal id {}", signal.0)))?;
+            let ext_attr;
+            let attrs: &[PendingWriteAttr] = if self.wants_attr(sink) {
+                ext_attr = [PendingWriteAttr {
+                    process: ProcessId(u32::MAX),
+                    stmt_id: None,
+                    loc: None,
+                    branches: Vec::new(),
+                }];
+                &ext_attr
+            } else {
+                &[]
+            };
+            self.notify_signal_change_attr(signal, &prev, &next, attrs, sink)?;
+        }
+        Ok(())
+    }
+
+    /// Writes one flattened element of unpacked array `array` from an external VPI/co-sim host
+    /// and wakes sensitive dataflow/behavioral readers.
+    pub fn write_array_elem_external(
+        &mut self,
+        array: ArrayId,
+        flat_idx: usize,
+        value: &Logic4,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<bool> {
+        let _ = sink;
+        let decl = self
+            .design
+            .array(array)
+            .ok_or_else(|| SimError::Runtime(format!("invalid array id {}", array.0)))?;
+        if flat_idx >= decl.elem_count() {
+            return Err(SimError::Runtime(format!(
+                "invalid array element ({}, {flat_idx})",
+                array.0
+            )));
+        }
+        let coerced = coerce_logic4(value, decl.elem_width, decl.signed, decl.four_state);
+        let changed = self.state.write_array_elem(array.0, flat_idx, &coerced);
+        if changed {
+            self.notify_array_change(array);
+        }
+        Ok(changed)
     }
 
     /// Returns the earliest pending timestamp in the event wheel, if any.
@@ -2443,6 +2863,14 @@ impl Kernel {
                 Ok(false)
             }
             Stmt::Call { sub, args } => self.start_subroutine_call(pid, sub, None, args, sink),
+            Stmt::DpiCall {
+                import,
+                call_scope,
+                args,
+            } => {
+                let _ = self.eval_dpi_call(pid, import, call_scope, &args, 0, sink)?;
+                Ok(false)
+            }
             Stmt::Return(opt_expr) => {
                 let ret_val = if let Some(expr) = opt_expr {
                     let v = self.eval_hvl_expr(pid, &expr, None, sink)?;
@@ -5220,6 +5648,14 @@ impl Kernel {
                 _ => SimValue::Assoc(BTreeMap::new()),
             },
             HvlType::Void => val,
+            HvlType::Real => SimValue::from_f64(val.as_f64()),
+            HvlType::Chandle => match val {
+                SimValue::Chandle(_) => val,
+                SimValue::Handle(None) | SimValue::Vif(None) | SimValue::Event(None) => {
+                    SimValue::Chandle(0)
+                }
+                _ => SimValue::Chandle(val.to_logic().to_two_state().to_u64().unwrap_or(0)),
+            },
         }
     }
 
@@ -5829,6 +6265,7 @@ impl Kernel {
                 self.current_time,
             ))),
             SimExpr::StrLit(s) => Ok(SimValue::Str(s.clone())),
+            SimExpr::RealConst(bits) => Ok(SimValue::Real(*bits)),
             SimExpr::Null => Ok(SimValue::Handle(None)),
             SimExpr::This => Ok(SimValue::Handle(self.procs[pid.0 as usize].current_this)),
             SimExpr::VifConst(scope) => Ok(SimValue::Vif(Some(scope.0))),
@@ -5892,20 +6329,66 @@ impl Kernel {
                     ))
                 }),
             SimExpr::Unary { op, arg } => {
-                let v = self
-                    .eval_hvl_expr(pid, arg, queue_len_ctx, sink)?
-                    .to_logic();
-                Ok(SimValue::Logic(eval_unary_logic(*op, v)))
+                let raw = self.eval_hvl_expr(pid, arg, queue_len_ctx, sink)?;
+                if let SimValue::Real(bits) = raw {
+                    let f = f64::from_bits(bits);
+                    return match *op {
+                        SimUnaryOp::Plus => Ok(SimValue::from_f64(f)),
+                        SimUnaryOp::Neg => Ok(SimValue::from_f64(-f)),
+                        SimUnaryOp::LogNot => Ok(SimValue::Logic(Logic4::from_bool(f == 0.0))),
+                        _ => Ok(SimValue::Logic(eval_unary_logic(*op, raw.to_logic()))),
+                    };
+                }
+                Ok(SimValue::Logic(eval_unary_logic(*op, raw.to_logic())))
             }
             SimExpr::Binary { op, lhs, rhs } => {
                 let a = self.eval_hvl_expr(pid, lhs, queue_len_ctx, sink)?;
                 let b = self.eval_hvl_expr(pid, rhs, queue_len_ctx, sink)?;
+                if matches!(a, SimValue::Real(_)) || matches!(b, SimValue::Real(_)) {
+                    let fa = a.as_f64();
+                    let fb = b.as_f64();
+                    return match *op {
+                        SimBinaryOp::Add => Ok(SimValue::from_f64(fa + fb)),
+                        SimBinaryOp::Sub => Ok(SimValue::from_f64(fa - fb)),
+                        SimBinaryOp::Mul => Ok(SimValue::from_f64(fa * fb)),
+                        SimBinaryOp::Div => Ok(SimValue::from_f64(fa / fb)),
+                        SimBinaryOp::Eq | SimBinaryOp::CaseEq => {
+                            Ok(SimValue::Logic(Logic4::from_bool((fa - fb).abs() == 0.0)))
+                        }
+                        SimBinaryOp::Neq | SimBinaryOp::CaseNeq => {
+                            Ok(SimValue::Logic(Logic4::from_bool((fa - fb).abs() != 0.0)))
+                        }
+                        SimBinaryOp::Lt => Ok(SimValue::Logic(Logic4::from_bool(fa < fb))),
+                        SimBinaryOp::Le => Ok(SimValue::Logic(Logic4::from_bool(fa <= fb))),
+                        SimBinaryOp::Gt => Ok(SimValue::Logic(Logic4::from_bool(fa > fb))),
+                        SimBinaryOp::Ge => Ok(SimValue::Logic(Logic4::from_bool(fa >= fb))),
+                        SimBinaryOp::LogAnd => {
+                            Ok(SimValue::Logic(Logic4::from_bool(fa != 0.0 && fb != 0.0)))
+                        }
+                        SimBinaryOp::LogOr => {
+                            Ok(SimValue::Logic(Logic4::from_bool(fa != 0.0 || fb != 0.0)))
+                        }
+                        _ => Ok(SimValue::Logic(eval_binary_logic(
+                            *op,
+                            &a.to_logic(),
+                            &b.to_logic(),
+                        ))),
+                    };
+                }
                 if matches!(
                     a,
-                    SimValue::Str(_) | SimValue::Handle(_) | SimValue::Vif(_) | SimValue::Event(_)
+                    SimValue::Str(_)
+                        | SimValue::Handle(_)
+                        | SimValue::Vif(_)
+                        | SimValue::Event(_)
+                        | SimValue::Chandle(_)
                 ) || matches!(
                     b,
-                    SimValue::Str(_) | SimValue::Handle(_) | SimValue::Vif(_) | SimValue::Event(_)
+                    SimValue::Str(_)
+                        | SimValue::Handle(_)
+                        | SimValue::Vif(_)
+                        | SimValue::Event(_)
+                        | SimValue::Chandle(_)
                 ) {
                     return Ok(SimValue::Logic(eval_hvl_cmp(*op, &a, &b)));
                 }
@@ -6086,6 +6569,11 @@ impl Kernel {
             SimExpr::Call { sub, args } => {
                 self.eval_sync_subroutine(pid, *sub, None, args, 0, sink)
             }
+            SimExpr::DpiCall {
+                import,
+                call_scope,
+                args,
+            } => self.eval_dpi_call(pid, *import, *call_scope, args, 0, sink),
             SimExpr::MethodCall {
                 obj,
                 static_class,
@@ -6469,6 +6957,217 @@ impl Kernel {
             },
             _ => Some(Self::coerce_sim_value(src.clone(), dest_ty)),
         }
+    }
+
+    fn eval_dpi_call(
+        &mut self,
+        pid: ProcessId,
+        import: DpiImportId,
+        call_scope: Option<ScopeId>,
+        args: &[CallArg],
+        depth: usize,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<SimValue> {
+        if depth >= MAX_CALL_DEPTH {
+            return Err(SimError::Runtime(format!(
+                "DPI-C call depth exceeded {MAX_CALL_DEPTH}"
+            )));
+        }
+        let decl =
+            self.design.dpi_import(import).cloned().ok_or_else(|| {
+                SimError::Runtime(format!("invalid DPI-C import id {}", import.0))
+            })?;
+        let dispatcher = self.dpi_dispatcher.clone().ok_or_else(|| {
+            SimError::Runtime(format!(
+                "DPI-C import '{}' ('{}') invoked with no DPI dispatcher installed; attach a DPI dispatcher via Simulator::set_dpi_dispatcher",
+                decl.sv_name, decl.c_name
+            ))
+        })?;
+
+        let mut dpi_args = Vec::with_capacity(decl.params.len());
+        for (p_idx, param) in decl.params.iter().enumerate() {
+            let arg_opt = args.get(p_idx);
+            let val = match param.dir {
+                ParamDir::Input | ParamDir::Inout | ParamDir::Ref => {
+                    let sv_val = match arg_opt {
+                        Some(arg) if arg.expr.is_some() => {
+                            if let Some(e) = &arg.expr {
+                                self.eval_hvl_expr(pid, e, None, sink)?
+                            } else {
+                                param.ty.to_hvl_type().default_value()
+                            }
+                        }
+                        Some(arg) if arg.target.is_some() => {
+                            if let Some(t) = &arg.target {
+                                self.read_hvl_lhs(pid, t, sink)?
+                            } else {
+                                param.ty.to_hvl_type().default_value()
+                            }
+                        }
+                        _ => param.ty.to_hvl_type().default_value(),
+                    };
+                    DpiValue::from_sim_value(&sv_val, &param.ty)
+                }
+                ParamDir::Output => DpiValue::default_for(&param.ty),
+            };
+            dpi_args.push(val);
+        }
+
+        let effective_scope = decl.scope.or(call_scope);
+        let ret_dpi = {
+            let mut ctx = DpiContext {
+                kernel: self,
+                sink,
+                current_scope: effective_scope,
+                depth,
+            };
+            dispatcher.call_import(&decl, &mut dpi_args, &mut ctx)?
+        };
+
+        for (p_idx, param) in decl.params.iter().enumerate() {
+            if matches!(
+                param.dir,
+                ParamDir::Output | ParamDir::Inout | ParamDir::Ref
+            ) {
+                if let Some(target) = args.get(p_idx).and_then(|a| a.target.as_ref()) {
+                    if let Some(out_dpi) = dpi_args.get(p_idx) {
+                        let sv_val = out_dpi.to_sim_value(&param.ty);
+                        self.apply_blocking_hvl_lhs(pid, target, sv_val, None, sink)?;
+                    }
+                }
+            }
+        }
+
+        Ok(ret_dpi.to_sim_value(&decl.ret_ty))
+    }
+
+    fn eval_dpi_export(
+        &mut self,
+        c_name: &str,
+        scope_override: Option<ScopeId>,
+        args: &mut [DpiValue],
+        depth: usize,
+        sink: &mut dyn TraceSink,
+    ) -> SimResult<DpiValue> {
+        if depth >= MAX_CALL_DEPTH {
+            return Err(SimError::Runtime(format!(
+                "DPI-C export call depth exceeded {MAX_CALL_DEPTH}"
+            )));
+        }
+        let export_decl = self
+            .design
+            .dpi_export_by_c_name(c_name, scope_override)
+            .cloned()
+            .ok_or_else(|| {
+                SimError::Runtime(format!(
+                    "DPI-C exported function '{c_name}' not found in design"
+                ))
+            })?;
+        let sub_decl = self
+            .design
+            .subroutine(export_decl.sub)
+            .cloned()
+            .ok_or_else(|| {
+                SimError::Runtime(format!(
+                    "DPI-C export '{c_name}' targets invalid subroutine id {}",
+                    export_decl.sub.0
+                ))
+            })?;
+
+        let tmp_pid = ProcessId(self.procs.len() as u32);
+        let mut arg_slots = Vec::with_capacity(export_decl.params.len());
+        let mut init_locals = BTreeMap::new();
+        let mut init_hvl_locals = BTreeMap::new();
+        let base_slot = (self.design.local_four_state.len() as u32).saturating_add(10_000);
+        for (i, param) in export_decl.params.iter().enumerate() {
+            let slot = LocalSlot(base_slot.saturating_add(i as u32));
+            let sv_val = args.get(i).map_or_else(
+                || param.ty.to_hvl_type().default_value(),
+                |dv| dv.to_sim_value(&param.ty),
+            );
+            if matches!(sv_val, SimValue::Logic(_)) && !param.ty.to_hvl_type().is_hvl() {
+                init_locals.insert(slot, sv_val.to_logic());
+            } else {
+                init_hvl_locals.insert(slot, sv_val);
+            }
+            arg_slots.push((slot, param.dir, param.ty));
+        }
+
+        self.procs.push(ProcRuntime {
+            domain: ExecDomain::Behavioral,
+            stack: Vec::new(),
+            locals: init_locals,
+            hvl_locals: init_hvl_locals,
+            local_cells: BTreeMap::new(),
+            current_this: None,
+            waiting: Vec::new(),
+            waiting_arrays: Vec::new(),
+            waiting_events: Vec::new(),
+            waiting_clockings: Vec::new(),
+            waiting_sem: None,
+            waiting_mbx: None,
+            waiting_wait_fork: false,
+            mailbox_delivered: None,
+            parent_pid: None,
+            fork_group: None,
+            active_children: Vec::new(),
+            current_sub: None,
+            active_call_id: None,
+            next_call_id: 1,
+            queued: false,
+            done: true,
+            branch_stack: Vec::new(),
+            current_stmt: None,
+        });
+
+        let call_args: Vec<CallArg> = arg_slots
+            .iter()
+            .map(|(slot, dir, ty)| {
+                let is_hvl = ty.to_hvl_type().is_hvl();
+                let target_lhs = if is_hvl {
+                    LhsTarget::HvlLocal(*slot)
+                } else {
+                    LhsTarget::Local(*slot)
+                };
+                match dir {
+                    ParamDir::Input => CallArg {
+                        expr: Some(SimExpr::Local(*slot)),
+                        target: None,
+                    },
+                    ParamDir::Output => CallArg {
+                        expr: None,
+                        target: Some(target_lhs),
+                    },
+                    ParamDir::Inout | ParamDir::Ref => CallArg {
+                        expr: Some(SimExpr::Local(*slot)),
+                        target: Some(target_lhs),
+                    },
+                }
+            })
+            .collect();
+
+        let res = self.eval_sync_subroutine(tmp_pid, sub_decl.id, None, &call_args, depth, sink);
+
+        let proc_after = self.procs.pop();
+        let ret_sv = res?;
+
+        if let Some(p) = proc_after {
+            for (i, (slot, dir, ty)) in arg_slots.iter().enumerate() {
+                if matches!(dir, ParamDir::Output | ParamDir::Inout | ParamDir::Ref) {
+                    if let Some(out_slot) = args.get_mut(i) {
+                        let updated = p
+                            .hvl_locals
+                            .get(slot)
+                            .cloned()
+                            .or_else(|| p.locals.get(slot).cloned().map(SimValue::Logic))
+                            .unwrap_or_else(|| ty.to_hvl_type().default_value());
+                        *out_slot = DpiValue::from_sim_value(&updated, ty);
+                    }
+                }
+            }
+        }
+
+        Ok(DpiValue::from_sim_value(&ret_sv, &export_decl.ret_ty))
     }
 
     fn eval_sync_subroutine(
@@ -6881,6 +7580,14 @@ impl Kernel {
             }
             Stmt::Call { sub, args } => {
                 let _ = self.eval_sync_subroutine(pid, *sub, None, args, depth + 1, sink)?;
+                Ok(SyncFlow::Continue)
+            }
+            Stmt::DpiCall {
+                import,
+                call_scope,
+                args,
+            } => {
+                let _ = self.eval_dpi_call(pid, *import, *call_scope, args, depth + 1, sink)?;
                 Ok(SyncFlow::Continue)
             }
             Stmt::MethodCall {
@@ -7738,6 +8445,12 @@ impl Kernel {
                         || s.contains("%P")
                         || s.contains("%c")
                         || s.contains("%C")
+                        || s.contains("%f")
+                        || s.contains("%F")
+                        || s.contains("%g")
+                        || s.contains("%G")
+                        || s.contains("%e")
+                        || s.contains("%E")
                         || s.contains("%x")
                         || s.contains("%X")
                         || s.contains("%o")
@@ -7924,6 +8637,14 @@ fn eval_hvl_cmp(op: SimBinaryOp, a: &SimValue, b: &SimValue) -> Logic4 {
                 _ => Logic4::from_bool(false),
             }
         }
+        (SimValue::Chandle(x), SimValue::Chandle(y)) => {
+            let eq = x == y;
+            match op {
+                SimBinaryOp::Eq | SimBinaryOp::CaseEq => Logic4::from_bool(eq),
+                SimBinaryOp::Neq | SimBinaryOp::CaseNeq => Logic4::from_bool(!eq),
+                _ => Logic4::from_bool(false),
+            }
+        }
         (SimValue::Str(_), _) | (_, SimValue::Str(_)) => {
             let sa = a.to_sv_string();
             let sb = b.to_sv_string();
@@ -7990,19 +8711,28 @@ fn format_evaluated_items(items: &[EvalFormatItem], current_time: u64) -> String
                         out.push('%');
                         continue;
                     }
-                    // Parse optional width / zero-pad prefix (e.g., `0`, `02`, `4`).
+                    // Parse optional width / precision prefix (e.g., `0`, `02`, `4`, `0.2`, `.3`).
                     let mut width_str = String::new();
+                    let mut prec_str: Option<String> = None;
                     while let Some(&d) = chars.peek() {
                         if d.is_ascii_digit() {
-                            width_str.push(d);
+                            if let Some(p) = &mut prec_str {
+                                p.push(d);
+                            } else {
+                                width_str.push(d);
+                            }
+                            chars.next();
+                        } else if d == '.' && prec_str.is_none() {
+                            prec_str = Some(String::new());
                             chars.next();
                         } else {
                             break;
                         }
                     }
-                    let compact = width_str == "0";
+                    let compact = width_str == "0" && prec_str.is_none();
                     let pad_zero = width_str.starts_with('0') && width_str.len() > 1;
                     let min_width = width_str.parse::<usize>().unwrap_or(0);
+                    let precision = prec_str.as_deref().and_then(|s| s.parse::<usize>().ok());
                     let spec = chars.next().unwrap_or('d');
                     let next_val = if i + 1 < items.len() {
                         i += 1;
@@ -8019,6 +8749,28 @@ fn format_evaluated_items(items: &[EvalFormatItem], current_time: u64) -> String
                     if let Some(val) = next_val {
                         let rendered = match spec {
                             's' | 'S' => val.to_sv_string(),
+                            'f' | 'F' => {
+                                let v = val.as_f64();
+                                let p = precision.unwrap_or(6);
+                                format!("{v:.p$}")
+                            }
+                            'g' | 'G' => {
+                                let v = val.as_f64();
+                                if let Some(p) = precision {
+                                    format!("{v:.p$}")
+                                } else {
+                                    format!("{v}")
+                                }
+                            }
+                            'e' | 'E' => {
+                                let v = val.as_f64();
+                                let p = precision.unwrap_or(6);
+                                if spec == 'E' {
+                                    format!("{v:.p$E}")
+                                } else {
+                                    format!("{v:.p$e}")
+                                }
+                            }
                             'h' | 'H' | 'x' | 'X' => {
                                 let raw = val.to_logic().format_hex();
                                 let raw = if compact {
