@@ -2471,7 +2471,21 @@ struct Kernel::Impl {
             } else if constexpr (std::is_same_v<T, ir::IfIrStmt>) {
               const EvalVal c =
                   EvalExpr(design, state, *node.cond, procs[pid.Index()].locals, now, 0);
-              if (c.logic.IsTrue()) {
+              const bool taken = c.logic.IsTrue();
+              if (owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr) {
+                owner_kernel_->hook_->OnBranchDecision(BranchDecision{
+                    .time = now,
+                    .delta = current_delta,
+                    .process = pid,
+                    .loc = cur_stmt->loc,
+                    .kind = "if",
+                    .condition = node.cond_text,
+                    .evaluated = c.logic.FormatCompactSv(),
+                    .taken = taken,
+                    .arm_index = taken ? 0 : (node.else_branch != nullptr ? 1 : -1),
+                });
+              }
+              if (taken) {
                 procs[pid.Index()].frames.push_back(
                     ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = node.then_branch.get()});
               } else if (node.else_branch != nullptr) {
@@ -2483,6 +2497,8 @@ struct Kernel::Impl {
                   EvalExpr(design, state, *node.selector, procs[pid.Index()].locals, now, 0);
               const ir::CaseIrItem* def_item = nullptr;
               bool matched = false;
+              int32_t matched_arm = -1;
+              int32_t arm_idx = 0;
               for (const ir::CaseIrItem& item : node.items) {
                 if (item.is_default) {
                   def_item = &item;
@@ -2498,15 +2514,36 @@ struct Kernel::Impl {
                     procs[pid.Index()].frames.push_back(
                         ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = item.body.get()});
                     matched = true;
+                    matched_arm = arm_idx;
                     break;
                   }
                 }
                 if (matched)
                   break;
+                ++arm_idx;
               }
               if (!matched && def_item != nullptr) {
                 procs[pid.Index()].frames.push_back(
                     ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = def_item->body.get()});
+              }
+              if (owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr) {
+                const char* ckind = "case";
+                if (node.kind == ir::IrCaseKind::kCasex) {
+                  ckind = "casex";
+                } else if (node.kind == ir::IrCaseKind::kCasez) {
+                  ckind = "casez";
+                }
+                owner_kernel_->hook_->OnBranchDecision(BranchDecision{
+                    .time = now,
+                    .delta = current_delta,
+                    .process = pid,
+                    .loc = cur_stmt->loc,
+                    .kind = ckind,
+                    .condition = node.selector_text,
+                    .evaluated = sel.logic.FormatCompactSv(),
+                    .taken = matched || (def_item != nullptr),
+                    .arm_index = matched_arm,
+                });
               }
             } else if constexpr (std::is_same_v<T, ir::ForIrStmt>) {
               procs[pid.Index()].frames.push_back(

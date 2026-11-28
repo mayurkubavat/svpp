@@ -1594,6 +1594,7 @@ class Lowerer {
             }
             return std::make_unique<ir::IrStmt>(ir::IrStmt{
                 .node = ir::IfIrStmt{.cond = std::move(cond),
+                                     .cond_text = FormatAstExpr(*node.cond),
                                      .then_branch = std::move(tb),
                                      .else_branch = std::move(eb)},
                 .loc = stmt.loc,
@@ -1606,6 +1607,7 @@ class Lowerer {
               cs.kind = ir::IrCaseKind::kCasez;
             else
               cs.kind = ir::IrCaseKind::kCase;
+            cs.selector_text = FormatAstExpr(*node.selector);
             SVL_ASSIGN_OR_RETURN(cs.selector,
                                  LowerExpr(*node.selector, sidx, fb, nullptr, pkg_ctx));
             for (const lang::CaseItem& ci : node.items) {
@@ -3261,6 +3263,110 @@ class Lowerer {
   // ===========================================================================
   // Helpers
   // ===========================================================================
+
+  static std::string FormatAstExpr(const lang::Expr& expr, uint32_t depth = 0) {
+    if (depth > 8u) {
+      return "...";
+    }
+    return std::visit(
+        [depth](const auto& node) -> std::string {
+          using T = std::decay_t<decltype(node)>;
+          if constexpr (std::is_same_v<T, lang::IdentExpr>) {
+            return node.package_scope.empty() ? node.name : (node.package_scope + "::" + node.name);
+          } else if constexpr (std::is_same_v<T, lang::IntLiteralExpr>) {
+            return node.raw;
+          } else if constexpr (std::is_same_v<T, lang::StringLiteralExpr>) {
+            return "\"" + node.value + "\"";
+          } else if constexpr (std::is_same_v<T, lang::MemberExpr>) {
+            return FormatAstExpr(*node.base, depth + 1) + "." + node.member;
+          } else if constexpr (std::is_same_v<T, lang::IndexExpr>) {
+            return FormatAstExpr(*node.base, depth + 1) + "[" +
+                   FormatAstExpr(*node.index, depth + 1) + "]";
+          } else if constexpr (std::is_same_v<T, lang::UnaryExpr>) {
+            const char* op = "";
+            switch (node.op) {
+              case lang::UnaryOp::kLogNot:
+                op = "!";
+                break;
+              case lang::UnaryOp::kBitNot:
+                op = "~";
+                break;
+              case lang::UnaryOp::kMinus:
+                op = "-";
+                break;
+              case lang::UnaryOp::kRedAnd:
+                op = "&";
+                break;
+              case lang::UnaryOp::kRedOr:
+                op = "|";
+                break;
+              case lang::UnaryOp::kRedXor:
+                op = "^";
+                break;
+              default:
+                op = "";
+                break;
+            }
+            return std::string(op) + FormatAstExpr(*node.operand, depth + 1);
+          } else if constexpr (std::is_same_v<T, lang::BinaryExpr>) {
+            const char* op = " ? ";
+            switch (node.op) {
+              case lang::BinaryOp::kLogAnd:
+                op = " && ";
+                break;
+              case lang::BinaryOp::kLogOr:
+                op = " || ";
+                break;
+              case lang::BinaryOp::kEq:
+                op = " == ";
+                break;
+              case lang::BinaryOp::kNeq:
+                op = " != ";
+                break;
+              case lang::BinaryOp::kCaseEq:
+                op = " === ";
+                break;
+              case lang::BinaryOp::kCaseNeq:
+                op = " !== ";
+                break;
+              case lang::BinaryOp::kLt:
+                op = " < ";
+                break;
+              case lang::BinaryOp::kLe:
+                op = " <= ";
+                break;
+              case lang::BinaryOp::kGt:
+                op = " > ";
+                break;
+              case lang::BinaryOp::kGe:
+                op = " >= ";
+                break;
+              case lang::BinaryOp::kBitAnd:
+                op = " & ";
+                break;
+              case lang::BinaryOp::kBitOr:
+                op = " | ";
+                break;
+              case lang::BinaryOp::kBitXor:
+                op = " ^ ";
+                break;
+              case lang::BinaryOp::kAdd:
+                op = " + ";
+                break;
+              case lang::BinaryOp::kSub:
+                op = " - ";
+                break;
+              default:
+                op = " op ";
+                break;
+            }
+            return FormatAstExpr(*node.lhs, depth + 1) + op + FormatAstExpr(*node.rhs, depth + 1);
+          } else {
+            return "<expr>";
+          }
+        },
+        expr.node);
+  }
 
   static ir::IrExprPtr MakeConstU32(uint32_t v, SourceLoc loc) {
     return std::make_unique<ir::IrExpr>(ir::IrExpr{

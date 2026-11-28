@@ -17,7 +17,7 @@ import {
   type ViewUpdate,
   WidgetType,
 } from "@codemirror/view";
-import type { SignalSummary } from "../types";
+import type { PacketBranchOutcome, SignalSummary } from "../types";
 
 const SV_KEYWORDS = new Set([
   "module", "endmodule", "input", "output", "inout", "logic", "wire", "reg", "tri", "bit",
@@ -103,18 +103,22 @@ export function SourceView({
   focusLine,
   sourceFiles,
   causalSignals,
+  branchOutcomes = [],
   liveSignals,
   c1,
   onSelectFile,
+  onJumpBranch,
 }: {
   file: string | null;
   text: string;
   focusLine: number;
   sourceFiles: string[];
   causalSignals: string[];
+  branchOutcomes?: PacketBranchOutcome[];
   liveSignals: SignalSummary[];
   c1: number | null;
   onSelectFile: (path: string) => void;
+  onJumpBranch?: (file: string, line: number) => void;
 }) {
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
@@ -249,6 +253,32 @@ export function SourceView({
           </span>
         )}
         <span className="spacer" />
+        {branchOutcomes.length > 0 && (
+          <div className="source-branch-pills" data-testid="source-branch-pills">
+            {branchOutcomes.slice(0, 3).map((br, idx) => {
+              const loc = br.loc ?? "";
+              const colon = loc.lastIndexOf(":");
+              const bFile = colon > 0 ? loc.slice(0, colon) : (file ?? "");
+              const bLine = colon > 0 ? Number(loc.slice(colon + 1)) : 0;
+              return (
+                <button
+                  key={`${loc}-${idx}`}
+                  type="button"
+                  className={`source-file-pill mono ${br.taken ? "on" : ""}`}
+                  title={`Jump to ${br.kind} (${br.condition}) = ${br.evaluated} [${br.taken ? "taken" : "not taken"}]`}
+                  onClick={() => {
+                    if (onJumpBranch && bFile && Number.isFinite(bLine) && bLine > 0) {
+                      onJumpBranch(bFile, bLine);
+                    }
+                  }}
+                >
+                  {br.kind}({br.condition})={br.taken ? "T" : "F"}
+                  {bLine > 0 ? ` :${bLine}` : ""}
+                </button>
+              );
+            })}
+          </div>
+        )}
         {focusLine > 0 && (
           <span className="source-live-badge mono">
             line {focusLine} · C1={c1 ?? "—"}

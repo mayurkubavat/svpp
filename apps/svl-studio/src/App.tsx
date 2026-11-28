@@ -268,9 +268,31 @@ export function App() {
           focusLine={sourceLine}
           sourceFiles={workspace?.source_files ?? []}
           causalSignals={workspace?.ui_state.highlighted_cone ?? []}
+          branchOutcomes={(() => {
+            const ev = workspace?.last_evidence as
+              | {
+                  cone?: { branches?: import("./types").PacketBranchOutcome[] }[];
+                  payload?: {
+                    chain?: { branches?: import("./types").PacketBranchOutcome[] }[];
+                    origin_branches?: import("./types").PacketBranchOutcome[];
+                  };
+                }
+              | null
+              | undefined;
+            const out: import("./types").PacketBranchOutcome[] = [];
+            if (ev?.payload?.origin_branches) out.push(...ev.payload.origin_branches);
+            for (const n of ev?.payload?.chain ?? []) {
+              if (n.branches) out.push(...n.branches);
+            }
+            for (const n of ev?.cone ?? []) {
+              if (n.branches) out.push(...n.branches);
+            }
+            return out;
+          })()}
           liveSignals={allSignals}
           c1={workspace?.ui_state.viewport.cursor_primary ?? null}
           onSelectFile={(f) => void store.focusSource(f, 1)}
+          onJumpBranch={(f, ln) => void store.focusSource(f, ln)}
         />
       ),
       schematic: (

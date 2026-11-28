@@ -132,6 +132,30 @@ std::string SerializePacket(const EvidencePacket& pkt, uint32_t stage, bool trun
         }
         yyjson_mut_obj_add_val(doc, obj, "inputs", ins);
       }
+      if (stage < 3u && !c.branches.empty()) {
+        yyjson_mut_val* brs = yyjson_mut_arr(doc);
+        for (const BranchProvenance& br : c.branches) {
+          yyjson_mut_val* bo = yyjson_mut_obj(doc);
+          if (!br.loc.empty()) {
+            yyjson_mut_obj_add_strncpy(doc, bo, "loc", br.loc.data(), br.loc.size());
+          } else {
+            yyjson_mut_obj_add_null(doc, bo, "loc");
+          }
+          yyjson_mut_obj_add_uint(doc, bo, "line", br.line);
+          yyjson_mut_obj_add_uint(doc, bo, "col", br.col);
+          yyjson_mut_obj_add_strncpy(doc, bo, "kind", br.kind.data(), br.kind.size());
+          yyjson_mut_obj_add_strncpy(doc, bo, "condition", br.condition.data(),
+                                     br.condition.size());
+          yyjson_mut_obj_add_strncpy(doc, bo, "evaluated", br.evaluated.data(),
+                                     br.evaluated.size());
+          yyjson_mut_obj_add_bool(doc, bo, "taken", br.taken);
+          yyjson_mut_obj_add_sint(doc, bo, "arm_index", br.arm_index);
+          yyjson_mut_obj_add_uint(doc, bo, "time", br.time);
+          yyjson_mut_obj_add_uint(doc, bo, "delta", br.delta);
+          yyjson_mut_arr_append(brs, bo);
+        }
+        yyjson_mut_obj_add_val(doc, obj, "branches", brs);
+      }
       yyjson_mut_arr_append(arr, obj);
     }
     yyjson_mut_obj_add_val(doc, root, "cone", arr);
@@ -245,7 +269,14 @@ void WaveDb::RegisterDesign(const ir::SimDesign& design) {
   by_path_.clear();
   process_meta_.clear();
   writers_of_signal_.clear();
+  source_files_.clear();
+  branches_by_proc_.clear();
   max_time_ = 0;
+
+  source_files_.reserve(design.files.size());
+  for (const ir::SourceFileInfo& f : design.files) {
+    source_files_.push_back(f.path);
+  }
 
   signals_.reserve(design.signals.size());
   writers_of_signal_.resize(design.signals.size());
@@ -312,6 +343,66 @@ void WaveDb::RecordTransition(SignalId sig, uint64_t time, uint32_t delta, const
       .driver = driver,
       .forced = forced,
   });
+}
+
+void WaveDb::RecordBranchDecision(const sim::BranchDecision& decision) {
+  if (!decision.process.IsValid()) {
+    return;
+  }
+  max_time_ = std::max(max_time_, decision.time);
+  std::string loc_str;
+  if (decision.loc.IsKnown()) {
+    if (decision.loc.file >= 1u && (decision.loc.file - 1u) < source_files_.size()) {
+      loc_str = fmt::format("{}:{}", source_files_[decision.loc.file - 1u], decision.loc.line);
+    } else {
+      loc_str = fmt::format("file{}:{}", decision.loc.file, decision.loc.line);
+    }
+  }
+  branches_by_proc_[decision.process.raw].push_back(BranchProvenance{
+      .loc = std::move(loc_str),
+      .line = decision.loc.line,
+      .col = decision.loc.column,
+      .kind = decision.kind,
+      .condition = decision.condition,
+      .evaluated = decision.evaluated,
+      .taken = decision.taken,
+      .arm_index = decision.arm_index,
+      .time = decision.time,
+      .delta = decision.delta,
+  });
+}
+
+std::vector<BranchProvenance> WaveDb::BranchesForProcessAt(ProcessId proc, uint64_t time) const {
+  std::vector<BranchProvenance> out;
+  if (!proc.IsValid()) {
+    return out;
+  }
+  const auto it = branches_by_proc_.find(proc.raw);
+  if (it == branches_by_proc_.end() || it->second.empty()) {
+    return out;
+  }
+  // Find the latest timestamp <= `time` where `proc` evaluated branches, and return all
+  // branch decisions taken during that activation (capped to 8).
+  const auto& all = it->second;
+  std::optional<uint64_t> target_t;
+  for (const BranchProvenance& br : std::views::reverse(all)) {
+    if (br.time <= time) {
+      target_t = br.time;
+      break;
+    }
+  }
+  if (!target_t.has_value()) {
+    return out;
+  }
+  for (const BranchProvenance& br : all) {
+    if (br.time == *target_t) {
+      out.push_back(br);
+      if (out.size() >= 8u) {
+        break;
+      }
+    }
+  }
+  return out;
 }
 
 Result<WaveDb> WaveDb::LoadVcd(const std::filesystem::path& path) {
@@ -528,6 +619,7 @@ EvidencePacket WaveDb::ActiveDriverCone(std::string_view signal_path, uint64_t t
     if (drv.IsValid() && drv.Index() < process_meta_.size()) {
       const ProcessMeta& pm = process_meta_[drv.Index()];
       node.source_loc = pm.source_loc;
+      node.branches = BranchesForProcessAt(drv, node.last_change_time);
       for (SignalId in_sid : pm.read_signals) {
         if (in_sid.Index() < signals_.size()) {
           node.inputs.push_back(signals_[in_sid.Index()].path);
@@ -608,6 +700,7 @@ EvidencePacket WaveDb::FindXOrigin(std::string_view signal_path, uint64_t time,
     if (drv.IsValid() && drv.Index() < process_meta_.size()) {
       const ProcessMeta& pm = process_meta_[drv.Index()];
       node.source_loc = pm.source_loc;
+      node.branches = BranchesForProcessAt(drv, node.last_change_time);
       for (SignalId in_sid : pm.read_signals) {
         if (in_sid.Index() >= signals_.size()) {
           continue;
@@ -783,6 +876,10 @@ void WaveDbRecorder::CaptureInitial(const StateBuffer& state) {
 void WaveDbRecorder::OnValueChange(uint64_t time, uint32_t delta, SignalId sig, const Logic4& value,
                                    ProcessId driver) {
   db_.RecordTransition(sig, time, delta, value, driver, false);
+}
+
+void WaveDbRecorder::OnBranchDecision(const sim::BranchDecision& decision) {
+  db_.RecordBranchDecision(decision);
 }
 
 }  // namespace svl::wavedb

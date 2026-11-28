@@ -77,6 +77,20 @@ struct RunOptions {
   std::filesystem::path work_dir = std::filesystem::current_path();
 };
 
+/// Runtime `if`/`else`/`case` branch decision recorded for causal cone & X-origin provenance.
+struct BranchDecision {
+  uint64_t time = 0;
+  uint32_t delta = 0;
+  ProcessId process = ProcessId::Invalid();
+  SourceLoc loc = SourceLoc::Unknown();
+  std::string kind;       ///< `"if"`, `"case"`, `"casex"`, `"casez"`
+  std::string condition;  ///< Source expression text (e.g. `"!rst_n"`)
+  std::string evaluated;  ///< Runtime evaluated value (e.g. `"1'b0"`)
+  bool taken = false;     ///< True if `then` arm or matched `case` arm was taken
+  int32_t arm_index =
+      -1;  ///< `0`=then/`1`=else for `if`; matched arm index (`-1`=default) for `case`
+};
+
 /// Optional observation/co-simulation hook (used by `svl_wavedb`, `svl_sc`, `svl_vpi`).
 class PhaseHook {
  public:
@@ -89,6 +103,7 @@ class PhaseHook {
     (void)value;
     (void)driver;
   }
+  virtual void OnBranchDecision(const BranchDecision& decision) { (void)decision; }
   virtual void OnPostponed(uint64_t time, const StateBuffer& state) {
     (void)time;
     (void)state;

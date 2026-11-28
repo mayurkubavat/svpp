@@ -80,6 +80,19 @@ struct InspectSignalEntry {
   uint64_t sample_time = 0;
 };
 
+struct BranchProvenance {
+  std::string loc;  ///< `"file:line"` (or `"file:line:col"` when column known)
+  uint32_t line = 0;
+  uint32_t col = 0;
+  std::string kind;       ///< `"if"` | `"case"` | `"casex"` | `"casez"`
+  std::string condition;  ///< Source condition/selector text
+  std::string evaluated;  ///< Runtime evaluated value
+  bool taken = false;
+  int32_t arm_index = -1;
+  uint64_t time = 0;
+  uint32_t delta = 0;
+};
+
 struct DriverConeNode {
   std::string signal;
   uint32_t depth = 0;
@@ -88,6 +101,7 @@ struct DriverConeNode {
   ProcessId driver_process = ProcessId::Invalid();
   std::string source_loc;
   std::vector<std::string> inputs;
+  std::vector<BranchProvenance> branches;
 };
 
 struct WindowSignalSeries {
@@ -151,6 +165,13 @@ class WaveDb {
   void RecordTransition(SignalId sig, uint64_t time, uint32_t delta, const Logic4& value,
                         ProcessId driver = ProcessId::Invalid(), bool forced = false);
 
+  /// Records a runtime `if`/`case` branch decision for causal provenance attribution.
+  void RecordBranchDecision(const sim::BranchDecision& decision);
+
+  /// Returns recorded branch decisions for a process at (or most recently at/before) `time`.
+  [[nodiscard]] std::vector<BranchProvenance> BranchesForProcessAt(ProcessId proc,
+                                                                   uint64_t time) const;
+
   /// Adds an ad-hoc signal (used by VCD loader or unit tests) and returns its `SignalId`.
   [[nodiscard]] SignalId AddSignal(std::string path, uint32_t width, bool is_signed = false);
 
@@ -196,6 +217,8 @@ class WaveDb {
   std::unordered_map<std::string, SignalId> by_path_;
   std::vector<ProcessMeta> process_meta_;
   std::vector<std::vector<ProcessId>> writers_of_signal_;
+  std::vector<std::string> source_files_;
+  std::unordered_map<uint32_t, std::vector<BranchProvenance>> branches_by_proc_;
   uint64_t max_time_ = 0;
 };
 
@@ -210,6 +233,7 @@ class WaveDbRecorder final : public sim::PhaseHook {
 
   void OnValueChange(uint64_t time, uint32_t delta, SignalId sig, const Logic4& value,
                      ProcessId driver) override;
+  void OnBranchDecision(const sim::BranchDecision& decision) override;
 
  private:
   WaveDb& db_;

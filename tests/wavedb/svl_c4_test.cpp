@@ -103,6 +103,71 @@ TEST(SvlWaveDbTest, FiveEvidenceSeamsCompactionAndVcdRoundTrip) {
   std::filesystem::remove(tmp_vcd);
 }
 
+TEST(SvlWaveDbTest, BranchDecisionProvenanceInConeAndXOrigin) {
+  constexpr std::string_view kSv = R"sv(
+    module pipe_br;
+      logic clk, rst_n;
+      logic [1:0] mode;
+      logic [7:0] stage1_q, data_out;
+
+      initial begin clk = 0; rst_n = 0; mode = 2'd1; end
+      always #5 clk = ~clk;
+
+      always @(posedge clk) begin
+        if (!rst_n) begin
+          data_out <= 8'h00;
+        end else begin
+          case (mode)
+            2'd1: data_out <= stage1_q;
+            default: data_out <= 8'hAA;
+          endcase
+        end
+      end
+
+      initial begin
+        #12; rst_n = 1;
+        #20; $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svl::frontend::CompileString("pipe_br.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svl::wavedb::WaveDb db;
+  svl::wavedb::WaveDbRecorder rec(db, *design);
+  svl::sim::Kernel kernel(*design);
+  rec.CaptureInitial(kernel.State());
+  kernel.SetPhaseHook(&rec);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+
+  // At t=25, `data_out` became X via `if (!rst_n)` (taken=false) and `case (mode)` (arm 0).
+  const auto cone = db.ActiveDriverCone("pipe_br.data_out", 25, 4);
+  ASSERT_FALSE(cone.cone.empty());
+  const auto& root = cone.cone[0];
+  EXPECT_EQ(root.signal, "pipe_br.data_out");
+  ASSERT_GE(root.branches.size(), 2u);
+  EXPECT_EQ(root.branches[0].kind, "if");
+  EXPECT_EQ(root.branches[0].condition, "!rst_n");
+  EXPECT_FALSE(root.branches[0].taken);
+  EXPECT_NE(root.branches[0].loc.find("pipe_br.sv:"), std::string::npos);
+  EXPECT_EQ(root.branches[1].kind, "case");
+  EXPECT_EQ(root.branches[1].condition, "mode");
+  EXPECT_TRUE(root.branches[1].taken);
+  EXPECT_EQ(root.branches[1].arm_index, 0);
+
+  const std::string cone_json = cone.ToJson();
+  EXPECT_NE(cone_json.find("\"branches\":["), std::string::npos) << cone_json;
+  EXPECT_NE(cone_json.find("\"condition\":\"!rst_n\""), std::string::npos) << cone_json;
+
+  // FindXOrigin also carries branch provenance along the X propagation chain!
+  const auto xo = db.FindXOrigin("pipe_br.data_out", 25, 6);
+  ASSERT_FALSE(xo.cone.empty());
+  EXPECT_FALSE(xo.cone[0].branches.empty());
+  EXPECT_NE(xo.ToJson().find("\"branches\":["), std::string::npos);
+}
+
 TEST(SvlQueryTest, TraceIndexWhatIfJournalAndUiSync) {
   constexpr std::string_view kSv = R"sv(
     module top;

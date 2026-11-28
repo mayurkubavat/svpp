@@ -442,6 +442,7 @@ struct ForceReleaseIrStmt {
 
 struct IfIrStmt {
   IrExprPtr cond;
+  std::string cond_text;  ///< Pretty-printed source condition for branch provenance.
   IrStmtPtr then_branch;
   IrStmtPtr else_branch;
 };
@@ -461,6 +462,7 @@ struct CaseIrItem {
 struct CaseIrStmt {
   IrCaseKind kind = IrCaseKind::kCase;
   IrExprPtr selector;
+  std::string selector_text;  ///< Pretty-printed source selector for branch provenance.
   std::vector<CaseIrItem> items;
 };
 
