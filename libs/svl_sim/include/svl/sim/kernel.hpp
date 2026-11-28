@@ -1,0 +1,122 @@
+// =============================================================================
+// svl/sim/kernel.hpp — IEEE 1800-2023 §4.4 Stratified Event-Driven Kernel
+// =============================================================================
+//
+// HOW THIS MODULE WORKS
+// ---------------------
+// `Kernel` executes an immutable `svl::ir::SimDesign` over a planar 4-state
+// `StateBuffer` following the exact IEEE 1800-2023 §4.4 scheduling regions:
+//
+//   Time Wheel (min-ordered map<SimTime, TimeSlot>)
+//     └─ At current time `now_`:
+//          ┌──────────────────────────────────────────────────────┐
+//          │  1. ACTIVE REGION                                    │
+//          │     - Procedural processes, blocking `=`, `$display` │
+//          │     - Continuous assigns & tri-state gates           │
+//          │       (evaluated in parallel via Taskflow + 128B     │
+//          │        PartitionWriteLog when BackendKind::Parallel) │
+//          │     - Multi-driver `SimNet` `ResolveTri` updates     │
+//          ├──────────────────────────────────────────────────────┤
+//          │  2. INACTIVE REGION (`#0` delayed resumptions)       │
+//          ├──────────────────────────────────────────────────────┤
+//          │  3. NBA REGION (non-blocking `<=` commits)           │
+//          │     └─ Any signal change wakes sensitive processes   │
+//          │        back into Active (delta-cycle loop!)          │
+//          ├──────────────────────────────────────────────────────┤
+//          │  4. POSTPONED REGION (`$strobe`, VCD, PhaseHook)     │
+//          └──────────────────────────────────────────────────────┘
+//
+// Determinism invariant:
+//   `BackendKind::kCpuScalar` and `BackendKind::kCpuParallel` ALWAYS produce
+//   bit-identical stdout, final `StateBuffer`, and `end_time`.
+// =============================================================================
+
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "svl/base/error.hpp"
+#include "svl/base/ids.hpp"
+#include "svl/base/logic4.hpp"
+#include "svl/base/state_buffer.hpp"
+#include "svl/ir/design.hpp"
+#include "svl/ir/partition.hpp"
+
+namespace svl::sim {
+
+enum class BackendKind : uint8_t {
+  kCpuScalar,
+  kCpuParallel,
+};
+
+struct RunOptions {
+  BackendKind backend = BackendKind::kCpuScalar;
+  uint32_t threads = 4;
+  std::optional<uint64_t> max_time;
+  bool strict_time_limit = false;
+  uint64_t max_deltas_per_time = 100'000;
+  std::optional<std::filesystem::path> vcd_path;
+  std::filesystem::path work_dir = std::filesystem::current_path();
+};
+
+/// Optional observation/co-simulation hook (used by `svl_wavedb`, `svl_sc`, `svl_vpi`).
+class PhaseHook {
+ public:
+  virtual ~PhaseHook() = default;
+  virtual void OnValueChange(uint64_t time, uint32_t delta, SignalId sig, const Logic4& value,
+                             ProcessId driver) {
+    (void)time;
+    (void)delta;
+    (void)sig;
+    (void)value;
+    (void)driver;
+  }
+  virtual void OnPostponed(uint64_t time, const StateBuffer& state) {
+    (void)time;
+    (void)state;
+  }
+};
+
+struct RunResult {
+  uint64_t end_time = 0;
+  uint64_t delta_count = 0;
+  uint64_t wall_us = 0;
+  bool finished_by_system_task = false;
+  bool hit_time_limit = false;
+  std::string stdout_text;
+};
+
+/// IEEE 1800-2023 §4.4 simulation kernel owning live `StateBuffer` and event queues.
+class Kernel {
+ public:
+  Kernel(const ir::SimDesign& design, RunOptions options = {});
+  ~Kernel();
+
+  Kernel(const Kernel&) = delete;
+  Kernel& operator=(const Kernel&) = delete;
+
+  void SetPhaseHook(PhaseHook* hook) noexcept { hook_ = hook; }
+
+  /// Runs the simulation until `$finish`, event exhaustion, or `max_time`.
+  [[nodiscard]] Result<RunResult> Run();
+
+  [[nodiscard]] uint64_t CurrentTime() const noexcept { return now_; }
+  [[nodiscard]] const StateBuffer& State() const noexcept { return state_; }
+  [[nodiscard]] StateBuffer& MutableState() noexcept { return state_; }
+
+ private:
+  struct Impl;
+  const ir::SimDesign& design_;
+  RunOptions options_;
+  StateBuffer state_;
+  uint64_t now_ = 0;
+  PhaseHook* hook_ = nullptr;
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace svl::sim

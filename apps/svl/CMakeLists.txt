@@ -1,0 +1,4 @@
+add_executable(svl main.cpp)
+
+target_link_libraries(svl PRIVATE svl::frontend svl::sim yyjson::yyjson)
+svl_apply_strict_cxx(svl)

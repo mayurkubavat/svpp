@@ -1,0 +1,611 @@
+// =============================================================================
+// svl/ir/design.hpp — Format-Neutral Immutable Simulation IR (`SimDesign`)
+// =============================================================================
+//
+// HOW THIS MODULE WORKS
+// ---------------------
+// `svl_ir` is the strict architectural seam between the compiler frontend
+// (`svl_lang` + `svl_frontend`) and the simulation/debug backends (`svl_sim`,
+// `svl_wavedb`, `svl_query`, `svl_sc`, `svl_vpi`, `svl_dpi`):
+//
+//   svl_lang (AST/Elab) ──► svl_frontend ──► svl_ir::SimDesign ──► svl_sim
+//                                                 │
+//                                                 ├── Zero dependency on svl_lang!
+//                                                 ├── Dense uint32_t IDs everywhere
+//                                                 └── Immutable after elaboration
+//
+// Because `SimDesign` is completely immutable once constructed, Taskflow worker
+// threads in `svl_sim` read it concurrently with zero synchronization overhead.
+// =============================================================================
+
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <variant>
+#include <vector>
+
+#include "svl/base/error.hpp"
+#include "svl/base/ids.hpp"
+#include "svl/base/logic4.hpp"
+
+namespace svl::ir {
+
+// =============================================================================
+// 1. Metadata & Dense Structural Declarations
+// =============================================================================
+
+struct TimescaleInfo {
+  int32_t unit_exp = -9;
+  int32_t precision_exp = -9;
+};
+
+struct SourceFileInfo {
+  uint32_t id = 0;
+  std::string path;
+};
+
+struct StructFieldInfo {
+  std::string name;
+  uint32_t lsb_offset = 0;
+  uint32_t width = 1;
+  bool is_signed = false;
+  bool four_state = true;
+};
+
+struct SimSignal {
+  SignalId id = SignalId::Invalid();
+  ScopeId scope = ScopeId::Invalid();
+  std::string name;
+  std::string full_path;
+  uint32_t width = 1;
+  int32_t msb = 0;
+  int32_t lsb = 0;
+  bool is_signed = false;
+  bool four_state = true;
+  NetKind net_kind = NetKind::kVar;
+  bool is_port = false;
+  bool is_inout = false;
+  Logic4 init_val = Logic4::AllX(1);
+  NetId backing_net = NetId::Invalid();  ///< Non-invalid when driven via multi-driver `SimNet`.
+  std::vector<StructFieldInfo> struct_fields;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct ArrayDimInfo {
+  int32_t left = 0;
+  int32_t right = 0;
+  uint32_t count = 0;
+};
+
+struct SimArray {
+  ArrayId id = ArrayId::Invalid();
+  ScopeId scope = ScopeId::Invalid();
+  std::string name;
+  std::string full_path;
+  uint32_t elem_width = 1;
+  bool elem_signed = false;
+  bool elem_four_state = true;
+  std::vector<ArrayDimInfo> dims;
+  uint32_t total_elems = 0;
+  Logic4 elem_init = Logic4::AllX(1);
+  SourceLoc loc = SourceLoc::Unknown();
+
+  /// Converts a user SV index `idx` along dimension `dim_idx` into a 0-based
+  /// normalized offset (`std::nullopt` if out of bounds).
+  [[nodiscard]] std::optional<uint32_t> NormalizeIndex(size_t dim_idx, int64_t idx) const noexcept {
+    if (dim_idx >= dims.size()) {
+      return std::nullopt;
+    }
+    const ArrayDimInfo& d = dims[dim_idx];
+    if (d.left <= d.right) {
+      if (idx < d.left || idx > d.right) {
+        return std::nullopt;
+      }
+      return static_cast<uint32_t>(idx - d.left);
+    }
+    if (idx > d.left || idx < d.right) {
+      return std::nullopt;
+    }
+    return static_cast<uint32_t>(d.left - idx);
+  }
+};
+
+struct NetDriverSlot {
+  DriverId id = DriverId::Invalid();
+  uint32_t bit_lsb = 0;  ///< Slice LSB on target net (`0` for full-net driver).
+  uint32_t width = 1;    ///< Slice width on target net.
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+/// Multi-driver resolved net (IEEE 1800-2023 §6.6: `wire`/`tri`/`tri0`/`tri1`).
+struct SimNet {
+  NetId id = NetId::Invalid();
+  SignalId signal = SignalId::Invalid();
+  NetKind kind = NetKind::kWire;
+  uint32_t width = 1;
+  std::vector<NetDriverSlot> drivers;
+};
+
+struct SimScope {
+  ScopeId id = ScopeId::Invalid();
+  ScopeId parent = ScopeId::Invalid();
+  std::string name;
+  std::string full_path;
+  std::string module_name;
+  std::vector<ScopeId> children;
+  std::vector<SignalId> signals;
+  std::vector<ArrayId> arrays;
+};
+
+// =============================================================================
+// 2. Expression IR
+// =============================================================================
+
+struct IrExpr;
+struct IrStmt;
+using IrExprPtr = std::unique_ptr<IrExpr>;
+using IrStmtPtr = std::unique_ptr<IrStmt>;
+
+enum class IrUnaryOp : uint8_t {
+  kPlus,
+  kMinus,
+  kBitNot,
+  kLogNot,
+  kRedAnd,
+  kRedNand,
+  kRedOr,
+  kRedNor,
+  kRedXor,
+  kRedXnor,
+};
+
+enum class IrBinaryOp : uint8_t {
+  kAdd,
+  kSub,
+  kMul,
+  kDiv,
+  kMod,
+  kPow,
+  kBitAnd,
+  kBitOr,
+  kBitXor,
+  kBitXnor,
+  kLogAnd,
+  kLogOr,
+  kEq,
+  kNeq,
+  kCaseEq,
+  kCaseNeq,
+  kWildEq,
+  kWildNeq,
+  kLt,
+  kLe,
+  kGt,
+  kGe,
+  kShl,
+  kShr,
+  kAShl,
+  kAShr,
+};
+
+struct ConstExpr {
+  Logic4 value;
+  bool is_unsized_fill = false;  ///< True for `'0`, `'1`, `'x`, `'z` (adapts to context width).
+  Bit4 fill_bit = Bit4::kZero;
+};
+
+struct StringConstExpr {
+  std::string value;
+};
+
+struct SignalReadExpr {
+  SignalId signal = SignalId::Invalid();
+};
+
+struct ArrayReadExpr {
+  ArrayId array = ArrayId::Invalid();
+  std::vector<IrExprPtr> indices;
+};
+
+struct LocalReadExpr {
+  uint32_t slot = 0;  ///< Index into active function/task/block local frame.
+  uint32_t width = 32;
+  bool is_signed = true;
+  bool four_state = false;
+};
+
+struct UnaryIrExpr {
+  IrUnaryOp op = IrUnaryOp::kPlus;
+  IrExprPtr operand;
+};
+
+struct BinaryIrExpr {
+  IrBinaryOp op = IrBinaryOp::kAdd;
+  IrExprPtr lhs;
+  IrExprPtr rhs;
+};
+
+struct TernaryIrExpr {
+  IrExprPtr cond;
+  IrExprPtr then_expr;
+  IrExprPtr else_expr;
+};
+
+struct ConcatIrExpr {
+  std::vector<IrExprPtr> parts;
+};
+
+struct ReplicateIrExpr {
+  uint32_t count = 1;
+  std::vector<IrExprPtr> parts;
+};
+
+/// Bit-select or part-select on any expression (with optional dynamic LSB/index).
+struct SliceIrExpr {
+  IrExprPtr base;
+  IrExprPtr lsb_expr;  ///< Normalized 0-based bit offset from LSB of `base`.
+  uint32_t width = 1;  ///< Constant slice width.
+  bool result_signed = false;
+  int32_t base_lsb = 0;         ///< Base vector's declared LSB (subtracted when dynamic index).
+  bool base_descending = true;  ///< True for `[msb:lsb]` with `msb >= lsb`.
+  bool raw_zero_based =
+      false;  ///< True when `lsb_expr` is already 0-based (e.g. packed struct field).
+};
+
+struct CastIrExpr {
+  uint32_t target_width = 0;  ///< `0` means preserve width (e.g. `signed'(x)`).
+  std::optional<bool> target_signed;
+  IrExprPtr operand;
+};
+
+enum class SysFuncKind : uint8_t {
+  kTime,
+  kStime,
+  kSigned,
+  kUnsigned,
+  kClog2,
+  kBits,
+};
+
+struct SysFuncIrExpr {
+  SysFuncKind kind = SysFuncKind::kTime;
+  std::vector<IrExprPtr> args;
+};
+
+struct FuncCallIrExpr {
+  uint32_t subprogram_id = 0;
+  std::vector<IrExprPtr> args;
+  /// Optional out/inout/ref writeback targets matching `args` by index.
+  std::vector<std::optional<struct IrLvalue>> arg_lvals;
+};
+
+using IrExprVariant =
+    std::variant<ConstExpr, StringConstExpr, SignalReadExpr, ArrayReadExpr, LocalReadExpr,
+                 UnaryIrExpr, BinaryIrExpr, TernaryIrExpr, ConcatIrExpr, ReplicateIrExpr,
+                 SliceIrExpr, CastIrExpr, SysFuncIrExpr, FuncCallIrExpr>;
+
+struct IrExpr {
+  IrExprVariant node;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+// =============================================================================
+// 3. Lvalues & Statements
+// =============================================================================
+
+struct BitSliceTarget {
+  IrExprPtr lsb_expr;  ///< Normalized 0-based bit offset (null = constant `const_lsb`).
+  uint32_t const_lsb = 0;
+  uint32_t width = 1;
+  int32_t base_lsb = 0;
+  bool base_descending = true;
+  bool raw_zero_based = false;
+};
+
+struct SignalLval {
+  SignalId signal = SignalId::Invalid();
+  std::optional<BitSliceTarget> slice;
+};
+
+struct ArrayLval {
+  ArrayId array = ArrayId::Invalid();
+  std::vector<IrExprPtr> indices;
+  std::optional<BitSliceTarget> slice;
+};
+
+struct LocalLval {
+  uint32_t slot = 0;
+  uint32_t width = 32;
+  bool is_signed = true;
+  bool four_state = false;
+  std::optional<BitSliceTarget> slice;
+};
+
+struct ConcatLval {
+  std::vector<struct IrLvalue> parts;  ///< MSB-first elements.
+};
+
+struct IrLvalue {
+  std::variant<SignalLval, ArrayLval, LocalLval, ConcatLval> target;
+  uint32_t width = 1;
+  bool is_signed = false;
+  bool four_state = true;
+};
+
+enum class IrEdge : uint8_t {
+  kLevel,
+  kPosedge,
+  kNegedge,
+  kEdge,
+};
+
+struct Sensitivity {
+  SignalId signal = SignalId::Invalid();
+  IrEdge edge = IrEdge::kLevel;
+};
+
+struct NopStmt {};
+
+struct BlockIrStmt {
+  std::vector<IrStmtPtr> stmts;
+};
+
+struct AssignIrStmt {
+  bool non_blocking = false;
+  IrLvalue lhs;
+  IrExprPtr rhs;
+  IrExprPtr intra_delay;
+};
+
+struct ForceReleaseIrStmt {
+  bool is_force = true;
+  SignalId signal = SignalId::Invalid();
+  IrExprPtr rhs;
+};
+
+struct IfIrStmt {
+  IrExprPtr cond;
+  IrStmtPtr then_branch;
+  IrStmtPtr else_branch;
+};
+
+enum class IrCaseKind : uint8_t {
+  kCase,
+  kCasex,
+  kCasez,
+};
+
+struct CaseIrItem {
+  bool is_default = false;
+  std::vector<IrExprPtr> patterns;
+  IrStmtPtr body;
+};
+
+struct CaseIrStmt {
+  IrCaseKind kind = IrCaseKind::kCase;
+  IrExprPtr selector;
+  std::vector<CaseIrItem> items;
+};
+
+struct ForIrStmt {
+  std::vector<IrStmtPtr> init;
+  IrExprPtr cond;
+  std::vector<IrStmtPtr> step;
+  IrStmtPtr body;
+};
+
+struct WhileIrStmt {
+  bool is_do_while = false;
+  IrExprPtr cond;
+  IrStmtPtr body;
+};
+
+struct RepeatIrStmt {
+  IrExprPtr count;
+  IrStmtPtr body;
+};
+
+struct ForeverIrStmt {
+  IrStmtPtr body;
+};
+
+struct DelayIrStmt {
+  IrExprPtr delay;
+  IrStmtPtr body;
+};
+
+struct EventWaitIrStmt {
+  std::vector<Sensitivity> events;
+  IrStmtPtr body;
+};
+
+struct WaitCondIrStmt {
+  IrExprPtr cond;
+  IrStmtPtr body;
+};
+
+struct TaskCallIrStmt {
+  uint32_t subprogram_id = 0;
+  std::vector<IrExprPtr> args;
+  std::vector<std::optional<IrLvalue>> arg_lvals;
+};
+
+struct ReturnIrStmt {
+  IrExprPtr value;
+};
+struct BreakIrStmt {};
+struct ContinueIrStmt {};
+
+enum class DisplayKind : uint8_t {
+  kDisplay,
+  kWrite,
+  kStrobe,
+  kInfo,
+  kWarning,
+  kError,
+  kFatal,
+};
+
+struct DisplayIrStmt {
+  DisplayKind kind = DisplayKind::kDisplay;
+  std::vector<IrExprPtr> args;
+};
+
+struct ReadMemIrStmt {
+  bool is_hex = true;
+  IrExprPtr filename_expr;
+  ArrayId array = ArrayId::Invalid();
+  IrExprPtr start_expr;
+  IrExprPtr finish_expr;
+};
+
+struct FinishIrStmt {
+  bool is_stop = false;
+};
+
+struct AssertIrStmt {
+  IrExprPtr cond;
+  IrStmtPtr pass_stmt;
+  IrStmtPtr fail_stmt;
+};
+
+using IrStmtVariant =
+    std::variant<NopStmt, BlockIrStmt, AssignIrStmt, ForceReleaseIrStmt, IfIrStmt, CaseIrStmt,
+                 ForIrStmt, WhileIrStmt, RepeatIrStmt, ForeverIrStmt, DelayIrStmt, EventWaitIrStmt,
+                 WaitCondIrStmt, TaskCallIrStmt, ReturnIrStmt, BreakIrStmt, ContinueIrStmt,
+                 DisplayIrStmt, ReadMemIrStmt, FinishIrStmt, AssertIrStmt>;
+
+struct IrStmt {
+  IrStmtVariant node;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+// =============================================================================
+// 4. Subprograms, Processes & Top-Level `SimDesign`
+// =============================================================================
+
+enum class ArgDir : uint8_t {
+  kInput,
+  kOutput,
+  kInout,
+  kRef,
+};
+
+struct SubprogramArgMeta {
+  std::string name;
+  ArgDir dir = ArgDir::kInput;
+  uint32_t local_slot = 0;
+  uint32_t width = 32;
+  bool is_signed = false;
+  bool four_state = true;
+};
+
+struct LocalSlotMeta {
+  std::string name;
+  uint32_t width = 32;
+  bool is_signed = true;
+  bool four_state = false;
+  Logic4 init_val = Logic4::Zero(32, true);
+};
+
+struct SimSubprogram {
+  uint32_t id = 0;
+  std::string full_path;
+  bool is_task = false;
+  bool is_automatic = false;
+  bool returns_void = true;
+  uint32_t return_slot = 0;  ///< Slot `0` holds implicit function-name return value.
+  uint32_t return_width = 1;
+  bool return_signed = false;
+  bool return_four_state = true;
+  std::vector<SubprogramArgMeta> args;
+  std::vector<LocalSlotMeta> locals;
+  std::vector<IrStmtPtr> body;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+enum class SimProcessKind : uint8_t {
+  kInitial,
+  kFinal,
+  kAlways,
+  kAlwaysComb,
+  kAlwaysFf,
+  kAlwaysLatch,
+  kContinuousAssign,
+  kGatePrimitive,
+};
+
+enum class SimGateKind : uint8_t {
+  kAnd,
+  kNand,
+  kOr,
+  kNor,
+  kXor,
+  kXnor,
+  kBuf,
+  kNot,
+  kBufif0,
+  kBufif1,
+  kNotif0,
+  kNotif1,
+};
+
+/// Continuous-assign or tri-state gate driver target into a `SimNet`.
+struct NetDriverTarget {
+  NetId net = NetId::Invalid();
+  DriverId driver = DriverId::Invalid();
+  uint32_t slice_lsb = 0;
+  uint32_t width = 1;
+};
+
+struct GateEvalSpec {
+  SimGateKind kind = SimGateKind::kBufif1;
+  uint32_t width = 1;
+  IrExprPtr data_expr;
+  IrExprPtr ctrl_expr;  ///< For `bufif*` / `notif*` (scalar broadcast or per-bit vector).
+  std::vector<IrExprPtr> extra_inputs;  ///< For multi-input `and`/`or`/`xor`/etc.
+  std::optional<NetDriverTarget> net_target;
+  std::optional<IrLvalue> direct_target;
+};
+
+struct SimProcess {
+  ProcessId id = ProcessId::Invalid();
+  ScopeId scope = ScopeId::Invalid();
+  SimProcessKind kind = SimProcessKind::kInitial;
+  std::vector<Sensitivity> sensitivity;
+  std::vector<LocalSlotMeta> locals;  ///< Block-local automatic variables (e.g. `for (int i = 0)`).
+  IrStmtPtr body;                     ///< Used by procedural processes & direct continuous assigns.
+  IrExprPtr cont_rhs;                 ///< Used by net-driving continuous assigns.
+  std::optional<NetDriverTarget> cont_net_target;
+  std::optional<GateEvalSpec> gate_spec;
+  std::vector<SignalId> read_signals;
+  std::vector<SignalId> write_signals;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+/// Immutable, dense-indexed design representation consumed by `svl_sim` & `svl_wavedb`.
+struct SimDesign {
+  TimescaleInfo timescale{};
+  std::vector<SourceFileInfo> files;
+  std::vector<SimScope> scopes;
+  std::vector<SimSignal> signals;
+  std::vector<SimArray> arrays;
+  std::vector<SimNet> nets;
+  std::vector<SimSubprogram> subprograms;
+  std::vector<SimProcess> processes;
+
+  std::unordered_map<std::string, SignalId> signal_by_path;
+  std::unordered_map<std::string, ArrayId> array_by_path;
+  std::unordered_map<std::string, ScopeId> scope_by_path;
+
+  [[nodiscard]] std::optional<SignalId> FindSignal(std::string_view path) const {
+    const auto it = signal_by_path.find(std::string(path));
+    return it != signal_by_path.end() ? std::optional<SignalId>(it->second) : std::nullopt;
+  }
+};
+
+}  // namespace svl::ir

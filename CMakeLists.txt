@@ -41,6 +41,10 @@ include(Dependencies)
 #   svl_base -> svl_lang -> svl_ir -> svl_frontend -> svl_sim -> svl_wavedb -> svl_query
 add_subdirectory(libs/svl_base)
 add_subdirectory(libs/svl_lang)
+add_subdirectory(libs/svl_ir)
+add_subdirectory(libs/svl_frontend)
+add_subdirectory(libs/svl_sim)
+add_subdirectory(apps/svl)
 
 if(SVL_BUILD_TESTS)
   enable_testing()

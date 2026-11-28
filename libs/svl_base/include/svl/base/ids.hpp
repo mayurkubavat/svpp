@@ -37,6 +37,7 @@ struct StrongId {
   constexpr StrongId() noexcept = default;
   constexpr explicit StrongId(uint32_t index) noexcept : raw(index) {}
 
+  [[nodiscard]] static constexpr StrongId Invalid() noexcept { return StrongId{}; }
   [[nodiscard]] constexpr bool IsValid() const noexcept { return raw != kInvalid; }
   [[nodiscard]] constexpr size_t Index() const noexcept { return static_cast<size_t>(raw); }
 
@@ -53,6 +54,8 @@ struct StmtIdTag {};
 struct PartitionIdTag {};
 struct ClassIdTag {};
 struct ObjectIdTag {};
+struct NetIdTag {};
+struct DriverIdTag {};
 
 /// 1-based source file identifier (`0` is reserved for `SourceLoc::Unknown()`).
 using FileId = StrongId<FileIdTag>;
@@ -72,6 +75,10 @@ using PartitionId = StrongId<PartitionIdTag>;
 using ClassId = StrongId<ClassIdTag>;
 /// Dense 0-based heap-allocated SystemVerilog class instance handle (`0` == `null`).
 using ObjectId = StrongId<ObjectIdTag>;
+/// Dense 0-based multi-driver resolved net (`wire`/`tri`/`tri0`/`tri1`) identifier.
+using NetId = StrongId<NetIdTag>;
+/// Dense 0-based driver slot index within a multi-driver `SimNet`.
+using DriverId = StrongId<DriverIdTag>;
 
 }  // namespace svl
 

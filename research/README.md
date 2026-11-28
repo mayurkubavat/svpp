@@ -23,6 +23,7 @@ Obsidian-compatible Map of Content (MOC) for `svl` engineering decisions, IEEE 1
 - [[2026-11-27-mcp-live-studio-bridge]] — Pure-`std` zero-`std::net` atomic mailbox `FileMailboxUiBridge` connecting `svl mcp` (`ui_snapshot` HITL wait + `ui_wait_decision`) directly to live `SVL.app`, plus interactive Sim Transport Bar and `WhatIfDrawer`.
 - [[2026-11-27-cpp23-c0-base-and-scaffold]] — C++23 Migration Milestone `C0` (completed): zero-Rust CMake 3.28+ presets (`dev`, `asan-ubsan`, `tsan`, `release`, `linux-gcc`, `linux-clang`), 6-stage quality gate, `libs/svl_base` (`Error`/`Result`, `Arena`, planar `Logic4`, `StateBuffer`, 128B `PartitionWriteLog`, `yyjson` `UiState`/`FileMailboxUiBridge`), and `docs/internals/00-base-and-memory-layout.md`.
 - [[2026-11-27-cpp23-c1-clean-room-svl-lang]] — C++23 Migration Milestone `C1` (completed): clean-room IEEE 1800-2023 C++23 frontend `libs/svl_lang` (zero `slang`: `SourceManager`, `Lexer`, `Preprocessor` with macro provenance & `timescale`, Table 11-2 Pratt `Parser`, `Elaborator` with `generate` unrolling & packed structs, 28/28 real SystemC SV fixtures parsed under ASan/TSan).
+- [[2026-11-27-cpp23-c2-ir-kernel-and-cli]] — C++23 Migration Milestone `C2` (completed): `libs/svl_ir`, `libs/svl_frontend`, `libs/svl_sim` (IEEE 1800 §4.4 kernel + Taskflow parallel wave + VCD), and `apps/svl` CLI — **19/19** `eval_harness.py` `insim` parity across `release` (2.0× faster than Rust `v0.4`!), `asan-ubsan`, and `tsan`.
 
 ## Conventions
 

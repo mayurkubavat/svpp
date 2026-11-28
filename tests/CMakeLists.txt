@@ -14,3 +14,8 @@ target_link_libraries(svl_lang_test PRIVATE svl::lang GTest::gtest_main)
 target_compile_definitions(svl_lang_test PRIVATE SVL_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 svl_apply_test_cxx(svl_lang_test)
 gtest_discover_tests(svl_lang_test)
+
+add_executable(svl_sim_test sim/svl_sim_test.cpp)
+target_link_libraries(svl_sim_test PRIVATE svl::frontend svl::sim GTest::gtest_main)
+svl_apply_test_cxx(svl_sim_test)
+gtest_discover_tests(svl_sim_test)

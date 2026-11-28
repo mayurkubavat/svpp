@@ -49,6 +49,12 @@ if(SVL_ENABLE_PARALLEL)
   if(TARGET Taskflow AND NOT TARGET Taskflow::Taskflow)
     add_library(Taskflow::Taskflow ALIAS Taskflow)
   endif()
+  if(TARGET Taskflow)
+    get_target_property(_tf_inc Taskflow INTERFACE_INCLUDE_DIRECTORIES)
+    if(_tf_inc)
+      set_target_properties(Taskflow PROPERTIES INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${_tf_inc}")
+    endif()
+  endif()
 endif()
 
 # 4. GoogleTest — always build statically from source so ASan/UBSan/TSan

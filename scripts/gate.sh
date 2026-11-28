@@ -48,7 +48,7 @@ if [[ -n "${CLANG_TIDY}" && -f out/build/dev/compile_commands.json ]]; then
         LIB_SRCS+=("$f")
     done < <(find libs -type f -name '*.cpp' -print0 2>/dev/null)
     if [[ ${#LIB_SRCS[@]} -gt 0 ]]; then
-        EXTRA_ARGS=()
+        EXTRA_ARGS=(--extra-arg="-Wno-missing-designated-field-initializers")
         if [[ "$(uname -s)" == "Darwin" ]]; then
             SDK_PATH="$(xcrun --show-sdk-path)"
             EXTRA_ARGS+=(--extra-arg="-isysroot${SDK_PATH}")
@@ -69,7 +69,15 @@ if grep -rnE '#include[[:space:]]*[<"]svl/(ir|frontend|sim|wavedb|query|sc|dpi|v
     echo "ERROR: libs/svl_lang violates acyclic include DAG!"
     exit 1
 fi
-if grep -rnE '#include[[:space:]]*<(sys/socket\.h|netdb\.h|arpa/inet\.h|curl/|boost/beast|httplib\.h)' libs/svl_base/ libs/svl_lang/ ; then
+if grep -rnE '#include[[:space:]]*[<"]svl/(lang|frontend|sim|wavedb|query|sc|dpi|vpi|mcp|ai)/' libs/svl_ir/ ; then
+    echo "ERROR: libs/svl_ir must never depend on svl_lang or higher layers!"
+    exit 1
+fi
+if grep -rnE '#include[[:space:]]*[<"]svl/(lang|frontend|wavedb|query|sc|dpi|vpi|mcp|ai)/' libs/svl_sim/ ; then
+    echo "ERROR: libs/svl_sim must never depend on svl_lang or higher layers!"
+    exit 1
+fi
+if grep -rnE '#include[[:space:]]*<(sys/socket\.h|netdb\.h|arpa/inet\.h|curl/|boost/beast|httplib\.h)' libs/svl_base/ libs/svl_lang/ libs/svl_ir/ libs/svl_frontend/ libs/svl_sim/ ; then
     echo "ERROR: core libraries must have zero HTTP/network socket dependencies!"
     exit 1
 fi
