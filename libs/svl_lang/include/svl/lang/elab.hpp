@@ -60,9 +60,26 @@ struct ResolvedType {
   int32_t lsb = 0;
   bool is_signed = false;
   bool four_state = true;
-  std::string type_name;  ///< Preserved for `class`, `interface`, `semaphore`, `mailbox`.
+  std::string
+      type_name;  ///< Preserved for `class`, `interface`, `semaphore`, `mailbox`, `process`.
   std::string modport_name;
   std::vector<ResolvedStructField> struct_fields;
+  std::vector<std::pair<std::string, Logic4>> enum_members;
+};
+
+/// Resolved compile-time argument for a parameterized class specialization (`Box #(int, 8)`).
+struct ClassSpecArg {
+  std::string param_name;  ///< Empty if positional.
+  bool is_type = false;
+  ResolvedType type_val;
+  Logic4 value_val = Logic4::Zero(32, true);
+};
+
+/// Parameterized class specialization discovered during elaboration.
+struct ClassSpecialization {
+  std::string mangled_name;
+  std::string base_class_name;
+  std::vector<ClassSpecArg> args;
 };
 
 /// Resolved unpacked dimension (`[left:right]`, dynamic `[]`, queue `[$]`, or associative).
@@ -133,6 +150,7 @@ struct ElaboratedDesign {
   std::unordered_map<std::string, const ClassDecl*> unit_classes;
   std::unordered_map<std::string, const SubprogramDecl*> unit_subprograms;
   std::unordered_map<std::string, const DpiImportDecl*> unit_dpi_decls;
+  std::unordered_map<std::string, ClassSpecialization> class_specializations;
 
   /// Returns the total elaborated instance count across all roots.
   [[nodiscard]] size_t TotalInstances() const noexcept;

@@ -59,6 +59,11 @@ add_dependencies(svl_c5_test svl_dpi_sample_lib svl_vpi_sample_plugin)
 svl_apply_test_cxx(svl_c5_test)
 gtest_discover_tests(svl_c5_test)
 
+add_executable(svl_hvl_v06_test sim/svl_hvl_v06_test.cpp)
+target_link_libraries(svl_hvl_v06_test PRIVATE svl::frontend svl::sim GTest::gtest_main)
+svl_apply_test_cxx(svl_hvl_v06_test)
+gtest_discover_tests(svl_hvl_v06_test)
+
 add_executable(svl_c6_studio_test studio/svl_c6_studio_test.cpp)
 target_link_libraries(svl_c6_studio_test PRIVATE svl::studio_core GTest::gtest_main)
 target_compile_definitions(svl_c6_studio_test PRIVATE

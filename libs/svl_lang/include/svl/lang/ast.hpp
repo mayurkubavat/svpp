@@ -111,6 +111,13 @@ struct EnumMemberDecl {
   SourceLoc loc = SourceLoc::Unknown();
 };
 
+struct ClassParamArg {
+  std::string param_name;  ///< Empty for positional `#(int, 8)`, set for `.T(int)`.
+  bool is_type = false;
+  std::unique_ptr<DataType> type_val;
+  ExprPtr expr_val;
+};
+
 struct DataType {
   BaseTypeKind kind = BaseTypeKind::kLogic;
   NetKind net_kind = NetKind::kNone;
@@ -119,6 +126,7 @@ struct DataType {
   std::string type_name;     ///< For `kNamed` or `kVirtualInterface` (interface name).
   std::string modport_name;  ///< Optional `.modport` on `virtual interface` or interface port.
   std::string package_name;  ///< Optional `pkg::type_name`.
+  std::vector<ClassParamArg> class_param_args;  ///< Parameterized class args `#(T, N)`.
   std::vector<RangeDim> packed_dims;
   std::vector<StructFieldDecl> struct_fields;
   std::vector<EnumMemberDecl> enum_members;
@@ -666,6 +674,7 @@ struct ClockingDecl {
 struct ClassDecl {
   std::string name;
   std::string base_name;
+  std::vector<ClassParamArg> base_param_args;
   bool is_virtual = false;
   std::vector<ParamDecl> params;
   std::vector<VarDecl> fields;

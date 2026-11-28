@@ -68,6 +68,15 @@ enum class HvlKind : uint8_t {
   kString,
   kClassObject,
   kVirtualInterface,
+  kProcess,
+};
+
+struct SimEnumDef {
+  uint32_t id = 0;
+  std::string name;
+  uint32_t width = 32;
+  bool is_signed = true;
+  std::vector<std::pair<std::string, Logic4>> members;
 };
 
 struct SimSignal {
@@ -83,6 +92,7 @@ struct SimSignal {
   NetKind net_kind = NetKind::kVar;
   HvlKind hvl_kind = HvlKind::kNone;
   ClassId class_id = ClassId::Invalid();
+  std::optional<uint32_t> enum_id;
   bool hvl_key_is_string = false;   ///< For `kAssocArray`: true if keyed by `string`.
   bool hvl_elem_is_string = false;  ///< For `kQueue`/`kDynArray`: true if element type is `string`.
   uint32_t hvl_elem_width = 32;
@@ -295,15 +305,22 @@ enum class SysFuncKind : uint8_t {
   kRose,
   kFell,
   kStable,
+  kProcessSelf,
+  kFopen,
+  kFeof,
+  kFgets,
+  kFscanf,
 };
 
 struct SysFuncIrExpr {
   SysFuncKind kind = SysFuncKind::kTime;
   std::vector<IrExprPtr> args;
+  std::vector<std::optional<struct IrLvalue>> arg_lvals;
 };
 
 struct FuncCallIrExpr {
   uint32_t subprogram_id = 0;
+  bool preserve_this = false;  ///< True for `super.method(...)` direct base dispatch.
   std::vector<IrExprPtr> args;
   /// Optional out/inout/ref writeback targets matching `args` by index.
   std::vector<std::optional<struct IrLvalue>> arg_lvals;
@@ -334,6 +351,7 @@ struct ObjFieldReadIrExpr {
   IrExprPtr obj_expr;
   std::string field_name;
   bool preponed_sample = false;  ///< True when reading via a `clocking` block (`#1step`).
+  uint64_t input_skew = 0;       ///< Positive clocking input skew `#N` (0 = `#1step` / `#0`).
 };
 
 struct ThisIrExpr {};
@@ -372,6 +390,7 @@ struct BitSliceTarget {
 struct SignalLval {
   SignalId signal = SignalId::Invalid();
   std::optional<BitSliceTarget> slice;
+  uint64_t clocking_skew = 0;  ///< Non-zero when driving through a `clocking` block with `#N`.
 };
 
 struct ArrayLval {
@@ -411,6 +430,8 @@ struct IrLvalue {
   bool is_signed = false;
   bool four_state = true;
   HvlKind hvl_kind = HvlKind::kNone;
+  ClassId class_id = ClassId::Invalid();
+  std::optional<uint32_t> enum_id;
 };
 
 enum class IrEdge : uint8_t {
@@ -428,6 +449,7 @@ struct Sensitivity {
 struct NopStmt {};
 
 struct BlockIrStmt {
+  std::string label;
   std::vector<IrStmtPtr> stmts;
 };
 
@@ -509,6 +531,7 @@ struct WaitCondIrStmt {
 
 struct TaskCallIrStmt {
   uint32_t subprogram_id = 0;
+  bool preserve_this = false;  ///< True for `super.new(...)` / `super.task(...)`.
   std::vector<IrExprPtr> args;
   std::vector<std::optional<IrLvalue>> arg_lvals;
 };
@@ -574,6 +597,26 @@ struct ForkIrStmt {
 
 struct WaitForkIrStmt {};
 struct DisableForkIrStmt {};
+struct DisableBlockIrStmt {
+  std::string target_block;
+};
+struct CastIrStmt {
+  IrLvalue dest;
+  IrExprPtr src;
+};
+struct FileIoIrStmt {
+  enum class Kind : uint8_t {
+    kFclose,
+    kFwrite,
+    kFdisplay,
+    kFscanf,
+    kFgets,
+  };
+  Kind kind = Kind::kFdisplay;
+  IrExprPtr fd_expr;
+  std::vector<IrExprPtr> args;
+  std::vector<std::optional<IrLvalue>> arg_lvals;
+};
 
 struct TriggerEventIrStmt {
   bool non_blocking = false;
@@ -606,8 +649,8 @@ using IrStmtVariant =
                  ForIrStmt, WhileIrStmt, RepeatIrStmt, ForeverIrStmt, DelayIrStmt, EventWaitIrStmt,
                  WaitCondIrStmt, TaskCallIrStmt, ReturnIrStmt, BreakIrStmt, ContinueIrStmt,
                  DisplayIrStmt, ReadMemIrStmt, FinishIrStmt, AssertIrStmt, ForkIrStmt,
-                 WaitForkIrStmt, DisableForkIrStmt, TriggerEventIrStmt, WaitEventHandleIrStmt,
-                 HvlMethodCallIrStmt, CycleDelayIrStmt>;
+                 WaitForkIrStmt, DisableForkIrStmt, DisableBlockIrStmt, CastIrStmt, FileIoIrStmt,
+                 TriggerEventIrStmt, WaitEventHandleIrStmt, HvlMethodCallIrStmt, CycleDelayIrStmt>;
 
 struct IrStmt {
   IrStmtVariant node;
@@ -653,6 +696,7 @@ struct LocalSlotMeta {
   bool four_state = false;
   HvlKind hvl_kind = HvlKind::kNone;
   ClassId class_id = ClassId::Invalid();
+  std::optional<uint32_t> enum_id;
   Logic4 init_val = Logic4::Zero(32, true);
 };
 
@@ -682,8 +726,11 @@ struct SimClockingBlock {
   ScopeId owner_scope = ScopeId::Invalid();
   SignalId clock_sig = SignalId::Invalid();
   IrEdge clock_edge = IrEdge::kPosedge;
-  uint64_t output_skew = 0;
+  uint64_t input_skew = 0;   ///< Default positive input skew (0 = `#1step`).
+  uint64_t output_skew = 0;  ///< Default positive output skew (`#0` = 0).
   std::unordered_map<std::string, SignalId> signals;
+  std::unordered_map<std::string, uint64_t> input_skews;
+  std::unordered_map<std::string, uint64_t> output_skews;
 };
 
 struct SimSubprogram {
@@ -809,6 +856,7 @@ struct SimDesign {
   std::vector<SimSignal> signals;
   std::vector<SimArray> arrays;
   std::vector<SimNet> nets;
+  std::vector<SimEnumDef> enums;
   std::vector<SimClassDef> classes;
   std::vector<SimClockingBlock> clockings;
   std::vector<SimSubprogram> subprograms;

@@ -1019,10 +1019,14 @@ class Parser {
       sub.name = "new";
     } else {
       SVL_ASSIGN_OR_RETURN(sub.name, ExpectIdent("function/task name"));
-      // Handle out-of-body method `ClassName::method_name` cleanly.
+      // Handle out-of-body method `ClassName::method_name` and `ClassName::new` cleanly.
       if (Match(TokenKind::kDoubleColon)) {
-        SVL_ASSIGN_OR_RETURN(std::string mname, ExpectIdent("method name"));
-        sub.name = sub.name + "::" + mname;
+        if (Match(TokenKind::kKwNew)) {
+          sub.name = sub.name + "::new";
+        } else {
+          SVL_ASSIGN_OR_RETURN(std::string mname, ExpectIdent("method name"));
+          sub.name = sub.name + "::" + mname;
+        }
       }
     }
 
@@ -1139,8 +1143,7 @@ class Parser {
     if (Match(TokenKind::kKwExtends)) {
       SVL_ASSIGN_OR_RETURN(cls.base_name, ExpectIdent("base class name"));
       if (Match(TokenKind::kHash)) {
-        // Skip base class parameter list `#(...)`.
-        SVL_RETURN_IF_ERROR(SkipBalancedParens());
+        SVL_RETURN_IF_ERROR(ParseClassParamArgs(cls.base_param_args));
       }
       if (Check(TokenKind::kLParen)) {
         SVL_RETURN_IF_ERROR(SkipBalancedParens());
@@ -1741,9 +1744,9 @@ class Parser {
         } else {
           dt.type_name = std::move(first);
         }
-        // Optional parameterized class/mailbox type args `#(T)`.
+        // Optional parameterized class/mailbox type args `#(T, N)`.
         if (Match(TokenKind::kHash)) {
-          SVL_RETURN_IF_ERROR(SkipBalancedParens());
+          SVL_RETURN_IF_ERROR(ParseClassParamArgs(dt.class_param_args));
         }
         // Optional interface modport `bus_if.master`.
         if (Match(TokenKind::kDot)) {
@@ -2451,9 +2454,14 @@ class Parser {
 
     while (!AtEof()) {
       const SourceLoc loc = Peek().loc;
-      // Member access `.field`
+      // Member access `.field` (including `super.new(...)`)
       if (Match(TokenKind::kDot)) {
-        SVL_ASSIGN_OR_RETURN(std::string mem, ExpectIdent("member name"));
+        std::string mem;
+        if (Match(TokenKind::kKwNew)) {
+          mem = "new";
+        } else {
+          SVL_ASSIGN_OR_RETURN(mem, ExpectIdent("member name"));
+        }
         expr = std::make_unique<Expr>(Expr{
             .node = MemberExpr{.base = std::move(expr), .member = std::move(mem)}, .loc = loc});
         continue;
@@ -2783,6 +2791,43 @@ class Parser {
     return Peek(i).Is(TokenKind::kLParen);
   }
 
+  Status ParseClassParamArgs(std::vector<ClassParamArg>& out) {
+    SVL_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
+    while (!AtEof() && !Check(TokenKind::kRParen)) {
+      ClassParamArg arg;
+      if (Match(TokenKind::kDot)) {
+        SVL_ASSIGN_OR_RETURN(arg.param_name, ExpectIdent("parameter name"));
+        SVL_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
+        if (!Check(TokenKind::kRParen)) {
+          if (IsBuiltinTypeStart(Peek().kind) ||
+              (Peek().Is(TokenKind::kIdent) && Peek(1).Is(TokenKind::kHash))) {
+            arg.is_type = true;
+            SVL_ASSIGN_OR_RETURN(DataType tv, ParseDataType());
+            arg.type_val = std::make_unique<DataType>(std::move(tv));
+          } else {
+            SVL_ASSIGN_OR_RETURN(arg.expr_val, ParseExpr());
+          }
+        }
+        SVL_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+      } else {
+        if (IsBuiltinTypeStart(Peek().kind) ||
+            (Peek().Is(TokenKind::kIdent) && Peek(1).Is(TokenKind::kHash))) {
+          arg.is_type = true;
+          SVL_ASSIGN_OR_RETURN(DataType tv, ParseDataType());
+          arg.type_val = std::make_unique<DataType>(std::move(tv));
+        } else {
+          SVL_ASSIGN_OR_RETURN(arg.expr_val, ParseExpr());
+        }
+      }
+      out.push_back(std::move(arg));
+      if (!Match(TokenKind::kComma)) {
+        break;
+      }
+    }
+    SVL_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+    return OkStatus();
+  }
+
   Status SkipBalancedParens() {
     SVL_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
     int depth = 1;
@@ -2861,6 +2906,16 @@ class Parser {
     out.modport_name = dt.modport_name;
     out.package_name = dt.package_name;
     out.loc = dt.loc;
+    for (const ClassParamArg& a : dt.class_param_args) {
+      ClassParamArg ca;
+      ca.param_name = a.param_name;
+      ca.is_type = a.is_type;
+      if (a.type_val != nullptr) {
+        ca.type_val = std::make_unique<DataType>(CloneDataType(*a.type_val));
+      }
+      ca.expr_val = CloneExprSimple(a.expr_val.get());
+      out.class_param_args.push_back(std::move(ca));
+    }
     for (const RangeDim& d : dt.packed_dims) {
       out.packed_dims.push_back(CloneRangeDim(d));
     }

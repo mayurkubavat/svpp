@@ -117,6 +117,7 @@ class Elaborator {
                            ElaborateModule(*top, top->name, top->name, top_overrides, nullptr, 0));
       design.roots.push_back(std::move(inst));
     }
+    design.class_specializations = std::move(class_specializations_);
 
     return design;
   }
@@ -323,6 +324,9 @@ class Elaborator {
               out.assigns.push_back(&node);
               return OkStatus();
             } else if constexpr (std::is_same_v<T, ProcessDecl>) {
+              if (node.body != nullptr) {
+                ScanStmtClassSpecs(*node.body, env);
+              }
               out.processes.push_back(&node);
               return OkStatus();
             } else if constexpr (std::is_same_v<T, GateInstDecl>) {
@@ -518,7 +522,7 @@ class Elaborator {
         rt.width = 64;
         rt.four_state = false;
         break;
-      case BaseTypeKind::kEnum:
+      case BaseTypeKind::kEnum: {
         if (dt.enum_base != nullptr) {
           SVL_ASSIGN_OR_RETURN(rt, ResolveType(*dt.enum_base, env));
           rt.kind = BaseTypeKind::kEnum;
@@ -528,7 +532,17 @@ class Elaborator {
           rt.is_signed = true;
           rt.four_state = false;
         }
+        int64_t next_val = 0;
+        for (const EnumMemberDecl& em : dt.enum_members) {
+          if (em.value != nullptr) {
+            SVL_ASSIGN_OR_RETURN(const int64_t ev, EvalConstI64(*em.value, env));
+            next_val = ev;
+          }
+          rt.enum_members.emplace_back(em.name, Logic4::FromI64(rt.width, next_val, rt.is_signed));
+          ++next_val;
+        }
         break;
+      }
       case BaseTypeKind::kStructPacked: {
         // IEEE 1800-2023 §7.2.1: first declared field occupies the MOST significant bits,
         // last declared field occupies bit 0 (LSB).
@@ -575,9 +589,55 @@ class Elaborator {
             rt.net_kind = dt.net_kind;
           }
         } else {
-          // Class handle, semaphore, mailbox, or interface port.
+          // Class handle, parameterized class specialization, semaphore, mailbox, process, or
+          // interface port.
           rt.width = 64;
           rt.four_state = false;
+          if (!dt.class_param_args.empty()) {
+            ClassSpecialization spec;
+            spec.base_class_name = dt.type_name;
+            std::string mangled = dt.type_name + "#(";
+            for (size_t ai = 0; ai < dt.class_param_args.size(); ++ai) {
+              const ClassParamArg& arg = dt.class_param_args[ai];
+              if (ai > 0) {
+                mangled += ",";
+              }
+              if (!arg.param_name.empty()) {
+                mangled += "." + arg.param_name + "=";
+              }
+              ClassSpecArg sa;
+              sa.param_name = arg.param_name;
+              if (arg.is_type && arg.type_val != nullptr) {
+                sa.is_type = true;
+                SVL_ASSIGN_OR_RETURN(sa.type_val, ResolveType(*arg.type_val, env));
+                mangled += fmt::format("T{}_{}_{}_{}", static_cast<int>(sa.type_val.kind),
+                                       sa.type_val.width, sa.type_val.is_signed ? "s" : "u",
+                                       sa.type_val.type_name);
+              } else if (arg.expr_val != nullptr) {
+                if (auto iv = EvalConstI64(*arg.expr_val, env); iv.has_value()) {
+                  sa.is_type = false;
+                  sa.value_val = Logic4::FromI64(32, *iv, true);
+                  mangled += std::to_string(*iv);
+                } else if (const auto* id = std::get_if<IdentExpr>(&arg.expr_val->node);
+                           id != nullptr) {
+                  DataType named_dt;
+                  named_dt.kind = BaseTypeKind::kNamed;
+                  named_dt.type_name = id->name;
+                  named_dt.package_name = id->package_scope;
+                  sa.is_type = true;
+                  SVL_ASSIGN_OR_RETURN(sa.type_val, ResolveType(named_dt, env));
+                  mangled += fmt::format("T{}_{}_{}_{}", static_cast<int>(sa.type_val.kind),
+                                         sa.type_val.width, sa.type_val.is_signed ? "s" : "u",
+                                         sa.type_val.type_name);
+                }
+              }
+              spec.args.push_back(std::move(sa));
+            }
+            mangled += ")";
+            spec.mangled_name = mangled;
+            rt.type_name = mangled;
+            class_specializations_.emplace(mangled, std::move(spec));
+          }
         }
         break;
       }
@@ -618,6 +678,41 @@ class Elaborator {
     }
 
     return rt;
+  }
+
+  void ScanStmtClassSpecs(const Stmt& s, const ScopeEnv& env) {
+    std::visit(
+        [&](const auto& node) {
+          using T = std::decay_t<decltype(node)>;
+          if constexpr (std::is_same_v<T, BlockStmt>) {
+            for (const VarDecl& lv : node.local_vars) {
+              if (!lv.type.class_param_args.empty()) {
+                (void)ResolveType(lv.type, env);
+              }
+            }
+            for (const StmtPtr& sub : node.stmts) {
+              if (sub != nullptr) {
+                ScanStmtClassSpecs(*sub, env);
+              }
+            }
+          } else if constexpr (std::is_same_v<T, IfStmt>) {
+            if (node.then_branch != nullptr)
+              ScanStmtClassSpecs(*node.then_branch, env);
+            if (node.else_branch != nullptr)
+              ScanStmtClassSpecs(*node.else_branch, env);
+          } else if constexpr (std::is_same_v<T, ForkStmt>) {
+            for (const StmtPtr& br : node.branches) {
+              if (br != nullptr)
+                ScanStmtClassSpecs(*br, env);
+            }
+          } else if constexpr (std::is_same_v<T, ForStmt> || std::is_same_v<T, WhileStmt> ||
+                               std::is_same_v<T, RepeatStmt> || std::is_same_v<T, ForeverStmt> ||
+                               std::is_same_v<T, DelayStmt> || std::is_same_v<T, EventCtrlStmt>) {
+            if (node.body != nullptr)
+              ScanStmtClassSpecs(*node.body, env);
+          }
+        },
+        s.node);
   }
 
   Status ResolveUnpackedDims(const std::vector<RangeDim>& dims, const ScopeEnv& env,
@@ -833,6 +928,7 @@ class Elaborator {
   std::unordered_map<std::string, const PackageDecl*> packages_;
   std::unordered_map<std::string, ScopeEnv> pkg_envs_;
   std::unordered_map<std::string, const ModuleDecl*> modules_;
+  mutable std::unordered_map<std::string, ClassSpecialization> class_specializations_;
 };
 
 size_t CountInstances(const ElaboratedInstance& inst) noexcept {
