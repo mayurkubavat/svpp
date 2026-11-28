@@ -70,6 +70,11 @@ std::string SerializePacket(const EvidencePacket& pkt, uint32_t stage, bool trun
   yyjson_mut_obj_add_strncpy(doc, root, "query", pkt.query.data(), pkt.query.size());
   yyjson_mut_obj_add_strncpy(doc, root, "summary", pkt.summary.data(), pkt.summary.size());
   yyjson_mut_obj_add_bool(doc, root, "truncated", truncated || pkt.truncated);
+  if (pkt.wavedb_truncated) {
+    yyjson_mut_obj_add_bool(doc, root, "wavedb_truncated", true);
+    yyjson_mut_obj_add_uint(doc, root, "wavedb_dropped_transitions",
+                            pkt.wavedb_dropped_transitions);
+  }
   yyjson_mut_obj_add_uint(doc, root, "compaction_stage", stage);
 
   if (pkt.kind == EvidenceKind::kInspectState) {
@@ -291,6 +296,53 @@ std::string EvidencePacket::ToJson(size_t budget_bytes) const {
   return SerializePacket(*this, 4u, true);
 }
 
+std::string WaveDbStats::ToJson() const {
+  yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+  yyjson_mut_val* root = yyjson_mut_obj(doc);
+  yyjson_mut_doc_set_root(doc, root);
+
+  yyjson_mut_obj_add_str(doc, root, "schema", "svpp.wavedb_stats/1");
+  yyjson_mut_obj_add_uint(doc, root, "signals", signal_count);
+  yyjson_mut_obj_add_uint(doc, root, "total_transitions", total_transitions);
+  yyjson_mut_obj_add_uint(doc, root, "estimated_bytes", estimated_bytes);
+  yyjson_mut_obj_add_uint(doc, root, "memory_cap_bytes", memory_cap_bytes);
+  yyjson_mut_obj_add_bool(doc, root, "truncated", truncated);
+  yyjson_mut_obj_add_uint(doc, root, "dropped_transitions", dropped_transitions);
+  yyjson_mut_obj_add_uint(doc, root, "dropped_branches", dropped_branches);
+  yyjson_mut_obj_add_uint(doc, root, "dropped_events", dropped_events);
+
+  size_t len = 0;
+  char* raw = yyjson_mut_write(doc, YYJSON_WRITE_NOFLAG, &len);
+  std::string out(raw != nullptr ? raw : "{}", raw != nullptr ? len : 2);
+  std::free(raw);
+  yyjson_mut_doc_free(doc);
+  return out;
+}
+
+bool WaveDb::TryAccountBytes(uint64_t delta_bytes) noexcept {
+  if (memory_cap_bytes_ > 0u) {
+    if (delta_bytes > memory_cap_bytes_ || estimated_bytes_ > (memory_cap_bytes_ - delta_bytes)) {
+      truncated_ = true;
+      return false;
+    }
+  }
+  estimated_bytes_ += delta_bytes;
+  return true;
+}
+
+WaveDbStats WaveDb::Stats() const noexcept {
+  return WaveDbStats{
+      .signal_count = signals_.size(),
+      .total_transitions = TotalTransitions(),
+      .estimated_bytes = estimated_bytes_,
+      .memory_cap_bytes = memory_cap_bytes_,
+      .truncated = truncated_,
+      .dropped_transitions = dropped_transitions_,
+      .dropped_branches = dropped_branches_,
+      .dropped_events = dropped_events_,
+  };
+}
+
 void WaveDb::RegisterDesign(const ir::SimDesign& design) {
   signals_.clear();
   by_path_.clear();
@@ -303,6 +355,11 @@ void WaveDb::RegisterDesign(const ir::SimDesign& design) {
   power_events_.clear();
   pst_transitions_.clear();
   max_time_ = 0;
+  estimated_bytes_ = 0;
+  truncated_ = false;
+  dropped_transitions_ = 0;
+  dropped_branches_ = 0;
+  dropped_events_ = 0;
 
   source_files_.reserve(design.files.size());
   for (const ir::SourceFileInfo& f : design.files) {
@@ -367,6 +424,14 @@ void WaveDb::RecordTransition(SignalId sig, uint64_t time, uint32_t delta, const
     tx.back().forced = forced;
     return;
   }
+  uint64_t cost = sizeof(WaveTransition);
+  if (value.Width() > 64u) {
+    cost += ((static_cast<uint64_t>(value.Width()) + 63u) / 64u) * 16u;
+  }
+  if (!TryAccountBytes(cost)) {
+    ++dropped_transitions_;
+    return;
+  }
   tx.push_back(WaveTransition{
       .time = time,
       .delta = delta,
@@ -388,6 +453,12 @@ void WaveDb::RecordBranchDecision(const sim::BranchDecision& decision) {
     } else {
       loc_str = fmt::format("file{}:{}", decision.loc.file, decision.loc.line);
     }
+  }
+  const uint64_t cost = sizeof(BranchProvenance) + loc_str.size() + decision.kind.size() +
+                        decision.condition.size() + decision.evaluated.size();
+  if (!TryAccountBytes(cost)) {
+    ++dropped_branches_;
+    return;
   }
   branches_by_proc_[decision.process.raw].push_back(BranchProvenance{
       .loc = std::move(loc_str),
@@ -412,6 +483,12 @@ void WaveDb::RecordAssertionEvent(const sim::AssertionEvent& event) {
     } else {
       loc_str = fmt::format("file{}:{}", event.loc.file, event.loc.line);
     }
+  }
+  const uint64_t cost = sizeof(AssertionRecord) + event.label.size() + event.kind.size() +
+                        loc_str.size() + event.message.size();
+  if (!TryAccountBytes(cost)) {
+    ++dropped_events_;
+    return;
   }
   const char* ostr = "pass";
   switch (event.outcome) {
@@ -476,7 +553,7 @@ std::vector<BranchProvenance> WaveDb::BranchesForProcessAt(ProcessId proc, uint6
   return out;
 }
 
-Result<WaveDb> WaveDb::LoadVcd(const std::filesystem::path& path) {
+Result<WaveDb> WaveDb::LoadVcd(const std::filesystem::path& path, uint64_t max_wave_bytes) {
   std::ifstream in(path);
   if (!in.is_open()) {
     return std::unexpected(
@@ -484,6 +561,9 @@ Result<WaveDb> WaveDb::LoadVcd(const std::filesystem::path& path) {
   }
 
   WaveDb db;
+  if (max_wave_bytes > 0u) {
+    db.SetMemoryCapBytes(max_wave_bytes);
+  }
   std::vector<std::string> scope_stack;
   std::unordered_map<std::string, std::vector<SignalId>> id_map;
   bool in_header = true;
@@ -639,16 +719,34 @@ void WaveDbRecorder::OnAssertionEvent(const sim::AssertionEvent& event) {
 }
 
 void WaveDb::RecordIllegalBinHit(const sim::IllegalBinHit& hit) {
+  const uint64_t cost = sizeof(sim::IllegalBinHit) + hit.covergroup.size() + hit.coverpoint.size() +
+                        hit.bin_name.size();
+  if (!TryAccountBytes(cost)) {
+    ++dropped_events_;
+    return;
+  }
   illegal_bin_hits_.push_back(hit);
 }
 
 void WaveDb::RecordPowerDomainEvent(const sim::PowerDomainEvent& event) {
   max_time_ = std::max(max_time_, event.time);
+  const uint64_t cost = sizeof(sim::PowerDomainEvent) + event.domain.size() + event.detail.size() +
+                        event.affected_signals.size() * sizeof(SignalId);
+  if (!TryAccountBytes(cost)) {
+    ++dropped_events_;
+    return;
+  }
   power_events_.push_back(event);
 }
 
 void WaveDb::RecordPstTransitionEvent(const sim::PstTransitionEvent& event) {
   max_time_ = std::max(max_time_, event.time);
+  const uint64_t cost = sizeof(sim::PstTransitionEvent) + event.pst_name.size() +
+                        event.from_state.size() + event.to_state.size();
+  if (!TryAccountBytes(cost)) {
+    ++dropped_events_;
+    return;
+  }
   pst_transitions_.push_back(event);
 }
 

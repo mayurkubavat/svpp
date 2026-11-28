@@ -10,6 +10,8 @@ add_library(
   src/kernel_crv_cov.cpp
   src/kernel_systasks.cpp
   src/kernel_stmt.cpp
+  src/kernel_hvl_stmt.cpp
+  src/kernel_safety.cpp
   src/kernel_sva.cpp)
 
 add_library(svpp::sim ALIAS svpp_sim)

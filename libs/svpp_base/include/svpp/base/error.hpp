@@ -56,6 +56,8 @@ enum class ErrorCode : uint8_t {
   kMemoryBudgetExceeded,
   kRuntime,
   kTimeLimit,
+  kWatchdogTimeout,
+  kResourceLimit,
   kInternal,
 };
 

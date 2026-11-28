@@ -71,12 +71,12 @@ int HandleEvidenceSubcommand(std::string_view subcmd, int argc, char** argv) {
       fmt::print(stderr, "usage: sv++ diff-traces <lhs.vcd|lhs.sv> <rhs.vcd|rhs.sv> [options]\n");
       return static_cast<int>(svpp::ExitCode::kUsage);
     }
-    auto lhs = LoadWaveDbFromPath(in.files[0], in.comp_opts, max_time);
+    auto lhs = LoadWaveDbFromPath(in.files[0], in.comp_opts, max_time, in.limits);
     if (!lhs.has_value()) {
       fmt::print(stderr, "{}\n", lhs.error().Format());
       return static_cast<int>(lhs.error().CliExitCode());
     }
-    auto rhs = LoadWaveDbFromPath(in.files[1], in.comp_opts, max_time);
+    auto rhs = LoadWaveDbFromPath(in.files[1], in.comp_opts, max_time, in.limits);
     if (!rhs.has_value()) {
       fmt::print(stderr, "{}\n", rhs.error().Format());
       return static_cast<int>(rhs.error().CliExitCode());
@@ -96,7 +96,7 @@ int HandleEvidenceSubcommand(std::string_view subcmd, int argc, char** argv) {
 
   svpp::wavedb::WaveDb db;
   if (in.files.size() == 1u && in.files[0].extension() == ".vcd") {
-    auto loaded = svpp::wavedb::WaveDb::LoadVcd(in.files[0]);
+    auto loaded = svpp::wavedb::WaveDb::LoadVcd(in.files[0], WaveDbCapBytes(in.limits));
     if (!loaded.has_value()) {
       fmt::print(stderr, "{}\n", loaded.error().Format());
       return static_cast<int>(loaded.error().CliExitCode());

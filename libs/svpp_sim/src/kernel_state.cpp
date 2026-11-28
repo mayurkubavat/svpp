@@ -293,10 +293,18 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
           } else if (target.kind == ir::HvlKind::kAssocArray) {
             if (auto* aa = hvl_heap.GetAssocArray(h); aa != nullptr) {
               if (aa->key_is_string) {
+                if (!aa->str_map.contains(kv.str) &&
+                    !CheckHeapBudget(HvlHeap::EstimateValueBytes(hv) + kv.str.size() + 64u)) {
+                  return;
+                }
                 aa->str_map.insert_or_assign(kv.str, hv);
               } else {
                 const auto key = static_cast<int64_t>(
                     kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
+                if (!aa->int_map.contains(key) &&
+                    !CheckHeapBudget(HvlHeap::EstimateValueBytes(hv) + 64u)) {
+                  return;
+                }
                 aa->int_map.insert_or_assign(key, hv);
               }
             }

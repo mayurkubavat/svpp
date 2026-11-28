@@ -12,6 +12,11 @@ using namespace detail;
 Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
     : design_(design), options_(std::move(options)), impl_(std::make_unique<Impl>()) {
   impl_->owner_kernel_ = this;
+  if (options_.max_mem_bytes_override.has_value()) {
+    impl_->hvl_heap.SetMemoryCapBytes(*options_.max_mem_bytes_override);
+  } else if (options_.max_mem_mb > 0u) {
+    impl_->hvl_heap.SetMemoryCapBytes(options_.max_mem_mb * 1024ULL * 1024ULL);
+  }
 
   // 1. Populate `StateBuffer` with all signals & unpacked arrays, and pre-allocate HVL handles.
   impl_->string_signals.resize(design_.signals.size());
@@ -123,6 +128,16 @@ Kernel::~Kernel() = default;
 Result<RunResult> Kernel::Run() {
   const auto wall_start = std::chrono::steady_clock::now();
 
+  struct OutputFlushGuard {
+    Kernel::Impl& impl;
+    ~OutputFlushGuard() noexcept { impl.FlushAndCloseOutputs(); }
+  } flush_guard{*impl_};
+
+  impl_->ReportHeapLimitIfExceeded();
+  if (impl_->runtime_error.has_value()) {
+    return std::unexpected(*impl_->runtime_error);
+  }
+
   if (solver_ != nullptr) {
     for (const ir::ConstraintClassIR& cc : design_.constraint_classes) {
       SVPP_RETURN_IF_ERROR(solver_->RegisterClass(cc));
@@ -203,7 +218,7 @@ Result<RunResult> Kernel::Run() {
   bool hit_time_limit = false;
   impl_->RecordClockingHistory(0, state_);
 
-  while (!impl_->stop_requested) {
+  while (!impl_->stop_requested && !impl_->CheckExternalStop()) {
     impl_->current_delta = 0;
     // IEEE 1800-2023 §4.4.2.1: capture Preponed-region state at entry of each time slot
     // so clocking-block `#1step` input reads see the exact pre-edge values!
@@ -212,16 +227,18 @@ Result<RunResult> Kernel::Run() {
     // -------------------------------------------------------------------------
     // Delta-cycle convergence loop at current timestamp `now_`
     // -------------------------------------------------------------------------
-    while (!impl_->stop_requested) {
+    while (!impl_->stop_requested && !impl_->CheckExternalStop()) {
       // 1. ACTIVE REGION
       if (!impl_->active_queue.empty()) {
         ++impl_->delta_count;
         ++impl_->current_delta;
-        if (impl_->current_delta > options_.max_deltas_per_time) {
+        if (options_.max_deltas_per_time > 0u &&
+            impl_->current_delta > options_.max_deltas_per_time) {
           return std::unexpected(Error::Make(
-              ErrorCode::kRuntime,
-              fmt::format("delta-cycle limit ({}) exceeded at time {} (combinational loop?)",
-                          options_.max_deltas_per_time, now_)));
+              ErrorCode::kWatchdogTimeout,
+              fmt::format(
+                  "delta-cycle limit ({}) exceeded at time {} (zero-delay combinational loop?)",
+                  options_.max_deltas_per_time, now_)));
         }
 
         // Drain current Active wave.
@@ -329,6 +346,9 @@ Result<RunResult> Kernel::Run() {
 
         // Execute procedural processes in deterministic order.
         for (ProcessId pid : serial_wave) {
+          if (impl_->CheckExternalStop()) {
+            break;
+          }
           if (pid.Index() < design_.processes.size()) {
             const ir::SimProcess& proc = design_.processes[pid.Index()];
             if (proc.kind == ir::SimProcessKind::kAlwaysComb) {
@@ -341,6 +361,9 @@ Result<RunResult> Kernel::Run() {
           }
           SVPP_RETURN_IF_ERROR(
               impl_->RunProceduralProcess(design_, state_, pid, now_, options_.work_dir));
+          if (impl_->runtime_error.has_value()) {
+            return std::unexpected(*impl_->runtime_error);
+          }
           if (impl_->stop_requested) {
             break;
           }
@@ -538,20 +561,24 @@ Result<RunResult> Kernel::Run() {
     }
   }
 
-  // Execute `final` blocks before returning.
-  for (const ir::SimProcess& proc : design_.processes) {
-    if (proc.kind == ir::SimProcessKind::kFinal && proc.body != nullptr) {
-      impl_->stop_requested = false;
-      Impl::ProcRuntime& pr = impl_->procs[proc.id.Index()];
-      pr.finished = false;
-      pr.frames.push_back(
-          Impl::ExecFrame{.kind = Impl::ExecFrame::Kind::kStmt, .stmt = proc.body.get()});
-      SVPP_RETURN_IF_ERROR(
-          impl_->RunProceduralProcess(design_, state_, proc.id, now_, options_.work_dir));
+  const bool finished_by_sys = impl_->stop_requested && !impl_->stopped_externally;
+
+  // Execute `final` blocks before returning (skipped on external stop/signal).
+  if (!impl_->stopped_externally) {
+    for (const ir::SimProcess& proc : design_.processes) {
+      if (proc.kind == ir::SimProcessKind::kFinal && proc.body != nullptr) {
+        impl_->stop_requested = false;
+        Impl::ProcRuntime& pr = impl_->procs[proc.id.Index()];
+        pr.finished = false;
+        pr.frames.push_back(
+            Impl::ExecFrame{.kind = Impl::ExecFrame::Kind::kStmt, .stmt = proc.body.get()});
+        SVPP_RETURN_IF_ERROR(
+            impl_->RunProceduralProcess(design_, state_, proc.id, now_, options_.work_dir));
+      }
     }
   }
 
-  impl_->vcd.Flush();
+  impl_->FlushAndCloseOutputs();
 
   if (lp_ != nullptr) {
     SVPP_RETURN_IF_ERROR(lp_->OnPostStop(state_));
@@ -572,8 +599,9 @@ Result<RunResult> Kernel::Run() {
       .end_time = now_,
       .delta_count = impl_->delta_count,
       .wall_us = wall_us,
-      .finished_by_system_task = impl_->stop_requested,
+      .finished_by_system_task = finished_by_sys,
       .hit_time_limit = hit_time_limit,
+      .stopped_externally = impl_->stopped_externally,
       .stdout_text = std::move(impl_->stdout_buf),
       .assertions_passed = impl_->assertions_passed,
       .assertions_failed = impl_->assertions_failed,

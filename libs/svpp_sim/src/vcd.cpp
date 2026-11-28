@@ -89,9 +89,20 @@ void VcdWriter::RecordChange(uint64_t time, SignalId id, const Logic4& value) {
   EmitValue(id, value);
 }
 
+VcdWriter::~VcdWriter() {
+  Close();
+}
+
 void VcdWriter::Flush() {
   if (file_.is_open()) {
     file_.flush();
+  }
+}
+
+void VcdWriter::Close() {
+  if (file_.is_open()) {
+    file_.flush();
+    file_.close();
   }
 }
 

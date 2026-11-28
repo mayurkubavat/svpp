@@ -157,7 +157,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(const ir::SimDesign& 
                                                            const ir::FuncCallIrExpr& call,
                                                            const std::vector<Logic4>& caller_locals,
                                                            uint64_t now, uint32_t rec_depth) {
-  if (rec_depth > 512u || call.subprogram_id >= design.subprograms.size()) {
+  if (runtime_error.has_value() || stop_requested ||
+      call.subprogram_id >= design.subprograms.size()) {
     return EvalVal{.is_string = false, .logic = Logic4::AllX(32)};
   }
   const ir::SimSubprogram& sub = design.subprograms[call.subprogram_id];
@@ -165,6 +166,18 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(const ir::SimDesign& 
     return EvalDpiCall(design, state, sub, call.args, call.arg_lvals, caller_locals, now,
                        rec_depth);
   }
+  if (!CheckRecursionDepth(sub.full_path, sub.loc)) {
+    return EvalVal{.is_string = false, .logic = Logic4::AllX(32)};
+  }
+  if (sync_call_depth == 0u) {
+    sync_loop_iters = 0u;
+  }
+  struct ScopedSyncCall {
+    uint32_t& depth;
+    explicit ScopedSyncCall(uint32_t& d) noexcept : depth(d) { ++depth; }
+    ~ScopedSyncCall() noexcept { --depth; }
+  } call_guard{sync_call_depth};
+
   std::vector<Logic4> flocs;
   flocs.reserve(sub.locals.size());
   for (const ir::LocalSlotMeta& m : sub.locals) {
@@ -176,6 +189,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(const ir::SimDesign& 
     if (sub.args[i].dir != ir::ArgDir::kOutput) {
       const EvalVal av = EvalExpr(design, state, *call.args[i], caller_locals, now, rec_depth + 1,
                                   sub.args[i].width);
+      if (runtime_error.has_value() || stop_requested) {
+        return EvalVal{.is_string = false, .logic = Logic4::AllX(32)};
+      }
       const uint32_t slot = sub.args[i].local_slot;
       if (slot < sub.locals.size() && sub.locals[slot].hvl_kind == ir::HvlKind::kString) {
         flocs[slot] = Logic4::FromU64(64, InternLocalString(av.str), false);
@@ -195,11 +211,14 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(const ir::SimDesign& 
   current_local_metas_ = &sub.locals;
   for (const ir::IrStmtPtr& st : sub.body) {
     ExecSyncStmt(design, state, *st, sub, flocs, now, rec_depth + 1, returned, broke, continued);
-    if (returned) {
+    if (returned || runtime_error.has_value() || stop_requested) {
       break;
     }
   }
   current_local_metas_ = saved_local_metas;
+  if (runtime_error.has_value() || stop_requested) {
+    return EvalVal{.is_string = false, .logic = Logic4::AllX(32)};
+  }
 
   // Writeback `output` / `inout` / `ref` arguments to caller!
   if (mut_state_for_calls_ != nullptr) {
@@ -230,7 +249,7 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
                                 const ir::IrStmt& stmt, const ir::SimSubprogram& sub,
                                 std::vector<Logic4>& locals, uint64_t now, uint32_t rec_depth,
                                 bool& returned, bool& broke, bool& continued) {
-  if (returned || broke || continued) {
+  if (returned || broke || continued || stop_requested || runtime_error.has_value()) {
     return;
   }
   std::visit(
@@ -295,16 +314,19 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
             ExecSyncStmt(design, state, *is, sub, locals, now, rec_depth, returned, broke,
                          continued);
           }
-          uint32_t guard = 0;
-          while (!returned && guard++ < 100'000u) {
+          while (!returned && !stop_requested && !runtime_error.has_value()) {
             if (node.cond != nullptr) {
               const EvalVal c = EvalExpr(design, state, *node.cond, locals, now, rec_depth);
-              if (!c.logic.IsTrue())
+              if (runtime_error.has_value() || !c.logic.IsTrue()) {
                 break;
+              }
+            }
+            if (!CheckLoopBudget(sync_loop_iters, stmt.loc)) {
+              break;
             }
             ExecSyncStmt(design, state, *node.body, sub, locals, now, rec_depth, returned, broke,
                          continued);
-            if (returned || broke) {
+            if (returned || broke || stop_requested || runtime_error.has_value()) {
               broke = false;
               break;
             }
@@ -315,34 +337,55 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
             }
           }
         } else if constexpr (std::is_same_v<T, ir::WhileIrStmt>) {
-          uint32_t guard = 0;
-          do {
+          while (!returned && !stop_requested && !runtime_error.has_value()) {
             if (!node.is_do_while) {
               const EvalVal c = EvalExpr(design, state, *node.cond, locals, now, rec_depth);
-              if (!c.logic.IsTrue())
+              if (runtime_error.has_value() || !c.logic.IsTrue()) {
                 break;
+              }
+            }
+            if (!CheckLoopBudget(sync_loop_iters, stmt.loc)) {
+              break;
             }
             ExecSyncStmt(design, state, *node.body, sub, locals, now, rec_depth, returned, broke,
                          continued);
-            if (returned || broke) {
+            if (returned || broke || stop_requested || runtime_error.has_value()) {
               broke = false;
               break;
             }
             continued = false;
             if (node.is_do_while) {
               const EvalVal c = EvalExpr(design, state, *node.cond, locals, now, rec_depth);
-              if (!c.logic.IsTrue())
+              if (runtime_error.has_value() || !c.logic.IsTrue()) {
                 break;
+              }
             }
-          } while (!returned && guard++ < 100'000u);
+          }
         } else if constexpr (std::is_same_v<T, ir::RepeatIrStmt>) {
           const EvalVal cnt = EvalExpr(design, state, *node.count, locals, now, rec_depth);
           const auto n =
               static_cast<int64_t>(cnt.logic.Resize(64, cnt.logic.IsSigned()).ToU64().value_or(0));
-          for (int64_t i = 0; i < n && !returned; ++i) {
+          for (int64_t i = 0; i < n && !returned && !stop_requested && !runtime_error.has_value();
+               ++i) {
+            if (!CheckLoopBudget(sync_loop_iters, stmt.loc)) {
+              break;
+            }
             ExecSyncStmt(design, state, *node.body, sub, locals, now, rec_depth, returned, broke,
                          continued);
-            if (broke) {
+            if (broke || stop_requested || runtime_error.has_value()) {
+              broke = false;
+              break;
+            }
+            continued = false;
+          }
+        } else if constexpr (std::is_same_v<T, ir::ForeverIrStmt>) {
+          while (!returned && !stop_requested && !runtime_error.has_value()) {
+            if (!CheckLoopBudget(sync_loop_iters, stmt.loc)) {
+              break;
+            }
+            ExecSyncStmt(design, state, *node.body, sub, locals, now, rec_depth, returned, broke,
+                         continued);
+            if (broke || stop_requested || runtime_error.has_value()) {
               broke = false;
               break;
             }
@@ -360,18 +403,29 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
         } else if constexpr (std::is_same_v<T, ir::ContinueIrStmt>) {
           continued = true;
         } else if constexpr (std::is_same_v<T, ir::TaskCallIrStmt>) {
-          ir::FuncCallIrExpr tmp{.subprogram_id = node.subprogram_id, .args = {}, .arg_lvals = {}};
           // Evaluate nested void-function call inside function.
           if (node.subprogram_id < design.subprograms.size()) {
             const ir::SimSubprogram& nested = design.subprograms[node.subprogram_id];
+            if (!CheckRecursionDepth(nested.full_path, stmt.loc)) {
+              return;
+            }
+            struct ScopedNestedCall {
+              uint32_t& depth;
+              explicit ScopedNestedCall(uint32_t& d) noexcept : depth(d) { ++depth; }
+              ~ScopedNestedCall() noexcept { --depth; }
+            } nested_guard{sync_call_depth};
             std::vector<Logic4> nlocs;
             nlocs.reserve(nested.locals.size());
-            for (const ir::LocalSlotMeta& m : nested.locals)
+            for (const ir::LocalSlotMeta& m : nested.locals) {
               nlocs.push_back(m.init_val);
+            }
             for (size_t i = 0; i < nested.args.size() && i < node.args.size(); ++i) {
               if (nested.args[i].dir != ir::ArgDir::kOutput) {
                 const EvalVal av = EvalExpr(design, state, *node.args[i], locals, now,
                                             rec_depth + 1, nested.args[i].width);
+                if (runtime_error.has_value() || stop_requested) {
+                  return;
+                }
                 nlocs[nested.args[i].local_slot] =
                     av.logic.Resize(nested.args[i].width, nested.args[i].is_signed);
               }
@@ -379,12 +433,16 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
             bool nr = false;
             bool nb = false;
             bool nc = false;
+            const auto* saved_nested_metas = current_local_metas_;
+            current_local_metas_ = &nested.locals;
             for (const ir::IrStmtPtr& st : nested.body) {
               ExecSyncStmt(design, state, *st, nested, nlocs, now, rec_depth + 1, nr, nb, nc);
-              if (nr)
+              if (nr || runtime_error.has_value() || stop_requested) {
                 break;
+              }
             }
-            if (mut_state_for_calls_ != nullptr) {
+            current_local_metas_ = saved_nested_metas;
+            if (!runtime_error.has_value() && mut_state_for_calls_ != nullptr) {
               for (size_t i = 0; i < nested.args.size() && i < node.arg_lvals.size(); ++i) {
                 if (nested.args[i].dir != ir::ArgDir::kInput && node.arg_lvals[i].has_value()) {
                   CommitBlockingLvalue(design, *mut_state_for_calls_, *node.arg_lvals[i],

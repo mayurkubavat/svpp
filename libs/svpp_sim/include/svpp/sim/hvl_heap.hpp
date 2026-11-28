@@ -158,6 +158,15 @@ class HvlHeap {
   /// Removes `pid` from all pending semaphore/mailbox/event wait queues (used by `disable fork`).
   void CancelWaiter(ProcessId pid) noexcept;
 
+  // Dynamic memory accounting & cap enforcement (`--max-mem-mb`).
+  void SetMemoryCapBytes(uint64_t max_bytes) noexcept { max_bytes_ = max_bytes; }
+  [[nodiscard]] uint64_t MemoryCapBytes() const noexcept { return max_bytes_; }
+  [[nodiscard]] uint64_t EstimatedBytes() const noexcept { return estimated_bytes_; }
+  [[nodiscard]] bool IsMemoryLimitExceeded() const noexcept { return memory_limit_exceeded_; }
+  [[nodiscard]] bool TryAccountBytes(uint64_t delta_bytes) noexcept;
+  void ReleaseBytes(uint64_t delta_bytes) noexcept;
+  [[nodiscard]] static uint64_t EstimateValueBytes(const HvlValue& val) noexcept;
+
  private:
   // Index 0 in every vector is a dummy sentinel so valid handles are always >= 1 (`0 == null`).
   std::vector<EventSlot> events_;
@@ -168,6 +177,9 @@ class HvlHeap {
   std::vector<AssocArraySlot> assoc_arrays_;
   std::vector<ClassObjectSlot> objects_;
   std::vector<CovergroupInstSlot> covergroups_;
+  uint64_t max_bytes_ = 0;  ///< `0` means unlimited.
+  uint64_t estimated_bytes_ = 0;
+  bool memory_limit_exceeded_ = false;
 };
 
 }  // namespace svpp::sim

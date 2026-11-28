@@ -18,6 +18,9 @@ namespace svpp::sim {
 using namespace detail;
 
 uint64_t Kernel::Impl::InternLocalString(std::string_view sv) {
+  if (!CheckHeapBudget(sv.size() + 64u)) {
+    return 0u;
+  }
   const uint64_t id = next_local_str_id++;
   local_string_pool.emplace(id, std::string(sv));
   return id;
@@ -80,6 +83,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
                                                const StateBuffer& state, const ir::HvlNewIrExpr& ne,
                                                const std::vector<Logic4>& locals, uint64_t now,
                                                uint32_t rec_depth) {
+  if (runtime_error.has_value() || stop_requested) {
+    return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
+  }
   if (ne.kind == ir::HvlKind::kSemaphore) {
     int64_t keys = 0;
     if (ne.size_or_bound != nullptr) {
@@ -87,6 +93,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
       keys = static_cast<int64_t>(kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
     }
     const uint32_t h = hvl_heap.AllocSemaphore(keys);
+    if (h == 0u) {
+      ReportHeapLimitIfExceeded();
+    }
     return EvalVal{.is_string = false, .logic = Logic4::FromU64(64, h, false)};
   }
   if (ne.kind == ir::HvlKind::kMailbox) {
@@ -96,6 +105,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
       bound = static_cast<uint32_t>(bv.logic.ToU64().value_or(0));
     }
     const uint32_t h = hvl_heap.AllocMailbox(bound);
+    if (h == 0u) {
+      ReportHeapLimitIfExceeded();
+    }
     return EvalVal{.is_string = false, .logic = Logic4::FromU64(64, h, false)};
   }
   if (ne.kind == ir::HvlKind::kDynArray) {
@@ -104,7 +116,16 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
       const EvalVal sv = EvalExpr(design, state, *ne.size_or_bound, locals, now, rec_depth);
       sz = static_cast<uint32_t>(sv.logic.ToU64().value_or(0));
     }
+    const uint64_t elem_bytes = static_cast<uint64_t>(sz) * sizeof(HvlValue);
+    if (!CheckHeapBudget(elem_bytes)) {
+      return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
+    }
     const uint32_t h = hvl_heap.AllocDynArray(32, true, false);
+    if (h == 0u) {
+      hvl_heap.ReleaseBytes(elem_bytes);
+      ReportHeapLimitIfExceeded();
+      return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
+    }
     if (auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
       da->elems.resize(sz, HvlValue::FromLogic(Logic4::Zero(32, true)));
     }
@@ -114,11 +135,25 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
       ne.class_id.Index() < design.classes.size()) {
     const ir::SimClassDef& cdef = design.classes[ne.class_id.Index()];
     const ObjectId oid = hvl_heap.AllocObject(ne.class_id, cdef.fields.size());
+    if (!oid.IsValid()) {
+      ReportHeapLimitIfExceeded();
+      return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
+    }
     if (auto* obj = hvl_heap.GetObject(oid); obj != nullptr) {
       for (size_t i = 0; i < cdef.fields.size(); ++i) {
         if (cdef.fields[i].is_array) {
+          const uint64_t fixed_bytes =
+              static_cast<uint64_t>(cdef.fields[i].fixed_array_size) * sizeof(HvlValue);
+          if (fixed_bytes > 0u && !CheckHeapBudget(fixed_bytes)) {
+            return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
+          }
           const uint32_t dh =
               hvl_heap.AllocDynArray(cdef.fields[i].elem_width, cdef.fields[i].elem_signed, false);
+          if (dh == 0u) {
+            hvl_heap.ReleaseBytes(fixed_bytes);
+            ReportHeapLimitIfExceeded();
+            return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
+          }
           if (cdef.fields[i].fixed_array_size > 0u) {
             if (auto* da = hvl_heap.GetDynArray(dh); da != nullptr) {
               da->elems.resize(cdef.fields[i].fixed_array_size,
@@ -173,6 +208,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
     }
     const uint32_t cg_h =
         hvl_heap.AllocCovergroup(*ne.covergroup_id, *inst_res, current_this_, iname);
+    if (cg_h == 0u) {
+      ReportHeapLimitIfExceeded();
+      return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
+    }
     if (!scg.event_sensitivity.empty()) {
       event_cov_triggers.push_back(EventCovTrigger{.cg_handle = cg_h, .cg_id = *ne.covergroup_id});
     }
@@ -516,8 +555,12 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
     if (mc.method == "try_put" && !mc.args.empty()) {
       if (mb->bound == 0u || mb->queue.size() < mb->bound) {
         const EvalVal item = EvalExpr(design, state, *mc.args[0], locals, now, rec_depth);
-        mb->queue.push_back(item.is_string ? HvlValue::FromString(item.str)
-                                           : HvlValue::FromLogic(item.logic));
+        HvlValue hv =
+            item.is_string ? HvlValue::FromString(item.str) : HvlValue::FromLogic(item.logic);
+        if (!CheckHeapBudget(HvlHeap::EstimateValueBytes(hv))) {
+          return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+        }
+        mb->queue.push_back(std::move(hv));
         if (!mb->get_waiters.empty()) {
           const ProcessId w = mb->get_waiters.front();
           mb->get_waiters.pop_front();
@@ -531,6 +574,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
       if (!mb->queue.empty()) {
         const HvlValue val = mb->queue.front();
         if (mc.method == "try_get") {
+          hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(val));
           mb->queue.pop_front();
           if (!mb->put_waiters.empty()) {
             const ProcessId w = mb->put_waiters.front();
@@ -562,11 +606,13 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
     }
     if (mc.method == "pop_front" && !q->elems.empty()) {
       HvlValue v = std::move(q->elems.front());
+      hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(v));
       q->elems.pop_front();
       return EvalVal{.is_string = v.is_string, .logic = std::move(v.bits), .str = std::move(v.str)};
     }
     if (mc.method == "pop_back" && !q->elems.empty()) {
       HvlValue v = std::move(q->elems.back());
+      hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(v));
       q->elems.pop_back();
       return EvalVal{.is_string = v.is_string, .logic = std::move(v.bits), .str = std::move(v.str)};
     }

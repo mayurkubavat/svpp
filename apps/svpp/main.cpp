@@ -139,7 +139,7 @@ int HandleCosimSubcommand(int argc, char** argv) {
 
   svpp::wavedb::WaveDb ref_db;
   if (ref_path.has_value()) {
-    auto loaded = LoadWaveDbFromPath(*ref_path, in.comp_opts, max_time);
+    auto loaded = LoadWaveDbFromPath(*ref_path, in.comp_opts, max_time, in.limits);
     if (!loaded.has_value()) {
       fmt::print(stderr, "{}\n", loaded.error().Format());
       return static_cast<int>(loaded.error().CliExitCode());
@@ -172,8 +172,11 @@ int HandleCosimSubcommand(int argc, char** argv) {
   svpp::sc::CosimCoordinator coord(*design, adapter, std::move(bindings),
                                    strict_xguard ? svpp::sc::XGuardMode::kStrictError
                                                  : svpp::sc::XGuardMode::kWarnAndCoerceZero);
+  ScopedSignalStopGuard sig_guard;
   svpp::sim::RunOptions ropts;
   ropts.max_time = max_time;
+  ApplyRuntimeLimits(in.limits, ropts);
+  ropts.stop_flag = sig_guard.StopFlag();
   auto rep = coord.Run(ropts);
   if (!rep.has_value()) {
     fmt::print(stderr, "{}\n", rep.error().Format());
@@ -255,9 +258,12 @@ int HandleCocotbSubcommand(int argc, char** argv) {
     return static_cast<int>(design.error().CliExitCode());
   }
 
+  ScopedSignalStopGuard sig_guard;
   svpp::sim::RunOptions ropts;
   ropts.max_time = max_time;
   ropts.vcd_path = vcd_path;
+  ApplyRuntimeLimits(in.limits, ropts);
+  ropts.stop_flag = sig_guard.StopFlag();
   svpp::sim::Kernel kernel(*design, ropts);
   svpp::dpi::DpiRuntime dpi;
   if (!in.sv_libs.empty()) {
@@ -499,6 +505,10 @@ int main(int argc, char** argv) {
     return static_cast<int>(design.error().CliExitCode());
   }
 
+  ScopedSignalStopGuard sig_guard;
+  ApplyRuntimeLimits(in.limits, run_opts);
+  run_opts.stop_flag = sig_guard.StopFlag();
+
   svpp::sim::Kernel kernel(*design, run_opts);
 
   auto lp_engine_res = MakePowerEngineIfConfigured(in);
@@ -604,6 +614,13 @@ int main(int argc, char** argv) {
     if (!vpi_log.empty()) {
       fmt::print("{}", vpi_log);
     }
+  }
+  if (const int sig = sig_guard.ReceivedSignal(); sig != 0) {
+    if (!json_mode && !stats_json) {
+      fmt::print(stderr, "sv++: interrupted by signal {} at t={}; outputs flushed cleanly\n", sig,
+                 res->end_time);
+    }
+    return 128 + sig;
   }
   return static_cast<int>(svpp::ExitCode::kOk);
 }

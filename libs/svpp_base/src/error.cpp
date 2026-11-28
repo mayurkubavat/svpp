@@ -31,6 +31,10 @@ std::string_view ErrorCodeName(ErrorCode code) noexcept {
       return "E_RUNTIME";
     case ErrorCode::kTimeLimit:
       return "E_TIME_LIMIT";
+    case ErrorCode::kWatchdogTimeout:
+      return "E_WATCHDOG_TIMEOUT";
+    case ErrorCode::kResourceLimit:
+      return "E_RESOURCE_LIMIT";
     case ErrorCode::kInternal:
       return "E_INTERNAL";
   }
@@ -41,7 +45,6 @@ ExitCode ErrorCodeToExitCode(ErrorCode code) noexcept {
   switch (code) {
     case ErrorCode::kIo:
     case ErrorCode::kRuntime:
-    case ErrorCode::kMemoryBudgetExceeded:
     case ErrorCode::kInternal:
       return ExitCode::kRuntimeIo;
     case ErrorCode::kInvalidOption:
@@ -54,7 +57,10 @@ ExitCode ErrorCodeToExitCode(ErrorCode code) noexcept {
       return ExitCode::kCompile;
     case ErrorCode::kUnsupportedConstruct:
       return ExitCode::kUnsupported;
+    case ErrorCode::kMemoryBudgetExceeded:
     case ErrorCode::kTimeLimit:
+    case ErrorCode::kWatchdogTimeout:
+    case ErrorCode::kResourceLimit:
       return ExitCode::kTimeLimit;
   }
   return ExitCode::kRuntimeIo;
