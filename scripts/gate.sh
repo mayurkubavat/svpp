@@ -19,6 +19,8 @@ cargo clippy -p svrun-wavedb --all-targets --all-features -- -D warnings
 cargo clippy -p svrun-ai --all-targets -- -D warnings
 cargo clippy -p svrun-ai --all-targets --features fst -- -D warnings
 cargo clippy -p svrun-ai --all-targets --all-features -- -D warnings
+cargo clippy -p svrun-studio --all-targets -- -D warnings
+cargo clippy -p svrun-studio --all-targets --all-features -- -D warnings
 cargo clippy -p svrun-sc --all-targets -- -D warnings
 cargo clippy -p svrun-sc --all-targets --all-features -- -D warnings
 SVRUN_SC_NO_SYSTEMC=1 cargo check -p svrun-sc --all-targets
@@ -101,6 +103,7 @@ cargo test -p svrun-wavedb --all-features
 cargo test -p svrun-ai
 cargo test -p svrun-ai --features fst
 cargo test -p svrun-ai --all-features
+cargo test -p svrun-studio --all-features
 cargo test -p svrun-sc
 cargo test -p svrun-sc --all-features
 SVRUN_SC_NO_SYSTEMC=1 cargo test -p svrun -p svrun-wavedb -p svrun-sc

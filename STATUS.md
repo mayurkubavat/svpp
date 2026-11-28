@@ -13,7 +13,15 @@
 
 ## Current Milestone
 
-**`v0.3.0` + `crates/svrun-sc` (Phase 3A Deterministic Evidence Engine `svrun-wavedb`, `apps/svrun-ai` Local Ollama Companion, and Optional SystemC 3.0 / TLM-2.0 Rung 3 Lockstep Co-Sim Adapter) is complete on `main`** (`svrun` `0.3.0`, `crates/svrun-wavedb` `0.3.0`, `apps/svrun-ai` `0.3.0` with `publish = false`, `crates/svrun-sc` `0.3.0` with `publish = false` and `links = "svrun_sc"`, `rust-version = "1.85"`, `svlang = "0.6.2"` from `crates.io`; `crates.io` publish intentionally deferred).
+**`v0.3.0` + `crates/svrun-sc` + `apps/svrun-studio` (Phase 3A Deterministic Evidence Engine `svrun-wavedb`, `apps/svrun-ai` Local Ollama Companion, Optional SystemC 3.0 / TLM-2.0 Rung 3 Lockstep Co-Sim Adapter, and Early Native Metal `apps/svrun-studio` Desktop App) is complete on `main`** (`svrun` `0.3.0`, `crates/svrun-wavedb` `0.3.0`, `apps/svrun-ai` `0.3.0` with `publish = false`, `apps/svrun-studio` `0.3.0` with `publish = false`, `crates/svrun-sc` `0.3.0` with `publish = false` and `links = "svrun_sc"`, `rust-version = "1.85"`, `svlang = "0.6.2"` from `crates.io`; `crates.io` publish intentionally deferred).
+
+### Early Native Metal Desktop Studio (`apps/svrun-studio`, `publish = false`)
+
+- **Native Rust `egui` + `wgpu` Metal GUI (`apps/svrun-studio/src/{app,controller,demo,driver,lib,main}.rs`):**
+  - Zero-copy in-process access to `svrun::Simulator`, `svrun_wavedb::WaveDb`, `svrun::UiBridge`, and `svrun_ai` (`#![forbid(unsafe_code)]`; `svrun` and `svrun-wavedb` remain 100% zero-GUI).
+  - Launches with 3 built-in live-simulated SystemVerilog demos (`X-Origin Pipeline Bug`, `4-bit Sync Counter`, `Tri-State Bus`) plus direct `.sv`/`.v`/`.vcd`/`.fst` loading, 4-state waveform rendering (`0`/`1`/`X`/`Z`, `C1`/`C2` delta cursors, pan/zoom, causal-cone highlight, timeline `UiAnnotation` markers), `file:line` RTL source preview, interactive HITL `UiDecision` cards, and async local Ollama copilot (`http://localhost:11434`).
+  - Chrome-DevTools-style loopback `--driver <port>` HTTP/JSON control server (default `127.0.0.1:7474`, pure-`std` `TcpListener`): `GET /health`, `GET /ui/state` (`svrun.ui_state/1`), `POST /ui/command`, `POST /evidence/{inspect,cone,x-origin}` with live repaint wakeups.
+  - macOS `.app` bundle installer (`scripts/install_macos_app.sh`) packaging `/Applications/SVRun Studio.app` with generated native icon + `Info.plist`.
 
 ### Phase 3A & `apps/svrun-ai` Capabilities (`v0.3.0`, M1–M6)
 

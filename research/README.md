@@ -16,6 +16,7 @@ Obsidian-compatible Map of Content (MOC) for `svrun` engineering decisions, IEEE
 - [[local-ai-wavedb-architecture]] — Deterministic Evidence Packet seams (`svrun-wavedb`) and optional M5 Max local-AI companion (`apps/svrun-ai` with Ollama/MLX Gemma 3 + Qwen Coder).
 - [[2026-11-27-v03-wavedb-and-local-ai]] — Phase 3A (`v0.3.0`, completed) devlog: `SourceLoc`/`BranchDecision` provenance, `svrun-wavedb` 5 `svrun.evidence/1` seams & 4-stage compaction, 24-tool MCP / CLI / `UiBridge`, `apps/svrun-ai` local Ollama workflows, and Tier-5 adversarial hardening learnings.
 - [[2026-11-27-svrun-sc-rung3-cosim]] — Rung 3 (`crates/svrun-sc`, completed) devlog: `svrun` `PhaseHook`/`StateBuffer` seams, SystemC 3.0 discovery & stub fallback, isolated `ffi.rs` + QuickThreads `sc_simcontext` retirement, `sc_stage_callback_if` interleaving, `(m_data = val ^ xz, m_ctrl = xz)` planar bindings + SV→SC X-guards, TLM-2.0 `b_transport` + `tlm_quantumkeeper`, and lockstep `WaveDb`/`diff_traces`/`svrun-ai`/`UiBridge` integration.
+- [[2026-11-27-svrun-studio-native-metal-gui]] — Early `apps/svrun-studio` (`SVRun Studio.app`) devlog: native Rust `egui`+`wgpu` Metal 4-state waveform viewer, AccessKit + loopback `--driver 7474` HTTP `UiBridge` control server, interactive HITL `UiDecision` cards, async local Ollama copilot, and macOS `.app` packaging.
 
 ## Conventions
 

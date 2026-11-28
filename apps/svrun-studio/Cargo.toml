@@ -1,0 +1,49 @@
+[package]
+name = "svrun-studio"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Native Metal (egui/wgpu) desktop waveform & AI-steered verification studio for svrun"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "svrun_studio"
+path = "src/lib.rs"
+
+[[bin]]
+name = "svrun-studio"
+path = "src/main.rs"
+
+[features]
+default = ["fst"]
+# Fast Signal Trace (FST) waveform reader support.
+fst = ["svrun/fst", "svrun-wavedb/fst", "svrun-ai/fst"]
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "wayland", "x11"] }
+egui = "0.31"
+serde_json = "1"
+svrun = { path = "../.." }
+svrun-wavedb = { path = "../../crates/svrun-wavedb", features = ["serde"] }
+svrun-ai = { path = "../svrun-ai" }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
+cast_precision_loss = "allow"
+too_many_lines = "allow"
+struct_excessive_bools = "allow"
