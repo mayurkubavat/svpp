@@ -455,12 +455,15 @@ select {
 }
 .pane-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 4px 6px;
   padding: 4px 8px;
   background: var(--surface-2);
   border-bottom: 1px solid var(--border);
   flex: none;
+  min-width: 0;
+  overflow: hidden;
 }
 .pane-body { flex: 1; min-height: 0; overflow: auto; }
 .pane-filter {
@@ -2004,6 +2007,7 @@ select {
   background: var(--surface);
 }
 .explorer-filter-bar {
+  flex-wrap: nowrap;
   min-width: 0;
 }
 .explorer-sig-count {
@@ -2293,8 +2297,11 @@ select {
 }
 .panel-pills {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
+  min-width: 0;
+  max-width: 100%;
 }
 .panel-toast {
   padding: 4px 8px;
