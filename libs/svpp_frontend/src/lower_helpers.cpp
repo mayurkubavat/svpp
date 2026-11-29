@@ -266,6 +266,11 @@ std::vector<std::string> Lowerer::SuggestParentSignal(std::string_view needle,
 Result<uint32_t> Lowerer::ResolveCallee(const lang::Expr& callee, std::optional<size_t> sidx,
                                         const std::string& pkg_ctx) const {
   if (const auto* id = std::get_if<lang::IdentExpr>(&callee.node); id != nullptr) {
+    if (!id->scope_chain.empty() || !id->package_scope.empty()) {
+      if (const auto csub = TryResolveScopedClassMethod(*id, sidx); csub.has_value()) {
+        return *csub;
+      }
+    }
     if (const auto sid = ResolveSubprogram(id->package_scope, id->name, sidx, pkg_ctx);
         sid.has_value()) {
       return *sid;
@@ -308,9 +313,12 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
                                                 std::optional<size_t> sidx) const {
   if (dt.kind == lang::BaseTypeKind::kNamed) {
     if (current_class_.IsValid() && current_class_.Index() < class_param_envs_.size()) {
-      const auto& tparams = class_param_envs_[current_class_.Index()].type_params;
-      if (const auto tpit = tparams.find(dt.type_name); tpit != tparams.end()) {
+      const auto& penv = class_param_envs_[current_class_.Index()];
+      if (const auto tpit = penv.type_params.find(dt.type_name); tpit != penv.type_params.end()) {
         return tpit->second;
+      }
+      if (const auto tdit = penv.typedefs.find(dt.type_name); tdit != penv.typedefs.end()) {
+        return tdit->second;
       }
     }
     if (sidx.has_value()) {
@@ -332,35 +340,7 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
   rt.type_name = dt.type_name;
   rt.modport_name = dt.modport_name;
   if (dt.kind == lang::BaseTypeKind::kNamed && !dt.class_param_args.empty()) {
-    std::string mangled = dt.type_name + "#(";
-    for (size_t ai = 0; ai < dt.class_param_args.size(); ++ai) {
-      const lang::ClassParamArg& arg = dt.class_param_args[ai];
-      if (ai > 0) {
-        mangled += ',';
-      }
-      if (!arg.param_name.empty()) {
-        mangled += "." + arg.param_name + "=";
-      }
-      if (arg.is_type && arg.type_val != nullptr) {
-        const lang::ResolvedType ta = ResolveAstTypeQuick(*arg.type_val, sidx);
-        mangled += fmt::format("T{}_{}_{}_{}", static_cast<int>(ta.kind), ta.width,
-                               ta.is_signed ? "s" : "u", ta.type_name);
-      } else if (arg.expr_val != nullptr) {
-        if (auto iv = EvalStaticI64(*arg.expr_val, sidx.value_or(0)); iv.has_value()) {
-          mangled += std::to_string(*iv);
-        } else if (const auto* id = std::get_if<lang::IdentExpr>(&arg.expr_val->node);
-                   id != nullptr) {
-          lang::DataType ndt;
-          ndt.kind = lang::BaseTypeKind::kNamed;
-          ndt.type_name = id->name;
-          const lang::ResolvedType ta = ResolveAstTypeQuick(ndt, sidx);
-          mangled += fmt::format("T{}_{}_{}_{}", static_cast<int>(ta.kind), ta.width,
-                                 ta.is_signed ? "s" : "u", ta.type_name);
-        }
-      }
-    }
-    mangled += ')';
-    rt.type_name = std::move(mangled);
+    rt.type_name = ResolveClassSpecMangledName(dt.type_name, dt.class_param_args, sidx);
   }
   switch (dt.kind) {
     case lang::BaseTypeKind::kInt:

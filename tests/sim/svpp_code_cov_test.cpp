@@ -1,0 +1,450 @@
+// =============================================================================
+// tests/sim/svpp_code_cov_test.cpp — RTL Code Coverage & Unified UCIS Tests
+// =============================================================================
+
+#include <gtest/gtest.h>
+#include <yyjson.h>
+
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+
+#include "svpp/frontend/lower.hpp"
+#include "svpp/sim/code_coverage.hpp"
+#include "svpp/sim/kernel.hpp"
+#ifdef SVPP_HAS_FC4SC
+#include "svpp/fc4sc/fc4sc_collector.hpp"
+#endif
+
+namespace {
+
+[[nodiscard]] std::string ReadFileText(const std::filesystem::path& p) {
+  std::ifstream in(p);
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  return ss.str();
+}
+
+TEST(SvppCodeCovTest, DeterministicLineBranchToggleAndEnumFsmCoverage) {
+  constexpr const char* kSrc = R"sv(
+module fsm_alu_dut (
+  input  logic       clk,
+  input  logic       rst_n,
+  input  logic       go,
+  input  logic       pause_req,
+  input  logic       finish_req,
+  input  logic [1:0] op,
+  input  logic [3:0] a,
+  output logic [3:0] y,
+  output logic       busy
+);
+  typedef enum logic [1:0] {
+    IDLE  = 2'd0,
+    RUN   = 2'd1,
+    PAUSE = 2'd2,
+    DONE  = 2'd3
+  } state_e;
+
+  state_e state, next_state;
+
+  // Ternary expression: only true branch will be hit when rst_n=1 & state==RUN, false otherwise.
+  assign busy = (state == RUN) ? 1'b1 : 1'b0;
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      state <= IDLE;
+    end else begin
+      state <= next_state;
+    end
+  end
+
+  always_comb begin
+    next_state = state;
+    case (state)
+      IDLE: begin
+        if (go) begin
+          next_state = RUN;
+        end
+      end
+      RUN: begin
+        if (pause_req) begin
+          next_state = PAUSE;
+        end else if (finish_req) begin
+          next_state = DONE;
+        end
+      end
+      PAUSE: begin
+        if (!pause_req) begin
+          next_state = RUN;
+        end
+      end
+      DONE: begin
+        next_state = IDLE;
+      end
+    endcase
+  end
+
+  // Case block where arm 2'd2 and default are intentionally never exercised.
+  always_comb begin
+    case (op)
+      2'd0: y = a;
+      2'd1: y = ~a;
+      2'd2: y = 4'hA;
+      default: y = 4'h0;
+    endcase
+  end
+endmodule
+
+module top;
+  logic       clk = 0;
+  logic       rst_n = 0;
+  logic       go = 0;
+  logic       pause_req = 0;
+  logic       finish_req = 0;
+  logic [1:0] op = 2'd0;
+  logic [3:0] a = 4'b0000;
+  logic [3:0] y;
+  logic       busy;
+
+  fsm_alu_dut u_dut (
+    .clk(clk), .rst_n(rst_n), .go(go), .pause_req(pause_req),
+    .finish_req(finish_req), .op(op), .a(a), .y(y), .busy(busy)
+  );
+
+  always #5 clk = ~clk;
+
+  initial begin
+    // Reset pulse (state -> IDLE). Note: X->0 edges must NOT count as toggle coverage!
+    rst_n = 0;
+    #12;
+    rst_n = 1;
+    // Drive a[0] and a[1] through 0->1->0, leave a[2] at 0->1 only, leave a[3] untouched (0).
+    a = 4'b0111;
+    op = 2'd0;
+    go = 1;
+    @(posedge clk);  // IDLE -> RUN
+    #1;
+    go = 0;
+    a = 4'b0100;     // a[0], a[1] fall 1->0; a[2] stays 1 (no 1->0); a[3] stays 0 (no 0->1 or 1->0)
+    op = 2'd1;
+    finish_req = 1;
+    @(posedge clk);  // RUN -> DONE (never enters PAUSE!)
+    #1;
+    finish_req = 0;
+    @(posedge clk);  // DONE -> IDLE
+    #5;
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto design = svpp::frontend::CompileString("cov_dut.sv", kSrc);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::CodeCoverageCollector collector(*design);
+  svpp::sim::Kernel kernel(*design, svpp::sim::RunOptions{.max_time = 200});
+  kernel.SetCodeCoverageCollector(&collector);
+
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+
+  const svpp::sim::CodeCoverageReport rep = collector.BuildReport();
+
+  // 1. Line coverage: must have both covered and uncovered lines (PAUSE branch & op==2/default).
+  EXPECT_GT(rep.line_summary.total, 15u);
+  EXPECT_GT(rep.line_summary.covered, 10u);
+  EXPECT_LT(rep.line_summary.covered, rep.line_summary.total);
+  EXPECT_GT(rep.line_summary.pct, 0.0);
+  EXPECT_LT(rep.line_summary.pct, 100.0);
+
+  // 2. Branch coverage: verify ternary, if/else, and case arms are tracked accurately.
+  bool found_ternary = false;
+  bool found_op_case = false;
+  for (const auto& br : rep.branches) {
+    if (br.kind == "ternary" && br.scope == "top.u_dut") {
+      found_ternary = true;
+      ASSERT_EQ(br.arms.size(), 2u);
+      EXPECT_GT(br.arms[0].hits, 0u);  // state == RUN
+      EXPECT_GT(br.arms[1].hits, 0u);  // state != RUN
+    }
+    if (br.kind == "case" && br.condition == "op") {
+      found_op_case = true;
+      ASSERT_EQ(br.arms.size(), 4u);
+      EXPECT_GT(br.arms[0].hits, 0u);  // 2'd0
+      EXPECT_GT(br.arms[1].hits, 0u);  // 2'd1
+      EXPECT_EQ(br.arms[2].hits, 0u);  // 2'd2 uncovered hole!
+      EXPECT_EQ(br.arms[3].hits, 0u);  // default uncovered hole!
+    }
+  }
+  EXPECT_TRUE(found_ternary);
+  EXPECT_TRUE(found_op_case);
+
+  // 3. Toggle coverage: check exact per-bit 0->1 and 1->0 counts on `top.u_dut.a` (4-bit):
+  //    bit 0: 0->1 (1), 1->0 (1) => 2/2
+  //    bit 1: 0->1 (1), 1->0 (1) => 2/2
+  //    bit 2: 0->1 (1), 1->0 (0) => 1/2
+  //    bit 3: 0->1 (0), 1->0 (0) => 0/2
+  //    Total = 5 / 8 = 62.5%!
+  bool found_a_toggle = false;
+  for (const auto& t : rep.toggles) {
+    if (t.full_path == "top.u_dut.a") {
+      found_a_toggle = true;
+      ASSERT_EQ(t.width, 4u);
+      ASSERT_EQ(t.bits.size(), 4u);
+      EXPECT_EQ(t.bits[0].rise_01, 1u);
+      EXPECT_EQ(t.bits[0].fall_10, 1u);
+      EXPECT_EQ(t.bits[1].rise_01, 1u);
+      EXPECT_EQ(t.bits[1].fall_10, 1u);
+      EXPECT_EQ(t.bits[2].rise_01, 1u);
+      EXPECT_EQ(t.bits[2].fall_10, 0u);
+      EXPECT_EQ(t.bits[3].rise_01, 0u);
+      EXPECT_EQ(t.bits[3].fall_10, 0u);
+      EXPECT_EQ(t.covered_bins, 5u);
+      EXPECT_EQ(t.total_bins, 8u);
+      EXPECT_DOUBLE_EQ(t.pct, 62.5);
+    }
+  }
+  EXPECT_TRUE(found_a_toggle);
+
+  // 4. FSM coverage: enum FSM `top.u_dut.state` has 4 states (IDLE, RUN, PAUSE, DONE) and
+  //    5 static transitions (IDLE->RUN, RUN->PAUSE, RUN->DONE, PAUSE->RUN, DONE->IDLE).
+  //    Test exercised IDLE, RUN, DONE (3/4 = 75%) and IDLE->RUN, RUN->DONE, DONE->IDLE (3/5 = 60%).
+  ASSERT_EQ(rep.fsms.size(), 1u);
+  const auto& fsm = rep.fsms[0];
+  EXPECT_EQ(fsm.full_path, "top.u_dut.state");
+  EXPECT_EQ(fsm.covered_states, 3u);
+  EXPECT_EQ(fsm.total_states, 4u);
+  EXPECT_DOUBLE_EQ(fsm.state_pct, 75.0);
+  EXPECT_EQ(fsm.covered_transitions, 3u);
+  EXPECT_EQ(fsm.total_transitions, 5u);
+  EXPECT_DOUBLE_EQ(fsm.transition_pct, 60.0);
+
+  // Check exact hole: PAUSE state has 0 hits.
+  bool found_pause_hole = false;
+  for (const auto& s : fsm.states) {
+    if (s.name == "PAUSE") {
+      found_pause_hole = (s.hits == 0u);
+    }
+  }
+  EXPECT_TRUE(found_pause_hole);
+
+  // 5. Human-readable summary table & JSON schema validation via yyjson.
+  const std::string text = svpp::sim::FormatCodeCoverageSummaryText(rep);
+  EXPECT_NE(text.find("FSM States"), std::string::npos);
+  EXPECT_NE(text.find("PAUSE"), std::string::npos);
+
+  const std::string json = svpp::sim::FormatCodeCoverageJson(rep);
+  yyjson_doc* jdoc = yyjson_read(json.data(), json.size(), 0);
+  ASSERT_NE(jdoc, nullptr) << "invalid code coverage JSON: " << json;
+  yyjson_val* root = yyjson_doc_get_root(jdoc);
+  ASSERT_TRUE(yyjson_is_obj(root));
+  EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(root, "schema")), "svpp.code_cov/1");
+  yyjson_val* summary = yyjson_obj_get(root, "summary");
+  ASSERT_TRUE(yyjson_is_obj(summary));
+  EXPECT_DOUBLE_EQ(yyjson_get_real(yyjson_obj_get(yyjson_obj_get(summary, "fsm_state"), "pct")),
+                   75.0);
+  EXPECT_DOUBLE_EQ(
+      yyjson_get_real(yyjson_obj_get(yyjson_obj_get(summary, "fsm_transition"), "pct")), 60.0);
+  yyjson_val* holes = yyjson_obj_get(root, "holes");
+  ASSERT_TRUE(yyjson_is_obj(holes));
+  EXPECT_EQ(yyjson_arr_size(yyjson_obj_get(holes, "fsm_states")), 1u);
+  EXPECT_EQ(yyjson_arr_size(yyjson_obj_get(holes, "fsm_transitions")), 2u);
+  yyjson_doc_free(jdoc);
+
+  // 6. Standalone UCIS XML generation (works in Sim-Only builds too!).
+  const auto ucis_path = std::filesystem::temp_directory_path() / "svpp_code_cov_standalone.xml";
+  ASSERT_TRUE(svpp::sim::WriteCodeCoverageUcisXml(rep, ucis_path.string()).has_value());
+  const std::string xml = ReadFileText(ucis_path);
+  std::filesystem::remove(ucis_path);
+  EXPECT_NE(xml.find("<ucis:UCIS"), std::string::npos);
+  EXPECT_NE(xml.find("<statementCoverage>"), std::string::npos);
+  EXPECT_NE(xml.find("<branchCoverage>"), std::string::npos);
+  EXPECT_NE(xml.find("<toggleCoverage>"), std::string::npos);
+  EXPECT_NE(xml.find("<fsmCoverage>"), std::string::npos);
+  EXPECT_NE(xml.find("fsmState name=\"PAUSE\""), std::string::npos);
+  EXPECT_NE(xml.find("</ucis:UCIS>"), std::string::npos);
+}
+
+TEST(SvppCodeCovTest, LocalparamFsmAndToggleIgnoresXZEdges) {
+  constexpr const char* kSrc = R"sv(
+module lp_fsm;
+  localparam logic [1:0] S_INIT = 2'd0;
+  localparam logic [1:0] S_WORK = 2'd1;
+  localparam logic [1:0] S_ERR  = 2'd2;
+
+  logic clk = 0;
+  logic [1:0] st;
+  logic [1:0] xsig;
+
+  always #5 clk = ~clk;
+
+  always_ff @(posedge clk) begin
+    case (st)
+      S_INIT: st <= S_WORK;
+      S_WORK: st <= S_INIT;
+      S_ERR:  st <= S_INIT;
+      default: st <= S_INIT;
+    endcase
+  end
+
+  initial begin
+    // xsig starts X, goes X->1, 1->X, X->Z, Z->0: ZERO binary 0->1 or 1->0 toggles!
+    #1 xsig = 2'b11;
+    #2 xsig = 2'bxx;
+    #2 xsig = 2'bzz;
+    #2 xsig = 2'b00;
+    // Initialize st -> S_INIT and step two clock edges: S_INIT -> S_WORK -> S_INIT.
+    st = S_INIT;
+    @(posedge clk);
+    @(posedge clk);
+    #2;
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto design = svpp::frontend::CompileString("lp_fsm.sv", kSrc);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::CodeCoverageCollector collector(*design);
+  svpp::sim::Kernel kernel(*design, svpp::sim::RunOptions{.max_time = 100});
+  kernel.SetCodeCoverageCollector(&collector);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+
+  const svpp::sim::CodeCoverageReport rep = collector.BuildReport();
+
+  // Verify X/Z edges produced 0 toggle hits on `lp_fsm.xsig`.
+  bool found_xsig = false;
+  for (const auto& t : rep.toggles) {
+    if (t.full_path == "lp_fsm.xsig") {
+      found_xsig = true;
+      EXPECT_EQ(t.covered_bins, 0u);
+      EXPECT_DOUBLE_EQ(t.pct, 0.0);
+    }
+  }
+  EXPECT_TRUE(found_xsig);
+
+  // Verify localparam FSM auto-detected with real localparam names (S_INIT, S_WORK, S_ERR).
+  ASSERT_EQ(rep.fsms.size(), 1u);
+  EXPECT_EQ(rep.fsms[0].full_path, "lp_fsm.st");
+  EXPECT_EQ(rep.fsms[0].covered_states, 2u);
+  EXPECT_EQ(rep.fsms[0].total_states, 3u);
+  EXPECT_EQ(rep.fsms[0].covered_transitions, 2u);
+  EXPECT_EQ(rep.fsms[0].total_transitions, 3u);
+}
+
+#ifdef SVPP_HAS_FC4SC
+TEST(SvppCodeCovTest, UnifiedUcisMergesRtlCodeAndFc4scFunctionalCoverage) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  logic clk = 0;
+  logic [1:0] mode = 2'd0;
+  logic out_flag;
+
+  assign out_flag = (mode == 2'd1) ? 1'b1 : 1'b0;
+
+  covergroup cg_mode @(posedge clk);
+    cp_mode: coverpoint mode {
+      bins m0 = {0};
+      bins m1 = {1};
+      bins m2 = {2};
+    }
+  endgroup
+
+  cg_mode cg;
+  initial begin
+    cg = new();
+    mode = 2'd0; #5; clk = 1; #5; clk = 0;
+    mode = 2'd1; #5; clk = 1; #5; clk = 0;
+    $finish;
+  end
+endmodule
+)sv";
+
+  svpp::frontend::CompileOptions copts;
+  copts.features.enable_coverage = true;
+  auto design = svpp::frontend::CompileString("unified_ucis.sv", kSrc, copts);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::CodeCoverageCollector code_cov(*design);
+  auto fc4sc_cov = svpp::fc4sc_adapter::CreateFc4scCollector();
+  ASSERT_NE(fc4sc_cov, nullptr);
+
+  svpp::sim::Kernel kernel(*design, svpp::sim::RunOptions{.max_time = 100});
+  kernel.SetCodeCoverageCollector(&code_cov);
+  kernel.SetCoverageCollector(fc4sc_cov.get());
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+
+  const svpp::sim::CodeCoverageReport crep = code_cov.BuildReport();
+  const auto ucis_path = std::filesystem::temp_directory_path() / "svpp_unified_ucis_test.xml";
+  auto st = svpp::fc4sc_adapter::SaveUnifiedUcis(fc4sc_cov.get(), &crep, ucis_path.string());
+  ASSERT_TRUE(st.has_value()) << st.error().Format();
+
+  const std::string xml = ReadFileText(ucis_path);
+  EXPECT_NE(xml.find("<covergroupCoverage>"), std::string::npos);
+  EXPECT_NE(xml.find("<statementCoverage>"), std::string::npos);
+  EXPECT_NE(xml.find("<branchCoverage>"), std::string::npos);
+  EXPECT_NE(xml.find("<toggleCoverage>"), std::string::npos);
+
+  // Verify FC4SC UCIS reader cleanly round-trips the functional covergroup from the Unified XML!
+  auto parsed = svpp::fc4sc_adapter::ReadUcisCoverageReport(ucis_path.string());
+  std::filesystem::remove(ucis_path);
+  ASSERT_TRUE(parsed.has_value()) << parsed.error().Format();
+  ASSERT_EQ(parsed->covergroups.size(), 1u);
+  EXPECT_NEAR(parsed->covergroups[0].inst_coverage_pct, 200.0 / 3.0, 0.2);
+}
+#endif
+
+#ifdef SVPP_CLI_BIN_PATH
+TEST(SvppCodeCovTest, CliCodeCovFlagsProduceSummaryJsonAndUcis) {
+  const auto tmp_dir = std::filesystem::temp_directory_path() / "svpp_cli_code_cov_test";
+  std::filesystem::create_directories(tmp_dir);
+  const auto sv_file = tmp_dir / "dut.sv";
+  const auto json_file = tmp_dir / "cov.json";
+  const auto ucis_file = tmp_dir / "cov.xml";
+  const auto out_file = tmp_dir / "stdout.txt";
+  {
+    std::ofstream f(sv_file);
+    f << "module top;\n"
+      << "  logic [1:0] x = 2'd0;\n"
+      << "  logic y;\n"
+      << "  assign y = (x == 2'd1) ? 1'b1 : 1'b0;\n"
+      << "  initial begin\n"
+      << "    #5 x = 2'd1;\n"
+      << "    #5 x = 2'd0;\n"
+      << "    #5 $finish;\n"
+      << "  end\n"
+      << "endmodule\n";
+  }
+
+  const std::string cmd = std::string("\"") + SVPP_CLI_BIN_PATH +
+                          "\" --code-cov --code-cov-json \"" + json_file.string() + "\" --ucis \"" +
+                          ucis_file.string() + "\" \"" + sv_file.string() + "\" > \"" +
+                          out_file.string() + "\"";
+  const int rc = std::system(cmd.c_str());
+  EXPECT_EQ(rc, 0);
+
+  const std::string stdout_txt = ReadFileText(out_file);
+  EXPECT_NE(stdout_txt.find("RTL Code Coverage Summary"), std::string::npos);
+
+  const std::string json_txt = ReadFileText(json_file);
+  yyjson_doc* doc = yyjson_read(json_txt.data(), json_txt.size(), 0);
+  ASSERT_NE(doc, nullptr) << json_txt;
+  EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc), "schema")),
+               "svpp.code_cov/1");
+  yyjson_doc_free(doc);
+
+  const std::string ucis_txt = ReadFileText(ucis_file);
+  EXPECT_NE(ucis_txt.find("<ucis:UCIS"), std::string::npos);
+  EXPECT_NE(ucis_txt.find("<toggleCoverage>"), std::string::npos);
+
+  std::filesystem::remove_all(tmp_dir);
+}
+#endif
+
+}  // namespace

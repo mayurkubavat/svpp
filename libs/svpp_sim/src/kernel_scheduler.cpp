@@ -168,6 +168,9 @@ Status Kernel::Impl::EnsureInitialized() {
       SVPP_RETURN_IF_ERROR(owner_kernel_->coverage_->RegisterCovergroup(scg.spec));
     }
   }
+  if (owner_kernel_->code_cov_ != nullptr) {
+    owner_kernel_->code_cov_->RecordInitialState(state);
+  }
 
   if (owner_kernel_->lp_ != nullptr) {
     lp_prev_state.clear();

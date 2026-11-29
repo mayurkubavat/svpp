@@ -1,0 +1,167 @@
+// =============================================================================
+// apps/svpp/cli_cov_uvm.hpp — CLI Helpers for RTL Code Coverage, Unified UCIS & UVM
+// =============================================================================
+//
+// Isolated helper header keeping `apps/svpp/main.cpp` diffs minimal and clean.
+// Handles `--code-cov`, `--code-cov-json <path>`, `--ucis <path>`, `-uvm`, and
+// `+UVM_TESTNAME=<name>` forwarding into `sim::RunOptions::plusargs`.
+// =============================================================================
+
+#pragma once
+
+#include <fmt/format.h>
+
+#include <filesystem>
+#include <fstream>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "svpp/base/error.hpp"
+#include "svpp/frontend/lower.hpp"
+#include "svpp/sim/code_coverage.hpp"
+#include "svpp/sim/kernel.hpp"
+#ifdef SVPP_HAS_FC4SC
+#include "svpp/fc4sc/fc4sc_collector.hpp"
+#endif
+
+namespace svpp::cli {
+
+struct CovUvmCliOptions {
+  bool code_cov = false;
+  std::optional<std::filesystem::path> code_cov_json_path;
+  std::optional<std::filesystem::path> ucis_path;
+  bool enable_uvm = false;
+
+  [[nodiscard]] bool NeedsCodeCoverage() const noexcept {
+    return code_cov || code_cov_json_path.has_value() || ucis_path.has_value();
+  }
+};
+
+[[nodiscard]] inline std::optional<std::filesystem::path> DiscoverUvmShareDir(const char* argv0) {
+  std::error_code ec;
+  std::vector<std::filesystem::path> candidates;
+  candidates.emplace_back(std::filesystem::current_path(ec) / "share" / "uvm");
+  if (argv0 != nullptr && argv0[0] != '\0') {
+    const auto bin = std::filesystem::weakly_canonical(argv0, ec);
+    auto dir = bin.parent_path();
+    for (int depth = 0; depth < 6 && !dir.empty(); ++depth) {
+      candidates.push_back(dir / "share" / "uvm");
+      dir = dir.parent_path();
+    }
+  }
+#ifdef SVPP_SHARE_DIR
+  candidates.emplace_back(std::filesystem::path(SVPP_SHARE_DIR) / "uvm");
+#endif
+  for (const auto& c : candidates) {
+    if (std::filesystem::exists(c / "uvm_pkg.sv", ec)) {
+      return c;
+    }
+  }
+  return std::nullopt;
+}
+
+inline bool TryConsumeCovUvmOption(int argc, char** argv, int& i, CovUvmCliOptions& opts,
+                                   svpp::sim::RunOptions& run_opts) {
+  const std::string_view arg(argv[i]);
+  if (arg == "--code-cov") {
+    opts.code_cov = true;
+    return true;
+  }
+  if (arg == "--code-cov-json" && i + 1 < argc) {
+    opts.code_cov_json_path = argv[++i];
+    return true;
+  }
+  if (arg.starts_with("--code-cov-json=")) {
+    opts.code_cov_json_path = std::string(arg.substr(16));
+    return true;
+  }
+  if (arg == "--ucis" && i + 1 < argc) {
+    opts.ucis_path = argv[++i];
+    return true;
+  }
+  if (arg.starts_with("--ucis=")) {
+    opts.ucis_path = std::string(arg.substr(7));
+    return true;
+  }
+  if (arg == "-uvm" || arg == "--uvm") {
+    opts.enable_uvm = true;
+    return true;
+  }
+  if (arg.starts_with("+UVM_TESTNAME=") || arg.starts_with("+uvm_testname=")) {
+    run_opts.plusargs.emplace_back(arg.substr(1));
+    return true;
+  }
+  return false;
+}
+
+inline svpp::Status PrepareUvmCompileInputs(const char* argv0, const CovUvmCliOptions& opts,
+                                            svpp::frontend::CompileOptions& comp_opts,
+                                            std::vector<std::filesystem::path>& files) {
+  if (!opts.enable_uvm) {
+    return svpp::OkStatus();
+  }
+  const auto uvm_dir = DiscoverUvmShareDir(argv0);
+  if (!uvm_dir.has_value()) {
+    return std::unexpected(svpp::Error::Make(
+        svpp::ErrorCode::kIo, "unable to locate built-in UVM package directory (share/uvm)"));
+  }
+  comp_opts.include_dirs.push_back(*uvm_dir);
+  const std::filesystem::path pkg_file = *uvm_dir / "uvm_pkg.sv";
+  bool already_listed = false;
+  for (const auto& f : files) {
+    if (f.filename() == "uvm_pkg.sv") {
+      already_listed = true;
+      break;
+    }
+  }
+  if (!already_listed) {
+    files.insert(files.begin(), pkg_file);
+  }
+  return svpp::OkStatus();
+}
+
+inline svpp::Status EmitCodeCovAndUcisOutputs(const CovUvmCliOptions& opts,
+                                              const svpp::sim::CodeCoverageCollector* code_cov,
+                                              const svpp::sim::CoverageCollector* func_cov,
+                                              bool suppress_stdout) {
+  if (!opts.NeedsCodeCoverage() || code_cov == nullptr) {
+    return svpp::OkStatus();
+  }
+  const svpp::sim::CodeCoverageReport rep = code_cov->BuildReport();
+
+  if (opts.code_cov_json_path.has_value()) {
+    std::ofstream jf(*opts.code_cov_json_path, std::ios::out | std::ios::trunc);
+    if (!jf.is_open()) {
+      return std::unexpected(svpp::Error::Make(
+          svpp::ErrorCode::kIo, fmt::format("failed to open '{}' for code coverage JSON",
+                                            opts.code_cov_json_path->string())));
+    }
+    jf << svpp::sim::FormatCodeCoverageJson(rep) << '\n';
+    jf.flush();
+    if (!jf.good()) {
+      return std::unexpected(svpp::Error::Make(
+          svpp::ErrorCode::kIo, fmt::format("failed to write code coverage JSON to '{}'",
+                                            opts.code_cov_json_path->string())));
+    }
+  }
+
+  if (opts.ucis_path.has_value()) {
+#ifdef SVPP_HAS_FC4SC
+    SVPP_RETURN_IF_ERROR(
+        svpp::fc4sc_adapter::SaveUnifiedUcis(func_cov, &rep, opts.ucis_path->string()));
+#else
+    (void)func_cov;
+    SVPP_RETURN_IF_ERROR(
+        svpp::sim::WriteCodeCoverageUcisXml(rep, opts.ucis_path->string(), nullptr));
+#endif
+  }
+
+  if (opts.code_cov && !suppress_stdout) {
+    fmt::print("{}", svpp::sim::FormatCodeCoverageSummaryText(rep));
+  }
+  return svpp::OkStatus();
+}
+
+}  // namespace svpp::cli

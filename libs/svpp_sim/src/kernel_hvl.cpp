@@ -164,14 +164,26 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
           // Re-fetch obj after potential vector growth (AllocDynArray touches dyn_arrays_, not
           // objects_)
           obj->fields[i] = HvlValue::FromHandle(dh);
+        } else if (cdef.fields[i].hvl_kind == ir::HvlKind::kQueue) {
+          const uint32_t qh =
+              hvl_heap.AllocQueue(cdef.fields[i].elem_width, cdef.fields[i].elem_signed,
+                                  cdef.fields[i].hvl_elem_is_string);
+          obj->fields[i] = HvlValue::FromHandle(qh);
+        } else if (cdef.fields[i].hvl_kind == ir::HvlKind::kAssocArray) {
+          const uint32_t ah =
+              hvl_heap.AllocAssocArray(cdef.fields[i].elem_width, cdef.fields[i].elem_signed,
+                                       cdef.fields[i].hvl_key_is_string);
+          obj->fields[i] = HvlValue::FromHandle(ah);
+        } else if (cdef.fields[i].hvl_kind == ir::HvlKind::kEvent) {
+          obj->fields[i] = HvlValue::FromHandle(hvl_heap.AllocEvent());
+        } else if (cdef.fields[i].hvl_kind == ir::HvlKind::kString) {
+          obj->fields[i] = HvlValue::FromString(cdef.fields[i].init_str);
         } else {
           obj->fields[i] = HvlValue::FromLogic(cdef.fields[i].init_val);
         }
       }
     }
     if (cdef.constructor_id.has_value()) {
-      const ObjectId saved = current_this_;
-      current_this_ = oid;
       ir::FuncCallIrExpr ctor;
       ctor.subprogram_id = *cdef.constructor_id;
       for (const ir::IrExprPtr& a : ne.args) {
@@ -182,6 +194,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
             .loc = a->loc,
         }));
       }
+      const ObjectId saved = current_this_;
+      current_this_ = oid;
       (void)EvalPureOrMutatingFunc(design, state, ctor, locals, now, rec_depth + 1);
       current_this_ = saved;
     }
@@ -238,6 +252,15 @@ ir::HvlKind Kernel::Impl::InferReceiverHvlKind(const ir::SimDesign& design,
     return ir::HvlKind::kProcess;
   }
   if (const auto* of = std::get_if<ir::ObjFieldReadIrExpr>(&recv.node); of != nullptr) {
+    if (std::holds_alternative<ir::ThisIrExpr>(of->obj_expr->node) && current_this_.IsValid()) {
+      if (const auto* obj = hvl_heap.GetObject(current_this_);
+          obj != nullptr && obj->class_id.Index() < design.classes.size()) {
+        const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
+        if (const auto fit = cdef.field_index.find(of->field_name); fit != cdef.field_index.end()) {
+          return cdef.fields[fit->second].hvl_kind;
+        }
+      }
+    }
     for (const ir::SimClassDef& cdef : design.classes) {
       if (const auto fit = cdef.field_index.find(of->field_name); fit != cdef.field_index.end()) {
         if (cdef.fields[fit->second].hvl_kind != ir::HvlKind::kNone) {
@@ -652,8 +675,6 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
   if (const auto* obj = hvl_heap.GetObject(ObjectId(h)); obj != nullptr) {
     const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
     if (const auto mit = cdef.vtable.find(mc.method); mit != cdef.vtable.end()) {
-      const ObjectId saved = current_this_;
-      current_this_ = ObjectId(h);
       ir::FuncCallIrExpr call;
       call.subprogram_id = mit->second;
       for (const ir::IrExprPtr& a : mc.args) {
@@ -664,7 +685,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
             .loc = a->loc,
         }));
       }
-      const EvalVal res = EvalPureOrMutatingFunc(design, state, call, locals, now, rec_depth + 1);
+      const ObjectId saved = current_this_;
+      current_this_ = ObjectId(h);
+      const EvalVal res =
+          EvalPureOrMutatingFunc(design, state, call, locals, now, rec_depth + 1, &mc.arg_lvals);
       current_this_ = saved;
       return res;
     }

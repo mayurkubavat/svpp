@@ -81,9 +81,15 @@ struct ResolvedType {
 struct ClassSpecArg {
   std::string param_name;  ///< Empty if positional.
   bool is_type = false;
+  bool is_string = false;
   ResolvedType type_val;
   Logic4 value_val = Logic4::Zero(32, true);
+  std::string string_val;
 };
+
+/// Canonical mangled name formatter for parameterized class specializations (shared by elab/lower).
+[[nodiscard]] std::string FormatClassSpecMangledName(std::string_view base_name,
+                                                     const std::vector<ClassSpecArg>& args);
 
 /// Parameterized class specialization discovered during elaboration.
 struct ClassSpecialization {
@@ -172,6 +178,7 @@ struct ElaboratedDesign {
   std::unordered_map<std::string, const CovergroupDecl*> unit_covergroups;
   std::unordered_map<std::string, const SubprogramDecl*> unit_subprograms;
   std::unordered_map<std::string, const DpiImportDecl*> unit_dpi_decls;
+  std::vector<ImportDecl> unit_imports;
   std::unordered_map<std::string, ClassSpecialization> class_specializations;
 
   /// Returns the total elaborated instance count across all roots.

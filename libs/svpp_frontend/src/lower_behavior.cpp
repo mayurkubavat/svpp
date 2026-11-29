@@ -45,6 +45,9 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
 
   // 2. Lower child module `input` / `output` port connections into continuous assigns.
   for (const auto& [cname, child_sidx] : ctx.child_scopes) {
+    if (design_.scopes[scopes_[child_sidx].scope_id.Index()].parent != ctx.scope_id) {
+      continue;  // Skip aliased interface port references.
+    }
     const lang::ElaboratedInstance& celab = *scopes_[child_sidx].elab;
     if (celab.inst_ast == nullptr) {
       continue;
@@ -81,7 +84,7 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
       }
       const SignalId child_sig = csig_it->second;
       lang::IdentExpr implicit_parent_id{.package_scope = {}, .name = port.name};
-      lang::Expr implicit_parent_expr{.node = implicit_parent_id, .loc = iast.loc};
+      lang::Expr implicit_parent_expr{.node = std::move(implicit_parent_id), .loc = iast.loc};
       const lang::Expr& parent_expr =
           (pit->second != nullptr) ? *pit->second : implicit_parent_expr;
 

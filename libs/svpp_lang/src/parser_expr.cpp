@@ -365,16 +365,52 @@ Result<ExprPtr> Parser::ParsePrimary() {
         Expr{.node = IdentExpr{.package_scope = {}, .name = t.text}, .loc = loc});
   }
 
-  // Simple or package-scoped identifier (`foo`, `math_pkg::pkg_parity`)
+  // Simple, package-scoped, or parameterized class-scoped identifier:
+  // `foo`, `math_pkg::pkg_parity`, `uvm_config_db#(virtual bus_if)::set`, `my_tx::type_id::create`
   if (t.Is(TokenKind::kIdent)) {
-    std::string name = Advance().text;
-    if (Match(TokenKind::kDoubleColon)) {
-      SVPP_ASSIGN_OR_RETURN(std::string sym, ExpectIdent("scoped identifier"));
-      return std::make_unique<Expr>(Expr{
-          .node = IdentExpr{.package_scope = std::move(name), .name = std::move(sym)}, .loc = loc});
+    std::string cur_name = Advance().text;
+    auto param_args_followed_by_scope = [&]() -> bool {
+      if (!Check(TokenKind::kHash) || !Peek(1).Is(TokenKind::kLParen)) {
+        return false;
+      }
+      size_t look = 2;
+      int depth = 1;
+      while (pos_ + look < tokens_.size() && depth > 0) {
+        if (Peek(look).Is(TokenKind::kLParen)) {
+          ++depth;
+        } else if (Peek(look).Is(TokenKind::kRParen)) {
+          --depth;
+        }
+        ++look;
+      }
+      return depth == 0 && Peek(look).Is(TokenKind::kDoubleColon);
+    };
+
+    std::vector<ScopeSegment> chain;
+    while (true) {
+      std::vector<ClassParamArg> seg_args;
+      if (param_args_followed_by_scope()) {
+        Advance();  // '#'
+        SVPP_RETURN_IF_ERROR(ParseClassParamArgs(seg_args));
+      }
+      if (!Match(TokenKind::kDoubleColon)) {
+        break;
+      }
+      chain.push_back(ScopeSegment{.name = std::move(cur_name), .param_args = std::move(seg_args)});
+      if (Match(TokenKind::kKwNew)) {
+        cur_name = "new";
+        break;
+      }
+      SVPP_ASSIGN_OR_RETURN(cur_name, ExpectIdent("scoped identifier"));
     }
-    return std::make_unique<Expr>(
-        Expr{.node = IdentExpr{.package_scope = {}, .name = std::move(name)}, .loc = loc});
+
+    IdentExpr id;
+    id.name = std::move(cur_name);
+    if (chain.size() == 1u && chain[0].param_args.empty()) {
+      id.package_scope = chain[0].name;
+    }
+    id.scope_chain = std::move(chain);
+    return std::make_unique<Expr>(Expr{.node = std::move(id), .loc = loc});
   }
 
   // Parenthesized expression `(expr)`

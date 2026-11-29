@@ -174,6 +174,7 @@ struct SimScope {
   std::vector<ScopeId> children;
   std::vector<SignalId> signals;
   std::vector<ArrayId> arrays;
+  std::vector<std::pair<std::string, Logic4>> localparams;
 };
 
 // =============================================================================
@@ -564,8 +565,14 @@ struct DelayIrStmt {
   IrStmtPtr body;
 };
 
+struct DynamicSensitivity {
+  IrExprPtr target_expr;
+  IrEdge edge = IrEdge::kLevel;
+};
+
 struct EventWaitIrStmt {
   std::vector<Sensitivity> events;
+  std::vector<DynamicSensitivity> dynamic_events;
   IrStmtPtr body;
 };
 
@@ -767,6 +774,7 @@ struct LocalSlotMeta {
   std::optional<uint32_t> covergroup_id;
   std::optional<uint32_t> enum_id;
   Logic4 init_val = Logic4::Zero(32, true);
+  std::string init_str;
 };
 
 struct ClassFieldMeta {
@@ -784,7 +792,10 @@ struct ClassFieldMeta {
   uint32_t fixed_array_size = 0;
   uint32_t elem_width = 32;
   bool elem_signed = true;
+  bool hvl_key_is_string = false;
+  bool hvl_elem_is_string = false;
   Logic4 init_val = Logic4::Zero(32, true);
+  std::string init_str;
 };
 
 struct SimClassDef {
@@ -793,6 +804,8 @@ struct SimClassDef {
   ClassId base_class = ClassId::Invalid();
   std::vector<ClassFieldMeta> fields;
   std::unordered_map<std::string, uint32_t> field_index;
+  std::unordered_map<std::string, SignalId> static_fields;
+  std::unordered_map<std::string, uint32_t> static_methods;
   std::unordered_map<std::string, uint32_t> vtable;  ///< Method name -> `SubprogramId`.
   std::optional<uint32_t> constructor_id;
 };

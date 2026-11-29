@@ -225,6 +225,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
             fb->type_by_name = std::move(saved_types);
           }
           return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(fs), .loc = stmt.loc});
+        } else if constexpr (std::is_same_v<T, lang::ForeachStmt>) {
+          return LowerForeachStmt(node, sidx, fb, pkg_ctx, stmt.loc);
         } else if constexpr (std::is_same_v<T, lang::WhileStmt>) {
           SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr cond,
                                 LowerExpr(*node.cond, sidx, fb, nullptr, pkg_ctx));
@@ -355,6 +357,9 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                                     LowerExpr(*term.expr, sidx, fb, nullptr, pkg_ctx));
               if (const auto* sr = std::get_if<ir::SignalReadExpr>(&ev_e->node); sr != nullptr) {
                 ew.events.push_back(ir::Sensitivity{.signal = sr->signal, .edge = e});
+              } else {
+                ew.dynamic_events.push_back(
+                    ir::DynamicSensitivity{.target_expr = std::move(ev_e), .edge = e});
               }
             }
           }
@@ -603,6 +608,17 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
         }
         return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(cdb), .loc = expr.loc});
       }
+      if (cid->name == "$value$plusargs") {
+        SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr pe, LowerExpr(expr, sidx, fb, nullptr, pkg_ctx));
+        return std::make_unique<ir::IrStmt>(ir::IrStmt{
+            .node = ir::IfIrStmt{.cond = std::move(pe),
+                                 .cond_text = {},
+                                 .then_branch = std::make_unique<ir::IrStmt>(ir::IrStmt{
+                                     .node = ir::NopStmt{}, .loc = SourceLoc::Unknown()}),
+                                 .else_branch = nullptr},
+            .loc = SourceLoc::Unknown(),
+        });
+      }
       // Other system tasks (`$dumpfile`, `$dumpvars`, etc.) -> Nop for now.
       return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = ir::NopStmt{}, .loc = expr.loc});
     }
@@ -696,6 +712,47 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
         ir::HvlMethodCallIrStmt mc;
         mc.receiver = std::move(recv);
         mc.method = mem->member;
+        for (const lang::ExprPtr& a : call->args) {
+          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae, LowerExpr(*a, sidx, fb, nullptr, pkg_ctx));
+          mc.args.push_back(std::move(ae));
+          if (auto lv = LowerLvalue(*a, sidx, fb); lv.has_value()) {
+            mc.arg_lvals.emplace_back(std::move(*lv));
+          } else {
+            mc.arg_lvals.emplace_back(std::nullopt);
+          }
+        }
+        return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(mc), .loc = expr.loc});
+      }
+    }
+
+    // Bare class method statement inside a class (`build_phase(phase);`, `write(tx);`).
+    if (const auto* cid = std::get_if<lang::IdentExpr>(&call->callee->node);
+        cid != nullptr && cid->package_scope.empty() && cid->scope_chain.empty() &&
+        current_class_.IsValid()) {
+      const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
+      if (const auto smit = cdef.static_methods.find(cid->name);
+          smit != cdef.static_methods.end()) {
+        const ir::SimSubprogram& callee_sub = design_.subprograms[smit->second];
+        ir::TaskCallIrStmt tc;
+        tc.subprogram_id = smit->second;
+        for (size_t i = 0; i < call->args.size(); ++i) {
+          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae,
+                                LowerExpr(*call->args[i], sidx, fb, nullptr, pkg_ctx));
+          tc.args.push_back(std::move(ae));
+          if (i < callee_sub.args.size() && callee_sub.args[i].dir != ir::ArgDir::kInput) {
+            SVPP_ASSIGN_OR_RETURN(ir::IrLvalue lv, LowerLvalue(*call->args[i], sidx, fb));
+            tc.arg_lvals.emplace_back(std::move(lv));
+          } else {
+            tc.arg_lvals.emplace_back(std::nullopt);
+          }
+        }
+        return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(tc), .loc = expr.loc});
+      }
+      if (cdef.vtable.contains(cid->name)) {
+        ir::HvlMethodCallIrStmt mc;
+        mc.receiver =
+            std::make_unique<ir::IrExpr>(ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = expr.loc});
+        mc.method = cid->name;
         for (const lang::ExprPtr& a : call->args) {
           SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae, LowerExpr(*a, sidx, fb, nullptr, pkg_ctx));
           mc.args.push_back(std::move(ae));

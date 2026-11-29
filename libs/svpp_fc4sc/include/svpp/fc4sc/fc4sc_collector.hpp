@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "svpp/base/error.hpp"
+#include "svpp/sim/code_coverage.hpp"
 #include "svpp/sim/cov_port.hpp"
 
 namespace svpp::fc4sc_adapter {
@@ -47,5 +48,11 @@ namespace svpp::fc4sc_adapter {
 
 /// Renders a deterministic JSON summary of `report`.
 [[nodiscard]] std::string FormatCoverageReportJson(const sim::CoverageReport& report);
+
+/// Writes a Unified UCIS 1.0 XML file combining FC4SC functional coverage and RTL code coverage.
+/// Either pointer may be null (e.g. code-only or functional-only runs).
+[[nodiscard]] Status SaveUnifiedUcis(const sim::CoverageCollector* func_cov,
+                                     const sim::CodeCoverageReport* code_cov,
+                                     std::string_view path) noexcept;
 
 }  // namespace svpp::fc4sc_adapter

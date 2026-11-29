@@ -126,7 +126,8 @@ struct StmtPointerTable {
           } else if constexpr (std::is_same_v<T, ir::AssertIrStmt>) {
             IndexStmt(node.pass_stmt.get());
             IndexStmt(node.fail_stmt.get());
-          } else if constexpr (std::is_same_v<T, ir::TaskCallIrStmt>) {
+          } else if constexpr (std::is_same_v<T, ir::TaskCallIrStmt> ||
+                               std::is_same_v<T, ir::HvlMethodCallIrStmt>) {
             const auto* ptr = &node.arg_lvals;
             if (!lvals_to_id.contains(ptr)) {
               const auto lid = static_cast<uint32_t>(id_to_lvals.size());

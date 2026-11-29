@@ -113,6 +113,27 @@ target_link_libraries(svpp_checkpoint_test PRIVATE svpp::frontend svpp::sim GTes
 svpp_apply_test_cxx(svpp_checkpoint_test)
 gtest_discover_tests(svpp_checkpoint_test)
 
+add_executable(svpp_code_cov_test sim/svpp_code_cov_test.cpp)
+target_link_libraries(svpp_code_cov_test PRIVATE svpp::frontend svpp::sim yyjson::yyjson GTest::gtest_main)
+target_compile_definitions(svpp_code_cov_test PRIVATE SVPP_CLI_BIN_PATH="$<TARGET_FILE:svpp>")
+if(SVPP_HAS_FC4SC)
+  target_link_libraries(svpp_code_cov_test PRIVATE svpp::fc4sc)
+  target_compile_definitions(svpp_code_cov_test PRIVATE SVPP_HAS_FC4SC=1)
+endif()
+add_dependencies(svpp_code_cov_test svpp)
+svpp_apply_test_cxx(svpp_code_cov_test)
+gtest_discover_tests(svpp_code_cov_test)
+
+add_executable(svpp_uvm_native_test sim/svpp_uvm_native_test.cpp)
+target_link_libraries(svpp_uvm_native_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+target_compile_definitions(svpp_uvm_native_test PRIVATE
+  SVPP_SHARE_DIR="${CMAKE_SOURCE_DIR}/share"
+  SVPP_CLI_BIN_PATH="$<TARGET_FILE:svpp>"
+)
+add_dependencies(svpp_uvm_native_test svpp)
+svpp_apply_test_cxx(svpp_uvm_native_test)
+gtest_discover_tests(svpp_uvm_native_test)
+
 add_executable(svpp_c6_studio_test studio/svpp_c6_studio_test.cpp)
 target_link_libraries(svpp_c6_studio_test PRIVATE svpp::studio_core GTest::gtest_main)
 target_compile_definitions(svpp_c6_studio_test PRIVATE

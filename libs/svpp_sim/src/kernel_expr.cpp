@@ -150,8 +150,12 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
         } else if constexpr (std::is_same_v<T, ir::TernaryIrExpr>) {
           const EvalVal c = EvalExpr(design, state, *node.cond, locals, now, rec_depth);
           if (c.logic.IsKnown()) {
-            return EvalExpr(design, state, c.logic.IsTrue() ? *node.then_expr : *node.else_expr,
-                            locals, now, rec_depth, ctx_width);
+            const bool cond_true = c.logic.IsTrue();
+            if (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr) {
+              owner_kernel_->code_cov_->RecordBranchHit(&expr, cond_true ? 0u : 1u);
+            }
+            return EvalExpr(design, state, cond_true ? *node.then_expr : *node.else_expr, locals,
+                            now, rec_depth, ctx_width);
           }
           const EvalVal tv =
               EvalExpr(design, state, *node.then_expr, locals, now, rec_depth, ctx_width);

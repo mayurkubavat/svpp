@@ -14,7 +14,10 @@ add_library(
   src/kernel_safety.cpp
   src/kernel_sva.cpp
   src/debug_control.cpp
-  src/checkpoint.cpp)
+  src/checkpoint.cpp
+  src/code_coverage.cpp
+  src/code_coverage_report.cpp
+  src/uvm_runtime.cpp)
 
 add_library(svpp::sim ALIAS svpp_sim)
 

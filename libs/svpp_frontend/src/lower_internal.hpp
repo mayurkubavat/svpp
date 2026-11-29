@@ -120,6 +120,8 @@ class Lowerer {
   struct ClassParamEnv {
     std::unordered_map<std::string, lang::ResolvedType> type_params;
     std::unordered_map<std::string, Logic4> val_params;
+    std::unordered_map<std::string, std::string> str_params;
+    std::unordered_map<std::string, lang::ResolvedType> typedefs;
   };
 
   void CollectClassesFromInstance(const lang::ElaboratedInstance& inst);
@@ -145,6 +147,27 @@ class Lowerer {
                                                  std::optional<size_t> sidx, LocalFrameBuilder* fb,
                                                  const std::string& pkg_ctx);
   void BindDefaultClassParams(ClassId cid, const lang::ClassDecl& cls);
+  std::string ResolveClassSpecMangledName(std::string_view base_name,
+                                          const std::vector<lang::ClassParamArg>& ast_args,
+                                          std::optional<size_t> sidx) const;
+  void ApplyClassSpecOverrides(ClassId cid, const lang::ClassDecl& cls,
+                               const lang::ClassSpecialization& spec);
+  void PopulateClassLocalParamsAndTypedefs(ClassId cid, const lang::ClassDecl& cls);
+  ClassId ResolveBaseClassId(ClassId cid, const lang::ClassDecl& cls) const;
+  void RegisterClassStaticField(ir::SimClassDef& def, const lang::VarDecl& f);
+  Status EmitClassStaticInitProcess();
+  std::optional<ClassId> ResolveScopedClassTarget(const lang::IdentExpr& id,
+                                                  std::optional<size_t> sidx) const;
+  std::optional<ir::IrExprPtr> TryLowerScopedStaticExpr(const lang::IdentExpr& id,
+                                                        std::optional<size_t> sidx,
+                                                        SourceLoc loc) const;
+  std::optional<ir::IrLvalue> TryLowerScopedStaticLval(const lang::IdentExpr& id,
+                                                       std::optional<size_t> sidx) const;
+  std::optional<uint32_t> TryResolveScopedClassMethod(const lang::IdentExpr& id,
+                                                      std::optional<size_t> sidx) const;
+  Result<ir::IrStmtPtr> LowerForeachStmt(const lang::ForeachStmt& node, std::optional<size_t> sidx,
+                                         LocalFrameBuilder* fb, const std::string& pkg_ctx,
+                                         SourceLoc loc);
   std::optional<uint32_t> RegisterEnumType(const lang::ResolvedType& rt);
   uint32_t AddLocalSlot(LocalFrameBuilder& fb, std::string name, const lang::ResolvedType& rt,
                         Logic4 init);

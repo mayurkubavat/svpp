@@ -49,6 +49,7 @@
 #include "svpp/base/state_buffer.hpp"
 #include "svpp/ir/design.hpp"
 #include "svpp/ir/partition.hpp"
+#include "svpp/sim/code_coverage.hpp"
 #include "svpp/sim/cov_port.hpp"
 #include "svpp/sim/crv_port.hpp"
 #include "svpp/sim/debug_control.hpp"
@@ -205,9 +206,13 @@ class Kernel {
   void SetDpiDispatcher(DpiDispatcher* dpi) noexcept { dpi_ = dpi; }
   void SetConstraintSolver(ConstraintSolver* solver) noexcept { solver_ = solver; }
   void SetCoverageCollector(CoverageCollector* coverage) noexcept { coverage_ = coverage; }
+  void SetCodeCoverageCollector(CodeCoverageCollector* code_cov) noexcept { code_cov_ = code_cov; }
   void SetPowerIntentEngine(PowerIntentEngine* lp) noexcept { lp_ = lp; }
   [[nodiscard]] ConstraintSolver* GetConstraintSolver() const noexcept { return solver_; }
   [[nodiscard]] CoverageCollector* GetCoverageCollector() const noexcept { return coverage_; }
+  [[nodiscard]] CodeCoverageCollector* GetCodeCoverageCollector() const noexcept {
+    return code_cov_;
+  }
   [[nodiscard]] PowerIntentEngine* GetPowerIntentEngine() const noexcept { return lp_; }
 
   /// Runs the simulation until `$finish`, event exhaustion, or `max_time`.
@@ -284,6 +289,7 @@ class Kernel {
   DpiDispatcher* dpi_ = nullptr;
   ConstraintSolver* solver_ = nullptr;
   CoverageCollector* coverage_ = nullptr;
+  CodeCoverageCollector* code_cov_ = nullptr;
   PowerIntentEngine* lp_ = nullptr;
   std::atomic<bool> external_stop_{false};
   std::unique_ptr<Impl> impl_;
