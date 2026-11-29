@@ -59,6 +59,14 @@ void PrintHelp() {
       "  --strict-time-limit     Exit with code 5 if --max-time is reached\n"
       "{}"
       "  --vcd <path>            Write IEEE 1364 VCD waveform to <path>\n"
+      "  --fst <path>            Write native GTKWave FST waveform (zlib) to <path>\n"
+      "  --fst-depth <N>         Selective $dumpvars depth for --fst (0 = all)\n"
+      "  --fst-scope <scope>     Selective $dumpvars scope prefix for --fst\n"
+      "  -i, --interactive       Launch interactive simulation console\n"
+      "  --save <ckpt>           Save deterministic simulation checkpoint at pause/end\n"
+      "  --restart <ckpt>        Restore simulation state from checkpoint before running\n"
+      "  -timescale <u/p>        Override default simulation timescale (e.g. 1ns/1ps)\n"
+      "  +<ARG>[=<VAL>]          Forward runtime plusarg to $test$plusargs/$value$plusargs\n"
       "  --diag-format=FMT       Diagnostic format: human|json|sarif (default: human)\n"
       "  -Werror                 Promote all compiler warnings to errors\n"
       "  -Wno-<id>               Suppress warning by code or slug (e.g. -Wno-W1501)\n"
@@ -149,6 +157,73 @@ void ParseKeyValue(std::string_view kv, std::unordered_map<std::string, std::str
   } else {
     out.insert_or_assign(std::string(kv.substr(0, eq)), std::string(kv.substr(eq + 1)));
   }
+}
+
+namespace {
+
+svpp::Result<int32_t> ParseSingleTimescaleUnit(std::string_view raw) {
+  while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.front())) != 0) {
+    raw.remove_prefix(1);
+  }
+  while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.back())) != 0) {
+    raw.remove_suffix(1);
+  }
+  size_t split = 0;
+  while (split < raw.size() && std::isdigit(static_cast<unsigned char>(raw[split])) != 0) {
+    ++split;
+  }
+  const std::string_view mag = raw.substr(0, split);
+  const std::string_view unit = raw.substr(split);
+  int32_t mag_exp = 0;
+  if (mag == "1") {
+    mag_exp = 0;
+  } else if (mag == "10") {
+    mag_exp = 1;
+  } else if (mag == "100") {
+    mag_exp = 2;
+  } else {
+    return std::unexpected(svpp::Error::Make(
+        svpp::ErrorCode::kInvalidOption,
+        fmt::format("invalid timescale magnitude '{}' (expected 1, 10, or 100)", mag)));
+  }
+  int32_t unit_exp = 0;
+  if (unit == "s") {
+    unit_exp = 0;
+  } else if (unit == "ms") {
+    unit_exp = -3;
+  } else if (unit == "us") {
+    unit_exp = -6;
+  } else if (unit == "ns") {
+    unit_exp = -9;
+  } else if (unit == "ps") {
+    unit_exp = -12;
+  } else if (unit == "fs") {
+    unit_exp = -15;
+  } else {
+    return std::unexpected(svpp::Error::Make(
+        svpp::ErrorCode::kInvalidOption,
+        fmt::format("invalid timescale unit '{}' (expected s|ms|us|ns|ps|fs)", unit)));
+  }
+  return unit_exp + mag_exp;
+}
+
+}  // namespace
+
+svpp::Result<svpp::ir::TimescaleInfo> ParseTimescaleFlag(std::string_view spec) {
+  const size_t slash = spec.find('/');
+  if (slash == std::string_view::npos) {
+    return std::unexpected(svpp::Error::Make(
+        svpp::ErrorCode::kInvalidOption,
+        fmt::format("invalid -timescale '{}' (expected <unit>/<precision>, e.g. 1ns/1ps)", spec)));
+  }
+  SVPP_ASSIGN_OR_RETURN(const int32_t u_exp, ParseSingleTimescaleUnit(spec.substr(0, slash)));
+  SVPP_ASSIGN_OR_RETURN(const int32_t p_exp, ParseSingleTimescaleUnit(spec.substr(slash + 1u)));
+  if (p_exp > u_exp) {
+    return std::unexpected(svpp::Error::Make(
+        svpp::ErrorCode::kInvalidOption,
+        fmt::format("invalid -timescale '{}': precision must not be coarser than unit", spec)));
+  }
+  return svpp::ir::TimescaleInfo{.unit_exp = u_exp, .precision_exp = p_exp};
 }
 
 svpp::Result<std::unique_ptr<svpp::sim::PowerIntentEngine>> MakePowerEngineIfConfigured(
@@ -315,7 +390,12 @@ svpp::Status ParseFilelist(const std::filesystem::path& fl_path, bool relative_t
       out.comp_opts.diag_filter.warnings_as_errors = true;
     } else if (arg.starts_with("-Wno-") && arg.size() > 5) {
       out.comp_opts.diag_filter.AddSuppress(std::string(arg.substr(5)));
-    } else if (!arg.empty() && (arg[0] == '-' || arg[0] == '+')) {
+    } else if (arg == "-timescale" || arg == "--timescale") {
+      SVPP_RETURN_IF_ERROR(need_val(arg));
+      SVPP_ASSIGN_OR_RETURN(out.timescale_override, ParseTimescaleFlag(tokens[++t]));
+    } else if (arg.starts_with("+") && arg.size() > 1) {
+      out.plusargs.emplace_back(arg.substr(1));
+    } else if (!arg.empty() && arg[0] == '-') {
       return std::unexpected(svpp::Error::Make(
           svpp::ErrorCode::kInvalidOption,
           fmt::format("unknown option '{}' in filelist '{}'", arg, fl_path.string())));
@@ -330,9 +410,13 @@ svpp::Result<RecordedSim> CompileAndRecord(const ParsedInputs& in,
                                            std::optional<uint64_t> max_time) {
   SVPP_ASSIGN_OR_RETURN(svpp::ir::SimDesign design,
                         svpp::frontend::CompileFiles(in.files, in.comp_opts));
+  if (in.timescale_override.has_value()) {
+    design.timescale = *in.timescale_override;
+  }
   ScopedSignalStopGuard sig_guard;
   svpp::sim::RunOptions ropts;
   ropts.max_time = max_time;
+  ropts.plusargs = in.plusargs;
   ApplyRuntimeLimits(in.limits, ropts);
   ropts.stop_flag = sig_guard.StopFlag();
 
@@ -366,8 +450,8 @@ svpp::Result<svpp::wavedb::WaveDb> LoadWaveDbFromPath(const std::filesystem::pat
                                                       const svpp::frontend::CompileOptions& copts,
                                                       std::optional<uint64_t> max_time,
                                                       const RuntimeLimitOptions& limits) {
-  if (p.extension() == ".vcd") {
-    return svpp::wavedb::WaveDb::LoadVcd(p, WaveDbCapBytes(limits));
+  if (p.extension() == ".vcd" || p.extension() == ".fst") {
+    return svpp::wavedb::WaveDb::LoadAuto(p, WaveDbCapBytes(limits));
   }
   ParsedInputs pi;
   pi.comp_opts = copts;
@@ -495,6 +579,31 @@ bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
   }
   if (arg.starts_with("--lp-ucis=")) {
     in.lp_ucis_path = std::string(arg.substr(10));
+    return true;
+  }
+  if (arg == "-timescale" || arg == "--timescale") {
+    if (require_arg(arg)) {
+      auto ts = ParseTimescaleFlag(argv[++i]);
+      if (!ts.has_value()) {
+        err_out = std::unexpected(ts.error());
+      } else {
+        in.timescale_override = *ts;
+      }
+    }
+    return true;
+  }
+  if (arg.starts_with("-timescale=") || arg.starts_with("--timescale=")) {
+    const size_t eq = arg.find('=');
+    auto ts = ParseTimescaleFlag(arg.substr(eq + 1u));
+    if (!ts.has_value()) {
+      err_out = std::unexpected(ts.error());
+    } else {
+      in.timescale_override = *ts;
+    }
+    return true;
+  }
+  if (arg.starts_with("+") && arg.size() > 1) {
+    in.plusargs.emplace_back(arg.substr(1));
     return true;
   }
   if (TryConsumeRuntimeLimitOption(argc, argv, i, in.limits, err_out)) {

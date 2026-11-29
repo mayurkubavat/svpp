@@ -484,4 +484,192 @@ TEST(SvppCliTest, NegativeMatrixExitCodesDiagFormatsAndWarningFlags) {
   std::filesystem::remove_all(dir);
 }
 
+CmdOutput RunSvppWithStdin(const std::vector<std::string>& args, std::string_view stdin_data) {
+  std::array<int, 2> out_fds{-1, -1};
+  std::array<int, 2> in_fds{-1, -1};
+  if (::pipe(out_fds.data()) != 0) {
+    return {};
+  }
+  if (::pipe(in_fds.data()) != 0) {
+    ::close(out_fds[0]);
+    ::close(out_fds[1]);
+    return {};
+  }
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    ::close(out_fds[0]);
+    ::close(out_fds[1]);
+    ::close(in_fds[0]);
+    ::close(in_fds[1]);
+    return {};
+  }
+  if (pid == 0) {
+    ::close(out_fds[0]);
+    ::close(in_fds[1]);
+    (void)::dup2(in_fds[0], STDIN_FILENO);
+    (void)::dup2(out_fds[1], STDOUT_FILENO);
+    (void)::dup2(out_fds[1], STDERR_FILENO);
+    ::close(in_fds[0]);
+    ::close(out_fds[1]);
+
+    std::vector<std::string> storage;
+    storage.reserve(args.size() + 1);
+    storage.emplace_back(SVPP_CLI_BIN_PATH);
+    for (const auto& a : args) {
+      storage.push_back(a);
+    }
+    std::vector<char*> argv;
+    argv.reserve(storage.size() + 1);
+    for (auto& s : storage) {
+      argv.push_back(s.data());
+    }
+    argv.push_back(nullptr);
+    ::execv(SVPP_CLI_BIN_PATH, argv.data());
+    ::_exit(127);
+  }
+  ::close(out_fds[1]);
+  ::close(in_fds[0]);
+  if (!stdin_data.empty()) {
+    (void)::write(in_fds[1], stdin_data.data(), stdin_data.size());
+  }
+  ::close(in_fds[1]);
+
+  CmdOutput res;
+  std::array<char, 1024> buf{};
+  while (true) {
+    const ssize_t n = ::read(out_fds[0], buf.data(), buf.size());
+    if (n <= 0) {
+      break;
+    }
+    res.output.append(buf.data(), static_cast<size_t>(n));
+  }
+  ::close(out_fds[0]);
+  int status = 0;
+  (void)::waitpid(pid, &status, 0);
+  res.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+  return res;
+}
+
+TEST(SvppCliTest, FstCheckpointTimescalePlusargsAndInteractiveConsole) {
+  const auto dir = std::filesystem::temp_directory_path() / "svpp_cli_test_v10";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+
+  const auto sv_path = dir / "counter.sv";
+  {
+    std::ofstream out(sv_path);
+    out << "module top;\n"
+        << "  logic clk = 0;\n"
+        << "  logic [7:0] cnt = 0;\n"
+        << "  logic [7:0] extra = 8'h01;\n"
+        << "  wire [7:0] sum;\n"
+        << "  assign sum = cnt + extra;\n"
+        << "  always #5 clk = ~clk;\n"
+        << "  always @(posedge clk) begin\n"
+        << "    cnt <= cnt + 8'd1;\n"
+        << "    $display(\"TICK t=%0t cnt=%0d sum=%0d\", $time, cnt, sum);\n"
+        << "  end\n"
+        << "  initial begin\n"
+        << "    #60;\n"
+        << "    $display(\"FINAL cnt=%0d\", cnt);\n"
+        << "    $finish;\n"
+        << "  end\n"
+        << "endmodule\n";
+  }
+
+  // 1. `--fst`, `--vcd`, `-timescale 1ns/1ps`, and multiple `+plusargs` forwarding.
+  const auto fst_path = dir / "out.fst";
+  const auto vcd_path = dir / "out.vcd";
+  const auto r_run = RunSvpp({
+      "-timescale",
+      "1ns/1ps",
+      "+DEBUG",
+      "+COUNT=42",
+      "+UVM_TESTNAME=smoke",
+      "--vcd",
+      vcd_path.string(),
+      "--fst",
+      fst_path.string(),
+      sv_path.string(),
+  });
+  EXPECT_EQ(r_run.exit_code, 0) << r_run.output;
+  EXPECT_TRUE(std::filesystem::exists(fst_path));
+  EXPECT_TRUE(std::filesystem::exists(vcd_path));
+
+  // Verify `-timescale 1ns/1ps` took effect in VCD header.
+  {
+    std::ifstream vf(vcd_path);
+    std::string vcd_txt((std::istreambuf_iterator<char>(vf)), std::istreambuf_iterator<char>());
+    EXPECT_NE(vcd_txt.find("$timescale 1ps $end"), std::string::npos);
+  }
+
+  // Verify `sv++ inspect` and `sv++ diff-traces` auto-load `.fst` with zero divergence vs `.vcd`.
+  const auto r_insp = RunSvpp({"inspect", fst_path.string(), "--time", "55"});
+  EXPECT_EQ(r_insp.exit_code, 0) << r_insp.output;
+  EXPECT_NE(r_insp.output.find("top.cnt"), std::string::npos) << r_insp.output;
+
+  const auto r_diff =
+      RunSvpp({"diff-traces", "--fail-on-diff", vcd_path.string(), fst_path.string()});
+  EXPECT_EQ(r_diff.exit_code, 0) << r_diff.output;
+
+  // Invalid `-timescale` fails with exit code 3.
+  const auto r_bad_ts = RunSvpp({"-timescale", "1ps/1ns", sv_path.string()});
+  EXPECT_EQ(r_bad_ts.exit_code, 3) << r_bad_ts.output;
+
+  // 2. CLI `--save` at `--max-time 25` + `--restart` produces bit-for-bit identical stdout.
+  const auto ckpt_path = dir / "mid.ckpt";
+  const auto r_p1 = RunSvpp({"--max-time", "25", "--save", ckpt_path.string(), sv_path.string()});
+  EXPECT_EQ(r_p1.exit_code, 0) << r_p1.output;
+  ASSERT_TRUE(std::filesystem::exists(ckpt_path));
+
+  const auto r_p2 = RunSvpp({"--restart", ckpt_path.string(), sv_path.string()});
+  EXPECT_EQ(r_p2.exit_code, 0) << r_p2.output;
+  EXPECT_EQ(r_p1.output + r_p2.output, r_run.output);
+
+  // 3. Interactive CLI console (`sv++ -i`) driven via deterministic piped stdin.
+  const auto i_ckpt = dir / "interactive.ckpt";
+  const auto i_fst = dir / "interactive.fst";
+  const std::string script =
+      "help\n"
+      "scopes\n"
+      "signals top.c*\n"
+      "break @15\n"
+      "watch top.cnt == 8'd3\n"
+      "breakpoints\n"
+      "run\n"
+      "examine top.cnt\n"
+      "force top.extra 8'h10\n"
+      "step delta\n"
+      "examine top.sum\n"
+      "save " +
+      i_ckpt.string() +
+      "\n"
+      "release top.extra\n"
+      "deposit top.extra 8'h05\n"
+      "step 1\n"
+      "delete 1\n"
+      "run\n"
+      "wave " +
+      i_fst.string() +
+      "\n"
+      "restart " +
+      i_ckpt.string() +
+      "\n"
+      "examine top.extra\n"
+      "quit\n";
+  const auto r_inter = RunSvppWithStdin({"-i", sv_path.string()}, script);
+  EXPECT_EQ(r_inter.exit_code, 0) << r_inter.output;
+  EXPECT_NE(r_inter.output.find("breakpoint #1 set at @15"), std::string::npos) << r_inter.output;
+  EXPECT_NE(r_inter.output.find("watchpoint #2 set on top.cnt"), std::string::npos)
+      << r_inter.output;
+  EXPECT_NE(r_inter.output.find("stop=breakpoint_time"), std::string::npos) << r_inter.output;
+  EXPECT_NE(r_inter.output.find("stop=watchpoint"), std::string::npos) << r_inter.output;
+  EXPECT_NE(r_inter.output.find("saved checkpoint"), std::string::npos) << r_inter.output;
+  EXPECT_NE(r_inter.output.find("restarted checkpoint"), std::string::npos) << r_inter.output;
+  EXPECT_NE(r_inter.output.find("[FORCED"), std::string::npos) << r_inter.output;
+  EXPECT_TRUE(std::filesystem::exists(i_fst));
+
+  std::filesystem::remove_all(dir);
+}
+
 }  // namespace

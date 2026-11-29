@@ -331,4 +331,86 @@ TEST(SvppAiTest, LoopbackEnforcementAndMockOllamaWorkflows) {
   EXPECT_NE(diag->analysis.find("top.src"), std::string::npos);
 }
 
+TEST(SvppMcpTest, ForceDepositBreakpointAndWaveWriteFstTools) {
+  svpp::mcp::McpServer server;
+
+  auto r_list = server.HandleLine(R"({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})");
+  ASSERT_TRUE(r_list.has_value());
+  EXPECT_NE(r_list->find("sim_force"), std::string::npos);
+  EXPECT_NE(r_list->find("sim_release"), std::string::npos);
+  EXPECT_NE(r_list->find("sim_deposit"), std::string::npos);
+  EXPECT_NE(r_list->find("sim_breakpoint"), std::string::npos);
+  EXPECT_NE(r_list->find("wave_write_fst"), std::string::npos);
+
+  auto r_open = server.HandleLine(
+      R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"session_open","arguments":{"source":"module top; logic clk = 0; logic [7:0] cnt = 0; always #5 clk = ~clk; always @(posedge clk) cnt <= cnt + 8'd1; initial #50 $finish; endmodule"}}})");
+  ASSERT_TRUE(r_open.has_value());
+  EXPECT_NE(r_open->find("sess-1"), std::string::npos);
+
+  // Add watchpoint on top.cnt == 8'd2 and time breakpoint @35.
+  auto r_bp1 = server.HandleLine(
+      R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sim_breakpoint","arguments":{"session_id":"sess-1","action":"add","kind":"watch","signal":"top.cnt","value":"8'd2"}}})");
+  ASSERT_TRUE(r_bp1.has_value());
+  EXPECT_NE(r_bp1->find(R"(\"id\":1)"), std::string::npos) << *r_bp1;
+
+  auto r_run1 = server.HandleLine(
+      R"({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"sim_run","arguments":{"session_id":"sess-1"}}})");
+  ASSERT_TRUE(r_run1.has_value());
+  EXPECT_NE(r_run1->find("watchpoint"), std::string::npos) << *r_run1;
+  EXPECT_NE(r_run1->find(R"(\"end_time\":15)"), std::string::npos) << *r_run1;
+
+  // Force top.cnt to 0xAA, step, verify forced value persists, then release & deposit.
+  auto r_frc = server.HandleLine(
+      R"({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"sim_force","arguments":{"session_id":"sess-1","path":"top.cnt","value":"8'haa"}}})");
+  ASSERT_TRUE(r_frc.has_value());
+  EXPECT_NE(r_frc->find(R"(\"forced\":true)"), std::string::npos) << *r_frc;
+
+  auto r_step = server.HandleLine(
+      R"({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"sim_step","arguments":{"session_id":"sess-1","delta_time":10}}})");
+  ASSERT_TRUE(r_step.has_value());
+
+  auto r_rd1 = server.HandleLine(
+      R"({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"signal_read","arguments":{"session_id":"sess-1","path":"top.cnt"}}})");
+  ASSERT_TRUE(r_rd1.has_value());
+  EXPECT_NE(r_rd1->find("aa"), std::string::npos) << *r_rd1;
+
+  auto r_rel = server.HandleLine(
+      R"({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"sim_release","arguments":{"session_id":"sess-1","path":"top.cnt"}}})");
+  ASSERT_TRUE(r_rel.has_value());
+  EXPECT_NE(r_rel->find(R"(\"forced\":false)"), std::string::npos) << *r_rel;
+
+  auto r_dep = server.HandleLine(
+      R"({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"sim_deposit","arguments":{"session_id":"sess-1","path":"top.cnt","value":"8'h33"}}})");
+  ASSERT_TRUE(r_dep.has_value());
+  auto r_rd2 = server.HandleLine(
+      R"({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"signal_read","arguments":{"session_id":"sess-1","path":"top.cnt"}}})");
+  ASSERT_TRUE(r_rd2.has_value());
+  EXPECT_NE(r_rd2->find("33"), std::string::npos) << *r_rd2;
+
+  // Remove breakpoint, list breakpoints, write FST and reload it via WaveDb::LoadFst!
+  auto r_rm = server.HandleLine(
+      R"({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"sim_breakpoint","arguments":{"session_id":"sess-1","action":"remove","id":1}}})");
+  ASSERT_TRUE(r_rm.has_value());
+  auto r_bplist = server.HandleLine(
+      R"({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"sim_breakpoint","arguments":{"session_id":"sess-1","action":"list"}}})");
+  ASSERT_TRUE(r_bplist.has_value());
+  EXPECT_NE(r_bplist->find(R"(\"breakpoints\":[])"), std::string::npos) << *r_bplist;
+
+  const auto fst_out = std::filesystem::temp_directory_path() / "svpp_mcp_wave_test.fst";
+  std::filesystem::remove(fst_out);
+  const std::string write_req =
+      std::string(
+          R"({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"wave_write_fst","arguments":{"session_id":"sess-1","path":")") +
+      fst_out.string() + R"("}}})";
+  auto r_fst = server.HandleLine(write_req);
+  ASSERT_TRUE(r_fst.has_value());
+  EXPECT_NE(r_fst->find(R"(\"ok\":true)"), std::string::npos) << *r_fst;
+  ASSERT_TRUE(std::filesystem::exists(fst_out));
+
+  auto loaded = svpp::wavedb::WaveDb::LoadFst(fst_out);
+  ASSERT_TRUE(loaded.has_value()) << loaded.error().Format();
+  EXPECT_TRUE(loaded->FindSignal("top.cnt").has_value());
+  std::filesystem::remove(fst_out);
+}
+
 }  // namespace

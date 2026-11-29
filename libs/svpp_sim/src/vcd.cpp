@@ -29,7 +29,31 @@ Status VcdWriter::Open(const std::filesystem::path& path, const ir::SimDesign& d
   }
 
   file_ << "$version sv++ C++23 simulator $end\n";
-  file_ << "$timescale 1ns $end\n";
+  const char* ts_str = "1ns";
+  switch (design.timescale.precision_exp) {
+    case 0:
+      ts_str = "1s";
+      break;
+    case -3:
+      ts_str = "1ms";
+      break;
+    case -6:
+      ts_str = "1us";
+      break;
+    case -9:
+      ts_str = "1ns";
+      break;
+    case -12:
+      ts_str = "1ps";
+      break;
+    case -15:
+      ts_str = "1fs";
+      break;
+    default:
+      ts_str = "1ns";
+      break;
+  }
+  file_ << "$timescale " << ts_str << " $end\n";
   for (const ir::SimScope& sc : design.scopes) {
     if (!sc.parent.IsValid()) {
       EmitScopeTree(design, sc.id);

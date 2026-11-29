@@ -12,7 +12,9 @@ add_library(
   src/kernel_stmt.cpp
   src/kernel_hvl_stmt.cpp
   src/kernel_safety.cpp
-  src/kernel_sva.cpp)
+  src/kernel_sva.cpp
+  src/debug_control.cpp
+  src/checkpoint.cpp)
 
 add_library(svpp::sim ALIAS svpp_sim)
 

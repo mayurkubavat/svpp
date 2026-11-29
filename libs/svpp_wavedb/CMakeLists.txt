@@ -1,6 +1,10 @@
+find_package(ZLIB REQUIRED)
+
 add_library(svpp_wavedb STATIC
   src/wavedb.cpp
   src/wavedb_evidence.cpp
+  src/fst_writer.cpp
+  src/fst_reader.cpp
 )
 add_library(svpp::wavedb ALIAS svpp_wavedb)
 
@@ -17,6 +21,7 @@ target_link_libraries(svpp_wavedb
   PRIVATE
     yyjson::yyjson
     fmt::fmt
+    ZLIB::ZLIB
 )
 
 svpp_apply_strict_cxx(svpp_wavedb)

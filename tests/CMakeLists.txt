@@ -69,6 +69,11 @@ add_dependencies(svpp_wavedb_cap_test svpp)
 svpp_apply_test_cxx(svpp_wavedb_cap_test)
 gtest_discover_tests(svpp_wavedb_cap_test)
 
+add_executable(svpp_fst_test wavedb/svpp_fst_test.cpp)
+target_link_libraries(svpp_fst_test PRIVATE svpp::frontend svpp::sim svpp::wavedb GTest::gtest_main)
+svpp_apply_test_cxx(svpp_fst_test)
+gtest_discover_tests(svpp_fst_test)
+
 # Milestone C5: compiled-C DPI-C & VPI shared library fixtures + co-sim GoogleTest suite
 add_library(svpp_dpi_sample_lib MODULE cosim/dpi_sample_lib.c)
 target_include_directories(svpp_dpi_sample_lib PRIVATE "${CMAKE_SOURCE_DIR}/libs/svpp_dpi/include")
@@ -97,6 +102,16 @@ add_executable(svpp_hvl_v06_test sim/svpp_hvl_v06_test.cpp)
 target_link_libraries(svpp_hvl_v06_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
 svpp_apply_test_cxx(svpp_hvl_v06_test)
 gtest_discover_tests(svpp_hvl_v06_test)
+
+add_executable(svpp_debug_force_test sim/svpp_debug_force_test.cpp)
+target_link_libraries(svpp_debug_force_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_debug_force_test)
+gtest_discover_tests(svpp_debug_force_test)
+
+add_executable(svpp_checkpoint_test sim/svpp_checkpoint_test.cpp)
+target_link_libraries(svpp_checkpoint_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_checkpoint_test)
+gtest_discover_tests(svpp_checkpoint_test)
 
 add_executable(svpp_c6_studio_test studio/svpp_c6_studio_test.cpp)
 target_link_libraries(svpp_c6_studio_test PRIVATE svpp::studio_core GTest::gtest_main)

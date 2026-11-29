@@ -43,6 +43,7 @@
 #include "svpp/mcp/server.hpp"
 #include "svpp/sc/cosim.hpp"
 #include "svpp/vpi/vpi.hpp"
+#include "svpp/wavedb/fst.hpp"
 #ifdef SVPP_HAS_CRAVE
 #include "svpp/crave/crave_solver.hpp"
 #endif
@@ -373,10 +374,15 @@ int main(int argc, char** argv) {
   bool json_mode = false;
   bool stats_json = false;
   bool launch_gui = false;
+  bool interactive_mode = false;
   bool sim_only = false;
   uint32_t crv_seed = 1;
   std::string solver_name = "z3";
   std::optional<std::filesystem::path> cov_out_path;
+  std::optional<std::filesystem::path> fst_path;
+  svpp::wavedb::FstDumpFilter fst_filter;
+  std::optional<std::filesystem::path> save_ckpt_path;
+  std::optional<std::filesystem::path> restart_ckpt_path;
   std::string backend_name = "scalar";
 
   for (int i = 1; i < argc; ++i) {
@@ -447,6 +453,30 @@ int main(int argc, char** argv) {
       run_opts.vcd_path = argv[++i];
       continue;
     }
+    if (arg == "--fst" && i + 1 < argc) {
+      fst_path = argv[++i];
+      continue;
+    }
+    if (arg == "--fst-depth" && i + 1 < argc) {
+      fst_filter.depth = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+      continue;
+    }
+    if (arg == "--fst-scope" && i + 1 < argc) {
+      fst_filter.scope = argv[++i];
+      continue;
+    }
+    if (arg == "-i" || arg == "--interactive") {
+      interactive_mode = true;
+      continue;
+    }
+    if (arg == "--save" && i + 1 < argc) {
+      save_ckpt_path = argv[++i];
+      continue;
+    }
+    if (arg == "--restart" && i + 1 < argc) {
+      restart_ckpt_path = argv[++i];
+      continue;
+    }
     svpp::Status st = svpp::OkStatus();
     if (TryConsumeCommonOption(argc, argv, i, in, run_opts.max_time, st)) {
       if (!st.has_value()) {
@@ -513,9 +543,14 @@ int main(int argc, char** argv) {
     PrintDiagnostics(comp.diagnostics, comp.sources.get(), in.diag_opts, false, false);
   }
   svpp::ir::SimDesign design = std::move(*comp.design);
+  if (in.timescale_override.has_value()) {
+    design.timescale = *in.timescale_override;
+  }
 
   ScopedSignalStopGuard sig_guard;
   ApplyRuntimeLimits(in.limits, run_opts);
+  run_opts.plusargs = in.plusargs;
+  run_opts.prng_seed = crv_seed;
   run_opts.stop_flag = sig_guard.StopFlag();
 
   svpp::sim::Kernel kernel(design, run_opts);
@@ -564,6 +599,54 @@ int main(int argc, char** argv) {
     dpi.Attach(design, kernel);
   }
 
+  if (restart_ckpt_path.has_value()) {
+    if (auto st = kernel.LoadCheckpoint(*restart_ckpt_path); !st.has_value()) {
+      PrintCliError(st.error(), in.diag_opts, json_mode || stats_json);
+      return static_cast<int>(st.error().CliExitCode());
+    }
+  }
+
+  svpp::wavedb::FstWriter fst_writer;
+  std::unique_ptr<svpp::wavedb::FstRecorder> fst_rec;
+  if (fst_path.has_value()) {
+    fst_filter.timescale_exp = static_cast<int8_t>(design.timescale.precision_exp);
+    if (auto st = fst_writer.Open(*fst_path, design, fst_filter); !st.has_value()) {
+      PrintCliError(st.error(), in.diag_opts, json_mode || stats_json);
+      return static_cast<int>(st.error().CliExitCode());
+    }
+  }
+
+  if (interactive_mode) {
+    svpp::wavedb::WaveDb interactive_db;
+    ApplyWaveDbLimit(in.limits, interactive_db);
+    svpp::wavedb::WaveDbRecorder db_rec(interactive_db, design);
+    db_rec.CaptureInitial(kernel.State());
+    if (fst_path.has_value()) {
+      fst_rec = std::make_unique<svpp::wavedb::FstRecorder>(fst_writer, design, &db_rec);
+      fst_rec->CaptureInitial(kernel.State());
+      kernel.SetPhaseHook(fst_rec.get());
+    } else {
+      kernel.SetPhaseHook(&db_rec);
+    }
+    const int rc = RunInteractiveConsole(design, kernel, interactive_db, std::cin, std::cout);
+    if (fst_path.has_value()) {
+      (void)fst_writer.Close();
+    }
+    if (save_ckpt_path.has_value()) {
+      if (auto st = kernel.SaveCheckpoint(*save_ckpt_path); !st.has_value()) {
+        PrintCliError(st.error(), in.diag_opts, json_mode || stats_json);
+        return static_cast<int>(st.error().CliExitCode());
+      }
+    }
+    return rc;
+  }
+
+  if (fst_path.has_value()) {
+    fst_rec = std::make_unique<svpp::wavedb::FstRecorder>(fst_writer, design);
+    fst_rec->CaptureInitial(kernel.State());
+    kernel.SetPhaseHook(fst_rec.get());
+  }
+
   svpp::Result<svpp::sim::RunResult> res = svpp::sim::RunResult{};
   std::string vpi_log;
   if (!in.vpi_libs.empty()) {
@@ -580,9 +663,23 @@ int main(int argc, char** argv) {
     res = kernel.Run();
   }
 
+  if (fst_path.has_value()) {
+    if (auto st = fst_writer.Close(); !st.has_value()) {
+      PrintCliError(st.error(), in.diag_opts, json_mode || stats_json);
+      return static_cast<int>(st.error().CliExitCode());
+    }
+  }
+
   if (!res.has_value()) {
     PrintCliError(res.error(), in.diag_opts, json_mode || stats_json);
     return static_cast<int>(res.error().CliExitCode());
+  }
+
+  if (save_ckpt_path.has_value()) {
+    if (auto st = kernel.SaveCheckpoint(*save_ckpt_path); !st.has_value()) {
+      PrintCliError(st.error(), in.diag_opts, json_mode || stats_json);
+      return static_cast<int>(st.error().CliExitCode());
+    }
   }
 
   if (cov_out_path.has_value()) {

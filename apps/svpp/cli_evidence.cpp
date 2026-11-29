@@ -95,8 +95,9 @@ int HandleEvidenceSubcommand(std::string_view subcmd, int argc, char** argv) {
   }
 
   svpp::wavedb::WaveDb db;
-  if (in.files.size() == 1u && in.files[0].extension() == ".vcd") {
-    auto loaded = svpp::wavedb::WaveDb::LoadVcd(in.files[0], WaveDbCapBytes(in.limits));
+  if (in.files.size() == 1u &&
+      (in.files[0].extension() == ".vcd" || in.files[0].extension() == ".fst")) {
+    auto loaded = svpp::wavedb::WaveDb::LoadAuto(in.files[0], WaveDbCapBytes(in.limits));
     if (!loaded.has_value()) {
       fmt::print(stderr, "{}\n", loaded.error().Format());
       return static_cast<int>(loaded.error().CliExitCode());

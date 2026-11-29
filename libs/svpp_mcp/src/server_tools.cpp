@@ -31,6 +31,134 @@ Result<std::string> McpToolDispatcher::DispatchAnalysisOrUiTool(McpServer& serve
     return it->second.get();
   };
 
+  if (tool_name == "sim_breakpoint") {
+    SVPP_ASSIGN_OR_RETURN(McpServer::Session * s, lookup_session());
+    const std::string action = GetOptStr(args, "action").value_or("list");
+    auto& dbg = s->kernel->Debugger();
+
+    if (action == "add") {
+      const std::string kind = GetOptStr(args, "kind").value_or("line");
+      uint32_t id = 0;
+      if (kind == "line") {
+        const auto file = GetOptStr(args, "file");
+        const auto line = GetOptU64(args, "line");
+        if (!file.has_value() || !line.has_value()) {
+          return std::unexpected(
+              Error::Make(ErrorCode::kInvalidOption, "line breakpoint requires 'file' and 'line'"));
+        }
+        id = dbg.AddLineBreakpoint(*file, static_cast<uint32_t>(*line));
+      } else if (kind == "time") {
+        const auto t = GetOptU64(args, "time");
+        if (!t.has_value()) {
+          return std::unexpected(
+              Error::Make(ErrorCode::kInvalidOption, "time breakpoint requires 'time'"));
+        }
+        id = dbg.AddTimeBreakpoint(*t);
+      } else if (kind == "watch") {
+        const auto sig = GetOptStr(args, "signal").value_or(GetOptStr(args, "path").value_or(""));
+        if (sig.empty()) {
+          return std::unexpected(
+              Error::Make(ErrorCode::kInvalidOption, "watchpoint requires 'signal'"));
+        }
+        std::optional<Logic4> match_val;
+        if (const auto lit = GetOptStr(args, "value"); lit.has_value()) {
+          const auto sid = s->design.FindSignal(sig);
+          if (!sid.has_value()) {
+            return std::unexpected(
+                Error::Make(ErrorCode::kSignalNotFound, fmt::format("unknown signal '{}'", sig)));
+          }
+          const ir::SimSignal& meta = s->design.signals[sid->Index()];
+          SVPP_ASSIGN_OR_RETURN(match_val,
+                                detail::ParseValLiteral(*lit, meta.width, meta.is_signed));
+        }
+        SVPP_ASSIGN_OR_RETURN(id, dbg.AddWatchpoint(s->design, sig, std::move(match_val)));
+      } else {
+        return std::unexpected(Error::Make(
+            ErrorCode::kInvalidOption,
+            fmt::format("unknown breakpoint kind '{}' (expected line|time|watch)", kind)));
+      }
+      s->journal.Record(s->kernel->CurrentTime(), "breakpoint_add", s->id,
+                        fmt::format("id={} kind={}", id, kind));
+      return fmt::format(R"({{"ok":true,"id":{},"kind":"{}"}})", id, kind);
+    }
+
+    if (action == "remove" || action == "delete") {
+      const auto id = GetOptU64(args, "id");
+      if (!id.has_value()) {
+        return std::unexpected(Error::Make(ErrorCode::kInvalidOption, "missing 'id'"));
+      }
+      const bool removed = dbg.Remove(static_cast<uint32_t>(*id));
+      return fmt::format(R"({{"ok":{},"id":{}}})", removed ? "true" : "false", *id);
+    }
+
+    if (action == "enable" || action == "disable") {
+      const auto id = GetOptU64(args, "id");
+      if (!id.has_value()) {
+        return std::unexpected(Error::Make(ErrorCode::kInvalidOption, "missing 'id'"));
+      }
+      const bool ok = dbg.SetEnabled(static_cast<uint32_t>(*id), action == "enable");
+      return fmt::format(R"({{"ok":{},"id":{},"enabled":{}}})", ok ? "true" : "false", *id,
+                         action == "enable" ? "true" : "false");
+    }
+
+    if (action == "clear") {
+      dbg.Clear();
+      return std::string(R"({"ok":true,"cleared":true})");
+    }
+
+    yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* r = yyjson_mut_obj(d);
+    yyjson_mut_doc_set_root(d, r);
+    yyjson_mut_val* arr = yyjson_mut_arr(d);
+    for (const sim::BreakpointInfo& bp : dbg.Breakpoints()) {
+      yyjson_mut_val* o = yyjson_mut_obj(d);
+      yyjson_mut_obj_add_uint(d, o, "id", bp.id);
+      const std::string_view kname = sim::BreakpointKindName(bp.kind);
+      yyjson_mut_obj_add_strncpy(d, o, "kind", kname.data(), kname.size());
+      yyjson_mut_obj_add_bool(d, o, "enabled", bp.enabled);
+      yyjson_mut_obj_add_uint(d, o, "hit_count", bp.hit_count);
+      if (bp.kind == sim::BreakpointKind::kLine) {
+        yyjson_mut_obj_add_strncpy(d, o, "file", bp.file.data(), bp.file.size());
+        yyjson_mut_obj_add_uint(d, o, "line", bp.line);
+      } else if (bp.kind == sim::BreakpointKind::kTime) {
+        yyjson_mut_obj_add_uint(d, o, "time", bp.target_time);
+      } else if (bp.kind == sim::BreakpointKind::kWatch) {
+        yyjson_mut_obj_add_strncpy(d, o, "signal", bp.signal_path.data(), bp.signal_path.size());
+        if (bp.match_value.has_value()) {
+          const std::string mv = detail::FormatSvVal(*bp.match_value);
+          yyjson_mut_obj_add_strncpy(d, o, "value", mv.data(), mv.size());
+        }
+      }
+      yyjson_mut_arr_append(arr, o);
+    }
+    yyjson_mut_obj_add_val(d, r, "breakpoints", arr);
+    return WriteMutDoc(d);
+  }
+
+  if (tool_name == "wave_write_fst") {
+    SVPP_ASSIGN_OR_RETURN(McpServer::Session * s, lookup_session());
+    const auto path = GetOptStr(args, "path");
+    if (!path.has_value() || path->empty()) {
+      return std::unexpected(Error::Make(ErrorCode::kInvalidOption, "missing 'path'"));
+    }
+    wavedb::FstDumpFilter filter;
+    filter.depth = static_cast<uint32_t>(GetOptU64(args, "depth").value_or(0u));
+    filter.scope = GetOptStr(args, "scope").value_or("");
+    filter.timescale_exp = static_cast<int8_t>(s->design.timescale.precision_exp);
+    SVPP_RETURN_IF_ERROR(s->wavedb.WriteFst(*path, filter));
+    std::error_code ec;
+    const uint64_t fsize = std::filesystem::file_size(*path, ec);
+    s->journal.Record(s->kernel->CurrentTime(), "wave_write_fst", s->id, *path);
+    yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* r = yyjson_mut_obj(d);
+    yyjson_mut_doc_set_root(d, r);
+    yyjson_mut_obj_add_bool(d, r, "ok", true);
+    yyjson_mut_obj_add_strncpy(d, r, "path", path->data(), path->size());
+    yyjson_mut_obj_add_uint(d, r, "bytes", ec ? 0u : fsize);
+    yyjson_mut_obj_add_uint(d, r, "signals", s->wavedb.Signals().size());
+    return WriteMutDoc(d);
+  }
+
   if (tool_name == "trace_query") {
     SVPP_ASSIGN_OR_RETURN(McpServer::Session * s, lookup_session());
     const std::string mode = GetOptStr(args, "mode").value_or("window");

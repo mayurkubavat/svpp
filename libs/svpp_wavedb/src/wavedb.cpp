@@ -361,6 +361,7 @@ void WaveDb::RegisterDesign(const ir::SimDesign& design) {
   dropped_transitions_ = 0;
   dropped_branches_ = 0;
   dropped_events_ = 0;
+  timescale_exp_ = static_cast<int8_t>(design.timescale.precision_exp);
 
   source_files_.reserve(design.files.size());
   for (const ir::SourceFileInfo& f : design.files) {
