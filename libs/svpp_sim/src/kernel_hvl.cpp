@@ -478,38 +478,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
     return EvalVal{.is_string = false, .logic = Logic4::FromI64(32, st_code, true)};
   }
 
-  // String methods (IEEE 1800 §6.16)
+  // String methods (IEEE 1800-2023 §6.16)
   if (recv.is_string || rkind == ir::HvlKind::kString) {
-    if (mc.method == "len") {
-      return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, recv.str.size(), true)};
-    }
-    if (mc.method == "toupper") {
-      std::string s = recv.str;
-      for (char& c : s)
-        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-      return EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = std::move(s)};
-    }
-    if (mc.method == "tolower") {
-      std::string s = recv.str;
-      for (char& c : s)
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-      return EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = std::move(s)};
-    }
-    if (mc.method == "substr" && mc.args.size() >= 2) {
-      const auto i = static_cast<size_t>(
-          EvalExpr(design, state, *mc.args[0], locals, now, rec_depth).logic.ToU64().value_or(0));
-      const auto j = static_cast<size_t>(
-          EvalExpr(design, state, *mc.args[1], locals, now, rec_depth).logic.ToU64().value_or(0));
-      if (i <= j && j < recv.str.size()) {
-        return EvalVal{
-            .is_string = true, .logic = Logic4::Zero(1), .str = recv.str.substr(i, j - i + 1u)};
-      }
-      return EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = {}};
-    }
-    if (mc.method == "atoi") {
-      return EvalVal{
-          .is_string = false,
-          .logic = Logic4::FromI64(32, std::strtoll(recv.str.c_str(), nullptr, 10), true)};
+    if (auto res = EvalStringBuiltinMethod(design, state, recv, mc, locals, now, rec_depth);
+        res.has_value()) {
+      return std::move(*res);
     }
   }
 
@@ -619,25 +592,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
     }
   }
 
-  // Queue methods (`size`, `pop_front`, `pop_back`)
+  // Queue methods (`size`, `pop_front`, `pop_back`, IEEE 1800-2023 §7.10)
   if (rkind == ir::HvlKind::kQueue) {
-    auto* q = hvl_heap.GetQueue(h);
-    if (q == nullptr)
-      return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
-    if (mc.method == "size") {
-      return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, q->elems.size(), true)};
-    }
-    if (mc.method == "pop_front" && !q->elems.empty()) {
-      HvlValue v = std::move(q->elems.front());
-      hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(v));
-      q->elems.pop_front();
-      return EvalVal{.is_string = v.is_string, .logic = std::move(v.bits), .str = std::move(v.str)};
-    }
-    if (mc.method == "pop_back" && !q->elems.empty()) {
-      HvlValue v = std::move(q->elems.back());
-      hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(v));
-      q->elems.pop_back();
-      return EvalVal{.is_string = v.is_string, .logic = std::move(v.bits), .str = std::move(v.str)};
+    if (auto res = EvalQueueBuiltinMethod(h, mc); res.has_value()) {
+      return std::move(*res);
     }
   }
 
@@ -648,26 +606,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
     return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, sz, true)};
   }
 
-  // Associative array `.num()`, `.size()`, `.exists(k)`
+  // Associative array methods (`num`, `size`, `exists`, `first`, `last`, `next`, `prev`, §7.9)
   if (rkind == ir::HvlKind::kAssocArray) {
-    const auto* aa = hvl_heap.GetAssocArray(h);
-    if (aa == nullptr)
-      return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
-    if (mc.method == "num" || mc.method == "size") {
-      const size_t n = aa->key_is_string ? aa->str_map.size() : aa->int_map.size();
-      return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, n, true)};
-    }
-    if (mc.method == "exists" && !mc.args.empty()) {
-      const EvalVal kv = EvalExpr(design, state, *mc.args[0], locals, now, rec_depth);
-      bool found = false;
-      if (aa->key_is_string) {
-        found = aa->str_map.contains(kv.str);
-      } else {
-        const auto key =
-            static_cast<int64_t>(kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
-        found = aa->int_map.contains(key);
-      }
-      return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, found ? 1u : 0u, true)};
+    if (auto res = EvalAssocArrayBuiltinMethod(design, state, h, mc, locals, now, rec_depth);
+        res.has_value()) {
+      return std::move(*res);
     }
   }
 

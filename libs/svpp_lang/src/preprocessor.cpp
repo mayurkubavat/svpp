@@ -6,116 +6,16 @@
 #include <cctype>
 #include <utility>
 
+#include "preprocessor_internal.hpp"
 #include "svpp/lang/lexer.hpp"
 
 namespace svpp::lang {
 
-namespace {
-
-bool IsIdentStart(char c) noexcept {
-  const auto uc = static_cast<unsigned char>(c);
-  return std::isalpha(uc) != 0 || c == '_';
-}
-
-bool IsIdentCont(char c) noexcept {
-  const auto uc = static_cast<unsigned char>(c);
-  return std::isalnum(uc) != 0 || c == '_' || c == '$';
-}
-
-void SkipSpacesNoNewline(std::string_view s, size_t& pos) noexcept {
-  while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r')) {
-    ++pos;
-  }
-}
-
-std::string ReadLogicalLine(std::string_view s, size_t& pos) {
-  std::string line;
-  while (pos < s.size()) {
-    // Strip `//` comment to end of physical line.
-    if (s[pos] == '/' && pos + 1 < s.size() && s[pos + 1] == '/') {
-      while (pos < s.size() && s[pos] != '\n') {
-        ++pos;
-      }
-      if (pos < s.size() && s[pos] == '\n') {
-        ++pos;
-      }
-      break;
-    }
-    // Line continuation `\<newline>` (or `\r\n`).
-    if (s[pos] == '\\') {
-      if (pos + 1 < s.size() && s[pos + 1] == '\n') {
-        pos += 2;
-        line.push_back(' ');
-        continue;
-      }
-      if (pos + 2 < s.size() && s[pos + 1] == '\r' && s[pos + 2] == '\n') {
-        pos += 3;
-        line.push_back(' ');
-        continue;
-      }
-    }
-    if (s[pos] == '\n') {
-      ++pos;
-      break;
-    }
-    line.push_back(s[pos++]);
-  }
-  return line;
-}
-
-std::string_view Trim(std::string_view sv) noexcept {
-  while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front())) != 0) {
-    sv.remove_prefix(1);
-  }
-  while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back())) != 0) {
-    sv.remove_suffix(1);
-  }
-  return sv;
-}
-
-Result<int32_t> ParseTimeUnitSpec(std::string_view spec, SourceLoc loc) {
-  spec = Trim(spec);
-  size_t i = 0;
-  while (i < spec.size() && std::isdigit(static_cast<unsigned char>(spec[i])) != 0) {
-    ++i;
-  }
-  const std::string_view mag_str = spec.substr(0, i);
-  const std::string_view unit_str = Trim(spec.substr(i));
-
-  int32_t mag_exp = 0;
-  if (mag_str == "1") {
-    mag_exp = 0;
-  } else if (mag_str == "10") {
-    mag_exp = 1;
-  } else if (mag_str == "100") {
-    mag_exp = 2;
-  } else {
-    return std::unexpected(Error::Make(
-        ErrorCode::kCompile,
-        fmt::format("invalid `timescale magnitude '{}' (expected 1, 10, or 100)", mag_str), loc));
-  }
-
-  int32_t base_exp = -9;
-  if (unit_str == "s") {
-    base_exp = 0;
-  } else if (unit_str == "ms") {
-    base_exp = -3;
-  } else if (unit_str == "us") {
-    base_exp = -6;
-  } else if (unit_str == "ns") {
-    base_exp = -9;
-  } else if (unit_str == "ps") {
-    base_exp = -12;
-  } else if (unit_str == "fs") {
-    base_exp = -15;
-  } else {
-    return std::unexpected(Error::Make(ErrorCode::kCompile,
-                                       fmt::format("invalid `timescale unit '{}'", unit_str), loc));
-  }
-  return base_exp + mag_exp;
-}
-
-}  // namespace
+using pp_detail::IsIdentCont;
+using pp_detail::IsIdentStart;
+using pp_detail::ReadLogicalLine;
+using pp_detail::SkipSpacesNoNewline;
+using pp_detail::Trim;
 
 Preprocessor::Preprocessor(SourceManager& sources, PreprocessOptions options)
     : sources_(sources), options_(std::move(options)) {
@@ -530,6 +430,31 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
     return ProcessFile(*inc_fid, include_depth + 1, out);
   }
 
+  if (name == "__FILE__") {
+    const uint32_t eff_fid = (exp_file != 0) ? exp_file : loc.file;
+    std::string fpath;
+    if (const SourceFile* sf = sources_.GetFile(eff_fid); sf != nullptr) {
+      fpath = sf->path;
+    }
+    out.push_back(Token{
+        .kind = TokenKind::kStringLiteral,
+        .text = std::move(fpath),
+        .loc = loc,
+        .expansion_id = current_expansion_id_,
+    });
+    return OkStatus();
+  }
+  if (name == "__LINE__") {
+    const uint32_t eff_line = (exp_line != 0) ? exp_line : loc.line;
+    out.push_back(Token{
+        .kind = TokenKind::kIntLiteral,
+        .text = std::to_string(eff_line),
+        .loc = loc,
+        .expansion_id = current_expansion_id_,
+    });
+    return OkStatus();
+  }
+
   // Macro invocation (`NAME or `NAME(arg1, arg2)).
   const auto it = macros_.find(std::string(name));
   if (it == macros_.end()) {
@@ -568,7 +493,23 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
   const MacroDef def = it->second;  // Copy so recursive macros cannot invalidate references.
   std::vector<std::string> args;
   if (def.function_like) {
-    SkipSpacesNoNewline(text, pos);
+    while (pos < text.size()) {
+      if (std::isspace(static_cast<unsigned char>(text[pos])) != 0) {
+        ++pos;
+      } else if (text[pos] == '/' && pos + 1 < text.size() && text[pos + 1] == '/') {
+        while (pos < text.size() && text[pos] != '\n') {
+          ++pos;
+        }
+      } else if (text[pos] == '/' && pos + 1 < text.size() && text[pos + 1] == '*') {
+        pos += 2;
+        while (pos + 1 < text.size() && (text[pos] != '*' || text[pos + 1] != '/')) {
+          ++pos;
+        }
+        pos = (pos + 1 < text.size()) ? (pos + 2) : text.size();
+      } else {
+        break;
+      }
+    }
     if (pos >= text.size() || text[pos] != '(') {
       return EmitOrFail(DiagnosticCode::kPpMacroArgs,
                         fmt::format("expected '(' after function-like macro '`{}'", name), loc,
@@ -576,6 +517,8 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
     }
     ++pos;  // consume '('
     int paren_depth = 1;
+    int brace_depth = 0;
+    int bracket_depth = 0;
     std::string cur;
     bool in_str = false;
     while (pos < text.size() && paren_depth > 0) {
@@ -589,6 +532,23 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
         }
         continue;
       }
+      if (ch == '/' && pos < text.size() && text[pos] == '/') {
+        ++pos;
+        while (pos < text.size() && text[pos] != '\n') {
+          ++pos;
+        }
+        cur.push_back(' ');
+        continue;
+      }
+      if (ch == '/' && pos < text.size() && text[pos] == '*') {
+        ++pos;
+        while (pos + 1 < text.size() && (text[pos] != '*' || text[pos + 1] != '/')) {
+          ++pos;
+        }
+        pos = (pos + 1 < text.size()) ? (pos + 2) : text.size();
+        cur.push_back(' ');
+        continue;
+      }
       if (ch == '"') {
         in_str = true;
         cur.push_back(ch);
@@ -598,11 +558,29 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
       } else if (ch == ')') {
         --paren_depth;
         if (paren_depth == 0) {
-          args.emplace_back(Trim(cur));
+          if (!(def.params.empty() && args.empty() && Trim(cur).empty())) {
+            args.emplace_back(Trim(cur));
+          }
           break;
         }
         cur.push_back(ch);
-      } else if (ch == ',' && paren_depth == 1) {
+      } else if (ch == '{') {
+        ++brace_depth;
+        cur.push_back(ch);
+      } else if (ch == '}') {
+        if (brace_depth > 0) {
+          --brace_depth;
+        }
+        cur.push_back(ch);
+      } else if (ch == '[') {
+        ++bracket_depth;
+        cur.push_back(ch);
+      } else if (ch == ']') {
+        if (bracket_depth > 0) {
+          --bracket_depth;
+        }
+        cur.push_back(ch);
+      } else if (ch == ',' && paren_depth == 1 && brace_depth == 0 && bracket_depth == 0) {
         args.emplace_back(Trim(cur));
         cur.clear();
       } else {
@@ -631,208 +609,6 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
   active_macros_.pop_back();
   current_expansion_id_ = prev_exp_id;
   return st;
-}
-
-Status Preprocessor::ParseDefine(std::string_view text, size_t& pos, SourceLoc loc) {
-  SkipSpacesNoNewline(text, pos);
-  const size_t id_start = pos;
-  if (pos >= text.size() || !IsIdentStart(text[pos])) {
-    return EmitOrFail(DiagnosticCode::kPpDirectiveSyntax, "expected macro name after `define", loc,
-                      7);
-  }
-  while (pos < text.size() && IsIdentCont(text[pos])) {
-    ++pos;
-  }
-  MacroDef def;
-  def.name = std::string(text.substr(id_start, pos - id_start));
-  def.def_loc = loc;
-
-  // Function-like macro requires `(` IMMEDIATELY after the name (no whitespace, IEEE 1800 §22.5.1).
-  if (pos < text.size() && text[pos] == '(') {
-    def.function_like = true;
-    ++pos;
-    bool closed_params = false;
-    while (pos < text.size()) {
-      SkipSpacesNoNewline(text, pos);
-      if (pos >= text.size() || text[pos] == '\n' || text[pos] == '\r') {
-        break;
-      }
-      if (text[pos] == ')') {
-        ++pos;
-        closed_params = true;
-        break;
-      }
-      const size_t pstart = pos;
-      if (!IsIdentStart(text[pos])) {
-        (void)ReadLogicalLine(text, pos);
-        return EmitOrFail(DiagnosticCode::kPpDirectiveSyntax,
-                          fmt::format("expected parameter name in `define '{}'", def.name), loc,
-                          static_cast<uint32_t>(7 + def.name.size()));
-      }
-      while (pos < text.size() && IsIdentCont(text[pos])) {
-        ++pos;
-      }
-      def.params.emplace_back(text.substr(pstart, pos - pstart));
-      SkipSpacesNoNewline(text, pos);
-      std::optional<std::string> dflt;
-      if (pos < text.size() && text[pos] == '=') {
-        ++pos;
-        const size_t vstart = pos;
-        int depth = 0;
-        while (pos < text.size()) {
-          if (text[pos] == '\n' || text[pos] == '\r') {
-            break;
-          }
-          if (text[pos] == '(') {
-            ++depth;
-          } else if (text[pos] == ')') {
-            if (depth == 0) {
-              break;
-            }
-            --depth;
-          } else if (text[pos] == ',' && depth == 0) {
-            break;
-          }
-          ++pos;
-        }
-        dflt = std::string(Trim(text.substr(vstart, pos - vstart)));
-      }
-      def.defaults.push_back(std::move(dflt));
-      SkipSpacesNoNewline(text, pos);
-      if (pos < text.size() && text[pos] == ',') {
-        ++pos;
-      } else if (pos < text.size() && text[pos] == ')') {
-        ++pos;
-        closed_params = true;
-        break;
-      } else {
-        break;
-      }
-    }
-    if (!closed_params) {
-      (void)ReadLogicalLine(text, pos);
-      return EmitOrFail(DiagnosticCode::kPpDirectiveSyntax,
-                        fmt::format("unterminated parameter list in `define '{}'", def.name), loc,
-                        static_cast<uint32_t>(7 + def.name.size()));
-    }
-  }
-
-  SkipSpacesNoNewline(text, pos);
-  def.body = std::string(Trim(ReadLogicalLine(text, pos)));
-  if (options_.diagnostics != nullptr) {
-    if (const auto prev = macros_.find(def.name);
-        prev != macros_.end() && prev->second.body != def.body) {
-      Diagnostic w = Diagnostic::MakeWarning(
-          DiagnosticCode::kPpRedefinedMacro, fmt::format("macro '{}' redefined", def.name),
-          sources_.MakeSpan(loc, static_cast<uint32_t>(7 + def.name.size())));
-      if (prev->second.def_loc.IsKnown()) {
-        w.notes.push_back(DiagnosticNote{
-            .message = fmt::format("previous definition of '{}' was here", def.name),
-            .span =
-                sources_.MakeSpan(prev->second.def_loc, static_cast<uint32_t>(7 + def.name.size())),
-        });
-      }
-      options_.diagnostics->Emit(std::move(w));
-    }
-  }
-  macros_.insert_or_assign(def.name, std::move(def));
-  return OkStatus();
-}
-
-Status Preprocessor::ParseTimescale(std::string_view text, size_t& pos, SourceLoc loc) {
-  const std::string line = ReadLogicalLine(text, pos);
-  const size_t slash = line.find('/');
-  if (slash == std::string::npos) {
-    return EmitOrFail(DiagnosticCode::kPpTimescale, "expected '/' in `timescale directive", loc,
-                      10);
-  }
-  auto unit_exp = ParseTimeUnitSpec(std::string_view(line).substr(0, slash), loc);
-  if (!unit_exp.has_value()) {
-    return EmitOrFail(DiagnosticCode::kPpTimescale, unit_exp.error().message, loc, 10);
-  }
-  auto prec_exp = ParseTimeUnitSpec(std::string_view(line).substr(slash + 1), loc);
-  if (!prec_exp.has_value()) {
-    return EmitOrFail(DiagnosticCode::kPpTimescale, prec_exp.error().message, loc, 10);
-  }
-  if (*prec_exp > *unit_exp) {
-    return EmitOrFail(DiagnosticCode::kPpTimescale,
-                      "`timescale precision must not be coarser than time unit", loc, 10);
-  }
-  timescale_ = Timescale{.unit_exp = *unit_exp, .precision_exp = *prec_exp};
-  return OkStatus();
-}
-
-Result<std::string> Preprocessor::SubstituteMacro(const MacroDef& def,
-                                                  const std::vector<std::string>& args,
-                                                  SourceLoc call_loc) const {
-  if (!def.function_like) {
-    return def.body;
-  }
-
-  std::unordered_map<std::string_view, std::string> bindings;
-  for (size_t i = 0; i < def.params.size(); ++i) {
-    if (i < args.size() && !args[i].empty()) {
-      bindings.emplace(def.params[i], args[i]);
-    } else if (i < def.defaults.size() && def.defaults[i].has_value()) {
-      const std::optional<std::string>& dflt = def.defaults[i];
-      if (dflt.has_value()) {
-        bindings.emplace(def.params[i], *dflt);
-      }
-    } else if (i < args.size()) {
-      bindings.emplace(def.params[i], "");
-    } else {
-      return std::unexpected(Error::Make(ErrorCode::kCompile,
-                                         fmt::format("macro '`{}' expects {} arguments, got {}",
-                                                     def.name, def.params.size(), args.size()),
-                                         call_loc));
-    }
-  }
-
-  // Replace identifier tokens matching parameters, strip ` `` ` token-pasting,
-  // and turn `` `" `` into `"` (IEEE 1800 §22.5.1).
-  std::string out;
-  out.reserve(def.body.size() + 32);
-  size_t i = 0;
-  const std::string_view body = def.body;
-  while (i < body.size()) {
-    if (body[i] == '`' && i + 1 < body.size() && body[i + 1] == '`') {
-      i += 2;
-      continue;
-    }
-    if (body[i] == '`' && i + 1 < body.size() && body[i + 1] == '"') {
-      out.push_back('"');
-      i += 2;
-      continue;
-    }
-    if (IsIdentStart(body[i])) {
-      const size_t start = i;
-      while (i < body.size() && IsIdentCont(body[i])) {
-        ++i;
-      }
-      const std::string_view word = body.substr(start, i - start);
-      if (const auto bit = bindings.find(word); bit != bindings.end()) {
-        out += bit->second;
-      } else {
-        out.append(word);
-      }
-      if (options_.max_expanded_bytes > 0 && out.size() > options_.max_expanded_bytes) {
-        return std::unexpected(
-            Error::Make(ErrorCode::kCompile,
-                        fmt::format("expanded macro '`{}' exceeds {} bytes limit", def.name,
-                                    options_.max_expanded_bytes),
-                        call_loc));
-      }
-      continue;
-    }
-    out.push_back(body[i++]);
-    if (options_.max_expanded_bytes > 0 && out.size() > options_.max_expanded_bytes) {
-      return std::unexpected(Error::Make(ErrorCode::kCompile,
-                                         fmt::format("expanded macro '`{}' exceeds {} bytes limit",
-                                                     def.name, options_.max_expanded_bytes),
-                                         call_loc));
-    }
-  }
-  return out;
 }
 
 }  // namespace svpp::lang

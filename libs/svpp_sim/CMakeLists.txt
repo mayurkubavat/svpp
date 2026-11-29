@@ -2,6 +2,7 @@ add_library(
   svpp_sim STATIC
   src/vcd.cpp
   src/hvl_heap.cpp
+  src/hvl_builtins.cpp
   src/kernel_ops.cpp
   src/kernel_scheduler.cpp
   src/kernel_state.cpp

@@ -116,6 +116,17 @@ Result<SubprogramDecl> Parser::ParseSubprogramDecl(bool is_virtual, bool is_stat
       }
       continue;
     }
+    if (Check(TokenKind::kKwTypedef)) {
+      std::vector<ModuleItem> tmp_items;
+      if (auto tst = ParseTypedefDecl(tmp_items); !tst.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(tst).error());
+        }
+        RecordError(tst.error());
+        Synchronize(SyncScope::kSubprogram);
+      }
+      continue;
+    }
     if (LooksLikeLocalVarDecl()) {
       if (auto vst = ParseLocalVarDeclList(sub.local_vars); !vst.has_value()) {
         if (!Recovering()) {
@@ -145,7 +156,11 @@ Result<SubprogramDecl> Parser::ParseSubprogramDecl(bool is_virtual, bool is_stat
     sub.body.push_back(std::move(*stmt));
   }
   SVPP_RETURN_IF_ERROR(Expect(end_kw, sub.is_task ? "'endtask'" : "'endfunction'"));
-  ConsumeOptionalEndLabel();
+  if (Match(TokenKind::kColon)) {
+    if (Check(TokenKind::kIdent) || Check(TokenKind::kKwNew)) {
+      Advance();
+    }
+  }
   return sub;
 }
 
@@ -232,6 +247,7 @@ Result<ClassDecl> Parser::ParseClassDecl() {
     bool is_virtual = false;
     bool is_static = false;
     bool is_extern = false;
+    bool is_pure = false;
     bool is_local = false;
     bool is_protected = false;
     bool is_const = false;
@@ -249,7 +265,15 @@ Result<ClassDecl> Parser::ParseClassDecl() {
       }
       if (Match(TokenKind::kKwVirtual)) {
         // Careful: `virtual bus_if vif;` is a virtual interface field, not a virtual method!
-        if (Check(TokenKind::kKwFunction) || Check(TokenKind::kKwTask)) {
+        // Look ahead past any intervening method qualifiers (`protected`, `local`, `static`,
+        // `extern`, `pure`, `automatic`) to detect `extern virtual protected function ...`.
+        size_t la = 0;
+        while (Peek(la).Is(TokenKind::kKwProtected) || Peek(la).Is(TokenKind::kKwLocal) ||
+               Peek(la).Is(TokenKind::kKwStatic) || Peek(la).Is(TokenKind::kKwExtern) ||
+               Peek(la).Is(TokenKind::kKwPure) || Peek(la).Is(TokenKind::kKwAutomatic)) {
+          ++la;
+        }
+        if (Peek(la).Is(TokenKind::kKwFunction) || Peek(la).Is(TokenKind::kKwTask)) {
           is_virtual = true;
         } else {
           --pos_;
@@ -266,6 +290,7 @@ Result<ClassDecl> Parser::ParseClassDecl() {
       } else if (Match(TokenKind::kKwConst)) {
         is_const = true;
       } else if (Match(TokenKind::kKwPure)) {
+        is_pure = true;
         is_extern = true;
       } else if (features_.enable_crv && Match(TokenKind::kKwRand)) {
         rand_qual = AstRandQual::kRand;
@@ -340,6 +365,9 @@ Result<ClassDecl> Parser::ParseClassDecl() {
         Synchronize(SyncScope::kClass);
         continue;
       }
+      method->is_pure = is_pure;
+      method->is_local = is_local;
+      method->is_protected = is_protected;
       cls.methods.push_back(std::move(*method));
     } else {
       std::vector<VarDecl> decls;

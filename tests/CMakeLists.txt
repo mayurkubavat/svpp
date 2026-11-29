@@ -134,6 +134,16 @@ add_dependencies(svpp_uvm_native_test svpp)
 svpp_apply_test_cxx(svpp_uvm_native_test)
 gtest_discover_tests(svpp_uvm_native_test)
 
+add_executable(svpp_uvm12_compliance_test
+  sim/svpp_uvm12_compliance_test.cpp
+  sim/svpp_uvm12_ral_arb_test.cpp)
+target_link_libraries(svpp_uvm12_compliance_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+target_compile_definitions(svpp_uvm12_compliance_test PRIVATE
+  SVPP_SHARE_DIR="${CMAKE_SOURCE_DIR}/share"
+)
+svpp_apply_test_cxx(svpp_uvm12_compliance_test)
+gtest_discover_tests(svpp_uvm12_compliance_test)
+
 add_executable(svpp_c6_studio_test studio/svpp_c6_studio_test.cpp)
 target_link_libraries(svpp_c6_studio_test PRIVATE svpp::studio_core GTest::gtest_main)
 target_compile_definitions(svpp_c6_studio_test PRIVATE

@@ -20,6 +20,26 @@ package uvm_pkg;
     UVM_ACTIVE  = 1
   } uvm_active_passive_enum;
 
+  // Field automation flags (IEEE 1800.2 / UVM 1.2)
+  typedef enum int {
+    UVM_DEFAULT   = 32'h0000_0055,
+    UVM_ALL_ON    = 32'h0000_0555,
+    UVM_COPY      = 32'h0000_0001,
+    UVM_NOCOPY    = 32'h0000_0002,
+    UVM_COMPARE   = 32'h0000_0004,
+    UVM_NOCOMPARE = 32'h0000_0008,
+    UVM_PRINT     = 32'h0000_0010,
+    UVM_NOPRINT   = 32'h0000_0020,
+    UVM_RECORD    = 32'h0000_0040,
+    UVM_NORECORD  = 32'h0000_0080,
+    UVM_PACK      = 32'h0000_0100,
+    UVM_NOPACK    = 32'h0000_0200,
+    UVM_DEC       = 32'h0100_0000,
+    UVM_HEX       = 32'h0200_0000,
+    UVM_BIN       = 32'h0300_0000,
+    UVM_UNSIGNED  = 32'h0400_0000
+  } uvm_field_flag_e;
+
   // Forward declarations
   typedef class uvm_object;
   typedef class uvm_object_wrapper;
@@ -761,115 +781,14 @@ package uvm_pkg;
   endclass
 
   // ---------------------------------------------------------------------------
-  // Sequence Item, Sequencer Pull Channel, Sequence & Standard Components
+  // Sequence Item, Sequencer Arbitration, Pull Channel, Sequence & Driver
   // ---------------------------------------------------------------------------
-  class uvm_sequence_item extends uvm_object;
-    function new(string name = "uvm_sequence_item");
-      super.new(name);
-    endfunction
-  endclass
+`include "uvm_seq.svh"
 
-  class uvm_seq_item_pull_imp #(type REQ = uvm_sequence_item, type RSP = REQ);
-    mailbox #(REQ) m_req_mb;
-    mailbox m_done_mb;
-
-    function new();
-      m_req_mb = new();
-      m_done_mb = new();
-    endfunction
-
-    task send_request(REQ req);
-      int ack;
-      m_req_mb.put(req);
-      m_done_mb.get(ack);
-    endtask
-
-    task get_next_item(output REQ req);
-      m_req_mb.get(req);
-    endtask
-
-    function void item_done();
-      void'(m_done_mb.try_put(1));
-    endfunction
-  endclass
-
-  class uvm_seq_item_pull_port #(type REQ = uvm_sequence_item, type RSP = REQ);
-    uvm_seq_item_pull_imp #(REQ, RSP) m_imp;
-    string m_name;
-
-    function new(string name = "seq_item_port");
-      m_name = name;
-      m_imp = null;
-    endfunction
-
-    function void connect(uvm_seq_item_pull_imp #(REQ, RSP) imp);
-      m_imp = imp;
-    endfunction
-
-    task get_next_item(output REQ req);
-      if (m_imp != null) begin
-        m_imp.get_next_item(req);
-      end
-    endtask
-
-    function void item_done();
-      if (m_imp != null) begin
-        m_imp.item_done();
-      end
-    endfunction
-  endclass
-
-  class uvm_sequencer #(type REQ = uvm_sequence_item, type RSP = REQ) extends uvm_component;
-    uvm_seq_item_pull_imp #(REQ, RSP) seq_item_export;
-
-    function new(string name, uvm_component parent);
-      super.new(name, parent);
-      seq_item_export = new();
-    endfunction
-
-    virtual function string get_type_name();
-      return "uvm_sequencer";
-    endfunction
-  endclass
-
-  class uvm_sequence #(type REQ = uvm_sequence_item, type RSP = REQ) extends uvm_object;
-    uvm_sequencer #(REQ, RSP) m_sequencer;
-
-    function new(string name = "uvm_sequence");
-      super.new(name);
-    endfunction
-
-    virtual task body();
-    endtask
-
-    task start(uvm_sequencer #(REQ, RSP) seqr);
-      m_sequencer = seqr;
-      body();
-    endtask
-
-    task start_item(REQ item);
-    endtask
-
-    task finish_item(REQ item);
-      if (m_sequencer != null) begin
-        m_sequencer.seq_item_export.send_request(item);
-      end
-    endtask
-  endclass
-
-  class uvm_driver #(type REQ = uvm_sequence_item, type RSP = REQ) extends uvm_component;
-    uvm_seq_item_pull_port #(REQ, RSP) seq_item_port;
-    REQ req;
-
-    function new(string name, uvm_component parent);
-      super.new(name, parent);
-      seq_item_port = new("seq_item_port");
-    endfunction
-
-    virtual function string get_type_name();
-      return "uvm_driver";
-    endfunction
-  endclass
+  // ---------------------------------------------------------------------------
+  // Register Abstraction Layer (RAL Core: uvm_reg_block / map / reg / field / adapter)
+  // ---------------------------------------------------------------------------
+`include "uvm_reg.svh"
 
   class uvm_monitor extends uvm_component;
     function new(string name, uvm_component parent);

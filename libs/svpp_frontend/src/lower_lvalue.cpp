@@ -232,7 +232,8 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
     bool f4 = false;
     ir::HvlKind fhk = ir::HvlKind::kNone;
     ClassId fcid = ClassId::Invalid();
-    if (const ir::SimClassDef* cdef = InferClassDefOfExpr(*mem->base, sidx, fb); cdef != nullptr) {
+    if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb); cdef != nullptr) {
+      SVPP_RETURN_IF_ERROR(CheckFieldAccess(*cdef, mem->member, expr.loc));
       if (const auto fit = cdef->field_index.find(mem->member); fit != cdef->field_index.end()) {
         const ir::ClassFieldMeta& fm = cdef->fields[fit->second];
         fw = fm.width;
@@ -345,6 +346,24 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
           };
         }
       }
+      if (fb != nullptr && hid->scope_chain.empty() && hid->package_scope.empty()) {
+        if (const auto lit = fb->slot_by_name.find(hid->name); lit != fb->slot_by_name.end()) {
+          const ir::LocalSlotMeta& lmeta = (*fb->slots)[lit->second];
+          if (is_hvl_coll(lmeta.hvl_kind)) {
+            SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke, LowerExpr(*ix->index, sidx, fb, nullptr, ""));
+            return ir::IrLvalue{
+                .target = ir::HvlIndexLval{.handle_sig = SignalId::Invalid(),
+                                           .local_slot = lit->second,
+                                           .kind = lmeta.hvl_kind,
+                                           .key_expr = std::move(ke)},
+                .width = lmeta.hvl_elem_width,
+                .is_signed = lmeta.hvl_elem_signed,
+                .four_state = false,
+                .hvl_kind = lmeta.hvl_elem_is_string ? ir::HvlKind::kString : ir::HvlKind::kNone,
+            };
+          }
+        }
+      }
       if (sidx.has_value()) {
         if (const auto sit = scopes_[*sidx].signals.find(hid->name);
             sit != scopes_[*sidx].signals.end()) {
@@ -423,6 +442,9 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
   if (const auto* id = std::get_if<lang::IdentExpr>(&expr.node); id != nullptr) {
     if (!id->scope_chain.empty() || !id->package_scope.empty()) {
       if (auto slv = TryLowerScopedStaticLval(*id, sidx); slv.has_value()) {
+        if (const auto cid = ResolveScopedClassTarget(*id, sidx); cid.has_value()) {
+          SVPP_RETURN_IF_ERROR(CheckFieldAccess(design_.classes[cid->Index()], id->name, expr.loc));
+        }
         return std::move(*slv);
       }
     }
@@ -474,6 +496,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
     if (current_class_.IsValid()) {
       const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
       if (const auto sfit = cdef.static_fields.find(id->name); sfit != cdef.static_fields.end()) {
+        SVPP_RETURN_IF_ERROR(CheckFieldAccess(cdef, id->name, expr.loc));
         const ir::SimSignal& s = design_.signals[sfit->second.Index()];
         return ir::IrLvalue{
             .target = ir::SignalLval{.signal = sfit->second, .slice = std::nullopt},
@@ -486,6 +509,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
         };
       }
       if (const auto fit = cdef.field_index.find(id->name); fit != cdef.field_index.end()) {
+        SVPP_RETURN_IF_ERROR(CheckFieldAccess(cdef, id->name, expr.loc));
         const ir::ClassFieldMeta& fm = cdef.fields[fit->second];
         return ir::IrLvalue{
             .target = ir::ObjFieldLval{.obj_expr = std::make_unique<ir::IrExpr>(
@@ -584,6 +608,16 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
     }
   }
   (void)lhs_ast;
+  if (hn.kind == ir::HvlKind::kClassObject && hn.class_id.IsValid() &&
+      hn.class_id.Index() < design_.classes.size()) {
+    const ir::SimClassDef& cdef = design_.classes[hn.class_id.Index()];
+    if (cdef.is_virtual) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kElaboration,
+          fmt::format("cannot directly instantiate abstract (virtual) class '{}'", cdef.name),
+          loc));
+    }
+  }
   for (const lang::ExprPtr& a : ne.args) {
     SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae, LowerExpr(*a, sidx, fb, nullptr, pkg_ctx));
     hn.args.push_back(std::move(ae));

@@ -180,15 +180,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(
   std::vector<Logic4> flocs;
   flocs.reserve(sub.locals.size());
   for (const ir::LocalSlotMeta& m : sub.locals) {
-    if (m.hvl_kind == ir::HvlKind::kString && !m.init_str.empty()) {
-      flocs.push_back(Logic4::FromU64(64, InternLocalString(m.init_str), false));
-    } else if (m.hvl_kind == ir::HvlKind::kQueue) {
-      flocs.push_back(Logic4::FromU64(64, hvl_heap.AllocQueue(32, true, false), false));
-    } else if (m.hvl_kind == ir::HvlKind::kAssocArray) {
-      flocs.push_back(Logic4::FromU64(64, hvl_heap.AllocAssocArray(32, true, true), false));
-    } else {
-      flocs.push_back(m.init_val);
-    }
+    flocs.push_back(AllocInitialLocalValue(m));
   }
 
   // Bind input & inout/ref argument values.

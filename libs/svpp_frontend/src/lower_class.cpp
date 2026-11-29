@@ -44,6 +44,7 @@ void Lowerer::RegisterAllClassDefinitions() {
     design_.classes.push_back(ir::SimClassDef{
         .id = cid,
         .name = cls->name,
+        .is_virtual = cls->is_virtual,
         .base_class = ClassId::Invalid(),
         .fields = {},
         .field_index = {},
@@ -70,6 +71,7 @@ void Lowerer::RegisterAllClassDefinitions() {
     design_.classes.push_back(ir::SimClassDef{
         .id = cid,
         .name = mangled,
+        .is_virtual = cls->is_virtual,
         .base_class = ClassId::Invalid(),
         .fields = {},
         .field_index = {},
@@ -123,6 +125,10 @@ void Lowerer::RegisterAllClassDefinitions() {
                 sfit != design_.classes[ci].static_fields.end() &&
                 !def.static_fields.contains(f.name)) {
               def.static_fields.emplace(f.name, sfit->second);
+              if (const auto sfait = design_.classes[ci].static_field_access.find(f.name);
+                  sfait != design_.classes[ci].static_field_access.end()) {
+                def.static_field_access.emplace(f.name, sfait->second);
+              }
             }
           }
           continue;
@@ -213,6 +219,9 @@ void Lowerer::RegisterAllClassDefinitions() {
             .elem_signed = frt.is_signed,
             .hvl_key_is_string = key_is_str,
             .hvl_elem_is_string = elem_is_str,
+            .is_local = f.is_local,
+            .is_protected = f.is_protected,
+            .owner_class = design_.classes[ci].id,
             .init_val = std::move(f_init),
             .init_str = std::move(f_init_str),
         });
@@ -269,8 +278,22 @@ std::optional<uint32_t> Lowerer::RegisterEnumType(const lang::ResolvedType& rt) 
 }
 
 uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
-                               const lang::ResolvedType& rt, Logic4 init) {
-  const ir::HvlKind hk = ClassifyHvlKind(rt, {});
+                               const lang::ResolvedType& rt, Logic4 init,
+                               const std::vector<lang::RangeDim>& unpacked_dims) {
+  ir::HvlKind hk = ClassifyHvlKind(rt, {});
+  bool key_is_str = false;
+  const bool elem_is_str = (rt.kind == lang::BaseTypeKind::kString);
+  if (!unpacked_dims.empty()) {
+    const lang::RangeDim& ud = unpacked_dims[0];
+    if (ud.kind == lang::RangeDim::Kind::kQueue) {
+      hk = ir::HvlKind::kQueue;
+    } else if (ud.kind == lang::RangeDim::Kind::kDynamic) {
+      hk = ir::HvlKind::kDynArray;
+    } else if (ud.kind == lang::RangeDim::Kind::kAssociative) {
+      hk = ir::HvlKind::kAssocArray;
+      key_is_str = (ud.assoc_key_type == "string");
+    }
+  }
   ClassId cid = ClassId::Invalid();
   std::optional<uint32_t> cgid;
   if (hk == ir::HvlKind::kClassObject) {
@@ -285,7 +308,13 @@ uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
     }
   }
   const std::optional<uint32_t> eid = RegisterEnumType(rt);
-  return fb.AddSlot(std::move(name), rt, std::move(init), hk, cid, eid, cgid);
+  const uint32_t slot = fb.AddSlot(std::move(name), rt, std::move(init), hk, cid, eid, cgid);
+  ir::LocalSlotMeta& meta = (*fb.slots)[slot];
+  meta.hvl_elem_width = rt.width;
+  meta.hvl_elem_signed = rt.is_signed;
+  meta.hvl_key_is_string = key_is_str;
+  meta.hvl_elem_is_string = elem_is_str;
+  return slot;
 }
 
 ir::HvlKind Lowerer::ClassifyHvlKind(const lang::ResolvedType& rt,
@@ -411,15 +440,30 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
   // specialized base classes appended later in `design_.classes` inherit properly!).
   std::vector<std::unordered_map<std::string, uint32_t>> own_vtable(design_.classes.size());
   std::vector<std::unordered_map<std::string, uint32_t>> own_static(design_.classes.size());
+  std::vector<std::unordered_map<std::string, ir::ClassMemberAccess>> own_method_acc(
+      design_.classes.size());
+  std::vector<std::unordered_map<std::string, ir::ClassMemberAccess>> own_static_acc(
+      design_.classes.size());
   for (size_t ci = 0; ci < design_.classes.size(); ++ci) {
     ir::SimClassDef& cdef = design_.classes[ci];
     const lang::ClassDecl* cast = class_ast_by_id_[ci];
     current_class_ = cdef.id;
     for (const lang::SubprogramDecl& m : cast->methods) {
+      const ir::ClassMemberAccess macc{
+          .is_local = m.is_local, .is_protected = m.is_protected, .owner_class = cdef.id};
+      if (m.name != "new") {
+        own_method_acc[ci].insert_or_assign(m.name, macc);
+        if (m.is_static) {
+          own_static_acc[ci].insert_or_assign(m.name, macc);
+        }
+      }
       const lang::SubprogramDecl* impl_decl = &m;
       std::optional<size_t> impl_scope = std::nullopt;
       std::string impl_pkg;
       if (m.is_extern) {
+        if (m.is_pure) {
+          continue;
+        }
         const auto oit = extern_defs.find(cast->name + "::" + m.name);
         if (oit == extern_defs.end()) {
           continue;
@@ -466,8 +510,15 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
       for (const auto& [mname, mid] : own_static[ancestor]) {
         cdef.static_methods.insert_or_assign(mname, mid);
       }
+      for (const auto& [mname, macc] : own_method_acc[ancestor]) {
+        cdef.method_access.insert_or_assign(mname, macc);
+      }
+      for (const auto& [mname, macc] : own_static_acc[ancestor]) {
+        cdef.static_method_access.insert_or_assign(mname, macc);
+      }
     }
   }
+  SVPP_RETURN_IF_ERROR(ValidateClassHierarchy());
 
   // 1. Package subprograms (skipping out-of-block `Class::method` already bound above).
   for (const auto& [pname, pdecl] : elab_.packages) {
@@ -753,7 +804,7 @@ Status Lowerer::LowerAllSubprogramBodies() {
           arg_init = cv->Resize(art.width, art.is_signed);
         }
       }
-      const uint32_t slot = AddLocalSlot(fb, arg.name, art, std::move(arg_init));
+      const uint32_t slot = AddLocalSlot(fb, arg.name, art, std::move(arg_init), arg.unpacked_dims);
       if (!arg_init_str.empty()) {
         (*fb.slots)[slot].init_str = std::move(arg_init_str);
       }
@@ -815,7 +866,8 @@ Status Lowerer::LowerAllSubprogramBodies() {
         fb.static_signals.emplace(lv.name, ssid);
         fb.static_types.emplace(lv.name, lrt);
       } else {
-        const uint32_t slot = AddLocalSlot(fb, lv.name, lrt, DefaultInitForType(lrt));
+        const uint32_t slot =
+            AddLocalSlot(fb, lv.name, lrt, DefaultInitForType(lrt), lv.unpacked_dims);
         const ir::LocalSlotMeta& lmeta = (*fb.slots)[slot];
         if (lv.init != nullptr) {
           ir::IrLvalue init_lhs{

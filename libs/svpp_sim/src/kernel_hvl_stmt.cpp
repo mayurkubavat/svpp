@@ -143,63 +143,15 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
     return OkStatus();
   }
 
-  if (rkind == ir::HvlKind::kQueue) {
-    auto* q = hvl_heap.GetQueue(h);
-    if (q != nullptr) {
-      if (node.method == "push_back" && !node.args.empty()) {
-        const EvalVal v = EvalExpr(design, state, *node.args[0], procs[pid.Index()].locals, now, 0);
-        HvlValue hv = v.is_string ? HvlValue::FromString(v.str) : HvlValue::FromLogic(v.logic);
-        if (!CheckHeapBudget(HvlHeap::EstimateValueBytes(hv), cur_stmt->loc)) {
-          return std::unexpected(
-              runtime_error.value_or(Error::Make(ErrorCode::kResourceLimit, "heap limit")));
-        }
-        q->elems.push_back(std::move(hv));
-      } else if (node.method == "push_front" && !node.args.empty()) {
-        const EvalVal v = EvalExpr(design, state, *node.args[0], procs[pid.Index()].locals, now, 0);
-        HvlValue hv = v.is_string ? HvlValue::FromString(v.str) : HvlValue::FromLogic(v.logic);
-        if (!CheckHeapBudget(HvlHeap::EstimateValueBytes(hv), cur_stmt->loc)) {
-          return std::unexpected(
-              runtime_error.value_or(Error::Make(ErrorCode::kResourceLimit, "heap limit")));
-        }
-        q->elems.push_front(std::move(hv));
-      } else if (node.method == "pop_back" && !q->elems.empty()) {
-        hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(q->elems.back()));
-        q->elems.pop_back();
-      } else if (node.method == "pop_front" && !q->elems.empty()) {
-        hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(q->elems.front()));
-        q->elems.pop_front();
-      } else if (node.method == "insert" && node.args.size() >= 2) {
-        const auto idx = static_cast<size_t>(
-            EvalExpr(design, state, *node.args[0], procs[pid.Index()].locals, now, 0)
-                .logic.ToU64()
-                .value_or(0));
-        const EvalVal v = EvalExpr(design, state, *node.args[1], procs[pid.Index()].locals, now, 0);
-        HvlValue hv = v.is_string ? HvlValue::FromString(v.str) : HvlValue::FromLogic(v.logic);
-        if (!CheckHeapBudget(HvlHeap::EstimateValueBytes(hv), cur_stmt->loc)) {
-          return std::unexpected(
-              runtime_error.value_or(Error::Make(ErrorCode::kResourceLimit, "heap limit")));
-        }
-        const size_t pos = std::min(idx, q->elems.size());
-        q->elems.insert(q->elems.begin() + static_cast<std::ptrdiff_t>(pos), std::move(hv));
-      } else if (node.method == "delete") {
-        if (node.args.empty()) {
-          for (const HvlValue& e : q->elems) {
-            hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(e));
-          }
-          q->elems.clear();
-        } else {
-          const auto idx = static_cast<size_t>(
-              EvalExpr(design, state, *node.args[0], procs[pid.Index()].locals, now, 0)
-                  .logic.ToU64()
-                  .value_or(0));
-          if (idx < q->elems.size()) {
-            hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(q->elems[idx]));
-            q->elems.erase(q->elems.begin() + static_cast<std::ptrdiff_t>(idx));
-          }
-        }
-      }
+  if (recv.is_string || rkind == ir::HvlKind::kString) {
+    if (ExecStringBuiltinStmt(design, state, recv, node, procs[pid.Index()].locals, now, pid, 0)) {
+      return OkStatus();
     }
-    return OkStatus();
+  }
+
+  if (rkind == ir::HvlKind::kQueue) {
+    return ExecQueueBuiltinStmt(design, state, h, node, procs[pid.Index()].locals, now,
+                                cur_stmt->loc, 0);
   }
 
   if (rkind == ir::HvlKind::kDynArray) {
@@ -215,38 +167,7 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
   }
 
   if (rkind == ir::HvlKind::kAssocArray) {
-    if (node.method == "delete") {
-      if (auto* aa = hvl_heap.GetAssocArray(h); aa != nullptr) {
-        if (node.args.empty()) {
-          for (const auto& [k, v] : aa->str_map) {
-            hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(v) + k.size() + 64u);
-          }
-          for (const auto& [k, v] : aa->int_map) {
-            (void)k;
-            hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(v) + 64u);
-          }
-          aa->int_map.clear();
-          aa->str_map.clear();
-        } else {
-          const EvalVal kv =
-              EvalExpr(design, state, *node.args[0], procs[pid.Index()].locals, now, 0);
-          if (aa->key_is_string) {
-            if (const auto it = aa->str_map.find(kv.str); it != aa->str_map.end()) {
-              hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(it->second) + it->first.size() +
-                                    64u);
-              aa->str_map.erase(it);
-            }
-          } else {
-            const auto key =
-                static_cast<int64_t>(kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
-            if (const auto it = aa->int_map.find(key); it != aa->int_map.end()) {
-              hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(it->second) + 64u);
-              aa->int_map.erase(it);
-            }
-          }
-        }
-      }
-    }
+    ExecAssocArrayBuiltinStmt(design, state, h, node, procs[pid.Index()].locals, now, pid, 0);
     return OkStatus();
   }
 
@@ -262,11 +183,7 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
       std::vector<Logic4> callee_locals;
       callee_locals.reserve(sub.locals.size());
       for (const ir::LocalSlotMeta& m : sub.locals) {
-        if (m.hvl_kind == ir::HvlKind::kString && !m.init_str.empty()) {
-          callee_locals.push_back(Logic4::FromU64(64, InternLocalString(m.init_str), false));
-        } else {
-          callee_locals.push_back(m.init_val);
-        }
+        callee_locals.push_back(AllocInitialLocalValue(m));
       }
       for (size_t i = 0; i < sub.args.size() && i < node.args.size(); ++i) {
         if (sub.args[i].dir != ir::ArgDir::kOutput) {

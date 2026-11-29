@@ -56,7 +56,15 @@ Status Parser::ParseParamStmt(std::vector<ModuleItem>& items) {
 
 Status Parser::ParseTypedefDecl(std::vector<ModuleItem>& items) {
   const Token kw = Advance();  // 'typedef'
-  // Forward typedef: `typedef class Foo;` or `typedef struct Foo;`
+  // Forward typedef: `typedef class Foo;`, `typedef interface class Foo;`, `typedef struct Foo;`
+  if (Check(TokenKind::kKwInterface) && Peek(1).Is(TokenKind::kKwClass) &&
+      Peek(2).Is(TokenKind::kIdent) && Peek(3).Is(TokenKind::kSemicolon)) {
+    Advance();
+    Advance();
+    Advance();
+    Advance();
+    return OkStatus();
+  }
   if ((Check(TokenKind::kKwClass) || Check(TokenKind::kKwStruct) || Check(TokenKind::kKwEnum) ||
        Check(TokenKind::kKwInterface)) &&
       Peek(1).Is(TokenKind::kIdent) && Peek(2).Is(TokenKind::kSemicolon)) {

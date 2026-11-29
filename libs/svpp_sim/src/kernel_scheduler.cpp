@@ -108,7 +108,7 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
     const ir::SimProcess& proc = design_.processes[i];
     Impl::ProcRuntime& pr = impl_->procs[i];
     for (const ir::LocalSlotMeta& lm : proc.locals) {
-      pr.locals.push_back(lm.init_val);
+      pr.locals.push_back(impl_->AllocInitialLocalValue(lm));
     }
 
     if (proc.kind == ir::SimProcessKind::kContinuousAssign ||

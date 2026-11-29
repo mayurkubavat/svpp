@@ -28,7 +28,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
           if (fb != nullptr) {
             for (const lang::VarDecl& lv : node.local_vars) {
               const lang::ResolvedType lrt = ResolveAstTypeQuick(lv.type, sidx);
-              const uint32_t slot = AddLocalSlot(*fb, lv.name, lrt, DefaultInitForType(lrt));
+              const uint32_t slot =
+                  AddLocalSlot(*fb, lv.name, lrt, DefaultInitForType(lrt), lv.unpacked_dims);
               const ir::LocalSlotMeta& lmeta = (*fb->slots)[slot];
               if (lv.init != nullptr) {
                 ir::IrLvalue init_lhs{
@@ -652,6 +653,9 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
             fmt::format("base class '{}' has no method '{}'", base_def.name, mem->member),
             expr.loc));
       }
+      if (mem->member != "new") {
+        SVPP_RETURN_IF_ERROR(CheckMethodAccess(base_def, mem->member, expr.loc));
+      }
       const ir::SimSubprogram& callee_sub = design_.subprograms[*target_sub];
       ir::TaskCallIrStmt tc;
       tc.subprogram_id = *target_sub;
@@ -707,10 +711,17 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
         return false;
       }();
       if (!is_child_module_call) {
+        if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb);
+            cdef != nullptr) {
+          SVPP_RETURN_IF_ERROR(CheckMethodAccess(*cdef, mem->member, expr.loc));
+        }
         SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr recv,
                               LowerExpr(*mem->base, sidx, fb, nullptr, pkg_ctx));
         ir::HvlMethodCallIrStmt mc;
         mc.receiver = std::move(recv);
+        if (auto rlv = LowerLvalue(*mem->base, sidx, fb); rlv.has_value()) {
+          mc.receiver_lval = std::move(*rlv);
+        }
         mc.method = mem->member;
         for (const lang::ExprPtr& a : call->args) {
           SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae, LowerExpr(*a, sidx, fb, nullptr, pkg_ctx));
@@ -732,6 +743,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
       const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
       if (const auto smit = cdef.static_methods.find(cid->name);
           smit != cdef.static_methods.end()) {
+        SVPP_RETURN_IF_ERROR(CheckMethodAccess(cdef, cid->name, expr.loc));
         const ir::SimSubprogram& callee_sub = design_.subprograms[smit->second];
         ir::TaskCallIrStmt tc;
         tc.subprogram_id = smit->second;
@@ -749,6 +761,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
         return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(tc), .loc = expr.loc});
       }
       if (cdef.vtable.contains(cid->name)) {
+        SVPP_RETURN_IF_ERROR(CheckMethodAccess(cdef, cid->name, expr.loc));
         ir::HvlMethodCallIrStmt mc;
         mc.receiver =
             std::make_unique<ir::IrExpr>(ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = expr.loc});

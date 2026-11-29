@@ -1,0 +1,439 @@
+// =============================================================================
+// libs/svpp_sim/src/hvl_builtins.cpp — String, Queue & Assoc-Array Builtins
+// =============================================================================
+// Implements IEEE 1800-2023 built-in methods for:
+//   - `string` (§6.16): len, substr, itoa, atoi, atohex, tolower, toupper,
+//     compare, icompare, getc, putc
+//   - Queues `T q[$]` (§7.10): size, push_back, push_front, pop_back,
+//     pop_front, insert, delete
+//   - Associative arrays `T aa[K]` (§7.9): exists, first, next, last, prev,
+//     num, size, delete
+// =============================================================================
+
+#include <algorithm>
+#include <cctype>
+#include <cstddef>
+#include <cstdlib>
+#include <iterator>
+#include <string>
+#include <string_view>
+
+#include "kernel_internal.hpp"
+
+namespace svpp::sim {
+
+using namespace detail;
+
+namespace {
+
+std::string StripUnderscores(std::string_view sv) {
+  std::string clean;
+  clean.reserve(sv.size());
+  for (char c : sv) {
+    if (c != '_') {
+      clean.push_back(c);
+    }
+  }
+  return clean;
+}
+
+int32_t CompareStringsCaseInsensitive(std::string_view a, std::string_view b) noexcept {
+  const size_t n = std::min(a.size(), b.size());
+  for (size_t i = 0; i < n; ++i) {
+    const int ca = std::tolower(static_cast<unsigned char>(a[i]));
+    const int cb = std::tolower(static_cast<unsigned char>(b[i]));
+    if (ca != cb) {
+      return (ca < cb) ? -1 : 1;
+    }
+  }
+  if (a.size() == b.size()) {
+    return 0;
+  }
+  return (a.size() < b.size()) ? -1 : 1;
+}
+
+int64_t EvalAsSignedI64(const Logic4& bits) noexcept {
+  return static_cast<int64_t>(bits.Resize(64, bits.IsSigned()).ToU64().value_or(0));
+}
+
+}  // namespace
+
+Logic4 Kernel::Impl::AllocInitialLocalValue(const ir::LocalSlotMeta& m) {
+  if (m.hvl_kind == ir::HvlKind::kString && !m.init_str.empty()) {
+    return Logic4::FromU64(64, InternLocalString(m.init_str), false);
+  }
+  if (m.hvl_kind == ir::HvlKind::kEvent) {
+    return Logic4::FromU64(64, hvl_heap.AllocEvent(), false);
+  }
+  if (m.hvl_kind == ir::HvlKind::kQueue) {
+    return Logic4::FromU64(
+        64, hvl_heap.AllocQueue(m.hvl_elem_width, m.hvl_elem_signed, m.hvl_elem_is_string), false);
+  }
+  if (m.hvl_kind == ir::HvlKind::kDynArray) {
+    return Logic4::FromU64(
+        64, hvl_heap.AllocDynArray(m.hvl_elem_width, m.hvl_elem_signed, m.hvl_elem_is_string),
+        false);
+  }
+  if (m.hvl_kind == ir::HvlKind::kAssocArray) {
+    return Logic4::FromU64(
+        64, hvl_heap.AllocAssocArray(m.hvl_elem_width, m.hvl_elem_signed, m.hvl_key_is_string),
+        false);
+  }
+  return m.init_val;
+}
+
+std::optional<Kernel::Impl::EvalVal> Kernel::Impl::EvalStringBuiltinMethod(
+    const ir::SimDesign& design, const StateBuffer& state, const EvalVal& recv,
+    const ir::HvlMethodCallIrExpr& mc, const std::vector<Logic4>& locals, uint64_t now,
+    uint32_t rec_depth) {
+  if (mc.method == "len") {
+    return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, recv.str.size(), true)};
+  }
+  if (mc.method == "toupper") {
+    std::string s = recv.str;
+    for (char& c : s) {
+      c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+    return EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = std::move(s)};
+  }
+  if (mc.method == "tolower") {
+    std::string s = recv.str;
+    for (char& c : s) {
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = std::move(s)};
+  }
+  if (mc.method == "substr" && mc.args.size() >= 2u) {
+    const int64_t i =
+        EvalAsSignedI64(EvalExpr(design, state, *mc.args[0], locals, now, rec_depth + 1).logic);
+    const int64_t j =
+        EvalAsSignedI64(EvalExpr(design, state, *mc.args[1], locals, now, rec_depth + 1).logic);
+    const auto len = static_cast<int64_t>(recv.str.size());
+    if (i >= 0 && j >= i && j < len) {
+      return EvalVal{
+          .is_string = true,
+          .logic = Logic4::Zero(1),
+          .str = recv.str.substr(static_cast<size_t>(i), static_cast<size_t>(j - i + 1))};
+    }
+    return EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = {}};
+  }
+  if (mc.method == "atoi") {
+    const std::string clean = StripUnderscores(recv.str);
+    return EvalVal{
+        .is_string = false,
+        .logic = Logic4::FromI64(32, std::strtoll(clean.c_str(), nullptr, 10), true),
+    };
+  }
+  if (mc.method == "atohex") {
+    const std::string clean = StripUnderscores(recv.str);
+    return EvalVal{
+        .is_string = false,
+        .logic = Logic4::FromU64(32, std::strtoull(clean.c_str(), nullptr, 16), true),
+    };
+  }
+  if (mc.method == "compare" && !mc.args.empty()) {
+    const EvalVal rhs = EvalExpr(design, state, *mc.args[0], locals, now, rec_depth + 1);
+    const int cmp = recv.str.compare(rhs.str);
+    const int64_t res = (cmp < 0) ? -1 : ((cmp > 0) ? 1 : 0);
+    return EvalVal{.is_string = false, .logic = Logic4::FromI64(32, res, true)};
+  }
+  if (mc.method == "icompare" && !mc.args.empty()) {
+    const EvalVal rhs = EvalExpr(design, state, *mc.args[0], locals, now, rec_depth + 1);
+    const int32_t cmp = CompareStringsCaseInsensitive(recv.str, rhs.str);
+    return EvalVal{.is_string = false, .logic = Logic4::FromI64(32, cmp, true)};
+  }
+  if (mc.method == "getc" && !mc.args.empty()) {
+    const int64_t idx =
+        EvalAsSignedI64(EvalExpr(design, state, *mc.args[0], locals, now, rec_depth + 1).logic);
+    uint64_t ch = 0u;
+    if (idx >= 0 && static_cast<size_t>(idx) < recv.str.size()) {
+      ch = static_cast<unsigned char>(recv.str[static_cast<size_t>(idx)]);
+    }
+    return EvalVal{.is_string = false, .logic = Logic4::FromU64(8, ch, false)};
+  }
+  return std::nullopt;
+}
+
+bool Kernel::Impl::ExecStringBuiltinStmt(const ir::SimDesign& design, StateBuffer& state,
+                                         const EvalVal& recv, const ir::HvlMethodCallIrStmt& node,
+                                         std::vector<Logic4>& locals, uint64_t now, ProcessId pid,
+                                         uint32_t rec_depth) {
+  if (node.method == "itoa" && !node.args.empty()) {
+    const EvalVal nv = EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
+    const int64_t val = EvalAsSignedI64(nv.logic);
+    const std::string formatted = std::to_string(val);
+    if (node.receiver_lval.has_value()) {
+      CommitBlockingLvalue(design, state, *node.receiver_lval, Logic4::Zero(64, false), locals, now,
+                           pid, std::string_view(formatted));
+    }
+    return true;
+  }
+  if (node.method == "putc" && node.args.size() >= 2u) {
+    const int64_t idx =
+        EvalAsSignedI64(EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1).logic);
+    const EvalVal cv = EvalExpr(design, state, *node.args[1], locals, now, rec_depth + 1);
+    char ch = '\0';
+    if (cv.is_string) {
+      ch = cv.str.empty() ? '\0' : cv.str[0];
+    } else {
+      ch = static_cast<char>(cv.logic.ToU64().value_or(0) & 0xFFu);
+    }
+    // IEEE 1800-2023 §6.16.3: out-of-range index or NUL byte leaves string unchanged.
+    if (idx >= 0 && static_cast<size_t>(idx) < recv.str.size() && ch != '\0') {
+      std::string updated = recv.str;
+      updated[static_cast<size_t>(idx)] = ch;
+      if (node.receiver_lval.has_value()) {
+        CommitBlockingLvalue(design, state, *node.receiver_lval, Logic4::Zero(64, false), locals,
+                             now, pid, std::string_view(updated));
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+std::optional<Kernel::Impl::EvalVal> Kernel::Impl::EvalQueueBuiltinMethod(
+    uint32_t handle, const ir::HvlMethodCallIrExpr& mc) {
+  auto* q = hvl_heap.GetQueue(handle);
+  if (q == nullptr) {
+    return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+  }
+  if (mc.method == "size") {
+    return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, q->elems.size(), true)};
+  }
+  if (mc.method == "pop_front") {
+    if (q->elems.empty()) {
+      return q->elem_string ? EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = {}}
+                            : EvalVal{.is_string = false,
+                                      .logic = Logic4::Zero(q->elem_width, q->elem_signed)};
+    }
+    HvlValue v = std::move(q->elems.front());
+    hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(v));
+    q->elems.pop_front();
+    return EvalVal{.is_string = v.is_string, .logic = std::move(v.bits), .str = std::move(v.str)};
+  }
+  if (mc.method == "pop_back") {
+    if (q->elems.empty()) {
+      return q->elem_string ? EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = {}}
+                            : EvalVal{.is_string = false,
+                                      .logic = Logic4::Zero(q->elem_width, q->elem_signed)};
+    }
+    HvlValue v = std::move(q->elems.back());
+    hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(v));
+    q->elems.pop_back();
+    return EvalVal{.is_string = v.is_string, .logic = std::move(v.bits), .str = std::move(v.str)};
+  }
+  return std::nullopt;
+}
+
+Status Kernel::Impl::ExecQueueBuiltinStmt(const ir::SimDesign& design, const StateBuffer& state,
+                                          uint32_t handle, const ir::HvlMethodCallIrStmt& node,
+                                          const std::vector<Logic4>& locals, uint64_t now,
+                                          SourceLoc loc, uint32_t rec_depth) {
+  auto* q = hvl_heap.GetQueue(handle);
+  if (q == nullptr) {
+    return OkStatus();
+  }
+  if (node.method == "push_back" && !node.args.empty()) {
+    const EvalVal v = EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
+    HvlValue hv = v.is_string ? HvlValue::FromString(v.str) : HvlValue::FromLogic(v.logic);
+    if (!CheckHeapBudget(HvlHeap::EstimateValueBytes(hv), loc)) {
+      return std::unexpected(
+          runtime_error.value_or(Error::Make(ErrorCode::kResourceLimit, "heap limit")));
+    }
+    q->elems.push_back(std::move(hv));
+  } else if (node.method == "push_front" && !node.args.empty()) {
+    const EvalVal v = EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
+    HvlValue hv = v.is_string ? HvlValue::FromString(v.str) : HvlValue::FromLogic(v.logic);
+    if (!CheckHeapBudget(HvlHeap::EstimateValueBytes(hv), loc)) {
+      return std::unexpected(
+          runtime_error.value_or(Error::Make(ErrorCode::kResourceLimit, "heap limit")));
+    }
+    q->elems.push_front(std::move(hv));
+  } else if (node.method == "pop_back" && !q->elems.empty()) {
+    hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(q->elems.back()));
+    q->elems.pop_back();
+  } else if (node.method == "pop_front" && !q->elems.empty()) {
+    hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(q->elems.front()));
+    q->elems.pop_front();
+  } else if (node.method == "insert" && node.args.size() >= 2u) {
+    const int64_t idx =
+        EvalAsSignedI64(EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1).logic);
+    if (idx < 0) {
+      return OkStatus();
+    }
+    const EvalVal v = EvalExpr(design, state, *node.args[1], locals, now, rec_depth + 1);
+    HvlValue hv = v.is_string ? HvlValue::FromString(v.str) : HvlValue::FromLogic(v.logic);
+    if (!CheckHeapBudget(HvlHeap::EstimateValueBytes(hv), loc)) {
+      return std::unexpected(
+          runtime_error.value_or(Error::Make(ErrorCode::kResourceLimit, "heap limit")));
+    }
+    const size_t pos = std::min(static_cast<size_t>(idx), q->elems.size());
+    q->elems.insert(q->elems.begin() + static_cast<std::ptrdiff_t>(pos), std::move(hv));
+  } else if (node.method == "delete") {
+    if (node.args.empty()) {
+      for (const HvlValue& e : q->elems) {
+        hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(e));
+      }
+      q->elems.clear();
+    } else {
+      const int64_t idx =
+          EvalAsSignedI64(EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1).logic);
+      if (idx >= 0 && static_cast<size_t>(idx) < q->elems.size()) {
+        hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(q->elems[static_cast<size_t>(idx)]));
+        q->elems.erase(q->elems.begin() + static_cast<std::ptrdiff_t>(idx));
+      }
+    }
+  }
+  return OkStatus();
+}
+
+bool Kernel::Impl::StepAssocArrayIter(const ir::SimDesign& design, StateBuffer& state,
+                                      uint32_t handle, std::string_view method,
+                                      const std::vector<ir::IrExprPtr>& args,
+                                      const std::vector<std::optional<ir::IrLvalue>>& arg_lvals,
+                                      std::vector<Logic4>& locals, uint64_t now, ProcessId pid,
+                                      uint32_t rec_depth) {
+  const auto* aa = hvl_heap.GetAssocArray(handle);
+  if (aa == nullptr || args.empty() || arg_lvals.empty()) {
+    return false;
+  }
+  const std::optional<ir::IrLvalue>& dst_opt = arg_lvals[0];
+  if (!dst_opt.has_value()) {
+    return false;
+  }
+  const ir::IrLvalue& dst = *dst_opt;
+
+  if (aa->key_is_string) {
+    if (aa->str_map.empty()) {
+      return false;
+    }
+    auto it = aa->str_map.end();
+    if (method == "first") {
+      it = aa->str_map.begin();
+    } else if (method == "last") {
+      it = std::prev(aa->str_map.end());
+    } else if (method == "next") {
+      const EvalVal kv = EvalExpr(design, state, *args[0], locals, now, rec_depth + 1);
+      it = aa->str_map.upper_bound(kv.str);
+    } else if (method == "prev") {
+      const EvalVal kv = EvalExpr(design, state, *args[0], locals, now, rec_depth + 1);
+      auto lb = aa->str_map.lower_bound(kv.str);
+      if (lb != aa->str_map.begin()) {
+        it = std::prev(lb);
+      }
+    }
+    if (it == aa->str_map.end()) {
+      return false;
+    }
+    CommitBlockingLvalue(design, state, dst, Logic4::Zero(64, false), locals, now, pid,
+                         std::string_view(it->first));
+    return true;
+  }
+
+  if (aa->int_map.empty()) {
+    return false;
+  }
+  auto it = aa->int_map.end();
+  if (method == "first") {
+    it = aa->int_map.begin();
+  } else if (method == "last") {
+    it = std::prev(aa->int_map.end());
+  } else if (method == "next") {
+    const EvalVal kv = EvalExpr(design, state, *args[0], locals, now, rec_depth + 1);
+    it = aa->int_map.upper_bound(EvalAsSignedI64(kv.logic));
+  } else if (method == "prev") {
+    const EvalVal kv = EvalExpr(design, state, *args[0], locals, now, rec_depth + 1);
+    auto lb = aa->int_map.lower_bound(EvalAsSignedI64(kv.logic));
+    if (lb != aa->int_map.begin()) {
+      it = std::prev(lb);
+    }
+  }
+  if (it == aa->int_map.end()) {
+    return false;
+  }
+  CommitBlockingLvalue(design, state, dst, Logic4::FromI64(dst.width, it->first, dst.is_signed),
+                       locals, now, pid);
+  return true;
+}
+
+std::optional<Kernel::Impl::EvalVal> Kernel::Impl::EvalAssocArrayBuiltinMethod(
+    const ir::SimDesign& design, const StateBuffer& state, uint32_t handle,
+    const ir::HvlMethodCallIrExpr& mc, const std::vector<Logic4>& locals, uint64_t now,
+    uint32_t rec_depth) {
+  const auto* aa = hvl_heap.GetAssocArray(handle);
+  if (aa == nullptr) {
+    return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+  }
+  if (mc.method == "num" || mc.method == "size") {
+    const size_t n = aa->key_is_string ? aa->str_map.size() : aa->int_map.size();
+    return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, n, true)};
+  }
+  if (mc.method == "exists" && !mc.args.empty()) {
+    const EvalVal kv = EvalExpr(design, state, *mc.args[0], locals, now, rec_depth + 1);
+    bool found = false;
+    if (aa->key_is_string) {
+      found = aa->str_map.contains(kv.str);
+    } else {
+      found = aa->int_map.contains(EvalAsSignedI64(kv.logic));
+    }
+    return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, found ? 1u : 0u, true)};
+  }
+  if (mc.method == "first" || mc.method == "last" || mc.method == "next" || mc.method == "prev") {
+    if (mut_state_for_calls_ == nullptr) {
+      return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+    }
+    std::vector<Logic4> fallback_locs = locals;
+    std::vector<Logic4>& target_locs =
+        (caller_locals_for_calls_ != nullptr) ? *caller_locals_for_calls_ : fallback_locs;
+    const bool ok = StepAssocArrayIter(design, *mut_state_for_calls_, handle, mc.method, mc.args,
+                                       mc.arg_lvals, target_locs, now, current_proc_, rec_depth);
+    return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, ok ? 1u : 0u, true)};
+  }
+  return std::nullopt;
+}
+
+void Kernel::Impl::ExecAssocArrayBuiltinStmt(const ir::SimDesign& design, StateBuffer& state,
+                                             uint32_t handle, const ir::HvlMethodCallIrStmt& node,
+                                             std::vector<Logic4>& locals, uint64_t now,
+                                             ProcessId pid, uint32_t rec_depth) {
+  if (node.method == "first" || node.method == "last" || node.method == "next" ||
+      node.method == "prev") {
+    (void)StepAssocArrayIter(design, state, handle, node.method, node.args, node.arg_lvals, locals,
+                             now, pid, rec_depth);
+    return;
+  }
+  if (node.method == "delete") {
+    auto* aa = hvl_heap.GetAssocArray(handle);
+    if (aa == nullptr) {
+      return;
+    }
+    if (node.args.empty()) {
+      for (const auto& [k, v] : aa->str_map) {
+        hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(v) + k.size() + 64u);
+      }
+      for (const auto& [k, v] : aa->int_map) {
+        (void)k;
+        hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(v) + 64u);
+      }
+      aa->int_map.clear();
+      aa->str_map.clear();
+    } else {
+      const EvalVal kv = EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
+      if (aa->key_is_string) {
+        if (const auto it = aa->str_map.find(kv.str); it != aa->str_map.end()) {
+          hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(it->second) + it->first.size() + 64u);
+          aa->str_map.erase(it);
+        }
+      } else {
+        const int64_t key = EvalAsSignedI64(kv.logic);
+        if (const auto it = aa->int_map.find(key); it != aa->int_map.end()) {
+          hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(it->second) + 64u);
+          aa->int_map.erase(it);
+        }
+      }
+    }
+  }
+}
+
+}  // namespace svpp::sim

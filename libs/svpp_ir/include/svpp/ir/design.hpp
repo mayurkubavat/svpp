@@ -684,6 +684,7 @@ struct WaitEventHandleIrStmt {
 
 struct HvlMethodCallIrStmt {
   IrExprPtr receiver;
+  std::optional<IrLvalue> receiver_lval;
   std::string method;
   std::vector<IrExprPtr> args;
   std::vector<std::optional<IrLvalue>> arg_lvals;
@@ -773,8 +774,18 @@ struct LocalSlotMeta {
   ClassId class_id = ClassId::Invalid();
   std::optional<uint32_t> covergroup_id;
   std::optional<uint32_t> enum_id;
+  uint32_t hvl_elem_width = 32;
+  bool hvl_elem_signed = true;
+  bool hvl_key_is_string = false;
+  bool hvl_elem_is_string = false;
   Logic4 init_val = Logic4::Zero(32, true);
   std::string init_str;
+};
+
+struct ClassMemberAccess {
+  bool is_local = false;
+  bool is_protected = false;
+  ClassId owner_class = ClassId::Invalid();
 };
 
 struct ClassFieldMeta {
@@ -794,6 +805,9 @@ struct ClassFieldMeta {
   bool elem_signed = true;
   bool hvl_key_is_string = false;
   bool hvl_elem_is_string = false;
+  bool is_local = false;
+  bool is_protected = false;
+  ClassId owner_class = ClassId::Invalid();
   Logic4 init_val = Logic4::Zero(32, true);
   std::string init_str;
 };
@@ -801,12 +815,17 @@ struct ClassFieldMeta {
 struct SimClassDef {
   ClassId id = ClassId::Invalid();
   std::string name;
+  bool is_virtual = false;
   ClassId base_class = ClassId::Invalid();
   std::vector<ClassFieldMeta> fields;
   std::unordered_map<std::string, uint32_t> field_index;
   std::unordered_map<std::string, SignalId> static_fields;
+  std::unordered_map<std::string, ClassMemberAccess> static_field_access;
   std::unordered_map<std::string, uint32_t> static_methods;
+  std::unordered_map<std::string, ClassMemberAccess> static_method_access;
   std::unordered_map<std::string, uint32_t> vtable;  ///< Method name -> `SubprogramId`.
+  std::unordered_map<std::string, ClassMemberAccess> method_access;
+  std::vector<std::string> unimplemented_pure_virtuals;
   std::optional<uint32_t> constructor_id;
 };
 
