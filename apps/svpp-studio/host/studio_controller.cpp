@@ -1,6 +1,7 @@
 #include "studio_controller.hpp"
 
 #include <fmt/format.h>
+#include <yyjson.h>
 
 #include <algorithm>
 #include <cctype>
@@ -9,22 +10,130 @@
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "studio_controller_internal.hpp"
 #include "svpp/frontend/lower.hpp"
+#include "svpp/sim/code_coverage.hpp"
 
 namespace svpp::studio {
 
 namespace {
 
 constexpr size_t kMaxBufferedEvents = 128;
+constexpr size_t kMaxFolderScanFiles = 256;
 
 constexpr int32_t SignedExpToI32(int8_t exp) noexcept {
   const auto u = static_cast<uint8_t>(exp);
   return (u >= 128u) ? (static_cast<int32_t>(u) - 256) : static_cast<int32_t>(u);
 }
 
+std::string LowerExt(const std::filesystem::path& p) {
+  std::string ext = p.extension().string();
+  std::ranges::transform(ext, ext.begin(),
+                         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return ext;
+}
+
+bool NeedsUvmPackage(std::string_view text) noexcept {
+  return text.find("uvm_pkg") != std::string_view::npos ||
+         text.find("uvm_macros.svh") != std::string_view::npos;
+}
+
+bool IsLikelyPackageFile(const std::filesystem::path& p) {
+  std::string stem = p.stem().string();
+  std::ranges::transform(stem, stem.begin(),
+                         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return stem == "uvm_pkg" || stem.ends_with("_pkg") || stem.ends_with("pkg") ||
+         stem.starts_with("pkg_");
+}
+
+bool ShouldSkipFolderEntry(const std::filesystem::path& p) {
+  const std::string name = p.filename().string();
+  if (name.empty() || name[0] == '.') {
+    return true;
+  }
+  return name == "node_modules" || name == "build" || name == "out" || name == "target";
+}
+
+bool ReadTextFile(const std::filesystem::path& p, std::string& out) {
+  std::ifstream in(p, std::ios::binary);
+  if (!in.is_open()) {
+    return false;
+  }
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  out = ss.str();
+  return true;
+}
+
+void AppendUniqueDir(std::vector<std::filesystem::path>& dirs, const std::filesystem::path& d) {
+  if (d.empty()) {
+    return;
+  }
+  if (std::ranges::find(dirs, d) == dirs.end()) {
+    dirs.push_back(d);
+  }
+}
+
 }  // namespace
+
+std::optional<std::filesystem::path> DiscoverBundleUvmShareDir(
+    const std::filesystem::path& executable_path) {
+  std::error_code ec;
+  std::vector<std::filesystem::path> candidates;
+
+  // 1. Executable-relative paths FIRST (mandatory for App Sandbox `SV++.app/Contents/share/uvm`).
+  if (!executable_path.empty()) {
+    std::filesystem::path exe = std::filesystem::weakly_canonical(executable_path, ec);
+    if (ec || exe.empty()) {
+      ec.clear();
+      exe = executable_path;
+    }
+    const auto exe_dir = exe.parent_path();
+    if (!exe_dir.empty()) {
+      // Standard macOS bundle layout: `Contents/MacOS/svpp-studio` -> `Contents/share/uvm`
+      candidates.push_back(exe_dir.parent_path() / "share" / "uvm");
+      candidates.push_back(exe_dir.parent_path() / "Resources" / "share" / "uvm");
+      // Build-tree / portable install walk-up (never reads `$HOME`).
+      auto dir = exe_dir;
+      for (int depth = 0; depth < 6 && !dir.empty(); ++depth) {
+        candidates.push_back(dir / "share" / "uvm");
+        const auto parent = dir.parent_path();
+        if (parent == dir) {
+          break;
+        }
+        dir = parent;
+      }
+    }
+  }
+
+  // 2. Explicit runtime `SVPP_SHARE_DIR` override (never `$HOME`).
+  if (const char* env_share = std::getenv("SVPP_SHARE_DIR");
+      env_share != nullptr && env_share[0] != '\0') {
+    const std::filesystem::path env_path(env_share);
+    candidates.push_back(env_path / "uvm");
+    candidates.push_back(env_path);
+  }
+
+  // 3. Current working directory `share/uvm`.
+  if (const auto cwd = std::filesystem::current_path(ec); !ec && !cwd.empty()) {
+    candidates.push_back(cwd / "share" / "uvm");
+  }
+
+#if defined(SVPP_SHARE_DIR) && !defined(SVPP_MAS_SANDBOX)
+  candidates.emplace_back(std::filesystem::path(SVPP_SHARE_DIR) / "uvm");
+#endif
+
+  for (const auto& cand : candidates) {
+    ec.clear();
+    if (std::filesystem::exists(cand / "uvm_pkg.sv", ec) && !ec) {
+      auto resolved = std::filesystem::weakly_canonical(cand, ec);
+      return (!ec && !resolved.empty()) ? resolved : cand;
+    }
+  }
+  return std::nullopt;
+}
 
 StudioController::StudioController(std::optional<std::filesystem::path> mailbox_dir,
                                    uint16_t driver_port)
@@ -64,6 +173,26 @@ void StudioController::SetNativeFilePicker(NativeFilePicker picker) {
   native_file_picker_ = std::move(picker);
 }
 
+void StudioController::SetNativeFolderPicker(NativeFolderPicker picker) {
+  const std::scoped_lock lk(mu_);
+  native_folder_picker_ = std::move(picker);
+}
+
+void StudioController::SetNativeSavePicker(NativeSavePicker picker) {
+  const std::scoped_lock lk(mu_);
+  native_save_picker_ = std::move(picker);
+}
+
+void StudioController::SetDriverPort(uint16_t port) {
+  const std::scoped_lock lk(mu_);
+  driver_port_ = port;
+}
+
+void StudioController::SetExecutablePath(std::filesystem::path exe_path) {
+  const std::scoped_lock lk(mu_);
+  executable_path_ = std::move(exe_path);
+}
+
 void StudioController::SetOllamaEndpoint(ai::OllamaEndpoint endpoint) {
   {
     const std::scoped_lock lk(mu_);
@@ -98,23 +227,326 @@ Status StudioController::LoadDemo(std::string_view demo_key) {
 
 Status StudioController::LoadFile(const std::filesystem::path& path,
                                   std::optional<uint64_t> max_time) {
-  std::string ext = path.extension().string();
-  std::ranges::transform(ext, ext.begin(),
-                         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  std::error_code ec;
+  if (std::filesystem::is_directory(path, ec) && !ec) {
+    return LoadFolder(path, max_time);
+  }
+  const std::string ext = LowerExt(path);
   if (ext == ".fst" || ext == ".vcd") {
     const std::scoped_lock lk(mu_);
     return LoadWaveformFileUnlocked(path);
   }
-  std::ifstream in(path);
-  if (!in.is_open()) {
+  if (ext == ".svppw") {
+    const std::scoped_lock lk(mu_);
+    return LoadLayoutFileUnlocked(path);
+  }
+  std::string text;
+  if (!ReadTextFile(path, text)) {
     return std::unexpected(
         Error::Make(ErrorCode::kIo, fmt::format("failed to open '{}'", path.string())));
   }
-  std::ostringstream ss;
-  ss << in.rdbuf();
+
+  std::filesystem::path exe_path;
+  std::optional<std::filesystem::path> ws_dir;
+  {
+    const std::scoped_lock lk(mu_);
+    exe_path = executable_path_;
+    ws_dir = workspace_dir_;
+  }
+
+  std::vector<std::filesystem::path> include_dirs;
+  if (path.has_parent_path()) {
+    AppendUniqueDir(include_dirs, path.parent_path());
+  }
+  if (ws_dir.has_value()) {
+    AppendUniqueDir(include_dirs, *ws_dir);
+  }
+
+  std::vector<std::filesystem::path> files;
+  if (const auto uvm_dir = DiscoverBundleUvmShareDir(exe_path); uvm_dir.has_value()) {
+    AppendUniqueDir(include_dirs, *uvm_dir);
+    if (NeedsUvmPackage(text) && path.filename() != "uvm_pkg.sv") {
+      files.push_back(*uvm_dir / "uvm_pkg.sv");
+    }
+  }
+  files.push_back(path);
+
+  std::unordered_map<std::string, std::string> source_texts;
+  source_texts.emplace(path.string(), std::move(text));
+
+  const bool allow_no_modules = (ext == ".svh" || ext == ".vh");
   const std::scoped_lock lk(mu_);
-  return LoadFromSourceUnlocked(fmt::format("File: {}", path.filename().string()), std::nullopt,
-                                path.string(), ss.str(), max_time);
+  return LoadFromFilesUnlocked(fmt::format("File: {}", path.filename().string()), files,
+                               include_dirs, std::move(source_texts), max_time, allow_no_modules,
+                               /*run_initial=*/true);
+}
+
+Status StudioController::LoadFolder(const std::filesystem::path& folder_path,
+                                    std::optional<uint64_t> max_time) {
+  std::error_code ec;
+  if (!std::filesystem::exists(folder_path, ec) ||
+      !std::filesystem::is_directory(folder_path, ec)) {
+    return std::unexpected(Error::Make(
+        ErrorCode::kIo, fmt::format("folder does not exist: '{}'", folder_path.string())));
+  }
+
+  std::vector<std::filesystem::path> sv_files;
+  std::vector<std::filesystem::path> header_files;
+  std::vector<std::filesystem::path> include_dirs;
+  AppendUniqueDir(include_dirs, folder_path);
+
+  std::filesystem::recursive_directory_iterator it(
+      folder_path, std::filesystem::directory_options::skip_permission_denied, ec);
+  const std::filesystem::recursive_directory_iterator end;
+  for (; !ec && it != end; it.increment(ec)) {
+    const auto& entry_path = it->path();
+    if (it.depth() > 6 || ShouldSkipFolderEntry(entry_path)) {
+      if (it->is_directory(ec)) {
+        it.disable_recursion_pending();
+      }
+      continue;
+    }
+    if (it->is_directory(ec)) {
+      AppendUniqueDir(include_dirs, entry_path);
+      continue;
+    }
+    if (!it->is_regular_file(ec)) {
+      continue;
+    }
+    const std::string ext = LowerExt(entry_path);
+    if (ext == ".sv" || ext == ".v") {
+      sv_files.push_back(entry_path);
+      AppendUniqueDir(include_dirs, entry_path.parent_path());
+    } else if (ext == ".svh" || ext == ".vh") {
+      header_files.push_back(entry_path);
+      AppendUniqueDir(include_dirs, entry_path.parent_path());
+    }
+    if (sv_files.size() + header_files.size() >= kMaxFolderScanFiles) {
+      break;
+    }
+  }
+
+  if (sv_files.empty()) {
+    return std::unexpected(Error::Make(
+        ErrorCode::kIo,
+        fmt::format("no SystemVerilog (.sv/.v) files found in '{}'", folder_path.string())));
+  }
+
+  // Order package files ahead of modules for clean `import pkg::*;` elaboration.
+  std::ranges::sort(sv_files, [](const std::filesystem::path& a, const std::filesystem::path& b) {
+    const bool a_pkg = IsLikelyPackageFile(a);
+    const bool b_pkg = IsLikelyPackageFile(b);
+    if (a_pkg != b_pkg) {
+      return a_pkg;
+    }
+    return a.string() < b.string();
+  });
+
+  std::unordered_map<std::string, std::string> source_texts;
+  bool needs_uvm = false;
+  for (const auto& f : sv_files) {
+    std::string text;
+    if (ReadTextFile(f, text)) {
+      needs_uvm = needs_uvm || NeedsUvmPackage(text);
+      source_texts.emplace(f.string(), std::move(text));
+    }
+  }
+  for (const auto& h : header_files) {
+    std::string text;
+    if (ReadTextFile(h, text)) {
+      needs_uvm = needs_uvm || NeedsUvmPackage(text);
+      source_texts.emplace(h.string(), std::move(text));
+    }
+  }
+
+  std::filesystem::path exe_path;
+  {
+    const std::scoped_lock lk(mu_);
+    exe_path = executable_path_;
+  }
+  if (const auto uvm_dir = DiscoverBundleUvmShareDir(exe_path); uvm_dir.has_value()) {
+    AppendUniqueDir(include_dirs, *uvm_dir);
+    if (needs_uvm) {
+      const bool already_has_uvm = std::ranges::any_of(
+          sv_files, [](const std::filesystem::path& f) { return f.filename() == "uvm_pkg.sv"; });
+      if (!already_has_uvm) {
+        sv_files.insert(sv_files.begin(), *uvm_dir / "uvm_pkg.sv");
+      }
+    }
+  }
+
+  const std::string folder_name =
+      folder_path.filename().empty() ? folder_path.string() : folder_path.filename().string();
+  const std::scoped_lock lk(mu_);
+  workspace_dir_ = folder_path;
+  return LoadFromFilesUnlocked(fmt::format("Folder: {}", folder_name), sv_files, include_dirs,
+                               std::move(source_texts), max_time, /*allow_no_modules=*/false,
+                               /*run_initial=*/true);
+}
+
+Status StudioController::LoadLayoutFileUnlocked(const std::filesystem::path& path) {
+  std::string raw;
+  if (!ReadTextFile(path, raw)) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kIo, fmt::format("failed to open layout '{}'", path.string())));
+  }
+  yyjson_doc* doc = yyjson_read(raw.data(), raw.size(), 0);
+  if (doc == nullptr) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kInvalidOption, "invalid JSON in .svppw layout file"));
+  }
+  yyjson_val* root = yyjson_doc_get_root(doc);
+  const auto schema = detail::OptStr(root, "schema");
+  if (!schema.has_value() || *schema != "svpp.wave_layout/1") {
+    yyjson_doc_free(doc);
+    return std::unexpected(
+        Error::Make(ErrorCode::kInvalidOption,
+                    "invalid .svppw layout file (expected schema 'svpp.wave_layout/1')"));
+  }
+
+  const std::vector<std::string> signals = detail::ParseStringArray(root, "signals");
+  if (!signals.empty()) {
+    (void)ui_.Apply(CmdSetWatchedSignals{.signals = signals});
+  }
+  if (yyjson_val* vp = yyjson_obj_get(root, "viewport"); vp != nullptr && yyjson_is_obj(vp)) {
+    const uint64_t t_start = detail::OptU64(vp, "t_start").value_or(0u);
+    const uint64_t t_end =
+        detail::OptU64(vp, "t_end").value_or(std::max<uint64_t>(20u, wavedb_.MaxTime()));
+    (void)ui_.Apply(CmdFocusTime{
+        .t_start = t_start,
+        .t_end = t_end,
+        .cursor_primary = detail::OptU64(vp, "cursor_primary"),
+        .cursor_secondary = detail::OptU64(vp, "cursor_secondary"),
+    });
+  }
+  yyjson_doc_free(doc);
+
+  console_.push_back(ConsoleLine{
+      .source = "layout",
+      .headline =
+          fmt::format("Loaded layout {} ({} signals)", path.filename().string(), signals.size()),
+      .detail = path.string(),
+  });
+  PublishMailboxStateUnlocked();
+  PublishEvent("ui_state", ui_.Snapshot().ToJson());
+  PublishEvent("layout_loaded", raw);
+  return OkStatus();
+}
+
+std::string StudioController::BuildDefaultLayoutJsonUnlocked() const {
+  const UiState st = ui_.Snapshot();
+  yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+  yyjson_mut_val* r = yyjson_mut_obj(d);
+  yyjson_mut_doc_set_root(d, r);
+  yyjson_mut_obj_add_str(d, r, "schema", "svpp.wave_layout/1");
+  yyjson_mut_val* sigs = yyjson_mut_arr(d);
+  for (const std::string& s : st.watched_signals) {
+    yyjson_mut_arr_add_strncpy(d, sigs, s.data(), s.size());
+  }
+  yyjson_mut_obj_add_val(d, r, "signals", sigs);
+  yyjson_mut_obj_add_val(d, r, "groups", yyjson_mut_arr(d));
+  yyjson_mut_obj_add_val(d, r, "signalConfigs", yyjson_mut_obj(d));
+  yyjson_mut_obj_add_val(d, r, "expandedBuses", yyjson_mut_arr(d));
+  yyjson_mut_obj_add_val(d, r, "markers", yyjson_mut_arr(d));
+  yyjson_mut_obj_add_str(d, r, "radix", "hex");
+  yyjson_mut_val* vp = yyjson_mut_obj(d);
+  yyjson_mut_obj_add_uint(d, vp, "t_start", st.viewport.t_start);
+  yyjson_mut_obj_add_uint(d, vp, "t_end", st.viewport.t_end);
+  if (st.viewport.cursor_primary.has_value()) {
+    yyjson_mut_obj_add_uint(d, vp, "cursor_primary", *st.viewport.cursor_primary);
+  } else {
+    yyjson_mut_obj_add_null(d, vp, "cursor_primary");
+  }
+  if (st.viewport.cursor_secondary.has_value()) {
+    yyjson_mut_obj_add_uint(d, vp, "cursor_secondary", *st.viewport.cursor_secondary);
+  } else {
+    yyjson_mut_obj_add_null(d, vp, "cursor_secondary");
+  }
+  yyjson_mut_obj_add_val(d, r, "viewport", vp);
+  return detail::WriteMut(d);
+}
+
+Result<size_t> StudioController::SaveLayoutToPath(
+    const std::filesystem::path& path, std::optional<std::string_view> content_override) {
+  std::string payload;
+  {
+    const std::scoped_lock lk(mu_);
+    if (content_override.has_value() && !content_override->empty()) {
+      payload.assign(*content_override);
+    } else {
+      payload = BuildDefaultLayoutJsonUnlocked();
+    }
+  }
+  SVPP_RETURN_IF_ERROR(WriteAtomicFile(path, payload));
+  {
+    const std::scoped_lock lk(mu_);
+    console_.push_back(ConsoleLine{
+        .source = "layout",
+        .headline = fmt::format("Saved layout {}", path.filename().string()),
+        .detail = fmt::format("{} ({} bytes)", path.string(), payload.size()),
+    });
+  }
+  return payload.size();
+}
+
+Status StudioController::ExportUcisToPath(const std::filesystem::path& path) {
+  sim::CodeCoverageReport rep;
+  {
+    const std::scoped_lock lk(mu_);
+    if (code_cov_ != nullptr) {
+      rep = code_cov_->BuildReport();
+    } else {
+      uint64_t total_bins = 0;
+      uint64_t cov_bins = 0;
+      for (const auto& sig : design_.signals) {
+        total_bins += static_cast<uint64_t>(sig.width) * 2u;
+        const auto hist = wavedb_.QueryWaveWindow(sig.full_path, 0, last_run_.end_time);
+        if (!hist.series.empty() && hist.series.front().total_transitions > 1u) {
+          cov_bins += static_cast<uint64_t>(sig.width) * 2u;
+        }
+      }
+      rep.toggle_summary.covered = cov_bins;
+      rep.toggle_summary.total = total_bins;
+      rep.toggle_summary.pct =
+          (total_bins == 0u)
+              ? 100.0
+              : (100.0 * static_cast<double>(cov_bins) / static_cast<double>(total_bins));
+      rep.overall_pct = rep.toggle_summary.pct;
+    }
+  }
+  SVPP_RETURN_IF_ERROR(sim::WriteCodeCoverageUcisXml(rep, path.string(), nullptr));
+  {
+    const std::scoped_lock lk(mu_);
+    console_.push_back(ConsoleLine{
+        .source = "coverage",
+        .headline = fmt::format("Exported UCIS XML {}", path.filename().string()),
+        .detail = path.string(),
+    });
+  }
+  return OkStatus();
+}
+
+Status StudioController::ExportWaveformToPath(const std::filesystem::path& path,
+                                              std::string_view format_hint) {
+  const std::string ext = LowerExt(path);
+  const bool use_fst = (format_hint == "fst") || (format_hint.empty() && ext == ".fst");
+  {
+    const std::scoped_lock lk(mu_);
+    wavedb::FstDumpFilter filter;
+    filter.timescale_exp = wavedb_.TimescaleExp();
+    if (use_fst) {
+      SVPP_RETURN_IF_ERROR(wavedb_.WriteFst(path, filter));
+    } else {
+      SVPP_RETURN_IF_ERROR(wavedb_.WriteVcd(path, filter));
+    }
+    console_.push_back(ConsoleLine{
+        .source = "wave",
+        .headline = fmt::format("Exported {} waveform {}", use_fst ? "FST" : "VCD",
+                                path.filename().string()),
+        .detail = path.string(),
+    });
+  }
+  return OkStatus();
 }
 
 Status StudioController::LoadWaveformFileUnlocked(const std::filesystem::path& path) {
@@ -194,6 +626,92 @@ Status StudioController::LoadWaveformFileUnlocked(const std::filesystem::path& p
       .headline =
           fmt::format("Loaded {} ({} signals)", path.filename().string(), design_.signals.size()),
       .detail = fmt::format("end_time={}", wavedb_.MaxTime()),
+  });
+  PublishMailboxStateUnlocked();
+  PublishEvent("ui_state", ui_.Snapshot().ToJson());
+  return OkStatus();
+}
+
+Status StudioController::LoadFromFilesUnlocked(
+    std::string title, const std::vector<std::filesystem::path>& files,
+    const std::vector<std::filesystem::path>& include_dirs,
+    std::unordered_map<std::string, std::string> source_texts, std::optional<uint64_t> max_time,
+    bool allow_no_modules, bool run_initial) {
+  frontend::CompileOptions copts;
+  copts.include_dirs = include_dirs;
+  copts.allow_no_modules = allow_no_modules;
+  frontend::CompileResult comp = frontend::CompileFilesWithDiagnostics(files, copts);
+
+  const std::string primary_path = files.empty() ? std::string{} : files.back().string();
+  diagnostics_.clear();
+  for (size_t i = 0; i < comp.diagnostics.Diagnostics().size(); ++i) {
+    const Diagnostic& diag = comp.diagnostics.Diagnostics()[i];
+    std::string fpath = diag.span.file_path.empty() ? primary_path : diag.span.file_path;
+    diagnostics_.push_back(DiagnosticRecord{
+        .id = fmt::format("diag-{}", i + 1u),
+        .code = std::string(DiagnosticCodeId(diag.code)),
+        .severity = std::string(DiagnosticSeverityName(diag.severity)),
+        .message = diag.message,
+        .file = std::move(fpath),
+        .line = diag.span.line > 0u ? diag.span.line : 1u,
+        .col = diag.span.column > 0u ? diag.span.column : 1u,
+        .snippet = {},
+        .caret_len = std::max<uint32_t>(1u, diag.span.length),
+    });
+  }
+  if (!comp.Ok() || !comp.design.has_value()) {
+    return std::unexpected(comp.diagnostics.FirstError());
+  }
+
+  kernel_.reset();
+  recorder_.reset();
+  code_cov_.reset();
+  active_forces_.clear();
+
+  title_ = std::move(title);
+  demo_key_.reset();
+  source_path_ = primary_path;
+  source_texts_ = std::move(source_texts);
+  design_ = std::move(*comp.design);
+  wavedb_ = wavedb::WaveDb{};
+
+  sim::RunOptions ropts;
+  ropts.max_time = max_time.value_or(200);
+  code_cov_ = std::make_unique<sim::CodeCoverageCollector>(design_);
+  recorder_ = std::make_unique<wavedb::WaveDbRecorder>(wavedb_, design_);
+  kernel_ = std::make_unique<sim::Kernel>(design_, ropts);
+  kernel_->SetCodeCoverageCollector(code_cov_.get());
+  recorder_->CaptureInitial(kernel_->State());
+  kernel_->SetPhaseHook(recorder_.get());
+
+  sim::RunResult rr;
+  if (run_initial) {
+    SVPP_ASSIGN_OR_RETURN(rr, kernel_->Run());
+  } else {
+    SyncBreakpointsToKernelUnlocked();
+  }
+  last_run_ = std::move(rr);
+  max_time_ = ropts.max_time.value_or(200);
+  last_evidence_json_.reset();
+  focused_source_.reset();
+
+  std::vector<std::string> watch;
+  watch.reserve(std::min<size_t>(design_.signals.size(), 12u));
+  for (size_t i = 0; i < std::min<size_t>(design_.signals.size(), 12u); ++i) {
+    watch.push_back(design_.signals[i].full_path);
+  }
+  (void)ui_.Apply(CmdSetWatchedSignals{.signals = watch});
+  (void)ui_.Apply(CmdFocusTime{
+      .t_start = 0,
+      .t_end = std::max<uint64_t>(20, last_run_.end_time),
+      .cursor_primary = last_run_.end_time,
+      .cursor_secondary = std::nullopt,
+  });
+  console_.push_back(ConsoleLine{
+      .source = "sim",
+      .headline = fmt::format("Compiled & simulated {} ({} files)", title_, files.size()),
+      .detail = fmt::format("end_time={} deltas={} wall_us={}", last_run_.end_time,
+                            last_run_.delta_count, last_run_.wall_us),
   });
   PublishMailboxStateUnlocked();
   PublishEvent("ui_state", ui_.Snapshot().ToJson());

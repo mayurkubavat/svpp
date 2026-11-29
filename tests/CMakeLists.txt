@@ -252,6 +252,15 @@ target_compile_definitions(svpp_studio_copilot_test PRIVATE
 svpp_apply_test_cxx(svpp_studio_copilot_test)
 gtest_discover_tests(svpp_studio_copilot_test)
 
+add_executable(svpp_mas_readiness_test studio/svpp_mas_readiness_test.cpp)
+target_link_libraries(svpp_mas_readiness_test PRIVATE svpp::studio_core yyjson::yyjson GTest::gtest_main)
+target_compile_definitions(svpp_mas_readiness_test PRIVATE
+  SVPP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+  SVPP_STUDIO_DIST_DIR="${CMAKE_SOURCE_DIR}/apps/svpp-studio/dist"
+)
+svpp_apply_test_cxx(svpp_mas_readiness_test)
+gtest_discover_tests(svpp_mas_readiness_test)
+
 add_executable(svpp_cli_test cli/svpp_cli_test.cpp)
 target_link_libraries(svpp_cli_test PRIVATE svpp::vpi yyjson::yyjson GTest::gtest_main)
 target_compile_definitions(svpp_cli_test PRIVATE

@@ -100,10 +100,26 @@ struct CopilotSettings {
   std::optional<std::string> selected_model;
 };
 
+/// Options passed to the native desktop `NSSavePanel` / save dialog callback.
+struct NativeSaveDialogOptions {
+  std::string title;
+  std::string default_name;
+  std::vector<std::string> allowed_extensions;
+};
+
+/// Discovers the built-in `share/uvm` directory relative to `executable_path` (e.g.
+/// `SV++.app/Contents/MacOS/svpp-studio` -> `Contents/share/uvm`), optional `SVPP_SHARE_DIR` env
+/// var, or current working directory. Never reads `$HOME` or `~/.local/share/uvm`.
+[[nodiscard]] std::optional<std::filesystem::path> DiscoverBundleUvmShareDir(
+    const std::filesystem::path& executable_path);
+
 /// Thread-safe backend controller serving both the GUI webview and HTTP/SSE driver.
 class StudioController {
  public:
   using NativeFilePicker = std::function<std::optional<std::string>()>;
+  using NativeFolderPicker = std::function<std::optional<std::string>()>;
+  using NativeSavePicker =
+      std::function<std::optional<std::string>(const NativeSaveDialogOptions&)>;
 
   explicit StudioController(std::optional<std::filesystem::path> mailbox_dir = std::nullopt,
                             uint16_t driver_port = 7474);
@@ -115,15 +131,46 @@ class StudioController {
   /// Installs an optional platform native file picker (`NSOpenPanel` / GTK) for `pick_native_file`.
   void SetNativeFilePicker(NativeFilePicker picker);
 
+  /// Installs an optional platform native folder picker (`NSOpenPanel`) for `pick_folder`.
+  void SetNativeFolderPicker(NativeFolderPicker picker);
+
+  /// Installs an optional platform native save dialog (`NSSavePanel`) for `save_file_dialog`.
+  void SetNativeSavePicker(NativeSavePicker picker);
+
+  /// Updates the active loopback driver port (e.g., after ephemeral fallback on `EADDRINUSE`).
+  void SetDriverPort(uint16_t port);
+
+  /// Records the executable path used for bundle-relative `Contents/share/uvm` discovery.
+  void SetExecutablePath(std::filesystem::path exe_path);
+
   /// Configures the loopback Ollama endpoint (defaults to `127.0.0.1:11434`).
   void SetOllamaEndpoint(ai::OllamaEndpoint endpoint);
 
   /// Loads one of the built-in real-SV demos (`"x-origin"`, `"counter"`, `"tristate"`).
   [[nodiscard]] Status LoadDemo(std::string_view demo_key);
 
-  /// Compiles and simulates an arbitrary SystemVerilog file from disk.
+  /// Compiles and simulates an arbitrary SystemVerilog file, loads a `.vcd`/`.fst` waveform, or
+  /// restores a `.svppw` waveform layout from disk.
   [[nodiscard]] Status LoadFile(const std::filesystem::path& path,
                                 std::optional<uint64_t> max_time = std::nullopt);
+
+  /// Loads, compiles, and simulates a multi-file SystemVerilog project directory (with `` `include
+  /// `` support across subdirectories and bundle-relative `share/uvm` discovery).
+  [[nodiscard]] Status LoadFolder(const std::filesystem::path& folder_path,
+                                  std::optional<uint64_t> max_time = std::nullopt);
+
+  /// Writes a `.svppw` waveform layout JSON payload to `path` (building a default layout from
+  /// current `UiState` when `content_override` is not provided).
+  [[nodiscard]] Result<size_t> SaveLayoutToPath(
+      const std::filesystem::path& path,
+      std::optional<std::string_view> content_override = std::nullopt);
+
+  /// Exports unified UCIS XML coverage report to `path`.
+  [[nodiscard]] Status ExportUcisToPath(const std::filesystem::path& path);
+
+  /// Exports the active `WaveDb` trace to `.vcd` or `.fst` at `path`.
+  [[nodiscard]] Status ExportWaveformToPath(const std::filesystem::path& path,
+                                            std::string_view format_hint = "");
 
   /// Returns current `svpp.ui_state/1` JSON snapshot.
   [[nodiscard]] std::string GetUiStateJson();
@@ -205,7 +252,14 @@ class StudioController {
   Status LoadFromSourceUnlocked(std::string title, std::optional<std::string> demo_key,
                                 std::string virtual_path, std::string source_text,
                                 std::optional<uint64_t> max_time, bool run_initial = true);
+  Status LoadFromFilesUnlocked(std::string title, const std::vector<std::filesystem::path>& files,
+                               const std::vector<std::filesystem::path>& include_dirs,
+                               std::unordered_map<std::string, std::string> source_texts,
+                               std::optional<uint64_t> max_time, bool allow_no_modules = false,
+                               bool run_initial = true);
   Status LoadWaveformFileUnlocked(const std::filesystem::path& path);
+  Status LoadLayoutFileUnlocked(const std::filesystem::path& path);
+  [[nodiscard]] std::string BuildDefaultLayoutJsonUnlocked() const;
   void SyncBreakpointsToKernelUnlocked();
   void SyncBreakpointsFromKernelUnlocked();
   std::string BuildWorkspaceSummaryJsonUnlocked() const;
@@ -294,6 +348,10 @@ class StudioController {
   std::vector<DiagnosticRecord> diagnostics_;
   ai::OllamaEndpoint ollama_endpoint_;
   NativeFilePicker native_file_picker_;
+  NativeFolderPicker native_folder_picker_;
+  NativeSavePicker native_save_picker_;
+  std::optional<std::filesystem::path> workspace_dir_;
+  std::filesystem::path executable_path_;
   uint64_t mcp_commands_processed_ = 0;
   std::optional<std::string> mcp_last_command_;
 
