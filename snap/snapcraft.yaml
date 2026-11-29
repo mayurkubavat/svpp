@@ -1,6 +1,6 @@
 name: svpp
 title: SV++
-version: "1.5.0"
+version: "1.5.7"
 summary: C++23 SystemVerilog & UVM 1.2 simulator and waveform workbench
 description: |
   SV++ is a native IEEE 1800-2023 SystemVerilog, UVM 1.2, SVA, and UPF 3.1
@@ -9,10 +9,12 @@ description: |
 
   Includes both the SV++ desktop workbench (`svpp`) and the headless CLI
   simulator (`svpp.cli`):
-  - C++23 4-state simulator with bundled UVM 1.2 and RAL library
-  - svWave: 4-state and analog waveform viewer with SV timescale snapping,
-    dual cursors (C1/C2), markers, protocol decoders, svDiff mismatch spans,
-    and .svppw / .gtkw layout interchange
+  - C++23 4-state simulator with unmodified Accellera UVM 1.2 and RAL library
+  - svWave: 4-state and analog waveform viewer with nested signal groups and
+    subgroups, causal and signal-to-signal relation arrows, reference clock
+    edge/cycle ruler, dead-zone time folding, SV timescale snapping, dual
+    cursors (C1/C2), markers, protocol decoders, svDiff mismatch spans,
+    always-visible vertical/horizontal scrollbars, and .svppw / .gtkw layouts
   - svTree, svSource, and svCone: split hierarchy and signals table,
     synchronized RTL source view, and causal driver/load X-origin schematics
   - svCov (Coverage & UCIS), svPower (UPF 3.1), svAssert (SVA), svDiag,

@@ -291,6 +291,64 @@ async function main() {
     await sleep(160);
 
     // -------------------------------------------------------------------------
+    // Shot 2 (captured first so no X-Origin annotation chip leaks from Shot 1):
+    // 02_svwave_cursors_light.png
+    // Full-height Light svWave on the multi-domain UPF SoC waveform (soc_lp.fst +
+    // soc_lp.svppw) highlighting the new svWave diagram features: nested signal
+    // groups/subgroups, Reference Clock edge arrowheads + Tock cycle ruler,
+    // signal-to-signal relation arrows with latency pills, dead-zone time fold,
+    // C1/C2 cursors, named markers, and dedicated EDA vertical/horizontal scrollbars.
+    // -------------------------------------------------------------------------
+    const socLpFst = path.join(REPO_ROOT, "examples/upf_soc_power_domains/soc_lp.fst");
+    const openSocRes = await fetch(`${baseUrl}/api/rpc`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ method: "load_file", args: { path: socLpFst } }),
+    });
+    assert(openSocRes.ok, `load_file soc_lp.fst failed: HTTP ${openSocRes.status}`);
+    await cdp.send("Page.navigate", { url: `${baseUrl}/` });
+    await cdp.waitForSelector('[data-testid="dockview-workspace"]', 15000);
+    await cdp.waitForSelector('[data-testid="trace-view"]', 10000);
+    await cdp.selectOption('[data-testid="theme-switcher"]', "graphite-mono-light");
+    await sleep(360);
+    // Toggle bottom panel closed so full-height svWave showcases all nested groups,
+    // signal-to-signal relation arrows, ref-clock arrowheads, time fold, and vertical scrollbar.
+    const bottomToggle = '[data-testid="tb-toggle-bottom"]';
+    if (await cdp.evalJs(`return document.querySelector(${JSON.stringify(bottomToggle)})?.getAttribute("aria-pressed") === "true";`)) {
+      await cdp.realClick(bottomToggle);
+      await sleep(240);
+    }
+    // Add one clean dead-zone fold in the quiet gap [200, 230] (between M4@170 and M5@240)
+    await fetch(`${baseUrl}/api/rpc`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        method: "apply_wave_diagram",
+        args: {
+          op: "merge",
+          timeFolds: [{ id: "shot-fold-idle", tStart: 200, tEnd: 230, label: "idle" }],
+        },
+      }),
+    });
+    await sleep(260);
+    await dismissToastIfAny(cdp);
+    await sleep(200);
+    await saveRetinaShot(
+      cdp,
+      args.outDir,
+      "02_svwave_cursors_light.png",
+      "SV++ svWave — Nested Signal Groups, Reference Clock Ruler, Relation Arrows, Time Folding & EDA Scrollbars (2880x1800)",
+      records,
+    );
+    // Restore bottom panel and reload X-Origin Pipeline demo for Shot 1
+    if (await cdp.evalJs(`return document.querySelector(${JSON.stringify(bottomToggle)})?.getAttribute("aria-pressed") === "false";`)) {
+      await cdp.realClick(bottomToggle);
+      await sleep(200);
+    }
+    await clickMenuItem(cdp, "Demos", "X-Origin Pipeline Bug");
+    await sleep(320);
+
+    // -------------------------------------------------------------------------
     // Shot 1: 01_svpp_workbench_light.png
     // Graphite Mono Light full workbench: svTree, svWave, svSource, and svCone
     // with svAgent hidden so the core debug windows span the full screen.
@@ -317,51 +375,6 @@ async function main() {
       args.outDir,
       "01_svpp_workbench_light.png",
       "SV++ Light Workbench — svTree, svWave, svSource, and svCone on X-Origin Pipeline Bug (2880x1800)",
-      records,
-    );
-
-    // -------------------------------------------------------------------------
-    // Shot 2: 02_svwave_cursors_light.png
-    // Light focused Wave + Source layout highlighting svWave zoomed trace with
-    // C1/C2 cursors, Δt + frequency readout, named marker M1, and 1ns timescale.
-    // -------------------------------------------------------------------------
-    await clickMenuItem(cdp, "View", "Layout: Wave + Source");
-    await sleep(240);
-    const waveCanvas2 = await cdp.waitForAnySelector(
-      ['[data-testid="wave-canvas"]', '[data-testid="trace-view"] canvas'],
-      5000,
-    );
-    const fitSel = (await cdp.evalJs(`return !!document.querySelector('[data-testid="wave-zoom-fit"]');`))
-      ? '[data-testid="wave-zoom-fit"]'
-      : '[data-testid="tb-zoom-fit"]';
-    await cdp.realClick(fitSel);
-    await sleep(160);
-
-    const box2 = await cdp.getBox(waveCanvas2);
-    const plotY2 = box2.top + Math.min(box2.height * 0.52, Math.max(52, box2.height - 24));
-    await cdp.realDrag(
-      { x: box2.left + box2.width * 0.14, y: plotY2 },
-      { x: box2.left + box2.width * 0.72, y: plotY2 },
-      { steps: 14, stepDelayMs: 18, settleMs: 200 },
-    );
-
-    // Place C1, drop named marker M1 at C1, then Shift+Click C2 for Δt + frequency readout
-    await cdp.realClick({ x: box2.left + box2.width * 0.34, y: plotY2 }, { settleMs: 140 });
-    if (await cdp.evalJs(`return !!document.querySelector('[data-testid="wave-add-marker"]');`)) {
-      await cdp.realClick('[data-testid="wave-add-marker"]');
-    } else {
-      await cdp.realKey("m");
-    }
-    await sleep(140);
-    await cdp.realClick({ x: box2.left + box2.width * 0.68, y: plotY2 }, { shift: true, settleMs: 160 });
-    await clickDockTab(cdp, "svSource");
-    await dismissToastIfAny(cdp);
-    await sleep(140);
-    await saveRetinaShot(
-      cdp,
-      args.outDir,
-      "02_svwave_cursors_light.png",
-      "SV++ svWave — Zoomed 4-State Trace, C1/C2 Cursors, Δt + Frequency, Named Marker M1 & svSource (2880x1800)",
       records,
     );
 
