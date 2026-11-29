@@ -167,14 +167,7 @@ namespace svpp::fc4sc_adapter::detail {
   return fc4sc::repeat(std::move(ivs), 1U, 1U);
 }
 
-template <size_t... Is>
-[[nodiscard]] fc4sc::trans<int64_t> MakeTransFromStepsImpl(
-    const std::vector<fc4sc::trans_repeat_t<std::vector<Interval64>>>& steps,
-    std::index_sequence<Is...> /*seq*/) {
-  return fc4sc::trans<int64_t>(steps[Is]...);
-}
-
-/// Runtime step-count dispatcher (1..16 steps) for `fc4sc::trans<int64_t>` (FC4SC-09).
+/// Builds an `fc4sc::trans<int64_t>` directly from a runtime step vector (FC4SC-09).
 [[nodiscard]] fc4sc::trans<int64_t> MakeTransFromSteps(
     const std::vector<ir::TransStepIR>& raw_steps, int64_t dom_lo, int64_t dom_hi) {
   std::vector<fc4sc::trans_repeat_t<std::vector<Interval64>>> steps;
@@ -182,82 +175,13 @@ template <size_t... Is>
   for (const ir::TransStepIR& s : raw_steps) {
     steps.push_back(ConvertTransStep(s, dom_lo, dom_hi));
   }
-  switch (steps.size()) {
-    case 1:
-      return MakeTransFromStepsImpl(steps, std::make_index_sequence<1>{});
-    case 2:
-      return MakeTransFromStepsImpl(steps, std::make_index_sequence<2>{});
-    case 3:
-      return MakeTransFromStepsImpl(steps, std::make_index_sequence<3>{});
-    case 4:
-      return MakeTransFromStepsImpl(steps, std::make_index_sequence<4>{});
-    case 5:
-      return MakeTransFromStepsImpl(steps, std::make_index_sequence<5>{});
-    case 6:
-      return MakeTransFromStepsImpl(steps, std::make_index_sequence<6>{});
-    case 7:
-      return MakeTransFromStepsImpl(steps, std::make_index_sequence<7>{});
-    case 8:
-      return MakeTransFromStepsImpl(steps, std::make_index_sequence<8>{});
-    case 9:
-      return MakeTransFromStepsImpl(steps, std::make_index_sequence<9>{});
-    case 10:
-      return MakeTransFromStepsImpl(steps, std::make_index_sequence<10>{});
-    case 11:
-      return MakeTransFromStepsImpl(steps, std::make_index_sequence<11>{});
-    case 12:
-      return MakeTransFromStepsImpl(steps, std::make_index_sequence<12>{});
-    case 13:
-      return MakeTransFromStepsImpl(steps, std::make_index_sequence<13>{});
-    case 14:
-      return MakeTransFromStepsImpl(steps, std::make_index_sequence<14>{});
-    case 15:
-      return MakeTransFromStepsImpl(steps, std::make_index_sequence<15>{});
-    case 16:
-      return MakeTransFromStepsImpl(steps, std::make_index_sequence<16>{});
-    default:
-      throw std::invalid_argument("transition bin step count must be in [1, 16]");
-  }
-}
-
-template <typename BinT, size_t... Is>
-void AddTransitionBinImpl(fc4sc::coverpoint<int64_t>& cvp, const std::string& name,
-                          const std::vector<fc4sc::trans<int64_t>>& ts,
-                          std::index_sequence<Is...> /*seq*/) {
-  BinT(name, ts[Is]...).add_to_cvp(cvp);
+  return fc4sc::trans<int64_t>(steps);
 }
 
 template <typename BinT>
 void AddTransitionBinList(fc4sc::coverpoint<int64_t>& cvp, const std::string& name,
                           const std::vector<fc4sc::trans<int64_t>>& ts) {
-  switch (ts.size()) {
-    case 1:
-      AddTransitionBinImpl<BinT>(cvp, name, ts, std::make_index_sequence<1>{});
-      return;
-    case 2:
-      AddTransitionBinImpl<BinT>(cvp, name, ts, std::make_index_sequence<2>{});
-      return;
-    case 3:
-      AddTransitionBinImpl<BinT>(cvp, name, ts, std::make_index_sequence<3>{});
-      return;
-    case 4:
-      AddTransitionBinImpl<BinT>(cvp, name, ts, std::make_index_sequence<4>{});
-      return;
-    case 5:
-      AddTransitionBinImpl<BinT>(cvp, name, ts, std::make_index_sequence<5>{});
-      return;
-    case 6:
-      AddTransitionBinImpl<BinT>(cvp, name, ts, std::make_index_sequence<6>{});
-      return;
-    case 7:
-      AddTransitionBinImpl<BinT>(cvp, name, ts, std::make_index_sequence<7>{});
-      return;
-    case 8:
-      AddTransitionBinImpl<BinT>(cvp, name, ts, std::make_index_sequence<8>{});
-      return;
-    default:
-      throw std::invalid_argument("transition bin supports 1..8 comma-separated transitions");
-  }
+  BinT(name, ts).add_to_cvp(cvp);
 }
 
 /// Builds an FC4SC `select_expression` tree from `svpp::ir::CrossSelectExpr`.

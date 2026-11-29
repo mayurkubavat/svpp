@@ -37,10 +37,9 @@
 
 #if defined(SVPP_SOAK_HAS_ASAN)
 // Keep ASan quarantine bounded so steady-state RSS soak assertions remain meaningful under
-// `ctest --preset asan-ubsan` (overrides weak default in `svpp_crave` while keeping
-// `detect_container_overflow=0` for prebuilt `libcrave.a`).
+// `ctest --preset asan-ubsan`.
 extern "C" const char* __asan_default_options() {
-  return "detect_container_overflow=0:quarantine_size_mb=16";
+  return "quarantine_size_mb=16";
 }
 #endif
 

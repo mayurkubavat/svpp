@@ -16,16 +16,17 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <fc4sc_crave.hpp>
 #include <filesystem>
 #include <memory>
 #include <random>
 #include <string>
 #include <vector>
 
-// Note Fork Issue FC4SC-11: `fc4sc_crave.hpp` unconditionally references
-// `sc_dt::sc_int` / `sc_uint` / `sc_bv` in template specializations, so it
-// requires SystemC headers (supplied here via `crave::crave`'s transitive deps).
-#include <fc4sc_crave.hpp>
+// Verify CRAVE-07 fix: CRAVE no longer pollutes consumer TUs with an unprefixed `CHECK` macro.
+#ifdef CHECK
+#error "CRAVE-07 regression: unprefixed CHECK macro leaked from CRAVE headers"
+#endif
 
 #include "svpp/crave/crave_solver.hpp"
 #include "svpp/fc4sc/fc4sc_collector.hpp"
@@ -36,17 +37,15 @@
 namespace {
 
 /// CRAVE transaction driving `rr_arbiter` (`req[3:0]`, `lock`).
-/// Uses `crave::crv_sequence_item` + `crave::crv_variable<int>` (note Fork Issue
-/// FC4SC-12: `fc4sc_crave.hpp`'s `as_crave_term()` fails to unwrap `crave::randv<T>`
-/// via `lhs()`, even though `crave_term_scalar<crave::randv<T>>` is specialized).
-class ArbiterTxn final : public crave::crv_sequence_item {
+/// Non-final subclass verifies CRAVE-06 (`virtual ~crv_object()` / `~crv_sequence_item()`).
+class ArbiterTxn : public crave::crv_sequence_item {
  public:
   explicit ArbiterTxn(crave::crv_object_name /*name*/ = "arb_txn")
       : crave::crv_sequence_item(),
         req("req"),
         lock("lock"),
         c_domain("c_domain", req() >= 1 && req() <= 15 && lock() >= 0 && lock() <= 1) {}
-  ~ArbiterTxn() = default;
+  ~ArbiterTxn() override = default;
   crave::crv_variable<int> req;
   crave::crv_variable<int> lock;
   crave::crv_constraint c_domain;
@@ -91,9 +90,8 @@ int RunArbiterClosure(const svpp::ir::SimDesign& design, bool use_cdg, uint32_t 
   auto ctx = std::unique_ptr<fc4sc::global>(fc4sc::global::create_new_context());
   ArbiterCg cg("arb_cg", __FILE__, __LINE__, ctx.get());
 
-  // Silence CRAVE INFO logging (CRAVE-02) and use deterministic per-run PRNG.
-  crave::logging_severity = crave::ERROR;
-  crave::set_solver_backend("Z3");
+  // Use per-thread Z3 backend and deterministic per-run PRNG (CRAVE-02/04).
+  crave::ScopedSolverBackendGuard backend_guard(crave::Z3);
   std::mt19937 rng(seed);
   crave::ScopedRngGuard rng_guard(&rng);
 
@@ -186,9 +184,6 @@ int RunArbiterClosure(const svpp::ir::SimDesign& design, bool use_cdg, uint32_t 
   auto run = kernel.Run();
   EXPECT_TRUE(run.has_value());
 
-  // Clean up FC4SC default_scope wrapper before ctx destruction (FC4SC-06).
-  delete ctx->dflt_scp;
-  ctx->dflt_scp = nullptr;
   return closed_cycle;
 }
 
@@ -255,6 +250,41 @@ TEST(SvppCdgTest, McpToolsReportCoverageSummaryAndUnsatDiagnostics) {
   EXPECT_NE(r_unsat->find("crave:Z3"), std::string::npos) << *r_unsat;
   EXPECT_NE(r_unsat->find("c_lo"), std::string::npos) << *r_unsat;
   EXPECT_NE(r_unsat->find("c_hi"), std::string::npos) << *r_unsat;
+}
+
+TEST(SvppCdgTest, ForkFixesRandvBridgeAndDuplicateScopeException) {
+  // FC4SC-08: duplicate instance name in same context must throw catchable std::invalid_argument
+  // (instead of executing bare `throw;` -> `std::terminate()`).
+  {
+    auto ctx = std::unique_ptr<fc4sc::global>(fc4sc::global::create_new_context());
+    ArbiterCg cg1("dup_cg", __FILE__, __LINE__, ctx.get());
+    EXPECT_THROW(ArbiterCg("dup_cg", __FILE__, __LINE__, ctx.get()), std::invalid_argument);
+  }
+
+  // FC4SC-12: `fc4sc::hole_constraint` and `fc4sc::cross_hole_constraint` must unwrap
+  // `crave::randv<int>` cleanly via `as_crave_term()`.
+  {
+    auto ctx = std::unique_ptr<fc4sc::global>(fc4sc::global::create_new_context());
+    ArbiterCg cg("randv_cg", __FILE__, __LINE__, ctx.get());
+    crave::ScopedSolverBackendGuard backend_guard(crave::Z3);
+    std::mt19937 rng(42);
+    crave::ScopedRngGuard rng_guard(&rng);
+
+    crave::rand_obj obj;
+    crave::randv<int> req(&obj);
+    crave::randv<int> lock(&obj);
+    auto hole_expr = fc4sc::hole_constraint(req, cg.cp_req);
+    auto cross_expr = fc4sc::cross_hole_constraint(cg.cx_req_lock, req, lock);
+    crave::Generator gen;
+    gen(hole_expr)(cross_expr);
+    ASSERT_TRUE(gen.next());
+    const int r = static_cast<int>(req);
+    const int l = static_cast<int>(lock);
+    EXPECT_GE(r, 1);
+    EXPECT_LE(r, 15);
+    EXPECT_GE(l, 0);
+    EXPECT_LE(l, 1);
+  }
 }
 
 }  // namespace

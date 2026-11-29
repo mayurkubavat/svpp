@@ -5,7 +5,6 @@
 #include <fc4sc.hpp>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -20,7 +19,6 @@ namespace svpp::fc4sc_adapter::detail {
 using CpFactory = fc4sc::dynamic_coverpoint_factory<int64_t(int64_t), bool(bool)>;
 using Interval64 = fc4sc::interval_t<int64_t>;
 
-std::mutex& XmlSaveMutex() noexcept;
 [[nodiscard]] Error MakeSafeErrorObj(ErrorCode code, std::string_view prefix,
                                      std::string_view detail = {}) noexcept;
 [[nodiscard]] std::string EscapeJson(std::string_view s);
@@ -54,6 +52,7 @@ struct CoverpointSnapshot {
   std::vector<BinHitSnapshot> illegal_bins;
   std::vector<BinHitSnapshot> ignore_bins;
   std::vector<BinHitSnapshot> default_bins;
+  fc4sc::coverpoint<int64_t>::trans_state_snapshot trans_state;
 };
 
 struct CrossSnapshot {
