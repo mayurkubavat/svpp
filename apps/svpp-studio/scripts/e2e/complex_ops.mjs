@@ -162,17 +162,23 @@ export async function runComplexWorkflowsSuite(cdp) {
   await cdp.realKey("b", { meta: true });
   await cdp.waitForSelector('[data-testid="design-tree"]', 4000);
 
-  // Toggle Copilot (right) off via Opt+Cmd+B, then back on via toolbar click
-  await cdp.realKey("b", { meta: true, alt: true });
+  // svAgent (right) starts OFF by default -> toggle ON via Opt+Cmd+B, then OFF via toolbar click
   await cdp.waitForCondition(
-    "Copilot hidden via Opt+Cmd+B",
+    "svAgent hidden by default",
+    `return !document.querySelector('[data-testid="proposals-copilot"]');`,
+    4000,
+  );
+  await cdp.realKey("b", { meta: true, alt: true });
+  await cdp.waitForSelector('[data-testid="proposals-copilot"]', 4000);
+  await assertContinuousInvariants(cdp, "complex:right-expanded");
+
+  await cdp.realClick('[data-testid="tb-toggle-right"]', { verifyUnoccluded: true });
+  await cdp.waitForCondition(
+    "svAgent hidden via tb-toggle-right",
     `return !document.querySelector('[data-testid="proposals-copilot"]');`,
     4000,
   );
   await assertContinuousInvariants(cdp, "complex:right-collapsed");
-
-  await cdp.realClick('[data-testid="tb-toggle-right"]', { verifyUnoccluded: true });
-  await cdp.waitForSelector('[data-testid="proposals-copilot"]', 4000);
 
   // Toggle Bottom panel off via Cmd+J, then back on via toolbar click
   await cdp.realKey("j", { meta: true });
@@ -571,7 +577,9 @@ export async function runStreamingSseCopilotSuite({ hostBin, distDir, chromeBin 
     });
 
     await cdp.send("Page.navigate", { url: `${baseUrl}/` });
-    await cdp.waitForSelector('[data-testid="proposals-copilot"]', 15000);
+    await cdp.waitForSelector('[data-testid="tb-toggle-right"]', 15000);
+    await cdp.realClick('[data-testid="tb-toggle-right"]', { verifyUnoccluded: true });
+    await cdp.waitForSelector('[data-testid="proposals-copilot"]', 8000);
 
     // Wait for mock Ollama discovery (`qwen2.5-coder:7b`) to populate the model picker
     await cdp.waitForCondition(
@@ -793,7 +801,7 @@ export async function runModelBasedFuzzSuite(cdp, { seed = 20261129, steps = 32 
     // Restore canonical state cleanly for any subsequent suite
     await cdp.setViewport(1440, 900, 2);
     await cdp.evalJs(`
-      window.__SVPP_STUDIO__.dispatch("setPaneVisibility", { left: true, bottom: true, right: true });
+      window.__SVPP_STUDIO__.dispatch("setPaneVisibility", { left: true, bottom: true, right: false });
       window.__SVPP_STUDIO__.dispatch("setTheme", { theme: "graphite-mono-light" });
       window.__SVPP_STUDIO__.dispatch("fitAll");
     `);

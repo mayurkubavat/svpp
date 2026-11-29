@@ -322,7 +322,7 @@ export function parseGtkw(text: string): ParsedGtkwLayout {
 
 export function serializeGtkw(input: GtkwSerializeInput): string {
   const out: string[] = [];
-  out.push("[*] SV++ Studio GTKWave Export");
+  out.push("[*] SV++ svWave Layout Export (.gtkw)");
   if (input.dumpfile) {
     out.push(`[dumpfile] "${input.dumpfile}"`);
   }

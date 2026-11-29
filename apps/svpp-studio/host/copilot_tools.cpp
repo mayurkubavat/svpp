@@ -60,15 +60,15 @@ std::string_view LookupFeatureHelp(std::string_view topic) {
            "`cbAfterDelay`, and cocotb coroutine co-simulation.";
   }
   if (low.find("mcp") != std::string::npos) {
-    return "MCP Server & Live Studio Bridge: Run `sv++ mcp` for stdio JSON-RPC MCP tools "
+    return "MCP Server & Live Workbench Bridge: Run `sv++ mcp` for stdio JSON-RPC MCP tools "
            "(`inspect_state`, `find_x_origin`, `active_driver_cone`, `diff_traces`, `ui_control`). "
-           "Connects to running SV++ Studio via atomic POSIX mailbox (`~/.svpp/live-bridge`).";
+           "Connects to running SV++ via atomic POSIX mailbox (`~/.svpp/live-bridge`).";
   }
   if (low.find("shortcut") != std::string::npos || low.find("studio") != std::string::npos) {
-    return "SV++ Studio Shortcuts: `Cmd/Ctrl+K` Command Palette, `Cmd/Ctrl+O` Open File, "
-           "`+`/`-` Zoom Waveform, `F` Fit All, `?` Shortcut Guide. Copilot composer supports "
-           "`@signal`/`@file`/`@C1`/`@C2`/`@coverage`/`@power` mentions and `/diagnose`, `/cone`, "
-           "`/xorigin`, `/explain`, `/compact`, `/clear` slash commands.";
+    return "SV++ Shortcuts: `Cmd/Ctrl+K` Command Palette, `Cmd/Ctrl+O` Open File, "
+           "`+`/`-` Zoom svWave, `F` Fit All, `Opt+Cmd+B` Toggle svAgent, `?` Shortcut Guide. "
+           "svAgent composer supports `@signal`/`@file`/`@C1`/`@C2`/`@coverage`/`@power` mentions "
+           "and `/diagnose`, `/cone`, `/xorigin`, `/explain`, `/compact`, `/clear` slash commands.";
   }
   return "SV++ CLI Quick Reference:\n"
          "- `sv++ run <files...> [--top <mod>] [--max-time <T>] [--vcd out.vcd | --fst out.fst]`\n"

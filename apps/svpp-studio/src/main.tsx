@@ -15,7 +15,7 @@ class StudioErrorBoundary extends Component<{ children: ReactNode }, ErrorBounda
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {
-    console.error("SV++ Studio render error:", error, info);
+    console.error("SV++ render error:", error, info);
   }
 
   render() {
@@ -31,7 +31,7 @@ class StudioErrorBoundary extends Component<{ children: ReactNode }, ErrorBounda
           }}
         >
           <h2 style={{ margin: "0 0 8px", color: "var(--accent, #ff3b30)" }}>
-            SV++ Studio recovered from a render error
+            SV++ recovered from a render error
           </h2>
           <pre
             style={{

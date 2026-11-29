@@ -1739,7 +1739,7 @@ export const backend = {
 
     if (!cls.usedEvidence) {
       const detail =
-        "Hi! I'm the local **SV++ Studio Copilot**. Ask any IEEE 1800 SystemVerilog, UPF, CRV, or FC4SC question, or mention `@signal` / `@C1` to inspect deterministic waveforms and X-origins.";
+        "Hi! I'm **svAgent**, the optional local assistant in SV++. Ask any IEEE 1800 SystemVerilog, UPF, CRV, or FC4SC question, or mention `@signal` / `@C1` to inspect deterministic waveforms and X-origins.";
       mockState = {
         ...mockState,
         console: [...mockState.console, { source: "ollama", headline: "Copilot", detail }],

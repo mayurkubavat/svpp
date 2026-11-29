@@ -1051,11 +1051,11 @@ export function TraceView({
         onSearchStep={handleSearchStep}
       />
 
-      {/* SimCompare Golden-vs-Actual Mismatch Strip (sorted by earliest T_div) */}
+      {/* svDiff Golden-vs-Actual Mismatch Strip (sorted by earliest T_div) */}
       {showDiffOverlay && diffOverlay && diffOverlay.spans.length > 0 && (
         <div className="wave-diff-strip small mono" data-testid="wave-diff-strip">
           <span className="strong" style={{ color: "#ef4444" }}>
-            SimCompare: {diffOverlay.mismatch_count} mismatch
+            svDiff: {diffOverlay.mismatch_count} mismatch
             {diffOverlay.mismatch_count === 1 ? "" : "es"}
             {diffOverlay.first_divergence_time !== null
               ? ` (T_div=${formatTimeWithUnit(diffOverlay.first_divergence_time, timescale)})`

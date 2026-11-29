@@ -1,19 +1,18 @@
 #!/usr/bin/env node
 // =============================================================================
 // apps/svpp-studio/scripts/capture_mas_screenshots.mjs
-// Zero-Dependency App Store Connect Retina (2880x1800, 16:10) Screenshot Generator
+// Storefront Retina (2880x1800, 16:10) Light-Theme Screenshot Generator
 // =============================================================================
 // Launches a live C++23 `svpp-studio --web` host and drives headless Chromium
 // over Chrome DevTools Protocol (1440x900 @ DPR=2 => exact 2880x1800 Retina)
-// to capture 4 App Store Connect macOS screenshots:
-//   1. 01_workbench_dark.png         — Dark full workbench (X-Origin Pipe, SimVision
-//                                      Hierarchy + Signals, RTL Source, Causal Schematic, Wave)
-//   2. 02_waveform_vcs_verdi_dark.png — Dark zoomed VCS/Verdi waveform (C1/C2, Δt + freq,
-//                                      named marker M1, 1ns timescale, clean rows)
-//   3. 03_light_hierarchy_copilot.png — Light theme (SimVision hierarchy, Waveform,
-//                                      RTL Source, Copilot workbench)
-//   4. 04_hicon_coverage_debug.png   — High-Contrast debug view (Coverage & UCIS,
-//                                      Breakpoints tab, unoccluded Portal menu)
+// to capture 4 Graphite Mono Light screenshots (matching the SV++ logo, with
+// svAgent hidden by default so svTree, svWave, svSource, svCone, and svCov get
+// full workspace focus):
+//   1. 01_svpp_workbench_light.png — Light workbench: svTree, svWave, svSource & svCone
+//   2. 02_svwave_cursors_light.png — Light focused svWave + svSource: zoomed trace,
+//                                    C1/C2 cursors, Δt + freq, marker M1, 1ns timescale
+//   3. 03_svtree_svcone_light.png  — Light svTree hierarchy + signals, svWave & svCone DAG
+//   4. 04_svcov_svdebug_light.png  — Light svCov (Coverage & UCIS), svDebug & unoccluded menu
 //
 // Usage:
 //   node apps/svpp-studio/scripts/capture_mas_screenshots.mjs \
@@ -138,9 +137,38 @@ async function clickMenuItem(cdp, label, textSubstring) {
   await sleep(140);
 }
 
+async function dismissToastIfAny(cdp) {
+  await cdp.evalJs(`
+    const closeBtn = document.querySelector(".banner button");
+    if (closeBtn) closeBtn.click();
+  `);
+}
+
+async function clickDockTab(cdp, panelKey) {
+  await cdp.evalJs(`
+    if (window.__SVPP_STUDIO__?.dispatch) {
+      await window.__SVPP_STUDIO__.dispatch("openPanel", { panel: ${JSON.stringify(panelKey)} });
+    }
+  `);
+  await sleep(180);
+}
+
 async function saveRetinaShot(cdp, outDir, filename, caption, records) {
   await sleep(220);
   await assertNoOrphanedDropzones(cdp, filename);
+  // Enforce Light theme + svAgent closed invariant on every storefront screenshot
+  const guard = await cdp.evalJs(`
+    return {
+      theme: document.documentElement.dataset.theme || "",
+      hasSvAgent: !!document.querySelector('[data-testid="proposals-copilot"]'),
+    };
+  `);
+  assert(
+    guard.theme === "graphite-mono-light",
+    `${filename}: storefront screenshots must use graphite-mono-light, got "${guard.theme}"`,
+  );
+  assert(!guard.hasSvAgent, `${filename}: svAgent must stay hidden in default storefront screenshots`);
+
   const png = await cdp.captureScreenshotPng();
   const decoded = decodePng(png);
   assert(
@@ -258,14 +286,15 @@ async function main() {
 
     const records = [];
 
-    // -------------------------------------------------------------------------
-    // Shot 1: 01_workbench_dark.png
-    // Dark theme full workbench with X-Origin Pipe loaded, clean SimVision
-    // Design Hierarchy + Signals, RTL Source, Causal Schematic, and Waveform.
-    // -------------------------------------------------------------------------
-    await cdp.selectOption('[data-testid="theme-switcher"]', "apple-calendar-dark");
+    // Ensure Graphite Mono Light theme matches the SV++ Light logo on all shots
+    await cdp.selectOption('[data-testid="theme-switcher"]', "graphite-mono-light");
     await sleep(160);
-    // Select data_out and run Find X-Origin so the Causal Schematic displays a live ELK DAG
+
+    // -------------------------------------------------------------------------
+    // Shot 1: 01_svpp_workbench_light.png
+    // Graphite Mono Light full workbench: svTree, svWave, svSource, and svCone
+    // with svAgent hidden so the core debug windows span the full screen.
+    // -------------------------------------------------------------------------
     const dataOutRow = '[data-testid="tree-sig-x_origin_pipe.data_out"]';
     if (await cdp.evalJs(`return !!document.querySelector(${JSON.stringify(dataOutRow)});`)) {
       await cdp.realClick(dataOutRow);
@@ -279,25 +308,22 @@ async function main() {
     await cdp.realClick({ x: waveBox1.left + waveBox1.width * 0.42, y: waveBox1.top + Math.min(64, waveBox1.height * 0.5) });
     await sleep(120);
     await clickMenuItem(cdp, "Evidence", "Find X-Origin");
-    await sleep(350);
-    // Ensure RTL Source tab is active alongside Causal Schematic
-    await cdp.evalJs(`
-      const rtlTab = Array.from(document.querySelectorAll(".dv-tab")).find((t) => /RTL Source/i.test(t.textContent || ""));
-      if (rtlTab) rtlTab.click();
-    `);
-    await sleep(220);
+    await sleep(360);
+    await clickDockTab(cdp, "svSource");
+    await dismissToastIfAny(cdp);
+    await sleep(180);
     await saveRetinaShot(
       cdp,
       args.outDir,
-      "01_workbench_dark.png",
-      "SV++ Studio Dark Workbench — X-Origin Pipe, SimVision Hierarchy, RTL Source, Causal Schematic & Waveform (2880x1800)",
+      "01_svpp_workbench_light.png",
+      "SV++ Light Workbench — svTree, svWave, svSource, and svCone on X-Origin Pipeline Bug (2880x1800)",
       records,
     );
 
     // -------------------------------------------------------------------------
-    // Shot 2: 02_waveform_vcs_verdi_dark.png
-    // Dark theme zoomed VCS/Verdi waveform with C1/C2 cursors, Δt + frequency,
-    // named marker flag (M1), timescale 1ns, and clean signal rows.
+    // Shot 2: 02_svwave_cursors_light.png
+    // Light focused Wave + Source layout highlighting svWave zoomed trace with
+    // C1/C2 cursors, Δt + frequency readout, named marker M1, and 1ns timescale.
     // -------------------------------------------------------------------------
     await clickMenuItem(cdp, "View", "Layout: Wave + Source");
     await sleep(240);
@@ -305,7 +331,6 @@ async function main() {
       ['[data-testid="wave-canvas"]', '[data-testid="trace-view"] canvas'],
       5000,
     );
-    // Fit full trace first, then zoom in cleanly via left-to-right rubber-band drag
     const fitSel = (await cdp.evalJs(`return !!document.querySelector('[data-testid="wave-zoom-fit"]');`))
       ? '[data-testid="wave-zoom-fit"]'
       : '[data-testid="tb-zoom-fit"]';
@@ -329,75 +354,70 @@ async function main() {
     }
     await sleep(140);
     await cdp.realClick({ x: box2.left + box2.width * 0.68, y: plotY2 }, { shift: true, settleMs: 160 });
-    await cdp.evalJs(`
-      const rtlTab = Array.from(document.querySelectorAll(".dv-tab")).find((t) => /RTL Source/i.test(t.textContent || ""));
-      if (rtlTab) rtlTab.click();
-    `);
+    await clickDockTab(cdp, "svSource");
+    await dismissToastIfAny(cdp);
     await sleep(140);
     await saveRetinaShot(
       cdp,
       args.outDir,
-      "02_waveform_vcs_verdi_dark.png",
-      "SV++ Studio Dark VCS/Verdi Waveform — Zoomed View, C1/C2 Cursors, Δt + Freq, Named Marker M1 & 1ns Timescale (2880x1800)",
+      "02_svwave_cursors_light.png",
+      "SV++ svWave — Zoomed 4-State Trace, C1/C2 Cursors, Δt + Frequency, Named Marker M1 & svSource (2880x1800)",
       records,
     );
 
     // -------------------------------------------------------------------------
-    // Shot 3: 03_light_hierarchy_copilot.png
-    // Light theme showing clean SimVision hierarchy tree, Waveform, RTL Source,
-    // and Copilot workbench.
+    // Shot 3: 03_svtree_svcone_light.png
+    // Light Debug layout on Tri-State Bus Contention highlighting svTree
+    // (hierarchy + live 0/1/X/Z values), svWave 4-state tri-state waveform, and
+    // svCone causal driver schematic.
     // -------------------------------------------------------------------------
     await clickMenuItem(cdp, "View", "Layout: Debug");
     await sleep(220);
-    await cdp.selectOption('[data-testid="theme-switcher"]', "apple-calendar-light");
-    await sleep(180);
-    await cdp.evalJs(`
-      const closeBtn = document.querySelector(".banner button");
-      if (closeBtn) closeBtn.click();
-    `);
+    await clickMenuItem(cdp, "Demos", "Tri-State Bus Contention");
+    await sleep(320);
+    const busSigRow = '[data-testid="tree-sig-tristate_top.bus"]';
+    if (await cdp.evalJs(`return !!document.querySelector(${JSON.stringify(busSigRow)});`)) {
+      await cdp.realClick(busSigRow);
+      await sleep(120);
+      await clickMenuItem(cdp, "Evidence", "Trace Driver Cone");
+      await sleep(320);
+    }
     const fitSel3 = (await cdp.evalJs(`return !!document.querySelector('[data-testid="wave-zoom-fit"]');`))
       ? '[data-testid="wave-zoom-fit"]'
       : '[data-testid="tb-zoom-fit"]';
     await cdp.realClick(fitSel3);
     await sleep(160);
-    await cdp.evalJs(`
-      const rtlTab = Array.from(document.querySelectorAll(".dv-tab")).find((t) => /RTL Source/i.test(t.textContent || ""));
-      if (rtlTab) rtlTab.click();
-    `);
-    await sleep(180);
+    await clickDockTab(cdp, "svSource");
+    await dismissToastIfAny(cdp);
+    await sleep(200);
     await saveRetinaShot(
       cdp,
       args.outDir,
-      "03_light_hierarchy_copilot.png",
-      "SV++ Studio Apple Calendar Light — SimVision Hierarchy Tree, Waveform, RTL Source & AI Copilot Workbench (2880x1800)",
+      "03_svtree_svcone_light.png",
+      "SV++ svTree & svCone — Tri-State 4-State Bus Contention, Hierarchy, svWave & Causal Cone (2880x1800)",
       records,
     );
 
     // -------------------------------------------------------------------------
-    // Shot 4: 04_hicon_coverage_debug.png
-    // High-Contrast / Debug view showcasing Coverage & UCIS / Breakpoints /
-    // Portal menu cleanly unoccluded.
+    // Shot 4: 04_svcov_svdebug_light.png
+    // Light Debug layout on X-Origin Pipeline highlighting svCov (Coverage & UCIS)
+    // and svDebug (Breakpoints & Forces) docked alongside svTree/svWave.
     // -------------------------------------------------------------------------
-    await cdp.selectOption('[data-testid="theme-switcher"]', "high-contrast");
+    await clickMenuItem(cdp, "Demos", "X-Origin Pipeline Bug");
+    await sleep(300);
+    await clickMenuItem(cdp, "View", "Panel: svDebug");
     await sleep(180);
-    await cdp.evalJs(`
-      const closeBtn = document.querySelector(".banner button");
-      if (closeBtn) closeBtn.click();
-    `);
-    // Open Breakpoints & Forces tab first, then Coverage & UCIS active so both are docked cleanly
-    await clickMenuItem(cdp, "View", "Panel: Breakpoints & Forces");
-    await sleep(180);
-    await clickMenuItem(cdp, "View", "Panel: Coverage & UCIS");
+    await clickMenuItem(cdp, "View", "Panel: svCov");
     await cdp.waitForSelector('[data-testid="coverage-panel"]', 6000);
+    await dismissToastIfAny(cdp);
     await sleep(200);
-    // Open Evidence Portal menu cleanly unoccluded over the workspace
     const evMenuSel = await openMenu(cdp, "Evidence");
     await cdp.assertUnoccludedMenuItems(evMenuSel);
     await saveRetinaShot(
       cdp,
       args.outDir,
-      "04_hicon_coverage_debug.png",
-      "SV++ Studio High-Contrast Debug — Coverage & UCIS, Breakpoints & Unoccluded Portal Menu (2880x1800)",
+      "04_svcov_svdebug_light.png",
+      "SV++ svCov & svDebug — Coverage & UCIS, Breakpoints/Forces & Evidence Menu (2880x1800)",
       records,
     );
     await cdp.realKey("Escape");
@@ -407,6 +427,8 @@ async function main() {
 
     const manifest = {
       generatedAt: new Date().toISOString(),
+      theme: "graphite-mono-light",
+      svAgentHidden: true,
       resolution: `${EXPECTED_PNG_W}x${EXPECTED_PNG_H}`,
       aspectRatio: "16:10 Retina",
       hostBin,
@@ -414,7 +436,7 @@ async function main() {
       screenshots: records,
     };
     writeFileSync(path.join(args.outDir, "manifest.json"), JSON.stringify(manifest, null, 2));
-    console.log(`[mas-shots] ALL ${records.length}/4 Retina 2880x1800 screenshots captured cleanly -> ${args.outDir}`);
+    console.log(`[mas-shots] ALL ${records.length}/4 Light-theme Retina 2880x1800 screenshots captured cleanly -> ${args.outDir}`);
   } finally {
     if (cdp) await cdp.close();
     if (chromeProc) chromeProc.kill("SIGTERM");

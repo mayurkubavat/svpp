@@ -1,23 +1,32 @@
-# sv++ (`svpp`) — Agent & Contributor Engineering Guide (Pure C++23)
+# sv++ (`svpp`) — Agent & Contributor Engineering Guide (C++23)
 
 Read `STATUS.md` and `docs/internals/` first. Update `STATUS.md` before ending any session that changes this repository.
 
 ## Mission & Scope
 
-`sv++` (`svpp`) is a **100% pure modern C++23** (zero Rust, zero third-party `slang`) IEEE 1800-2023 SystemVerilog & IEEE 1666 SystemC 3.0 / TLM-2.0 simulator targeting **industry-standard verification languages only**:
-- **IEEE 1800-2023 SystemVerilog & HVL:** Full RTL, tri-state nets, `interface`/`virtual interface`/`clocking`, `fork..join*`, `event`/`semaphore`/`mailbox`, dynamic containers, OOP `class`, DPI-C (§35), VPI / `cocotb` (§36–§38), plus optional IEEE 1800 §18 CRV (`libs/svpp_crave`), §19 Functional Coverage (`libs/svpp_fc4sc`), and IEEE 1801 UPF 3.1 low-power (`libs/svpp_lp`) behind pure abstract `svpp_sim` ports. `--sim-only` (and `SVPP_ENABLE_CRAVE=OFF`/`SVPP_ENABLE_FC4SC=OFF`/`SVPP_ENABLE_LP=OFF` builds) strictly reject `rand`/`randc`/`constraint`/`covergroup`/`coverpoint`/`cross`/`--upf` with `ErrorCode::kUnsupportedConstruct` (CLI exit code `4`).
-- **IEEE 1666 SystemC 3.0 / TLM-2.0 & IEEE 1801 UPF 3.1:** Native zero-FFI in-process co-simulation via `libs/svpp_sc`, plus sidecar UPF 3.1 (`--upf`, `--lp-lint`, `--lp-corrupt`, `--lp-seed`, `--lp-ucis`) and `import UPF::*;` DPI-C via `libs/svpp_lp`.
-- **Cross-platform:** Native macOS (Apple Clang 21+ / Cocoa `WKWebView` / `SV++.app`) and Linux (GCC 13+ / Clang 17+ / `WebKitGTK` + headless SSH `--web`), with a token-driven swappable Studio theme engine defaulting to Apple Calendar Light.
+`sv++` (`svpp`) is a C++23 (no Rust, no third-party SystemVerilog frontend) IEEE 1800-2023 SystemVerilog and IEEE 1666 SystemC 3.0 / TLM-2.0 simulator and desktop workbench:
+- **IEEE 1800-2023 SystemVerilog & HVL:** 4-state RTL, tri-state nets, `interface`/`virtual interface`/`clocking`, `fork..join*`, `event`/`semaphore`/`mailbox`, dynamic containers, OOP `class`, DPI-C (§35), VPI / `cocotb` (§36–§38), bundled UVM 1.2 + RAL (`share/uvm/`), plus optional IEEE 1800 §18 CRV (`libs/svpp_crave`), §19 Functional Coverage (`libs/svpp_fc4sc`), and IEEE 1801 UPF 3.1 low-power (`libs/svpp_lp`) behind abstract `svpp_sim` ports. `--sim-only` (and `SVPP_ENABLE_CRAVE=OFF`/`SVPP_ENABLE_FC4SC=OFF`/`SVPP_ENABLE_LP=OFF` builds) reject `rand`/`randc`/`constraint`/`covergroup`/`coverpoint`/`cross`/`--upf` with `ErrorCode::kUnsupportedConstruct` (CLI exit code `4`).
+- **IEEE 1666 SystemC 3.0 / TLM-2.0 & IEEE 1801 UPF 3.1:** In-process co-simulation via `libs/svpp_sc`, plus sidecar UPF 3.1 (`--upf`, `--lp-lint`, `--lp-corrupt`, `--lp-seed`, `--lp-ucis`) and `import UPF::*;` DPI-C via `libs/svpp_lp`.
+- **Cross-platform:** Native macOS (Apple Clang 21+ / Cocoa `WKWebView` / `SV++.app`) and Linux (Clang 20+ / GCC 13+ / `WebKitGTK` + headless SSH `--web`), with a token-driven swappable theme engine defaulting to Graphite Mono Light.
+
+## Workbench UX, Light Theme, Naming & Copy Policy
+
+1. **Always Default to Light Theme (`graphite-mono-light`):** Match the SV++ Light logo across initial launch, documentation, README assets, Mac App Store listings, and Snapcraft (`snapcraft.io/svpp`) screenshots. Dark and High-Contrast themes remain optional user-selectable presets and must not be used as the default in product screenshots.
+2. **Right-Pane `svAgent` Always OFF by Default:** On startup and preset changes, keep the right-pane `svAgent` toggled **OFF** (`paneVisibility.right = false`) so **svTree**, **svWave**, **svSource**, and **svCone** receive full viewport width. Open `svAgent` only when the user explicitly toggles it on (`⌥⌘B`, toolbar button, or `View` menu).
+3. **First-Party SV++ Window Names & Zero Third-Party Tool Mentions:** Never name third-party commercial or open-source EDA/waveform tools in UI chrome, window titles, tooltips, READMEs, App Store/Snapcraft listings, or screenshot captions. Use SV++'s window names consistently:
+   - `svTree` (Design Hierarchy & Signals), `svWave` (4-State & Analog Waveform Viewer), `svSource` (SystemVerilog Source & Inline Annotations), `svCone` (Causal Driver/Load Schematic), `svConsole` (Evidence & Simulation Console), `svAgent` (Optional Local Assistant, off by default), `svCov` (Coverage & UCIS), `svPower` (UPF 3.1 Power), `svAssert` (SVA Assertions), `svDiag` (Diagnostics), `svDebug` (Breakpoints & Forces), `svUVM` (UVM & RAL Inspector), `svDiff` (Golden-vs-Actual Trace Diff Overlay).
+   - Technical file extensions (`.sv`, `.svh`, `.v`, `.vcd`, `.fst`, `.gtkw`, `.svppw`, `.svpp-session`) and open standards (IEEE 1800-2023, IEEE 1666, IEEE 1801 UPF 3.1, UVM 1.2, UCIS, WCP v0) are allowed where technically accurate.
+4. **No Word `"Studio"` and No LLM-Sheen Copy:** Brand the product and desktop app simply as **`SV++`** (never `"SV++ Studio"` in user-facing titles, docs, or store descriptions; keep internal build paths like `apps/svpp-studio` only in developer commands). Keep public copy direct and concrete — avoid promotional filler words (`"pure"`, `"clean-room"`, `"engineered for"`, `"powered by"`, em-dash hype triads) and run `paper-sheen-lint` on updated docs.
 
 ## C++23 Coding Standards & Architecture Invariants
 
 1. **Core Library Discipline:** `-std=c++23 -fno-exceptions -fno-rtti -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Werror` + `clang-tidy -warnings-as-errors=*`.
-2. **Modular File-Size Guardrail:** Every `.cpp` under `libs/` and `apps/` is enforced by `scripts/gate.sh` Stage 4 (soft target <=800 LOC warning, hard limit <=1,200 LOC failure). Keep new features modular across cohesive translation units sharing private `src/*_internal.hpp` headers.
+2. **Modular File-Size Guardrail:** Every `.cpp` under `libs/` and `apps/` is checked by `scripts/gate.sh` Stage 4 (soft target <=800 LOC warning, hard limit <=1,200 LOC failure). Keep new features modular across cohesive translation units sharing private `src/*_internal.hpp` headers.
 3. **Error Handling:** `svpp::Result<T>` (`std::expected<T, svpp::Error>`) with `SVPP_ASSIGN_OR_RETURN` / `SVPP_RETURN_IF_ERROR`. No C++ exceptions in core libraries.
 4. **Strict Acyclic Library DAG (enforced by `CMakeLists.txt` & `scripts/gate.sh`):**
    ```text
    svpp_base (Error, Arena, Logic4, StateBuffer, 128B PartitionWriteLog, UiState/FileMailboxUiBridge)
-     ├── svpp_lang     (clean-room IEEE 1800-2023 Lexer/Preprocessor/Parser/Elaborator)
+     ├── svpp_lang     (IEEE 1800-2023 Lexer/Preprocessor/Parser/Elaborator)
      ├── svpp_ir       (SimDesign, PartitionPlan — ZERO svpp_lang dep)
      ├── svpp_dpi      (IEEE 1800 §35 svdpi.h + dlopen)
      └── svpp_frontend (ONLY library importing both svpp_lang and svpp_ir)
@@ -32,14 +41,14 @@ Read `STATUS.md` and `docs/internals/` first. Update `STATUS.md` before ending a
                ├── [LEAF, -fexceptions -frtti] svpp_fc4sc (optional Accellera FC4SC UCIS XML adapter)
                └── [LEAF, -fexceptions -frtti] svpp_lp    (optional Accellera systemc-lp IEEE 1801 UPF 3.1 adapter)
    ```
-5. **Zero-HTTP Core Purity:** `svpp_base`, `svpp_lang`, `svpp_ir`, `svpp_frontend`, `svpp_sim`, `svpp_wavedb`, `svpp_query`, `svpp_mcp`, `svpp_sc`, `svpp_dpi`, and `svpp_vpi` must contain **zero** socket/HTTP/LLM headers.
-6. **Self-Documenting Read-to-Learn Code:** Every header includes a top-of-file architecture banner, ASCII memory/pipeline diagrams where helpful, IEEE LRM clause citations, and matching walkthroughs in `docs/internals/`.
-7. **Obsidian Devlogs (`research/`):** Log every major milestone/learning in `research/YYYY-MM-DD-<slug>.md` with YAML frontmatter and link from `research/README.md`.
+5. **Zero-HTTP Core Boundary:** `svpp_base`, `svpp_lang`, `svpp_ir`, `svpp_frontend`, `svpp_sim`, `svpp_wavedb`, `svpp_query`, `svpp_mcp`, `svpp_sc`, `svpp_dpi`, and `svpp_vpi` must contain zero socket, HTTP, or LLM headers.
+6. **Self-Documenting Code:** Every header includes a top-of-file architecture banner, ASCII memory/pipeline diagrams where helpful, IEEE LRM clause citations, and matching walkthroughs in `docs/internals/`.
+7. **Obsidian Devlogs (`research/`):** Log major milestones in `research/YYYY-MM-DD-<slug>.md` with YAML frontmatter and link from `research/README.md`.
 
 ## Verification Commands ("Done" Means Green)
 
 ```bash
 ./scripts/gate.sh                                                            # 6-stage format/dev/clang-tidy/DAG+size/ASan+UBSan/TSan/Release gate
-python3 scripts/eval_harness.py --svpp "$(pwd)/out/build/release/apps/svpp/sv++"  # 19/19 insim parity + scalar==parallel determinism
-(cd apps/svpp-studio && npm test && npm run build)                           # React 18 Studio frontend tests + build
+python3 scripts/eval_harness.py --svpp "$(pwd)/out/build/release/apps/svpp/sv++"  # 19/19 parity + scalar==parallel determinism
+(cd apps/svpp-studio && npm test && npm run build)                           # React 18 workbench frontend tests + build
 ```

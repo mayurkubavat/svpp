@@ -35,7 +35,7 @@ describe("SV++ Studio workbench", () => {
     });
   });
 
-  it("boots into Dockview workspace with DesignTree, TraceView, SourceView, Schematic, and HITL cards", async () => {
+  it("boots into Dockview workspace with svTree, svWave, svSource, svCone, and svAgent hidden by default", async () => {
     render(<App />);
 
     await waitFor(() => {
@@ -43,14 +43,23 @@ describe("SV++ Studio workbench", () => {
       expect(screen.getByTestId("trace-view")).toBeInTheDocument();
       expect(screen.getByTestId("source-view")).toBeInTheDocument();
       expect(screen.getByTestId("cone-schematic")).toBeInTheDocument();
-      expect(screen.getByTestId("proposals-copilot")).toBeInTheDocument();
     });
+
+    // svAgent right pane stays OFF by default until user explicitly toggles it on
+    expect(screen.queryByTestId("proposals-copilot")).not.toBeInTheDocument();
+    expect(screen.getByTestId("tb-toggle-right")).toHaveAttribute("aria-pressed", "false");
 
     expect(screen.getByText(/127\.0\.0\.1:7474/)).toBeInTheDocument();
     expect(screen.getByTestId("ollama-status-pill")).toHaveTextContent(/Ollama:/);
     expect(screen.getByTestId("mcp-bridge-pill")).toHaveTextContent(/MCP: live/);
     expect(screen.getByTestId("sim-transport")).toBeInTheDocument();
-    expect(screen.getByText(/X-propagation detected on x_origin_pipe\.data_out/)).toBeInTheDocument();
+
+    // Toggling svAgent ON reveals HITL cards and local Ollama pane
+    fireEvent.click(screen.getByTestId("tb-toggle-right"));
+    await waitFor(() => {
+      expect(screen.getByTestId("proposals-copilot")).toBeInTheDocument();
+      expect(screen.getByText(/X-propagation detected on x_origin_pipe\.data_out/)).toBeInTheDocument();
+    });
   });
 
   it("opens Command Palette (Cmd+K), Shortcut Sheet (?), and switches swappable Studio themes", async () => {
@@ -89,6 +98,8 @@ describe("SV++ Studio workbench", () => {
 
   it("resolves a HITL decision card and asks local Ollama with clickable citations", async () => {
     render(<App />);
+    await waitFor(() => expect(screen.getByTestId("tb-toggle-right")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("tb-toggle-right"));
     await waitFor(() =>
       expect(screen.getByText("Zoom to X Origin")).toBeInTheDocument(),
     );

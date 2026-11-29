@@ -70,9 +70,9 @@ export function WelcomePane({
         <div className="welcome-hero">
           <Logo size={44} />
           <div>
-            <h1 className="welcome-title">SV++ Studio</h1>
+            <h1 className="welcome-title">SV++</h1>
             <p className="welcome-subtitle muted">
-              Pure-C++23 IEEE 1800-2023 Simulator · 4-State Waveforms · ELK.js Causal Cones · AI Copilot
+              C++23 IEEE 1800-2023 Simulator · svTree · svWave · svSource · svCone · svCov
             </p>
           </div>
           <span className="spacer" />

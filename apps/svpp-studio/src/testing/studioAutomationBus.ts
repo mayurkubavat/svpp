@@ -93,7 +93,7 @@ export interface StudioAutomationHandle {
 }
 
 let activeDockApi: DockviewApi | null = null;
-let paneVisGetter: () => PaneVisibility = () => ({ left: true, bottom: true, right: true });
+let paneVisGetter: () => PaneVisibility = () => ({ left: true, bottom: true, right: false });
 let paneVisSetter: (updater: (prev: PaneVisibility) => PaneVisibility) => void = () => {};
 
 export function registerDockviewApiForAutomation(api: DockviewApi | null): void {

@@ -516,8 +516,8 @@ export async function runDndSuite(cdp) {
       return r.width > 120 && r.height > 120;
     });
     if (tabs.length < 2 || groups.length < 2) return null;
-    // Prefer dragging RTL Source or Evidence tab onto another group
-    const srcTab = tabs.find((t) => /RTL Source|Evidence|Causal/i.test(t.textContent || "")) || tabs[tabs.length - 1];
+    // Prefer dragging svSource or svConsole tab onto another group
+    const srcTab = tabs.find((t) => /svSource|svConsole|svCone|RTL Source|Evidence|Causal/i.test(t.textContent || "")) || tabs[tabs.length - 1];
     const srcGroup = srcTab.closest(".dv-groupview");
     const dstGroup = groups.find((g) => g !== srcGroup) || groups[0];
     const sr = srcTab.getBoundingClientRect();

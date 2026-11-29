@@ -121,7 +121,7 @@ export function App() {
   const [paneVisibility, setPaneVisibility] = useState<PaneVisibility>({
     left: true,
     bottom: true,
-    right: true,
+    right: false,
   });
   const paneVisibilityRef = useRef(paneVisibility);
   paneVisibilityRef.current = paneVisibility;
@@ -132,7 +132,7 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    setPaneVisibility({ left: true, bottom: true, right: true });
+    setPaneVisibility({ left: true, bottom: true, right: false });
   }, [layoutPreset]);
 
   useEffect(() => {
@@ -303,15 +303,15 @@ export function App() {
           { label: "Open File (.sv / .vcd / .fst)…", keys: "⌘O", onClick: () => void store.pickAndLoadFile() },
           { label: "Hot Reload Design (Preserve Signals)", keys: "⇧⌘R", onClick: () => void store.reloadWorkspace() },
           { sep: true },
-          { label: "Save Waveform Layout (.svppw)…", keys: "⌘S", onClick: () => store.saveSvppwLayout() },
+          { label: "Save svWave Layout (.svppw)…", keys: "⌘S", onClick: () => store.saveSvppwLayout() },
           {
-            label: "Import GTKWave (.gtkw)…",
+            label: "Import Trace Layout (.gtkw)…",
             onClick: () => {
               setImportKind("gtkw");
               sessionImportRef.current?.click();
             },
           },
-          { label: "Export GTKWave (.gtkw)", onClick: () => store.exportGtkw() },
+          { label: "Export Trace Layout (.gtkw)", onClick: () => store.exportGtkw() },
           {
             label: "Import Session (.svpp-session)…",
             onClick: () => {
@@ -358,34 +358,34 @@ export function App() {
           { label: "Layout: Full (6 Panes)", checked: layoutPreset === "full", onClick: () => store.setLayoutPreset("full") },
           { sep: true },
           {
-            label: "Show Primary Sidebar (Explorer)",
+            label: "Show svTree Sidebar",
             keys: "⌘B",
             checked: paneVisibility.left,
             onClick: () => setPaneVisibility((v) => ({ ...v, left: !v.left })),
           },
           {
-            label: "Show Bottom Panel (RTL & Cone)",
+            label: "Show Bottom Panel (svSource & svCone)",
             keys: "⌘J",
             checked: paneVisibility.bottom,
             onClick: () => setPaneVisibility((v) => ({ ...v, bottom: !v.bottom })),
           },
           {
-            label: "Show Copilot Agent Pane",
+            label: "Show svAgent Pane",
             keys: "⌥⌘B",
             checked: paneVisibility.right,
             onClick: () => setPaneVisibility((v) => ({ ...v, right: !v.right })),
           },
           { sep: true },
-          { label: "Panel: Coverage & UCIS", checked: activeDockPanel === "coverage", onClick: () => store.openDockPanel("coverage") },
-          { label: "Panel: UPF 3.1 Power", checked: activeDockPanel === "power", onClick: () => store.openDockPanel("power") },
-          { label: "Panel: SVA Assertions", checked: activeDockPanel === "assertions", onClick: () => store.openDockPanel("assertions") },
-          { label: "Panel: Diagnostics", checked: activeDockPanel === "diagnostics", onClick: () => store.openDockPanel("diagnostics") },
-          { label: "Panel: Breakpoints & Forces", keys: "B", checked: activeDockPanel === "breakpoints", onClick: () => store.openDockPanel("breakpoints") },
-          { label: "Panel: UVM & RAL Inspector", checked: activeDockPanel === "uvm", onClick: () => store.openDockPanel("uvm") },
+          { label: "Panel: svCov (Coverage & UCIS)", checked: activeDockPanel === "coverage", onClick: () => store.openDockPanel("coverage") },
+          { label: "Panel: svPower (UPF 3.1 Power)", checked: activeDockPanel === "power", onClick: () => store.openDockPanel("power") },
+          { label: "Panel: svAssert (SVA Assertions)", checked: activeDockPanel === "assertions", onClick: () => store.openDockPanel("assertions") },
+          { label: "Panel: svDiag (Diagnostics)", checked: activeDockPanel === "diagnostics", onClick: () => store.openDockPanel("diagnostics") },
+          { label: "Panel: svDebug (Breakpoints & Forces)", keys: "B", checked: activeDockPanel === "breakpoints", onClick: () => store.openDockPanel("breakpoints") },
+          { label: "Panel: svUVM (UVM & RAL)", checked: activeDockPanel === "uvm", onClick: () => store.openDockPanel("uvm") },
           { sep: true },
           { label: "Overlay: SVA Assertion Markers", checked: showSvaOverlay, onClick: () => store.setShowSvaOverlay(!showSvaOverlay) },
           { label: "Overlay: UPF 3.1 Power Bands", checked: showUpfOverlay, onClick: () => store.setShowUpfOverlay(!showUpfOverlay) },
-          { label: "Overlay: SimCompare Diff Spans", checked: showDiffOverlay, onClick: () => store.setShowDiffOverlay(!showDiffOverlay) },
+          { label: "Overlay: svDiff Mismatch Spans", checked: showDiffOverlay, onClick: () => store.setShowDiffOverlay(!showDiffOverlay) },
           { label: "Waveform: Marching Mode", checked: marchingMode, onClick: () => store.setMarchingMode(!marchingMode) },
           { sep: true },
           { label: "Zoom In", keys: "+", onClick: () => void store.zoomBy(0.65) },
@@ -474,13 +474,13 @@ export function App() {
       { id: "demo-t", group: "Demo", label: "Load Tri-State Bus", detail: "demo/tristate_bus.sv", run: () => void store.loadDemo("tristate") },
       { id: "file-open", group: "File", label: "Open .sv / .vcd / .fst File…", shortcut: "⌘O", run: () => void store.pickAndLoadFile() },
       { id: "file-reload", group: "File", label: "Hot Reload Design (Preserve Signals & Cursors)", shortcut: "⇧⌘R", run: () => void store.reloadWorkspace() },
-      { id: "layout-save", group: "Wave", label: "Save Waveform Layout (.svppw)", shortcut: "⌘S", run: () => store.saveSvppwLayout() },
-      { id: "gtkw-export", group: "Wave", label: "Export GTKWave Layout (.gtkw)", run: () => store.exportGtkw() },
+      { id: "layout-save", group: "svWave", label: "Save svWave Layout (.svppw)", shortcut: "⌘S", run: () => store.saveSvppwLayout() },
+      { id: "gtkw-export", group: "svWave", label: "Export Trace Layout (.gtkw)", run: () => store.exportGtkw() },
       { id: "session-export", group: "File", label: "Export Canonical Debug Session (.svpp-session)", run: () => store.exportSession() },
-      { id: "overlay-sva", group: "Wave", label: "Toggle SVA Assertion Track Markers", run: () => store.setShowSvaOverlay(!useStudioStore.getState().showSvaOverlay) },
-      { id: "overlay-upf", group: "Wave", label: "Toggle UPF 3.1 Power-Domain Shading Bands", run: () => store.setShowUpfOverlay(!useStudioStore.getState().showUpfOverlay) },
-      { id: "overlay-diff", group: "Wave", label: "Toggle SimCompare Red Diff Spans", run: () => store.setShowDiffOverlay(!useStudioStore.getState().showDiffOverlay) },
-      { id: "wave-marching", group: "Wave", label: "Toggle Waveform Marching Mode", run: () => store.setMarchingMode(!useStudioStore.getState().marchingMode) },
+      { id: "overlay-sva", group: "svWave", label: "Toggle SVA Assertion Track Markers", run: () => store.setShowSvaOverlay(!useStudioStore.getState().showSvaOverlay) },
+      { id: "overlay-upf", group: "svWave", label: "Toggle UPF 3.1 Power-Domain Shading Bands", run: () => store.setShowUpfOverlay(!useStudioStore.getState().showUpfOverlay) },
+      { id: "overlay-diff", group: "svWave", label: "Toggle svDiff Mismatch Spans", run: () => store.setShowDiffOverlay(!useStudioStore.getState().showDiffOverlay) },
+      { id: "wave-marching", group: "svWave", label: "Toggle Waveform Marching Mode", run: () => store.setMarchingMode(!useStudioStore.getState().marchingMode) },
       {
         id: "sim-rewind",
         group: "Sim",
@@ -490,7 +490,7 @@ export function App() {
           void store.rewindToTime(t);
         },
       },
-      { id: "panel-uvm", group: "Panel", label: "Open UVM Topology, Objections & RAL Inspector", run: () => store.openDockPanel("uvm") },
+      { id: "panel-uvm", group: "Panel", label: "Open svUVM (Topology, Objections & RAL)", run: () => store.openDockPanel("uvm") },
       {
         id: "trace-loads",
         group: "Evidence",
@@ -498,14 +498,14 @@ export function App() {
         shortcut: "L",
         run: () => selectedSignal && void store.runTraceLoads(selectedSignal),
       },
-      { id: "diff-open", group: "Evidence", label: "Run SC↔RTL Diff Traces", detail: "Seam 5 diff_traces", shortcut: "D", run: () => store.setDiffModalOpen(true) },
+      { id: "diff-open", group: "Evidence", label: "Run svDiff Trace Comparison", detail: "Seam 5 diff_traces", shortcut: "D", run: () => store.setDiffModalOpen(true) },
       { id: "whatif-open", group: "Sim", label: "Open What-If Counterfactual Force Probe", detail: "Zero side-effect snapshot + rollback", shortcut: "W", run: () => store.openWhatIf(selectedSignal, "whatif") },
       { id: "force-open", group: "Sim", label: "Force / Release / Deposit Signal", detail: "Live simulator override", run: () => store.openWhatIf(selectedSignal, "force") },
-      { id: "panel-cov", group: "Panel", label: "Open Coverage & UCIS Panel", run: () => store.openDockPanel("coverage") },
-      { id: "panel-pwr", group: "Panel", label: "Open UPF 3.1 Power Domains Panel", run: () => store.openDockPanel("power") },
-      { id: "panel-sva", group: "Panel", label: "Open SVA Assertions & Cover Panel", run: () => store.openDockPanel("assertions") },
-      { id: "panel-diag", group: "Panel", label: "Open Compiler Diagnostics Panel", run: () => store.openDockPanel("diagnostics") },
-      { id: "panel-bp", group: "Panel", label: "Open Breakpoints & Forces Panel", shortcut: "B", run: () => store.openDockPanel("breakpoints") },
+      { id: "panel-cov", group: "Panel", label: "Open svCov (Coverage & UCIS)", run: () => store.openDockPanel("coverage") },
+      { id: "panel-pwr", group: "Panel", label: "Open svPower (UPF 3.1 Power Domains)", run: () => store.openDockPanel("power") },
+      { id: "panel-sva", group: "Panel", label: "Open svAssert (SVA Assertions & Cover)", run: () => store.openDockPanel("assertions") },
+      { id: "panel-diag", group: "Panel", label: "Open svDiag (Compiler Diagnostics)", run: () => store.openDockPanel("diagnostics") },
+      { id: "panel-bp", group: "Panel", label: "Open svDebug (Breakpoints & Forces)", shortcut: "B", run: () => store.openDockPanel("breakpoints") },
       { id: "sim-reset", group: "Sim", label: "Simulation: Reset to t=0", shortcut: "R", run: () => void store.simControl("reset") },
       { id: "sim-step-delta", group: "Sim", label: "Simulation: Step Δ Cycle", shortcut: "F7", run: () => void store.simControl("step_delta") },
       { id: "sim-step-time", group: "Sim", label: "Simulation: Step Time", shortcut: "F8", run: () => void store.simControl("step_time") },
@@ -520,21 +520,21 @@ export function App() {
       {
         id: "pane-left",
         group: "Layout",
-        label: "Toggle Primary Sidebar (Design Explorer)",
+        label: "Toggle svTree Sidebar",
         shortcut: "⌘B",
         run: () => setPaneVisibility((v) => ({ ...v, left: !v.left })),
       },
       {
         id: "pane-bottom",
         group: "Layout",
-        label: "Toggle Bottom Panel (RTL & Schematic)",
+        label: "Toggle Bottom Panel (svSource & svCone)",
         shortcut: "⌘J",
         run: () => setPaneVisibility((v) => ({ ...v, bottom: !v.bottom })),
       },
       {
         id: "pane-right",
         group: "Layout",
-        label: "Toggle Copilot Agent Pane",
+        label: "Toggle svAgent Pane",
         shortcut: "⌥⌘B",
         run: () => setPaneVisibility((v) => ({ ...v, right: !v.right })),
       },
@@ -920,10 +920,10 @@ export function App() {
             <button
               type="button"
               className={`ico-btn ${paneVisibility.left ? "ico-active" : ""}`}
-              aria-label="Toggle Explorer sidebar"
+              aria-label="Toggle svTree sidebar"
               aria-pressed={paneVisibility.left}
               data-testid="tb-toggle-left"
-              title="Toggle Primary Sidebar (⌘B)"
+              title="Toggle svTree Sidebar (⌘B)"
               onClick={() => setPaneVisibility((v) => ({ ...v, left: !v.left }))}
             >
               <PaneLeftIcon active={paneVisibility.left} />
@@ -934,7 +934,7 @@ export function App() {
               aria-label="Toggle Bottom panel"
               aria-pressed={paneVisibility.bottom}
               data-testid="tb-toggle-bottom"
-              title="Toggle Bottom Panel (⌘J)"
+              title="Toggle Bottom Panel: svSource & svCone (⌘J)"
               onClick={() => setPaneVisibility((v) => ({ ...v, bottom: !v.bottom }))}
             >
               <PaneBottomIcon active={paneVisibility.bottom} />
@@ -942,10 +942,10 @@ export function App() {
             <button
               type="button"
               className={`ico-btn ${paneVisibility.right ? "ico-active" : ""}`}
-              aria-label="Toggle Copilot pane"
+              aria-label="Toggle svAgent pane"
               aria-pressed={paneVisibility.right}
               data-testid="tb-toggle-right"
-              title="Toggle Copilot Agent Pane (⌥⌘B)"
+              title="Toggle svAgent Pane (⌥⌘B)"
               onClick={() => setPaneVisibility((v) => ({ ...v, right: !v.right }))}
             >
               <PaneRightIcon active={paneVisibility.right} />
@@ -958,7 +958,7 @@ export function App() {
               className="ico-btn"
               aria-label="Cycle theme"
               data-testid="tb-theme-toggle"
-              title="Cycle Studio Theme (T)"
+              title="Cycle Color Theme (T)"
               onClick={() => store.toggleTheme()}
             >
               <ThemeIcon />
@@ -967,7 +967,7 @@ export function App() {
               className="seg-select small theme-select"
               data-testid="theme-switcher"
               aria-label="Theme preset"
-              title="Switch Studio color theme"
+              title="Switch color theme"
               value={theme}
               onChange={(e) => store.setTheme(e.target.value as ThemeId)}
             >

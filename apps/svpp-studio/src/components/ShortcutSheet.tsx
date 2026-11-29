@@ -49,7 +49,7 @@ const GUIDE_GROUPS: GuideGroup[] = [
     items: [
       { keys: "⌘K / Ctrl+K", label: "Open Command Palette" },
       { keys: "⌘O / Ctrl+O", label: "Open .sv / .vcd / .fst file" },
-      { keys: "T", label: "Cycle Studio color theme" },
+      { keys: "T", label: "Cycle color theme" },
       { keys: "?", label: "Toggle this keyboard & workflow sheet" },
       { keys: "Esc", label: "Close active modal or menu" },
     ],

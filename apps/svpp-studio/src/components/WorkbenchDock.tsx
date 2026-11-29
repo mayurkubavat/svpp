@@ -38,33 +38,33 @@ interface MountedPanel {
   element: HTMLElement;
 }
 
-function applyPresetLayout(api: DockviewApi, preset: LayoutPreset) {
+function applyPresetLayout(api: DockviewApi, preset: LayoutPreset, showRight = false) {
   api.clear();
   if (preset === "wave-source") {
     const pTree = api.addPanel({
       id: "panel-tree",
       component: "slot",
-      title: "Design Tree",
+      title: "svTree",
       params: { slot: "tree" },
     });
     const pTrace = api.addPanel({
       id: "panel-trace",
       component: "slot",
-      title: "Waveform Trace",
+      title: "svWave",
       params: { slot: "trace" },
       position: { referencePanel: pTree, direction: "right" },
     });
     api.addPanel({
       id: "panel-source",
       component: "slot",
-      title: "RTL Source",
+      title: "svSource",
       params: { slot: "source" },
       position: { referencePanel: pTrace, direction: "below" },
     });
     api.addPanel({
       id: "panel-evidence",
       component: "slot",
-      title: "Evidence & Console",
+      title: "svConsole",
       params: { slot: "evidence" },
       position: { referencePanel: "panel-source", direction: "within" },
     });
@@ -74,92 +74,104 @@ function applyPresetLayout(api: DockviewApi, preset: LayoutPreset) {
     const pTree = api.addPanel({
       id: "panel-tree",
       component: "slot",
-      title: "Design Tree",
+      title: "svTree",
       params: { slot: "tree" },
     });
     const pTrace = api.addPanel({
       id: "panel-trace",
       component: "slot",
-      title: "Waveform Trace",
+      title: "svWave",
       params: { slot: "trace" },
       position: { referencePanel: pTree, direction: "right" },
-    });
-    const pProp = api.addPanel({
-      id: "panel-proposals",
-      component: "slot",
-      title: "Copilot",
-      params: { slot: "proposals" },
-      position: { referencePanel: pTrace, direction: "right" },
     });
     const pSource = api.addPanel({
       id: "panel-source",
       component: "slot",
-      title: "RTL Source",
+      title: "svSource",
       params: { slot: "source" },
       position: { referencePanel: pTrace, direction: "below" },
     });
     api.addPanel({
       id: "panel-schematic",
       component: "slot",
-      title: "Causal Schematic",
+      title: "svCone",
       params: { slot: "schematic" },
       position: { referencePanel: pSource, direction: "right" },
     });
-    api.addPanel({
-      id: "panel-evidence",
-      component: "slot",
-      title: "Evidence & Console",
-      params: { slot: "evidence" },
-      position: { referencePanel: pProp, direction: "below" },
-    });
+    if (showRight) {
+      const pProp = api.addPanel({
+        id: "panel-proposals",
+        component: "slot",
+        title: "svAgent",
+        params: { slot: "proposals" },
+        position: { referencePanel: pTrace, direction: "right" },
+      });
+      api.addPanel({
+        id: "panel-evidence",
+        component: "slot",
+        title: "svConsole",
+        params: { slot: "evidence" },
+        position: { referencePanel: pProp, direction: "below" },
+      });
+      pProp.group.api.setSize({ width: 340 });
+    } else {
+      api.addPanel({
+        id: "panel-evidence",
+        component: "slot",
+        title: "svConsole",
+        params: { slot: "evidence" },
+        position: { referencePanel: pSource, direction: "within" },
+      });
+    }
     pTree.group.api.setSize({ width: 255 });
-    pProp.group.api.setSize({ width: 340 });
     pTrace.api.setActive();
   } else {
-    // Default "debug" preset: DesignTree | TraceView over (SourceView / Schematic / Evidence) | Proposals & Copilot
+    // Default "debug" preset: svTree | svWave over (svSource / svCone / svConsole); svAgent right pane OFF unless toggled
     const pTree = api.addPanel({
       id: "panel-tree",
       component: "slot",
-      title: "Design Tree",
+      title: "svTree",
       params: { slot: "tree" },
     });
     const pTrace = api.addPanel({
       id: "panel-trace",
       component: "slot",
-      title: "Waveform Trace",
+      title: "svWave",
       params: { slot: "trace" },
       position: { referencePanel: pTree, direction: "right" },
     });
-    const pProposals = api.addPanel({
-      id: "panel-proposals",
-      component: "slot",
-      title: "Copilot",
-      params: { slot: "proposals" },
-      position: { referencePanel: pTrace, direction: "right" },
-    });
+    if (showRight) {
+      const pProposals = api.addPanel({
+        id: "panel-proposals",
+        component: "slot",
+        title: "svAgent",
+        params: { slot: "proposals" },
+        position: { referencePanel: pTrace, direction: "right" },
+      });
+      pProposals.group.api.setSize({ width: 325 });
+    }
     const pSource = api.addPanel({
       id: "panel-source",
       component: "slot",
-      title: "RTL Source",
+      title: "svSource",
       params: { slot: "source" },
       position: { referencePanel: pTrace, direction: "below" },
     });
     api.addPanel({
       id: "panel-schematic",
       component: "slot",
-      title: "Causal Schematic",
+      title: "svCone",
       params: { slot: "schematic" },
       position: { referencePanel: pSource, direction: "right" },
     });
     api.addPanel({
       id: "panel-evidence",
       component: "slot",
-      title: "Evidence & Console",
+      title: "svConsole",
       params: { slot: "evidence" },
       position: { referencePanel: pSource, direction: "within" },
     });
     pTree.group.api.setSize({ width: 255 });
-    pProposals.group.api.setSize({ width: 325 });
     pSource.api.setActive();
     pTrace.api.setActive();
   }
@@ -168,31 +180,43 @@ function applyPresetLayout(api: DockviewApi, preset: LayoutPreset) {
 const PANEL_ALIAS: Record<string, string> = {
   waveform: "panel-trace",
   trace: "panel-trace",
+  svwave: "panel-trace",
   hierarchy: "panel-tree",
   tree: "panel-tree",
+  svtree: "panel-tree",
   source: "panel-source",
+  svsource: "panel-source",
   cone: "panel-schematic",
   schematic: "panel-schematic",
+  svcone: "panel-schematic",
   proposals: "panel-proposals",
   copilot: "panel-proposals",
+  svagent: "panel-proposals",
   console: "panel-evidence",
   evidence: "panel-evidence",
+  svconsole: "panel-evidence",
   coverage: "panel-coverage",
+  svcov: "panel-coverage",
   power: "panel-power",
+  svpower: "panel-power",
   assertions: "panel-assertions",
+  svassert: "panel-assertions",
   diagnostics: "panel-diagnostics",
+  svdiag: "panel-diagnostics",
   breakpoints: "panel-breakpoints",
+  svdebug: "panel-breakpoints",
   uvm: "panel-uvm",
   ral: "panel-uvm",
+  svuvm: "panel-uvm",
 };
 
 const DYNAMIC_PANEL_META: Record<string, { slot: keyof DockSlots; title: string }> = {
-  "panel-coverage": { slot: "coverage", title: "Coverage & UCIS" },
-  "panel-power": { slot: "power", title: "UPF 3.1 Power" },
-  "panel-assertions": { slot: "assertions", title: "SVA Assertions" },
-  "panel-diagnostics": { slot: "diagnostics", title: "Diagnostics" },
-  "panel-breakpoints": { slot: "breakpoints", title: "Breakpoints & Forces" },
-  "panel-uvm": { slot: "uvm", title: "UVM & RAL" },
+  "panel-coverage": { slot: "coverage", title: "svCov" },
+  "panel-power": { slot: "power", title: "svPower" },
+  "panel-assertions": { slot: "assertions", title: "svAssert" },
+  "panel-diagnostics": { slot: "diagnostics", title: "svDiag" },
+  "panel-breakpoints": { slot: "breakpoints", title: "svDebug" },
+  "panel-uvm": { slot: "uvm", title: "svUVM" },
 };
 
 export function clearOrphanedDockviewDropzones(root: HTMLElement | Document | null = document): number {
@@ -246,7 +270,11 @@ export function WorkbenchDock({
   const hostRef = useRef<HTMLDivElement>(null);
   const apiRef = useRef<DockviewApi | null>(null);
   const appliedPreset = useRef<string | null>(null);
-  const prevVisRef = useRef<PaneVisibility>({ left: true, bottom: true, right: true });
+  const prevVisRef = useRef<PaneVisibility>({
+    left: paneVisibility?.left ?? true,
+    bottom: paneVisibility?.bottom ?? true,
+    right: paneVisibility?.right ?? false,
+  });
   const [panels, setPanels] = useState<MountedPanel[]>([]);
 
   useEffect(() => {
@@ -287,7 +315,7 @@ export function WorkbenchDock({
     apiRef.current = api;
     registerDockviewApiForAutomation(api);
     appliedPreset.current = preset;
-    applyPresetLayout(api, preset);
+    applyPresetLayout(api, preset, paneVisibility?.right ?? false);
 
     // Safety cleanup so cancelled / cross-window / Escape drags can NEVER leave
     // an orphaned Dockview dropzone box stuck over any pane OR desync Dockview's
@@ -416,8 +444,9 @@ export function WorkbenchDock({
   useEffect(() => {
     if (apiRef.current && appliedPreset.current !== preset) {
       appliedPreset.current = preset;
-      applyPresetLayout(apiRef.current, preset);
-      prevVisRef.current = { left: true, bottom: true, right: true };
+      const keepRight = paneVisibility?.right ?? false;
+      applyPresetLayout(apiRef.current, preset, keepRight);
+      prevVisRef.current = { left: true, bottom: true, right: keepRight };
     }
   }, [preset]);
 
@@ -435,7 +464,7 @@ export function WorkbenchDock({
         const added = api.addPanel({
           id: "panel-tree",
           component: "slot",
-          title: "Design Tree",
+          title: "svTree",
           params: { slot: "tree" },
           position: { direction: "left" },
         });
@@ -451,7 +480,7 @@ export function WorkbenchDock({
         const added = api.addPanel({
           id: "panel-proposals",
           component: "slot",
-          title: "Copilot",
+          title: "svAgent",
           params: { slot: "proposals" },
           position: { direction: "right" },
         });
@@ -470,7 +499,7 @@ export function WorkbenchDock({
         const pSource = api.addPanel({
           id: "panel-source",
           component: "slot",
-          title: "RTL Source",
+          title: "svSource",
           params: { slot: "source" },
           position: refTrace ? { referencePanel: refTrace, direction: "below" } : { direction: "below" },
         });
@@ -478,7 +507,7 @@ export function WorkbenchDock({
           api.addPanel({
             id: "panel-schematic",
             component: "slot",
-            title: "Causal Schematic",
+            title: "svCone",
             params: { slot: "schematic" },
             position: { referencePanel: pSource, direction: "right" },
           });
@@ -487,7 +516,7 @@ export function WorkbenchDock({
           api.addPanel({
             id: "panel-evidence",
             component: "slot",
-            title: "Evidence & Console",
+            title: "svConsole",
             params: { slot: "evidence" },
             position: { referencePanel: pSource, direction: "within" },
           });

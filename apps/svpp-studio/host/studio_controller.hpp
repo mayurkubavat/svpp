@@ -321,7 +321,7 @@ class StudioController {
   std::optional<std::filesystem::path> mailbox_dir_;
   uint16_t driver_port_ = 7474;
 
-  std::string title_ = "SV++ Studio";
+  std::string title_ = "SV++";
   std::optional<std::string> demo_key_;
   std::string source_path_;
   std::unordered_map<std::string, std::string> source_texts_;

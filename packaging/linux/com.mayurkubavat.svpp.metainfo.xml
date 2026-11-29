@@ -2,7 +2,7 @@
 <component type="desktop-application">
   <id>com.mayurkubavat.svpp</id>
   <name>SV++</name>
-  <summary>Pure C++23 IEEE 1800-2023 SystemVerilog &amp; UVM 1.2 simulator and waveform workbench</summary>
+  <summary>C++23 IEEE 1800-2023 SystemVerilog &amp; UVM 1.2 simulator and waveform workbench</summary>
   <developer id="com.mayurkubavat">
     <name>Mayur Kubavat</name>
   </developer>
@@ -11,16 +11,16 @@
 
   <description>
     <p>
-      SV++ is a native desktop IEEE 1800-2023 SystemVerilog, UVM 1.2, SVA, and UPF 3.1 verification
-      workbench powered by a pure C++23 clean-room simulation engine — running 100% locally with
-      zero cloud dependencies, zero license servers, and zero telemetry.
+      SV++ is a native desktop IEEE 1800-2023 SystemVerilog, UVM 1.2, SVA, and UPF 3.1
+      simulator and verification workbench written in C++23. It runs locally on your machine
+      with no license server, cloud dependency, or telemetry.
     </p>
     <ul>
-      <li>Pure C++23 IEEE 1800-2023 4-state simulator with bundled pure-SystemVerilog UVM 1.2 + RAL library</li>
-      <li>Interactive VCS/Verdi-grade 4-state and analog waveform viewer with SV timescale snapping, dual cursors, markers, and .svppw layouts</li>
-      <li>SimVision-style split hierarchy explorer, ELK.js causal driver cone and X-origin schematics, and live simulation transport controls</li>
-      <li>Dedicated Coverage &amp; UCIS, UPF 3.1 Power, SVA Assertions, Compiler Diagnostics, and Breakpoints/Force panels</li>
-      <li>Optional local Ollama loopback copilot (127.0.0.1:11434) and bundled sv++ CLI simulator</li>
+      <li>C++23 IEEE 1800-2023 4-state simulator with bundled SystemVerilog UVM 1.2 and RAL library</li>
+      <li>svWave: 4-state and analog waveform viewer with SV timescale snapping, dual cursors, markers, protocol decoders, svDiff mismatch spans, and .svppw / .gtkw layouts</li>
+      <li>svTree, svSource, and svCone: split hierarchy and signals explorer, synchronized RTL source view, causal driver/load X-origin schematics, and live simulation transport</li>
+      <li>svCov (Coverage &amp; UCIS), svPower (UPF 3.1), svAssert (SVA), svDiag, svDebug (Breakpoints, Force/Release, Rewind), and svUVM panels</li>
+      <li>Optional local svAgent assistant (hidden by default; 127.0.0.1:11434 Ollama) and bundled sv++ CLI simulator</li>
     </ul>
   </description>
 
@@ -59,7 +59,7 @@
   <releases>
     <release version="1.5.0" date="2026-11-29">
       <description>
-        <p>Initial Ubuntu App Center / Snap Store release featuring Graphite Mono IDE chrome, native portal file dialogs, VCS/Verdi waveform viewer, bundled UVM 1.2, and pure C++23 CLI + Studio workbench.</p>
+        <p>Ubuntu App Center / Snap Store release featuring Graphite Mono Light UI, native portal file dialogs, svTree/svWave/svSource/svCone/svCov/svDebug/svUVM panels, bundled UVM 1.2, and the C++23 CLI + desktop workbench.</p>
       </description>
     </release>
   </releases>

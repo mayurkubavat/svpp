@@ -214,7 +214,7 @@ int RunNativeDesktopWindow(const std::string& url, const std::string& title,
   (void)title;
   (void)callbacks;
 #endif
-  fmt::print("SV++ Studio (web mode) listening at {}\n", url);
+  fmt::print("SV++ (web mode) listening at {}\n", url);
   return 0;
 }
 

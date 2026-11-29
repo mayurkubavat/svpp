@@ -167,7 +167,7 @@ int main(int argc, char** argv) {
   if (web_only) {
     std::signal(SIGINT, OnSignal);
     std::signal(SIGTERM, OnSignal);
-    fmt::print("SV++ Studio (web mode) listening at {}\n", url);
+    fmt::print("SV++ (web mode) listening at {}\n", url);
     while (!g_stop_web.load()) {
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
@@ -192,7 +192,7 @@ int main(int argc, char** argv) {
   };
   callbacks.on_shutdown = []() { svpp::studio::ReleaseNativeSecurityScopedResources(); };
 
-  const int rc = svpp::studio::RunNativeDesktopWindow(url, "SV++ Studio", std::move(callbacks));
+  const int rc = svpp::studio::RunNativeDesktopWindow(url, "SV++", std::move(callbacks));
   server.Stop();
   svpp::studio::ReleaseNativeSecurityScopedResources();
   return rc;

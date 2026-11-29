@@ -588,9 +588,9 @@ export function ProposalsCopilot({
 
         {messages.length === 0 ? (
           <div className="copilot-empty">
-            <div className="copilot-empty-title">SV++ Studio Copilot</div>
+            <div className="copilot-empty-title">svAgent</div>
             <p className="small muted">
-              Multi-turn local Ollama agent with KV-cache prefix reuse and 9 live verification tools.
+              Optional local Ollama assistant with KV-cache prefix reuse and 9 verification tools.
               Type <code>@</code> to attach signals/cursors or <code>/</code> for commands.
             </p>
             <div className="copilot-quick-chips">

@@ -484,8 +484,8 @@ StudioController::OllamaExecutionResult StudioController::ExecuteOllamaJob(
       out.model = "offline";
       out.detail = fmt::format(
           "Local Ollama at http://{}:{} is currently unreachable ({}). "
-          "SV++ Studio is a pure C++23 IEEE 1800-2023 SystemVerilog & SystemC simulator/debugger. "
-          "Start Ollama locally for multi-turn Copilot agent replies, or ask about a signal / "
+          "SV++ is a C++23 IEEE 1800-2023 SystemVerilog & SystemC simulator and debugger. "
+          "Start Ollama locally for multi-turn svAgent replies, or ask about a signal / "
           "X-origin to inspect deterministic svpp.evidence/1 offline.",
           ep.host, ep.port, out.error);
     }

@@ -360,41 +360,56 @@ export async function captureCanonicalStates(cdp, outDir, opts = {}) {
 
   try {
     await cdp.setViewport(1440, 900, 2);
-    // Ensure canonical RTL Source tab is active when visual runs after other suites
+    // Ensure canonical svSource tab is active when visual runs after other suites
     await cdp.evalJs(`
-      const rtlTab = Array.from(document.querySelectorAll(".dv-tab")).find((t) => /RTL Source/i.test(t.textContent || ""));
+      const rtlTab = Array.from(document.querySelectorAll(".dv-tab")).find((t) => /svSource|RTL Source/i.test(t.textContent || ""));
       if (rtlTab) rtlTab.click();
     `);
     await sleep(80);
 
-    // 1. Light default (Graphite Mono Light)
+    // 1. Light default (Graphite Mono Light — svAgent OFF by default)
     await cdp.selectOption('[data-testid="theme-switcher"]', "graphite-mono-light");
     await sleep(120);
-    await snap("light_default", "SV++ Studio — Graphite Mono Light (1440x900)");
+    await snap("light_default", "SV++ — Graphite Mono Light (1440x900)");
 
-    // 2. Light narrow Copilot (~240px)
-    const copilotSel = await cdp.evalJs(`
+    // 2. Light narrow svAgent (~240px): open explicitly for audit, then close again
+    let openedSvAgent = false;
+    let copilotSel = await cdp.evalJs(`
       for (const s of ['[data-testid="proposals-copilot"]', '.copilot-pane']) {
         if (document.querySelector(s)) return s;
       }
       return null;
     `);
+    if (!copilotSel) {
+      await cdp.realClick('[data-testid="tb-toggle-right"]');
+      await cdp.waitForSelector('[data-testid="proposals-copilot"]', 4000);
+      openedSvAgent = true;
+      copilotSel = '[data-testid="proposals-copilot"]';
+    }
     let copilotOrigWidth = 0;
     if (copilotSel) {
       copilotOrigWidth = await cdp.evalJs(
         `return Math.round(document.querySelector(${JSON.stringify(copilotSel)})?.getBoundingClientRect().width ?? 0);`,
       );
       await resizeDockviewPaneToWidth(cdp, copilotSel, 240);
-      await snap("light_narrow_copilot", "SV++ Studio — Narrow Copilot 240px zero-overlap layout");
+      await snap("light_narrow_copilot", "SV++ — Narrow svAgent 240px zero-overlap layout");
       if (copilotOrigWidth > 0) {
         await resizeDockviewPaneToWidth(cdp, copilotSel, copilotOrigWidth);
       }
+    }
+    if (openedSvAgent) {
+      await cdp.realClick('[data-testid="tb-toggle-right"]');
+      await cdp.waitForCondition(
+        "svAgent closed after narrow visual shot",
+        `return !document.querySelector('[data-testid="proposals-copilot"]');`,
+        4000,
+      );
     }
 
     // 3. Dark default (Graphite Mono Dark)
     await cdp.selectOption('[data-testid="theme-switcher"]', "graphite-mono-dark");
     await sleep(120);
-    await snap("dark_default", "SV++ Studio — Graphite Mono Dark (1440x900)");
+    await snap("dark_default", "SV++ — Graphite Mono Dark (1440x900)");
 
     // 4. Dark with View MenuBar Portal dropdown open over dark Dockview headers
     const viewTrigger = await cdp.evalJs(`
@@ -406,12 +421,12 @@ export async function captureCanonicalStates(cdp, outDir, opts = {}) {
     if (viewTrigger) {
       await cdp.realClick(viewTrigger);
       await sleep(120);
-      await snap("dark_menu_open", "SV++ Studio — Dark theme MenuBar Portal dropdown above Dockview");
+      await snap("dark_menu_open", "SV++ — Dark theme MenuBar Portal dropdown above Dockview");
       await cdp.realKey("Escape");
       await sleep(80);
     }
 
-    // 5. Dark zoomed waveform with named marker & cursors
+    // 5. Dark zoomed svWave with named marker & cursors
     const hasWave = await cdp.evalJs(`return !!document.querySelector('[data-testid="wave-canvas"], [data-testid="trace-view"] canvas');`);
     if (hasWave) {
       const canvasSel = await cdp.evalJs(
@@ -431,13 +446,13 @@ export async function captureCanonicalStates(cdp, outDir, opts = {}) {
         await cdp.realKey("m");
       }
       await sleep(140);
-      await snap("dark_zoomed_wave_markers", "SV++ Studio — Dark VCS/Verdi Waveform with Cursors & Markers");
+      await snap("dark_zoomed_wave_markers", "SV++ — svWave with Cursors & Markers");
     }
 
     // 6. Hi-Con default
     await cdp.selectOption('[data-testid="theme-switcher"]', "high-contrast");
     await sleep(120);
-    await snap("hicon_default", "SV++ Studio — High Contrast Light (1440x900)");
+    await snap("hicon_default", "SV++ — High Contrast Light (1440x900)");
   } finally {
     try {
       await cdp.selectOption('[data-testid="theme-switcher"]', "graphite-mono-light");

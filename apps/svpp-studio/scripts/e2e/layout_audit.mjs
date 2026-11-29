@@ -523,7 +523,14 @@ export async function runThemeAndViewportSweep(cdp, opts = {}) {
       // 4. Narrow-pane Dockview sash resize sweep at standard 1440x900 desktop
       await cdp.setViewport(1440, 900, 2);
       for (const target of narrowTargets) {
-        const paneSel = await resolveFirstVisible(target.selectors);
+        let toggledRightForAudit = false;
+        let paneSel = await resolveFirstVisible(target.selectors);
+        if (!paneSel && target.name === "Copilot") {
+          await cdp.realClick('[data-testid="tb-toggle-right"]');
+          await cdp.waitForSelector('[data-testid="proposals-copilot"]', 4000);
+          toggledRightForAudit = true;
+          paneSel = await resolveFirstVisible(target.selectors);
+        }
         if (!paneSel) continue;
 
         const origWidth = await cdp.evalJs(
@@ -555,6 +562,14 @@ export async function runThemeAndViewportSweep(cdp, opts = {}) {
         // Restore original pane width before next target
         if (origWidth > 0) {
           await resizeDockviewPaneToWidth(cdp, paneSel, origWidth);
+        }
+        if (toggledRightForAudit) {
+          await cdp.realClick('[data-testid="tb-toggle-right"]');
+          await cdp.waitForCondition(
+            "svAgent closed after narrow audit",
+            `return !document.querySelector('[data-testid="proposals-copilot"]');`,
+            4000,
+          );
         }
       }
     }

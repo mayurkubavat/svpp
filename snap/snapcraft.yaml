@@ -1,21 +1,24 @@
 name: svpp
 title: SV++
 version: "1.5.0"
-summary: Pure C++23 SystemVerilog & UVM 1.2 simulator and waveform workbench
+summary: C++23 SystemVerilog & UVM 1.2 simulator and waveform workbench
 description: |
   SV++ is a native IEEE 1800-2023 SystemVerilog, UVM 1.2, SVA, and UPF 3.1
-  verification workbench powered by a pure C++23 clean-room simulation engine —
-  running 100% locally with zero cloud dependencies, zero license servers, and
-  zero telemetry.
+  simulator and verification workbench built in C++23. It runs offline on your
+  machine with no license server, cloud dependency, or telemetry.
 
-  Includes both the SV++ Studio desktop workbench (`svpp-studio`) and the
-  headless command-line simulator (`svpp.cli` / `sv++`):
-  - Pure C++23 4-state simulator with bundled pure-SystemVerilog UVM 1.2 + RAL
-  - VCS/Verdi-grade 4-state & analog waveform viewer with SV timescale snapping,
-    dual cursors, markers, and `.svppw` layouts
-  - SimVision-style split hierarchy explorer and ELK.js causal X-origin schematics
-  - Coverage & UCIS, UPF 3.1 Power, SVA Assertions, Diagnostics, Breakpoints & Force
-  - Optional local Ollama loopback copilot (`127.0.0.1:11434`)
+  Includes both the SV++ desktop workbench (`svpp`) and the headless CLI
+  simulator (`svpp.cli`):
+  - C++23 4-state simulator with bundled UVM 1.2 and RAL library
+  - svWave: 4-state and analog waveform viewer with SV timescale snapping,
+    dual cursors (C1/C2), markers, protocol decoders, svDiff mismatch spans,
+    and .svppw / .gtkw layout interchange
+  - svTree, svSource, and svCone: split hierarchy and signals table,
+    synchronized RTL source view, and causal driver/load X-origin schematics
+  - svCov (Coverage & UCIS), svPower (UPF 3.1), svAssert (SVA), svDiag,
+    svDebug (Breakpoints, Force/Release, Rewind), and svUVM panels
+  - Optional svAgent pane (hidden by default; connects only to local Ollama
+    at 127.0.0.1:11434 when enabled)
 
 base: core24
 grade: stable

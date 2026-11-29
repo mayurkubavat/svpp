@@ -230,9 +230,10 @@ describe("Complex Operations — Canvas2D NaN Trap, Automation Bus, 3-Pane Toggl
 
     expect(btnLeft).toHaveAttribute("aria-pressed", "true");
     expect(btnBottom).toHaveAttribute("aria-pressed", "true");
-    expect(btnRight).toHaveAttribute("aria-pressed", "true");
+    expect(btnRight).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByTestId("proposals-copilot")).not.toBeInTheDocument();
 
-    // Toggle Explorer off & back on via Cmd+B
+    // Toggle svTree off & back on via Cmd+B
     fireEvent.keyDown(window, { key: "b", metaKey: true });
     await waitFor(() => expect(btnLeft).toHaveAttribute("aria-pressed", "false"));
     expect(screen.queryByTestId("design-tree")).not.toBeInTheDocument();
@@ -241,14 +242,14 @@ describe("Complex Operations — Canvas2D NaN Trap, Automation Bus, 3-Pane Toggl
     await waitFor(() => expect(btnLeft).toHaveAttribute("aria-pressed", "true"));
     expect(screen.getByTestId("design-tree")).toBeInTheDocument();
 
-    // Toggle Copilot off & back on via Opt+Cmd+B
+    // Toggle svAgent ON via Opt+Cmd+B, then OFF again via toolbar click
     fireEvent.keyDown(window, { key: "b", metaKey: true, altKey: true });
-    await waitFor(() => expect(btnRight).toHaveAttribute("aria-pressed", "false"));
-    expect(screen.queryByTestId("proposals-copilot")).not.toBeInTheDocument();
-
-    fireEvent.click(btnRight);
     await waitFor(() => expect(btnRight).toHaveAttribute("aria-pressed", "true"));
     expect(screen.getByTestId("proposals-copilot")).toBeInTheDocument();
+
+    fireEvent.click(btnRight);
+    await waitFor(() => expect(btnRight).toHaveAttribute("aria-pressed", "false"));
+    expect(screen.queryByTestId("proposals-copilot")).not.toBeInTheDocument();
 
     // Toggle Bottom panel off & back on via Cmd+J
     fireEvent.keyDown(window, { key: "j", metaKey: true });

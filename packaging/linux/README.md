@@ -1,6 +1,6 @@
 # Ubuntu App Center / Snap Store Submission Kit (`svpp`)
 
-Zero secrets are stored in this repository. Snap Store publishing credentials live only in GitHub Actions Encrypted Secrets (`SNAPCRAFT_STORE_CREDENTIALS`) or local `snapcraft` sessions.
+No secrets live in this repository. Snap Store publishing credentials live in GitHub Actions Encrypted Secrets (`SNAPCRAFT_STORE_CREDENTIALS`) or local `snapcraft` sessions. For the full end-to-end build, upload, and storefront automation guide, see [`docs/release-playbook.md`](../../docs/release-playbook.md).
 
 ---
 
@@ -10,25 +10,25 @@ Zero secrets are stored in this repository. Snap Store publishing credentials li
 | --- | --- | --- |
 | **Snap Name** | `svpp` | Registered at `dashboard.snapcraft.io` |
 | **Title** | `SV++` | Shown in Ubuntu App Center |
-| **Summary** | `Pure C++23 SystemVerilog & UVM 1.2 simulator and waveform workbench` | `<= 78` chars (67 chars) |
-| **Primary Category** | `Development` | Secondary: `Science` / `Engineering` |
-| **Confinement** | `strict` | Instant automated store review; uses `GtkFileChooserNative` (`xdg-desktop-portal`) |
+| **Summary** | `C++23 SystemVerilog & UVM 1.2 simulator and waveform workbench` | `<= 78` chars (62 chars) |
+| **Primary Category** | `Development` | Secondary: `Science` |
+| **Confinement** | `strict` | Uses `GtkFileChooserNative` (`xdg-desktop-portal`) for automated store review |
 | **Base** | `core24` | Ubuntu 24.04 LTS runtime + GNOME extension (`webkit2gtk-4.1`) |
-| **Architectures** | `amd64`, `arm64` | Built automatically in `.github/workflows/linux-snap-release.yml` |
-| **Website / Source** | `https://github.com/mayurkubavat/svpp` | Public homepage |
-| **Contact / Issues** | `https://github.com/mayurkubavat/svpp/issues` | Support & bug tracker |
+| **Architectures** | `amd64`, `arm64` | Built via local `core24` LXD or `.github/workflows/linux-snap-release.yml` |
+| **Website / Source** | `https://github.com/mayurkubavat/svpp` | Project homepage |
+| **Contact / Issues** | `https://github.com/mayurkubavat/svpp/issues` | Support and bug tracker |
 | **Privacy Policy** | `https://github.com/mayurkubavat/svpp/blob/main/PRIVACY.md` | Data Not Collected |
 
 ### Store Description
 
 ```text
-SV++ is a native IEEE 1800-2023 SystemVerilog, UVM 1.2, SVA, and UPF 3.1 verification workbench powered by a pure C++23 clean-room simulation engine — running 100% locally with zero cloud dependencies, zero license servers, and zero telemetry.
+SV++ is a native IEEE 1800-2023 SystemVerilog, UVM 1.2, SVA, and UPF 3.1 simulator and verification workbench built in C++23. It runs locally on your machine with no license server, cloud dependency, or telemetry.
 
-• Pure C++23 Simulator + Bundled UVM 1.2: Full 4-state stratified scheduler, interfaces/modports, classes, SVA, UPF 3.1, and bundled pure-SystemVerilog UVM 1.2 + RAL library.
-• VCS/Verdi-Grade Waveform Viewer: Digital + Analog Step/Linear traces, SV timescale snapping, dual cursors (C1/C2), named markers, search, VaporView 1–6 recolors, and .svppw layouts.
-• SimVision-Style Explorer & Causal Debug: Split hierarchy tree, ELK.js causal X-origin schematics, live simulation transport, breakpoints, signal Force/Deposit/Release, and Coverage/Power/Assertions/Diagnostics panels.
-• Desktop GUI + CLI Included: Launch SV++ Studio from Ubuntu App Center (`svpp`) or run headless simulations from the terminal (`svpp.cli`).
-• Optional Local AI Copilot: Optionally connects to local Ollama on 127.0.0.1:11434 — never required, zero remote servers.
+• C++23 Simulator + Bundled UVM 1.2: 4-state stratified scheduler, interfaces/modports, classes, SVA, UPF 3.1, and bundled SystemVerilog UVM 1.2 + RAL library.
+• svWave Waveform Viewer: Digital and Analog Step/Linear traces, SystemVerilog timescale snapping, dual cursors (C1/C2), named markers, edge/value search, protocol decoders, svDiff mismatch spans, and .svppw / .gtkw layout interchange.
+• svTree, svSource & svCone: Split hierarchy tree and signals table, synchronized RTL source viewer, causal driver/load X-origin schematics, live simulation transport, breakpoints, Force/Deposit/Release, simulation rewind, and svCov/svPower/svAssert/svDiag/svDebug/svUVM panels.
+• Desktop GUI + CLI Included: Launch SV++ from Ubuntu App Center (`svpp`) or run headless simulations from the terminal (`svpp.cli`).
+• Optional Local svAgent: Hidden by default; toggle on to connect to a local Ollama instance on 127.0.0.1:11434 with no remote servers.
 ```
 
 ---
@@ -36,28 +36,28 @@ SV++ is a native IEEE 1800-2023 SystemVerilog, UVM 1.2, SVA, and UPF 3.1 verific
 ## 2. One-Time Snap Store Publisher Setup
 
 1. Sign in with an **Ubuntu One** account at <https://dashboard.snapcraft.io/>.
-2. Click **Register a snap name** and register `svpp` (Public, Free).
-3. In **Listing**, paste the Title, Summary, Description, Categories (`Development`), Icon (`apps/svpp-studio/assets/svpp-icon.svg`), and screenshots from `out/visual-e2e-graphite/{light_default,dark_default}.png`.
-4. Generate a scoped CI upload token (on any Ubuntu machine or container with `snapcraft` installed):
+2. Register the snap name `svpp` (Public, Free).
+3. In **Listing**, set Title, Summary, Description, Categories (`Development`, `Science`), Icon (`apps/svpp-studio/assets/svpp-icon.svg`), and Light-theme `2880×1800` screenshots generated by `node apps/svpp-studio/scripts/capture_mas_screenshots.mjs` (`out/dist/macos/screenshots/01_svpp_workbench_light.png` through `04_svcov_svdebug_light.png`).
+4. Generate a scoped CI upload token:
    ```bash
    snapcraft export-login \
      --snaps=svpp \
      --acls=package_access,package_push,package_update,package_release \
-     snapcraft.login
+     /tmp/snapcraft.login
    ```
-5. In GitHub → `mayurkubavat/svpp` → **Settings → Secrets and variables → Actions**, add repository secret `SNAPCRAFT_STORE_CREDENTIALS` with the contents of `snapcraft.login` (then delete `snapcraft.login` locally).
-6. Run **Actions → Linux Snap Release (Ubuntu App Center)** (`workflow_dispatch`, channel `candidate` or `stable`), or push a `v*.*.*` git tag.
+5. Store `/tmp/snapcraft.login` in GitHub repository secret `SNAPCRAFT_STORE_CREDENTIALS`, then delete `/tmp/snapcraft.login`.
+6. Run **Actions → Linux Snap Release (Ubuntu App Center)** (`workflow_dispatch`, channel `candidate` or `stable`), push a `v*.*.*` tag, or pack locally on a `core24` LXD host (see [`docs/release-playbook.md`](../../docs/release-playbook.md)).
 
 ---
 
 ## 3. Linux Host Architecture Notes
 
-- **Portal File Dialogs (`apps/svpp-studio/host/host_linux.cpp`):** Uses `GtkFileChooserNative` dispatched safely onto the GTK main loop, automatically routing through `xdg-desktop-portal` inside strict Snap & Flatpak sandboxes.
-- **Asset Discovery (`apps/svpp-studio/host/main.cpp`, `studio_controller.cpp`, `apps/svpp/cli_cov_uvm.hpp`):** Resolves `/proc/self/exe` → `../share/svpp/dist` and `../share/svpp/uvm` (plus `SVPP_DIST_DIR` / `SVPP_SHARE_DIR` env overrides and `$SNAP_USER_COMMON/live-bridge` for the MCP mailbox).
+- **Portal File Dialogs (`apps/svpp-studio/host/host_linux.cpp`):** Uses `GtkFileChooserNative` marshaled onto the GTK main loop, routing through `xdg-desktop-portal` inside strict Snap and Flatpak sandboxes.
+- **Asset Discovery (`apps/svpp-studio/host/main.cpp`, `studio_controller.cpp`, `apps/svpp/cli_cov_uvm.hpp`):** Resolves `/proc/self/exe` -> `../share/svpp/dist` and `../share/svpp/uvm`, with `SVPP_DIST_DIR` / `SVPP_SHARE_DIR` env overrides and `$SNAP_USER_COMMON/live-bridge` for the live MCP mailbox.
 - **Local Verification on Ubuntu 24.04:**
   ```bash
   snapcraft pack
   sudo snap install --dangerous ./svpp_1.5.0_*.snap
-  svpp          # launches SV++ Studio desktop window
+  svpp          # launches SV++ desktop window
   svpp.cli --help
   ```
