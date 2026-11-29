@@ -106,7 +106,8 @@ if [[ "${SKIP_BUILD}" -eq 0 ]]; then
   fi
 fi
 
-if [[ "${MODE}" == "mas" && -x "${MAS_BUILD_DIR}/apps/svpp-studio/host/svpp-studio" ]]; then
+if [[ "${MODE}" == "mas" ]]; then
+  # Strictly require the dedicated SVPP_MAS_SANDBOX=ON build — never fall back to direct or /Applications
   STUDIO_BIN="${MAS_BUILD_DIR}/apps/svpp-studio/host/svpp-studio"
 else
   STUDIO_BIN="${DIRECT_BUILD_DIR}/apps/svpp-studio/host/svpp-studio"
@@ -114,18 +115,24 @@ fi
 CLI_BIN="${DIRECT_BUILD_DIR}/apps/svpp/svpp"
 DIST_DIR="${REPO_ROOT}/apps/svpp-studio/dist"
 
-if [[ ! -x "${STUDIO_BIN}" && -x "/Applications/SV++.app/Contents/MacOS/svpp-studio" && "${SKIP_BUILD}" -eq 1 ]]; then
-  STUDIO_BIN="/Applications/SV++.app/Contents/MacOS/svpp-studio"
-fi
-if [[ ! -x "${CLI_BIN}" && -x "/Applications/SV++.app/Contents/MacOS/svpp" && "${SKIP_BUILD}" -eq 1 ]]; then
-  CLI_BIN="/Applications/SV++.app/Contents/MacOS/svpp"
-fi
-if [[ ! -f "${DIST_DIR}/index.html" && -f "/Applications/SV++.app/Contents/Resources/dist/index.html" && "${SKIP_BUILD}" -eq 1 ]]; then
-  DIST_DIR="/Applications/SV++.app/Contents/Resources/dist"
+if [[ "${MODE}" == "direct" && "${SKIP_BUILD}" -eq 1 ]]; then
+  if [[ ! -x "${STUDIO_BIN}" && -x "/Applications/SV++.app/Contents/MacOS/svpp-studio" ]]; then
+    STUDIO_BIN="/Applications/SV++.app/Contents/MacOS/svpp-studio"
+  fi
+  if [[ ! -x "${CLI_BIN}" && -x "/Applications/SV++.app/Contents/MacOS/svpp" ]]; then
+    CLI_BIN="/Applications/SV++.app/Contents/MacOS/svpp"
+  fi
+  if [[ ! -f "${DIST_DIR}/index.html" && -f "/Applications/SV++.app/Contents/Resources/dist/index.html" ]]; then
+    DIST_DIR="/Applications/SV++.app/Contents/Resources/dist"
+  fi
 fi
 
 if [[ ! -x "${STUDIO_BIN}" ]]; then
-  echo "ERROR: svpp-studio binary not found at ${STUDIO_BIN}" >&2
+  if [[ "${MODE}" == "mas" ]]; then
+    echo "ERROR: MAS sandbox svpp-studio binary (-DSVPP_MAS_SANDBOX=ON) not found at ${STUDIO_BIN}. Run without --skip-build or build ${MAS_BUILD_DIR} first." >&2
+  else
+    echo "ERROR: svpp-studio binary not found at ${STUDIO_BIN}" >&2
+  fi
   exit 1
 fi
 if [[ "${MODE}" == "direct" && ! -x "${CLI_BIN}" ]]; then
