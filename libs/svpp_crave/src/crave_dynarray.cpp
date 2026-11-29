@@ -11,8 +11,8 @@ namespace {
 constexpr uint32_t kDefaultDynArraySizeCap = 256u;
 constexpr uint32_t kHardDynArraySizeCap = 4096u;
 
-void CollectSizeRefsExpr(const ir::ConstraintExpr& expr,
-                         std::unordered_set<std::string>& out_names, uint32_t& max_const) {
+void CollectSizeRefsExpr(const ir::ConstraintExpr& expr, std::unordered_set<std::string>& out_names,
+                         uint32_t& max_const) {
   std::visit(
       [&](const auto& node) {
         using T = std::decay_t<decltype(node)>;
@@ -76,8 +76,8 @@ void CollectSizeRefsExpr(const ir::ConstraintExpr& expr,
       expr.node);
 }
 
-void CollectSizeRefsItem(const ir::ConstraintItem& item,
-                         std::unordered_set<std::string>& out_names, uint32_t& max_const) {
+void CollectSizeRefsItem(const ir::ConstraintItem& item, std::unordered_set<std::string>& out_names,
+                         uint32_t& max_const) {
   std::visit(
       [&](const auto& node) {
         using T = std::decay_t<decltype(node)>;

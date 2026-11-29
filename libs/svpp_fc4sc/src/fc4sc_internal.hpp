@@ -36,6 +36,11 @@ using Interval64 = fc4sc::interval_t<int64_t>;
 void ParseIllegalExceptionMessage(std::string_view msg, std::string& bin_name,
                                   int64_t& value) noexcept;
 
+struct WildcardBinMeta {
+  bool has_real_intervals = true;
+  std::vector<ir::WildcardPatternIR> patterns;
+};
+
 struct CpCustomMeta {
   bool any_bin_iff = false;
   bool any_sparse_wc = false;
@@ -43,9 +48,9 @@ struct CpCustomMeta {
   std::vector<size_t> ignore_spec_idx;
   std::vector<size_t> illegal_spec_idx;
   std::vector<size_t> default_spec_idx;
-  std::vector<std::vector<ir::WildcardPatternIR>> regular_wildcards;
-  std::vector<std::vector<ir::WildcardPatternIR>> ignore_wildcards;
-  std::vector<std::vector<ir::WildcardPatternIR>> illegal_wildcards;
+  std::vector<WildcardBinMeta> regular_wildcards;
+  std::vector<WildcardBinMeta> ignore_wildcards;
+  std::vector<WildcardBinMeta> illegal_wildcards;
 
   [[nodiscard]] bool NeedsCustom() const noexcept { return any_bin_iff || any_sparse_wc; }
 };

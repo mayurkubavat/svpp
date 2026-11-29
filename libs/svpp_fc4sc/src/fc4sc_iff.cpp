@@ -15,14 +15,13 @@ bool BinIffPasses(size_t spec_idx, const std::vector<uint8_t>& bin_iffs) noexcep
   return bin_iffs[spec_idx] != 0u;
 }
 
-bool MatchAndHitBin(fc4sc::bin_base_data_model* bd, int64_t val,
-                    const std::vector<ir::WildcardPatternIR>& wildcards) {
+bool MatchAndHitBin(fc4sc::bin_base_data_model* bd, int64_t val, const WildcardBinMeta& wc_meta) {
   if (bd == nullptr) {
     return false;
   }
-  if (!wildcards.empty()) {
-    const uint64_t uv = static_cast<uint64_t>(val);
-    for (const ir::WildcardPatternIR& wp : wildcards) {
+  if (!wc_meta.patterns.empty()) {
+    const auto uv = static_cast<uint64_t>(val);
+    for (const ir::WildcardPatternIR& wp : wc_meta.patterns) {
       if ((uv & wp.mask) == (wp.value & wp.mask)) {
         auto& hits = bd->get_interval_hits();
         if (!hits.empty()) {
@@ -31,7 +30,9 @@ bool MatchAndHitBin(fc4sc::bin_base_data_model* bd, int64_t val,
         return true;
       }
     }
-    return false;
+    if (!wc_meta.has_real_intervals) {
+      return false;
+    }
   }
   auto* typed = dynamic_cast<fc4sc::bin_data_model<int64_t>*>(bd);
   if (typed == nullptr) {
@@ -74,8 +75,7 @@ void RecordIllegalException(const fc4sc::illegal_bin_sample_exception& e,
 void SampleCoverpointCustom(fc4sc::coverpoint<int64_t>& cp, const CpCustomMeta& meta, int64_t val,
                             bool cp_iff_pass, const std::vector<uint8_t>& bin_iffs,
                             const std::string& type_name, const std::string& inst_name,
-                            SourceLoc loc, uint64_t sim_time,
-                            std::vector<sim::IllegalBinHit>& hits,
+                            SourceLoc loc, uint64_t sim_time, std::vector<sim::IllegalBinHit>& hits,
                             std::vector<sim::IllegalBinHit>& recorded_illegal_hits) {
   cp.last_sample_success = false;
   cp.last_bin_index_hit = 0;
@@ -90,13 +90,13 @@ void SampleCoverpointCustom(fc4sc::coverpoint<int64_t>& cp, const CpCustomMeta& 
   }
 
   // 1. Ignore bins (only those whose per-bin `iff` evaluates true).
+  const WildcardBinMeta default_wc{};
   for (size_t i = 0; i < cpd->ignore_bins_data.size(); ++i) {
     const size_t sidx = (i < meta.ignore_spec_idx.size()) ? meta.ignore_spec_idx[i] : i;
     if (!BinIffPasses(sidx, bin_iffs)) {
       continue;
     }
-    const std::vector<ir::WildcardPatternIR> empty_wc;
-    const auto& wc = (i < meta.ignore_wildcards.size()) ? meta.ignore_wildcards[i] : empty_wc;
+    const auto& wc = (i < meta.ignore_wildcards.size()) ? meta.ignore_wildcards[i] : default_wc;
     if (MatchAndHitBin(cpd->ignore_bins_data[i], val, wc)) {
       cpd->misses++;
       return;
@@ -110,8 +110,7 @@ void SampleCoverpointCustom(fc4sc::coverpoint<int64_t>& cp, const CpCustomMeta& 
     if (!BinIffPasses(sidx, bin_iffs)) {
       continue;
     }
-    const std::vector<ir::WildcardPatternIR> empty_wc;
-    const auto& wc = (i < meta.illegal_wildcards.size()) ? meta.illegal_wildcards[i] : empty_wc;
+    const auto& wc = (i < meta.illegal_wildcards.size()) ? meta.illegal_wildcards[i] : default_wc;
     if (MatchAndHitBin(cpd->illegal_bins_data[i], val, wc)) {
       sim::IllegalBinHit hit;
       hit.time = sim_time;
@@ -134,8 +133,7 @@ void SampleCoverpointCustom(fc4sc::coverpoint<int64_t>& cp, const CpCustomMeta& 
     if (!BinIffPasses(sidx, bin_iffs)) {
       continue;
     }
-    const std::vector<ir::WildcardPatternIR> empty_wc;
-    const auto& wc = (i < meta.regular_wildcards.size()) ? meta.regular_wildcards[i] : empty_wc;
+    const auto& wc = (i < meta.regular_wildcards.size()) ? meta.regular_wildcards[i] : default_wc;
     if (MatchAndHitBin(cpd->bins_data[i], val, wc)) {
       cp.last_bin_index_hit = i;
       cp.last_sample_success = true;
@@ -206,9 +204,9 @@ void SvppFc4scCollector::SampleCovergroupCustom(
       if (has_custom) {
         const std::vector<uint8_t> empty_iffs;
         const auto sv_it = cp_sv_map.find(cp->name());
-        const auto& bin_iffs =
-            (sv_it != cp_sv_map.end() && sv_it->second != nullptr) ? sv_it->second->bin_iff_pass
-                                                                   : empty_iffs;
+        const auto& bin_iffs = (sv_it != cp_sv_map.end() && sv_it->second != nullptr)
+                                   ? sv_it->second->bin_iff_pass
+                                   : empty_iffs;
         const int64_t val = (cp_idx < inst.staged_vals.size()) ? inst.staged_vals[cp_idx] : 0;
         const bool iff_ok = (cp_idx < inst.staged_iffs.size()) ? inst.staged_iffs[cp_idx] : false;
         SampleCoverpointCustom(*cp, ts->cp_custom[cp_idx], val, iff_ok, bin_iffs, inst.type_name,
@@ -251,8 +249,8 @@ void SvppFc4scCollector::SampleCovergroupCustom(
         crs->sample();
       } catch (fc4sc::illegal_bin_sample_exception& e) {
         e.update_cvg_info(inst.inst_name);
-        RecordIllegalException(e, inst.type_name, inst.inst_name, inst.loc, sim_time,
-                               inst.cp_index, inst.staged_vals, hits, recorded_illegal_hits);
+        RecordIllegalException(e, inst.type_name, inst.inst_name, inst.loc, sim_time, inst.cp_index,
+                               inst.staged_vals, hits, recorded_illegal_hits);
       }
     }
   }

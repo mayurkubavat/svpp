@@ -38,10 +38,10 @@ Result<lang::Expr> CloneWithoutLocalPrefix(const lang::Expr& expr) {
           .node =
               lang::IndexExpr{
                   .base = std::make_unique<lang::Expr>(std::move(base_copy)),
-                  .index = std::make_unique<lang::Expr>(lang::Expr{
-                      .node = lang::IdentExpr{.package_scope = idx_id->package_scope,
-                                              .name = idx_id->name},
-                      .loc = ix->index->loc}),
+                  .index = std::make_unique<lang::Expr>(
+                      lang::Expr{.node = lang::IdentExpr{.package_scope = idx_id->package_scope,
+                                                         .name = idx_id->name},
+                                 .loc = ix->index->loc}),
               },
           .loc = expr.loc,
       };
@@ -198,13 +198,14 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerCrvModeStmt(const lang::Ca
     ms.target_name = inner->member;
   } else if (const auto* bid = std::get_if<lang::IdentExpr>(&mem->base->node);
              bid != nullptr && current_class_.IsValid()) {
-    // Disambiguate `x.rand_mode(0)` / `c_blk.constraint_mode(0)` on `this` vs `other_obj.rand_mode(0)`.
+    // Disambiguate `x.rand_mode(0)` / `c_blk.constraint_mode(0)` on `this` vs
+    // `other_obj.rand_mode(0)`.
     const bool is_other_obj = (InferClassDefOfExpr(*mem->base, sidx, fb) != nullptr);
     const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
     const bool is_this_field = cdef.field_index.contains(bid->name);
     if (!is_other_obj && (is_cm || is_this_field)) {
-      ms.obj_expr = std::make_unique<ir::IrExpr>(
-          ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = mem->base->loc});
+      ms.obj_expr =
+          std::make_unique<ir::IrExpr>(ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = mem->base->loc});
       ms.target_name = bid->name;
     } else {
       auto obj = LowerExpr(*mem->base, sidx, fb, nullptr, pkg_ctx);
@@ -258,8 +259,8 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerCrvModeExpr(const lang::Ca
     const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
     const bool is_this_field = cdef.field_index.contains(bid->name);
     if (!is_other_obj && (is_cm || is_this_field)) {
-      mq.obj_expr = std::make_unique<ir::IrExpr>(
-          ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = mem->base->loc});
+      mq.obj_expr =
+          std::make_unique<ir::IrExpr>(ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = mem->base->loc});
       mq.target_name = bid->name;
     } else {
       auto obj = LowerExpr(*mem->base, sidx, fb, nullptr, pkg_ctx);

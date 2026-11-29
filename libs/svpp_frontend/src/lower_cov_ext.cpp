@@ -77,8 +77,7 @@ std::optional<int64_t> EvalWithItemExpr(const lang::Expr& expr, int64_t item_val
                                         bool cp_signed, const lang::ElaboratedInstance* elab) {
   if (const auto* lit = std::get_if<lang::IntLiteralExpr>(&expr.node); lit != nullptr) {
     if (auto parsed = Logic4::ParseSvLiteral(lit->raw); parsed.has_value()) {
-      return static_cast<int64_t>(
-          parsed->Resize(64, parsed->IsSigned()).ToU64().value_or(0));
+      return static_cast<int64_t>(parsed->Resize(64, parsed->IsSigned()).ToU64().value_or(0));
     }
     return std::nullopt;
   }
@@ -104,12 +103,12 @@ std::optional<int64_t> EvalWithItemExpr(const lang::Expr& expr, int64_t item_val
     if (!ov.has_value()) {
       return std::nullopt;
     }
-    const uint64_t uv = static_cast<uint64_t>(*ov);
+    const auto uv = static_cast<uint64_t>(*ov);
     const uint32_t w = std::min<uint32_t>(std::max<uint32_t>(1u, cp_w), 64u);
     const uint64_t mask = (w >= 64u) ? ~uint64_t{0} : ((uint64_t{1} << w) - 1u);
     switch (u->op) {
       case lang::UnaryOp::kPlus:
-        return *ov;
+        return ov;
       case lang::UnaryOp::kMinus:
         return -*ov;
       case lang::UnaryOp::kBitNot:
@@ -125,9 +124,9 @@ std::optional<int64_t> EvalWithItemExpr(const lang::Expr& expr, int64_t item_val
       case lang::UnaryOp::kRedNor:
         return ((uv & mask) == 0u) ? 1 : 0;
       case lang::UnaryOp::kRedXor:
-        return (std::popcount(uv & mask) & 1) != 0 ? 1 : 0;
+        return (static_cast<unsigned>(std::popcount(uv & mask)) & 1u) != 0u ? 1 : 0;
       case lang::UnaryOp::kRedXnor:
-        return (std::popcount(uv & mask) & 1) == 0 ? 1 : 0;
+        return (static_cast<unsigned>(std::popcount(uv & mask)) & 1u) == 0u ? 1 : 0;
       default:
         return std::nullopt;
     }
@@ -138,8 +137,8 @@ std::optional<int64_t> EvalWithItemExpr(const lang::Expr& expr, int64_t item_val
     if (!lv.has_value() || !rv.has_value()) {
       return std::nullopt;
     }
-    const uint64_t lu = static_cast<uint64_t>(*lv);
-    const uint64_t ru = static_cast<uint64_t>(*rv);
+    const auto lu = static_cast<uint64_t>(*lv);
+    const auto ru = static_cast<uint64_t>(*rv);
     switch (b->op) {
       case lang::BinaryOp::kAdd:
         return *lv + *rv;
@@ -184,8 +183,16 @@ std::optional<int64_t> EvalWithItemExpr(const lang::Expr& expr, int64_t item_val
         return (ru >= 64u) ? 0 : static_cast<int64_t>(lu << ru);
       case lang::BinaryOp::kShr:
         return (ru >= 64u) ? 0 : static_cast<int64_t>(lu >> ru);
-      case lang::BinaryOp::kAShr:
-        return (ru >= 64u) ? ((*lv < 0) ? -1 : 0) : (*lv >> ru);
+      case lang::BinaryOp::kAShr: {
+        if (ru >= 64u) {
+          return (*lv < 0) ? -1 : 0;
+        }
+        if (ru == 0u) {
+          return lv;
+        }
+        const uint64_t sign_ext = (*lv < 0) ? (~uint64_t{0} << (64u - ru)) : uint64_t{0};
+        return static_cast<int64_t>((lu >> ru) | sign_ext);
+      }
       default:
         return std::nullopt;
     }

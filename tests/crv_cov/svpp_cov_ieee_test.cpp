@@ -397,15 +397,13 @@ endmodule
   int unmerged_found = 0;
   for (const auto& cg : parsed->covergroups) {
     if (cg.inst_name.find("m0") != std::string::npos ||
-        cg.inst_name.find("m1") != std::string::npos ||
-        cg.type_name == "cg_merged") {
+        cg.inst_name.find("m1") != std::string::npos || cg.type_name == "cg_merged") {
       EXPECT_TRUE(cg.per_instance);
       EXPECT_TRUE(cg.merge_instances);
       EXPECT_EQ(cg.at_least, 3u);
       ++merged_found;
     } else if (cg.inst_name.find("u0") != std::string::npos ||
-               cg.inst_name.find("u1") != std::string::npos ||
-               cg.type_name == "cg_unmerged") {
+               cg.inst_name.find("u1") != std::string::npos || cg.type_name == "cg_unmerged") {
       EXPECT_TRUE(cg.per_instance);
       EXPECT_FALSE(cg.merge_instances);
       EXPECT_EQ(cg.at_least, 2u);
@@ -420,27 +418,40 @@ endmodule
 TEST(SvppCovIeeeTest, SparseWideWildcardAndCrossBinIff) {
   const std::string sv = R"sv(
 module top;
-  covergroup cg_sparse with function sample(bit [31:0] w, bit a, bit b, bit ig_en);
+  covergroup cg_sparse with function sample(bit [31:0] w, bit a, bit b, bit bin_en, bit ill_en);
     cp_wide: coverpoint w {
-      // 16 non-contiguous don't-care bits (>4096 blocks) -> exercises bitmask matcher!
-      wildcard bins sparse_pat = { 32'b1?0?1?0?1?0?1?0?1?0?1?0?1?0?1?0? };
+      // Mixed explicit value + 16 non-contiguous don't-care bits (>4096 blocks) -> tests BOTH paths!
+      wildcard bins sparse_pat = { 32'h0000_0042, 32'b1?0?1?0?1?0?1?0?1?0?1?0?1?0?1?0? };
     }
     cp_a: coverpoint a { bins a0 = {0}; bins a1 = {1}; }
     cp_b: coverpoint b { bins b0 = {0}; bins b1 = {1}; }
     cx_ab: cross cp_a, cp_b {
-      ignore_bins ig_00 = binsof(cp_a.a0) && binsof(cp_b.b0) iff (ig_en);
+      bins b_00 = binsof(cp_a.a0) && binsof(cp_b.b0) iff (bin_en);
+      illegal_bins il_11 = binsof(cp_a.a1) && binsof(cp_b.b1) iff (ill_en);
     }
   endgroup
 
   cg_sparse c;
+  int cov_before_bin_en = -1;
+  int cov_after_bin_en = -1;
   initial begin
     c = new();
-    // Non-matching wide pattern (MSB is 0 instead of 1)
-    c.sample(32'h0000_0000, 0, 1, 1);
-    // Matching wide pattern: bit[31]=1, bit[29]=0, ..., bit[3]=1, bit[1]=0 => 32'h8888_8888
-    c.sample(32'h8888_8888, 1, 0, 1);
-    // Another matching pattern with don't-care bits set: 32'hDDDD_DDDD (1101 -> bits 3,1 are 1,0!)
-    c.sample(32'hDDDD_DDDD, 1, 1, 1);
+    // 1. Sample (0,0) with bin_en=0 -> b_00 MUST NOT hit; w=0 does NOT match sparse_pat.
+    c.sample(32'h0000_0000, 0, 0, 0, 0);
+    // 2. Sample (1,1) with ill_en=0 -> il_11 MUST NOT trigger illegal hit!
+    //    w=32'h0000_0042 matches explicit interval in mixed wildcard bin -> hits=1!
+    c.sample(32'h0000_0042, 1, 1, 0, 0);
+    // 3. Hit auto bins (0,1) and (1,0) and sparse wildcard patterns -> hits=2,3!
+    c.sample(32'h8888_8888, 0, 1, 0, 0);
+    c.sample(32'hDDDD_DDDD, 1, 0, 0, 0);
+    cov_before_bin_en = c.get_inst_coverage();
+
+    // 4. Now toggle bin_en=1 and sample (0,0) -> b_00 hits!
+    c.sample(32'h0000_0000, 0, 0, 1, 0);
+    cov_after_bin_en = c.get_inst_coverage();
+
+    // 5. Now toggle ill_en=1 and sample (1,1) -> il_11 MUST trigger illegal hit!
+    c.sample(32'h0000_0000, 1, 1, 0, 1);
     $finish;
   end
 endmodule
@@ -455,17 +466,28 @@ endmodule
   auto run = kernel.Run();
   ASSERT_TRUE(run.has_value()) << run.error().Format();
 
+  auto read_u32 = [&](std::string_view name) -> uint64_t {
+    const auto sid = design->FindSignal(std::string("top.") + std::string(name));
+    EXPECT_TRUE(sid.has_value()) << name;
+    return sid.has_value() ? kernel.State().ReadEffective(*sid)->ToU64().value_or(0) : 0;
+  };
+  EXPECT_LT(read_u32("cov_before_bin_en"), read_u32("cov_after_bin_en"));
+
   const auto rep = collector->BuildReport();
   ASSERT_EQ(rep.covergroups.size(), 1u);
   ASSERT_EQ(rep.covergroups[0].coverpoints.size(), 3u);
   EXPECT_DOUBLE_EQ(rep.covergroups[0].coverpoints[0].coverage_pct, 100.0);
   ASSERT_EQ(rep.covergroups[0].coverpoints[0].bins.size(), 1u);
-  EXPECT_EQ(rep.covergroups[0].coverpoints[0].bins[0].hits, 2u);
-  // cx_ab has 3 legal cross bins (00 ignored), all 3 hit (01, 10, 11) => 100%!
+  // 0x42 (explicit interval) + 0x8888_8888 (bitmask) + 0xDDDD_DDDD (bitmask) = 3 hits!
+  EXPECT_EQ(rep.covergroups[0].coverpoints[0].bins[0].hits, 3u);
+  // cx_ab has 3 legal cross bins (b_00 + auto (0,1) + auto (1,0)); all 3 hit => 100%!
   ASSERT_EQ(rep.covergroups[0].crosses.size(), 1u);
   EXPECT_EQ(rep.covergroups[0].crosses[0].total_bins, 3u);
   EXPECT_EQ(rep.covergroups[0].crosses[0].covered_bins, 3u);
   EXPECT_DOUBLE_EQ(rep.covergroups[0].crosses[0].coverage_pct, 100.0);
+  // il_11 fired ONLY on step 5 (ill_en=1), NOT on step 2 (ill_en=0)!
+  ASSERT_EQ(run->illegal_bin_hits.size(), 1u);
+  EXPECT_EQ(run->illegal_bin_hits[0].bin_name, "il_11");
 }
 
 }  // namespace
