@@ -162,8 +162,46 @@ UVM_DEST_DIR="${APP_DIR}/Contents/share/uvm"
 rm -rf "${STAGE_DIR}"
 mkdir -p "${MACOS_DIR}" "${FRAMEWORKS_DIR}" "${RESOURCES_DIR}/dist" "${UVM_DEST_DIR}"
 
-echo "==> Generating SV++ AppIcon.icns"
+echo "==> Generating SV++ AppIcon.icns & compiled Assets.car (App Store Connect logo)"
 python3 scripts/generate_app_icon.py --icns "${RESOURCES_DIR}/AppIcon.icns"
+ASSET_TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "${ASSET_TMP_DIR}"' EXIT
+ICONSET_DIR="${ASSET_TMP_DIR}/AppIcon.iconset"
+APPICONSET_DIR="${ASSET_TMP_DIR}/Assets.xcassets/AppIcon.appiconset"
+mkdir -p "${APPICONSET_DIR}"
+iconutil -c iconset -o "${ICONSET_DIR}" "${RESOURCES_DIR}/AppIcon.icns"
+cp "${ICONSET_DIR}"/*.png "${APPICONSET_DIR}/"
+cat > "${ASSET_TMP_DIR}/Assets.xcassets/Contents.json" <<'JSON'
+{ "info": { "author": "xcode", "version": 1 } }
+JSON
+cat > "${APPICONSET_DIR}/Contents.json" <<'JSON'
+{
+  "images": [
+    { "filename": "icon_16x16.png",      "idiom": "mac", "scale": "1x", "size": "16x16" },
+    { "filename": "icon_16x16@2x.png",   "idiom": "mac", "scale": "2x", "size": "16x16" },
+    { "filename": "icon_32x32.png",      "idiom": "mac", "scale": "1x", "size": "32x32" },
+    { "filename": "icon_32x32@2x.png",   "idiom": "mac", "scale": "2x", "size": "32x32" },
+    { "filename": "icon_128x128.png",    "idiom": "mac", "scale": "1x", "size": "128x128" },
+    { "filename": "icon_128x128@2x.png", "idiom": "mac", "scale": "2x", "size": "128x128" },
+    { "filename": "icon_256x256.png",    "idiom": "mac", "scale": "1x", "size": "256x256" },
+    { "filename": "icon_256x256@2x.png", "idiom": "mac", "scale": "2x", "size": "256x256" },
+    { "filename": "icon_512x512.png",    "idiom": "mac", "scale": "1x", "size": "512x512" },
+    { "filename": "icon_512x512@2x.png", "idiom": "mac", "scale": "2x", "size": "512x512" }
+  ],
+  "info": { "author": "xcode", "version": 1 }
+}
+JSON
+xcrun actool \
+  --compile "${RESOURCES_DIR}" \
+  --platform macosx \
+  --minimum-deployment-target "${MIN_MACOS}" \
+  --app-icon AppIcon \
+  --output-partial-info-plist "${ASSET_TMP_DIR}/assetcatalog_generated_info.plist" \
+  "${ASSET_TMP_DIR}/Assets.xcassets" >/dev/null
+if [[ ! -s "${RESOURCES_DIR}/Assets.car" ]]; then
+  echo "ERROR: actool failed to generate ${RESOURCES_DIR}/Assets.car" >&2
+  exit 1
+fi
 
 echo "==> Assembling ${APP_DIR} (mode=${MODE}, version=${VERSION} (${BUILD_NUMBER}))"
 cp "${STUDIO_BIN}" "${MACOS_DIR}/svpp-studio"
@@ -190,13 +228,43 @@ for uvm_req in uvm_pkg.sv uvm_macros.svh uvm_seq.svh uvm_reg.svh; do
   fi
 done
 
-# Render Info.plist from template and validate with plutil
+# Render Info.plist from template, inject Xcode/SDK DT* metadata & CFBundleIconName, and validate
 sed \
   -e "s/@VERSION@/${VERSION}/g" \
   -e "s/@BUILD_NUMBER@/${BUILD_NUMBER}/g" \
   -e "s/@MIN_MACOS@/${MIN_MACOS}/g" \
   "${REPO_ROOT}/packaging/macos/Info.plist.in" > "${APP_DIR}/Contents/Info.plist"
-plutil -lint "${APP_DIR}/Contents/Info.plist" >/dev/null
+
+PLIST_PATH="${APP_DIR}/Contents/Info.plist"
+SDK_VER="$(xcrun --sdk macosx --show-sdk-version 2>/dev/null || echo '15.0')"
+SDK_BUILD="$(xcrun --sdk macosx --show-sdk-build-version 2>/dev/null || echo '24A335')"
+HOST_OS_BUILD="$(sw_vers -buildVersion 2>/dev/null || echo "${SDK_BUILD}")"
+XCODE_VER_RAW="$(xcodebuild -version 2>/dev/null | awk '/^Xcode /{print $2; exit}' || echo '16.0')"
+XCODE_BUILD="$(xcodebuild -version 2>/dev/null | awk '/^Build version /{print $3; exit}' || echo '16A242d')"
+# Format DTXcode as 4-digit MMmm (e.g. 27.2 -> 2720, 16.2 -> 1620)
+XCODE_MAJOR="${XCODE_VER_RAW%%.*}"
+XCODE_MINOR_PART="${XCODE_VER_RAW#*.}"
+XCODE_MINOR="${XCODE_MINOR_PART%%.*}"
+[[ "${XCODE_MINOR}" == "${XCODE_VER_RAW}" ]] && XCODE_MINOR="0"
+DT_XCODE="$(printf '%02d%d0' "${XCODE_MAJOR}" "${XCODE_MINOR}")"
+
+plist_set() {
+  local key="$1"
+  local val="$2"
+  /usr/libexec/PlistBuddy -c "Set :${key} ${val}" "${PLIST_PATH}" 2>/dev/null || \
+    /usr/libexec/PlistBuddy -c "Add :${key} string ${val}" "${PLIST_PATH}"
+}
+plist_set "CFBundleIconName" "AppIcon"
+plist_set "BuildMachineOSBuild" "${HOST_OS_BUILD}"
+plist_set "DTCompiler" "com.apple.compilers.llvm.clang.1_0"
+plist_set "DTPlatformBuild" "${SDK_BUILD}"
+plist_set "DTPlatformName" "macosx"
+plist_set "DTPlatformVersion" "${SDK_VER}"
+plist_set "DTSDKBuild" "${SDK_BUILD}"
+plist_set "DTSDKName" "macosx${SDK_VER}"
+plist_set "DTXcode" "${DT_XCODE}"
+plist_set "DTXcodeBuild" "${XCODE_BUILD}"
+plutil -lint "${PLIST_PATH}" >/dev/null
 
 # Track original source directories of vendored dylibs so @loader_path/* resolves reliably
 DYLIB_ORIGIN_MAP="${STAGE_DIR}/.dylib_origins.tsv"
