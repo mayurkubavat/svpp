@@ -226,7 +226,36 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
         }
       }
     }
-    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr obj_e, LowerExpr(*mem->base, sidx, fb, nullptr, ""));
+    const std::string eff_pkg =
+        !current_pkg_ctx_.empty()
+            ? current_pkg_ctx_
+            : (current_class_.IsValid() && current_class_.Index() < class_pkg_by_id_.size()
+                   ? class_pkg_by_id_[current_class_.Index()]
+                   : std::string{});
+    if (current_class_.IsValid()) {
+      if (const auto* mid = std::get_if<lang::IdentExpr>(&mem->base->node);
+          mid != nullptr && mid->scope_chain.empty() && mid->package_scope.empty()) {
+        const std::string key = mid->name + "." + mem->member;
+        ClassId walk = current_class_;
+        for (uint32_t g = 0; g < 32u && walk.IsValid(); ++g) {
+          const ir::SimClassDef& wc = design_.classes[walk.Index()];
+          if (const auto sfit = wc.static_fields.find(key); sfit != wc.static_fields.end()) {
+            const ir::SimSignal& s = design_.signals[sfit->second.Index()];
+            return ir::IrLvalue{
+                .target = ir::SignalLval{.signal = sfit->second, .slice = std::nullopt},
+                .width = s.width,
+                .is_signed = s.is_signed,
+                .four_state = s.four_state,
+                .hvl_kind = s.hvl_kind,
+                .class_id = s.class_id,
+                .enum_id = s.enum_id,
+            };
+          }
+          walk = wc.base_class;
+        }
+      }
+    }
+    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr obj_e, LowerExpr(*mem->base, sidx, fb, nullptr, eff_pkg));
     uint32_t fw = 64u;
     bool fsg = true;
     bool f4 = false;
@@ -234,6 +263,20 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
     ClassId fcid = ClassId::Invalid();
     if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb); cdef != nullptr) {
       SVPP_RETURN_IF_ERROR(CheckFieldAccess(*cdef, mem->member, expr.loc));
+      // IEEE 1800-2023 §8.9: Static property written via an object handle (`obj.static_prop = v`).
+      if (const auto sfit = cdef->static_fields.find(mem->member);
+          sfit != cdef->static_fields.end()) {
+        const ir::SimSignal& s = design_.signals[sfit->second.Index()];
+        return ir::IrLvalue{
+            .target = ir::SignalLval{.signal = sfit->second, .slice = std::nullopt},
+            .width = s.width,
+            .is_signed = s.is_signed,
+            .four_state = s.four_state,
+            .hvl_kind = s.hvl_kind,
+            .class_id = s.class_id,
+            .enum_id = s.enum_id,
+        };
+      }
       if (const auto fit = cdef->field_index.find(mem->member); fit != cdef->field_index.end()) {
         const ir::ClassFieldMeta& fm = cdef->fields[fit->second];
         fw = fm.width;
@@ -309,10 +352,13 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
                                          .handle_expr = std::move(he),
                                          .kind = hk,
                                          .key_expr = std::move(ke)},
-              .width = fm.elem_width,
-              .is_signed = fm.elem_signed,
-              .four_state = fm.four_state,
-              .hvl_kind = fm.hvl_elem_is_string ? ir::HvlKind::kString : ir::HvlKind::kNone,
+              .width = fm.class_id.IsValid() ? 64u : fm.elem_width,
+              .is_signed = fm.class_id.IsValid() ? false : fm.elem_signed,
+              .four_state = fm.class_id.IsValid() ? false : fm.four_state,
+              .hvl_kind = fm.hvl_elem_is_string ? ir::HvlKind::kString
+                                                : (fm.class_id.IsValid() ? ir::HvlKind::kClassObject
+                                                                         : ir::HvlKind::kNone),
+              .class_id = fm.class_id,
           };
         }
       }
@@ -330,10 +376,14 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
                                            .local_slot = std::nullopt,
                                            .kind = sig.hvl_kind,
                                            .key_expr = std::move(ke)},
-                .width = sig.hvl_elem_width,
-                .is_signed = sig.hvl_elem_signed,
+                .width = sig.class_id.IsValid() ? 64u : sig.hvl_elem_width,
+                .is_signed = sig.class_id.IsValid() ? false : sig.hvl_elem_signed,
                 .four_state = false,
-                .hvl_kind = sig.hvl_elem_is_string ? ir::HvlKind::kString : ir::HvlKind::kNone,
+                .hvl_kind =
+                    sig.hvl_elem_is_string
+                        ? ir::HvlKind::kString
+                        : (sig.class_id.IsValid() ? ir::HvlKind::kClassObject : ir::HvlKind::kNone),
+                .class_id = sig.class_id,
             };
           }
         }
@@ -350,10 +400,14 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
                                          .local_slot = std::nullopt,
                                          .kind = sig.hvl_kind,
                                          .key_expr = std::move(ke)},
-              .width = sig.hvl_elem_width,
-              .is_signed = sig.hvl_elem_signed,
+              .width = sig.class_id.IsValid() ? 64u : sig.hvl_elem_width,
+              .is_signed = sig.class_id.IsValid() ? false : sig.hvl_elem_signed,
               .four_state = false,
-              .hvl_kind = sig.hvl_elem_is_string ? ir::HvlKind::kString : ir::HvlKind::kNone,
+              .hvl_kind =
+                  sig.hvl_elem_is_string
+                      ? ir::HvlKind::kString
+                      : (sig.class_id.IsValid() ? ir::HvlKind::kClassObject : ir::HvlKind::kNone),
+              .class_id = sig.class_id,
           };
         }
         if (const auto fit = cdef.field_index.find(hid->name);
@@ -369,10 +423,13 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
                                          .handle_expr = std::move(he),
                                          .kind = hk,
                                          .key_expr = std::move(ke)},
-              .width = fm.elem_width,
-              .is_signed = fm.elem_signed,
-              .four_state = fm.four_state,
-              .hvl_kind = fm.hvl_elem_is_string ? ir::HvlKind::kString : ir::HvlKind::kNone,
+              .width = fm.class_id.IsValid() ? 64u : fm.elem_width,
+              .is_signed = fm.class_id.IsValid() ? false : fm.elem_signed,
+              .four_state = fm.class_id.IsValid() ? false : fm.four_state,
+              .hvl_kind = fm.hvl_elem_is_string ? ir::HvlKind::kString
+                                                : (fm.class_id.IsValid() ? ir::HvlKind::kClassObject
+                                                                         : ir::HvlKind::kNone),
+              .class_id = fm.class_id,
           };
         }
       }
@@ -386,10 +443,14 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
                                            .local_slot = lit->second,
                                            .kind = lmeta.hvl_kind,
                                            .key_expr = std::move(ke)},
-                .width = lmeta.hvl_elem_width,
-                .is_signed = lmeta.hvl_elem_signed,
+                .width = lmeta.class_id.IsValid() ? 64u : lmeta.hvl_elem_width,
+                .is_signed = lmeta.class_id.IsValid() ? false : lmeta.hvl_elem_signed,
                 .four_state = false,
-                .hvl_kind = lmeta.hvl_elem_is_string ? ir::HvlKind::kString : ir::HvlKind::kNone,
+                .hvl_kind = lmeta.hvl_elem_is_string
+                                ? ir::HvlKind::kString
+                                : (lmeta.class_id.IsValid() ? ir::HvlKind::kClassObject
+                                                            : ir::HvlKind::kNone),
+                .class_id = lmeta.class_id,
             };
           }
         }
@@ -406,10 +467,14 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
                                            .local_slot = std::nullopt,
                                            .kind = sig.hvl_kind,
                                            .key_expr = std::move(ke)},
-                .width = sig.hvl_elem_width,
-                .is_signed = sig.hvl_elem_signed,
+                .width = sig.class_id.IsValid() ? 64u : sig.hvl_elem_width,
+                .is_signed = sig.class_id.IsValid() ? false : sig.hvl_elem_signed,
                 .four_state = false,
-                .hvl_kind = sig.hvl_elem_is_string ? ir::HvlKind::kString : ir::HvlKind::kNone,
+                .hvl_kind =
+                    sig.hvl_elem_is_string
+                        ? ir::HvlKind::kString
+                        : (sig.class_id.IsValid() ? ir::HvlKind::kClassObject : ir::HvlKind::kNone),
+                .class_id = sig.class_id,
             };
           }
         }
@@ -654,6 +719,9 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
         hn.inst_name = cdef.name + "." + fm.name;
       }
     }
+  } else if (lhs.class_id.IsValid()) {
+    hn.kind = (ne.array_size != nullptr) ? ir::HvlKind::kDynArray : lhs.hvl_kind;
+    hn.class_id = lhs.class_id;
   }
   (void)lhs_ast;
   if (hn.kind == ir::HvlKind::kClassObject && hn.class_id.IsValid() &&
@@ -664,12 +732,19 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
         current_class_.Index() < class_ast_by_id_.size() &&
         current_class_.Index() < class_param_envs_.size()) {
       const lang::ClassDecl* cur_cls = class_ast_by_id_[current_class_.Index()];
-      if (cur_cls != nullptr && design_.classes[current_class_.Index()].name == cur_cls->name) {
-        for (const auto& [_, tp_rt] : class_param_envs_[current_class_.Index()].type_params) {
-          if (tp_rt.type_name == cdef.name) {
-            is_template_type_param_default = true;
-            break;
+      if (cur_cls != nullptr && !cur_cls->params.empty() &&
+          design_.classes[current_class_.Index()].name == cur_cls->name) {
+        ClassId walk = current_class_;
+        for (uint32_t g = 0; g < 16u && walk.IsValid() && !is_template_type_param_default; ++g) {
+          if (walk.Index() < class_param_envs_.size()) {
+            for (const auto& [_, tp_rt] : class_param_envs_[walk.Index()].type_params) {
+              if (tp_rt.type_name == cdef.name) {
+                is_template_type_param_default = true;
+                break;
+              }
+            }
           }
+          walk = design_.classes[walk.Index()].base_class;
         }
       }
     }

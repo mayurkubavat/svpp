@@ -31,6 +31,14 @@ ir::IrUnaryOp ConvertUnaryOp(lang::UnaryOp op) noexcept {
       return ir::IrUnaryOp::kRedXor;
     case lang::UnaryOp::kRedXnor:
       return ir::IrUnaryOp::kRedXnor;
+    case lang::UnaryOp::kPostInc:
+      return ir::IrUnaryOp::kPostInc;
+    case lang::UnaryOp::kPreInc:
+      return ir::IrUnaryOp::kPreInc;
+    case lang::UnaryOp::kPostDec:
+      return ir::IrUnaryOp::kPostDec;
+    case lang::UnaryOp::kPreDec:
+      return ir::IrUnaryOp::kPreDec;
     default:
       return ir::IrUnaryOp::kPlus;
   }
@@ -469,7 +477,10 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
   const NetKind nk = ConvertNetKind(esig.type.net_kind);
   ClassId cid = ClassId::Invalid();
   std::optional<uint32_t> cgid;
-  if (hvl_kind == ir::HvlKind::kClassObject) {
+  if (hvl_kind == ir::HvlKind::kClassObject ||
+      ((hvl_kind == ir::HvlKind::kQueue || hvl_kind == ir::HvlKind::kDynArray ||
+        hvl_kind == ir::HvlKind::kAssocArray) &&
+       esig.type.kind == lang::BaseTypeKind::kNamed)) {
     if (const auto cit = design_.class_by_name.find(esig.type.type_name);
         cit != design_.class_by_name.end()) {
       cid = cit->second;
@@ -482,6 +493,14 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
   }
   const bool key_is_str =
       !esig.unpacked_dims.empty() && esig.unpacked_dims[0].assoc_key_type == "string";
+  ClassId key_cid = ClassId::Invalid();
+  if (!esig.unpacked_dims.empty() &&
+      esig.unpacked_dims[0].kind == lang::RangeDim::Kind::kAssociative) {
+    if (const auto kcit = design_.class_by_name.find(esig.unpacked_dims[0].assoc_key_type);
+        kcit != design_.class_by_name.end()) {
+      key_cid = kcit->second;
+    }
+  }
   const std::optional<uint32_t> enum_id = RegisterEnumType(esig.type);
   design_.signals.push_back(ir::SimSignal{
       .id = sid,
@@ -499,6 +518,7 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
       .covergroup_id = cgid,
       .enum_id = enum_id,
       .hvl_key_is_string = key_is_str,
+      .hvl_key_class_id = key_cid,
       .hvl_elem_is_string = (esig.type.kind == lang::BaseTypeKind::kString),
       .hvl_elem_width = esig.type.width,
       .hvl_elem_signed = esig.type.is_signed,

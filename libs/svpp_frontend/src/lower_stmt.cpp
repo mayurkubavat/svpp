@@ -351,6 +351,57 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
               .loc = stmt.loc,
           });
         } else if constexpr (std::is_same_v<T, lang::ForkStmt>) {
+          // IEEE 1800-2023 §9.3.2: `fork automatic T v = init; ... join*` initializes
+          // fork-scoped variables in the enclosing frame before spawning child branches.
+          ir::BlockIrStmt pre_blk;
+          std::vector<std::pair<std::string, std::optional<uint32_t>>> saved_slots;
+          std::vector<std::pair<std::string, std::optional<lang::ResolvedType>>> saved_types;
+          if (fb != nullptr && !node.locals.empty()) {
+            for (const lang::VarDecl& lv : node.locals) {
+              if (const auto pit = fb->slot_by_name.find(lv.name); pit != fb->slot_by_name.end()) {
+                saved_slots.emplace_back(lv.name, pit->second);
+              } else {
+                saved_slots.emplace_back(lv.name, std::nullopt);
+              }
+              if (const auto tit = fb->type_by_name.find(lv.name); tit != fb->type_by_name.end()) {
+                saved_types.emplace_back(lv.name, tit->second);
+              } else {
+                saved_types.emplace_back(lv.name, std::nullopt);
+              }
+              const lang::ResolvedType lrt = ResolveDataTypeFull(lv.type, sidx);
+              const uint32_t slot =
+                  AddLocalSlot(*fb, lv.name, lrt, DefaultInitForType(lrt), lv.unpacked_dims);
+              if (lv.init != nullptr) {
+                const ir::LocalSlotMeta& lmeta = (*fb->slots)[slot];
+                ir::IrLvalue lhs{
+                    .target = ir::LocalLval{.slot = slot,
+                                            .width = lmeta.width,
+                                            .is_signed = lmeta.is_signed,
+                                            .four_state = lmeta.four_state,
+                                            .slice = std::nullopt},
+                    .width = lmeta.width,
+                    .is_signed = lmeta.is_signed,
+                    .four_state = lmeta.four_state,
+                    .hvl_kind = lmeta.hvl_kind,
+                    .class_id = lmeta.class_id,
+                    .enum_id = lmeta.enum_id,
+                };
+                ir::IrExprPtr rhs;
+                if (const auto* ne = std::get_if<lang::NewExpr>(&lv.init->node); ne != nullptr) {
+                  SVPP_ASSIGN_OR_RETURN(
+                      rhs, LowerNewExpr(*ne, lhs, *lv.init, sidx, fb, pkg_ctx, lv.loc));
+                } else {
+                  SVPP_ASSIGN_OR_RETURN(rhs, LowerExpr(*lv.init, sidx, fb, &lrt, pkg_ctx));
+                }
+                pre_blk.stmts.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
+                    .node =
+                        ir::AssignIrStmt{
+                            .non_blocking = false, .lhs = std::move(lhs), .rhs = std::move(rhs)},
+                    .loc = lv.loc,
+                }));
+              }
+            }
+          }
           ir::ForkIrStmt fk;
           if (node.join_kind == lang::ForkJoinKind::kJoinAny) {
             fk.join_kind = ir::IrForkJoinKind::kJoinAny;
@@ -363,7 +414,30 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
             SVPP_ASSIGN_OR_RETURN(ir::IrStmtPtr ir_br, LowerStmt(*br, sidx, fb, pkg_ctx));
             fk.branches.push_back(std::move(ir_br));
           }
-          return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(fk), .loc = stmt.loc});
+          if (fb != nullptr && !saved_slots.empty()) {
+            for (const auto& [name, prev] : saved_slots) {
+              if (prev.has_value()) {
+                fb->slot_by_name.insert_or_assign(name, *prev);
+              } else {
+                fb->slot_by_name.erase(name);
+              }
+            }
+            for (const auto& [name, prev] : saved_types) {
+              if (prev.has_value()) {
+                fb->type_by_name.insert_or_assign(name, *prev);
+              } else {
+                fb->type_by_name.erase(name);
+              }
+            }
+          }
+          auto fk_stmt =
+              std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(fk), .loc = stmt.loc});
+          if (pre_blk.stmts.empty()) {
+            return fk_stmt;
+          }
+          pre_blk.stmts.push_back(std::move(fk_stmt));
+          return std::make_unique<ir::IrStmt>(
+              ir::IrStmt{.node = std::move(pre_blk), .loc = stmt.loc});
         } else if constexpr (std::is_same_v<T, lang::TriggerStmt>) {
           SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ev_e,
                                 LowerExpr(*node.event_expr, sidx, fb, nullptr, pkg_ctx));
@@ -373,8 +447,10 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
             tr.event_sig = sr->signal;
           } else if (const auto* lr = std::get_if<ir::LocalReadExpr>(&ev_e->node); lr != nullptr) {
             tr.local_slot = lr->slot;
+          } else {
+            tr.event_expr = std::move(ev_e);
           }
-          return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = tr, .loc = stmt.loc});
+          return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(tr), .loc = stmt.loc});
         } else if constexpr (std::is_same_v<T, lang::DisableStmt>) {
           if (node.is_disable_fork) {
             return std::make_unique<ir::IrStmt>(
@@ -639,6 +715,33 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
           ds.args.push_back(std::move(ia));
         }
         return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(ds), .loc = expr.loc});
+      }
+      if ((cid->name == "$swrite" || cid->name == "$sformat") && call->args.size() >= 2 &&
+          call->args[0] != nullptr) {
+        SVPP_ASSIGN_OR_RETURN(ir::IrLvalue dst_lv, LowerLvalue(*call->args[0], sidx, fb));
+        ir::SysFuncIrExpr sf;
+        sf.kind = ir::SysFuncKind::kSformatf;
+        for (size_t ai = 1; ai < call->args.size(); ++ai) {
+          if (call->args[ai] == nullptr) {
+            sf.args.push_back(std::make_unique<ir::IrExpr>(
+                ir::IrExpr{.node = ir::StringConstExpr{.value = " "}, .loc = expr.loc}));
+            continue;
+          }
+          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ia,
+                                LowerExpr(*call->args[ai], sidx, fb, nullptr, pkg_ctx));
+          sf.args.push_back(std::move(ia));
+        }
+        return std::make_unique<ir::IrStmt>(ir::IrStmt{
+            .node =
+                ir::AssignIrStmt{
+                    .non_blocking = false,
+                    .lhs = std::move(dst_lv),
+                    .rhs = std::make_unique<ir::IrExpr>(
+                        ir::IrExpr{.node = std::move(sf), .loc = expr.loc}),
+                    .intra_delay = nullptr,
+                },
+            .loc = expr.loc,
+        });
       }
       if (cid->name == "$readmemh" || cid->name == "$readmemb") {
         if (call->args.size() < 2 || call->args[0] == nullptr || call->args[1] == nullptr) {

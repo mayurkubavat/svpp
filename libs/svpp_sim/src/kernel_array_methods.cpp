@@ -146,12 +146,16 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
   const uint32_t out_h =
       returns_index ? hvl_heap.AllocQueue(32u, true, false)
                     : hvl_heap.AllocQueue(am.elem_width, am.elem_signed, am.elem_is_string);
-  auto* out_q = hvl_heap.GetQueue(out_h);
-  if (out_q == nullptr) {
+  if (hvl_heap.GetQueue(out_h) == nullptr) {
     return EvalVal{.is_string = false, .logic = Logic4::Zero(64u, false)};
   }
 
   auto push_entry = [&](const ElemEntry& e) {
+    // Re-fetch queue after eval_with(), which may allocate queues and grow the arena.
+    auto* out_q = hvl_heap.GetQueue(out_h);
+    if (out_q == nullptr) {
+      return;
+    }
     if (returns_index) {
       out_q->elems.push_back(HvlValue::FromLogic(Logic4::FromI64(32u, e.sv_index, true)));
     } else {

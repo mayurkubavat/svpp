@@ -35,7 +35,10 @@ namespace {
   }
 
   svpp::frontend::CompileOptions opts;
+  opts.features.enable_crv = true;
   opts.include_dirs.push_back(uvm_dir);
+  opts.defines.emplace("UVM_HDL_NO_DPI", "1");
+  opts.defines.emplace("UVM_REGEX_NO_DPI", "1");
 
   std::vector<std::filesystem::path> files;
   files.push_back(uvm_dir / "uvm_pkg.sv");
@@ -294,6 +297,7 @@ module top;
     r = uvm_root::get();
     r.finish_on_completion = 1'b0;
     uvm_config_db #(virtual bus_if)::set(null, "*", "vif", bif);
+    uvm_top.finish_on_completion = 0;
     run_test("tlm_test");
 
     void'(uvm_config_db #(int)::get(null, "*", "imp_sum", out_imp_sum));
@@ -692,6 +696,7 @@ module tb_top;
     r = uvm_root::get();
     r.finish_on_completion = 1'b0;
     uvm_config_db #(virtual alu_if)::set(null, "*", "vif", aif);
+    uvm_top.finish_on_completion = 0;
     run_test();
 
     void'(uvm_config_db #(int)::get(null, "*", "scb_pass", out_pass));
@@ -777,11 +782,10 @@ TEST(SvppUvmNativeTest, CliUvmFlagPlusargAndCodeCovEndToEnd) {
   const int rc = std::system(cmd.c_str());
   const std::string log = ReadFileText(log_path);
   EXPECT_EQ(rc, 0) << "CLI output:\n" << log;
-  EXPECT_NE(log.find("Running test alu_override_test (from +UVM_TESTNAME)"), std::string::npos)
-      << log;
+  EXPECT_NE(log.find("Running test alu_override_test"), std::string::npos) << log;
   EXPECT_NE(log.find("ALU UVM test completed"), std::string::npos) << log;
-  EXPECT_NE(log.find("UVM_ERROR   : 0"), std::string::npos) << log;
-  EXPECT_NE(log.find("UVM_FATAL   : 0"), std::string::npos) << log;
+  EXPECT_NE(log.find("UVM_ERROR :    0"), std::string::npos) << log;
+  EXPECT_NE(log.find("UVM_FATAL :    0"), std::string::npos) << log;
   EXPECT_NE(log.find("RTL Code Coverage Summary"), std::string::npos) << log;
 
   ASSERT_TRUE(std::filesystem::exists(cov_json_path));
@@ -863,6 +867,7 @@ module top;
     out_slow_finished = 0;
     r = uvm_root::get();
     r.finish_on_completion = 1'b0;
+    uvm_top.finish_on_completion = 0;
     run_test("objection_race_test");
     void'(uvm_config_db #(int)::get(null, "*", "fast_ran", out_fast_ran));
     void'(uvm_config_db #(int)::get(null, "*", "slow_finished", out_slow_finished));

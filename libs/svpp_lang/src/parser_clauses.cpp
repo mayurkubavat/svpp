@@ -339,7 +339,7 @@ Result<ExprPtr> Parser::ParseTypeOpExpr(SourceLoc loc) {
         Error::Make(ErrorCode::kCompile, "unterminated 'type(...)' expression", loc));
   }
   return std::make_unique<Expr>(
-      Expr{.node = StringLiteralExpr{.value = std::move(sig)}, .loc = loc});
+      Expr{.node = StringLiteralExpr{.value = "__svpp_type__:" + std::move(sig)}, .loc = loc});
 }
 
 Result<StmtPtr> Parser::ParseRandcaseStmt(SourceLoc loc) {

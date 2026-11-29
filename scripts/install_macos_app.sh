@@ -42,6 +42,7 @@ cp "${CLI_PATH}" "${MACOS_DIR}/svpp"
 ln -sf svpp "${MACOS_DIR}/sv++"
 cp -R apps/svpp-studio/dist/. "${RESOURCES_DIR}/dist/"
 if [[ -d share/uvm ]]; then
+    rm -rf "${BUNDLE_DIR}/Contents/share/uvm"
     mkdir -p "${BUNDLE_DIR}/Contents/share/uvm"
     cp -R share/uvm/. "${BUNDLE_DIR}/Contents/share/uvm/"
 fi
@@ -84,6 +85,7 @@ cp "${CLI_PATH}" "${LOCAL_BIN_DIR}/svpp"
 chmod +x "${LOCAL_BIN_DIR}/svpp"
 ln -sf svpp "${LOCAL_BIN_DIR}/sv++"
 if [[ -d share/uvm ]]; then
+    rm -rf "${HOME}/.local/share/uvm"
     mkdir -p "${HOME}/.local/share/uvm"
     cp -R share/uvm/. "${HOME}/.local/share/uvm/"
 fi

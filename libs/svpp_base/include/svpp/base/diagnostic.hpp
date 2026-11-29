@@ -82,6 +82,8 @@ enum class DiagnosticCode : uint16_t {
   kElabHierarchyDepth = 3008,
   kElabGenerateLimit = 3009,
   kElabUnsupportedTarget = 3010,
+  kElabUnknownPort = 3011,
+  kElabUnknownParam = 3012,
   kElabGeneral = 3099,
   kWarnUnusedSignal = 3501,
   kWarnDuplicatePortConn = 3502,

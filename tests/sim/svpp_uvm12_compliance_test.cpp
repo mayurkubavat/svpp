@@ -31,7 +31,10 @@ namespace {
   }
 
   svpp::frontend::CompileOptions opts;
+  opts.features.enable_crv = true;
   opts.include_dirs.push_back(uvm_dir);
+  opts.defines.emplace("UVM_HDL_NO_DPI", "1");
+  opts.defines.emplace("UVM_REGEX_NO_DPI", "1");
 
   std::vector<std::filesystem::path> files;
   files.push_back(uvm_dir / "uvm_pkg.sv");
@@ -555,8 +558,14 @@ module top;
     brace_sum = cat_v;
 
     p = my_pkt::type_id::create("pkt0");
-    fs = p.m_uvm_format_fields();
-    fields_ok = (fs == "addr=42 tag=alpha child=null" && p.get_type_name() == "my_pkt") ? 1 : 0;
+    begin
+      my_pkt p2 = my_pkt::type_id::create("pkt1");
+      p2.addr = 0;
+      p2.tag = "other";
+      p2.copy(p);
+      fields_ok = (p2.addr == 42 && p2.tag == "alpha" && p2.compare(p) &&
+                   p.get_type_name() == "my_pkt") ? 1 : 0;
+    end
   end
 endmodule
 )sv";

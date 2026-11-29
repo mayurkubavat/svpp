@@ -504,18 +504,20 @@ class SpecDiscoverer {
   }
 
   void ScanClassBody(const ClassDecl& cls, const SubstEnv& senv) {
+    SubstEnv local_env = senv;
     if (!cls.base_name.empty() && !cls.base_param_args.empty()) {
-      (void)RegisterSpec(cls.base_name, cls.base_param_args, senv);
+      (void)RegisterSpec(cls.base_name, cls.base_param_args, local_env);
     }
     for (const TypedefDecl& td : cls.typedefs) {
-      ScanDataType(td.type, senv);
+      ResolvedType trt = ResolveSimpleType(td.type, local_env);
+      local_env.type_params.insert_or_assign(td.name, std::move(trt));
     }
     for (const VarDecl& f : cls.fields) {
-      ScanDataType(f.type, senv);
-      ScanExpr(f.init.get(), senv);
+      ScanDataType(f.type, local_env);
+      ScanExpr(f.init.get(), local_env);
     }
     for (const SubprogramDecl& m : cls.methods) {
-      ScanSubprogram(m, senv);
+      ScanSubprogram(m, local_env);
     }
   }
 

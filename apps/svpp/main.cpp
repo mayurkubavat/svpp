@@ -739,7 +739,8 @@ int main(int argc, char** argv) {
     }
     return 128 + sig;
   }
-  if (res->assertions_failed > 0) {
+  if (res->assertions_failed > 0 || res->fatal_count > 0 || res->error_count > 0 ||
+      HasUvmReportErrors(res->stdout_text)) {
     return static_cast<int>(svpp::ExitCode::kRuntime);
   }
   return static_cast<int>(svpp::ExitCode::kOk);

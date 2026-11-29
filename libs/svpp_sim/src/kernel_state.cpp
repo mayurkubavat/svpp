@@ -245,10 +245,171 @@ void Kernel::Impl::ScheduleClockingSkewWrite(const ir::SimDesign& design, StateB
       });
 }
 
+ir::HvlKind Kernel::Impl::ResolveLvalHvlKind(const ir::SimDesign& design,
+                                             const ir::IrLvalue& lv) const noexcept {
+  if (lv.hvl_kind != ir::HvlKind::kNone) {
+    return lv.hvl_kind;
+  }
+  if (const auto* sl = std::get_if<ir::SignalLval>(&lv.target);
+      sl != nullptr && sl->signal.Index() < design.signals.size()) {
+    return design.signals[sl->signal.Index()].hvl_kind;
+  }
+  if (const auto* ll = std::get_if<ir::LocalLval>(&lv.target);
+      ll != nullptr && current_local_metas_ != nullptr && ll->slot < current_local_metas_->size()) {
+    return (*current_local_metas_)[ll->slot].hvl_kind;
+  }
+  if (const auto* of = std::get_if<ir::ObjFieldLval>(&lv.target); of != nullptr) {
+    if (std::holds_alternative<ir::ThisIrExpr>(of->obj_expr->node) && current_this_.IsValid()) {
+      if (const auto* obj = hvl_heap.GetObject(current_this_);
+          obj != nullptr && obj->class_id.Index() < design.classes.size()) {
+        const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
+        if (const auto fit = cdef.field_index.find(of->field_name); fit != cdef.field_index.end()) {
+          return cdef.fields[fit->second].hvl_kind;
+        }
+      }
+    }
+    if (const auto* lr = std::get_if<ir::LocalReadExpr>(&of->obj_expr->node);
+        lr != nullptr && current_local_metas_ != nullptr &&
+        lr->slot < current_local_metas_->size()) {
+      const ClassId cid = (*current_local_metas_)[lr->slot].class_id;
+      if (cid.IsValid() && cid.Index() < design.classes.size()) {
+        const ir::SimClassDef& cdef = design.classes[cid.Index()];
+        if (const auto fit = cdef.field_index.find(of->field_name); fit != cdef.field_index.end()) {
+          return cdef.fields[fit->second].hvl_kind;
+        }
+      }
+    }
+    for (const ir::SimClassDef& cdef : design.classes) {
+      if (const auto fit = cdef.field_index.find(of->field_name); fit != cdef.field_index.end()) {
+        if (cdef.fields[fit->second].hvl_kind != ir::HvlKind::kNone) {
+          return cdef.fields[fit->second].hvl_kind;
+        }
+      }
+    }
+  }
+  return ir::HvlKind::kNone;
+}
+
+Logic4 Kernel::Impl::EvalQueueConcatToHandle(const ir::SimDesign& design, const StateBuffer& state,
+                                             const ir::ConcatIrExpr& cat,
+                                             const std::vector<Logic4>& locals, uint64_t now,
+                                             uint32_t rec_depth) {
+  std::deque<HvlValue> out_elems;
+  uint32_t elem_w = 64u;
+  bool elem_sg = false;
+  bool elem_str = false;
+  for (const ir::IrExprPtr& part : cat.parts) {
+    if (part == nullptr) {
+      continue;
+    }
+    const EvalVal pv = EvalExpr(design, state, *part, locals, now, rec_depth + 1);
+    const ir::HvlKind pk = InferReceiverHvlKind(design, *part);
+    const auto ph = static_cast<uint32_t>(pv.logic.ToU64().value_or(0));
+    if (pk == ir::HvlKind::kQueue) {
+      if (const auto* sq = hvl_heap.GetQueue(ph); sq != nullptr) {
+        elem_w = sq->elem_width;
+        elem_sg = sq->elem_signed;
+        elem_str = sq->elem_string;
+        out_elems.insert(out_elems.end(), sq->elems.begin(), sq->elems.end());
+      }
+    } else if (pk == ir::HvlKind::kDynArray) {
+      if (const auto* sda = hvl_heap.GetDynArray(ph); sda != nullptr) {
+        elem_w = sda->elem_width;
+        elem_sg = sda->elem_signed;
+        elem_str = sda->elem_string;
+        out_elems.insert(out_elems.end(), sda->elems.begin(), sda->elems.end());
+      }
+    } else {
+      out_elems.push_back(pv.is_string ? HvlValue::FromString(pv.str)
+                                       : HvlValue::FromLogic(pv.logic));
+    }
+  }
+  const uint32_t qh = hvl_heap.AllocQueue(elem_w, elem_sg, elem_str, 0u);
+  if (auto* dq = hvl_heap.GetQueue(qh); dq != nullptr) {
+    dq->elems = std::move(out_elems);
+  }
+  return Logic4::FromU64(64u, qh, false);
+}
+
+Logic4 Kernel::Impl::CloneContainerIfNeeded(ir::HvlKind dst_hk, ir::HvlKind src_hk,
+                                            const Logic4& rhs) {
+  if (dst_hk != ir::HvlKind::kAssocArray && dst_hk != ir::HvlKind::kQueue &&
+      dst_hk != ir::HvlKind::kDynArray) {
+    return rhs;
+  }
+  const auto src_h = static_cast<uint32_t>(rhs.ToU64().value_or(0));
+  if (src_h == 0u) {
+    return rhs;
+  }
+  const ir::HvlKind eff_src = (src_hk == ir::HvlKind::kAssocArray ||
+                               src_hk == ir::HvlKind::kQueue || src_hk == ir::HvlKind::kDynArray)
+                                  ? src_hk
+                                  : dst_hk;
+  if (dst_hk == ir::HvlKind::kAssocArray) {
+    if (const auto* src = hvl_heap.GetAssocArray(src_h); src != nullptr) {
+      const uint32_t dst_h =
+          hvl_heap.AllocAssocArray(src->elem_width, src->elem_signed, src->key_is_string);
+      const auto* src2 = hvl_heap.GetAssocArray(src_h);
+      auto* dst = hvl_heap.GetAssocArray(dst_h);
+      if (src2 != nullptr && dst != nullptr) {
+        dst->int_map = src2->int_map;
+        dst->str_map = src2->str_map;
+      }
+      return Logic4::FromU64(64u, dst_h, false);
+    }
+  } else if (dst_hk == ir::HvlKind::kQueue) {
+    if (eff_src == ir::HvlKind::kDynArray) {
+      if (const auto* src = hvl_heap.GetDynArray(src_h); src != nullptr) {
+        const uint32_t dst_h =
+            hvl_heap.AllocQueue(src->elem_width, src->elem_signed, src->elem_string, 0u);
+        const auto* src2 = hvl_heap.GetDynArray(src_h);
+        auto* dst = hvl_heap.GetQueue(dst_h);
+        if (src2 != nullptr && dst != nullptr) {
+          dst->elems.assign(src2->elems.begin(), src2->elems.end());
+        }
+        return Logic4::FromU64(64u, dst_h, false);
+      }
+    } else if (const auto* src = hvl_heap.GetQueue(src_h); src != nullptr) {
+      const uint32_t dst_h =
+          hvl_heap.AllocQueue(src->elem_width, src->elem_signed, src->elem_string, src->max_bound);
+      const auto* src2 = hvl_heap.GetQueue(src_h);
+      auto* dst = hvl_heap.GetQueue(dst_h);
+      if (src2 != nullptr && dst != nullptr) {
+        dst->elems = src2->elems;
+      }
+      return Logic4::FromU64(64u, dst_h, false);
+    }
+  } else if (dst_hk == ir::HvlKind::kDynArray) {
+    if (eff_src == ir::HvlKind::kQueue) {
+      if (const auto* src = hvl_heap.GetQueue(src_h); src != nullptr) {
+        const uint32_t dst_h =
+            hvl_heap.AllocDynArray(src->elem_width, src->elem_signed, src->elem_string);
+        const auto* src2 = hvl_heap.GetQueue(src_h);
+        auto* dst = hvl_heap.GetDynArray(dst_h);
+        if (src2 != nullptr && dst != nullptr) {
+          dst->elems.assign(src2->elems.begin(), src2->elems.end());
+        }
+        return Logic4::FromU64(64u, dst_h, false);
+      }
+    } else if (const auto* src = hvl_heap.GetDynArray(src_h); src != nullptr) {
+      const uint32_t dst_h =
+          hvl_heap.AllocDynArray(src->elem_width, src->elem_signed, src->elem_string);
+      const auto* src2 = hvl_heap.GetDynArray(src_h);
+      auto* dst = hvl_heap.GetDynArray(dst_h);
+      if (src2 != nullptr && dst != nullptr) {
+        dst->elems = src2->elems;
+      }
+      return Logic4::FromU64(64u, dst_h, false);
+    }
+  }
+  return rhs;
+}
+
 void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer& state,
                                         const ir::IrLvalue& lv, const Logic4& rhs,
                                         std::vector<Logic4>& locals, uint64_t now, ProcessId driver,
-                                        std::optional<std::string_view> rhs_str) {
+                                        std::optional<std::string_view> rhs_str,
+                                        ir::HvlKind rhs_hvl_kind) {
   std::visit(
       [&](const auto& target) {
         using T = std::decay_t<decltype(target)>;
@@ -262,11 +423,15 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
             return;
           }
           if (!target.slice.has_value()) {
+            const ir::HvlKind shk = (target.signal.Index() < design.signals.size())
+                                        ? design.signals[target.signal.Index()].hvl_kind
+                                        : ir::HvlKind::kNone;
+            const Logic4 val_to_write = CloneContainerIfNeeded(shk, rhs_hvl_kind, rhs);
             if (target.clocking_skew > 0) {
-              ScheduleClockingSkewWrite(design, state, target.signal, rhs, target.clocking_skew,
-                                        now, driver);
+              ScheduleClockingSkewWrite(design, state, target.signal, val_to_write,
+                                        target.clocking_skew, now, driver);
             } else {
-              CommitSignalWrite(design, state, target.signal, rhs, driver);
+              CommitSignalWrite(design, state, target.signal, val_to_write, driver);
             }
           } else {
             const auto cur = state.ReadDriven(target.signal);
@@ -313,7 +478,13 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
             const uint64_t sid = InternLocalString(*rhs_str);
             WriteLocalLval(target, Logic4::FromU64(64, sid, false), locals, design, state, now, 0);
           } else {
-            WriteLocalLval(target, rhs, locals, design, state, now, 0);
+            ir::HvlKind lhk = lv.hvl_kind;
+            if (lhk == ir::HvlKind::kNone && current_local_metas_ != nullptr &&
+                target.slot < current_local_metas_->size()) {
+              lhk = (*current_local_metas_)[target.slot].hvl_kind;
+            }
+            WriteLocalLval(target, CloneContainerIfNeeded(lhk, rhs_hvl_kind, rhs), locals, design,
+                           state, now, 0);
           }
         } else if constexpr (std::is_same_v<T, ir::ConcatLval>) {
           const Logic4 sized = rhs.Resize(lv.width, false);
@@ -425,9 +596,29 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
             const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
             if (const auto fit = cdef.field_index.find(target.field_name);
                 fit != cdef.field_index.end()) {
-              obj->fields[fit->second] = rhs_str.has_value()
-                                             ? HvlValue::FromString(std::string(*rhs_str))
-                                             : HvlValue::FromLogic(rhs);
+              const ir::HvlKind fhk = cdef.fields[fit->second].hvl_kind;
+              const Logic4 fval =
+                  rhs_str.has_value() ? rhs : CloneContainerIfNeeded(fhk, rhs_hvl_kind, rhs);
+              // Re-fetch obj after CloneContainerIfNeeded (safe: only touches container arenas).
+              if (auto* obj2 = hvl_heap.GetObject(ObjectId(raw_h)); obj2 != nullptr) {
+                obj2->fields[fit->second] = rhs_str.has_value()
+                                                ? HvlValue::FromString(std::string(*rhs_str))
+                                                : HvlValue::FromLogic(fval);
+              }
+            } else if (const auto sfit = cdef.static_fields.find(target.field_name);
+                       sfit != cdef.static_fields.end()) {
+              const SignalId ssid = sfit->second;
+              if (rhs_str.has_value() &&
+                  design.signals[ssid.Index()].hvl_kind == ir::HvlKind::kString) {
+                if (ssid.Index() >= string_signals.size()) {
+                  string_signals.resize(ssid.Index() + 1u);
+                }
+                string_signals[ssid.Index()] = std::string(*rhs_str);
+              } else {
+                const ir::HvlKind shk = design.signals[ssid.Index()].hvl_kind;
+                CommitSignalWrite(design, state, ssid,
+                                  CloneContainerIfNeeded(shk, rhs_hvl_kind, rhs), driver);
+              }
             }
           }
         } else if constexpr (std::is_same_v<T, ir::StreamLval>) {

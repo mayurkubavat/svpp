@@ -1,153 +1,81 @@
-// =============================================================================
-// share/uvm/uvm_macros.svh — Built-in Pure-SV UVM 1.2 / IEEE 1800.2 Macros
-// =============================================================================
+//
+//----------------------------------------------------------------------
+//   Copyright 2007-2011 Mentor Graphics Corporation
+//   Copyright 2007-2011 Cadence Design Systems, Inc.
+//   Copyright 2010-2011 Synopsys, Inc.
+//   All Rights Reserved Worldwide
+// 
+//   Licensed under the Apache License, Version 2.0 (the
+//   "License"); you may not use this file except in
+//   compliance with the License.  You may obtain a copy of
+//   the License at
+//
+//       http://www.apache.org/licenses/LICENSE-2.0
+//
+//   Unless required by applicable law or agreed to in
+//   writing, software distributed under the License is
+//   distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+//   CONDITIONS OF ANY KIND, either express or implied.  See
+//   the License for the specific language governing
+//   permissions and limitations under the License.
+//----------------------------------------------------------------------
 
-`ifndef SVPP_UVM_MACROS_SVH
-`define SVPP_UVM_MACROS_SVH
+`ifndef UVM_MACROS_SVH
+`define UVM_MACROS_SVH
 
-`define uvm_object_utils(T) \
-  typedef uvm_object_registry #(T, `"T`") type_id; \
-  static function type_id get_type(); \
-    return type_id::get(); \
-  endfunction \
-  virtual function uvm_object_wrapper get_object_type(); \
-    return type_id::get(); \
-  endfunction \
-  virtual function string get_type_name(); \
-    return `"T`"; \
-  endfunction
+//
+// Any vendor specific defines go here.
+//
 
-`define uvm_object_param_utils(T) \
-  typedef uvm_object_registry #(T) type_id; \
-  static function type_id get_type(); \
-    return type_id::get(); \
-  endfunction \
-  virtual function uvm_object_wrapper get_object_type(); \
-    return type_id::get(); \
-  endfunction
+`ifdef MODEL_TECH
+`ifndef QUESTA
+`define QUESTA
+`endif
+`endif
 
-`define uvm_component_utils(T) \
-  typedef uvm_component_registry #(T, `"T`") type_id; \
-  static function type_id get_type(); \
-    return type_id::get(); \
-  endfunction \
-  virtual function uvm_object_wrapper get_object_type(); \
-    return type_id::get(); \
-  endfunction \
-  virtual function string get_type_name(); \
-    return `"T`"; \
-  endfunction
+`ifndef UVM_USE_STRING_QUEUE_STREAMING_PACK
+  `define UVM_STRING_QUEUE_STREAMING_PACK(q) uvm_pkg::m_uvm_string_queue_join(q)
+`endif
 
-`define uvm_component_param_utils(T) \
-  typedef uvm_component_registry #(T) type_id; \
-  static function type_id get_type(); \
-    return type_id::get(); \
-  endfunction \
-  virtual function uvm_object_wrapper get_object_type(); \
-    return type_id::get(); \
-  endfunction
+`ifndef QUESTA
+`define uvm_typename(X) $typename(X)
+`else
+`define uvm_typename(X) $typename(X,39)
+`endif
 
-// -----------------------------------------------------------------------------
-// Field Automation Macros (`uvm_object_utils_begin` / `uvm_field_*` / `_end`)
-// -----------------------------------------------------------------------------
-`define uvm_object_utils_begin(T) \
-  `uvm_object_utils(T) \
-  virtual function string m_uvm_format_fields(); \
-    string __s; \
-    __s = "";
+`ifdef VCS
+// `ifndef UVM_DISABLE_RESOURCE_CONVERTER
 
-`define uvm_component_utils_begin(T) \
-  `uvm_component_utils(T) \
-  virtual function string m_uvm_format_fields(); \
-    string __s; \
-    __s = "";
+//UVM_USE_RESOURCE_CONVERTER enables UVM-1.1d to print resources output to match uvm-1.1c. VCS2014.03 or later does not need resource_converter object.
+// As per agreement in Committee at time of UVM-1.1d, from UVM-1.2 onwards the default is to disable resource converter and allow simulators to deal with %p natively. If a user wishes to enable resource converter then they need to compile using +define+UVM_USE_RESOURCE_CONVERTER. The resource converter was never officially sanctioned by Accellera and is placed in the deprecated directory which may be removed in future version. 
+// `define UVM_USE_RESOURCE_CONVERTER
 
-`define uvm_field_int(ARG, FLAG) \
-    if (((FLAG) & UVM_NOPRINT) == 0) begin \
-      if (__s != "") __s = {__s, " "}; \
-      __s = {__s, `"ARG`", "=", $sformatf("%0d", ARG)}; \
-    end
+// `endif
+`endif
 
-`define uvm_field_string(ARG, FLAG) \
-    if (((FLAG) & UVM_NOPRINT) == 0) begin \
-      if (__s != "") __s = {__s, " "}; \
-      __s = {__s, `"ARG`", "=", ARG}; \
-    end
+`ifdef INCA
+  `define UVM_USE_PROCESS_CONTAINER
+`endif
 
-`define uvm_field_enum(T, ARG, FLAG) \
-    if (((FLAG) & UVM_NOPRINT) == 0) begin \
-      if (__s != "") __s = {__s, " "}; \
-      __s = {__s, `"ARG`", "=", $sformatf("%0d", ARG)}; \
-    end
+//
+// Deprecation Control Macros
+//
+`ifdef UVM_NO_DEPRECATED
+`endif
 
-`define uvm_field_object(ARG, FLAG) \
-    if (((FLAG) & UVM_NOPRINT) == 0) begin \
-      if (__s != "") __s = {__s, " "}; \
-      if (ARG != null) \
-        __s = {__s, `"ARG`", "=", ARG.get_name()}; \
-      else \
-        __s = {__s, `"ARG`", "=null"}; \
-    end
+`define uvm_delay(TIME) #(TIME);
 
-`define uvm_object_utils_end \
-    return __s; \
-  endfunction
 
-`define uvm_component_utils_end \
-    return __s; \
-  endfunction
-
-// -----------------------------------------------------------------------------
-// Sequence Action Macros (`uvm_create`, `uvm_send`, `uvm_do`, `uvm_do_with`)
-// -----------------------------------------------------------------------------
-`define uvm_create(SEQ_OR_ITEM) \
-  begin \
-    SEQ_OR_ITEM = new(`"SEQ_OR_ITEM`"); \
-  end
-
-`define uvm_send(SEQ_OR_ITEM) \
-  begin \
-    start_item(SEQ_OR_ITEM); \
-    finish_item(SEQ_OR_ITEM); \
-  end
-
-`define uvm_do(SEQ_OR_ITEM) \
-  begin \
-    `uvm_create(SEQ_OR_ITEM) \
-    start_item(SEQ_OR_ITEM); \
-    finish_item(SEQ_OR_ITEM); \
-  end
-
-`define uvm_do_with(SEQ_OR_ITEM, CONSTRAINTS) \
-  begin \
-    `uvm_create(SEQ_OR_ITEM) \
-    start_item(SEQ_OR_ITEM); \
-    if (!SEQ_OR_ITEM.randomize() with CONSTRAINTS) \
-      `uvm_warning("RNDFLD", "Randomization failed in uvm_do_with") \
-    finish_item(SEQ_OR_ITEM); \
-  end
-
-// -----------------------------------------------------------------------------
-// Reporting Macros
-// -----------------------------------------------------------------------------
-`define uvm_info(ID, MSG, VERBOSITY) \
-  begin \
-    uvm_report_info(ID, MSG, VERBOSITY); \
-  end
-
-`define uvm_warning(ID, MSG) \
-  begin \
-    uvm_report_warning(ID, MSG); \
-  end
-
-`define uvm_error(ID, MSG) \
-  begin \
-    uvm_report_error(ID, MSG); \
-  end
-
-`define uvm_fatal(ID, MSG) \
-  begin \
-    uvm_report_fatal(ID, MSG); \
-  end
+`include "macros/uvm_version_defines.svh"
+`include "macros/uvm_global_defines.svh"
+`include "macros/uvm_message_defines.svh"
+`include "macros/uvm_phase_defines.svh"
+`include "macros/uvm_object_defines.svh"
+`include "macros/uvm_printer_defines.svh"
+`include "macros/uvm_tlm_defines.svh"
+`include "macros/uvm_sequence_defines.svh"
+`include "macros/uvm_callback_defines.svh"
+`include "macros/uvm_reg_defines.svh"
+`include "macros/uvm_deprecated_defines.svh"
 
 `endif

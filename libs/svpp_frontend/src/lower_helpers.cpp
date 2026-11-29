@@ -316,6 +316,26 @@ Result<uint32_t> Lowerer::ResolveCallee(const lang::Expr& callee, std::optional<
 lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
                                                 std::optional<size_t> sidx) const {
   if (dt.kind == lang::BaseTypeKind::kNamed) {
+    // IEEE 1800-2023 §8.23: Class-scoped typedef (`uvm_resource_types::rsrc_q_t`, `C::my_t`).
+    if (!dt.package_name.empty()) {
+      if (const auto cit = design_.class_by_name.find(dt.package_name);
+          cit != design_.class_by_name.end()) {
+        ClassId walk = cit->second;
+        for (uint32_t g = 0; g < 32u && walk.IsValid(); ++g) {
+          if (walk.Index() < class_param_envs_.size()) {
+            const auto& penv = class_param_envs_[walk.Index()];
+            if (const auto tdit = penv.typedefs.find(dt.type_name); tdit != penv.typedefs.end()) {
+              return tdit->second;
+            }
+            if (const auto tpit = penv.type_params.find(dt.type_name);
+                tpit != penv.type_params.end()) {
+              return tpit->second;
+            }
+          }
+          walk = design_.classes[walk.Index()].base_class;
+        }
+      }
+    }
     if (const auto bit = block_typedefs_.find(dt.type_name); bit != block_typedefs_.end()) {
       return bit->second;
     }
@@ -393,6 +413,32 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
       rt.width = 64;
       rt.four_state = false;
       break;
+    case lang::BaseTypeKind::kEnum: {
+      rt.width = 32;
+      rt.is_signed = true;
+      rt.four_state = false;
+      if (dt.enum_base != nullptr) {
+        const lang::ResolvedType brt = ResolveAstTypeQuick(*dt.enum_base, sidx);
+        rt.width = brt.width;
+        rt.is_signed = brt.is_signed;
+        rt.four_state = brt.four_state;
+        rt.msb = brt.msb;
+        rt.lsb = brt.lsb;
+      }
+      int64_t next_val = 0;
+      for (const lang::EnumMemberDecl& m : dt.enum_members) {
+        Logic4 mv = Logic4::FromI64(rt.width, next_val, rt.is_signed);
+        if (m.value != nullptr) {
+          if (auto cv = EvalStaticLogic(*m.value, sidx.value_or(0)); cv.has_value()) {
+            mv = cv->Resize(rt.width, rt.is_signed);
+            next_val = static_cast<int64_t>(mv.Resize(64, rt.is_signed).ToU64().value_or(0));
+          }
+        }
+        rt.enum_members.emplace_back(m.name, mv);
+        ++next_val;
+      }
+      break;
+    }
     default:
       rt.width = 1;
       rt.four_state = true;
@@ -411,11 +457,70 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
   return rt;
 }
 
+uint64_t Lowerer::EvalTimeLiteralTicks(std::string_view raw) const noexcept {
+  // IEEE 1800-2023 §5.8: Parse `<number><unit>` (`s`, `ms`, `us`, `ns`, `ps`, `fs`, `step`)
+  // and scale to `design_.timescale.unit_exp` (default `-9` = 1ns).
+  std::string num_str;
+  num_str.reserve(raw.size());
+  size_t pos = 0;
+  while (pos < raw.size()) {
+    const char c = raw[pos];
+    if ((c >= '0' && c <= '9') || c == '.') {
+      num_str.push_back(c);
+      ++pos;
+    } else if (c == '_') {
+      ++pos;
+    } else {
+      break;
+    }
+  }
+  const std::string_view unit = raw.substr(pos);
+  double val = 0.0;
+  if (!num_str.empty()) {
+    val = std::strtod(num_str.c_str(), nullptr);
+  }
+  if (unit == "step" || unit.empty()) {
+    return (val > 0.0) ? static_cast<uint64_t>(std::llround(val)) : 0u;
+  }
+  int32_t lit_exp = design_.timescale.unit_exp;
+  if (unit == "s") {
+    lit_exp = 0;
+  } else if (unit == "ms") {
+    lit_exp = -3;
+  } else if (unit == "us") {
+    lit_exp = -6;
+  } else if (unit == "ns") {
+    lit_exp = -9;
+  } else if (unit == "ps") {
+    lit_exp = -12;
+  } else if (unit == "fs") {
+    lit_exp = -15;
+  }
+  const int32_t exp_diff = lit_exp - design_.timescale.unit_exp;
+  double scaled = val;
+  if (exp_diff > 0) {
+    for (int32_t i = 0; i < exp_diff; ++i) {
+      scaled *= 10.0;
+    }
+  } else if (exp_diff < 0) {
+    for (int32_t i = 0; i < -exp_diff; ++i) {
+      scaled *= 0.1;
+    }
+  }
+  if (scaled <= 0.0) {
+    return 0u;
+  }
+  return static_cast<uint64_t>(std::llround(scaled));
+}
+
 Result<Logic4> Lowerer::EvalStaticLogic(const lang::Expr& e, size_t sidx) const {
   if (const auto* il = std::get_if<lang::IntLiteralExpr>(&e.node); il != nullptr) {
     if (auto parsed = Logic4::ParseSvLiteral(il->raw); parsed.has_value()) {
       return *parsed;
     }
+  }
+  if (const auto* tl = std::get_if<lang::TimeLiteralExpr>(&e.node); tl != nullptr) {
+    return Logic4::FromU64(64u, EvalTimeLiteralTicks(tl->raw), false);
   }
   if (const auto* id = std::get_if<lang::IdentExpr>(&e.node); id != nullptr) {
     if (current_class_.IsValid() && current_class_.Index() < class_param_envs_.size()) {

@@ -27,7 +27,10 @@ namespace {
   }
 
   svpp::frontend::CompileOptions opts;
+  opts.features.enable_crv = true;
   opts.include_dirs.push_back(uvm_dir);
+  opts.defines.emplace("UVM_HDL_NO_DPI", "1");
+  opts.defines.emplace("UVM_REGEX_NO_DPI", "1");
 
   std::vector<std::filesystem::path> files;
   files.push_back(uvm_dir / "uvm_pkg.sv");
@@ -215,19 +218,21 @@ class arb_test extends uvm_test;
       end
     end
 
-    // Phase 3: lock() exclusive atomic burst + grab() preempting queued lock()
+    // Phase 3: lock() exclusive atomic burst + grab() preempting a queued sequence.
+    // Note: waiter is a normal queued sequence (avoiding upstream Accellera UVM 1.2 Mantis #5040
+    // where two consecutive SEQ_TYPE_LOCK entries with no intervening REQ are both granted at once).
     begin
       tagged_seq holder;
-      tagged_seq locker;
+      tagged_seq waiter;
       tagged_seq grabber;
       seqr.set_arbitration(UVM_SEQ_ARB_FIFO);
       drv.observed_ids.delete();
       holder = new("holder"); holder.tag = 1; holder.count = 2; holder.use_lock = 1'b1;
-      locker = new("locker"); locker.tag = 2; locker.count = 2; locker.use_lock = 1'b1; locker.start_delay = 1;
+      waiter = new("waiter"); waiter.tag = 2; waiter.count = 2; waiter.start_delay = 1;
       grabber = new("grabber"); grabber.tag = 3; grabber.count = 2; grabber.use_grab = 1'b1; grabber.start_delay = 2;
       fork
         holder.start(seqr, null, 50);
-        locker.start(seqr, null, 50);
+        waiter.start(seqr, null, 50);
         grabber.start(seqr, null, 50);
       join
       if (drv.observed_ids.size() == 6 &&
@@ -278,6 +283,7 @@ module top;
     arb_test::s_fifo_ok = 0;
     arb_test::s_lock_grab_ok = 0;
     arb_test::s_weighted_ok = 0;
+    uvm_top.finish_on_completion = 0;
     run_test("arb_test");
     strict_ok = arb_test::s_strict_ok;
     fifo_ok = arb_test::s_fifo_ok;
@@ -536,6 +542,21 @@ class dut_reg_block extends uvm_reg_block;
   endfunction
 endclass
 
+class reg_mismatch_catcher extends uvm_report_catcher;
+  int caught;
+  function new(string name = "reg_mismatch_catcher");
+    super.new(name);
+    caught = 0;
+  endfunction
+  virtual function action_e catch();
+    if (get_severity() == UVM_ERROR && get_id() == "RegModel") begin
+      caught = caught + 1;
+      set_severity(UVM_INFO);
+    end
+    return THROW;
+  endfunction
+endclass
+
 class ral_test extends uvm_test;
   `uvm_component_utils(ral_test)
   static int s_reset_ok;
@@ -567,11 +588,13 @@ class ral_test extends uvm_test;
     super.connect_phase(phase);
     drv.seq_item_port.connect(seqr.seq_item_export);
     regmodel.default_map.set_sequencer(seqr, adapter);
+    regmodel.default_map.set_auto_predict(1);
   endfunction
 
   virtual task run_phase(uvm_phase phase);
     uvm_status_e st;
     uvm_reg_data_t rval;
+    reg_mismatch_catcher mc;
     phase.raise_objection(this);
 
     regmodel.reset();
@@ -606,9 +629,12 @@ class ral_test extends uvm_test;
       s_w1c_ok = 1;
     end
 
+    mc = new("mc");
+    uvm_report_cb::add(null, mc);
     void'(regmodel.data.predict(64'h9999_9999));
     regmodel.data.mirror(st, UVM_CHECK);
-    if (st == UVM_NOT_OK && regmodel.data.get_mirrored_value() == 64'h1234_5678) begin
+    uvm_report_cb::delete(null, mc);
+    if (mc.caught == 1 && regmodel.data.get_mirrored_value() == 64'h1234_5678) begin
       s_mismatch_detect_ok = 1;
     end
 
@@ -657,6 +683,7 @@ module top;
     ral_test::s_w1c_ok = 0;
     ral_test::s_mismatch_detect_ok = 0;
     uvm_config_db #(virtual reg_bus_if)::set(null, "*", "vif", bus);
+    uvm_top.finish_on_completion = 0;
     run_test("ral_test");
     reset_ok = ral_test::s_reset_ok;
     reset_mirror_ok = ral_test::s_reset_mirror_ok;

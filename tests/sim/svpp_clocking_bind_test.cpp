@@ -609,7 +609,10 @@ TEST(SvppClockingBindTest, ParameterizedVirtualInterfacesAndUvmConfigDb) {
   }
 
   CompileOptions copts;
+  copts.features.enable_crv = true;
   copts.include_dirs.push_back(std::filesystem::path(SVPP_SHARE_DIR) / "uvm");
+  copts.defines.emplace("UVM_HDL_NO_DPI", "1");
+  copts.defines.emplace("UVM_REGEX_NO_DPI", "1");
   auto design = CompileFiles({uvm_pkg_path, tmp_sv}, copts);
   std::error_code ec;
   std::filesystem::remove(tmp_sv, ec);
@@ -617,6 +620,7 @@ TEST(SvppClockingBindTest, ParameterizedVirtualInterfacesAndUvmConfigDb) {
 
   RunOptions ropts;
   ropts.max_time = 200;
+  ropts.plusargs.push_back("UVM_NO_RELNOTES");
   Kernel kernel(*design, ropts);
   const auto res = kernel.Run();
   ASSERT_TRUE(res.has_value()) << res.error().Format();

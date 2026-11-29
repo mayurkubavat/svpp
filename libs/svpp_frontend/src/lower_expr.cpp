@@ -55,20 +55,48 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               .loc = expr.loc,
           });
         } else if constexpr (std::is_same_v<T, lang::StringLiteralExpr>) {
-          return std::make_unique<ir::IrExpr>(
-              ir::IrExpr{.node = ir::StringConstExpr{.value = node.value}, .loc = expr.loc});
-        } else if constexpr (std::is_same_v<T, lang::TimeLiteralExpr>) {
-          // Parse leading integer for delay ticks.
-          uint64_t ticks = 0;
-          for (char c : node.raw) {
-            if (c >= '0' && c <= '9') {
-              ticks = ticks * 10u + static_cast<uint64_t>(c - '0');
-            } else if (c != '_') {
-              break;
+          std::string val = node.value;
+          if (val.starts_with("__svpp_type__:")) {
+            const std::string tname = val.substr(14u);
+            if (sidx.has_value()) {
+              if (const auto tit = scopes_[*sidx].elab->typedefs.find(tname);
+                  tit != scopes_[*sidx].elab->typedefs.end()) {
+                const lang::ResolvedType& rt = tit->second;
+                std::string canon;
+                switch (rt.kind) {
+                  case lang::BaseTypeKind::kLogic:
+                    canon = "logic";
+                    break;
+                  case lang::BaseTypeKind::kBit:
+                    canon = "bit";
+                    break;
+                  case lang::BaseTypeKind::kInt:
+                    canon = "int";
+                    break;
+                  case lang::BaseTypeKind::kReal:
+                    canon = "real";
+                    break;
+                  case lang::BaseTypeKind::kString:
+                    canon = "string";
+                    break;
+                  default:
+                    canon = rt.type_name.empty() ? tname : rt.type_name;
+                    break;
+                }
+                if (rt.kind == lang::BaseTypeKind::kLogic || rt.kind == lang::BaseTypeKind::kBit) {
+                  if (rt.width > 1u || rt.msb != 0 || rt.lsb != 0) {
+                    canon += fmt::format("[{}:{}]", rt.msb, rt.lsb);
+                  }
+                }
+                val = "__svpp_type__:" + canon;
+              }
             }
           }
+          return std::make_unique<ir::IrExpr>(
+              ir::IrExpr{.node = ir::StringConstExpr{.value = std::move(val)}, .loc = expr.loc});
+        } else if constexpr (std::is_same_v<T, lang::TimeLiteralExpr>) {
           return std::make_unique<ir::IrExpr>(ir::IrExpr{
-              .node = ir::ConstExpr{.value = Logic4::FromU64(64, ticks)},
+              .node = ir::ConstExpr{.value = Logic4::FromU64(64, EvalTimeLiteralTicks(node.raw))},
               .loc = expr.loc,
           });
         } else if constexpr (std::is_same_v<T, lang::ThisExpr>) {
@@ -88,6 +116,14 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
           if (node.name == "$stime") {
             return std::make_unique<ir::IrExpr>(ir::IrExpr{
                 .node = ir::SysFuncIrExpr{.kind = ir::SysFuncKind::kStime}, .loc = expr.loc});
+          }
+          if (node.name == "$random") {
+            return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                .node = ir::SysFuncIrExpr{.kind = ir::SysFuncKind::kRandom}, .loc = expr.loc});
+          }
+          if (node.name == "$urandom") {
+            return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                .node = ir::SysFuncIrExpr{.kind = ir::SysFuncKind::kUrandom}, .loc = expr.loc});
           }
           // Class-scoped static field or class parameter (`Class#(T)::field`, `Class::param`).
           if (!node.scope_chain.empty() || !node.package_scope.empty()) {
@@ -162,11 +198,62 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                   ir::IrExpr{.node = ir::ConstExpr{.value = eit->second}, .loc = expr.loc});
             }
           }
+          // IEEE 1800-2023 §23.9: Bare field, static field, or class value/string parameter read
+          // inside a class method MUST shadow enclosing package/imported declarations.
+          if (current_class_.IsValid() && node.package_scope.empty() && node.scope_chain.empty()) {
+            // Walk current class and base chain for parameters, localparams, and class-scoped
+            // enum literals (IEEE 1800-2023 §8.13 / §8.23, e.g. `uvm_report_catcher::THROW`).
+            ClassId cur_cid = current_class_;
+            for (int depth = 0; cur_cid.IsValid() && depth < 64; ++depth) {
+              if (cur_cid.Index() < class_param_envs_.size()) {
+                const auto& penv = class_param_envs_[cur_cid.Index()];
+                if (const auto vpit = penv.val_params.find(node.name);
+                    vpit != penv.val_params.end()) {
+                  return std::make_unique<ir::IrExpr>(
+                      ir::IrExpr{.node = ir::ConstExpr{.value = vpit->second}, .loc = expr.loc});
+                }
+                if (const auto spit = penv.str_params.find(node.name);
+                    spit != penv.str_params.end()) {
+                  return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                      .node = ir::StringConstExpr{.value = spit->second}, .loc = expr.loc});
+                }
+              }
+              cur_cid = design_.classes[cur_cid.Index()].base_class;
+            }
+            const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
+            if (const auto sfit = cdef.static_fields.find(node.name);
+                sfit != cdef.static_fields.end()) {
+              SVPP_RETURN_IF_ERROR(CheckFieldAccess(cdef, node.name, expr.loc));
+              return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                  .node = ir::SignalReadExpr{.signal = sfit->second},
+                  .loc = expr.loc,
+              });
+            }
+            if (cdef.field_index.contains(node.name)) {
+              SVPP_RETURN_IF_ERROR(CheckFieldAccess(cdef, node.name, expr.loc));
+              return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                  .node =
+                      ir::ObjFieldReadIrExpr{.obj_expr = std::make_unique<ir::IrExpr>(ir::IrExpr{
+                                                 .node = ir::ThisIrExpr{}, .loc = expr.loc}),
+                                             .field_name = node.name,
+                                             .preponed_sample = false},
+                  .loc = expr.loc,
+              });
+            }
+          }
           // Package-scoped or imported parameter/enum lookup (e.g. `ibex_pkg::IbexMuBiOff`,
           // `UVM_LOW`).
           if (auto pkg_c = TryLowerPackageConstIdent(node, sidx, pkg_ctx, expr.loc);
               pkg_c != nullptr) {
             return pkg_c;
+          }
+          // Compilation-unit (`$unit`) enum literal lookup (IEEE 1800-2023 §3.12.1).
+          if (node.package_scope.empty() && node.scope_chain.empty()) {
+            if (const auto ueit = elab_.unit_enums.find(node.name);
+                ueit != elab_.unit_enums.end()) {
+              return std::make_unique<ir::IrExpr>(
+                  ir::IrExpr{.node = ir::ConstExpr{.value = ueit->second}, .loc = expr.loc});
+            }
           }
           // Package-scoped or imported enum literal lookup (e.g. `FULL_ON`, `UVM_LOW`).
           {
@@ -230,42 +317,6 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
             if (val >= 0) {
               return std::make_unique<ir::IrExpr>(ir::IrExpr{
                   .node = ir::ConstExpr{.value = Logic4::FromI64(32, val, true)},
-                  .loc = expr.loc,
-              });
-            }
-          }
-          // Bare field, static field, or class value/string parameter read inside a class method.
-          if (current_class_.IsValid()) {
-            if (current_class_.Index() < class_param_envs_.size()) {
-              const auto& penv = class_param_envs_[current_class_.Index()];
-              if (const auto vpit = penv.val_params.find(node.name);
-                  vpit != penv.val_params.end()) {
-                return std::make_unique<ir::IrExpr>(
-                    ir::IrExpr{.node = ir::ConstExpr{.value = vpit->second}, .loc = expr.loc});
-              }
-              if (const auto spit = penv.str_params.find(node.name);
-                  spit != penv.str_params.end()) {
-                return std::make_unique<ir::IrExpr>(ir::IrExpr{
-                    .node = ir::StringConstExpr{.value = spit->second}, .loc = expr.loc});
-              }
-            }
-            const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
-            if (const auto sfit = cdef.static_fields.find(node.name);
-                sfit != cdef.static_fields.end()) {
-              SVPP_RETURN_IF_ERROR(CheckFieldAccess(cdef, node.name, expr.loc));
-              return std::make_unique<ir::IrExpr>(ir::IrExpr{
-                  .node = ir::SignalReadExpr{.signal = sfit->second},
-                  .loc = expr.loc,
-              });
-            }
-            if (cdef.field_index.contains(node.name)) {
-              SVPP_RETURN_IF_ERROR(CheckFieldAccess(cdef, node.name, expr.loc));
-              return std::make_unique<ir::IrExpr>(ir::IrExpr{
-                  .node =
-                      ir::ObjFieldReadIrExpr{.obj_expr = std::make_unique<ir::IrExpr>(ir::IrExpr{
-                                                 .node = ir::ThisIrExpr{}, .loc = expr.loc}),
-                                             .field_name = node.name,
-                                             .preponed_sample = false},
                   .loc = expr.loc,
               });
             }
@@ -412,9 +463,30 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
             }
           }
           // OOP object field / virtual interface signal read (`this.x`, `obj.x`, `vif.data`).
+          if (current_class_.IsValid()) {
+            if (const auto* mid = std::get_if<lang::IdentExpr>(&node.base->node);
+                mid != nullptr && mid->scope_chain.empty() && mid->package_scope.empty()) {
+              const std::string key = mid->name + "." + node.member;
+              ClassId walk = current_class_;
+              for (uint32_t g = 0; g < 32u && walk.IsValid(); ++g) {
+                const ir::SimClassDef& wc = design_.classes[walk.Index()];
+                if (const auto sfit = wc.static_fields.find(key); sfit != wc.static_fields.end()) {
+                  return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                      .node = ir::SignalReadExpr{.signal = sfit->second}, .loc = expr.loc});
+                }
+                walk = wc.base_class;
+              }
+            }
+          }
           if (const ir::SimClassDef* cdef = ResolveExprClassDef(*node.base, sidx, fb);
               cdef != nullptr) {
             SVPP_RETURN_IF_ERROR(CheckFieldAccess(*cdef, node.member, expr.loc));
+            // IEEE 1800-2023 §8.9: Static property read via an object handle (`obj.static_prop`).
+            if (const auto sfit = cdef->static_fields.find(node.member);
+                sfit != cdef->static_fields.end()) {
+              return std::make_unique<ir::IrExpr>(
+                  ir::IrExpr{.node = ir::SignalReadExpr{.signal = sfit->second}, .loc = expr.loc});
+            }
           }
           SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr obj_e,
                                 LowerExpr(*node.base, sidx, fb, nullptr, pkg_ctx));
@@ -431,7 +503,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
           }
           auto is_hvl_coll = [](ir::HvlKind hk) {
             return hk == ir::HvlKind::kQueue || hk == ir::HvlKind::kDynArray ||
-                   hk == ir::HvlKind::kAssocArray || hk == ir::HvlKind::kFixedArrayRef;
+                   hk == ir::HvlKind::kAssocArray || hk == ir::HvlKind::kFixedArrayRef ||
+                   hk == ir::HvlKind::kString;
           };
           // Index into locator result queue (`arr.min()[0]`, `arr.find(x) with (x>5)[0]`).
           if (std::holds_alternative<lang::CallExpr>(node.base->node) ||
@@ -599,7 +672,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                 sit != scopes_[*sidx].signals.end()) {
               const ir::SimSignal& sig = design_.signals[sit->second.Index()];
               if (sig.hvl_kind == ir::HvlKind::kQueue || sig.hvl_kind == ir::HvlKind::kDynArray ||
-                  sig.hvl_kind == ir::HvlKind::kAssocArray) {
+                  sig.hvl_kind == ir::HvlKind::kAssocArray ||
+                  sig.hvl_kind == ir::HvlKind::kString) {
                 SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
                                       LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
                 return std::make_unique<ir::IrExpr>(ir::IrExpr{
@@ -679,9 +753,15 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
           }
           return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(cat), .loc = expr.loc});
         } else if constexpr (std::is_same_v<T, lang::ReplicateExpr>) {
-          SVPP_ASSIGN_OR_RETURN(const int64_t cnt, EvalStaticI64(*node.count, sidx.value_or(0)));
           ir::ReplicateIrExpr rep;
-          rep.count = static_cast<uint32_t>(std::max<int64_t>(0, cnt));
+          if (auto cnt = EvalStaticI64(*node.count, sidx.value_or(0)); cnt.has_value()) {
+            rep.count = static_cast<uint32_t>(std::max<int64_t>(0, *cnt));
+          } else {
+            // IEEE 1800-2023 §6.16.1: string replication allows non-constant multiplier `{m{"-"}}`.
+            SVPP_ASSIGN_OR_RETURN(rep.dyn_count,
+                                  LowerExpr(*node.count, sidx, fb, nullptr, pkg_ctx));
+            rep.count = 0;
+          }
           for (const lang::ExprPtr& el : node.elements) {
             SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ie, LowerExpr(*el, sidx, fb, nullptr, pkg_ctx));
             rep.parts.push_back(std::move(ie));
@@ -690,8 +770,17 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
         } else if constexpr (std::is_same_v<T, lang::UnaryExpr>) {
           SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr op,
                                 LowerExpr(*node.operand, sidx, fb, nullptr, pkg_ctx));
+          std::unique_ptr<ir::IrLvalue> incdec_lv;
+          if (node.op == lang::UnaryOp::kPostInc || node.op == lang::UnaryOp::kPreInc ||
+              node.op == lang::UnaryOp::kPostDec || node.op == lang::UnaryOp::kPreDec) {
+            if (auto lv = LowerLvalue(*node.operand, sidx, fb); lv.has_value()) {
+              incdec_lv = std::make_unique<ir::IrLvalue>(std::move(*lv));
+            }
+          }
           return std::make_unique<ir::IrExpr>(ir::IrExpr{
-              .node = ir::UnaryIrExpr{.op = ConvertUnaryOp(node.op), .operand = std::move(op)},
+              .node = ir::UnaryIrExpr{.op = ConvertUnaryOp(node.op),
+                                      .operand = std::move(op),
+                                      .incdec_lval = std::move(incdec_lv)},
               .loc = expr.loc,
           });
         } else if constexpr (std::is_same_v<T, lang::BinaryExpr>) {
@@ -743,6 +832,30 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                 });
               }
             }
+          }
+          // IEEE 1800-2023 §20.6.1: `$typename(type_or_expr)` returns canonical type name string.
+          if (const auto* cid = std::get_if<lang::IdentExpr>(&node.callee->node);
+              cid != nullptr && cid->name == "$typename") {
+            std::string tname = "int";
+            if (!node.args.empty() && node.args[0] != nullptr) {
+              if (const auto* ta = std::get_if<lang::TypeArgExpr>(&node.args[0]->node);
+                  ta != nullptr && ta->type != nullptr) {
+                const lang::ResolvedType rt = ResolveDataTypeFull(*ta->type, sidx);
+                tname = !rt.type_name.empty() ? rt.type_name : ta->type->type_name;
+              } else if (const auto* aid = std::get_if<lang::IdentExpr>(&node.args[0]->node);
+                         aid != nullptr) {
+                tname = aid->name;
+                if (current_class_.IsValid() && current_class_.Index() < class_param_envs_.size()) {
+                  const auto& penv = class_param_envs_[current_class_.Index()];
+                  if (const auto tpit = penv.type_params.find(aid->name);
+                      tpit != penv.type_params.end() && !tpit->second.type_name.empty()) {
+                    tname = tpit->second.type_name;
+                  }
+                }
+              }
+            }
+            return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                .node = ir::StringConstExpr{.value = std::move(tname)}, .loc = expr.loc});
           }
           // `$bits(type)` / `$bits(typedef)` / `$bits(fixed_array)` compile-time resolution.
           if (const auto* cid = std::get_if<lang::IdentExpr>(&node.callee->node);
@@ -816,6 +929,12 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               sf.kind = ir::SysFuncKind::kTestPlusargs;
             else if (cid->name == "$value$plusargs")
               sf.kind = ir::SysFuncKind::kValuePlusargs;
+            else if (cid->name == "$random")
+              sf.kind = ir::SysFuncKind::kRandom;
+            else if (cid->name == "$urandom")
+              sf.kind = ir::SysFuncKind::kUrandom;
+            else if (cid->name == "$urandom_range")
+              sf.kind = ir::SysFuncKind::kUrandomRange;
             else
               sf.kind = ir::SysFuncKind::kTime;
             if (sf.kind == ir::SysFuncKind::kPast || sf.kind == ir::SysFuncKind::kRose ||
@@ -852,6 +971,14 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               }
             }
             return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(sf), .loc = expr.loc});
+          }
+
+          // IEEE 1800-2023 §18.14.2: built-in `get_randstate()` on any class object.
+          if (const auto* cid = std::get_if<lang::IdentExpr>(&node.callee->node);
+              cid != nullptr && current_class_.IsValid() && cid->name == "get_randstate" &&
+              cid->package_scope.empty() && cid->scope_chain.empty()) {
+            return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                .node = ir::StringConstExpr{.value = "SVPP000000000001"}, .loc = expr.loc});
           }
 
           // `super.method(...)` expression call (direct base-class dispatch preserving `this`).
@@ -988,7 +1115,28 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
             }
           }
 
-          SVPP_ASSIGN_OR_RETURN(const uint32_t sub_id, ResolveCallee(*node.callee, sidx, pkg_ctx));
+          auto sub_res = ResolveCallee(*node.callee, sidx, pkg_ctx);
+          if (!sub_res.has_value()) {
+            // Dependent static call on an unspecialized class type parameter
+            // (e.g. `BUSTYPE::type_id::create("t")` inside `uvm_reg_predictor #(type
+            // BUSTYPE=int)`).
+            if (const auto* cid = std::get_if<lang::IdentExpr>(&node.callee->node);
+                cid != nullptr && current_class_.IsValid() &&
+                current_class_.Index() < class_ast_by_id_.size() &&
+                current_class_.Index() < class_param_envs_.size()) {
+              const lang::ClassDecl* cls = class_ast_by_id_[current_class_.Index()];
+              const std::string& head =
+                  !cid->scope_chain.empty() ? cid->scope_chain[0].name : cid->package_scope;
+              if (cls != nullptr && design_.classes[current_class_.Index()].name == cls->name &&
+                  !head.empty() &&
+                  class_param_envs_[current_class_.Index()].type_params.contains(head)) {
+                return std::make_unique<ir::IrExpr>(
+                    ir::IrExpr{.node = ir::NullIrExpr{}, .loc = expr.loc});
+              }
+            }
+            return std::unexpected(std::move(sub_res).error());
+          }
+          const uint32_t sub_id = *sub_res;
           ir::FuncCallIrExpr fc;
           fc.subprogram_id = sub_id;
           SVPP_RETURN_IF_ERROR(LowerOrderedCallArgs(sub_id, node.args, node.arg_names, sidx, fb,

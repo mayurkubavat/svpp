@@ -170,14 +170,27 @@ void Lowerer::RegisterPackageGlobalVars() {
           cid = cit->second;
         }
       }
+      bool key_is_str = false;
+      ClassId key_cid = ClassId::Invalid();
+      std::optional<uint32_t> key_eid;
       if (!vd->unpacked_dims.empty()) {
-        const auto d0 = vd->unpacked_dims[0].kind;
-        if (d0 == lang::RangeDim::Kind::kQueue) {
+        const lang::RangeDim& ud = vd->unpacked_dims[0];
+        if (ud.kind == lang::RangeDim::Kind::kQueue) {
           hk = ir::HvlKind::kQueue;
-        } else if (d0 == lang::RangeDim::Kind::kDynamic) {
+        } else if (ud.kind == lang::RangeDim::Kind::kDynamic) {
           hk = ir::HvlKind::kDynArray;
-        } else if (d0 == lang::RangeDim::Kind::kAssociative) {
+        } else if (const auto aki = TryResolveAssocKeyDim(ud); aki.has_value()) {
           hk = ir::HvlKind::kAssocArray;
+          key_is_str = aki->is_string;
+          key_cid = aki->key_class_id;
+          key_eid = aki->key_enum_id;
+        }
+      }
+      Logic4 init_val =
+          (hk != ir::HvlKind::kNone) ? Logic4::Zero(64, false) : DefaultInitForType(rt);
+      if (vd->init != nullptr && hk == ir::HvlKind::kNone) {
+        if (auto cv = EvalStaticLogic(*vd->init, 0); cv.has_value()) {
+          init_val = cv->Resize(rt.width, rt.is_signed);
         }
       }
       const SignalId sid(static_cast<uint32_t>(design_.signals.size()));
@@ -194,12 +207,15 @@ void Lowerer::RegisterPackageGlobalVars() {
           .net_kind = NetKind::kVar,
           .hvl_kind = hk,
           .class_id = cid,
+          .hvl_key_is_string = key_is_str,
+          .hvl_key_class_id = key_cid,
+          .hvl_key_enum_id = key_eid,
           .hvl_elem_is_string = (rt.kind == lang::BaseTypeKind::kString),
           .hvl_elem_width = rt.width,
           .hvl_elem_signed = rt.is_signed,
           .is_port = false,
           .is_inout = false,
-          .init_val = (hk != ir::HvlKind::kNone) ? Logic4::Zero(64, false) : DefaultInitForType(rt),
+          .init_val = std::move(init_val),
           .backing_net = NetId::Invalid(),
           .loc = vd->loc,
       });
@@ -223,6 +239,9 @@ std::optional<ir::IrLvalue> Lowerer::TryLowerPackageVarLval(const lang::IdentExp
     };
   };
   std::string target_pkg = id.package_scope;
+  if (target_pkg.empty() && !current_pkg_ctx_.empty()) {
+    target_pkg = current_pkg_ctx_;
+  }
   if (target_pkg.empty() && current_class_.IsValid() &&
       current_class_.Index() < class_pkg_by_id_.size()) {
     target_pkg = class_pkg_by_id_[current_class_.Index()];

@@ -180,18 +180,40 @@ ClassId Lowerer::ResolveBaseClassId(ClassId cid, const lang::ClassDecl& cls) con
   if (cls.base_name.empty()) {
     return ClassId::Invalid();
   }
+  // IEEE 1800-2023 §8.25: Base class may be a class type parameter (`extends BASE`)
+  // or a class-local typedef (e.g. `uvm_reg_sequence #(type BASE = uvm_sequence #(uvm_reg_item))`).
+  std::string resolved_base = cls.base_name;
+  if (cid.IsValid() && cid.Index() < class_param_envs_.size()) {
+    const ClassParamEnv& penv = class_param_envs_[cid.Index()];
+    if (const auto tit = penv.type_params.find(cls.base_name); tit != penv.type_params.end()) {
+      if (!tit->second.type_name.empty()) {
+        resolved_base = tit->second.type_name;
+      }
+    } else if (const auto tdit = penv.typedefs.find(cls.base_name); tdit != penv.typedefs.end()) {
+      if (!tdit->second.type_name.empty()) {
+        resolved_base = tdit->second.type_name;
+      }
+    }
+  }
   if (!cls.base_param_args.empty()) {
     const std::string mangled =
-        ResolveClassSpecMangledName(cls.base_name, cls.base_param_args, std::nullopt);
+        ResolveClassSpecMangledName(resolved_base, cls.base_param_args, std::nullopt);
     if (const auto bit = design_.class_by_name.find(mangled); bit != design_.class_by_name.end()) {
       return bit->second;
     }
   }
-  if (const auto bit = design_.class_by_name.find(cls.base_name);
+  if (const auto bit = design_.class_by_name.find(resolved_base);
       bit != design_.class_by_name.end()) {
     return bit->second;
   }
-  (void)cid;
+  // If `resolved_base` is a parameterized mangled name (`uvm_sequence#(...)`) not instantiated
+  // verbatim, fall back to its template class (`uvm_sequence`) so inheritance stays intact.
+  if (const size_t hash_pos = resolved_base.find("#("); hash_pos != std::string::npos) {
+    const std::string tmpl = resolved_base.substr(0, hash_pos);
+    if (const auto bit = design_.class_by_name.find(tmpl); bit != design_.class_by_name.end()) {
+      return bit->second;
+    }
+  }
   return ClassId::Invalid();
 }
 
@@ -206,20 +228,27 @@ void Lowerer::RegisterClassStaticField(ir::SimClassDef& def, const lang::VarDecl
   uint32_t elem_w = frt.width;
   bool elem_sg = frt.is_signed;
 
+  ClassId key_cid = ClassId::Invalid();
+  std::optional<uint32_t> key_eid;
   if (!f.unpacked_dims.empty()) {
     const lang::RangeDim& ud = f.unpacked_dims[0];
     if (ud.kind == lang::RangeDim::Kind::kQueue) {
       hk = ir::HvlKind::kQueue;
     } else if (ud.kind == lang::RangeDim::Kind::kDynamic) {
       hk = ir::HvlKind::kDynArray;
-    } else if (ud.kind == lang::RangeDim::Kind::kAssociative) {
+    } else if (const auto aki = TryResolveAssocKeyDim(ud); aki.has_value()) {
       hk = ir::HvlKind::kAssocArray;
-      key_is_str = (ud.assoc_key_type == "string");
+      key_is_str = aki->is_string;
+      key_cid = aki->key_class_id;
+      key_eid = aki->key_enum_id;
     }
   }
 
   ClassId fcid = ClassId::Invalid();
-  if (hk == ir::HvlKind::kClassObject) {
+  if (hk == ir::HvlKind::kClassObject ||
+      ((hk == ir::HvlKind::kQueue || hk == ir::HvlKind::kDynArray ||
+        hk == ir::HvlKind::kAssocArray) &&
+       frt.kind == lang::BaseTypeKind::kNamed)) {
     if (const auto fit = design_.class_by_name.find(frt.type_name);
         fit != design_.class_by_name.end()) {
       fcid = fit->second;
@@ -248,6 +277,8 @@ void Lowerer::RegisterClassStaticField(ir::SimClassDef& def, const lang::VarDecl
       .hvl_kind = hk,
       .class_id = fcid,
       .hvl_key_is_string = key_is_str,
+      .hvl_key_class_id = key_cid,
+      .hvl_key_enum_id = key_eid,
       .hvl_elem_is_string = elem_is_str,
       .hvl_elem_width = elem_w,
       .hvl_elem_signed = elem_sg,
@@ -314,6 +345,58 @@ Status Lowerer::EmitClassStaticInitProcess() {
       }));
     }
     current_class_ = ClassId::Invalid();
+  }
+
+  // IEEE 1800-2023 §6.21: Package-scope variable initializers (e.g. `uvm_top = uvm_root::get()`,
+  // `uvm_default_table_printer = new()`, `uvm_default_printer = uvm_default_table_printer`).
+  for (const auto& [pname, pdecl] : elab_.packages) {
+    if (pdecl == nullptr) {
+      continue;
+    }
+    const auto pmit = pkg_signals_.find(pname);
+    if (pmit == pkg_signals_.end()) {
+      continue;
+    }
+    const std::string prev_pkg = current_pkg_ctx_;
+    current_pkg_ctx_ = pname;
+    for (const lang::ModuleItem& item : pdecl->items) {
+      const auto* vd = std::get_if<lang::VarDecl>(&item.node);
+      if (vd == nullptr || vd->init == nullptr) {
+        continue;
+      }
+      const auto sit = pmit->second.find(vd->name);
+      if (sit == pmit->second.end()) {
+        continue;
+      }
+      const ir::SimSignal& s = design_.signals[sit->second.Index()];
+      if (s.hvl_kind == ir::HvlKind::kNone && EvalStaticLogic(*vd->init, 0).has_value()) {
+        continue;
+      }
+      ir::IrLvalue lhs{
+          .target = ir::SignalLval{.signal = sit->second, .slice = std::nullopt},
+          .width = s.width,
+          .is_signed = s.is_signed,
+          .four_state = s.four_state,
+          .hvl_kind = s.hvl_kind,
+          .class_id = s.class_id,
+          .enum_id = s.enum_id,
+      };
+      ir::IrExprPtr rhs;
+      if (const auto* ne = std::get_if<lang::NewExpr>(&vd->init->node); ne != nullptr) {
+        SVPP_ASSIGN_OR_RETURN(rhs,
+                              LowerNewExpr(*ne, lhs, *vd->init, std::nullopt, &fb, pname, vd->loc));
+      } else {
+        SVPP_ASSIGN_OR_RETURN(rhs, LowerExpr(*vd->init, std::nullopt, &fb, nullptr, pname));
+      }
+      init_blk.stmts.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
+          .node = ir::AssignIrStmt{.non_blocking = false,
+                                   .lhs = std::move(lhs),
+                                   .rhs = std::move(rhs),
+                                   .intra_delay = nullptr},
+          .loc = vd->loc,
+      }));
+    }
+    current_pkg_ctx_ = prev_pkg;
   }
 
   if (!init_blk.stmts.empty()) {
@@ -590,6 +673,174 @@ std::optional<uint32_t> Lowerer::TryResolveScopedClassMethod(const lang::IdentEx
   return std::nullopt;
 }
 
+std::optional<Lowerer::AssocKeyInfo> Lowerer::TryResolveAssocKeyDim(const lang::RangeDim& ud) {
+  if (ud.kind == lang::RangeDim::Kind::kAssociative) {
+    ClassId kcid = ClassId::Invalid();
+    if (const auto cit = design_.class_by_name.find(ud.assoc_key_type);
+        cit != design_.class_by_name.end()) {
+      kcid = cit->second;
+    }
+    return AssocKeyInfo{.is_string = (ud.assoc_key_type == "string"), .key_class_id = kcid};
+  }
+  if (ud.kind != lang::RangeDim::Kind::kSize || ud.msb == nullptr) {
+    return std::nullopt;
+  }
+  const auto* id = std::get_if<lang::IdentExpr>(&ud.msb->node);
+  if (id == nullptr) {
+    return std::nullopt;
+  }
+  const std::string& kname = id->name;
+  if (kname == "string") {
+    return AssocKeyInfo{.is_string = true, .key_class_id = ClassId::Invalid()};
+  }
+  if (kname == "process") {
+    return AssocKeyInfo{.is_string = false, .key_class_id = ClassId::Invalid()};
+  }
+  if (const auto cit = design_.class_by_name.find(kname); cit != design_.class_by_name.end()) {
+    return AssocKeyInfo{.is_string = false, .key_class_id = cit->second};
+  }
+  if (current_class_.IsValid() && current_class_.Index() < class_param_envs_.size()) {
+    const ClassParamEnv& penv = class_param_envs_[current_class_.Index()];
+    const auto resolve_rt = [&](const lang::ResolvedType& rt) -> AssocKeyInfo {
+      ClassId kcid = ClassId::Invalid();
+      if (const auto cit = design_.class_by_name.find(rt.type_name);
+          cit != design_.class_by_name.end()) {
+        kcid = cit->second;
+      }
+      return AssocKeyInfo{.is_string = (rt.kind == lang::BaseTypeKind::kString),
+                          .key_class_id = kcid,
+                          .key_enum_id = RegisterEnumType(rt)};
+    };
+    if (const auto tpit = penv.type_params.find(kname); tpit != penv.type_params.end()) {
+      return resolve_rt(tpit->second);
+    }
+    if (const auto tdit = penv.typedefs.find(kname); tdit != penv.typedefs.end()) {
+      return resolve_rt(tdit->second);
+    }
+  }
+  for (const auto& [_, pkg_ptr] : elab_.packages) {
+    for (const lang::ModuleItem& pitem : pkg_ptr->items) {
+      if (const auto* td = std::get_if<lang::TypedefDecl>(&pitem.node);
+          td != nullptr && td->name == kname) {
+        const lang::ResolvedType rt = ResolveAstTypeQuick(td->type, std::nullopt);
+        ClassId kcid = ClassId::Invalid();
+        if (const auto cit = design_.class_by_name.find(rt.type_name);
+            cit != design_.class_by_name.end()) {
+          kcid = cit->second;
+        }
+        return AssocKeyInfo{.is_string = (rt.kind == lang::BaseTypeKind::kString),
+                            .key_class_id = kcid,
+                            .key_enum_id = RegisterEnumType(rt)};
+      }
+    }
+  }
+  // Check `$unit` / elaborated scope typedefs (e.g. `typedef enum { ... } sev_e;`).
+  for (const ScopeContext& sc : scopes_) {
+    if (sc.elab != nullptr) {
+      if (const auto tit = sc.elab->typedefs.find(kname); tit != sc.elab->typedefs.end()) {
+        const lang::ResolvedType& rt = tit->second;
+        ClassId kcid = ClassId::Invalid();
+        if (const auto cit = design_.class_by_name.find(rt.type_name);
+            cit != design_.class_by_name.end()) {
+          kcid = cit->second;
+        }
+        return AssocKeyInfo{.is_string = (rt.kind == lang::BaseTypeKind::kString),
+                            .key_class_id = kcid,
+                            .key_enum_id = RegisterEnumType(rt)};
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<Lowerer::AssocKeyInfo> Lowerer::TryResolveAssocArrayExpr(
+    const lang::Expr& expr, std::optional<size_t> sidx, const LocalFrameBuilder* fb,
+    const std::string& pkg_ctx) const {
+  auto from_sig = [](const ir::SimSignal& s) -> std::optional<AssocKeyInfo> {
+    if (s.hvl_kind != ir::HvlKind::kAssocArray) {
+      return std::nullopt;
+    }
+    return AssocKeyInfo{.is_string = s.hvl_key_is_string,
+                        .key_class_id = s.hvl_key_class_id,
+                        .key_enum_id = s.hvl_key_enum_id};
+  };
+  auto from_field = [](const ir::ClassFieldMeta& fm) -> std::optional<AssocKeyInfo> {
+    if (fm.hvl_kind != ir::HvlKind::kAssocArray) {
+      return std::nullopt;
+    }
+    return AssocKeyInfo{.is_string = fm.hvl_key_is_string,
+                        .key_class_id = fm.hvl_key_class_id,
+                        .key_enum_id = fm.hvl_key_enum_id};
+  };
+  if (const auto* id = std::get_if<lang::IdentExpr>(&expr.node); id != nullptr) {
+    if (!id->scope_chain.empty() || !id->package_scope.empty()) {
+      if (const auto lv = TryLowerScopedStaticLval(*id, sidx); lv.has_value()) {
+        if (const auto* sl = std::get_if<ir::SignalLval>(&lv->target); sl != nullptr) {
+          return from_sig(design_.signals[sl->signal.Index()]);
+        }
+      }
+      return std::nullopt;
+    }
+    if (fb != nullptr) {
+      if (const auto it = fb->slot_by_name.find(id->name); it != fb->slot_by_name.end()) {
+        const ir::LocalSlotMeta& m = (*fb->slots)[it->second];
+        if (m.hvl_kind == ir::HvlKind::kAssocArray) {
+          return AssocKeyInfo{.is_string = m.hvl_key_is_string,
+                              .key_class_id = m.hvl_key_class_id,
+                              .key_enum_id = m.hvl_key_enum_id};
+        }
+        return std::nullopt;
+      }
+    }
+    if (current_class_.IsValid()) {
+      ClassId cur = current_class_;
+      for (uint32_t guard = 0; guard < 32u && cur.IsValid(); ++guard) {
+        const ir::SimClassDef& cdef = design_.classes[cur.Index()];
+        if (const auto fit = cdef.field_index.find(id->name); fit != cdef.field_index.end()) {
+          return from_field(cdef.fields[fit->second]);
+        }
+        if (const auto sfit = cdef.static_fields.find(id->name); sfit != cdef.static_fields.end()) {
+          return from_sig(design_.signals[sfit->second.Index()]);
+        }
+        cur = cdef.base_class;
+      }
+    }
+    if (sidx.has_value()) {
+      if (const auto it = scopes_[*sidx].signals.find(id->name);
+          it != scopes_[*sidx].signals.end()) {
+        return from_sig(design_.signals[it->second.Index()]);
+      }
+    }
+    if (!pkg_ctx.empty()) {
+      if (const auto pit = pkg_signals_.find(pkg_ctx); pit != pkg_signals_.end()) {
+        if (const auto sit = pit->second.find(id->name); sit != pit->second.end()) {
+          return from_sig(design_.signals[sit->second.Index()]);
+        }
+      }
+    }
+    return std::nullopt;
+  }
+  if (const auto* mem = std::get_if<lang::MemberExpr>(&expr.node);
+      mem != nullptr && mem->base != nullptr) {
+    if (const ir::SimClassDef* base_cls = ResolveExprClassDef(*mem->base, sidx, fb);
+        base_cls != nullptr) {
+      ClassId cur = base_cls->id;
+      for (uint32_t guard = 0; guard < 32u && cur.IsValid(); ++guard) {
+        const ir::SimClassDef& cdef = design_.classes[cur.Index()];
+        if (const auto fit = cdef.field_index.find(mem->member); fit != cdef.field_index.end()) {
+          return from_field(cdef.fields[fit->second]);
+        }
+        if (const auto sfit = cdef.static_fields.find(mem->member);
+            sfit != cdef.static_fields.end()) {
+          return from_sig(design_.signals[sfit->second.Index()]);
+        }
+        cur = cdef.base_class;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
 Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
                                                 std::optional<size_t> sidx, LocalFrameBuilder* fb,
                                                 const std::string& pkg_ctx, SourceLoc loc) {
@@ -599,6 +850,87 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
   const std::string& iter_name = node.loop_vars[0];
   auto saved_slots = fb->slot_by_name;
   auto saved_types = fb->type_by_name;
+
+  // IEEE 1800-2023 §12.7.3: Associative array iteration via `first(k)` / `next(k)`.
+  if (const auto assoc_info = TryResolveAssocArrayExpr(*node.array_expr, sidx, fb, pkg_ctx);
+      assoc_info.has_value()) {
+    lang::ResolvedType key_rt;
+    ir::HvlKind key_hk = ir::HvlKind::kNone;
+    ClassId key_cid = ClassId::Invalid();
+    uint32_t key_w = 64u;
+    bool key_signed = true;
+    if (assoc_info->is_string) {
+      key_rt.kind = lang::BaseTypeKind::kString;
+      key_rt.width = 64u;
+      key_rt.is_signed = false;
+      key_rt.four_state = false;
+      key_hk = ir::HvlKind::kString;
+      key_signed = false;
+    } else if (assoc_info->key_class_id.IsValid() &&
+               assoc_info->key_class_id.Index() < design_.classes.size()) {
+      key_rt.kind = lang::BaseTypeKind::kNamed;
+      key_rt.type_name = design_.classes[assoc_info->key_class_id.Index()].name;
+      key_rt.width = 64u;
+      key_rt.is_signed = false;
+      key_rt.four_state = false;
+      key_hk = ir::HvlKind::kClassObject;
+      key_cid = assoc_info->key_class_id;
+      key_signed = false;
+    } else {
+      key_rt.kind = lang::BaseTypeKind::kInt;
+      key_rt.width = 64u;
+      key_rt.is_signed = true;
+      key_rt.four_state = false;
+    }
+    const uint32_t key_slot = fb->AddSlot(iter_name, key_rt, Logic4::Zero(key_w, key_signed),
+                                          key_hk, key_cid, assoc_info->key_enum_id);
+
+    auto make_iter_call = [&](std::string method) -> Result<ir::IrExprPtr> {
+      SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr arr_e,
+                            LowerExpr(*node.array_expr, sidx, fb, nullptr, pkg_ctx));
+      ir::HvlMethodCallIrExpr mc;
+      mc.receiver = std::move(arr_e);
+      mc.method = std::move(method);
+      mc.args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node =
+              ir::LocalReadExpr{
+                  .slot = key_slot, .width = key_w, .is_signed = key_signed, .four_state = false},
+          .loc = loc,
+      }));
+      mc.arg_lvals.emplace_back(ir::IrLvalue{
+          .target = ir::LocalLval{.slot = key_slot,
+                                  .width = key_w,
+                                  .is_signed = key_signed,
+                                  .four_state = false,
+                                  .slice = std::nullopt},
+          .width = key_w,
+          .is_signed = key_signed,
+          .four_state = false,
+          .hvl_kind = key_hk,
+          .class_id = key_cid,
+      });
+      return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(mc), .loc = loc});
+    };
+
+    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr first_call, make_iter_call("first"));
+    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr next_call, make_iter_call("next"));
+    SVPP_ASSIGN_OR_RETURN(ir::IrStmtPtr body_ir, LowerStmt(*node.body, sidx, fb, pkg_ctx));
+    fb->slot_by_name = std::move(saved_slots);
+    fb->type_by_name = std::move(saved_types);
+
+    auto loop = std::make_unique<ir::IrStmt>(ir::IrStmt{
+        .node =
+            ir::WhileIrStmt{
+                .is_do_while = true, .cond = std::move(next_call), .body = std::move(body_ir)},
+        .loc = loc,
+    });
+    return std::make_unique<ir::IrStmt>(ir::IrStmt{
+        .node = ir::IfIrStmt{.cond = std::move(first_call),
+                             .then_branch = std::move(loop),
+                             .else_branch = nullptr},
+        .loc = loc,
+    });
+  }
 
   lang::ResolvedType int_rt;
   int_rt.kind = lang::BaseTypeKind::kInt;

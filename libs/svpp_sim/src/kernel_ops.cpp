@@ -275,6 +275,11 @@ Logic4 EvalUnary(ir::IrUnaryOp op, const Logic4& v) {
       const bool odd = (ones & 1u) != 0u;
       return Bool1(op == ir::IrUnaryOp::kRedXor ? odd : !odd);
     }
+    case ir::IrUnaryOp::kPostInc:
+    case ir::IrUnaryOp::kPreInc:
+    case ir::IrUnaryOp::kPostDec:
+    case ir::IrUnaryOp::kPreDec:
+      return v;
   }
   return v;
 }

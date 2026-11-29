@@ -288,6 +288,8 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
         .assertions_failed = assertions_failed,
         .assertions_vacuous = assertions_vacuous,
         .assertions_covered = assertions_covered,
+        .error_count = error_count,
+        .fatal_count = fatal_count,
         .assertion_events = assertion_events,
         .illegal_bin_hits = illegal_bin_hits,
         .power_events = power_events,
@@ -555,6 +557,46 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
           break;
         }
         continue;
+      }
+
+      // 1b. Re-evaluate level-sensitive `wait (expr)` waiters (IEEE 1800-2023 §9.4.3).
+      if (!cond_waiters.empty()) {
+        std::vector<ProcessId> still_waiting;
+        still_waiting.reserve(cond_waiters.size());
+        bool any_woke = false;
+        const std::vector<ProcessId> snap_waiters = std::move(cond_waiters);
+        cond_waiters.clear();
+        for (const ProcessId wpid : snap_waiters) {
+          if (wpid.Index() >= procs.size() || procs[wpid.Index()].killed ||
+              procs[wpid.Index()].frames.empty()) {
+            continue;
+          }
+          const ExecFrame& topf = procs[wpid.Index()].frames.back();
+          if (topf.kind != ExecFrame::Kind::kStmt || topf.stmt == nullptr) {
+            continue;
+          }
+          const auto* wc = std::get_if<ir::WaitCondIrStmt>(&topf.stmt->node);
+          if (wc == nullptr || wc->cond == nullptr) {
+            continue;
+          }
+          const ObjectId saved_this = current_this_;
+          const ProcessId saved_proc = current_proc_;
+          current_this_ = procs[wpid.Index()].current_this;
+          current_proc_ = wpid;
+          const EvalVal cv = EvalExpr(design, state, *wc->cond, procs[wpid.Index()].locals, now, 0);
+          current_this_ = saved_this;
+          current_proc_ = saved_proc;
+          if (cv.logic.IsTrue()) {
+            EnqueueActive(wpid);
+            any_woke = true;
+          } else {
+            still_waiting.push_back(wpid);
+          }
+        }
+        cond_waiters = std::move(still_waiting);
+        if (any_woke) {
+          continue;
+        }
       }
 
       // 2. INACTIVE REGION (`#0` resumptions)
@@ -861,6 +903,8 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
       .assertions_failed = assertions_failed,
       .assertions_vacuous = assertions_vacuous,
       .assertions_covered = assertions_covered,
+      .error_count = error_count,
+      .fatal_count = fatal_count,
       .assertion_events = assertion_events,
       .illegal_bin_hits = illegal_bin_hits,
       .power_events = power_events,

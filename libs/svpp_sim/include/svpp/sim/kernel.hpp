@@ -165,6 +165,8 @@ struct RunResult {
   uint64_t assertions_failed = 0;
   uint64_t assertions_vacuous = 0;
   uint64_t assertions_covered = 0;
+  uint64_t error_count = 0;
+  uint64_t fatal_count = 0;
   std::vector<AssertionEvent> assertion_events;
   std::vector<IllegalBinHit> illegal_bin_hits;
   std::vector<PowerDomainEvent> power_events;

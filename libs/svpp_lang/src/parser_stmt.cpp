@@ -151,6 +151,7 @@ Result<StmtPtr> Parser::ParseStmt() {
       SVPP_ASSIGN_OR_RETURN(StmtPtr b, ParseStmt());
       fk.branches.push_back(std::move(b));
     }
+    fk.locals = std::move(fork_locals);
     if (Match(TokenKind::kKwJoin)) {
       fk.join_kind = ForkJoinKind::kJoin;
     } else if (Match(TokenKind::kKwJoinAny)) {

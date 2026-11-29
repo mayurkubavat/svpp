@@ -208,6 +208,15 @@ class Lowerer {
                                                        std::optional<size_t> sidx) const;
   std::optional<uint32_t> TryResolveScopedClassMethod(const lang::IdentExpr& id,
                                                       std::optional<size_t> sidx) const;
+  struct AssocKeyInfo {
+    bool is_string = false;
+    ClassId key_class_id = ClassId::Invalid();
+    std::optional<uint32_t> key_enum_id;
+  };
+  [[nodiscard]] std::optional<AssocKeyInfo> TryResolveAssocKeyDim(const lang::RangeDim& ud);
+  [[nodiscard]] std::optional<AssocKeyInfo> TryResolveAssocArrayExpr(
+      const lang::Expr& expr, std::optional<size_t> sidx, const LocalFrameBuilder* fb,
+      const std::string& pkg_ctx) const;
   Result<ir::IrStmtPtr> LowerForeachStmt(const lang::ForeachStmt& node, std::optional<size_t> sidx,
                                          LocalFrameBuilder* fb, const std::string& pkg_ctx,
                                          SourceLoc loc);
@@ -428,6 +437,7 @@ class Lowerer {
                                  const std::string& pkg_ctx) const;
   lang::ResolvedType ResolveAstTypeQuick(const lang::DataType& dt,
                                          std::optional<size_t> sidx) const;
+  [[nodiscard]] uint64_t EvalTimeLiteralTicks(std::string_view raw) const noexcept;
   Result<Logic4> EvalStaticLogic(const lang::Expr& e, size_t sidx) const;
   Result<Logic4> EvalStaticLogicRealIp(const lang::Expr& e, size_t sidx) const;
   Result<int64_t> EvalStaticI64(const lang::Expr& e, size_t sidx) const;

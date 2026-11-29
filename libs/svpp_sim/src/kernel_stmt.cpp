@@ -229,6 +229,13 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
               const Logic4 sb =
                   EvalStreamSourceBits(design, state, *node.rhs, procs[pid.Index()].locals, now, 0);
               CommitStreamLval(design, state, *slv, sb, procs[pid.Index()].locals, now, pid);
+            } else if (ResolveLvalHvlKind(design, node.lhs) == ir::HvlKind::kQueue &&
+                       std::holds_alternative<ir::ConcatIrExpr>(node.rhs->node)) {
+              const auto& cat = std::get<ir::ConcatIrExpr>(node.rhs->node);
+              const Logic4 qh =
+                  EvalQueueConcatToHandle(design, state, cat, procs[pid.Index()].locals, now, 0);
+              CommitBlockingLvalue(design, state, node.lhs, qh, procs[pid.Index()].locals, now, pid,
+                                   std::nullopt, ir::HvlKind::kQueue);
             } else {
               EvalVal rhs = EvalExpr(design, state, *node.rhs, procs[pid.Index()].locals, now, 0,
                                      node.lhs.width);
@@ -249,9 +256,11 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
                   ScheduleNbaLvalue(design, state, node.lhs, rhs.logic, procs[pid.Index()].locals,
                                     now, pid);
                 } else {
+                  const ir::HvlKind rhs_hk = InferReceiverHvlKind(design, *node.rhs);
                   CommitBlockingLvalue(
                       design, state, node.lhs, rhs.logic, procs[pid.Index()].locals, now, pid,
-                      rhs.is_string ? std::optional<std::string_view>(rhs.str) : std::nullopt);
+                      rhs.is_string ? std::optional<std::string_view>(rhs.str) : std::nullopt,
+                      rhs_hk);
                 }
               }
             }
@@ -395,13 +404,28 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
                 const EvalVal base =
                     EvalExpr(design, state, *ofr->obj_expr, procs[pid.Index()].locals, now, 0);
                 const auto raw_h = static_cast<uint32_t>(base.logic.ToU64().value_or(0));
-                if (raw_h > 0u && (raw_h - 1u) < design.scopes.size()) {
-                  const ir::SimScope& sc = design.scopes[raw_h - 1u];
-                  for (SignalId sid : sc.signals) {
-                    if (design.signals[sid.Index()].name == ofr->field_name) {
-                      dynamic_waiters[sid.Index()].push_back(
-                          DynamicWaiter{.proc = pid, .edge = dev.edge});
-                      break;
+                const ir::HvlKind rkind = InferReceiverHvlKind(design, *ofr->obj_expr);
+                if (std::holds_alternative<ir::ScopeHandleIrExpr>(ofr->obj_expr->node) ||
+                    rkind == ir::HvlKind::kVirtualInterface) {
+                  if (raw_h > 0u && (raw_h - 1u) < design.scopes.size()) {
+                    const ir::SimScope& sc = design.scopes[raw_h - 1u];
+                    for (SignalId sid : sc.signals) {
+                      if (design.signals[sid.Index()].name == ofr->field_name) {
+                        dynamic_waiters[sid.Index()].push_back(
+                            DynamicWaiter{.proc = pid, .edge = dev.edge});
+                        break;
+                      }
+                    }
+                  }
+                } else if (const auto* obj = hvl_heap.GetObject(ObjectId(raw_h)); obj != nullptr) {
+                  const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
+                  if (const auto fit = cdef.field_index.find(ofr->field_name);
+                      fit != cdef.field_index.end() &&
+                      cdef.fields[fit->second].hvl_kind == ir::HvlKind::kEvent) {
+                    const auto ev_h =
+                        static_cast<uint32_t>(obj->fields[fit->second].bits.ToU64().value_or(0));
+                    if (auto* ev = hvl_heap.GetEvent(ev_h); ev != nullptr) {
+                      ev->waiters.push_back(pid);
                     }
                   }
                 }
@@ -419,6 +443,9 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
             } else {
               procs[pid.Index()].frames.push_back(
                   ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = cur_stmt});
+              if (std::ranges::find(cond_waiters, pid) == cond_waiters.end()) {
+                cond_waiters.push_back(pid);
+              }
               suspended = true;
             }
           } else if constexpr (std::is_same_v<T, ir::TaskCallIrStmt>) {
@@ -448,6 +475,13 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
                     if (slot < sub.locals.size() &&
                         sub.locals[slot].hvl_kind == ir::HvlKind::kString) {
                       callee_locals[slot] = Logic4::FromU64(64, InternLocalString(av.str), false);
+                    } else if (slot < sub.locals.size() && sub.args[i].dir != ir::ArgDir::kRef &&
+                               (sub.locals[slot].hvl_kind == ir::HvlKind::kAssocArray ||
+                                sub.locals[slot].hvl_kind == ir::HvlKind::kQueue ||
+                                sub.locals[slot].hvl_kind == ir::HvlKind::kDynArray)) {
+                      callee_locals[slot] = CloneContainerIfNeeded(
+                          sub.locals[slot].hvl_kind, InferReceiverHvlKind(design, *node.args[i]),
+                          av.logic);
                     } else {
                       callee_locals[slot] =
                           av.logic.Resize(sub.args[i].width, sub.args[i].is_signed);
@@ -513,7 +547,10 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
               HandleMonitorStmt(node, pid);
             } else {
               stdout_buf += FormatDisplay(design, state, node, procs[pid.Index()].locals, now);
-              if (node.kind == ir::DisplayKind::kFatal) {
+              if (node.kind == ir::DisplayKind::kError) {
+                ++error_count;
+              } else if (node.kind == ir::DisplayKind::kFatal) {
+                ++fatal_count;
                 stop_requested = true;
               }
             }
@@ -661,12 +698,21 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
             }
           } else if constexpr (std::is_same_v<T, ir::TriggerEventIrStmt>) {
             // IEEE 1800-2023 §15.5.1: `-> ev` (immediate) vs `->> ev` (NBA region).
-            const uint32_t h = node.event_sig.IsValid()
-                                   ? static_cast<uint32_t>(state.ReadEffective(node.event_sig)
-                                                               .value_or(Logic4::Zero(64))
-                                                               .ToU64()
-                                                               .value_or(0))
-                                   : 0u;
+            uint32_t h = 0u;
+            if (node.event_sig.IsValid()) {
+              h = static_cast<uint32_t>(state.ReadEffective(node.event_sig)
+                                            .value_or(Logic4::Zero(64))
+                                            .ToU64()
+                                            .value_or(0));
+            } else if (node.local_slot.has_value() &&
+                       *node.local_slot < procs[pid.Index()].locals.size()) {
+              h = static_cast<uint32_t>(
+                  procs[pid.Index()].locals[*node.local_slot].ToU64().value_or(0));
+            } else if (node.event_expr != nullptr) {
+              const EvalVal ev_v =
+                  EvalExpr(design, state, *node.event_expr, procs[pid.Index()].locals, now, 0);
+              h = static_cast<uint32_t>(ev_v.logic.ToU64().value_or(0));
+            }
             if (node.non_blocking) {
               if (procs[pid.Index()].is_reactive) {
                 re_nba_event_triggers.push_back(h);
@@ -677,12 +723,17 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
               TriggerEventHandle(h, now);
             }
           } else if constexpr (std::is_same_v<T, ir::WaitEventHandleIrStmt>) {
-            const uint32_t h = node.event_sig.IsValid()
-                                   ? static_cast<uint32_t>(state.ReadEffective(node.event_sig)
-                                                               .value_or(Logic4::Zero(64))
-                                                               .ToU64()
-                                                               .value_or(0))
-                                   : 0u;
+            uint32_t h = 0u;
+            if (node.event_sig.IsValid()) {
+              h = static_cast<uint32_t>(state.ReadEffective(node.event_sig)
+                                            .value_or(Logic4::Zero(64))
+                                            .ToU64()
+                                            .value_or(0));
+            } else if (node.local_slot.has_value() &&
+                       *node.local_slot < procs[pid.Index()].locals.size()) {
+              h = static_cast<uint32_t>(
+                  procs[pid.Index()].locals[*node.local_slot].ToU64().value_or(0));
+            }
             if (node.body != nullptr) {
               procs[pid.Index()].frames.push_back(
                   ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = node.body.get()});

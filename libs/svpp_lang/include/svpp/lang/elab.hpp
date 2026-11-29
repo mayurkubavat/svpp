@@ -211,6 +211,7 @@ struct ElaboratedDesign {
   std::unordered_map<std::string, const CovergroupDecl*> unit_covergroups;
   std::unordered_map<std::string, const SubprogramDecl*> unit_subprograms;
   std::unordered_map<std::string, const DpiImportDecl*> unit_dpi_decls;
+  std::unordered_map<std::string, Logic4> unit_enums;
   std::vector<const BindDecl*> unit_binds;
   std::vector<ImportDecl> unit_imports;
   std::unordered_map<std::string, ClassSpecialization> class_specializations;

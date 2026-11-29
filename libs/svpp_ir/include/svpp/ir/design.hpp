@@ -98,7 +98,10 @@ struct SimSignal {
   ClassId class_id = ClassId::Invalid();
   std::optional<uint32_t> covergroup_id;
   std::optional<uint32_t> enum_id;
-  bool hvl_key_is_string = false;   ///< For `kAssocArray`: true if keyed by `string`.
+  bool hvl_key_is_string = false;  ///< For `kAssocArray`: true if keyed by `string`.
+  ClassId hvl_key_class_id =
+      ClassId::Invalid();                   ///< For `kAssocArray`: class key type if class-keyed.
+  std::optional<uint32_t> hvl_key_enum_id;  ///< For `kAssocArray`: enum key type if enum-keyed.
   bool hvl_elem_is_string = false;  ///< For `kQueue`/`kDynArray`: true if element type is `string`.
   uint32_t hvl_elem_width = 32;
   bool hvl_elem_signed = true;
@@ -200,6 +203,10 @@ enum class IrUnaryOp : uint8_t {
   kRedNor,
   kRedXor,
   kRedXnor,
+  kPostInc,
+  kPreInc,
+  kPostDec,
+  kPreDec,
 };
 
 enum class IrBinaryOp : uint8_t {
@@ -263,6 +270,7 @@ struct LocalReadExpr {
 struct UnaryIrExpr {
   IrUnaryOp op = IrUnaryOp::kPlus;
   IrExprPtr operand;
+  std::unique_ptr<struct IrLvalue> incdec_lval;  ///< For `x++`, `++x`, `x--`, `--x` (§11.4.2).
 };
 
 struct BinaryIrExpr {
@@ -283,6 +291,7 @@ struct ConcatIrExpr {
 
 struct ReplicateIrExpr {
   uint32_t count = 1;
+  IrExprPtr dyn_count;  ///< Optional runtime replication count (IEEE 1800 §6.16.1 `{n{str}}`).
   std::vector<IrExprPtr> parts;
 };
 
@@ -353,6 +362,9 @@ enum class SysFuncKind : uint8_t {
   kGetCoverage,
   kTestPlusargs,
   kValuePlusargs,
+  kRandom,
+  kUrandom,
+  kUrandomRange,
 };
 
 struct SysFuncIrExpr {
@@ -815,6 +827,7 @@ struct TriggerEventIrStmt {
   bool non_blocking = false;
   SignalId event_sig = SignalId::Invalid();
   std::optional<uint32_t> local_slot;
+  IrExprPtr event_expr;  ///< Dynamic event handle expression (e.g. `m_events[obj].all_dropped`).
 };
 
 struct WaitEventHandleIrStmt {
@@ -936,6 +949,8 @@ struct LocalSlotMeta {
   uint32_t hvl_elem_width = 32;
   bool hvl_elem_signed = true;
   bool hvl_key_is_string = false;
+  ClassId hvl_key_class_id = ClassId::Invalid();
+  std::optional<uint32_t> hvl_key_enum_id;
   bool hvl_elem_is_string = false;
   Logic4 init_val = Logic4::Zero(32, true);
   std::string init_str;
@@ -963,6 +978,8 @@ struct ClassFieldMeta {
   uint32_t elem_width = 32;
   bool elem_signed = true;
   bool hvl_key_is_string = false;
+  ClassId hvl_key_class_id = ClassId::Invalid();
+  std::optional<uint32_t> hvl_key_enum_id;
   bool hvl_elem_is_string = false;
   bool is_local = false;
   bool is_protected = false;

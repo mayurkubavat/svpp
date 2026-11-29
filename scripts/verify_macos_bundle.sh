@@ -118,17 +118,17 @@ verify_one_bundle() {
     fi
   fi
 
-  # 2. Contents/share/uvm completeness
+  # 2. Contents/share/uvm completeness (unmodified Accellera UVM 1.2)
   local uvm_missing=0
   local uvm_file
-  for uvm_file in uvm_pkg.sv uvm_macros.svh uvm_seq.svh uvm_reg.svh; do
+  for uvm_file in uvm_pkg.sv uvm_macros.svh base/uvm_root.svh seq/uvm_sequence.svh reg/uvm_reg.svh LICENSE.txt NOTICE.txt; do
     if [[ ! -s "${uvm_dir}/${uvm_file}" ]]; then
       fail "Missing or empty bundled UVM file: ${uvm_dir}/${uvm_file}"
       uvm_missing=1
     fi
   done
   if [[ "${uvm_missing}" -eq 0 ]]; then
-    pass "Contents/share/uvm complete (uvm_pkg.sv, uvm_macros.svh, uvm_seq.svh, uvm_reg.svh)"
+    pass "Contents/share/uvm complete (Accellera UVM 1.2: uvm_pkg.sv, uvm_macros.svh, base/, seq/, reg/, LICENSE.txt, NOTICE.txt)"
   fi
 
   # 3. Info.plist lint & required keys

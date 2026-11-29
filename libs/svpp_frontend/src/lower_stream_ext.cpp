@@ -192,8 +192,16 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerBitsCall(const lang::CallE
         });
       }
     }
-    if (!id->package_scope.empty()) {
-      if (const auto pit = elab_.packages.find(id->package_scope); pit != elab_.packages.end()) {
+    std::string target_pkg = id->package_scope;
+    if (target_pkg.empty()) {
+      target_pkg = pkg_ctx;
+    }
+    if (target_pkg.empty() && current_class_.IsValid() &&
+        current_class_.Index() < class_pkg_by_id_.size()) {
+      target_pkg = class_pkg_by_id_[current_class_.Index()];
+    }
+    if (!target_pkg.empty()) {
+      if (const auto pit = elab_.packages.find(target_pkg); pit != elab_.packages.end()) {
         for (const lang::ModuleItem& pitem : pit->second->items) {
           if (const auto* td = std::get_if<lang::TypedefDecl>(&pitem.node);
               td != nullptr && td->name == id->name) {

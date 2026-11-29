@@ -1,0 +1,580 @@
+// Copyright (c) 2026 Mayur Kubavat. All rights reserved.
+// IEEE 1800-2023 SystemVerilog Gotchas & Compliance Testsuite.
+// Covers classic Sutherland/Mills + DV/OpenTitan edge cases across literals, preprocessor,
+// width/signedness, short-circuiting, 4-state X/Z semantics, containers, OOP, events,
+// strict elaboration diagnostics (E3011/E3012), and unmodified Accellera UVM 1.2 CLI contracts.
+
+#include <gtest/gtest.h>
+
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#if !defined(_WIN32)
+#include <sys/wait.h>
+#endif
+
+#include "svpp/base/diagnostic.hpp"
+#include "svpp/frontend/lower.hpp"
+#include "svpp/sim/kernel.hpp"
+
+namespace {
+
+using svpp::frontend::CompileResult;
+using svpp::ir::SimDesign;
+using svpp::sim::Kernel;
+
+CompileResult CompileSv(std::string_view src, std::string_view filename) {
+  svpp::frontend::CompileOptions opts;
+  return svpp::frontend::CompileStringWithDiagnostics(std::string(filename), std::string(src),
+                                                      opts);
+}
+
+std::string FormatErrors(const CompileResult& res) {
+  std::ostringstream oss;
+  for (const auto& d : res.diagnostics.Diagnostics()) {
+    oss << "[" << svpp::DiagnosticCodeId(d.code) << "] " << d.message << " (L" << d.span.line
+        << ")";
+    for (const auto& sug : d.suggestions) {
+      oss << " hint:" << sug;
+    }
+    oss << "\n";
+  }
+  return oss.str();
+}
+
+uint64_t ReadU64(const SimDesign& design, const Kernel& kernel, std::string_view hier) {
+  auto id = design.FindSignal(hier);
+  EXPECT_TRUE(id.has_value()) << "Missing signal: " << hier;
+  if (!id.has_value()) {
+    return 0xBAD0'0000u;
+  }
+  auto v = kernel.State().ReadEffective(*id);
+  EXPECT_TRUE(v.has_value()) << "Failed to read signal: " << hier;
+  return v.has_value() ? v->ToU64().value_or(0xDEAD'BEEFu) : 0xBAD0'0001u;
+}
+
+std::string ReadLogicStr(const SimDesign& design, const Kernel& kernel, std::string_view hier) {
+  auto id = design.FindSignal(hier);
+  EXPECT_TRUE(id.has_value()) << "Missing signal: " << hier;
+  if (!id.has_value()) {
+    return "<missing>";
+  }
+  auto v = kernel.State().ReadEffective(*id);
+  return v.has_value() ? v->FormatCompactSv() : "<err>";
+}
+
+struct CliRunResult {
+  int exit_code = -1;
+  std::string output;
+};
+
+CliRunResult RunSvppCli(const std::string& args) {
+  const std::string cmd = std::string("\"") + SVPP_CLI_BIN_PATH + "\" " + args + " 2>&1";
+  FILE* pipe = popen(cmd.c_str(), "r");
+  if (pipe == nullptr) {
+    return CliRunResult{.exit_code = -1, .output = "popen failed"};
+  }
+  std::string out;
+  std::array<char, 4096> buf{};
+  while (std::fgets(buf.data(), static_cast<int>(buf.size()), pipe) != nullptr) {
+    out += buf.data();
+  }
+  const int raw_status = pclose(pipe);
+#if !defined(_WIN32)
+  const int code = WIFEXITED(raw_status) ? WEXITSTATUS(raw_status) : raw_status;
+#else
+  const int code = raw_status;
+#endif
+  return CliRunResult{.exit_code = code, .output = std::move(out)};
+}
+
+// 1. IEEE 1800-2023 §5.7.1, §5.8, §5.9, §22.5.1: Literals, fill vs based, macro splice, time scale.
+TEST(SvppIeeeGotchasTest, LiteralsPreprocessorAndTimeScaling) {
+  constexpr const char* kSrc = R"sv(
+`timescale 1ns/1ps
+`define BOOT_ADDR 0000_0080
+`define LOW_MASK  0F
+
+module top;
+  logic [14:0] w15_zero;
+  logic [14:0] w15_ones;
+  logic [15:0] fill_ones;
+  logic [15:0] based_one;
+  logic [31:0] spliced_addr;
+  logic [15:0] spliced_mask;
+  time         t_ns;
+  time         t_us;
+  time         t_big;
+  int          str_eq_ok;
+  int          all_ok;
+
+  initial begin
+    w15_zero = 15'h0;
+    w15_ones = 15'h7fff;
+    fill_ones = '1;
+    based_one = 'b1;
+    spliced_addr = 32'h`BOOT_ADDR;
+    spliced_mask = 16'h00`LOW_MASK;
+    t_ns = 10ns;
+    t_us = 2us;
+    t_big = 5s;
+
+    begin
+      string s = "+UVM_TESTNAME=foo";
+      str_eq_ok = (s[0] == "+" && s.getc(0) == 8'h2b && s.substr(1, 3) == "UVM") ? 1 : 0;
+    end
+
+    all_ok = (w15_zero === 15'h0 &&
+              w15_ones === 15'h7fff &&
+              fill_ones === 16'hffff &&
+              based_one === 16'h0001 &&
+              spliced_addr === 32'h0000_0080 &&
+              spliced_mask === 16'h000f &&
+              t_ns == 10 &&
+              t_us == 2000 &&
+              t_big == 64'd5_000_000_000 &&
+              str_eq_ok == 1) ? 1 : 0;
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto res = CompileSv(kSrc, "gotchas_literals.sv");
+  ASSERT_TRUE(res.Ok()) << FormatErrors(res);
+  Kernel kernel(*res.design);
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.w15_zero"), 0u);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.w15_ones"), 0x7fffu);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.fill_ones"), 0xffffu);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.based_one"), 1u);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.spliced_addr"), 0x80u);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.spliced_mask"), 0x0fu);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.t_ns"), 10u);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.t_us"), 2000u);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.t_big"), 5'000'000'000ull);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.str_eq_ok"), 1u);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.all_ok"), 1u);
+}
+
+// 2. IEEE 1800-2023 §11.4.2, §11.4.7, §11.5.1, §11.6, §11.8: Width, signedness, short-circuit, ++.
+TEST(SvppIeeeGotchasTest, WidthSignednessShortCircuitAndIncDec) {
+  constexpr const char* kSrc = R"sv(
+class box;
+  int idx;
+  int q[$];
+  function new();
+    idx = -1;
+    q.push_back(10);
+    q.push_back(20);
+  endfunction
+  function int cmp_neg_vs_size();
+    return (idx >= q.size()) ? 1 : 0;
+  endfunction
+endclass
+
+module top;
+  logic [4:0]       ctx_sum;
+  logic [4:0]       self_sum;
+  logic signed [7:0] neg_byte;
+  int               partsel_unsigned;
+  int               mixed_cmp_unsigned;
+  int               signed_cmp;
+  int               side_effects;
+  int               sc_and_ok;
+  int               sc_or_ok;
+  int               sc_imp_ok;
+  int               incdec_ok;
+  int               class_signed_ok;
+
+  function automatic int bump();
+    side_effects = side_effects + 1;
+    return 1;
+  endfunction
+
+  initial begin
+    logic [3:0] a = 4'hF;
+    logic [3:0] b = 4'h1;
+    int x = 5;
+    int r1, r2, r3, r4;
+    box bx;
+
+    // Context-determined vs self-determined addition (§11.6)
+    ctx_sum = a + b;
+    self_sum = {1'b0, (a + b)};  // concat operand is self-determined 4-bit -> wraps to 0!
+
+    // Part-select of signed vector is always unsigned (§11.5.1)
+    neg_byte = -8'sd1;
+    partsel_unsigned = neg_byte[3:0];
+
+    // Mixed signed/unsigned comparison promotes to unsigned (§11.8.1)
+    mixed_cmp_unsigned = (-1 < 32'd1) ? 1 : 0;
+    signed_cmp = (-1 < 1) ? 1 : 0;
+
+    // Short-circuit &&, ||, -> (§11.4.7) must NOT evaluate RHS when LHS decides
+    side_effects = 0;
+    sc_and_ok = (!(0 && bump()) && side_effects == 0) ? 1 : 0;
+    sc_or_ok  = ((1 || bump()) && side_effects == 0) ? 1 : 0;
+    sc_imp_ok = ((0 -> bump()) && side_effects == 0) ? 1 : 0;
+
+    // Expression-level x++, ++x, x--, --x (§11.4.2)
+    r1 = x++;   // r1=5, x=6
+    r2 = ++x;   // r2=7, x=7
+    r3 = x--;   // r3=7, x=6
+    r4 = --x;   // r4=5, x=5
+    incdec_ok = (r1 == 5 && r2 == 7 && r3 == 7 && r4 == 5 && x == 5) ? 1 : 0;
+
+    // Runtime signedness of class field vs container `.size()`
+    bx = new();
+    class_signed_ok = (bx.cmp_neg_vs_size() == 0 && (bx.idx < bx.q.size())) ? 1 : 0;
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto res = CompileSv(kSrc, "gotchas_width_signed.sv");
+  ASSERT_TRUE(res.Ok()) << FormatErrors(res);
+  Kernel kernel(*res.design);
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.ctx_sum"), 16u);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.self_sum"), 0u);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.partsel_unsigned"), 15u);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.mixed_cmp_unsigned"), 0u);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.signed_cmp"), 1u);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.sc_and_ok"), 1u);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.sc_or_ok"), 1u);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.sc_imp_ok"), 1u);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.incdec_ok"), 1u);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.class_signed_ok"), 1u);
+}
+
+// 3. IEEE 1800-2023 §11.4.5, §11.4.6, §11.4.11, §12.5: 4-state X/Z, == vs === vs ==?, case,
+// ternary.
+TEST(SvppIeeeGotchasTest, FourStateUnknownCaseAndTernary) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  logic       eq_x;
+  logic       ceq_x;
+  logic       weq_x;
+  logic [3:0] tern_x;
+  int         if_x_falsy;
+  int         casez_hit;
+  int         str_case_hit;
+
+  initial begin
+    logic [3:0] v = 4'b10x1;
+    string      mode = "W1C";
+
+    eq_x  = (v == 4'b10x1);
+    ceq_x = (v === 4'b10x1);
+    weq_x = (4'b1011 ==? 4'b10x1);
+    tern_x = (1'bx) ? 4'b1010 : 4'b1100;  // IEEE §11.4.11 bit-by-bit merge -> 4'b1xx0
+
+    if_x_falsy = 1;
+    if (v == 4'b10x1) begin
+      if_x_falsy = 0;  // must NOT execute when condition is 1'bx
+    end
+
+    casez (4'b1010)
+      4'b10??: casez_hit = 1;
+      default: casez_hit = 0;
+    endcase
+
+    case (mode)
+      "RO":    str_case_hit = 1;
+      "W1C":   str_case_hit = 2;
+      default: str_case_hit = 0;
+    endcase
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto res = CompileSv(kSrc, "gotchas_4state.sv");
+  ASSERT_TRUE(res.Ok()) << FormatErrors(res);
+  Kernel kernel(*res.design);
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(ReadLogicStr(*res.design, kernel, "top.eq_x"), "1'bx");
+  EXPECT_EQ(ReadLogicStr(*res.design, kernel, "top.ceq_x"), "1'b1");
+  EXPECT_EQ(ReadLogicStr(*res.design, kernel, "top.weq_x"), "1'b1");
+  EXPECT_EQ(ReadLogicStr(*res.design, kernel, "top.tern_x"), "4'b1xx0");
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.if_x_falsy"), 1u);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.casez_hit"), 1u);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.str_case_hit"), 2u);
+}
+
+// 4. IEEE 1800-2023 §7.5/§7.8/§7.10, §8.9/§8.13/§8.14, §9.3.2/§9.7, §12.7.3, §15.5:
+//    Container value semantics, OOP inheritance/statics/enums, fork-join_none capture, dynamic
+//    events.
+TEST(SvppIeeeGotchasTest, ContainersOopProcessesAndEvents) {
+  constexpr const char* kSrc = R"sv(
+typedef enum { SEV_INFO = 0, SEV_WARN = 1, SEV_ERR = 2 } sev_e;
+
+class base_c;
+  typedef enum { ACT_NONE = 0, ACT_THROW = 1, ACT_CAUGHT = 2 } act_e;
+  static int shared_cnt;
+  static int shadowed_cnt;
+  event done_ev;
+endclass
+
+class derived_c extends base_c;
+  static int shadowed_cnt;
+  function int get_act_sum();
+    return ACT_THROW + ACT_CAUGHT;
+  endfunction
+endclass
+
+module top;
+  int value_copy_ok;
+  int cross_container_ok;
+  int foreach_enum_ok;
+  int fork_sum;
+  int fork_auto_ok;
+  int oop_static_enum_ok;
+  int dyn_event_proc_ok;
+
+  initial begin
+    // Container deep-copy value semantics (§7.8, §7.10)
+    int aa1[string];
+    int aa2[string];
+    int q1[$];
+    int q2[$];
+    int da[];
+    int da2[];
+    int q_cat[$];
+    int sev_counts[sev_e];
+    string sev_names;
+    base_c b;
+    derived_c d;
+    process p;
+
+    aa1["a"] = 10;
+    aa1["b"] = 20;
+    aa2 = aa1;
+    aa1.delete();
+    q1.push_back(1);
+    q1.push_back(2);
+    q2 = q1;
+    q1.delete();
+    value_copy_ok = (aa1.num() == 0 && aa2.num() == 2 && aa2["b"] == 20 &&
+                     q1.size() == 0 && q2.size() == 2 && q2[1] == 2) ? 1 : 0;
+
+    // Cross-container assignment (q = da, da = q), new[N](src), queue concat + slice
+    da = q2;
+    da2 = new[3](da);
+    da2[2] = 3;
+    q1 = da2;
+    q_cat = {q1[0:1], q1[2:2]};
+    cross_container_ok = (da.size() == 2 && da2.size() == 3 && da2[0] == 1 && da2[2] == 3 &&
+                          q_cat.size() == 3 && q_cat[0] == 1 && q_cat[2] == 3) ? 1 : 0;
+
+    // Enum-keyed associative array foreach (§12.7.3)
+    sev_counts[SEV_INFO] = 4;
+    sev_counts[SEV_ERR] = 2;
+    sev_names = "";
+    foreach (sev_counts[k]) begin
+      sev_names = {sev_names, k.name(), ","};
+    end
+    foreach_enum_ok = (sev_names == "SEV_INFO,SEV_ERR,") ? 1 : 0;
+
+    // fork...join_none with automatic loop capture (§9.3.2)
+    fork_sum = 0;
+    for (int i = 1; i <= 4; i++) begin
+      fork
+        automatic int k = i;
+        begin
+          #k;
+          fork_sum = fork_sum + k;
+        end
+      join_none
+    end
+    wait fork;
+    fork_auto_ok = (fork_sum == 10) ? 1 : 0;
+
+    // Base static shared, derived static shadowed, obj.static_prop (§8.9), inherited enum (§8.13)
+    b = new();
+    d = new();
+    base_c::shared_cnt = 10;
+    d.shared_cnt = 42;
+    base_c::shadowed_cnt = 1;
+    derived_c::shadowed_cnt = 99;
+    oop_static_enum_ok = (base_c::shared_cnt == 42 && b.shared_cnt == 42 &&
+                          base_c::shadowed_cnt == 1 && derived_c::shadowed_cnt == 99 &&
+                          d.get_act_sum() == 3) ? 1 : 0;
+
+    // Dynamic class event field (§15.5) + paren-less process::status (§9.7)
+    dyn_event_proc_ok = 0;
+    p = process::self();
+    fork
+      begin
+        @(b.done_ev);
+        if (p.status == process::WAITING || p.status == process::RUNNING) begin
+          dyn_event_proc_ok = 1;
+        end
+      end
+      begin
+        #2;
+        -> b.done_ev;
+      end
+    join
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto res = CompileSv(kSrc, "gotchas_oop_containers.sv");
+  ASSERT_TRUE(res.Ok()) << FormatErrors(res);
+  Kernel kernel(*res.design);
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.value_copy_ok"), 1u);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.cross_container_ok"), 1u);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.foreach_enum_ok"), 1u);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.fork_auto_ok"), 1u);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.oop_static_enum_ok"), 1u);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.dyn_event_proc_ok"), 1u);
+}
+
+// 5. Strict IEEE 1800-2023 §23.3.2 / §23.10 elaboration checks: E3011 (port) & E3012 (param).
+TEST(SvppIeeeGotchasTest, StrictElaborationPortAndParamDiagnostics) {
+  constexpr const char* kBadPort = R"sv(
+module leaf(input logic clk_i, output logic q_o);
+  assign q_o = clk_i;
+endmodule
+module top;
+  logic a, b;
+  leaf u_leaf(.clk_i(a), .q_out(b));
+endmodule
+)sv";
+  auto port_res = CompileSv(kBadPort, "bad_port.sv");
+  EXPECT_FALSE(port_res.Ok());
+  EXPECT_NE(FormatErrors(port_res).find("E3011"), std::string::npos) << FormatErrors(port_res);
+
+  constexpr const char* kPosOverflow = R"sv(
+module leaf(input logic a, output logic b);
+  assign b = a;
+endmodule
+module top;
+  logic x, y, z;
+  leaf u_leaf(x, y, z);
+endmodule
+)sv";
+  auto pos_res = CompileSv(kPosOverflow, "pos_overflow.sv");
+  EXPECT_FALSE(pos_res.Ok());
+  EXPECT_NE(FormatErrors(pos_res).find("E3011"), std::string::npos) << FormatErrors(pos_res);
+
+  constexpr const char* kBadParam = R"sv(
+module leaf #(parameter int WIDTH = 8)(input logic [WIDTH-1:0] d);
+endmodule
+module top;
+  logic [7:0] d;
+  leaf #(.WIDHT(16)) u_leaf(.d(d));
+endmodule
+)sv";
+  auto param_res = CompileSv(kBadParam, "bad_param.sv");
+  EXPECT_FALSE(param_res.Ok());
+  const std::string perr = FormatErrors(param_res);
+  EXPECT_NE(perr.find("E3012"), std::string::npos) << perr;
+  EXPECT_NE(perr.find("WIDTH"), std::string::npos) << perr;
+}
+
+// 6. CLI exit-code contract & unmodified Accellera UVM 1.2 report severities + report catcher.
+TEST(SvppIeeeGotchasTest, CliExitCodesAndAccelleraUvmReports) {
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path() / "svpp_ieee_gotchas_cli";
+  std::filesystem::create_directories(tmp_dir);
+
+  auto write_sv = [&](const std::string& name, const std::string& content) {
+    const std::filesystem::path p = tmp_dir / name;
+    std::ofstream ofs(p);
+    ofs << content;
+    return p;
+  };
+
+  // 6a. $fatal produces non-zero CLI exit code.
+  const auto fatal_sv = write_sv("fatal_case.sv", R"sv(
+module top;
+  initial begin
+    $fatal(1, "boom");
+  end
+endmodule
+)sv");
+  const auto fatal_res = RunSvppCli("\"" + fatal_sv.string() + "\"");
+  EXPECT_NE(fatal_res.exit_code, 0) << fatal_res.output;
+
+  // 6b. Uncaught UVM_ERROR on unmodified Accellera UVM 1.2 produces non-zero CLI exit code.
+  const auto uvm_err_sv = write_sv("uvm_err_case.sv", R"sv(
+`include "uvm_macros.svh"
+import uvm_pkg::*;
+class err_test extends uvm_test;
+  `uvm_component_utils(err_test)
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+  endfunction
+  virtual task run_phase(uvm_phase phase);
+    phase.raise_objection(this);
+    `uvm_warning("WARN_ID", "expected warning")
+    `uvm_error("ERR_ID", "uncaught failure")
+    phase.drop_objection(this);
+  endtask
+endclass
+module top;
+  initial run_test("err_test");
+endmodule
+)sv");
+  const auto uvm_err_res = RunSvppCli("-uvm +UVM_NO_RELNOTES \"" + uvm_err_sv.string() + "\"");
+  EXPECT_NE(uvm_err_res.exit_code, 0) << uvm_err_res.output;
+  EXPECT_NE(uvm_err_res.output.find("UVM_WARNING :    1"), std::string::npos) << uvm_err_res.output;
+  EXPECT_NE(uvm_err_res.output.find("UVM_ERROR :    1"), std::string::npos) << uvm_err_res.output;
+
+  // 6c. uvm_report_catcher demoting UVM_ERROR -> UVM_INFO yields exit code 0!
+  const auto uvm_catch_sv = write_sv("uvm_catch_case.sv", R"sv(
+`include "uvm_macros.svh"
+import uvm_pkg::*;
+class demote_err_catcher extends uvm_report_catcher;
+  function new(string name = "demote_err_catcher");
+    super.new(name);
+  endfunction
+  virtual function action_e catch();
+    if (get_severity() == UVM_ERROR && get_id() == "DEMOTE_ME") begin
+      set_severity(UVM_INFO);
+    end
+    return THROW;
+  endfunction
+endclass
+class catch_test extends uvm_test;
+  `uvm_component_utils(catch_test)
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+  endfunction
+  virtual task run_phase(uvm_phase phase);
+    demote_err_catcher c;
+    phase.raise_objection(this);
+    c = new("c");
+    uvm_report_cb::add(null, c);
+    `uvm_error("DEMOTE_ME", "expected demoted error")
+    uvm_report_cb::delete(null, c);
+    phase.drop_objection(this);
+  endtask
+endclass
+module top;
+  initial run_test("catch_test");
+endmodule
+)sv");
+  const auto uvm_catch_res = RunSvppCli("-uvm +UVM_NO_RELNOTES \"" + uvm_catch_sv.string() + "\"");
+  EXPECT_EQ(uvm_catch_res.exit_code, 0) << uvm_catch_res.output;
+  EXPECT_NE(uvm_catch_res.output.find("UVM_ERROR :    0"), std::string::npos)
+      << uvm_catch_res.output;
+
+  std::filesystem::remove_all(tmp_dir);
+}
+
+}  // namespace

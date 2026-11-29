@@ -428,6 +428,7 @@ struct BlockStmt {
 struct ForkStmt {
   std::string label;
   ForkJoinKind join_kind = ForkJoinKind::kJoin;
+  std::vector<VarDecl> locals;
   std::vector<StmtPtr> branches;
 };
 

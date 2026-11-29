@@ -145,7 +145,8 @@ Kernel::Impl::CaseSelectResult Kernel::Impl::EvalCaseSelect(const ir::SimDesign&
           pv.logic = pv.logic.Resize(std::max(ctx_w, pv.logic.Width()), all_signed);
         }
         if (stmt.kind == ir::IrCaseKind::kCase) {
-          eq = EvalCaseEq(sel.logic, pv.logic, false).IsTrue();
+          eq = (sel.is_string && pv.is_string) ? (sel.str == pv.str)
+                                               : EvalCaseEq(sel.logic, pv.logic, false).IsTrue();
         } else if (stmt.kind == ir::IrCaseKind::kCasez) {
           eq = EvalCaseZEq(sel.logic, pv.logic).IsTrue();
         } else {

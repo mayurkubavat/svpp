@@ -101,6 +101,18 @@ void Lowerer::RegisterAllClassDefinitions() {
     design_.classes[i].base_class = ResolveBaseClassId(design_.classes[i].id, *cls);
     current_class_ = ClassId::Invalid();
   }
+  // 2a. Pre-register every class's own static fields first so base-class SignalIds are
+  // order-independent regardless of class registration order (IEEE 1800-2023 §8.9 / §8.14).
+  for (size_t i = 0; i < design_.classes.size(); ++i) {
+    const lang::ClassDecl* cls = class_ast_by_id_[i];
+    current_class_ = design_.classes[i].id;
+    for (const lang::VarDecl& f : cls->fields) {
+      if (f.is_static) {
+        RegisterClassStaticField(design_.classes[i], f);
+      }
+    }
+    current_class_ = ClassId::Invalid();
+  }
   for (size_t i = 0; i < design_.classes.size(); ++i) {
     // Collect inheritance chain root -> derived.
     std::vector<size_t> chain;
@@ -112,29 +124,30 @@ void Lowerer::RegisterAllClassDefinitions() {
       }
       cur = design_.classes[cur].base_class.Index();
     }
-    std::ranges::reverse(chain);
+    // Inherit static fields nearest-base-first (derived -> parent -> grandparent) so intermediate
+    // shadowing wins over distant ancestors, while derived's own static fields stay untouched.
     ir::SimClassDef& def = design_.classes[i];
+    for (size_t ci : chain) {
+      if (ci == i) {
+        continue;
+      }
+      for (const auto& [sname, ssid] : design_.classes[ci].static_fields) {
+        if (!def.static_fields.contains(sname)) {
+          def.static_fields.emplace(sname, ssid);
+          if (const auto sfait = design_.classes[ci].static_field_access.find(sname);
+              sfait != design_.classes[ci].static_field_access.end()) {
+            def.static_field_access.emplace(sname, sfait->second);
+          }
+        }
+      }
+    }
+    std::ranges::reverse(chain);
     for (size_t ci : chain) {
       const lang::ClassDecl* cdecl = class_ast_by_id_[ci];
       // Resolve fields in the defining class's parameter environment (handles `uvm_driver#(T)`).
       current_class_ = design_.classes[ci].id;
       for (const lang::VarDecl& f : cdecl->fields) {
         if (f.is_static) {
-          if (ci == i) {
-            RegisterClassStaticField(def, f);
-          } else {
-            // Ensure base class static field exists and inherit its SignalId handle.
-            RegisterClassStaticField(design_.classes[ci], f);
-            if (const auto sfit = design_.classes[ci].static_fields.find(f.name);
-                sfit != design_.classes[ci].static_fields.end() &&
-                !def.static_fields.contains(f.name)) {
-              def.static_fields.emplace(f.name, sfit->second);
-              if (const auto sfait = design_.classes[ci].static_field_access.find(f.name);
-                  sfait != design_.classes[ci].static_field_access.end()) {
-                def.static_field_access.emplace(f.name, sfait->second);
-              }
-            }
-          }
           continue;
         }
         if (def.field_index.contains(f.name)) {
@@ -145,6 +158,8 @@ void Lowerer::RegisterAllClassDefinitions() {
         bool is_array = false;
         bool is_dyn_array = false;
         bool key_is_str = false;
+        ClassId key_cid = ClassId::Invalid();
+        std::optional<uint32_t> key_eid;
         const bool elem_is_str = (frt.kind == lang::BaseTypeKind::kString);
         uint32_t fixed_arr_sz = 0;
         if (!f.unpacked_dims.empty()) {
@@ -155,9 +170,11 @@ void Lowerer::RegisterAllClassDefinitions() {
             is_dyn_array = true;
           } else if (ud.kind == lang::RangeDim::Kind::kQueue) {
             hk = ir::HvlKind::kQueue;
-          } else if (ud.kind == lang::RangeDim::Kind::kAssociative) {
+          } else if (const auto aki = TryResolveAssocKeyDim(ud); aki.has_value()) {
             hk = ir::HvlKind::kAssocArray;
-            key_is_str = (ud.assoc_key_type == "string");
+            key_is_str = aki->is_string;
+            key_cid = aki->key_class_id;
+            key_eid = aki->key_enum_id;
           } else {
             hk = ir::HvlKind::kDynArray;
             is_array = true;
@@ -181,7 +198,10 @@ void Lowerer::RegisterAllClassDefinitions() {
           }
         }
         ClassId fcid = ClassId::Invalid();
-        if (hk == ir::HvlKind::kClassObject) {
+        if (hk == ir::HvlKind::kClassObject ||
+            ((hk == ir::HvlKind::kQueue || hk == ir::HvlKind::kDynArray ||
+              hk == ir::HvlKind::kAssocArray) &&
+             frt.kind == lang::BaseTypeKind::kNamed)) {
           if (const auto fit = design_.class_by_name.find(frt.type_name);
               fit != design_.class_by_name.end()) {
             fcid = fit->second;
@@ -222,6 +242,8 @@ void Lowerer::RegisterAllClassDefinitions() {
             .elem_width = frt.width,
             .elem_signed = frt.is_signed,
             .hvl_key_is_string = key_is_str,
+            .hvl_key_class_id = key_cid,
+            .hvl_key_enum_id = key_eid,
             .hvl_elem_is_string = elem_is_str,
             .is_local = f.is_local,
             .is_protected = f.is_protected,
@@ -286,6 +308,8 @@ uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
                                const std::vector<lang::RangeDim>& unpacked_dims) {
   ir::HvlKind hk = ClassifyHvlKind(rt, {});
   bool key_is_str = false;
+  ClassId key_cid = ClassId::Invalid();
+  std::optional<uint32_t> key_eid;
   const bool elem_is_str = (rt.kind == lang::BaseTypeKind::kString);
   if (!unpacked_dims.empty()) {
     const lang::RangeDim& ud = unpacked_dims[0];
@@ -293,14 +317,21 @@ uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
       hk = ir::HvlKind::kQueue;
     } else if (ud.kind == lang::RangeDim::Kind::kDynamic) {
       hk = ir::HvlKind::kDynArray;
-    } else if (ud.kind == lang::RangeDim::Kind::kAssociative) {
+    } else if (const auto aki = TryResolveAssocKeyDim(ud); aki.has_value()) {
       hk = ir::HvlKind::kAssocArray;
-      key_is_str = (ud.assoc_key_type == "string");
+      key_is_str = aki->is_string;
+      key_cid = aki->key_class_id;
+      key_eid = aki->key_enum_id;
+    } else {
+      hk = ir::HvlKind::kDynArray;
     }
   }
   ClassId cid = ClassId::Invalid();
   std::optional<uint32_t> cgid;
-  if (hk == ir::HvlKind::kClassObject) {
+  if (hk == ir::HvlKind::kClassObject ||
+      ((hk == ir::HvlKind::kQueue || hk == ir::HvlKind::kDynArray ||
+        hk == ir::HvlKind::kAssocArray) &&
+       rt.kind == lang::BaseTypeKind::kNamed)) {
     if (const auto cit = design_.class_by_name.find(rt.type_name);
         cit != design_.class_by_name.end()) {
       cid = cit->second;
@@ -317,6 +348,8 @@ uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
   meta.hvl_elem_width = rt.width;
   meta.hvl_elem_signed = rt.is_signed;
   meta.hvl_key_is_string = key_is_str;
+  meta.hvl_key_class_id = key_cid;
+  meta.hvl_key_enum_id = key_eid;
   meta.hvl_elem_is_string = elem_is_str;
   return slot;
 }
@@ -893,9 +926,17 @@ Status Lowerer::LowerAllSubprogramBodies() {
     }
 
     // Local variable declarations (distinguishing `static` persistent vars from automatic).
+    // IEEE 1800-2023 §6.21 & §8.6: Class methods always have automatic local lifetime by default.
+    const bool method_is_automatic = sub.is_automatic || ps.owner_class.IsValid();
     for (const lang::VarDecl& lv : sub.local_vars) {
       const lang::ResolvedType lrt = ResolveAstTypeQuick(lv.type, ps.scope_idx);
-      if (lv.is_static || (!sub.is_automatic && !lv.is_automatic && lv.init != nullptr)) {
+      const bool has_const_init =
+          (lv.init != nullptr) && EvalStaticLogic(*lv.init, ps.scope_idx.value_or(0)).has_value();
+      const bool is_static_task_scalar = !method_is_automatic && !lv.is_automatic && sub.is_task &&
+                                         lv.init == nullptr && lv.unpacked_dims.empty() &&
+                                         ClassifyHvlKind(lrt, {}) == ir::HvlKind::kNone;
+      if (lv.is_static || (!method_is_automatic && !lv.is_automatic && has_const_init) ||
+          is_static_task_scalar) {
         // Persistent static variable backed by a hidden `SimSignal` in `StateBuffer`!
         const SignalId ssid(static_cast<uint32_t>(design_.signals.size()));
         Logic4 init_val = DefaultInitForType(lrt);
@@ -927,6 +968,10 @@ Status Lowerer::LowerAllSubprogramBodies() {
         });
         fb.static_signals.emplace(lv.name, ssid);
         fb.static_types.emplace(lv.name, lrt);
+        if (ps.owner_class.IsValid() && ps.owner_class.Index() < design_.classes.size()) {
+          design_.classes[ps.owner_class.Index()].static_fields.emplace(sub.name + "." + lv.name,
+                                                                        ssid);
+        }
       } else {
         const uint32_t slot =
             AddLocalSlot(fb, lv.name, lrt, DefaultInitForType(lrt), lv.unpacked_dims);

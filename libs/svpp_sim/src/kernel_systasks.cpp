@@ -197,6 +197,12 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(
       } else if (sub.args[i].is_real) {
         const double rv = EvalValAsDouble(av);
         flocs[slot] = Logic4::FromU64(64, std::bit_cast<uint64_t>(rv), false);
+      } else if (slot < sub.locals.size() && sub.args[i].dir != ir::ArgDir::kRef &&
+                 (sub.locals[slot].hvl_kind == ir::HvlKind::kAssocArray ||
+                  sub.locals[slot].hvl_kind == ir::HvlKind::kQueue ||
+                  sub.locals[slot].hvl_kind == ir::HvlKind::kDynArray)) {
+        flocs[slot] = CloneContainerIfNeeded(sub.locals[slot].hvl_kind,
+                                             InferReceiverHvlKind(design, *call.args[i]), av.logic);
       } else {
         flocs[slot] = ResizeForAssign(av.logic, sub.args[i].width, sub.args[i].is_signed);
       }
@@ -290,6 +296,20 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
             const Logic4 sb =
                 EvalStreamSourceBits(design, state, *node.rhs, locals, now, rec_depth);
             CommitStreamLval(design, *mut_state_for_calls_, *slv, sb, locals, now, current_proc_);
+          } else if (ResolveLvalHvlKind(design, node.lhs) == ir::HvlKind::kQueue &&
+                     std::holds_alternative<ir::ConcatIrExpr>(node.rhs->node)) {
+            const auto& cat = std::get<ir::ConcatIrExpr>(node.rhs->node);
+            const Logic4 qh = EvalQueueConcatToHandle(design, state, cat, locals, now, rec_depth);
+            const auto* lv = std::get_if<ir::LocalLval>(&node.lhs.target);
+            const bool is_ref_slot = (lv != nullptr && active_ref_bindings_ != nullptr &&
+                                      lv->slot < active_ref_bindings_->size() &&
+                                      (*active_ref_bindings_)[lv->slot].has_value());
+            if (lv != nullptr && !is_ref_slot) {
+              WriteLocalLval(*lv, qh, locals, design, state, now, rec_depth);
+            } else if (mut_state_for_calls_ != nullptr) {
+              CommitBlockingLvalue(design, *mut_state_for_calls_, node.lhs, qh, locals, now,
+                                   current_proc_, std::nullopt, ir::HvlKind::kQueue);
+            }
           } else {
             EvalVal rhs =
                 EvalExpr(design, state, *node.rhs, locals, now, rec_depth, node.lhs.width);
@@ -303,6 +323,7 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
               rhs.logic =
                   rhs.logic.Resize(node.lhs.width, false).Shl(node.lhs.width - rhs.logic.Width());
             }
+            const ir::HvlKind rhs_hk = InferReceiverHvlKind(design, *node.rhs);
             const auto* lv = std::get_if<ir::LocalLval>(&node.lhs.target);
             const bool is_ref_slot = (lv != nullptr && active_ref_bindings_ != nullptr &&
                                       lv->slot < active_ref_bindings_->size() &&
@@ -312,12 +333,14 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
                 WriteLocalLval(*lv, Logic4::FromU64(64, InternLocalString(rhs.str), false), locals,
                                design, state, now, rec_depth);
               } else {
-                WriteLocalLval(*lv, rhs.logic, locals, design, state, now, rec_depth);
+                const ir::HvlKind lhk = ResolveLvalHvlKind(design, node.lhs);
+                WriteLocalLval(*lv, CloneContainerIfNeeded(lhk, rhs_hk, rhs.logic), locals, design,
+                               state, now, rec_depth);
               }
             } else if (mut_state_for_calls_ != nullptr) {
               CommitBlockingLvalue(
                   design, *mut_state_for_calls_, node.lhs, rhs.logic, locals, now, current_proc_,
-                  rhs.is_string ? std::optional<std::string_view>(rhs.str) : std::nullopt);
+                  rhs.is_string ? std::optional<std::string_view>(rhs.str) : std::nullopt, rhs_hk);
             }
           }
         } else if constexpr (std::is_same_v<T, ir::IfIrStmt>) {
@@ -511,8 +534,28 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
           }
         } else if constexpr (std::is_same_v<T, ir::DisplayIrStmt>) {
           stdout_buf += FormatDisplay(design, state, node, locals, now);
-          if (node.kind == ir::DisplayKind::kFatal) {
+          if (node.kind == ir::DisplayKind::kError) {
+            ++error_count;
+          } else if (node.kind == ir::DisplayKind::kFatal) {
+            ++fatal_count;
             stop_requested = true;
+          }
+        } else if constexpr (std::is_same_v<T, ir::TriggerEventIrStmt>) {
+          uint32_t h = 0u;
+          if (node.event_sig.IsValid()) {
+            h = static_cast<uint32_t>(
+                state.ReadEffective(node.event_sig).value_or(Logic4::Zero(64)).ToU64().value_or(0));
+          } else if (node.local_slot.has_value() && *node.local_slot < locals.size()) {
+            h = static_cast<uint32_t>(locals[*node.local_slot].ToU64().value_or(0));
+          } else if (node.event_expr != nullptr) {
+            const EvalVal ev_v =
+                EvalExpr(design, state, *node.event_expr, locals, now, rec_depth + 1);
+            h = static_cast<uint32_t>(ev_v.logic.ToU64().value_or(0));
+          }
+          if (node.non_blocking) {
+            nba_event_triggers.push_back(h);
+          } else {
+            TriggerEventHandle(h, now);
           }
         } else if constexpr (std::is_same_v<T, ir::FinishIrStmt>) {
           stop_requested = true;
@@ -818,9 +861,12 @@ std::string Kernel::Impl::FormatDisplayArgs(const ir::SimDesign& design, const S
         case 'b':
           out += apply_pad(FormatBinary(arg.logic, has_width), false);
           break;
-        case 't':
-          out += fmt::format("{}", arg.logic.ToU64().value_or(now));
+        case 't': {
+          const uint64_t tv = arg.is_real ? static_cast<uint64_t>(std::max(0.0, arg.real_val))
+                                          : arg.logic.ToU64().value_or(now);
+          out += fmt::format("{}", tv);
           break;
+        }
         case 's':
           out += arg.is_string ? arg.str : FormatHex(arg.logic, true);
           break;

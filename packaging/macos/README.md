@@ -44,7 +44,7 @@ SV++ is a native macOS simulator and verification workbench for IEEE 1800-2023 S
 
 SILICON DESIGN & VERIFICATION ENGINE
 • C++23 IEEE 1800-2023 Simulator: 4-state (0/1/X/Z) stratified event scheduler, clocking blocks, interfaces and modports, classes, constrained-random verification (CRV), functional and RTL code coverage (Line/Branch/Toggle/FSM + UCIS XML export), SystemVerilog Assertions (SVA), and IEEE 1801 UPF 3.1 low-power analysis.
-• Built-In UVM 1.2 + RAL Library: Bundled SystemVerilog UVM 1.2 package (`uvm_pkg.sv`, `uvm_macros.svh`, `uvm_seq.svh`, `uvm_reg.svh`) included inside the sandboxed app bundle.
+• Built-In Accellera UVM 1.2 + RAL Library: Unmodified upstream Accellera UVM 1.2 (Apache-2.0) library (`uvm_pkg.sv`, `uvm_macros.svh`, `base/`, `seq/`, `reg/`, `tlm1/`, `tlm2/`, `comps/`, `dap/`) included inside the sandboxed app bundle.
 • Offline Built-In Demos & Local Projects: Launch into runnable built-in demos (X-Origin Pipeline Bug, 4-bit Sync Counter, Tri-State Bus Contention) or open local `.sv`, `.svh`, `.v`, `.vcd`, `.fst`, `.gtkw`, and `.svppw` files and multi-file RTL project folders.
 
 svWave — 4-STATE & ANALOG WAVEFORM VIEWER

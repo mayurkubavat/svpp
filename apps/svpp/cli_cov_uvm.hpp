@@ -109,11 +109,37 @@ inline bool TryConsumeCovUvmOption(int argc, char** argv, int& i, CovUvmCliOptio
     opts.enable_uvm = true;
     return true;
   }
-  if (arg.starts_with("+UVM_TESTNAME=") || arg.starts_with("+uvm_testname=")) {
+  if (arg.starts_with("+UVM_") || arg.starts_with("+uvm_")) {
     run_opts.plusargs.emplace_back(arg.substr(1));
     return true;
   }
   return false;
+}
+
+/// Returns true if an Accellera UVM Report Summary indicates any uncaught UVM_ERROR or UVM_FATAL.
+[[nodiscard]] inline bool HasUvmReportErrors(std::string_view stdout_text) noexcept {
+  const size_t hdr = stdout_text.rfind("--- UVM Report Summary ---");
+  if (hdr == std::string_view::npos) {
+    return false;
+  }
+  const std::string_view tail = stdout_text.substr(hdr);
+  auto has_nonzero_count = [&](std::string_view label) -> bool {
+    const size_t pos = tail.find(label);
+    if (pos == std::string_view::npos) {
+      return false;
+    }
+    size_t p = pos + label.size();
+    while (p < tail.size() && (tail[p] == ' ' || tail[p] == '\t' || tail[p] == ':')) {
+      ++p;
+    }
+    uint64_t count = 0;
+    while (p < tail.size() && tail[p] >= '0' && tail[p] <= '9') {
+      count = count * 10u + static_cast<uint64_t>(tail[p] - '0');
+      ++p;
+    }
+    return count > 0u;
+  };
+  return has_nonzero_count("UVM_ERROR") || has_nonzero_count("UVM_FATAL");
 }
 
 inline svpp::Status PrepareUvmCompileInputs(const char* argv0, const CovUvmCliOptions& opts,
@@ -128,6 +154,9 @@ inline svpp::Status PrepareUvmCompileInputs(const char* argv0, const CovUvmCliOp
         svpp::ErrorCode::kIo, "unable to locate built-in UVM package directory (share/uvm)"));
   }
   comp_opts.include_dirs.push_back(*uvm_dir);
+  // Accellera UVM 1.2: use pure-SV HDL/regex and sv++'s built-in DPI-C cmdline bridge.
+  comp_opts.defines.emplace("UVM_HDL_NO_DPI", "1");
+  comp_opts.defines.emplace("UVM_REGEX_NO_DPI", "1");
   const std::filesystem::path pkg_file = *uvm_dir / "uvm_pkg.sv";
   bool already_listed = false;
   for (const auto& f : files) {

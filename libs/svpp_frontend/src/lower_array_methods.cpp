@@ -150,6 +150,33 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerArrayMethodExpr(const lang
         }
       }
     }
+    if (!matched && current_class_.IsValid()) {
+      const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
+      if (const auto fit = cdef.field_index.find(id->name); fit != cdef.field_index.end()) {
+        const ir::ClassFieldMeta& fm = cdef.fields[fit->second];
+        if (fm.hvl_kind == ir::HvlKind::kQueue || fm.hvl_kind == ir::HvlKind::kDynArray ||
+            fm.is_array) {
+          matched = true;
+          rec.collection_kind =
+              (fm.hvl_kind != ir::HvlKind::kNone) ? fm.hvl_kind : ir::HvlKind::kDynArray;
+          rec.elem_width = fm.elem_width;
+          rec.elem_signed = fm.elem_signed;
+          rec.elem_is_string = fm.hvl_elem_is_string;
+          rec.elem_class_id = fm.class_id;
+        }
+      } else if (const auto sfit = cdef.static_fields.find(id->name);
+                 sfit != cdef.static_fields.end()) {
+        const ir::SimSignal& s = design_.signals[sfit->second.Index()];
+        if (s.hvl_kind == ir::HvlKind::kQueue || s.hvl_kind == ir::HvlKind::kDynArray) {
+          matched = true;
+          rec.collection_kind = s.hvl_kind;
+          rec.elem_width = s.hvl_elem_width;
+          rec.elem_signed = s.hvl_elem_signed;
+          rec.elem_is_string = s.hvl_elem_is_string;
+          rec.elem_class_id = s.class_id;
+        }
+      }
+    }
   }
   if (!matched) {
     // Also support class fields (`obj.q.find(...)` / `q_field.find(...)`) or chained locators!
@@ -390,6 +417,33 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerArrayMethodStmt(const lang
             rec.elem_rt = stit->second;
             rec.elem_four_state = stit->second.four_state;
           }
+        }
+      }
+    }
+    if (!matched && current_class_.IsValid()) {
+      const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
+      if (const auto fit = cdef.field_index.find(id->name); fit != cdef.field_index.end()) {
+        const ir::ClassFieldMeta& fm = cdef.fields[fit->second];
+        if (fm.hvl_kind == ir::HvlKind::kQueue || fm.hvl_kind == ir::HvlKind::kDynArray ||
+            fm.is_array) {
+          matched = true;
+          rec.collection_kind =
+              (fm.hvl_kind != ir::HvlKind::kNone) ? fm.hvl_kind : ir::HvlKind::kDynArray;
+          rec.elem_width = fm.elem_width;
+          rec.elem_signed = fm.elem_signed;
+          rec.elem_is_string = fm.hvl_elem_is_string;
+          rec.elem_class_id = fm.class_id;
+        }
+      } else if (const auto sfit = cdef.static_fields.find(id->name);
+                 sfit != cdef.static_fields.end()) {
+        const ir::SimSignal& s = design_.signals[sfit->second.Index()];
+        if (s.hvl_kind == ir::HvlKind::kQueue || s.hvl_kind == ir::HvlKind::kDynArray) {
+          matched = true;
+          rec.collection_kind = s.hvl_kind;
+          rec.elem_width = s.hvl_elem_width;
+          rec.elem_signed = s.hvl_elem_signed;
+          rec.elem_is_string = s.hvl_elem_is_string;
+          rec.elem_class_id = s.class_id;
         }
       }
     }

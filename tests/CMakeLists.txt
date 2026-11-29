@@ -227,6 +227,16 @@ target_compile_definitions(svpp_uvm12_compliance_test PRIVATE
 svpp_apply_test_cxx(svpp_uvm12_compliance_test)
 gtest_discover_tests(svpp_uvm12_compliance_test)
 
+add_executable(svpp_ieee_gotchas_test sim/svpp_ieee_gotchas_test.cpp)
+target_link_libraries(svpp_ieee_gotchas_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+target_compile_definitions(svpp_ieee_gotchas_test PRIVATE
+  SVPP_SHARE_DIR="${CMAKE_SOURCE_DIR}/share"
+  SVPP_CLI_BIN_PATH="$<TARGET_FILE:svpp>"
+)
+add_dependencies(svpp_ieee_gotchas_test svpp)
+svpp_apply_test_cxx(svpp_ieee_gotchas_test)
+gtest_discover_tests(svpp_ieee_gotchas_test)
+
 add_executable(svpp_c6_studio_test studio/svpp_c6_studio_test.cpp)
 target_link_libraries(svpp_c6_studio_test PRIVATE svpp::studio_core GTest::gtest_main)
 target_compile_definitions(svpp_c6_studio_test PRIVATE

@@ -155,6 +155,86 @@ bool ValidateLineDirective(std::string_view raw) noexcept {
   return Trim(s.substr(i)).empty();
 }
 
+bool IsBaseSpecChar(char c) noexcept {
+  return c == 'b' || c == 'B' || c == 'o' || c == 'O' || c == 'd' || c == 'D' || c == 'h' ||
+         c == 'H';
+}
+
+bool IsBasedDigitStr(std::string_view s) noexcept {
+  if (s.empty()) {
+    return false;
+  }
+  for (const char c : s) {
+    const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') ||
+                    c == '_' || c == 'x' || c == 'X' || c == 'z' || c == 'Z' || c == '?';
+    if (!ok) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Detects a dangling sized/unsized based-literal prefix right before a macro invocation
+/// (e.g. `32'h`BOOT_ADDR`, `'h`MASK`, or `16'h00`LOW_MASK`, IEEE 1800-2023 §22.5.1).
+/// Returns the start index within `text` of the prefix, or `pos` if none.
+size_t FindDanglingBasedPrefix(std::string_view text, size_t chunk_start, size_t pos) noexcept {
+  auto is_based_digit = [](char c) noexcept {
+    const auto u = static_cast<unsigned char>(c);
+    return std::isxdigit(u) != 0 || c == '_' || c == 'x' || c == 'X' || c == 'z' || c == 'Z' ||
+           c == '?';
+  };
+  size_t p = pos;
+  const bool had_ws = (p > chunk_start && (text[p - 1] == ' ' || text[p - 1] == '\t'));
+  if (had_ws) {
+    while (p > chunk_start && (text[p - 1] == ' ' || text[p - 1] == '\t')) {
+      --p;
+    }
+  } else {
+    // Allow partial literal digits immediately adjacent to `` `MACRO `` (e.g. `16'h00`LOW_MASK`).
+    while (p > chunk_start && is_based_digit(text[p - 1])) {
+      // Stop if we've reached the base specifier immediately after `'` or `'s`.
+      if (IsBaseSpecChar(text[p - 1])) {
+        size_t q = p - 1;
+        if (q > chunk_start && (text[q - 1] == 's' || text[q - 1] == 'S')) {
+          --q;
+        }
+        if (q > chunk_start && text[q - 1] == '\'') {
+          break;
+        }
+      }
+      --p;
+    }
+    while (p > chunk_start && (text[p - 1] == ' ' || text[p - 1] == '\t')) {
+      --p;
+    }
+  }
+  if (p <= chunk_start || !IsBaseSpecChar(text[p - 1])) {
+    return pos;
+  }
+  --p;
+  if (p > chunk_start && (text[p - 1] == 's' || text[p - 1] == 'S')) {
+    --p;
+  }
+  if (p <= chunk_start || text[p - 1] != '\'') {
+    return pos;
+  }
+  --p;
+  // Optional whitespace and decimal width digits preceding `'`.
+  size_t w = p;
+  while (w > chunk_start && (text[w - 1] == ' ' || text[w - 1] == '\t')) {
+    --w;
+  }
+  size_t d = w;
+  while (d > chunk_start &&
+         (std::isdigit(static_cast<unsigned char>(text[d - 1])) != 0 || text[d - 1] == '_')) {
+    --d;
+  }
+  if (d < w && (d == chunk_start || !IsIdentCont(text[d - 1]))) {
+    return d;
+  }
+  return p;
+}
+
 }  // namespace
 
 Preprocessor::Preprocessor(SourceManager& sources, PreprocessOptions options)
@@ -470,9 +550,60 @@ Status Preprocessor::ExpandText(std::string_view text, uint32_t file_id, uint32_
       continue;
     }
     if (c == '`') {
-      SVPP_RETURN_IF_ERROR(flush_chunk(pos));
-      SVPP_RETURN_IF_ERROR(HandleDirective(text, pos, file_id, base_offset, include_depth,
-                                           macro_depth, exp_file, exp_line, macro_def_loc, out));
+      const size_t prefix_start =
+          IsActive() ? FindDanglingBasedPrefix(text, chunk_start, pos) : pos;
+      if (prefix_start < pos) {
+        SVPP_RETURN_IF_ERROR(flush_chunk(prefix_start));
+        const std::string_view raw_prefix = text.substr(prefix_start, pos - prefix_start);
+        const SourceLoc prefix_loc =
+            (macro_depth == 0 && file_id != 0)
+                ? sources_.LookupLoc(file_id, base_offset + static_cast<uint32_t>(prefix_start),
+                                     exp_file, exp_line)
+                : macro_def_loc;
+        std::vector<Token> macro_toks;
+        SVPP_RETURN_IF_ERROR(HandleDirective(text, pos, file_id, base_offset, include_depth,
+                                             macro_depth, exp_file, exp_line, macro_def_loc,
+                                             macro_toks));
+        size_t consumed = 0;
+        std::string digits;
+        while (consumed < macro_toks.size() &&
+               (macro_toks[consumed].Is(TokenKind::kIntLiteral) ||
+                macro_toks[consumed].Is(TokenKind::kIdent)) &&
+               IsBasedDigitStr(macro_toks[consumed].text)) {
+          digits += macro_toks[consumed].text;
+          ++consumed;
+        }
+        if (consumed > 0) {
+          std::string combined;
+          combined.reserve(raw_prefix.size() + digits.size());
+          for (const char pc : raw_prefix) {
+            if (pc != ' ' && pc != '\t') {
+              combined.push_back(pc);
+            }
+          }
+          combined += digits;
+          out.push_back(Token{
+              .kind = TokenKind::kIntLiteral,
+              .text = std::move(combined),
+              .loc = prefix_loc,
+              .expansion_id = current_expansion_id_,
+          });
+          for (size_t k = consumed; k < macro_toks.size(); ++k) {
+            out.push_back(std::move(macro_toks[k]));
+          }
+        } else {
+          // Fallback: lex the prefix normally so diagnostics report cleanly.
+          chunk_start = prefix_start;
+          SVPP_RETURN_IF_ERROR(flush_chunk(prefix_start + raw_prefix.size()));
+          for (Token& mt : macro_toks) {
+            out.push_back(std::move(mt));
+          }
+        }
+      } else {
+        SVPP_RETURN_IF_ERROR(flush_chunk(pos));
+        SVPP_RETURN_IF_ERROR(HandleDirective(text, pos, file_id, base_offset, include_depth,
+                                             macro_depth, exp_file, exp_line, macro_def_loc, out));
+      }
       chunk_start = pos;
       continue;
     }

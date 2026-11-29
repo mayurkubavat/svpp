@@ -220,8 +220,10 @@ if [[ ! -d "${REPO_ROOT}/share/uvm" ]]; then
   echo "ERROR: missing required UVM runtime directory at ${REPO_ROOT}/share/uvm" >&2
   exit 1
 fi
+rm -rf "${UVM_DEST_DIR}"
+mkdir -p "${UVM_DEST_DIR}"
 cp -R "${REPO_ROOT}/share/uvm/." "${UVM_DEST_DIR}/"
-for uvm_req in uvm_pkg.sv uvm_macros.svh uvm_seq.svh uvm_reg.svh; do
+for uvm_req in uvm_pkg.sv uvm_macros.svh base/uvm_root.svh seq/uvm_sequence.svh reg/uvm_reg.svh LICENSE.txt NOTICE.txt; do
   if [[ ! -s "${UVM_DEST_DIR}/${uvm_req}" ]]; then
     echo "ERROR: required UVM file missing or empty after copy: ${UVM_DEST_DIR}/${uvm_req}" >&2
     exit 1

@@ -117,7 +117,9 @@ Kernel::Impl::ExprTypeInfo Kernel::Impl::InferExprTypeInfo(
           return {.width = 1u, .is_signed = false};
         } else if constexpr (std::is_same_v<T, ir::UnaryIrExpr>) {
           if (node.op == ir::IrUnaryOp::kPlus || node.op == ir::IrUnaryOp::kMinus ||
-              node.op == ir::IrUnaryOp::kBitNot) {
+              node.op == ir::IrUnaryOp::kBitNot || node.op == ir::IrUnaryOp::kPostInc ||
+              node.op == ir::IrUnaryOp::kPreInc || node.op == ir::IrUnaryOp::kPostDec ||
+              node.op == ir::IrUnaryOp::kPreDec) {
             return InferExprTypeInfo(design, *node.operand, locals);
           }
           return {.width = 1u, .is_signed = false};
@@ -196,6 +198,10 @@ Kernel::Impl::ExprTypeInfo Kernel::Impl::InferExprTypeInfo(
             const ir::LocalSlotMeta& lm = (*current_local_metas_)[*node.local_slot];
             return {.width = lm.hvl_elem_width, .is_signed = lm.hvl_elem_signed};
           }
+          return {.width = 32u, .is_signed = true};
+        } else if constexpr (std::is_same_v<T, ir::HvlMethodCallIrExpr>) {
+          return {.width = 32u, .is_signed = true};
+        } else if constexpr (std::is_same_v<T, ir::ObjFieldReadIrExpr>) {
           return {.width = 32u, .is_signed = true};
         } else {
           return {.width = 32u, .is_signed = false};

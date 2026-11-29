@@ -1,4 +1,5 @@
 #include <fmt/format.h>
+#include <regex.h>
 
 #include <algorithm>
 #include <bit>
@@ -120,14 +121,38 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
     if (!CheckHeapBudget(elem_bytes)) {
       return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
     }
-    const uint32_t h = hvl_heap.AllocDynArray(32, true, false);
+    // IEEE 1800-2023 §7.5.1: Dynamic array copy-constructor `new [N] (src_arr)`.
+    std::vector<HvlValue> init_elems;
+    uint32_t elem_w = 64u;
+    bool elem_sg = false;
+    bool elem_str = false;
+    if (!ne.args.empty() && ne.args[0] != nullptr) {
+      const EvalVal src_v = EvalExpr(design, state, *ne.args[0], locals, now, rec_depth + 1);
+      const auto src_h = static_cast<uint32_t>(src_v.logic.ToU64().value_or(0));
+      if (const auto* src_da = hvl_heap.GetDynArray(src_h); src_da != nullptr) {
+        init_elems = src_da->elems;
+        elem_w = src_da->elem_width;
+        elem_sg = src_da->elem_signed;
+        elem_str = src_da->elem_string;
+      } else if (const auto* src_q = hvl_heap.GetQueue(src_h); src_q != nullptr) {
+        init_elems.assign(src_q->elems.begin(), src_q->elems.end());
+        elem_w = src_q->elem_width;
+        elem_sg = src_q->elem_signed;
+        elem_str = src_q->elem_string;
+      }
+    }
+    const uint32_t h = hvl_heap.AllocDynArray(elem_w, elem_sg, elem_str);
     if (h == 0u) {
       hvl_heap.ReleaseBytes(elem_bytes);
       ReportHeapLimitIfExceeded();
       return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
     }
     if (auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
-      da->elems.resize(sz, HvlValue::FromLogic(Logic4::Zero(32, true)));
+      da->elems.resize(sz, HvlValue::FromLogic(Logic4::Zero(elem_w, elem_sg)));
+      const size_t copy_n = std::min<size_t>(sz, init_elems.size());
+      for (size_t ci = 0; ci < copy_n; ++ci) {
+        da->elems[ci] = std::move(init_elems[ci]);
+      }
     }
     return EvalVal{.is_string = false, .logic = Logic4::FromU64(64, h, false)};
   }
@@ -258,11 +283,26 @@ ir::HvlKind Kernel::Impl::InferReceiverHvlKind(const ir::SimDesign& design,
       return ir::HvlKind::kQueue;
     }
   }
+  if (const auto* mc = std::get_if<ir::HvlMethodCallIrExpr>(&recv.node);
+      mc != nullptr && mc->method == "__slice") {
+    return ir::HvlKind::kQueue;
+  }
   if (const auto* of = std::get_if<ir::ObjFieldReadIrExpr>(&recv.node); of != nullptr) {
     if (std::holds_alternative<ir::ThisIrExpr>(of->obj_expr->node) && current_this_.IsValid()) {
       if (const auto* obj = hvl_heap.GetObject(current_this_);
           obj != nullptr && obj->class_id.Index() < design.classes.size()) {
         const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
+        if (const auto fit = cdef.field_index.find(of->field_name); fit != cdef.field_index.end()) {
+          return cdef.fields[fit->second].hvl_kind;
+        }
+      }
+    }
+    if (const auto* lr = std::get_if<ir::LocalReadExpr>(&of->obj_expr->node);
+        lr != nullptr && current_local_metas_ != nullptr &&
+        lr->slot < current_local_metas_->size()) {
+      const ClassId cid = (*current_local_metas_)[lr->slot].class_id;
+      if (cid.IsValid() && cid.Index() < design.classes.size()) {
+        const ir::SimClassDef& cdef = design.classes[cid.Index()];
         if (const auto fit = cdef.field_index.find(of->field_name); fit != cdef.field_index.end()) {
           return cdef.fields[fit->second].hvl_kind;
         }
@@ -297,6 +337,34 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
                                                      const ir::HvlIndexReadIrExpr& rd,
                                                      const std::vector<Logic4>& locals,
                                                      uint64_t now, uint32_t rec_depth) {
+  if (rd.kind == ir::HvlKind::kString) {
+    std::string sv;
+    if (rd.handle_expr != nullptr) {
+      sv = EvalExpr(design, state, *rd.handle_expr, locals, now, rec_depth + 1).str;
+    } else if (rd.handle_sig.IsValid()) {
+      if (rd.handle_sig.Index() < string_signals.size()) {
+        sv = string_signals[rd.handle_sig.Index()];
+      }
+    } else if (rd.local_slot.has_value()) {
+      const uint32_t slot = *rd.local_slot;
+      if (active_ref_bindings_ != nullptr && slot < active_ref_bindings_->size()) {
+        if (const auto& rb_opt = (*active_ref_bindings_)[slot]; rb_opt.has_value()) {
+          sv = ReadRefBinding(design, state, *rb_opt, now, rec_depth + 1).str;
+        } else if (slot < locals.size()) {
+          sv = LookupLocalString(locals[slot].ToU64().value_or(0));
+        }
+      } else if (slot < locals.size()) {
+        sv = LookupLocalString(locals[slot].ToU64().value_or(0));
+      }
+    }
+    const EvalVal kv = EvalExpr(design, state, *rd.key_expr, locals, now, rec_depth);
+    const auto idx =
+        static_cast<int64_t>(kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
+    const uint8_t ch = (idx >= 0 && static_cast<size_t>(idx) < sv.size())
+                           ? static_cast<uint8_t>(sv[static_cast<size_t>(idx)])
+                           : 0u;
+    return EvalVal{.is_string = false, .logic = Logic4::FromU64(8u, ch, false)};
+  }
   if (rd.kind == ir::HvlKind::kFixedArrayRef && rd.local_slot.has_value() &&
       active_ref_bindings_ != nullptr && *rd.local_slot < active_ref_bindings_->size()) {
     const std::optional<RefBinding>& rb_opt = (*active_ref_bindings_)[*rd.local_slot];
@@ -393,6 +461,26 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalObjFieldRead(const ir::SimDesign& design
   const auto raw_handle = static_cast<uint32_t>(base.logic.ToU64().value_or(0));
   const ir::HvlKind rkind = InferReceiverHvlKind(design, *rd.obj_expr);
 
+  // IEEE 1800-2023 §9.7 / §13.5: Paren-less `process::status` read (`proc.status`).
+  if (rkind == ir::HvlKind::kProcess && rd.field_name == "status") {
+    int64_t st_code = 0;  // FINISHED
+    if (raw_handle > 0u && (raw_handle - 1u) < procs.size()) {
+      const ProcRuntime& target = procs[raw_handle - 1u];
+      if (target.killed) {
+        st_code = 4;  // KILLED
+      } else if (target.finished) {
+        st_code = 0;  // FINISHED
+      } else if (target.suspended) {
+        st_code = 3;  // SUSPENDED
+      } else if (ProcessId(raw_handle - 1u) == current_proc_) {
+        st_code = 1;  // RUNNING
+      } else {
+        st_code = 2;  // WAITING
+      }
+    }
+    return EvalVal{.is_string = false, .logic = Logic4::FromI64(32, st_code, true)};
+  }
+
   // Virtual interface or clocking block (`ScopeHandleIrExpr` or `kVirtualInterface`)!
   if (std::holds_alternative<ir::ScopeHandleIrExpr>(rd.obj_expr->node) ||
       rkind == ir::HvlKind::kVirtualInterface) {
@@ -434,6 +522,18 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalObjFieldRead(const ir::SimDesign& design
     if (const auto fit = cdef.field_index.find(rd.field_name); fit != cdef.field_index.end()) {
       const HvlValue& fv = obj->fields[fit->second];
       return EvalVal{.is_string = fv.is_string, .logic = fv.bits, .str = fv.str};
+    }
+    if (const auto sfit = cdef.static_fields.find(rd.field_name);
+        sfit != cdef.static_fields.end()) {
+      const ir::SimSignal& s = design.signals[sfit->second.Index()];
+      if (s.hvl_kind == ir::HvlKind::kString) {
+        const std::string& sv = (sfit->second.Index() < string_signals.size())
+                                    ? string_signals[sfit->second.Index()]
+                                    : std::string{};
+        return EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = sv};
+      }
+      return EvalVal{.is_string = false,
+                     .logic = state.ReadEffective(sfit->second).value_or(Logic4::Zero(s.width))};
     }
   }
   return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
@@ -632,8 +732,35 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
     }
   }
 
-  // Queue methods (`size`, `pop_front`, `pop_back`, IEEE 1800-2023 §7.10)
+  // Queue methods (`size`, `pop_front`, `pop_back`, `__slice`, IEEE 1800-2023 §7.10)
   if (rkind == ir::HvlKind::kQueue) {
+    if (mc.method == "__slice" && mc.args.size() >= 2u) {
+      const EvalVal lo_v = EvalExpr(design, state, *mc.args[0], locals, now, rec_depth + 1);
+      const EvalVal hi_v = EvalExpr(design, state, *mc.args[1], locals, now, rec_depth + 1);
+      uint32_t ew = 32u;
+      bool es = false;
+      bool estr = false;
+      if (const auto* q0 = hvl_heap.GetQueue(h); q0 != nullptr) {
+        ew = q0->elem_width;
+        es = q0->elem_signed;
+        estr = q0->elem_string;
+      }
+      const uint32_t new_h = hvl_heap.AllocQueue(ew, es, estr);
+      // Re-fetch source queue after AllocQueue (vector growth may reallocate).
+      const auto* q = hvl_heap.GetQueue(h);
+      auto* dst_q = hvl_heap.GetQueue(new_h);
+      if (q != nullptr && dst_q != nullptr) {
+        const auto n = static_cast<int64_t>(q->elems.size());
+        const int64_t lo = std::max<int64_t>(
+            0, static_cast<int64_t>(lo_v.logic.Resize(64, true).ToU64().value_or(0)));
+        const int64_t hi = std::min<int64_t>(
+            n - 1, static_cast<int64_t>(hi_v.logic.Resize(64, true).ToU64().value_or(0)));
+        for (int64_t i = lo; i <= hi; ++i) {
+          dst_q->elems.push_back(q->elems[static_cast<size_t>(i)]);
+        }
+      }
+      return EvalVal{.is_string = false, .logic = Logic4::FromU64(64, new_h, false)};
+    }
     if (auto res = EvalQueueBuiltinMethod(h, mc); res.has_value()) {
       return std::move(*res);
     }
@@ -707,6 +834,110 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalDpiCall(
       dv.is_real = (sub.args[i].dpi_type == ir::DpiTypeKind::kReal);
     }
     dpi_args.push_back(std::move(dv));
+  }
+
+  // Built-in Accellera UVM 1.2 DPI-C cmdline & POSIX regex bridge (`uvm_svcmd_dpi.svh`):
+  // enables `+UVM_TESTNAME`, `+UVM_VERBOSITY`, `+UVM_MAX_QUIT_COUNT`, `+UVM_NO_RELNOTES`,
+  // `+UVM_PHASE_TRACE`, `+uvm_set_verbosity`, etc. natively with zero external shared library.
+  if (sub.dpi_c_name == "uvm_dpi_get_next_arg_c") {
+    const int64_t init_flag =
+        !dpi_args.empty() ? static_cast<int64_t>(dpi_args[0].bits.ToU64().value_or(0)) : 0;
+    if (init_flag != 0) {
+      uvm_dpi_arg_idx_ = 0;
+    }
+    std::string out_arg;
+    if (owner_kernel_ != nullptr) {
+      if (uvm_dpi_arg_idx_ == 0u) {
+        out_arg = "sv++";
+        ++uvm_dpi_arg_idx_;
+      } else {
+        const size_t pidx = uvm_dpi_arg_idx_ - 1u;
+        if (pidx < owner_kernel_->options_.plusargs.size()) {
+          out_arg = "+" + owner_kernel_->options_.plusargs[pidx];
+          ++uvm_dpi_arg_idx_;
+        }
+      }
+    }
+    return EvalVal{.is_string = true, .logic = Logic4::Zero(64, false), .str = std::move(out_arg)};
+  }
+  if (sub.dpi_c_name == "uvm_dpi_get_tool_name_c") {
+    return EvalVal{.is_string = true, .logic = Logic4::Zero(64, false), .str = "SV++"};
+  }
+  if (sub.dpi_c_name == "uvm_dpi_get_tool_version_c") {
+    return EvalVal{.is_string = true, .logic = Logic4::Zero(64, false), .str = "1.5.0"};
+  }
+  if (sub.dpi_c_name == "uvm_dpi_regcomp") {
+    const std::string pat = !dpi_args.empty() ? dpi_args[0].str : std::string{};
+    regex_t rx{};
+    if (regcomp(&rx, pat.c_str(), REG_EXTENDED | REG_NOSUB) != 0) {
+      return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
+    }
+    regfree(&rx);
+    uvm_dpi_regex_patterns_.push_back(pat);
+    return EvalVal{
+        .is_string = false,
+        .logic = Logic4::FromU64(64u, static_cast<uint64_t>(uvm_dpi_regex_patterns_.size()), false),
+    };
+  }
+  if (sub.dpi_c_name == "uvm_dpi_regexec") {
+    const uint64_t h = !dpi_args.empty() ? dpi_args[0].bits.ToU64().value_or(0) : 0u;
+    const std::string target = (dpi_args.size() >= 2u) ? dpi_args[1].str : std::string{};
+    if (h == 0u || h > uvm_dpi_regex_patterns_.size()) {
+      return EvalVal{.is_string = false, .logic = Logic4::FromU64(32u, 1u, true)};
+    }
+    regex_t rx{};
+    if (regcomp(&rx, uvm_dpi_regex_patterns_[h - 1u].c_str(), REG_EXTENDED | REG_NOSUB) != 0) {
+      return EvalVal{.is_string = false, .logic = Logic4::FromU64(32u, 1u, true)};
+    }
+    const int rc = regexec(&rx, target.c_str(), 0, nullptr, 0);
+    regfree(&rx);
+    return EvalVal{.is_string = false, .logic = Logic4::FromU64(32u, (rc == 0) ? 0u : 1u, true)};
+  }
+  if (sub.dpi_c_name == "uvm_dpi_regfree") {
+    return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+  }
+  if (sub.dpi_c_name == "uvm_glob_to_re") {
+    const std::string g = !dpi_args.empty() ? dpi_args[0].str : std::string{};
+    if (g.size() >= 2u && g.front() == '/' && g.back() == '/') {
+      return EvalVal{.is_string = true, .logic = Logic4::Zero(64, false), .str = g};
+    }
+    std::string out = "/^";
+    out.reserve(g.size() * 2u + 4u);
+    for (char c : g) {
+      if (c == '*') {
+        out += ".*";
+      } else if (c == '?') {
+        out += '.';
+      } else if (c == '.' || c == '+' || c == '[' || c == ']' || c == '(' || c == ')' || c == '^' ||
+                 c == '$' || c == '\\' || c == '{' || c == '}' || c == '|') {
+        out += '\\';
+        out += c;
+      } else {
+        out += c;
+      }
+    }
+    out += "$/";
+    return EvalVal{.is_string = true, .logic = Logic4::Zero(64, false), .str = std::move(out)};
+  }
+  if (sub.dpi_c_name == "uvm_re_match") {
+    std::string re = !dpi_args.empty() ? dpi_args[0].str : std::string{};
+    const std::string target = (dpi_args.size() >= 2u) ? dpi_args[1].str : std::string{};
+    if (re.empty()) {
+      return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+    }
+    if (re.size() >= 2u && re.front() == '/' && re.back() == '/') {
+      re = re.substr(1u, re.size() - 2u);
+    }
+    regex_t rx{};
+    if (regcomp(&rx, re.c_str(), REG_EXTENDED | REG_NOSUB) != 0) {
+      return EvalVal{.is_string = false, .logic = Logic4::FromU64(32u, 1u, true)};
+    }
+    const int rc = regexec(&rx, target.c_str(), 0, nullptr, 0);
+    regfree(&rx);
+    return EvalVal{.is_string = false, .logic = Logic4::FromU64(32u, (rc == 0) ? 0u : 1u, true)};
+  }
+  if (sub.dpi_c_name == "uvm_dump_re_cache") {
+    return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
   }
 
   // Built-in IEEE 1801 `package UPF;` DPI-C bridge (`systemc_lp_upf_pkg.sv`):

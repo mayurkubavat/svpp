@@ -54,6 +54,10 @@ class Elaborator {
           }
           RecordElabError(DiagnosticCode::kElabGeneral, rt.error());
         } else {
+          for (const auto& [ename, eval] : rt->enum_members) {
+            unit_scope_.enums.insert_or_assign(ename, eval);
+            design.unit_enums.insert_or_assign(ename, eval);
+          }
           unit_scope_.typedefs.insert_or_assign(td->name, std::move(*rt));
         }
       } else if (const auto* p = std::get_if<ParamDecl>(&item.node); p != nullptr) {
@@ -181,9 +185,9 @@ class Elaborator {
       }
       RecordElabError(DiagnosticCode::kElabGeneral, vst.error());
     }
-    detail::DiscoverAllClassSpecializations(unit_, pkg_envs_, unit_scope_, class_specializations_);
     detail::DiscoverParameterizedVifClassSpecs(unit_, modules_, unit_scope_, pkg_envs_,
                                                class_specializations_);
+    detail::DiscoverAllClassSpecializations(unit_, pkg_envs_, unit_scope_, class_specializations_);
     design.class_specializations = std::move(class_specializations_);
 
     if (opts_.diagnostics != nullptr && opts_.diagnostics->ErrorCount() > errs_before) {
@@ -654,10 +658,94 @@ class Elaborator {
                 return std::unexpected(err);
               }
               const ModuleDecl& child_mod = *mit->second;
+              // IEEE 1800-2023 §23.3.2.2: Validate named port connections and positional overflow.
+              {
+                std::unordered_set<std::string_view> valid_ports;
+                std::vector<std::string_view> port_names;
+                valid_ports.reserve(child_mod.ports.size());
+                port_names.reserve(child_mod.ports.size());
+                for (const PortDecl& p : child_mod.ports) {
+                  valid_ports.insert(p.name);
+                  port_names.push_back(p.name);
+                }
+                size_t positional_count = 0;
+                for (const NamedConn& nc : node.port_conns) {
+                  if (nc.is_wildcard) {
+                    continue;
+                  }
+                  if (!nc.port_name.empty()) {
+                    if (!valid_ports.contains(nc.port_name)) {
+                      const Error err =
+                          Error::Make(
+                              ErrorCode::kElaboration,
+                              fmt::format("unknown port '.{}' on module '{}' (instance '{}')",
+                                          nc.port_name, child_mod.name, node.inst_name),
+                              node.loc)
+                              .WithSuggestions(DidYouMean(nc.port_name, port_names));
+                      if (Recovering()) {
+                        RecordElabError(DiagnosticCode::kElabUnknownPort, err,
+                                        static_cast<uint32_t>(nc.port_name.size()));
+                      } else {
+                        return std::unexpected(err);
+                      }
+                    }
+                  } else {
+                    ++positional_count;
+                    if (positional_count > child_mod.ports.size()) {
+                      const Error err = Error::Make(
+                          ErrorCode::kElaboration,
+                          fmt::format("too many positional port connections on instance '{}' of "
+                                      "module '{}' (got {}, expected at most {})",
+                                      node.inst_name, child_mod.name, positional_count,
+                                      child_mod.ports.size()),
+                          node.loc);
+                      if (Recovering()) {
+                        RecordElabError(DiagnosticCode::kElabUnknownPort, err,
+                                        static_cast<uint32_t>(node.inst_name.size()));
+                        break;
+                      }
+                      return std::unexpected(err);
+                    }
+                  }
+                }
+              }
+              // IEEE 1800-2023 §23.10.2: Validate named parameter overrides against header and
+              // body `parameter` declarations on `child_mod`.
+              std::unordered_set<std::string_view> valid_params;
+              std::vector<std::string_view> param_names;
+              for (const ParamDecl& p : child_mod.params) {
+                if (!p.is_localparam) {
+                  valid_params.insert(p.name);
+                  param_names.push_back(p.name);
+                }
+              }
+              for (const ModuleItem& ci : child_mod.items) {
+                if (const auto* bp = std::get_if<ParamDecl>(&ci.node);
+                    bp != nullptr && !bp->is_localparam) {
+                  if (valid_params.insert(bp->name).second) {
+                    param_names.push_back(bp->name);
+                  }
+                }
+              }
               std::unordered_map<std::string, ConstValue> child_overrides;
               std::unordered_map<std::string, std::vector<ConstValue>> child_array_overrides;
               for (size_t i = 0; i < node.param_overrides.size(); ++i) {
                 const NamedConn& ov = node.param_overrides[i];
+                if (!ov.port_name.empty() && !valid_params.contains(ov.port_name)) {
+                  const Error err =
+                      Error::Make(
+                          ErrorCode::kElaboration,
+                          fmt::format("unknown parameter '{}' on module '{}' (instance '{}')",
+                                      ov.port_name, child_mod.name, node.inst_name),
+                          node.loc)
+                          .WithSuggestions(DidYouMean(ov.port_name, param_names));
+                  if (Recovering()) {
+                    RecordElabError(DiagnosticCode::kElabUnknownParam, err,
+                                    static_cast<uint32_t>(ov.port_name.size()));
+                    continue;
+                  }
+                  return std::unexpected(err);
+                }
                 if (ov.expr == nullptr) {
                   continue;
                 }
@@ -970,7 +1058,17 @@ class Elaborator {
         rd.right = static_cast<int32_t>(r);
         rd.count = static_cast<uint32_t>(std::abs(l - r) + 1);
       } else if (d.kind == RangeDim::Kind::kSize && d.msb != nullptr) {
-        SVPP_ASSIGN_OR_RETURN(const int64_t sz, EvalConstI64(*d.msb, env));
+        auto sz_res = EvalConstI64(*d.msb, env);
+        if (!sz_res.has_value()) {
+          if (const auto* id = std::get_if<IdentExpr>(&d.msb->node); id != nullptr) {
+            rd.kind = RangeDim::Kind::kAssociative;
+            rd.assoc_key_type = id->name;
+            out.push_back(std::move(rd));
+            continue;
+          }
+          return std::unexpected(sz_res.error());
+        }
+        const int64_t sz = *sz_res;
         rd.left = 0;
         rd.right = static_cast<int32_t>(std::max<int64_t>(1, sz) - 1);
         rd.count = static_cast<uint32_t>(std::max<int64_t>(1, sz));

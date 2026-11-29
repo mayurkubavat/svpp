@@ -158,6 +158,10 @@ std::string_view DiagnosticCodeId(DiagnosticCode code) noexcept {
       return "E3009";
     case DiagnosticCode::kElabUnsupportedTarget:
       return "E3010";
+    case DiagnosticCode::kElabUnknownPort:
+      return "E3011";
+    case DiagnosticCode::kElabUnknownParam:
+      return "E3012";
     case DiagnosticCode::kElabGeneral:
       return "E3099";
     case DiagnosticCode::kWarnUnusedSignal:
@@ -240,6 +244,10 @@ std::string_view DiagnosticCodeSlug(DiagnosticCode code) noexcept {
       return "generate-limit";
     case DiagnosticCode::kElabUnsupportedTarget:
       return "unsupported-target";
+    case DiagnosticCode::kElabUnknownPort:
+      return "unknown-port";
+    case DiagnosticCode::kElabUnknownParam:
+      return "unknown-param";
     case DiagnosticCode::kElabGeneral:
       return "elaboration";
     case DiagnosticCode::kWarnUnusedSignal:
@@ -296,6 +304,8 @@ ErrorCode DiagnosticCodeToErrorCode(DiagnosticCode code) noexcept {
     case DiagnosticCode::kElabHierarchyDepth:
     case DiagnosticCode::kElabGenerateLimit:
     case DiagnosticCode::kElabUnsupportedTarget:
+    case DiagnosticCode::kElabUnknownPort:
+    case DiagnosticCode::kElabUnknownParam:
     case DiagnosticCode::kElabGeneral:
     case DiagnosticCode::kWarnUnusedSignal:
     case DiagnosticCode::kWarnDuplicatePortConn:

@@ -672,6 +672,13 @@ Status StudioController::LoadFromFilesUnlocked(
   frontend::CompileOptions copts;
   copts.include_dirs = include_dirs;
   copts.allow_no_modules = allow_no_modules;
+  const bool uses_uvm_pkg = std::ranges::any_of(
+      files, [](const std::filesystem::path& f) { return f.filename() == "uvm_pkg.sv"; });
+  if (uses_uvm_pkg) {
+    copts.features.enable_crv = true;
+    copts.defines.emplace("UVM_HDL_NO_DPI", "1");
+    copts.defines.emplace("UVM_REGEX_NO_DPI", "1");
+  }
   frontend::CompileResult comp = frontend::CompileFilesWithDiagnostics(files, copts);
 
   const std::string primary_path = files.empty() ? std::string{} : files.back().string();

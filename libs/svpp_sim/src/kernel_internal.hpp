@@ -111,6 +111,7 @@ struct Kernel::Impl {
     ir::IrEdge edge = ir::IrEdge::kLevel;
   };
   std::vector<std::vector<DynamicWaiter>> dynamic_waiters;
+  std::vector<ProcessId> cond_waiters;  ///< Suspended `wait (expr)` processes (IEEE §9.4.3).
 
   /// Live pass-by-reference argument binding (IEEE 1800-2023 §13.5.2).
   struct RefBinding {
@@ -295,6 +296,8 @@ struct Kernel::Impl {
   uint64_t assertions_failed = 0;
   uint64_t assertions_vacuous = 0;
   uint64_t assertions_covered = 0;
+  uint64_t error_count = 0;
+  uint64_t fatal_count = 0;
   std::vector<AssertionEvent> assertion_events;
   std::vector<IllegalBinHit> illegal_bin_hits;
   std::vector<PowerDomainEvent> power_events;
@@ -380,6 +383,8 @@ struct Kernel::Impl {
   Kernel* owner_kernel_ = nullptr;
   ProcessId current_proc_ = ProcessId::Invalid();
   ObjectId current_this_ = ObjectId::Invalid();
+  size_t uvm_dpi_arg_idx_ = 0;
+  std::vector<std::string> uvm_dpi_regex_patterns_;
 
   // IEEE 1800-2023 §10.6.1 procedural continuous `assign` / `deassign` runtime state.
   struct ProcAssignEntry {
@@ -596,10 +601,20 @@ struct Kernel::Impl {
   void EnqueueActive(ProcessId pid);
   void ScheduleClockingSkewWrite(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
                                  Logic4 val, uint64_t delay, uint64_t now, ProcessId driver);
+  [[nodiscard]] Logic4 CloneContainerIfNeeded(ir::HvlKind dst_hk, ir::HvlKind src_hk,
+                                              const Logic4& rhs);
+  [[nodiscard]] Logic4 EvalQueueConcatToHandle(const ir::SimDesign& design,
+                                               const StateBuffer& state,
+                                               const ir::ConcatIrExpr& cat,
+                                               const std::vector<Logic4>& locals, uint64_t now,
+                                               uint32_t rec_depth);
+  [[nodiscard]] ir::HvlKind ResolveLvalHvlKind(const ir::SimDesign& design,
+                                               const ir::IrLvalue& lv) const noexcept;
   void CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer& state, const ir::IrLvalue& lv,
                             const Logic4& rhs, std::vector<Logic4>& locals, uint64_t now,
                             ProcessId driver,
-                            std::optional<std::string_view> rhs_str = std::nullopt);
+                            std::optional<std::string_view> rhs_str = std::nullopt,
+                            ir::HvlKind rhs_hvl_kind = ir::HvlKind::kNone);
   void ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuffer& state,
                          const ir::IrLvalue& lv, const Logic4& rhs,
                          const std::vector<Logic4>& locals, uint64_t now, ProcessId driver);

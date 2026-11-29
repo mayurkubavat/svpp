@@ -45,9 +45,10 @@ const ir::SimClassDef* Lowerer::ResolveExprClassDef(const lang::Expr& e, std::op
     if (base_cls != nullptr) {
       if (const auto fit = base_cls->field_index.find(mem->member);
           fit != base_cls->field_index.end()) {
-        const ClassId fcid = base_cls->fields[fit->second].class_id;
-        if (fcid.IsValid() && fcid.Index() < design_.classes.size()) {
-          return &design_.classes[fcid.Index()];
+        const ir::ClassFieldMeta& fm = base_cls->fields[fit->second];
+        if (fm.hvl_kind == ir::HvlKind::kClassObject && fm.class_id.IsValid() &&
+            fm.class_id.Index() < design_.classes.size()) {
+          return &design_.classes[fm.class_id.Index()];
         }
       }
     }
@@ -61,9 +62,10 @@ const ir::SimClassDef* Lowerer::ResolveExprClassDef(const lang::Expr& e, std::op
           const ir::SimClassDef& cdef = design_.classes[cur.Index()];
           if (const auto sfit = cdef.static_fields.find(id->name);
               sfit != cdef.static_fields.end()) {
-            const ClassId fcid = design_.signals[sfit->second.Index()].class_id;
-            if (fcid.IsValid() && fcid.Index() < design_.classes.size()) {
-              return &design_.classes[fcid.Index()];
+            const ir::SimSignal& s = design_.signals[sfit->second.Index()];
+            if (s.hvl_kind == ir::HvlKind::kClassObject && s.class_id.IsValid() &&
+                s.class_id.Index() < design_.classes.size()) {
+              return &design_.classes[s.class_id.Index()];
             }
             return nullptr;
           }
@@ -73,33 +75,37 @@ const ir::SimClassDef* Lowerer::ResolveExprClassDef(const lang::Expr& e, std::op
     }
     if (fb != nullptr) {
       if (const auto it = fb->slot_by_name.find(id->name); it != fb->slot_by_name.end()) {
-        const ClassId cid = (*fb->slots)[it->second].class_id;
-        if (cid.IsValid() && cid.Index() < design_.classes.size()) {
-          return &design_.classes[cid.Index()];
+        const ir::LocalSlotMeta& lm = (*fb->slots)[it->second];
+        if (lm.hvl_kind == ir::HvlKind::kClassObject && lm.class_id.IsValid() &&
+            lm.class_id.Index() < design_.classes.size()) {
+          return &design_.classes[lm.class_id.Index()];
         }
       }
     }
     if (sidx.has_value()) {
       if (const auto it = scopes_[*sidx].signals.find(id->name);
           it != scopes_[*sidx].signals.end()) {
-        const ClassId cid = design_.signals[it->second.Index()].class_id;
-        if (cid.IsValid() && cid.Index() < design_.classes.size()) {
-          return &design_.classes[cid.Index()];
+        const ir::SimSignal& s = design_.signals[it->second.Index()];
+        if (s.hvl_kind == ir::HvlKind::kClassObject && s.class_id.IsValid() &&
+            s.class_id.Index() < design_.classes.size()) {
+          return &design_.classes[s.class_id.Index()];
         }
       }
     }
     if (current_class_.IsValid()) {
       const ir::SimClassDef& cur = design_.classes[current_class_.Index()];
       if (const auto sfit = cur.static_fields.find(id->name); sfit != cur.static_fields.end()) {
-        const ClassId cid = design_.signals[sfit->second.Index()].class_id;
-        if (cid.IsValid() && cid.Index() < design_.classes.size()) {
-          return &design_.classes[cid.Index()];
+        const ir::SimSignal& s = design_.signals[sfit->second.Index()];
+        if (s.hvl_kind == ir::HvlKind::kClassObject && s.class_id.IsValid() &&
+            s.class_id.Index() < design_.classes.size()) {
+          return &design_.classes[s.class_id.Index()];
         }
       }
       if (const auto fit = cur.field_index.find(id->name); fit != cur.field_index.end()) {
-        const ClassId cid = cur.fields[fit->second].class_id;
-        if (cid.IsValid() && cid.Index() < design_.classes.size()) {
-          return &design_.classes[cid.Index()];
+        const ir::ClassFieldMeta& fm = cur.fields[fit->second];
+        if (fm.hvl_kind == ir::HvlKind::kClassObject && fm.class_id.IsValid() &&
+            fm.class_id.Index() < design_.classes.size()) {
+          return &design_.classes[fm.class_id.Index()];
         }
       }
     }
@@ -122,7 +128,11 @@ Status Lowerer::CheckMemberVisibility(std::string_view member_name,
           : "outside class";
 
   if (access.is_local) {
-    if (current_class_.IsValid() && current_class_ == access.owner_class) {
+    if (current_class_.IsValid() && (current_class_ == access.owner_class ||
+                                     (current_class_.Index() < class_ast_by_id_.size() &&
+                                      access.owner_class.Index() < class_ast_by_id_.size() &&
+                                      class_ast_by_id_[current_class_.Index()] ==
+                                          class_ast_by_id_[access.owner_class.Index()]))) {
       return OkStatus();
     }
     return std::unexpected(Error::Make(ErrorCode::kElaboration,
