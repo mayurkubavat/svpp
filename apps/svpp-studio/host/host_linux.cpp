@@ -7,6 +7,8 @@
 #include <optional>
 #include <string>
 
+#include "native_host.hpp"
+
 #ifdef SVPP_HAS_WEBKITGTK
 #include <gtk/gtk.h>
 #include <webkit2/webkit2.h>
@@ -18,7 +20,18 @@ std::optional<std::string> PickNativeDesktopFile() {
   return std::nullopt;
 }
 
-int RunNativeDesktopWindow(const std::string& url, const std::string& title) {
+std::optional<std::string> PickNativeDesktopFolder() {
+  return std::nullopt;
+}
+
+std::optional<std::string> PickNativeDesktopSavePath(const NativeSaveDialogOptions& /*options*/) {
+  return std::nullopt;
+}
+
+void ReleaseNativeSecurityScopedResources() {}
+
+int RunNativeDesktopWindow(const std::string& url, const std::string& title,
+                           NativeHostCallbacks callbacks) {
 #ifdef SVPP_HAS_WEBKITGTK
   if (gtk_init_check(nullptr, nullptr)) {
     GtkWidget* window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
@@ -30,10 +43,14 @@ int RunNativeDesktopWindow(const std::string& url, const std::string& title) {
     g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), nullptr);
     gtk_widget_show_all(window);
     gtk_main();
+    if (callbacks.on_shutdown) {
+      callbacks.on_shutdown();
+    }
     return 0;
   }
 #else
   (void)title;
+  (void)callbacks;
 #endif
   fmt::print("SV++ Studio (web mode) listening at {}\n", url);
   return 0;

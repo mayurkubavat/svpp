@@ -4,9 +4,15 @@
 
 #include <fmt/format.h>
 
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <optional>
@@ -15,12 +21,8 @@
 #include <thread>
 
 #include "driver_server.hpp"
+#include "native_host.hpp"
 #include "studio_controller.hpp"
-
-namespace svpp::studio {
-int RunNativeDesktopWindow(const std::string& url, const std::string& title);
-std::optional<std::string> PickNativeDesktopFile();
-}  // namespace svpp::studio
 
 namespace {
 
@@ -30,18 +32,40 @@ void OnSignal(int /*sig*/) {
   g_stop_web.store(true);
 }
 
-std::filesystem::path FindDistDir(const char* argv0) {
+std::filesystem::path ResolveExecutablePath(const char* argv0) {
   std::error_code ec;
-  const auto exe = std::filesystem::canonical(argv0, ec);
-  if (!ec) {
+#ifdef __APPLE__
+  std::array<char, 4096> buf{};
+  auto size = static_cast<uint32_t>(buf.size());
+  if (_NSGetExecutablePath(buf.data(), &size) == 0) {
+    auto canon = std::filesystem::weakly_canonical(buf.data(), ec);
+    if (!ec && !canon.empty()) {
+      return canon;
+    }
+    return {buf.data()};
+  }
+#endif
+  if (argv0 != nullptr && argv0[0] != '\0') {
+    auto canon = std::filesystem::weakly_canonical(argv0, ec);
+    if (!ec && !canon.empty()) {
+      return canon;
+    }
+    return {argv0};
+  }
+  return {};
+}
+
+std::filesystem::path FindDistDir(const std::filesystem::path& exe_path) {
+  std::error_code ec;
+  if (!exe_path.empty()) {
     // 1. macOS bundle: SV++.app/Contents/MacOS/svpp-studio -> ../Resources/dist
-    const auto bundle_dist = exe.parent_path().parent_path() / "Resources" / "dist";
+    const auto bundle_dist = exe_path.parent_path().parent_path() / "Resources" / "dist";
     if (std::filesystem::exists(bundle_dist / "index.html", ec)) {
       return bundle_dist;
     }
   }
   // 2. Development checkout: apps/svpp-studio/dist
-  const auto dev_dist = std::filesystem::current_path() / "apps" / "svpp-studio" / "dist";
+  const auto dev_dist = std::filesystem::current_path(ec) / "apps" / "svpp-studio" / "dist";
   if (std::filesystem::exists(dev_dist / "index.html", ec)) {
     return dev_dist;
   }
@@ -55,7 +79,8 @@ int main(int argc, char** argv) {
   bool web_only = false;
   std::optional<std::filesystem::path> open_file;
   std::optional<std::filesystem::path> mailbox_dir;
-  std::filesystem::path dist_dir = FindDistDir(argc > 0 ? argv[0] : "svpp-studio");
+  const std::filesystem::path exe_path = ResolveExecutablePath(argc > 0 ? argv[0] : "svpp-studio");
+  std::filesystem::path dist_dir = FindDistDir(exe_path);
 
   if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
     mailbox_dir = std::filesystem::path(home) / ".svpp" / "live-bridge";
@@ -71,14 +96,20 @@ int main(int argc, char** argv) {
       dist_dir = argv[++i];
     } else if (arg == "--ui-bridge-dir" && i + 1 < argc) {
       mailbox_dir = argv[++i];
+    } else if (arg.starts_with("-psn_")) {
+      // Ignore macOS LaunchServices process serial number flag.
+      continue;
     } else if (!arg.empty() && arg[0] != '-') {
       open_file = arg;
     }
   }
 
   svpp::studio::StudioController controller(mailbox_dir, driver_port);
+  controller.SetExecutablePath(exe_path);
   if (!web_only) {
     controller.SetNativeFilePicker(svpp::studio::PickNativeDesktopFile);
+    controller.SetNativeFolderPicker(svpp::studio::PickNativeDesktopFolder);
+    controller.SetNativeSavePicker(svpp::studio::PickNativeDesktopSavePath);
   }
   if (open_file.has_value()) {
     if (auto st = controller.LoadFile(*open_file); !st.has_value()) {
@@ -91,6 +122,8 @@ int main(int argc, char** argv) {
     fmt::print(stderr, "error: {}\n", st.error().Format());
     return 1;
   }
+  // Propagate the actual bound loopback port (e.g. after ephemeral fallback on EADDRINUSE).
+  controller.SetDriverPort(server.Port());
 
   const std::string url = fmt::format("http://127.0.0.1:{}/", server.Port());
   if (web_only) {
@@ -104,7 +137,25 @@ int main(int argc, char** argv) {
     return 0;
   }
 
-  const int rc = svpp::studio::RunNativeDesktopWindow(url, "SV++ Studio");
+  svpp::studio::NativeHostCallbacks callbacks;
+  callbacks.on_open_file = [&controller](const std::string& path) -> bool {
+    if (auto st = controller.LoadFile(path); !st.has_value()) {
+      fmt::print(stderr, "warning: {}\n", st.error().Format());
+      return false;
+    }
+    return true;
+  };
+  callbacks.on_open_folder = [&controller](const std::string& folder) -> bool {
+    if (auto st = controller.LoadFolder(folder); !st.has_value()) {
+      fmt::print(stderr, "warning: {}\n", st.error().Format());
+      return false;
+    }
+    return true;
+  };
+  callbacks.on_shutdown = []() { svpp::studio::ReleaseNativeSecurityScopedResources(); };
+
+  const int rc = svpp::studio::RunNativeDesktopWindow(url, "SV++ Studio", std::move(callbacks));
   server.Stop();
+  svpp::studio::ReleaseNativeSecurityScopedResources();
   return rc;
 }

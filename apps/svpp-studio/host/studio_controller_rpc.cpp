@@ -38,12 +38,41 @@ Result<std::string> StudioController::DispatchRpc(std::string_view method,
       const std::scoped_lock lk(mu_);
       return BuildWorkspaceSummaryJsonUnlocked();
     }
-    if (method == "load_file") {
-      const auto p = detail::OptStr(args, "path");
-      if (!p.has_value()) {
+    if (method == "load_file" || method == "open_file") {
+      auto p = detail::OptStr(args, "path");
+      if (!p.has_value() || p->empty()) {
+        NativeFilePicker picker;
+        {
+          const std::scoped_lock lk(mu_);
+          picker = native_file_picker_;
+        }
+        if (picker) {
+          p = picker();
+        }
+      }
+      if (!p.has_value() || p->empty()) {
         return std::unexpected(Error::Make(ErrorCode::kInvalidOption, "missing 'path'"));
       }
       SVPP_RETURN_IF_ERROR(LoadFile(*p, detail::OptU64(args, "maxTime")));
+      const std::scoped_lock lk(mu_);
+      return BuildWorkspaceSummaryJsonUnlocked();
+    }
+    if (method == "open_folder" || method == "load_folder") {
+      auto p = detail::OptStr(args, "path");
+      if (!p.has_value() || p->empty()) {
+        NativeFolderPicker picker;
+        {
+          const std::scoped_lock lk(mu_);
+          picker = native_folder_picker_;
+        }
+        if (picker) {
+          p = picker();
+        }
+      }
+      if (!p.has_value() || p->empty()) {
+        return std::unexpected(Error::Make(ErrorCode::kInvalidOption, "missing 'path'"));
+      }
+      SVPP_RETURN_IF_ERROR(LoadFolder(*p, detail::OptU64(args, "maxTime")));
       const std::scoped_lock lk(mu_);
       return BuildWorkspaceSummaryJsonUnlocked();
     }
@@ -238,6 +267,172 @@ Result<std::string> StudioController::DispatchRpc(std::string_view method,
       }
       yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
       yyjson_mut_doc_set_root(d, yyjson_mut_strncpy(d, chosen->data(), chosen->size()));
+      return detail::WriteMut(d);
+    }
+    if (method == "pick_folder" || method == "pick_native_folder") {
+      NativeFolderPicker picker;
+      {
+        const std::scoped_lock lk(mu_);
+        picker = native_folder_picker_;
+      }
+      if (!picker) {
+        return std::string("null");
+      }
+      const auto chosen = picker();
+      if (!chosen.has_value()) {
+        return std::string("null");
+      }
+      yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+      yyjson_mut_doc_set_root(d, yyjson_mut_strncpy(d, chosen->data(), chosen->size()));
+      return detail::WriteMut(d);
+    }
+    if (method == "save_file_dialog") {
+      NativeSavePicker picker;
+      {
+        const std::scoped_lock lk(mu_);
+        picker = native_save_picker_;
+      }
+      if (!picker) {
+        return std::string("null");
+      }
+      const std::string kind = detail::OptStr(args, "kind").value_or("layout");
+      NativeSaveDialogOptions opts;
+      if (kind == "ucis") {
+        opts.title = detail::OptStr(args, "title").value_or("Export UCIS Coverage XML");
+        opts.default_name = detail::OptStr(args, "defaultName").value_or("coverage.xml");
+        opts.allowed_extensions = {"xml"};
+      } else if (kind == "vcd") {
+        opts.title = detail::OptStr(args, "title").value_or("Export VCD Waveform");
+        opts.default_name = detail::OptStr(args, "defaultName").value_or("waveform.vcd");
+        opts.allowed_extensions = {"vcd"};
+      } else if (kind == "fst") {
+        opts.title = detail::OptStr(args, "title").value_or("Export FST Waveform");
+        opts.default_name = detail::OptStr(args, "defaultName").value_or("waveform.fst");
+        opts.allowed_extensions = {"fst"};
+      } else {
+        opts.title = detail::OptStr(args, "title").value_or("Save Waveform Layout");
+        opts.default_name = detail::OptStr(args, "defaultName").value_or("waveform.svppw");
+        opts.allowed_extensions = {"svppw"};
+      }
+      if (const auto custom_exts = detail::ParseStringArray(args, "extensions");
+          !custom_exts.empty()) {
+        opts.allowed_extensions = custom_exts;
+      }
+      const auto chosen = picker(opts);
+      if (!chosen.has_value()) {
+        return std::string("null");
+      }
+      yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+      yyjson_mut_doc_set_root(d, yyjson_mut_strncpy(d, chosen->data(), chosen->size()));
+      return detail::WriteMut(d);
+    }
+    if (method == "save_layout" || method == "save_layout_as") {
+      auto target_path = detail::OptStr(args, "path");
+      if (!target_path.has_value() || target_path->empty()) {
+        NativeSavePicker picker;
+        {
+          const std::scoped_lock lk(mu_);
+          picker = native_save_picker_;
+        }
+        if (picker) {
+          NativeSaveDialogOptions opts;
+          opts.title = "Save Waveform Layout";
+          opts.default_name = detail::OptStr(args, "defaultName").value_or("waveform.svppw");
+          opts.allowed_extensions = {"svppw"};
+          target_path = picker(opts);
+        }
+      }
+      if (!target_path.has_value() || target_path->empty()) {
+        return std::string(R"({"saved":false,"cancelled":true,"path":null})");
+      }
+      std::optional<std::string> content_buf = detail::OptStr(args, "content");
+      if (!content_buf.has_value() && args != nullptr && yyjson_is_obj(args)) {
+        if (yyjson_val* lay = yyjson_obj_get(args, "layout");
+            lay != nullptr && yyjson_is_obj(lay)) {
+          size_t len = 0;
+          char* raw = yyjson_val_write(lay, YYJSON_WRITE_PRETTY, &len);
+          if (raw != nullptr) {
+            content_buf.emplace(raw, len);
+            std::free(raw);
+          }
+        }
+      }
+      SVPP_ASSIGN_OR_RETURN(
+          const size_t bytes,
+          SaveLayoutToPath(*target_path, content_buf.has_value()
+                                             ? std::optional<std::string_view>(*content_buf)
+                                             : std::nullopt));
+      yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+      yyjson_mut_val* r = yyjson_mut_obj(d);
+      yyjson_mut_doc_set_root(d, r);
+      yyjson_mut_obj_add_bool(d, r, "saved", true);
+      yyjson_mut_obj_add_bool(d, r, "cancelled", false);
+      yyjson_mut_obj_add_strncpy(d, r, "path", target_path->data(), target_path->size());
+      yyjson_mut_obj_add_uint(d, r, "bytes", bytes);
+      return detail::WriteMut(d);
+    }
+    if (method == "export_ucis") {
+      auto target_path = detail::OptStr(args, "path");
+      if (!target_path.has_value() || target_path->empty()) {
+        NativeSavePicker picker;
+        {
+          const std::scoped_lock lk(mu_);
+          picker = native_save_picker_;
+        }
+        if (picker) {
+          NativeSaveDialogOptions opts;
+          opts.title = "Export UCIS Coverage XML";
+          opts.default_name = "coverage.xml";
+          opts.allowed_extensions = {"xml"};
+          target_path = picker(opts);
+        }
+      }
+      if (!target_path.has_value() || target_path->empty()) {
+        return std::string(R"({"saved":false,"cancelled":true,"path":null})");
+      }
+      SVPP_RETURN_IF_ERROR(ExportUcisToPath(*target_path));
+      yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+      yyjson_mut_val* r = yyjson_mut_obj(d);
+      yyjson_mut_doc_set_root(d, r);
+      yyjson_mut_obj_add_bool(d, r, "saved", true);
+      yyjson_mut_obj_add_bool(d, r, "cancelled", false);
+      yyjson_mut_obj_add_strncpy(d, r, "path", target_path->data(), target_path->size());
+      yyjson_mut_obj_add_str(d, r, "format", "ucis-xml");
+      return detail::WriteMut(d);
+    }
+    if (method == "export_waveform") {
+      const std::string fmt_hint = detail::OptStr(args, "format").value_or("");
+      auto target_path = detail::OptStr(args, "path");
+      if (!target_path.has_value() || target_path->empty()) {
+        NativeSavePicker picker;
+        {
+          const std::scoped_lock lk(mu_);
+          picker = native_save_picker_;
+        }
+        if (picker) {
+          const bool want_fst = (fmt_hint == "fst");
+          NativeSaveDialogOptions opts;
+          opts.title = want_fst ? "Export FST Waveform" : "Export VCD Waveform";
+          opts.default_name = want_fst ? "waveform.fst" : "waveform.vcd";
+          opts.allowed_extensions =
+              want_fst ? std::vector<std::string>{"fst"} : std::vector<std::string>{"vcd", "fst"};
+          target_path = picker(opts);
+        }
+      }
+      if (!target_path.has_value() || target_path->empty()) {
+        return std::string(R"({"saved":false,"cancelled":true,"path":null})");
+      }
+      SVPP_RETURN_IF_ERROR(ExportWaveformToPath(*target_path, fmt_hint));
+      const bool is_fst =
+          (fmt_hint == "fst") ||
+          (fmt_hint.empty() && std::filesystem::path(*target_path).extension() == ".fst");
+      yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+      yyjson_mut_val* r = yyjson_mut_obj(d);
+      yyjson_mut_doc_set_root(d, r);
+      yyjson_mut_obj_add_bool(d, r, "saved", true);
+      yyjson_mut_obj_add_bool(d, r, "cancelled", false);
+      yyjson_mut_obj_add_strncpy(d, r, "path", target_path->data(), target_path->size());
+      yyjson_mut_obj_add_str(d, r, "format", is_fst ? "fst" : "vcd");
       return detail::WriteMut(d);
     }
     if (method == "run_what_if") {

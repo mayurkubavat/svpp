@@ -869,6 +869,92 @@ export const backend = {
     return null;
   },
 
+  async pickNativeFolder(): Promise<string | null> {
+    if (isTauriRuntime()) {
+      return invoke<string | null>("pick_folder");
+    }
+    return null;
+  },
+
+  async openFolder(path: string, maxTime?: number): Promise<WorkspaceSummary> {
+    if (isTauriRuntime()) {
+      return invoke<WorkspaceSummary>("open_folder", { path, maxTime });
+    }
+    mockState = {
+      ...mockState,
+      title: `Folder: ${path.split("/").pop() ?? path}`,
+      source_path: path,
+      console: [
+        ...mockState.console,
+        { source: "system", headline: `Loaded folder ${path}`, detail: `max_time=${maxTime ?? 200}` },
+      ],
+    };
+    notifyMock();
+    return structuredClone(mockState);
+  },
+
+  async saveFileDialog(opts?: {
+    title?: string;
+    defaultName?: string;
+    extensions?: string[];
+    kind?: "layout" | "ucis" | "vcd" | "fst";
+  }): Promise<string | null> {
+    if (isTauriRuntime()) {
+      return invoke<string | null>("save_file_dialog", {
+        title: opts?.title ?? null,
+        defaultName: opts?.defaultName ?? null,
+        extensions: opts?.extensions ?? null,
+        kind: opts?.kind ?? "layout",
+      });
+    }
+    return null;
+  },
+
+  async saveLayoutAs(opts?: {
+    path?: string | null;
+    content?: string;
+    layout?: Record<string, unknown>;
+    defaultName?: string;
+  }): Promise<{ saved: boolean; cancelled?: boolean; path: string | null; bytes?: number }> {
+    if (isTauriRuntime()) {
+      return invoke<{ saved: boolean; cancelled?: boolean; path: string | null; bytes?: number }>(
+        "save_layout_as",
+        {
+          path: opts?.path ?? null,
+          content: opts?.content ?? null,
+          layout: opts?.layout ?? null,
+          defaultName: opts?.defaultName ?? "waveform.svppw",
+        },
+      );
+    }
+    return { saved: false, cancelled: true, path: null };
+  },
+
+  async exportUcis(
+    path?: string | null,
+  ): Promise<{ saved: boolean; cancelled?: boolean; path: string | null; format?: string }> {
+    if (isTauriRuntime()) {
+      return invoke<{ saved: boolean; cancelled?: boolean; path: string | null; format?: string }>(
+        "export_ucis",
+        { path: path ?? null },
+      );
+    }
+    return { saved: false, cancelled: true, path: null };
+  },
+
+  async exportWaveform(opts?: {
+    path?: string | null;
+    format?: "vcd" | "fst";
+  }): Promise<{ saved: boolean; cancelled?: boolean; path: string | null; format?: string }> {
+    if (isTauriRuntime()) {
+      return invoke<{ saved: boolean; cancelled?: boolean; path: string | null; format?: string }>(
+        "export_waveform",
+        { path: opts?.path ?? null, format: opts?.format ?? "" },
+      );
+    }
+    return { saved: false, cancelled: true, path: null };
+  },
+
   async getUiState(): Promise<UiState> {
     if (isTauriRuntime()) {
       return invoke<UiState>("get_ui_state");

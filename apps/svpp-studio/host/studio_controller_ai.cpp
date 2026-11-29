@@ -74,9 +74,11 @@ CachedOllamaStatus StudioController::ProbeOllamaStatus(bool force_refresh) {
     }
   }
 
-  // Probe network reachability + `/api/tags` + `/api/ps` completely off-lock.
+  // Probe network reachability + `/api/tags` + `/api/ps` completely off-lock with a short
+  // loopback timeout so offline / no-Ollama mode never blocks or hangs startup.
   const ai::AiCompanion companion(ep);
-  const ai::OllamaHealth h = companion.CheckHealth(1500);
+  const uint32_t probe_ms = std::min<uint32_t>(500u, std::max<uint32_t>(150u, ep.timeout_ms));
+  const ai::OllamaHealth h = companion.CheckHealth(probe_ms);
 
   CachedOllamaStatus st;
   st.checked = true;
@@ -281,7 +283,10 @@ StudioController::OllamaExecutionResult StudioController::ExecuteOllamaJob(
   std::vector<std::string> discovered_models;
   bool discovery_ok = false;
 
-  if (auto infos_res = client.ListModelInfos(cancel_token.get(), 1500u); infos_res.has_value()) {
+  const uint32_t disc_timeout_ms =
+      std::min<uint32_t>(800u, std::max<uint32_t>(150u, ep.timeout_ms));
+  if (auto infos_res = client.ListModelInfos(cancel_token.get(), disc_timeout_ms);
+      infos_res.has_value()) {
     discovery_ok = true;
     discovered_infos = std::move(*infos_res);
     discovered_models.reserve(discovered_infos.size());
@@ -344,7 +349,7 @@ StudioController::OllamaExecutionResult StudioController::ExecuteOllamaJob(
   };
 
   Result<ai::AgentTurnResult> turn_res =
-      (!discovery_ok && resolved_model.empty())
+      (!discovery_ok)
           ? std::unexpected(Error::Make(
                 ErrorCode::kIo,
                 fmt::format("failed to connect to local Ollama at {}:{}", ep.host, ep.port)))

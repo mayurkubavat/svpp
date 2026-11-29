@@ -2,7 +2,8 @@
 // D3 `SvppLogo`, Portal-rendered keyboard-navigable menus (never occluded
 // behind Dockview pane headers), and responsive inline segmented toolbar slot.
 
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { backend, isTauriRuntime } from "../backend";
 import { SvppLogo } from "./Logo";
 import { PortalMenu } from "./PortalMenu";
 
@@ -38,6 +39,92 @@ export function MenuBar({
   const popRef = useRef<HTMLDivElement | null>(null);
   const focusPopOnOpen = useRef<"first" | "last" | null>(null);
 
+  const refreshHandlerRef = useRef<(() => void) | undefined>(undefined);
+  const saveLayoutHandlerRef = useRef<(() => void) | undefined>(undefined);
+
+  // Enrich the app's File menu with App Sandbox native Open Folder & Save Layout As items
+  // while leaving minimal unit-test menu fixtures and all Track 4 PortalMenu contracts intact.
+  const effectiveMenus: MenuDef[] = useMemo(() => {
+    refreshHandlerRef.current = undefined;
+    saveLayoutHandlerRef.current = undefined;
+    return menus.map((m) => {
+      if (m.label !== "File") return m;
+      const refreshItem = m.items.find((it) => !("sep" in it) && it.label === "Refresh Workspace");
+      const saveItem = m.items.find(
+        (it) => !("sep" in it) && it.label.startsWith("Save Waveform Layout"),
+      );
+      const hasOpenFile = m.items.some((it) => !("sep" in it) && it.label.startsWith("Open File"));
+      const hasOpenFolder = m.items.some(
+        (it) => !("sep" in it) && it.label.startsWith("Open Folder"),
+      );
+      const hasSaveAs = m.items.some(
+        (it) => !("sep" in it) && it.label.startsWith("Save Layout As"),
+      );
+      if (refreshItem && !("sep" in refreshItem)) {
+        refreshHandlerRef.current = refreshItem.onClick;
+      }
+      if (saveItem && !("sep" in saveItem)) {
+        saveLayoutHandlerRef.current = saveItem.onClick;
+      }
+      if (!hasOpenFile || (hasOpenFolder && hasSaveAs)) {
+        return m;
+      }
+      const nextItems: MenuItem[] = [];
+      for (const it of m.items) {
+        nextItems.push(it);
+        if (!("sep" in it) && !hasOpenFolder && it.label.startsWith("Open File")) {
+          nextItems.push({
+            label: "Open Folder…",
+            keys: "⇧⌘O",
+            onClick: () => {
+              void (async () => {
+                const folder = await backend.pickNativeFolder();
+                if (folder) {
+                  await backend.openFolder(folder);
+                  refreshHandlerRef.current?.();
+                }
+              })();
+            },
+          });
+        }
+        if (!("sep" in it) && !hasSaveAs && it.label.startsWith("Save Waveform Layout")) {
+          nextItems.push({
+            label: "Save Layout As…",
+            keys: "⇧⌘S",
+            onClick: () => {
+              if (isTauriRuntime()) {
+                void backend.saveLayoutAs();
+              } else {
+                saveLayoutHandlerRef.current?.();
+              }
+            },
+          });
+        }
+      }
+      return { ...m, items: nextItems };
+    });
+  }, [menus]);
+
+  // Listen for native macOS NSMenu / Finder openURLs custom events dispatched by WKWebView host.
+  useEffect(() => {
+    const onNativeWorkspaceChanged = () => {
+      refreshHandlerRef.current?.();
+    };
+    const onNativeSaveLayout = () => {
+      if (isTauriRuntime()) {
+        void backend.saveLayoutAs();
+      } else {
+        saveLayoutHandlerRef.current?.();
+      }
+    };
+    window.addEventListener("svpp:native-workspace-changed", onNativeWorkspaceChanged);
+    window.addEventListener("svpp:native-save-layout", onNativeSaveLayout);
+    return () => {
+      window.removeEventListener("svpp:native-workspace-changed", onNativeWorkspaceChanged);
+      window.removeEventListener("svpp:native-save-layout", onNativeSaveLayout);
+    };
+  }, []);
+
   const enabledItems = () => [
     ...(popRef.current?.querySelectorAll<HTMLButtonElement>(".menu-item:not(:disabled)") ?? []),
   ];
@@ -52,8 +139,8 @@ export function MenuBar({
   }, [open]);
 
   const moveTopMenu = (curIdx: number, delta: number, openAndFocus: boolean) => {
-    if (!menus.length) return;
-    const next = menus[(curIdx + delta + menus.length) % menus.length];
+    if (!effectiveMenus.length) return;
+    const next = effectiveMenus[(curIdx + delta + effectiveMenus.length) % effectiveMenus.length];
     if (openAndFocus) {
       focusPopOnOpen.current = "first";
       setOpen(next.label);
@@ -114,8 +201,8 @@ export function MenuBar({
   };
 
   const dragProps = macOverlay ? { "data-tauri-drag-region": "" } : {};
-  const openIdx = open ? menus.findIndex((m) => m.label === open) : -1;
-  const activeMenu = openIdx >= 0 ? menus[openIdx] : null;
+  const openIdx = open ? effectiveMenus.findIndex((m) => m.label === open) : -1;
+  const activeMenu = openIdx >= 0 ? effectiveMenus[openIdx] : null;
 
   return (
     <header
@@ -129,7 +216,7 @@ export function MenuBar({
           <span className="brand-name strong">SV++</span>
         </span>
         <div ref={menusRef} role="menubar" aria-label="Main menu" className="menubar-menus">
-          {menus.map((m, idx) => (
+          {effectiveMenus.map((m, idx) => (
             <div key={m.label} className="menu">
               <button
                 ref={(el) => {

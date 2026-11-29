@@ -176,6 +176,29 @@ bool SendSseEvent(int fd, uint64_t id, std::string_view event_name, std::string_
   return SendAll(fd, frame);
 }
 
+int TryBindLoopbackSocket(uint16_t port, int& out_errno) {
+  out_errno = 0;
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) {
+    out_errno = errno;
+    return -1;
+  }
+  int reuse = 1;
+  (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
+  // Strictly bind IPv4 loopback 127.0.0.1 (NEVER INADDR_ANY / 0.0.0.0).
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+    out_errno = errno;
+    ::close(fd);
+    return -1;
+  }
+  return fd;
+}
+
 }  // namespace
 
 DriverServer::DriverServer(StudioController& controller, std::filesystem::path dist_dir,
@@ -186,26 +209,43 @@ DriverServer::~DriverServer() {
   Stop();
 }
 
+std::string DriverServer::BoundAddress() const {
+  if (bound_addr_host_ == 0u) {
+    return {};
+  }
+  in_addr addr{};
+  addr.s_addr = htonl(bound_addr_host_);
+  std::array<char, INET_ADDRSTRLEN> buf{};
+  if (::inet_ntop(AF_INET, &addr, buf.data(), buf.size()) == nullptr) {
+    return {};
+  }
+  return {buf.data()};
+}
+
 Status DriverServer::Start() {
   if (running_.load(std::memory_order_acquire)) {
     return OkStatus();
   }
-  listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
-  if (listen_fd_ < 0) {
-    return std::unexpected(Error::Make(ErrorCode::kIo, "failed to create Studio listen socket"));
-  }
-  int reuse = 1;
-  (void)::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+  bound_port_ = 0;
+  bound_addr_host_ = 0;
+  used_ephemeral_fallback_ = false;
 
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_port = htons(requested_port_);
-  addr.sin_addr.s_addr = ::inet_addr("127.0.0.1");
-  if (::bind(listen_fd_, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
-    ::close(listen_fd_);
-    listen_fd_ = -1;
-    return std::unexpected(
-        Error::Make(ErrorCode::kIo, fmt::format("failed to bind 127.0.0.1:{}", requested_port_)));
+  int bind_err = 0;
+  listen_fd_ = TryBindLoopbackSocket(requested_port_, bind_err);
+  if (listen_fd_ < 0 && requested_port_ != 0u && (bind_err == EADDRINUSE || bind_err == EACCES)) {
+    // Automatic ephemeral loopback fallback when default port (e.g. 7474) is already busy.
+    int fallback_err = 0;
+    listen_fd_ = TryBindLoopbackSocket(0u, fallback_err);
+    if (listen_fd_ >= 0) {
+      used_ephemeral_fallback_ = true;
+    } else {
+      bind_err = fallback_err;
+    }
+  }
+  if (listen_fd_ < 0) {
+    return std::unexpected(Error::Make(
+        ErrorCode::kIo,
+        fmt::format("failed to bind 127.0.0.1:{} (errno={})", requested_port_, bind_err)));
   }
   if (::listen(listen_fd_, 32) != 0) {
     ::close(listen_fd_);
@@ -215,8 +255,20 @@ Status DriverServer::Start() {
 
   sockaddr_in bound{};
   socklen_t blen = sizeof(bound);
-  if (::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&bound), &blen) == 0) {
-    bound_port_ = ntohs(bound.sin_port);
+  if (::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&bound), &blen) != 0) {
+    ::close(listen_fd_);
+    listen_fd_ = -1;
+    return std::unexpected(Error::Make(ErrorCode::kIo, "failed to inspect bound Studio socket"));
+  }
+  bound_port_ = ntohs(bound.sin_port);
+  bound_addr_host_ = ntohl(bound.sin_addr.s_addr);
+  if (bound_addr_host_ != INADDR_LOOPBACK) {
+    ::close(listen_fd_);
+    listen_fd_ = -1;
+    bound_port_ = 0;
+    bound_addr_host_ = 0;
+    return std::unexpected(
+        Error::Make(ErrorCode::kIo, "refusing non-loopback Studio socket binding"));
   }
 
   running_.store(true, std::memory_order_release);

@@ -47,6 +47,9 @@ class DriverServer {
   void Stop();
 
   [[nodiscard]] uint16_t Port() const noexcept { return bound_port_; }
+  [[nodiscard]] uint32_t BoundAddrHostOrder() const noexcept { return bound_addr_host_; }
+  [[nodiscard]] std::string BoundAddress() const;
+  [[nodiscard]] bool UsedEphemeralFallback() const noexcept { return used_ephemeral_fallback_; }
 
  private:
   struct SseSlot {
@@ -67,6 +70,8 @@ class DriverServer {
   std::filesystem::path dist_dir_;
   uint16_t requested_port_ = 7474;
   uint16_t bound_port_ = 0;
+  uint32_t bound_addr_host_ = 0;
+  bool used_ephemeral_fallback_ = false;
   int listen_fd_ = -1;
   std::atomic<bool> running_{false};
 

@@ -2,6 +2,8 @@
 # apps/svpp-studio/host/CMakeLists.txt — Zero-Rust Cross-Platform SV++ Studio Host
 # =============================================================================
 
+option(SVPP_MAS_SANDBOX "Build SV++ Studio for Mac App Store App Sandbox" OFF)
+
 set(SVPP_STUDIO_HOST_SOURCES
   studio_controller.cpp
   studio_controller_json.cpp
@@ -14,6 +16,10 @@ set(SVPP_STUDIO_HOST_SOURCES
 
 add_library(svpp_studio_core STATIC ${SVPP_STUDIO_HOST_SOURCES})
 add_library(svpp::studio_core ALIAS svpp_studio_core)
+
+if(SVPP_MAS_SANDBOX)
+  target_compile_definitions(svpp_studio_core PUBLIC SVPP_MAS_SANDBOX=1)
+endif()
 
 target_include_directories(svpp_studio_core
   PUBLIC
@@ -46,11 +52,13 @@ if(NOT SVPP_ENABLE_FUZZERS)
 
   add_executable(svpp-studio ${SVPP_STUDIO_BIN_SOURCES})
   target_link_libraries(svpp-studio PRIVATE svpp::studio_core fmt::fmt)
+  set_source_files_properties(main.cpp PROPERTIES COMPILE_FLAGS "-fno-exceptions -fno-rtti")
 
   if(APPLE)
     target_link_libraries(svpp-studio PRIVATE
       "-framework Cocoa"
       "-framework WebKit"
+      "-framework UniformTypeIdentifiers"
     )
     set_source_files_properties(host_macos.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
   else()
