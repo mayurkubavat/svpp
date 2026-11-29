@@ -1,43 +1,114 @@
 #!/usr/bin/env python3
-"""Deterministic Apple Calendar–style `sv++` icon generator (SVG + macOS `.icns`).
+"""Deterministic Apple Calendar–style D3 Suite icon generator (SVG + macOS `.icns`).
 
 Generates:
   - `apps/svpp-studio/assets/svpp-icon.svg` (1024x1024 macOS Big Sur/Sequoia squircle)
   - `apps/svpp-studio/public/favicon.svg`   (64x64 crisp favicon / header mark)
   - `apps/svpp-studio/public/logo.svg`      (64x64 studio logo asset)
+  - With `--suite`: unified D3 squircle + subtle graphite die-keyline SVGs into
+    `docs/branding/` for all 4 sibling Silicon tools:
+      * `svpp`         (`sv++`, Silicon Indigo `#5856D6`)
+      * `informal`     (`in⊢`,  Silicon Emerald `#248A3D`)
+      * `svlang`       (`sv//`, Silicon Blue `#007AFF`)
+      * `siliconpaper` (`sp◇`,  Silicon Copper `#EA580C`)
   - Optional macOS `.icns` via `rsvg-convert` + `iconutil` (`--icns <path>`)
 """
 
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-MACOS_MASTER_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+
+@dataclass(frozen=True)
+class SuiteBrand:
+    tool_id: str
+    display_name: str
+    role: str
+    base_glyph: str
+    accent_glyph: str
+    accent_hex: str
+    accent_name: str
+    letter_spacing_master: float = -8.0
+    letter_spacing_compact: float = -0.6
+
+
+SUITE_BRANDS: tuple[SuiteBrand, ...] = (
+    SuiteBrand(
+        tool_id="svpp",
+        display_name="sv++",
+        role="Simulator",
+        base_glyph="sv",
+        accent_glyph="++",
+        accent_hex="#5856D6",
+        accent_name="Silicon Indigo",
+        letter_spacing_master=-8.4,
+        letter_spacing_compact=-0.6,
+    ),
+    SuiteBrand(
+        tool_id="informal",
+        display_name="InFormal",
+        role="Formal Prover",
+        base_glyph="in",
+        accent_glyph="⊢",
+        accent_hex="#248A3D",
+        accent_name="Silicon Emerald",
+        letter_spacing_master=-6.0,
+        letter_spacing_compact=-0.45,
+    ),
+    SuiteBrand(
+        tool_id="svlang",
+        display_name="svlang",
+        role="Compiler / Lint",
+        base_glyph="sv",
+        accent_glyph="//",
+        accent_hex="#007AFF",
+        accent_name="Silicon Blue",
+        letter_spacing_master=-8.0,
+        letter_spacing_compact=-0.55,
+    ),
+    SuiteBrand(
+        tool_id="siliconpaper",
+        display_name="SiliconPaper",
+        role="Arch Diagrams",
+        base_glyph="sp",
+        accent_glyph="◇",
+        accent_hex="#EA580C",
+        accent_name="Silicon Copper",
+        letter_spacing_master=-6.0,
+        letter_spacing_compact=-0.45,
+    ),
+)
+
+
+def render_master_svg(brand: SuiteBrand) -> str:
+    uid = brand.tool_id
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
   <defs>
-    <filter id="cardShadow" x="56" y="64" width="912" height="920" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+    <filter id="cardShadow_{uid}" x="56" y="64" width="912" height="920" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
       <feDropShadow dx="0" dy="18" stdDeviation="22" flood-color="#000000" flood-opacity="0.16"/>
     </filter>
-    <linearGradient id="bodyWhite" x1="512" y1="96" x2="512" y2="928" gradientUnits="userSpaceOnUse">
+    <linearGradient id="bodyWhite_{uid}" x1="512" y1="96" x2="512" y2="928" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#FFFFFF"/>
       <stop offset="100%" stop-color="#F5F5F7"/>
     </linearGradient>
-    <clipPath id="squircleClip">
+    <clipPath id="squircleClip_{uid}">
       <rect x="96" y="96" width="832" height="832" rx="188" ry="188"/>
     </clipPath>
   </defs>
 
-  <!-- Clean white macOS squircle body with subtle depth shadow (D3 Die Keyline + Silicon Indigo) -->
-  <g filter="url(#cardShadow)">
-    <g clip-path="url(#squircleClip)">
-      <rect x="96" y="96" width="832" height="832" fill="url(#bodyWhite)"/>
+  <!-- Clean white macOS squircle body with subtle depth shadow (D3 Die Keyline + {brand.accent_name}) -->
+  <g filter="url(#cardShadow_{uid})">
+    <g clip-path="url(#squircleClip_{uid})">
+      <rect x="96" y="96" width="832" height="832" fill="url(#bodyWhite_{uid})"/>
       <!-- Subtle graphite inner die keyline -->
       <rect x="148" y="148" width="728" height="728" rx="142" ry="142" fill="none" stroke="#1D1D1F" stroke-opacity="0.11" stroke-width="7"/>
-      <!-- Centered bold centerpiece: sv++ at 150% scale with Silicon Indigo ++ -->
+      <!-- Centered bold centerpiece: {brand.base_glyph}{brand.accent_glyph} -->
       <text
         x="512"
         y="518"
@@ -46,8 +117,8 @@ MACOS_MASTER_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="1024" heigh
         font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif"
         font-size="240"
         font-weight="800"
-        letter-spacing="-8.4"
-      ><tspan fill="#1D1D1F">sv</tspan><tspan fill="#5856D6">++</tspan></text>
+        letter-spacing="{brand.letter_spacing_master}"
+      ><tspan fill="#1D1D1F">{brand.base_glyph}</tspan><tspan fill="{brand.accent_hex}">{brand.accent_glyph}</tspan></text>
     </g>
     <!-- Crisp macOS hairline border -->
     <rect
@@ -65,13 +136,16 @@ MACOS_MASTER_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="1024" heigh
 </svg>
 """
 
-COMPACT_FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
+
+def render_compact_svg(brand: SuiteBrand) -> str:
+    uid = brand.tool_id
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
   <defs>
-    <clipPath id="favClip">
+    <clipPath id="favClip_{uid}">
       <rect x="3" y="3" width="58" height="58" rx="14" ry="14"/>
     </clipPath>
   </defs>
-  <g clip-path="url(#favClip)">
+  <g clip-path="url(#favClip_{uid})">
     <rect x="3" y="3" width="58" height="58" fill="#FFFFFF"/>
     <rect x="7" y="7" width="50" height="50" rx="10.5" ry="10.5" fill="none" stroke="#1D1D1F" stroke-opacity="0.12" stroke-width="0.75"/>
     <text
@@ -82,12 +156,16 @@ COMPACT_FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="64" heig
       font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif"
       font-size="17.25"
       font-weight="800"
-      letter-spacing="-0.6"
-    ><tspan fill="#1D1D1F">sv</tspan><tspan fill="#5856D6">++</tspan></text>
+      letter-spacing="{brand.letter_spacing_compact}"
+    ><tspan fill="#1D1D1F">{brand.base_glyph}</tspan><tspan fill="{brand.accent_hex}">{brand.accent_glyph}</tspan></text>
   </g>
   <rect x="3.5" y="3.5" width="57" height="57" rx="13.5" ry="13.5" stroke="#D1D1D6" stroke-width="1"/>
 </svg>
 """
+
+
+MACOS_MASTER_SVG = render_master_svg(SUITE_BRANDS[0])
+COMPACT_FAVICON_SVG = render_compact_svg(SUITE_BRANDS[0])
 
 ICONSET_SPECS = [
     ("icon_16x16.png", 16),
@@ -127,9 +205,31 @@ def build_icns(master_svg: Path, icns_out: Path) -> None:
         subprocess.run([iconutil, "-c", "icns", str(iconset), "-o", str(icns_out)], check=True)
 
 
+def generate_suite(branding_dir: Path, build_pngs: bool, build_icns_files: bool) -> list[Path]:
+    branding_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    for brand in SUITE_BRANDS:
+        master_path = branding_dir / f"{brand.tool_id}-icon.svg"
+        compact_path = branding_dir / f"{brand.tool_id}-compact.svg"
+        master_path.write_text(render_master_svg(brand), encoding="utf-8")
+        compact_path.write_text(render_compact_svg(brand), encoding="utf-8")
+        written.extend([master_path, compact_path])
+        if build_pngs:
+            png_path = branding_dir / f"{brand.tool_id}-icon-256.png"
+            render_png(master_path, png_path, 256)
+            written.append(png_path)
+        if build_icns_files:
+            icns_path = branding_dir / f"{brand.tool_id}.icns"
+            build_icns(master_path, icns_path)
+            written.append(icns_path)
+    return written
+
+
 def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
-    parser = argparse.ArgumentParser(description="Generate Apple Calendar–style sv++ SVG & .icns assets")
+    parser = argparse.ArgumentParser(
+        description="Generate unified D3 Suite & sv++ Apple Calendar–style SVG / PNG / .icns assets"
+    )
     parser.add_argument(
         "--icns",
         type=Path,
@@ -139,7 +239,28 @@ def main() -> int:
     parser.add_argument(
         "--svg-only",
         action="store_true",
-        help="Only write SVG assets into apps/svpp-studio/ (skip .icns compilation)",
+        help="Only write SVG assets (skip PNG/.icns compilation)",
+    )
+    parser.add_argument(
+        "--suite",
+        action="store_true",
+        help="Generate unified D3 Suite logos for sv++, InFormal, svlang, and SiliconPaper in docs/branding/",
+    )
+    parser.add_argument(
+        "--suite-dir",
+        type=Path,
+        default=None,
+        help="Target directory for --suite assets (default: <repo>/docs/branding)",
+    )
+    parser.add_argument(
+        "--suite-png",
+        action="store_true",
+        help="Also render 256px PNG previews when using --suite (requires rsvg-convert)",
+    )
+    parser.add_argument(
+        "--suite-icns",
+        action="store_true",
+        help="Also compile macOS .icns bundles for all 4 suite tools (requires rsvg-convert & iconutil)",
     )
     args = parser.parse_args()
 
@@ -152,7 +273,21 @@ def main() -> int:
     master_svg.write_text(MACOS_MASTER_SVG, encoding="utf-8")
     favicon_svg.write_text(COMPACT_FAVICON_SVG, encoding="utf-8")
     logo_svg.write_text(COMPACT_FAVICON_SVG, encoding="utf-8")
-    print(f"Wrote {master_svg.relative_to(repo_root)}, {favicon_svg.relative_to(repo_root)}, {logo_svg.relative_to(repo_root)}")
+    print(
+        f"Wrote {master_svg.relative_to(repo_root)}, "
+        f"{favicon_svg.relative_to(repo_root)}, "
+        f"{logo_svg.relative_to(repo_root)}"
+    )
+
+    if args.suite:
+        out_dir = args.suite_dir or (repo_root / "docs" / "branding")
+        written = generate_suite(
+            out_dir,
+            build_pngs=(args.suite_png and not args.svg_only),
+            build_icns_files=(args.suite_icns and not args.svg_only),
+        )
+        rel_list = [str(p.relative_to(repo_root)) if p.is_relative_to(repo_root) else str(p) for p in written]
+        print(f"Wrote D3 Suite assets ({len(rel_list)} files): {', '.join(rel_list)}")
 
     if args.icns is not None and not args.svg_only:
         build_icns(master_svg, args.icns)

@@ -17,7 +17,7 @@ import {
   type ViewUpdate,
   WidgetType,
 } from "@codemirror/view";
-import type { PacketBranchOutcome, SignalSummary, ThemeMode } from "../types";
+import type { BreakpointEntry, PacketBranchOutcome, SignalSummary, ThemeMode } from "../types";
 import { getThemeById } from "../themes";
 
 const SV_KEYWORDS = new Set([
@@ -43,6 +43,25 @@ class ActiveDriverGutterMarker extends GutterMarker {
 }
 
 const activeMarker = new ActiveDriverGutterMarker();
+
+class BreakpointGutterMarker extends GutterMarker {
+  constructor(readonly enabled: boolean, readonly lineNum: number) {
+    super();
+  }
+  eq(other: BreakpointGutterMarker): boolean {
+    return this.enabled === other.enabled && this.lineNum === other.lineNum;
+  }
+  toDOM(): HTMLElement {
+    const span = document.createElement("span");
+    span.className = `cm-bp-dot ${this.enabled ? "enabled" : "disabled"}`;
+    span.dataset.testid = `source-bp-dot-${this.lineNum}`;
+    span.title = this.enabled
+      ? `Active breakpoint at line ${this.lineNum} (click to remove)`
+      : `Disabled breakpoint at line ${this.lineNum}`;
+    span.textContent = "●";
+    return span;
+  }
+}
 
 class InlineValueWidget extends WidgetType {
   constructor(readonly summary: string, readonly hasX: boolean) {
@@ -106,10 +125,12 @@ export function SourceView({
   causalSignals,
   branchOutcomes = [],
   liveSignals,
+  breakpoints = [],
   c1,
   theme = "apple-calendar-light",
   onSelectFile,
   onJumpBranch,
+  onToggleLineBreakpoint,
 }: {
   file: string | null;
   text: string;
@@ -118,10 +139,12 @@ export function SourceView({
   causalSignals: string[];
   branchOutcomes?: PacketBranchOutcome[];
   liveSignals: SignalSummary[];
+  breakpoints?: BreakpointEntry[];
   c1: number | null;
   theme?: ThemeMode;
   onSelectFile: (path: string) => void;
   onJumpBranch?: (file: string, line: number) => void;
+  onToggleLineBreakpoint?: (file: string, line: number) => void;
 }) {
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
@@ -206,6 +229,30 @@ export function SourceView({
       return builder.finish();
     });
 
+    const bpByLine = new Map<number, BreakpointEntry>();
+    for (const bp of breakpoints) {
+      if (bp.kind === "line" && bp.line && (!file || !bp.file || bp.file === file)) {
+        bpByLine.set(bp.line, bp);
+      }
+    }
+
+    const bpGutter = gutter({
+      class: "cm-bp-gutter",
+      lineMarker: (view, line) => {
+        const lno = view.state.doc.lineAt(line.from).number;
+        const bp = bpByLine.get(lno);
+        return bp ? new BreakpointGutterMarker(bp.enabled, lno) : null;
+      },
+      domEventHandlers: {
+        mousedown(view, line) {
+          if (!onToggleLineBreakpoint || !file) return false;
+          const lno = view.state.doc.lineAt(line.from).number;
+          onToggleLineBreakpoint(file, lno);
+          return true;
+        },
+      },
+    });
+
     const driverGutter = gutter({
       class: "cm-driver-gutter",
       lineMarker: (view, line) => {
@@ -214,8 +261,8 @@ export function SourceView({
       },
     });
 
-    return [decos, driverGutter];
-  }, [focusLine, causalLeafRe, liveByLeaf, c1]);
+    return [decos, bpGutter, driverGutter];
+  }, [focusLine, causalLeafRe, liveByLeaf, c1, breakpoints, file, onToggleLineBreakpoint]);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -306,6 +353,21 @@ export function SourceView({
               );
             })}
           </div>
+        )}
+        {focusLine > 0 && onToggleLineBreakpoint && file && (
+          <button
+            type="button"
+            className="source-file-pill mono"
+            data-testid="source-toggle-bp-btn"
+            title={`Toggle line breakpoint at ${file}:${focusLine}`}
+            onClick={() => onToggleLineBreakpoint(file, focusLine)}
+          >
+            {breakpoints.some(
+              (b) => b.kind === "line" && b.line === focusLine && (!b.file || b.file === file),
+            )
+              ? `● BP :${focusLine}`
+              : `○ BP :${focusLine}`}
+          </button>
         )}
         {focusLine > 0 && (
           <span className="source-live-badge mono">

@@ -7,6 +7,10 @@ import { create } from "zustand";
 import { backend, isTauriRuntime } from "../backend";
 import { applyTheme, DEFAULT_THEME_ID, loadSavedTheme, STUDIO_THEMES, type ThemeId } from "../themes";
 import type {
+  ActiveForceEntry,
+  AssertionsReportPayload,
+  BreakpointEntry,
+  BreakpointKind,
   ChatMetricsPayload,
   CopilotErrorEvent,
   CopilotMessage,
@@ -17,16 +21,22 @@ import type {
   CopilotToolCallRecord,
   CopilotToolDoneEvent,
   CopilotToolStartEvent,
+  CoverageReportPayload,
   DemoKey,
+  DiagnosticsReportPayload,
   LayoutPreset,
   OllamaChunkEvent,
   OllamaJobStatus,
   OllamaStatusPayload,
+  PowerReportPayload,
   Radix,
   SimControlAction,
   SourceFocus,
   SseTransportMode,
+  SvppwLayout,
   ThemeMode,
+  TraceGroup,
+  TraceSignalConfig,
   UiState,
   WaveformWindowPayload,
   WhatIfForceInput,
@@ -49,9 +59,19 @@ export interface StudioStore {
   shortcutsOpen: boolean;
   diffModalOpen: boolean;
   whatIfOpen: boolean;
+  whatIfInitialTab: "whatif" | "force";
   whatIfTargetSignal: string | null;
   whatIfLoading: boolean;
   whatIfResult: WhatIfResponse | null;
+  traceGroups: TraceGroup[];
+  traceSignalConfigs: Record<string, TraceSignalConfig>;
+  expandedBuses: string[];
+  coverageReport: CoverageReportPayload | null;
+  powerReport: PowerReportPayload | null;
+  assertionsReport: AssertionsReportPayload | null;
+  diagnosticsReport: DiagnosticsReportPayload | null;
+  activeForces: ActiveForceEntry[];
+  breakpoints: BreakpointEntry[];
   simBusy: boolean;
   aiLoading: boolean;
   activeAiJobId: string | null;
@@ -95,9 +115,44 @@ export interface StudioStore {
   setPaletteOpen: (open: boolean) => void;
   setShortcutsOpen: (open: boolean) => void;
   setDiffModalOpen: (open: boolean) => void;
-  openWhatIf: (signal?: string | null) => void;
+  openWhatIf: (signal?: string | null, tab?: "whatif" | "force") => void;
   setWhatIfOpen: (open: boolean) => void;
+  openDockPanel: (panelKey: string) => void;
   clearBanner: () => void;
+
+  addSignalsToWaveform: (paths: string[]) => Promise<void>;
+  moveWatchedSignalTo: (fromPath: string, toPath: string) => Promise<void>;
+  setSignalConfig: (path: string, partial: Partial<TraceSignalConfig>) => void;
+  toggleExpandBus: (path: string) => void;
+  createTraceGroup: (name: string, initialSignal?: string) => string;
+  renameTraceGroup: (groupId: string, name: string) => void;
+  toggleTraceGroup: (groupId: string) => void;
+  deleteTraceGroup: (groupId: string) => void;
+  assignSignalToGroup: (path: string, groupId: string | null) => void;
+  serializeSvppwLayout: () => SvppwLayout;
+  saveSvppwLayout: () => string;
+  loadSvppwLayout: (jsonText: string) => Promise<void>;
+
+  refreshCoverage: () => Promise<void>;
+  refreshPower: () => Promise<void>;
+  refreshAssertions: () => Promise<void>;
+  refreshDiagnostics: () => Promise<void>;
+  refreshBreakpoints: () => Promise<void>;
+  refreshPanels: () => Promise<void>;
+  forceSignal: (path: string, value: string) => Promise<void>;
+  depositSignal: (path: string, value: string) => Promise<void>;
+  releaseSignal: (path: string) => Promise<void>;
+  addBreakpoint: (bp: {
+    kind: BreakpointKind;
+    file?: string;
+    line?: number;
+    signal?: string;
+    condition_value?: string;
+    time?: number;
+  }) => Promise<void>;
+  toggleBreakpoint: (id: number) => Promise<void>;
+  deleteBreakpoint: (id: number) => Promise<void>;
+  toggleLineBreakpoint: (file: string, line: number) => Promise<void>;
 
   simControl: (action: SimControlAction, ticks?: number) => Promise<void>;
   runWhatIf: (forces: WhatIfForceInput[], ticks: number, atTime?: number) => Promise<void>;
@@ -169,9 +224,19 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   shortcutsOpen: false,
   diffModalOpen: false,
   whatIfOpen: false,
+  whatIfInitialTab: "whatif",
   whatIfTargetSignal: null,
   whatIfLoading: false,
   whatIfResult: null,
+  traceGroups: [],
+  traceSignalConfigs: {},
+  expandedBuses: [],
+  coverageReport: null,
+  powerReport: null,
+  assertionsReport: null,
+  diagnosticsReport: null,
+  activeForces: [],
+  breakpoints: [],
   simBusy: false,
   aiLoading: false,
   activeAiJobId: null,
@@ -204,6 +269,7 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   async init() {
     applyThemeAttr(get().theme);
     await get().refreshAll();
+    void get().refreshPanels();
     void get().checkOllamaStatus(true);
     void get().refreshThreads();
     try {
@@ -582,15 +648,25 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
     set({ diffModalOpen });
   },
 
-  openWhatIf(signal) {
+  openWhatIf(signal, tab = "whatif") {
     set((s) => ({
       whatIfOpen: true,
+      whatIfInitialTab: tab,
       whatIfTargetSignal: signal ?? s.selectedSignal ?? s.whatIfTargetSignal,
     }));
   },
 
   setWhatIfOpen(whatIfOpen) {
     set({ whatIfOpen });
+  },
+
+  openDockPanel(panelKey) {
+    set({ showWelcome: false, activeDockPanel: panelKey });
+    if (panelKey === "coverage") void get().refreshCoverage();
+    else if (panelKey === "power") void get().refreshPower();
+    else if (panelKey === "assertions") void get().refreshAssertions();
+    else if (panelKey === "diagnostics") void get().refreshDiagnostics();
+    else if (panelKey === "breakpoints") void get().refreshBreakpoints();
   },
 
   clearBanner() {
@@ -1300,5 +1376,313 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
           : m,
       ),
     }));
+  },
+
+  async addSignalsToWaveform(paths) {
+    const clean = Array.from(new Set(paths.map((p) => p.trim()).filter(Boolean)));
+    if (clean.length === 0) return;
+    try {
+      await backend.applyUiCommand({ action: "add_signals", signals: clean });
+      await get().refreshAll();
+      set({ statusMessage: `Added ${clean.length} signal${clean.length > 1 ? "s" : ""} to waveform` });
+    } catch (e) {
+      set({ errorMessage: String(e) });
+    }
+  },
+
+  async moveWatchedSignalTo(fromPath, toPath) {
+    const ws = get().workspace;
+    if (!ws || fromPath === toPath) return;
+    const list = [...ws.ui_state.watched_signals];
+    const fromIdx = list.indexOf(fromPath);
+    const toIdx = list.indexOf(toPath);
+    if (fromIdx < 0 || toIdx < 0) return;
+    list.splice(fromIdx, 1);
+    list.splice(toIdx, 0, fromPath);
+    try {
+      await backend.applyUiCommand({ action: "set_watched_signals", signals: list });
+      await get().refreshAll();
+    } catch (e) {
+      set({ errorMessage: String(e) });
+    }
+  },
+
+  setSignalConfig(path, partial) {
+    set((s) => ({
+      traceSignalConfigs: {
+        ...s.traceSignalConfigs,
+        [path]: {
+          ...(s.traceSignalConfigs[path] ?? {}),
+          ...partial,
+        },
+      },
+    }));
+  },
+
+  toggleExpandBus(path) {
+    set((s) => {
+      const exists = s.expandedBuses.includes(path);
+      return {
+        expandedBuses: exists
+          ? s.expandedBuses.filter((p) => p !== path)
+          : [...s.expandedBuses, path],
+      };
+    });
+  },
+
+  createTraceGroup(name, initialSignal) {
+    const trimmed = name.trim() || `Group ${get().traceGroups.length + 1}`;
+    const id = `grp-${Date.now()}-${get().traceGroups.length + 1}`;
+    set((s) => {
+      const nextConfigs = initialSignal
+        ? {
+            ...s.traceSignalConfigs,
+            [initialSignal]: { ...(s.traceSignalConfigs[initialSignal] ?? {}), groupId: id },
+          }
+        : s.traceSignalConfigs;
+      return {
+        traceGroups: [...s.traceGroups, { id, name: trimmed, collapsed: false }],
+        traceSignalConfigs: nextConfigs,
+      };
+    });
+    return id;
+  },
+
+  renameTraceGroup(groupId, name) {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    set((s) => ({
+      traceGroups: s.traceGroups.map((g) => (g.id === groupId ? { ...g, name: trimmed } : g)),
+    }));
+  },
+
+  toggleTraceGroup(groupId) {
+    set((s) => ({
+      traceGroups: s.traceGroups.map((g) =>
+        g.id === groupId ? { ...g, collapsed: !g.collapsed } : g,
+      ),
+    }));
+  },
+
+  deleteTraceGroup(groupId) {
+    set((s) => {
+      const nextConfigs: Record<string, TraceSignalConfig> = {};
+      for (const [k, v] of Object.entries(s.traceSignalConfigs)) {
+        nextConfigs[k] = v.groupId === groupId ? { ...v, groupId: null } : v;
+      }
+      return {
+        traceGroups: s.traceGroups.filter((g) => g.id !== groupId),
+        traceSignalConfigs: nextConfigs,
+      };
+    });
+  },
+
+  assignSignalToGroup(path, groupId) {
+    set((s) => ({
+      traceSignalConfigs: {
+        ...s.traceSignalConfigs,
+        [path]: { ...(s.traceSignalConfigs[path] ?? {}), groupId },
+      },
+    }));
+  },
+
+  serializeSvppwLayout() {
+    const s = get();
+    const vp = s.workspace?.ui_state.viewport;
+    return {
+      schema: "svpp.wave_layout/1",
+      version: 1,
+      signals: [...(s.workspace?.ui_state.watched_signals ?? [])],
+      groups: structuredClone(s.traceGroups),
+      signalConfigs: structuredClone(s.traceSignalConfigs),
+      expandedBuses: [...s.expandedBuses],
+      radix: s.radix,
+      viewport: vp ? { ...vp } : undefined,
+    };
+  },
+
+  saveSvppwLayout() {
+    const layout = get().serializeSvppwLayout();
+    const json = JSON.stringify(layout, null, 2);
+    if (typeof window !== "undefined" && typeof Blob !== "undefined") {
+      try {
+        const blob = new Blob([json], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "waveform.svppw";
+        a.click();
+        URL.revokeObjectURL(url);
+      } catch {
+        // jsdom fallback
+      }
+    }
+    set({ statusMessage: `Saved .svppw layout (${layout.signals.length} signals, ${layout.groups.length} groups)` });
+    return json;
+  },
+
+  async loadSvppwLayout(jsonText) {
+    try {
+      const parsed = JSON.parse(jsonText) as Partial<SvppwLayout>;
+      if (parsed.schema !== "svpp.wave_layout/1" || !Array.isArray(parsed.signals)) {
+        throw new Error("Invalid .svppw layout file (expected schema svpp.wave_layout/1)");
+      }
+      await backend.applyUiCommand({ action: "set_watched_signals", signals: parsed.signals });
+      if (parsed.viewport) {
+        await backend.applyUiCommand({
+          action: "focus_time",
+          t_start: parsed.viewport.t_start,
+          t_end: parsed.viewport.t_end,
+          cursor_primary: parsed.viewport.cursor_primary ?? null,
+          cursor_secondary: parsed.viewport.cursor_secondary ?? null,
+        });
+      }
+      set({
+        traceGroups: Array.isArray(parsed.groups) ? parsed.groups : [],
+        traceSignalConfigs: parsed.signalConfigs ?? {},
+        expandedBuses: Array.isArray(parsed.expandedBuses) ? parsed.expandedBuses : [],
+        radix: parsed.radix ?? get().radix,
+        statusMessage: `Loaded .svppw layout (${parsed.signals.length} signals)`,
+        errorMessage: null,
+      });
+      await get().refreshAll();
+    } catch (e) {
+      set({ errorMessage: String(e) });
+    }
+  },
+
+  async refreshCoverage() {
+    try {
+      const coverageReport = await backend.getCoverage();
+      set({ coverageReport });
+    } catch (e) {
+      set({ errorMessage: String(e) });
+    }
+  },
+
+  async refreshPower() {
+    try {
+      const powerReport = await backend.getPower();
+      set({ powerReport });
+    } catch (e) {
+      set({ errorMessage: String(e) });
+    }
+  },
+
+  async refreshAssertions() {
+    try {
+      const assertionsReport = await backend.getAssertions();
+      set({ assertionsReport });
+    } catch (e) {
+      set({ errorMessage: String(e) });
+    }
+  },
+
+  async refreshDiagnostics() {
+    try {
+      const diagnosticsReport = await backend.getDiagnostics();
+      set({ diagnosticsReport });
+    } catch (e) {
+      set({ errorMessage: String(e) });
+    }
+  },
+
+  async refreshBreakpoints() {
+    try {
+      const res = await backend.listBreakpoints();
+      set({ breakpoints: res.breakpoints });
+    } catch (e) {
+      set({ errorMessage: String(e) });
+    }
+  },
+
+  async refreshPanels() {
+    await Promise.all([
+      get().refreshCoverage(),
+      get().refreshPower(),
+      get().refreshAssertions(),
+      get().refreshDiagnostics(),
+      get().refreshBreakpoints(),
+    ]);
+  },
+
+  async forceSignal(path, value) {
+    try {
+      const res = await backend.forceSignal(path, value);
+      set({
+        activeForces: res.active_forces,
+        statusMessage: `Forced ${path} = ${value} @ t=${res.sim_time}`,
+        errorMessage: null,
+      });
+      await get().refreshAll();
+    } catch (e) {
+      set({ errorMessage: String(e) });
+    }
+  },
+
+  async depositSignal(path, value) {
+    try {
+      const res = await backend.depositSignal(path, value);
+      set({
+        activeForces: res.active_forces,
+        statusMessage: `Deposited ${path} = ${value} @ t=${res.sim_time}`,
+        errorMessage: null,
+      });
+      await get().refreshAll();
+    } catch (e) {
+      set({ errorMessage: String(e) });
+    }
+  },
+
+  async releaseSignal(path) {
+    try {
+      const res = await backend.releaseSignal(path);
+      set({
+        activeForces: res.active_forces,
+        statusMessage: `Released ${path} @ t=${res.sim_time}`,
+        errorMessage: null,
+      });
+      await get().refreshAll();
+    } catch (e) {
+      set({ errorMessage: String(e) });
+    }
+  },
+
+  async addBreakpoint(bp) {
+    try {
+      const res = await backend.addBreakpoint(bp);
+      set({ breakpoints: res.breakpoints, statusMessage: `Added ${bp.kind} breakpoint` });
+    } catch (e) {
+      set({ errorMessage: String(e) });
+    }
+  },
+
+  async toggleBreakpoint(id) {
+    try {
+      const res = await backend.toggleBreakpoint(id);
+      set({ breakpoints: res.breakpoints });
+    } catch (e) {
+      set({ errorMessage: String(e) });
+    }
+  },
+
+  async deleteBreakpoint(id) {
+    try {
+      const res = await backend.deleteBreakpoint(id);
+      set({ breakpoints: res.breakpoints, statusMessage: `Removed breakpoint #${id}` });
+    } catch (e) {
+      set({ errorMessage: String(e) });
+    }
+  },
+
+  async toggleLineBreakpoint(file, line) {
+    const existing = get().breakpoints.find(
+      (b) => b.kind === "line" && b.line === line && (!b.file || b.file === file),
+    );
+    if (existing) {
+      await get().deleteBreakpoint(existing.id);
+    } else {
+      await get().addBreakpoint({ kind: "line", file, line });
+    }
   },
 }));

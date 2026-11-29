@@ -25,6 +25,9 @@ Result<std::string> StudioController::DispatchRpc(std::string_view method,
     if (auto ai_res = TryHandleAiRpc(method, args); ai_res.has_value()) {
       return std::move(*ai_res);
     }
+    if (auto panel_res = TryHandlePanelRpc(method, args); panel_res.has_value()) {
+      return std::move(*panel_res);
+    }
 
     if (method == "get_workspace_summary") {
       const std::scoped_lock lk(mu_);
@@ -284,6 +287,12 @@ Result<std::string> StudioController::DispatchRpc(std::string_view method,
       const std::string action = detail::OptStr(args, "action").value_or("run_to_end");
       const uint64_t ticks = detail::OptU64(args, "ticks").value_or(20);
       const std::scoped_lock lk(mu_);
+      if (action == "stop") {
+        if (kernel_ != nullptr) {
+          kernel_->RequestStop();
+        }
+        return BuildWorkspaceSummaryJsonUnlocked();
+      }
       const uint64_t next_max = (action == "reset") ? 0u : (max_time_ + ticks);
       if (const auto it = source_texts_.find(source_path_); it != source_texts_.end()) {
         SVPP_RETURN_IF_ERROR(

@@ -3,11 +3,46 @@
 
 import type { ThemeId } from "./themes";
 
-export type Radix = "hex" | "bin" | "dec" | "signed";
+export type Radix = "hex" | "bin" | "dec" | "signed" | "ascii";
 export type LayoutPreset = "debug" | "wave-source" | "full";
 export type ThemeMode = ThemeId;
 export type DemoKey = "x-origin" | "counter" | "tristate";
 export type SseTransportMode = "sse" | "polling" | "mock";
+
+export type TraceDisplayMode = "digital" | "analog";
+export type TraceColorPreset =
+  | "default"
+  | "indigo"
+  | "emerald"
+  | "amber"
+  | "rose"
+  | "cyan"
+  | "violet";
+
+export interface TraceSignalConfig {
+  radix?: Radix;
+  color?: TraceColorPreset;
+  displayMode?: TraceDisplayMode;
+  groupId?: string | null;
+}
+
+export interface TraceGroup {
+  id: string;
+  name: string;
+  collapsed: boolean;
+  color?: TraceColorPreset;
+}
+
+export interface SvppwLayout {
+  schema: "svpp.wave_layout/1";
+  version: 1;
+  signals: string[];
+  groups: TraceGroup[];
+  signalConfigs: Record<string, TraceSignalConfig>;
+  expandedBuses: string[];
+  radix?: Radix;
+  viewport?: UiViewport;
+}
 
 export type PromptIntentKind =
   | "conversational"
@@ -313,7 +348,8 @@ export type SimControlAction =
   | "step_delta"
   | "step_time"
   | "run_ticks"
-  | "run_to_end";
+  | "run_to_end"
+  | "stop";
 
 export interface SimControlStatus {
   available: boolean;
@@ -615,4 +651,168 @@ export interface CopilotMessage {
   citations: string[];
   toolCalls?: CopilotToolCallRecord[];
   metrics?: ChatMetricsPayload;
+}
+
+// =============================================================================
+// Dedicated Feature Panels & Interactive Debug Contracts (v1.0.0)
+// =============================================================================
+
+export interface CoverageBinSummary {
+  name: string;
+  hits: number;
+  goal: number;
+  pct: number;
+  illegal?: boolean;
+}
+
+export interface CoverpointSummary {
+  name: string;
+  pct: number;
+  bins: CoverageBinSummary[];
+}
+
+export interface CoverCrossSummary {
+  name: string;
+  pct: number;
+  covered: number;
+  total: number;
+}
+
+export interface CovergroupSummary {
+  name: string;
+  pct: number;
+  samples: number;
+  coverpoints: CoverpointSummary[];
+  crosses: CoverCrossSummary[];
+}
+
+export interface CodeCoverageMetric {
+  covered: number;
+  total: number;
+  pct: number;
+}
+
+export interface CoverageReportPayload {
+  overall_pct: number;
+  functional_pct: number;
+  code_coverage: {
+    line: CodeCoverageMetric;
+    branch: CodeCoverageMetric;
+    toggle: CodeCoverageMetric;
+    fsm: CodeCoverageMetric;
+  };
+  covergroups: CovergroupSummary[];
+  ucis_available: boolean;
+  ucis_xml_preview?: string;
+}
+
+export interface PowerDomainSummary {
+  name: string;
+  scope: string;
+  state: string;
+  supply_net: string;
+  voltage: string;
+  isolation_strategy: string | null;
+  retention_strategy: string | null;
+  corrupted_signals: number;
+}
+
+export interface PowerLintFinding {
+  id: string;
+  severity: "error" | "warning" | "info";
+  code: string;
+  domain: string;
+  message: string;
+  loc?: string | null;
+}
+
+export interface PowerTransitionEntry {
+  time: number;
+  from_state: string;
+  to_state: string;
+}
+
+export interface PowerReportPayload {
+  upf_version: string;
+  active_pst_state: string;
+  domains: PowerDomainSummary[];
+  lint_findings: PowerLintFinding[];
+  transitions: PowerTransitionEntry[];
+}
+
+export type AssertionStatusKind = "PASS" | "FAIL" | "VACUOUS" | "COVERED" | "DISABLED";
+
+export interface AssertionSummary {
+  id: string;
+  label: string;
+  kind: "assert" | "assume" | "cover";
+  status: AssertionStatusKind;
+  pass_count: number;
+  fail_count: number;
+  vacuous_count: number;
+  cover_count: number;
+  first_fail_time: number | null;
+  first_hit_time: number | null;
+  loc: string | null;
+  message: string;
+}
+
+export interface AssertionsReportPayload {
+  passed: number;
+  failed: number;
+  vacuous: number;
+  covered: number;
+  items: AssertionSummary[];
+}
+
+export interface DiagnosticItem {
+  id: string;
+  code: string;
+  severity: "error" | "warning" | "note";
+  message: string;
+  file: string;
+  line: number;
+  col: number;
+  snippet: string;
+  caret_len?: number;
+}
+
+export interface DiagnosticsReportPayload {
+  error_count: number;
+  warning_count: number;
+  items: DiagnosticItem[];
+}
+
+export interface ActiveForceEntry {
+  path: string;
+  value: string;
+  kind: "force" | "deposit";
+  applied_at_time: number;
+}
+
+export interface ForceActionResponse {
+  ok: boolean;
+  path: string;
+  value?: string;
+  kind: "force" | "release" | "deposit";
+  active_forces: ActiveForceEntry[];
+  sim_time: number;
+}
+
+export type BreakpointKind = "line" | "signal" | "time";
+
+export interface BreakpointEntry {
+  id: number;
+  kind: BreakpointKind;
+  enabled: boolean;
+  file?: string | null;
+  line?: number | null;
+  signal?: string | null;
+  condition_value?: string | null;
+  time?: number | null;
+  hit_count: number;
+}
+
+export interface BreakpointsResponse {
+  breakpoints: BreakpointEntry[];
 }

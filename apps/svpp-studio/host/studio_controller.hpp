@@ -219,6 +219,9 @@ class StudioController {
   // AI / Ollama RPC handlers (`studio_controller_ai.cpp`).
   [[nodiscard]] std::optional<Result<std::string>> TryHandleAiRpc(std::string_view method,
                                                                   yyjson_val* args);
+  // Feature panel & interactive debug RPC handlers (`studio_controller_panels.cpp`).
+  [[nodiscard]] std::optional<Result<std::string>> TryHandlePanelRpc(std::string_view method,
+                                                                     yyjson_val* args);
   [[nodiscard]] CachedOllamaStatus ProbeOllamaStatus(bool force_refresh);
   [[nodiscard]] OllamaExecutionResult ExecuteOllamaJob(
       const OllamaRunParams& params, const std::string& job_id,
@@ -245,7 +248,42 @@ class StudioController {
   std::vector<ConsoleLine> console_;
   std::optional<std::string> last_evidence_json_;
   std::optional<SourceFocus> focused_source_;
+  struct ActiveForceState {
+    std::string path;
+    std::string value;
+    std::string kind = "force";  ///< "force" | "deposit"
+    uint64_t applied_at_time = 0;
+  };
+
+  struct BreakpointState {
+    uint64_t id = 0;
+    std::string kind = "line";  ///< "line" | "signal" | "time"
+    bool enabled = true;
+    std::string file;
+    uint32_t line = 0;
+    std::string signal;
+    std::string condition_value;
+    std::optional<uint64_t> time;
+    uint64_t hit_count = 0;
+  };
+
+  struct DiagnosticRecord {
+    std::string id;
+    std::string code;
+    std::string severity = "warning";
+    std::string message;
+    std::string file;
+    uint32_t line = 1;
+    uint32_t col = 1;
+    std::string snippet;
+    uint32_t caret_len = 1;
+  };
+
   std::vector<PendingToolProposal> pending_tool_proposals_;
+  std::vector<ActiveForceState> active_forces_;
+  std::vector<BreakpointState> breakpoints_;
+  uint64_t next_breakpoint_id_ = 0;
+  std::vector<DiagnosticRecord> diagnostics_;
   ai::OllamaEndpoint ollama_endpoint_;
   NativeFilePicker native_file_picker_;
   uint64_t mcp_commands_processed_ = 0;

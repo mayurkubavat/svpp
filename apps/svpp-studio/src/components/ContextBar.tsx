@@ -1,17 +1,44 @@
-// Cross-pane ContextBar & toolbar: Demo picker, File/Sim quick loader,
-// Live Sim Transport Bar (Reset, Step Δ, Step Time, Run +50t, Run End),
-// What-If Force Probe trigger, Zoom/Fit controls, C1/C2/Δt cursor metrics, Radix selector, and Layout presets.
+// Icon-First Apple-Style Segmented Toolbar Groups (rendered inline inside the
+// unified single top toolbar):
+//   - Design/File group (Demo picker, Open .sv/.vcd/.fst)
+//   - Sim Control segmented group (Reset, Step Δ, Step Time, Run +50t, Run to End, Stop/Pause)
+//   - Live Time/Delta & Cursor pills
+//   - Waveform View segmented group (Zoom In, Zoom Out, Fit All, Diff Traces, Save/Load .svppw)
+//   - Debug & Feature Panel group (Radix, What-If/Force, Breakpoints, Coverage, Power, Assertions, Diagnostics)
 
-import { useState } from "react";
-import type { DemoKey, LayoutPreset, Radix, SimControlAction, WorkspaceSummary } from "../types";
+import { useRef } from "react";
+import {
+  AssertionsIcon,
+  BreakpointIcon,
+  CoverageIcon,
+  DiagnosticsIcon,
+  DiffIcon,
+  FastForwardIcon,
+  FitAllIcon,
+  FolderOpenIcon,
+  LoadLayoutIcon,
+  PlayIcon,
+  PowerIcon,
+  ResetIcon,
+  SaveLayoutIcon,
+  StepDeltaIcon,
+  StepTimeIcon,
+  StopPauseIcon,
+  WhatIfIcon,
+  ZoomInIcon,
+  ZoomOutIcon,
+} from "./Icons";
+import type { DemoKey, Radix, SimControlAction, WorkspaceSummary } from "../types";
 
 export function ContextBar({
   workspace,
   radix,
-  layoutPreset,
   simBusy,
+  activeDockPanel,
+  breakpointCount = 0,
+  diagnosticErrorCount = 0,
+  assertionFailCount = 0,
   onLoadDemo,
-  onLoadFile,
   onPickFile,
   onSimControl,
   onOpenWhatIf,
@@ -19,15 +46,19 @@ export function ContextBar({
   onZoomOut,
   onFitAll,
   onRadixChange,
-  onLayoutChange,
   onOpenDiff,
+  onSaveLayout,
+  onLoadLayoutJson,
+  onOpenPanel,
 }: {
   workspace: WorkspaceSummary | null;
   radix: Radix;
-  layoutPreset: LayoutPreset;
   simBusy: boolean;
+  activeDockPanel?: string | null;
+  breakpointCount?: number;
+  diagnosticErrorCount?: number;
+  assertionFailCount?: number;
   onLoadDemo: (demo: DemoKey) => void;
-  onLoadFile: (path: string, maxTime?: number) => void;
   onPickFile: () => void;
   onSimControl: (action: SimControlAction, ticks?: number) => void;
   onOpenWhatIf: () => void;
@@ -35,10 +66,12 @@ export function ContextBar({
   onZoomOut: () => void;
   onFitAll: () => void;
   onRadixChange: (r: Radix) => void;
-  onLayoutChange: (p: LayoutPreset) => void;
   onOpenDiff: () => void;
+  onSaveLayout: () => void;
+  onLoadLayoutJson: (jsonText: string) => void;
+  onOpenPanel: (panelKey: string) => void;
 }) {
-  const [pathInput, setPathInput] = useState("");
+  const layoutFileRef = useRef<HTMLInputElement>(null);
   const vp = workspace?.ui_state.viewport;
   const c1 = vp?.cursor_primary ?? null;
   const c2 = vp?.cursor_secondary ?? null;
@@ -47,186 +80,307 @@ export function ContextBar({
   const simAvailable = !!sim?.available;
 
   return (
-    <div className="toolrow" role="toolbar" aria-label="Workbench controls">
-      <label className="field small">
-        <span className="muted">Demo</span>
+    <>
+      {/* 1. Design / File Group */}
+      <div className="seg-group" role="group" aria-label="Design and file" data-testid="file-toolbar-group">
         <select
+          className="seg-select small"
           aria-label="Select built-in demo"
+          data-testid="tb-demo-select"
+          title="Switch built-in SystemVerilog demo"
           value={(workspace?.demo_key as DemoKey) ?? "x-origin"}
           onChange={(e) => onLoadDemo(e.target.value as DemoKey)}
         >
-          <option value="x-origin">X-Origin Pipeline Bug</option>
-          <option value="counter">4-bit Sync Counter</option>
+          <option value="x-origin">X-Origin Pipe</option>
+          <option value="counter">Sync Counter</option>
           <option value="tristate">Tri-State Bus</option>
         </select>
-      </label>
-
-      <form
-        className="open-inline-form"
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (pathInput.trim()) onLoadFile(pathInput.trim());
-        }}
-      >
-        <input
-          className="tool-input mono small"
-          placeholder="Open .sv / .vcd / .fst path…"
-          aria-label="Open file path"
-          value={pathInput}
-          onChange={(e) => setPathInput(e.target.value)}
-        />
-        <button type="submit" className="btn small" disabled={!pathInput.trim()}>
-          Load
-        </button>
         <button
           type="button"
-          className="btn small"
+          className="ico-btn"
+          aria-label="Open SV / VCD / FST"
+          data-testid="tb-open-file"
+          title="Open SV / VCD / FST (⌘O)"
           onClick={onPickFile}
-          title="Open native macOS file picker (Cmd+O)"
         >
-          Browse…
+          <FolderOpenIcon />
         </button>
-      </form>
+      </div>
 
-      <span className="vsep" />
-
+      {/* 2. Sim Transport Segmented Group */}
       <div
-        className="btn-group sim-transport"
+        className="seg-group sim-transport"
         role="group"
         aria-label="Simulation transport"
         data-testid="sim-transport"
       >
         <button
           type="button"
-          className="btn small"
+          className="ico-btn"
+          aria-label="Reset"
+          data-testid="tb-sim-reset"
           disabled={!simAvailable || simBusy}
           onClick={() => onSimControl("reset")}
-          title="Reset live simulator to t=0"
+          title="Reset Simulation to t=0 (R)"
         >
-          Reset
+          <ResetIcon />
         </button>
         <button
           type="button"
-          className="btn small"
+          className="ico-btn"
+          aria-label="Step Δ"
+          data-testid="tb-sim-step-delta"
           disabled={!simAvailable || simBusy || !!sim?.finished}
           onClick={() => onSimControl("step_delta")}
-          title="Advance by one IEEE 1800 delta cycle"
+          title="Step Delta Cycle (F7)"
         >
-          Step Δ
+          <StepDeltaIcon />
         </button>
         <button
           type="button"
-          className="btn small"
+          className="ico-btn"
+          aria-label="Step Time"
+          data-testid="tb-sim-step-time"
           disabled={!simAvailable || simBusy || !!sim?.finished}
           onClick={() => onSimControl("step_time")}
-          title="Advance to next simulation timestamp"
+          title="Step Next Simulation Timestamp (F8)"
         >
-          Step Time
+          <StepTimeIcon />
         </button>
         <button
           type="button"
-          className="btn small"
+          className="ico-btn ico-indigo"
+          aria-label="Run +50t"
+          data-testid="tb-sim-run-50"
           disabled={!simAvailable || simBusy || !!sim?.finished}
           onClick={() => onSimControl("run_ticks", 50)}
-          title="Run live simulator +50 ticks"
+          title="Run Live Simulator +50t (F5)"
         >
-          Run +50t
+          <PlayIcon />
         </button>
         <button
           type="button"
-          className="btn small"
+          className="ico-btn"
+          aria-label="Run to End"
+          data-testid="tb-sim-run-end"
           disabled={!simAvailable || simBusy || !!sim?.finished}
           onClick={() => onSimControl("run_to_end")}
-          title="Run live simulator to $finish or max_time"
+          title="Run to End / $finish (⇧F5)"
         >
-          Run to End
+          <FastForwardIcon />
         </button>
-        {simAvailable && sim && (
-          <span
-            className="sim-clock-pill mono small"
-            title={`Live Simulator (${sim.backend}) · status: ${sim.stop_reason}`}
-            data-testid="sim-clock-pill"
-          >
-            t={sim.time} · Δ{sim.delta_count}
-          </span>
-        )}
-      </div>
-
-      <button
-        type="button"
-        className="btn small active"
-        disabled={!simAvailable}
-        onClick={onOpenWhatIf}
-        title="Run zero-side-effect counterfactual what_if force probe"
-      >
-        What-If
-      </button>
-
-      <span className="vsep" />
-
-      <div className="btn-group" role="group" aria-label="Waveform zoom">
-        <button type="button" className="btn small" onClick={onZoomIn} title="Zoom in (+)">
-          Zoom +
-        </button>
-        <button type="button" className="btn small" onClick={onZoomOut} title="Zoom out (-)">
-          Zoom −
-        </button>
-        <button type="button" className="btn small" onClick={onFitAll} title="Fit full trace (F)">
-          Fit
+        <button
+          type="button"
+          className="ico-btn"
+          aria-label="Stop / Pause"
+          data-testid="tb-sim-stop"
+          disabled={!simAvailable}
+          onClick={() => onSimControl("stop")}
+          title="Stop / Pause Simulation (⇧F6)"
+        >
+          <StopPauseIcon />
         </button>
       </div>
 
-      <label className="field small" style={{ marginLeft: 6 }}>
-        <span className="muted">Radix</span>
+      {/* Live Sim Time/Delta Pill */}
+      {simAvailable && sim && (
+        <span
+          className="sim-clock-pill mono small"
+          title={`Live Simulator (${sim.backend}) · status: ${sim.stop_reason}`}
+          data-testid="sim-clock-pill"
+        >
+          t={sim.time} · Δ{sim.delta_count}
+        </span>
+      )}
+
+      {/* 3. Waveform View Segmented Group */}
+      <div className="seg-group" role="group" aria-label="Waveform view" data-testid="wave-toolbar-group">
+        <button
+          type="button"
+          className="ico-btn"
+          aria-label="Zoom In"
+          data-testid="tb-zoom-in"
+          onClick={onZoomIn}
+          title="Zoom In (+)"
+        >
+          <ZoomInIcon />
+        </button>
+        <button
+          type="button"
+          className="ico-btn"
+          aria-label="Zoom Out"
+          data-testid="tb-zoom-out"
+          onClick={onZoomOut}
+          title="Zoom Out (-)"
+        >
+          <ZoomOutIcon />
+        </button>
+        <button
+          type="button"
+          className="ico-btn"
+          aria-label="Fit All"
+          data-testid="tb-zoom-fit"
+          onClick={onFitAll}
+          title="Fit Full Trace (F)"
+        >
+          <FitAllIcon />
+        </button>
+        <button
+          type="button"
+          className="ico-btn"
+          aria-label="Diff Traces"
+          data-testid="tb-diff-traces"
+          onClick={onOpenDiff}
+          title="Compare Reference vs DUT Trace (D)"
+        >
+          <DiffIcon />
+        </button>
+        <button
+          type="button"
+          className="ico-btn"
+          aria-label="Save Waveform Layout"
+          data-testid="tb-save-layout"
+          onClick={onSaveLayout}
+          title="Save .svppw Waveform Layout (⌘S)"
+        >
+          <SaveLayoutIcon />
+        </button>
+        <button
+          type="button"
+          className="ico-btn"
+          aria-label="Load Waveform Layout"
+          data-testid="tb-load-layout"
+          onClick={() => layoutFileRef.current?.click()}
+          title="Load .svppw Waveform Layout"
+        >
+          <LoadLayoutIcon />
+        </button>
+        <input
+          ref={layoutFileRef}
+          type="file"
+          accept=".svppw,.json"
+          aria-label="Upload .svppw layout file"
+          data-testid="svppw-file-input"
+          style={{ display: "none" }}
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = () => {
+              if (typeof reader.result === "string") {
+                onLoadLayoutJson(reader.result);
+              }
+            };
+            reader.readAsText(file);
+            e.target.value = "";
+          }}
+        />
+      </div>
+
+      {/* 4. Debug & Analysis Segmented Group */}
+      <div className="seg-group" role="group" aria-label="Debug and analysis" data-testid="debug-toolbar-group">
         <select
+          className="seg-select mono small"
           aria-label="Waveform value radix"
+          data-testid="tb-radix-select"
+          title="Global Waveform Radix (Hex / Dec / Bin / Signed / ASCII)"
           value={radix}
           onChange={(e) => onRadixChange(e.target.value as Radix)}
         >
           <option value="hex">Hex</option>
-          <option value="bin">Bin</option>
           <option value="dec">Dec</option>
+          <option value="bin">Bin</option>
           <option value="signed">Signed</option>
+          <option value="ascii">ASCII</option>
         </select>
-      </label>
+        <button
+          type="button"
+          className="ico-btn ico-indigo"
+          aria-label="What-If & Force"
+          data-testid="tb-whatif"
+          disabled={!simAvailable}
+          onClick={onOpenWhatIf}
+          title="What-If Probe & Signal Force / Release (W)"
+        >
+          <WhatIfIcon />
+        </button>
+        <button
+          type="button"
+          className={`ico-btn ${activeDockPanel === "breakpoints" ? "ico-active" : ""}`}
+          aria-label="Breakpoints"
+          data-testid="tb-breakpoints"
+          onClick={() => onOpenPanel("breakpoints")}
+          title={`Breakpoints & Watchpoints (B)${breakpointCount > 0 ? ` · ${breakpointCount} active` : ""}`}
+        >
+          <BreakpointIcon />
+          {breakpointCount > 0 && <span className="ico-badge">{breakpointCount}</span>}
+        </button>
+      </div>
 
-      <button
-        type="button"
-        className="btn small"
-        onClick={onOpenDiff}
-        title="Compare Reference vs DUT trace (Seam 5 diff_traces)"
-      >
-        Diff Traces
-      </button>
+      {/* 5. Dedicated Feature Panels Segmented Group */}
+      <div className="seg-group" role="group" aria-label="Verification panels" data-testid="panels-toolbar-group">
+        <button
+          type="button"
+          className={`ico-btn ${activeDockPanel === "coverage" ? "ico-active" : ""}`}
+          aria-label="Coverage Panel"
+          data-testid="tb-panel-coverage"
+          onClick={() => onOpenPanel("coverage")}
+          title="FC4SC & RTL Code Coverage / UCIS Panel"
+        >
+          <CoverageIcon />
+        </button>
+        <button
+          type="button"
+          className={`ico-btn ico-amber ${activeDockPanel === "power" ? "ico-active" : ""}`}
+          aria-label="Power Panel"
+          data-testid="tb-panel-power"
+          onClick={() => onOpenPanel("power")}
+          title="UPF 3.1 Power Domains, Retention & Lint"
+        >
+          <PowerIcon />
+        </button>
+        <button
+          type="button"
+          className={`ico-btn ${assertionFailCount > 0 ? "ico-danger" : "ico-emerald"} ${activeDockPanel === "assertions" ? "ico-active" : ""}`}
+          aria-label="Assertions Panel"
+          data-testid="tb-panel-assertions"
+          onClick={() => onOpenPanel("assertions")}
+          title={`SVA Assertions & Cover Monitor${assertionFailCount > 0 ? ` (${assertionFailCount} failing)` : ""}`}
+        >
+          <AssertionsIcon />
+          {assertionFailCount > 0 && <span className="ico-badge ico-badge-err">{assertionFailCount}</span>}
+        </button>
+        <button
+          type="button"
+          className={`ico-btn ${diagnosticErrorCount > 0 ? "ico-danger" : ""} ${activeDockPanel === "diagnostics" ? "ico-active" : ""}`}
+          aria-label="Diagnostics Panel"
+          data-testid="tb-panel-diagnostics"
+          onClick={() => onOpenPanel("diagnostics")}
+          title={`Compiler Diagnostics & SARIF (${diagnosticErrorCount} errors)`}
+        >
+          <DiagnosticsIcon />
+          {diagnosticErrorCount > 0 && (
+            <span className="ico-badge ico-badge-err">{diagnosticErrorCount}</span>
+          )}
+        </button>
+      </div>
 
-      <span className="spacer" />
-
+      {/* Compact Cursor Readout Pills */}
       <div className="cursor-metrics mono small" aria-label="Cursor measurements">
-        <span className="cursor-pill c1">C1: {c1 ?? "—"}</span>
-        <span className="cursor-pill c2">C2: {c2 ?? "—"}</span>
-        {delta !== null && <span className="cursor-pill dt">Δt: {delta}</span>}
+        <span className="cursor-pill c1" data-testid="cursor-c1-pill">
+          C1:{c1 ?? "—"}
+        </span>
+        {c2 !== null && (
+          <span className="cursor-pill c2" data-testid="cursor-c2-pill">
+            C2:{c2}
+          </span>
+        )}
+        {delta !== null && (
+          <span className="cursor-pill dt" data-testid="cursor-dt-pill">
+            Δ:{delta}
+          </span>
+        )}
       </div>
-
-      <span className="vsep" />
-
-      <div className="layout-pills" role="group" aria-label="Layout preset">
-        {(
-          [
-            ["debug", "Debug"],
-            ["wave-source", "Wave+Source"],
-            ["full", "Full"],
-          ] as [LayoutPreset, string][]
-        ).map(([key, label]) => (
-          <button
-            key={key}
-            type="button"
-            className={`btn small ${layoutPreset === key ? "active" : ""}`}
-            onClick={() => onLayoutChange(key)}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
-    </div>
+    </>
   );
 }

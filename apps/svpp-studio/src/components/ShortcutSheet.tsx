@@ -19,15 +19,19 @@ const GUIDE_GROUPS: GuideGroup[] = [
       { keys: "Click", label: "Place primary cursor C1 and update live values" },
       { keys: "Shift+Click", label: "Place secondary cursor C2 and measure Δt" },
       { keys: "+ / - / F", label: "Zoom in, zoom out, or fit entire trace" },
+      { keys: "⌘S / Ctrl+S", label: "Save .svppw waveform layout (traces, groups, radix, cursors)" },
+      { keys: "Right-Click", label: "Open Trace Context Menu (Radix, Color, Analog, Group, Force)" },
     ],
   },
   {
-    title: "2. Deterministic Causality & X-Origin",
-    subtitle: "Trace root causes back through RTL processes and branch predicates",
+    title: "2. Simulation & Interactive Debug",
+    subtitle: "Live stepping, counterfactual What-If probes, forces, and breakpoints",
     items: [
-      { keys: "Cone", label: "Compute backward active_driver_cone in ELK.js schematic", api: "POST /evidence/cone" },
-      { keys: "X?", label: "Trace exact X-birth timestamp and injection kind", api: "POST /evidence/x-origin" },
-      { keys: "Diff", label: "Compare Reference vs DUT trace for T_div and X-guard", api: "POST /evidence/diff" },
+      { keys: "R", label: "Reset live simulation to t=0" },
+      { keys: "F7 / F8", label: "Step Δ cycle / Step next timestamp" },
+      { keys: "F5 / ⇧F5 / ⇧F6", label: "Run +50t / Run to End / Stop-Pause" },
+      { keys: "W / B", label: "Open What-If & Force Drawer / Breakpoints Panel" },
+      { keys: "C / X / D", label: "Causal Cone / Find X-Origin / Diff Traces" },
     ],
   },
   {
@@ -45,6 +49,7 @@ const GUIDE_GROUPS: GuideGroup[] = [
     items: [
       { keys: "⌘K / Ctrl+K", label: "Open Command Palette" },
       { keys: "⌘O / Ctrl+O", label: "Open .sv / .vcd / .fst file" },
+      { keys: "T", label: "Cycle Studio color theme" },
       { keys: "?", label: "Toggle this keyboard & workflow sheet" },
       { keys: "Esc", label: "Close active modal or menu" },
     ],

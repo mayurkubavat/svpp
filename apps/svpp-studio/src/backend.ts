@@ -14,6 +14,11 @@ import {
   DEMO_SOURCES,
 } from "./mockData";
 import type {
+  ActiveForceEntry,
+  AssertionsReportPayload,
+  BreakpointEntry,
+  BreakpointKind,
+  BreakpointsResponse,
   CancelOllamaJobResponse,
   CopilotCompactResult,
   CopilotErrorEvent,
@@ -24,13 +29,17 @@ import type {
   CopilotTokenEvent,
   CopilotToolDoneEvent,
   CopilotToolStartEvent,
+  CoverageReportPayload,
   DemoKey,
+  DiagnosticsReportPayload,
   EvidencePacket,
+  ForceActionResponse,
   OllamaChunkEvent,
   OllamaJobStatus,
   OllamaModelInfo,
   OllamaResponsePayload,
   OllamaStatusPayload,
+  PowerReportPayload,
   PromptIntentKind,
   SimControlAction,
   SourceFilePayload,
@@ -74,6 +83,21 @@ async function invoke<T>(method: string, args: Record<string, unknown> = {}): Pr
   });
   if (!resp.ok) {
     throw new Error(`SV++ host RPC '${method}' failed (${resp.status})`);
+  }
+  return (await resp.json()) as T;
+}
+
+async function invokeEndpoint<T>(
+  endpoint: string,
+  body?: Record<string, unknown>,
+): Promise<T> {
+  const resp = await fetch(endpoint, {
+    method: body ? "POST" : "GET",
+    headers: body ? { "Content-Type": "application/json" } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!resp.ok) {
+    throw new Error(`SV++ host endpoint '${endpoint}' failed (${resp.status})`);
   }
   return (await resp.json()) as T;
 }
@@ -281,6 +305,231 @@ const mockEventListeners = new Set<StudioEventHandlers>();
 let mockJobSeq = 0;
 let mockActiveJob: OllamaJobStatus | null = null;
 let mockCancelRequested = false;
+let mockActiveForces: ActiveForceEntry[] = [];
+let mockBreakpointSeq = 2;
+let mockBreakpoints: BreakpointEntry[] = [
+  {
+    id: 1,
+    kind: "line",
+    enabled: true,
+    file: "demo/x_origin_pipe.sv",
+    line: 15,
+    hit_count: 1,
+  },
+  {
+    id: 2,
+    kind: "signal",
+    enabled: true,
+    signal: "x_origin_pipe.data_out",
+    condition_value: "8'hxx",
+    hit_count: 1,
+  },
+];
+
+function buildMockCoverage(): CoverageReportPayload {
+  return {
+    overall_pct: 76.4,
+    functional_pct: 72.5,
+    code_coverage: {
+      line: { covered: 28, total: 34, pct: 82.4 },
+      branch: { covered: 11, total: 16, pct: 68.8 },
+      toggle: { covered: 44, total: 56, pct: 78.6 },
+      fsm: { covered: 6, total: 8, pct: 75.0 },
+    },
+    covergroups: [
+      {
+        name: "cg_pipe_txn",
+        pct: 72.5,
+        samples: 24,
+        coverpoints: [
+          {
+            name: "cp_rst_phase",
+            pct: 100.0,
+            bins: [
+              { name: "b_rst_low", hits: 3, goal: 1, pct: 100.0 },
+              { name: "b_rst_high", hits: 21, goal: 1, pct: 100.0 },
+            ],
+          },
+          {
+            name: "cp_data_range",
+            pct: 50.0,
+            bins: [
+              { name: "b_zero", hits: 0, goal: 1, pct: 0.0 },
+              { name: "b_low", hits: 14, goal: 1, pct: 100.0 },
+              { name: "b_mid", hits: 10, goal: 1, pct: 100.0 },
+              { name: "b_high", hits: 0, goal: 1, pct: 0.0 },
+            ],
+          },
+        ],
+        crosses: [
+          { name: "x_rst_x_data", pct: 62.5, covered: 5, total: 8 },
+        ],
+      },
+    ],
+    ucis_available: true,
+    ucis_xml_preview: `<UCIS version="1.0" design="${mockState.title}" overall_pct="76.4" functional_pct="72.5" />`,
+  };
+}
+
+function buildMockPower(): PowerReportPayload {
+  return {
+    upf_version: "IEEE 1801-2018 (UPF 3.1)",
+    active_pst_state: "ACTIVE_NORM",
+    domains: [
+      {
+        name: "PD_TOP",
+        scope: "x_origin_pipe",
+        state: "ON",
+        supply_net: "VDD_AON",
+        voltage: "0.85V",
+        isolation_strategy: null,
+        retention_strategy: null,
+        corrupted_signals: 0,
+      },
+      {
+        name: "PD_PIPE",
+        scope: "x_origin_pipe.stage1",
+        state: "RETENTION",
+        supply_net: "VDD_PIPE_SW",
+        voltage: "0.65V",
+        isolation_strategy: "iso_pipe_clamp0 (clamp=0)",
+        retention_strategy: "ret_stage_ff (save/restore)",
+        corrupted_signals: 1,
+      },
+    ],
+    lint_findings: [
+      {
+        id: "upf-lint-1",
+        severity: "warning",
+        code: "UPF-W204",
+        domain: "PD_PIPE",
+        message: "Register stage1_q lacks retention attribute in PD_PIPE sleep transition.",
+        loc: "demo/x_origin_pipe.sv:6",
+      },
+      {
+        id: "upf-lint-2",
+        severity: "info",
+        code: "UPF-I102",
+        domain: "PD_TOP",
+        message: "Always-on supply VDD_AON verified across 2 power states.",
+        loc: null,
+      },
+    ],
+    transitions: [
+      { time: 0, from_state: "BOOT", to_state: "ACTIVE_NORM" },
+      { time: 15, from_state: "ACTIVE_NORM", to_state: "PIPE_RET" },
+    ],
+  };
+}
+
+function buildMockAssertions(): AssertionsReportPayload {
+  return {
+    passed: 2,
+    failed: 1,
+    vacuous: 1,
+    covered: 1,
+    items: [
+      {
+        id: "sva-1",
+        label: "a_no_x_data_out",
+        kind: "assert",
+        status: "FAIL",
+        pass_count: 2,
+        fail_count: 3,
+        vacuous_count: 0,
+        cover_count: 0,
+        first_fail_time: 35,
+        first_hit_time: 15,
+        loc: "demo/x_origin_pipe.sv:34",
+        message: "data_out became 8'hxx after reset deassertion",
+      },
+      {
+        id: "sva-2",
+        label: "a_rst_clears_stage2",
+        kind: "assert",
+        status: "PASS",
+        pass_count: 4,
+        fail_count: 0,
+        vacuous_count: 0,
+        cover_count: 0,
+        first_fail_time: null,
+        first_hit_time: 10,
+        loc: "demo/x_origin_pipe.sv:16",
+        message: "stage2_q cleanly initialized on !rst_n",
+      },
+      {
+        id: "sva-3",
+        label: "a_stall_hold",
+        kind: "assert",
+        status: "VACUOUS",
+        pass_count: 0,
+        fail_count: 0,
+        vacuous_count: 6,
+        cover_count: 0,
+        first_fail_time: null,
+        first_hit_time: 20,
+        loc: "demo/x_origin_pipe.sv:32",
+        message: "Antecedent never triggered in window",
+      },
+      {
+        id: "sva-4",
+        label: "c_pipe_active",
+        kind: "cover",
+        status: "COVERED",
+        pass_count: 0,
+        fail_count: 0,
+        vacuous_count: 0,
+        cover_count: 5,
+        first_fail_time: null,
+        first_hit_time: 25,
+        loc: "demo/x_origin_pipe.sv:33",
+        message: "Pipeline active transfer covered",
+      },
+    ],
+  };
+}
+
+function buildMockDiagnostics(): DiagnosticsReportPayload {
+  return {
+    error_count: 1,
+    warning_count: 2,
+    items: [
+      {
+        id: "diag-1",
+        code: "W2104",
+        severity: "warning",
+        message: "Sequential register 'stage1_q' is not assigned in async/sync reset branch",
+        file: "demo/x_origin_pipe.sv",
+        line: 15,
+        col: 5,
+        snippet: "    if (!rst_n) begin // stage1_q omitted!",
+        caret_len: 10,
+      },
+      {
+        id: "diag-2",
+        code: "E3012",
+        severity: "error",
+        message: "X-propagation detected on output port 'data_out' at t=35",
+        file: "demo/x_origin_pipe.sv",
+        line: 34,
+        col: 7,
+        snippet: "      data_out <= stage2_q;",
+        caret_len: 8,
+      },
+      {
+        id: "diag-3",
+        code: "W1088",
+        severity: "warning",
+        message: "Implicit width match on 8-bit addition expression",
+        file: "demo/x_origin_pipe.sv",
+        line: 32,
+        col: 19,
+        snippet: "      stage1_q <= stage1_q + data_in;",
+        caret_len: 18,
+      },
+    ],
+  };
+}
 
 const DEFAULT_MOCK_MODEL_INFOS: OllamaModelInfo[] = [
   {
@@ -423,6 +672,26 @@ export function resetMockBackend(demo: DemoKey = "x-origin"): void {
     },
   ];
   mockActiveThreadId = "thread-1";
+  mockActiveForces = [];
+  mockBreakpointSeq = 2;
+  mockBreakpoints = [
+    {
+      id: 1,
+      kind: "line",
+      enabled: true,
+      file: "demo/x_origin_pipe.sv",
+      line: 15,
+      hit_count: 1,
+    },
+    {
+      id: 2,
+      kind: "signal",
+      enabled: true,
+      signal: "x_origin_pipe.data_out",
+      condition_value: "8'hxx",
+      hit_count: 1,
+    },
+  ];
 }
 
 function applyMockUiCommand(cmd: Record<string, unknown>): UiState {
@@ -930,6 +1199,10 @@ export const backend = {
         vp.cursor_primary = sc.time;
         label = `Run to End -> t=${sc.time} (Δ=${sc.delta_count})`;
         break;
+      case "stop":
+        sc.stop_reason = "paused";
+        label = `Paused simulation @ t=${sc.time}`;
+        break;
     }
     mockState = {
       ...mockState,
@@ -1414,5 +1687,169 @@ export const backend = {
     return () => {
       mockListeners.delete(onEvent);
     };
+  },
+
+  // --- Feature Panels & Interactive Debug RPCs ---
+
+  async getCoverage(): Promise<CoverageReportPayload> {
+    if (isTauriRuntime()) {
+      return invokeEndpoint<CoverageReportPayload>("/rpc/coverage");
+    }
+    return structuredClone(buildMockCoverage());
+  },
+
+  async getPower(): Promise<PowerReportPayload> {
+    if (isTauriRuntime()) {
+      return invokeEndpoint<PowerReportPayload>("/rpc/power");
+    }
+    return structuredClone(buildMockPower());
+  },
+
+  async getAssertions(): Promise<AssertionsReportPayload> {
+    if (isTauriRuntime()) {
+      return invokeEndpoint<AssertionsReportPayload>("/rpc/assertions");
+    }
+    return structuredClone(buildMockAssertions());
+  },
+
+  async getDiagnostics(): Promise<DiagnosticsReportPayload> {
+    if (isTauriRuntime()) {
+      return invokeEndpoint<DiagnosticsReportPayload>("/rpc/diagnostics");
+    }
+    return structuredClone(buildMockDiagnostics());
+  },
+
+  async forceSignal(path: string, value: string): Promise<ForceActionResponse> {
+    if (isTauriRuntime()) {
+      return invokeEndpoint<ForceActionResponse>("/rpc/force", { path, value });
+    }
+    const simTime = mockState.sim_control.time;
+    const existing = mockActiveForces.find((f) => f.path === path);
+    if (existing) {
+      existing.value = value;
+      existing.kind = "force";
+      existing.applied_at_time = simTime;
+    } else {
+      mockActiveForces.push({ path, value, kind: "force", applied_at_time: simTime });
+    }
+    mockState = {
+      ...mockState,
+      sim_control: { ...mockState.sim_control, forced_count: mockActiveForces.length },
+      console: [
+        ...mockState.console,
+        { source: "debug", headline: `force ${path} = ${value}`, detail: `@ t=${simTime}` },
+      ],
+    };
+    notifyMock();
+    return {
+      ok: true,
+      path,
+      value,
+      kind: "force",
+      active_forces: structuredClone(mockActiveForces),
+      sim_time: simTime,
+    };
+  },
+
+  async releaseSignal(path: string): Promise<ForceActionResponse> {
+    if (isTauriRuntime()) {
+      return invokeEndpoint<ForceActionResponse>("/rpc/release", { path });
+    }
+    const simTime = mockState.sim_control.time;
+    mockActiveForces = mockActiveForces.filter((f) => f.path !== path);
+    mockState = {
+      ...mockState,
+      sim_control: { ...mockState.sim_control, forced_count: mockActiveForces.length },
+      console: [
+        ...mockState.console,
+        { source: "debug", headline: `release ${path}`, detail: `@ t=${simTime}` },
+      ],
+    };
+    notifyMock();
+    return {
+      ok: true,
+      path,
+      kind: "release",
+      active_forces: structuredClone(mockActiveForces),
+      sim_time: simTime,
+    };
+  },
+
+  async depositSignal(path: string, value: string): Promise<ForceActionResponse> {
+    if (isTauriRuntime()) {
+      return invokeEndpoint<ForceActionResponse>("/rpc/deposit", { path, value });
+    }
+    const simTime = mockState.sim_control.time;
+    mockState = {
+      ...mockState,
+      console: [
+        ...mockState.console,
+        { source: "debug", headline: `deposit ${path} = ${value}`, detail: `@ t=${simTime}` },
+      ],
+    };
+    notifyMock();
+    return {
+      ok: true,
+      path,
+      value,
+      kind: "deposit",
+      active_forces: structuredClone(mockActiveForces),
+      sim_time: simTime,
+    };
+  },
+
+  async listBreakpoints(): Promise<BreakpointsResponse> {
+    if (isTauriRuntime()) {
+      return invokeEndpoint<BreakpointsResponse>("/rpc/breakpoints");
+    }
+    return { breakpoints: structuredClone(mockBreakpoints) };
+  },
+
+  async addBreakpoint(bp: {
+    kind: BreakpointKind;
+    file?: string;
+    line?: number;
+    signal?: string;
+    condition_value?: string;
+    time?: number;
+  }): Promise<BreakpointsResponse> {
+    if (isTauriRuntime()) {
+      return invokeEndpoint<BreakpointsResponse>("/rpc/breakpoints", { op: "add", ...bp });
+    }
+    const entry: BreakpointEntry = {
+      id: ++mockBreakpointSeq,
+      kind: bp.kind,
+      enabled: true,
+      file: bp.file ?? null,
+      line: bp.line ?? null,
+      signal: bp.signal ?? null,
+      condition_value: bp.condition_value ?? null,
+      time: bp.time ?? null,
+      hit_count: 0,
+    };
+    mockBreakpoints = [...mockBreakpoints, entry];
+    return { breakpoints: structuredClone(mockBreakpoints) };
+  },
+
+  async toggleBreakpoint(id: number, enabled?: boolean): Promise<BreakpointsResponse> {
+    if (isTauriRuntime()) {
+      return invokeEndpoint<BreakpointsResponse>("/rpc/breakpoints", {
+        op: "toggle",
+        id,
+        enabled,
+      });
+    }
+    mockBreakpoints = mockBreakpoints.map((b) =>
+      b.id === id ? { ...b, enabled: enabled ?? !b.enabled } : b,
+    );
+    return { breakpoints: structuredClone(mockBreakpoints) };
+  },
+
+  async deleteBreakpoint(id: number): Promise<BreakpointsResponse> {
+    if (isTauriRuntime()) {
+      return invokeEndpoint<BreakpointsResponse>("/rpc/breakpoints", { op: "delete", id });
+    }
+    mockBreakpoints = mockBreakpoints.filter((b) => b.id !== id);
+    return { breakpoints: structuredClone(mockBreakpoints) };
   },
 };

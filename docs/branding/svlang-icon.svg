@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+  <defs>
+    <filter id="cardShadow_svlang" x="56" y="64" width="912" height="920" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="18" stdDeviation="22" flood-color="#000000" flood-opacity="0.16"/>
+    </filter>
+    <linearGradient id="bodyWhite_svlang" x1="512" y1="96" x2="512" y2="928" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F5F5F7"/>
+    </linearGradient>
+    <clipPath id="squircleClip_svlang">
+      <rect x="96" y="96" width="832" height="832" rx="188" ry="188"/>
+    </clipPath>
+  </defs>
+
+  <!-- Clean white macOS squircle body with subtle depth shadow (D3 Die Keyline + Silicon Blue) -->
+  <g filter="url(#cardShadow_svlang)">
+    <g clip-path="url(#squircleClip_svlang)">
+      <rect x="96" y="96" width="832" height="832" fill="url(#bodyWhite_svlang)"/>
+      <!-- Subtle graphite inner die keyline -->
+      <rect x="148" y="148" width="728" height="728" rx="142" ry="142" fill="none" stroke="#1D1D1F" stroke-opacity="0.11" stroke-width="7"/>
+      <!-- Centered bold centerpiece: sv// -->
+      <text
+        x="512"
+        y="518"
+        text-anchor="middle"
+        dominant-baseline="central"
+        font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif"
+        font-size="240"
+        font-weight="800"
+        letter-spacing="-8.0"
+      ><tspan fill="#1D1D1F">sv</tspan><tspan fill="#007AFF">//</tspan></text>
+    </g>
+    <!-- Crisp macOS hairline border -->
+    <rect
+      x="98"
+      y="98"
+      width="828"
+      height="828"
+      rx="186"
+      ry="186"
+      stroke="#000000"
+      stroke-opacity="0.09"
+      stroke-width="4"
+    />
+  </g>
+</svg>

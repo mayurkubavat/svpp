@@ -1,12 +1,18 @@
 import { useEffect, useMemo, useState } from "react";
 import { backend, isTauriRuntime } from "./backend";
 import { extractBranchOutcomes } from "./contracts/evidenceContract";
+import { AssertionsPanel } from "./components/AssertionsPanel";
+import { BreakpointsPanel } from "./components/BreakpointsPanel";
 import { CommandPalette, type PaletteCommand } from "./components/CommandPalette";
 import { ConeSchematic } from "./components/ConeSchematic";
 import { ContextBar } from "./components/ContextBar";
+import { CoveragePanel } from "./components/CoveragePanel";
 import { DesignTree } from "./components/DesignTree";
+import { DiagnosticsPanel } from "./components/DiagnosticsPanel";
 import { EvidenceConsole } from "./components/EvidenceConsole";
+import { CommandIcon, HelpIcon, ThemeIcon } from "./components/Icons";
 import { MenuBar, type MenuDef } from "./components/MenuBar";
+import { PowerPanel } from "./components/PowerPanel";
 import { ProposalsCopilot } from "./components/ProposalsCopilot";
 import { ShortcutSheet } from "./components/ShortcutSheet";
 import { SourceView } from "./components/SourceView";
@@ -41,9 +47,19 @@ export function App() {
     shortcutsOpen,
     diffModalOpen,
     whatIfOpen,
+    whatIfInitialTab,
     whatIfTargetSignal,
     whatIfLoading,
     whatIfResult,
+    traceGroups,
+    traceSignalConfigs,
+    expandedBuses,
+    coverageReport,
+    powerReport,
+    assertionsReport,
+    diagnosticsReport,
+    activeForces,
+    breakpoints,
     simBusy,
     aiLoading,
     aiProgressLabel,
@@ -112,29 +128,83 @@ export function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
+      const st = useStudioStore.getState();
       if (mod && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        store.setPaletteOpen(!useStudioStore.getState().paletteOpen);
+        st.setPaletteOpen(!st.paletteOpen);
         return;
       }
       if (mod && e.key.toLowerCase() === "o") {
         e.preventDefault();
-        void store.pickAndLoadFile();
+        void st.pickAndLoadFile();
+        return;
+      }
+      if (mod && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        st.saveSvppwLayout();
         return;
       }
       if (isTypingTarget(e.target)) return;
+
+      const lower = e.key.toLowerCase();
       if (e.key === "?") {
         e.preventDefault();
-        store.setShortcutsOpen(!useStudioStore.getState().shortcutsOpen);
+        st.setShortcutsOpen(!st.shortcutsOpen);
       } else if (e.key === "+" || e.key === "=") {
         e.preventDefault();
-        void store.zoomBy(0.65);
+        void st.zoomBy(0.65);
       } else if (e.key === "-") {
         e.preventDefault();
-        void store.zoomBy(1.5);
-      } else if (e.key.toLowerCase() === "f") {
+        void st.zoomBy(1.5);
+      } else if (lower === "f") {
         e.preventDefault();
-        void store.fitAll();
+        void st.fitAll();
+      } else if (lower === "r" && !mod) {
+        if (st.workspace?.sim_control.available && !st.simBusy) {
+          e.preventDefault();
+          void st.simControl("reset");
+        }
+      } else if (e.key === "F7") {
+        if (st.workspace?.sim_control.available && !st.simBusy && !st.workspace.sim_control.finished) {
+          e.preventDefault();
+          void st.simControl("step_delta");
+        }
+      } else if (e.key === "F8") {
+        if (st.workspace?.sim_control.available && !st.simBusy && !st.workspace.sim_control.finished) {
+          e.preventDefault();
+          void st.simControl("step_time");
+        }
+      } else if (e.key === "F5") {
+        if (st.workspace?.sim_control.available && !st.simBusy && !st.workspace.sim_control.finished) {
+          e.preventDefault();
+          if (e.shiftKey) void st.simControl("run_to_end");
+          else void st.simControl("run_ticks", 50);
+        }
+      } else if (e.key === "F6" && e.shiftKey) {
+        if (st.workspace?.sim_control.available) {
+          e.preventDefault();
+          void st.simControl("stop");
+        }
+      } else if (lower === "w" && !mod) {
+        if (st.workspace?.sim_control.available) {
+          e.preventDefault();
+          st.openWhatIf(st.selectedSignal, "whatif");
+        }
+      } else if (lower === "d" && !mod) {
+        e.preventDefault();
+        st.setDiffModalOpen(true);
+      } else if (lower === "b" && !mod) {
+        e.preventDefault();
+        st.openDockPanel("breakpoints");
+      } else if (lower === "t" && !mod) {
+        e.preventDefault();
+        st.toggleTheme();
+      } else if (lower === "c" && !mod && st.selectedSignal) {
+        e.preventDefault();
+        void st.runCone(st.selectedSignal);
+      } else if (lower === "x" && !mod && st.selectedSignal) {
+        e.preventDefault();
+        void st.runXOrigin(st.selectedSignal);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -152,7 +222,8 @@ export function App() {
         label: "File",
         items: [
           { label: "Open File (.sv / .vcd / .fst)…", keys: "⌘O", onClick: () => void store.pickAndLoadFile() },
-          { label: "Compare Traces (diff_traces)…", onClick: () => store.setDiffModalOpen(true) },
+          { label: "Save Waveform Layout (.svppw)…", keys: "⌘S", onClick: () => store.saveSvppwLayout() },
+          { label: "Compare Traces (diff_traces)…", keys: "D", onClick: () => store.setDiffModalOpen(true) },
           { sep: true },
           { label: "Launchpad / Welcome", checked: showWelcome, onClick: () => store.setShowWelcome(!showWelcome) },
           { label: "Refresh Workspace", onClick: () => void store.refreshAll() },
@@ -188,6 +259,12 @@ export function App() {
           { label: "Layout: Wave + Source", checked: layoutPreset === "wave-source", onClick: () => store.setLayoutPreset("wave-source") },
           { label: "Layout: Full (6 Panes)", checked: layoutPreset === "full", onClick: () => store.setLayoutPreset("full") },
           { sep: true },
+          { label: "Panel: Coverage & UCIS", checked: activeDockPanel === "coverage", onClick: () => store.openDockPanel("coverage") },
+          { label: "Panel: UPF 3.1 Power", checked: activeDockPanel === "power", onClick: () => store.openDockPanel("power") },
+          { label: "Panel: SVA Assertions", checked: activeDockPanel === "assertions", onClick: () => store.openDockPanel("assertions") },
+          { label: "Panel: Diagnostics", checked: activeDockPanel === "diagnostics", onClick: () => store.openDockPanel("diagnostics") },
+          { label: "Panel: Breakpoints & Forces", keys: "B", checked: activeDockPanel === "breakpoints", onClick: () => store.openDockPanel("breakpoints") },
+          { sep: true },
           { label: "Zoom In", keys: "+", onClick: () => void store.zoomBy(0.65) },
           { label: "Zoom Out", keys: "-", onClick: () => void store.zoomBy(1.5) },
           { label: "Fit Full Trace", keys: "F", onClick: () => void store.fitAll() },
@@ -205,18 +282,26 @@ export function App() {
           { label: "Inspect Full Scope @ C1", onClick: () => void store.runInspectAll() },
           {
             label: "Trace Driver Cone (Selected)",
+            keys: "C",
             disabled: !selectedSignal,
             onClick: () => selectedSignal && void store.runCone(selectedSignal),
           },
           {
             label: "Find X-Origin (Selected)",
+            keys: "X",
             disabled: !selectedSignal,
             onClick: () => selectedSignal && void store.runXOrigin(selectedSignal),
           },
           {
             label: "What-If Counterfactual Force Probe…",
+            keys: "W",
             disabled: !workspace?.sim_control.available,
-            onClick: () => store.openWhatIf(selectedSignal),
+            onClick: () => store.openWhatIf(selectedSignal, "whatif"),
+          },
+          {
+            label: "Force / Release / Deposit Signal…",
+            disabled: !workspace?.sim_control.available,
+            onClick: () => store.openWhatIf(selectedSignal, "force"),
           },
           { sep: true },
           { label: "Diagnose @ C1 with Ollama", onClick: () => void store.diagnoseOllama() },
@@ -230,7 +315,7 @@ export function App() {
         ],
       },
     ],
-    [workspace, layoutPreset, theme, showWelcome, selectedSignal],
+    [workspace, layoutPreset, theme, showWelcome, selectedSignal, activeDockPanel],
   );
 
   const paletteCommands: PaletteCommand[] = useMemo(
@@ -239,13 +324,21 @@ export function App() {
       { id: "demo-c", group: "Demo", label: "Load 4-bit Sync Counter", detail: "demo/sync_counter.sv", run: () => void store.loadDemo("counter") },
       { id: "demo-t", group: "Demo", label: "Load Tri-State Bus", detail: "demo/tristate_bus.sv", run: () => void store.loadDemo("tristate") },
       { id: "file-open", group: "File", label: "Open .sv / .vcd / .fst File…", shortcut: "⌘O", run: () => void store.pickAndLoadFile() },
-      { id: "diff-open", group: "Evidence", label: "Run SC↔RTL Diff Traces", detail: "Seam 5 diff_traces", run: () => store.setDiffModalOpen(true) },
-      { id: "whatif-open", group: "Sim", label: "Open What-If Counterfactual Force Probe", detail: "Zero side-effect snapshot + rollback", run: () => store.openWhatIf(selectedSignal) },
-      { id: "sim-reset", group: "Sim", label: "Simulation: Reset to t=0", run: () => void store.simControl("reset") },
-      { id: "sim-step-delta", group: "Sim", label: "Simulation: Step Δ Cycle", run: () => void store.simControl("step_delta") },
-      { id: "sim-step-time", group: "Sim", label: "Simulation: Step Time", run: () => void store.simControl("step_time") },
-      { id: "sim-run-50", group: "Sim", label: "Simulation: Run +50t", run: () => void store.simControl("run_ticks", 50) },
-      { id: "sim-run-end", group: "Sim", label: "Simulation: Run to End", run: () => void store.simControl("run_to_end") },
+      { id: "layout-save", group: "Wave", label: "Save Waveform Layout (.svppw)", shortcut: "⌘S", run: () => store.saveSvppwLayout() },
+      { id: "diff-open", group: "Evidence", label: "Run SC↔RTL Diff Traces", detail: "Seam 5 diff_traces", shortcut: "D", run: () => store.setDiffModalOpen(true) },
+      { id: "whatif-open", group: "Sim", label: "Open What-If Counterfactual Force Probe", detail: "Zero side-effect snapshot + rollback", shortcut: "W", run: () => store.openWhatIf(selectedSignal, "whatif") },
+      { id: "force-open", group: "Sim", label: "Force / Release / Deposit Signal", detail: "Live simulator override", run: () => store.openWhatIf(selectedSignal, "force") },
+      { id: "panel-cov", group: "Panel", label: "Open Coverage & UCIS Panel", run: () => store.openDockPanel("coverage") },
+      { id: "panel-pwr", group: "Panel", label: "Open UPF 3.1 Power Domains Panel", run: () => store.openDockPanel("power") },
+      { id: "panel-sva", group: "Panel", label: "Open SVA Assertions & Cover Panel", run: () => store.openDockPanel("assertions") },
+      { id: "panel-diag", group: "Panel", label: "Open Compiler Diagnostics Panel", run: () => store.openDockPanel("diagnostics") },
+      { id: "panel-bp", group: "Panel", label: "Open Breakpoints & Forces Panel", shortcut: "B", run: () => store.openDockPanel("breakpoints") },
+      { id: "sim-reset", group: "Sim", label: "Simulation: Reset to t=0", shortcut: "R", run: () => void store.simControl("reset") },
+      { id: "sim-step-delta", group: "Sim", label: "Simulation: Step Δ Cycle", shortcut: "F7", run: () => void store.simControl("step_delta") },
+      { id: "sim-step-time", group: "Sim", label: "Simulation: Step Time", shortcut: "F8", run: () => void store.simControl("step_time") },
+      { id: "sim-run-50", group: "Sim", label: "Simulation: Run +50t", shortcut: "F5", run: () => void store.simControl("run_ticks", 50) },
+      { id: "sim-run-end", group: "Sim", label: "Simulation: Run to End", shortcut: "⇧F5", run: () => void store.simControl("run_to_end") },
+      { id: "sim-stop", group: "Sim", label: "Simulation: Stop / Pause", shortcut: "⇧F6", run: () => void store.simControl("stop") },
       { id: "inspect-all", group: "Evidence", label: "Inspect Full Scope @ C1", detail: "Seam 1 inspect_state", run: () => void store.runInspectAll() },
       { id: "ollama-diag", group: "Copilot", label: "Diagnose @ C1 with Ollama", detail: workspace?.ollama_url, run: () => void store.diagnoseOllama() },
       { id: "layout-debug", group: "Layout", label: "Preset: Debug", run: () => store.setLayoutPreset("debug") },
@@ -270,7 +363,7 @@ export function App() {
         run: () => void store.runXOrigin(sig.path),
       })),
     ],
-    [workspace, theme, showWelcome, allSignals],
+    [workspace, theme, showWelcome, allSignals, selectedSignal],
   );
 
   const slots: DockSlots = useMemo(
@@ -283,9 +376,10 @@ export function App() {
           simAvailable={workspace?.sim_control.available ?? false}
           onSelectSignal={(p) => store.selectSignal(p)}
           onToggleWatch={(p) => void store.toggleWatchSignal(p)}
+          onAddSignals={(paths) => void store.addSignalsToWaveform(paths)}
           onRunCone={(p) => void store.runCone(p)}
           onRunXOrigin={(p) => void store.runXOrigin(p)}
-          onOpenWhatIf={(p) => store.openWhatIf(p)}
+          onOpenWhatIf={(p) => store.openWhatIf(p, "whatif")}
         />
       ),
       trace: (
@@ -295,13 +389,26 @@ export function App() {
           radix={radix}
           theme={theme}
           selectedSignal={selectedSignal}
+          traceGroups={traceGroups}
+          traceSignalConfigs={traceSignalConfigs}
+          expandedBuses={expandedBuses}
           onSelectSignal={(p) => store.selectSignal(p)}
           onFocusTime={(s, e, c1, c2) => void store.focusTime(s, e, c1, c2)}
           onZoomBy={(f, a) => void store.zoomBy(f, a)}
           onReorderSignal={(p, d) => void store.reorderWatchedSignal(p, d)}
+          onMoveSignalTo={(from, to) => void store.moveWatchedSignalTo(from, to)}
+          onAddSignals={(paths) => void store.addSignalsToWaveform(paths)}
           onRemoveSignal={(p) => void store.removeWatchedSignal(p)}
           onRunCone={(p) => void store.runCone(p)}
           onRunXOrigin={(p) => void store.runXOrigin(p)}
+          onOpenForce={(p) => store.openWhatIf(p, "force")}
+          onSetSignalConfig={(p, cfg) => store.setSignalConfig(p, cfg)}
+          onToggleExpandBus={(p) => store.toggleExpandBus(p)}
+          onCreateGroup={(nm, initSig) => store.createTraceGroup(nm, initSig)}
+          onRenameGroup={(id, nm) => store.renameTraceGroup(id, nm)}
+          onToggleGroup={(id) => store.toggleTraceGroup(id)}
+          onDeleteGroup={(id) => store.deleteTraceGroup(id)}
+          onAssignSignalGroup={(p, gid) => store.assignSignalToGroup(p, gid)}
         />
       ),
       source: (
@@ -313,10 +420,12 @@ export function App() {
           causalSignals={workspace?.ui_state.highlighted_cone ?? []}
           branchOutcomes={extractBranchOutcomes(workspace?.last_evidence ?? null)}
           liveSignals={allSignals}
+          breakpoints={breakpoints}
           c1={workspace?.ui_state.viewport.cursor_primary ?? null}
           theme={theme}
           onSelectFile={(f) => void store.focusSource(f, 1)}
           onJumpBranch={(f, ln) => void store.focusSource(f, ln)}
+          onToggleLineBreakpoint={(f, ln) => void store.toggleLineBreakpoint(f, ln)}
         />
       ),
       schematic: (
@@ -376,7 +485,7 @@ export function App() {
           onJumpSource={(f, ln) => void store.focusSource(f, ln)}
           onJumpSignalTime={(sig, t) => void store.jumpToSignalTime(sig, t)}
           onOpenCone={(sig) => void store.runCone(sig)}
-          onOpenWhatIf={(sig) => store.openWhatIf(sig)}
+          onOpenWhatIf={(sig) => store.openWhatIf(sig, "whatif")}
         />
       ),
       evidence: (
@@ -391,6 +500,70 @@ export function App() {
           }}
         />
       ),
+      coverage: (
+        <CoveragePanel
+          report={coverageReport}
+          onRefresh={() => void store.refreshCoverage()}
+        />
+      ),
+      power: (
+        <PowerPanel
+          report={powerReport}
+          onRefresh={() => void store.refreshPower()}
+          onJumpSource={(f, ln) => {
+            store.openDockPanel("source");
+            void store.focusSource(f, ln);
+          }}
+        />
+      ),
+      assertions: (
+        <AssertionsPanel
+          report={assertionsReport}
+          onRefresh={() => void store.refreshAssertions()}
+          onJumpTime={(t, lbl) => {
+            const vp = workspace?.ui_state.viewport;
+            const endMax = Math.max(20, workspace?.end_time ?? 100);
+            const span = vp ? Math.max(20, vp.t_end - vp.t_start) : endMax;
+            const ns = Math.max(0, t - Math.floor(span / 4));
+            const ne = Math.min(endMax, Math.max(ns + 20, ns + span));
+            void store.focusTime(ns, ne, t, vp?.cursor_secondary ?? null);
+            store.openDockPanel("waveform");
+            useStudioStore.setState({ statusMessage: `Jumped C1 to ${lbl} @ t=${t}` });
+          }}
+          onJumpSource={(f, ln) => {
+            store.openDockPanel("source");
+            void store.focusSource(f, ln);
+          }}
+        />
+      ),
+      diagnostics: (
+        <DiagnosticsPanel
+          report={diagnosticsReport}
+          onRefresh={() => void store.refreshDiagnostics()}
+          onJumpSource={(f, ln) => {
+            store.openDockPanel("source");
+            void store.focusSource(f, ln);
+          }}
+        />
+      ),
+      breakpoints: (
+        <BreakpointsPanel
+          breakpoints={breakpoints}
+          activeForces={activeForces}
+          sourceFiles={workspace?.source_files ?? []}
+          signals={allSignals}
+          onAddBreakpoint={(bp) => void store.addBreakpoint(bp)}
+          onToggleBreakpoint={(id) => void store.toggleBreakpoint(id)}
+          onDeleteBreakpoint={(id) => void store.deleteBreakpoint(id)}
+          onJumpSource={(f, ln) => {
+            store.openDockPanel("source");
+            void store.focusSource(f, ln);
+          }}
+          onForceSignal={(p, v) => void store.forceSignal(p, v)}
+          onDepositSignal={(p, v) => void store.depositSignal(p, v)}
+          onReleaseSignal={(p) => void store.releaseSignal(p)}
+        />
+      ),
     }),
     [
       workspace,
@@ -402,6 +575,15 @@ export function App() {
       radix,
       theme,
       allSignals,
+      traceGroups,
+      traceSignalConfigs,
+      expandedBuses,
+      coverageReport,
+      powerReport,
+      assertionsReport,
+      diagnosticsReport,
+      activeForces,
+      breakpoints,
       copilotMessages,
       copilotThreads,
       activeThreadId,
@@ -447,91 +629,108 @@ export function App() {
   return (
     <div className={`app ${isMcpAppSurface ? "mcp-app-mode" : ""}`}>
       <MenuBar menus={menus} macOverlay={isTauriRuntime()}>
-        <button
-          type="button"
-          className="driver-pill ollama-pill mono small"
-          data-testid="ollama-status-pill"
-          onClick={() => void store.checkOllamaStatus(true)}
-          title={
-            ollamaStatus?.reachable
-              ? `Local Ollama (${ollamaStatus.url}) · models: ${ollamaStatus.models.join(", ") || "none"}. Click to refresh.`
-              : `Local Ollama (${workspace?.ollama_url ?? "http://127.0.0.1:11434"})${ollamaStatus?.error ? ` · ${ollamaStatus.error}` : ""}. Click to re-check.`
-          }
-        >
-          <span className={`driver-dot ${ollamaDotClass}`} />
-          {ollamaPillLabel}
-        </button>
-        <span
-          className="driver-pill mcp-pill mono small"
-          data-testid="mcp-bridge-pill"
-          style={{ marginLeft: 5 }}
-          title={
-            mcpMailbox?.enabled
-              ? `Live atomic MCP mailbox bridge: ${mcpMailbox.dir ?? "~/.svpp/live-bridge"}${mcpMailbox.last_command ? ` · last: ${mcpMailbox.last_command}` : ""}`
-              : "MCP mailbox bridge disabled (--no-bridge)"
-          }
-        >
-          <span className={`driver-dot ${mcpMailbox?.enabled ? "online" : ""}`} />
-          {mcpLabel}
-        </span>
-        <span
-          className="driver-pill mono small"
-          title="Live loopback AI UI driver status"
-          style={{ marginLeft: 5 }}
-        >
-          <span className={`driver-dot ${workspace?.driver_port ? "online" : ""}`} />
-          {driverLabel}
-        </span>
-        <select
-          className="theme-select small"
-          data-testid="theme-switcher"
-          aria-label="Theme preset"
-          title="Switch Studio color theme"
-          value={theme}
-          onChange={(e) => store.setTheme(e.target.value as ThemeId)}
-        >
-          {STUDIO_THEMES.map((t) => (
-            <option key={t.id} value={t.id}>
-              {t.label}
-            </option>
-          ))}
-        </select>
-        <button
-          type="button"
-          className="btn small palette-trigger"
-          onClick={() => store.setPaletteOpen(true)}
-          title="Open Command Palette (Cmd+K / Ctrl+K)"
-        >
-          ⌘K
-        </button>
-        <button
-          type="button"
-          className="btn small help-trigger"
-          onClick={() => store.setShortcutsOpen(true)}
-          title="Keyboard & Workflow Guide (?)"
-          aria-label="Keyboard shortcuts"
-        >
-          ?
-        </button>
-      </MenuBar>
+        <ContextBar
+          workspace={workspace}
+          radix={radix}
+          simBusy={simBusy}
+          activeDockPanel={activeDockPanel}
+          breakpointCount={breakpoints.filter((b) => b.enabled).length}
+          diagnosticErrorCount={diagnosticsReport?.error_count ?? 0}
+          assertionFailCount={assertionsReport?.failed ?? 0}
+          onLoadDemo={(d) => void store.loadDemo(d)}
+          onPickFile={() => void store.pickAndLoadFile()}
+          onSimControl={(act, ticks) => void store.simControl(act, ticks)}
+          onOpenWhatIf={() => store.openWhatIf(selectedSignal, "whatif")}
+          onZoomIn={() => void store.zoomBy(0.65)}
+          onZoomOut={() => void store.zoomBy(1.5)}
+          onFitAll={() => void store.fitAll()}
+          onRadixChange={(r) => store.setRadix(r)}
+          onOpenDiff={() => store.setDiffModalOpen(true)}
+          onSaveLayout={() => store.saveSvppwLayout()}
+          onLoadLayoutJson={(txt) => void store.loadSvppwLayout(txt)}
+          onOpenPanel={(panel) => store.openDockPanel(panel)}
+        />
 
-      <ContextBar
-        workspace={workspace}
-        radix={radix}
-        layoutPreset={layoutPreset}
-        simBusy={simBusy}
-        onLoadDemo={(d) => void store.loadDemo(d)}
-        onLoadFile={(p, m) => void store.loadFile(p, m)}
-        onPickFile={() => void store.pickAndLoadFile()}
-        onSimControl={(act, ticks) => void store.simControl(act, ticks)}
-        onOpenWhatIf={() => store.openWhatIf(selectedSignal)}
-        onZoomIn={() => void store.zoomBy(0.65)}
-        onZoomOut={() => void store.zoomBy(1.5)}
-        onFitAll={() => void store.fitAll()}
-        onRadixChange={(r) => store.setRadix(r)}
-        onLayoutChange={(p) => store.setLayoutPreset(p)}
-        onOpenDiff={() => store.setDiffModalOpen(true)}
-      />
+        <span className="spacer" />
+
+        {/* Compact Status Dots + Theme + Command Palette + Shortcuts */}
+        <div className="toolbar-right-cluster">
+          <button
+            type="button"
+            className="driver-pill ollama-pill mono small"
+            data-testid="ollama-status-pill"
+            onClick={() => void store.checkOllamaStatus(true)}
+            title={
+              ollamaStatus?.reachable
+                ? `Local Ollama (${ollamaStatus.url}) · models: ${ollamaStatus.models.join(", ") || "none"}. Click to refresh.`
+                : `Local Ollama (${workspace?.ollama_url ?? "http://127.0.0.1:11434"})${ollamaStatus?.error ? ` · ${ollamaStatus.error}` : ""}. Click to re-check.`
+            }
+          >
+            <span className={`driver-dot ${ollamaDotClass}`} />
+            <span className="pill-compact-label">{ollamaPillLabel}</span>
+          </button>
+
+          <span
+            className="driver-pill mcp-pill mono small"
+            data-testid="mcp-bridge-pill"
+            title={
+              mcpMailbox?.enabled
+                ? `Live atomic MCP mailbox bridge: ${mcpMailbox.dir ?? "~/.svpp/live-bridge"}${mcpMailbox.last_command ? ` · last: ${mcpMailbox.last_command}` : ""}`
+                : "MCP mailbox bridge disabled (--no-bridge)"
+            }
+          >
+            <span className={`driver-dot ${mcpMailbox?.enabled ? "online" : ""}`} />
+            <span className="pill-compact-label">{mcpLabel}</span>
+          </span>
+
+          <div className="seg-group" role="group" aria-label="Appearance and help">
+            <button
+              type="button"
+              className="ico-btn"
+              aria-label="Cycle theme"
+              data-testid="tb-theme-toggle"
+              title="Cycle Studio Theme (T)"
+              onClick={() => store.toggleTheme()}
+            >
+              <ThemeIcon />
+            </button>
+            <select
+              className="seg-select small theme-select"
+              data-testid="theme-switcher"
+              aria-label="Theme preset"
+              title="Switch Studio color theme"
+              value={theme}
+              onChange={(e) => store.setTheme(e.target.value as ThemeId)}
+            >
+              {STUDIO_THEMES.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.shortLabel}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className="ico-btn"
+              aria-label="Command Palette"
+              data-testid="tb-command-palette"
+              onClick={() => store.setPaletteOpen(true)}
+              title="Open Command Palette (⌘K)"
+            >
+              <CommandIcon />
+            </button>
+            <button
+              type="button"
+              className="ico-btn"
+              aria-label="Keyboard shortcuts"
+              data-testid="tb-shortcuts"
+              onClick={() => store.setShortcutsOpen(true)}
+              title="Keyboard & Workflow Guide (?)"
+            >
+              <HelpIcon />
+            </button>
+          </div>
+        </div>
+      </MenuBar>
 
       {(statusMessage || errorMessage) && (
         <div className={`banner ${errorMessage ? "banner-err" : "banner-ok"} small`}>
@@ -569,7 +768,11 @@ export function App() {
           {workspace ? `${workspace.signal_count} signals · end_time=${workspace.end_time} ticks` : "Initializing…"}
         </span>
         <span className="spacer" />
-        <span className="muted">
+        <span className="driver-pill mono small" data-testid="driver-status-pill" title="Live loopback AI UI driver status">
+          <span className={`driver-dot ${workspace?.driver_port ? "online" : ""}`} />
+          {driverLabel}
+        </span>
+        <span className="muted" style={{ marginLeft: 8 }}>
           {isTauriRuntime()
             ? `C++23 Native Host (${sseMode.toUpperCase()})`
             : isMcpAppSurface
@@ -591,6 +794,7 @@ export function App() {
 
       <WhatIfDrawer
         open={whatIfOpen}
+        initialTab={whatIfInitialTab}
         signals={allSignals}
         initialSignal={whatIfTargetSignal}
         defaultStartTime={
@@ -602,9 +806,13 @@ export function App() {
         simAvailable={workspace?.sim_control.available ?? false}
         loading={whatIfLoading}
         result={whatIfResult}
+        activeForces={activeForces}
         onClose={() => store.setWhatIfOpen(false)}
         onRun={(forces, ticks, atTime) => void store.runWhatIf(forces, ticks, atTime)}
         onJumpSignal={(path, tStart, tEnd) => void store.jumpToWhatIfSignal(path, tStart, tEnd)}
+        onForceSignal={(p, v) => void store.forceSignal(p, v)}
+        onDepositSignal={(p, v) => void store.depositSignal(p, v)}
+        onReleaseSignal={(p) => void store.releaseSignal(p)}
       />
 
       {diffModalOpen && (

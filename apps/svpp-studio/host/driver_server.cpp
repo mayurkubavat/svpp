@@ -531,6 +531,21 @@ bool DriverServer::HandleClient(int client_fd) {
     return false;
   }
 
+  // Direct `/rpc/<name>` JSON RPC routes (`/rpc/coverage`, `/rpc/power`, `/rpc/assertions`,
+  // `/rpc/diagnostics`, `/rpc/force`, `/rpc/release`, `/rpc/deposit`, `/rpc/breakpoints`).
+  if ((method == "GET" || method == "POST") && path.starts_with("/rpc/")) {
+    const std::string_view rpc_name = path.substr(5u);
+    const std::string_view args_str = (method == "POST" && !body.empty()) ? body : "{}";
+    auto res = controller_.DispatchRpc(rpc_name, args_str);
+    if (res.has_value()) {
+      SendHttpResponse(client_fd, "200 OK", "application/json; charset=utf-8", *res);
+    } else {
+      SendHttpResponse(client_fd, "400 Bad Request", "application/json; charset=utf-8",
+                       MakeErrorJson(res.error().message));
+    }
+    return false;
+  }
+
   // Static asset serving from `dist_dir_` (prevents path traversal & absolute-path override).
   if (method == "GET") {
     std::string rel = (path == "/" || path.empty()) ? "index.html" : std::string(path.substr(1));

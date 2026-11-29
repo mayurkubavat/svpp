@@ -23,6 +23,11 @@ export interface DockSlots {
   schematic: React.ReactNode;
   proposals: React.ReactNode;
   evidence: React.ReactNode;
+  coverage?: React.ReactNode;
+  power?: React.ReactNode;
+  assertions?: React.ReactNode;
+  diagnostics?: React.ReactNode;
+  breakpoints?: React.ReactNode;
 }
 
 interface MountedPanel {
@@ -170,6 +175,19 @@ const PANEL_ALIAS: Record<string, string> = {
   copilot: "panel-proposals",
   console: "panel-evidence",
   evidence: "panel-evidence",
+  coverage: "panel-coverage",
+  power: "panel-power",
+  assertions: "panel-assertions",
+  diagnostics: "panel-diagnostics",
+  breakpoints: "panel-breakpoints",
+};
+
+const DYNAMIC_PANEL_META: Record<string, { slot: keyof DockSlots; title: string }> = {
+  "panel-coverage": { slot: "coverage", title: "Coverage & UCIS" },
+  "panel-power": { slot: "power", title: "UPF 3.1 Power" },
+  "panel-assertions": { slot: "assertions", title: "SVA Assertions" },
+  "panel-diagnostics": { slot: "diagnostics", title: "Diagnostics" },
+  "panel-breakpoints": { slot: "breakpoints", title: "Breakpoints & Forces" },
 };
 
 export function WorkbenchDock({
@@ -244,7 +262,23 @@ export function WorkbenchDock({
     if (!activePanel || !apiRef.current) return;
     const panelId = PANEL_ALIAS[activePanel.toLowerCase()];
     if (!panelId) return;
-    const target = apiRef.current.getPanel(panelId);
+    let target = apiRef.current.getPanel(panelId);
+    if (!target) {
+      const meta = DYNAMIC_PANEL_META[panelId];
+      if (meta) {
+        const refPanel =
+          apiRef.current.getPanel("panel-source") ??
+          apiRef.current.getPanel("panel-evidence") ??
+          apiRef.current.getPanel("panel-trace");
+        target = apiRef.current.addPanel({
+          id: panelId,
+          component: "slot",
+          title: meta.title,
+          params: { slot: meta.slot },
+          position: refPanel ? { referencePanel: refPanel, direction: "within" } : undefined,
+        });
+      }
+    }
     target?.api.setActive();
   }, [activePanel]);
 

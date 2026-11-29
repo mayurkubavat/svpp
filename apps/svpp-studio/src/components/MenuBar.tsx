@@ -1,8 +1,8 @@
-// InFormal.app-grade dense top MenuBar with macOS Overlay drag region,
-// keyboard navigation, Driver status badge, Theme toggle, Cmd+K, and ? trigger.
+// Unified macOS-native dense single top MenuBar & Toolbar shell with
+// D3 `SvppLogo`, keyboard-navigable menus, and inline segmented toolbar slot.
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Logo } from "./Logo";
+import { SvppLogo } from "./Logo";
 
 export type MenuItem =
   | {
@@ -132,12 +132,17 @@ export function MenuBar({
   const dragProps = macOverlay ? { "data-tauri-drag-region": "" } : {};
 
   return (
-    <div className={`menubar ${macOverlay ? "mac-overlay" : ""}`} ref={bar} {...dragProps}>
+    <header
+      className={`menubar unified-toolbar ${macOverlay ? "mac-overlay" : ""}`}
+      data-testid="unified-top-toolbar"
+      ref={bar}
+      {...dragProps}
+    >
       <span className="menubar-brand" title="SV++ Verification Workbench" {...dragProps}>
-        <Logo size={26} />
+        <SvppLogo size={24} />
         <span className="brand-name strong">SV++</span>
       </span>
-      <div role="menubar" aria-label="Main menu" style={{ display: "contents" }}>
+      <div role="menubar" aria-label="Main menu" className="menubar-menus">
         {menus.map((m, idx) => (
           <div key={m.label} className="menu">
             <button
@@ -191,8 +196,10 @@ export function MenuBar({
           </div>
         ))}
       </div>
-      <span className="spacer" {...dragProps} />
-      {children}
-    </div>
+      <span className="vsep" />
+      <div className="unified-toolbar-body" role="toolbar" aria-label="Workbench controls">
+        {children}
+      </div>
+    </header>
   );
 }

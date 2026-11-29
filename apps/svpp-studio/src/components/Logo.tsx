@@ -1,18 +1,97 @@
-// Crisp clean-white macOS squircle `sv++` SVG mark — D3 (Die Keyline +
-// Silicon Indigo `++`, 150% scale): pure-white squircle, subtle graphite inner
-// keyline, centered bold `#1D1D1F` `sv` + `#5856D6` `++`.
+// Unified D3 Suite SVG Logo Family:
+// Pure-white macOS squircle + subtle graphite inner die keyline + centered bold
+// `#1D1D1F` base glyph + tool-specific Silicon accent color:
+//   - sv++         (`sv++`, Silicon Indigo  #5856D6)
+//   - InFormal     (`in⊢`,  Silicon Emerald #248A3D)
+//   - svlang       (`sv//`, Silicon Blue    #007AFF)
+//   - SiliconPaper (`sp◇`,  Silicon Copper  #EA580C)
 
-export function Logo({ size = 18 }: { size?: number }) {
-  const clipId = `svpp-cal-clip-${size}`;
+import { useId } from "react";
+
+export type SuiteToolId = "svpp" | "informal" | "svlang" | "siliconpaper";
+
+export interface SuiteBrandSpec {
+  id: SuiteToolId;
+  name: string;
+  role: string;
+  base: string;
+  accent: string;
+  hex: string;
+  accentName: string;
+  letterSpacing: string;
+}
+
+export const SUITE_BRANDS: Record<SuiteToolId, SuiteBrandSpec> = {
+  svpp: {
+    id: "svpp",
+    name: "sv++",
+    role: "Simulator",
+    base: "sv",
+    accent: "++",
+    hex: "#5856D6",
+    accentName: "Silicon Indigo",
+    letterSpacing: "-0.6",
+  },
+  informal: {
+    id: "informal",
+    name: "InFormal",
+    role: "Formal Prover",
+    base: "in",
+    accent: "⊢",
+    hex: "#248A3D",
+    accentName: "Silicon Emerald",
+    letterSpacing: "-0.45",
+  },
+  svlang: {
+    id: "svlang",
+    name: "svlang",
+    role: "Compiler / Lint",
+    base: "sv",
+    accent: "//",
+    hex: "#007AFF",
+    accentName: "Silicon Blue",
+    letterSpacing: "-0.55",
+  },
+  siliconpaper: {
+    id: "siliconpaper",
+    name: "SiliconPaper",
+    role: "Arch Diagrams",
+    base: "sp",
+    accent: "◇",
+    hex: "#EA580C",
+    accentName: "Silicon Copper",
+    letterSpacing: "-0.45",
+  },
+};
+
+export function SuiteLogo({
+  tool,
+  size = 24,
+  className = "svpp-logo",
+  title,
+}: {
+  tool: SuiteToolId;
+  size?: number;
+  className?: string;
+  title?: string;
+}) {
+  const spec = SUITE_BRANDS[tool];
+  const uid = useId().replace(/:/g, "");
+  const clipId = `suite-clip-${spec.id}-${uid}`;
   return (
     <svg
       width={size}
       height={size}
       viewBox="0 0 64 64"
       fill="none"
-      aria-hidden="true"
-      className="svpp-logo"
+      role={title ? "img" : undefined}
+      aria-label={title}
+      aria-hidden={title ? undefined : true}
+      data-suite-tool={spec.id}
+      data-testid={`suite-logo-${spec.id}`}
+      className={className}
     >
+      {title && <title>{title}</title>}
       <defs>
         <clipPath id={clipId}>
           <rect x="3" y="3" width="58" height="58" rx="14" ry="14" />
@@ -40,10 +119,10 @@ export function Logo({ size = 18 }: { size?: number }) {
           fontFamily="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif"
           fontSize="17.25"
           fontWeight="800"
-          letterSpacing="-0.6"
+          letterSpacing={spec.letterSpacing}
         >
-          <tspan fill="#1D1D1F">sv</tspan>
-          <tspan fill="#5856D6">++</tspan>
+          <tspan fill="#1D1D1F">{spec.base}</tspan>
+          <tspan fill={spec.hex}>{spec.accent}</tspan>
         </text>
       </g>
       <rect
@@ -58,4 +137,24 @@ export function Logo({ size = 18 }: { size?: number }) {
       />
     </svg>
   );
+}
+
+export function SvppLogo({ size = 24, className, title }: { size?: number; className?: string; title?: string }) {
+  return <SuiteLogo tool="svpp" size={size} className={className} title={title} />;
+}
+
+export function InformalLogo({ size = 24, className, title }: { size?: number; className?: string; title?: string }) {
+  return <SuiteLogo tool="informal" size={size} className={className} title={title} />;
+}
+
+export function SvlangLogo({ size = 24, className, title }: { size?: number; className?: string; title?: string }) {
+  return <SuiteLogo tool="svlang" size={size} className={className} title={title} />;
+}
+
+export function SiliconPaperLogo({ size = 24, className, title }: { size?: number; className?: string; title?: string }) {
+  return <SuiteLogo tool="siliconpaper" size={size} className={className} title={title} />;
+}
+
+export function Logo({ size = 18 }: { size?: number }) {
+  return <SvppLogo size={size} />;
 }

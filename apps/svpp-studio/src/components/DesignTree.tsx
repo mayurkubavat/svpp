@@ -1,15 +1,30 @@
 // Filterable hierarchical scope & signal tree with bit widths,
 // live 4-state value badges @ C1 (X red, Z amber, 1 emerald, 0 cyan),
-// one-click Pin/Unpin, Cone, and X-Origin actions.
+// HTML5 Drag-and-Drop (individual signals, buses, or whole scopes -> TraceView),
+// double-click & compact hover `+` add to waveform, Cone, X-Origin, and What-If/Force.
 
 import { useMemo, useState } from "react";
+import { PlusIcon } from "./Icons";
 import type { ScopeNode, SignalSummary } from "../types";
+
+export const DND_SIGNALS_MIME = "application/x-svpp-signals";
 
 function valueClass(sig: SignalSummary): string {
   if (sig.has_x) return "val-x";
   if (sig.has_z) return "val-z";
   if (sig.value_at_c1.endsWith("'b1") || sig.value_at_c1 === "1") return "val-one";
   return "val-zero";
+}
+
+function attachDragPayload(e: React.DragEvent, paths: string[]) {
+  const payload = JSON.stringify(paths);
+  try {
+    e.dataTransfer.setData(DND_SIGNALS_MIME, payload);
+    e.dataTransfer.setData("text/plain", paths.join("\n"));
+    e.dataTransfer.effectAllowed = "copy";
+  } catch {
+    // jsdom / constrained drag environments may omit setData
+  }
 }
 
 export function DesignTree({
@@ -19,6 +34,7 @@ export function DesignTree({
   simAvailable,
   onSelectSignal,
   onToggleWatch,
+  onAddSignals,
   onRunCone,
   onRunXOrigin,
   onOpenWhatIf,
@@ -29,6 +45,7 @@ export function DesignTree({
   simAvailable?: boolean;
   onSelectSignal: (path: string) => void;
   onToggleWatch: (path: string) => void;
+  onAddSignals?: (paths: string[]) => void;
   onRunCone: (path: string) => void;
   onRunXOrigin: (path: string) => void;
   onOpenWhatIf?: (path: string) => void;
@@ -54,6 +71,15 @@ export function DesignTree({
 
   const totalSignals = scopes.reduce((acc, s) => acc + s.signals.length, 0);
 
+  const addSignalPaths = (paths: string[]) => {
+    if (paths.length === 0) return;
+    if (onAddSignals) {
+      onAddSignals(paths);
+    } else {
+      for (const p of paths) onToggleWatch(p);
+    }
+  };
+
   return (
     <div className="pane-column" data-testid="design-tree">
       <div className="pane-bar">
@@ -76,28 +102,53 @@ export function DesignTree({
         ) : (
           filteredScopes.map((sc) => {
             const isClosed = !!collapsed[sc.scope];
+            const scopePaths = sc.signals.map((s) => s.path);
             return (
               <div key={sc.scope} className="tree-scope" role="treeitem" aria-expanded={!isClosed}>
-                <button
-                  type="button"
-                  className="tree-scope-head"
-                  onClick={() =>
-                    setCollapsed((prev) => ({ ...prev, [sc.scope]: !prev[sc.scope] }))
-                  }
+                <div
+                  className="tree-scope-head-wrap"
+                  draggable
+                  data-testid={`tree-scope-${sc.scope}`}
+                  onDragStart={(e) => attachDragPayload(e, scopePaths)}
                 >
-                  <span className="tree-caret">{isClosed ? "▸" : "▾"}</span>
-                  <span className="mono strong ellipsis">{sc.scope}</span>
-                  <span className="spacer" />
-                  <span className="muted small mono">{sc.signals.length}</span>
-                </button>
+                  <button
+                    type="button"
+                    className="tree-scope-head"
+                    onClick={() =>
+                      setCollapsed((prev) => ({ ...prev, [sc.scope]: !prev[sc.scope] }))
+                    }
+                  >
+                    <span className="tree-caret">{isClosed ? "▸" : "▾"}</span>
+                    <span className="mono strong ellipsis">{sc.scope}</span>
+                    <span className="spacer" />
+                    <span className="muted small mono">{sc.signals.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="tree-add-btn"
+                    aria-label={`Add scope ${sc.scope} to waveform`}
+                    data-testid={`tree-add-scope-${sc.scope}`}
+                    title={`Add all ${sc.signals.length} signals in ${sc.scope} to waveform (or drag scope)`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      addSignalPaths(scopePaths);
+                    }}
+                  >
+                    <PlusIcon size={12} />
+                  </button>
+                </div>
 
                 {!isClosed && (
                   <div className="tree-signals" role="group">
                     {sc.signals.map((sig) => (
                       <div
                         key={sig.path}
+                        draggable
+                        data-testid={`tree-sig-${sig.path}`}
                         className={`tree-sig-row ${sig.in_cone ? "in-cone" : ""} ${selectedSignal === sig.path ? "selected" : ""}`}
+                        onDragStart={(e) => attachDragPayload(e, [sig.path])}
                         onClick={() => onSelectSignal(sig.path)}
+                        onDoubleClick={() => addSignalPaths([sig.path])}
                         onContextMenu={(e) => {
                           if (!simAvailable || !onOpenWhatIf) return;
                           e.preventDefault();
@@ -118,7 +169,7 @@ export function DesignTree({
                           {sig.watched ? "●" : "○"}
                         </button>
 
-                        <span className="tree-sig-name mono ellipsis" title={sig.path}>
+                        <span className="tree-sig-name mono ellipsis" title={`${sig.path} (drag or double-click to add)`}>
                           {sig.name}
                           {sig.width > 1 && (
                             <span className="sig-width muted">[{sig.width - 1}:0]</span>
@@ -133,6 +184,19 @@ export function DesignTree({
                         </span>
 
                         <div className="tree-sig-actions">
+                          <button
+                            type="button"
+                            className="mini-btn tree-hover-add"
+                            aria-label={`Add ${sig.path} to waveform`}
+                            data-testid={`tree-add-${sig.path}`}
+                            title={`Add ${sig.path} to waveform`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              addSignalPaths([sig.path]);
+                            }}
+                          >
+                            +
+                          </button>
                           <button
                             type="button"
                             className="mini-btn"
