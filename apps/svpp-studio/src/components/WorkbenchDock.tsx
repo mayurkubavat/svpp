@@ -190,6 +190,34 @@ const DYNAMIC_PANEL_META: Record<string, { slot: keyof DockSlots; title: string 
   "panel-breakpoints": { slot: "breakpoints", title: "Breakpoints & Forces" },
 };
 
+export function clearOrphanedDockviewDropzones(root: HTMLElement | Document | null = document): number {
+  if (!root) return 0;
+  let removed = 0;
+  const overlaySelectors = [
+    ".dv-drop-target-dropzone",
+    ".dv-drop-target-selection",
+    ".dv-drop-target-anchor",
+    ".dv-dnd-compass",
+    ".dv-dnd-compass-edge-preview",
+  ].join(", ");
+
+  for (const el of Array.from(root.querySelectorAll(overlaySelectors))) {
+    el.remove();
+    removed += 1;
+  }
+
+  const staleClasses = ["dv-drop-target", "dv-tab-dragging", "dv-dragged", "dv-tab-ghost-drag"];
+  for (const cls of staleClasses) {
+    if (root instanceof HTMLElement) {
+      root.classList.remove(cls);
+    }
+    for (const el of Array.from(root.querySelectorAll(`.${cls}`))) {
+      el.classList.remove(cls);
+    }
+  }
+  return removed;
+}
+
 export function WorkbenchDock({
   preset,
   slots,
@@ -244,7 +272,64 @@ export function WorkbenchDock({
     appliedPreset.current = preset;
     applyPresetLayout(api, preset);
 
+    // Safety cleanup so cancelled / cross-window / Escape drags can NEVER leave
+    // an orphaned Dockview gray/tinted dropzone box stuck over any pane.
+    let dragActive = false;
+    let rafId: number | null = null;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+
+    const cancelScheduledCleanup = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (timerId !== null) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
+    };
+
+    const scheduleCleanup = (immediate = false) => {
+      dragActive = false;
+      cancelScheduledCleanup();
+      if (immediate) {
+        clearOrphanedDockviewDropzones(host);
+      }
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        if (!dragActive) clearOrphanedDockviewDropzones(host);
+      });
+      timerId = setTimeout(() => {
+        timerId = null;
+        if (!dragActive) clearOrphanedDockviewDropzones(host);
+      }, 60);
+    };
+
+    const onDragStart = () => {
+      dragActive = true;
+      cancelScheduledCleanup();
+    };
+    const onDragFinish = () => scheduleCleanup(false);
+    const onWindowBlur = () => scheduleCleanup(true);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        scheduleCleanup(true);
+      }
+    };
+
+    window.addEventListener("dragstart", onDragStart, true);
+    window.addEventListener("dragend", onDragFinish, true);
+    window.addEventListener("drop", onDragFinish, true);
+    window.addEventListener("blur", onWindowBlur);
+    window.addEventListener("keydown", onKeyDown, true);
+
     return () => {
+      cancelScheduledCleanup();
+      window.removeEventListener("dragstart", onDragStart, true);
+      window.removeEventListener("dragend", onDragFinish, true);
+      window.removeEventListener("drop", onDragFinish, true);
+      window.removeEventListener("blur", onWindowBlur);
+      window.removeEventListener("keydown", onKeyDown, true);
       api.dispose();
       apiRef.current = null;
       setPanels([]);
