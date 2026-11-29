@@ -1,25 +1,25 @@
 {
   "schema": "svpp.ieee_conformance/1",
-  "generated_utc": "2026-11-29T07:56:17Z",
+  "generated_utc": "2026-11-29T08:30:06Z",
   "skipped": false,
   "smoke": false,
-  "svpp_bin": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-svtests-scoreboard/out/build/dev/apps/svpp/svpp",
+  "svpp_bin": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-verifier/out/build/release/apps/svpp/svpp",
   "sv_tests_dir": "/Users/mkubavat/Silicon/git/svlang/references/corpus/sv-tests",
-  "wall_seconds": 5.22,
+  "wall_seconds": 1.29,
   "totals": {
     "total": 831,
-    "pass": 654,
-    "fail": 177,
+    "pass": 660,
+    "fail": 171,
     "crash": 0,
     "timeout": 0,
-    "pass_rate_pct": 78.7,
+    "pass_rate_pct": 79.4,
     "non_uvm_total": 739,
-    "non_uvm_pass": 592,
-    "non_uvm_pass_rate_pct": 80.1,
+    "non_uvm_pass": 598,
+    "non_uvm_pass_rate_pct": 80.9,
     "should_fail_total": 74,
     "should_fail_pass": 46,
     "sim_total": 333,
-    "sim_pass": 181
+    "sim_pass": 184
   },
   "chapters": {
     "chapter-5": {
@@ -40,11 +40,11 @@
     "chapter-6": {
       "title": "\u00a76 Data types",
       "total": 84,
-      "pass": 70,
-      "fail": 14,
+      "pass": 71,
+      "fail": 13,
       "crash": 0,
       "timeout": 0,
-      "pass_rate_pct": 83.3,
+      "pass_rate_pct": 84.5,
       "should_fail_total": 13,
       "should_fail_pass": 3,
       "sim_total": 13,
@@ -115,26 +115,26 @@
     "chapter-11": {
       "title": "\u00a711 Operators and expressions",
       "total": 88,
-      "pass": 69,
-      "fail": 19,
+      "pass": 70,
+      "fail": 18,
       "crash": 0,
       "timeout": 0,
-      "pass_rate_pct": 78.4,
+      "pass_rate_pct": 79.5,
       "should_fail_total": 3,
       "should_fail_pass": 1,
       "sim_total": 53,
-      "sim_pass": 38,
+      "sim_pass": 39,
       "uvm_total": 0,
       "uvm_pass": 0
     },
     "chapter-12": {
       "title": "\u00a712 Procedural programming statements",
       "total": 27,
-      "pass": 26,
-      "fail": 1,
+      "pass": 27,
+      "fail": 0,
       "crash": 0,
       "timeout": 0,
-      "pass_rate_pct": 96.3,
+      "pass_rate_pct": 100.0,
       "should_fail_total": 0,
       "should_fail_pass": 0,
       "sim_total": 2,
@@ -145,15 +145,15 @@
     "chapter-13": {
       "title": "\u00a713 Tasks and functions",
       "total": 15,
-      "pass": 12,
-      "fail": 3,
+      "pass": 13,
+      "fail": 2,
       "crash": 0,
       "timeout": 0,
-      "pass_rate_pct": 80.0,
+      "pass_rate_pct": 86.7,
       "should_fail_total": 2,
       "should_fail_pass": 0,
       "sim_total": 14,
-      "sim_pass": 11,
+      "sim_pass": 12,
       "uvm_total": 0,
       "uvm_pass": 0
     },
@@ -220,15 +220,15 @@
     "chapter-20": {
       "title": "\u00a720 Utility system tasks and functions",
       "total": 47,
-      "pass": 26,
-      "fail": 21,
+      "pass": 28,
+      "fail": 19,
       "crash": 0,
       "timeout": 0,
-      "pass_rate_pct": 55.3,
+      "pass_rate_pct": 59.6,
       "should_fail_total": 0,
       "should_fail_pass": 0,
       "sim_total": 38,
-      "sim_pass": 18,
+      "sim_pass": 19,
       "uvm_total": 0,
       "uvm_pass": 0
     },
@@ -326,7 +326,7 @@
   "top_failure_buckets": [
     {
       "bucket": "sim assertion failed: :assert: (<N> == <N>)",
-      "count": 48,
+      "count": 47,
       "examples": [
         "chapter-7/arrays/associative/alloc.sv",
         "chapter-7/arrays/associative/locator-methods/find-first-index.sv",
@@ -335,7 +335,7 @@
     },
     {
       "bucket": "unknown identifier '<tok>'",
-      "count": 36,
+      "count": 34,
       "examples": [
         "chapter-8/8.8--typed_constructor.sv",
         "chapter-9/9.4.2.4--event_sequence.sv",
@@ -370,21 +370,21 @@
       ]
     },
     {
-      "bucket": "expected '<tok>', got '<tok>' ('<tok>')",
-      "count": 5,
-      "examples": [
-        "chapter-6/6.20.2--parameter_aggregate.sv",
-        "chapter-7/structures/unpacked/default-value.sv",
-        "chapter-11/11.3.6--assign_in_expr-sim.sv"
-      ]
-    },
-    {
       "bucket": "non-constant expression",
       "count": 4,
       "examples": [
         "chapter-7/queues/delete_assign.sv",
         "chapter-7/queues/insert_assign.sv",
         "chapter-7/queues/pop_back_assing.sv"
+      ]
+    },
+    {
+      "bucket": "expected '<tok>', got '<tok>' ('<tok>')",
+      "count": 4,
+      "examples": [
+        "chapter-7/structures/unpacked/default-value.sv",
+        "chapter-11/11.3.6--assign_in_expr-sim.sv",
+        "chapter-11/11.3.6--assign_in_expr.sv"
       ]
     },
     {
@@ -412,15 +412,6 @@
         "chapter-7/arrays/associative/arguments.sv",
         "chapter-7/arrays/associative/assignment.sv",
         "chapter-7/arrays/unpacked/ordering-methods/reverse.sv"
-      ]
-    },
-    {
-      "bucket": "expected expression, got '<tok>'",
-      "count": 3,
-      "examples": [
-        "chapter-12/12.5.4--case_set.sv",
-        "chapter-16/16.13--sequence-multiclock-uvm.sv",
-        "chapter-20/20.9--isunknown.sv"
       ]
     },
     {
@@ -454,6 +445,14 @@
       "examples": [
         "chapter-11/11.4.14.2--reorder_stream-sim.sv",
         "chapter-11/11.4.14.2--reorder_stream_byte-sim.sv"
+      ]
+    },
+    {
+      "bucket": "expected expression, got '<tok>'",
+      "count": 2,
+      "examples": [
+        "chapter-16/16.13--sequence-multiclock-uvm.sv",
+        "chapter-20/20.9--isunknown.sv"
       ]
     },
     {
@@ -659,18 +658,6 @@
       "rc": 0,
       "reason": "false accept on should_fail test (enum numerical expression without casting)",
       "diagnostic": ""
-    },
-    {
-      "chapter": "chapter-6",
-      "path": "chapter-6/6.20.2--parameter_aggregate.sv",
-      "name": "parameter_aggregate",
-      "mode": "check",
-      "should_fail": false,
-      "uses_uvm": false,
-      "status": "FAIL",
-      "rc": 1,
-      "reason": "non-zero exit (rc=1)",
-      "diagnostic": "/Users/mkubavat/Silicon/git/svlang/references/corpus/sv-tests/tests/chapter-6/6.20.2--parameter_aggregate.sv:16:27: error[E2002]: expected ';', got '[' ('[')"
     },
     {
       "chapter": "chapter-6",
@@ -1814,18 +1801,6 @@
     },
     {
       "chapter": "chapter-11",
-      "path": "chapter-11/11.4.13--set_member-sim.sv",
-      "name": "set_member_sim",
-      "mode": "simulation",
-      "should_fail": false,
-      "uses_uvm": false,
-      "status": "FAIL",
-      "rc": 0,
-      "reason": "sim assertion failed: :assert: (1 == 0)",
-      "diagnostic": "sim assertion failed: :assert: (1 == 0)"
-    },
-    {
-      "chapter": "chapter-11",
       "path": "chapter-11/11.4.14.2--reorder_stream-sim.sv",
       "name": "reorder_stream_sim",
       "mode": "simulation",
@@ -1885,18 +1860,6 @@
       "diagnostic": ""
     },
     {
-      "chapter": "chapter-12",
-      "path": "chapter-12/12.5.4--case_set.sv",
-      "name": "case_set",
-      "mode": "check",
-      "should_fail": false,
-      "uses_uvm": false,
-      "status": "FAIL",
-      "rc": 1,
-      "reason": "non-zero exit (rc=1)",
-      "diagnostic": "/Users/mkubavat/Silicon/git/svlang/references/corpus/sv-tests/tests/chapter-12/12.5.4--case_set.sv:21:13: error[E2002]: expected expression, got '['"
-    },
-    {
       "chapter": "chapter-13",
       "path": "chapter-13/13.4.1--function-void-return.sv",
       "name": "function_void_return",
@@ -1907,18 +1870,6 @@
       "rc": 0,
       "reason": "false accept on should_fail test (void function returns value)",
       "diagnostic": "45+90="
-    },
-    {
-      "chapter": "chapter-13",
-      "path": "chapter-13/13.4.3--const-function.sv",
-      "name": "const_function",
-      "mode": "simulation",
-      "should_fail": false,
-      "uses_uvm": false,
-      "status": "FAIL",
-      "rc": 1,
-      "reason": "non-zero exit (rc=1)",
-      "diagnostic": "/Users/mkubavat/Silicon/git/svlang/references/corpus/sv-tests/tests/chapter-13/13.4.3--const-function.sv:18:19: error[E3099]: unsupported function call in constant expression"
     },
     {
       "chapter": "chapter-13",
@@ -1966,7 +1917,7 @@
       "status": "FAIL",
       "rc": 1,
       "reason": "non-zero exit (rc=1)",
-      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-svtests-scoreboard/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
+      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-verifier/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
     },
     {
       "chapter": "chapter-16",
@@ -1978,7 +1929,7 @@
       "status": "FAIL",
       "rc": 1,
       "reason": "non-zero exit (rc=1)",
-      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-svtests-scoreboard/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
+      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-verifier/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
     },
     {
       "chapter": "chapter-16",
@@ -2002,7 +1953,7 @@
       "status": "FAIL",
       "rc": 1,
       "reason": "non-zero exit (rc=1)",
-      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-svtests-scoreboard/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
+      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-verifier/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
     },
     {
       "chapter": "chapter-16",
@@ -2014,7 +1965,7 @@
       "status": "FAIL",
       "rc": 1,
       "reason": "non-zero exit (rc=1)",
-      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-svtests-scoreboard/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
+      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-verifier/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
     },
     {
       "chapter": "chapter-16",
@@ -2026,7 +1977,7 @@
       "status": "FAIL",
       "rc": 1,
       "reason": "non-zero exit (rc=1)",
-      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-svtests-scoreboard/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
+      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-verifier/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
     },
     {
       "chapter": "chapter-16",
@@ -2038,7 +1989,7 @@
       "status": "FAIL",
       "rc": 1,
       "reason": "non-zero exit (rc=1)",
-      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-svtests-scoreboard/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
+      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-verifier/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
     },
     {
       "chapter": "chapter-16",
@@ -2062,7 +2013,7 @@
       "status": "FAIL",
       "rc": 1,
       "reason": "non-zero exit (rc=1)",
-      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-svtests-scoreboard/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
+      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-verifier/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
     },
     {
       "chapter": "chapter-16",
@@ -2074,7 +2025,7 @@
       "status": "FAIL",
       "rc": 1,
       "reason": "non-zero exit (rc=1)",
-      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-svtests-scoreboard/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
+      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-verifier/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
     },
     {
       "chapter": "chapter-16",
@@ -2086,7 +2037,7 @@
       "status": "FAIL",
       "rc": 1,
       "reason": "non-zero exit (rc=1)",
-      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-svtests-scoreboard/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
+      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-verifier/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
     },
     {
       "chapter": "chapter-16",
@@ -2098,7 +2049,7 @@
       "status": "FAIL",
       "rc": 1,
       "reason": "non-zero exit (rc=1)",
-      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-svtests-scoreboard/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
+      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-verifier/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
     },
     {
       "chapter": "chapter-16",
@@ -2110,7 +2061,7 @@
       "status": "FAIL",
       "rc": 1,
       "reason": "non-zero exit (rc=1)",
-      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-svtests-scoreboard/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
+      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-verifier/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
     },
     {
       "chapter": "chapter-16",
@@ -2122,7 +2073,7 @@
       "status": "FAIL",
       "rc": 1,
       "reason": "non-zero exit (rc=1)",
-      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-svtests-scoreboard/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
+      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-verifier/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
     },
     {
       "chapter": "chapter-16",
@@ -2134,7 +2085,7 @@
       "status": "FAIL",
       "rc": 1,
       "reason": "non-zero exit (rc=1)",
-      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-svtests-scoreboard/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
+      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-verifier/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
     },
     {
       "chapter": "chapter-16",
@@ -2146,7 +2097,7 @@
       "status": "FAIL",
       "rc": 1,
       "reason": "non-zero exit (rc=1)",
-      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-svtests-scoreboard/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
+      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-verifier/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
     },
     {
       "chapter": "chapter-16",
@@ -2158,7 +2109,7 @@
       "status": "FAIL",
       "rc": 1,
       "reason": "non-zero exit (rc=1)",
-      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-svtests-scoreboard/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
+      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-verifier/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
     },
     {
       "chapter": "chapter-16",
@@ -2170,7 +2121,7 @@
       "status": "FAIL",
       "rc": 1,
       "reason": "non-zero exit (rc=1)",
-      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-svtests-scoreboard/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
+      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-verifier/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
     },
     {
       "chapter": "chapter-16",
@@ -2182,7 +2133,7 @@
       "status": "FAIL",
       "rc": 1,
       "reason": "non-zero exit (rc=1)",
-      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-svtests-scoreboard/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
+      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-verifier/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
     },
     {
       "chapter": "chapter-16",
@@ -2194,7 +2145,7 @@
       "status": "FAIL",
       "rc": 1,
       "reason": "non-zero exit (rc=1)",
-      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-svtests-scoreboard/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
+      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-verifier/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
     },
     {
       "chapter": "chapter-16",
@@ -2206,7 +2157,7 @@
       "status": "FAIL",
       "rc": 1,
       "reason": "non-zero exit (rc=1)",
-      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-svtests-scoreboard/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
+      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-verifier/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
     },
     {
       "chapter": "chapter-16",
@@ -2218,7 +2169,7 @@
       "status": "FAIL",
       "rc": 1,
       "reason": "non-zero exit (rc=1)",
-      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-svtests-scoreboard/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
+      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-verifier/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
     },
     {
       "chapter": "chapter-16",
@@ -2230,7 +2181,7 @@
       "status": "FAIL",
       "rc": 1,
       "reason": "non-zero exit (rc=1)",
-      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-svtests-scoreboard/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
+      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-verifier/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
     },
     {
       "chapter": "chapter-16",
@@ -2242,7 +2193,7 @@
       "status": "FAIL",
       "rc": 1,
       "reason": "non-zero exit (rc=1)",
-      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-svtests-scoreboard/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
+      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-verifier/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
     },
     {
       "chapter": "chapter-16",
@@ -2254,7 +2205,7 @@
       "status": "FAIL",
       "rc": 1,
       "reason": "non-zero exit (rc=1)",
-      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-svtests-scoreboard/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
+      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-verifier/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
     },
     {
       "chapter": "chapter-16",
@@ -2266,7 +2217,7 @@
       "status": "FAIL",
       "rc": 1,
       "reason": "non-zero exit (rc=1)",
-      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-svtests-scoreboard/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
+      "diagnostic": "/Users/mkubavat/Silicon/git/svpp/out/wt/t3-verifier/share/uvm/uvm_macros.svh:133:28: error[E3005]: unknown identifier 'label'"
     },
     {
       "chapter": "chapter-18",
@@ -2339,30 +2290,6 @@
       "rc": 1,
       "reason": "non-zero exit (rc=1)",
       "diagnostic": "/Users/mkubavat/Silicon/git/svlang/references/corpus/sv-tests/tests/chapter-20/20.15--random.sv:20:17: error[E3005]: unknown identifier '$random'"
-    },
-    {
-      "chapter": "chapter-20",
-      "path": "chapter-20/20.3--realtime.sv",
-      "name": "realtime_task",
-      "mode": "check",
-      "should_fail": false,
-      "uses_uvm": false,
-      "status": "FAIL",
-      "rc": 1,
-      "reason": "non-zero exit (rc=1)",
-      "diagnostic": "/Users/mkubavat/Silicon/git/svlang/references/corpus/sv-tests/tests/chapter-20/20.3--realtime.sv:19:11: error[E3005]: unknown identifier '$realtime'"
-    },
-    {
-      "chapter": "chapter-20",
-      "path": "chapter-20/20.4--timeformat.sv",
-      "name": "timeformat_task",
-      "mode": "simulation",
-      "should_fail": false,
-      "uses_uvm": false,
-      "status": "FAIL",
-      "rc": 1,
-      "reason": "non-zero exit (rc=1)",
-      "diagnostic": "/Users/mkubavat/Silicon/git/svlang/references/corpus/sv-tests/tests/chapter-20/20.4--timeformat.sv:24:17: error[E3005]: unknown identifier '$realtime'"
     },
     {
       "chapter": "chapter-20",
