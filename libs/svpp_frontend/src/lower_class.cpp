@@ -24,10 +24,10 @@ void Lowerer::RegisterAllClassDefinitions() {
     class_decls_.push_back(cls);
   }
   for (const auto& [pname, pdecl] : elab_.packages) {
-    (void)pname;
     for (const lang::ModuleItem& item : pdecl->items) {
       if (const auto* cls = std::get_if<lang::ClassDecl>(&item.node); cls != nullptr) {
         class_decls_.push_back(cls);
+        class_decl_pkg_.emplace(cls, pname);
       }
     }
   }
@@ -53,6 +53,8 @@ void Lowerer::RegisterAllClassDefinitions() {
     });
     design_.class_by_name.emplace(cls->name, cid);
     class_ast_by_id_.push_back(cls);
+    const auto pkg_it = class_decl_pkg_.find(cls);
+    class_pkg_by_id_.push_back(pkg_it != class_decl_pkg_.end() ? pkg_it->second : std::string{});
     class_param_envs_.emplace_back();
     BindDefaultClassParams(cid, *cls);
   }
@@ -80,6 +82,8 @@ void Lowerer::RegisterAllClassDefinitions() {
     });
     design_.class_by_name.emplace(mangled, cid);
     class_ast_by_id_.push_back(cls);
+    const auto pkg_it = class_decl_pkg_.find(cls);
+    class_pkg_by_id_.push_back(pkg_it != class_decl_pkg_.end() ? pkg_it->second : std::string{});
     class_param_envs_.emplace_back();
     BindDefaultClassParams(cid, *cls);
     ApplyClassSpecOverrides(cid, *cls, spec);
@@ -459,7 +463,7 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
       }
       const lang::SubprogramDecl* impl_decl = &m;
       std::optional<size_t> impl_scope = std::nullopt;
-      std::string impl_pkg;
+      std::string impl_pkg = (ci < class_pkg_by_id_.size()) ? class_pkg_by_id_[ci] : std::string{};
       if (m.is_extern) {
         if (m.is_pure) {
           continue;
@@ -925,18 +929,22 @@ Status Lowerer::LowerAllSubprogramBodies() {
               .class_id = lmeta.class_id,
               .enum_id = lmeta.enum_id,
           };
-          ir::IrExprPtr init_e;
-          if (const auto* ne = std::get_if<lang::NewExpr>(&lv.init->node); ne != nullptr) {
-            SVPP_ASSIGN_OR_RETURN(init_e, LowerNewExpr(*ne, init_lhs, *lv.init, ps.scope_idx, &fb,
-                                                       ps.pkg_name, lv.loc));
-          } else {
-            SVPP_ASSIGN_OR_RETURN(init_e,
-                                  LowerExpr(*lv.init, ps.scope_idx, &fb, &lrt, ps.pkg_name));
+          Result<ir::IrExprPtr> init_res =
+              (std::holds_alternative<lang::NewExpr>(lv.init->node))
+                  ? LowerNewExpr(std::get<lang::NewExpr>(lv.init->node), init_lhs, *lv.init,
+                                 ps.scope_idx, &fb, ps.pkg_name, lv.loc)
+                  : LowerExpr(*lv.init, ps.scope_idx, &fb, &lrt, ps.pkg_name);
+          if (!init_res.has_value()) {
+            if (!Recovering()) {
+              return std::unexpected(std::move(init_res).error());
+            }
+            RecordLowerError(init_res.error());
+            continue;
           }
           ir_sub.body.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
               .node = ir::AssignIrStmt{.non_blocking = false,
                                        .lhs = std::move(init_lhs),
-                                       .rhs = std::move(init_e),
+                                       .rhs = std::move(*init_res),
                                        .intra_delay = nullptr},
               .loc = lv.loc,
           }));
@@ -946,8 +954,15 @@ Status Lowerer::LowerAllSubprogramBodies() {
 
     for (const lang::StmtPtr& st : sub.body) {
       current_class_ = ps.owner_class;
-      SVPP_ASSIGN_OR_RETURN(ir::IrStmtPtr ir_st, LowerStmt(*st, ps.scope_idx, &fb, ps.pkg_name));
-      ir_sub.body.push_back(std::move(ir_st));
+      auto st_res = LowerStmt(*st, ps.scope_idx, &fb, ps.pkg_name);
+      if (!st_res.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(st_res).error());
+        }
+        RecordLowerError(st_res.error());
+        continue;
+      }
+      ir_sub.body.push_back(std::move(*st_res));
     }
     current_class_ = ClassId::Invalid();
     current_return_type_.reset();

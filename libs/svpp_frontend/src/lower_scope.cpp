@@ -207,6 +207,9 @@ Result<ir::SimDesign> Lowerer::Run() {
     }
   }
 
+  // Pass 1a: Allocate package-level global variables (IEEE 1800 §26.2, e.g., `uvm_pkg` globals).
+  RegisterPackageGlobalVars();
+
   // Pass 1b: Pre-register all `clocking` blocks across all scopes so parent modules,
   // subprograms, and `##N` cycle delays see child interface clocking blocks.
   RegisterAllClockingBlocksEnhanced();

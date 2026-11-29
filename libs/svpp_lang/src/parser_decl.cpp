@@ -44,6 +44,7 @@ Status Parser::ParseParamStmt(std::vector<ModuleItem>& items) {
     p.type = CloneDataType(base_type);
     p.name = std::move(name);
     p.loc = loc;
+    SVPP_RETURN_IF_ERROR(ParseUnpackedDims(p.unpacked_dims));
     if (Match(TokenKind::kAssign)) {
       SVPP_ASSIGN_OR_RETURN(p.default_value, ParseExpr());
     }
@@ -389,14 +390,19 @@ Status Parser::ParseConnList(std::vector<NamedConn>& out) {
     } else if (Match(TokenKind::kDot)) {
       SVPP_ASSIGN_OR_RETURN(std::string pname, ExpectIdent("named port/parameter"));
       ExprPtr expr;
+      bool is_unconnected = false;
       if (Match(TokenKind::kLParen)) {
-        if (!Check(TokenKind::kRParen)) {
+        if (Check(TokenKind::kRParen)) {
+          is_unconnected = true;
+        } else {
           SVPP_ASSIGN_OR_RETURN(expr, ParseExpr());
         }
         SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
       }
-      out.push_back(
-          NamedConn{.is_wildcard = false, .port_name = std::move(pname), .expr = std::move(expr)});
+      out.push_back(NamedConn{.is_wildcard = false,
+                              .is_unconnected = is_unconnected,
+                              .port_name = std::move(pname),
+                              .expr = std::move(expr)});
     } else {
       SVPP_ASSIGN_OR_RETURN(ExprPtr expr, ParseExpr());
       out.push_back(NamedConn{.is_wildcard = false, .port_name = {}, .expr = std::move(expr)});

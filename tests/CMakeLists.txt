@@ -40,6 +40,11 @@ target_link_libraries(svpp_sched_sva_ieee_test PRIVATE svpp::frontend svpp::sim 
 svpp_apply_test_cxx(svpp_sched_sva_ieee_test)
 gtest_discover_tests(svpp_sched_sva_ieee_test)
 
+add_executable(svpp_real_ip_uvm_gate_test sim/svpp_real_ip_uvm_gate_test.cpp)
+target_link_libraries(svpp_real_ip_uvm_gate_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_real_ip_uvm_gate_test)
+gtest_discover_tests(svpp_real_ip_uvm_gate_test)
+
 add_executable(svpp_runtime_safety_test sim/svpp_runtime_safety_test.cpp)
 target_link_libraries(svpp_runtime_safety_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
 target_compile_definitions(svpp_runtime_safety_test PRIVATE SVPP_CLI_BIN_PATH="$<TARGET_FILE:svpp>")

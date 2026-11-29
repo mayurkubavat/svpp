@@ -456,7 +456,7 @@ Result<Logic4> Lowerer::EvalStaticLogic(const lang::Expr& e, size_t sidx) const 
     if (b->op == lang::BinaryOp::kDiv && r != 0)
       return Logic4::FromI64(32, l / r, true);
   }
-  return std::unexpected(Error::Make(ErrorCode::kElaboration, "non-constant expression", e.loc));
+  return EvalStaticLogicRealIp(e, sidx);
 }
 
 Result<int64_t> Lowerer::EvalStaticI64(const lang::Expr& e, size_t sidx) const {
@@ -499,8 +499,9 @@ uint32_t Lowerer::InferAstExprWidth(const lang::Expr& e, size_t sidx,
       return static_cast<uint32_t>(std::max<int64_t>(1, *b));
     }
   }
-  if (std::holds_alternative<lang::IndexExpr>(e.node)) {
-    return 1;
+  if (const auto* ix = std::get_if<lang::IndexExpr>(&e.node); ix != nullptr) {
+    const uint32_t ew = LookupPackedElemWidth(*ix->base, sidx, fb);
+    return ew > 0u ? ew : 1u;
   }
   return 1;
 }

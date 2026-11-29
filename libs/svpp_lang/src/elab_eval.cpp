@@ -269,9 +269,24 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
           }
           return ConstValue{std::move(out)};
         } else if constexpr (std::is_same_v<T, IndexExpr>) {
+          SVPP_ASSIGN_OR_RETURN(const int64_t idx, EvalElabConstI64(*node.index, env, pkg_envs));
+          if (const auto* bid = std::get_if<IdentExpr>(&node.base->node); bid != nullptr) {
+            const ElabScopeEnv* lookup = &env;
+            if (!bid->package_scope.empty()) {
+              if (const auto pit = pkg_envs.find(bid->package_scope); pit != pkg_envs.end()) {
+                lookup = &pit->second;
+              }
+            }
+            if (const auto ait = lookup->array_params.find(bid->name);
+                ait != lookup->array_params.end()) {
+              if (idx >= 0 && static_cast<size_t>(idx) < ait->second.size()) {
+                return ait->second[static_cast<size_t>(idx)];
+              }
+              return ConstValue{Logic4::Zero(32, false)};
+            }
+          }
           SVPP_ASSIGN_OR_RETURN(Logic4 base,
                                 ExpectLogicConst(EvalElabConst(*node.base, env, pkg_envs), e.loc));
-          SVPP_ASSIGN_OR_RETURN(const int64_t idx, EvalElabConstI64(*node.index, env, pkg_envs));
           if (idx < 0 || std::cmp_greater_equal(idx, base.Width())) {
             return ConstValue{Logic4::AllX(1, false)};
           }
@@ -346,6 +361,7 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
               }
               return ConstValue{Logic4::FromU64(32, 32, true)};
             }
+            return EvalElabConstFuncCall(node, *id, env, pkg_envs, e.loc);
           }
           return std::unexpected(Error::Make(
               ErrorCode::kElaboration, "unsupported function call in constant expression", e.loc));
@@ -383,6 +399,12 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
           } else if (node.target_type == "logic") {
             target_w = 1u;
             target_sg = false;
+          } else if (!node.target_type.empty()) {
+            if (const auto tit = env.typedefs.find(node.target_type); tit != env.typedefs.end()) {
+              target_w = tit->second.width;
+              target_sg = tit->second.is_signed;
+              to_two_state = !tit->second.four_state;
+            }
           } else if (node.width_expr != nullptr) {
             SVPP_ASSIGN_OR_RETURN(const int64_t w,
                                   EvalElabConstI64(*node.width_expr, env, pkg_envs));
@@ -401,8 +423,7 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
           }
           return inner;
         } else {
-          return std::unexpected(Error::Make(ErrorCode::kElaboration,
-                                             "non-constant expression in elaboration", e.loc));
+          return EvalElabComplexExpr(e, env, pkg_envs);
         }
       },
       e.node);

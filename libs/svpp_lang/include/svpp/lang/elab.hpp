@@ -49,6 +49,7 @@ using ConstValue = std::variant<Logic4, std::string>;
 struct GenerateContext {
   std::string prefix;
   std::unordered_map<std::string, ConstValue> params;
+  std::unordered_map<std::string, std::vector<ConstValue>> array_params;
 };
 
 /// Resolved bit layout of a single packed struct or union field (LSB-zero bit offset).
@@ -148,6 +149,8 @@ struct ElaboratedInstance {
   const ModuleDecl* decl = nullptr;  ///< Non-owning pointer into `CompilationUnit`.
 
   std::unordered_map<std::string, ConstValue> params;
+  std::unordered_map<std::string, std::vector<ConstValue>> array_params;
+  std::unordered_map<std::string, ResolvedType> param_types;
   std::unordered_map<std::string, ResolvedType> typedefs;
   std::unordered_map<std::string, Logic4> enum_constants;
 
@@ -199,6 +202,8 @@ struct ElaboratedDesign {
   Timescale timescale{};
   std::vector<ElaboratedInstance> roots;
   std::unordered_map<std::string, const PackageDecl*> packages;
+  std::unordered_map<std::string, std::unordered_map<std::string, ConstValue>> package_params;
+  std::unordered_map<std::string, std::unordered_map<std::string, Logic4>> package_enums;
   std::unordered_map<std::string, const ModuleDecl*> module_decls;
   std::unordered_map<std::string, const ClassDecl*> unit_classes;
   std::vector<const ConstraintDecl*> unit_constraints;

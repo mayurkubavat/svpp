@@ -415,8 +415,10 @@ class Lowerer {
                         const std::vector<std::vector<SignalId>>* sub_reads = nullptr,
                         std::vector<ArrayId>* out_arrays = nullptr,
                         const std::vector<std::vector<ArrayId>>* sub_array_reads = nullptr) const;
-  void CollectLvalWrites(const ir::IrLvalue& lv, std::vector<SignalId>& out) const;
-  void CollectStmtWrites(const ir::IrStmt& s, std::vector<SignalId>& out) const;
+  void CollectLvalWrites(const ir::IrLvalue& lv, std::vector<SignalId>& out,
+                         std::vector<ArrayId>* out_arrays = nullptr) const;
+  void CollectStmtWrites(const ir::IrStmt& s, std::vector<SignalId>& out,
+                         std::vector<ArrayId>* out_arrays = nullptr) const;
   static std::string FormatAstExpr(const lang::Expr& expr, uint32_t depth = 0);
   static ir::IrExprPtr MakeConstU32(uint32_t v, SourceLoc loc);
   std::optional<uint32_t> ResolveSubprogram(const std::string& pkg_scope, const std::string& name,
@@ -427,8 +429,30 @@ class Lowerer {
   lang::ResolvedType ResolveAstTypeQuick(const lang::DataType& dt,
                                          std::optional<size_t> sidx) const;
   Result<Logic4> EvalStaticLogic(const lang::Expr& e, size_t sidx) const;
+  Result<Logic4> EvalStaticLogicRealIp(const lang::Expr& e, size_t sidx) const;
   Result<int64_t> EvalStaticI64(const lang::Expr& e, size_t sidx) const;
   uint32_t InferAstExprWidth(const lang::Expr& e, size_t sidx, const LocalFrameBuilder* fb) const;
+  [[nodiscard]] uint32_t LookupPackedElemWidth(const lang::Expr& base, std::optional<size_t> sidx,
+                                               const LocalFrameBuilder* fb) const;
+  [[nodiscard]] std::optional<Result<ir::IrExprPtr>> TryLower2dPackedOrArrayParamRval(
+      const lang::IndexExpr& node, std::optional<size_t> sidx, LocalFrameBuilder* fb,
+      const std::string& pkg_ctx, SourceLoc loc);
+  [[nodiscard]] std::optional<Result<ir::IrLvalue>> TryLower2dPackedIndexLval(
+      const lang::IndexExpr& ix, std::optional<size_t> sidx, LocalFrameBuilder* fb, SourceLoc loc);
+  [[nodiscard]] const std::vector<lang::ConstValue>* LookupScopeArrayParam(
+      size_t sidx, const std::string& name) const;
+  [[nodiscard]] ir::IrExprPtr TryLowerPackageConstIdent(const lang::IdentExpr& node,
+                                                        std::optional<size_t> sidx,
+                                                        const std::string& pkg_ctx,
+                                                        SourceLoc loc) const;
+  void RegisterPackageGlobalVars();
+  [[nodiscard]] std::optional<ir::IrLvalue> TryLowerPackageVarLval(
+      const lang::IdentExpr& id, std::optional<size_t> sidx) const;
+  Status LowerHvlCallArgs(const std::vector<lang::ExprPtr>& ast_args, std::optional<size_t> sidx,
+                          LocalFrameBuilder* fb, const std::string& pkg_ctx,
+                          const lang::ResolvedType* elem_hint, bool insert_shift, SourceLoc loc,
+                          std::vector<ir::IrExprPtr>& out_args,
+                          std::vector<std::optional<ir::IrLvalue>>& out_lvals);
   [[nodiscard]] std::optional<SignalId> LookupScopeSignal(size_t sidx,
                                                           const std::string& name) const;
   [[nodiscard]] std::optional<ArrayId> LookupScopeArray(size_t sidx, const std::string& name) const;
@@ -455,12 +479,15 @@ class Lowerer {
   std::vector<ScopeContext> scopes_;
   std::vector<const lang::ClassDecl*> class_decls_;
   std::vector<const lang::ClassDecl*> class_ast_by_id_;
+  std::vector<std::string> class_pkg_by_id_;
+  std::unordered_map<const lang::ClassDecl*, std::string> class_decl_pkg_;
   std::vector<PendingCovergroup> pending_covergroups_;
   std::vector<ClassParamEnv> class_param_envs_;
   std::unordered_map<std::string, uint32_t> enum_by_key_;
   ClassId current_class_ = ClassId::Invalid();
   std::optional<std::pair<SignalId, ir::IrEdge>> current_proc_clock_;
   std::unordered_map<std::string, std::unordered_map<std::string, uint32_t>> pkg_subprograms_;
+  std::unordered_map<std::string, std::unordered_map<std::string, SignalId>> pkg_signals_;
   std::unordered_map<std::string, uint32_t> unit_subprograms_;
   std::vector<PendingSubprogram> pending_subprograms_;
   std::unordered_map<std::string, lang::ResolvedType> block_typedefs_;

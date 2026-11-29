@@ -74,6 +74,12 @@ const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
           sit != scopes_[*sidx].signal_types.end()) {
         return &sit->second;
       }
+      if (scopes_[*sidx].elab != nullptr) {
+        const auto& ptypes = scopes_[*sidx].elab->param_types;
+        if (const auto pit = ptypes.find(id->name); pit != ptypes.end()) {
+          return &pit->second;
+        }
+      }
     }
   }
   // Array element of packed struct: `tbl[2]` -> element type `elem_t`!
@@ -150,21 +156,33 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
   // 2. Slice or bit-select on packed struct field or signal/local/array!
   if (const auto* sl = std::get_if<lang::SliceExpr>(&expr.node); sl != nullptr) {
     SVPP_ASSIGN_OR_RETURN(ir::IrLvalue base_lv, LowerLvalue(*sl->base, sidx, fb));
-    SVPP_ASSIGN_OR_RETURN(const int64_t a, EvalStaticI64(*sl->lhs, sidx.value_or(0)));
     SVPP_ASSIGN_OR_RETURN(const int64_t b, EvalStaticI64(*sl->rhs, sidx.value_or(0)));
-    uint32_t rel_lsb = 0;
-    uint32_t w = 1;
     if (sl->kind == lang::SliceKind::kConstRange) {
-      w = static_cast<uint32_t>(std::abs(a - b) + 1);
-      rel_lsb = static_cast<uint32_t>(std::min(a, b));
-    } else if (sl->kind == lang::SliceKind::kIndexedPlus) {
-      w = static_cast<uint32_t>(std::max<int64_t>(1, b));
-      rel_lsb = static_cast<uint32_t>(std::max<int64_t>(0, a));
-    } else {
-      w = static_cast<uint32_t>(std::max<int64_t>(1, b));
-      rel_lsb = static_cast<uint32_t>(std::max<int64_t>(0, a - b + 1));
+      SVPP_ASSIGN_OR_RETURN(const int64_t a, EvalStaticI64(*sl->lhs, sidx.value_or(0)));
+      const auto w = static_cast<uint32_t>(std::abs(a - b) + 1);
+      const auto rel_lsb = static_cast<uint32_t>(std::min(a, b));
+      ComposeSliceOntoLval(base_lv, rel_lsb, w, nullptr);
+      return base_lv;
     }
-    ComposeSliceOntoLval(base_lv, rel_lsb, w, nullptr);
+    const auto w = static_cast<uint32_t>(std::max<int64_t>(1, b));
+    if (auto a = EvalStaticI64(*sl->lhs, sidx.value_or(0)); a.has_value()) {
+      const auto rel_lsb =
+          (sl->kind == lang::SliceKind::kIndexedPlus)
+              ? static_cast<uint32_t>(std::max<int64_t>(0, *a))
+              : static_cast<uint32_t>(std::max<int64_t>(0, *a - static_cast<int64_t>(w) + 1));
+      ComposeSliceOntoLval(base_lv, rel_lsb, w, nullptr);
+      return base_lv;
+    }
+    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr base_idx, LowerExpr(*sl->lhs, sidx, fb, nullptr, ""));
+    if (sl->kind == lang::SliceKind::kIndexedMinus && w > 1u) {
+      base_idx = std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node = ir::BinaryIrExpr{.op = ir::IrBinaryOp::kSub,
+                                   .lhs = std::move(base_idx),
+                                   .rhs = MakeConstU32(w - 1u, expr.loc)},
+          .loc = expr.loc,
+      });
+    }
+    ComposeSliceOntoLval(base_lv, 0, w, std::move(base_idx));
     return base_lv;
   }
 
@@ -431,6 +449,11 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
       }
     }
 
+    // 2D packed array signal/port/local lvalue (`mem_n[wr_ptr] = data_i`, `index_lut[j] = ...`).
+    if (auto p2d = TryLower2dPackedIndexLval(*ix, sidx, fb, expr.loc); p2d.has_value()) {
+      return std::move(*p2d);
+    }
+
     // Otherwise it is a single-bit select on a vector/struct field (`p1.u8[7]`, `out_v[2]`).
     SVPP_ASSIGN_OR_RETURN(ir::IrLvalue base_lv, LowerLvalue(*ix->base, sidx, fb));
     if (auto cidx = EvalStaticI64(*ix->index, sidx.value_or(0)); cidx.has_value()) {
@@ -539,6 +562,9 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
             .class_id = fm.class_id,
         };
       }
+    }
+    if (auto plv = TryLowerPackageVarLval(*id, sidx); plv.has_value()) {
+      return std::move(*plv);
     }
     return std::unexpected(Error::Make(ErrorCode::kElaboration,
                                        fmt::format("unknown lvalue identifier '{}'", id->name),

@@ -567,6 +567,7 @@ struct ParamDecl {
   bool is_type_param = false;
   DataType type;
   std::string name;
+  std::vector<RangeDim> unpacked_dims;
   ExprPtr default_value;
   SourceLoc loc = SourceLoc::Unknown();
 };
@@ -680,9 +681,10 @@ struct GateInstDecl {
 };
 
 struct NamedConn {
-  bool is_wildcard = false;  ///< `.*`
-  std::string port_name;     ///< Empty for positional connections.
-  ExprPtr expr;              ///< Null for `.name` implicit connection or `.*`.
+  bool is_wildcard = false;     ///< `.*`
+  bool is_unconnected = false;  ///< Explicit empty connection `.port()`.
+  std::string port_name;        ///< Empty for positional connections.
+  ExprPtr expr;                 ///< Null for `.name` implicit connection, `.port()`, or `.*`.
 };
 
 struct ModuleInstDecl {
