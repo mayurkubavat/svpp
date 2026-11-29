@@ -571,6 +571,7 @@ Result<WaveDb> WaveDb::LoadVcd(const std::filesystem::path& path, uint64_t max_w
   std::unordered_map<std::string, std::vector<SignalId>> id_map;
   bool in_header = true;
   bool in_timescale = false;
+  std::string pending_ts_mag;
   uint64_t cur_time = 0;
 
   auto parse_vcd_timescale = [](std::string_view raw) -> std::optional<int8_t> {
@@ -612,6 +613,32 @@ Result<WaveDb> WaveDb::LoadVcd(const std::filesystem::path& path, uint64_t max_w
     return static_cast<int8_t>(base + mag_off);
   };
 
+  auto consume_timescale_token = [&](std::string_view ts_tok) {
+    if (ts_tok == "$end") {
+      in_timescale = false;
+      pending_ts_mag.clear();
+      return;
+    }
+    if (ts_tok == "1" || ts_tok == "10" || ts_tok == "100") {
+      pending_ts_mag = std::string(ts_tok);
+      return;
+    }
+    if (const auto exp = parse_vcd_timescale(ts_tok); exp.has_value()) {
+      db.SetTimescaleExp(*exp);
+      db.SetTimeunitExp(*exp);
+      pending_ts_mag.clear();
+      return;
+    }
+    if (!pending_ts_mag.empty()) {
+      const std::string combined = pending_ts_mag + std::string(ts_tok);
+      pending_ts_mag.clear();
+      if (const auto exp = parse_vcd_timescale(combined); exp.has_value()) {
+        db.SetTimescaleExp(*exp);
+        db.SetTimeunitExp(*exp);
+      }
+    }
+  };
+
   std::string line;
   while (std::getline(in, line)) {
     std::istringstream iss(line);
@@ -621,39 +648,19 @@ Result<WaveDb> WaveDb::LoadVcd(const std::filesystem::path& path, uint64_t max_w
     }
     if (in_header) {
       if (in_timescale) {
-        if (tok == "$end") {
-          in_timescale = false;
-        } else {
-          if (const auto exp = parse_vcd_timescale(tok); exp.has_value()) {
-            db.SetTimescaleExp(*exp);
-            db.SetTimeunitExp(*exp);
-          }
-          std::string next_tok;
-          while (iss >> next_tok) {
-            if (next_tok == "$end") {
-              in_timescale = false;
-              break;
-            }
-            if (const auto exp = parse_vcd_timescale(next_tok); exp.has_value()) {
-              db.SetTimescaleExp(*exp);
-              db.SetTimeunitExp(*exp);
-            }
-          }
+        consume_timescale_token(tok);
+        std::string next_tok;
+        while (in_timescale && (iss >> next_tok)) {
+          consume_timescale_token(next_tok);
         }
         continue;
       }
       if (tok == "$timescale") {
         in_timescale = true;
+        pending_ts_mag.clear();
         std::string ts_tok;
-        while (iss >> ts_tok) {
-          if (ts_tok == "$end") {
-            in_timescale = false;
-            break;
-          }
-          if (const auto exp = parse_vcd_timescale(ts_tok); exp.has_value()) {
-            db.SetTimescaleExp(*exp);
-            db.SetTimeunitExp(*exp);
-          }
+        while (in_timescale && (iss >> ts_tok)) {
+          consume_timescale_token(ts_tok);
         }
       } else if (tok == "$scope") {
         std::string kind;

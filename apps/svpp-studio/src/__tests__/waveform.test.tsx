@@ -202,6 +202,31 @@ describe("Track 4 — SV Timescale Quantization, Markers, Search & Analog Helper
     expect(formatTimeWithUnit(500, psTs)).toBe("500ps");
     expect(formatDeltaAndFreq(500, psTs).freqText).toBe("2.00 GHz");
 
+    // 10x / 100x scaled precisions (`10ps` exp=-11, `100ns` exp=-7): label & frequency must agree!
+    const ts10ps = resolveTimescale({
+      timeunit_exp: -9,
+      timeprecision_exp: -11,
+      time_precision_step: 1,
+      time_unit_label: "ps",
+      timescale_str: "1ns / 10ps",
+    });
+    expect(formatTimeWithUnit(5, ts10ps)).toBe("50ps");
+    const df10ps = formatDeltaAndFreq(5, ts10ps);
+    expect(df10ps.deltaText).toBe("50ps");
+    expect(df10ps.freqText).toBe("20.00 GHz");
+
+    const ts100ns = resolveTimescale({
+      timeunit_exp: -6,
+      timeprecision_exp: -7,
+      time_precision_step: 1,
+      time_unit_label: "ns",
+      timescale_str: "1us / 100ns",
+    });
+    expect(formatTimeWithUnit(5, ts100ns)).toBe("500ns");
+    const df100ns = formatDeltaAndFreq(5, ts100ns);
+    expect(df100ns.deltaText).toBe("500ns");
+    expect(df100ns.freqText).toBe("2.00 MHz");
+
     const tickTs = resolveTimescale({
       timeunit_exp: 1,
       timeprecision_exp: 1,

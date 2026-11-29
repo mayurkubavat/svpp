@@ -159,12 +159,48 @@ export function niceTimescaleTickStep(
   return Math.max(step, Math.ceil(nice / step) * step);
 }
 
+export function baseExpForUnitLabel(label: string): number | null {
+  switch (label) {
+    case "s":
+      return 0;
+    case "ms":
+      return -3;
+    case "us":
+      return -6;
+    case "ns":
+      return -9;
+    case "ps":
+      return -12;
+    case "fs":
+      return -15;
+    default:
+      return null;
+  }
+}
+
+/**
+ * Multiplier converting raw integer simulation ticks (each `10^timeprecision_exp` s)
+ * into `time_unit_label` units (1 for 1ns/1ps, 10 for 10ns/10ps, 100 for 100ns/100ps).
+ */
+export function tickScaleForTimescale(ts: TimescaleMeta): number {
+  const unit = ts.time_unit_label || "ticks";
+  if (unit === "ticks" || ts.timeprecision_exp > 0 || ts.timeprecision_exp < -15) {
+    return 1;
+  }
+  const baseExp = baseExpForUnitLabel(unit);
+  if (baseExp === null) return 1;
+  const diff = ts.timeprecision_exp - baseExp;
+  if (diff < 0 || diff > 2) return 1;
+  return Math.pow(10, diff);
+}
+
 /** Formats an integer simulation timestamp using real SV timescale units. */
 export function formatTimeWithUnit(time: number, ts: TimescaleMeta): string {
   const t = Math.round(time);
   const unit = ts.time_unit_label || "ticks";
   if (unit === "ticks") return `${t}t`;
-  return `${t}${unit}`;
+  const scaled = t * tickScaleForTimescale(ts);
+  return `${scaled}${unit}`;
 }
 
 /** Formats signed/unsigned delta time and derived frequency `1 / Δt` when physical units apply. */

@@ -15,12 +15,14 @@
 
 .wave-tb-group {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   border: 1px solid var(--border-strong);
   border-radius: 5px;
   background: var(--surface);
   overflow: hidden;
-  flex-shrink: 0;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .wave-tb-btn {
@@ -57,6 +59,7 @@
 /* ---- Value / Edge / X-Z Search Bar ---- */
 .wave-search-bar {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   border: 1px solid var(--border-strong);
   border-radius: 5px;

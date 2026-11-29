@@ -459,6 +459,23 @@ TEST(WaveDbTimescaleDeltaTest, VcdTimescaleAndDeltaTransitionsAtTime) {
   EXPECT_EQ(vcd_db->TimescaleExp(), -11);
   EXPECT_EQ(vcd_db->TimeunitExp(), -11);
   std::filesystem::remove(vcd_path);
+
+  // 3. IEEE 1364 two-token `$timescale 10 ps $end` (Verilator / Icarus / VCS style).
+  const auto vcd2_path = std::filesystem::temp_directory_path() / "svpp_timescale_vcd2_test.vcd";
+  {
+    std::ofstream out(vcd2_path);
+    out << "$timescale 10 ps $end\n"
+           "$scope module top $end\n"
+           "$var wire 1 ! clk $end\n"
+           "$upscope $end\n"
+           "$enddefinitions $end\n"
+           "#0\n0!\n#5\n1!\n";
+  }
+  auto vcd2_db = svpp::wavedb::WaveDb::LoadVcd(vcd2_path);
+  ASSERT_TRUE(vcd2_db.has_value()) << vcd2_db.error().Format();
+  EXPECT_EQ(vcd2_db->TimescaleExp(), -11);
+  EXPECT_EQ(vcd2_db->TimeunitExp(), -11);
+  std::filesystem::remove(vcd2_path);
 }
 
 }  // namespace
