@@ -373,14 +373,21 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
         // Drain current Active wave.
         std::vector<ProcessId> parallel_wave;
         std::vector<ProcessId> serial_wave;
+        bool all_comb_parallel_safe = true;
         while (!active_queue.empty()) {
           const ProcessId pid = active_queue.front();
           active_queue.pop_front();
           procs[pid.Index()].queued_active = false;
-          const bool is_par =
-              pid.Index() < plan.parallel_eligible.size() && plan.parallel_eligible[pid.Index()];
-          if (is_par) {
+          const bool is_comb =
+              pid.Index() < design.processes.size() &&
+              (design.processes[pid.Index()].kind == ir::SimProcessKind::kContinuousAssign ||
+               design.processes[pid.Index()].kind == ir::SimProcessKind::kGatePrimitive);
+          if (is_comb) {
             parallel_wave.push_back(pid);
+            if (pid.Index() >= plan.parallel_eligible.size() ||
+                !plan.parallel_eligible[pid.Index()]) {
+              all_comb_parallel_safe = false;
+            }
           } else {
             serial_wave.push_back(pid);
           }
@@ -390,7 +397,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
         if (!parallel_wave.empty()) {
 #ifdef SVPP_HAS_TASKFLOW
           if (options.backend == BackendKind::kCpuParallel && executor != nullptr &&
-              parallel_wave.size() >= 2u) {
+              parallel_wave.size() >= 2u && all_comb_parallel_safe) {
             const uint32_t nparts = plan.num_partitions;
             std::vector<std::vector<ProcessId>> per_part(nparts);
             for (ProcessId pid : parallel_wave) {

@@ -250,6 +250,17 @@ if(SVPP_HAS_CRAVE AND SVPP_HAS_FC4SC)
   endif()
   svpp_apply_adapter_cxx(svpp_cdg_test)
   gtest_discover_tests(svpp_cdg_test)
+
+  add_executable(svpp_track1_integration_test crv_cov/svpp_track1_integration_test.cpp)
+  target_link_libraries(svpp_track1_integration_test PRIVATE
+    svpp::frontend svpp::sim svpp::crave svpp::fc4sc GTest::gtest_main
+  )
+  target_compile_definitions(svpp_track1_integration_test PRIVATE SVPP_SHARE_DIR="${CMAKE_SOURCE_DIR}/share")
+  if(SVPP_CRAVE_RPATH_DIRS)
+    set_target_properties(svpp_track1_integration_test PROPERTIES BUILD_RPATH "${SVPP_CRAVE_RPATH_DIRS}")
+  endif()
+  svpp_apply_adapter_cxx(svpp_track1_integration_test)
+  gtest_discover_tests(svpp_track1_integration_test)
 endif()
 
 if(SVPP_HAS_LP)
