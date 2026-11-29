@@ -157,6 +157,9 @@ Result<PreprocessOutput> Preprocessor::PreprocessFiles(const std::vector<uint32_
   PreprocessOutput out;
   cond_stack_.clear();
   current_expansion_id_ = 0;
+  active_macros_.clear();
+  macro_expansion_count_ = 0;
+  macro_limit_reported_ = false;
 
   for (uint32_t fid : file_ids) {
     SVPP_RETURN_IF_ERROR(ProcessFile(fid, 0, out.tokens));
@@ -539,11 +542,28 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
                       fmt::format("undefined preprocessor macro or directive '`{}'", name), loc,
                       static_cast<uint32_t>(1 + name.size()), DidYouMean(name, defined));
   }
+  if (std::ranges::find(active_macros_, name) != active_macros_.end()) {
+    return EmitOrFail(DiagnosticCode::kPpMacroDepth,
+                      fmt::format("recursive macro expansion detected for '`{}'", name), loc,
+                      static_cast<uint32_t>(1 + name.size()));
+  }
   if (macro_depth >= options_.max_macro_depth) {
     return EmitOrFail(DiagnosticCode::kPpMacroDepth,
                       fmt::format("macro expansion depth exceeded for '`{}'", name), loc,
                       static_cast<uint32_t>(1 + name.size()));
   }
+  if (options_.max_macro_expansions > 0 &&
+      macro_expansion_count_ >= options_.max_macro_expansions) {
+    if (!macro_limit_reported_) {
+      macro_limit_reported_ = true;
+      return EmitOrFail(DiagnosticCode::kPpMacroDepth,
+                        fmt::format("macro expansion limit ({}) exceeded at '`{}'",
+                                    options_.max_macro_expansions, name),
+                        loc, static_cast<uint32_t>(1 + name.size()));
+    }
+    return OkStatus();
+  }
+  ++macro_expansion_count_;
 
   const MacroDef def = it->second;  // Copy so recursive macros cannot invalidate references.
   std::vector<std::string> args;
@@ -605,8 +625,10 @@ Status Preprocessor::HandleDirective(std::string_view text, size_t& pos, uint32_
   const uint32_t next_exp_line = (exp_line != 0) ? exp_line : loc.line;
   const uint32_t prev_exp_id = current_expansion_id_;
   current_expansion_id_ = sources_.AddMacroExpansion(def.name, loc, def.def_loc, prev_exp_id);
+  active_macros_.push_back(def.name);
   const Status st = ExpandText(*expanded, def.def_loc.file, 0, include_depth, macro_depth + 1,
                                next_exp_file, next_exp_line, def.def_loc, out);
+  active_macros_.pop_back();
   current_expansion_id_ = prev_exp_id;
   return st;
 }
@@ -629,13 +651,24 @@ Status Preprocessor::ParseDefine(std::string_view text, size_t& pos, SourceLoc l
   if (pos < text.size() && text[pos] == '(') {
     def.function_like = true;
     ++pos;
+    bool closed_params = false;
     while (pos < text.size()) {
       SkipSpacesNoNewline(text, pos);
-      if (pos < text.size() && text[pos] == ')') {
+      if (pos >= text.size() || text[pos] == '\n' || text[pos] == '\r') {
+        break;
+      }
+      if (text[pos] == ')') {
         ++pos;
+        closed_params = true;
         break;
       }
       const size_t pstart = pos;
+      if (!IsIdentStart(text[pos])) {
+        (void)ReadLogicalLine(text, pos);
+        return EmitOrFail(DiagnosticCode::kPpDirectiveSyntax,
+                          fmt::format("expected parameter name in `define '{}'", def.name), loc,
+                          static_cast<uint32_t>(7 + def.name.size()));
+      }
       while (pos < text.size() && IsIdentCont(text[pos])) {
         ++pos;
       }
@@ -647,6 +680,9 @@ Status Preprocessor::ParseDefine(std::string_view text, size_t& pos, SourceLoc l
         const size_t vstart = pos;
         int depth = 0;
         while (pos < text.size()) {
+          if (text[pos] == '\n' || text[pos] == '\r') {
+            break;
+          }
           if (text[pos] == '(') {
             ++depth;
           } else if (text[pos] == ')') {
@@ -667,8 +703,17 @@ Status Preprocessor::ParseDefine(std::string_view text, size_t& pos, SourceLoc l
         ++pos;
       } else if (pos < text.size() && text[pos] == ')') {
         ++pos;
+        closed_params = true;
+        break;
+      } else {
         break;
       }
+    }
+    if (!closed_params) {
+      (void)ReadLogicalLine(text, pos);
+      return EmitOrFail(DiagnosticCode::kPpDirectiveSyntax,
+                        fmt::format("unterminated parameter list in `define '{}'", def.name), loc,
+                        static_cast<uint32_t>(7 + def.name.size()));
     }
   }
 
@@ -770,9 +815,22 @@ Result<std::string> Preprocessor::SubstituteMacro(const MacroDef& def,
       } else {
         out.append(word);
       }
+      if (options_.max_expanded_bytes > 0 && out.size() > options_.max_expanded_bytes) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kCompile,
+                        fmt::format("expanded macro '`{}' exceeds {} bytes limit", def.name,
+                                    options_.max_expanded_bytes),
+                        call_loc));
+      }
       continue;
     }
     out.push_back(body[i++]);
+    if (options_.max_expanded_bytes > 0 && out.size() > options_.max_expanded_bytes) {
+      return std::unexpected(Error::Make(ErrorCode::kCompile,
+                                         fmt::format("expanded macro '`{}' exceeds {} bytes limit",
+                                                     def.name, options_.max_expanded_bytes),
+                                         call_loc));
+    }
   }
   return out;
 }

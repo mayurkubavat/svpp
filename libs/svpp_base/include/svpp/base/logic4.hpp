@@ -52,8 +52,8 @@ enum class NetKind : uint8_t {
 
 /// Number of 32-bit planar words required to represent `width` bits (minimum 1).
 [[nodiscard]] constexpr size_t WordCount(uint32_t width) noexcept {
-  const uint32_t w = width == 0 ? 1u : width;
-  return static_cast<size_t>((w + 31u) / 32u);
+  const uint64_t w = width == 0 ? 1ULL : static_cast<uint64_t>(width);
+  return static_cast<size_t>((w + 31ULL) / 32ULL);
 }
 
 /// Bitmask clearing unused high bits in the top 32-bit word for `width`.

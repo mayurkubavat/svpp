@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstdlib>
 #include <fstream>
 #include <queue>
@@ -581,7 +582,10 @@ Result<WaveDb> WaveDb::LoadVcd(const std::filesystem::path& path, uint64_t max_w
         std::string kind;
         std::string name;
         if (iss >> kind >> name) {
-          scope_stack.push_back(std::move(name));
+          constexpr size_t kMaxScopeDepth = 256;
+          if (scope_stack.size() < kMaxScopeDepth) {
+            scope_stack.push_back(std::move(name));
+          }
         }
       } else if (tok == "$upscope") {
         if (!scope_stack.empty()) {
@@ -589,10 +593,19 @@ Result<WaveDb> WaveDb::LoadVcd(const std::filesystem::path& path, uint64_t max_w
         }
       } else if (tok == "$var") {
         std::string vtype;
-        uint32_t width = 1;
+        std::string width_tok;
         std::string code;
         std::string name;
-        if (iss >> vtype >> width >> code >> name) {
+        if (iss >> vtype >> width_tok >> code >> name) {
+          uint32_t width = 0;
+          const char* wbegin = width_tok.data();
+          const char* wend = wbegin + width_tok.size();
+          const auto parsed = std::from_chars(wbegin, wend, width);
+          constexpr uint32_t kMaxVcdSignalWidth = 65536u;
+          if (parsed.ec != std::errc{} || parsed.ptr != wend || width == 0u ||
+              width > kMaxVcdSignalWidth) {
+            continue;
+          }
           std::string full;
           for (const std::string& sc : scope_stack) {
             if (!full.empty()) {
