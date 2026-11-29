@@ -42,20 +42,40 @@ struct CovUvmCliOptions {
 [[nodiscard]] inline std::optional<std::filesystem::path> DiscoverUvmShareDir(const char* argv0) {
   std::error_code ec;
   std::vector<std::filesystem::path> candidates;
+  if (const char* env_share = std::getenv("SVPP_SHARE_DIR");
+      env_share != nullptr && env_share[0] != '\0') {
+    const std::filesystem::path env_path(env_share);
+    candidates.push_back(env_path / "uvm");
+    candidates.push_back(env_path);
+  }
   candidates.emplace_back(std::filesystem::current_path(ec) / "share" / "uvm");
-  if (argv0 != nullptr && argv0[0] != '\0') {
-    const auto bin = std::filesystem::weakly_canonical(argv0, ec);
+  std::filesystem::path bin;
+#ifdef __linux__
+  if (std::filesystem::exists("/proc/self/exe", ec)) {
+    bin = std::filesystem::weakly_canonical("/proc/self/exe", ec);
+  }
+#endif
+  if (bin.empty() && argv0 != nullptr && argv0[0] != '\0') {
+    bin = std::filesystem::weakly_canonical(argv0, ec);
+  }
+  if (!bin.empty()) {
     auto dir = bin.parent_path();
     for (int depth = 0; depth < 6 && !dir.empty(); ++depth) {
+      candidates.push_back(dir / "share" / "svpp" / "uvm");
       candidates.push_back(dir / "share" / "uvm");
-      dir = dir.parent_path();
+      const auto parent = dir.parent_path();
+      if (parent == dir) {
+        break;
+      }
+      dir = parent;
     }
   }
 #ifdef SVPP_SHARE_DIR
   candidates.emplace_back(std::filesystem::path(SVPP_SHARE_DIR) / "uvm");
 #endif
   for (const auto& c : candidates) {
-    if (std::filesystem::exists(c / "uvm_pkg.sv", ec)) {
+    ec.clear();
+    if (std::filesystem::exists(c / "uvm_pkg.sv", ec) && !ec) {
       return c;
     }
   }

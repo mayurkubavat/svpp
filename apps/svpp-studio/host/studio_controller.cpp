@@ -92,7 +92,8 @@ std::optional<std::filesystem::path> DiscoverBundleUvmShareDir(
     }
     const auto exe_dir = exe.parent_path();
     if (!exe_dir.empty()) {
-      // Standard macOS bundle layout: `Contents/MacOS/svpp-studio` -> `Contents/share/uvm`
+      // Standard macOS bundle (`Contents/share/uvm`) & Linux FHS (`share/svpp/uvm`, `share/uvm`)
+      candidates.push_back(exe_dir.parent_path() / "share" / "svpp" / "uvm");
       candidates.push_back(exe_dir.parent_path() / "share" / "uvm");
       candidates.push_back(exe_dir.parent_path() / "Resources" / "share" / "uvm");
       // Build-tree / portable install walk-up (never reads `$HOME`).

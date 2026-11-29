@@ -1,0 +1,120 @@
+name: svpp
+title: SV++
+version: "1.5.0"
+summary: Pure C++23 SystemVerilog & UVM 1.2 simulator and waveform workbench
+description: |
+  SV++ is a native IEEE 1800-2023 SystemVerilog, UVM 1.2, SVA, and UPF 3.1
+  verification workbench powered by a pure C++23 clean-room simulation engine —
+  running 100% locally with zero cloud dependencies, zero license servers, and
+  zero telemetry.
+
+  Includes both the SV++ Studio desktop workbench (`svpp-studio`) and the
+  headless command-line simulator (`svpp.cli` / `sv++`):
+  - Pure C++23 4-state simulator with bundled pure-SystemVerilog UVM 1.2 + RAL
+  - VCS/Verdi-grade 4-state & analog waveform viewer with SV timescale snapping,
+    dual cursors, markers, and `.svppw` layouts
+  - SimVision-style split hierarchy explorer and ELK.js causal X-origin schematics
+  - Coverage & UCIS, UPF 3.1 Power, SVA Assertions, Diagnostics, Breakpoints & Force
+  - Optional local Ollama loopback copilot (`127.0.0.1:11434`)
+
+base: core24
+grade: stable
+confinement: strict
+license: proprietary
+website: https://github.com/mayurkubavat/svpp
+source-code: https://github.com/mayurkubavat/svpp
+issues: https://github.com/mayurkubavat/svpp/issues
+contact: https://github.com/mayurkubavat/svpp/issues
+icon: apps/svpp-studio/assets/svpp-icon.svg
+
+platforms:
+  amd64:
+  arm64:
+
+apps:
+  svpp:
+    command: bin/svpp-studio
+    extensions: [gnome]
+    desktop: share/applications/com.mayurkubavat.svpp.desktop
+    common-id: com.mayurkubavat.svpp
+    environment:
+      SVPP_DIST_DIR: "$SNAP/share/svpp/dist"
+      SVPP_SHARE_DIR: "$SNAP/share/svpp"
+      WEBKIT_DISABLE_COMPOSITING_MODE: "0"
+    plugs:
+      - home
+      - network
+      - network-bind
+      - opengl
+      - removable-media
+
+  cli:
+    command: bin/svpp
+    environment:
+      SVPP_SHARE_DIR: "$SNAP/share/svpp"
+    plugs:
+      - home
+      - network
+      - removable-media
+
+parts:
+  studio-ui:
+    plugin: nil
+    source: .
+    build-snaps:
+      - node/22/stable
+    override-build: |
+      set -euo pipefail
+      (cd "$CRAFT_PART_SRC/apps/svpp-studio" && npm ci && npm run build)
+      install -d "$CRAFT_PART_INSTALL/share/svpp/dist"
+      cp -a "$CRAFT_PART_SRC/apps/svpp-studio/dist/." "$CRAFT_PART_INSTALL/share/svpp/dist/"
+
+  svpp-native:
+    plugin: nil
+    source: .
+    after: [studio-ui]
+    build-packages:
+      - build-essential
+      - cmake
+      - ninja-build
+      - pkg-config
+      - git
+      - libfmt-dev
+      - zlib1g-dev
+      - libwebkit2gtk-4.1-dev
+    stage-packages:
+      - libfmt9
+      - zlib1g
+      - libwebkit2gtk-4.1-0
+    override-build: |
+      set -euo pipefail
+      cmake -S "$CRAFT_PART_SRC" -B "$CRAFT_PART_BUILD" -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_CXX_STANDARD=23 \
+        -DCMAKE_CXX_EXTENSIONS=OFF \
+        -DSVPP_BUILD_TESTS=OFF \
+        -DSVPP_ENABLE_WARNINGS_AS_ERRORS=OFF \
+        -DSVPP_ENABLE_CRAVE=OFF \
+        -DSVPP_ENABLE_FC4SC=OFF \
+        -DSVPP_ENABLE_LP=OFF \
+        -DSVPP_MAS_SANDBOX=OFF
+      cmake --build "$CRAFT_PART_BUILD" --target svpp svpp-studio -j "$(nproc)"
+
+      install -d "$CRAFT_PART_INSTALL/bin"
+      install -m 0755 "$CRAFT_PART_BUILD/apps/svpp/svpp" "$CRAFT_PART_INSTALL/bin/svpp"
+      install -m 0755 "$CRAFT_PART_BUILD/apps/svpp-studio/host/svpp-studio" "$CRAFT_PART_INSTALL/bin/svpp-studio"
+
+      install -d "$CRAFT_PART_INSTALL/share/svpp/uvm"
+      cp -a "$CRAFT_PART_SRC/share/uvm/." "$CRAFT_PART_INSTALL/share/svpp/uvm/"
+
+      install -d "$CRAFT_PART_INSTALL/share/applications"
+      install -m 0644 "$CRAFT_PART_SRC/packaging/linux/com.mayurkubavat.svpp.desktop" \
+        "$CRAFT_PART_INSTALL/share/applications/com.mayurkubavat.svpp.desktop"
+
+      install -d "$CRAFT_PART_INSTALL/share/metainfo"
+      install -m 0644 "$CRAFT_PART_SRC/packaging/linux/com.mayurkubavat.svpp.metainfo.xml" \
+        "$CRAFT_PART_INSTALL/share/metainfo/com.mayurkubavat.svpp.metainfo.xml"
+
+      install -d "$CRAFT_PART_INSTALL/share/icons/hicolor/scalable/apps"
+      install -m 0644 "$CRAFT_PART_SRC/apps/svpp-studio/assets/svpp-icon.svg" \
+        "$CRAFT_PART_INSTALL/share/icons/hicolor/scalable/apps/com.mayurkubavat.svpp.svg"

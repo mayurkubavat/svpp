@@ -1,0 +1,79 @@
+name: Linux Snap Release (Ubuntu App Center)
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Snap Store release channel (set 'none' to build artifact only)"
+        type: choice
+        required: true
+        default: candidate
+        options:
+          - none
+          - edge
+          - beta
+          - candidate
+          - stable
+      version:
+        description: "Marketing version override (matches snap/snapcraft.yaml if empty)"
+        type: string
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+jobs:
+  build-snap:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout svpp
+        uses: actions/checkout@v4
+
+      - name: Resolve version & target channel
+        id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+            CHANNEL="candidate"
+          else
+            VER="${{ inputs.version }}"
+            CHANNEL="${{ inputs.channel }}"
+          fi
+          if [[ -n "${VER}" ]]; then
+            sed -i -E "s/^version: .*/version: \"${VER}\"/" snap/snapcraft.yaml
+          fi
+          echo "channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
+
+      - name: Build SV++ Snap (${{ matrix.arch }})
+        id: build
+        uses: snapcore/action-build@v1
+        with:
+          snapcraft-channel: latest/stable
+
+      - name: Upload .snap artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: svpp-snap-${{ matrix.arch }}
+          path: ${{ steps.build.outputs.snap }}
+          if-no-files-found: error
+
+      - name: Publish to Ubuntu App Center / Snap Store
+        if: steps.meta.outputs.channel != 'none' && secrets.SNAPCRAFT_STORE_CREDENTIALS != ''
+        uses: snapcore/action-publish@v1
+        env:
+          SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
+        with:
+          snap: ${{ steps.build.outputs.snap }}
+          release: ${{ steps.meta.outputs.channel }}

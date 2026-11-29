@@ -6,6 +6,8 @@
 
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
+#elif defined(__linux__)
+#include <unistd.h>
 #endif
 
 #include <array>
@@ -44,6 +46,17 @@ std::filesystem::path ResolveExecutablePath(const char* argv0) {
     }
     return {buf.data()};
   }
+#elif defined(__linux__)
+  std::array<char, 4096> buf{};
+  const ssize_t n = ::readlink("/proc/self/exe", buf.data(), buf.size() - 1);
+  if (n > 0) {
+    buf[static_cast<size_t>(n)] = '\0';
+    auto canon = std::filesystem::weakly_canonical(buf.data(), ec);
+    if (!ec && !canon.empty()) {
+      return canon;
+    }
+    return {buf.data()};
+  }
 #endif
   if (argv0 != nullptr && argv0[0] != '\0') {
     auto canon = std::filesystem::weakly_canonical(argv0, ec);
@@ -57,14 +70,27 @@ std::filesystem::path ResolveExecutablePath(const char* argv0) {
 
 std::filesystem::path FindDistDir(const std::filesystem::path& exe_path) {
   std::error_code ec;
-  if (!exe_path.empty()) {
-    // 1. macOS bundle: SV++.app/Contents/MacOS/svpp-studio -> ../Resources/dist
-    const auto bundle_dist = exe_path.parent_path().parent_path() / "Resources" / "dist";
-    if (std::filesystem::exists(bundle_dist / "index.html", ec)) {
-      return bundle_dist;
+  if (const char* env_dist = std::getenv("SVPP_DIST_DIR");
+      env_dist != nullptr && env_dist[0] != '\0') {
+    const std::filesystem::path p(env_dist);
+    if (std::filesystem::exists(p / "index.html", ec)) {
+      return p;
     }
   }
-  // 2. Development checkout: apps/svpp-studio/dist
+  if (!exe_path.empty()) {
+    const auto prefix = exe_path.parent_path().parent_path();
+    // 1. macOS bundle: SV++.app/Contents/MacOS/svpp-studio -> ../Resources/dist
+    const auto mac_dist = prefix / "Resources" / "dist";
+    if (std::filesystem::exists(mac_dist / "index.html", ec)) {
+      return mac_dist;
+    }
+    // 2. Linux Snap/Flatpak/DEB FHS layout: <prefix>/bin/svpp-studio -> <prefix>/share/svpp/dist
+    const auto linux_dist = prefix / "share" / "svpp" / "dist";
+    if (std::filesystem::exists(linux_dist / "index.html", ec)) {
+      return linux_dist;
+    }
+  }
+  // 3. Development checkout: apps/svpp-studio/dist
   const auto dev_dist = std::filesystem::current_path(ec) / "apps" / "svpp-studio" / "dist";
   if (std::filesystem::exists(dev_dist / "index.html", ec)) {
     return dev_dist;
@@ -82,7 +108,13 @@ int main(int argc, char** argv) {
   const std::filesystem::path exe_path = ResolveExecutablePath(argc > 0 ? argv[0] : "svpp-studio");
   std::filesystem::path dist_dir = FindDistDir(exe_path);
 
-  if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
+  if (const char* snap_common = std::getenv("SNAP_USER_COMMON");
+      snap_common != nullptr && snap_common[0] != '\0') {
+    mailbox_dir = std::filesystem::path(snap_common) / "live-bridge";
+  } else if (const char* xdg_state = std::getenv("XDG_STATE_HOME");
+             xdg_state != nullptr && xdg_state[0] != '\0') {
+    mailbox_dir = std::filesystem::path(xdg_state) / "svpp" / "live-bridge";
+  } else if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
     mailbox_dir = std::filesystem::path(home) / ".svpp" / "live-bridge";
   }
 
