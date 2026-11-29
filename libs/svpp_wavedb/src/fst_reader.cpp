@@ -93,12 +93,35 @@ struct VcSlice {
 Result<std::vector<VcSlice>> DecodePositionTable(uint8_t block_type,
                                                  std::span<const uint8_t> pt_bytes,
                                                  size_t wave_buf_size, size_t maxhandle) {
-  std::vector<int64_t> raw_offsets(maxhandle, 0);
+  std::vector<uint64_t> pos_offsets(maxhandle, 0u);
+  std::vector<uint64_t> alias_targets(maxhandle, 0u);
+  const uint64_t max_1based_pos = static_cast<uint64_t>(wave_buf_size) + 1u;
+  uint64_t prev_pos = 0u;
   size_t pos = 0;
   size_t h = 0;
 
+  auto record_positive_delta = [&](uint64_t delta, size_t handle_idx) -> Status {
+    if (delta > max_1based_pos - prev_pos) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kIo, "FST position table offset overflows wave buffer size"));
+    }
+    prev_pos += delta;
+    pos_offsets[handle_idx] = prev_pos;
+    return OkStatus();
+  };
+
+  auto record_negative_alias = [&](int64_t neg_val, size_t handle_idx) -> Status {
+    // Unsigned two's-complement negation avoids signed overflow UB on INT64_MIN.
+    const uint64_t target_1based = (~static_cast<uint64_t>(neg_val)) + 1ULL;
+    if (target_1based == 0u || target_1based > static_cast<uint64_t>(maxhandle)) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kIo, "out-of-range dynamic alias in FST position table"));
+    }
+    alias_targets[handle_idx] = target_1based;
+    return OkStatus();
+  };
+
   if (block_type == kFstBlVcdataDynAlias2) {
-    int64_t prev_pos = 0;
     while (pos < pt_bytes.size() && h < maxhandle) {
       int64_t v = 0;
       if (!ReadSleb128(pt_bytes, pos, v)) {
@@ -122,18 +145,15 @@ Result<std::vector<VcSlice>> DecodePositionTable(uint8_t block_type,
         const int64_t signed_val = (v >= 0) ? static_cast<int64_t>(uv >> 1u)
                                             : static_cast<int64_t>((uv >> 1u) | (1ULL << 63u));
         if (signed_val > 0) {
-          prev_pos += signed_val;
-          raw_offsets[h] = prev_pos;
-        } else {
-          // Negative value = dynamic alias to 1-based handle (-signed_val).
-          raw_offsets[h] = signed_val;
+          SVPP_RETURN_IF_ERROR(record_positive_delta(static_cast<uint64_t>(signed_val), h));
+        } else if (signed_val < 0) {
+          SVPP_RETURN_IF_ERROR(record_negative_alias(signed_val, h));
         }
         ++h;
       }
     }
   } else {
     // FST_BL_VCDATA (1) or FST_BL_VCDATA_DYN_ALIAS (5): direct SLEB128 delta offsets.
-    int64_t prev_pos = 0;
     while (pos < pt_bytes.size() && h < maxhandle) {
       int64_t v = 0;
       if (!ReadSleb128(pt_bytes, pos, v)) {
@@ -141,10 +161,9 @@ Result<std::vector<VcSlice>> DecodePositionTable(uint8_t block_type,
             Error::Make(ErrorCode::kIo, "truncated SLEB128 in FST position table"));
       }
       if (v > 0) {
-        prev_pos += v;
-        raw_offsets[h] = prev_pos;
+        SVPP_RETURN_IF_ERROR(record_positive_delta(static_cast<uint64_t>(v), h));
       } else if (v < 0) {
-        raw_offsets[h] = v;
+        SVPP_RETURN_IF_ERROR(record_negative_alias(v, h));
       }
       ++h;
     }
@@ -155,8 +174,8 @@ Result<std::vector<VcSlice>> DecodePositionTable(uint8_t block_type,
   std::vector<size_t> active_handles;
   active_handles.reserve(maxhandle);
   for (size_t i = 0; i < maxhandle; ++i) {
-    if (raw_offsets[i] > 0) {
-      const auto off0 = static_cast<size_t>(raw_offsets[i] - 1);
+    if (pos_offsets[i] > 0u) {
+      const auto off0 = static_cast<size_t>(pos_offsets[i] - 1u);
       if (off0 > wave_buf_size) {
         return std::unexpected(
             Error::Make(ErrorCode::kIo, "FST position table offset exceeds wave buffer size"));
@@ -176,15 +195,10 @@ Result<std::vector<VcSlice>> DecodePositionTable(uint8_t block_type,
     }
     slices[cur_h].length = next_off - slices[cur_h].offset;
   }
-  // Resolve negative dynamic aliases.
+  // Resolve validated dynamic aliases.
   for (size_t i = 0; i < maxhandle; ++i) {
-    if (raw_offsets[i] < 0) {
-      const auto target_1based = static_cast<uint64_t>(-raw_offsets[i]);
-      if (target_1based == 0u || target_1based > maxhandle) {
-        return std::unexpected(
-            Error::Make(ErrorCode::kIo, "out-of-range dynamic alias in FST position table"));
-      }
-      slices[i] = slices[static_cast<size_t>(target_1based - 1u)];
+    if (alias_targets[i] > 0u) {
+      slices[i] = slices[static_cast<size_t>(alias_targets[i] - 1u)];
     }
   }
   return slices;
@@ -471,10 +485,17 @@ Result<WaveDb> WaveDb::LoadFst(const std::filesystem::path& path, uint64_t max_w
         full_path.push_back('.');
       }
       full_path += StripTrailingBitRange(raw_name);
-      const uint32_t width = (handle_widths[static_cast<size_t>(h_idx)] > 0u &&
-                              handle_widths[static_cast<size_t>(h_idx)] != 0xFFFF'FFFFu)
-                                 ? handle_widths[static_cast<size_t>(h_idx)]
-                                 : static_cast<uint32_t>(std::max<uint64_t>(1u, var_len));
+      uint32_t width = 1u;
+      if (handle_widths[static_cast<size_t>(h_idx)] > 0u &&
+          handle_widths[static_cast<size_t>(h_idx)] != 0xFFFF'FFFFu) {
+        width = handle_widths[static_cast<size_t>(h_idx)];
+      } else {
+        if (var_len > kMaxFstSignalWidth) {
+          return std::unexpected(
+              Error::Make(ErrorCode::kIo, "FST hierarchy var_len exceeds safety limit"));
+        }
+        width = static_cast<uint32_t>(std::max<uint64_t>(1u, var_len));
+      }
       const SignalId sid = db.AddSignal(std::move(full_path), width, false);
       handle_to_sigs[static_cast<size_t>(h_idx)].push_back(sid);
     }

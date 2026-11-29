@@ -329,4 +329,83 @@ TEST(SvppDebugForceTest, PlusargsMatchingAndIrSysFuncExecution) {
   EXPECT_EQ(str_v->str, "alu_smoke");
 }
 
+TEST(SvppDebugForceTest, ConsecutiveStepTimeAdvancesTimestamps) {
+  const std::string sv = R"(
+module top;
+  logic clk = 0;
+  logic [7:0] cnt = 0;
+  always #5 clk = ~clk;
+  always @(posedge clk) cnt <= cnt + 8'd1;
+  initial #50 $finish;
+endmodule
+)";
+  auto design = frontend::CompileString("step_time.sv", sv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  Kernel kernel(*design);
+  std::vector<uint64_t> times;
+  for (int i = 0; i < 4; ++i) {
+    auto r = kernel.StepTime(1);
+    ASSERT_TRUE(r.has_value()) << r.error().Format();
+    EXPECT_EQ(r->stop_event.reason, StopReason::kStepComplete);
+    times.push_back(r->end_time);
+  }
+  ASSERT_EQ(times.size(), 4u);
+  EXPECT_EQ(times[0], 0u);
+  EXPECT_EQ(times[1], 5u);
+  EXPECT_EQ(times[2], 10u);
+  EXPECT_EQ(times[3], 15u);
+}
+
+TEST(SvppDebugForceTest, BreakpointMidAlwaysCombResumesWithoutRestarting) {
+  const std::string sv = R"(module top;
+  logic [7:0] in_a = 8'd1;
+  logic [7:0] stage1 = 0;
+  logic [7:0] stage2 = 0;
+  always_comb begin
+    stage1 = in_a + 8'd10;
+    stage2 = stage1 + 8'd20;
+  end
+  initial begin
+    #10 in_a = 8'd5;
+    #10 $finish;
+  end
+endmodule
+)";
+  auto design = frontend::CompileString("comb_bp.sv", sv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  Kernel kernel(*design);
+  const auto s1 = design->FindSignal("top.stage1");
+  const auto s2 = design->FindSignal("top.stage2");
+  ASSERT_TRUE(s1.has_value());
+  ASSERT_TRUE(s2.has_value());
+
+  // Breakpoint on line 7 (`stage2 = stage1 + 8'd20;`) inside `always_comb`.
+  const uint32_t bp = kernel.Debugger().AddLineBreakpoint("comb_bp.sv", 7);
+
+  auto r1 = kernel.Run();
+  ASSERT_TRUE(r1.has_value()) << r1.error().Format();
+  EXPECT_EQ(r1->stop_event.reason, StopReason::kBreakpointLine);
+  EXPECT_EQ(r1->stop_event.breakpoint_id, bp);
+  EXPECT_EQ(r1->end_time, 0u);
+  // Line 6 already ran (stage1 = 11), line 7 paused before executing (stage2 still 0).
+  EXPECT_EQ(kernel.State().ReadEffective(*s1)->ToU64(), 11u);
+  EXPECT_EQ(kernel.State().ReadEffective(*s2)->ToU64(), 0u);
+
+  // Overwrite stage1 via deposit while paused mid-always_comb: if always_comb restarted from
+  // statement 0, stage1 would be overwritten back to 11; resuming from line 7 must compute
+  // stage2 = 100 + 20 = 120!
+  ASSERT_TRUE(kernel.DepositSignal("top.stage1", Logic4::FromU64(8, 100u)).has_value());
+  EXPECT_TRUE(kernel.Debugger().SetEnabled(bp, false));
+  auto r2 = kernel.StepDelta(1);
+  ASSERT_TRUE(r2.has_value()) << r2.error().Format();
+  EXPECT_EQ(kernel.State().ReadEffective(*s2)->ToU64(), 120u);
+
+  auto r3 = kernel.Run();
+  ASSERT_TRUE(r3.has_value()) << r3.error().Format();
+  EXPECT_EQ(kernel.State().ReadEffective(*s1)->ToU64(), 15u);
+  EXPECT_EQ(kernel.State().ReadEffective(*s2)->ToU64(), 35u);
+}
+
 }  // namespace

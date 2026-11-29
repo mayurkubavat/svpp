@@ -367,6 +367,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
     while (!stop_requested && !CheckExternalStop() && !pending_stop.has_value()) {
       // 1. ACTIVE REGION
       if (!active_queue.empty()) {
+        time_slot_settled = false;
         ++delta_count;
         ++current_delta;
         ++deltas_this_slice;
@@ -519,10 +520,11 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
             const ir::SimProcess& proc = design.processes[pid.Index()];
             if (proc.kind == ir::SimProcessKind::kAlwaysComb) {
               ProcRuntime& pr = procs[pid.Index()];
-              pr.frames.clear();
-              pr.finished = false;
-              pr.frames.push_back(
-                  ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = proc.body.get()});
+              if (pr.frames.empty()) {
+                pr.finished = false;
+                pr.frames.push_back(
+                    ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = proc.body.get()});
+              }
             }
           }
           SVPP_RETURN_IF_ERROR(RunProceduralProcess(design, state, pid, now, options.work_dir));
@@ -662,6 +664,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
     }
 
     // 4. POSTPONED / READ-ONLY SYNCH REGION (`$strobe` + VPI `cbReadOnlySynch` + PhaseHook)
+    bool settled_this_iter = false;
     if (!time_slot_settled) {
       if (!strobe_queue.empty()) {
         std::vector<StrobeEntry> strobes = std::move(strobe_queue);
@@ -687,13 +690,14 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
         owner_kernel_->hook_->OnPostponed(now, state);
       }
       time_slot_settled = true;
+      settled_this_iter = true;
     }
 
     if (stop_requested) {
       break;
     }
 
-    if (slice.max_time_steps > 0u) {
+    if (slice.max_time_steps > 0u && settled_this_iter) {
       ++time_steps_this_slice;
       if (time_steps_this_slice >= slice.max_time_steps) {
         paused_by_step = true;

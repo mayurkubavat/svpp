@@ -328,4 +328,127 @@ TEST(SvppFstTest, GtkwaveFst2VcdInteropAndEmptyTrace) {
   }
 }
 
+TEST(SvppFstTest, RejectsMalformedSlebInt64MinOverflowAndOversizedVarLen) {
+  TempDir tmp("malformed_sleb");
+
+  auto append_be64 = [](std::vector<uint8_t>& out, uint64_t v) {
+    for (int sh = 56; sh >= 0; sh -= 8) {
+      out.push_back(static_cast<uint8_t>((v >> static_cast<unsigned>(sh)) & 0xFFu));
+    }
+  };
+  auto append_uleb = [](std::vector<uint8_t>& out, uint64_t v) {
+    do {
+      auto b = static_cast<uint8_t>(v & 0x7Fu);
+      v >>= 7u;
+      if (v != 0u) {
+        b = static_cast<uint8_t>(b | 0x80u);
+      }
+      out.push_back(b);
+    } while (v != 0u);
+  };
+  auto append_block = [&](std::vector<uint8_t>& dst, uint8_t type,
+                          const std::vector<uint8_t>& payload) {
+    dst.push_back(type);
+    append_be64(dst, static_cast<uint64_t>(payload.size()) + 8u);
+    dst.insert(dst.end(), payload.begin(), payload.end());
+  };
+  auto make_hdr = [&]() {
+    std::vector<uint8_t> h;
+    append_be64(h, 0u);  // start
+    append_be64(h, 1u);  // end
+    append_be64(h, 0u);  // real_endianness
+    append_be64(h, 0u);  // mem
+    append_be64(h, 1u);  // scopes
+    append_be64(h, 1u);  // vars
+    append_be64(h, 1u);  // maxhandle
+    append_be64(h, 1u);  // vc blocks
+    h.push_back(static_cast<uint8_t>(-9));
+    h.insert(h.end(), 128u + 26u + 93u + 1u + 8u, 0u);
+    return h;
+  };
+  auto make_geom = [&](uint64_t width) {
+    std::vector<uint8_t> gu;
+    append_uleb(gu, width);
+    std::vector<uint8_t> gp;
+    append_be64(gp, gu.size());
+    append_be64(gp, 1u);
+    gp.insert(gp.end(), gu.begin(), gu.end());
+    return gp;
+  };
+  auto make_hier = [&](uint64_t var_len) {
+    std::vector<uint8_t> hu = {254u, 0u, 't', 0u, 0u, 16u, 0u, 'a', 0u};
+    append_uleb(hu, var_len);
+    append_uleb(hu, 0u);
+    hu.push_back(255u);
+    std::vector<uint8_t> hp;
+    append_be64(hp, hu.size());
+    hp.insert(hp.end(), hu.begin(), hu.end());
+    return hp;
+  };
+  auto make_vcdata = [&](uint8_t btype, const std::vector<uint8_t>& pt_bytes) {
+    std::vector<uint8_t> vc;
+    append_be64(vc, 0u);
+    append_be64(vc, 1u);
+    append_be64(vc, 1u);
+    append_uleb(vc, 1u);
+    append_uleb(vc, 1u);
+    append_uleb(vc, 1u);
+    vc.push_back('0');
+    append_uleb(vc, 1u);
+    vc.push_back('Z');
+    vc.insert(vc.end(), pt_bytes.begin(), pt_bytes.end());
+    append_be64(vc, pt_bytes.size());
+    vc.push_back(0u);  // time table: single timestamp 0
+    append_be64(vc, 1u);
+    append_be64(vc, 1u);
+    append_be64(vc, 1u);
+    std::vector<uint8_t> out;
+    append_block(out, 0u, make_hdr());
+    append_block(out, btype, vc);
+    append_block(out, 3u, make_geom(1u));
+    append_block(out, 4u, make_hier(1u));
+    return out;
+  };
+
+  // 1. Legacy FST_BL_VCDATA (1) with INT64_MIN SLEB128 in position table (must not UBSan-overflow).
+  {
+    const std::vector<uint8_t> sleb_int64_min = {0x80, 0x80, 0x80, 0x80, 0x80,
+                                                 0x80, 0x80, 0x80, 0x80, 0x7F};
+    const auto bytes = make_vcdata(1u, sleb_int64_min);
+    const auto p = tmp.dir / "int64_min.fst";
+    std::ofstream f(p, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(bytes.data()),
+            static_cast<std::streamsize>(bytes.size()));
+    f.close();
+    EXPECT_FALSE(WaveDb::LoadFst(p).has_value());
+  }
+
+  // 2. Legacy FST_BL_VCDATA (1) with INT64_MAX SLEB128 positive delta (must not overflow).
+  {
+    const std::vector<uint8_t> sleb_int64_max = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                                                 0xFF, 0xFF, 0xFF, 0xFF, 0x00};
+    const auto bytes = make_vcdata(1u, sleb_int64_max);
+    const auto p = tmp.dir / "int64_max.fst";
+    std::ofstream f(p, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(bytes.data()),
+            static_cast<std::streamsize>(bytes.size()));
+    f.close();
+    EXPECT_FALSE(WaveDb::LoadFst(p).has_value());
+  }
+
+  // 3. GEOM width=0 with oversized hierarchy var_len > 65536 (must be rejected).
+  {
+    std::vector<uint8_t> bytes;
+    append_block(bytes, 0u, make_hdr());
+    append_block(bytes, 3u, make_geom(0u));
+    append_block(bytes, 4u, make_hier(1'000'000u));
+    const auto p = tmp.dir / "huge_varlen.fst";
+    std::ofstream f(p, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(bytes.data()),
+            static_cast<std::streamsize>(bytes.size()));
+    f.close();
+    EXPECT_FALSE(WaveDb::LoadFst(p).has_value());
+  }
+}
+
 }  // namespace
