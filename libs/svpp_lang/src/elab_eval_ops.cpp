@@ -424,20 +424,30 @@ Logic4 EvalConstBinaryLogic(BinaryOp op, const Logic4& a, const Logic4& b) {
       if (!a.IsKnown() || !b.IsKnown()) {
         return Logic4::AllX(w, sg);
       }
-      const uint64_t base = a.ToU64().value_or(0);
       if (b.IsSigned() && b.Bit(b.Width() - 1) == Bit4::kOne) {
-        const auto ib = static_cast<int64_t>(a.Resize(64, true).ToU64().value_or(0));
-        if (ib == 0) {
+        // IEEE 1800-2023 Table 11-4: negative exponent rules (distinguish signed vs unsigned base).
+        const auto ua = a.ToU64();
+        if (ua.has_value() && *ua == 0u) {
           return Logic4::AllX(w, sg);
         }
-        if (ib == 1) {
-          return Logic4::FromI64(w, 1, sg);
+        if (ua.has_value() && *ua == 1u) {
+          return Logic4::FromU64(w, 1u, sg);
         }
-        if (ib == -1) {
-          return Logic4::FromI64(w, (b.Bit(0) == Bit4::kOne) ? -1 : 1, sg);
+        if (a.IsSigned()) {
+          bool all_ones = true;
+          for (uint32_t i = 0; i < a.Width(); ++i) {
+            if (a.Bit(i) != Bit4::kOne) {
+              all_ones = false;
+              break;
+            }
+          }
+          if (all_ones) {
+            return Logic4::FromI64(w, (b.Bit(0) == Bit4::kOne) ? -1 : 1, sg);
+          }
         }
         return Logic4::Zero(w, sg);
       }
+      const uint64_t base = a.ToU64().value_or(0);
       const uint64_t exp = b.ToU64().value_or(0);
       uint64_t res = 1;
       for (uint64_t k = 0; k < exp && k < 64u; ++k) {

@@ -6,6 +6,11 @@ module top;
   logic [7:0] arr4 [0:3];
   integer idx;
 
+  // Local variables shadowing module signals with non-zero LSB (`[7:4]`) and ascending (`[0:7]`) bounds.
+  function automatic logic [7:0] test_shadow_bounds(input logic [7:0] hi_v, input logic [7:0] asc_v);
+    test_shadow_bounds = {hi_v[3:1], hi_v[0], asc_v[3:1], asc_v[0]};
+  endfunction
+
   initial begin
     v     = 8'b1011_0100;
     hi_v  = 4'b1010;
@@ -31,9 +36,10 @@ module top;
     idx = 1; $display("m_lo=%b", v[idx -: 4]);
     idx = 32'bx; $display("p_x=%b", v[idx +: 4]);
 
-    // Non-zero LSB [7:4] and ascending [0:7] packed vectors
+    // Non-zero LSB [7:4] and ascending [0:7] packed vectors + shadowed local bounds
     $display("hi_v=%b,%b,%b,%b", hi_v[7], hi_v[4], hi_v[3], hi_v[6:5]);
     $display("asc_v=%b,%b,%b,%b", asc_v[0], asc_v[7], asc_v[8], asc_v[0:3]);
+    $display("shadow=%h", test_shadow_bounds(8'hA5, 8'h3C));
 
     // Unpacked 4-state array OOB returns all-X (2-state array OOB verified in 12_ieee_strict_4state.sv)
     idx = 4;

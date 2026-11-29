@@ -1,6 +1,10 @@
 // oracle: verilator
 // IEEE 1800-2023 §11.4.10 / §11.4.12 / §11.7 / §6.24.1: Shifts, casts, $signed/$unsigned, replication, power.
 module top;
+  localparam logic [3:0]        LP_UPOW_NEG = 4'b1111 ** -32'sd1;
+  localparam logic signed [3:0] LP_SPOW_NEG = -4'sd1 ** -32'sd1;
+  localparam logic [3:0]        LP_1POW_NEG = 4'd1 ** -32'sd3;
+
   logic [3:0] ua, ub;
   logic signed [3:0] sa, sb;
   logic [7:0] y1, y2, y3, y4, y5, y6, y7, y8;
@@ -45,6 +49,12 @@ module top;
     $display("cast=%h,%h,%h,%h,%h,%h", c1, c2, c3, c4, c5, c6);
     $display("repl=%h,%h", rep1, rep2);
     $display("pow=%b,%b,%h", (4'd2 ** 8'd3), pw_self, pw_ctx);
+    $display("pow_neg=%h,%h,%h,%h,%h,%h,%h",
+             (4'b1111 ** -32'sd1),
+             (-4'sd1 ** -32'sd1),
+             (-4'sd1 ** -32'sd2),
+             (4'd1 ** -32'sd3),
+             LP_UPOW_NEG, LP_SPOW_NEG, LP_1POW_NEG);
     $finish;
   end
 endmodule

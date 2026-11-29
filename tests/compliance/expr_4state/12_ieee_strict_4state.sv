@@ -2,6 +2,7 @@
 // oracle-note: insim (insim returns 0 instead of IEEE §11.4.13 x on '4'b1x10 inside {4'b1010}' and x on arr2[32'bx])
 // Strict IEEE 1800-2023 4-state self-checking fixture for Table 11-20, §11.4.13, §12.5.4, and §7.4.6 Table 7-1.
 module top;
+  localparam logic [63:0] LP_U64POW_NEG = 64'hFFFF_FFFF_FFFF_FFFF ** -32'sd1;
   logic [3:0] x;
   logic [3:0] tz;
   logic r1, r2, r3, r4, r5, r6;
@@ -55,6 +56,11 @@ module top;
     if (arr4[idx] !== 8'bxxxx_xxxx || arr2[idx] !== 8'h00)
       $display("FAIL oob_x %b %b", arr4[idx], arr2[idx]);
     $display("arr_oob_ieee=PASS");
+
+    // 5. Strict IEEE 1800-2023 Table 11-4: 64-bit unsigned max base with negative exponent -> 0
+    if ((64'hFFFF_FFFF_FFFF_FFFF ** -32'sd1) !== 64'h0 || LP_U64POW_NEG !== 64'h0)
+      $display("FAIL u64_negpow");
+    $display("u64_negpow=PASS");
     $finish;
   end
 endmodule

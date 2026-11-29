@@ -59,7 +59,8 @@ TEST(SvppExpr4StateOracleTest, Fixture02ShiftsCastsRepl) {
                                "sh=fc,0c,7c,04,04,28,08,00\n"
                                "cast=fa,08,fa,08,10,0b\n"
                                "repl=a5,00\n"
-                               "pow=1000,1000,20\n");
+                               "pow=1000,1000,20\n"
+                               "pow_neg=0,f,1,1,0,f,1\n");
 }
 
 TEST(SvppExpr4StateOracleTest, Fixture03RelationalTernary2State) {
@@ -172,6 +173,7 @@ TEST(SvppExpr4StateOracleTest, Fixture09SelectOob4State) {
                                "p_x=xxxx\n"
                                "hi_v=1,0,x,01\n"
                                "asc_v=1,0,x,1100\n"
+                               "shadow=5c\n"
                                "arr_oob=xxxxxxxx\n"
                                "arr_neg=xxxxxxxx\n"
                                "arr_x=xxxxxxxx\n");
@@ -204,7 +206,8 @@ TEST(SvppExpr4StateOracleTest, Fixture12IeeeStrict4State) {
                                "inside=1,1,0,1,x,0\n"
                                "ci2=wild\n"
                                "ci3=def_x_nomatch\n"
-                               "arr_oob_ieee=PASS\n");
+                               "arr_oob_ieee=PASS\n"
+                               "u64_negpow=PASS\n");
 }
 
 TEST(SvppExpr4StateOracleTest, Fixture13WideAndFunc4State) {

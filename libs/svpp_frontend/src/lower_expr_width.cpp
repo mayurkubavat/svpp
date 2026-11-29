@@ -27,15 +27,23 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedBitSelect(const lang::IndexExpr& node,
                                                     LocalFrameBuilder* fb,
                                                     const std::string& pkg_ctx, SourceLoc loc) {
   PackedBounds bounds;
-  if (sidx.has_value()) {
-    if (const auto* bid = std::get_if<lang::IdentExpr>(&node.base->node);
-        bid != nullptr && bid->package_scope.empty() && bid->scope_chain.empty()) {
+  if (const auto* bid = std::get_if<lang::IdentExpr>(&node.base->node);
+      bid != nullptr && bid->package_scope.empty() && bid->scope_chain.empty()) {
+    if (fb != nullptr && fb->slot_by_name.contains(bid->name)) {
+      // Local automatic variable shadows any module-level signal with non-zero/ascending bounds.
+    } else if (fb != nullptr && fb->static_signals.contains(bid->name)) {
+      const ir::SimSignal& meta = design_.signals[fb->static_signals.at(bid->name).Index()];
+      bounds.lsb = meta.lsb;
+      bounds.descending = (meta.msb >= meta.lsb);
+    } else if (sidx.has_value()) {
       if (const auto sig = LookupScopeSignal(*sidx, bid->name); sig.has_value()) {
         const ir::SimSignal& meta = design_.signals[sig->Index()];
         bounds.lsb = meta.lsb;
         bounds.descending = (meta.msb >= meta.lsb);
       }
-    } else if (const auto* mem = std::get_if<lang::MemberExpr>(&node.base->node); mem != nullptr) {
+    }
+  } else if (sidx.has_value()) {
+    if (const auto* mem = std::get_if<lang::MemberExpr>(&node.base->node); mem != nullptr) {
       if (const auto* root = std::get_if<lang::IdentExpr>(&mem->base->node); root != nullptr) {
         if (const auto cit = scopes_[*sidx].child_scopes.find(root->name);
             cit != scopes_[*sidx].child_scopes.end()) {
@@ -70,15 +78,23 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedSliceExpr(const lang::SliceExpr& node,
                                                     LocalFrameBuilder* fb,
                                                     const std::string& pkg_ctx, SourceLoc loc) {
   PackedBounds bounds;
-  if (sidx.has_value()) {
-    if (const auto* bid = std::get_if<lang::IdentExpr>(&node.base->node);
-        bid != nullptr && bid->package_scope.empty() && bid->scope_chain.empty()) {
+  if (const auto* bid = std::get_if<lang::IdentExpr>(&node.base->node);
+      bid != nullptr && bid->package_scope.empty() && bid->scope_chain.empty()) {
+    if (fb != nullptr && fb->slot_by_name.contains(bid->name)) {
+      // Local automatic variable shadows any module-level signal with non-zero/ascending bounds.
+    } else if (fb != nullptr && fb->static_signals.contains(bid->name)) {
+      const ir::SimSignal& meta = design_.signals[fb->static_signals.at(bid->name).Index()];
+      bounds.lsb = meta.lsb;
+      bounds.descending = (meta.msb >= meta.lsb);
+    } else if (sidx.has_value()) {
       if (const auto sig = LookupScopeSignal(*sidx, bid->name); sig.has_value()) {
         const ir::SimSignal& meta = design_.signals[sig->Index()];
         bounds.lsb = meta.lsb;
         bounds.descending = (meta.msb >= meta.lsb);
       }
-    } else if (const auto* mem = std::get_if<lang::MemberExpr>(&node.base->node); mem != nullptr) {
+    }
+  } else if (sidx.has_value()) {
+    if (const auto* mem = std::get_if<lang::MemberExpr>(&node.base->node); mem != nullptr) {
       if (const auto* root = std::get_if<lang::IdentExpr>(&mem->base->node); root != nullptr) {
         if (const auto cit = scopes_[*sidx].child_scopes.find(root->name);
             cit != scopes_[*sidx].child_scopes.end()) {
