@@ -113,6 +113,15 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
     EnqueueActive(pid);
   }
 
+  // Record sampled-value clock edge for procedural `$past`/`$rose`/`$fell`/`$stable`/`$changed`.
+  RecordSampledClockEdge(sig, old_val, new_val);
+
+  // Evaluate true asynchronous `disable iff` & `accept_on`/`reject_on` aborts immediately!
+  if (owner_kernel_ != nullptr) {
+    CheckAsyncSvaAbortsForSignal(owner_kernel_->design_, owner_kernel_->state_, sig,
+                                 owner_kernel_->now_);
+  }
+
   // Schedule concurrent SVA monitors triggered by this clock edge (evaluated in Observed region).
   if (sig.Index() < sva_by_clock.size() && !sva_by_clock[sig.Index()].empty() &&
       owner_kernel_ != nullptr) {
@@ -162,6 +171,15 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
       if (MatchesEdge(w.edge, old_lsb, new_lsb)) {
         if (procs[w.proc.Index()].waiting_event) {
           procs[w.proc.Index()].waiting_event = false;
+          if (owner_kernel_ != nullptr &&
+              procs[w.proc.Index()].last_deferred_assert_time == owner_kernel_->now_ &&
+              w.proc.Index() < owner_kernel_->design_.processes.size()) {
+            const auto pk = owner_kernel_->design_.processes[w.proc.Index()].kind;
+            if (pk == ir::SimProcessKind::kAlways || pk == ir::SimProcessKind::kAlwaysComb ||
+                pk == ir::SimProcessKind::kAlwaysFf || pk == ir::SimProcessKind::kAlwaysLatch) {
+              FlushDeferredAssertionsForProcess(w.proc);
+            }
+          }
           EnqueueActive(w.proc);
         }
       } else if (procs[w.proc.Index()].waiting_event) {
@@ -184,7 +202,11 @@ void Kernel::Impl::EnqueueActive(ProcessId pid) {
   ProcRuntime& pr = procs[pid.Index()];
   if (!pr.queued_active && !pr.finished && !pr.suspended && !pr.killed) {
     pr.queued_active = true;
-    active_queue.push_back(pid);
+    if (pr.is_reactive) {
+      reactive_queue.push_back(pid);
+    } else {
+      active_queue.push_back(pid);
+    }
   }
 }
 
@@ -383,6 +405,10 @@ void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuf
                                      const ir::IrLvalue& lv, const Logic4& rhs,
                                      const std::vector<Logic4>& locals, uint64_t now,
                                      ProcessId driver) {
+  const bool is_reactive_driver =
+      driver.IsValid() && driver.Index() < procs.size() && procs[driver.Index()].is_reactive;
+  auto& sig_q = is_reactive_driver ? re_nba_signal_queue : nba_signal_queue;
+  auto& arr_q = is_reactive_driver ? re_nba_array_queue : nba_array_queue;
   std::visit(
       [&](const auto& target) {
         using T = std::decay_t<decltype(target)>;
@@ -406,7 +432,7 @@ void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuf
                                       target.clocking_skew, now, driver);
             return;
           }
-          nba_signal_queue.push_back(NbaSignalWrite{
+          sig_q.push_back(NbaSignalWrite{
               .sig = target.signal,
               .slice_lsb = slice_lsb,
               .slice_width = slice_w,
@@ -432,7 +458,7 @@ void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuf
                     ScheduleClockingSkewWrite(design, *mut_state_for_calls_, sid, rhs,
                                               target.clocking_skew, now, driver);
                   } else {
-                    nba_signal_queue.push_back(NbaSignalWrite{
+                    sig_q.push_back(NbaSignalWrite{
                         .sig = sid,
                         .slice_lsb = std::nullopt,
                         .slice_width = 0,
@@ -456,7 +482,7 @@ void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuf
             slice_lsb = target.slice->const_lsb;
             slice_w = target.slice->width;
           }
-          nba_array_queue.push_back(NbaArrayWrite{
+          arr_q.push_back(NbaArrayWrite{
               .arr = target.array,
               .linear_idx = *lin,
               .slice_lsb = slice_lsb,
@@ -546,6 +572,9 @@ void Kernel::Impl::NotifyProcessFinished(ProcessId pid) {
     }
   }
   NotifyForkChildFinished(pid);
+  if (owner_kernel_ != nullptr) {
+    CheckProgramAutoExit(owner_kernel_->design_, pid);
+  }
 }
 
 void Kernel::Impl::KillProcess(ProcessId target) {

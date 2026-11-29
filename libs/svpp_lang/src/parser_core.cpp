@@ -382,6 +382,17 @@ Result<CompilationUnit> Parser::ParseCompilationUnit(Timescale timescale) {
         continue;
       }
       cu.modules.push_back(std::move(*mod));
+    } else if (CheckIdentKw("checker")) {
+      auto chk = ParseCheckerDecl();
+      if (!chk.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(chk).error());
+        }
+        RecordError(chk.error());
+        Synchronize(SyncScope::kTopLevel);
+        continue;
+      }
+      cu.modules.push_back(std::move(*chk));
     } else if (Check(TokenKind::kKwPackage)) {
       auto pkg = ParsePackageDecl();
       if (!pkg.has_value()) {
@@ -590,7 +601,9 @@ Result<ModuleDecl> Parser::ParseModuleDecl() {
       continue;
     }
   }
-  if (auto est = Expect(end_kw, mod.is_interface ? "'endinterface'" : "'endmodule'");
+  if (auto est =
+          Expect(end_kw, mod.is_interface ? "'endinterface'"
+                                          : (mod.is_program ? "'endprogram'" : "'endmodule'"));
       !est.has_value()) {
     if (!Recovering()) {
       return std::unexpected(std::move(est).error());

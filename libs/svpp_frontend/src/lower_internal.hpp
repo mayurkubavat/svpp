@@ -311,12 +311,32 @@ class Lowerer {
                                                  std::optional<size_t> sidx, LocalFrameBuilder* fb,
                                                  const std::string& pkg_ctx, SourceLoc loc);
   ir::IrExprPtr BuildInoutReadExpr(const std::vector<InoutSlice>& slices, SourceLoc loc) const;
+  lang::ElaboratedSignal ResolveCheckerUntypedPort(const lang::ElaboratedSignal& port,
+                                                   size_t parent_ctx_idx,
+                                                   const lang::Expr* conn_expr) const;
+  std::optional<std::pair<SignalId, ir::IrEdge>> ResolveSampledFuncClock(
+      const lang::EventControl* explicit_ev, std::optional<size_t> sidx) const;
+  Result<ir::IrExprPtr> LowerSvaExprWithSubst(
+      const lang::Expr& expr, size_t sidx, LocalFrameBuilder* fb,
+      const std::unordered_map<std::string, const lang::Expr*>& arg_subst);
+  Result<ir::SvaSeqNodePtr> LowerSvaSeqNode(
+      const lang::SvaSeqExpr& seq, size_t sidx, LocalFrameBuilder* fb,
+      const std::unordered_map<std::string, const lang::SvaNamedDecl*>& named_decls,
+      const std::unordered_map<std::string, const lang::Expr*>& arg_subst,
+      std::optional<lang::EventControl>& inferred_clk, uint32_t depth = 0);
+  Result<ir::SvaPropNodePtr> LowerSvaPropNode(
+      const lang::SvaPropExpr& prop, size_t sidx, LocalFrameBuilder* fb,
+      const std::unordered_map<std::string, const lang::SvaNamedDecl*>& named_decls,
+      const std::unordered_map<std::string, const lang::Expr*>& arg_subst,
+      std::optional<lang::EventControl>& inferred_clk, lang::ExprPtr& inferred_disable,
+      std::vector<SignalId>& async_abort_signals, uint32_t depth = 0);
   Status LowerSvaStepList(
       const std::vector<lang::SvaSeqStep>& steps, size_t sidx,
       const std::unordered_map<std::string, const lang::SvaNamedDecl*>& named_decls,
       const std::unordered_map<std::string, const lang::Expr*>& arg_subst,
       std::vector<ir::SimSvaSeqStep>& out, uint32_t depth = 0);
   Status LowerScopeAssertions(size_t sidx);
+  Status LowerScopeAssertionsFull(size_t sidx);
   void FinalizeProcessSensitivities();
   void CollectExprReads(const ir::IrExpr& e, std::vector<SignalId>& out,
                         const std::vector<std::vector<SignalId>>* sub_reads = nullptr,
@@ -370,6 +390,7 @@ class Lowerer {
   std::vector<ClassParamEnv> class_param_envs_;
   std::unordered_map<std::string, uint32_t> enum_by_key_;
   ClassId current_class_ = ClassId::Invalid();
+  std::optional<std::pair<SignalId, ir::IrEdge>> current_proc_clock_;
   std::unordered_map<std::string, std::unordered_map<std::string, uint32_t>> pkg_subprograms_;
   std::unordered_map<std::string, uint32_t> unit_subprograms_;
   std::vector<PendingSubprogram> pending_subprograms_;

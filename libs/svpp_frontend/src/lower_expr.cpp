@@ -664,6 +664,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               sf.kind = ir::SysFuncKind::kOneHot0;
             else if (cid->name == "$countones")
               sf.kind = ir::SysFuncKind::kCountOnes;
+            else if (cid->name == "$isunknown")
+              sf.kind = ir::SysFuncKind::kIsUnknown;
             else if (cid->name == "$stime")
               sf.kind = ir::SysFuncKind::kStime;
             else if (cid->name == "$sformatf")
@@ -678,6 +680,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               sf.kind = ir::SysFuncKind::kFell;
             else if (cid->name == "$stable")
               sf.kind = ir::SysFuncKind::kStable;
+            else if (cid->name == "$changed")
+              sf.kind = ir::SysFuncKind::kChanged;
             else if (cid->name == "$fopen")
               sf.kind = ir::SysFuncKind::kFopen;
             else if (cid->name == "$feof")
@@ -694,7 +698,23 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               sf.kind = ir::SysFuncKind::kValuePlusargs;
             else
               sf.kind = ir::SysFuncKind::kTime;
+            if (sf.kind == ir::SysFuncKind::kPast || sf.kind == ir::SysFuncKind::kRose ||
+                sf.kind == ir::SysFuncKind::kFell || sf.kind == ir::SysFuncKind::kStable ||
+                sf.kind == ir::SysFuncKind::kChanged) {
+              if (const auto clk = ResolveSampledFuncClock(node.clocking_arg.get(), sidx);
+                  clk.has_value()) {
+                sf.clock_sig = clk->first;
+                sf.clock_edge = clk->second;
+              }
+            }
             for (const lang::ExprPtr& a : node.args) {
+              if (a == nullptr) {
+                sf.args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
+                    .node = ir::ConstExpr{.value = Logic4::FromU64(1, 1, false)},
+                    .loc = expr.loc,
+                }));
+                continue;
+              }
               SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ia, LowerExpr(*a, sidx, fb, nullptr, pkg_ctx));
               sf.args.push_back(std::move(ia));
               if (sf.kind == ir::SysFuncKind::kCast || sf.kind == ir::SysFuncKind::kFgets ||

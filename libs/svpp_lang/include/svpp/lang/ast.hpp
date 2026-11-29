@@ -34,6 +34,7 @@ struct Expr;
 struct Stmt;
 struct DataType;
 struct ModuleItem;
+struct EventControl;
 
 using ExprPtr = std::unique_ptr<Expr>;
 using StmtPtr = std::unique_ptr<Stmt>;
@@ -289,6 +290,7 @@ struct AstConstraintItem;
 struct CallExpr {
   ExprPtr callee;  ///< `IdentExpr` (func/system task) or `MemberExpr` (`obj.method`).
   std::vector<ExprPtr> args;
+  std::unique_ptr<EventControl> clocking_arg;  ///< Optional `@(event)` arg for `$past`/`$rose`/etc.
   bool has_with_clause = false;
   std::vector<AstConstraintItem> with_constraints;
 };
@@ -495,7 +497,9 @@ struct ContinueStmt {};
 
 struct ImmediateAssertStmt {
   enum class Kind : uint8_t { kAssert, kAssume, kCover };
+  enum class DeferKind : uint8_t { kImmediate, kObserved, kFinal };
   Kind kind = Kind::kAssert;
+  DeferKind defer_kind = DeferKind::kImmediate;
   std::string label;
   ExprPtr cond;
   StmtPtr pass_stmt;
@@ -532,6 +536,7 @@ struct PortDecl {
   std::string name;
   std::vector<RangeDim> unpacked_dims;
   ExprPtr default_value;
+  bool is_untyped = false;  ///< True for untyped `checker` formal arguments.
   SourceLoc loc = SourceLoc::Unknown();
 };
 
@@ -888,6 +893,87 @@ struct ClassDecl {
   SourceLoc loc = SourceLoc::Unknown();
 };
 
+inline constexpr uint32_t kSvaUnbounded = 0xFFFF'FFFFu;
+
+/// Local variable assignment inside a sequence match item `(expr, v = data)`.
+struct SvaLocalAssignAst {
+  std::string var_name;
+  std::optional<BinaryOp> compound_op;
+  ExprPtr rhs;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+enum class SvaRepeatKind : uint8_t {
+  kNone = 0,
+  kConsecutive,     ///< `[*m:n]` / `[*m:$]`
+  kGoto,            ///< `[->m:n]`
+  kNonConsecutive,  ///< `[=m:n]`
+};
+
+struct SvaSeqExpr;
+using SvaSeqExprPtr = std::unique_ptr<SvaSeqExpr>;
+
+/// Full IEEE 1800-2023 §16.9 sequence expression AST.
+struct SvaSeqExpr {
+  enum class Kind : uint8_t {
+    kBool,        ///< Boolean expression or named sequence call.
+    kConcat,      ///< `lhs ##[min:max] rhs` (`lhs` may be null for leading delay).
+    kRepeat,      ///< `lhs [*m:n]` / `[->m:n]` / `[=m:n]`.
+    kThroughout,  ///< `expr throughout rhs`.
+    kIntersect,   ///< `lhs intersect rhs`.
+    kWithin,      ///< `lhs within rhs`.
+    kAnd,         ///< `lhs and rhs`.
+    kOr,          ///< `lhs or rhs`.
+    kMatchItem,   ///< `(lhs, local_assigns...)`.
+  };
+  Kind kind = Kind::kBool;
+  ExprPtr expr;
+  SvaSeqExprPtr lhs;
+  SvaSeqExprPtr rhs;
+  uint32_t min_val = 0;
+  uint32_t max_val = 0;
+  SvaRepeatKind repeat_kind = SvaRepeatKind::kNone;
+  std::vector<SvaLocalAssignAst> match_items;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+struct SvaPropExpr;
+using SvaPropExprPtr = std::unique_ptr<SvaPropExpr>;
+
+/// Full IEEE 1800-2023 §16.12 property expression AST.
+struct SvaPropExpr {
+  enum class Kind : uint8_t {
+    kSequence,        ///< Sequence promoted to property.
+    kOverlapImpl,     ///< `seq |-> rhs`
+    kNonOverlapImpl,  ///< `seq |=> rhs`
+    kNot,             ///< `not lhs`
+    kAnd,             ///< `lhs and rhs`
+    kOr,              ///< `lhs or rhs`
+    kIfElse,          ///< `if (cond) lhs [else rhs]`
+    kAcceptOn,        ///< `accept_on (cond) lhs` (async)
+    kRejectOn,        ///< `reject_on (cond) lhs` (async)
+    kSyncAcceptOn,    ///< `sync_accept_on (cond) lhs` (sync)
+    kSyncRejectOn,    ///< `sync_reject_on (cond) lhs` (sync)
+    kAlways,          ///< `always [[m:n]] lhs`
+    kSEventually,     ///< `s_eventually [[m:n]] lhs` (strong)
+    kEventually,      ///< `eventually [m:n] lhs` (weak bounded)
+    kUntil,           ///< `lhs until rhs` (weak non-overlapping)
+    kSUntil,          ///< `lhs s_until rhs` (strong non-overlapping)
+    kUntilWith,       ///< `lhs until_with rhs` (weak overlapping)
+    kSUntilWith,      ///< `lhs s_until_with rhs` (strong overlapping)
+  };
+  Kind kind = Kind::kSequence;
+  bool is_strong = false;
+  bool has_range = false;
+  uint32_t range_min = 0;
+  uint32_t range_max = kSvaUnbounded;
+  SvaSeqExprPtr seq;
+  ExprPtr cond;
+  SvaPropExprPtr lhs;
+  SvaPropExprPtr rhs;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
 /// One step in an SVA sequence expression (`expr`, `##N expr`, `##[m:n] expr`).
 struct SvaSeqStep {
   uint32_t min_delay = 0;  ///< Cycle delay from previous step (`0` for first step).
@@ -911,12 +997,15 @@ struct SvaPropertyExpr {
   SvaImplicationKind implication = SvaImplicationKind::kNone;
   std::vector<SvaSeqStep> antecedent;
   std::vector<SvaSeqStep> consequent;
+  SvaPropExprPtr root_prop;  ///< Full recursive IEEE 1800 §16.12 property AST.
+  SvaSeqExprPtr root_seq;    ///< Full recursive IEEE 1800 §16.9 sequence AST (for `sequence`).
 };
 
 struct SvaNamedDecl {
   bool is_sequence = false;  ///< `true` = `sequence`, `false` = `property`.
   std::string name;
   std::vector<std::string> formal_args;
+  std::vector<VarDecl> local_vars;  ///< Sequence/property local variables (§16.10).
   SvaPropertyExpr body;
   SourceLoc loc = SourceLoc::Unknown();
 };
@@ -945,6 +1034,7 @@ struct ModuleItem {
 struct ModuleDecl {
   bool is_interface = false;
   bool is_program = false;
+  bool is_checker = false;
   std::string name;
   std::vector<ParamDecl> params;
   std::vector<PortDecl> ports;

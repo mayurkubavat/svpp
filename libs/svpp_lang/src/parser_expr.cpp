@@ -218,10 +218,24 @@ Result<ExprPtr> Parser::ParsePrimaryAndPostfix() {
     if (Match(TokenKind::kLParen)) {
       CallExpr call;
       call.callee = std::move(expr);
+      const bool is_sampled_sys = [&]() {
+        if (const auto* id = std::get_if<IdentExpr>(&call.callee->node); id != nullptr) {
+          return id->name == "$past" || id->name == "$rose" || id->name == "$fell" ||
+                 id->name == "$stable" || id->name == "$changed";
+        }
+        return false;
+      }();
       if (!Check(TokenKind::kRParen)) {
         do {
-          SVPP_ASSIGN_OR_RETURN(ExprPtr arg, ParseExpr());
-          call.args.push_back(std::move(arg));
+          if (is_sampled_sys && Match(TokenKind::kAt)) {
+            SVPP_ASSIGN_OR_RETURN(EventControl ev, ParseEventControl());
+            call.clocking_arg = std::make_unique<EventControl>(std::move(ev));
+          } else if (is_sampled_sys && (Check(TokenKind::kComma) || Check(TokenKind::kRParen))) {
+            call.args.push_back(nullptr);
+          } else {
+            SVPP_ASSIGN_OR_RETURN(ExprPtr arg, ParseExpr());
+            call.args.push_back(std::move(arg));
+          }
         } while (Match(TokenKind::kComma));
       }
       SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));

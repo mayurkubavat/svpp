@@ -67,7 +67,7 @@ Result<SvaPropertyExpr> Parser::ParseSvaPropertyExpr() {
     SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
   }
 
-  // Optional parenthesized property body (only when wrapping `@(...)` / `disable iff`).
+  // Optional parenthesized property body (when wrapping `@(...)` / `disable iff`).
   const bool outer_paren = Check(TokenKind::kLParen) &&
                            (Peek(1).Is(TokenKind::kAt) || Peek(1).Is(TokenKind::kKwDisable));
   if (outer_paren) {
@@ -85,20 +85,7 @@ Result<SvaPropertyExpr> Parser::ParseSvaPropertyExpr() {
     }
   }
 
-  std::vector<SvaSeqStep> lhs;
-  SVPP_RETURN_IF_ERROR(ParseSvaSeqSteps(lhs));
-  if (Match(TokenKind::kPipeArrow)) {
-    prop.implication = SvaImplicationKind::kOverlap;
-    prop.antecedent = std::move(lhs);
-    SVPP_RETURN_IF_ERROR(ParseSvaSeqSteps(prop.consequent));
-  } else if (Match(TokenKind::kPipeEqArrow)) {
-    prop.implication = SvaImplicationKind::kNonOverlap;
-    prop.antecedent = std::move(lhs);
-    SVPP_RETURN_IF_ERROR(ParseSvaSeqSteps(prop.consequent));
-  } else {
-    prop.implication = SvaImplicationKind::kNone;
-    prop.consequent = std::move(lhs);
-  }
+  SVPP_ASSIGN_OR_RETURN(prop.root_prop, ParseSvaPropExpr());
 
   if (outer_paren) {
     SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
@@ -115,7 +102,9 @@ Status Parser::ParseSvaNamedDecl(std::vector<ModuleItem>& items) {
   if (Match(TokenKind::kLParen)) {
     if (!Check(TokenKind::kRParen)) {
       do {
-        if (IsBuiltinTypeStart(Peek().kind)) {
+        if (CheckIdentKw("untyped")) {
+          Advance();
+        } else if (IsBuiltinTypeStart(Peek().kind)) {
           SVPP_ASSIGN_OR_RETURN(DataType ignored_dt, ParseDataType());
           (void)ignored_dt;
         }
@@ -126,7 +115,43 @@ Status Parser::ParseSvaNamedDecl(std::vector<ModuleItem>& items) {
     SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
   }
   SVPP_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
-  SVPP_ASSIGN_OR_RETURN(decl.body, ParseSvaPropertyExpr());
+
+  // Optional sequence/property local variable declarations (IEEE 1800 §16.10).
+  auto is_sva_local_var_start = [&]() noexcept -> bool {
+    const TokenKind k0 = Peek(0).kind;
+    if (k0 == TokenKind::kKwStatic || k0 == TokenKind::kKwAutomatic || k0 == TokenKind::kKwConst ||
+        IsBuiltinTypeStart(k0)) {
+      return !Peek(1).Is(TokenKind::kTick);
+    }
+    if (!IsNamedTypeBeforeIdent()) {
+      return false;
+    }
+    const std::string_view t0 = Peek(0).text;
+    const std::string_view t1 = Peek(1).text;
+    if (t0 == "accept_on" || t0 == "reject_on" || t0 == "sync_accept_on" ||
+        t0 == "sync_reject_on" || t0 == "s_eventually" || t0 == "eventually" || t0 == "strong" ||
+        t0 == "weak") {
+      return false;
+    }
+    if (t1 == "throughout" || t1 == "within" || t1 == "intersect" || t1 == "until" ||
+        t1 == "s_until" || t1 == "until_with" || t1 == "s_until_with") {
+      return false;
+    }
+    return true;
+  };
+  while (!AtEof() && is_sva_local_var_start()) {
+    SVPP_RETURN_IF_ERROR(ParseLocalVarDeclList(decl.local_vars));
+  }
+
+  if (decl.is_sequence) {
+    if (Match(TokenKind::kAt)) {
+      SVPP_ASSIGN_OR_RETURN(EventControl ev, ParseEventControl());
+      decl.body.clock_event = std::move(ev);
+    }
+    SVPP_ASSIGN_OR_RETURN(decl.body.root_seq, ParseSvaSeqExpr());
+  } else {
+    SVPP_ASSIGN_OR_RETURN(decl.body, ParseSvaPropertyExpr());
+  }
   (void)Match(TokenKind::kSemicolon);
   if (decl.is_sequence) {
     SVPP_RETURN_IF_ERROR(Expect(TokenKind::kKwEndsequence, "'endsequence'"));

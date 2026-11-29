@@ -433,7 +433,11 @@ void Kernel::Impl::RequeueActiveFront(ProcessId pid) {
   ProcRuntime& pr = procs[pid.Index()];
   if (!pr.queued_active && !pr.finished && !pr.suspended && !pr.killed) {
     pr.queued_active = true;
-    active_queue.push_front(pid);
+    if (pr.is_reactive) {
+      reactive_queue.push_front(pid);
+    } else {
+      active_queue.push_front(pid);
+    }
   }
 }
 

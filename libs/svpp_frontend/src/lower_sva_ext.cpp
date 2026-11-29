@@ -1,0 +1,756 @@
+// =============================================================================
+// lower_sva_ext.cpp — IEEE 1800-2023 §16 Full SVA & §17 Checker Lowering
+// =============================================================================
+//
+// Lowers:
+//   - Full §16.9 sequence trees (`##[m:$]`, `[*m:n]`, `[->m:n]`, `[=m:n]`,
+//     `throughout`, `intersect`, `within`, `and`, `or`, local variable match items)
+//   - Full §16.12 property trees (`|->`, `|=>`, `not`, `and`, `or`, `if/else`,
+//     `accept_on`, `reject_on`, `sync_accept_on`, `sync_reject_on`,
+//     `always`, `s_eventually`, `eventually [m:n]`, `until`, `s_until`,
+//     `until_with`, `s_until_with`)
+//   - Recursive named `sequence` / `property` expansion with formal argument
+//     substitution and local variable slot allocation
+//   - Async abort signal extraction (`disable iff`, `accept_on`, `reject_on`)
+//   - Untyped `checker` formal port type inference & sampled-value clock binding
+// =============================================================================
+
+#include <fmt/format.h>
+
+#include <algorithm>
+#include <unordered_set>
+
+#include "lower_internal.hpp"
+
+namespace svpp::frontend::detail {
+
+namespace {
+
+ir::IrEdge ConvertEdgeKind(lang::EdgeKind ek) noexcept {
+  switch (ek) {
+    case lang::EdgeKind::kNegedge:
+      return ir::IrEdge::kNegedge;
+    case lang::EdgeKind::kEdge:
+      return ir::IrEdge::kEdge;
+    case lang::EdgeKind::kLevel:
+      return ir::IrEdge::kLevel;
+    case lang::EdgeKind::kPosedge:
+    default:
+      return ir::IrEdge::kPosedge;
+  }
+}
+
+lang::ExprPtr CloneAndSubstExpr(const lang::Expr& expr,
+                                const std::unordered_map<std::string, const lang::Expr*>& subst,
+                                uint32_t depth = 0) {
+  if (depth > 32u) {
+    return nullptr;
+  }
+  return std::visit(
+      [&](const auto& node) -> lang::ExprPtr {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, lang::IdentExpr>) {
+          if (node.package_scope.empty() && node.scope_chain.empty()) {
+            if (const auto it = subst.find(node.name); it != subst.end() && it->second != nullptr) {
+              return CloneAndSubstExpr(*it->second, {}, depth + 1);
+            }
+          }
+          return std::make_unique<lang::Expr>(lang::Expr{
+              .node =
+                  lang::IdentExpr{
+                      .package_scope = node.package_scope, .scope_chain = {}, .name = node.name},
+              .loc = expr.loc,
+          });
+        } else if constexpr (std::is_same_v<T, lang::IntLiteralExpr> ||
+                             std::is_same_v<T, lang::RealLiteralExpr> ||
+                             std::is_same_v<T, lang::TimeLiteralExpr> ||
+                             std::is_same_v<T, lang::StringLiteralExpr> ||
+                             std::is_same_v<T, lang::DollarExpr> ||
+                             std::is_same_v<T, lang::NullExpr> ||
+                             std::is_same_v<T, lang::ThisExpr> ||
+                             std::is_same_v<T, lang::SuperExpr>) {
+          return std::make_unique<lang::Expr>(lang::Expr{.node = node, .loc = expr.loc});
+        } else if constexpr (std::is_same_v<T, lang::UnaryExpr>) {
+          return std::make_unique<lang::Expr>(lang::Expr{
+              .node =
+                  lang::UnaryExpr{
+                      .op = node.op,
+                      .operand = node.operand != nullptr
+                                     ? CloneAndSubstExpr(*node.operand, subst, depth + 1)
+                                     : nullptr,
+                  },
+              .loc = expr.loc,
+          });
+        } else if constexpr (std::is_same_v<T, lang::BinaryExpr>) {
+          return std::make_unique<lang::Expr>(lang::Expr{
+              .node =
+                  lang::BinaryExpr{
+                      .op = node.op,
+                      .lhs = node.lhs != nullptr ? CloneAndSubstExpr(*node.lhs, subst, depth + 1)
+                                                 : nullptr,
+                      .rhs = node.rhs != nullptr ? CloneAndSubstExpr(*node.rhs, subst, depth + 1)
+                                                 : nullptr,
+                  },
+              .loc = expr.loc,
+          });
+        } else if constexpr (std::is_same_v<T, lang::TernaryExpr>) {
+          return std::make_unique<lang::Expr>(lang::Expr{
+              .node =
+                  lang::TernaryExpr{
+                      .cond = node.cond != nullptr ? CloneAndSubstExpr(*node.cond, subst, depth + 1)
+                                                   : nullptr,
+                      .then_expr = node.then_expr != nullptr
+                                       ? CloneAndSubstExpr(*node.then_expr, subst, depth + 1)
+                                       : nullptr,
+                      .else_expr = node.else_expr != nullptr
+                                       ? CloneAndSubstExpr(*node.else_expr, subst, depth + 1)
+                                       : nullptr,
+                  },
+              .loc = expr.loc,
+          });
+        } else if constexpr (std::is_same_v<T, lang::MemberExpr>) {
+          return std::make_unique<lang::Expr>(lang::Expr{
+              .node =
+                  lang::MemberExpr{
+                      .base = node.base != nullptr ? CloneAndSubstExpr(*node.base, subst, depth + 1)
+                                                   : nullptr,
+                      .member = node.member,
+                  },
+              .loc = expr.loc,
+          });
+        } else if constexpr (std::is_same_v<T, lang::IndexExpr>) {
+          return std::make_unique<lang::Expr>(lang::Expr{
+              .node =
+                  lang::IndexExpr{
+                      .base = node.base != nullptr ? CloneAndSubstExpr(*node.base, subst, depth + 1)
+                                                   : nullptr,
+                      .index = node.index != nullptr
+                                   ? CloneAndSubstExpr(*node.index, subst, depth + 1)
+                                   : nullptr,
+                  },
+              .loc = expr.loc,
+          });
+        } else if constexpr (std::is_same_v<T, lang::SliceExpr>) {
+          return std::make_unique<lang::Expr>(lang::Expr{
+              .node =
+                  lang::SliceExpr{
+                      .base = node.base != nullptr ? CloneAndSubstExpr(*node.base, subst, depth + 1)
+                                                   : nullptr,
+                      .kind = node.kind,
+                      .lhs = node.lhs != nullptr ? CloneAndSubstExpr(*node.lhs, subst, depth + 1)
+                                                 : nullptr,
+                      .rhs = node.rhs != nullptr ? CloneAndSubstExpr(*node.rhs, subst, depth + 1)
+                                                 : nullptr,
+                  },
+              .loc = expr.loc,
+          });
+        } else if constexpr (std::is_same_v<T, lang::ConcatExpr>) {
+          lang::ConcatExpr cat;
+          for (const lang::ExprPtr& el : node.elements) {
+            cat.elements.push_back(el != nullptr ? CloneAndSubstExpr(*el, subst, depth + 1)
+                                                 : nullptr);
+          }
+          return std::make_unique<lang::Expr>(lang::Expr{.node = std::move(cat), .loc = expr.loc});
+        } else if constexpr (std::is_same_v<T, lang::CallExpr>) {
+          lang::CallExpr call;
+          call.callee =
+              node.callee != nullptr ? CloneAndSubstExpr(*node.callee, subst, depth + 1) : nullptr;
+          for (const lang::ExprPtr& a : node.args) {
+            call.args.push_back(a != nullptr ? CloneAndSubstExpr(*a, subst, depth + 1) : nullptr);
+          }
+          if (node.clocking_arg != nullptr) {
+            auto ev = std::make_unique<lang::EventControl>();
+            ev->is_star = node.clocking_arg->is_star;
+            for (const lang::EventTerm& term : node.clocking_arg->terms) {
+              ev->terms.push_back(lang::EventTerm{
+                  .edge = term.edge,
+                  .expr = term.expr != nullptr ? CloneAndSubstExpr(*term.expr, subst, depth + 1)
+                                               : nullptr,
+              });
+            }
+            call.clocking_arg = std::move(ev);
+          }
+          return std::make_unique<lang::Expr>(lang::Expr{.node = std::move(call), .loc = expr.loc});
+        } else if constexpr (std::is_same_v<T, lang::CastExpr>) {
+          return std::make_unique<lang::Expr>(lang::Expr{
+              .node =
+                  lang::CastExpr{
+                      .target_type = node.target_type,
+                      .width_expr = node.width_expr != nullptr
+                                        ? CloneAndSubstExpr(*node.width_expr, subst, depth + 1)
+                                        : nullptr,
+                      .operand = node.operand != nullptr
+                                     ? CloneAndSubstExpr(*node.operand, subst, depth + 1)
+                                     : nullptr,
+                  },
+              .loc = expr.loc,
+          });
+        } else {
+          return nullptr;
+        }
+      },
+      expr.node);
+}
+
+void AppendUniqueSignals(std::vector<SignalId>& dst, const std::vector<SignalId>& src) {
+  for (SignalId s : src) {
+    if (s.IsValid() && std::ranges::find(dst, s) == dst.end()) {
+      dst.push_back(s);
+    }
+  }
+}
+
+}  // namespace
+
+lang::ElaboratedSignal Lowerer::ResolveCheckerUntypedPort(const lang::ElaboratedSignal& port,
+                                                          size_t parent_ctx_idx,
+                                                          const lang::Expr* conn_expr) const {
+  lang::ElaboratedSignal out = port;
+  const ScopeContext& pctx = scopes_[parent_ctx_idx];
+  const std::string lookup_name = [&]() -> std::string {
+    if (conn_expr == nullptr) {
+      return port.name;
+    }
+    if (const auto* id = std::get_if<lang::IdentExpr>(&conn_expr->node);
+        id != nullptr && id->package_scope.empty() && id->scope_chain.empty()) {
+      return id->name;
+    }
+    return {};
+  }();
+
+  if (!lookup_name.empty()) {
+    if (const auto tit = pctx.signal_types.find(lookup_name); tit != pctx.signal_types.end()) {
+      out.type = tit->second;
+      out.type.net_kind = lang::NetKind::kNone;
+      return out;
+    }
+  }
+  if (conn_expr != nullptr) {
+    const uint32_t w = InferAstExprWidth(*conn_expr, parent_ctx_idx, nullptr);
+    if (w > 1u) {
+      out.type.width = w;
+      out.type.msb = static_cast<int32_t>(w - 1u);
+      out.type.lsb = 0;
+    }
+  }
+  return out;
+}
+
+std::optional<std::pair<SignalId, ir::IrEdge>> Lowerer::ResolveSampledFuncClock(
+    const lang::EventControl* explicit_ev, std::optional<size_t> sidx) const {
+  if (explicit_ev != nullptr && !explicit_ev->terms.empty() && sidx.has_value()) {
+    const lang::EventTerm& term = explicit_ev->terms[0];
+    if (term.expr != nullptr) {
+      if (const auto* id = std::get_if<lang::IdentExpr>(&term.expr->node); id != nullptr) {
+        if (const auto sid = LookupScopeSignal(*sidx, id->name); sid.has_value()) {
+          return std::make_pair(*sid, ConvertEdgeKind(term.edge));
+        }
+      }
+    }
+  }
+  if (current_proc_clock_.has_value()) {
+    return current_proc_clock_;
+  }
+  if (sidx.has_value()) {
+    const auto cb_idx = scopes_[*sidx].default_clocking_idx;
+    if (cb_idx.has_value()) {
+      const ir::SimClockingBlock& cb = design_.clockings[*cb_idx];
+      if (cb.clock_sig.IsValid()) {
+        return std::make_pair(cb.clock_sig, cb.clock_edge);
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+Result<ir::IrExprPtr> Lowerer::LowerSvaExprWithSubst(
+    const lang::Expr& expr, size_t sidx, LocalFrameBuilder* fb,
+    const std::unordered_map<std::string, const lang::Expr*>& arg_subst) {
+  if (arg_subst.empty()) {
+    return LowerExpr(expr, sidx, fb, nullptr, {});
+  }
+  lang::ExprPtr subst_expr = CloneAndSubstExpr(expr, arg_subst);
+  if (subst_expr != nullptr) {
+    return LowerExpr(*subst_expr, sidx, fb, nullptr, {});
+  }
+  return LowerExpr(expr, sidx, fb, nullptr, {});
+}
+
+Result<ir::SvaSeqNodePtr> Lowerer::LowerSvaSeqNode(
+    const lang::SvaSeqExpr& seq, size_t sidx, LocalFrameBuilder* fb,
+    const std::unordered_map<std::string, const lang::SvaNamedDecl*>& named_decls,
+    const std::unordered_map<std::string, const lang::Expr*>& arg_subst,
+    std::optional<lang::EventControl>& inferred_clk, uint32_t depth) {
+  if (depth > 16u) {
+    return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                       "SVA sequence expansion depth limit exceeded", seq.loc));
+  }
+
+  auto make_node = [&](ir::SvaSeqNode::Kind k) {
+    auto n = std::make_unique<ir::SvaSeqNode>();
+    n->kind = k;
+    return n;
+  };
+
+  switch (seq.kind) {
+    case lang::SvaSeqExpr::Kind::kBool: {
+      if (seq.expr == nullptr) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kElaboration, "empty SVA boolean sequence step", seq.loc));
+      }
+      // Check for named `sequence` reference or invocation.
+      const lang::SvaNamedDecl* sdecl = nullptr;
+      const std::vector<lang::ExprPtr>* call_args = nullptr;
+      if (const auto* id = std::get_if<lang::IdentExpr>(&seq.expr->node);
+          id != nullptr && id->package_scope.empty() && !arg_subst.contains(id->name)) {
+        if (const auto it = named_decls.find(id->name);
+            it != named_decls.end() && it->second->is_sequence) {
+          sdecl = it->second;
+        }
+      } else if (const auto* call = std::get_if<lang::CallExpr>(&seq.expr->node); call != nullptr) {
+        if (const auto* cid = std::get_if<lang::IdentExpr>(&call->callee->node);
+            cid != nullptr && cid->package_scope.empty()) {
+          if (const auto it = named_decls.find(cid->name);
+              it != named_decls.end() && it->second->is_sequence) {
+            sdecl = it->second;
+            call_args = &call->args;
+          }
+        }
+      }
+
+      if (sdecl != nullptr && sdecl->body.root_seq != nullptr) {
+        if (!inferred_clk.has_value() && sdecl->body.clock_event.has_value()) {
+          inferred_clk = lang::EventControl{};
+          inferred_clk->is_star = sdecl->body.clock_event->is_star;
+          for (const lang::EventTerm& t : sdecl->body.clock_event->terms) {
+            inferred_clk->terms.push_back(lang::EventTerm{
+                .edge = t.edge,
+                .expr = t.expr != nullptr ? CloneAndSubstExpr(*t.expr, arg_subst) : nullptr,
+            });
+          }
+        }
+        std::vector<lang::ExprPtr> owned_subst_args;
+        std::unordered_map<std::string, const lang::Expr*> sub_map = arg_subst;
+        if (call_args != nullptr) {
+          owned_subst_args.reserve(call_args->size());
+          for (size_t k = 0; k < sdecl->formal_args.size() && k < call_args->size(); ++k) {
+            if ((*call_args)[k] != nullptr) {
+              lang::ExprPtr resolved_arg = CloneAndSubstExpr(*(*call_args)[k], arg_subst);
+              const lang::Expr* ptr =
+                  resolved_arg != nullptr ? resolved_arg.get() : (*call_args)[k].get();
+              owned_subst_args.push_back(std::move(resolved_arg));
+              sub_map[sdecl->formal_args[k]] = ptr;
+            }
+          }
+        }
+        // Register sequence-local variables into `fb` (restoring prior bindings on exit).
+        const auto saved_slots = fb->slot_by_name;
+        const auto saved_types = fb->type_by_name;
+        for (const lang::VarDecl& lv : sdecl->local_vars) {
+          const lang::ResolvedType rt = ResolveAstTypeQuick(lv.type, sidx);
+          Logic4 init_v = DefaultInitForType(rt);
+          if (lv.init != nullptr) {
+            if (auto sv = EvalStaticLogic(*lv.init, sidx); sv.has_value()) {
+              init_v = sv->Resize(rt.width, rt.is_signed);
+            }
+          }
+          (void)AddLocalSlot(*fb, lv.name, rt, std::move(init_v), lv.unpacked_dims);
+        }
+        auto res = LowerSvaSeqNode(*sdecl->body.root_seq, sidx, fb, named_decls, sub_map,
+                                   inferred_clk, depth + 1);
+        fb->slot_by_name = saved_slots;
+        fb->type_by_name = saved_types;
+        return res;
+      }
+
+      SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ie,
+                            LowerSvaExprWithSubst(*seq.expr, sidx, fb, arg_subst));
+      auto n = make_node(ir::SvaSeqNode::Kind::kBool);
+      n->expr = std::move(ie);
+      return n;
+    }
+
+    case lang::SvaSeqExpr::Kind::kConcat: {
+      auto n = make_node(ir::SvaSeqNode::Kind::kConcat);
+      if (seq.lhs != nullptr) {
+        SVPP_ASSIGN_OR_RETURN(n->lhs, LowerSvaSeqNode(*seq.lhs, sidx, fb, named_decls, arg_subst,
+                                                      inferred_clk, depth + 1));
+      }
+      SVPP_ASSIGN_OR_RETURN(n->rhs, LowerSvaSeqNode(*seq.rhs, sidx, fb, named_decls, arg_subst,
+                                                    inferred_clk, depth + 1));
+      n->min_val = seq.min_val;
+      n->max_val = (seq.max_val == lang::kSvaUnbounded) ? ir::kIrSvaUnbounded : seq.max_val;
+      return n;
+    }
+
+    case lang::SvaSeqExpr::Kind::kRepeat: {
+      auto n = make_node(ir::SvaSeqNode::Kind::kRepeat);
+      SVPP_ASSIGN_OR_RETURN(n->lhs, LowerSvaSeqNode(*seq.lhs, sidx, fb, named_decls, arg_subst,
+                                                    inferred_clk, depth + 1));
+      if (seq.repeat_kind == lang::SvaRepeatKind::kGoto) {
+        n->repeat_kind = ir::IrSvaRepeatKind::kGoto;
+      } else if (seq.repeat_kind == lang::SvaRepeatKind::kNonConsecutive) {
+        n->repeat_kind = ir::IrSvaRepeatKind::kNonConsecutive;
+      } else {
+        n->repeat_kind = ir::IrSvaRepeatKind::kConsecutive;
+      }
+      n->min_val = seq.min_val;
+      n->max_val = (seq.max_val == lang::kSvaUnbounded) ? ir::kIrSvaUnbounded : seq.max_val;
+      return n;
+    }
+
+    case lang::SvaSeqExpr::Kind::kThroughout: {
+      auto n = make_node(ir::SvaSeqNode::Kind::kThroughout);
+      SVPP_ASSIGN_OR_RETURN(n->expr, LowerSvaExprWithSubst(*seq.expr, sidx, fb, arg_subst));
+      SVPP_ASSIGN_OR_RETURN(n->rhs, LowerSvaSeqNode(*seq.rhs, sidx, fb, named_decls, arg_subst,
+                                                    inferred_clk, depth + 1));
+      return n;
+    }
+
+    case lang::SvaSeqExpr::Kind::kIntersect:
+    case lang::SvaSeqExpr::Kind::kWithin:
+    case lang::SvaSeqExpr::Kind::kAnd:
+    case lang::SvaSeqExpr::Kind::kOr: {
+      ir::SvaSeqNode::Kind k = ir::SvaSeqNode::Kind::kAnd;
+      if (seq.kind == lang::SvaSeqExpr::Kind::kIntersect) {
+        k = ir::SvaSeqNode::Kind::kIntersect;
+      } else if (seq.kind == lang::SvaSeqExpr::Kind::kWithin) {
+        k = ir::SvaSeqNode::Kind::kWithin;
+      } else if (seq.kind == lang::SvaSeqExpr::Kind::kOr) {
+        k = ir::SvaSeqNode::Kind::kOr;
+      }
+      auto n = make_node(k);
+      SVPP_ASSIGN_OR_RETURN(n->lhs, LowerSvaSeqNode(*seq.lhs, sidx, fb, named_decls, arg_subst,
+                                                    inferred_clk, depth + 1));
+      SVPP_ASSIGN_OR_RETURN(n->rhs, LowerSvaSeqNode(*seq.rhs, sidx, fb, named_decls, arg_subst,
+                                                    inferred_clk, depth + 1));
+      return n;
+    }
+
+    case lang::SvaSeqExpr::Kind::kMatchItem: {
+      auto n = make_node(ir::SvaSeqNode::Kind::kMatchItem);
+      SVPP_ASSIGN_OR_RETURN(n->lhs, LowerSvaSeqNode(*seq.lhs, sidx, fb, named_decls, arg_subst,
+                                                    inferred_clk, depth + 1));
+      for (const lang::SvaLocalAssignAst& ma : seq.match_items) {
+        const auto lit = fb->slot_by_name.find(ma.var_name);
+        if (lit == fb->slot_by_name.end()) {
+          return std::unexpected(Error::Make(
+              ErrorCode::kElaboration,
+              fmt::format("unknown SVA local variable '{}' in sequence match item", ma.var_name),
+              ma.loc));
+        }
+        SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ir_rhs,
+                              LowerSvaExprWithSubst(*ma.rhs, sidx, fb, arg_subst));
+        ir::SvaLocalAssignIr item;
+        item.local_slot = lit->second;
+        if (ma.compound_op.has_value()) {
+          item.compound_op = ConvertBinaryOp(*ma.compound_op);
+        }
+        item.rhs = std::move(ir_rhs);
+        n->match_items.push_back(std::move(item));
+      }
+      return n;
+    }
+  }
+  return std::unexpected(Error::Make(ErrorCode::kInternal, "unhandled SvaSeqExpr kind", seq.loc));
+}
+
+Result<ir::SvaPropNodePtr> Lowerer::LowerSvaPropNode(
+    const lang::SvaPropExpr& prop, size_t sidx, LocalFrameBuilder* fb,
+    const std::unordered_map<std::string, const lang::SvaNamedDecl*>& named_decls,
+    const std::unordered_map<std::string, const lang::Expr*>& arg_subst,
+    std::optional<lang::EventControl>& inferred_clk, lang::ExprPtr& inferred_disable,
+    std::vector<SignalId>& async_abort_signals, uint32_t depth) {
+  if (depth > 16u) {
+    return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                       "SVA property expansion depth limit exceeded", prop.loc));
+  }
+
+  auto make_prop = [&](ir::SvaPropNode::Kind k) {
+    auto n = std::make_unique<ir::SvaPropNode>();
+    n->kind = k;
+    return n;
+  };
+
+  switch (prop.kind) {
+    case lang::SvaPropExpr::Kind::kSequence: {
+      // Check if this sequence node is actually a named `property` invocation!
+      if (prop.seq != nullptr && prop.seq->kind == lang::SvaSeqExpr::Kind::kBool &&
+          prop.seq->expr != nullptr) {
+        const lang::SvaNamedDecl* pdecl = nullptr;
+        const std::vector<lang::ExprPtr>* call_args = nullptr;
+        if (const auto* id = std::get_if<lang::IdentExpr>(&prop.seq->expr->node);
+            id != nullptr && id->package_scope.empty() && !arg_subst.contains(id->name)) {
+          if (const auto it = named_decls.find(id->name);
+              it != named_decls.end() && !it->second->is_sequence) {
+            pdecl = it->second;
+          }
+        } else if (const auto* call = std::get_if<lang::CallExpr>(&prop.seq->expr->node);
+                   call != nullptr) {
+          if (const auto* cid = std::get_if<lang::IdentExpr>(&call->callee->node);
+              cid != nullptr && cid->package_scope.empty()) {
+            if (const auto it = named_decls.find(cid->name);
+                it != named_decls.end() && !it->second->is_sequence) {
+              pdecl = it->second;
+              call_args = &call->args;
+            }
+          }
+        }
+        if (pdecl != nullptr && pdecl->body.root_prop != nullptr) {
+          std::vector<lang::ExprPtr> owned_args;
+          std::unordered_map<std::string, const lang::Expr*> sub_map = arg_subst;
+          if (call_args != nullptr) {
+            owned_args.reserve(call_args->size());
+            for (size_t k = 0; k < pdecl->formal_args.size() && k < call_args->size(); ++k) {
+              if ((*call_args)[k] != nullptr) {
+                lang::ExprPtr resolved_arg = CloneAndSubstExpr(*(*call_args)[k], arg_subst);
+                const lang::Expr* ptr =
+                    resolved_arg != nullptr ? resolved_arg.get() : (*call_args)[k].get();
+                owned_args.push_back(std::move(resolved_arg));
+                sub_map[pdecl->formal_args[k]] = ptr;
+              }
+            }
+          }
+          if (!inferred_clk.has_value() && pdecl->body.clock_event.has_value()) {
+            inferred_clk = lang::EventControl{};
+            inferred_clk->is_star = pdecl->body.clock_event->is_star;
+            for (const lang::EventTerm& t : pdecl->body.clock_event->terms) {
+              inferred_clk->terms.push_back(lang::EventTerm{
+                  .edge = t.edge,
+                  .expr = t.expr != nullptr ? CloneAndSubstExpr(*t.expr, sub_map) : nullptr,
+              });
+            }
+          }
+          if (inferred_disable == nullptr && pdecl->body.disable_iff != nullptr) {
+            inferred_disable = CloneAndSubstExpr(*pdecl->body.disable_iff, sub_map);
+          }
+          const auto saved_slots = fb->slot_by_name;
+          const auto saved_types = fb->type_by_name;
+          for (const lang::VarDecl& lv : pdecl->local_vars) {
+            const lang::ResolvedType rt = ResolveAstTypeQuick(lv.type, sidx);
+            Logic4 init_v = DefaultInitForType(rt);
+            if (lv.init != nullptr) {
+              if (auto sv = EvalStaticLogic(*lv.init, sidx); sv.has_value()) {
+                init_v = sv->Resize(rt.width, rt.is_signed);
+              }
+            }
+            (void)AddLocalSlot(*fb, lv.name, rt, std::move(init_v), lv.unpacked_dims);
+          }
+          auto res =
+              LowerSvaPropNode(*pdecl->body.root_prop, sidx, fb, named_decls, sub_map, inferred_clk,
+                               inferred_disable, async_abort_signals, depth + 1);
+          fb->slot_by_name = saved_slots;
+          fb->type_by_name = saved_types;
+          return res;
+        }
+      }
+
+      auto n = make_prop(ir::SvaPropNode::Kind::kSequence);
+      n->is_strong = prop.is_strong;
+      SVPP_ASSIGN_OR_RETURN(n->seq, LowerSvaSeqNode(*prop.seq, sidx, fb, named_decls, arg_subst,
+                                                    inferred_clk, depth + 1));
+      return n;
+    }
+
+    case lang::SvaPropExpr::Kind::kOverlapImpl:
+    case lang::SvaPropExpr::Kind::kNonOverlapImpl: {
+      auto n = make_prop(prop.kind == lang::SvaPropExpr::Kind::kOverlapImpl
+                             ? ir::SvaPropNode::Kind::kOverlapImpl
+                             : ir::SvaPropNode::Kind::kNonOverlapImpl);
+      SVPP_ASSIGN_OR_RETURN(n->seq, LowerSvaSeqNode(*prop.seq, sidx, fb, named_decls, arg_subst,
+                                                    inferred_clk, depth + 1));
+      SVPP_ASSIGN_OR_RETURN(
+          n->rhs, LowerSvaPropNode(*prop.rhs, sidx, fb, named_decls, arg_subst, inferred_clk,
+                                   inferred_disable, async_abort_signals, depth + 1));
+      return n;
+    }
+
+    case lang::SvaPropExpr::Kind::kNot: {
+      auto n = make_prop(ir::SvaPropNode::Kind::kNot);
+      SVPP_ASSIGN_OR_RETURN(
+          n->lhs, LowerSvaPropNode(*prop.lhs, sidx, fb, named_decls, arg_subst, inferred_clk,
+                                   inferred_disable, async_abort_signals, depth + 1));
+      return n;
+    }
+
+    case lang::SvaPropExpr::Kind::kAnd:
+    case lang::SvaPropExpr::Kind::kOr:
+    case lang::SvaPropExpr::Kind::kUntil:
+    case lang::SvaPropExpr::Kind::kSUntil:
+    case lang::SvaPropExpr::Kind::kUntilWith:
+    case lang::SvaPropExpr::Kind::kSUntilWith: {
+      ir::SvaPropNode::Kind k = ir::SvaPropNode::Kind::kAnd;
+      if (prop.kind == lang::SvaPropExpr::Kind::kOr) {
+        k = ir::SvaPropNode::Kind::kOr;
+      } else if (prop.kind == lang::SvaPropExpr::Kind::kUntil) {
+        k = ir::SvaPropNode::Kind::kUntil;
+      } else if (prop.kind == lang::SvaPropExpr::Kind::kSUntil) {
+        k = ir::SvaPropNode::Kind::kSUntil;
+      } else if (prop.kind == lang::SvaPropExpr::Kind::kUntilWith) {
+        k = ir::SvaPropNode::Kind::kUntilWith;
+      } else if (prop.kind == lang::SvaPropExpr::Kind::kSUntilWith) {
+        k = ir::SvaPropNode::Kind::kSUntilWith;
+      }
+      auto n = make_prop(k);
+      SVPP_ASSIGN_OR_RETURN(
+          n->lhs, LowerSvaPropNode(*prop.lhs, sidx, fb, named_decls, arg_subst, inferred_clk,
+                                   inferred_disable, async_abort_signals, depth + 1));
+      SVPP_ASSIGN_OR_RETURN(
+          n->rhs, LowerSvaPropNode(*prop.rhs, sidx, fb, named_decls, arg_subst, inferred_clk,
+                                   inferred_disable, async_abort_signals, depth + 1));
+      return n;
+    }
+
+    case lang::SvaPropExpr::Kind::kIfElse: {
+      auto n = make_prop(ir::SvaPropNode::Kind::kIfElse);
+      SVPP_ASSIGN_OR_RETURN(n->cond, LowerSvaExprWithSubst(*prop.cond, sidx, fb, arg_subst));
+      SVPP_ASSIGN_OR_RETURN(
+          n->lhs, LowerSvaPropNode(*prop.lhs, sidx, fb, named_decls, arg_subst, inferred_clk,
+                                   inferred_disable, async_abort_signals, depth + 1));
+      if (prop.rhs != nullptr) {
+        SVPP_ASSIGN_OR_RETURN(
+            n->rhs, LowerSvaPropNode(*prop.rhs, sidx, fb, named_decls, arg_subst, inferred_clk,
+                                     inferred_disable, async_abort_signals, depth + 1));
+      }
+      return n;
+    }
+
+    case lang::SvaPropExpr::Kind::kAcceptOn:
+    case lang::SvaPropExpr::Kind::kRejectOn:
+    case lang::SvaPropExpr::Kind::kSyncAcceptOn:
+    case lang::SvaPropExpr::Kind::kSyncRejectOn: {
+      ir::SvaPropNode::Kind k = ir::SvaPropNode::Kind::kAcceptOn;
+      bool is_async = false;
+      if (prop.kind == lang::SvaPropExpr::Kind::kAcceptOn) {
+        k = ir::SvaPropNode::Kind::kAcceptOn;
+        is_async = true;
+      } else if (prop.kind == lang::SvaPropExpr::Kind::kRejectOn) {
+        k = ir::SvaPropNode::Kind::kRejectOn;
+        is_async = true;
+      } else if (prop.kind == lang::SvaPropExpr::Kind::kSyncAcceptOn) {
+        k = ir::SvaPropNode::Kind::kSyncAcceptOn;
+      } else {
+        k = ir::SvaPropNode::Kind::kSyncRejectOn;
+      }
+      auto n = make_prop(k);
+      SVPP_ASSIGN_OR_RETURN(n->cond, LowerSvaExprWithSubst(*prop.cond, sidx, fb, arg_subst));
+      if (is_async && n->cond != nullptr) {
+        std::vector<SignalId> reads;
+        CollectExprReads(*n->cond, reads);
+        AppendUniqueSignals(async_abort_signals, reads);
+      }
+      SVPP_ASSIGN_OR_RETURN(
+          n->lhs, LowerSvaPropNode(*prop.lhs, sidx, fb, named_decls, arg_subst, inferred_clk,
+                                   inferred_disable, async_abort_signals, depth + 1));
+      return n;
+    }
+
+    case lang::SvaPropExpr::Kind::kAlways:
+    case lang::SvaPropExpr::Kind::kSEventually:
+    case lang::SvaPropExpr::Kind::kEventually: {
+      ir::SvaPropNode::Kind k = ir::SvaPropNode::Kind::kAlways;
+      if (prop.kind == lang::SvaPropExpr::Kind::kSEventually) {
+        k = ir::SvaPropNode::Kind::kSEventually;
+      } else if (prop.kind == lang::SvaPropExpr::Kind::kEventually) {
+        k = ir::SvaPropNode::Kind::kEventually;
+      }
+      auto n = make_prop(k);
+      n->is_strong = prop.is_strong;
+      n->has_range = prop.has_range;
+      n->range_min = prop.range_min;
+      n->range_max = (prop.range_max == lang::kSvaUnbounded) ? ir::kIrSvaUnbounded : prop.range_max;
+      SVPP_ASSIGN_OR_RETURN(
+          n->lhs, LowerSvaPropNode(*prop.lhs, sidx, fb, named_decls, arg_subst, inferred_clk,
+                                   inferred_disable, async_abort_signals, depth + 1));
+      return n;
+    }
+  }
+  return std::unexpected(Error::Make(ErrorCode::kInternal, "unhandled SvaPropExpr kind", prop.loc));
+}
+
+Status Lowerer::LowerScopeAssertionsFull(size_t sidx) {
+  const ScopeContext& ctx = scopes_[sidx];
+  std::unordered_map<std::string, const lang::SvaNamedDecl*> named_decls;
+  for (const lang::SvaNamedDecl* nd : ctx.elab->sva_decls) {
+    named_decls.insert_or_assign(nd->name, nd);
+  }
+
+  for (const lang::ConcurrentAssertDecl* ca : ctx.elab->concurrent_asserts) {
+    ir::SimConcurrentAssert ir_a;
+    ir_a.id = static_cast<uint32_t>(design_.assertions.size());
+    ir_a.scope = ctx.scope_id;
+    ir_a.label = ca->label.empty() ? fmt::format("{}.sva_{}", ctx.elab->full_path, ir_a.id)
+                                   : (ctx.elab->full_path + "." + ca->label);
+    if (ca->kind == lang::ConcurrentAssertDecl::Kind::kAssume) {
+      ir_a.kind = ir::AssertKind::kAssume;
+    } else if (ca->kind == lang::ConcurrentAssertDecl::Kind::kCover) {
+      ir_a.kind = ir::AssertKind::kCover;
+    } else {
+      ir_a.kind = ir::AssertKind::kAssert;
+    }
+    ir_a.loc = ca->loc;
+
+    LocalFrameBuilder fb;
+    fb.slots = &ir_a.local_vars;
+    std::optional<lang::EventControl> inferred_clk;
+    lang::ExprPtr inferred_disable;
+    std::unordered_map<std::string, const lang::Expr*> top_subst;
+
+    if (ca->prop.clock_event.has_value()) {
+      inferred_clk = lang::EventControl{};
+      inferred_clk->is_star = ca->prop.clock_event->is_star;
+      for (const lang::EventTerm& t : ca->prop.clock_event->terms) {
+        inferred_clk->terms.push_back(lang::EventTerm{
+            .edge = t.edge,
+            .expr = t.expr != nullptr ? CloneAndSubstExpr(*t.expr, {}) : nullptr,
+        });
+      }
+    }
+    if (ca->prop.disable_iff != nullptr) {
+      inferred_disable = CloneAndSubstExpr(*ca->prop.disable_iff, {});
+    }
+
+    if (ca->prop.root_prop != nullptr) {
+      SVPP_ASSIGN_OR_RETURN(
+          ir_a.root_prop,
+          LowerSvaPropNode(*ca->prop.root_prop, sidx, &fb, named_decls, top_subst, inferred_clk,
+                           inferred_disable, ir_a.async_abort_signals));
+    }
+
+    if (inferred_clk.has_value() && !inferred_clk->terms.empty()) {
+      const lang::EventTerm& term = inferred_clk->terms[0];
+      ir_a.clock_edge = ConvertEdgeKind(term.edge);
+      if (term.expr != nullptr) {
+        if (const auto* cid = std::get_if<lang::IdentExpr>(&term.expr->node); cid != nullptr) {
+          if (const auto csig = ctx.signals.find(cid->name); csig != ctx.signals.end()) {
+            ir_a.clock_sig = csig->second;
+          }
+        }
+      }
+    } else if (ctx.default_clocking_idx.has_value()) {
+      const ir::SimClockingBlock& cb = design_.clockings[*ctx.default_clocking_idx];
+      ir_a.clock_sig = cb.clock_sig;
+      ir_a.clock_edge = cb.clock_edge;
+    }
+
+    if (inferred_disable != nullptr) {
+      SVPP_ASSIGN_OR_RETURN(ir_a.disable_iff, LowerExpr(*inferred_disable, sidx, &fb, nullptr, {}));
+      if (ir_a.disable_iff != nullptr) {
+        std::vector<SignalId> dis_reads;
+        CollectExprReads(*ir_a.disable_iff, dis_reads);
+        AppendUniqueSignals(ir_a.disable_signals, dis_reads);
+      }
+    }
+
+    if (ca->pass_stmt != nullptr) {
+      SVPP_ASSIGN_OR_RETURN(ir_a.pass_stmt, LowerStmt(*ca->pass_stmt, sidx, &fb, {}));
+    }
+    if (ca->fail_stmt != nullptr) {
+      SVPP_ASSIGN_OR_RETURN(ir_a.fail_stmt, LowerStmt(*ca->fail_stmt, sidx, &fb, {}));
+    }
+    design_.assertions.push_back(std::move(ir_a));
+  }
+  return OkStatus();
+}
+
+}  // namespace svpp::frontend::detail

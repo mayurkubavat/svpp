@@ -153,6 +153,7 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
     ir::SimProcess proc;
     proc.id = ProcessId(static_cast<uint32_t>(design_.processes.size()));
     proc.scope = ctx.scope_id;
+    proc.is_reactive = elab.is_program;
     proc.loc = p->loc;
     switch (p->kind) {
       case lang::ProcessKind::kInitial:
@@ -174,9 +175,17 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
         proc.kind = ir::SimProcessKind::kAlwaysLatch;
         break;
     }
+    const auto prev_proc_clock = current_proc_clock_;
+    current_proc_clock_.reset();
+    if (p->body != nullptr) {
+      if (const auto* evc = std::get_if<lang::EventCtrlStmt>(&p->body->node); evc != nullptr) {
+        current_proc_clock_ = ResolveSampledFuncClock(&evc->control, sidx);
+      }
+    }
     LocalFrameBuilder fb;
     fb.slots = &proc.locals;
     auto body = LowerStmt(*p->body, sidx, &fb, "");
+    current_proc_clock_ = prev_proc_clock;
     if (!body.has_value()) {
       if (!Recovering()) {
         return std::unexpected(std::move(body).error());
@@ -613,6 +622,13 @@ void Lowerer::CollectStmtReads(const ir::IrStmt& s, std::vector<SignalId>& out,
         } else if constexpr (std::is_same_v<T, ir::DisplayIrStmt>) {
           for (const ir::IrExprPtr& a : node.args)
             CollectExprReads(*a, out, sub_reads, out_arrays, sub_array_reads);
+        } else if constexpr (std::is_same_v<T, ir::AssertIrStmt>) {
+          if (node.cond != nullptr)
+            CollectExprReads(*node.cond, out, sub_reads, out_arrays, sub_array_reads);
+          if (node.pass_stmt != nullptr)
+            CollectStmtReads(*node.pass_stmt, out, sub_reads, out_arrays, sub_array_reads);
+          if (node.fail_stmt != nullptr)
+            CollectStmtReads(*node.fail_stmt, out, sub_reads, out_arrays, sub_array_reads);
         } else if constexpr (std::is_same_v<T, ir::TaskCallIrStmt>) {
           for (const ir::IrExprPtr& a : node.args)
             CollectExprReads(*a, out, sub_reads, out_arrays, sub_array_reads);

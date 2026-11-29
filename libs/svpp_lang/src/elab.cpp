@@ -11,6 +11,7 @@
 #include "elab_class.hpp"
 #include "elab_clocking_bind.hpp"
 #include "elab_eval.hpp"
+#include "elab_program_checker.hpp"
 
 namespace svpp::lang {
 
@@ -125,7 +126,7 @@ class Elaborator {
         CollectInstantiatedNames(mod.items, instantiated);
       }
       for (const ModuleDecl& mod : unit_.modules) {
-        if (!mod.is_interface && !instantiated.contains(mod.name)) {
+        if (!mod.is_interface && !mod.is_checker && !instantiated.contains(mod.name)) {
           tops.push_back(&mod);
         }
       }
@@ -390,6 +391,7 @@ class Elaborator {
           .unpacked_dims = std::move(udims),
           .init_expr = port.default_value.get(),
           .is_static = true,
+          .is_untyped = port.is_untyped,
           .loc = port.loc,
       });
     }
@@ -397,6 +399,7 @@ class Elaborator {
     // 4. Process module body items (including generate expansion).
     SVPP_RETURN_IF_ERROR(
         ElaborateItems(mod.items, env, out, "", nullptr, depth, /*skip_imports=*/true));
+    SVPP_RETURN_IF_ERROR(detail::NormalizeProgramAndCheckerInstance(mod, out));
 
     out.params = std::move(env.params);
     out.typedefs = std::move(env.typedefs);

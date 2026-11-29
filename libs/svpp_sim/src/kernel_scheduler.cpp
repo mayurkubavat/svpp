@@ -80,6 +80,8 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
     }
   }
 
+  impl_->InitProgramAndSvaRuntime(design_);
+
   const uint32_t parts = (options_.backend == BackendKind::kCpuParallel)
                              ? std::max<uint32_t>(1, options_.threads)
                              : 1u;
@@ -204,6 +206,7 @@ Status Kernel::Impl::EnsureInitialized() {
     vcd.WriteInitial(0, init_vals);
   }
 
+  initial_state = state;
   RecordClockingHistory(0, state);
   return OkStatus();
 }
@@ -217,6 +220,7 @@ Status Kernel::Impl::RunFinalBlocksIfNeeded() {
   StateBuffer& state = owner_kernel_->state_;
 
   if (!stopped_externally) {
+    FinalizePendingSvaAtEndOfSim(design, state, owner_kernel_->now_);
     for (const ir::SimProcess& proc : design.processes) {
       if (proc.kind == ir::SimProcessKind::kFinal && proc.body != nullptr) {
         stop_requested = false;
@@ -330,6 +334,9 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
   auto has_pending_work_at_now = [&]() noexcept {
     return !active_queue.empty() || !inactive_queue.empty() || !nba_signal_queue.empty() ||
            !nba_array_queue.empty() || !nba_event_triggers.empty() || !pending_sva_ticks.empty() ||
+           !observed_deferred_asserts.empty() || !reactive_queue.empty() ||
+           !re_inactive_queue.empty() || !re_nba_signal_queue.empty() ||
+           !re_nba_array_queue.empty() || !re_nba_event_triggers.empty() ||
            !pending_cov_samples.empty() || !rw_synch_callbacks.empty();
   };
 
@@ -519,6 +526,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
             if (proc.kind == ir::SimProcessKind::kAlwaysComb) {
               ProcRuntime& pr = procs[pid.Index()];
               if (pr.frames.empty()) {
+                FlushDeferredAssertionsForProcess(pid);
                 pr.finished = false;
                 pr.frames.push_back(
                     ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = proc.body.get()});
@@ -590,13 +598,13 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
         continue;
       }
 
-      // 3a. OBSERVED REGION (IEEE 1800-2023 §4.4.2.5 — Concurrent SVA, `#0` clocking & covergroups)
+      // 3a. OBSERVED REGION (IEEE 1800-2023 §4.4.2.5 — SVA, `#0` deferred asserts & clocking)
       FlushObservedClockingSamples(design, state);
+      if (!observed_deferred_asserts.empty()) {
+        FlushObservedDeferredAsserts(design, state, now);
+      }
       if (!pending_sva_ticks.empty()) {
         EvaluatePendingSvaTicks(design, state, now);
-        if (has_pending_work_at_now()) {
-          continue;
-        }
       }
       if (!pending_cov_samples.empty()) {
         std::vector<uint32_t> cov_handles = std::move(pending_cov_samples);
@@ -610,8 +618,24 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
           }
         }
       }
+      if (!active_queue.empty() || !inactive_queue.empty() || !nba_signal_queue.empty() ||
+          !nba_array_queue.empty() || !nba_event_triggers.empty() || !pending_sva_ticks.empty() ||
+          !observed_deferred_asserts.empty()) {
+        continue;
+      }
 
-      // 3b. READ-WRITE SYNCH REGION (IEEE 1800 §38.4.2 / VPI `cbReadWriteSynch`)
+      // 3b. REACTIVE / RE-INACTIVE / RE-NBA REGION SET (IEEE 1800-2023 §4.4.2.6–§4.4.2.8)
+      SVPP_ASSIGN_OR_RETURN(const bool ran_reactive,
+                            StepReactiveRegionSet(design, state, now, options.work_dir, slice,
+                                                  deltas_this_slice, paused_by_step));
+      if (pending_stop.has_value() || paused_by_step) {
+        break;
+      }
+      if (ran_reactive) {
+        continue;
+      }
+
+      // 3c. READ-WRITE SYNCH REGION (IEEE 1800 §38.4.2 / VPI `cbReadWriteSynch`)
       if (!rw_synch_callbacks.empty()) {
         std::vector<Kernel::ExternalCallback> cbs = std::move(rw_synch_callbacks);
         rw_synch_callbacks.clear();
@@ -662,9 +686,10 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
       }
     }
 
-    // 4. POSTPONED / READ-ONLY SYNCH REGION (`$strobe` + VPI `cbReadOnlySynch` + PhaseHook)
+    // 4. POSTPONED / READ-ONLY SYNCH REGION (`assert final`, `$strobe`, `$monitor`, VPI)
     bool settled_this_iter = false;
     if (!time_slot_settled) {
+      FlushFinalDeferredAsserts(design, state, now);
       if (!strobe_queue.empty()) {
         std::vector<StrobeEntry> strobes = std::move(strobe_queue);
         strobe_queue.clear();
@@ -672,6 +697,8 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
           stdout_buf += FormatDisplay(design, state, *entry.stmt, entry.locals_snapshot, now);
         }
       }
+      FlushMonitorPostponed(design, state, now);
+      CommitPendingSampledClockHistory();
       while (!ro_synch_callbacks.empty() && !stop_requested) {
         std::vector<Kernel::ExternalCallback> cbs = std::move(ro_synch_callbacks);
         ro_synch_callbacks.clear();
