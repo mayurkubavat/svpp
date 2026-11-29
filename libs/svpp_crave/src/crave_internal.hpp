@@ -66,7 +66,6 @@ std::unordered_set<std::string> CollectSizeConstrainedDynArrays(
 uint32_t ComputeDynArraySizeCap(const std::vector<const ir::ConstraintBlockIR*>& blocks);
 Status EmitPhase1ConstraintItem(LowerContext& lc, const std::string& bname,
                                 const ir::ConstraintItem& item, const crave::NodePtr& guard,
-                                bool block_soft,
-                                const std::unordered_set<std::string>& dyn_arrays);
+                                bool block_soft, const std::unordered_set<std::string>& dyn_arrays);
 
 }  // namespace svpp::crave_adapter::detail

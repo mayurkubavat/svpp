@@ -364,6 +364,23 @@ class SvppCraveSolver final : public sim::ConstraintSolver {
             const std::string ename = ArrayElemKey(f.name, idx);
             elem_names.push_back(ename);
             VarInfo evi = alloc_tmp_var(f.elem_width, f.elem_signed, effective_rand);
+            if (!effective_rand) {
+              Logic4 cur = Logic4::Zero(f.elem_width, f.elem_signed);
+              if (ait != req.array_values.end() && idx < ait->second.size()) {
+                cur = ait->second[idx];
+              }
+              crave::FixWidthVisitor fwv;
+              crave::NodePtr pin(new crave::EqualOpr(evi.node, MakeCraveConstant(cur)));
+              const int cid = crave::new_constraint_id();
+              cm.makeConstraint(fmt::format("__p1_pin_{}", ename), cid, fwv.fixWidth(*pin), &ctx,
+                                false, false);
+            } else {
+              crave::FixWidthVisitor fwv;
+              crave::NodePtr taut(new crave::EqualOpr(evi.node, evi.node));
+              const int cid = crave::new_constraint_id();
+              cm.makeConstraint(fmt::format("__p1_var_{}", ename), cid, fwv.fixWidth(*taut), &ctx,
+                                false, false);
+            }
             vars.emplace(ename, evi);
           }
           array_elem_names.emplace(f.name, std::move(elem_names));
@@ -395,8 +412,8 @@ class SvppCraveSolver final : public sim::ConstraintSolver {
     for (const ir::ConstraintBlockIR* blk : blocks) {
       lc.item_seq = 0;
       for (const ir::ConstraintItem& item : blk->items) {
-        SVPP_RETURN_IF_ERROR(detail::EmitPhase1ConstraintItem(
-            lc, blk->name, item, crave::NodePtr(), blk->is_soft, dyn_arrays));
+        SVPP_RETURN_IF_ERROR(detail::EmitPhase1ConstraintItem(lc, blk->name, item, crave::NodePtr(),
+                                                              blk->is_soft, dyn_arrays));
       }
     }
 
@@ -433,8 +450,7 @@ class SvppCraveSolver final : public sim::ConstraintSolver {
     p1_out.sat = var_gen.solve();
     if (!p1_out.sat) {
       p1_out.unsat_cores = var_gen.analyseContradiction();
-      p1_out.diagnostic =
-          fmt::format("UNSAT in dynamic array size phase under {}", backend_name_);
+      p1_out.diagnostic = fmt::format("UNSAT in dynamic array size phase under {}", backend_name_);
       return std::make_pair(std::unordered_map<std::string, size_t>{}, std::move(p1_out));
     }
 
