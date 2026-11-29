@@ -291,64 +291,6 @@ async function main() {
     await sleep(160);
 
     // -------------------------------------------------------------------------
-    // Shot 2 (captured first so no X-Origin annotation chip leaks from Shot 1):
-    // 02_svwave_cursors_light.png
-    // Full-height Light svWave on the multi-domain UPF SoC waveform (soc_lp.fst +
-    // soc_lp.svppw) highlighting the new svWave diagram features: nested signal
-    // groups/subgroups, Reference Clock edge arrowheads + Tock cycle ruler,
-    // signal-to-signal relation arrows with latency pills, dead-zone time fold,
-    // C1/C2 cursors, named markers, and dedicated EDA vertical/horizontal scrollbars.
-    // -------------------------------------------------------------------------
-    const socLpFst = path.join(REPO_ROOT, "examples/upf_soc_power_domains/soc_lp.fst");
-    const openSocRes = await fetch(`${baseUrl}/api/rpc`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ method: "load_file", args: { path: socLpFst } }),
-    });
-    assert(openSocRes.ok, `load_file soc_lp.fst failed: HTTP ${openSocRes.status}`);
-    await cdp.send("Page.navigate", { url: `${baseUrl}/` });
-    await cdp.waitForSelector('[data-testid="dockview-workspace"]', 15000);
-    await cdp.waitForSelector('[data-testid="trace-view"]', 10000);
-    await cdp.selectOption('[data-testid="theme-switcher"]', "graphite-mono-light");
-    await sleep(360);
-    // Toggle bottom panel closed so full-height svWave showcases all nested groups,
-    // signal-to-signal relation arrows, ref-clock arrowheads, time fold, and vertical scrollbar.
-    const bottomToggle = '[data-testid="tb-toggle-bottom"]';
-    if (await cdp.evalJs(`return document.querySelector(${JSON.stringify(bottomToggle)})?.getAttribute("aria-pressed") === "true";`)) {
-      await cdp.realClick(bottomToggle);
-      await sleep(240);
-    }
-    // Add one clean dead-zone fold in the quiet gap [200, 230] (between M4@170 and M5@240)
-    await fetch(`${baseUrl}/api/rpc`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        method: "apply_wave_diagram",
-        args: {
-          op: "merge",
-          timeFolds: [{ id: "shot-fold-idle", tStart: 200, tEnd: 230, label: "idle" }],
-        },
-      }),
-    });
-    await sleep(260);
-    await dismissToastIfAny(cdp);
-    await sleep(200);
-    await saveRetinaShot(
-      cdp,
-      args.outDir,
-      "02_svwave_cursors_light.png",
-      "SV++ svWave — Nested Signal Groups, Reference Clock Ruler, Relation Arrows, Time Folding & EDA Scrollbars (2880x1800)",
-      records,
-    );
-    // Restore bottom panel and reload X-Origin Pipeline demo for Shot 1
-    if (await cdp.evalJs(`return document.querySelector(${JSON.stringify(bottomToggle)})?.getAttribute("aria-pressed") === "false";`)) {
-      await cdp.realClick(bottomToggle);
-      await sleep(200);
-    }
-    await clickMenuItem(cdp, "Demos", "X-Origin Pipeline Bug");
-    await sleep(320);
-
-    // -------------------------------------------------------------------------
     // Shot 1: 01_svpp_workbench_light.png
     // Graphite Mono Light full workbench: svTree, svWave, svSource, and svCone
     // with svAgent hidden so the core debug windows span the full screen.
@@ -434,6 +376,53 @@ async function main() {
       records,
     );
     await cdp.realKey("Escape");
+
+    // -------------------------------------------------------------------------
+    // Shot 2 (captured last after clean demo shots): 02_svwave_cursors_light.png
+    // Full-height Light svWave on the multi-domain UPF SoC waveform (soc_lp.fst +
+    // soc_lp.svppw) highlighting the new svWave diagram features: nested signal
+    // groups/subgroups, Reference Clock edge arrowheads + Tock cycle ruler,
+    // signal-to-signal relation arrows with latency pills, dead-zone time fold,
+    // C1/C2 cursors, named markers, and dedicated EDA vertical/horizontal scrollbars.
+    // -------------------------------------------------------------------------
+    const socLpFst = path.join(REPO_ROOT, "examples/upf_soc_power_domains/soc_lp.fst");
+    const openSocRes = await fetch(`${baseUrl}/api/rpc`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ method: "load_file", args: { path: socLpFst } }),
+    });
+    assert(openSocRes.ok, `load_file soc_lp.fst failed: HTTP ${openSocRes.status}`);
+    await cdp.send("Page.navigate", { url: `${baseUrl}/` });
+    await cdp.waitForSelector('[data-testid="dockview-workspace"]', 15000);
+    await cdp.waitForSelector('[data-testid="trace-view"]', 10000);
+    await cdp.selectOption('[data-testid="theme-switcher"]', "graphite-mono-light");
+    await sleep(360);
+    const bottomToggle = '[data-testid="tb-toggle-bottom"]';
+    if (await cdp.evalJs(`return document.querySelector(${JSON.stringify(bottomToggle)})?.getAttribute("aria-pressed") === "true";`)) {
+      await cdp.realClick(bottomToggle);
+      await sleep(240);
+    }
+    await fetch(`${baseUrl}/api/rpc`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        method: "apply_wave_diagram",
+        args: {
+          op: "merge",
+          timeFolds: [{ id: "shot-fold-idle", tStart: 200, tEnd: 230, label: "idle" }],
+        },
+      }),
+    });
+    await sleep(260);
+    await dismissToastIfAny(cdp);
+    await sleep(200);
+    await saveRetinaShot(
+      cdp,
+      args.outDir,
+      "02_svwave_cursors_light.png",
+      "SV++ svWave — Nested Signal Groups, Reference Clock Ruler, Relation Arrows, Time Folding & EDA Scrollbars (2880x1800)",
+      records,
+    );
 
     assert(pageErrors.length === 0, `Uncaught page errors during capture: ${pageErrors.join(" | ")}`);
     assert(consoleErrors.length === 0, `Console errors during capture: ${consoleErrors.join(" | ")}`);
