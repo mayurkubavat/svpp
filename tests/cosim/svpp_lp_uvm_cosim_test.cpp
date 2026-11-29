@@ -85,22 +85,6 @@ void CosimReportHandler(const sc_core::sc_report& rep, const sc_core::sc_actions
   }
 }
 
-// Local CRAVE `crv_sequence_item` mirroring `sclp_pst_rand_item` against real Accellera CRAVE
-// `development` (Fork Issues `SCLP-09` & `SCLP-11`: `sclp_crave.h` checks an undefined guard and
-// passes `crv_object_name` to `crv_sequence_item()` which only has a 0-arg constructor).
-class PstRandItem final : public crave::crv_sequence_item {
- public:
-  crave::crv_variable<uint32_t> target_pst_idx{"target_pst_idx"};
-  crave::crv_variable<uint32_t> retain_state{"retain_state"};
-  crave::crv_variable<uint32_t> dwell_cycles{"dwell_cycles"};
-  uint32_t num_pst_states = 2u;
-
-  crave::crv_constraint c_bounds{"c_bounds", target_pst_idx() < crave::reference(num_pst_states),
-                                 retain_state() <= 1u, dwell_cycles() >= 2u, dwell_cycles() <= 8u};
-
-  explicit PstRandItem(crave::crv_object_name name = "pst_rand_item") { (void)name; }
-};
-
 // =============================================================================
 // 1. UVM-SystemC `development` Abstract Object & Component Registry Proxies
 // =============================================================================
@@ -358,9 +342,6 @@ endmodule
 
 }  // namespace
 
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((visibility("default")))
-#endif
 int sc_main(int /*argc*/, char* /*argv*/[]) {
   // Silence CRAVE INFO solver spam (`CRAVE-02`).
   crave::logging_severity = crave::ERROR;
@@ -431,11 +412,11 @@ int sc_main(int /*argc*/, char* /*argv*/[]) {
 
   GuardedTlmTarget tlm_target("PD_CORE");
 
-  // Load the SINGLE shared UPF 3.1 script into `sclp_simcontext::instance()`.
-  // (Note Fork Issue `SCLP-10`: `sclp_simcontext` has no programmatic `set_ucis_output_path()`,
-  // so UCIS export is invoked explicitly via `xml_printer::coverage_save` at end-of-sim.)
+  // Load the SINGLE shared UPF 3.1 script into `sclp_simcontext::instance()` and set the
+  // programmatic UCIS output path (`SCLP-10`) so `sclp_fc4sc`'s stop hook exports automatically.
   auto& gctx = sc_lp::sclp_simcontext::instance();
   COSIM_CHECK(gctx.load_upf_string(kSharedUpf));
+  gctx.set_ucis_output_path(ucis_path.string());
 
   // Compile SV RTL DUT and bind onto `sclp_simcontext::instance()` (`use_global_simcontext=true`).
   auto sv_design = svpp::frontend::CompileString("cosim_dut.sv", kSvDut);
@@ -459,20 +440,24 @@ int sc_main(int /*argc*/, char* /*argv*/[]) {
     sv_kernel->SetPhaseHook(sv_rec.get());
   }
 
-  // Trigger SystemC elaboration (`sc_start(SC_ZERO_TIME)`) -> binds `sc_domain_policy_if`,
-  // `sc_channel_power_if`, `sclp_uvm_ral_manager`, and `sclp_fc4sc_manager`!
-  sc_core::sc_start(sc_core::SC_ZERO_TIME);
-  COSIM_CHECK(gctx.is_enabled());
-  COSIM_CHECK(u_sc_core.get_power_domain_policy() != nullptr);
-  COSIM_CHECK(u_sc_core.data_out.get_power_policy() != nullptr);
-  COSIM_CHECK(gctx.get_domain_simstate("PD_CORE") == sc_lp::simstate_e::NORMAL);
-
-  // Elaborate SV kernel so `sv_lp` registers SV `external_var_ops` onto `gctx` too,
-  // and advance SV to t=12 so `cfg_reg=8'h5A` and `scratch_reg=8'hA5` are loaded.
+  // Elaborate & advance SV kernel to t=12 FIRST so `sv_lp` registers SV `external_var_ops`
+  // (including `clamp_fn`/`release_clamp_fn` for `SCLP-02`) before `sclp_simcontext` elaborates
+  // at `sc_start(SC_ZERO_TIME)`, loading `cfg_reg=8'h5A` and `scratch_reg=8'hA5`.
   if (sv_kernel != nullptr && sv_lp != nullptr) {
     auto r0 = sv_kernel->Run();
     COSIM_CHECK(r0.has_value());
   }
+
+  // Trigger SystemC elaboration (`sc_start(SC_ZERO_TIME)`) -> binds `sc_domain_policy_if`,
+  // `sc_channel_power_if`, SV `external_var_ops` isolation/retention (`SCLP-02`),
+  // `sclp_uvm_ral_manager`, and `sclp_fc4sc_manager` with ZERO elaboration warnings!
+  sc_core::sc_start(sc_core::SC_ZERO_TIME);
+  COSIM_CHECK(gctx.is_enabled());
+  COSIM_CHECK(gctx.corrupt_policy() == sc_lp::corrupt_policy_e::ALL_X);
+  COSIM_CHECK(sc_core::sc_report_handler::get_count(sc_lp::SCLP_ID_ELABORATION_) == 0);
+  COSIM_CHECK(u_sc_core.get_power_domain_policy() != nullptr);
+  COSIM_CHECK(u_sc_core.data_out.get_power_policy() != nullptr);
+  COSIM_CHECK(gctx.get_domain_simstate("PD_CORE") == sc_lp::simstate_e::NORMAL);
 
   // ---------------------------------------------------------------------------
   // 3. Phase A (ON): TLM DMI granted, UVM RAL writes mirrored
@@ -509,9 +494,18 @@ int sc_main(int /*argc*/, char* /*argv*/[]) {
   ret_save.write(false);
   iso_en.write(true);
   sc_core::sc_start(5, sc_core::SC_NS);
-  // Check SystemC isolation clamped `data_out` to 0 (`00000000`).
+  // Check SystemC isolation clamped `data_out` to 0 (`00000000`) AND `systemc-lp` natively
+  // clamped SV `top.u_sv_core.iso_out` via `external_var_ops::clamp_fn` (`SCLP-02`).
   COSIM_CHECK_MSG(u_sc_core.data_out.read().to_string() == "00000000",
                   "actual data_out=" + u_sc_core.data_out.read().to_string());
+  if (sv_design.has_value() && sv_kernel != nullptr) {
+    const auto iso_sid = sv_design->FindSignal("top.u_sv_core.iso_out");
+    COSIM_CHECK(iso_sid.has_value());
+    if (iso_sid.has_value()) {
+      const auto eff = sv_kernel->State().ReadEffective(*iso_sid);
+      COSIM_CHECK(eff.has_value() && eff->IsKnown() && eff->ToU64() == 0u);
+    }
+  }
 
   // Collapse PD_CORE!
   pwr_en.write(false);
@@ -608,10 +602,10 @@ int sc_main(int /*argc*/, char* /*argv*/[]) {
   }
 
   // ---------------------------------------------------------------------------
-  // 6. Phase D: CRAVE `crv_sequence_item` Constrained PST Randomization
+  // 6. Phase D: Upstream `sc_lp::bridge::sclp_pst_rand_item` Constrained PST Randomization
   // ---------------------------------------------------------------------------
   {
-    PstRandItem pst_item("pst_rand");
+    sc_lp::bridge::sclp_pst_rand_item pst_item("pst_rand");
     pst_item.num_pst_states = 2u;
     bool saw_state0 = false;
     bool saw_state1 = false;
@@ -641,11 +635,11 @@ int sc_main(int /*argc*/, char* /*argv*/[]) {
   COSIM_CHECK_MSG(fc_mgr.get_pst_transition_coverage("PST_SOC") >= 99.9,
                   "trans_cov=" + std::to_string(fc_mgr.get_pst_transition_coverage("PST_SOC")));
 
-  // Note Fork Issue `SCLP-07`: stepped `sc_start(dt)` fires `SC_PRE_PAUSE` which triggers and
-  // clears `m_stop_hooks` prematurely after the very first `sc_start(SC_ZERO_TIME)`. We save UCIS
-  // explicitly here as well after `sc_stop()` to verify the full final UCIS XML contents.
+  // Verify `SCLP-07` & `SCLP-10`: stepped `sc_start(dt)` pauses did NOT fire `m_stop_hooks`
+  // prematurely, and `sc_stop()` automatically triggers `sclp_fc4sc`'s UCIS XML export to
+  // `ucis_path` without any manual `xml_printer::coverage_save()` workaround!
+  COSIM_CHECK(!std::filesystem::exists(ucis_path));
   sc_core::sc_stop();
-  ::xml_printer::coverage_save(ucis_path.string());
   COSIM_CHECK(std::filesystem::exists(ucis_path));
   {
     std::ifstream in(ucis_path);
@@ -654,6 +648,74 @@ int sc_main(int /*argc*/, char* /*argv*/[]) {
     const std::string xml = ss.str();
     COSIM_CHECK(xml.find("cg_pst_state_PST_SOC") != std::string::npos);
     COSIM_CHECK(xml.find("cg_pst_trans_PST_SOC") != std::string::npos);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 8. Phase F: Standalone `sclp_simcontext::reset()` + External-Mode & `FLIP_CURRENT` Checks
+  //             (`SCLP-01`, `SCLP-04`, `SCLP-05`, `SCLP-08`)
+  // ---------------------------------------------------------------------------
+  {
+    sc_lp::sclp_simcontext local_ctx;
+    COSIM_CHECK(local_ctx.load_upf_string(kSharedUpf));
+    uint32_t ext_reg = 0x5Au;
+    bool ext_pwr = true;
+    bool ext_iso = false;
+    bool ext_iso_clamped = false;
+
+    sc_lp::external_var_ops pwr_ops;
+    pwr_ops.hier_path = "top.pwr_en";
+    pwr_ops.is_sequential = false;
+    pwr_ops.read_bool_fn = [&]() { return ext_pwr; };
+    local_ctx.register_external_var(std::move(pwr_ops));
+
+    sc_lp::external_var_ops iso_ctrl_ops;
+    iso_ctrl_ops.hier_path = "top.iso_en";
+    iso_ctrl_ops.is_sequential = false;
+    iso_ctrl_ops.read_bool_fn = [&]() { return ext_iso; };
+    local_ctx.register_external_var(std::move(iso_ctrl_ops));
+
+    sc_lp::external_var_ops iso_out_ops;
+    iso_out_ops.hier_path = "top.u_sv_core.iso_out";
+    iso_out_ops.is_sequential = false;
+    iso_out_ops.sink_domain = "PD_AO";
+    iso_out_ops.clamp_fn = [&](sc_lp::clamp_value_e) { ext_iso_clamped = true; };
+    iso_out_ops.release_clamp_fn = [&]() { ext_iso_clamped = false; };
+    local_ctx.register_external_var(std::move(iso_out_ops));
+
+    sc_lp::external_var_ops reg_ops;
+    reg_ops.hier_path = "top.u_sv_core.uniso_boundary";
+    reg_ops.is_sequential = true;
+    reg_ops.sink_domain = "PD_AO";
+    reg_ops.corrupt_fn = [&](sc_lp::corrupt_policy_e pol, uint64_t /*seed*/) {
+      if (pol == sc_lp::corrupt_policy_e::FLIP_CURRENT) {
+        ext_reg = (~ext_reg) & 0xFFu;
+      }
+    };
+    local_ctx.register_external_var(std::move(reg_ops));
+
+    local_ctx.set_corrupt_policy(sc_lp::corrupt_policy_e::FLIP_CURRENT, 1u);
+    local_ctx.elaborate_external();
+    // Static lint (`SCLP-08`) detects un-isolated external boundary `top.u_sv_core.uniso_boundary`.
+    COSIM_CHECK(local_ctx.run_static_lint(false) >= 1u);
+
+    // Assert isolation first (via `SCLP-02` `clamp_fn`), then collapse domain -> `FLIP_CURRENT`
+    // flips 0x5A -> 0xA5 ONCE, and repeated `evaluate_power_network()` calls do NOT double-flip
+    // it back to 0x5A (`SCLP-04`).
+    ext_iso = true;
+    local_ctx.evaluate_power_network();
+    COSIM_CHECK(ext_iso_clamped);
+    ext_pwr = false;
+    local_ctx.evaluate_power_network();
+    COSIM_CHECK(ext_reg == 0xA5u);
+    local_ctx.evaluate_power_network();
+    local_ctx.evaluate_power_network();
+    COSIM_CHECK(ext_reg == 0xA5u);
+
+    // `reset()` (`SCLP-01`) cleanly clears state for reuse.
+    local_ctx.reset();
+    COSIM_CHECK(!local_ctx.is_enabled());
+    COSIM_CHECK(local_ctx.runtime_domains().empty());
+    COSIM_CHECK(local_ctx.external_vars().empty());
   }
 
   std::filesystem::remove_all(tmp_dir);

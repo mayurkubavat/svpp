@@ -216,18 +216,12 @@ if(SVPP_HAS_LP AND SVPP_HAS_UVM_SYSTEMC AND SVPP_HAS_FC4SC AND SVPP_HAS_CRAVE)
     SystemCLP::systemc-lp UVMSystemC::uvm-systemc SystemC::systemc
     FC4SC::fc4sc crave::crave
   )
-  target_compile_definitions(svpp_lp_uvm_cosim_test PRIVATE SC_CPLUSPLUS=201703L)
   set(_lp_uvm_rpaths ${SVPP_LP_RPATH_DIRS} ${SVPP_UVM_RPATH_DIRS} ${SVPP_CRAVE_RPATH_DIRS})
   if(_lp_uvm_rpaths)
     list(REMOVE_DUPLICATES _lp_uvm_rpaths)
     set_target_properties(svpp_lp_uvm_cosim_test PROPERTIES BUILD_RPATH "${_lp_uvm_rpaths}")
   endif()
   svpp_apply_adapter_cxx(svpp_lp_uvm_cosim_test)
-  # Workaround for Fork Issue `UVMSC-01`: `libuvm-systemc` (C++17) emits
-  # `uvm::uvm_queue<T>::type_name` in writable `__DATA` with a dynamic initializer, whereas C++23
-  # (`constexpr std::string`) emits it in read-only `__TEXT,__const`, causing macOS dyld weak
-  # coalescing to SIGBUS before `main()`. Hiding executable template statics prevents coalescing.
-  target_compile_options(svpp_lp_uvm_cosim_test PRIVATE -fvisibility=hidden)
   add_test(NAME SvppLpUvmCosimFullStack COMMAND svpp_lp_uvm_cosim_test)
 endif()
 

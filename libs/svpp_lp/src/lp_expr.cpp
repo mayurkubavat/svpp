@@ -163,6 +163,7 @@ Logic4 ComputeCorruptValue(const Logic4& cur, uint32_t width, bool is_signed, bo
 sc_lp::corrupt_policy_e ToSclpPolicy(sim::LpCorruptPolicy pol) noexcept {
   switch (pol) {
     case sim::LpCorruptPolicy::kX:
+      return sc_lp::corrupt_policy_e::ALL_X;
     case sim::LpCorruptPolicy::kFlip:
       return sc_lp::corrupt_policy_e::FLIP_CURRENT;
     case sim::LpCorruptPolicy::kScramble:
@@ -174,7 +175,7 @@ sc_lp::corrupt_policy_e ToSclpPolicy(sim::LpCorruptPolicy pol) noexcept {
     case sim::LpCorruptPolicy::kOne:
       return sc_lp::corrupt_policy_e::ALL_ONES;
   }
-  return sc_lp::corrupt_policy_e::FLIP_CURRENT;
+  return sc_lp::corrupt_policy_e::ALL_X;
 }
 
 sim::LpSimState FromSclpSimstate(sc_lp::simstate_e s) noexcept {

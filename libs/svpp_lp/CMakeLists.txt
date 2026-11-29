@@ -34,7 +34,6 @@ foreach(_d IN LISTS _sclp_inc)
 endforeach()
 
 target_compile_definitions(svpp_lp PRIVATE
-  SC_CPLUSPLUS=201703L
   SVPP_SYSTEMC_LP_UPF_PKG_SV="${_sclp_upf_pkg_sv}"
 )
 svpp_apply_adapter_cxx(svpp_lp)

@@ -13,10 +13,10 @@
 //   * This public header includes ZERO `systemc-lp`, `SystemC`, `uvm-systemc`,
 //     or `tcl.h` headers so core `svl` libraries remain 100% `-fno-exceptions
 //     -fno-rtti` and free of third-party low-power contamination.
-//   * `src/lp_engine.cpp` compiles with `-fexceptions -frtti` and
-//     `SC_CPLUSPLUS=201703L`, catches EVERY exception (`std::exception`,
-//     `std::string`, `const char*`, `...`) at the boundary, and translates it
-//     into `svpp::Error` / `svpp::Status`.
+//   * `src/lp_engine.cpp` compiles with `-fexceptions -frtti` (inheriting
+//     `SC_CPLUSPLUS` from `SystemC::systemc`), catches EVERY exception
+//     (`std::exception`, `std::string`, `const char*`, `...`) at the boundary,
+//     and translates it into `svpp::Error` / `svpp::Status`.
 //   * Supports two execution modes:
 //       - Standalone SV mode (`use_global_simcontext = false`, default):
 //         completely isolated per-`Kernel` runtime (multi-run & TSan safe)

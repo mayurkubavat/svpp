@@ -2,7 +2,7 @@
 // libs/svpp_lp/src/lp_engine.cpp — Accellera systemc-lp UPF 3.1 Adapter
 // =============================================================================
 //
-// Compiles with `-fexceptions -frtti` and `SC_CPLUSPLUS=201703L`.
+// Compiles with `-fexceptions -frtti` (inheriting `SC_CPLUSPLUS` from `SystemC::systemc`).
 // All exceptions (`std::exception`, `std::string`, `const char*`, `...`) are
 // caught at the `noexcept` `sim::PowerIntentEngine` boundary and converted into
 // `svpp::Error` / `svpp::Status`.
