@@ -624,6 +624,11 @@ PropEvalStatus FinalizePropEndOfSim(const SvaPropRuntimeState& p) noexcept {
   }
 }
 
+struct QueuedSvaAction {
+  const ir::IrStmt* stmt = nullptr;
+  std::vector<Logic4> locals;
+};
+
 }  // namespace
 
 void Kernel::Impl::CheckAsyncSvaAbortsForSignal(const ir::SimDesign& design, StateBuffer& state,
@@ -647,6 +652,7 @@ void Kernel::Impl::CheckAsyncSvaAbortsForSignal(const ir::SimDesign& design, Sta
       continue;
     }
     const char* kstr = AssertKindStr(a.kind);
+    const std::deque<StateBuffer>* prev_hist = active_sva_history_;
     active_sva_history_ = &mon.history;
 
     if (a.disable_iff != nullptr &&
@@ -662,12 +668,15 @@ void Kernel::Impl::CheckAsyncSvaAbortsForSignal(const ir::SimDesign& design, Sta
           .loc = a.loc,
           .message = "asynchronously disabled via disable iff",
       });
-      active_sva_history_ = nullptr;
+      active_sva_history_ = prev_hist;
       continue;
     }
 
+    std::vector<SvaPropAttempt> attempts = std::move(mon.prop_attempts);
+    mon.prop_attempts.clear();
     std::vector<SvaPropAttempt> surviving;
-    for (SvaPropAttempt& att : mon.prop_attempts) {
+    std::vector<QueuedSvaAction> queued_actions;
+    for (SvaPropAttempt& att : attempts) {
       if (att.root == nullptr) {
         continue;
       }
@@ -698,7 +707,10 @@ void Kernel::Impl::CheckAsyncSvaAbortsForSignal(const ir::SimDesign& design, Sta
               .message = fmt::format("accepted via accept_on (started cycle {})", att.start_cycle),
           });
         }
-        ExecSvaActionStmt(design, state, a.pass_stmt.get(), now, &att.root->locals);
+        if (a.pass_stmt != nullptr) {
+          queued_actions.push_back(
+              QueuedSvaAction{.stmt = a.pass_stmt.get(), .locals = att.root->locals});
+        }
       } else if (st_res == PropEvalStatus::kFail) {
         if (a.kind != ir::AssertKind::kCover) {
           ++assertions_failed;
@@ -714,7 +726,10 @@ void Kernel::Impl::CheckAsyncSvaAbortsForSignal(const ir::SimDesign& design, Sta
                                      "cycle {})",
                                      a.label, now, att.start_cycle),
           });
-          ExecSvaActionStmt(design, state, a.fail_stmt.get(), now, &att.root->locals);
+          if (a.fail_stmt != nullptr) {
+            queued_actions.push_back(
+                QueuedSvaAction{.stmt = a.fail_stmt.get(), .locals = att.root->locals});
+          }
         }
       } else if (st_res == PropEvalStatus::kVacuousPass) {
         if (a.kind != ir::AssertKind::kCover) {
@@ -735,7 +750,10 @@ void Kernel::Impl::CheckAsyncSvaAbortsForSignal(const ir::SimDesign& design, Sta
       }
     }
     mon.prop_attempts = std::move(surviving);
-    active_sva_history_ = nullptr;
+    active_sva_history_ = prev_hist;
+    for (const QueuedSvaAction& act : queued_actions) {
+      ExecSvaActionStmt(design, state, act.stmt, now, &act.locals);
+    }
   }
 }
 
@@ -756,6 +774,7 @@ void Kernel::Impl::EvaluatePendingSvaTicksFull(const ir::SimDesign& design, Stat
     SvaMonitorState& mon = sva_monitors[aid];
     ++mon.cycle;
 
+    const std::deque<StateBuffer>* prev_hist = active_sva_history_;
     active_sva_history_ = &mon.history;
     const char* kstr = AssertKindStr(a.kind);
 
@@ -783,7 +802,7 @@ void Kernel::Impl::EvaluatePendingSvaTicksFull(const ir::SimDesign& design, Stat
       if (mon.history.size() > kMaxSvaHistory) {
         mon.history.pop_front();
       }
-      active_sva_history_ = nullptr;
+      active_sva_history_ = prev_hist;
       continue;
     }
 
@@ -801,8 +820,11 @@ void Kernel::Impl::EvaluatePendingSvaTicksFull(const ir::SimDesign& design, Stat
       mon.prop_attempts.push_back(std::move(fresh));
     }
 
+    std::vector<SvaPropAttempt> attempts = std::move(mon.prop_attempts);
+    mon.prop_attempts.clear();
     std::vector<SvaPropAttempt> surviving;
-    for (SvaPropAttempt& att : mon.prop_attempts) {
+    std::vector<QueuedSvaAction> queued_actions;
+    for (SvaPropAttempt& att : attempts) {
       if (att.root == nullptr) {
         continue;
       }
@@ -833,7 +855,10 @@ void Kernel::Impl::EvaluatePendingSvaTicksFull(const ir::SimDesign& design, Stat
               .message = fmt::format("passed (started cycle {})", att.start_cycle),
           });
         }
-        ExecSvaActionStmt(design, state, a.pass_stmt.get(), now, &att.root->locals);
+        if (a.pass_stmt != nullptr) {
+          queued_actions.push_back(
+              QueuedSvaAction{.stmt = a.pass_stmt.get(), .locals = att.root->locals});
+        }
       } else if (status == PropEvalStatus::kVacuousPass) {
         if (a.kind != ir::AssertKind::kCover) {
           ++assertions_vacuous;
@@ -862,7 +887,10 @@ void Kernel::Impl::EvaluatePendingSvaTicksFull(const ir::SimDesign& design, Stat
               .message = fmt::format("assertion '{}' failed at t={} cycle={} (started cycle {})",
                                      a.label, now, mon.cycle, att.start_cycle),
           });
-          ExecSvaActionStmt(design, state, a.fail_stmt.get(), now, &att.root->locals);
+          if (a.fail_stmt != nullptr) {
+            queued_actions.push_back(
+                QueuedSvaAction{.stmt = a.fail_stmt.get(), .locals = att.root->locals});
+          }
         }
       } else {
         surviving.push_back(std::move(att));
@@ -874,7 +902,10 @@ void Kernel::Impl::EvaluatePendingSvaTicksFull(const ir::SimDesign& design, Stat
     if (mon.history.size() > kMaxSvaHistory) {
       mon.history.pop_front();
     }
-    active_sva_history_ = nullptr;
+    active_sva_history_ = prev_hist;
+    for (const QueuedSvaAction& act : queued_actions) {
+      ExecSvaActionStmt(design, state, act.stmt, now, &act.locals);
+    }
   }
 }
 
@@ -887,7 +918,10 @@ void Kernel::Impl::FinalizePendingSvaAtEndOfSim(const ir::SimDesign& design, Sta
     }
     SvaMonitorState& mon = sva_monitors[aid];
     const char* kstr = AssertKindStr(a.kind);
-    for (const SvaPropAttempt& att : mon.prop_attempts) {
+    std::vector<SvaPropAttempt> attempts = std::move(mon.prop_attempts);
+    mon.prop_attempts.clear();
+    std::vector<QueuedSvaAction> queued_actions;
+    for (const SvaPropAttempt& att : attempts) {
       if (att.root == nullptr) {
         continue;
       }
@@ -905,10 +939,15 @@ void Kernel::Impl::FinalizePendingSvaAtEndOfSim(const ir::SimDesign& design, Sta
                                    "(started cycle {})",
                                    a.label, att.start_cycle),
         });
-        ExecSvaActionStmt(design, state, a.fail_stmt.get(), now, &att.root->locals);
+        if (a.fail_stmt != nullptr) {
+          queued_actions.push_back(
+              QueuedSvaAction{.stmt = a.fail_stmt.get(), .locals = att.root->locals});
+        }
       }
     }
-    mon.prop_attempts.clear();
+    for (const QueuedSvaAction& act : queued_actions) {
+      ExecSvaActionStmt(design, state, act.stmt, now, &act.locals);
+    }
   }
 }
 

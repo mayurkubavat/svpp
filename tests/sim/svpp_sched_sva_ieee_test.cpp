@@ -24,11 +24,9 @@ uint32_t CountOutcomes(const svpp::sim::RunResult& res, std::string_view label_s
   return count;
 }
 
-// =============================================================================
 // 1. IEEE 1800-2023 §4.4 Full Stratified Event Region Ordering
 //    Preponed -> Active -> Inactive -> NBA -> Observed -> Reactive -> Re-Inactive
 //             -> Re-NBA -> Postponed (`$strobe` / `$monitor` / `assert final`)
-// =============================================================================
 TEST(SvppSchedSvaIeeeTest, StratifiedRegionOrderingFullLoop) {
   constexpr std::string_view kSv = R"sv(
     program tb_prog(input logic nba_sig, output logic re_nba_sig);
@@ -118,10 +116,8 @@ TEST(SvppSchedSvaIeeeTest, StratifiedRegionOrderingFullLoop) {
   EXPECT_LT(p9, p9_next) << out;
 }
 
-// =============================================================================
 // 2. IEEE 1800-2023 §24 `program` Race-Free Design Observation, Reactive->Active
 //    Loopback in Same Time Slot, and `$exit` Terminating Program Threads Cleanly
-// =============================================================================
 TEST(SvppSchedSvaIeeeTest, ProgramRaceFreeLoopbackAndExit) {
   constexpr std::string_view kSv = R"sv(
     program automatic tb_racefree(
@@ -208,10 +204,8 @@ TEST(SvppSchedSvaIeeeTest, ProgramRaceFreeLoopbackAndExit) {
   EXPECT_NE(out.find("TOP_DONE t=50"), std::string::npos) << out;
 }
 
-// =============================================================================
 // 3. IEEE 1800-2023 §16.4 Deferred Immediate Assertions (`assert #0`, `assert final`)
 //    Glitch-flushing across delta cycles & Reactive loopback vs real failures
-// =============================================================================
 TEST(SvppSchedSvaIeeeTest, DeferredAssertionsGlitchFlushAndRealFail) {
   constexpr std::string_view kSv = R"sv(
     program fixer(input logic trig, output logic [7:0] fixed_b);
@@ -304,10 +298,8 @@ TEST(SvppSchedSvaIeeeTest, DeferredAssertionsGlitchFlushAndRealFail) {
   EXPECT_NE(res->stdout_text.find("REALF_FAIL"), std::string::npos);
 }
 
-// =============================================================================
 // 4. IEEE 1800-2023 §16.9 Unbounded Delays `##[m:$]` & Repetitions
 //    `[*m:n]`, `[*m:$]`, `[->m]`, `[->m:n]`, `[=m]`, `[=m:n]`
-// =============================================================================
 TEST(SvppSchedSvaIeeeTest, SvaDelaysAndRepetitions) {
   constexpr std::string_view kSv = R"sv(
     module top;
@@ -417,10 +409,8 @@ TEST(SvppSchedSvaIeeeTest, SvaDelaysAndRepetitions) {
   EXPECT_EQ(CountOutcomes(*res, "p_nonconsec", svpp::sim::AssertionOutcome::kFail), 1u);
 }
 
-// =============================================================================
 // 5. IEEE 1800-2023 §16.9.5-10 Sequence Composition (`throughout`, `intersect`,
 //    `within`, `and`, `or`) & Sequence Local Variables
-// =============================================================================
 TEST(SvppSchedSvaIeeeTest, SvaCompositionAndLocalVariables) {
   constexpr std::string_view kSv = R"sv(
     module top;
@@ -543,10 +533,8 @@ TEST(SvppSchedSvaIeeeTest, SvaCompositionAndLocalVariables) {
   EXPECT_EQ(CountOutcomes(*res, "p_local_var", svpp::sim::AssertionOutcome::kFail), 1u);
 }
 
-// =============================================================================
 // 6. IEEE 1800-2023 §16.12.1 & §16.12.11 True Async `disable iff`,
 //    `accept_on`, `reject_on`, `sync_accept_on`, `sync_reject_on`
-// =============================================================================
 TEST(SvppSchedSvaIeeeTest, SvaAsyncDisableAndAbortOperators) {
   constexpr std::string_view kSv = R"sv(
     module top;
@@ -661,11 +649,9 @@ TEST(SvppSchedSvaIeeeTest, SvaAsyncDisableAndAbortOperators) {
   EXPECT_TRUE(found_srej_t25);
 }
 
-// =============================================================================
 // 7. IEEE 1800-2023 §16.9.3 & §20.9 Sampled Value & Bit-Vector System Functions
 //    `$past(x, 2)`, `$past(x, 1, en)`, `$rose`, `$fell`, `$stable`, `$changed`,
 //    `$onehot`, `$onehot0`, `$countones`, `$isunknown` in BOTH SVA & Procedural RTL
-// =============================================================================
 TEST(SvppSchedSvaIeeeTest, SvaAndProceduralSampledAndBitFuncs) {
   constexpr std::string_view kSv = R"sv(
     module top;
@@ -752,11 +738,9 @@ TEST(SvppSchedSvaIeeeTest, SvaAndProceduralSampledAndBitFuncs) {
   EXPECT_EQ(CountOutcomes(*res, "p_bitvec", svpp::sim::AssertionOutcome::kFail), 0u);
 }
 
-// =============================================================================
 // 8. IEEE 1800-2023 §16.12.10 & §16.12.13 Liveness / Temporal Operators
 //    `always`, `s_eventually`, `eventually [m:n]`, `until`, `s_until`,
 //    `until_with`, `s_until_with` (including end-of-sim strong failures!)
-// =============================================================================
 TEST(SvppSchedSvaIeeeTest, SvaLivenessAndTemporalOperators) {
   constexpr std::string_view kSv = R"sv(
     module top;
@@ -857,9 +841,7 @@ TEST(SvppSchedSvaIeeeTest, SvaLivenessAndTemporalOperators) {
   EXPECT_EQ(CountOutcomes(*res, "p_strong_uw_eos", svpp::sim::AssertionOutcome::kFail), 1u);
 }
 
-// =============================================================================
 // 9. IEEE 1800-2023 §17 `checker ... endchecker` Direct Instantiation & `bind`
-// =============================================================================
 TEST(SvppSchedSvaIeeeTest, CheckerDirectAndBindAttachment) {
   constexpr std::string_view kSv = R"sv(
     checker proto_chk(clk, rst_n, req, ack, untyped data);
@@ -934,6 +916,67 @@ TEST(SvppSchedSvaIeeeTest, CheckerDirectAndBindAttachment) {
   EXPECT_EQ(CountOutcomes(*res, "u_direct_chk.a_hs", svpp::sim::AssertionOutcome::kPass), 1u);
   EXPECT_EQ(CountOutcomes(*res, "u_direct_chk.a_hs", svpp::sim::AssertionOutcome::kFail), 1u);
   EXPECT_EQ(CountOutcomes(*res, "u_direct_chk.c_req", svpp::sim::AssertionOutcome::kCover), 2u);
+}
+
+// 10. ASan Regression: Re-entrant SVA Action Block Writing `disable iff` Signal
+//     While Multiple In-Flight Attempts Exist (Zero UAF / Iterator Invalidation)
+TEST(SvppSchedSvaIeeeTest, SvaReentrantActionBlockMutatingDisableIffAsanSafe) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      logic clk = 1'b0;
+      logic rst = 1'b0;
+      logic req = 1'b0;
+      logic ack = 1'b0;
+      logic err = 1'b0;
+
+      always #5 clk = ~clk;
+
+      // Fail action block directly writes `rst = 1'b1` (which is in `sva_by_async_abort`!)
+      // while a second overlapping in-flight attempt is still live!
+      p_reentrant_tick: assert property (@(posedge clk) disable iff (rst)
+        req |-> ##1 ack)
+        else begin
+          rst = 1'b1;
+          $display("REENTRANT_TICK_FAIL t=%0t", $time);
+        end
+
+      // Async `reject_on` action block also writes `rst = 1'b1` while another attempt is live!
+      p_reentrant_async: assert property (@(posedge clk) disable iff (rst)
+        reject_on (err) (req |-> ##3 ack))
+        else begin
+          rst = 1'b1;
+          $display("REENTRANT_ASYNC_FAIL t=%0t", $time);
+        end
+
+      initial begin
+        // Spawn 2 overlapping in-flight attempts on cycles 1 and 2, then fail on cycle 2!
+        #2; req = 1'b1;
+        @(posedge clk);  // t=5: attempt 1 spawned
+        @(posedge clk);  // t=15: attempt 1 fails (writes rst=1 -> disables attempt 2!)
+        #2; req = 1'b0; rst = 1'b0;
+        @(posedge clk);  // t=25: clean cycle
+        #2; req = 1'b1;
+        @(posedge clk);  // t=35: attempt 3 spawned
+        #1; req = 1'b0;
+        #1; err = 1'b1;  // t=37: async reject_on fires and writes rst=1!
+        #1; err = 1'b0; rst = 1'b0;
+        @(posedge clk);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("sva_reentrant_asan.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::Kernel kernel(*design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+
+  EXPECT_GE(CountOutcomes(*res, "p_reentrant_tick", svpp::sim::AssertionOutcome::kFail), 1u);
+  EXPECT_GE(CountOutcomes(*res, "p_reentrant_async", svpp::sim::AssertionOutcome::kFail), 1u);
+  EXPECT_NE(res->stdout_text.find("REENTRANT_TICK_FAIL"), std::string::npos) << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("REENTRANT_ASYNC_FAIL"), std::string::npos) << res->stdout_text;
 }
 
 }  // namespace
