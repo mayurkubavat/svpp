@@ -75,6 +75,7 @@ parts:
     after: [studio-ui]
     build-packages:
       - build-essential
+      - clang
       - cmake
       - ninja-build
       - pkg-config
@@ -89,6 +90,8 @@ parts:
     override-build: |
       set -euo pipefail
       cmake -S "$CRAFT_PART_SRC" -B "$CRAFT_PART_BUILD" -G Ninja \
+        -DCMAKE_C_COMPILER=clang \
+        -DCMAKE_CXX_COMPILER=clang++ \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_CXX_STANDARD=23 \
         -DCMAKE_CXX_EXTENSIONS=OFF \
