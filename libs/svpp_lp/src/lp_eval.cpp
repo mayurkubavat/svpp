@@ -37,6 +37,7 @@ Status SvppLpEngine::OnPostDeltaImpl(uint64_t time, uint32_t delta, StateBuffer&
   EvaluateRetentions(time, delta, state, logic_vars, next_simstates);
   ApplySimstateTransitions(time, delta, next_simstates);
   CheckDualRailSrams(time, delta);
+  EvaluateBoundCheckers(time, delta, state);
 
   active_changed_ = nullptr;
   return OkStatus();
@@ -58,8 +59,10 @@ Status SvppLpEngine::OnPreTimestepImpl(uint64_t time, StateBuffer& state,
     return OkStatus();
   }
 
-  // 1. Evaluate quiescent PST tables and transitions.
+  // 1. Evaluate quiescent PST tables, transitions & cross-domain legality checks.
   CheckPsts(time);
+  EvaluateCrossDomainChecks(time, last_delta_, state);
+  EvaluateBoundCheckers(time, last_delta_, state);
 
   // 2. Re-scramble `CORRUPT` domain registers on each timestep under `kJitter`.
   if (options_.corrupt_policy == sim::LpCorruptPolicy::kJitter) {
@@ -91,8 +94,16 @@ Status SvppLpEngine::OnPreTimestepImpl(uint64_t time, StateBuffer& state,
   return OkStatus();
 }
 
-Status SvppLpEngine::OnPostStopImpl(StateBuffer& /*state*/) {
-  if (!enabled_ || options_.ucis_out.empty()) {
+Status SvppLpEngine::OnPostStopImpl(StateBuffer& state) {
+  if (!enabled_) {
+    return OkStatus();
+  }
+  if (!options_.use_global_simcontext && elaborated_) {
+    live_state_ = &state;
+    CheckPsts(last_time_);
+    EvaluateCrossDomainChecks(last_time_, last_delta_, state);
+  }
+  if (options_.ucis_out.empty()) {
     return OkStatus();
   }
   std::ofstream out(options_.ucis_out);
@@ -651,6 +662,17 @@ void SvppLpEngine::CheckPsts(uint64_t time) {
             .to_state = "<ILLEGAL>",
             .is_legal = false,
         });
+        EmitEvent(sim::PowerDomainEvent{
+            .time = time,
+            .delta = last_delta_,
+            .domain = pst_name,
+            .kind = sim::LpDomainEventKind::kPstViolation,
+            .switch_name = {},
+            .detail =
+                fmt::format("PST '{}' entered illegal cross-domain supply combination", pst_name),
+            .affected_signals = {},
+            .affected_paths = {},
+        });
         st_out.prev_active_state = "<ILLEGAL>";
       }
     } else if (st_out.is_legal && !st_out.active_state.empty()) {
@@ -670,6 +692,19 @@ void SvppLpEngine::CheckPsts(uint64_t time) {
             .to_state = st_out.active_state,
             .is_legal = trans_legal,
         });
+        if (!trans_legal) {
+          EmitEvent(sim::PowerDomainEvent{
+              .time = time,
+              .delta = last_delta_,
+              .domain = pst_name,
+              .kind = sim::LpDomainEventKind::kPstViolation,
+              .switch_name = {},
+              .detail = fmt::format("PST '{}' illegal transition '{}' -> '{}'", pst_name,
+                                    st_out.prev_active_state, st_out.active_state),
+              .affected_signals = {},
+              .affected_paths = {},
+          });
+        }
         st_out.prev_active_state = st_out.active_state;
       }
     }

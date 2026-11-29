@@ -11,6 +11,7 @@
 #include "elab_class.hpp"
 #include "elab_clocking_bind.hpp"
 #include "elab_eval.hpp"
+#include "elab_program_checker.hpp"
 
 namespace svpp::lang {
 
@@ -125,7 +126,7 @@ class Elaborator {
         CollectInstantiatedNames(mod.items, instantiated);
       }
       for (const ModuleDecl& mod : unit_.modules) {
-        if (!mod.is_interface && !instantiated.contains(mod.name)) {
+        if (!mod.is_interface && !mod.is_checker && !instantiated.contains(mod.name)) {
           tops.push_back(&mod);
         }
       }
@@ -390,6 +391,7 @@ class Elaborator {
           .unpacked_dims = std::move(udims),
           .init_expr = port.default_value.get(),
           .is_static = true,
+          .is_untyped = port.is_untyped,
           .loc = port.loc,
       });
     }
@@ -397,6 +399,7 @@ class Elaborator {
     // 4. Process module body items (including generate expansion).
     SVPP_RETURN_IF_ERROR(
         ElaborateItems(mod.items, env, out, "", nullptr, depth, /*skip_imports=*/true));
+    SVPP_RETURN_IF_ERROR(detail::NormalizeProgramAndCheckerInstance(mod, out));
 
     out.params = std::move(env.params);
     out.typedefs = std::move(env.typedefs);
@@ -748,36 +751,12 @@ class Elaborator {
         }
         break;
       }
-      case BaseTypeKind::kStructPacked: {
-        // IEEE 1800-2023 §7.2.1: first declared field occupies the MOST significant bits,
-        // last declared field occupies bit 0 (LSB).
-        std::vector<ResolvedType> field_types;
-        field_types.reserve(dt.struct_fields.size());
-        uint32_t total_bits = 0;
-        bool any_four_state = false;
-        for (const StructFieldDecl& f : dt.struct_fields) {
-          SVPP_ASSIGN_OR_RETURN(ResolvedType ft, ResolveType(*f.type, env));
-          total_bits += ft.width;
-          any_four_state = any_four_state || ft.four_state;
-          field_types.push_back(std::move(ft));
-        }
-        uint32_t cursor = total_bits;
-        for (size_t i = 0; i < dt.struct_fields.size(); ++i) {
-          const ResolvedType& ft = field_types[i];
-          cursor -= ft.width;
-          rt.struct_fields.push_back(ResolvedStructField{
-              .name = dt.struct_fields[i].name,
-              .lsb_offset = cursor,
-              .width = ft.width,
-              .is_signed = ft.is_signed,
-              .four_state = ft.four_state,
-              .sub_fields = ft.struct_fields,
-          });
-        }
-        rt.width = std::max<uint32_t>(1, total_bits);
-        rt.msb = static_cast<int32_t>(rt.width - 1);
-        rt.lsb = 0;
-        rt.four_state = any_four_state;
+      case BaseTypeKind::kStructPacked:
+      case BaseTypeKind::kUnionPacked:
+      case BaseTypeKind::kUnionTagged: {
+        SVPP_ASSIGN_OR_RETURN(rt, detail::ResolveStructOrUnionElab(dt, [&](const DataType& fdt) {
+                                return ResolveType(fdt, env);
+                              }));
         break;
       }
       case BaseTypeKind::kNamed: {
@@ -844,6 +823,7 @@ class Elaborator {
       }
       int32_t first_msb = 0;
       int32_t first_lsb = 0;
+      uint32_t first_span = 1;
       for (size_t i = 0; i < dt.packed_dims.size(); ++i) {
         const RangeDim& d = dt.packed_dims[i];
         if (d.kind == RangeDim::Kind::kRange && d.msb != nullptr && d.lsb != nullptr) {
@@ -854,6 +834,7 @@ class Elaborator {
           if (i == 0) {
             first_msb = static_cast<int32_t>(hi);
             first_lsb = static_cast<int32_t>(lo);
+            first_span = span;
           }
         } else if (d.kind == RangeDim::Kind::kSize && d.msb != nullptr) {
           SVPP_ASSIGN_OR_RETURN(const int64_t sz, EvalConstI64(*d.msb, env));
@@ -862,12 +843,16 @@ class Elaborator {
           if (i == 0) {
             first_msb = static_cast<int32_t>(span - 1);
             first_lsb = 0;
+            first_span = span;
           }
         }
       }
       rt.width = std::max<uint32_t>(1, packed_mult);
       rt.msb = (dt.packed_dims.size() == 1) ? first_msb : static_cast<int32_t>(rt.width - 1);
       rt.lsb = (dt.packed_dims.size() == 1) ? first_lsb : 0;
+      if (dt.packed_dims.size() >= 2 && first_span > 0) {
+        rt.packed_elem_width = rt.width / first_span;
+      }
     }
 
     return rt;

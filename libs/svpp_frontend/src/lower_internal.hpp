@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -64,6 +65,10 @@ struct LocalFrameBuilder {
   /// Static locals inside a non-automatic/static subprogram map to real `SignalId`s.
   std::unordered_map<std::string, SignalId> static_signals;
   std::unordered_map<std::string, lang::ResolvedType> static_types;
+  /// `const ref` formal argument names rejected as write targets (IEEE 1800 §13.5.2).
+  std::unordered_set<std::string> const_ref_names;
+  /// Active §7.12 `with (...)` iterator name -> local slot holding `item.index`.
+  std::unordered_map<std::string, uint32_t> array_with_index_slots;
 
   uint32_t AddSlot(std::string name, const lang::ResolvedType& rt, Logic4 init,
                    ir::HvlKind hk = ir::HvlKind::kNone, ClassId cid = ClassId::Invalid(),
@@ -310,13 +315,88 @@ class Lowerer {
                                                  const lang::ResolvedType& struct_type,
                                                  std::optional<size_t> sidx, LocalFrameBuilder* fb,
                                                  const std::string& pkg_ctx, SourceLoc loc);
+  // IEEE 1800 §7.3/§7.12/§11.4.14/§13.5.2 extensions (`lower_types_ext.cpp`,
+  // `lower_array_methods.cpp`).
+  lang::ResolvedType ResolveDataTypeFull(const lang::DataType& dt,
+                                         std::optional<size_t> sidx) const;
+  Result<ir::IrExprPtr> LowerTaggedExpr(const lang::TaggedExpr& te,
+                                        const lang::ResolvedType* type_hint,
+                                        std::optional<size_t> sidx, LocalFrameBuilder* fb,
+                                        const std::string& pkg_ctx, SourceLoc loc);
+  Result<ir::IrExprPtr> LowerMatchesExpr(const lang::MatchesExpr& me, std::optional<size_t> sidx,
+                                         LocalFrameBuilder* fb, const std::string& pkg_ctx,
+                                         SourceLoc loc);
+  Result<ir::IrStmtPtr> LowerMatchesIfStmt(const lang::IfStmt& node, std::optional<size_t> sidx,
+                                           LocalFrameBuilder* fb, const std::string& pkg_ctx,
+                                           SourceLoc loc);
+  Result<ir::IrStmtPtr> LowerMatchesCaseStmt(const lang::CaseStmt& node, std::optional<size_t> sidx,
+                                             LocalFrameBuilder* fb, const std::string& pkg_ctx,
+                                             SourceLoc loc);
+  Result<ir::IrExprPtr> LowerStreamExpr(const lang::StreamExpr& se, std::optional<size_t> sidx,
+                                        LocalFrameBuilder* fb, const std::string& pkg_ctx,
+                                        SourceLoc loc);
+  Result<ir::IrLvalue> LowerStreamLvalue(const lang::StreamExpr& se, std::optional<size_t> sidx,
+                                         LocalFrameBuilder* fb, SourceLoc loc);
+  std::optional<Result<ir::IrExprPtr>> TryLowerBitsCall(const lang::CallExpr& call,
+                                                        std::optional<size_t> sidx,
+                                                        LocalFrameBuilder* fb,
+                                                        const std::string& pkg_ctx, SourceLoc loc);
+  Result<ir::IrExprPtr> LowerCollectionLiteral(const lang::AssignPatternExpr& pat,
+                                               const ir::IrLvalue& lhs, std::optional<size_t> sidx,
+                                               LocalFrameBuilder* fb, const std::string& pkg_ctx,
+                                               SourceLoc loc);
+  Result<ir::IrExprPtr> LowerCastExprExt(const lang::CastExpr& node, std::optional<size_t> sidx,
+                                         LocalFrameBuilder* fb, const std::string& pkg_ctx,
+                                         SourceLoc loc);
+  Status CheckNotConstRefWrite(const lang::Expr& expr, const LocalFrameBuilder* fb,
+                               SourceLoc loc) const;
+  Status LowerOrderedCallArgs(uint32_t sub_id, const std::vector<lang::ExprPtr>& ast_args,
+                              const std::vector<std::string>& arg_names, std::optional<size_t> sidx,
+                              LocalFrameBuilder* fb, const std::string& pkg_ctx, SourceLoc loc,
+                              std::vector<ir::IrExprPtr>& out_args,
+                              std::vector<std::optional<ir::IrLvalue>>& out_lvals);
+  std::optional<Result<ir::IrExprPtr>> TryLowerArrayMethodExpr(const lang::CallExpr& call,
+                                                               std::optional<size_t> sidx,
+                                                               LocalFrameBuilder* fb,
+                                                               const std::string& pkg_ctx,
+                                                               SourceLoc loc);
+  std::optional<Result<ir::IrExprPtr>> TryLowerBareArrayMethodExpr(const lang::MemberExpr& mem,
+                                                                   std::optional<size_t> sidx,
+                                                                   LocalFrameBuilder* fb,
+                                                                   const std::string& pkg_ctx,
+                                                                   SourceLoc loc);
+  std::optional<Result<ir::IrStmtPtr>> TryLowerArrayMethodStmt(const lang::Expr& expr,
+                                                               std::optional<size_t> sidx,
+                                                               LocalFrameBuilder* fb,
+                                                               const std::string& pkg_ctx,
+                                                               SourceLoc loc);
   ir::IrExprPtr BuildInoutReadExpr(const std::vector<InoutSlice>& slices, SourceLoc loc) const;
+  lang::ElaboratedSignal ResolveCheckerUntypedPort(const lang::ElaboratedSignal& port,
+                                                   size_t parent_ctx_idx,
+                                                   const lang::Expr* conn_expr) const;
+  std::optional<std::pair<SignalId, ir::IrEdge>> ResolveSampledFuncClock(
+      const lang::EventControl* explicit_ev, std::optional<size_t> sidx) const;
+  Result<ir::IrExprPtr> LowerSvaExprWithSubst(
+      const lang::Expr& expr, size_t sidx, LocalFrameBuilder* fb,
+      const std::unordered_map<std::string, const lang::Expr*>& arg_subst);
+  Result<ir::SvaSeqNodePtr> LowerSvaSeqNode(
+      const lang::SvaSeqExpr& seq, size_t sidx, LocalFrameBuilder* fb,
+      const std::unordered_map<std::string, const lang::SvaNamedDecl*>& named_decls,
+      const std::unordered_map<std::string, const lang::Expr*>& arg_subst,
+      std::optional<lang::EventControl>& inferred_clk, uint32_t depth = 0);
+  Result<ir::SvaPropNodePtr> LowerSvaPropNode(
+      const lang::SvaPropExpr& prop, size_t sidx, LocalFrameBuilder* fb,
+      const std::unordered_map<std::string, const lang::SvaNamedDecl*>& named_decls,
+      const std::unordered_map<std::string, const lang::Expr*>& arg_subst,
+      std::optional<lang::EventControl>& inferred_clk, lang::ExprPtr& inferred_disable,
+      std::vector<SignalId>& async_abort_signals, uint32_t depth = 0);
   Status LowerSvaStepList(
       const std::vector<lang::SvaSeqStep>& steps, size_t sidx,
       const std::unordered_map<std::string, const lang::SvaNamedDecl*>& named_decls,
       const std::unordered_map<std::string, const lang::Expr*>& arg_subst,
       std::vector<ir::SimSvaSeqStep>& out, uint32_t depth = 0);
   Status LowerScopeAssertions(size_t sidx);
+  Status LowerScopeAssertionsFull(size_t sidx);
   void FinalizeProcessSensitivities();
   void CollectExprReads(const ir::IrExpr& e, std::vector<SignalId>& out,
                         const std::vector<std::vector<SignalId>>* sub_reads = nullptr,
@@ -370,9 +450,12 @@ class Lowerer {
   std::vector<ClassParamEnv> class_param_envs_;
   std::unordered_map<std::string, uint32_t> enum_by_key_;
   ClassId current_class_ = ClassId::Invalid();
+  std::optional<std::pair<SignalId, ir::IrEdge>> current_proc_clock_;
   std::unordered_map<std::string, std::unordered_map<std::string, uint32_t>> pkg_subprograms_;
   std::unordered_map<std::string, uint32_t> unit_subprograms_;
   std::vector<PendingSubprogram> pending_subprograms_;
+  std::unordered_map<std::string, lang::ResolvedType> block_typedefs_;
+  std::optional<lang::ResolvedType> current_return_type_;
 };
 
 }  // namespace svpp::frontend::detail

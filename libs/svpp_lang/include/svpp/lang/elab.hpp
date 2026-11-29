@@ -51,14 +51,17 @@ struct GenerateContext {
   std::unordered_map<std::string, ConstValue> params;
 };
 
-/// Resolved bit layout of a single packed struct field (LSB-zero bit offset).
+/// Resolved bit layout of a single packed struct or union field (LSB-zero bit offset).
 struct ResolvedStructField {
   std::string name;
-  uint32_t lsb_offset = 0;  ///< Bit offset from LSB of enclosing packed struct.
+  uint32_t lsb_offset = 0;  ///< Bit offset from LSB of enclosing packed struct/union.
   uint32_t width = 1;
   bool is_signed = false;
   bool four_state = true;
-  std::vector<ResolvedStructField> sub_fields;  ///< Non-empty for nested packed structs.
+  bool is_void = false;
+  uint32_t tag_index = 0;          ///< Member tag index for `union tagged`.
+  uint32_t packed_elem_width = 0;  ///< Non-zero for multi-dim packed arrays (`[3:0][7:0]`).
+  std::vector<ResolvedStructField> sub_fields;  ///< Non-empty for nested packed structs/unions.
 };
 
 /// Resolved SystemVerilog signal/variable data type with concrete bit widths & bounds.
@@ -70,6 +73,11 @@ struct ResolvedType {
   int32_t lsb = 0;
   bool is_signed = false;
   bool four_state = true;
+  bool is_union = false;
+  bool is_tagged_union = false;
+  uint32_t tag_width = 0;
+  uint32_t tag_lsb = 0;
+  uint32_t packed_elem_width = 0;  ///< Non-zero for multi-dim packed vectors (`logic [3:0][7:0]`).
   std::string
       type_name;  ///< Preserved for `class`, `interface`, `semaphore`, `mailbox`, `process`.
   std::string modport_name;
@@ -115,6 +123,7 @@ struct ElaboratedSignal {
   std::vector<ResolvedUnpackedDim> unpacked_dims;
   const Expr* init_expr = nullptr;  ///< Non-owning pointer into `CompilationUnit` AST.
   bool is_static = false;
+  bool is_untyped = false;                         ///< True for untyped `checker` formal ports.
   std::shared_ptr<const GenerateContext> gen_ctx;  ///< Non-null inside `generate` blocks.
   SourceLoc loc = SourceLoc::Unknown();
 };
@@ -134,6 +143,8 @@ struct ElaboratedInstance {
   std::string full_path;  ///< Dot-separated hierarchical path (e.g. `"top.u_mid.u_leaf"`).
   std::string module_name;
   bool is_interface = false;
+  bool is_program = false;
+  bool is_checker = false;
   const ModuleDecl* decl = nullptr;  ///< Non-owning pointer into `CompilationUnit`.
 
   std::unordered_map<std::string, ConstValue> params;

@@ -402,6 +402,8 @@ void SvppLpEngine::RunStaticLint() {
           lim.max_concurrent, matched, zero_delay));
     }
   }
+
+  RunExtensionLint();
 }
 
 sim::PowerSummaryReport SvppLpEngine::BuildSummaryImpl() const {
@@ -435,6 +437,7 @@ sim::PowerSummaryReport SvppLpEngine::BuildSummaryImpl() const {
     ps.legal_states = rp.legal_states;
     rep.psts.push_back(std::move(ps));
   }
+  AppendExtensionSummary(rep);
   return rep;
 }
 
@@ -582,6 +585,49 @@ std::string FormatPowerSummaryJson(const sim::PowerSummaryReport& report) {
     yyjson_mut_arr_append(tarr, o);
   }
   yyjson_mut_obj_add_val(doc, root, "pst_transitions", tarr);
+
+  yyjson_mut_val* lsarr = yyjson_mut_arr(doc);
+  for (const sim::LevelShifterSummary& ls : report.level_shifters) {
+    yyjson_mut_val* o = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_strncpy(doc, o, "name", ls.name.data(), ls.name.size());
+    yyjson_mut_obj_add_strncpy(doc, o, "domain", ls.domain.data(), ls.domain.size());
+    yyjson_mut_obj_add_strncpy(doc, o, "rule", ls.rule.data(), ls.rule.size());
+    yyjson_mut_obj_add_real(doc, o, "threshold_v", ls.threshold_v);
+    yyjson_mut_obj_add_uint(doc, o, "bound_signal_count", ls.bound_signal_count);
+    yyjson_mut_arr_append(lsarr, o);
+  }
+  yyjson_mut_obj_add_val(doc, root, "level_shifters", lsarr);
+
+  yyjson_mut_val* cmarr = yyjson_mut_arr(doc);
+  for (const sim::CellMappingSummary& cm : report.cell_mappings) {
+    yyjson_mut_val* o = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_strncpy(doc, o, "kind", cm.kind.data(), cm.kind.size());
+    yyjson_mut_obj_add_strncpy(doc, o, "strategy", cm.strategy_name.data(),
+                               cm.strategy_name.size());
+    yyjson_mut_obj_add_strncpy(doc, o, "domain", cm.domain.data(), cm.domain.size());
+    yyjson_mut_obj_add_bool(doc, o, "resolved", cm.resolved);
+    yyjson_mut_val* cells = yyjson_mut_arr(doc);
+    for (const std::string& c : cm.lib_cells) {
+      yyjson_mut_arr_add_strncpy(doc, cells, c.data(), c.size());
+    }
+    yyjson_mut_obj_add_val(doc, o, "lib_cells", cells);
+    yyjson_mut_arr_append(cmarr, o);
+  }
+  yyjson_mut_obj_add_val(doc, root, "cell_mappings", cmarr);
+
+  yyjson_mut_val* ckarr = yyjson_mut_arr(doc);
+  for (const sim::BoundCheckerSummary& ck : report.bound_checkers) {
+    yyjson_mut_val* o = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_strncpy(doc, o, "instance", ck.instance_name.data(),
+                               ck.instance_name.size());
+    yyjson_mut_obj_add_strncpy(doc, o, "module", ck.checker_module.data(),
+                               ck.checker_module.size());
+    yyjson_mut_obj_add_strncpy(doc, o, "domain", ck.domain.data(), ck.domain.size());
+    yyjson_mut_obj_add_uint(doc, o, "eval_count", ck.eval_count);
+    yyjson_mut_obj_add_uint(doc, o, "violation_count", ck.violation_count);
+    yyjson_mut_arr_append(ckarr, o);
+  }
+  yyjson_mut_obj_add_val(doc, root, "bound_checkers", ckarr);
 
   return detail::WriteMutJson(doc);
 }

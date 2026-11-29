@@ -82,11 +82,22 @@ const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
     while (const auto* inner = std::get_if<lang::IndexExpr>(&base->node)) {
       base = inner->base.get();
     }
-    if (const auto* aid = std::get_if<lang::IdentExpr>(&base->node);
-        aid != nullptr && sidx.has_value()) {
-      if (const auto ait = scopes_[*sidx].array_elem_types.find(aid->name);
-          ait != scopes_[*sidx].array_elem_types.end()) {
-        return &ait->second;
+    if (const auto* aid = std::get_if<lang::IdentExpr>(&base->node); aid != nullptr) {
+      if (sidx.has_value()) {
+        if (const auto ait = scopes_[*sidx].array_elem_types.find(aid->name);
+            ait != scopes_[*sidx].array_elem_types.end()) {
+          return &ait->second;
+        }
+        if (const auto sit = scopes_[*sidx].signal_types.find(aid->name);
+            sit != scopes_[*sidx].signal_types.end() && !sit->second.struct_fields.empty()) {
+          return &sit->second;
+        }
+      }
+      if (fb != nullptr) {
+        if (const auto tit = fb->type_by_name.find(aid->name);
+            tit != fb->type_by_name.end() && !tit->second.struct_fields.empty()) {
+          return &tit->second;
+        }
       }
     }
   }
@@ -116,6 +127,13 @@ const lang::ResolvedType* Lowerer::LookupSubprogramArgType(uint32_t sub_id, size
 
 Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<size_t> sidx,
                                           LocalFrameBuilder* fb) {
+  SVPP_RETURN_IF_ERROR(CheckNotConstRefWrite(expr, fb, expr.loc));
+
+  // 0. Streaming unpack LHS `{>>{...}}` / `{<<8{...}}` (IEEE 1800-2023 §11.4.14).
+  if (const auto* se = std::get_if<lang::StreamExpr>(&expr.node); se != nullptr) {
+    return LowerStreamLvalue(*se, sidx, fb, expr.loc);
+  }
+
   // 1. Concatenation LHS `{a, b}`
   if (const auto* cat = std::get_if<lang::ConcatExpr>(&expr.node); cat != nullptr) {
     ir::ConcatLval cl;
@@ -217,8 +235,38 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
   if (const auto* ix = std::get_if<lang::IndexExpr>(&expr.node); ix != nullptr) {
     auto is_hvl_coll = [](ir::HvlKind hk) {
       return hk == ir::HvlKind::kQueue || hk == ir::HvlKind::kDynArray ||
-             hk == ir::HvlKind::kAssocArray;
+             hk == ir::HvlKind::kAssocArray || hk == ir::HvlKind::kFixedArrayRef;
     };
+    // 2D packed array field lvalue (`u.bytes[i] = 8'hAB;`).
+    if (const auto chain = TryResolveStructMemberChain(*ix->base, sidx, fb);
+        chain.has_value() && chain->leaf_field != nullptr &&
+        chain->leaf_field->packed_elem_width > 0u) {
+      const uint32_t ew = chain->leaf_field->packed_elem_width;
+      SVPP_ASSIGN_OR_RETURN(ir::IrLvalue root_lv, LowerLvalue(*chain->root_expr, sidx, fb));
+      if (auto cidx = EvalStaticI64(*ix->index, sidx.value_or(0)); cidx.has_value()) {
+        const uint32_t off =
+            chain->lsb_offset + static_cast<uint32_t>(std::max<int64_t>(0, *cidx)) * ew;
+        ComposeSliceOntoLval(root_lv, off, ew, nullptr);
+      } else {
+        SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr idx_e, LowerExpr(*ix->index, sidx, fb, nullptr, ""));
+        ir::IrExprPtr scaled = std::make_unique<ir::IrExpr>(ir::IrExpr{
+            .node = ir::BinaryIrExpr{.op = ir::IrBinaryOp::kMul,
+                                     .lhs = std::move(idx_e),
+                                     .rhs = MakeConstU32(ew, expr.loc)},
+            .loc = expr.loc,
+        });
+        if (chain->lsb_offset > 0u) {
+          scaled = std::make_unique<ir::IrExpr>(ir::IrExpr{
+              .node = ir::BinaryIrExpr{.op = ir::IrBinaryOp::kAdd,
+                                       .lhs = std::move(scaled),
+                                       .rhs = MakeConstU32(chain->lsb_offset, expr.loc)},
+              .loc = expr.loc,
+          });
+        }
+        ComposeSliceOntoLval(root_lv, 0, ew, std::move(scaled));
+      }
+      return root_lv;
+    }
     // Check for class collection field `obj.arr[i]` / `obj.q[i]` / `obj.map[k]`.
     if (const auto* mem = std::get_if<lang::MemberExpr>(&ix->base->node); mem != nullptr) {
       if (const ir::SimClassDef* cdef = InferClassDefOfExpr(*mem->base, sidx, fb);
@@ -448,6 +496,17 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
             .enum_id = s.enum_id,
         };
       }
+      // Whole unpacked array lvalue (e.g., DPI-C `output`/`inout` open array actual).
+      if (const auto ait = scopes_[*sidx].arrays.find(id->name);
+          ait != scopes_[*sidx].arrays.end()) {
+        const ir::SimArray& arr = design_.arrays[ait->second.Index()];
+        return ir::IrLvalue{
+            .target = ir::ArrayLval{.array = ait->second, .indices = {}},
+            .width = arr.elem_width,
+            .is_signed = arr.elem_signed,
+            .four_state = arr.elem_four_state,
+        };
+      }
     }
     // Bare static field or instance field inside a class method (`x = 5;` -> `this.x = 5;`).
     if (current_class_.IsValid()) {
@@ -575,9 +634,34 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
           loc));
     }
   }
-  for (const lang::ExprPtr& a : ne.args) {
-    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae, LowerExpr(*a, sidx, fb, nullptr, pkg_ctx));
-    hn.args.push_back(std::move(ae));
+  if (hn.kind == ir::HvlKind::kClassObject && hn.class_id.IsValid() &&
+      hn.class_id.Index() < design_.classes.size() && !ne.arg_names.empty()) {
+    if (const auto& ctor_id = design_.classes[hn.class_id.Index()].constructor_id;
+        ctor_id.has_value()) {
+      std::vector<std::optional<ir::IrLvalue>> unused_lvals;
+      SVPP_RETURN_IF_ERROR(LowerOrderedCallArgs(*ctor_id, ne.args, ne.arg_names, sidx, fb, pkg_ctx,
+                                                loc, hn.args, unused_lvals));
+    } else {
+      for (const lang::ExprPtr& a : ne.args) {
+        if (a == nullptr) {
+          hn.args.push_back(std::make_unique<ir::IrExpr>(
+              ir::IrExpr{.node = ir::ConstExpr{.value = Logic4::Zero(32, true)}, .loc = loc}));
+        } else {
+          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae, LowerExpr(*a, sidx, fb, nullptr, pkg_ctx));
+          hn.args.push_back(std::move(ae));
+        }
+      }
+    }
+  } else {
+    for (const lang::ExprPtr& a : ne.args) {
+      if (a == nullptr) {
+        hn.args.push_back(std::make_unique<ir::IrExpr>(
+            ir::IrExpr{.node = ir::ConstExpr{.value = Logic4::Zero(32, true)}, .loc = loc}));
+      } else {
+        SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae, LowerExpr(*a, sidx, fb, nullptr, pkg_ctx));
+        hn.args.push_back(std::move(ae));
+      }
+    }
   }
   if ((hn.kind == ir::HvlKind::kSemaphore || hn.kind == ir::HvlKind::kMailbox) &&
       !hn.args.empty()) {

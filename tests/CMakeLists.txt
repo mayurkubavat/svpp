@@ -35,6 +35,11 @@ target_link_libraries(svpp_sva_test PRIVATE svpp::frontend svpp::sim svpp::waved
 svpp_apply_test_cxx(svpp_sva_test)
 gtest_discover_tests(svpp_sva_test)
 
+add_executable(svpp_sched_sva_ieee_test sim/svpp_sched_sva_ieee_test.cpp)
+target_link_libraries(svpp_sched_sva_ieee_test PRIVATE svpp::frontend svpp::sim svpp::wavedb GTest::gtest_main)
+svpp_apply_test_cxx(svpp_sched_sva_ieee_test)
+gtest_discover_tests(svpp_sched_sva_ieee_test)
+
 add_executable(svpp_runtime_safety_test sim/svpp_runtime_safety_test.cpp)
 target_link_libraries(svpp_runtime_safety_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
 target_compile_definitions(svpp_runtime_safety_test PRIVATE SVPP_CLI_BIN_PATH="$<TARGET_FILE:svpp>")
@@ -98,10 +103,61 @@ add_dependencies(svpp_c5_test svpp_dpi_sample_lib svpp_vpi_sample_plugin)
 svpp_apply_test_cxx(svpp_c5_test)
 gtest_discover_tests(svpp_c5_test)
 
+# IEEE Track 2: §35 DPI-C completeness suite
+add_library(svpp_dpi_track2_lib MODULE dpi/dpi_track2_lib.c)
+target_include_directories(svpp_dpi_track2_lib PRIVATE "${CMAKE_SOURCE_DIR}/libs/svpp_dpi/include")
+if(APPLE)
+  target_link_options(svpp_dpi_track2_lib PRIVATE "-Wl,-undefined,dynamic_lookup")
+endif()
+
+add_executable(svpp_dpi_track2_test dpi/svpp_dpi_track2_test.cpp)
+target_link_libraries(svpp_dpi_track2_test PRIVATE svpp::frontend svpp::sim svpp::dpi GTest::gtest_main)
+set_target_properties(svpp_dpi_track2_test PROPERTIES ENABLE_EXPORTS ON)
+target_compile_definitions(svpp_dpi_track2_test PRIVATE
+  SVPP_DPI_TRACK2_LIB_PATH="$<TARGET_FILE:svpp_dpi_track2_lib>"
+)
+add_dependencies(svpp_dpi_track2_test svpp_dpi_track2_lib)
+svpp_apply_test_cxx(svpp_dpi_track2_test)
+gtest_discover_tests(svpp_dpi_track2_test)
+
+# IEEE Track 2: §36-§38 VPI completeness suite
+add_library(svpp_vpi_track2_plugin MODULE vpi/vpi_track2_plugin.c)
+target_include_directories(svpp_vpi_track2_plugin PRIVATE "${CMAKE_SOURCE_DIR}/libs/svpp_vpi/include")
+if(APPLE)
+  target_link_options(svpp_vpi_track2_plugin PRIVATE "-Wl,-undefined,dynamic_lookup")
+endif()
+
+add_executable(svpp_vpi_track2_test vpi/svpp_vpi_track2_test.cpp)
+target_link_libraries(svpp_vpi_track2_test PRIVATE svpp::frontend svpp::sim svpp::vpi GTest::gtest_main)
+set_target_properties(svpp_vpi_track2_test PROPERTIES ENABLE_EXPORTS ON)
+target_compile_definitions(svpp_vpi_track2_test PRIVATE
+  SVPP_VPI_TRACK2_PLUGIN_PATH="$<TARGET_FILE:svpp_vpi_track2_plugin>"
+)
+add_dependencies(svpp_vpi_track2_test svpp_vpi_track2_plugin)
+svpp_apply_test_cxx(svpp_vpi_track2_test)
+gtest_discover_tests(svpp_vpi_track2_test)
+
+# IEEE Track 2: IEEE 1666 SystemC TLM-2.0 DMI, QuantumKeeper & Multi-Clock Stress suite
+add_executable(svpp_sc_track2_test sc/svpp_sc_track2_test.cpp)
+target_link_libraries(svpp_sc_track2_test PRIVATE svpp::frontend svpp::sim svpp::sc GTest::gtest_main)
+svpp_apply_test_cxx(svpp_sc_track2_test)
+gtest_discover_tests(svpp_sc_track2_test)
+
 add_executable(svpp_hvl_v06_test sim/svpp_hvl_v06_test.cpp)
 target_link_libraries(svpp_hvl_v06_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
 svpp_apply_test_cxx(svpp_hvl_v06_test)
 gtest_discover_tests(svpp_hvl_v06_test)
+
+add_executable(svpp_types_expr_ieee_test sim/svpp_types_expr_ieee_test.cpp)
+target_link_libraries(svpp_types_expr_ieee_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_types_expr_ieee_test)
+gtest_discover_tests(svpp_types_expr_ieee_test)
+
+add_executable(svpp_track2_integration_test sim/svpp_track2_integration_test.cpp)
+target_link_libraries(svpp_track2_integration_test PRIVATE svpp::frontend svpp::sim svpp::dpi svpp::sc GTest::gtest_main)
+set_target_properties(svpp_track2_integration_test PROPERTIES ENABLE_EXPORTS ON)
+svpp_apply_test_cxx(svpp_track2_integration_test)
+gtest_discover_tests(svpp_track2_integration_test)
 
 add_executable(svpp_clocking_bind_test sim/svpp_clocking_bind_test.cpp)
 target_link_libraries(svpp_clocking_bind_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
@@ -282,6 +338,14 @@ if(SVPP_HAS_LP)
   endif()
   svpp_apply_test_cxx(svpp_lp_evidence_test)
   gtest_discover_tests(svpp_lp_evidence_test)
+
+  add_executable(svpp_lp_track2_test lp/svpp_lp_track2_test.cpp)
+  target_link_libraries(svpp_lp_track2_test PRIVATE svpp::frontend svpp::sim svpp::lp GTest::gtest_main)
+  if(SVPP_LP_RPATH_DIRS)
+    set_target_properties(svpp_lp_track2_test PROPERTIES BUILD_RPATH "${SVPP_LP_RPATH_DIRS}")
+  endif()
+  svpp_apply_test_cxx(svpp_lp_track2_test)
+  gtest_discover_tests(svpp_lp_track2_test)
 endif()
 
 if(SVPP_HAS_LP AND SVPP_HAS_UVM_SYSTEMC AND SVPP_HAS_FC4SC AND SVPP_HAS_CRAVE)

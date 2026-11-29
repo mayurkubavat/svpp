@@ -293,6 +293,8 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
       .name = inst.inst_name,
       .full_path = inst.full_path,
       .module_name = inst.module_name,
+      .is_program = inst.is_program,
+      .is_checker = inst.is_checker,
       .children = {},
       .signals = {},
       .arrays = {},
@@ -376,7 +378,15 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
           continue;
         }
       }
-      AllocateSignalOrArray(ctx_idx, port, /*is_port=*/true);
+      if (port.is_untyped && parent_ctx_idx.has_value()) {
+        const auto cit = port_conn_map.find(port.name);
+        const lang::Expr* conn_e = (cit != port_conn_map.end()) ? cit->second : nullptr;
+        const lang::ElaboratedSignal resolved_port =
+            ResolveCheckerUntypedPort(port, *parent_ctx_idx, conn_e);
+        AllocateSignalOrArray(ctx_idx, resolved_port, /*is_port=*/true);
+      } else {
+        AllocateSignalOrArray(ctx_idx, port, /*is_port=*/true);
+      }
     }
   }
 

@@ -87,11 +87,29 @@ class Parser {
   void ConsumeOptionalEndLabel();
   Result<PackageDecl> ParsePackageDecl();
   Result<ModuleDecl> ParseModuleDecl();
+  Result<ModuleDecl> ParseCheckerDecl();
+  Status ParseCheckerPortList(std::vector<PortDecl>& out);
   Status ParseParamPortList(std::vector<ParamDecl>& out);
   Status ParsePortList(std::vector<PortDecl>& out);
   Status ParseNonAnsiPortDecl(ModuleDecl& mod);
   Status ParseModuleItem(std::vector<ModuleItem>& items);
   Status ParseSvaSeqSteps(std::vector<SvaSeqStep>& out);
+  Status ParseSvaDelayRange(uint32_t& d_min, uint32_t& d_max);
+  Status ParseSvaRangeBounds(uint32_t& r_min, uint32_t& r_max);
+  Result<SvaSeqExprPtr> ParseSvaSeqExpr();
+  Result<SvaSeqExprPtr> ParseSvaSeqOr();
+  Result<SvaSeqExprPtr> ParseSvaSeqAnd();
+  Result<SvaSeqExprPtr> ParseSvaSeqIntersect();
+  Result<SvaSeqExprPtr> ParseSvaSeqWithin();
+  Result<SvaSeqExprPtr> ParseSvaSeqThroughout();
+  Result<SvaSeqExprPtr> ParseSvaSeqConcat();
+  Result<SvaSeqExprPtr> ParseSvaSeqRepeat();
+  Result<SvaSeqExprPtr> ParseSvaSeqAtom();
+  Result<SvaPropExprPtr> ParseSvaPropExpr();
+  Result<SvaPropExprPtr> ParseSvaPropOr();
+  Result<SvaPropExprPtr> ParseSvaPropAnd();
+  Result<SvaPropExprPtr> ParseSvaPropImpl();
+  [[nodiscard]] bool CheckIdentKw(std::string_view kw) const noexcept;
   Result<SvaPropertyExpr> ParseSvaPropertyExpr();
   Status ParseSvaNamedDecl(std::vector<ModuleItem>& items);
   Status ParseConcurrentAssertDecl(std::vector<ModuleItem>& items, std::string label);
@@ -144,6 +162,17 @@ class Parser {
   Result<ExprPtr> ParseUnary();
   Result<ExprPtr> ParsePrimaryAndPostfix();
   Result<ExprPtr> ParsePrimary();
+  // IEEE 1800 §7.3/§7.12/§11.4.14/§11.9 & UVM 1.2 extensions (`parser_types_ext.cpp`).
+  Result<DataType> ParseUnionType();
+  Result<ExprPtr> ParseTaggedExpr(SourceLoc loc);
+  Result<ExprPtr> ParseMatchesExpr(ExprPtr lhs, SourceLoc loc);
+  Result<ExprPtr> ParseStreamExpr(SourceLoc loc);
+  Status ParseCallArgList(std::vector<ExprPtr>& args, std::vector<std::string>& arg_names,
+                          bool allow_type_arg);
+  Status ParseArrayWithClause(CallExpr& call);
+  Result<std::string> ExpectMemberName();
+  Result<TypedefDecl> ParseSingleTypedef();
+  [[nodiscard]] bool CanStartTaggedOperand() const noexcept;
   [[nodiscard]] bool IsNamedTypeBeforeIdent() const noexcept;
   [[nodiscard]] bool IsDataTypeAheadForParam() const noexcept;
   [[nodiscard]] bool LooksLikeLocalVarDecl() const noexcept;

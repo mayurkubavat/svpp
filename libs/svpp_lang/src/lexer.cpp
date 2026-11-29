@@ -556,6 +556,8 @@ class Scanner {
       return emit(3, TokenKind::kPlusColonMinus);
     if (rem.starts_with("+:%"))
       return emit(3, TokenKind::kPlusColonPct);
+    if (rem.starts_with("&&&"))
+      return emit(3, TokenKind::kAmpAmp);
 
     // 2-char operators
     if (rem.starts_with("::"))
@@ -743,6 +745,8 @@ TokenKind LookupKeyword(std::string_view text) noexcept {
       {"union", TokenKind::kKwUnion},
       {"enum", TokenKind::kKwEnum},
       {"packed", TokenKind::kKwPacked},
+      {"tagged", TokenKind::kKwTagged},
+      {"matches", TokenKind::kKwMatches},
       {"input", TokenKind::kKwInput},
       {"output", TokenKind::kKwOutput},
       {"inout", TokenKind::kKwInout},

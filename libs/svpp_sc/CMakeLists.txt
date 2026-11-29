@@ -1,5 +1,6 @@
 add_library(svpp_sc STATIC
   src/cosim.cpp
+  src/tlm_dmi.cpp
 )
 add_library(svpp::sc ALIAS svpp_sc)
 

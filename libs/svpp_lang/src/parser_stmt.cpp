@@ -37,6 +37,18 @@ Result<StmtPtr> Parser::ParseStmt() {
         }
         continue;
       }
+      if (Check(TokenKind::kKwTypedef)) {
+        if (auto td = ParseSingleTypedef(); !td.has_value()) {
+          if (!Recovering()) {
+            return std::unexpected(std::move(td).error());
+          }
+          RecordError(td.error());
+          Synchronize(SyncScope::kStmtBlock);
+        } else {
+          blk.local_typedefs.push_back(std::make_unique<TypedefDecl>(std::move(*td)));
+        }
+        continue;
+      }
       if (LooksLikeLocalVarDecl()) {
         if (auto vst = ParseLocalVarDeclList(blk.local_vars); !vst.has_value()) {
           if (!Recovering()) {
@@ -79,8 +91,18 @@ Result<StmtPtr> Parser::ParseStmt() {
     if (Match(TokenKind::kColon)) {
       SVPP_ASSIGN_OR_RETURN(fk.label, ExpectIdent("fork label"));
     }
+    std::vector<VarDecl> fork_locals;
     while (!AtEof() && !Check(TokenKind::kKwJoin) && !Check(TokenKind::kKwJoinAny) &&
            !Check(TokenKind::kKwJoinNone)) {
+      if (Check(TokenKind::kKwTypedef)) {
+        SVPP_ASSIGN_OR_RETURN(TypedefDecl td, ParseSingleTypedef());
+        (void)td;
+        continue;
+      }
+      if (LooksLikeLocalVarDecl()) {
+        SVPP_RETURN_IF_ERROR(ParseLocalVarDeclList(fork_locals));
+        continue;
+      }
       SVPP_ASSIGN_OR_RETURN(StmtPtr b, ParseStmt());
       fk.branches.push_back(std::move(b));
     }
@@ -136,6 +158,8 @@ Result<StmtPtr> Parser::ParseStmt() {
     SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
     if (Match(TokenKind::kKwInside)) {
       cs.kind = CaseKind::kCaseInside;
+    } else if (Match(TokenKind::kKwMatches)) {
+      cs.kind = CaseKind::kCaseMatches;
     }
     while (!AtEof() && !Check(TokenKind::kKwEndcase)) {
       CaseItem item;
@@ -144,8 +168,13 @@ Result<StmtPtr> Parser::ParseStmt() {
         (void)Match(TokenKind::kColon);
       } else {
         do {
-          SVPP_ASSIGN_OR_RETURN(ExprPtr pat, ParseExpr());
-          item.patterns.push_back(std::move(pat));
+          if (cs.kind == CaseKind::kCaseMatches && Check(TokenKind::kKwTagged)) {
+            SVPP_ASSIGN_OR_RETURN(ExprPtr pat, ParseMatchesExpr(nullptr, Peek().loc));
+            item.patterns.push_back(std::move(pat));
+          } else {
+            SVPP_ASSIGN_OR_RETURN(ExprPtr pat, ParseExpr());
+            item.patterns.push_back(std::move(pat));
+          }
         } while (Match(TokenKind::kComma));
         SVPP_RETURN_IF_ERROR(Expect(TokenKind::kColon, "':'"));
       }
@@ -161,18 +190,56 @@ Result<StmtPtr> Parser::ParseStmt() {
     return ParseForStmt(loc);
   }
 
-  // `foreach (arr[i, j]) body`
+  // `foreach (arr[i, j]) body` (supports `this.arr[i]`, `pkg::arr[i]`, `a[i].b[j]`)
   if (Match(TokenKind::kKwForeach)) {
     SVPP_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
     ForeachStmt fe;
-    SVPP_ASSIGN_OR_RETURN(std::string arr_name, ExpectIdent("foreach array"));
-    fe.array_expr = std::make_unique<Expr>(
-        Expr{.node = IdentExpr{.package_scope = {}, .name = std::move(arr_name)}, .loc = loc});
-    while (Match(TokenKind::kDot)) {
-      SVPP_ASSIGN_OR_RETURN(std::string mem, ExpectIdent("foreach member"));
-      fe.array_expr = std::make_unique<Expr>(
-          Expr{.node = MemberExpr{.base = std::move(fe.array_expr), .member = std::move(mem)},
-               .loc = loc});
+    if (Match(TokenKind::kKwThis)) {
+      fe.array_expr = std::make_unique<Expr>(Expr{.node = ThisExpr{}, .loc = loc});
+    } else if (Match(TokenKind::kKwSuper)) {
+      fe.array_expr = std::make_unique<Expr>(Expr{.node = SuperExpr{}, .loc = loc});
+    } else {
+      SVPP_ASSIGN_OR_RETURN(std::string arr_name, ExpectIdent("foreach array"));
+      std::string pkg_scope;
+      if (Match(TokenKind::kDoubleColon)) {
+        pkg_scope = std::move(arr_name);
+        SVPP_ASSIGN_OR_RETURN(arr_name, ExpectIdent("foreach scoped array"));
+      }
+      fe.array_expr = std::make_unique<Expr>(Expr{
+          .node = IdentExpr{.package_scope = std::move(pkg_scope), .name = std::move(arr_name)},
+          .loc = loc});
+    }
+    while (true) {
+      if (Match(TokenKind::kDot)) {
+        SVPP_ASSIGN_OR_RETURN(std::string mem, ExpectMemberName());
+        fe.array_expr = std::make_unique<Expr>(
+            Expr{.node = MemberExpr{.base = std::move(fe.array_expr), .member = std::move(mem)},
+                 .loc = loc});
+        continue;
+      }
+      if (Check(TokenKind::kLBracket)) {
+        // Peek past matching `]` to see if `.member` follows (e.g. `successors[s].preds[p]`).
+        size_t look = 1;
+        int depth = 1;
+        while (pos_ + look < tokens_.size() && depth > 0) {
+          if (Peek(look).Is(TokenKind::kLBracket)) {
+            ++depth;
+          } else if (Peek(look).Is(TokenKind::kRBracket)) {
+            --depth;
+          }
+          ++look;
+        }
+        if (depth == 0 && Peek(look).Is(TokenKind::kDot)) {
+          Advance();  // '['
+          SVPP_ASSIGN_OR_RETURN(ExprPtr idx, ParseExpr());
+          SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
+          fe.array_expr = std::make_unique<Expr>(
+              Expr{.node = IndexExpr{.base = std::move(fe.array_expr), .index = std::move(idx)},
+                   .loc = loc});
+          continue;
+        }
+      }
+      break;
     }
     SVPP_RETURN_IF_ERROR(Expect(TokenKind::kLBracket, "'['"));
     do {
@@ -332,7 +399,8 @@ Result<StmtPtr> Parser::ParseStmt() {
     return std::make_unique<Stmt>(Stmt{.node = ContinueStmt{}, .loc = loc});
   }
 
-  // Optional label before immediate `assert` / `assume` / `cover` (`lbl: assert (c) ...;`)
+  // Optional label before immediate/deferred `assert` / `assume` / `cover`
+  // (`lbl: assert [#0 | final] (c) ...;`)
   if (Check(TokenKind::kIdent) && Peek(1).Is(TokenKind::kColon) &&
       (Peek(2).Is(TokenKind::kKwAssert) || Peek(2).Is(TokenKind::kKwAssume) ||
        Peek(2).Is(TokenKind::kKwCover))) {
@@ -345,6 +413,13 @@ Result<StmtPtr> Parser::ParseStmt() {
       ia.kind = ImmediateAssertStmt::Kind::kAssume;
     else if (akw.Is(TokenKind::kKwCover))
       ia.kind = ImmediateAssertStmt::Kind::kCover;
+    if (Match(TokenKind::kHash)) {
+      SVPP_ASSIGN_OR_RETURN(Token ztok, Expect(TokenKind::kIntLiteral, "'0'"));
+      (void)ztok;
+      ia.defer_kind = ImmediateAssertStmt::DeferKind::kObserved;
+    } else if (Match(TokenKind::kKwFinal)) {
+      ia.defer_kind = ImmediateAssertStmt::DeferKind::kFinal;
+    }
     SVPP_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
     SVPP_ASSIGN_OR_RETURN(ia.cond, ParseExpr());
     SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
@@ -359,7 +434,7 @@ Result<StmtPtr> Parser::ParseStmt() {
     return std::make_unique<Stmt>(Stmt{.node = std::move(ia), .loc = loc});
   }
 
-  // Immediate `assert` / `assume` / `cover`
+  // Immediate or deferred (`#0` / `final`) `assert` / `assume` / `cover`
   if (Check(TokenKind::kKwAssert) || Check(TokenKind::kKwAssume) || Check(TokenKind::kKwCover)) {
     const Token akw = Advance();
     ImmediateAssertStmt ia;
@@ -367,6 +442,13 @@ Result<StmtPtr> Parser::ParseStmt() {
       ia.kind = ImmediateAssertStmt::Kind::kAssume;
     else if (akw.Is(TokenKind::kKwCover))
       ia.kind = ImmediateAssertStmt::Kind::kCover;
+    if (Match(TokenKind::kHash)) {
+      SVPP_ASSIGN_OR_RETURN(Token ztok, Expect(TokenKind::kIntLiteral, "'0'"));
+      (void)ztok;
+      ia.defer_kind = ImmediateAssertStmt::DeferKind::kObserved;
+    } else if (Match(TokenKind::kKwFinal)) {
+      ia.defer_kind = ImmediateAssertStmt::DeferKind::kFinal;
+    }
     SVPP_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
     SVPP_ASSIGN_OR_RETURN(ia.cond, ParseExpr());
     SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));

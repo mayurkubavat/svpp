@@ -65,8 +65,8 @@ Status Parser::ParseTypedefDecl(std::vector<ModuleItem>& items) {
     Advance();
     return OkStatus();
   }
-  if ((Check(TokenKind::kKwClass) || Check(TokenKind::kKwStruct) || Check(TokenKind::kKwEnum) ||
-       Check(TokenKind::kKwInterface)) &&
+  if ((Check(TokenKind::kKwClass) || Check(TokenKind::kKwStruct) || Check(TokenKind::kKwUnion) ||
+       Check(TokenKind::kKwEnum) || Check(TokenKind::kKwInterface)) &&
       Peek(1).Is(TokenKind::kIdent) && Peek(2).Is(TokenKind::kSemicolon)) {
     Advance();
     Advance();
@@ -497,8 +497,13 @@ Result<DataType> Parser::ParseDataType() {
     return dt;
   }
 
+  // `union [tagged] [packed] [signed|unsigned] { ... }` (IEEE 1800-2023 §7.3)
+  if (Match(TokenKind::kKwUnion)) {
+    return ParseUnionType();
+  }
+
   // `struct [packed] [signed|unsigned] { ... }`
-  if (Match(TokenKind::kKwStruct) || Match(TokenKind::kKwUnion)) {
+  if (Match(TokenKind::kKwStruct)) {
     (void)Match(TokenKind::kKwPacked);
     dt.kind = BaseTypeKind::kStructPacked;
     ParseOptionalSigning(dt);
@@ -508,6 +513,8 @@ Result<DataType> Parser::ParseDataType() {
       do {
         const SourceLoc floc = Peek().loc;
         SVPP_ASSIGN_OR_RETURN(std::string fname, ExpectIdent("struct field name"));
+        std::vector<RangeDim> field_unpacked;
+        SVPP_RETURN_IF_ERROR(ParseUnpackedDims(field_unpacked));
         dt.struct_fields.push_back(StructFieldDecl{
             .type = std::make_unique<DataType>(CloneDataType(ftype)),
             .name = std::move(fname),

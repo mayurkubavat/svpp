@@ -153,6 +153,7 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
     ir::SimProcess proc;
     proc.id = ProcessId(static_cast<uint32_t>(design_.processes.size()));
     proc.scope = ctx.scope_id;
+    proc.is_reactive = elab.is_program;
     proc.loc = p->loc;
     switch (p->kind) {
       case lang::ProcessKind::kInitial:
@@ -174,9 +175,17 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
         proc.kind = ir::SimProcessKind::kAlwaysLatch;
         break;
     }
+    const auto prev_proc_clock = current_proc_clock_;
+    current_proc_clock_.reset();
+    if (p->body != nullptr) {
+      if (const auto* evc = std::get_if<lang::EventCtrlStmt>(&p->body->node); evc != nullptr) {
+        current_proc_clock_ = ResolveSampledFuncClock(&evc->control, sidx);
+      }
+    }
     LocalFrameBuilder fb;
     fb.slots = &proc.locals;
     auto body = LowerStmt(*p->body, sidx, &fb, "");
+    current_proc_clock_ = prev_proc_clock;
     if (!body.has_value()) {
       if (!Recovering()) {
         return std::unexpected(std::move(body).error());
@@ -543,6 +552,34 @@ void Lowerer::CollectExprReads(const ir::IrExpr& e, std::vector<SignalId>& out,
           for (const ir::IrExprPtr& a : node.args) {
             CollectExprReads(*a, out, sub_reads, out_arrays, sub_array_reads);
           }
+        } else if constexpr (std::is_same_v<T, ir::StreamIrExpr>) {
+          if (node.slice_size_expr != nullptr) {
+            CollectExprReads(*node.slice_size_expr, out, sub_reads, out_arrays, sub_array_reads);
+          }
+          for (const ir::StreamIrItem& it : node.items) {
+            if (it.fixed_array.IsValid() && out_arrays != nullptr) {
+              out_arrays->push_back(it.fixed_array);
+            }
+            if (it.expr != nullptr) {
+              CollectExprReads(*it.expr, out, sub_reads, out_arrays, sub_array_reads);
+            }
+          }
+        } else if constexpr (std::is_same_v<T, ir::ArrayMethodIrExpr>) {
+          if (node.fixed_array.IsValid() && out_arrays != nullptr) {
+            out_arrays->push_back(node.fixed_array);
+          }
+          if (node.collection_expr != nullptr) {
+            CollectExprReads(*node.collection_expr, out, sub_reads, out_arrays, sub_array_reads);
+          }
+          if (node.with_expr != nullptr) {
+            CollectExprReads(*node.with_expr, out, sub_reads, out_arrays, sub_array_reads);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CollectionLitIrExpr>) {
+          for (const ir::IrExprPtr& el : node.elems) {
+            if (el != nullptr) {
+              CollectExprReads(*el, out, sub_reads, out_arrays, sub_array_reads);
+            }
+          }
         } else if constexpr (std::is_same_v<T, ir::FuncCallIrExpr>) {
           for (const ir::IrExprPtr& a : node.args) {
             CollectExprReads(*a, out, sub_reads, out_arrays, sub_array_reads);
@@ -613,6 +650,13 @@ void Lowerer::CollectStmtReads(const ir::IrStmt& s, std::vector<SignalId>& out,
         } else if constexpr (std::is_same_v<T, ir::DisplayIrStmt>) {
           for (const ir::IrExprPtr& a : node.args)
             CollectExprReads(*a, out, sub_reads, out_arrays, sub_array_reads);
+        } else if constexpr (std::is_same_v<T, ir::AssertIrStmt>) {
+          if (node.cond != nullptr)
+            CollectExprReads(*node.cond, out, sub_reads, out_arrays, sub_array_reads);
+          if (node.pass_stmt != nullptr)
+            CollectStmtReads(*node.pass_stmt, out, sub_reads, out_arrays, sub_array_reads);
+          if (node.fail_stmt != nullptr)
+            CollectStmtReads(*node.fail_stmt, out, sub_reads, out_arrays, sub_array_reads);
         } else if constexpr (std::is_same_v<T, ir::TaskCallIrStmt>) {
           for (const ir::IrExprPtr& a : node.args)
             CollectExprReads(*a, out, sub_reads, out_arrays, sub_array_reads);
@@ -643,6 +687,12 @@ void Lowerer::CollectLvalWrites(const ir::IrLvalue& lv, std::vector<SignalId>& o
         } else if constexpr (std::is_same_v<T, ir::ConcatLval>) {
           for (const ir::IrLvalue& p : t.parts) {
             CollectLvalWrites(p, out);
+          }
+        } else if constexpr (std::is_same_v<T, ir::StreamLval>) {
+          for (const ir::StreamLvalItem& it : t.items) {
+            if (it.lval != nullptr) {
+              CollectLvalWrites(*it.lval, out);
+            }
           }
         }
       },

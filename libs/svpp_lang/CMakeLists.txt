@@ -9,13 +9,16 @@ add_library(
   src/parser_clocking_bind.cpp
   src/parser_class.cpp
   src/parser_sva.cpp
+  src/parser_sva_ext.cpp
   src/parser_crv_cov.cpp
   src/parser_stmt.cpp
   src/parser_expr.cpp
+  src/parser_types_ext.cpp
   src/elab.cpp
   src/elab_eval.cpp
   src/elab_class.cpp
-  src/elab_clocking_bind.cpp)
+  src/elab_clocking_bind.cpp
+  src/elab_program_checker.cpp)
 
 add_library(svpp::lang ALIAS svpp_lang)
 

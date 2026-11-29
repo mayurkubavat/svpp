@@ -90,6 +90,43 @@ class SupplyExprEval {
   bool ParseAtom();
 };
 
+struct UpfCellMapDef {
+  std::string kind;  ///< `"power_switch"`, `"isolation_cell"`, or `"retention_cell"`
+  std::string strategy_name;
+  std::string domain;
+  std::string scope;
+  std::string lib_cell_type;
+  std::vector<std::string> lib_cells;
+  std::vector<std::pair<std::string, std::string>> port_map;
+  std::vector<std::string> elements;
+  bool resolved = false;
+};
+
+struct UpfBoundCheckerDef {
+  std::string instance_name;
+  std::string checker_module;
+  std::string target_scope;
+  std::vector<std::string> elements;
+  std::vector<std::pair<std::string, std::string>> port_connections;
+};
+
+struct UpfExtData {
+  std::vector<UpfCellMapDef> cell_maps;
+  std::vector<UpfBoundCheckerDef> checkers;
+
+  void Clear() {
+    cell_maps.clear();
+    checkers.clear();
+  }
+};
+
+/// Preprocesses a UPF 3.1 script to expand hierarchical `load_upf <file> -scope <hier_inst>`,
+/// extract `map_power_switch`, `map_isolation_cell`, `map_retention_cell`, and `bind_checker`,
+/// and return clean Tcl for `sc_lp::sclp_tcl_loader`.
+[[nodiscard]] Result<std::string> PreprocessUpfExtensions(std::string_view script,
+                                                          const std::filesystem::path& base_dir,
+                                                          UpfExtData& ext_out);
+
 class SvppLpEngine final : public sim::PowerIntentEngine {
  public:
   explicit SvppLpEngine(sim::LpOptions options) : options_(std::move(options)) {}
@@ -113,6 +150,8 @@ class SvppLpEngine final : public sim::PowerIntentEngine {
   int GetSupplyState(std::string_view net_or_port) const noexcept override;
   double GetSupplyVoltage(std::string_view net_or_port) const noexcept override;
   int GetDomainSimstateInt(std::string_view domain) const noexcept override;
+  void RegisterBindCheckerHook(std::string_view checker_module,
+                               sim::LpCheckerCallback callback) noexcept override;
 
  private:
   struct BoundSignal {
@@ -129,6 +168,7 @@ class SvppLpEngine final : public sim::PowerIntentEngine {
     bool is_retained = false;
     bool has_iso_rule = false;
     bool no_isolation = false;
+    bool has_level_shifter = false;
     bool simstate_enabled = true;
     sc_lp::corruption_control_e corrupt_control = sc_lp::corruption_control_e::ALL;
     std::shared_ptr<Logic4> retained_shadow;
@@ -225,6 +265,21 @@ class SvppLpEngine final : public sim::PowerIntentEngine {
     std::set<std::string> hit_transitions;
   };
 
+  struct BoundLevelShifter {
+    sc_lp::upf_level_shifter_def def;
+    std::string domain;
+    std::vector<size_t> bound_sig_indices;
+  };
+
+  struct BoundCheckerRuntime {
+    UpfBoundCheckerDef def;
+    std::string domain;
+    std::vector<std::pair<std::string, SignalId>> bound_ports;
+    size_t eval_count = 0;
+    size_t violation_count = 0;
+    std::string last_violation_key;
+  };
+
   template <typename Fn>
   static Status GuardStatus(Fn&& fn) noexcept {
     try {
@@ -276,11 +331,17 @@ class SvppLpEngine final : public sim::PowerIntentEngine {
       const std::unordered_map<std::string, sc_lp::simstate_e>& next_simstates);
   void CheckDualRailSrams(uint64_t time, uint32_t delta);
   void CheckPsts(uint64_t time);
+  void BindLevelShiftersAndExtensions();
+  void RunExtensionLint();
+  void EvaluateCrossDomainChecks(uint64_t time, uint32_t delta, const StateBuffer& state);
+  void EvaluateBoundCheckers(uint64_t time, uint32_t delta, const StateBuffer& state);
+  void AppendExtensionSummary(sim::PowerSummaryReport& rep) const;
   void RunStaticLint();
   sim::PowerSummaryReport BuildSummaryImpl() const;
 
   sim::LpOptions options_;
   sc_lp::upf_design_intent intent_;
+  UpfExtData ext_data_;
   std::string upf_source_;
   bool enabled_ = false;
   bool elaborated_ = false;
@@ -303,6 +364,11 @@ class SvppLpEngine final : public sim::PowerIntentEngine {
   std::vector<BoundSwitch> switches_;
   std::vector<BoundIso> isolations_;
   std::vector<BoundRet> retentions_;
+  std::vector<BoundLevelShifter> level_shifters_;
+  std::vector<BoundCheckerRuntime> bound_checkers_;
+  std::unordered_map<std::string, sim::LpCheckerCallback> checker_hooks_;
+  std::unordered_map<std::string, std::string> last_xdom_violation_;
+  std::unordered_map<std::string, std::string> last_illegal_state_;
 
   std::vector<std::string> lint_findings_;
   std::vector<sim::PowerDomainEvent> all_events_;

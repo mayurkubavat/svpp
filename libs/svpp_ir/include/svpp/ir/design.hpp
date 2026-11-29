@@ -72,6 +72,7 @@ enum class HvlKind : uint8_t {
   kVirtualInterface,
   kProcess,
   kCovergroup,
+  kFixedArrayRef,
 };
 
 struct SimEnumDef {
@@ -171,6 +172,8 @@ struct SimScope {
   std::string name;
   std::string full_path;
   std::string module_name;
+  bool is_program = false;
+  bool is_checker = false;
   std::vector<ScopeId> children;
   std::vector<SignalId> signals;
   std::vector<ArrayId> arrays;
@@ -303,6 +306,13 @@ struct CastIrExpr {
   IrExprPtr operand;
 };
 
+enum class IrEdge : uint8_t {
+  kLevel,
+  kPosedge,
+  kNegedge,
+  kEdge,
+};
+
 enum class SysFuncKind : uint8_t {
   kTime,
   kStime,
@@ -313,12 +323,14 @@ enum class SysFuncKind : uint8_t {
   kOneHot,
   kOneHot0,
   kCountOnes,
+  kIsUnknown,
   kSformatf,
   kCast,
   kPast,
   kRose,
   kFell,
   kStable,
+  kChanged,
   kProcessSelf,
   kFopen,
   kFeof,
@@ -333,6 +345,8 @@ struct SysFuncIrExpr {
   SysFuncKind kind = SysFuncKind::kTime;
   std::vector<IrExprPtr> args;
   std::vector<std::optional<struct IrLvalue>> arg_lvals;
+  SignalId clock_sig = SignalId::Invalid();  ///< Explicit/inferred clock for `$past`/`$rose`/etc.
+  IrEdge clock_edge = IrEdge::kPosedge;
 };
 
 struct FuncCallIrExpr {
@@ -416,13 +430,77 @@ struct CovTypeQueryIrExpr {
   std::string covergroup_type;
 };
 
+/// Single item in an IEEE 1800-2023 §11.4.14 streaming concatenation expression.
+struct StreamIrItem {
+  IrExprPtr expr;
+  ArrayId fixed_array = ArrayId::Invalid();
+  HvlKind hvl_kind = HvlKind::kNone;
+  uint32_t elem_width = 0;
+  bool elem_is_string = false;
+};
+
+/// IEEE 1800-2023 §11.4.14 streaming pack expression (`{>>[S]{...}}` / `{<<[S]{...}}`).
+struct StreamIrExpr {
+  bool is_left = false;
+  uint32_t slice_size = 1;
+  IrExprPtr slice_size_expr;
+  std::vector<StreamIrItem> items;
+};
+
+/// IEEE 1800-2023 §7.12 array locator, reduction, and ordering method kind.
+enum class ArrayMethodKind : uint8_t {
+  kFind,
+  kFindIndex,
+  kFindFirst,
+  kFindFirstIndex,
+  kFindLast,
+  kFindLastIndex,
+  kUnique,
+  kUniqueIndex,
+  kMin,
+  kMax,
+  kSum,
+  kProduct,
+  kAnd,
+  kOr,
+  kXor,
+  kSort,
+  kRsort,
+  kReverse,
+  kShuffle,
+};
+
+/// IEEE 1800-2023 §7.12 array locator or reduction expression (`arr.find(x) with (x > 5)`).
+struct ArrayMethodIrExpr {
+  ArrayMethodKind kind = ArrayMethodKind::kFind;
+  ArrayId fixed_array = ArrayId::Invalid();
+  IrExprPtr collection_expr;
+  HvlKind collection_kind = HvlKind::kNone;
+  uint32_t elem_width = 32;
+  bool elem_signed = true;
+  bool elem_is_string = false;
+  uint32_t item_slot = 0;
+  uint32_t index_slot = 0;
+  IrExprPtr with_expr;
+};
+
+/// Unpacked queue / dynamic-array literal (`'{1, 2, 3}`).
+struct CollectionLitIrExpr {
+  HvlKind kind = HvlKind::kQueue;
+  uint32_t elem_width = 32;
+  bool elem_signed = true;
+  bool elem_is_string = false;
+  std::vector<IrExprPtr> elems;
+};
+
 using IrExprVariant =
     std::variant<ConstExpr, StringConstExpr, SignalReadExpr, ArrayReadExpr, LocalReadExpr,
                  UnaryIrExpr, BinaryIrExpr, TernaryIrExpr, ConcatIrExpr, ReplicateIrExpr,
                  SliceIrExpr, CastIrExpr, SysFuncIrExpr, FuncCallIrExpr, HvlNewIrExpr,
                  HvlMethodCallIrExpr, HvlIndexReadIrExpr, ObjFieldReadIrExpr, ThisIrExpr,
                  NullIrExpr, DollarIrExpr, ScopeHandleIrExpr, ScopeArrayIndexIrExpr,
-                 RandomizeIrExpr, CrvModeIrExpr, CovTypeQueryIrExpr>;
+                 RandomizeIrExpr, CrvModeIrExpr, CovTypeQueryIrExpr, StreamIrExpr,
+                 ArrayMethodIrExpr, CollectionLitIrExpr>;
 
 struct IrExpr {
   IrExprVariant node;
@@ -482,8 +560,33 @@ struct ObjFieldLval {
   std::string clocking_name;   ///< Non-empty when driving through a named `clocking` block.
 };
 
+/// Whole fixed-size unpacked array passed as a `ref` argument (`ref int arr[4]`).
+struct ArrayRefLval {
+  ArrayId array = ArrayId::Invalid();
+};
+
+/// Single target item inside a streaming unpack LHS (`{>>{a, q}} = src;`).
+struct StreamLvalItem {
+  std::unique_ptr<struct IrLvalue> lval;
+  ArrayId fixed_array = ArrayId::Invalid();
+  HvlKind hvl_kind = HvlKind::kNone;
+  uint32_t elem_width = 0;
+  bool elem_signed = false;
+  bool elem_is_string = false;
+};
+
+/// IEEE 1800-2023 §11.4.14 streaming unpack LHS (`{<<8{a, b, c, d}} = word;`).
+struct StreamLval {
+  bool is_left = false;
+  uint32_t slice_size = 1;
+  IrExprPtr slice_size_expr;
+  std::vector<StreamLvalItem> items;
+};
+
 struct IrLvalue {
-  std::variant<SignalLval, ArrayLval, LocalLval, ConcatLval, HvlIndexLval, ObjFieldLval> target;
+  std::variant<SignalLval, ArrayLval, LocalLval, ConcatLval, HvlIndexLval, ObjFieldLval,
+               ArrayRefLval, StreamLval>
+      target;
   uint32_t width = 1;
   bool is_signed = false;
   bool four_state = true;
@@ -491,13 +594,6 @@ struct IrLvalue {
   ClassId class_id = ClassId::Invalid();
   std::optional<uint32_t> covergroup_id;
   std::optional<uint32_t> enum_id;
-};
-
-enum class IrEdge : uint8_t {
-  kLevel,
-  kPosedge,
-  kNegedge,
-  kEdge,
 };
 
 struct Sensitivity {
@@ -523,9 +619,11 @@ struct AssignIrStmt {
 };
 
 struct ForceReleaseIrStmt {
-  bool is_force = true;
+  enum class Kind : uint8_t { kForce, kRelease, kAssign, kDeassign };
+  Kind kind = Kind::kForce;
   SignalId signal = SignalId::Invalid();
   IrExprPtr rhs;
+  std::vector<SignalId> rhs_reads;
 };
 
 struct IfIrStmt {
@@ -615,6 +713,9 @@ enum class DisplayKind : uint8_t {
   kDisplay,
   kWrite,
   kStrobe,
+  kMonitor,
+  kMonitorOn,
+  kMonitorOff,
   kInfo,
   kWarning,
   kError,
@@ -636,6 +737,7 @@ struct ReadMemIrStmt {
 
 struct FinishIrStmt {
   bool is_stop = false;
+  bool is_exit = false;  ///< True for IEEE 1800 §24.7 `$exit` inside `program` blocks.
 };
 
 enum class AssertKind : uint8_t {
@@ -644,8 +746,15 @@ enum class AssertKind : uint8_t {
   kCover,
 };
 
+enum class AssertDeferKind : uint8_t {
+  kImmediate = 0,
+  kObserved,  ///< `assert #0` / `assume #0` / `cover #0` (IEEE 1800 §16.4)
+  kFinal,     ///< `assert final` / `assume final` / `cover final` (IEEE 1800 §16.4)
+};
+
 struct AssertIrStmt {
   AssertKind kind = AssertKind::kAssert;
+  AssertDeferKind defer_kind = AssertDeferKind::kImmediate;
   std::string label;
   std::string cond_text;
   IrExprPtr cond;
@@ -733,6 +842,20 @@ struct CovDbIrStmt {
   IrExprPtr path_expr;
 };
 
+/// IEEE 1800-2023 §7.12 in-place array ordering statement (`sort`, `rsort`, `reverse`, `shuffle`).
+struct ArrayMethodIrStmt {
+  ArrayMethodKind kind = ArrayMethodKind::kSort;
+  ArrayId fixed_array = ArrayId::Invalid();
+  IrExprPtr collection_expr;
+  HvlKind collection_kind = HvlKind::kNone;
+  uint32_t elem_width = 32;
+  bool elem_signed = true;
+  bool elem_is_string = false;
+  uint32_t item_slot = 0;
+  uint32_t index_slot = 0;
+  IrExprPtr with_expr;
+};
+
 using IrStmtVariant =
     std::variant<NopStmt, BlockIrStmt, AssignIrStmt, ForceReleaseIrStmt, IfIrStmt, CaseIrStmt,
                  ForIrStmt, WhileIrStmt, RepeatIrStmt, ForeverIrStmt, DelayIrStmt, EventWaitIrStmt,
@@ -740,7 +863,7 @@ using IrStmtVariant =
                  DisplayIrStmt, ReadMemIrStmt, FinishIrStmt, AssertIrStmt, ForkIrStmt,
                  WaitForkIrStmt, DisableForkIrStmt, DisableBlockIrStmt, CastIrStmt, FileIoIrStmt,
                  TriggerEventIrStmt, WaitEventHandleIrStmt, HvlMethodCallIrStmt, CycleDelayIrStmt,
-                 RandomizeIrStmt, CrvModeIrStmt, CovDbIrStmt>;
+                 RandomizeIrStmt, CrvModeIrStmt, CovDbIrStmt, ArrayMethodIrStmt>;
 
 struct IrStmt {
   IrStmtVariant node;
@@ -768,16 +891,20 @@ enum class DpiTypeKind : uint8_t {
   kLogicVec,
   kBitVec,
   kChandle,
+  kLogicScalar,
+  kBitScalar,
 };
 
 struct SubprogramArgMeta {
   std::string name;
   ArgDir dir = ArgDir::kInput;
+  bool is_const = false;
   uint32_t local_slot = 0;
   uint32_t width = 32;
   bool is_signed = false;
   bool four_state = true;
   bool is_real = false;
+  bool is_open_array = false;
   DpiTypeKind dpi_type = DpiTypeKind::kInt32;
 };
 
@@ -938,6 +1065,7 @@ struct SimProcess {
   ProcessId id = ProcessId::Invalid();
   ScopeId scope = ScopeId::Invalid();
   SimProcessKind kind = SimProcessKind::kInitial;
+  bool is_reactive = false;  ///< True for `program` block processes (IEEE 1800 §4.4 / §24).
   std::vector<Sensitivity> sensitivity;
   std::vector<LocalSlotMeta> locals;  ///< Block-local automatic variables (e.g. `for (int i = 0)`).
   IrStmtPtr body;                     ///< Used by procedural processes & direct continuous assigns.
@@ -949,6 +1077,8 @@ struct SimProcess {
   std::vector<SignalId> write_signals;
   SourceLoc loc = SourceLoc::Unknown();
 };
+
+inline constexpr uint32_t kIrSvaUnbounded = 0xFFFF'FFFFu;
 
 enum class SvaImplication : uint8_t {
   kNone = 0,
@@ -962,6 +1092,79 @@ struct SimSvaSeqStep {
   IrExprPtr expr;
 };
 
+struct SvaLocalAssignIr {
+  uint32_t local_slot = 0;
+  std::optional<IrBinaryOp> compound_op;
+  IrExprPtr rhs;
+};
+
+enum class IrSvaRepeatKind : uint8_t {
+  kNone = 0,
+  kConsecutive,
+  kGoto,
+  kNonConsecutive,
+};
+
+struct SvaSeqNode;
+using SvaSeqNodePtr = std::unique_ptr<SvaSeqNode>;
+
+struct SvaSeqNode {
+  enum class Kind : uint8_t {
+    kBool,
+    kConcat,
+    kRepeat,
+    kThroughout,
+    kIntersect,
+    kWithin,
+    kAnd,
+    kOr,
+    kMatchItem,
+  };
+  Kind kind = Kind::kBool;
+  IrExprPtr expr;
+  SvaSeqNodePtr lhs;
+  SvaSeqNodePtr rhs;
+  uint32_t min_val = 0;
+  uint32_t max_val = 0;
+  IrSvaRepeatKind repeat_kind = IrSvaRepeatKind::kNone;
+  std::vector<SvaLocalAssignIr> match_items;
+};
+
+struct SvaPropNode;
+using SvaPropNodePtr = std::unique_ptr<SvaPropNode>;
+
+struct SvaPropNode {
+  enum class Kind : uint8_t {
+    kSequence,
+    kOverlapImpl,
+    kNonOverlapImpl,
+    kNot,
+    kAnd,
+    kOr,
+    kIfElse,
+    kAcceptOn,
+    kRejectOn,
+    kSyncAcceptOn,
+    kSyncRejectOn,
+    kAlways,
+    kSEventually,
+    kEventually,
+    kUntil,
+    kSUntil,
+    kUntilWith,
+    kSUntilWith,
+  };
+  Kind kind = Kind::kSequence;
+  bool is_strong = false;
+  bool has_range = false;
+  uint32_t range_min = 0;
+  uint32_t range_max = kIrSvaUnbounded;
+  SvaSeqNodePtr seq;
+  IrExprPtr cond;
+  SvaPropNodePtr lhs;
+  SvaPropNodePtr rhs;
+};
+
 struct SimConcurrentAssert {
   uint32_t id = 0;
   std::string label;
@@ -970,9 +1173,13 @@ struct SimConcurrentAssert {
   SignalId clock_sig = SignalId::Invalid();
   IrEdge clock_edge = IrEdge::kPosedge;
   IrExprPtr disable_iff;
+  std::vector<SignalId> disable_signals;
+  std::vector<SignalId> async_abort_signals;
   SvaImplication implication = SvaImplication::kNone;
   std::vector<SimSvaSeqStep> antecedent;
   std::vector<SimSvaSeqStep> consequent;
+  SvaPropNodePtr root_prop;
+  std::vector<LocalSlotMeta> local_vars;
   IrStmtPtr pass_stmt;
   IrStmtPtr fail_stmt;
   SourceLoc loc = SourceLoc::Unknown();

@@ -415,6 +415,8 @@ Status Kernel::Impl::ApplyRelease(const ir::SimDesign& design, StateBuffer& stat
       EnqueueActive(cpid);
     }
   }
+  ReapplyProcAssignOnRelease(design, state, sig,
+                             owner_kernel_ != nullptr ? owner_kernel_->now_ : 0u);
 
   if (prev.has_value()) {
     if (const auto cur = state.ReadEffective(sig); cur.has_value()) {
@@ -433,7 +435,11 @@ void Kernel::Impl::RequeueActiveFront(ProcessId pid) {
   ProcRuntime& pr = procs[pid.Index()];
   if (!pr.queued_active && !pr.finished && !pr.suspended && !pr.killed) {
     pr.queued_active = true;
-    active_queue.push_front(pid);
+    if (pr.is_reactive) {
+      reactive_queue.push_front(pid);
+    } else {
+      active_queue.push_front(pid);
+    }
   }
 }
 

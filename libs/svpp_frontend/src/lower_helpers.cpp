@@ -316,6 +316,9 @@ Result<uint32_t> Lowerer::ResolveCallee(const lang::Expr& callee, std::optional<
 lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
                                                 std::optional<size_t> sidx) const {
   if (dt.kind == lang::BaseTypeKind::kNamed) {
+    if (const auto bit = block_typedefs_.find(dt.type_name); bit != block_typedefs_.end()) {
+      return bit->second;
+    }
     if (current_class_.IsValid() && current_class_.Index() < class_param_envs_.size()) {
       const auto& penv = class_param_envs_[current_class_.Index()];
       if (const auto tpit = penv.type_params.find(dt.type_name); tpit != penv.type_params.end()) {

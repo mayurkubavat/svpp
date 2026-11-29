@@ -5,9 +5,12 @@ add_library(
   src/hvl_builtins.cpp
   src/kernel_ops.cpp
   src/kernel_scheduler.cpp
+  src/kernel_regions.cpp
   src/kernel_state.cpp
   src/clocking_runtime.cpp
   src/kernel_expr.cpp
+  src/kernel_types_ext.cpp
+  src/kernel_array_methods.cpp
   src/kernel_hvl.cpp
   src/kernel_crv_cov.cpp
   src/kernel_systasks.cpp
@@ -15,10 +18,12 @@ add_library(
   src/kernel_hvl_stmt.cpp
   src/kernel_safety.cpp
   src/kernel_sva.cpp
+  src/kernel_sva_ext.cpp
   src/debug_control.cpp
   src/checkpoint.cpp
   src/code_coverage.cpp
   src/code_coverage_report.cpp
+  src/dpi_export_runtime.cpp
   src/uvm_runtime.cpp)
 
 add_library(svpp::sim ALIAS svpp_sim)
