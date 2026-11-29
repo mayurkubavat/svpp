@@ -3,9 +3,12 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
+#include <unordered_map>
 
 #include "studio_controller_internal.hpp"
 #include "svpp/frontend/lower.hpp"
@@ -90,6 +93,13 @@ Status StudioController::LoadDemo(std::string_view demo_key) {
 
 Status StudioController::LoadFile(const std::filesystem::path& path,
                                   std::optional<uint64_t> max_time) {
+  std::string ext = path.extension().string();
+  std::ranges::transform(ext, ext.begin(),
+                         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (ext == ".fst" || ext == ".vcd") {
+    const std::scoped_lock lk(mu_);
+    return LoadWaveformFileUnlocked(path);
+  }
   std::ifstream in(path);
   if (!in.is_open()) {
     return std::unexpected(
@@ -102,29 +112,143 @@ Status StudioController::LoadFile(const std::filesystem::path& path,
                                 path.string(), ss.str(), max_time);
 }
 
+Status StudioController::LoadWaveformFileUnlocked(const std::filesystem::path& path) {
+  SVPP_ASSIGN_OR_RETURN(wavedb::WaveDb db, wavedb::WaveDb::LoadAuto(path));
+
+  kernel_.reset();
+  recorder_.reset();
+  code_cov_.reset();
+  active_forces_.clear();
+  diagnostics_.clear();
+
+  ir::SimDesign synth;
+  std::unordered_map<std::string, ScopeId> scope_ids;
+  auto get_scope = [&](const std::string& sc_path) -> ScopeId {
+    if (const auto it = scope_ids.find(sc_path); it != scope_ids.end()) {
+      return it->second;
+    }
+    const ScopeId sid(static_cast<uint32_t>(synth.scopes.size()));
+    ir::SimScope sc;
+    sc.id = sid;
+    sc.full_path = sc_path;
+    const size_t dot = sc_path.rfind('.');
+    sc.name = (dot == std::string::npos) ? sc_path : sc_path.substr(dot + 1u);
+    sc.module_name = sc.name;
+    synth.scopes.push_back(std::move(sc));
+    scope_ids.emplace(sc_path, sid);
+    return sid;
+  };
+
+  for (size_t i = 0; i < db.Signals().size(); ++i) {
+    const wavedb::WaveSignalRecord& rec = db.Signals()[i];
+    const size_t dot = rec.path.rfind('.');
+    const std::string sc_path = (dot == std::string::npos) ? "top" : rec.path.substr(0, dot);
+    const std::string leaf = (dot == std::string::npos) ? rec.path : rec.path.substr(dot + 1u);
+    const ScopeId sc_id = get_scope(sc_path);
+    const SignalId sig_id(static_cast<uint32_t>(i));
+    ir::SimSignal s;
+    s.id = sig_id;
+    s.scope = sc_id;
+    s.name = leaf;
+    s.full_path = rec.path;
+    s.width = rec.width;
+    s.is_signed = rec.is_signed;
+    synth.signals.push_back(std::move(s));
+    synth.signal_by_path.emplace(rec.path, sig_id);
+    synth.scopes[sc_id.Index()].signals.push_back(sig_id);
+  }
+
+  title_ = fmt::format("Waveform: {}", path.filename().string());
+  demo_key_.reset();
+  source_path_ = path.string();
+  source_texts_.clear();
+  design_ = std::move(synth);
+  wavedb_ = std::move(db);
+  last_run_ = sim::RunResult{};
+  last_run_.end_time = wavedb_.MaxTime();
+  max_time_ = std::max<uint64_t>(20, wavedb_.MaxTime());
+  last_evidence_json_.reset();
+  focused_source_.reset();
+
+  std::vector<std::string> watch;
+  watch.reserve(std::min<size_t>(design_.signals.size(), 12u));
+  for (size_t i = 0; i < std::min<size_t>(design_.signals.size(), 12u); ++i) {
+    watch.push_back(design_.signals[i].full_path);
+  }
+  (void)ui_.Apply(CmdSetWatchedSignals{.signals = watch});
+  (void)ui_.Apply(CmdFocusTime{
+      .t_start = 0,
+      .t_end = std::max<uint64_t>(20, wavedb_.MaxTime()),
+      .cursor_primary = wavedb_.MaxTime(),
+      .cursor_secondary = std::nullopt,
+  });
+  console_.push_back(ConsoleLine{
+      .source = "wave",
+      .headline =
+          fmt::format("Loaded {} ({} signals)", path.filename().string(), design_.signals.size()),
+      .detail = fmt::format("end_time={}", wavedb_.MaxTime()),
+  });
+  PublishMailboxStateUnlocked();
+  PublishEvent("ui_state", ui_.Snapshot().ToJson());
+  return OkStatus();
+}
+
 Status StudioController::LoadFromSourceUnlocked(std::string title,
                                                 std::optional<std::string> demo_key,
                                                 std::string virtual_path, std::string source_text,
-                                                std::optional<uint64_t> max_time) {
-  SVPP_ASSIGN_OR_RETURN(ir::SimDesign compiled, frontend::CompileString(virtual_path, source_text));
+                                                std::optional<uint64_t> max_time,
+                                                bool run_initial) {
+  frontend::CompileResult comp = frontend::CompileStringWithDiagnostics(virtual_path, source_text);
 
-  sim::RunOptions ropts;
-  ropts.max_time = max_time.value_or(200);
-  wavedb::WaveDb db;
-  wavedb::WaveDbRecorder rec(db, compiled);
-  auto k = std::make_unique<sim::Kernel>(compiled, ropts);
-  rec.CaptureInitial(k->State());
-  k->SetPhaseHook(&rec);
-  SVPP_ASSIGN_OR_RETURN(sim::RunResult rr, k->Run());
+  diagnostics_.clear();
+  for (size_t i = 0; i < comp.diagnostics.Diagnostics().size(); ++i) {
+    const Diagnostic& diag = comp.diagnostics.Diagnostics()[i];
+    std::string fpath = diag.span.file_path.empty() ? virtual_path : diag.span.file_path;
+    diagnostics_.push_back(DiagnosticRecord{
+        .id = fmt::format("diag-{}", i + 1u),
+        .code = std::string(DiagnosticCodeId(diag.code)),
+        .severity = std::string(DiagnosticSeverityName(diag.severity)),
+        .message = diag.message,
+        .file = std::move(fpath),
+        .line = diag.span.line > 0u ? diag.span.line : 1u,
+        .col = diag.span.column > 0u ? diag.span.column : 1u,
+        .snippet = {},
+        .caret_len = std::max<uint32_t>(1u, diag.span.length),
+    });
+  }
+  if (!comp.Ok() || !comp.design.has_value()) {
+    return std::unexpected(comp.diagnostics.FirstError());
+  }
+
+  // Tear down previous kernel before replacing `design_`, `wavedb_`, `code_cov_`, `recorder_`.
+  kernel_.reset();
+  recorder_.reset();
+  code_cov_.reset();
+  active_forces_.clear();
 
   title_ = std::move(title);
   demo_key_ = std::move(demo_key);
   source_path_ = virtual_path;
   source_texts_.clear();
-  source_texts_.emplace(std::move(virtual_path), std::move(source_text));
-  design_ = std::move(compiled);
-  kernel_ = std::move(k);
-  wavedb_ = std::move(db);
+  source_texts_.emplace(virtual_path, std::move(source_text));
+  design_ = std::move(*comp.design);
+  wavedb_ = wavedb::WaveDb{};
+
+  sim::RunOptions ropts;
+  ropts.max_time = max_time.value_or(200);
+  code_cov_ = std::make_unique<sim::CodeCoverageCollector>(design_);
+  recorder_ = std::make_unique<wavedb::WaveDbRecorder>(wavedb_, design_);
+  kernel_ = std::make_unique<sim::Kernel>(design_, ropts);
+  kernel_->SetCodeCoverageCollector(code_cov_.get());
+  recorder_->CaptureInitial(kernel_->State());
+  kernel_->SetPhaseHook(recorder_.get());
+
+  sim::RunResult rr;
+  if (run_initial) {
+    SVPP_ASSIGN_OR_RETURN(rr, kernel_->Run());
+  } else {
+    SyncBreakpointsToKernelUnlocked();
+  }
   last_run_ = std::move(rr);
   max_time_ = ropts.max_time.value_or(200);
   last_evidence_json_.reset();

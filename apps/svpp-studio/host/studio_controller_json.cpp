@@ -463,13 +463,22 @@ std::string StudioController::BuildWorkspaceSummaryJsonUnlocked() const {
   yyjson_mut_obj_add_bool(doc, sc, "available", kernel_ != nullptr);
   yyjson_mut_obj_add_uint(doc, sc, "time", kernel_ != nullptr ? kernel_->CurrentTime() : 0u);
   yyjson_mut_obj_add_uint(doc, sc, "delta_count", last_run_.delta_count);
-  yyjson_mut_obj_add_str(doc, sc, "stop_reason",
-                         last_run_.finished_by_system_task ? "finished" : "time_limit");
-  yyjson_mut_obj_add_bool(doc, sc, "finished", last_run_.finished_by_system_task);
+  const std::string_view stop_name =
+      (last_run_.stop_event.reason != sim::StopReason::kNone)
+          ? sim::StopReasonName(last_run_.stop_event.reason)
+          : (last_run_.finished_by_system_task ? std::string_view("finished")
+                                               : std::string_view("paused"));
+  yyjson_mut_obj_add_strncpy(doc, sc, "stop_reason", stop_name.data(), stop_name.size());
+  yyjson_mut_obj_add_bool(
+      doc, sc, "finished",
+      kernel_ != nullptr ? kernel_->IsFinished() : last_run_.finished_by_system_task);
   yyjson_mut_obj_add_uint(doc, sc, "max_time", max_time_);
   yyjson_mut_obj_add_str(doc, sc, "backend", "cpp23-scalar");
   yyjson_mut_obj_add_bool(doc, sc, "under_ai", false);
-  yyjson_mut_obj_add_uint(doc, sc, "forced_count", 0u);
+  const uint64_t forced_cnt = (kernel_ != nullptr)
+                                  ? static_cast<uint64_t>(kernel_->ActiveForces().size())
+                                  : static_cast<uint64_t>(active_forces_.size());
+  yyjson_mut_obj_add_uint(doc, sc, "forced_count", forced_cnt);
   yyjson_mut_obj_add_val(doc, root, "sim_control", sc);
 
   yyjson_mut_obj_add_val(doc, root, "mcp_decision_ids", yyjson_mut_arr(doc));

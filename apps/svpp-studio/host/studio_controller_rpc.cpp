@@ -172,8 +172,8 @@ Result<std::string> StudioController::DispatchRpc(std::string_view method,
       }
 
       auto load_trace = [&](const std::filesystem::path& p) -> Result<wavedb::WaveDb> {
-        if (p.extension() == ".vcd") {
-          return wavedb::WaveDb::LoadVcd(p);
+        if (p.extension() == ".vcd" || p.extension() == ".fst") {
+          return wavedb::WaveDb::LoadAuto(p);
         }
         SVPP_ASSIGN_OR_RETURN(ir::SimDesign compiled, frontend::CompileFiles({p}));
         sim::RunOptions ropts;
@@ -285,20 +285,67 @@ Result<std::string> StudioController::DispatchRpc(std::string_view method,
     }
     if (method == "sim_control") {
       const std::string action = detail::OptStr(args, "action").value_or("run_to_end");
-      const uint64_t ticks = detail::OptU64(args, "ticks").value_or(20);
-      const std::scoped_lock lk(mu_);
-      if (action == "stop") {
-        if (kernel_ != nullptr) {
-          kernel_->RequestStop();
+      const uint64_t ticks = detail::OptU64(args, "ticks").value_or(50);
+      std::string out_json;
+      std::string ui_json;
+      {
+        const std::scoped_lock lk(mu_);
+        if (action == "stop") {
+          if (kernel_ != nullptr) {
+            kernel_->RequestStop();
+          }
+          return BuildWorkspaceSummaryJsonUnlocked();
         }
-        return BuildWorkspaceSummaryJsonUnlocked();
+        if (action == "reset") {
+          if (const auto it = source_texts_.find(source_path_); it != source_texts_.end()) {
+            SVPP_RETURN_IF_ERROR(LoadFromSourceUnlocked(title_, demo_key_, source_path_, it->second,
+                                                        max_time_, /*run_initial=*/false));
+          }
+          return BuildWorkspaceSummaryJsonUnlocked();
+        }
+        if (kernel_ == nullptr) {
+          return std::unexpected(
+              Error::Make(ErrorCode::kInvalidOption, "no live simulation kernel loaded"));
+        }
+        SyncBreakpointsToKernelUnlocked();
+        Result<sim::RunResult> step_res = sim::RunResult{};
+        if (action == "step_delta") {
+          step_res = kernel_->StepDelta(1u);
+        } else if (action == "step_time") {
+          step_res = kernel_->StepTime(1u);
+        } else if (action == "run_ticks") {
+          step_res = kernel_->RunFor(ticks);
+        } else {
+          step_res = kernel_->Run();
+        }
+        SVPP_ASSIGN_OR_RETURN(last_run_, std::move(step_res));
+        SyncBreakpointsFromKernelUnlocked();
+        const uint64_t end_t =
+            std::max<uint64_t>(20u, std::max(last_run_.end_time, wavedb_.MaxTime()));
+        (void)ui_.Apply(CmdFocusTime{
+            .t_start = 0,
+            .t_end = end_t,
+            .cursor_primary = last_run_.end_time,
+            .cursor_secondary = std::nullopt,
+        });
+        if (last_run_.stop_event.reason == sim::StopReason::kBreakpointLine ||
+            last_run_.stop_event.reason == sim::StopReason::kBreakpointTime ||
+            last_run_.stop_event.reason == sim::StopReason::kWatchpoint) {
+          console_.push_back(ConsoleLine{
+              .source = "debug",
+              .headline = last_run_.stop_event.detail.empty()
+                              ? std::string(sim::StopReasonName(last_run_.stop_event.reason))
+                              : last_run_.stop_event.detail,
+              .detail =
+                  fmt::format("t={} delta={}", last_run_.end_time, last_run_.stop_event.delta),
+          });
+        }
+        PublishMailboxStateUnlocked();
+        ui_json = ui_.Snapshot().ToJson();
+        out_json = BuildWorkspaceSummaryJsonUnlocked();
       }
-      const uint64_t next_max = (action == "reset") ? 0u : (max_time_ + ticks);
-      if (const auto it = source_texts_.find(source_path_); it != source_texts_.end()) {
-        SVPP_RETURN_IF_ERROR(
-            LoadFromSourceUnlocked(title_, demo_key_, source_path_, it->second, next_max));
-      }
-      return BuildWorkspaceSummaryJsonUnlocked();
+      PublishEvent("ui_state", std::move(ui_json));
+      return out_json;
     }
     if (method == "get_source_file") {
       const std::scoped_lock lk(mu_);

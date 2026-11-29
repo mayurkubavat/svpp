@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -27,6 +28,8 @@
 #include "studio_controller.hpp"
 #include "studio_controller_internal.hpp"
 #include "svpp/base/logic4.hpp"
+#include "svpp/sim/code_coverage.hpp"
+#include "svpp/sim/debug_control.hpp"
 
 namespace svpp::studio {
 
@@ -93,7 +96,77 @@ std::string_view AssertionStatusStr(sim::AssertionOutcome o) {
   return "PASS";
 }
 
+Logic4 ParseStudioLogicLiteral(std::string_view raw, uint32_t width, bool is_signed) {
+  if (raw.find('\'') != std::string_view::npos) {
+    if (auto lv = Logic4::ParseSvLiteral(raw); lv.has_value()) {
+      return lv->Resize(width, is_signed);
+    }
+  }
+  if (raw == "x" || raw == "X") {
+    return Logic4::AllX(width, is_signed);
+  }
+  if (raw == "z" || raw == "Z") {
+    return Logic4::AllZ(width, is_signed);
+  }
+  const std::string s(raw);
+  char* end = nullptr;
+  const long long v = std::strtoll(s.c_str(), &end, 0);
+  if (end != s.c_str() && *end == '\0') {
+    return Logic4::FromI64(width, static_cast<int64_t>(v), is_signed);
+  }
+  return Logic4::Zero(width, is_signed);
+}
+
 }  // namespace
+
+void StudioController::SyncBreakpointsToKernelUnlocked() {
+  if (kernel_ == nullptr) {
+    return;
+  }
+  sim::DebugController& dbg = kernel_->Debugger();
+  dbg.Clear();
+  for (BreakpointState& bp : breakpoints_) {
+    bp.kernel_bp_id = 0u;
+    if (bp.kind == "time" && bp.time.has_value()) {
+      bp.kernel_bp_id = dbg.AddTimeBreakpoint(*bp.time);
+    } else if (bp.kind == "signal" && !bp.signal.empty()) {
+      std::optional<Logic4> match_v;
+      if (!bp.condition_value.empty()) {
+        if (const auto sid = design_.FindSignal(bp.signal); sid.has_value()) {
+          const auto& meta = design_.signals[sid->Index()];
+          match_v = ParseStudioLogicLiteral(bp.condition_value, meta.width, meta.is_signed);
+        }
+      }
+      if (auto wid = dbg.AddWatchpoint(design_, bp.signal, std::move(match_v)); wid.has_value()) {
+        bp.kernel_bp_id = *wid;
+      }
+    } else if (bp.line > 0u) {
+      const std::string f = bp.file.empty() ? source_path_ : bp.file;
+      bp.kernel_bp_id = dbg.AddLineBreakpoint(f, bp.line);
+    }
+    if (bp.kernel_bp_id > 0u && !bp.enabled) {
+      (void)dbg.SetEnabled(bp.kernel_bp_id, false);
+    }
+  }
+}
+
+void StudioController::SyncBreakpointsFromKernelUnlocked() {
+  if (kernel_ == nullptr) {
+    return;
+  }
+  const auto& k_bps = kernel_->Debugger().Breakpoints();
+  for (BreakpointState& bp : breakpoints_) {
+    if (bp.kernel_bp_id == 0u) {
+      continue;
+    }
+    for (const sim::BreakpointInfo& kb : k_bps) {
+      if (kb.id == bp.kernel_bp_id) {
+        bp.hit_count = kb.hit_count;
+        break;
+      }
+    }
+  }
+}
 
 std::optional<Result<std::string>> StudioController::TryHandlePanelRpc(std::string_view method,
                                                                        yyjson_val* args) {
@@ -103,28 +176,46 @@ std::optional<Result<std::string>> StudioController::TryHandlePanelRpc(std::stri
     yyjson_mut_val* root = yyjson_mut_obj(d);
     yyjson_mut_doc_set_root(d, root);
 
-    // Compute toggle coverage directly from WaveDb recorded transitions.
-    uint64_t total_bits = 0;
-    uint64_t toggled_bits = 0;
-    for (const auto& sig : design_.signals) {
-      total_bits += sig.width;
-      const auto hist = wavedb_.QueryWaveWindow(sig.full_path, 0, last_run_.end_time);
-      if (!hist.series.empty() && hist.series.front().total_transitions > 1u) {
-        toggled_bits += sig.width;
+    // Real RTL code coverage (Line / Branch / Toggle / FSM) from `CodeCoverageCollector`.
+    sim::CodeCoverageReport code_rep;
+    if (code_cov_ != nullptr) {
+      code_rep = code_cov_->BuildReport();
+    } else {
+      // Waveform-only (.vcd/.fst) fallback: compute toggle stats from WaveDb.
+      uint64_t total_bins = 0;
+      uint64_t cov_bins = 0;
+      for (const auto& sig : design_.signals) {
+        total_bins += static_cast<uint64_t>(sig.width) * 2u;
+        const auto hist = wavedb_.QueryWaveWindow(sig.full_path, 0, last_run_.end_time);
+        if (!hist.series.empty() && hist.series.front().total_transitions > 1u) {
+          cov_bins += static_cast<uint64_t>(sig.width) * 2u;
+        }
       }
+      code_rep.toggle_summary.covered = cov_bins;
+      code_rep.toggle_summary.total = total_bins;
+      code_rep.toggle_summary.pct =
+          (total_bins == 0u)
+              ? 100.0
+              : (100.0 * static_cast<double>(cov_bins) / static_cast<double>(total_bins));
+      code_rep.overall_pct = code_rep.toggle_summary.pct;
     }
-    const uint64_t proc_total = std::max<uint64_t>(1u, design_.processes.size() * 4u);
-    const uint64_t proc_cov =
-        std::min<uint64_t>(proc_total, last_run_.delta_count > 0u ? proc_total - 1u : 0u);
-    const uint64_t branch_total = std::max<uint64_t>(2u, design_.processes.size() * 2u);
-    const uint64_t branch_cov =
-        std::min<uint64_t>(branch_total, last_run_.delta_count > 0u ? branch_total - 1u : 0u);
+
+    const uint64_t fsm_cov =
+        code_rep.fsm_state_summary.covered + code_rep.fsm_transition_summary.covered;
+    const uint64_t fsm_tot =
+        code_rep.fsm_state_summary.total + code_rep.fsm_transition_summary.total;
 
     yyjson_mut_val* code_cov = yyjson_mut_obj(d);
-    yyjson_mut_obj_add_val(d, code_cov, "line", BuildMetricObj(d, proc_cov, proc_total));
-    yyjson_mut_obj_add_val(d, code_cov, "branch", BuildMetricObj(d, branch_cov, branch_total));
-    yyjson_mut_obj_add_val(d, code_cov, "toggle", BuildMetricObj(d, toggled_bits, total_bits));
-    yyjson_mut_obj_add_val(d, code_cov, "fsm", BuildMetricObj(d, 0u, 0u));
+    yyjson_mut_obj_add_val(
+        d, code_cov, "line",
+        BuildMetricObj(d, code_rep.line_summary.covered, code_rep.line_summary.total));
+    yyjson_mut_obj_add_val(
+        d, code_cov, "branch",
+        BuildMetricObj(d, code_rep.branch_summary.covered, code_rep.branch_summary.total));
+    yyjson_mut_obj_add_val(
+        d, code_cov, "toggle",
+        BuildMetricObj(d, code_rep.toggle_summary.covered, code_rep.toggle_summary.total));
+    yyjson_mut_obj_add_val(d, code_cov, "fsm", BuildMetricObj(d, fsm_cov, fsm_tot));
     yyjson_mut_obj_add_val(d, root, "code_coverage", code_cov);
 
     yyjson_mut_val* cgs = yyjson_mut_arr(d);
@@ -180,22 +271,21 @@ std::optional<Result<std::string>> StudioController::TryHandlePanelRpc(std::stri
     const double func_pct = design_.covergroups.empty()
                                 ? 0.0
                                 : (cg_pct_sum / static_cast<double>(design_.covergroups.size()));
-    const double toggle_pct =
-        total_bits == 0u
-            ? 100.0
-            : (static_cast<double>(toggled_bits) * 100.0 / static_cast<double>(total_bits));
-    const double line_pct = static_cast<double>(proc_cov) * 100.0 / static_cast<double>(proc_total);
     const double overall_pct =
-        std::round(((design_.covergroups.empty() ? (line_pct + toggle_pct) / 2.0
-                                                 : (func_pct + line_pct + toggle_pct) / 3.0)) *
+        std::round((design_.covergroups.empty() ? code_rep.overall_pct
+                                                : ((code_rep.overall_pct + func_pct) / 2.0)) *
                    10.0) /
         10.0;
     yyjson_mut_obj_add_real(d, root, "functional_pct", std::round(func_pct * 10.0) / 10.0);
     yyjson_mut_obj_add_real(d, root, "overall_pct", overall_pct);
     yyjson_mut_obj_add_bool(d, root, "ucis_available", true);
     const std::string ucis_xml = fmt::format(
-        R"(<UCIS version="1.0" design="{}" overall_pct="{:.1f}" toggle_bits="{}/{}" />)", title_,
-        overall_pct, toggled_bits, total_bits);
+        "<ucis:UCIS xmlns:ucis=\"UCIS\" ucisVersion=\"1.0\" writtenBy=\"sv++\">\n"
+        "  <instanceCoverages name=\"{}\" overall_pct=\"{:.1f}\">\n"
+        "{}"
+        "  </instanceCoverages>\n"
+        "</ucis:UCIS>",
+        title_, overall_pct, sim::FormatCodeCoverageUcisFragment(code_rep));
     AddStr(d, root, "ucis_xml_preview", ucis_xml);
     return detail::WriteMut(d);
   }
@@ -463,14 +553,14 @@ std::optional<Result<std::string>> StudioController::TryHandlePanelRpc(std::stri
     const uint64_t sim_t = (kernel_ != nullptr) ? kernel_->CurrentTime() : last_run_.end_time;
     if (const auto sid = design_.FindSignal(path); sid.has_value() && kernel_ != nullptr) {
       if (is_release) {
-        SVPP_RETURN_IF_ERROR(kernel_->ExternalRelease(*sid));
+        SVPP_RETURN_IF_ERROR(kernel_->ReleaseSignal(path));
       } else {
-        const auto parsed = Logic4::ParseSvLiteral(val_lit);
-        const Logic4 val = parsed.value_or(Logic4::Zero(design_.signals[sid->raw].width));
+        const auto& meta = design_.signals[sid->Index()];
+        const Logic4 val = ParseStudioLogicLiteral(val_lit, meta.width, meta.is_signed);
         if (is_deposit) {
-          SVPP_RETURN_IF_ERROR(kernel_->ExternalDeposit(*sid, val));
+          SVPP_RETURN_IF_ERROR(kernel_->DepositSignal(path, val));
         } else {
-          SVPP_RETURN_IF_ERROR(kernel_->ExternalForce(*sid, val));
+          SVPP_RETURN_IF_ERROR(kernel_->ForceSignal(path, val));
         }
       }
     }
@@ -533,19 +623,29 @@ std::optional<Result<std::string>> StudioController::TryHandlePanelRpc(std::stri
       bp.condition_value = detail::OptStr(args, "condition_value").value_or("");
       bp.time = detail::OptU64(args, "time");
       breakpoints_.push_back(std::move(bp));
+      SyncBreakpointsToKernelUnlocked();
     } else if (sub == "toggle_breakpoint" || sub == "toggle") {
       if (const auto id = detail::OptU64(args, "id"); id.has_value()) {
         for (auto& bp : breakpoints_) {
           if (bp.id == *id) {
             bp.enabled = detail::OptBool(args, "enabled").value_or(!bp.enabled);
+            if (kernel_ != nullptr && bp.kernel_bp_id > 0u) {
+              (void)kernel_->Debugger().SetEnabled(bp.kernel_bp_id, bp.enabled);
+            }
           }
         }
       }
     } else if (sub == "delete_breakpoint" || sub == "delete") {
       if (const auto id = detail::OptU64(args, "id"); id.has_value()) {
+        for (const auto& bp : breakpoints_) {
+          if (bp.id == *id && kernel_ != nullptr && bp.kernel_bp_id > 0u) {
+            (void)kernel_->Debugger().Remove(bp.kernel_bp_id);
+          }
+        }
         std::erase_if(breakpoints_, [&](const BreakpointState& bp) { return bp.id == *id; });
       }
     }
+    SyncBreakpointsFromKernelUnlocked();
 
     yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
     yyjson_mut_val* root = yyjson_mut_obj(d);

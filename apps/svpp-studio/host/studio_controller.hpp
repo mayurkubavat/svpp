@@ -204,7 +204,10 @@ class StudioController {
 
   Status LoadFromSourceUnlocked(std::string title, std::optional<std::string> demo_key,
                                 std::string virtual_path, std::string source_text,
-                                std::optional<uint64_t> max_time);
+                                std::optional<uint64_t> max_time, bool run_initial = true);
+  Status LoadWaveformFileUnlocked(const std::filesystem::path& path);
+  void SyncBreakpointsToKernelUnlocked();
+  void SyncBreakpointsFromKernelUnlocked();
   std::string BuildWorkspaceSummaryJsonUnlocked() const;
   std::string BuildWaveformWindowJsonUnlocked(const std::vector<std::string>& filter_sigs,
                                               std::optional<uint64_t> t_start,
@@ -239,8 +242,10 @@ class StudioController {
   std::string source_path_;
   std::unordered_map<std::string, std::string> source_texts_;
   ir::SimDesign design_;
-  std::unique_ptr<sim::Kernel> kernel_;
   wavedb::WaveDb wavedb_;
+  std::unique_ptr<sim::CodeCoverageCollector> code_cov_;
+  std::unique_ptr<wavedb::WaveDbRecorder> recorder_;
+  std::unique_ptr<sim::Kernel> kernel_;
   sim::RunResult last_run_;
   uint64_t max_time_ = 100;
 
@@ -257,6 +262,7 @@ class StudioController {
 
   struct BreakpointState {
     uint64_t id = 0;
+    uint32_t kernel_bp_id = 0;
     std::string kind = "line";  ///< "line" | "signal" | "time"
     bool enabled = true;
     std::string file;
