@@ -4,7 +4,7 @@
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import type { DeltaCycleEntry } from "../types";
+import type { DeltaCycleEntry, WaveRelationStyle } from "../types";
 import {
   formatDeltaAndFreq,
   formatTimeWithUnit,
@@ -28,6 +28,12 @@ export interface WaveformToolbarProps {
   searchMode: WaveSearchMode;
   searchQuery: string;
   searchStatus: string | null;
+  arrowMode?: boolean;
+  arrowStyle?: WaveRelationStyle;
+  relationCount?: number;
+  showCausalArrows?: boolean;
+  foldCount?: number;
+  refClockLabel?: string | null;
   onZoomBack: () => void;
   onZoomFwd: () => void;
   onZoomFit: () => void;
@@ -36,6 +42,13 @@ export interface WaveformToolbarProps {
   onToggleMarkersPanel: () => void;
   onToggleDeltaPopover: () => void;
   onCloseDeltaPopover: () => void;
+  onToggleArrowMode?: () => void;
+  onArrowStyleChange?: (style: WaveRelationStyle) => void;
+  onClearRelations?: () => void;
+  onToggleCausalArrows?: () => void;
+  onFoldCursors?: () => void;
+  onClearFolds?: () => void;
+  onClearRefClock?: () => void;
   onJumpSourceLoc?: (loc: string) => void;
   onSearchModeChange: (mode: WaveSearchMode) => void;
   onSearchQueryChange: (q: string) => void;
@@ -58,6 +71,12 @@ export function WaveformToolbar({
   searchMode,
   searchQuery,
   searchStatus,
+  arrowMode = false,
+  arrowStyle = "spline",
+  relationCount = 0,
+  showCausalArrows = true,
+  foldCount = 0,
+  refClockLabel = null,
   onZoomBack,
   onZoomFwd,
   onZoomFit,
@@ -66,6 +85,13 @@ export function WaveformToolbar({
   onToggleMarkersPanel,
   onToggleDeltaPopover,
   onCloseDeltaPopover,
+  onToggleArrowMode,
+  onArrowStyleChange,
+  onClearRelations,
+  onToggleCausalArrows,
+  onFoldCursors,
+  onClearFolds,
+  onClearRefClock,
   onJumpSourceLoc,
   onSearchModeChange,
   onSearchQueryChange,
@@ -279,6 +305,93 @@ export function WaveformToolbar({
         >
           Δ ({deltaCycles.length})
         </button>
+      </div>
+
+      {/* WaveDrom Diagram Controls: Relation Arrows, Auto-Causal, Dead-Zone Folds, Ref Clock */}
+      <div className="wave-tb-group" role="group" aria-label="Diagram relations and folding">
+        {onToggleArrowMode && (
+          <button
+            type="button"
+            className={`wave-tb-btn ${arrowMode ? "active" : ""}`}
+            data-testid="wave-arrow-mode-btn"
+            aria-pressed={arrowMode}
+            title="Draw signal-to-signal relation arrow (A): click source edge, then target edge"
+            onClick={onToggleArrowMode}
+          >
+            ↗ Arrow{relationCount > 0 ? ` (${relationCount})` : ""}
+          </button>
+        )}
+        {arrowMode && onArrowStyleChange && (
+          <select
+            className="wave-search-select mono"
+            data-testid="wave-arrow-style-select"
+            aria-label="Relation arrow style"
+            value={arrowStyle}
+            onChange={(e) => onArrowStyleChange(e.target.value as WaveRelationStyle)}
+          >
+            <option value="spline">~&gt; Spline</option>
+            <option value="ortho">-|&gt; Ortho</option>
+            <option value="straight">-&gt; Straight</option>
+            <option value="span">&lt;-&gt; Span</option>
+          </select>
+        )}
+        {relationCount > 0 && onClearRelations && (
+          <button
+            type="button"
+            className="wave-tb-btn"
+            data-testid="wave-clear-relations-btn"
+            title="Clear manual relation arrows"
+            onClick={onClearRelations}
+          >
+            ×↗
+          </button>
+        )}
+        {onToggleCausalArrows && (
+          <button
+            type="button"
+            className={`wave-tb-btn ${showCausalArrows ? "active" : ""}`}
+            data-testid="wave-causal-arrows-btn"
+            aria-pressed={showCausalArrows}
+            title="Auto-draw causal arrows from Driver Cone, X-Origin & Active Loads"
+            onClick={onToggleCausalArrows}
+          >
+            Causal
+          </button>
+        )}
+        {onFoldCursors && (
+          <button
+            type="button"
+            className="wave-tb-btn"
+            data-testid="wave-fold-range-btn"
+            disabled={c1 === null || c2 === null || c1 === c2}
+            title="Fold idle dead-zone between C1 and C2 into a ≈ break glyph"
+            onClick={onFoldCursors}
+          >
+            ≈ Fold
+          </button>
+        )}
+        {foldCount > 0 && onClearFolds && (
+          <button
+            type="button"
+            className="wave-tb-btn active"
+            data-testid="wave-unfold-all-btn"
+            title="Unfold all collapsed dead-zone intervals"
+            onClick={onClearFolds}
+          >
+            Unfold ({foldCount})
+          </button>
+        )}
+        {refClockLabel && onClearRefClock && (
+          <button
+            type="button"
+            className="wave-tb-btn active mono"
+            data-testid="wave-ref-clock-pill"
+            title={`Reference clock: ${refClockLabel} (click to clear)`}
+            onClick={onClearRefClock}
+          >
+            ▲ {refClockLabel.split(".").pop()}
+          </button>
+        )}
       </div>
 
       {/* Value / Edge / X-Z Search Bar */}

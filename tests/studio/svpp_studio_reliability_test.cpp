@@ -704,4 +704,36 @@ TEST(SvppStudioReliabilityTest, WaveformWindowHonorsZoomedViewportEndTime) {
   yyjson_doc_free(doc);
 }
 
+TEST(SvppStudioReliabilityTest, WaveDiagramRpcAndMailboxPatchRoundtrip) {
+  const auto mb_dir = std::filesystem::temp_directory_path() / "svpp_wave_diagram_mb_test";
+  std::filesystem::remove_all(mb_dir);
+  std::filesystem::create_directories(mb_dir / "inbox");
+
+  svpp::studio::StudioController ctrl(mb_dir, 0);
+  ctrl.SetOllamaEndpoint(
+      svpp::ai::OllamaEndpoint{.host = "127.0.0.1", .port = 1, .timeout_ms = 150});
+
+  const auto r1 = ctrl.DispatchRpc(
+      "apply_wave_diagram",
+      R"({"op":"merge","refClock":{"signal":"x_origin_pipe.clk","edge":"posedge"},"relations":[{"id":"r1","fromSignal":"x_origin_pipe.rst_n","fromTime":12,"toSignal":"x_origin_pipe.stage1_q","toTime":25,"style":"spline","label":"reset"}]})");
+  ASSERT_TRUE(r1.has_value()) << r1.error().message;
+  EXPECT_NE(r1->find("\"r1\""), std::string::npos);
+
+  const auto g1 = ctrl.DispatchRpc("get_wave_diagram", "{}");
+  ASSERT_TRUE(g1.has_value());
+  EXPECT_NE(g1->find("x_origin_pipe.clk"), std::string::npos);
+
+  // Verify atomic POSIX mailbox (`sv++ mcp` -> `SV++.app`) delivers `wave_diagram` patch live.
+  {
+    std::ofstream out(mb_dir / "inbox" / "wave_diagram_1.json");
+    out << R"({"action":"wave_diagram","patch":{"op":"merge","timeFolds":[{"id":"f1","tStart":30,"tEnd":45,"label":"idle"}]}})";
+  }
+  ctrl.PollMailboxOnce();
+  const auto g2 = ctrl.DispatchRpc("get_wave_diagram", "{}");
+  ASSERT_TRUE(g2.has_value());
+  EXPECT_NE(g2->find("\"f1\""), std::string::npos);
+
+  std::filesystem::remove_all(mb_dir);
+}
+
 }  // namespace

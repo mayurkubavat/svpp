@@ -51,7 +51,7 @@
       "name": "PD_DSP Power/Iso/Ret",
       "parentId": "grp-pmu",
       "collapsed": false,
-      "color": "sky"
+      "color": "cyan"
     },
     {
       "id": "grp-pmu-crypto",
@@ -64,7 +64,7 @@
       "id": "grp-dsp",
       "name": "3. DSP Accel (PD_DSP)",
       "collapsed": false,
-      "color": "sky"
+      "color": "cyan"
     },
     {
       "id": "grp-dsp-vol",
@@ -91,14 +91,14 @@
       "id": "grp-crypto",
       "name": "4. Crypto Engine (PD_CRYPTO)",
       "collapsed": false,
-      "color": "purple"
+      "color": "violet"
     },
     {
       "id": "grp-crypto-state",
       "name": "Round State vs Retained Key",
       "parentId": "grp-crypto",
       "collapsed": false,
-      "color": "purple"
+      "color": "violet"
     },
     {
       "id": "grp-crypto-iso",
@@ -111,7 +111,7 @@
       "id": "grp-bridge",
       "name": "5. Always-On Bus Bridge (PD_AO)",
       "collapsed": false,
-      "color": "teal"
+      "color": "cyan"
     }
   ],
   "signalConfigs": {
@@ -119,18 +119,18 @@
     "soc_lp_top.rst_n": { "groupId": "grp-clk-rst", "color": "emerald" },
     "soc_lp_top.req_dsp_sleep": { "groupId": "grp-pmu", "color": "indigo" },
     "soc_lp_top.req_crypto_sleep": { "groupId": "grp-pmu", "color": "indigo" },
-    "soc_lp_top.dsp_fsm": { "groupId": "grp-pmu-dsp", "radix": "dec", "color": "sky" },
-    "soc_lp_top.dsp_pwr_en": { "groupId": "grp-pmu-dsp", "color": "sky" },
+    "soc_lp_top.dsp_fsm": { "groupId": "grp-pmu-dsp", "radix": "dec", "color": "cyan" },
+    "soc_lp_top.dsp_pwr_en": { "groupId": "grp-pmu-dsp", "color": "cyan" },
     "soc_lp_top.dsp_pwr_ack": { "groupId": "grp-pmu-dsp", "color": "emerald" },
     "soc_lp_top.dsp_iso_en": { "groupId": "grp-pmu-dsp", "color": "amber" },
-    "soc_lp_top.dsp_ret_save": { "groupId": "grp-pmu-dsp", "color": "purple" },
-    "soc_lp_top.dsp_ret_restore": { "groupId": "grp-pmu-dsp", "color": "teal" },
+    "soc_lp_top.dsp_ret_save": { "groupId": "grp-pmu-dsp", "color": "violet" },
+    "soc_lp_top.dsp_ret_restore": { "groupId": "grp-pmu-dsp", "color": "cyan" },
     "soc_lp_top.crypto_fsm": { "groupId": "grp-pmu-crypto", "radix": "dec", "color": "amber" },
     "soc_lp_top.crypto_pwr_en": { "groupId": "grp-pmu-crypto", "color": "amber" },
     "soc_lp_top.crypto_pwr_ack": { "groupId": "grp-pmu-crypto", "color": "emerald" },
     "soc_lp_top.crypto_iso_en": { "groupId": "grp-pmu-crypto", "color": "amber" },
-    "soc_lp_top.crypto_ret_save": { "groupId": "grp-pmu-crypto", "color": "purple" },
-    "soc_lp_top.crypto_ret_restore": { "groupId": "grp-pmu-crypto", "color": "teal" },
+    "soc_lp_top.crypto_ret_save": { "groupId": "grp-pmu-crypto", "color": "violet" },
+    "soc_lp_top.crypto_ret_restore": { "groupId": "grp-pmu-crypto", "color": "cyan" },
     "soc_lp_top.u_dsp.pipe_stage": { "groupId": "grp-dsp-vol", "radix": "hex", "color": "rose" },
     "soc_lp_top.u_dsp.acc_work": { "groupId": "grp-dsp-vol", "radix": "hex", "color": "rose" },
     "soc_lp_top.u_dsp.cfg_gain": { "groupId": "grp-dsp-ret", "radix": "hex", "color": "emerald" },
@@ -142,19 +142,84 @@
     "soc_lp_top.u_crypto.key_reg": { "groupId": "grp-crypto-state", "radix": "hex", "color": "emerald" },
     "soc_lp_top.cipher_out_iso0": { "groupId": "grp-crypto-iso", "radix": "hex", "color": "amber" },
     "soc_lp_top.cipher_valid_iso0": { "groupId": "grp-crypto-iso", "color": "amber" },
-    "soc_lp_top.bus_rdata": { "groupId": "grp-bridge", "radix": "hex", "color": "teal" },
-    "soc_lp_top.bus_dsp_shadow": { "groupId": "grp-bridge", "radix": "hex", "color": "teal" },
-    "soc_lp_top.bus_flags": { "groupId": "grp-bridge", "radix": "bin", "color": "teal" }
+    "soc_lp_top.bus_rdata": { "groupId": "grp-bridge", "radix": "hex", "color": "cyan" },
+    "soc_lp_top.bus_dsp_shadow": { "groupId": "grp-bridge", "radix": "hex", "color": "cyan" },
+    "soc_lp_top.bus_flags": { "groupId": "grp-bridge", "radix": "bin", "color": "cyan" }
   },
   "expandedBuses": [],
   "markers": [
     { "id": "m-1", "label": "M1: ALL_ON Active", "time": 40, "color": "emerald" },
     { "id": "m-2", "label": "M2: CRYPTO_SLEEP", "time": 90, "color": "amber" },
     { "id": "m-3", "label": "M3: DEEP_SLEEP", "time": 140, "color": "rose" },
-    { "id": "m-4", "label": "M4: DSP Restored", "time": 185, "color": "sky" },
+    { "id": "m-4", "label": "M4: DSP Restored", "time": 185, "color": "cyan" },
     { "id": "m-5", "label": "M5: All Resumed", "time": 245, "color": "indigo" },
-    { "id": "m-6", "label": "M6: DSP_SLEEP", "time": 295, "color": "purple" }
+    { "id": "m-6", "label": "M6: DSP_SLEEP", "time": 295, "color": "violet" }
   ],
+  "refClock": {
+    "signal": "soc_lp_top.clk",
+    "edge": "posedge",
+    "showEdgeArrows": true,
+    "showCycleRuler": true
+  },
+  "showCausalArrows": true,
+  "relations": [
+    {
+      "id": "rel-crypto-iso",
+      "fromSignal": "soc_lp_top.crypto_iso_en",
+      "fromTime": 65,
+      "toSignal": "soc_lp_top.cipher_out_iso0",
+      "toTime": 65,
+      "style": "ortho",
+      "label": "ISO clamp 0",
+      "color": "amber",
+      "source": "mcp"
+    },
+    {
+      "id": "rel-dsp-corrupt",
+      "fromSignal": "soc_lp_top.dsp_pwr_en",
+      "fromTime": 125,
+      "toSignal": "soc_lp_top.u_dsp.acc_work",
+      "toTime": 125,
+      "style": "spline",
+      "label": "PD_DSP OFF → X",
+      "color": "rose",
+      "source": "mcp"
+    },
+    {
+      "id": "rel-dsp-iso",
+      "fromSignal": "soc_lp_top.dsp_iso_en",
+      "fromTime": 105,
+      "toSignal": "soc_lp_top.dsp_result_iso0",
+      "toTime": 105,
+      "style": "ortho",
+      "label": "Clamp 0 (clean PD_AO)",
+      "color": "amber",
+      "source": "mcp"
+    },
+    {
+      "id": "rel-dsp-restore",
+      "fromSignal": "soc_lp_top.dsp_ret_restore",
+      "fromTime": 165,
+      "toSignal": "soc_lp_top.u_dsp.acc_retained",
+      "toTime": 165,
+      "style": "spline",
+      "label": "Restore 16'h1d53",
+      "color": "emerald",
+      "source": "mcp"
+    },
+    {
+      "id": "rel-deep-sleep-span",
+      "fromSignal": "soc_lp_top.dsp_pwr_ack",
+      "fromTime": 125,
+      "toSignal": "soc_lp_top.dsp_pwr_ack",
+      "toTime": 165,
+      "style": "span",
+      "label": "DEEP_SLEEP {dt} ({cyc})",
+      "color": "violet",
+      "source": "mcp"
+    }
+  ],
+  "timeFolds": [],
   "radix": "hex",
   "viewport": {
     "t_start": 0,

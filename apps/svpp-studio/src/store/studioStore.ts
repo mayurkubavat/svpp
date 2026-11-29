@@ -47,6 +47,7 @@ import type {
   OllamaStatusPayload,
   PowerReportPayload,
   Radix,
+  RefClockConfig,
   RewindResponse,
   SimControlAction,
   SourceFocus,
@@ -60,7 +61,10 @@ import type {
   UiState,
   UvmReportPayload,
   VerifyPatchReceipt,
+  WaveDiagramPatch,
   WaveMarker,
+  WaveRelation,
+  WaveTimeFold,
   WaveformWindowPayload,
   WcpSignalColorEvent,
   WhatIfForceInput,
@@ -91,6 +95,10 @@ export interface StudioStore {
   traceSignalConfigs: Record<string, TraceSignalConfig>;
   expandedBuses: string[];
   waveMarkers: WaveMarker[];
+  waveRelations: WaveRelation[];
+  waveTimeFolds: WaveTimeFold[];
+  refClock: RefClockConfig | null;
+  showCausalArrows: boolean;
   snapToEdge: boolean;
   zoomHistory: { t_start: number; t_end: number }[];
   zoomHistoryIndex: number;
@@ -193,6 +201,15 @@ export interface StudioStore {
   renameWaveMarker: (id: string, label: string) => void;
   recolorWaveMarker: (id: string, color: TraceColorPreset) => void;
   deleteWaveMarker: (id: string) => void;
+  addWaveRelation: (rel: Omit<WaveRelation, "id"> & { id?: string }) => WaveRelation;
+  deleteWaveRelation: (id: string) => void;
+  clearWaveRelations: () => void;
+  addTimeFold: (tStart: number, tEnd: number, label?: string, id?: string) => WaveTimeFold;
+  removeTimeFold: (id: string) => void;
+  clearTimeFolds: () => void;
+  setRefClock: (cfg: RefClockConfig | null) => void;
+  setShowCausalArrows: (show: boolean) => void;
+  applyWaveDiagramPatch: (patch: WaveDiagramPatch) => Promise<void>;
   setSnapToEdge: (enabled: boolean) => void;
   zoomToWindow: (tStart: number, tEnd: number) => Promise<void>;
   zoomBack: () => Promise<void>;
@@ -300,6 +317,10 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   traceSignalConfigs: {},
   expandedBuses: [],
   waveMarkers: [],
+  waveRelations: [],
+  waveTimeFolds: [],
+  refClock: null,
+  showCausalArrows: true,
   snapToEdge: true,
   zoomHistory: [],
   lastActiveLoads: null,
@@ -365,6 +386,14 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
       }
     } catch {
       // Non-fatal when no companion .svppw layout is attached.
+    }
+    try {
+      const preloadedDiag = await backend.getWaveDiagram();
+      if (preloadedDiag) {
+        await get().applyWaveDiagramPatch(preloadedDiag);
+      }
+    } catch {
+      // Non-fatal when no diagram patch is active.
     }
   },
 
@@ -1678,6 +1707,10 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
       signalConfigs: structuredClone(s.traceSignalConfigs),
       expandedBuses: [...s.expandedBuses],
       markers: structuredClone(s.waveMarkers),
+      relations: structuredClone(s.waveRelations),
+      timeFolds: structuredClone(s.waveTimeFolds),
+      refClock: s.refClock ? { ...s.refClock } : null,
+      showCausalArrows: s.showCausalArrows,
       radix: s.radix,
       viewport: vp ? { ...vp } : undefined,
     };
@@ -1736,6 +1769,10 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
         traceSignalConfigs: parsed.signalConfigs ?? {},
         expandedBuses: Array.isArray(parsed.expandedBuses) ? parsed.expandedBuses : [],
         waveMarkers: restoredMarkers,
+        waveRelations: Array.isArray(parsed.relations) ? parsed.relations : [],
+        waveTimeFolds: Array.isArray(parsed.timeFolds) ? parsed.timeFolds : [],
+        refClock: parsed.refClock !== undefined ? parsed.refClock : null,
+        showCausalArrows: parsed.showCausalArrows !== undefined ? parsed.showCausalArrows : true,
         radix: parsed.radix ?? get().radix,
         statusMessage: `Loaded .svppw layout (${parsed.signals.length} signals, ${restoredMarkers.length} markers)`,
         errorMessage: null,
@@ -1776,6 +1813,210 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
 
   deleteWaveMarker(id) {
     set((s) => ({ waveMarkers: deleteMarker(s.waveMarkers, id) }));
+  },
+
+  addWaveRelation(rel) {
+    const id = rel.id?.trim() || `rel-${Date.now()}-${get().waveRelations.length + 1}`;
+    const entry: WaveRelation = {
+      id,
+      fromSignal: rel.fromSignal,
+      fromTime: rel.fromTime,
+      toSignal: rel.toSignal,
+      toTime: rel.toTime,
+      style: rel.style ?? "spline",
+      label: rel.label,
+      color: rel.color ?? "indigo",
+      source: rel.source ?? "manual",
+    };
+    set((s) => {
+      const idx = s.waveRelations.findIndex((r) => r.id === id);
+      const next =
+        idx >= 0
+          ? s.waveRelations.map((r, i) => (i === idx ? entry : r))
+          : [...s.waveRelations, entry];
+      return {
+        waveRelations: next,
+        statusMessage: `Added relation ${entry.fromSignal.split(".").pop()}@${entry.fromTime} → ${entry.toSignal.split(".").pop()}@${entry.toTime}`,
+      };
+    });
+    return entry;
+  },
+
+  deleteWaveRelation(id) {
+    set((s) => ({ waveRelations: s.waveRelations.filter((r) => r.id !== id) }));
+  },
+
+  clearWaveRelations() {
+    set({ waveRelations: [], statusMessage: "Cleared relation arrows" });
+  },
+
+  addTimeFold(tStart, tEnd, label, id) {
+    const lo = Math.min(tStart, tEnd);
+    const hi = Math.max(tStart, tEnd);
+    const foldId = id?.trim() || `fold-${Date.now()}-${get().waveTimeFolds.length + 1}`;
+    const entry: WaveTimeFold = { id: foldId, tStart: lo, tEnd: hi, label };
+    set((s) => {
+      const idx = s.waveTimeFolds.findIndex((f) => f.id === foldId);
+      const next =
+        idx >= 0
+          ? s.waveTimeFolds.map((f, i) => (i === idx ? entry : f))
+          : [...s.waveTimeFolds, entry];
+      return {
+        waveTimeFolds: next,
+        statusMessage: `Folded timeline [${lo}..${hi}]`,
+      };
+    });
+    return entry;
+  },
+
+  removeTimeFold(id) {
+    set((s) => ({ waveTimeFolds: s.waveTimeFolds.filter((f) => f.id !== id) }));
+  },
+
+  clearTimeFolds() {
+    set({ waveTimeFolds: [], statusMessage: "Unfolded all timeline breaks" });
+  },
+
+  setRefClock(cfg) {
+    set({
+      refClock: cfg,
+      statusMessage: cfg ? `Reference clock: ${cfg.signal} (${cfg.edge ?? "posedge"})` : "Cleared reference clock",
+    });
+  },
+
+  setShowCausalArrows(showCausalArrows) {
+    set({ showCausalArrows });
+  },
+
+  async applyWaveDiagramPatch(patch) {
+    const op = patch.op ?? "merge";
+    if (op === "clear") {
+      set({
+        waveRelations: [],
+        waveTimeFolds: [],
+        refClock: null,
+        showCausalArrows: true,
+        statusMessage: "Cleared svWave diagram overlays",
+      });
+      return;
+    }
+
+    if (Array.isArray(patch.signals) && patch.signals.length > 0) {
+      try {
+        await backend.applyUiCommand({
+          action: op === "replace" ? "set_watched_signals" : "add_signals",
+          signals: patch.signals,
+        });
+      } catch {
+        // Best-effort signal watch update.
+      }
+    }
+
+    if (patch.viewport) {
+      await get().focusTime(
+        patch.viewport.t_start,
+        patch.viewport.t_end,
+        patch.viewport.cursor_primary ?? null,
+        patch.viewport.cursor_secondary ?? null,
+      );
+    }
+
+    set((s) => {
+      let groups = op === "replace" ? [] : [...s.traceGroups];
+      if (Array.isArray(patch.removeGroups) && patch.removeGroups.length > 0) {
+        const rem = new Set(patch.removeGroups);
+        groups = groups.filter((g) => !rem.has(g.id));
+      }
+      if (Array.isArray(patch.groups)) {
+        for (const g of patch.groups) {
+          const idx = groups.findIndex((x) => x.id === g.id);
+          if (idx >= 0) groups[idx] = { ...groups[idx], ...g };
+          else groups.push({ ...g, collapsed: Boolean(g.collapsed) });
+        }
+      }
+
+      const signalConfigs: Record<string, TraceSignalConfig> =
+        op === "replace" ? {} : { ...s.traceSignalConfigs };
+      if (patch.signalConfigs && typeof patch.signalConfigs === "object") {
+        for (const [sig, cfg] of Object.entries(patch.signalConfigs)) {
+          signalConfigs[sig] = { ...(signalConfigs[sig] ?? {}), ...cfg };
+        }
+      }
+
+      let relations = op === "replace" ? [] : [...s.waveRelations];
+      if (Array.isArray(patch.removeRelations) && patch.removeRelations.length > 0) {
+        const rem = new Set(patch.removeRelations);
+        relations = relations.filter((r) => !rem.has(r.id));
+      }
+      if (Array.isArray(patch.relations)) {
+        for (const r of patch.relations) {
+          const rid = r.id?.trim() || `rel-${relations.length + 1}`;
+          const normalized: WaveRelation = {
+            ...r,
+            id: rid,
+            style: r.style ?? "spline",
+            source: r.source ?? "mcp",
+          };
+          const idx = relations.findIndex((x) => x.id === rid);
+          if (idx >= 0) relations[idx] = normalized;
+          else relations.push(normalized);
+        }
+      }
+
+      let timeFolds = op === "replace" ? [] : [...s.waveTimeFolds];
+      if (Array.isArray(patch.removeTimeFolds) && patch.removeTimeFolds.length > 0) {
+        const rem = new Set(patch.removeTimeFolds);
+        timeFolds = timeFolds.filter((f) => !rem.has(f.id));
+      }
+      if (Array.isArray(patch.timeFolds)) {
+        for (const f of patch.timeFolds) {
+          const fid = f.id?.trim() || `fold-${timeFolds.length + 1}`;
+          const normalized: WaveTimeFold = {
+            id: fid,
+            tStart: Math.min(f.tStart, f.tEnd),
+            tEnd: Math.max(f.tStart, f.tEnd),
+            label: f.label,
+          };
+          const idx = timeFolds.findIndex((x) => x.id === fid);
+          if (idx >= 0) timeFolds[idx] = normalized;
+          else timeFolds.push(normalized);
+        }
+      }
+
+      let markers = op === "replace" ? [] : [...s.waveMarkers];
+      if (Array.isArray(patch.removeMarkers) && patch.removeMarkers.length > 0) {
+        const rem = new Set(patch.removeMarkers);
+        markers = markers.filter((m) => !rem.has(m.id));
+      }
+      if (Array.isArray(patch.markers)) {
+        for (const m of patch.markers) {
+          const idx = markers.findIndex((x) => x.id === m.id);
+          if (idx >= 0) markers[idx] = m;
+          else markers.push(m);
+        }
+      }
+
+      const refClock =
+        patch.refClock !== undefined ? patch.refClock : op === "replace" ? null : s.refClock;
+      const showCausalArrows =
+        patch.showCausalArrows !== undefined ? patch.showCausalArrows : s.showCausalArrows;
+
+      return {
+        traceGroups: groups,
+        traceSignalConfigs: signalConfigs,
+        waveRelations: relations,
+        waveTimeFolds: timeFolds,
+        waveMarkers: markers,
+        refClock,
+        showCausalArrows,
+        radix: patch.radix ?? s.radix,
+        statusMessage: `Applied svWave diagram (${relations.length} arrows, ${timeFolds.length} folds${refClock ? `, ref=${refClock.signal.split(".").pop()}` : ""})`,
+      };
+    });
+
+    if (Array.isArray(patch.signals) && patch.signals.length > 0) {
+      await get().refreshAll();
+    }
   },
 
   setSnapToEdge(snapToEdge) {

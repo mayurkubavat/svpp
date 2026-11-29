@@ -181,6 +181,13 @@ class StudioController {
   /// Applies a `UiCommand` wire JSON payload and returns the updated `UiState` JSON.
   [[nodiscard]] Result<std::string> ApplyUiCommandJson(std::string_view cmd_json);
 
+  /// Applies a composable `svpp.wave_diagram/1` patch (relation arrows, ref clock, folds,
+  /// groups/subgroups, colors, markers) and broadcasts it via SSE `wave_diagram_patch`.
+  [[nodiscard]] Result<std::string> ApplyWaveDiagramJson(std::string_view patch_json);
+
+  /// Returns the last active `svpp.wave_diagram/1` patch JSON (or `"null"`).
+  [[nodiscard]] std::string GetWaveDiagramJson();
+
   /// Dispatches any Studio frontend RPC method (`method`, `args_json`) -> JSON payload.
   [[nodiscard]] Result<std::string> DispatchRpc(std::string_view method,
                                                 std::string_view args_json);
@@ -392,6 +399,7 @@ class StudioController {
   uint64_t next_breakpoint_id_ = 0;
   std::vector<DiagnosticRecord> diagnostics_;
   std::optional<std::string> loaded_layout_json_;
+  std::optional<std::string> wave_diagram_json_;
   ai::OllamaEndpoint ollama_endpoint_;
   NativeFilePicker native_file_picker_;
   NativeFolderPicker native_folder_picker_;

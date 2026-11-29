@@ -770,31 +770,89 @@ select {
 }
 .ann-chip.ann-danger { background: var(--st-error); color: #ffffff; }
 .ann-chip.ann-warn { background: var(--st-z); color: #161614; }
-.trace-grid {
+.trace-body-row {
   display: flex;
   flex: 1;
   min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+.trace-grid {
+  display: flex;
+  align-items: flex-start;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  scrollbar-gutter: stable;
-  scrollbar-width: thin;
-  scrollbar-color: var(--border-strong) var(--surface-2);
+  scrollbar-width: none;
 }
 .trace-grid::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
+  display: none;
 }
-.trace-grid::-webkit-scrollbar-track {
+.wave-vscroll-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 14px;
+  flex: none;
   background: var(--surface-2);
   border-left: 1px solid var(--border);
+  user-select: none;
 }
-.trace-grid::-webkit-scrollbar-thumb {
-  background: var(--border-strong);
+.wave-vscroll-btn {
+  width: 14px;
+  height: 16px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 8px;
+  line-height: 1;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.wave-vscroll-btn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+.wave-vscroll-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.wave-vscroll-track {
+  position: relative;
+  flex: 1;
+  width: 10px;
+  margin: 1px 0;
   border-radius: 5px;
-  border: 2px solid var(--surface-2);
+  background: var(--border);
+  cursor: pointer;
 }
-.trace-grid::-webkit-scrollbar-thumb:hover {
+.wave-vscroll-track.full {
+  opacity: 0.45;
+  cursor: default;
+}
+.wave-vscroll-thumb {
+  position: absolute;
+  left: 1px;
+  right: 1px;
+  min-height: 20px;
+  border-radius: 4px;
   background: var(--muted);
+  cursor: grab;
+  transition: background-color 120ms ease;
+}
+.wave-vscroll-thumb:hover,
+.wave-vscroll-thumb:active {
+  background: var(--accent);
+}
+.wave-vscroll-track.full .wave-vscroll-thumb {
+  background: var(--border-strong);
+  cursor: default;
 }
 .trace-labels {
   width: 245px;

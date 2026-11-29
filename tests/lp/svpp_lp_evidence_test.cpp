@@ -259,6 +259,14 @@ TEST(SvppLpEvidenceTest, McpServerExposesPowerSummaryToolAndUpfXOrigin) {
       server.HandleLine(R"({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})");
   ASSERT_TRUE(r_list.has_value());
   EXPECT_NE(r_list->find(R"("name":"power_summary")"), std::string::npos) << *r_list;
+  EXPECT_NE(r_list->find(R"("name":"ui_wave_diagram")"), std::string::npos) << *r_list;
+
+  // Verify `ui_wave_diagram` MCP tool accepts composable WaveDrom relations/folds/refClock.
+  const auto r_diag = server.HandleLine(
+      R"({"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"ui_wave_diagram","arguments":{"op":"merge","refClock":{"signal":"top.clk","edge":"posedge"},"relations":[{"id":"rel1","fromSignal":"top.iso_en","fromTime":20,"toSignal":"top.dout","toTime":20,"style":"ortho","label":"iso"}]}}})");
+  ASSERT_TRUE(r_diag.has_value());
+  EXPECT_NE(r_diag->find("svpp.wave_diagram/1"), std::string::npos) << *r_diag;
+  EXPECT_NE(r_diag->find("rel1"), std::string::npos) << *r_diag;
 
   // 2. Open session with inline SV + inline UPF via JSON-escaped strings.
   auto escape_json = [](std::string_view s) {

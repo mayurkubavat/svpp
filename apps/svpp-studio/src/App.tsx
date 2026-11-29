@@ -146,6 +146,9 @@ export function App() {
         onLayoutLoaded: (rawJson) => {
           void useStudioStore.getState().loadSvppwLayout(rawJson);
         },
+        onWaveDiagramPatch: (patch) => {
+          void useStudioStore.getState().applyWaveDiagramPatch(patch);
+        },
         onWcpSignalColor: (ev) => {
           useStudioStore.getState().handleWcpSignalColor(ev);
         },

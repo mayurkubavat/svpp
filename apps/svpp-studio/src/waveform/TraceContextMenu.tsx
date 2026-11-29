@@ -19,10 +19,12 @@ export interface TraceContextMenuProps {
   cfg: TraceSignalConfig;
   globalRadix: Radix;
   isExpanded: boolean;
+  isRefClock?: boolean;
   traceGroups: readonly TraceGroup[];
   onClose: () => void;
   onSetSignalConfig?: (path: string, partial: Partial<TraceSignalConfig>) => void;
   onToggleExpandBus?: (path: string) => void;
+  onSetRefClock?: (signal: string | null) => void;
   onRunCone: (path: string) => void;
   onTraceLoads?: (path: string) => void;
   onRunXOrigin: (path: string) => void;
@@ -56,10 +58,12 @@ export function TraceContextMenu({
   cfg,
   globalRadix,
   isExpanded,
+  isRefClock = false,
   traceGroups,
   onClose,
   onSetSignalConfig,
   onToggleExpandBus,
+  onSetRefClock,
   onRunCone,
   onTraceLoads,
   onRunXOrigin,
@@ -412,6 +416,21 @@ export function TraceContextMenu({
             </button>
           </div>
         </div>
+
+        {row.width === 1 && onSetRefClock && (
+          <button
+            type="button"
+            role="menuitem"
+            className="menu-item"
+            data-testid="ctx-action-ref-clock"
+            onClick={() => {
+              onSetRefClock(isRefClock ? null : row.path);
+              onClose();
+            }}
+          >
+            <span>{isRefClock ? "Clear Reference Clock" : "Set as Reference Clock (▲ & Cycles)"}</span>
+          </button>
+        )}
 
         {row.width > 1 && (
           <button

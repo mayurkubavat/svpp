@@ -939,6 +939,149 @@ export async function runWaveformCanvasSuite(cdp, baseUrl) {
   await cdp.realClick('[data-testid="tb-zoom-fit"]', { verifyUnoccluded: true });
   await sleep(140);
 
+  // 4C-ter. Live WaveDrom Diagram Control Plane (apply_wave_diagram RPC -> SSE -> svWave Canvas)
+  await fetch(`${baseUrl}/api/rpc`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      method: "apply_wave_diagram",
+      args: {
+        op: "merge",
+        refClock: { signal: "x_origin_pipe.clk", edge: "posedge", showEdgeArrows: true, showCycleRuler: true },
+        relations: [
+          {
+            id: "e2e-rel-1",
+            fromSignal: "x_origin_pipe.rst_n",
+            fromTime: 12,
+            toSignal: "x_origin_pipe.stage1_q",
+            toTime: 25,
+            style: "spline",
+            label: "reset ~> pipe",
+            color: "rose",
+          },
+        ],
+        timeFolds: [{ id: "e2e-fold-1", tStart: 30, tEnd: 42, label: "idle" }],
+      },
+    }),
+  });
+  await cdp.waitForCondition(
+    "WaveDrom diagram patch reflected live in svWave",
+    `const tv = document.querySelector('[data-testid="trace-view"]');
+     return Number(tv?.getAttribute('data-relation-count') || 0) >= 1
+       && Number(tv?.getAttribute('data-fold-count') || 0) === 1
+       && tv?.getAttribute('data-ref-clock') === 'x_origin_pipe.clk';`,
+    5000,
+  );
+  // Clear diagram overlays so subsequent marker/visual tests start cleanly
+  await fetch(`${baseUrl}/api/rpc`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ method: "apply_wave_diagram", args: { op: "clear" } }),
+  });
+  await sleep(140);
+
+  // 4C-quater. Vertical Scrollbar & Below-Viewport Waveform Rendering (Regression for blank scrolled lanes)
+  const busExpandBtns = [
+    '[data-testid="expand-bus-x_origin_pipe.data_in"]',
+    '[data-testid="expand-bus-x_origin_pipe.stage1_q"]',
+    '[data-testid="expand-bus-x_origin_pipe.stage2_q"]',
+    '[data-testid="expand-bus-x_origin_pipe.data_out"]',
+  ];
+  for (const sel of busExpandBtns) {
+    const exists = await cdp.evalJs(`
+      const el = document.querySelector(${JSON.stringify(sel)});
+      if (el) el.scrollIntoView({ block: 'center' });
+      return !!el;
+    `);
+    if (exists) {
+      await sleep(40);
+      await cdp.realClick(sel, { verifyUnoccluded: true });
+      await sleep(60);
+    }
+  }
+  await sleep(140);
+  const vscrollBefore = await cdp.evalJs(`
+    const vcol = document.querySelector('[data-testid="wave-vscroll"]')?.getBoundingClientRect();
+    const thumb = document.querySelector('[data-testid="wave-vscroll-thumb"]')?.getBoundingClientRect();
+    const grid = document.querySelector('[data-testid="trace-grid"]');
+    const host = document.querySelector('.trace-canvas-host');
+    const cv = document.querySelector('[data-testid="wave-canvas"]');
+    return {
+      vcolW: vcol?.width ?? 0,
+      vcolH: vcol?.height ?? 0,
+      thumbTop: thumb?.top ?? 0,
+      scrollH: grid?.scrollHeight ?? 0,
+      clientH: grid?.clientHeight ?? 0,
+      hostH: host?.clientHeight ?? 0,
+      totalH: Number(cv?.getAttribute('data-total-h') || 0),
+    };
+  `);
+  assert(
+    vscrollBefore.vcolW >= 10 && vscrollBefore.vcolH > 80,
+    `Expected visible dedicated vertical scrollbar, got ${JSON.stringify(vscrollBefore)}`,
+  );
+  assert(
+    vscrollBefore.scrollH > vscrollBefore.clientH + 100 && vscrollBefore.hostH >= vscrollBefore.totalH - 4,
+    `Expected canvas host to match full scrollable content height (no flexbox stretch clip): ${JSON.stringify(vscrollBefore)}`,
+  );
+  // Click vertical scrollbar down button and scroll to bottom, then sample REAL pixels on bottom half of canvas
+  await cdp.realClick('[data-testid="wave-vscroll-down"]', { verifyUnoccluded: true });
+  await sleep(120);
+  const vscrollAfter = await cdp.evalJs(`
+    const grid = document.querySelector('[data-testid="trace-grid"]');
+    if (grid) {
+      grid.scrollTop = grid.scrollHeight;
+      grid.dispatchEvent(new Event('scroll'));
+    }
+    return { scrollTop: grid?.scrollTop ?? 0 };
+  `);
+  await sleep(180);
+  const scrolledPixelCheck = await cdp.evalJs(`
+    const cv = document.querySelector('[data-testid="wave-canvas"]');
+    const thumb = document.querySelector('[data-testid="wave-vscroll-thumb"]')?.getBoundingClientRect();
+    const ctx = cv?.getContext('2d');
+    if (!cv || !ctx) return { ok: false };
+    const yStart = Math.floor(cv.height * 0.55);
+    const h = Math.max(10, Math.floor(cv.height * 0.4));
+    const img = ctx.getImageData(0, yStart, cv.width, h).data;
+    const colors = new Set();
+    for (let i = 0; i < img.length; i += 16) {
+      colors.add((img[i] << 16) | (img[i + 1] << 8) | img[i + 2]);
+      if (colors.size >= 16) break;
+    }
+    return {
+      ok: true,
+      scrollTopAttr: Number(cv.getAttribute('data-scroll-top') || 0),
+      thumbTop: thumb?.top ?? 0,
+      bottomDistinctColors: colors.size,
+    };
+  `);
+  assert(
+    vscrollAfter.scrollTop > 100 &&
+      scrolledPixelCheck.scrollTopAttr > 100 &&
+      scrolledPixelCheck.thumbTop > vscrollBefore.thumbTop + 10 &&
+      scrolledPixelCheck.bottomDistinctColors >= 3,
+    `Scrolled bottom waveform lanes were blank or vertical scrollbar did not track scroll: ${JSON.stringify({ vscrollBefore, vscrollAfter, scrolledPixelCheck })}`,
+  );
+  // Collapse the 4 expanded buses and scroll back to top so subsequent suites stay clean
+  for (const sel of busExpandBtns) {
+    const exists = await cdp.evalJs(`
+      const el = document.querySelector(${JSON.stringify(sel)});
+      if (el) el.scrollIntoView({ block: 'center' });
+      return !!el;
+    `);
+    if (exists) {
+      await sleep(40);
+      await cdp.realClick(sel, { verifyUnoccluded: true });
+      await sleep(50);
+    }
+  }
+  await cdp.evalJs(`
+    const grid = document.querySelector('[data-testid="trace-grid"]');
+    if (grid) { grid.scrollTop = 0; grid.dispatchEvent(new Event('scroll')); }
+  `);
+  await sleep(120);
+
   // 4D. Named Markers CRUD + Jump + .svppw Roundtrip
   await cdp.realClick({ x: box.left + box.width * 0.3, y: plotY }, { settleMs: 100 });
   const markerTargetMeta = await getWaveformMeta(cdp, baseUrl);

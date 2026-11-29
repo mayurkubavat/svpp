@@ -484,6 +484,45 @@ Result<std::string> McpToolDispatcher::DispatchAnalysisOrUiTool(McpServer& serve
     return server.bridge_->Snapshot().ToJson();
   }
 
+  if (tool_name == "ui_wave_diagram") {
+    std::string patch_str = "{}";
+    if (const auto raw_patch = GetOptStr(args, "patch_json");
+        raw_patch.has_value() && !raw_patch->empty()) {
+      yyjson_doc* pdoc = yyjson_read(raw_patch->data(), raw_patch->size(), 0);
+      if (pdoc == nullptr || !yyjson_is_obj(yyjson_doc_get_root(pdoc))) {
+        if (pdoc != nullptr) {
+          yyjson_doc_free(pdoc);
+        }
+        return std::unexpected(
+            Error::Make(ErrorCode::kInvalidOption, "ui_wave_diagram: invalid 'patch_json' object"));
+      }
+      yyjson_doc_free(pdoc);
+      patch_str = *raw_patch;
+    } else if (args != nullptr && yyjson_is_obj(args)) {
+      size_t len = 0;
+      char* raw = yyjson_val_write(args, 0, &len);
+      patch_str.assign(raw != nullptr ? raw : "{}", raw != nullptr ? len : 2);
+      std::free(raw);
+    }
+
+    server.last_wave_diagram_json_ = patch_str;
+    bool dispatched = false;
+    if (server.ui_bridge_dir_.has_value()) {
+      ++server.wave_diagram_seq_;
+      const std::string envelope =
+          fmt::format(R"({{"action":"wave_diagram","patch":{}}})", patch_str);
+      const std::filesystem::path inbox_file =
+          *server.ui_bridge_dir_ / "inbox" /
+          fmt::format("wave_diagram_{}.json", server.wave_diagram_seq_);
+      if (auto st = WriteAtomicFile(inbox_file, envelope); st.has_value()) {
+        dispatched = true;
+      }
+    }
+    return fmt::format(
+        R"({{"schema":"svpp.wave_diagram/1","ok":true,"dispatched_to_bridge":{},"patch":{}}})",
+        dispatched ? "true" : "false", patch_str);
+  }
+
   if (tool_name == "ui_propose_decision") {
     CmdProposeDecision cmd;
     cmd.title = GetOptStr(args, "title").value_or("Decision Required");

@@ -97,9 +97,12 @@ class McpServer {
   };
 
   SessionFactories factories_;
+  std::optional<std::filesystem::path> ui_bridge_dir_;
   std::unique_ptr<UiBridge> bridge_;
   std::unordered_map<std::string, std::unique_ptr<Session>> sessions_;
   uint64_t next_session_seq_ = 1;
+  uint64_t wave_diagram_seq_ = 0;
+  std::string last_wave_diagram_json_ = R"({"op":"merge"})";
 };
 
 }  // namespace svpp::mcp

@@ -52,6 +52,7 @@ import type {
   UiState,
   UvmReportPayload,
   VerifyPatchReceipt,
+  WaveDiagramPatch,
   WaveformWindowPayload,
   WcpSignalColorEvent,
   WhatIfForceInput,
@@ -64,6 +65,7 @@ export type UnlistenFn = () => void;
 export interface StudioEventHandlers {
   onUiState?: (state: UiState) => void;
   onLayoutLoaded?: (rawJson: string) => void;
+  onWaveDiagramPatch?: (patch: WaveDiagramPatch) => void;
   onWcpSignalColor?: (ev: WcpSignalColorEvent) => void;
   onOllamaStatus?: (status: OllamaStatusPayload) => void;
   onOllamaChunk?: (chunk: OllamaChunkEvent) => void;
@@ -210,6 +212,19 @@ export function connectLiveEventStream(
         const raw = (ev as MessageEvent).data;
         if (typeof raw === "string" && raw.trim().startsWith("{")) {
           handlers.onLayoutLoaded?.(raw);
+        }
+      });
+      es.addEventListener("wave_diagram_patch", (ev: Event) => {
+        if (closed) return;
+        const raw = (ev as MessageEvent).data;
+        if (typeof raw !== "string") return;
+        try {
+          const parsed = JSON.parse(raw) as WaveDiagramPatch;
+          if (parsed && typeof parsed === "object") {
+            handlers.onWaveDiagramPatch?.(parsed);
+          }
+        } catch {
+          // Ignore malformed frame.
         }
       });
       es.addEventListener("wcp_signal_color", (ev: Event) => {
@@ -1024,6 +1039,21 @@ export const backend = {
       const raw = await invoke<unknown>("get_loaded_layout", {});
       if (!raw) return null;
       return typeof raw === "string" ? raw : JSON.stringify(raw);
+    }
+    return null;
+  },
+
+  async applyWaveDiagram(patch: WaveDiagramPatch): Promise<WaveDiagramPatch> {
+    if (isTauriRuntime()) {
+      return invoke<WaveDiagramPatch>("apply_wave_diagram", { patch });
+    }
+    return patch;
+  },
+
+  async getWaveDiagram(): Promise<WaveDiagramPatch | null> {
+    if (isTauriRuntime()) {
+      const raw = await invoke<WaveDiagramPatch | null>("get_wave_diagram", {});
+      return raw && typeof raw === "object" ? raw : null;
     }
     return null;
   },

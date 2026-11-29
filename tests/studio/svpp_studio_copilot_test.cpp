@@ -389,12 +389,15 @@ TEST(SvppStudioCopilotTest, MultiTurnKvCachePrefixAndKeepAlivePreserved) {
   const std::string user2 = WriteJsonVal(yyjson_arr_get(m2, 3));
   EXPECT_NE(user2.find("C1=15"), std::string::npos);
 
-  // 4. Fixed-order 9 tools JSON schema is byte-for-byte IDENTICAL across turns!
+  // 4. Fixed-order 10 tools JSON schema (incl. `wave_diagram`) is byte-for-byte IDENTICAL across
+  // turns!
   yyjson_val* tools1 = yyjson_obj_get(r1, "tools");
   yyjson_val* tools2 = yyjson_obj_get(r2, "tools");
   ASSERT_TRUE(yyjson_is_arr(tools1) && yyjson_is_arr(tools2));
-  EXPECT_EQ(yyjson_arr_size(tools1), 9u);
-  EXPECT_EQ(WriteJsonVal(tools1), WriteJsonVal(tools2));
+  EXPECT_EQ(yyjson_arr_size(tools1), 10u);
+  const std::string tools1_json = WriteJsonVal(tools1);
+  EXPECT_NE(tools1_json.find("\"wave_diagram\""), std::string::npos);
+  EXPECT_EQ(tools1_json, WriteJsonVal(tools2));
 
   yyjson_doc_free(d1);
   yyjson_doc_free(d2);

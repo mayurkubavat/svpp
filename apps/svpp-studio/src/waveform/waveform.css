@@ -228,11 +228,17 @@
   flex: none;
 }
 
-/* ---- Canvas Host, Rubber-Band Zoom Box & Marker Ruler Flags ---- */
+/* ---- Canvas Host, Sticky Virtual Viewport, Rubber-Band Zoom Box & Marker Ruler Flags ---- */
 .trace-canvas-host {
   position: relative;
-  overflow: hidden;
+  overflow: visible;
   user-select: none;
+}
+.trace-canvas-sticky {
+  position: sticky;
+  top: 0;
+  width: 100%;
+  overflow: hidden;
 }
 .trace-canvas-host.panning {
   cursor: grabbing;

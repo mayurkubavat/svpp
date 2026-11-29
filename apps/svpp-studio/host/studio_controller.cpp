@@ -882,6 +882,84 @@ Result<std::string> StudioController::ApplyUiCommandJson(std::string_view cmd_js
   return out_json;
 }
 
+Result<std::string> StudioController::ApplyWaveDiagramJson(std::string_view patch_json) {
+  yyjson_doc* doc = yyjson_read(patch_json.data(), patch_json.size(), 0);
+  if (doc == nullptr) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kInvalidOption, "apply_wave_diagram: invalid JSON payload"));
+  }
+  yyjson_val* root = yyjson_doc_get_root(doc);
+  if (root == nullptr || !yyjson_is_obj(root)) {
+    yyjson_doc_free(doc);
+    return std::unexpected(
+        Error::Make(ErrorCode::kInvalidOption, "apply_wave_diagram: JSON root must be an object"));
+  }
+  yyjson_val* patch = yyjson_obj_get(root, "patch");
+  if (patch == nullptr || !yyjson_is_obj(patch)) {
+    patch = root;
+  }
+
+  size_t raw_len = 0;
+  char* raw_buf = yyjson_val_write(patch, 0, &raw_len);
+  std::string normalized(raw_buf != nullptr ? raw_buf : "{}", raw_buf != nullptr ? raw_len : 2);
+  std::free(raw_buf);
+
+  const std::string op = detail::OptStr(patch, "op").value_or("merge");
+  const std::vector<std::string> sigs = detail::ParseStringArray(patch, "signals");
+  std::optional<CmdFocusTime> focus_cmd;
+  if (yyjson_val* vp = yyjson_obj_get(patch, "viewport"); vp != nullptr && yyjson_is_obj(vp)) {
+    focus_cmd = CmdFocusTime{
+        .t_start = detail::OptU64(vp, "t_start").value_or(0u),
+        .t_end = detail::OptU64(vp, "t_end").value_or(std::max<uint64_t>(20u, last_run_.end_time)),
+        .cursor_primary = detail::OptU64(vp, "cursor_primary"),
+        .cursor_secondary = detail::OptU64(vp, "cursor_secondary"),
+    };
+  }
+  yyjson_doc_free(doc);
+
+  std::string ui_json;
+  bool ui_changed = false;
+  {
+    const std::scoped_lock lk(mu_);
+    if (op == "clear") {
+      wave_diagram_json_.reset();
+    } else {
+      wave_diagram_json_ = normalized;
+    }
+    if (!sigs.empty()) {
+      if (op == "replace") {
+        (void)ui_.Apply(CmdSetWatchedSignals{.signals = sigs});
+      } else {
+        (void)ui_.Apply(CmdAddSignals{.signals = sigs});
+      }
+      ui_changed = true;
+    }
+    if (focus_cmd.has_value()) {
+      (void)ui_.Apply(*focus_cmd);
+      ui_changed = true;
+    }
+    console_.push_back(ConsoleLine{
+        .source = "diagram",
+        .headline = fmt::format("Applied wave_diagram ({})", op),
+        .detail = "",
+    });
+    if (ui_changed) {
+      PublishMailboxStateUnlocked();
+      ui_json = ui_.Snapshot().ToJson();
+    }
+  }
+  if (ui_changed) {
+    PublishEvent("ui_state", std::move(ui_json));
+  }
+  PublishEvent("wave_diagram_patch", normalized);
+  return normalized;
+}
+
+std::string StudioController::GetWaveDiagramJson() {
+  const std::scoped_lock lk(mu_);
+  return wave_diagram_json_.value_or("null");
+}
+
 void StudioController::PollMailboxOnce() {
   std::optional<std::filesystem::path> mb;
   {
@@ -906,7 +984,15 @@ void StudioController::PollMailboxOnce() {
     ss << in.rdbuf();
     const std::string raw = ss.str();
     std::filesystem::remove(entry.path(), ec);
-    if (auto applied = ApplyUiCommandJson(raw); applied.has_value()) {
+    bool is_wave_diagram = false;
+    if (yyjson_doc* mdoc = yyjson_read(raw.data(), raw.size(), 0); mdoc != nullptr) {
+      yyjson_val* mroot = yyjson_doc_get_root(mdoc);
+      const auto act = detail::OptStr(mroot, "action");
+      is_wave_diagram = act.has_value() && *act == "wave_diagram";
+      yyjson_doc_free(mdoc);
+    }
+    auto applied = is_wave_diagram ? ApplyWaveDiagramJson(raw) : ApplyUiCommandJson(raw);
+    if (applied.has_value()) {
       const std::scoped_lock lk(mu_);
       ++mcp_commands_processed_;
       mcp_last_command_ = entry.path().filename().string();

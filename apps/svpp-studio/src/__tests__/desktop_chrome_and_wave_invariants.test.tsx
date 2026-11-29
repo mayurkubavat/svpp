@@ -18,6 +18,8 @@ import { SourceView } from "../components/SourceView";
 import { TraceView } from "../components/TraceView";
 import { createMockWaveformWindow, createMockWorkspace } from "../mockData";
 import { useStudioStore } from "../store/studioStore";
+import type { SignalTraceRow } from "../types";
+import { RULER_H, renderWaveformCanvas, type DisplayRow } from "../waveform/canvasRenderer";
 
 beforeEach(() => {
   delete document.documentElement.dataset.platform;
@@ -399,5 +401,247 @@ describe("svWave hierarchical signal groups & nested subgroups", () => {
     const restored = useStudioStore.getState().traceGroups;
     expect(restored).toHaveLength(2);
     expect(restored.find((g) => g.id === subId)?.parentId).toBe(parentId);
+  });
+});
+
+describe("WaveDrom-inspired overlays: auto-causal arrows, manual relations, ref-clock, time folds & diagram patches", () => {
+  it("composes, mixes, updates, and persists relations, ref-clock, and time folds via applyWaveDiagramPatch and .svppw", async () => {
+    const {
+      createTimelineProjection,
+      deriveCausalRelations,
+      extractClockEdges,
+      countClockCyclesBetween,
+    } = await import("../waveform/diagramOverlays");
+
+    const store = useStudioStore.getState();
+    await store.init();
+    const wave = useStudioStore.getState().waveform!;
+    const sigs = wave.rows.map((r) => r.path);
+    expect(sigs.length).toBeGreaterThanOrEqual(3);
+
+    // 1. Dead-zone time folding compresses [40..80] into a compact break glyph and roundtrips xToTime/timeToX
+    const proj = createTimelineProjection(0, 140, 700, [{ id: "f1", tStart: 40, tEnd: 80, label: "idle" }]);
+    expect(proj.visibleFolds).toHaveLength(1);
+    const xBefore = proj.timeToX(40);
+    const xAfter = proj.timeToX(80);
+    expect(xAfter - xBefore).toBeLessThanOrEqual(24);
+    expect(Math.abs(proj.xToTime(proj.timeToX(20)) - 20)).toBeLessThan(0.5);
+    expect(Math.abs(proj.xToTime(proj.timeToX(110)) - 110)).toBeLessThan(0.5);
+
+    // 2. Reference clock edge extraction & cycle counting
+    const clkRow = wave.rows.find((r) => r.name === "clk") ?? wave.rows[0];
+    const edges = extractClockEdges(clkRow, "posedge");
+    expect(edges.length).toBeGreaterThan(2);
+    const cyc = countClockCyclesBetween(edges[0], edges[2], edges);
+    expect(cyc).toBe(2);
+
+    // 3. Auto-causal arrows derived from evidence cone
+    const autoArrows = deriveCausalRelations(
+      useStudioStore.getState().workspace?.last_evidence,
+      null,
+      new Set(sigs),
+    );
+    expect(autoArrows.length).toBeGreaterThanOrEqual(1);
+    expect(autoArrows[0].source).toBe("causal");
+
+    // 4. Promptable composable applyWaveDiagramPatch (merge, mix, remove, clear)
+    await useStudioStore.getState().applyWaveDiagramPatch({
+      op: "merge",
+      refClock: { signal: clkRow.path, edge: "posedge", showEdgeArrows: true, showCycleRuler: true },
+      relations: [
+        {
+          id: "r-setup",
+          fromSignal: sigs[0],
+          fromTime: 10,
+          toSignal: sigs[1],
+          toTime: 30,
+          style: "spline",
+          label: "req ~> ack ({dt})",
+          color: "rose",
+        },
+      ],
+      timeFolds: [{ id: "fold-1", tStart: 50, tEnd: 80, label: "sleep" }],
+    });
+
+    let st = useStudioStore.getState();
+    expect(st.refClock?.signal).toBe(clkRow.path);
+    expect(st.waveRelations).toHaveLength(1);
+    expect(st.waveTimeFolds).toHaveLength(1);
+
+    // Mix in a second orthogonal arrow without clobbering the first
+    await useStudioStore.getState().applyWaveDiagramPatch({
+      op: "merge",
+      relations: [
+        {
+          id: "r-lat",
+          fromSignal: sigs[1],
+          fromTime: 30,
+          toSignal: sigs[2],
+          toTime: 50,
+          style: "span",
+          color: "emerald",
+        },
+      ],
+    });
+    st = useStudioStore.getState();
+    expect(st.waveRelations).toHaveLength(2);
+
+    // .svppw roundtrip preserves relations, timeFolds, refClock, showCausalArrows
+    const layoutJson = JSON.stringify(st.serializeSvppwLayout());
+    await useStudioStore.getState().applyWaveDiagramPatch({ op: "clear" });
+    expect(useStudioStore.getState().waveRelations).toHaveLength(0);
+    expect(useStudioStore.getState().waveTimeFolds).toHaveLength(0);
+    expect(useStudioStore.getState().refClock).toBeNull();
+
+    await useStudioStore.getState().loadSvppwLayout(layoutJson);
+    const restored = useStudioStore.getState();
+    expect(restored.waveRelations).toHaveLength(2);
+    expect(restored.waveTimeFolds).toHaveLength(1);
+    expect(restored.refClock?.signal).toBe(clkRow.path);
+  });
+
+  it("renders dedicated vertical scrollbar and draws scrolled bottom signals inside virtualized viewport", () => {
+    // Regression test for svWave Flexbox stretch + overflow:hidden blanking signals below initial viewport
+    const templateRow = createMockWaveformWindow(createMockWorkspace("x-origin")).rows[0];
+    const manyRows: SignalTraceRow[] = Array.from({ length: 45 }, (_, i) => ({
+      ...templateRow,
+      path: `soc.sig_${i}`,
+      name: `sig_${i}`,
+      scope: "soc",
+      width: 1,
+      signed: false,
+      value_at_c1: i % 2 === 0 ? "1'b1" : "1'b0",
+      has_x_at_c1: false,
+      has_z_at_c1: false,
+      in_cone: false,
+      segments: [
+        {
+          t_start: 0,
+          t_end: 50,
+          value: "1'b0",
+          hex: "0",
+          bin: "0",
+          dec: "0",
+          signed_dec: "0",
+          bit4: "0",
+          has_x: false,
+          has_z: false,
+          forced: false,
+        },
+        {
+          t_start: 50,
+          t_end: 100,
+          value: "1'b1",
+          hex: "1",
+          bin: "1",
+          dec: "1",
+          signed_dec: "1",
+          bit4: "1",
+          has_x: false,
+          has_z: false,
+          forced: false,
+        },
+      ],
+    }));
+
+    const { getByTestId } = render(
+      <TraceView
+        waveform={{
+          t_start: 0,
+          t_end: 100,
+          end_time: 100,
+          cursor_primary: 50,
+          cursor_secondary: null,
+          rows: manyRows,
+        }}
+        annotations={[]}
+        radix="hex"
+        theme="graphite-mono-light"
+        selectedSignal={null}
+        onSelectSignal={() => {}}
+        onFocusTime={() => {}}
+        onZoomBy={() => {}}
+        onRemoveSignal={() => {}}
+        onRunCone={() => {}}
+        onRunXOrigin={() => {}}
+      />,
+    );
+
+    expect(getByTestId("wave-vscroll")).toBeTruthy();
+    expect(getByTestId("wave-vscroll-up")).toBeTruthy();
+    expect(getByTestId("wave-vscroll-down")).toBeTruthy();
+    expect(getByTestId("wave-vscroll-thumb")).toBeTruthy();
+
+    // Verify canvasRenderer virtualizes to viewportH=360 and paints bottom rows at scrollTop=900
+    const drawnYs: number[] = [];
+    const mockCtx = {
+      save() {},
+      restore() {},
+      setTransform() {},
+      beginPath() {},
+      rect() {},
+      clip() {},
+      closePath() {},
+      fillRect() {},
+      strokeRect() {},
+      moveTo(_x: number, y: number) {
+        drawnYs.push(y);
+      },
+      lineTo(_x: number, y: number) {
+        drawnYs.push(y);
+      },
+      stroke() {},
+      fill() {},
+      fillText() {},
+      setLineDash() {},
+      measureText: (t: string) => ({ width: t.length * 6 }),
+    };
+    const fakeCanvas = {
+      width: 0,
+      height: 0,
+      getContext: () => mockCtx,
+    } as unknown as HTMLCanvasElement;
+
+    const displayRows: DisplayRow[] = manyRows.map((row, i) => ({
+      kind: "signal",
+      row,
+      cfg: {},
+      isExpanded: false,
+      rawIndex: i,
+      height: 30,
+      y: RULER_H + i * 30,
+    }));
+    const totalH = RULER_H + manyRows.length * 30 + 8; // 1384px
+
+    renderWaveformCanvas({
+      canvas: fakeCanvas,
+      canvasW: 640,
+      totalH,
+      scrollTop: 900,
+      viewportH: 360,
+      displayRows,
+      annotations: [],
+      markers: [],
+      tStart: 0,
+      tEnd: 100,
+      c1: 50,
+      c2: null,
+      radix: "hex",
+      theme: "graphite-mono-light",
+      timescale: {
+        timeunit_exp: -9,
+        timeprecision_exp: -9,
+        time_precision_step: 1,
+        time_unit_label: "ns",
+        timescale_str: "1ns / 1ns",
+      },
+      hover: null,
+    });
+
+    // Backing store height is clamped to viewportH (360 * dpr), not unbounded 1384px
+    expect(fakeCanvas.height).toBe(360);
+    // Scrolled bottom lanes (rows 30..41) must have drawn waveform vertices inside [RULER_H, 360]
+    const laneVertices = drawnYs.filter((y) => y > RULER_H + 5 && y < 355);
+    expect(laneVertices.length).toBeGreaterThan(20);
   });
 });

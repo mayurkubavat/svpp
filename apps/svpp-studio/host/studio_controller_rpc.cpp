@@ -131,6 +131,12 @@ Result<std::string> StudioController::DispatchRpc(std::string_view method,
       }
       return *loaded_layout_json_;
     }
+    if (method == "apply_wave_diagram") {
+      return ApplyWaveDiagramJson(args_json);
+    }
+    if (method == "get_wave_diagram") {
+      return GetWaveDiagramJson();
+    }
     if (method == "apply_ui_command") {
       if (args != nullptr && yyjson_is_obj(args)) {
         if (yyjson_val* c = yyjson_obj_get(args, "command"); c != nullptr) {

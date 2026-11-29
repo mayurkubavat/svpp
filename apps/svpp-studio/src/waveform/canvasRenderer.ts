@@ -7,14 +7,24 @@ import type {
   PowerDomainSummary,
   PowerReportPayload,
   Radix,
+  RefClockConfig,
   SignalTraceRow,
   TraceDisplayMode,
   TraceGroup,
   TraceSignalConfig,
   UiAnnotation,
   WaveMarker,
+  WaveRelation,
+  WaveTimeFold,
 } from "../types";
 import { decodeSegmentWithPlugin } from "./decoders";
+import {
+  createTimelineProjection,
+  extractClockEdges,
+  paintRefClockOverlay,
+  paintTimeFoldsOverlay,
+  paintWaveRelationsOverlay,
+} from "./diagramOverlays";
 import {
   colorHexForPreset,
   computeAnalogScale,
@@ -101,6 +111,8 @@ export interface RenderWaveformParams {
   canvas: HTMLCanvasElement;
   canvasW: number;
   totalH: number;
+  scrollTop?: number;
+  viewportH?: number;
   displayRows: readonly DisplayRow[];
   annotations: readonly UiAnnotation[];
   markers: readonly WaveMarker[];
@@ -110,6 +122,10 @@ export interface RenderWaveformParams {
   showSvaOverlay?: boolean;
   showUpfOverlay?: boolean;
   showDiffOverlay?: boolean;
+  relations?: readonly WaveRelation[];
+  timeFolds?: readonly WaveTimeFold[];
+  refClock?: RefClockConfig | null;
+  pendingRelationAnchor?: { signal: string; time: number } | null;
   tStart: number;
   tEnd: number;
   c1: number | null;
@@ -254,6 +270,8 @@ export function renderWaveformCanvas({
   canvas,
   canvasW,
   totalH,
+  scrollTop = 0,
+  viewportH = 0,
   displayRows,
   annotations,
   markers,
@@ -263,6 +281,10 @@ export function renderWaveformCanvas({
   showSvaOverlay = true,
   showUpfOverlay = true,
   showDiffOverlay = true,
+  relations = [],
+  timeFolds = [],
+  refClock = null,
+  pendingRelationAnchor = null,
   tStart,
   tEnd,
   c1,
@@ -275,9 +297,15 @@ export function renderWaveformCanvas({
   const rawCtx = canvas.getContext("2d");
   if (!rawCtx) return;
 
+  const contentH = Number.isFinite(totalH) && totalH > 0 ? totalH : RULER_H + 36;
+  const hasViewport = Number.isFinite(viewportH) && viewportH > RULER_H + 16;
+  const safeH = hasViewport ? Math.min(contentH, Math.ceil(viewportH)) : contentH;
+  const maxScroll = Math.max(0, contentH - safeH);
+  const scrollY = hasViewport ? Math.max(0, Math.min(maxScroll, Math.floor(scrollTop))) : 0;
+
   recordCanvasRenderMeta({
     width: canvasW,
-    height: totalH,
+    height: safeH,
     rowCount: displayRows.length,
     tStart,
     tEnd,
@@ -285,7 +313,6 @@ export function renderWaveformCanvas({
   const ctx = createValidatingContext(rawCtx);
 
   const safeW = Number.isFinite(canvasW) && canvasW > 0 ? canvasW : 240;
-  const safeH = Number.isFinite(totalH) && totalH > 0 ? totalH : RULER_H + 36;
   const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
   canvas.width = Math.round(safeW * dpr);
   canvas.height = Math.round(safeH * dpr);
@@ -294,8 +321,9 @@ export function renderWaveformCanvas({
   const pal = readWaveformPalette(theme);
   const safeStart = Number.isFinite(tStart) ? tStart : 0;
   const safeEnd = Number.isFinite(tEnd) && tEnd > safeStart ? tEnd : safeStart + 1;
-  const span = Math.max(1e-9, safeEnd - safeStart);
-  const timeToX = (t: number) => ((t - safeStart) / span) * safeW;
+  const projection = createTimelineProjection(safeStart, safeEnd, safeW, timeFolds);
+  const span = Math.max(1e-9, projection.effectiveSpan);
+  const timeToX = projection.timeToX;
 
   // Background + Ruler
   ctx.fillStyle = pal.bg;
@@ -333,10 +361,19 @@ export function renderWaveformCanvas({
     ctx.fillText(formatTimeWithUnit(t, timescale), x + 3, RULER_H / 2);
   }
 
-  // Signal Lanes
+  // Signal Lanes (virtualized to the visible viewport band [RULER_H, safeH] shifted by -scrollY)
+  ctx.save();
+  if (typeof ctx.clip === "function") {
+    ctx.beginPath();
+    ctx.rect(0, RULER_H, safeW, Math.max(0, safeH - RULER_H));
+    ctx.clip();
+  }
   displayRows.forEach((drow, idx) => {
-    const y0 = drow.y;
+    const y0 = drow.y - scrollY;
     const rowH = drow.height;
+    if (y0 + rowH < RULER_H || y0 > safeH) {
+      return;
+    }
     const padY = rowH <= 22 ? 3 : 4;
     const top = y0 + padY;
     const bot = y0 + rowH - padY;
@@ -661,6 +698,7 @@ export function renderWaveformCanvas({
       }
     }
   });
+  ctx.restore();
 
   // Timeline Annotations
   for (const ann of annotations) {
@@ -678,7 +716,7 @@ export function renderWaveformCanvas({
     ctx.lineWidth = 1.25;
     ctx.beginPath();
     ctx.moveTo(x, RULER_H);
-    ctx.lineTo(x, totalH);
+    ctx.lineTo(x, safeH);
     ctx.stroke();
     ctx.restore();
   }
@@ -764,20 +802,22 @@ export function renderWaveformCanvas({
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(hx, RULER_H);
-    ctx.lineTo(hx, totalH);
+    ctx.lineTo(hx, safeH);
     ctx.stroke();
     if (hover.snappedToEdge && hover.rowY !== null && hover.rowH !== null) {
-      const cy = hover.rowY + hover.rowH / 2;
-      ctx.globalAlpha = 1;
-      ctx.setLineDash([]);
-      ctx.fillStyle = pal.c1;
-      ctx.beginPath();
-      ctx.moveTo(hx, cy - 4);
-      ctx.lineTo(hx + 4, cy);
-      ctx.lineTo(hx, cy + 4);
-      ctx.lineTo(hx - 4, cy);
-      ctx.closePath();
-      ctx.fill();
+      const cy = hover.rowY - scrollY + hover.rowH / 2;
+      if (cy >= RULER_H && cy <= safeH) {
+        ctx.globalAlpha = 1;
+        ctx.setLineDash([]);
+        ctx.fillStyle = pal.c1;
+        ctx.beginPath();
+        ctx.moveTo(hx, cy - 4);
+        ctx.lineTo(hx + 4, cy);
+        ctx.lineTo(hx, cy + 4);
+        ctx.lineTo(hx - 4, cy);
+        ctx.closePath();
+        ctx.fill();
+      }
     }
     ctx.restore();
   }
@@ -791,7 +831,7 @@ export function renderWaveformCanvas({
     ctx.lineWidth = 1.5;
     ctx.beginPath();
     ctx.moveTo(x, 0);
-    ctx.lineTo(x, totalH);
+    ctx.lineTo(x, safeH);
     ctx.stroke();
     ctx.restore();
   }
@@ -803,7 +843,68 @@ export function renderWaveformCanvas({
     ctx.lineWidth = 1.75;
     ctx.beginPath();
     ctx.moveTo(x, 0);
-    ctx.lineTo(x, totalH);
+    ctx.lineTo(x, safeH);
     ctx.stroke();
+  }
+
+  // WaveDrom-Inspired Overlays:
+  // 1) Dead-Zone Time Folding (`≈` vertical break slashes)
+  if (projection.visibleFolds.length > 0) {
+    paintTimeFoldsOverlay({
+      ctx,
+      visibleFolds: projection.visibleFolds,
+      rulerH: RULER_H,
+      safeH,
+      timescale,
+      pal,
+    });
+  }
+
+  // 2) Reference Clock (`▲`/`▼` edge arrowheads + Tock cycle-index ruler `#0, #1, ...`)
+  const refClockDisplayRow = refClock
+    ? displayRows.find(
+        (d): d is Extract<DisplayRow, { kind: "signal" }> =>
+          d.kind === "signal" && d.row.path === refClock.signal,
+      )
+    : undefined;
+  const clockEdges = refClock
+    ? extractClockEdges(refClockDisplayRow?.row, refClock.edge ?? "posedge")
+    : [];
+  if (refClock && clockEdges.length > 0) {
+    paintRefClockOverlay({
+      ctx,
+      refClock,
+      clockRow: refClockDisplayRow?.row,
+      clockDisplayRow: refClockDisplayRow,
+      clockEdges,
+      tStart: safeStart,
+      tEnd: safeEnd,
+      rulerH: RULER_H,
+      safeW,
+      safeH,
+      scrollY,
+      timeToX,
+      pal,
+    });
+  }
+
+  // 3) Auto-Causal & Manual Signal-to-Signal Relation Arrows (`~>`, `-|>`, `->`, `<->`)
+  if (relations.length > 0 || pendingRelationAnchor) {
+    paintWaveRelationsOverlay({
+      ctx,
+      relations,
+      displayRows,
+      tStart: safeStart,
+      tEnd: safeEnd,
+      safeW,
+      safeH,
+      rulerH: RULER_H,
+      scrollY,
+      timeToX,
+      timescale,
+      clockEdges,
+      pal,
+      pendingAnchor: pendingRelationAnchor,
+    });
   }
 }

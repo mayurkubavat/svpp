@@ -46,6 +46,52 @@ export interface WaveMarker {
   note?: string;
 }
 
+export type WaveRelationStyle = "spline" | "ortho" | "straight" | "span";
+
+export interface WaveRelation {
+  id: string;
+  fromSignal: string;
+  fromTime: number;
+  toSignal: string;
+  toTime: number;
+  style?: WaveRelationStyle;
+  label?: string;
+  color?: TraceColorPreset;
+  source?: "manual" | "causal" | "mcp";
+}
+
+export interface WaveTimeFold {
+  id: string;
+  tStart: number;
+  tEnd: number;
+  label?: string;
+}
+
+export interface RefClockConfig {
+  signal: string;
+  edge?: "posedge" | "negedge";
+  showEdgeArrows?: boolean;
+  showCycleRuler?: boolean;
+}
+
+export interface WaveDiagramPatch {
+  op?: "merge" | "replace" | "clear";
+  signals?: string[];
+  groups?: TraceGroup[];
+  removeGroups?: string[];
+  signalConfigs?: Record<string, TraceSignalConfig>;
+  relations?: WaveRelation[];
+  removeRelations?: string[];
+  timeFolds?: WaveTimeFold[];
+  removeTimeFolds?: string[];
+  refClock?: RefClockConfig | null;
+  markers?: WaveMarker[];
+  removeMarkers?: string[];
+  showCausalArrows?: boolean;
+  radix?: Radix;
+  viewport?: UiViewport;
+}
+
 export interface TimescaleFields {
   timeunit_exp?: number;
   timeprecision_exp?: number;
@@ -81,6 +127,10 @@ export interface SvppwLayout {
   signalConfigs: Record<string, TraceSignalConfig>;
   expandedBuses: string[];
   markers?: WaveMarker[];
+  relations?: WaveRelation[];
+  timeFolds?: WaveTimeFold[];
+  refClock?: RefClockConfig | null;
+  showCausalArrows?: boolean;
   radix?: Radix;
   viewport?: UiViewport;
 }

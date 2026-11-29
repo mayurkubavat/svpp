@@ -20,6 +20,7 @@ import type {
   TraceSignalConfig,
   UiAnnotation,
   WaveMarker,
+  WaveRelationStyle,
   WaveformWindowPayload,
 } from "../types";
 import {
@@ -30,6 +31,10 @@ import {
   type DisplayRow,
   type HoverSnapIndicator,
 } from "../waveform/canvasRenderer";
+import {
+  createTimelineProjection,
+  deriveCausalRelations,
+} from "../waveform/diagramOverlays";
 import {
   colorHexForPreset,
   formatC1Value,
@@ -212,7 +217,19 @@ export function TraceView({
 }) {
   // Additional Track 4 waveform state from central Zustand store (no App.tsx prop edits needed)
   const workspace = useStudioStore((s) => s.workspace);
+  const lastActiveLoads = useStudioStore((s) => s.lastActiveLoads);
   const waveMarkers = useStudioStore((s) => s.waveMarkers);
+  const waveRelations = useStudioStore((s) => s.waveRelations);
+  const waveTimeFolds = useStudioStore((s) => s.waveTimeFolds);
+  const refClock = useStudioStore((s) => s.refClock);
+  const showCausalArrows = useStudioStore((s) => s.showCausalArrows);
+  const addWaveRelation = useStudioStore((s) => s.addWaveRelation);
+  const clearWaveRelations = useStudioStore((s) => s.clearWaveRelations);
+  const addTimeFold = useStudioStore((s) => s.addTimeFold);
+  const removeTimeFold = useStudioStore((s) => s.removeTimeFold);
+  const clearTimeFolds = useStudioStore((s) => s.clearTimeFolds);
+  const setRefClock = useStudioStore((s) => s.setRefClock);
+  const setShowCausalArrows = useStudioStore((s) => s.setShowCausalArrows);
   const snapToEdge = useStudioStore((s) => s.snapToEdge);
   const zoomHistory = useStudioStore((s) => s.zoomHistory);
   const zoomHistoryIndex = useStudioStore((s) => s.zoomHistoryIndex);
@@ -241,10 +258,21 @@ export function TraceView({
   const clearDiffOverlay = useStudioStore((s) => s.clearDiffOverlay);
 
   const rootRef = useRef<HTMLDivElement>(null);
+  const traceGridRef = useRef<HTMLDivElement>(null);
   const canvasHostRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const vScrollTrackRef = useRef<HTMLDivElement>(null);
+  const vScrollDragRef = useRef<{
+    startClientY: number;
+    origScrollTop: number;
+    maxScroll: number;
+    trackH: number;
+    thumbPx: number;
+  } | null>(null);
 
   const [canvasW, setCanvasW] = useState(640);
+  const [viewportH, setViewportH] = useState(0);
+  const [scrollTop, setScrollTop] = useState(0);
   const [dropActive, setDropActive] = useState(false);
   const [dragOverRowPath, setDragOverRowPath] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
@@ -262,6 +290,12 @@ export function TraceView({
   const [searchMode, setSearchMode] = useState<WaveSearchMode>("eq");
   const [searchQuery, setSearchQuery] = useState("");
   const [searchStatus, setSearchStatus] = useState<string | null>(null);
+  const [arrowMode, setArrowMode] = useState(false);
+  const [arrowStyle, setArrowStyle] = useState<WaveRelationStyle>("spline");
+  const [pendingArrowAnchor, setPendingArrowAnchor] = useState<{
+    signal: string;
+    time: number;
+  } | null>(null);
 
   const [rubberBand, setRubberBand] = useState<RubberBandState | null>(null);
   const [hoverIndicator, setHoverIndicator] = useState<HoverSnapIndicator | null>(null);
@@ -399,17 +433,61 @@ export function TraceView({
 
   useEffect(() => {
     const host = canvasHostRef.current;
-    if (!host) return;
-    const measure = () => setCanvasW(Math.max(240, Math.floor(host.clientWidth || 640)));
+    const grid = traceGridRef.current;
+    if (!host && !grid) return;
+    const measure = () => {
+      if (host) {
+        setCanvasW(Math.max(240, Math.floor(host.clientWidth || 640)));
+      }
+      if (grid) {
+        const ch = Math.floor(grid.clientHeight || 0);
+        setViewportH(ch);
+        setScrollTop(Math.floor(grid.scrollTop || 0));
+      }
+    };
     measure();
     if (typeof ResizeObserver !== "undefined") {
       const ro = new ResizeObserver(measure);
-      ro.observe(host);
+      if (host) ro.observe(host);
+      if (grid) ro.observe(grid);
       return () => ro.disconnect();
     }
     window.addEventListener("resize", measure);
     return () => window.removeEventListener("resize", measure);
   }, []);
+
+  const effectiveCanvasH =
+    viewportH > RULER_H + 16 ? Math.min(totalH, Math.ceil(viewportH)) : totalH;
+  const maxScrollY = Math.max(0, totalH - effectiveCanvasH);
+  const effectiveScrollTop = Math.max(0, Math.min(maxScrollY, scrollTop));
+  const canScrollY = maxScrollY > 1;
+  const vThumbHeightPct =
+    totalH > 0 ? Math.max(8, Math.min(100, (effectiveCanvasH / totalH) * 100)) : 100;
+  const vThumbTopPct =
+    maxScrollY > 0
+      ? Math.max(
+          0,
+          Math.min(100 - vThumbHeightPct, (effectiveScrollTop / maxScrollY) * (100 - vThumbHeightPct)),
+        )
+      : 0;
+
+  const scrollVerticalTo = useCallback(
+    (nextTop: number) => {
+      const clamped = Math.max(0, Math.min(maxScrollY, Math.round(nextTop)));
+      if (traceGridRef.current) {
+        traceGridRef.current.scrollTop = clamped;
+      }
+      setScrollTop(clamped);
+    },
+    [maxScrollY],
+  );
+
+  // Clamp scrollTop when groups collapse or signals are removed
+  useEffect(() => {
+    if (scrollTop > maxScrollY) {
+      scrollVerticalTo(maxScrollY);
+    }
+  }, [scrollTop, maxScrollY, scrollVerticalTo]);
 
   // Global dragend cleanup so drop highlights never stick on cancel
   useEffect(() => {
@@ -444,19 +522,29 @@ export function TraceView({
     };
   }, []);
 
-  const xToSnappedTime = useCallback(
-    (localX: number) => {
-      const rel = Math.max(0, Math.min(1, localX / Math.max(1, canvasW)));
-      const raw = tStart + rel * (tEnd - tStart);
-      return snapToTimescale(raw, step, 0, endMax);
-    },
-    [tStart, tEnd, canvasW, step, endMax],
+  const projection = useMemo(
+    () => createTimelineProjection(tStart, tEnd, canvasW, waveTimeFolds),
+    [tStart, tEnd, canvasW, waveTimeFolds],
   );
 
-  const timeToX = useCallback(
-    (t: number) => ((t - tStart) / Math.max(1, tEnd - tStart)) * canvasW,
-    [tStart, tEnd, canvasW],
+  const visibleSignalSet = useMemo(() => new Set(rows.map((r) => r.path)), [rows]);
+
+  const effectiveRelations = useMemo(() => {
+    const auto = showCausalArrows
+      ? deriveCausalRelations(workspace?.last_evidence, lastActiveLoads, visibleSignalSet)
+      : [];
+    return [...auto, ...waveRelations];
+  }, [showCausalArrows, workspace?.last_evidence, lastActiveLoads, visibleSignalSet, waveRelations]);
+
+  const xToSnappedTime = useCallback(
+    (localX: number) => {
+      const raw = projection.xToTime(localX);
+      return snapToTimescale(raw, step, 0, endMax);
+    },
+    [projection, step, endMax],
   );
+
+  const timeToX = useCallback((t: number) => projection.timeToX(t), [projection]);
 
   const centerCursorAt = useCallback(
     (targetTime: number) => {
@@ -552,6 +640,19 @@ export function TraceView({
         handleDropMarkerAt(anchor);
         return;
       }
+      if (lower === "a" && !e.metaKey && !e.ctrlKey && !e.altKey && insideWave) {
+        e.preventDefault();
+        setArrowMode((v) => {
+          if (v) setPendingArrowAnchor(null);
+          return !v;
+        });
+        return;
+      }
+      if (e.key === "Escape" && (arrowMode || pendingArrowAnchor)) {
+        setPendingArrowAnchor(null);
+        setArrowMode(false);
+        return;
+      }
       if (e.key === "[" && !e.metaKey && !e.ctrlKey) {
         e.preventDefault();
         void zoomBack();
@@ -631,6 +732,8 @@ export function TraceView({
     centerCursorAt,
     onRemoveSignal,
     onSetSignalConfig,
+    arrowMode,
+    pendingArrowAnchor,
   ]);
 
   // Marching Mode: track right edge as live simulation advances
@@ -662,6 +765,8 @@ export function TraceView({
         canvas,
         canvasW,
         totalH,
+        scrollTop: effectiveScrollTop,
+        viewportH,
         displayRows,
         annotations,
         markers: waveMarkers,
@@ -671,6 +776,10 @@ export function TraceView({
         showSvaOverlay,
         showUpfOverlay,
         showDiffOverlay,
+        relations: effectiveRelations,
+        timeFolds: waveTimeFolds,
+        refClock,
+        pendingRelationAnchor: pendingArrowAnchor,
         tStart: curStart,
         tEnd: curEnd,
         c1,
@@ -735,8 +844,14 @@ export function TraceView({
     showSvaOverlay,
     showUpfOverlay,
     showDiffOverlay,
+    effectiveRelations,
+    waveTimeFolds,
+    refClock,
+    pendingArrowAnchor,
     canvasW,
     totalH,
+    effectiveScrollTop,
+    viewportH,
     tStart,
     tEnd,
     c1,
@@ -793,10 +908,11 @@ export function TraceView({
   wheelHandlerRef.current = (e: WheelEvent) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    e.preventDefault();
     const absX = Math.abs(e.deltaX);
     const absY = Math.abs(e.deltaY);
-    if (!e.ctrlKey && (e.shiftKey || (absX > absY && absX > 0))) {
+    // 1) Horizontal two-finger pan or Shift+Wheel always pans timeline horizontally
+    if (!e.ctrlKey && !e.metaKey && (e.shiftKey || (absX > absY && absX > 0))) {
+      e.preventDefault();
       const deltaPx = absX > absY ? e.deltaX : e.deltaY;
       const span = Math.max(step, tEnd - tStart);
       const dt = (deltaPx / Math.max(1, canvasW)) * span;
@@ -804,6 +920,18 @@ export function TraceView({
       return;
     }
     if (absY === 0) return;
+    // 2) When signals overflow vertically, plain vertical wheel scrolls the trace list;
+    //    pinch / Ctrl+Wheel / Cmd+Wheel always zooms horizontally.
+    const grid = traceGridRef.current;
+    const hasVerticalOverflow =
+      grid !== null && grid.scrollHeight > grid.clientHeight + 2 && maxScrollY > 1;
+    if (!e.ctrlKey && !e.metaKey && hasVerticalOverflow) {
+      e.preventDefault();
+      scrollVerticalTo((grid?.scrollTop ?? effectiveScrollTop) + e.deltaY);
+      return;
+    }
+    // 3) Zoom horizontally anchored at pointer time
+    e.preventDefault();
     const rect = canvas.getBoundingClientRect();
     const anchor = xToSnappedTime(e.clientX - rect.left);
     const factor = e.deltaY < 0 ? 0.78 : 1.28;
@@ -882,8 +1010,51 @@ export function TraceView({
     window.addEventListener("mouseup", onUp);
   };
 
+  const onVScrollTrackMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || !canScrollY) return;
+    const track = vScrollTrackRef.current;
+    if (!track) return;
+    const rect = track.getBoundingClientRect();
+    if (rect.height <= 0) return;
+    const frac = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    scrollVerticalTo(frac * totalH - effectiveCanvasH / 2);
+  };
+
+  const onVScrollThumbMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || !canScrollY) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const track = vScrollTrackRef.current;
+    const trackH = track ? Math.max(1, track.getBoundingClientRect().height) : 200;
+    const thumbPx = (vThumbHeightPct / 100) * trackH;
+    vScrollDragRef.current = {
+      startClientY: e.clientY,
+      origScrollTop: effectiveScrollTop,
+      maxScroll: maxScrollY,
+      trackH,
+      thumbPx,
+    };
+    const onMove = (ev: MouseEvent) => {
+      const drag = vScrollDragRef.current;
+      if (!drag) return;
+      const dy = ev.clientY - drag.startClientY;
+      const travelPx = Math.max(1, drag.trackH - drag.thumbPx);
+      scrollVerticalTo(drag.origScrollTop + (dy / travelPx) * drag.maxScroll);
+    };
+    const onUp = () => {
+      vScrollDragRef.current = null;
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const localYToContentY = (localY: number) =>
+    localY < RULER_H ? localY : localY + effectiveScrollTop;
+
   const computePointerTime = (localX: number, localY: number) => {
-    const hoveredRow = findDisplayRowAtY(displayRows, localY);
+    const hoveredRow = findDisplayRowAtY(displayRows, localYToContentY(localY));
     const sigRow =
       hoveredRow && (hoveredRow.kind === "signal" || hoveredRow.kind === "bit")
         ? hoveredRow.row
@@ -938,7 +1109,7 @@ export function TraceView({
     }
 
     if (e.button === 0) {
-      const hoveredRow = findDisplayRowAtY(displayRows, localY);
+      const hoveredRow = findDisplayRowAtY(displayRows, localYToContentY(localY));
       const startRow =
         hoveredRow && (hoveredRow.kind === "signal" || hoveredRow.kind === "bit")
           ? hoveredRow.row
@@ -1020,11 +1191,43 @@ export function TraceView({
     if (gesture.mode === "pan") return;
 
     if (!gesture.moved && e) {
-      // Single click (< 5px drag) -> place C1 or Shift+Click C2 (strictly quantized + edge-snapped)
+      // Single click (< 5px drag)
       const rect = e.currentTarget.getBoundingClientRect();
       const localX = Math.max(0, Math.min(canvasW, e.clientX - rect.left));
       const localY = e.clientY - rect.top;
+
+      // Clicking a fold pill in the ruler unfolds that dead-zone break
+      if (localY <= RULER_H && projection.visibleFolds.length > 0) {
+        const hitFold = projection.visibleFolds.find(
+          (vf) => localX >= vf.x0 - 4 && localX <= vf.x1 + 4,
+        );
+        if (hitFold) {
+          removeTimeFold(hitFold.fold.id);
+          return;
+        }
+      }
+
       const info = computePointerTime(localX, localY);
+
+      // Interactive WaveDrom Arrow Mode: click 1 = source anchor, click 2 = target anchor
+      if (arrowMode && info.sigRow) {
+        if (!pendingArrowAnchor) {
+          setPendingArrowAnchor({ signal: info.sigRow.path, time: info.time });
+        } else {
+          addWaveRelation({
+            fromSignal: pendingArrowAnchor.signal,
+            fromTime: pendingArrowAnchor.time,
+            toSignal: info.sigRow.path,
+            toTime: info.time,
+            style: arrowStyle,
+            color: "indigo",
+            source: "manual",
+          });
+          setPendingArrowAnchor(null);
+        }
+        return;
+      }
+
       if (e.shiftKey) {
         onFocusTime(tStart, tEnd, c1, info.time);
       } else {
@@ -1058,7 +1261,7 @@ export function TraceView({
       handleDropMarkerAt(snappedT);
       return;
     }
-    const drow = findDisplayRowAtY(displayRows, localY);
+    const drow = findDisplayRowAtY(displayRows, localYToContentY(localY));
     if (drow && (drow.kind === "signal" || drow.kind === "bit")) {
       const info = computePointerTime(localX, localY);
       const targetPath = drow.kind === "bit" ? drow.parentPath : drow.row.path;
@@ -1127,6 +1330,9 @@ export function TraceView({
       data-upf-overlay={showUpfOverlay ? "true" : "false"}
       data-diff-overlay={showDiffOverlay ? "true" : "false"}
       data-marching={marchingMode ? "true" : "false"}
+      data-relation-count={String(effectiveRelations.length)}
+      data-fold-count={String(waveTimeFolds.length)}
+      data-ref-clock={refClock?.signal ?? ""}
       onDragOver={onContainerDragOver}
       onDragLeave={onContainerDragLeave}
       onDrop={onContainerDrop}
@@ -1154,6 +1360,12 @@ export function TraceView({
         searchMode={searchMode}
         searchQuery={searchQuery}
         searchStatus={searchStatus}
+        arrowMode={arrowMode}
+        arrowStyle={arrowStyle}
+        relationCount={waveRelations.length}
+        showCausalArrows={showCausalArrows}
+        foldCount={waveTimeFolds.length}
+        refClockLabel={refClock?.signal ?? null}
         onZoomBack={() => void zoomBack()}
         onZoomFwd={() => void zoomForward()}
         onZoomFit={() => void fitAll()}
@@ -1165,6 +1377,25 @@ export function TraceView({
         onToggleMarkersPanel={() => setMarkersPanelOpen((v) => !v)}
         onToggleDeltaPopover={() => void handleToggleDeltaPopover()}
         onCloseDeltaPopover={() => setDeltaPopoverOpen(false)}
+        onToggleArrowMode={() => {
+          setArrowMode((v) => {
+            if (v) setPendingArrowAnchor(null);
+            return !v;
+          });
+        }}
+        onArrowStyleChange={(st) => setArrowStyle(st)}
+        onClearRelations={() => {
+          setPendingArrowAnchor(null);
+          clearWaveRelations();
+        }}
+        onToggleCausalArrows={() => setShowCausalArrows(!showCausalArrows)}
+        onFoldCursors={() => {
+          if (c1 !== null && c2 !== null && c1 !== c2) {
+            addTimeFold(Math.min(c1, c2), Math.max(c1, c2));
+          }
+        }}
+        onClearFolds={() => clearTimeFolds()}
+        onClearRefClock={() => setRefClock(null)}
         onJumpSourceLoc={(loc) => {
           const idx = loc.lastIndexOf(":");
           if (idx > 0) {
@@ -1270,9 +1501,21 @@ export function TraceView({
         </div>
       )}
 
-      <div className="trace-grid">
-        {/* Clean Signal Gutter (ZERO noisy C/X/↑/↓/× inline buttons!) */}
-        <div className="trace-labels" aria-label="Watched signals">
+      <div className="trace-body-row">
+        <div
+          className="trace-grid"
+          ref={traceGridRef}
+          data-testid="trace-grid"
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            setScrollTop(Math.floor(el.scrollTop));
+            if (el.clientHeight > 0 && Math.floor(el.clientHeight) !== viewportH) {
+              setViewportH(Math.floor(el.clientHeight));
+            }
+          }}
+        >
+          {/* Clean Signal Gutter (ZERO noisy C/X/↑/↓/× inline buttons!) */}
+          <div className="trace-labels" aria-label="Watched signals" style={{ minHeight: totalH }}>
           <div className="trace-label-head small muted">
             <span>Signal</span>
             <span className="spacer" />
@@ -1618,77 +1861,139 @@ export function TraceView({
         <div
           className={`trace-canvas-host ${isPanning || spacePressed ? "panning" : ""}`}
           ref={canvasHostRef}
+          style={{ height: totalH }}
         >
-          <MarkerRulerFlags
-            markers={waveMarkers}
-            tStart={tStart}
-            tEnd={tEnd}
-            canvasW={canvasW}
-            timescale={timescale}
-            onJumpToMarker={handleJumpToMarker}
-          />
+          <div className="trace-canvas-sticky" style={{ height: effectiveCanvasH }}>
+            <MarkerRulerFlags
+              markers={waveMarkers}
+              tStart={tStart}
+              tEnd={tEnd}
+              canvasW={canvasW}
+              timescale={timescale}
+              onJumpToMarker={handleJumpToMarker}
+            />
 
-          {hoverLeftPx !== null && hoverIndicator && !rubberBand && (
-            <div
-              className={`wave-hover-badge mono ${hoverIndicator.snappedToEdge ? "snapped" : ""}`}
-              style={{ left: hoverLeftPx }}
-            >
-              {hoverIndicator.snappedToEdge ? "◆ " : ""}
-              {formatTimeWithUnit(hoverIndicator.time, timescale)}
-            </div>
-          )}
-
-          {rubberBand && rubberDt && (
-            <div
-              className="wave-zoom-box wave-rubberband"
-              data-testid="wave-zoom-box"
-              data-direction={rubberBand.direction}
-              data-t0={String(rubberBand.t0)}
-              data-t1={String(rubberBand.t1)}
-              style={{
-                left: `${rubberBand.leftPx}px`,
-                width: `${rubberBand.widthPx}px`,
-              }}
-            >
-              <div className="wave-zoom-tooltip mono">
-                {rubberBand.direction === "rtl"
-                  ? "← Release to Zoom Full"
-                  : `[${formatTimeWithUnit(rubberBand.t0, timescale)} .. ${formatTimeWithUnit(rubberBand.t1, timescale)}] · Δt=${rubberDt.deltaText}`}
+            {hoverLeftPx !== null && hoverIndicator && !rubberBand && (
+              <div
+                className={`wave-hover-badge mono ${hoverIndicator.snappedToEdge ? "snapped" : ""}`}
+                style={{ left: hoverLeftPx }}
+              >
+                {hoverIndicator.snappedToEdge ? "◆ " : ""}
+                {formatTimeWithUnit(hoverIndicator.time, timescale)}
               </div>
-            </div>
-          )}
+            )}
 
-          <canvas
-            ref={canvasRef}
-            data-testid="wave-canvas"
-            data-t-start={String(tStart)}
-            data-t-end={String(tEnd)}
-            data-c1={c1 !== null ? String(c1) : ""}
-            data-c2={c2 !== null ? String(c2) : ""}
-            data-precision-step={String(step)}
-            data-time-unit={timescale.time_unit_label}
-            data-timescale-str={timescale.timescale_str}
-            style={{ width: canvasW, height: totalH, display: "block" }}
-            aria-label="4-state waveform canvas"
-            onMouseDown={onMouseDown}
-            onMouseMove={onMouseMove}
-            onMouseUp={(e) => finishGesture(e)}
-            onDoubleClick={onCanvasDoubleClick}
-            onContextMenu={(e) => {
-              const rect = e.currentTarget.getBoundingClientRect();
-              const y = e.clientY - rect.top;
-              const drow = findDisplayRowAtY(displayRows, y);
-              if (drow && drow.kind === "signal") {
-                openContextMenuFor(e, drow.row.path);
+            {rubberBand && rubberDt && (
+              <div
+                className="wave-zoom-box wave-rubberband"
+                data-testid="wave-zoom-box"
+                data-direction={rubberBand.direction}
+                data-t0={String(rubberBand.t0)}
+                data-t1={String(rubberBand.t1)}
+                style={{
+                  left: `${rubberBand.leftPx}px`,
+                  width: `${rubberBand.widthPx}px`,
+                }}
+              >
+                <div className="wave-zoom-tooltip mono">
+                  {rubberBand.direction === "rtl"
+                    ? "← Release to Zoom Full"
+                    : `[${formatTimeWithUnit(rubberBand.t0, timescale)} .. ${formatTimeWithUnit(rubberBand.t1, timescale)}] · Δt=${rubberDt.deltaText}`}
+                </div>
+              </div>
+            )}
+
+            <canvas
+              ref={canvasRef}
+              data-testid="wave-canvas"
+              data-t-start={String(tStart)}
+              data-t-end={String(tEnd)}
+              data-c1={c1 !== null ? String(c1) : ""}
+              data-c2={c2 !== null ? String(c2) : ""}
+              data-precision-step={String(step)}
+              data-time-unit={timescale.time_unit_label}
+              data-timescale-str={timescale.timescale_str}
+              data-scroll-top={String(effectiveScrollTop)}
+              data-total-h={String(totalH)}
+              style={{ width: canvasW, height: effectiveCanvasH, display: "block" }}
+              aria-label="4-state waveform canvas"
+              onMouseDown={onMouseDown}
+              onMouseMove={onMouseMove}
+              onMouseUp={(e) => finishGesture(e)}
+              onDoubleClick={onCanvasDoubleClick}
+              onContextMenu={(e) => {
+                const rect = e.currentTarget.getBoundingClientRect();
+                const y = localYToContentY(e.clientY - rect.top);
+                const drow = findDisplayRowAtY(displayRows, y);
+                if (drow && drow.kind === "signal") {
+                  openContextMenuFor(e, drow.row.path);
+                }
+              }}
+              onMouseLeave={() => {
+                setHoverIndicator(null);
+                if (gestureRef.current) {
+                  finishGesture(null);
+                }
+              }}
+            />
+          </div>
+        </div>
+        </div>
+
+        {/* Always-Visible EDA Vertical Scrollbar (works even when macOS hides overlay scrollbars) */}
+        <div
+          className={`wave-vscroll-col ${canScrollY ? "scrollable" : "full"}`}
+          data-testid="wave-vscroll"
+          aria-label="Waveform vertical scrollbar"
+        >
+          <button
+            type="button"
+            className="wave-vscroll-btn"
+            data-testid="wave-vscroll-up"
+            aria-label="Scroll signals up"
+            disabled={!canScrollY || effectiveScrollTop <= 0}
+            onClick={() => scrollVerticalTo(effectiveScrollTop - Math.max(60, effectiveCanvasH * 0.4))}
+            title="Scroll signals up"
+          >
+            ▲
+          </button>
+          <div
+            ref={vScrollTrackRef}
+            className={`wave-vscroll-track ${canScrollY ? "scrollable" : "full"}`}
+            data-testid="wave-vscroll-track"
+            role="scrollbar"
+            aria-orientation="vertical"
+            aria-valuemin={0}
+            aria-valuemax={maxScrollY}
+            aria-valuenow={effectiveScrollTop}
+            onMouseDown={onVScrollTrackMouseDown}
+          >
+            <div
+              className="wave-vscroll-thumb"
+              data-testid="wave-vscroll-thumb"
+              style={{
+                top: `${vThumbTopPct}%`,
+                height: `${vThumbHeightPct}%`,
+              }}
+              onMouseDown={onVScrollThumbMouseDown}
+              title={
+                canScrollY
+                  ? `Showing ${effectiveCanvasH}px of ${totalH}px (${displayRows.length} rows)`
+                  : `All ${displayRows.length} rows visible`
               }
-            }}
-            onMouseLeave={() => {
-              setHoverIndicator(null);
-              if (gestureRef.current) {
-                finishGesture(null);
-              }
-            }}
-          />
+            />
+          </div>
+          <button
+            type="button"
+            className="wave-vscroll-btn"
+            data-testid="wave-vscroll-down"
+            aria-label="Scroll signals down"
+            disabled={!canScrollY || effectiveScrollTop >= maxScrollY}
+            onClick={() => scrollVerticalTo(effectiveScrollTop + Math.max(60, effectiveCanvasH * 0.4))}
+            title="Scroll signals down"
+          >
+            ▼
+          </button>
         </div>
       </div>
 
@@ -1701,10 +2006,16 @@ export function TraceView({
           cfg={ctxCfg}
           globalRadix={radix}
           isExpanded={ctxExpanded}
+          isRefClock={refClock?.signal === ctxRow.path}
           traceGroups={traceGroups}
           onClose={() => setContextMenu(null)}
           onSetSignalConfig={onSetSignalConfig}
           onToggleExpandBus={onToggleExpandBus}
+          onSetRefClock={(sig) =>
+            setRefClock(
+              sig ? { signal: sig, edge: "posedge", showEdgeArrows: true, showCycleRuler: true } : null,
+            )
+          }
           onRunCone={onRunCone}
           onTraceLoads={(p) => void runTraceLoads(p)}
           onRunXOrigin={onRunXOrigin}

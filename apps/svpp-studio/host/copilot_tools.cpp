@@ -139,6 +139,15 @@ const std::vector<ai::ChatToolSpec>& GetCopilotToolSpecs() {
           .parameters_json =
               R"({"type":"object","properties":{"topic":{"type":"string"}},"required":["topic"]})",
       },
+      ai::ChatToolSpec{
+          .name = "wave_diagram",
+          .description =
+              "Compose, mix, or update WaveDrom-style svWave overlays live: signal-to-signal "
+              "relation arrows (spline/ortho/straight/span), reference clock (▲ edges & cycle "
+              "ruler), dead-zone time folds, nested groups/subgroups, signal colors, and markers.",
+          .parameters_json =
+              R"({"type":"object","properties":{"op":{"type":"string","enum":["merge","replace","clear"]},"relations":{"type":"array","items":{"type":"object"}},"removeRelations":{"type":"array","items":{"type":"string"}},"refClock":{"type":["object","null"]},"timeFolds":{"type":"array","items":{"type":"object"}},"removeTimeFolds":{"type":"array","items":{"type":"string"}},"groups":{"type":"array","items":{"type":"object"}},"signalConfigs":{"type":"object"},"markers":{"type":"array","items":{"type":"object"}},"showCausalArrows":{"type":"boolean"},"signals":{"type":"array","items":{"type":"string"}}},"required":[]})",
+      },
   };
   return kTools;
 }
@@ -532,6 +541,20 @@ ai::ToolExecutionResult StudioController::ExecuteCopilotTool(const ai::ChatToolC
       out.ok = true;
       out.output_json = detail::WriteMut(d);
       out.summary = fmt::format("SV++ help ({})", topic);
+      return;
+    }
+
+    if (call.name == "wave_diagram") {
+      auto applied = ApplyWaveDiagramJson(call.arguments_json.empty() ? "{}" : call.arguments_json);
+      if (!applied.has_value()) {
+        out.ok = false;
+        out.summary = applied.error().message;
+        out.output_json = fmt::format(R"({{"error":"{}"}})", applied.error().message);
+        return;
+      }
+      out.ok = true;
+      out.output_json = std::move(*applied);
+      out.summary = "Updated svWave diagram overlays";
       return;
     }
 

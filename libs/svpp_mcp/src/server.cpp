@@ -151,7 +151,7 @@ using detail::ParseMcpLpLint;
 using detail::ParseValLiteral;
 using detail::WriteMutDoc;
 
-constexpr std::array<const char*, 33> kToolNames = {
+constexpr std::array<const char*, 34> kToolNames = {
     "session_open",
     "session_status",
     "session_close",
@@ -183,6 +183,7 @@ constexpr std::array<const char*, 33> kToolNames = {
     "ui_snapshot",
     "ui_wait_decision",
     "ui_control",
+    "ui_wave_diagram",
     "ui_propose_decision",
     "ui_resolve_decision",
 };
@@ -240,7 +241,7 @@ std::string MakeToolResultResponse(yyjson_val* id_val, std::string_view payload_
 }  // namespace
 
 McpServer::McpServer(std::optional<std::filesystem::path> ui_bridge_dir, SessionFactories factories)
-    : factories_(std::move(factories)) {
+    : factories_(std::move(factories)), ui_bridge_dir_(ui_bridge_dir) {
   if (ui_bridge_dir.has_value()) {
     bridge_ = std::make_unique<FileMailboxUiBridge>(std::move(*ui_bridge_dir));
   } else {
