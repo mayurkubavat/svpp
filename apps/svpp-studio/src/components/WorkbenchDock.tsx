@@ -194,6 +194,7 @@ export function clearOrphanedDockviewDropzones(root: HTMLElement | Document | nu
   if (!root) return 0;
   let removed = 0;
   const overlaySelectors = [
+    ".dv-drop-target-container",
     ".dv-drop-target-dropzone",
     ".dv-drop-target-selection",
     ".dv-drop-target-anchor",
@@ -273,10 +274,48 @@ export function WorkbenchDock({
     applyPresetLayout(api, preset);
 
     // Safety cleanup so cancelled / cross-window / Escape drags can NEVER leave
-    // an orphaned Dockview gray/tinted dropzone box stuck over any pane.
+    // an orphaned Dockview dropzone box stuck over any pane OR desync Dockview's
+    // internal Droptarget.targetElement / DropTargetAnchorContainer._model state.
     let dragActive = false;
+    let dispatchingSynthetic = false;
     let rafId: number | null = null;
     let timerId: ReturnType<typeof setTimeout> | null = null;
+    let dragSourceTarget: EventTarget | null = null;
+    const enteredTargets = new Set<EventTarget>();
+
+    const notifyDockviewDragCancel = (notifyDragSource: boolean) => {
+      const targets = Array.from(enteredTargets);
+      enteredTargets.clear();
+      const sourceToEnd = notifyDragSource ? dragSourceTarget : null;
+      if (notifyDragSource) dragSourceTarget = null;
+      if (targets.length === 0 && !sourceToEnd) return;
+
+      dispatchingSynthetic = true;
+      try {
+        for (const target of targets) {
+          try {
+            // 1. Dispatch bubbling `dragleave` so DragAndDropObserver clears `this.target`
+            //    and Droptarget resets `this._state = undefined` (preventing `_onDrop`).
+            target.dispatchEvent(new Event("dragleave", { bubbles: true }));
+            // 2. Now that `this._state` is undefined, dispatch bubbling `dragend` so
+            //    Droptarget synchronously runs `removeDropTarget()` and
+            //    `DropTargetAnchorContainer.clear()` (resetting `this._model = undefined`).
+            target.dispatchEvent(new Event("dragend", { bubbles: true }));
+          } catch {
+            // ignore detached/exotic targets
+          }
+        }
+        if (sourceToEnd && !targets.includes(sourceToEnd)) {
+          try {
+            sourceToEnd.dispatchEvent(new Event("dragend", { bubbles: true }));
+          } catch {
+            // ignore detached/exotic targets
+          }
+        }
+      } finally {
+        dispatchingSynthetic = false;
+      }
+    };
 
     const cancelScheduledCleanup = () => {
       if (rafId !== null) {
@@ -293,23 +332,41 @@ export function WorkbenchDock({
       dragActive = false;
       cancelScheduledCleanup();
       if (immediate) {
+        notifyDockviewDragCancel(true);
         clearOrphanedDockviewDropzones(host);
       }
       rafId = requestAnimationFrame(() => {
         rafId = null;
-        if (!dragActive) clearOrphanedDockviewDropzones(host);
+        if (!dragActive) {
+          notifyDockviewDragCancel(false);
+          clearOrphanedDockviewDropzones(host);
+        }
       });
       timerId = setTimeout(() => {
         timerId = null;
-        if (!dragActive) clearOrphanedDockviewDropzones(host);
+        if (!dragActive) {
+          notifyDockviewDragCancel(false);
+          clearOrphanedDockviewDropzones(host);
+        }
       }, 60);
     };
 
-    const onDragStart = () => {
+    const onDragEnterCapture = (e: DragEvent) => {
+      if (e.target) {
+        enteredTargets.add(e.target);
+      }
+    };
+    const onDragStart = (e: DragEvent) => {
       dragActive = true;
+      dragSourceTarget = e.target;
+      enteredTargets.clear();
       cancelScheduledCleanup();
     };
-    const onDragFinish = () => scheduleCleanup(false);
+    const onDragFinish = () => {
+      if (dispatchingSynthetic) return;
+      dragSourceTarget = null;
+      scheduleCleanup(false);
+    };
     const onWindowBlur = () => scheduleCleanup(true);
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -317,17 +374,20 @@ export function WorkbenchDock({
       }
     };
 
+    host.addEventListener("dragenter", onDragEnterCapture, true);
     window.addEventListener("dragstart", onDragStart, true);
-    window.addEventListener("dragend", onDragFinish, true);
-    window.addEventListener("drop", onDragFinish, true);
+    window.addEventListener("dragend", onDragFinish);
+    window.addEventListener("drop", onDragFinish);
     window.addEventListener("blur", onWindowBlur);
     window.addEventListener("keydown", onKeyDown, true);
 
     return () => {
       cancelScheduledCleanup();
+      enteredTargets.clear();
+      host.removeEventListener("dragenter", onDragEnterCapture, true);
       window.removeEventListener("dragstart", onDragStart, true);
-      window.removeEventListener("dragend", onDragFinish, true);
-      window.removeEventListener("drop", onDragFinish, true);
+      window.removeEventListener("dragend", onDragFinish);
+      window.removeEventListener("drop", onDragFinish);
       window.removeEventListener("blur", onWindowBlur);
       window.removeEventListener("keydown", onKeyDown, true);
       api.dispose();

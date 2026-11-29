@@ -321,12 +321,90 @@ describe("Track 4: PortalMenu, MenuBar, Dockview Cleanup & VCS/Xcelium Explorer"
     expect(dockRoot.querySelectorAll(".dv-drop-target-selection").length).toBe(0);
     expect(dockRoot.classList.contains("dv-drop-target")).toBe(false);
 
-    // Direct helper test with anchor overlay
+    // Direct helper test with anchor + container overlay
+    const container = document.createElement("div");
+    container.className = "dv-drop-target-container";
     const anchor = document.createElement("div");
     anchor.className = "dv-drop-target-anchor";
-    dockRoot.appendChild(anchor);
-    expect(clearOrphanedDockviewDropzones(dockRoot)).toBe(1);
+    container.appendChild(anchor);
+    dockRoot.appendChild(container);
+    expect(clearOrphanedDockviewDropzones(dockRoot)).toBeGreaterThanOrEqual(1);
+    expect(dockRoot.querySelectorAll(".dv-drop-target-container").length).toBe(0);
     expect(dockRoot.querySelectorAll(".dv-drop-target-anchor").length).toBe(0);
+  });
+
+  it("resets Dockview DragAndDropObserver via synthetic dragleave on cancelled drag so subsequent drags still work", async () => {
+    if (typeof globalThis.PointerEvent === "undefined") {
+      (globalThis as unknown as { PointerEvent: typeof MouseEvent }).PointerEvent = MouseEvent;
+    }
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId("dockview-workspace")).toBeInTheDocument());
+
+    const dockRoot = screen.getByTestId("dockview-workspace");
+    const tabs = Array.from(dockRoot.querySelectorAll<HTMLElement>(".dv-tab"));
+    const contents = Array.from(dockRoot.querySelectorAll<HTMLElement>(".dv-content-container"));
+    expect(tabs.length).toBeGreaterThanOrEqual(2);
+    expect(contents.length).toBeGreaterThanOrEqual(2);
+
+    const dragTab = tabs[0];
+    const targetContent = contents[1];
+    Object.defineProperty(targetContent, "offsetWidth", { configurable: true, value: 400 });
+    Object.defineProperty(targetContent, "offsetHeight", { configurable: true, value: 300 });
+    vi.spyOn(targetContent, "getBoundingClientRect").mockReturnValue({
+      left: 100,
+      top: 100,
+      right: 500,
+      bottom: 400,
+      width: 400,
+      height: 300,
+      x: 100,
+      y: 100,
+      toJSON: () => ({}),
+    });
+
+    const dragLeaveSpy = vi.fn();
+    targetContent.addEventListener("dragleave", dragLeaveSpy);
+
+    const hasDropOverlay = () =>
+      dockRoot.querySelector(".dv-drop-target-dropzone, .dv-drop-target-anchor") !== null;
+
+    const initialGroupTabCounts = Array.from(dockRoot.querySelectorAll(".dv-groupview")).map(
+      (g) => g.querySelectorAll(".dv-tab").length,
+    );
+
+    const dt = createDataTransfer();
+    // 1st drag: real Dockview tab dragstart -> dragenter -> dragover -> mount real dropzone
+    fireEvent.dragStart(dragTab, { dataTransfer: dt });
+    fireEvent.dragEnter(targetContent, { dataTransfer: dt });
+    fireEvent.dragOver(targetContent, { dataTransfer: dt, clientX: 300, clientY: 250 });
+
+    expect(hasDropOverlay()).toBe(true);
+
+    // Cancel drag via Escape (no drop / no native dragleave): must notify dragleave & purge dropzone WITHOUT moving panels
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(dragLeaveSpy).toHaveBeenCalledTimes(1);
+    expect(hasDropOverlay()).toBe(false);
+    expect(dockRoot.querySelectorAll(".dv-drop-target-container").length).toBe(0);
+    const afterCancelGroupTabCounts = Array.from(dockRoot.querySelectorAll(".dv-groupview")).map(
+      (g) => g.querySelectorAll(".dv-tab").length,
+    );
+    expect(afterCancelGroupTabCounts).toEqual(initialGroupTabCounts);
+
+    // Let Dockview Html5DragSource's 0ms dragend transfer disposer flush before starting a new drag
+    await new Promise((r) => setTimeout(r, 15));
+
+    // 2nd drag on the exact same pane: Dockview Droptarget must NOT be desynced and must mount a fresh dropzone!
+    const dt2 = createDataTransfer();
+    fireEvent.dragStart(dragTab, { dataTransfer: dt2 });
+    fireEvent.dragEnter(targetContent, { dataTransfer: dt2 });
+    fireEvent.dragOver(targetContent, { dataTransfer: dt2, clientX: 300, clientY: 250 });
+    expect(hasDropOverlay()).toBe(true);
+
+    // End 2nd drag cleanly via dragend
+    fireEvent.dragEnd(dragTab, { dataTransfer: dt2 });
+    await waitFor(() => {
+      expect(hasDropOverlay()).toBe(false);
+    });
   });
 
   // ---------------------------------------------------------------------------
