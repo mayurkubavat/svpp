@@ -9,7 +9,12 @@
     "build": "tsc --noEmit && vite build",
     "build:mcp-app": "tsc --noEmit && vite build --config vite.mcp-app.config.ts",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "test:e2e:unit": "node --test scripts/e2e/e2e_helpers.test.mjs",
+    "test:e2e": "node scripts/e2e_browser_test.mjs",
+    "test:visual": "node scripts/e2e_browser_test.mjs --suite visual --out-dir ../../out/visual-e2e",
+    "test:visual:check": "node scripts/e2e_browser_test.mjs --suite visual --out-dir ../../out/visual-e2e --check-goldens",
+    "test:visual:update": "node scripts/e2e_browser_test.mjs --suite visual --out-dir ../../out/visual-e2e --update-goldens"
   },
   "dependencies": {
     "@codemirror/language": "^6.11.0",
