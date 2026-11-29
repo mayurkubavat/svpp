@@ -115,6 +115,7 @@ struct ElaboratedSignal {
   std::vector<ResolvedUnpackedDim> unpacked_dims;
   const Expr* init_expr = nullptr;  ///< Non-owning pointer into `CompilationUnit` AST.
   bool is_static = false;
+  bool is_untyped = false;                         ///< True for untyped `checker` formal ports.
   std::shared_ptr<const GenerateContext> gen_ctx;  ///< Non-null inside `generate` blocks.
   SourceLoc loc = SourceLoc::Unknown();
 };
@@ -134,6 +135,8 @@ struct ElaboratedInstance {
   std::string full_path;  ///< Dot-separated hierarchical path (e.g. `"top.u_mid.u_leaf"`).
   std::string module_name;
   bool is_interface = false;
+  bool is_program = false;
+  bool is_checker = false;
   const ModuleDecl* decl = nullptr;  ///< Non-owning pointer into `CompilationUnit`.
 
   std::unordered_map<std::string, ConstValue> params;

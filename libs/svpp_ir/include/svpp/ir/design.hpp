@@ -171,6 +171,8 @@ struct SimScope {
   std::string name;
   std::string full_path;
   std::string module_name;
+  bool is_program = false;
+  bool is_checker = false;
   std::vector<ScopeId> children;
   std::vector<SignalId> signals;
   std::vector<ArrayId> arrays;
@@ -303,6 +305,13 @@ struct CastIrExpr {
   IrExprPtr operand;
 };
 
+enum class IrEdge : uint8_t {
+  kLevel,
+  kPosedge,
+  kNegedge,
+  kEdge,
+};
+
 enum class SysFuncKind : uint8_t {
   kTime,
   kStime,
@@ -313,12 +322,14 @@ enum class SysFuncKind : uint8_t {
   kOneHot,
   kOneHot0,
   kCountOnes,
+  kIsUnknown,
   kSformatf,
   kCast,
   kPast,
   kRose,
   kFell,
   kStable,
+  kChanged,
   kProcessSelf,
   kFopen,
   kFeof,
@@ -333,6 +344,8 @@ struct SysFuncIrExpr {
   SysFuncKind kind = SysFuncKind::kTime;
   std::vector<IrExprPtr> args;
   std::vector<std::optional<struct IrLvalue>> arg_lvals;
+  SignalId clock_sig = SignalId::Invalid();  ///< Explicit/inferred clock for `$past`/`$rose`/etc.
+  IrEdge clock_edge = IrEdge::kPosedge;
 };
 
 struct FuncCallIrExpr {
@@ -493,13 +506,6 @@ struct IrLvalue {
   std::optional<uint32_t> enum_id;
 };
 
-enum class IrEdge : uint8_t {
-  kLevel,
-  kPosedge,
-  kNegedge,
-  kEdge,
-};
-
 struct Sensitivity {
   SignalId signal = SignalId::Invalid();
   IrEdge edge = IrEdge::kLevel;
@@ -615,6 +621,9 @@ enum class DisplayKind : uint8_t {
   kDisplay,
   kWrite,
   kStrobe,
+  kMonitor,
+  kMonitorOn,
+  kMonitorOff,
   kInfo,
   kWarning,
   kError,
@@ -636,6 +645,7 @@ struct ReadMemIrStmt {
 
 struct FinishIrStmt {
   bool is_stop = false;
+  bool is_exit = false;  ///< True for IEEE 1800 §24.7 `$exit` inside `program` blocks.
 };
 
 enum class AssertKind : uint8_t {
@@ -644,8 +654,15 @@ enum class AssertKind : uint8_t {
   kCover,
 };
 
+enum class AssertDeferKind : uint8_t {
+  kImmediate = 0,
+  kObserved,  ///< `assert #0` / `assume #0` / `cover #0` (IEEE 1800 §16.4)
+  kFinal,     ///< `assert final` / `assume final` / `cover final` (IEEE 1800 §16.4)
+};
+
 struct AssertIrStmt {
   AssertKind kind = AssertKind::kAssert;
+  AssertDeferKind defer_kind = AssertDeferKind::kImmediate;
   std::string label;
   std::string cond_text;
   IrExprPtr cond;
@@ -938,6 +955,7 @@ struct SimProcess {
   ProcessId id = ProcessId::Invalid();
   ScopeId scope = ScopeId::Invalid();
   SimProcessKind kind = SimProcessKind::kInitial;
+  bool is_reactive = false;  ///< True for `program` block processes (IEEE 1800 §4.4 / §24).
   std::vector<Sensitivity> sensitivity;
   std::vector<LocalSlotMeta> locals;  ///< Block-local automatic variables (e.g. `for (int i = 0)`).
   IrStmtPtr body;                     ///< Used by procedural processes & direct continuous assigns.
@@ -949,6 +967,8 @@ struct SimProcess {
   std::vector<SignalId> write_signals;
   SourceLoc loc = SourceLoc::Unknown();
 };
+
+inline constexpr uint32_t kIrSvaUnbounded = 0xFFFF'FFFFu;
 
 enum class SvaImplication : uint8_t {
   kNone = 0,
@@ -962,6 +982,79 @@ struct SimSvaSeqStep {
   IrExprPtr expr;
 };
 
+struct SvaLocalAssignIr {
+  uint32_t local_slot = 0;
+  std::optional<IrBinaryOp> compound_op;
+  IrExprPtr rhs;
+};
+
+enum class IrSvaRepeatKind : uint8_t {
+  kNone = 0,
+  kConsecutive,
+  kGoto,
+  kNonConsecutive,
+};
+
+struct SvaSeqNode;
+using SvaSeqNodePtr = std::unique_ptr<SvaSeqNode>;
+
+struct SvaSeqNode {
+  enum class Kind : uint8_t {
+    kBool,
+    kConcat,
+    kRepeat,
+    kThroughout,
+    kIntersect,
+    kWithin,
+    kAnd,
+    kOr,
+    kMatchItem,
+  };
+  Kind kind = Kind::kBool;
+  IrExprPtr expr;
+  SvaSeqNodePtr lhs;
+  SvaSeqNodePtr rhs;
+  uint32_t min_val = 0;
+  uint32_t max_val = 0;
+  IrSvaRepeatKind repeat_kind = IrSvaRepeatKind::kNone;
+  std::vector<SvaLocalAssignIr> match_items;
+};
+
+struct SvaPropNode;
+using SvaPropNodePtr = std::unique_ptr<SvaPropNode>;
+
+struct SvaPropNode {
+  enum class Kind : uint8_t {
+    kSequence,
+    kOverlapImpl,
+    kNonOverlapImpl,
+    kNot,
+    kAnd,
+    kOr,
+    kIfElse,
+    kAcceptOn,
+    kRejectOn,
+    kSyncAcceptOn,
+    kSyncRejectOn,
+    kAlways,
+    kSEventually,
+    kEventually,
+    kUntil,
+    kSUntil,
+    kUntilWith,
+    kSUntilWith,
+  };
+  Kind kind = Kind::kSequence;
+  bool is_strong = false;
+  bool has_range = false;
+  uint32_t range_min = 0;
+  uint32_t range_max = kIrSvaUnbounded;
+  SvaSeqNodePtr seq;
+  IrExprPtr cond;
+  SvaPropNodePtr lhs;
+  SvaPropNodePtr rhs;
+};
+
 struct SimConcurrentAssert {
   uint32_t id = 0;
   std::string label;
@@ -970,9 +1063,13 @@ struct SimConcurrentAssert {
   SignalId clock_sig = SignalId::Invalid();
   IrEdge clock_edge = IrEdge::kPosedge;
   IrExprPtr disable_iff;
+  std::vector<SignalId> disable_signals;
+  std::vector<SignalId> async_abort_signals;
   SvaImplication implication = SvaImplication::kNone;
   std::vector<SimSvaSeqStep> antecedent;
   std::vector<SimSvaSeqStep> consequent;
+  SvaPropNodePtr root_prop;
+  std::vector<LocalSlotMeta> local_vars;
   IrStmtPtr pass_stmt;
   IrStmtPtr fail_stmt;
   SourceLoc loc = SourceLoc::Unknown();

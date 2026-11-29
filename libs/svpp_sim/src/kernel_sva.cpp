@@ -1,21 +1,170 @@
+// =============================================================================
+// kernel_sva.cpp — IEEE 1800-2023 §16.9 Sequence Engine & Sampled-Value Functions
+// =============================================================================
+//
+// Implements:
+//   - Assertion event recording & action-block execution
+//   - Sampled-value functions (`$past` 1..4 args, `$rose`, `$fell`, `$stable`, `$changed`)
+//   - Full §16.9 sequence runtime engine:
+//       * `##N`, `##[m:n]`, `##[m:$]` (unbounded O(1)-state delays)
+//       * `[*m:n]`/`[*m:$]`, `[->m:n]`, `[=m:n]`
+//       * `throughout`, `intersect`, `within`, `and`, `or`
+//       * Sequence local variable match items `(expr, v = rhs)`
+// =============================================================================
+
 #include <fmt/format.h>
 
 #include <algorithm>
-#include <bit>
-#include <cctype>
-#include <cmath>
-#include <cstdlib>
-#include <cstring>
-#include <fstream>
-#include <ranges>
-#include <sstream>
-#include <unordered_set>
+#include <cstdint>
+#include <memory>
+#include <utility>
+#include <vector>
 
 #include "kernel_internal.hpp"
 
 namespace svpp::sim {
 
 using namespace detail;
+
+namespace {
+
+constexpr size_t kMaxSvaHistory = 64u;
+
+uint64_t MakeSampleClockKey(SignalId sig, ir::IrEdge edge) noexcept {
+  return (static_cast<uint64_t>(sig.raw) << 2u) | static_cast<uint64_t>(edge);
+}
+
+uint32_t DecBound(uint32_t v) noexcept {
+  if (v == ir::kIrSvaUnbounded) {
+    return ir::kIrSvaUnbounded;
+  }
+  return (v > 0u) ? (v - 1u) : 0u;
+}
+
+bool LocalsEqual(const std::vector<Logic4>& a, const std::vector<Logic4>& b) {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (!EvalCaseEq(a[i], b[i], false).IsTrue()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void PushUniqueLocals(std::vector<std::vector<Logic4>>& out, std::vector<Logic4> cand) {
+  for (const auto& existing : out) {
+    if (LocalsEqual(existing, cand)) {
+      return;
+    }
+  }
+  out.push_back(std::move(cand));
+}
+
+bool CanSeqMatchEmpty(const ir::SvaSeqNode* n) noexcept {
+  if (n == nullptr) {
+    return false;
+  }
+  if (n->kind == ir::SvaSeqNode::Kind::kRepeat &&
+      n->repeat_kind == ir::IrSvaRepeatKind::kConsecutive && n->min_val == 0u) {
+    return true;
+  }
+  if (n->kind == ir::SvaSeqNode::Kind::kMatchItem) {
+    return CanSeqMatchEmpty(n->lhs.get());
+  }
+  if (n->kind == ir::SvaSeqNode::Kind::kOr) {
+    return CanSeqMatchEmpty(n->lhs.get()) || CanSeqMatchEmpty(n->rhs.get());
+  }
+  return false;
+}
+
+bool IsZeroOnlyRepeat(const ir::SvaSeqNode* n) noexcept {
+  return n != nullptr && n->kind == ir::SvaSeqNode::Kind::kRepeat &&
+         n->repeat_kind == ir::IrSvaRepeatKind::kConsecutive && n->min_val == 0u &&
+         n->max_val == 0u;
+}
+
+}  // namespace
+
+namespace detail {
+
+struct SvaSeqRuntimeState {
+  const ir::SvaSeqNode* node = nullptr;
+  std::vector<Logic4> locals;
+
+  struct PendingDelay {
+    uint32_t rem_min = 0;
+    uint32_t rem_max = 0;
+    std::vector<Logic4> locals;
+  };
+  SvaSeqRuntimePtr lhs;
+  SvaSeqRuntimePtr rhs;
+  std::vector<PendingDelay> delays;
+  std::vector<SvaSeqRuntimePtr> rhs_insts;
+
+  struct ConsecRound {
+    uint32_t count = 0;
+    SvaSeqRuntimePtr inst;
+  };
+  struct PendingRound {
+    uint32_t count = 0;
+    std::vector<Logic4> locals;
+  };
+  std::vector<ConsecRound> consec_active;
+  std::vector<PendingRound> consec_next;
+  uint32_t rep_count = 0;
+  bool rep_done = false;
+
+  bool lhs_ever_matched = false;
+  bool rhs_ever_matched = false;
+  std::vector<Logic4> lhs_last_locals;
+  std::vector<Logic4> rhs_last_locals;
+  std::vector<SvaSeqRuntimePtr> within_lhs_insts;
+};
+
+void SvaSeqStateDeleter::operator()(SvaSeqRuntimeState* p) const noexcept {
+  delete p;
+}
+
+}  // namespace detail
+
+namespace {
+
+void PushUniqueDelay(std::vector<SvaSeqRuntimeState::PendingDelay>& out,
+                     SvaSeqRuntimeState::PendingDelay cand) {
+  for (const auto& d : out) {
+    if (d.rem_min == cand.rem_min && d.rem_max == cand.rem_max &&
+        LocalsEqual(d.locals, cand.locals)) {
+      return;
+    }
+  }
+  out.push_back(std::move(cand));
+}
+
+template <typename ImplT>
+void ApplyMatchItems(ImplT& impl, const ir::SimDesign& design, const StateBuffer& st,
+                     const ir::SimConcurrentAssert& a,
+                     const std::vector<ir::SvaLocalAssignIr>& items, std::vector<Logic4>& locs,
+                     uint64_t now) {
+  for (const ir::SvaLocalAssignIr& ma : items) {
+    if (ma.local_slot >= locs.size() || ma.rhs == nullptr) {
+      continue;
+    }
+    const uint32_t w =
+        (ma.local_slot < a.local_vars.size()) ? a.local_vars[ma.local_slot].width : 32u;
+    const bool sg =
+        (ma.local_slot < a.local_vars.size()) ? a.local_vars[ma.local_slot].is_signed : true;
+    const auto rv = impl.EvalExpr(design, st, *ma.rhs, locs, now, 0, w);
+    Logic4 val = rv.logic;
+    if (ma.compound_op.has_value()) {
+      val = EvalBinary(*ma.compound_op, locs[ma.local_slot], val);
+    }
+    locs[ma.local_slot] = val.Resize(w, sg);
+  }
+}
+
+}  // namespace
 
 void Kernel::Impl::RecordAssertionEvent(AssertionEvent ev) {
   if (owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr) {
@@ -25,22 +174,25 @@ void Kernel::Impl::RecordAssertionEvent(AssertionEvent ev) {
 }
 
 void Kernel::Impl::ExecSvaActionStmt(const ir::SimDesign& design, StateBuffer& state,
-                                     const ir::IrStmt* stmt, uint64_t now) {
+                                     const ir::IrStmt* stmt, uint64_t now,
+                                     const std::vector<Logic4>* locals_override) {
   if (stmt == nullptr) {
     return;
   }
   const std::vector<Logic4> empty_locs;
+  const std::vector<Logic4>& locs_ref =
+      (locals_override != nullptr) ? *locals_override : empty_locs;
   if (const auto* disp = std::get_if<ir::DisplayIrStmt>(&stmt->node); disp != nullptr) {
-    stdout_buf += FormatDisplay(design, state, *disp, empty_locs, now);
+    stdout_buf += FormatDisplay(design, state, *disp, locs_ref, now);
     if (disp->kind == ir::DisplayKind::kFatal) {
       stop_requested = true;
     }
   } else if (const auto* blk = std::get_if<ir::BlockIrStmt>(&stmt->node); blk != nullptr) {
     for (const ir::IrStmtPtr& s : blk->stmts) {
-      ExecSvaActionStmt(design, state, s.get(), now);
+      ExecSvaActionStmt(design, state, s.get(), now, locals_override);
     }
   } else if (const auto* asgn = std::get_if<ir::AssignIrStmt>(&stmt->node); asgn != nullptr) {
-    std::vector<Logic4> locs;
+    std::vector<Logic4> locs = locs_ref;
     const EvalVal rv = EvalExpr(design, state, *asgn->rhs, locs, now, 0, asgn->lhs.width);
     CommitBlockingLvalue(design, state, asgn->lhs, rv.logic, locs, now, ProcessId::Invalid());
   }
@@ -48,237 +200,507 @@ void Kernel::Impl::ExecSvaActionStmt(const ir::SimDesign& design, StateBuffer& s
 
 void Kernel::Impl::EvaluatePendingSvaTicks(const ir::SimDesign& design, StateBuffer& state,
                                            uint64_t now) {
-  if (pending_sva_ticks.empty()) {
-    return;
+  EvaluatePendingSvaTicksFull(design, state, now);
+}
+
+SvaSeqRuntimePtr Kernel::Impl::MakeSvaSeqState(const ir::SvaSeqNode* node,
+                                               std::vector<Logic4> locals) {
+  SvaSeqRuntimePtr s(new SvaSeqRuntimeState());
+  s->node = node;
+  s->locals = std::move(locals);
+  if (node == nullptr) {
+    return s;
   }
-  std::vector<uint32_t> ticks = std::move(pending_sva_ticks);
-  pending_sva_ticks.clear();
-  const std::vector<Logic4> empty_locs;
-
-  for (uint32_t aid : ticks) {
-    if (aid >= design.assertions.size() || aid >= sva_monitors.size()) {
-      continue;
-    }
-    const ir::SimConcurrentAssert& a = design.assertions[aid];
-    SvaMonitorState& mon = sva_monitors[aid];
-    ++mon.cycle;
-
-    active_sva_history_ = &mon.history;
-    const char* kstr = "assert";
-    if (a.kind == ir::AssertKind::kAssume) {
-      kstr = "assume";
-    } else if (a.kind == ir::AssertKind::kCover) {
-      kstr = "cover";
-    }
-
-    // Check `disable iff` using preponed sampled values (IEEE 1800 §16.12.1).
-    bool disabled = false;
-    if (a.disable_iff != nullptr) {
-      const EvalVal dv = EvalExpr(design, preponed_state, *a.disable_iff, empty_locs, now, 0);
-      disabled = dv.logic.IsTrue();
-    }
-    if (disabled) {
-      if (!mon.attempts.empty()) {
-        mon.attempts.clear();
-        RecordAssertionEvent(AssertionEvent{
-            .time = now,
-            .cycle = mon.cycle,
-            .label = a.label,
-            .kind = kstr,
-            .outcome = AssertionOutcome::kDisabled,
-            .is_concurrent = true,
-            .loc = a.loc,
-            .message = "disabled via disable iff",
+  switch (node->kind) {
+    case ir::SvaSeqNode::Kind::kBool:
+      break;
+    case ir::SvaSeqNode::Kind::kMatchItem:
+      s->lhs = MakeSvaSeqState(node->lhs.get(), s->locals);
+      break;
+    case ir::SvaSeqNode::Kind::kConcat:
+      if (node->lhs != nullptr) {
+        s->lhs = MakeSvaSeqState(node->lhs.get(), s->locals);
+      } else {
+        s->delays.push_back(SvaSeqRuntimeState::PendingDelay{
+            .rem_min = node->min_val,
+            .rem_max = node->max_val,
+            .locals = s->locals,
         });
       }
-      mon.history.push_back(preponed_state);
-      if (mon.history.size() > 64u) {
-        mon.history.pop_front();
-      }
-      active_sva_history_ = nullptr;
-      continue;
-    }
-
-    // Spawn a fresh attempt at this clock tick.
-    SvaAttempt fresh;
-    fresh.start_cycle = mon.cycle;
-    fresh.start_time = now;
-    if (a.implication == ir::SvaImplication::kNone) {
-      if (!a.consequent.empty()) {
-        fresh.ante_ever_matched = true;
-        fresh.frontier.push_back(SvaNfaState{
-            .in_consequent = true,
-            .step_idx = 0,
-            .wait_min = a.consequent[0].min_delay,
-            .wait_max = a.consequent[0].max_delay,
+      break;
+    case ir::SvaSeqNode::Kind::kRepeat:
+      if (node->repeat_kind == ir::IrSvaRepeatKind::kConsecutive && node->max_val != 0u &&
+          node->lhs != nullptr) {
+        s->consec_active.push_back(SvaSeqRuntimeState::ConsecRound{
+            .count = 0,
+            .inst = MakeSvaSeqState(node->lhs.get(), s->locals),
         });
       }
-    } else if (!a.antecedent.empty()) {
-      fresh.frontier.push_back(SvaNfaState{
-          .in_consequent = false,
-          .step_idx = 0,
-          .wait_min = a.antecedent[0].min_delay,
-          .wait_max = a.antecedent[0].max_delay,
-      });
+      break;
+    case ir::SvaSeqNode::Kind::kThroughout:
+    case ir::SvaSeqNode::Kind::kWithin:
+      s->rhs = MakeSvaSeqState(node->rhs.get(), s->locals);
+      break;
+    case ir::SvaSeqNode::Kind::kIntersect:
+    case ir::SvaSeqNode::Kind::kAnd:
+    case ir::SvaSeqNode::Kind::kOr:
+      s->lhs = MakeSvaSeqState(node->lhs.get(), s->locals);
+      s->rhs = MakeSvaSeqState(node->rhs.get(), s->locals);
+      break;
+  }
+  return s;
+}
+
+SvaSeqStepResult Kernel::Impl::StepSvaSeq(const ir::SimDesign& design, const StateBuffer& st,
+                                          const ir::SimConcurrentAssert& a, SvaSeqRuntimeState& s,
+                                          uint64_t now) {
+  SvaSeqStepResult res;
+  const ir::SvaSeqNode* n = s.node;
+  if (n == nullptr) {
+    return res;
+  }
+
+  switch (n->kind) {
+    case ir::SvaSeqNode::Kind::kBool: {
+      if (n->expr != nullptr && EvalExpr(design, st, *n->expr, s.locals, now, 0).logic.IsTrue()) {
+        res.matches.push_back(s.locals);
+      }
+      res.alive = false;
+      return res;
     }
-    if (!fresh.frontier.empty()) {
-      mon.attempts.push_back(std::move(fresh));
+
+    case ir::SvaSeqNode::Kind::kMatchItem: {
+      if (s.lhs == nullptr) {
+        return res;
+      }
+      SvaSeqStepResult sub = StepSvaSeq(design, st, a, *s.lhs, now);
+      for (auto& ml : sub.matches) {
+        ApplyMatchItems(*this, design, st, a, n->match_items, ml, now);
+        PushUniqueLocals(res.matches, std::move(ml));
+      }
+      res.alive = sub.alive;
+      if (!res.alive) {
+        s.lhs.reset();
+      }
+      return res;
     }
 
-    // Advance every live attempt across this clock tick (NFA frontier expansion).
-    std::vector<SvaAttempt> surviving;
-    for (SvaAttempt& att : mon.attempts) {
-      bool attempt_passed = false;
-      std::vector<SvaNfaState> next_frontier;
-      std::vector<SvaNfaState> work = std::move(att.frontier);
-
-      for (size_t wi = 0; wi < work.size(); ++wi) {
-        const SvaNfaState st = work[wi];
-        const auto& seq = st.in_consequent ? a.consequent : a.antecedent;
-        if (st.step_idx >= seq.size()) {
-          continue;
+    case ir::SvaSeqNode::Kind::kConcat: {
+      std::vector<SvaSeqRuntimePtr> next_rhs;
+      for (auto& ri : s.rhs_insts) {
+        SvaSeqStepResult rr = StepSvaSeq(design, st, a, *ri, now);
+        for (auto& ml : rr.matches) {
+          PushUniqueLocals(res.matches, std::move(ml));
         }
-
-        // If this state can STILL wait to evaluate at a future cycle, preserve a decremented
-        // copy.
-        if (st.wait_max > 0u) {
-          next_frontier.push_back(SvaNfaState{
-              .in_consequent = st.in_consequent,
-              .step_idx = st.step_idx,
-              .wait_min = (st.wait_min > 0u) ? (st.wait_min - 1u) : 0u,
-              .wait_max = st.wait_max - 1u,
-          });
+        if (rr.alive) {
+          next_rhs.push_back(std::move(ri));
         }
+      }
 
-        // If `wait_min == 0`, evaluate `seq[st.step_idx]` at this cycle!
-        if (st.wait_min == 0u) {
-          const EvalVal ev =
-              EvalExpr(design, preponed_state, *seq[st.step_idx].expr, empty_locs, now, 0);
-          if (ev.logic.IsTrue()) {
-            const uint32_t next_idx = st.step_idx + 1u;
-            if (next_idx < seq.size()) {
-              const uint32_t dmin = seq[next_idx].min_delay;
-              const uint32_t dmax = seq[next_idx].max_delay;
-              if (dmin == 0u) {
-                // Zero-delay `##0` evaluates in the SAME cycle.
-                work.push_back(SvaNfaState{
-                    .in_consequent = st.in_consequent,
-                    .step_idx = next_idx,
-                    .wait_min = 0,
-                    .wait_max = 0,
-                });
-                if (dmax > 0u) {
-                  next_frontier.push_back(SvaNfaState{
-                      .in_consequent = st.in_consequent,
-                      .step_idx = next_idx,
-                      .wait_min = 0,
-                      .wait_max = dmax - 1u,
-                  });
-                }
-              } else {
-                next_frontier.push_back(SvaNfaState{
-                    .in_consequent = st.in_consequent,
-                    .step_idx = next_idx,
-                    .wait_min = dmin - 1u,
-                    .wait_max = dmax - 1u,
-                });
-              }
-            } else if (!st.in_consequent) {
-              // Antecedent matched! Transition into consequent (`|->` same cycle, `|=>` next).
-              att.ante_ever_matched = true;
-              if (a.consequent.empty()) {
-                attempt_passed = true;
-              } else if (a.implication == ir::SvaImplication::kOverlap) {
-                work.push_back(SvaNfaState{
-                    .in_consequent = true,
-                    .step_idx = 0,
-                    .wait_min = a.consequent[0].min_delay,
-                    .wait_max = a.consequent[0].max_delay,
-                });
-              } else {
-                next_frontier.push_back(SvaNfaState{
-                    .in_consequent = true,
-                    .step_idx = 0,
-                    .wait_min = a.consequent[0].min_delay,
-                    .wait_max = a.consequent[0].max_delay,
-                });
-              }
-            } else {
-              // Consequent sequence completed!
-              attempt_passed = true;
+      std::vector<SvaSeqRuntimeState::PendingDelay> next_delays;
+      for (auto& d : s.delays) {
+        if (d.rem_min == 0u && n->rhs != nullptr) {
+          if (CanSeqMatchEmpty(n->rhs.get())) {
+            std::vector<Logic4> em = d.locals;
+            if (n->rhs->kind == ir::SvaSeqNode::Kind::kMatchItem) {
+              ApplyMatchItems(*this, design, st, a, n->rhs->match_items, em, now);
+            }
+            PushUniqueLocals(res.matches, std::move(em));
+          }
+          if (!IsZeroOnlyRepeat(n->rhs.get())) {
+            auto ri = MakeSvaSeqState(n->rhs.get(), d.locals);
+            SvaSeqStepResult rr = StepSvaSeq(design, st, a, *ri, now);
+            for (auto& ml : rr.matches) {
+              PushUniqueLocals(res.matches, std::move(ml));
+            }
+            if (rr.alive) {
+              next_rhs.push_back(std::move(ri));
             }
           }
         }
+        if (d.rem_max > 0u) {
+          PushUniqueDelay(next_delays, SvaSeqRuntimeState::PendingDelay{
+                                           .rem_min = (d.rem_min > 0u) ? (d.rem_min - 1u) : 0u,
+                                           .rem_max = DecBound(d.rem_max),
+                                           .locals = std::move(d.locals),
+                                       });
+        }
       }
 
-      if (attempt_passed) {
-        if (a.kind == ir::AssertKind::kCover) {
-          ++assertions_covered;
-          RecordAssertionEvent(AssertionEvent{
-              .time = now,
-              .cycle = mon.cycle,
-              .label = a.label,
-              .kind = kstr,
-              .outcome = AssertionOutcome::kCover,
-              .is_concurrent = true,
-              .loc = a.loc,
-              .message = fmt::format("covered (started cycle {})", att.start_cycle),
-          });
-        } else {
-          ++assertions_passed;
-          RecordAssertionEvent(AssertionEvent{
-              .time = now,
-              .cycle = mon.cycle,
-              .label = a.label,
-              .kind = kstr,
-              .outcome = AssertionOutcome::kPass,
-              .is_concurrent = true,
-              .loc = a.loc,
-              .message = fmt::format("passed (started cycle {})", att.start_cycle),
-          });
+      if (s.lhs != nullptr) {
+        SvaSeqStepResult lr = StepSvaSeq(design, st, a, *s.lhs, now);
+        for (auto& ml : lr.matches) {
+          if (CanSeqMatchEmpty(n->rhs.get())) {
+            std::vector<Logic4> em = ml;
+            if (n->rhs->kind == ir::SvaSeqNode::Kind::kMatchItem) {
+              ApplyMatchItems(*this, design, st, a, n->rhs->match_items, em, now);
+            }
+            PushUniqueLocals(res.matches, std::move(em));
+          }
+          if (!IsZeroOnlyRepeat(n->rhs.get()) && n->rhs != nullptr) {
+            if (n->min_val == 0u) {
+              auto ri = MakeSvaSeqState(n->rhs.get(), ml);
+              SvaSeqStepResult rr = StepSvaSeq(design, st, a, *ri, now);
+              for (auto& rml : rr.matches) {
+                PushUniqueLocals(res.matches, std::move(rml));
+              }
+              if (rr.alive) {
+                next_rhs.push_back(std::move(ri));
+              }
+              if (n->max_val > 0u) {
+                PushUniqueDelay(next_delays, SvaSeqRuntimeState::PendingDelay{
+                                                 .rem_min = 0u,
+                                                 .rem_max = DecBound(n->max_val),
+                                                 .locals = std::move(ml),
+                                             });
+              }
+            } else {
+              PushUniqueDelay(next_delays, SvaSeqRuntimeState::PendingDelay{
+                                               .rem_min = n->min_val - 1u,
+                                               .rem_max = DecBound(n->max_val),
+                                               .locals = std::move(ml),
+                                           });
+            }
+          }
         }
-        ExecSvaActionStmt(design, state, a.pass_stmt.get(), now);
-      } else if (!next_frontier.empty()) {
-        att.frontier = std::move(next_frontier);
-        surviving.push_back(std::move(att));
-      } else if (!att.ante_ever_matched && a.implication != ir::SvaImplication::kNone) {
-        if (a.kind != ir::AssertKind::kCover) {
-          ++assertions_vacuous;
-          RecordAssertionEvent(AssertionEvent{
-              .time = now,
-              .cycle = mon.cycle,
-              .label = a.label,
-              .kind = kstr,
-              .outcome = AssertionOutcome::kVacuous,
-              .is_concurrent = true,
-              .loc = a.loc,
-              .message = "vacuous pass (antecedent false)",
-          });
+        if (!lr.alive) {
+          s.lhs.reset();
         }
-      } else if (a.kind != ir::AssertKind::kCover) {
-        ++assertions_failed;
-        RecordAssertionEvent(AssertionEvent{
-            .time = now,
-            .cycle = mon.cycle,
-            .label = a.label,
-            .kind = kstr,
-            .outcome = AssertionOutcome::kFail,
-            .is_concurrent = true,
-            .loc = a.loc,
-            .message = fmt::format("assertion '{}' failed at t={} cycle={} (started cycle {})",
-                                   a.label, now, mon.cycle, att.start_cycle),
+      }
+
+      s.delays = std::move(next_delays);
+      s.rhs_insts = std::move(next_rhs);
+      res.alive = (s.lhs != nullptr) || !s.delays.empty() || !s.rhs_insts.empty();
+      return res;
+    }
+
+    case ir::SvaSeqNode::Kind::kRepeat: {
+      if (n->repeat_kind == ir::IrSvaRepeatKind::kGoto) {
+        if (s.rep_done || n->lhs == nullptr || n->lhs->expr == nullptr) {
+          return res;
+        }
+        if (EvalExpr(design, st, *n->lhs->expr, s.locals, now, 0).logic.IsTrue()) {
+          ++s.rep_count;
+          if (s.rep_count >= n->min_val &&
+              (n->max_val == ir::kIrSvaUnbounded || s.rep_count <= n->max_val)) {
+            res.matches.push_back(s.locals);
+          }
+          if (n->max_val != ir::kIrSvaUnbounded && s.rep_count >= n->max_val) {
+            s.rep_done = true;
+          }
+        }
+        res.alive = !s.rep_done;
+        return res;
+      }
+
+      if (n->repeat_kind == ir::IrSvaRepeatKind::kNonConsecutive) {
+        if (s.rep_done || n->lhs == nullptr || n->lhs->expr == nullptr) {
+          return res;
+        }
+        if (EvalExpr(design, st, *n->lhs->expr, s.locals, now, 0).logic.IsTrue()) {
+          ++s.rep_count;
+        }
+        if (n->max_val != ir::kIrSvaUnbounded && s.rep_count > n->max_val) {
+          s.rep_done = true;
+        } else if (s.rep_count >= n->min_val) {
+          res.matches.push_back(s.locals);
+        }
+        res.alive = !s.rep_done;
+        return res;
+      }
+
+      const uint32_t eff_min = std::max<uint32_t>(1u, n->min_val);
+      for (auto& pr : s.consec_next) {
+        s.consec_active.push_back(SvaSeqRuntimeState::ConsecRound{
+            .count = pr.count,
+            .inst = MakeSvaSeqState(n->lhs.get(), std::move(pr.locals)),
         });
-        ExecSvaActionStmt(design, state, a.fail_stmt.get(), now);
+      }
+      s.consec_next.clear();
+
+      std::vector<SvaSeqRuntimeState::ConsecRound> surviving;
+      for (auto& r : s.consec_active) {
+        SvaSeqStepResult sr = StepSvaSeq(design, st, a, *r.inst, now);
+        for (auto& ml : sr.matches) {
+          const uint32_t next_cnt = r.count + 1u;
+          if (next_cnt >= eff_min &&
+              (n->max_val == ir::kIrSvaUnbounded || next_cnt <= n->max_val)) {
+            PushUniqueLocals(res.matches, ml);
+          }
+          if (n->max_val == ir::kIrSvaUnbounded || next_cnt < n->max_val) {
+            const uint32_t clamped =
+                (n->max_val == ir::kIrSvaUnbounded && next_cnt >= eff_min) ? eff_min : next_cnt;
+            bool dup = false;
+            for (const auto& existing : s.consec_next) {
+              if (existing.count == clamped && LocalsEqual(existing.locals, ml)) {
+                dup = true;
+                break;
+              }
+            }
+            if (!dup) {
+              s.consec_next.push_back(
+                  SvaSeqRuntimeState::PendingRound{.count = clamped, .locals = std::move(ml)});
+            }
+          }
+        }
+        if (sr.alive) {
+          surviving.push_back(std::move(r));
+        }
+      }
+      s.consec_active = std::move(surviving);
+      res.alive = !s.consec_active.empty() || !s.consec_next.empty();
+      return res;
+    }
+
+    case ir::SvaSeqNode::Kind::kThroughout: {
+      if (s.rhs == nullptr || n->expr == nullptr) {
+        return res;
+      }
+      if (!EvalExpr(design, st, *n->expr, s.locals, now, 0).logic.IsTrue()) {
+        s.rhs.reset();
+        res.alive = false;
+        return res;
+      }
+      res = StepSvaSeq(design, st, a, *s.rhs, now);
+      if (!res.alive) {
+        s.rhs.reset();
+      }
+      return res;
+    }
+
+    case ir::SvaSeqNode::Kind::kIntersect: {
+      if (s.lhs == nullptr || s.rhs == nullptr) {
+        return res;
+      }
+      SvaSeqStepResult lr = StepSvaSeq(design, st, a, *s.lhs, now);
+      SvaSeqStepResult rr = StepSvaSeq(design, st, a, *s.rhs, now);
+      if (!lr.matches.empty() && !rr.matches.empty()) {
+        for (auto& ml : lr.matches) {
+          PushUniqueLocals(res.matches, std::move(ml));
+        }
+      }
+      res.alive = lr.alive && rr.alive;
+      if (!res.alive) {
+        s.lhs.reset();
+        s.rhs.reset();
+      }
+      return res;
+    }
+
+    case ir::SvaSeqNode::Kind::kAnd: {
+      SvaSeqStepResult lr;
+      SvaSeqStepResult rr;
+      if (s.lhs != nullptr) {
+        lr = StepSvaSeq(design, st, a, *s.lhs, now);
+        if (!lr.alive) {
+          s.lhs.reset();
+        }
+      }
+      if (s.rhs != nullptr) {
+        rr = StepSvaSeq(design, st, a, *s.rhs, now);
+        if (!rr.alive) {
+          s.rhs.reset();
+        }
+      }
+      const bool lm_now = !lr.matches.empty();
+      const bool rm_now = !rr.matches.empty();
+      if (lm_now) {
+        s.lhs_ever_matched = true;
+        s.lhs_last_locals = lr.matches.front();
+      }
+      if (rm_now) {
+        s.rhs_ever_matched = true;
+        s.rhs_last_locals = rr.matches.front();
+      }
+      if (lm_now && s.rhs_ever_matched) {
+        for (auto& ml : lr.matches) {
+          PushUniqueLocals(res.matches, std::move(ml));
+        }
+      } else if (rm_now && s.lhs_ever_matched) {
+        for (auto& ml : rr.matches) {
+          PushUniqueLocals(res.matches, std::move(ml));
+        }
+      }
+      const bool l_can_finish = (s.lhs != nullptr) && (s.rhs != nullptr || s.rhs_ever_matched);
+      const bool r_can_finish = (s.rhs != nullptr) && (s.lhs != nullptr || s.lhs_ever_matched);
+      res.alive = l_can_finish || r_can_finish;
+      return res;
+    }
+
+    case ir::SvaSeqNode::Kind::kOr: {
+      if (s.lhs != nullptr) {
+        SvaSeqStepResult lr = StepSvaSeq(design, st, a, *s.lhs, now);
+        for (auto& ml : lr.matches) {
+          PushUniqueLocals(res.matches, std::move(ml));
+        }
+        if (!lr.alive) {
+          s.lhs.reset();
+        }
+      }
+      if (s.rhs != nullptr) {
+        SvaSeqStepResult rr = StepSvaSeq(design, st, a, *s.rhs, now);
+        for (auto& ml : rr.matches) {
+          PushUniqueLocals(res.matches, std::move(ml));
+        }
+        if (!rr.alive) {
+          s.rhs.reset();
+        }
+      }
+      res.alive = (s.lhs != nullptr) || (s.rhs != nullptr);
+      return res;
+    }
+
+    case ir::SvaSeqNode::Kind::kWithin: {
+      if (s.rhs == nullptr) {
+        return res;
+      }
+      if (!s.lhs_ever_matched && n->lhs != nullptr) {
+        s.within_lhs_insts.push_back(MakeSvaSeqState(n->lhs.get(), s.locals));
+      }
+      std::vector<SvaSeqRuntimePtr> next_lhs;
+      for (auto& li : s.within_lhs_insts) {
+        SvaSeqStepResult lr = StepSvaSeq(design, st, a, *li, now);
+        if (!lr.matches.empty()) {
+          s.lhs_ever_matched = true;
+        }
+        if (lr.alive && !s.lhs_ever_matched) {
+          next_lhs.push_back(std::move(li));
+        }
+      }
+      s.within_lhs_insts = std::move(next_lhs);
+
+      SvaSeqStepResult rr = StepSvaSeq(design, st, a, *s.rhs, now);
+      if (s.lhs_ever_matched) {
+        for (auto& ml : rr.matches) {
+          PushUniqueLocals(res.matches, std::move(ml));
+        }
+      }
+      res.alive = rr.alive;
+      if (!res.alive) {
+        s.rhs.reset();
+        s.within_lhs_insts.clear();
+      }
+      return res;
+    }
+  }
+  return res;
+}
+
+void Kernel::Impl::RecordSampledClockEdge(SignalId sig, const Logic4& old_val,
+                                          const Logic4& new_val) {
+  if (!sig.IsValid() || sig.Index() >= tracked_sample_clocks.size()) {
+    return;
+  }
+  const auto& edges = tracked_sample_clocks[sig.Index()];
+  if (edges.empty()) {
+    return;
+  }
+  const Bit4 old_lsb = old_val.Bit(0);
+  const Bit4 new_lsb = new_val.Bit(0);
+  for (ir::IrEdge edge : edges) {
+    if (MatchesEdge(edge, old_lsb, new_lsb)) {
+      const uint64_t key = MakeSampleClockKey(sig, edge);
+      if (std::ranges::find(pending_sample_clock_ticks, key) == pending_sample_clock_ticks.end()) {
+        pending_sample_clock_ticks.push_back(key);
       }
     }
-    mon.attempts = std::move(surviving);
-
-    mon.history.push_back(preponed_state);
-    if (mon.history.size() > 64u) {
-      mon.history.pop_front();
-    }
-    active_sva_history_ = nullptr;
   }
+}
+
+void Kernel::Impl::CommitPendingSampledClockHistory() {
+  if (pending_sample_clock_ticks.empty()) {
+    return;
+  }
+  for (uint64_t key : pending_sample_clock_ticks) {
+    auto& hist = clock_sva_history[key];
+    hist.push_back(preponed_state);
+    if (hist.size() > kMaxSvaHistory) {
+      hist.pop_front();
+    }
+  }
+  pending_sample_clock_ticks.clear();
+}
+
+Kernel::Impl::EvalVal Kernel::Impl::EvalSampledValueFunc(const ir::SimDesign& design,
+                                                         const StateBuffer& state,
+                                                         const ir::SysFuncIrExpr& node,
+                                                         const std::vector<Logic4>& locals,
+                                                         uint64_t now, uint32_t rec_depth) {
+  if (node.args.empty() || node.args[0] == nullptr) {
+    return EvalVal{.is_string = false, .logic = Bool1(false)};
+  }
+
+  const std::deque<StateBuffer>* hist = nullptr;
+  const StateBuffer* cur_st = &state;
+  if (active_sva_history_ != nullptr && !node.clock_sig.IsValid()) {
+    hist = active_sva_history_;
+  } else {
+    SignalId csig = node.clock_sig;
+    ir::IrEdge cedge = node.clock_edge;
+    if (!csig.IsValid() && current_proc_.IsValid() && current_proc_.Index() < procs.size() &&
+        procs[current_proc_.Index()].last_clock_sig.IsValid()) {
+      csig = procs[current_proc_.Index()].last_clock_sig;
+      cedge = procs[current_proc_.Index()].last_clock_edge;
+    }
+    if (csig.IsValid()) {
+      const uint64_t key = MakeSampleClockKey(csig, cedge);
+      if (const auto it = clock_sva_history.find(key); it != clock_sva_history.end()) {
+        hist = &it->second;
+      }
+    }
+    if (preponed_state.SignalCount() == state.SignalCount()) {
+      cur_st = &preponed_state;
+    }
+  }
+
+  const StateBuffer* fallback_st =
+      (initial_state.SignalCount() == state.SignalCount()) ? &initial_state : cur_st;
+
+  if (node.kind == ir::SysFuncKind::kPast) {
+    uint32_t n = 1u;
+    if (node.args.size() >= 2u && node.args[1] != nullptr) {
+      const EvalVal nv = EvalExpr(design, *cur_st, *node.args[1], locals, now, rec_depth + 1);
+      n = std::max<uint32_t>(1u, static_cast<uint32_t>(nv.logic.ToU64().value_or(1)));
+    }
+    const ir::IrExpr* en_expr = (node.args.size() >= 3u) ? node.args[2].get() : nullptr;
+    if (hist != nullptr && !hist->empty()) {
+      if (en_expr == nullptr) {
+        if (hist->size() >= n) {
+          return EvalExpr(design, (*hist)[hist->size() - n], *node.args[0], locals, now,
+                          rec_depth + 1);
+        }
+        return EvalExpr(design, *fallback_st, *node.args[0], locals, now, rec_depth + 1);
+      }
+      uint32_t matched = 0u;
+      for (size_t i = hist->size(); i-- > 0;) {
+        if (EvalExpr(design, (*hist)[i], *en_expr, locals, now, rec_depth + 1).logic.IsTrue()) {
+          ++matched;
+          if (matched == n) {
+            return EvalExpr(design, (*hist)[i], *node.args[0], locals, now, rec_depth + 1);
+          }
+        }
+      }
+    }
+    return EvalExpr(design, *fallback_st, *node.args[0], locals, now, rec_depth + 1);
+  }
+
+  const EvalVal cur_v = EvalExpr(design, *cur_st, *node.args[0], locals, now, rec_depth + 1);
+  const StateBuffer* prev_st = (hist != nullptr && !hist->empty()) ? &hist->back() : fallback_st;
+  const EvalVal prev_v = EvalExpr(design, *prev_st, *node.args[0], locals, now, rec_depth + 1);
+
+  if (node.kind == ir::SysFuncKind::kStable) {
+    return EvalVal{.is_string = false, .logic = EvalCaseEq(prev_v.logic, cur_v.logic, false)};
+  }
+  if (node.kind == ir::SysFuncKind::kChanged) {
+    return EvalVal{.is_string = false,
+                   .logic = Bool1(!EvalCaseEq(prev_v.logic, cur_v.logic, false).IsTrue())};
+  }
+  const Bit4 pb = prev_v.logic.Bit(0);
+  const Bit4 cb = cur_v.logic.Bit(0);
+  if (node.kind == ir::SysFuncKind::kRose) {
+    return EvalVal{.is_string = false, .logic = Bool1(pb != Bit4::kOne && cb == Bit4::kOne)};
+  }
+  return EvalVal{.is_string = false, .logic = Bool1(pb != Bit4::kZero && cb == Bit4::kZero)};
 }
 
 }  // namespace svpp::sim

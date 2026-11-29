@@ -15,6 +15,7 @@ add_library(
   src/lower_lvalue.cpp
   src/lower_expr.cpp
   src/lower_sva.cpp
+  src/lower_sva_ext.cpp
   src/lower_helpers.cpp)
 
 add_library(svpp::frontend ALIAS svpp_frontend)

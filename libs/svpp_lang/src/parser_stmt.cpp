@@ -332,7 +332,8 @@ Result<StmtPtr> Parser::ParseStmt() {
     return std::make_unique<Stmt>(Stmt{.node = ContinueStmt{}, .loc = loc});
   }
 
-  // Optional label before immediate `assert` / `assume` / `cover` (`lbl: assert (c) ...;`)
+  // Optional label before immediate/deferred `assert` / `assume` / `cover`
+  // (`lbl: assert [#0 | final] (c) ...;`)
   if (Check(TokenKind::kIdent) && Peek(1).Is(TokenKind::kColon) &&
       (Peek(2).Is(TokenKind::kKwAssert) || Peek(2).Is(TokenKind::kKwAssume) ||
        Peek(2).Is(TokenKind::kKwCover))) {
@@ -345,6 +346,13 @@ Result<StmtPtr> Parser::ParseStmt() {
       ia.kind = ImmediateAssertStmt::Kind::kAssume;
     else if (akw.Is(TokenKind::kKwCover))
       ia.kind = ImmediateAssertStmt::Kind::kCover;
+    if (Match(TokenKind::kHash)) {
+      SVPP_ASSIGN_OR_RETURN(Token ztok, Expect(TokenKind::kIntLiteral, "'0'"));
+      (void)ztok;
+      ia.defer_kind = ImmediateAssertStmt::DeferKind::kObserved;
+    } else if (Match(TokenKind::kKwFinal)) {
+      ia.defer_kind = ImmediateAssertStmt::DeferKind::kFinal;
+    }
     SVPP_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
     SVPP_ASSIGN_OR_RETURN(ia.cond, ParseExpr());
     SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
@@ -359,7 +367,7 @@ Result<StmtPtr> Parser::ParseStmt() {
     return std::make_unique<Stmt>(Stmt{.node = std::move(ia), .loc = loc});
   }
 
-  // Immediate `assert` / `assume` / `cover`
+  // Immediate or deferred (`#0` / `final`) `assert` / `assume` / `cover`
   if (Check(TokenKind::kKwAssert) || Check(TokenKind::kKwAssume) || Check(TokenKind::kKwCover)) {
     const Token akw = Advance();
     ImmediateAssertStmt ia;
@@ -367,6 +375,13 @@ Result<StmtPtr> Parser::ParseStmt() {
       ia.kind = ImmediateAssertStmt::Kind::kAssume;
     else if (akw.Is(TokenKind::kKwCover))
       ia.kind = ImmediateAssertStmt::Kind::kCover;
+    if (Match(TokenKind::kHash)) {
+      SVPP_ASSIGN_OR_RETURN(Token ztok, Expect(TokenKind::kIntLiteral, "'0'"));
+      (void)ztok;
+      ia.defer_kind = ImmediateAssertStmt::DeferKind::kObserved;
+    } else if (Match(TokenKind::kKwFinal)) {
+      ia.defer_kind = ImmediateAssertStmt::DeferKind::kFinal;
+    }
     SVPP_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
     SVPP_ASSIGN_OR_RETURN(ia.cond, ParseExpr());
     SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));

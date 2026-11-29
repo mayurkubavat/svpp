@@ -427,8 +427,15 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
           } else if (node.kind == lang::ImmediateAssertStmt::Kind::kCover) {
             ak = ir::AssertKind::kCover;
           }
+          ir::AssertDeferKind dk = ir::AssertDeferKind::kImmediate;
+          if (node.defer_kind == lang::ImmediateAssertStmt::DeferKind::kObserved) {
+            dk = ir::AssertDeferKind::kObserved;
+          } else if (node.defer_kind == lang::ImmediateAssertStmt::DeferKind::kFinal) {
+            dk = ir::AssertDeferKind::kFinal;
+          }
           return std::make_unique<ir::IrStmt>(ir::IrStmt{
               .node = ir::AssertIrStmt{.kind = ak,
+                                       .defer_kind = dk,
                                        .label = node.label,
                                        .cond_text = FormatAstExpr(*node.cond),
                                        .cond = std::move(cond),
@@ -477,13 +484,21 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
     });
   }
 
-  // 2. Bare system task (`$finish;`, `$stop;`) or bare task call (`step_cpu;`).
+  // 2. Bare system task (`$finish;`, `$stop;`, `$exit;`, `$monitoron;`, `$monitoroff;`) or bare
+  // task call.
   if (const auto* id = std::get_if<lang::IdentExpr>(&expr.node); id != nullptr) {
-    if (id->name == "$finish" || id->name == "$stop") {
+    if (id->name == "$finish" || id->name == "$stop" || id->name == "$exit") {
       return std::make_unique<ir::IrStmt>(ir::IrStmt{
-          .node = ir::FinishIrStmt{.is_stop = (id->name == "$stop")},
+          .node =
+              ir::FinishIrStmt{.is_stop = (id->name == "$stop"), .is_exit = (id->name == "$exit")},
           .loc = expr.loc,
       });
+    }
+    if (id->name == "$monitoron" || id->name == "$monitoroff") {
+      ir::DisplayIrStmt ds;
+      ds.kind =
+          (id->name == "$monitoron") ? ir::DisplayKind::kMonitorOn : ir::DisplayKind::kMonitorOff;
+      return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(ds), .loc = expr.loc});
     }
     if (const auto sub_id = ResolveSubprogram(id->package_scope, id->name, sidx, pkg_ctx);
         sub_id.has_value()) {
@@ -500,13 +515,15 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
     // System tasks.
     if (const auto* cid = std::get_if<lang::IdentExpr>(&call->callee->node);
         cid != nullptr && !cid->name.empty() && cid->name[0] == '$') {
-      if (cid->name == "$finish" || cid->name == "$stop") {
+      if (cid->name == "$finish" || cid->name == "$stop" || cid->name == "$exit") {
         return std::make_unique<ir::IrStmt>(ir::IrStmt{
-            .node = ir::FinishIrStmt{.is_stop = (cid->name == "$stop")},
+            .node = ir::FinishIrStmt{.is_stop = (cid->name == "$stop"),
+                                     .is_exit = (cid->name == "$exit")},
             .loc = expr.loc,
         });
       }
       if (cid->name == "$display" || cid->name == "$write" || cid->name == "$strobe" ||
+          cid->name == "$monitor" || cid->name == "$monitoron" || cid->name == "$monitoroff" ||
           cid->name == "$info" || cid->name == "$warning" || cid->name == "$error" ||
           cid->name == "$fatal") {
         ir::DisplayIrStmt ds;
@@ -514,6 +531,12 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
           ds.kind = ir::DisplayKind::kWrite;
         else if (cid->name == "$strobe")
           ds.kind = ir::DisplayKind::kStrobe;
+        else if (cid->name == "$monitor")
+          ds.kind = ir::DisplayKind::kMonitor;
+        else if (cid->name == "$monitoron")
+          ds.kind = ir::DisplayKind::kMonitorOn;
+        else if (cid->name == "$monitoroff")
+          ds.kind = ir::DisplayKind::kMonitorOff;
         else if (cid->name == "$info")
           ds.kind = ir::DisplayKind::kInfo;
         else if (cid->name == "$warning")

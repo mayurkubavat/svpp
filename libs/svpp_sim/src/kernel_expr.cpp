@@ -310,6 +310,12 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
               const bool ok = (node.kind == ir::SysFuncKind::kOneHot) ? (ones == 1u) : (ones <= 1u);
               return EvalVal{.is_string = false, .logic = Bool1(ok)};
             }
+            case ir::SysFuncKind::kIsUnknown: {
+              if (node.args.empty())
+                return EvalVal{.is_string = false, .logic = Bool1(false)};
+              const EvalVal a = EvalExpr(design, state, *node.args[0], locals, now, rec_depth);
+              return EvalVal{.is_string = false, .logic = Bool1(!a.logic.IsKnown())};
+            }
             case ir::SysFuncKind::kSformatf: {
               ir::DisplayIrStmt fake;
               fake.kind = ir::DisplayKind::kWrite;
@@ -466,50 +472,12 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
               }
               return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, 1u, true)};
             }
-            case ir::SysFuncKind::kPast: {
-              if (node.args.empty()) {
-                return EvalVal{.is_string = false, .logic = Logic4::AllX(1)};
-              }
-              uint32_t n = 1u;
-              if (node.args.size() >= 2u) {
-                const EvalVal nv =
-                    EvalExpr(design, state, *node.args[1], locals, now, rec_depth + 1);
-                n = std::max<uint32_t>(1u, static_cast<uint32_t>(nv.logic.ToU64().value_or(1)));
-              }
-              if (active_sva_history_ != nullptr && !active_sva_history_->empty()) {
-                const size_t hsz = active_sva_history_->size();
-                const size_t idx = (hsz >= n) ? (hsz - n) : 0u;
-                const StateBuffer& past_st = (*active_sva_history_)[idx];
-                return EvalExpr(design, past_st, *node.args[0], locals, now, rec_depth + 1);
-              }
-              return EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
-            }
+            case ir::SysFuncKind::kPast:
             case ir::SysFuncKind::kRose:
             case ir::SysFuncKind::kFell:
-            case ir::SysFuncKind::kStable: {
-              if (node.args.empty()) {
-                return EvalVal{.is_string = false, .logic = Bool1(false)};
-              }
-              const EvalVal cur_v =
-                  EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
-              EvalVal prev_v = cur_v;
-              if (active_sva_history_ != nullptr && !active_sva_history_->empty()) {
-                prev_v = EvalExpr(design, active_sva_history_->back(), *node.args[0], locals, now,
-                                  rec_depth + 1);
-              }
-              if (node.kind == ir::SysFuncKind::kStable) {
-                return EvalVal{.is_string = false,
-                               .logic = EvalCaseEq(prev_v.logic, cur_v.logic, false)};
-              }
-              const Bit4 pb = prev_v.logic.Bit(0);
-              const Bit4 cb = cur_v.logic.Bit(0);
-              if (node.kind == ir::SysFuncKind::kRose) {
-                return EvalVal{.is_string = false,
-                               .logic = Bool1(pb != Bit4::kOne && cb == Bit4::kOne)};
-              }
-              return EvalVal{.is_string = false,
-                             .logic = Bool1(pb != Bit4::kZero && cb == Bit4::kZero)};
-            }
+            case ir::SysFuncKind::kStable:
+            case ir::SysFuncKind::kChanged:
+              return EvalSampledValueFunc(design, state, node, locals, now, rec_depth);
           }
           return EvalVal{};
         } else if constexpr (std::is_same_v<T, ir::FuncCallIrExpr>) {

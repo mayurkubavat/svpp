@@ -5,6 +5,7 @@ add_library(
   src/hvl_builtins.cpp
   src/kernel_ops.cpp
   src/kernel_scheduler.cpp
+  src/kernel_regions.cpp
   src/kernel_state.cpp
   src/clocking_runtime.cpp
   src/kernel_expr.cpp
@@ -15,6 +16,7 @@ add_library(
   src/kernel_hvl_stmt.cpp
   src/kernel_safety.cpp
   src/kernel_sva.cpp
+  src/kernel_sva_ext.cpp
   src/debug_control.cpp
   src/checkpoint.cpp
   src/code_coverage.cpp

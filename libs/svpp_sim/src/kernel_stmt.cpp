@@ -364,7 +364,11 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
                   ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = node.body.get()});
             }
             if (ticks == 0u) {
-              inactive_queue.push_back(pid);
+              if (procs[pid.Index()].is_reactive) {
+                re_inactive_queue.push_back(pid);
+              } else {
+                inactive_queue.push_back(pid);
+              }
             } else {
               procs[pid.Index()].waiting_delay = true;
               time_wheel[now + ticks].wake_procs.push_back(pid);
@@ -377,6 +381,11 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
             }
             procs[pid.Index()].waiting_event = true;
             for (const ir::Sensitivity& ev : node.events) {
+              if (ev.edge == ir::IrEdge::kPosedge || ev.edge == ir::IrEdge::kNegedge ||
+                  ev.edge == ir::IrEdge::kEdge) {
+                procs[pid.Index()].last_clock_sig = ev.signal;
+                procs[pid.Index()].last_clock_edge = ev.edge;
+              }
               dynamic_waiters[ev.signal.Index()].push_back(
                   DynamicWaiter{.proc = pid, .edge = ev.edge});
             }
@@ -503,6 +512,10 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
             if (node.kind == ir::DisplayKind::kStrobe) {
               strobe_queue.push_back(
                   StrobeEntry{.stmt = &node, .locals_snapshot = procs[pid.Index()].locals});
+            } else if (node.kind == ir::DisplayKind::kMonitor ||
+                       node.kind == ir::DisplayKind::kMonitorOn ||
+                       node.kind == ir::DisplayKind::kMonitorOff) {
+              HandleMonitorStmt(node, pid);
             } else {
               stdout_buf += FormatDisplay(design, state, node, procs[pid.Index()].locals, now);
               if (node.kind == ir::DisplayKind::kFatal) {
@@ -512,58 +525,22 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
           } else if constexpr (std::is_same_v<T, ir::ReadMemIrStmt>) {
             st = ExecReadMem(design, state, node, procs[pid.Index()].locals, now, work_dir);
           } else if constexpr (std::is_same_v<T, ir::FinishIrStmt>) {
-            stop_requested = true;
-          } else if constexpr (std::is_same_v<T, ir::AssertIrStmt>) {
-            const EvalVal c =
-                EvalExpr(design, state, *node.cond, procs[pid.Index()].locals, now, 0);
-            const bool ok = c.logic.IsTrue();
-            const char* kstr = "assert";
-            if (node.kind == ir::AssertKind::kAssume) {
-              kstr = "assume";
-            } else if (node.kind == ir::AssertKind::kCover) {
-              kstr = "cover";
-            }
-            AssertionOutcome outcome = AssertionOutcome::kPass;
-            if (node.kind == ir::AssertKind::kCover) {
-              outcome = ok ? AssertionOutcome::kCover : AssertionOutcome::kVacuous;
-              if (ok) {
-                ++assertions_covered;
-              }
-            } else if (ok) {
-              outcome = AssertionOutcome::kPass;
-              ++assertions_passed;
+            if (node.is_exit) {
+              ExecProgramExit(design, pid);
+              suspended = true;
             } else {
-              outcome = AssertionOutcome::kFail;
-              ++assertions_failed;
+              stop_requested = true;
             }
-            RecordAssertionEvent(AssertionEvent{
-                .time = now,
-                .cycle = 0,
-                .label = node.label.empty() ? fmt::format("imm_assert_L{}", cur_stmt->loc.line)
-                                            : node.label,
-                .kind = kstr,
-                .outcome = outcome,
-                .is_concurrent = false,
-                .loc = cur_stmt->loc,
-                .message = ok ? fmt::format("({}) passed", node.cond_text)
-                              : fmt::format("({}) failed (evaluated {})", node.cond_text,
-                                            c.logic.FormatCompactSv()),
-            });
-            if (ok) {
-              if (node.pass_stmt != nullptr) {
-                procs[pid.Index()].frames.push_back(
-                    ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = node.pass_stmt.get()});
-              }
-            } else if (node.fail_stmt != nullptr) {
-              procs[pid.Index()].frames.push_back(
-                  ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = node.fail_stmt.get()});
-            }
+          } else if constexpr (std::is_same_v<T, ir::AssertIrStmt>) {
+            ExecImmediateOrDeferredAssert(design, state, pid, cur_stmt, node, now);
           } else if constexpr (std::is_same_v<T, ir::ForkIrStmt>) {
             // IEEE 1800-2023 §9.3.2: fork..join / join_any / join_none
             if (!node.branches.empty()) {
               const uint32_t gid = next_fork_group_id++;
               const std::vector<Logic4> parent_locals = procs[pid.Index()].locals;
               const ObjectId parent_this = procs[pid.Index()].current_this;
+              const bool parent_reactive = procs[pid.Index()].is_reactive;
+              const ScopeId parent_prog = procs[pid.Index()].program_scope;
               for (const ir::IrStmtPtr& br : node.branches) {
                 const ProcessId child_pid(static_cast<uint32_t>(procs.size()));
                 ProcRuntime child;
@@ -571,6 +548,8 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
                 child.parent_proc = pid;
                 child.fork_group_id = gid;
                 child.current_this = parent_this;
+                child.is_reactive = parent_reactive;
+                child.program_scope = parent_prog;
                 child.frames.push_back(ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = br.get()});
                 procs.push_back(std::move(child));
                 EnqueueActive(child_pid);
@@ -694,7 +673,11 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
                                                                .value_or(0))
                                    : 0u;
             if (node.non_blocking) {
-              nba_event_triggers.push_back(h);
+              if (procs[pid.Index()].is_reactive) {
+                re_nba_event_triggers.push_back(h);
+              } else {
+                nba_event_triggers.push_back(h);
+              }
             } else {
               TriggerEventHandle(h, now);
             }
