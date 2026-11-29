@@ -533,6 +533,10 @@ void Lowerer::CollectExprReads(const ir::IrExpr& e, std::vector<SignalId>& out,
           if (node.lsb_expr != nullptr) {
             CollectExprReads(*node.lsb_expr, out, sub_reads, out_arrays, sub_array_reads);
           }
+        } else if constexpr (std::is_same_v<T, ir::ScopeArrayIndexIrExpr>) {
+          if (node.index_expr != nullptr) {
+            CollectExprReads(*node.index_expr, out, sub_reads, out_arrays, sub_array_reads);
+          }
         } else if constexpr (std::is_same_v<T, ir::CastIrExpr>) {
           CollectExprReads(*node.operand, out, sub_reads, out_arrays, sub_array_reads);
         } else if constexpr (std::is_same_v<T, ir::SysFuncIrExpr>) {

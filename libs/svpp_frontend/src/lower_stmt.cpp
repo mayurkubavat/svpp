@@ -78,6 +78,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
           }
           return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(blk), .loc = stmt.loc});
         } else if constexpr (std::is_same_v<T, lang::AssignStmt>) {
+          SVPP_RETURN_IF_ERROR(ValidateVifAssignment(*node.lhs, *node.rhs, sidx, fb, stmt.loc));
           const lang::ResolvedType* hint = InferLhsStructType(*node.lhs, sidx, fb);
           SVPP_ASSIGN_OR_RETURN(ir::IrLvalue lhs, LowerLvalue(*node.lhs, sidx, fb));
           // Special case: `lhs = new(...)` or `lhs = new[n]` passes target `HvlKind`/`ClassId`!
@@ -103,12 +104,29 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
             SVPP_ASSIGN_OR_RETURN(intra_d,
                                   LowerExpr(*node.intra_delay, sidx, fb, nullptr, pkg_ctx));
           }
+          ir::IrExprPtr intra_cyc;
+          SignalId intra_clk = SignalId::Invalid();
+          ir::IrEdge intra_edge = ir::IrEdge::kPosedge;
+          if (node.intra_cycle_delay != nullptr) {
+            SVPP_ASSIGN_OR_RETURN(intra_cyc,
+                                  LowerExpr(*node.intra_cycle_delay, sidx, fb, nullptr, pkg_ctx));
+            if (const auto drv_clk = ResolveClockingDriveClock(*node.lhs, sidx);
+                drv_clk.has_value()) {
+              intra_clk = drv_clk->first;
+              intra_edge = drv_clk->second;
+            } else {
+              std::tie(intra_clk, intra_edge) = ResolveCycleDelayClock(sidx);
+            }
+          }
           return std::make_unique<ir::IrStmt>(ir::IrStmt{
               .node =
                   ir::AssignIrStmt{.non_blocking = (node.kind == lang::AssignKind::kNonBlocking),
                                    .lhs = std::move(lhs),
                                    .rhs = std::move(rhs),
-                                   .intra_delay = std::move(intra_d)},
+                                   .intra_delay = std::move(intra_d),
+                                   .intra_cycle_delay = std::move(intra_cyc),
+                                   .intra_cycle_clk = intra_clk,
+                                   .intra_cycle_edge = intra_edge},
               .loc = stmt.loc,
           });
         } else if constexpr (std::is_same_v<T, lang::ForceReleaseStmt>) {
@@ -295,12 +313,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
           SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr cyc,
                                 LowerExpr(*node.cycles, sidx, fb, nullptr, pkg_ctx));
           SVPP_ASSIGN_OR_RETURN(ir::IrStmtPtr body, LowerStmt(*node.body, sidx, fb, pkg_ctx));
-          SignalId clk = SignalId::Invalid();
-          ir::IrEdge edge = ir::IrEdge::kPosedge;
-          if (!design_.clockings.empty()) {
-            clk = design_.clockings.back().clock_sig;
-            edge = design_.clockings.back().clock_edge;
-          }
+          const auto [clk, edge] = ResolveCycleDelayClock(sidx);
           return std::make_unique<ir::IrStmt>(ir::IrStmt{
               .node = ir::CycleDelayIrStmt{.cycles = std::move(cyc),
                                            .clock_sig = clk,
@@ -309,6 +322,10 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
               .loc = stmt.loc,
           });
         } else if constexpr (std::is_same_v<T, lang::EventCtrlStmt>) {
+          if (auto cb_ev = TryLowerClockingEventCtrl(node, sidx, fb, pkg_ctx, stmt.loc);
+              cb_ev.has_value()) {
+            return std::move(*cb_ev);
+          }
           ir::EventWaitIrStmt ew;
           SVPP_ASSIGN_OR_RETURN(ew.body, LowerStmt(*node.body, sidx, fb, pkg_ctx));
           // Check for `@(ev)` where `ev` is a named `event` handle!

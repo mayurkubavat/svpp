@@ -1,6 +1,8 @@
 add_library(
   svpp_frontend STATIC
   src/lower_scope.cpp
+  src/lower_clocking_bind.cpp
+  src/lower_modport_ifarray.cpp
   src/lower_behavior.cpp
   src/lower_class.cpp
   src/lower_uvm_class.cpp

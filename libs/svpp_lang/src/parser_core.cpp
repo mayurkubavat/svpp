@@ -860,6 +860,11 @@ Status Parser::ParseModuleItem(std::vector<ModuleItem>& items) {
     return ParseVarDeclListInto(items);
   }
 
+  // IEEE 1800-2023 §23.11 `bind target [: inst_list] checker_or_mod #(...) inst (...);`
+  if (LooksLikeBindDecl()) {
+    return ParseBindDecl(items);
+  }
+
   // Disambiguate module/interface instantiation vs named-type variable declaration.
   if (t.Is(TokenKind::kIdent)) {
     if (LooksLikeModuleInst()) {

@@ -528,6 +528,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
               .logic =
                   Logic4::FromU64(64, static_cast<uint64_t>(node.interface_scope.raw) + 1u, false),
           };
+        } else if constexpr (std::is_same_v<T, ir::ScopeArrayIndexIrExpr>) {
+          return EvalScopeArrayIndex(design, state, node, locals, now, rec_depth);
         } else if constexpr (std::is_same_v<T, ir::HvlNewIrExpr>) {
           return EvalHvlNew(design, state, node, locals, now, rec_depth);
         } else if constexpr (std::is_same_v<T, ir::HvlMethodCallIrExpr>) {
@@ -535,6 +537,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
         } else if constexpr (std::is_same_v<T, ir::HvlIndexReadIrExpr>) {
           return EvalHvlIndexRead(design, state, node, locals, now, rec_depth);
         } else if constexpr (std::is_same_v<T, ir::ObjFieldReadIrExpr>) {
+          if (!node.clocking_name.empty() ||
+              std::holds_alternative<ir::ScopeArrayIndexIrExpr>(node.obj_expr->node)) {
+            return EvalClockingOrVifFieldRead(design, state, node, locals, now, rec_depth);
+          }
           return EvalObjFieldRead(design, state, node, locals, now, rec_depth);
         } else if constexpr (std::is_same_v<T, ir::RandomizeIrExpr>) {
           return EvalRandomizeExpr(design, state, node, locals, now, rec_depth);

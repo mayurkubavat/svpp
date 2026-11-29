@@ -119,6 +119,15 @@ struct ElaboratedSignal {
   SourceLoc loc = SourceLoc::Unknown();
 };
 
+/// Metadata for an elaborated module or interface instance array (`my_if #(.W(8)) ifs[4](clk);`).
+struct InstanceArrayInfo {
+  std::string base_name;
+  int32_t left = 0;
+  int32_t right = 0;
+  bool is_interface = false;
+  std::vector<std::string> elem_inst_names;  ///< Elaborated child `inst_name`s in `[left..right]`.
+};
+
 /// Concrete elaborated module or interface instance node.
 struct ElaboratedInstance {
   std::string inst_name;
@@ -143,16 +152,21 @@ struct ElaboratedInstance {
   std::vector<const DpiImportDecl*> dpi_decls;
   std::vector<const ModportDecl*> modports;
   std::vector<const ClockingDecl*> clockings;
+  std::vector<const BindDecl*> binds;
+  std::vector<InstanceArrayInfo> instance_arrays;
   std::vector<const ClassDecl*> classes;
   std::vector<const ConstraintDecl*> out_of_block_constraints;
   std::vector<const CovergroupDecl*> covergroups;
   std::vector<const SvaNamedDecl*> sva_decls;
   std::vector<const ConcurrentAssertDecl*> concurrent_asserts;
 
-  /// Child instances (including `generate` unrolled instances).
+  /// Child instances (including `generate` unrolled, instance-array, and `bind` instances).
   std::vector<ElaboratedInstance> children;
   /// Port connections binding this instance's ports to its parent scope (`nullptr` for top).
   const ModuleInstDecl* inst_ast = nullptr;
+  /// Element index when this instance was expanded from a module/interface instance array.
+  std::optional<int32_t> array_elem_index;
+  uint32_t array_total_elems = 0;
   /// Generate block context in the parent scope where this instance was elaborated.
   std::shared_ptr<const GenerateContext> gen_ctx;
   SourceLoc loc = SourceLoc::Unknown();
@@ -173,11 +187,13 @@ struct ElaboratedDesign {
   Timescale timescale{};
   std::vector<ElaboratedInstance> roots;
   std::unordered_map<std::string, const PackageDecl*> packages;
+  std::unordered_map<std::string, const ModuleDecl*> module_decls;
   std::unordered_map<std::string, const ClassDecl*> unit_classes;
   std::vector<const ConstraintDecl*> unit_constraints;
   std::unordered_map<std::string, const CovergroupDecl*> unit_covergroups;
   std::unordered_map<std::string, const SubprogramDecl*> unit_subprograms;
   std::unordered_map<std::string, const DpiImportDecl*> unit_dpi_decls;
+  std::vector<const BindDecl*> unit_binds;
   std::vector<ImportDecl> unit_imports;
   std::unordered_map<std::string, ClassSpecialization> class_specializations;
 

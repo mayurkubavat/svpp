@@ -271,6 +271,23 @@ struct Kernel::Impl {
   bool track_clocking_history = false;
   std::vector<std::vector<std::pair<uint64_t, Logic4>>> sig_history;
 
+  // IEEE 1800-2023 §14 Clocking Block Runtime State (`clocking_runtime.cpp`).
+  struct PendingCycleDrive {
+    SignalId clk_sig = SignalId::Invalid();
+    ir::IrEdge clk_edge = ir::IrEdge::kPosedge;
+    uint64_t remaining_cycles = 0;
+    SignalId target_sig = SignalId::Invalid();
+    uint64_t output_skew = 0;
+    Logic4 value = Logic4::Zero(1);
+    ProcessId driver = ProcessId::Invalid();
+  };
+  std::vector<std::vector<uint32_t>> clockings_by_signal;
+  std::vector<std::unordered_map<std::string, Logic4>> clocking_sampled_values;
+  std::vector<bool> clocking_has_sampled;
+  std::vector<uint64_t> clocking_last_event_time;
+  std::vector<uint32_t> pending_clocking_zero_samples;
+  std::vector<PendingCycleDrive> pending_cycle_drives;
+
   struct EvalVal {
     bool is_string = false;
     bool is_real = false;
@@ -286,6 +303,28 @@ struct Kernel::Impl {
   ObjectId current_this_ = ObjectId::Invalid();
 
   void RecordClockingHistory(uint64_t t, const StateBuffer& st);
+  void InitClockingRuntime(const ir::SimDesign& design);
+  void ResetClockingRuntimeOnRestore();
+  void OnClockingEventsForSignal(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
+                                 const Logic4& old_val, const Logic4& new_val, uint64_t now);
+  void FlushObservedClockingSamples(const ir::SimDesign& design, const StateBuffer& state);
+  EvalVal EvalScopeArrayIndex(const ir::SimDesign& design, const StateBuffer& state,
+                              const ir::ScopeArrayIndexIrExpr& arr,
+                              const std::vector<Logic4>& locals, uint64_t now, uint32_t rec_depth);
+  EvalVal EvalClockingOrVifFieldRead(const ir::SimDesign& design, const StateBuffer& state,
+                                     const ir::ObjFieldReadIrExpr& rd,
+                                     const std::vector<Logic4>& locals, uint64_t now,
+                                     uint32_t rec_depth);
+  bool CommitClockingObjFieldWrite(const ir::SimDesign& design, StateBuffer& state,
+                                   const ir::ObjFieldLval& target, const Logic4& rhs,
+                                   const std::vector<Logic4>& locals, uint64_t now,
+                                   ProcessId driver, bool is_nba);
+  void ScheduleIntraCycleDrive(const ir::SimDesign& design, StateBuffer& state,
+                               const ir::AssignIrStmt& stmt, const Logic4& rhs,
+                               const std::vector<Logic4>& locals, uint64_t now, ProcessId driver);
+  bool RegisterDynamicClockingWaiter(const ir::SimDesign& design, const StateBuffer& state,
+                                     ProcessId pid, const ir::DynamicSensitivity& dev,
+                                     const std::vector<Logic4>& locals, uint64_t now);
   uint64_t InternLocalString(std::string_view sv);
   std::string LookupLocalString(uint64_t id) const;
   int32_t ExecFopen(std::string_view path_str, std::string_view mode_str);

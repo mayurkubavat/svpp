@@ -448,9 +448,12 @@ Result<StmtPtr> Parser::ParseAssignOrExprStmt(SourceLoc loc, bool expect_semi) {
     const AssignKind ak =
         (tokens_[pos_ - 1].Is(TokenKind::kLe)) ? AssignKind::kNonBlocking : AssignKind::kBlocking;
     ExprPtr intra_delay;
+    ExprPtr intra_cycle_delay;
     std::optional<EventControl> intra_ev;
     if (Match(TokenKind::kHash)) {
       SVPP_ASSIGN_OR_RETURN(intra_delay, ParseDelayExpr());
+    } else if (Match(TokenKind::kDoubleHash)) {
+      SVPP_ASSIGN_OR_RETURN(intra_cycle_delay, ParseDelayExpr());
     } else if (Match(TokenKind::kAt)) {
       SVPP_ASSIGN_OR_RETURN(intra_ev, ParseEventControl());
     }
@@ -464,6 +467,7 @@ Result<StmtPtr> Parser::ParseAssignOrExprStmt(SourceLoc loc, bool expect_semi) {
                            .lhs = std::move(lhs),
                            .rhs = std::move(rhs),
                            .intra_delay = std::move(intra_delay),
+                           .intra_cycle_delay = std::move(intra_cycle_delay),
                            .intra_ev = std::move(intra_ev)},
         .loc = loc,
     });

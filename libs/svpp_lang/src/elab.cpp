@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "elab_class.hpp"
+#include "elab_clocking_bind.hpp"
 #include "elab_eval.hpp"
 
 namespace svpp::lang {
@@ -82,12 +83,15 @@ class Elaborator {
         design.unit_subprograms.emplace(sub->name, sub);
       } else if (const auto* dpi = std::get_if<DpiImportDecl>(&item.node); dpi != nullptr) {
         design.unit_dpi_decls.emplace(dpi->sv_name, dpi);
+      } else if (const auto* bd = std::get_if<BindDecl>(&item.node); bd != nullptr) {
+        design.unit_binds.push_back(bd);
       }
     }
 
     for (const ModuleDecl& mod : unit_.modules) {
       modules_.emplace(mod.name, &mod);
     }
+    design.module_decls = modules_;
 
     if (unit_.modules.empty()) {
       const Error err =
@@ -116,6 +120,7 @@ class Elaborator {
     } else {
       // Auto-infer: modules that are never instantiated by any other module (excluding interfaces).
       std::unordered_set<std::string_view> instantiated;
+      CollectInstantiatedNames(unit_.unit_items, instantiated);
       for (const ModuleDecl& mod : unit_.modules) {
         CollectInstantiatedNames(mod.items, instantiated);
       }
@@ -150,7 +155,28 @@ class Elaborator {
       }
       design.roots.push_back(std::move(*inst));
     }
+    auto bind_st = detail::ApplyBindDirectives(
+        design, modules_, unit_scope_, pkg_envs_,
+        [this](const ModuleDecl& mod, std::string iname, std::string fpath,
+               const std::unordered_map<std::string, ConstValue>& ov, const ModuleInstDecl* ast,
+               uint32_t d) {
+          return ElaborateModule(mod, std::move(iname), std::move(fpath), ov, ast, d);
+        });
+    if (!bind_st.has_value()) {
+      if (!Recovering()) {
+        return std::unexpected(std::move(bind_st).error());
+      }
+      RecordElabError(DiagnosticCode::kElabGeneral, bind_st.error());
+    }
+    if (auto vst = detail::ValidateModportAndClockingRefs(design, modules_); !vst.has_value()) {
+      if (!Recovering()) {
+        return std::unexpected(std::move(vst).error());
+      }
+      RecordElabError(DiagnosticCode::kElabGeneral, vst.error());
+    }
     detail::DiscoverAllClassSpecializations(unit_, pkg_envs_, unit_scope_, class_specializations_);
+    detail::DiscoverParameterizedVifClassSpecs(unit_, modules_, unit_scope_, pkg_envs_,
+                                               class_specializations_);
     design.class_specializations = std::move(class_specializations_);
 
     if (opts_.diagnostics != nullptr && opts_.diagnostics->ErrorCount() > errs_before) {
@@ -199,6 +225,8 @@ class Elaborator {
     for (const ModuleItem& item : items) {
       if (const auto* inst = std::get_if<ModuleInstDecl>(&item.node); inst != nullptr) {
         out.insert(inst->module_type);
+      } else if (const auto* bd = std::get_if<BindDecl>(&item.node); bd != nullptr) {
+        out.insert(bd->inst.module_type);
       } else if (const auto* gif = std::get_if<GenerateIfDecl>(&item.node); gif != nullptr) {
         CollectInstantiatedNames(gif->then_items, out);
         CollectInstantiatedNames(gif->else_items, out);
@@ -455,6 +483,9 @@ class Elaborator {
             } else if constexpr (std::is_same_v<T, ClockingDecl>) {
               out.clockings.push_back(&node);
               return OkStatus();
+            } else if constexpr (std::is_same_v<T, BindDecl>) {
+              out.binds.push_back(&node);
+              return OkStatus();
             } else if constexpr (std::is_same_v<T, ClassDecl>) {
               out.classes.push_back(&node);
               return OkStatus();
@@ -593,6 +624,15 @@ class Elaborator {
               }
               const std::string cname =
                   gen_prefix.empty() ? node.inst_name : (gen_prefix + "." + node.inst_name);
+              if (node.array_range.has_value()) {
+                return detail::ElaborateInstanceArray(
+                    node, child_mod, cname, child_overrides, env, pkg_envs_, gen_ctx, depth, out,
+                    [this](const ModuleDecl& m, std::string n, std::string p,
+                           const std::unordered_map<std::string, ConstValue>& ov,
+                           const ModuleInstDecl* a, uint32_t d) {
+                      return ElaborateModule(m, std::move(n), std::move(p), ov, a, d);
+                    });
+              }
               const std::string cpath = out.full_path + "." + cname;
               SVPP_ASSIGN_OR_RETURN(
                   ElaboratedInstance child,
@@ -682,6 +722,10 @@ class Elaborator {
       case BaseTypeKind::kVirtualInterface:
         rt.width = 64;
         rt.four_state = false;
+        if (dt.kind == BaseTypeKind::kVirtualInterface && !dt.class_param_args.empty()) {
+          rt.type_name = detail::FormatVirtualInterfaceTypeName(dt.type_name, dt.class_param_args,
+                                                                modules_, env, pkg_envs_);
+        }
         break;
       case BaseTypeKind::kEnum: {
         if (dt.enum_base != nullptr) {

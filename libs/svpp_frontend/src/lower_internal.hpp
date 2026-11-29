@@ -28,6 +28,14 @@ struct InoutSlice {
   uint32_t width = 1;
 };
 
+/// Runtime lowering metadata for a module/interface instance array (`my_if ifs[4](clk);`).
+struct InstanceArrayCtx {
+  int32_t left = 0;
+  int32_t right = 0;
+  bool is_interface = false;
+  std::vector<size_t> elem_scope_indices;
+};
+
 struct ScopeContext {
   ScopeId scope_id = ScopeId::Invalid();
   const lang::ElaboratedInstance* elab = nullptr;
@@ -39,6 +47,12 @@ struct ScopeContext {
   std::unordered_map<std::string, std::vector<InoutSlice>> inout_aliases;
   /// Child instance name -> ScopeContext index.
   std::unordered_map<std::string, size_t> child_scopes;
+  /// Instance array base name -> element scope indices (`ifs` -> `ifs[0..N-1]`).
+  std::unordered_map<std::string, InstanceArrayCtx> instance_arrays;
+  /// Interface port name -> active `modport` name (from port decl or connection `.modport`).
+  std::unordered_map<std::string, std::string> interface_port_modports;
+  /// Scope's default clocking block index into `design_.clockings` (for `##N` cycle delays).
+  std::optional<uint32_t> default_clocking_idx;
   /// Local or imported subprogram name -> subprogram ID.
   std::unordered_map<std::string, uint32_t> subprograms;
 };
@@ -196,6 +210,39 @@ class Lowerer {
                                 uint32_t expected_width, std::vector<InoutSlice>& out);
   static uint64_t ParseClockingSkewText(std::string_view text);
   void RegisterAllClockingBlocks();
+  void RegisterAllClockingBlocksEnhanced();
+  void PopulateInstanceArrays(size_t ctx_idx, const lang::ElaboratedInstance& inst);
+  bool TryBindInterfacePort(size_t ctx_idx, size_t parent_ctx_idx,
+                            const lang::ElaboratedSignal& port, const lang::Expr* conn_expr);
+  [[nodiscard]] Status ValidateModportAccess(std::string_view iface_name,
+                                             std::string_view modport_name,
+                                             std::string_view member_name, bool is_write,
+                                             SourceLoc loc) const;
+  [[nodiscard]] Status ValidateModportExprAccess(const lang::Expr& base_expr,
+                                                 std::string_view member_name, bool is_write,
+                                                 std::optional<size_t> sidx,
+                                                 const LocalFrameBuilder* fb, SourceLoc loc) const;
+  [[nodiscard]] Status ValidateVifAssignment(const lang::Expr& lhs_expr, const lang::Expr& rhs_expr,
+                                             std::optional<size_t> sidx,
+                                             const LocalFrameBuilder* fb, SourceLoc loc) const;
+  std::optional<Result<ir::IrExprPtr>> TryLowerClockingOrArrayExpr(const lang::Expr& expr,
+                                                                   std::optional<size_t> sidx,
+                                                                   LocalFrameBuilder* fb,
+                                                                   const std::string& pkg_ctx);
+  std::optional<Result<ir::IrLvalue>> TryLowerClockingOrArrayLvalue(const lang::Expr& expr,
+                                                                    std::optional<size_t> sidx,
+                                                                    LocalFrameBuilder* fb);
+  std::optional<Result<ir::IrStmtPtr>> TryLowerClockingEventCtrl(const lang::EventCtrlStmt& node,
+                                                                 std::optional<size_t> sidx,
+                                                                 LocalFrameBuilder* fb,
+                                                                 const std::string& pkg_ctx,
+                                                                 SourceLoc loc);
+  [[nodiscard]] std::pair<SignalId, ir::IrEdge> ResolveCycleDelayClock(
+      std::optional<size_t> sidx) const;
+  [[nodiscard]] std::optional<std::pair<SignalId, ir::IrEdge>> ResolveClockingDriveClock(
+      const lang::Expr& lhs_expr, std::optional<size_t> sidx) const;
+  [[nodiscard]] std::string FormatVirtualInterfaceTypeQuick(const lang::DataType& dt,
+                                                            std::optional<size_t> sidx) const;
   Status RegisterAllSubprogramSignatures();
   static ir::DpiTypeKind ClassifyDpiType(const lang::DataType& dt, const lang::ResolvedType& rt);
   uint32_t RegisterDpiImportStub(std::string full_path, std::optional<size_t> scope_idx,

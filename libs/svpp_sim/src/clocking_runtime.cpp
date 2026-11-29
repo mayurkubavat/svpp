@@ -1,0 +1,417 @@
+// =============================================================================
+// clocking_runtime.cpp — IEEE 1800-2023 §14 Clocking Block & Interface Array Runtime
+// =============================================================================
+
+#include <algorithm>
+#include <optional>
+#include <string>
+#include <utility>
+
+#include "kernel_internal.hpp"
+
+namespace svpp::sim {
+
+using namespace detail;
+
+void Kernel::Impl::InitClockingRuntime(const ir::SimDesign& design) {
+  clockings_by_signal.assign(design.signals.size(), {});
+  clocking_sampled_values.assign(design.clockings.size(), {});
+  clocking_has_sampled.assign(design.clockings.size(), false);
+  clocking_last_event_time.assign(design.clockings.size(), 0u);
+  pending_clocking_zero_samples.clear();
+  pending_cycle_drives.clear();
+
+  for (uint32_t i = 0; i < design.clockings.size(); ++i) {
+    const ir::SimClockingBlock& cb = design.clockings[i];
+    if (cb.clock_sig.IsValid() && cb.clock_sig.Index() < clockings_by_signal.size()) {
+      clockings_by_signal[cb.clock_sig.Index()].push_back(i);
+    }
+    if (cb.input_skew > 0u) {
+      track_clocking_history = true;
+    }
+    for (const auto& [sn, sk] : cb.input_skews) {
+      (void)sn;
+      if (sk > 0u) {
+        track_clocking_history = true;
+        break;
+      }
+    }
+  }
+}
+
+void Kernel::Impl::ResetClockingRuntimeOnRestore() {
+  std::ranges::fill(clocking_has_sampled, false);
+  pending_clocking_zero_samples.clear();
+  pending_cycle_drives.clear();
+}
+
+void Kernel::Impl::OnClockingEventsForSignal(const ir::SimDesign& design, StateBuffer& state,
+                                             SignalId sig, const Logic4& old_val,
+                                             const Logic4& new_val, uint64_t now) {
+  const Bit4 old_lsb = old_val.Bit(0);
+  const Bit4 new_lsb = new_val.Bit(0);
+
+  // 1. Sample clocking block inputs on matching clocking events (IEEE 1800-2023 §14.4 / §14.13).
+  if (sig.Index() < clockings_by_signal.size() && !clockings_by_signal[sig.Index()].empty()) {
+    const StateBuffer& prep =
+        (preponed_state.SignalCount() == state.SignalCount()) ? preponed_state : state;
+    for (uint32_t cb_idx : clockings_by_signal[sig.Index()]) {
+      const ir::SimClockingBlock& cb = design.clockings[cb_idx];
+      if (!MatchesEdge(cb.clock_edge, old_lsb, new_lsb)) {
+        continue;
+      }
+      clocking_last_event_time[cb_idx] = now;
+      clocking_has_sampled[cb_idx] = true;
+      auto& sampled_map = clocking_sampled_values[cb_idx];
+      bool needs_zero_sample = false;
+
+      for (const auto& [sname, iskew] : cb.input_skews) {
+        const auto sit = cb.signals.find(sname);
+        if (sit == cb.signals.end()) {
+          continue;
+        }
+        const SignalId csig = sit->second;
+        const bool is_zero =
+            cb.input_is_zero_skew.contains(sname) && cb.input_is_zero_skew.at(sname);
+        if (is_zero) {
+          needs_zero_sample = true;
+          sampled_map.insert_or_assign(sname, state.ReadEffective(csig).value_or(Logic4::AllX(1)));
+        } else if (iskew > 0u && track_clocking_history && csig.Index() < sig_history.size() &&
+                   !sig_history[csig.Index()].empty()) {
+          const uint64_t sample_t = (now >= iskew) ? (now - iskew) : 0u;
+          const auto& hist = sig_history[csig.Index()];
+          Logic4 sampled = hist.front().second;
+          for (const auto& [ht, hv] : hist) {
+            if (ht <= sample_t) {
+              sampled = hv;
+            } else {
+              break;
+            }
+          }
+          sampled_map.insert_or_assign(sname, std::move(sampled));
+        } else {
+          // Default `#1step`: Preponed region sampled value captured at clocking event!
+          sampled_map.insert_or_assign(sname, prep.ReadEffective(csig).value_or(Logic4::AllX(1)));
+        }
+      }
+
+      if (needs_zero_sample && std::ranges::find(pending_clocking_zero_samples, cb_idx) ==
+                                   pending_clocking_zero_samples.end()) {
+        pending_clocking_zero_samples.push_back(cb_idx);
+      }
+    }
+  }
+
+  // 2. Advance pending non-blocking intra-assignment cycle drives (`cb.sig <= ##N val;`).
+  if (!pending_cycle_drives.empty()) {
+    std::vector<PendingCycleDrive> remaining;
+    remaining.reserve(pending_cycle_drives.size());
+    for (PendingCycleDrive& pd : pending_cycle_drives) {
+      if (pd.clk_sig == sig && MatchesEdge(pd.clk_edge, old_lsb, new_lsb)) {
+        if (pd.remaining_cycles > 0u) {
+          --pd.remaining_cycles;
+        }
+        if (pd.remaining_cycles == 0u) {
+          if (pd.output_skew > 0u) {
+            ScheduleClockingSkewWrite(design, state, pd.target_sig, std::move(pd.value),
+                                      pd.output_skew, now, pd.driver);
+          } else {
+            nba_signal_queue.push_back(NbaSignalWrite{.sig = pd.target_sig,
+                                                      .slice_lsb = std::nullopt,
+                                                      .slice_width = 0,
+                                                      .value = std::move(pd.value),
+                                                      .driver = pd.driver});
+          }
+          continue;
+        }
+      }
+      remaining.push_back(std::move(pd));
+    }
+    pending_cycle_drives = std::move(remaining);
+  }
+}
+
+void Kernel::Impl::FlushObservedClockingSamples(const ir::SimDesign& design,
+                                                const StateBuffer& state) {
+  if (pending_clocking_zero_samples.empty()) {
+    return;
+  }
+  std::vector<uint32_t> ready = std::move(pending_clocking_zero_samples);
+  pending_clocking_zero_samples.clear();
+  for (uint32_t cb_idx : ready) {
+    if (cb_idx >= design.clockings.size()) {
+      continue;
+    }
+    const ir::SimClockingBlock& cb = design.clockings[cb_idx];
+    auto& sampled_map = clocking_sampled_values[cb_idx];
+    for (const auto& [sname, is_zero] : cb.input_is_zero_skew) {
+      if (!is_zero) {
+        continue;
+      }
+      if (const auto sit = cb.signals.find(sname); sit != cb.signals.end()) {
+        sampled_map.insert_or_assign(sname,
+                                     state.ReadEffective(sit->second).value_or(Logic4::AllX(1)));
+      }
+    }
+  }
+}
+
+Kernel::Impl::EvalVal Kernel::Impl::EvalScopeArrayIndex(const ir::SimDesign& design,
+                                                        const StateBuffer& state,
+                                                        const ir::ScopeArrayIndexIrExpr& arr,
+                                                        const std::vector<Logic4>& locals,
+                                                        uint64_t now, uint32_t rec_depth) {
+  const EvalVal iv = EvalExpr(design, state, *arr.index_expr, locals, now, rec_depth + 1);
+  if (!iv.logic.IsKnown()) {
+    return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
+  }
+  const auto idx =
+      static_cast<int64_t>(iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
+  std::optional<size_t> off;
+  if (arr.left <= arr.right) {
+    if (idx >= arr.left && idx <= arr.right) {
+      off = static_cast<size_t>(idx - arr.left);
+    }
+  } else {
+    if (idx <= arr.left && idx >= arr.right) {
+      off = static_cast<size_t>(arr.left - idx);
+    }
+  }
+  if (!off.has_value() || *off >= arr.elem_scopes.size()) {
+    return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
+  }
+  return EvalVal{
+      .is_string = false,
+      .logic = Logic4::FromU64(64, static_cast<uint64_t>(arr.elem_scopes[*off].raw) + 1u, false),
+  };
+}
+
+Kernel::Impl::EvalVal Kernel::Impl::EvalClockingOrVifFieldRead(const ir::SimDesign& design,
+                                                               const StateBuffer& state,
+                                                               const ir::ObjFieldReadIrExpr& rd,
+                                                               const std::vector<Logic4>& locals,
+                                                               uint64_t now, uint32_t rec_depth) {
+  const EvalVal base = EvalExpr(design, state, *rd.obj_expr, locals, now, rec_depth + 1);
+  const auto raw_handle = static_cast<uint32_t>(base.logic.ToU64().value_or(0));
+  if (raw_handle == 0u || (raw_handle - 1u) >= design.scopes.size()) {
+    return EvalVal{.is_string = false, .logic = Logic4::AllX(1)};
+  }
+  const ScopeId target_scope(raw_handle - 1u);
+
+  // Clocking block read (`cb.sig`, `bus.cb.sig`, `vif.cb.sig`, `ifs[i].cb.sig`).
+  if (!rd.clocking_name.empty()) {
+    for (uint32_t cb_idx = 0; cb_idx < design.clockings.size(); ++cb_idx) {
+      const ir::SimClockingBlock& cb = design.clockings[cb_idx];
+      if (cb.owner_scope != target_scope || cb.name != rd.clocking_name) {
+        continue;
+      }
+      const bool is_zero =
+          cb.input_is_zero_skew.contains(rd.field_name) && cb.input_is_zero_skew.at(rd.field_name);
+      // If `input #0` is read at the clocking event before Observed has flushed, read live state.
+      if (is_zero && clocking_has_sampled[cb_idx] && clocking_last_event_time[cb_idx] == now &&
+          std::ranges::find(pending_clocking_zero_samples, cb_idx) !=
+              pending_clocking_zero_samples.end()) {
+        if (const auto sit = cb.signals.find(rd.field_name); sit != cb.signals.end()) {
+          return EvalVal{
+              .is_string = false,
+              .logic = state.ReadEffective(sit->second).value_or(Logic4::AllX(1)),
+          };
+        }
+      }
+      // Return latched value captured on the most recent clocking event!
+      if (cb_idx < clocking_has_sampled.size() && clocking_has_sampled[cb_idx]) {
+        const auto& smap = clocking_sampled_values[cb_idx];
+        if (const auto vit = smap.find(rd.field_name); vit != smap.end()) {
+          return EvalVal{.is_string = false, .logic = vit->second};
+        }
+      }
+      // Fallback before the very first clocking event: read Preponed / initial state.
+      if (const auto sit = cb.signals.find(rd.field_name); sit != cb.signals.end()) {
+        const StateBuffer& src_buf =
+            (rd.preponed_sample && !is_zero && preponed_state.SignalCount() == state.SignalCount())
+                ? preponed_state
+                : state;
+        return EvalVal{
+            .is_string = false,
+            .logic = src_buf.ReadEffective(sit->second).value_or(Logic4::AllX(1)),
+        };
+      }
+      break;
+    }
+  }
+
+  // Plain dynamic interface-array signal read (`ifs[i].sig`).
+  const ir::SimScope& sc = design.scopes[target_scope.Index()];
+  for (SignalId sid : sc.signals) {
+    if (design.signals[sid.Index()].name == rd.field_name) {
+      return EvalVal{
+          .is_string = false,
+          .logic = state.ReadEffective(sid).value_or(Logic4::AllX(1)),
+      };
+    }
+  }
+  return EvalVal{.is_string = false, .logic = Logic4::AllX(1)};
+}
+
+bool Kernel::Impl::CommitClockingObjFieldWrite(const ir::SimDesign& design, StateBuffer& state,
+                                               const ir::ObjFieldLval& target, const Logic4& rhs,
+                                               const std::vector<Logic4>& locals, uint64_t now,
+                                               ProcessId driver, bool is_nba) {
+  const bool is_cb = !target.clocking_name.empty();
+  const bool is_arr = std::holds_alternative<ir::ScopeArrayIndexIrExpr>(target.obj_expr->node);
+  if (!is_cb && !is_arr) {
+    return false;
+  }
+  const EvalVal base = EvalExpr(design, state, *target.obj_expr, locals, now, 0);
+  const auto raw_h = static_cast<uint32_t>(base.logic.ToU64().value_or(0));
+  if (raw_h == 0u || (raw_h - 1u) >= design.scopes.size()) {
+    return true;
+  }
+  const ScopeId target_scope(raw_h - 1u);
+
+  if (is_cb) {
+    for (const ir::SimClockingBlock& cb : design.clockings) {
+      if (cb.owner_scope != target_scope || cb.name != target.clocking_name) {
+        continue;
+      }
+      const auto sit = cb.signals.find(target.field_name);
+      if (sit == cb.signals.end()) {
+        return true;
+      }
+      uint64_t oskew = cb.output_skew;
+      if (const auto oit = cb.output_skews.find(target.field_name); oit != cb.output_skews.end()) {
+        oskew = oit->second;
+      }
+      if (oskew > 0u) {
+        ScheduleClockingSkewWrite(design, state, sit->second, rhs, oskew, now, driver);
+      } else if (is_nba) {
+        nba_signal_queue.push_back(NbaSignalWrite{.sig = sit->second,
+                                                  .slice_lsb = std::nullopt,
+                                                  .slice_width = 0,
+                                                  .value = rhs,
+                                                  .driver = driver});
+      } else {
+        CommitSignalWrite(design, state, sit->second, rhs, driver);
+      }
+      return true;
+    }
+    return true;
+  }
+
+  // Dynamic interface-array direct signal write (`ifs[i].sig = val;` / `ifs[i].sig <= val;`).
+  const ir::SimScope& sc = design.scopes[target_scope.Index()];
+  for (SignalId sid : sc.signals) {
+    if (design.signals[sid.Index()].name == target.field_name) {
+      if (is_nba) {
+        nba_signal_queue.push_back(NbaSignalWrite{.sig = sid,
+                                                  .slice_lsb = std::nullopt,
+                                                  .slice_width = 0,
+                                                  .value = rhs,
+                                                  .driver = driver});
+      } else {
+        CommitSignalWrite(design, state, sid, rhs, driver);
+      }
+      break;
+    }
+  }
+  return true;
+}
+
+void Kernel::Impl::ScheduleIntraCycleDrive(const ir::SimDesign& design, StateBuffer& state,
+                                           const ir::AssignIrStmt& stmt, const Logic4& rhs,
+                                           const std::vector<Logic4>& locals, uint64_t now,
+                                           ProcessId driver) {
+  const EvalVal cv = EvalExpr(design, state, *stmt.intra_cycle_delay, locals, now, 0);
+  const uint64_t cycles = cv.logic.ToU64().value_or(0);
+  SignalId target_sig = SignalId::Invalid();
+  uint64_t oskew = 0;
+  SignalId clk_sig = stmt.intra_cycle_clk;
+  ir::IrEdge clk_edge = stmt.intra_cycle_edge;
+
+  if (const auto* sl = std::get_if<ir::SignalLval>(&stmt.lhs.target); sl != nullptr) {
+    target_sig = sl->signal;
+    oskew = sl->clocking_skew;
+    if (sl->clocking_block_id.has_value() && *sl->clocking_block_id < design.clockings.size()) {
+      clk_sig = design.clockings[*sl->clocking_block_id].clock_sig;
+      clk_edge = design.clockings[*sl->clocking_block_id].clock_edge;
+    }
+  } else if (const auto* ofl = std::get_if<ir::ObjFieldLval>(&stmt.lhs.target); ofl != nullptr) {
+    const EvalVal base = EvalExpr(design, state, *ofl->obj_expr, locals, now, 0);
+    const auto raw_h = static_cast<uint32_t>(base.logic.ToU64().value_or(0));
+    if (raw_h > 0u && (raw_h - 1u) < design.scopes.size()) {
+      const ScopeId sc_id(raw_h - 1u);
+      if (!ofl->clocking_name.empty()) {
+        for (const ir::SimClockingBlock& cb : design.clockings) {
+          if (cb.owner_scope == sc_id && cb.name == ofl->clocking_name) {
+            clk_sig = cb.clock_sig;
+            clk_edge = cb.clock_edge;
+            if (const auto sit = cb.signals.find(ofl->field_name); sit != cb.signals.end()) {
+              target_sig = sit->second;
+            }
+            oskew = cb.output_skews.contains(ofl->field_name) ? cb.output_skews.at(ofl->field_name)
+                                                              : cb.output_skew;
+            break;
+          }
+        }
+      } else {
+        for (SignalId sid : design.scopes[sc_id.Index()].signals) {
+          if (design.signals[sid.Index()].name == ofl->field_name) {
+            target_sig = sid;
+            oskew = ofl->clocking_skew;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  if (!target_sig.IsValid()) {
+    return;
+  }
+  if (cycles == 0u || !clk_sig.IsValid()) {
+    if (oskew > 0u) {
+      ScheduleClockingSkewWrite(design, state, target_sig, rhs, oskew, now, driver);
+    } else {
+      nba_signal_queue.push_back(NbaSignalWrite{.sig = target_sig,
+                                                .slice_lsb = std::nullopt,
+                                                .slice_width = 0,
+                                                .value = rhs,
+                                                .driver = driver});
+    }
+    return;
+  }
+  pending_cycle_drives.push_back(PendingCycleDrive{.clk_sig = clk_sig,
+                                                   .clk_edge = clk_edge,
+                                                   .remaining_cycles = cycles,
+                                                   .target_sig = target_sig,
+                                                   .output_skew = oskew,
+                                                   .value = rhs,
+                                                   .driver = driver});
+}
+
+bool Kernel::Impl::RegisterDynamicClockingWaiter(const ir::SimDesign& design,
+                                                 const StateBuffer& state, ProcessId pid,
+                                                 const ir::DynamicSensitivity& dev,
+                                                 const std::vector<Logic4>& locals, uint64_t now) {
+  if (dev.clocking_name.empty() || dev.target_expr == nullptr) {
+    return false;
+  }
+  const EvalVal base = EvalExpr(design, state, *dev.target_expr, locals, now, 0);
+  const auto raw_h = static_cast<uint32_t>(base.logic.ToU64().value_or(0));
+  if (raw_h == 0u || (raw_h - 1u) >= design.scopes.size()) {
+    return true;
+  }
+  const ScopeId target_scope(raw_h - 1u);
+  for (const ir::SimClockingBlock& cb : design.clockings) {
+    if (cb.owner_scope == target_scope && cb.name == dev.clocking_name) {
+      if (cb.clock_sig.IsValid() && cb.clock_sig.Index() < dynamic_waiters.size()) {
+        dynamic_waiters[cb.clock_sig.Index()].push_back(
+            DynamicWaiter{.proc = pid, .edge = cb.clock_edge});
+      }
+      break;
+    }
+  }
+  return true;
+}
+
+}  // namespace svpp::sim

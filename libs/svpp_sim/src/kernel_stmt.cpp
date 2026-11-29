@@ -226,7 +226,10 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
           } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
             const EvalVal rhs = EvalExpr(design, state, *node.rhs, procs[pid.Index()].locals, now,
                                          0, node.lhs.width);
-            if (node.non_blocking) {
+            if (node.intra_cycle_delay != nullptr) {
+              ScheduleIntraCycleDrive(design, state, node, rhs.logic, procs[pid.Index()].locals,
+                                      now, pid);
+            } else if (node.non_blocking) {
               ScheduleNbaLvalue(design, state, node.lhs, rhs.logic, procs[pid.Index()].locals, now,
                                 pid);
             } else {
@@ -379,6 +382,10 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
             }
             for (const ir::DynamicSensitivity& dev : node.dynamic_events) {
               if (dev.target_expr == nullptr) {
+                continue;
+              }
+              if (RegisterDynamicClockingWaiter(design, state, pid, dev, procs[pid.Index()].locals,
+                                                now)) {
                 continue;
               }
               if (const auto* ofr = std::get_if<ir::ObjFieldReadIrExpr>(&dev.target_expr->node);

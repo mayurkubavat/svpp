@@ -341,6 +341,8 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
   rt.modport_name = dt.modport_name;
   if (dt.kind == lang::BaseTypeKind::kNamed && !dt.class_param_args.empty()) {
     rt.type_name = ResolveClassSpecMangledName(dt.type_name, dt.class_param_args, sidx);
+  } else if (dt.kind == lang::BaseTypeKind::kVirtualInterface && !dt.class_param_args.empty()) {
+    rt.type_name = FormatVirtualInterfaceTypeQuick(dt, sidx);
   }
   switch (dt.kind) {
     case lang::BaseTypeKind::kInt:

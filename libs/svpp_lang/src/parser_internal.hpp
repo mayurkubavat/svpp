@@ -117,6 +117,8 @@ class Parser {
   Result<AstCrossDecl> ParseCrossDecl(std::string label, uint32_t& anon_counter);
   Status ParseModportDecl(std::vector<ModuleItem>& items);
   Status ParseClockingDecl(std::vector<ModuleItem>& items);
+  [[nodiscard]] bool LooksLikeBindDecl() const noexcept;
+  Status ParseBindDecl(std::vector<ModuleItem>& items);
   Status ParseContinuousAssign(std::vector<ModuleItem>& items);
   Status ParseProcessDecl(std::vector<ModuleItem>& items);
   Status ParseGateInstDecl(std::vector<ModuleItem>& items);

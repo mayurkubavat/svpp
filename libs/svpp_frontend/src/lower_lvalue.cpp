@@ -160,8 +160,11 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
   }
 
   // 3b. Interface / virtual-interface / clocking / class object field lvalue (`this.x`, `obj.x`,
-  // `vif.data`, `u_if.data`, `cb.data`)!
+  // `vif.data`, `u_if.data`, `cb.data`, `ifs[i].data`)!
   if (const auto* mem = std::get_if<lang::MemberExpr>(&expr.node); mem != nullptr) {
+    if (auto cb_or_arr = TryLowerClockingOrArrayLvalue(expr, sidx, fb); cb_or_arr.has_value()) {
+      return std::move(*cb_or_arr);
+    }
     if (const auto* bid = std::get_if<lang::IdentExpr>(&mem->base->node);
         bid != nullptr && sidx.has_value()) {
       // Direct child interface signal (`u_if.data = 8'h55`).
@@ -176,52 +179,6 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
               .is_signed = s.is_signed,
               .four_state = s.four_state,
               .hvl_kind = s.hvl_kind,
-          };
-        }
-      }
-      // Clocking block output drive (`cb.data <= ...`).
-      for (const ir::SimClockingBlock& cb : design_.clockings) {
-        if (cb.owner_scope == scopes_[*sidx].scope_id && cb.name == bid->name) {
-          if (const auto csit = cb.signals.find(mem->member); csit != cb.signals.end()) {
-            const ir::SimSignal& s = design_.signals[csit->second.Index()];
-            uint64_t oskew = cb.output_skew;
-            if (const auto oit = cb.output_skews.find(mem->member); oit != cb.output_skews.end()) {
-              oskew = oit->second;
-            }
-            return ir::IrLvalue{
-                .target =
-                    ir::SignalLval{
-                        .signal = csit->second, .slice = std::nullopt, .clocking_skew = oskew},
-                .width = s.width,
-                .is_signed = s.is_signed,
-                .four_state = s.four_state,
-                .hvl_kind = s.hvl_kind,
-                .class_id = s.class_id,
-                .enum_id = s.enum_id,
-            };
-          }
-        }
-      }
-    }
-    // Nested clocking output drive (`bus.cb.data <= ...`, `vif.cb.data <= ...`).
-    if (const auto* inner_mem = std::get_if<lang::MemberExpr>(&mem->base->node);
-        inner_mem != nullptr) {
-      for (const ir::SimClockingBlock& cb : design_.clockings) {
-        if (cb.name == inner_mem->member) {
-          uint64_t oskew = cb.output_skew;
-          if (const auto oit = cb.output_skews.find(mem->member); oit != cb.output_skews.end()) {
-            oskew = oit->second;
-          }
-          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr vif_e,
-                                LowerExpr(*inner_mem->base, sidx, fb, nullptr, ""));
-          return ir::IrLvalue{
-              .target = ir::ObjFieldLval{.obj_expr = std::move(vif_e),
-                                         .field_name = mem->member,
-                                         .clocking_skew = oskew},
-              .width = 64,
-              .is_signed = true,
-              .four_state = false,
-              .hvl_kind = ir::HvlKind::kNone,
           };
         }
       }

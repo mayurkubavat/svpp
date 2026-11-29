@@ -5,6 +5,7 @@ add_library(
   src/kernel_ops.cpp
   src/kernel_scheduler.cpp
   src/kernel_state.cpp
+  src/clocking_runtime.cpp
   src/kernel_expr.cpp
   src/kernel_hvl.cpp
   src/kernel_crv_cov.cpp

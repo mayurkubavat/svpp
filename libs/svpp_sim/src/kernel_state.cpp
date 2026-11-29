@@ -147,6 +147,12 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
     }
   }
 
+  // Sample clocking block inputs & advance intra-cycle drives BEFORE waking dynamic waiters.
+  if (owner_kernel_ != nullptr) {
+    OnClockingEventsForSignal(owner_kernel_->design_, owner_kernel_->state_, sig, old_val, new_val,
+                              owner_kernel_->now_);
+  }
+
   // Wake dynamic event waiters (`@(posedge clk)`, `@(negedge rst)`, `@(*)`).
   if (!dynamic_waiters[sig.Index()].empty()) {
     const Bit4 old_lsb = old_val.Bit(0);
@@ -336,6 +342,10 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
             }
           }
         } else if constexpr (std::is_same_v<T, ir::ObjFieldLval>) {
+          if (CommitClockingObjFieldWrite(design, state, target, rhs, locals, now, driver,
+                                          /*is_nba=*/false)) {
+            return;
+          }
           const EvalVal base = EvalExpr(design, state, *target.obj_expr, locals, now, 0);
           const auto raw_h = static_cast<uint32_t>(base.logic.ToU64().value_or(0));
           const ir::HvlKind rkind = InferReceiverHvlKind(design, *target.obj_expr);
@@ -404,6 +414,11 @@ void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuf
               .driver = driver,
           });
         } else if constexpr (std::is_same_v<T, ir::ObjFieldLval>) {
+          if (mut_state_for_calls_ != nullptr &&
+              CommitClockingObjFieldWrite(design, *mut_state_for_calls_, target, rhs, locals, now,
+                                          driver, /*is_nba=*/true)) {
+            return;
+          }
           const EvalVal base = EvalExpr(design, state, *target.obj_expr, locals, now, 0);
           const auto raw_h = static_cast<uint32_t>(base.logic.ToU64().value_or(0));
           const ir::HvlKind rkind = InferReceiverHvlKind(design, *target.obj_expr);

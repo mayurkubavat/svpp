@@ -157,86 +157,8 @@ Status Parser::ParseDpiDecl(std::vector<ModuleItem>& items, bool is_export) {
   return OkStatus();
 }
 
-Status Parser::ParseModportDecl(std::vector<ModuleItem>& items) {
-  const Token kw = Advance();  // 'modport'
-  do {
-    ModportDecl mp;
-    mp.loc = kw.loc;
-    SVPP_ASSIGN_OR_RETURN(mp.name, ExpectIdent("modport name"));
-    SVPP_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
-    PortDir sticky = PortDir::kInput;
-    while (!AtEof() && !Check(TokenKind::kRParen)) {
-      if (IsDirectionToken(Peek().kind)) {
-        sticky = TokenToPortDir(Advance().kind);
-      } else if (Match(TokenKind::kKwClocking)) {
-        sticky = PortDir::kNone;
-      }
-      SVPP_ASSIGN_OR_RETURN(std::string pname, ExpectIdent("modport signal"));
-      mp.ports.push_back(ModportPort{.dir = sticky, .name = std::move(pname)});
-      if (!Match(TokenKind::kComma)) {
-        break;
-      }
-    }
-    SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
-    items.push_back(ModuleItem{.node = std::move(mp), .loc = kw.loc});
-  } while (Match(TokenKind::kComma));
-  SVPP_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
-  return OkStatus();
-}
-
-Status Parser::ParseClockingDecl(std::vector<ModuleItem>& items) {
-  const SourceLoc loc = Peek().loc;
-  (void)Match(TokenKind::kKwDefault);
-  SVPP_RETURN_IF_ERROR(Expect(TokenKind::kKwClocking, "'clocking'"));
-
-  ClockingDecl cb;
-  cb.loc = loc;
-  if (Check(TokenKind::kIdent)) {
-    cb.name = Advance().text;
-  }
-  SVPP_RETURN_IF_ERROR(Expect(TokenKind::kAt, "'@'"));
-  SVPP_ASSIGN_OR_RETURN(cb.event, ParseEventControl());
-  SVPP_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
-
-  while (!AtEof() && !Check(TokenKind::kKwEndclocking)) {
-    if (Match(TokenKind::kKwDefault)) {
-      while (!AtEof() && !Check(TokenKind::kSemicolon)) {
-        if (Match(TokenKind::kKwInput)) {
-          if (Match(TokenKind::kHash)) {
-            cb.default_input_skew = Advance().text;
-          }
-        } else if (Match(TokenKind::kKwOutput)) {
-          if (Match(TokenKind::kHash)) {
-            cb.default_output_skew = Advance().text;
-          }
-        } else {
-          Advance();
-        }
-      }
-      SVPP_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
-      continue;
-    }
-    if (IsDirectionToken(Peek().kind)) {
-      const PortDir dir = TokenToPortDir(Advance().kind);
-      std::string skew;
-      if (Match(TokenKind::kHash)) {
-        skew = "#" + Advance().text;
-      }
-      do {
-        SVPP_ASSIGN_OR_RETURN(std::string sname, ExpectIdent("clocking signal"));
-        cb.signals.push_back(
-            ClockingSignalDecl{.dir = dir, .skew_text = skew, .name = std::move(sname)});
-      } while (Match(TokenKind::kComma));
-      SVPP_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
-      continue;
-    }
-    Advance();
-  }
-  SVPP_RETURN_IF_ERROR(Expect(TokenKind::kKwEndclocking, "'endclocking'"));
-  ConsumeOptionalEndLabel();
-  items.push_back(ModuleItem{.node = std::move(cb), .loc = loc});
-  return OkStatus();
-}
+// Note: `ParseModportDecl`, `ParseClockingDecl`, and `ParseBindDecl` live in
+// `parser_clocking_bind.cpp`.
 
 Status Parser::ParseContinuousAssign(std::vector<ModuleItem>& items) {
   const Token kw = Advance();  // 'assign'
@@ -553,11 +475,14 @@ Result<DataType> Parser::ParseDataType() {
     return dt;
   }
 
-  // `virtual [interface] if_name[.modport]`
+  // `virtual [interface] if_name [#(params)] [.modport]`
   if (Match(TokenKind::kKwVirtual)) {
     (void)Match(TokenKind::kKwInterface);
     dt.kind = BaseTypeKind::kVirtualInterface;
     SVPP_ASSIGN_OR_RETURN(dt.type_name, ExpectIdent("virtual interface type"));
+    if (Match(TokenKind::kHash)) {
+      SVPP_RETURN_IF_ERROR(ParseClassParamArgs(dt.class_param_args));
+    }
     if (Match(TokenKind::kDot)) {
       SVPP_ASSIGN_OR_RETURN(dt.modport_name, ExpectIdent("modport name"));
     }
