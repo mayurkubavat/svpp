@@ -65,19 +65,7 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
 
   // 3. Build static fanout, concurrent SVA clock map, clocking skew tracking & partition plan.
   impl_->active_work_dir = options_.work_dir;
-  for (const ir::SimClockingBlock& cb : design_.clockings) {
-    if (cb.input_skew > 0) {
-      impl_->track_clocking_history = true;
-      break;
-    }
-    for (const auto& [sn, sk] : cb.input_skews) {
-      (void)sn;
-      if (sk > 0) {
-        impl_->track_clocking_history = true;
-        break;
-      }
-    }
-  }
+  impl_->InitClockingRuntime(design_);
   impl_->static_fanout.resize(design_.signals.size());
   impl_->array_fanout.resize(design_.arrays.size());
   impl_->continuous_writers.resize(design_.signals.size());
@@ -595,7 +583,8 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
         continue;
       }
 
-      // 3a. OBSERVED REGION (IEEE 1800-2023 §4.4.2.5 — Concurrent SVA & event covergroups)
+      // 3a. OBSERVED REGION (IEEE 1800-2023 §4.4.2.5 — Concurrent SVA, `#0` clocking & covergroups)
+      FlushObservedClockingSamples(design, state);
       if (!pending_sva_ticks.empty()) {
         EvaluatePendingSvaTicks(design, state, now);
         if (has_pending_work_at_now()) {
@@ -869,6 +858,7 @@ void Kernel::RestoreSnapshot(const KernelSnapshot& snap) {
   impl_->string_signals = snap.string_signals;
   impl_->net_drivers = snap.net_drivers;
   impl_->preponed_state = snap.state;
+  impl_->ResetClockingRuntimeOnRestore();
   if (solver_ != nullptr && snap.solver_snapshot != nullptr) {
     solver_->RestoreSnapshot(snap.solver_snapshot);
   }

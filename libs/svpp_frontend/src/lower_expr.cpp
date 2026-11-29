@@ -283,59 +283,13 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                 .loc = expr.loc,
             });
           }
-          // Nested interface/virtual-interface clocking block read (`bus.cb.data`,
-          // `vif.cb.data`).
-          if (const auto* inner_mem = std::get_if<lang::MemberExpr>(&node.base->node);
-              inner_mem != nullptr) {
-            // Case A: `bus.cb.data` where `bus` is a child interface instance in current scope.
-            if (const auto* iface_id = std::get_if<lang::IdentExpr>(&inner_mem->base->node);
-                iface_id != nullptr && sidx.has_value()) {
-              if (const auto cit = scopes_[*sidx].child_scopes.find(iface_id->name);
-                  cit != scopes_[*sidx].child_scopes.end()) {
-                const ScopeId iface_scope = scopes_[cit->second].scope_id;
-                for (const ir::SimClockingBlock& cb : design_.clockings) {
-                  if (cb.owner_scope == iface_scope && cb.name == inner_mem->member) {
-                    uint64_t iskew = cb.input_skew;
-                    if (const auto iit = cb.input_skews.find(node.member);
-                        iit != cb.input_skews.end()) {
-                      iskew = iit->second;
-                    }
-                    return std::make_unique<ir::IrExpr>(ir::IrExpr{
-                        .node =
-                            ir::ObjFieldReadIrExpr{
-                                .obj_expr = std::make_unique<ir::IrExpr>(ir::IrExpr{
-                                    .node = ir::ScopeHandleIrExpr{.interface_scope = iface_scope},
-                                    .loc = expr.loc}),
-                                .field_name = node.member,
-                                .preponed_sample = true,
-                                .input_skew = iskew},
-                        .loc = expr.loc,
-                    });
-                  }
-                }
-              }
-            }
-            // Case B: `vif.cb.data` where `vif` is a virtual interface handle.
-            for (const ir::SimClockingBlock& cb : design_.clockings) {
-              if (cb.name == inner_mem->member) {
-                uint64_t iskew = cb.input_skew;
-                if (const auto iit = cb.input_skews.find(node.member);
-                    iit != cb.input_skews.end()) {
-                  iskew = iit->second;
-                }
-                SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr vif_e,
-                                      LowerExpr(*inner_mem->base, sidx, fb, nullptr, pkg_ctx));
-                return std::make_unique<ir::IrExpr>(ir::IrExpr{
-                    .node = ir::ObjFieldReadIrExpr{.obj_expr = std::move(vif_e),
-                                                   .field_name = node.member,
-                                                   .preponed_sample = true,
-                                                   .input_skew = iskew},
-                    .loc = expr.loc,
-                });
-              }
-            }
+          // Clocking reads (`cb.sig`, `bus.cb.sig`, `vif.cb.sig`, `ifs[i].cb.sig`),
+          // interface-array signal reads (`ifs[i].sig`), and modport validation.
+          if (auto cb_or_arr = TryLowerClockingOrArrayExpr(expr, sidx, fb, pkg_ctx);
+              cb_or_arr.has_value()) {
+            return std::move(*cb_or_arr);
           }
-          // Hierarchical signal read (`u_if.data`) or clocking block read (`cb.data`).
+          // Hierarchical signal read (`u_if.data`).
           if (const auto* bid = std::get_if<lang::IdentExpr>(&node.base->node);
               bid != nullptr && sidx.has_value()) {
             if (const auto cit = scopes_[*sidx].child_scopes.find(bid->name);
@@ -346,28 +300,6 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                     .node = ir::SignalReadExpr{.signal = sit->second},
                     .loc = expr.loc,
                 });
-              }
-            }
-            for (const ir::SimClockingBlock& cb : design_.clockings) {
-              if (cb.owner_scope == scopes_[*sidx].scope_id && cb.name == bid->name) {
-                if (const auto csit = cb.signals.find(node.member); csit != cb.signals.end()) {
-                  uint64_t iskew = cb.input_skew;
-                  if (const auto iit = cb.input_skews.find(node.member);
-                      iit != cb.input_skews.end()) {
-                    iskew = iit->second;
-                  }
-                  return std::make_unique<ir::IrExpr>(ir::IrExpr{
-                      .node =
-                          ir::ObjFieldReadIrExpr{
-                              .obj_expr = std::make_unique<ir::IrExpr>(ir::IrExpr{
-                                  .node = ir::ScopeHandleIrExpr{.interface_scope = cb.owner_scope},
-                                  .loc = expr.loc}),
-                              .field_name = node.member,
-                              .preponed_sample = true,
-                              .input_skew = iskew},
-                      .loc = expr.loc,
-                  });
-                }
               }
             }
           }
@@ -381,6 +313,10 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               .loc = expr.loc,
           });
         } else if constexpr (std::is_same_v<T, lang::IndexExpr>) {
+          if (auto arr_h = TryLowerClockingOrArrayExpr(expr, sidx, fb, pkg_ctx);
+              arr_h.has_value()) {
+            return std::move(*arr_h);
+          }
           auto is_hvl_coll = [](ir::HvlKind hk) {
             return hk == ir::HvlKind::kQueue || hk == ir::HvlKind::kDynArray ||
                    hk == ir::HvlKind::kAssocArray;

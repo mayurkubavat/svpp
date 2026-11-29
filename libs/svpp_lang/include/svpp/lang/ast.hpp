@@ -394,6 +394,7 @@ struct AssignStmt {
   ExprPtr lhs;
   ExprPtr rhs;
   ExprPtr intra_delay;                   ///< Optional `#d` in `a = #5 b;`.
+  ExprPtr intra_cycle_delay;             ///< Optional `##N` in `cb.a <= ##2 b;`.
   std::optional<EventControl> intra_ev;  ///< Optional `@(...)` in `a <= @(posedge clk) b;`.
 };
 
@@ -668,6 +669,7 @@ struct GenerateForDecl {
 
 struct ModportPort {
   PortDir dir = PortDir::kInput;
+  bool is_clocking = false;  ///< True for `modport tb(clocking cb, ...)`.
   std::string name;
 };
 
@@ -679,16 +681,29 @@ struct ModportDecl {
 
 struct ClockingSignalDecl {
   PortDir dir = PortDir::kInput;
-  std::string skew_text;  ///< e.g. `"#1step"`, `"#2"`, or empty (inherit default).
+  std::string skew_text;      ///< Input skew (or output skew when `dir == kOutput`).
+  std::string out_skew_text;  ///< Optional output skew for `inout #in_skew #out_skew sig;`.
   std::string name;
+  ExprPtr target_expr;  ///< Optional hierarchical alias `input sig = dut.sig;`.
 };
 
 struct ClockingDecl {
+  bool is_default = false;        ///< True for `default clocking ...`.
+  bool is_default_ref = false;    ///< True for `default clocking [scope.]cb;` reference.
+  std::string default_ref_scope;  ///< Optional scope prefix in `default clocking bus.cb;`.
   std::string name;
   EventControl event;
   std::string default_input_skew = "1step";
   std::string default_output_skew = "0";
   std::vector<ClockingSignalDecl> signals;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+/// IEEE 1800-2023 §23.11 `bind target [: inst_list] mod_type [#(params)] inst_name (ports);`.
+struct BindDecl {
+  std::string target_scope;                   ///< Module name or hierarchical instance path.
+  std::vector<std::string> target_instances;  ///< Optional `: u0, u1` filter for module targets.
+  ModuleInstDecl inst;                        ///< Bound module/checker/interface instantiation.
   SourceLoc loc = SourceLoc::Unknown();
 };
 
@@ -915,8 +930,8 @@ struct ConcurrentAssertDecl {
 
 using ModuleItemVariant =
     std::variant<ParamDecl, VarDecl, TypedefDecl, ImportDecl, SubprogramDecl, DpiImportDecl,
-                 ProcessDecl, ContinuousAssignDecl, GateInstDecl, ModuleInstDecl, GenvarDecl,
-                 GenerateIfDecl, GenerateForDecl, ModportDecl, ClockingDecl, ClassDecl,
+                 ProcessDecl, ContinuousAssignDecl, GateInstDecl, ModuleInstDecl, BindDecl,
+                 GenvarDecl, GenerateIfDecl, GenerateForDecl, ModportDecl, ClockingDecl, ClassDecl,
                  ConstraintDecl, CovergroupDecl, SvaNamedDecl, ConcurrentAssertDecl>;
 
 struct ModuleItem {

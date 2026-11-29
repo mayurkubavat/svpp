@@ -209,7 +209,7 @@ Result<ir::SimDesign> Lowerer::Run() {
 
   // Pass 1b: Pre-register all `clocking` blocks across all scopes so parent modules,
   // subprograms, and `##N` cycle delays see child interface clocking blocks.
-  RegisterAllClockingBlocks();
+  RegisterAllClockingBlocksEnhanced();
 
   // Pass 1c: Lower all `covergroup` bodies (now that scopes & signals are allocated).
   if (auto st = LowerAllCovergroupBodies(); !st.has_value()) {
@@ -336,23 +336,9 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
     for (const lang::ElaboratedSignal& port : inst.ports) {
       if (parent_ctx_idx.has_value()) {
         const auto cit = port_conn_map.find(port.name);
-        if (cit != port_conn_map.end()) {
-          std::string parent_if_name;
-          if (cit->second == nullptr) {
-            parent_if_name = port.name;
-          } else if (const auto* pid = std::get_if<lang::IdentExpr>(&cit->second->node);
-                     pid != nullptr) {
-            parent_if_name = pid->name;
-          }
-          if (!parent_if_name.empty()) {
-            if (const auto if_it = scopes_[*parent_ctx_idx].child_scopes.find(parent_if_name);
-                if_it != scopes_[*parent_ctx_idx].child_scopes.end() &&
-                scopes_[if_it->second].elab != nullptr &&
-                scopes_[if_it->second].elab->is_interface) {
-              scopes_[ctx_idx].child_scopes.emplace(port.name, if_it->second);
-              continue;
-            }
-          }
+        if (cit != port_conn_map.end() &&
+            TryBindInterfacePort(ctx_idx, *parent_ctx_idx, port, cit->second)) {
+          continue;
         }
       }
       if (port.port_dir == lang::PortDir::kInout && parent_ctx_idx.has_value()) {
@@ -403,10 +389,20 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
     AllocateSignalOrArray(ctx_idx, sig, /*is_port=*/false);
   }
 
-  // Recursively allocate children.
+  // Recursively allocate interface children first so interface ports & arrays resolve regardless
+  // of declaration order, then allocate module children and finalize instance arrays.
   for (const lang::ElaboratedInstance& child : inst.children) {
-    SVPP_RETURN_IF_ERROR(AllocateScopeTree(child, sid, ctx_idx));
+    if (child.is_interface) {
+      SVPP_RETURN_IF_ERROR(AllocateScopeTree(child, sid, ctx_idx));
+    }
   }
+  PopulateInstanceArrays(ctx_idx, inst);
+  for (const lang::ElaboratedInstance& child : inst.children) {
+    if (!child.is_interface) {
+      SVPP_RETURN_IF_ERROR(AllocateScopeTree(child, sid, ctx_idx));
+    }
+  }
+  PopulateInstanceArrays(ctx_idx, inst);
 
   return ctx_idx;
 }

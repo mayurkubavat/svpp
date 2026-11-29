@@ -372,6 +372,7 @@ struct ObjFieldReadIrExpr {
   std::string field_name;
   bool preponed_sample = false;  ///< True when reading via a `clocking` block (`#1step`).
   uint64_t input_skew = 0;       ///< Positive clocking input skew `#N` (0 = `#1step` / `#0`).
+  std::string clocking_name;     ///< Non-empty when sampling through a named `clocking` block.
 };
 
 struct ThisIrExpr {};
@@ -380,6 +381,14 @@ struct DollarIrExpr {};
 
 struct ScopeHandleIrExpr {
   ScopeId interface_scope = ScopeId::Invalid();
+};
+
+/// Dynamic runtime index into an elaborated module/interface instance array (`ifs[i]`).
+struct ScopeArrayIndexIrExpr {
+  int32_t left = 0;
+  int32_t right = 0;
+  std::vector<ScopeId> elem_scopes;
+  IrExprPtr index_expr;
 };
 
 /// `obj.randomize() [with { ... }]` or `std::randomize(vars...) [with { ... }]` (IEEE 1800 §18).
@@ -412,8 +421,8 @@ using IrExprVariant =
                  UnaryIrExpr, BinaryIrExpr, TernaryIrExpr, ConcatIrExpr, ReplicateIrExpr,
                  SliceIrExpr, CastIrExpr, SysFuncIrExpr, FuncCallIrExpr, HvlNewIrExpr,
                  HvlMethodCallIrExpr, HvlIndexReadIrExpr, ObjFieldReadIrExpr, ThisIrExpr,
-                 NullIrExpr, DollarIrExpr, ScopeHandleIrExpr, RandomizeIrExpr, CrvModeIrExpr,
-                 CovTypeQueryIrExpr>;
+                 NullIrExpr, DollarIrExpr, ScopeHandleIrExpr, ScopeArrayIndexIrExpr,
+                 RandomizeIrExpr, CrvModeIrExpr, CovTypeQueryIrExpr>;
 
 struct IrExpr {
   IrExprVariant node;
@@ -437,6 +446,7 @@ struct SignalLval {
   SignalId signal = SignalId::Invalid();
   std::optional<BitSliceTarget> slice;
   uint64_t clocking_skew = 0;  ///< Non-zero when driving through a `clocking` block with `#N`.
+  std::optional<uint32_t> clocking_block_id;  ///< Set when driving a direct clocking output.
 };
 
 struct ArrayLval {
@@ -469,6 +479,7 @@ struct ObjFieldLval {
   IrExprPtr obj_expr;
   std::string field_name;
   uint64_t clocking_skew = 0;  ///< Non-zero when driving through a `clocking` block.
+  std::string clocking_name;   ///< Non-empty when driving through a named `clocking` block.
 };
 
 struct IrLvalue {
@@ -506,6 +517,9 @@ struct AssignIrStmt {
   IrLvalue lhs;
   IrExprPtr rhs;
   IrExprPtr intra_delay;
+  IrExprPtr intra_cycle_delay;  ///< Optional `##N` in `cb.sig <= ##N val;`.
+  SignalId intra_cycle_clk = SignalId::Invalid();
+  IrEdge intra_cycle_edge = IrEdge::kPosedge;
 };
 
 struct ForceReleaseIrStmt {
@@ -570,6 +584,7 @@ struct DelayIrStmt {
 struct DynamicSensitivity {
   IrExprPtr target_expr;
   IrEdge edge = IrEdge::kLevel;
+  std::string clocking_name;  ///< Non-empty for `@(vif.cb)` / `@(ifs[i].cb)` clocking events.
 };
 
 struct EventWaitIrStmt {
@@ -817,10 +832,13 @@ struct SimClockingBlock {
   ScopeId owner_scope = ScopeId::Invalid();
   SignalId clock_sig = SignalId::Invalid();
   IrEdge clock_edge = IrEdge::kPosedge;
-  uint64_t input_skew = 0;   ///< Default positive input skew (0 = `#1step`).
-  uint64_t output_skew = 0;  ///< Default positive output skew (`#0` = 0).
+  bool is_default = false;
+  uint64_t input_skew = 0;             ///< Default positive input skew (0 = `#1step` or `#0`).
+  bool default_input_is_zero = false;  ///< True if `default input #0;` (Observed region).
+  uint64_t output_skew = 0;            ///< Default positive output skew (`#0` = 0).
   std::unordered_map<std::string, SignalId> signals;
   std::unordered_map<std::string, uint64_t> input_skews;
+  std::unordered_map<std::string, bool> input_is_zero_skew;
   std::unordered_map<std::string, uint64_t> output_skews;
 };
 

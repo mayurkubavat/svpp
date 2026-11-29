@@ -5,6 +5,7 @@ add_library(
   src/preprocessor.cpp
   src/parser_core.cpp
   src/parser_decl.cpp
+  src/parser_clocking_bind.cpp
   src/parser_class.cpp
   src/parser_sva.cpp
   src/parser_crv_cov.cpp
@@ -12,7 +13,8 @@ add_library(
   src/parser_expr.cpp
   src/elab.cpp
   src/elab_eval.cpp
-  src/elab_class.cpp)
+  src/elab_class.cpp
+  src/elab_clocking_bind.cpp)
 
 add_library(svpp::lang ALIAS svpp_lang)
 

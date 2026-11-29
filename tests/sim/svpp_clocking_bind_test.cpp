@@ -1,0 +1,693 @@
+// =============================================================================
+// svpp_clocking_bind_test.cpp — IEEE 1800-2023 Track 1 Structural Testbench Suite
+//   §14 Clocking blocks, default clocking, ##N, @(cb), vif.cb, skews
+//   §23.11 bind (module-type target, instance target, instance list, SVA/monitor)
+//   §25 Modport direction enforcement, interface arrays, parameterized virtual interfaces
+// =============================================================================
+
+#include <gtest/gtest.h>
+
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "svpp/frontend/lower.hpp"
+#include "svpp/sim/kernel.hpp"
+
+namespace {
+
+using svpp::Result;
+using svpp::frontend::CompileFiles;
+using svpp::frontend::CompileOptions;
+using svpp::frontend::CompileString;
+using svpp::sim::Kernel;
+using svpp::sim::RunOptions;
+using svpp::sim::RunResult;
+
+Result<RunResult> RunSv(std::string_view src, uint64_t max_time = 200) {
+  auto design = CompileString("tb_struct_test.sv", std::string(src));
+  if (!design.has_value()) {
+    return std::unexpected(design.error());
+  }
+  RunOptions opts;
+  opts.max_time = max_time;
+  Kernel kernel(*design, opts);
+  return kernel.Run();
+}
+
+TEST(SvppClockingBindTest, ClockingLatchedSamplingPositiveSkewsAndIntraCycleDrive) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      logic clk = 0;
+      logic [7:0] din = 8'h11;
+      logic [7:0] din_skew = 8'h01;
+      logic [7:0] dout = 8'h00;
+      logic [7:0] bidir = 8'h20;
+
+      always #5 clk = ~clk;
+
+      clocking cb @(posedge clk);
+        default input #1step output #2;
+        input din;
+        input #2 din_skew;
+        output dout;
+        inout #1step #1 bidir;
+      endclocking
+
+      initial begin
+        // Before posedge clk at t=5:
+        #3 din_skew = 8'h22;
+        #1 din_skew = 8'h33;
+        #2;  // t=6 (mid-cycle): mutate din & din_skew after posedge clk at t=5!
+        din = 8'h99;
+        din_skew = 8'h88;
+      end
+
+      initial begin
+        @(cb);  // t=5: cb samples din=0x11 (#1step), din_skew=0x22 (#2 at t=3), bidir=0x20
+        cb.dout <= 8'hA5;  // output #2 -> commits at t=7
+        cb.bidir <= 8'h44; // inout output #1 -> commits at t=6
+        #1;  // t=6: bidir updated (0x44), dout still 0x00
+        $display("T6 bidir=%0h dout=%0h", bidir, dout);
+        #1;  // t=7: mid-cycle read of cb.din/cb.din_skew must STILL return t=5 latched samples!
+        $display("T7 lat_din=%0h live_din=%0h lat_sk=%0h live_sk=%0h dout=%0h",
+                 cb.din, din, cb.din_skew, din_skew, dout);
+        // Intra-assignment cycle drive: schedule 0xEE two clock edges later (t=25) + output #2 (t=27)
+        cb.dout <= ##2 8'hEE;
+        @(cb);  // t=15: next clock edge updates cb.din=0x99, cb.din_skew=0x88; dout still 0xA5
+        $display("T15 lat_din=%0h lat_sk=%0h dout=%0h", cb.din, cb.din_skew, dout);
+        @(cb);  // t=25: second edge triggers output #2 -> commits at t=27
+        #1;     // t=26: before output skew
+        $display("T26 dout=%0h", dout);
+        #2;     // t=28: after output skew
+        $display("T28 dout=%0h", dout);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = RunSv(kSv, 100);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "T6 bidir=44 dout=0\n"
+            "T7 lat_din=11 live_din=99 lat_sk=22 live_sk=88 dout=a5\n"
+            "T15 lat_din=99 lat_sk=88 dout=a5\n"
+            "T26 dout=a5\n"
+            "T28 dout=ee\n");
+}
+
+TEST(SvppClockingBindTest, DefaultClockingSelectsCorrectClockForCycleDelay) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      logic clk_fast = 0;
+      logic clk_slow = 0;
+      logic [7:0] x = 8'h00;
+
+      always #5  clk_fast = ~clk_fast;  // posedges at 5, 15, 25, 35, 45, 55
+      always #10 clk_slow = ~clk_slow;  // posedges at 10, 30, 50, 70
+
+      clocking cb_slow @(posedge clk_slow);
+        input x;
+      endclocking
+
+      clocking cb_fast @(posedge clk_fast);
+        input x;
+      endclocking
+
+      default clocking cb_slow;
+
+      initial begin
+        int n = 2;
+        ##1;
+        $display("AFTER1 t=%0t", $time);
+        ##(n);
+        $display("AFTER3 t=%0t", $time);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = RunSv(kSv, 100);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "AFTER1 t=10\n"
+            "AFTER3 t=50\n");
+}
+
+TEST(SvppClockingBindTest, ClockingEventViaVirtualInterfaceAndDynamicSwitch) {
+  constexpr std::string_view kSv = R"sv(
+    interface link_if(input logic clk);
+      logic [7:0] tx;
+      logic [7:0] rx;
+      clocking cb @(posedge clk);
+        default input #1step output #0;
+        input rx;
+        output tx;
+      endclocking
+    endinterface
+
+    class LinkDriver;
+      virtual link_if vif;
+      function new(virtual link_if v);
+        this.vif = v;
+      endfunction
+      task send_and_sample(input logic [7:0] val, output logic [7:0] obs);
+        @(vif.cb);
+        obs = vif.cb.rx;
+        vif.cb.tx <= val;
+      endtask
+    endclass
+
+    module top;
+      logic clk_a = 0;
+      logic clk_b = 0;
+      always #5  clk_a = ~clk_a;  // posedges: 5, 15, 25
+      always #12 clk_b = ~clk_b;  // posedges: 12, 36
+
+      link_if if_a(clk_a);
+      link_if if_b(clk_b);
+      default clocking if_a.cb;
+
+      always @(posedge clk_a) if_a.rx = if_a.rx + 8'd1;
+      always @(posedge clk_b) if_b.rx = if_b.rx + 8'd10;
+
+      initial begin
+        LinkDriver drv;
+        logic [7:0] obs;
+        if_a.rx = 8'd7;
+        if_b.rx = 8'd30;
+        drv = new(if_a);
+        drv.send_and_sample(8'hAA, obs);  // waits @(if_a.cb) at t=5, schedules NBA tx <= 0xAA
+        #0;  // Inactive (before NBA): tx not yet committed, rx already updated in Active
+        $display("A_PRE_NBA t=%0t obs=%0d tx=%0h live_rx=%0d", $time, obs, if_a.tx, if_a.rx);
+        #1;  // t=6 (after NBA): tx == 0xAA
+        $display("A_POST_NBA t=%0t tx=%0h", $time, if_a.tx);
+        drv.vif = if_b;
+        drv.send_and_sample(8'hBB, obs);  // waits @(if_b.cb) at t=12, schedules NBA tx <= 0xBB
+        #1;  // t=13 (after NBA): tx == 0xBB
+        $display("B t=%0t obs=%0d tx=%0h live_rx=%0d", $time, obs, if_b.tx, if_b.rx);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = RunSv(kSv, 100);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "A_PRE_NBA t=5 obs=7 tx=xx live_rx=8\n"
+            "A_POST_NBA t=6 tx=aa\n"
+            "B t=13 obs=30 tx=bb live_rx=40\n");
+}
+
+TEST(SvppClockingBindTest, ClockingDirectionViolationsAreRejected) {
+  constexpr std::string_view kDriveInput = R"sv(
+    module top;
+      logic clk = 0;
+      logic [7:0] din = 0;
+      clocking cb @(posedge clk);
+        input din;
+      endclocking
+      initial begin
+        cb.din <= 8'h55;
+      end
+    endmodule
+  )sv";
+  const auto r1 = CompileString("bad_cb_write.sv", std::string(kDriveInput));
+  ASSERT_FALSE(r1.has_value());
+  EXPECT_NE(r1.error().message.find("non-output clocking signal"), std::string::npos);
+
+  constexpr std::string_view kReadOutput = R"sv(
+    module top;
+      logic clk = 0;
+      logic [7:0] dout = 0;
+      logic [7:0] y;
+      clocking cb @(posedge clk);
+        output dout;
+      endclocking
+      initial begin
+        y = cb.dout;
+      end
+    endmodule
+  )sv";
+  const auto r2 = CompileString("bad_cb_read.sv", std::string(kReadOutput));
+  ASSERT_FALSE(r2.has_value());
+  EXPECT_NE(r2.error().message.find("non-input clocking signal"), std::string::npos);
+}
+
+TEST(SvppClockingBindTest, BindModuleTargetAttachesSvaAndMonitorToAllInstances) {
+  constexpr std::string_view kSv = R"sv(
+    module dut_pipe #(parameter int W = 8) (
+      input logic clk,
+      input logic req,
+      input logic ack,
+      input logic [W-1:0] payload
+    );
+      logic [W-1:0] latched;
+      always_ff @(posedge clk) begin
+        if (req) latched <= payload;
+      end
+    endmodule
+
+    module pipe_sva_mon #(parameter int W = 8) (
+      input logic clk,
+      input logic req,
+      input logic ack,
+      input logic [W-1:0] payload
+    );
+      req_ack_p: assert property (@(posedge clk) req |-> ##1 ack);
+      always @(posedge clk) begin
+        if (req) $display("MON t=%0t payload=%0h", $time, payload);
+      end
+    endmodule
+
+    bind dut_pipe pipe_sva_mon #(.W(W)) u_sva (.clk(clk), .req(req), .ack(ack), .payload(payload));
+
+    module top;
+      logic clk = 0;
+      logic req0 = 0, ack0 = 0;
+      logic req1 = 0, ack1 = 0;
+      logic [7:0] d0 = 8'h11, d1 = 8'h22;
+
+      always #5 clk = ~clk;
+
+      dut_pipe #(.W(8)) u_dut0 (.clk(clk), .req(req0), .ack(ack0), .payload(d0));
+      dut_pipe #(.W(8)) u_dut1 (.clk(clk), .req(req1), .ack(ack1), .payload(d1));
+
+      initial begin
+        // Cycle 1 (t=5): both u_dut0 and u_dut1 assert req
+        #2;
+        req0 = 1; req1 = 1;
+        #10;  // t=12 (before posedge at t=15): ack0=1 (PASS), ack1=0 (FAIL!)
+        req0 = 0; req1 = 0;
+        ack0 = 1; ack1 = 0;
+        #10;  // t=22
+        ack0 = 0;
+        #5;
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = RunSv(kSv, 100);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->assertions_passed, 1u);
+  EXPECT_EQ(res->assertions_failed, 1u);
+  EXPECT_NE(res->stdout_text.find("MON t=5 payload=11"), std::string::npos);
+  EXPECT_NE(res->stdout_text.find("MON t=5 payload=22"), std::string::npos);
+}
+
+TEST(SvppClockingBindTest, BindHierarchicalInstanceTargetAndInstanceList) {
+  constexpr std::string_view kSv = R"sv(
+    module leaf(input logic clk, input logic [7:0] v);
+      logic [7:0] q;
+      always_ff @(posedge clk) q <= v;
+    endmodule
+
+    module probe_a(input logic clk, input logic [7:0] v);
+      always @(posedge clk) $display("PROBE_A v=%0h", v);
+    endmodule
+
+    module probe_b(input logic clk, input logic [7:0] v);
+      always @(posedge clk) $display("PROBE_B v=%0h", v);
+    endmodule
+
+    // Hierarchical instance target: bind ONLY into `top.u_b`
+    bind top.u_b probe_b u_pb (.clk(clk), .v(v));
+    // Module target with instance list: bind ONLY into `u_a`
+    bind leaf : u_a probe_a u_pa (.clk(clk), .v(v));
+
+    module top;
+      logic clk = 0;
+      always #5 clk = ~clk;
+
+      leaf u_a(.clk(clk), .v(8'hAA));
+      leaf u_b(.clk(clk), .v(8'hBB));
+
+      initial begin
+        #7;
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = RunSv(kSv, 50);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_NE(res->stdout_text.find("PROBE_A v=aa"), std::string::npos);
+  EXPECT_NE(res->stdout_text.find("PROBE_B v=bb"), std::string::npos);
+  EXPECT_EQ(res->stdout_text.find("PROBE_A v=bb"), std::string::npos);
+  EXPECT_EQ(res->stdout_text.find("PROBE_B v=aa"), std::string::npos);
+
+  // Negative check: unmatched bind target emits elaboration error.
+  constexpr std::string_view kBadBind = R"sv(
+    module leaf(input logic clk); endmodule
+    module probe(input logic clk); endmodule
+    bind top.does_not_exist probe u_p(.clk(clk));
+    module top;
+      logic clk = 0;
+      leaf u0(.clk(clk));
+    endmodule
+  )sv";
+  const auto bad = CompileString("bad_bind.sv", std::string(kBadBind));
+  ASSERT_FALSE(bad.has_value());
+  EXPECT_NE(bad.error().message.find("did not match any elaborated instance"), std::string::npos);
+}
+
+TEST(SvppClockingBindTest, ModportBidirectionalLegalAndIllegalDriveDiagnostics) {
+  constexpr std::string_view kGoodModport = R"sv(
+    interface hs_if(input logic clk);
+      logic req;
+      logic ack;
+      logic [7:0] data;
+      logic secret;
+
+      modport master(input clk, output req, input ack, inout data);
+      modport slave(input clk, input req, output ack, inout data);
+    endinterface
+
+    module master_m(hs_if.master bus);
+      initial begin
+        bus.req = 1'b1;
+        bus.data = 8'h5A;
+        #10;
+        $display("M ack=%0b data=%0h", bus.ack, bus.data);
+      end
+    endmodule
+
+    module slave_m(hs_if.slave bus);
+      initial begin
+        #5;
+        $display("S req=%0b data=%0h", bus.req, bus.data);
+        bus.ack = 1'b1;
+        bus.data = 8'hC3;
+      end
+    endmodule
+
+    module top;
+      logic clk = 0;
+      hs_if bif(clk);
+      master_m u_m(.bus(bif));
+      slave_m  u_s(.bus(bif));
+      initial #20 $finish;
+    endmodule
+  )sv";
+
+  const auto ok = RunSv(kGoodModport, 50);
+  ASSERT_TRUE(ok.has_value()) << ok.error().Format();
+  EXPECT_EQ(ok->stdout_text,
+            "S req=1 data=5a\n"
+            "M ack=1 data=c3\n");
+
+  // Negative 1: slave modport illegally drives `input req`.
+  constexpr std::string_view kBadDrivePort = R"sv(
+    interface hs_if(input logic clk);
+      logic req;
+      logic ack;
+      modport slave(input clk, input req, output ack);
+    endinterface
+    module bad_slave(hs_if.slave bus);
+      initial bus.req = 1'b1;
+    endmodule
+    module top;
+      logic clk = 0;
+      hs_if bif(clk);
+      bad_slave u_s(.bus(bif));
+    endmodule
+  )sv";
+  const auto bad1 = CompileString("bad_mp_drive.sv", std::string(kBadDrivePort));
+  ASSERT_FALSE(bad1.has_value());
+  EXPECT_NE(bad1.error().message.find("illegal drive of modport input signal"), std::string::npos);
+
+  // Negative 2: connection-site modport `.bus(bif.slave)` illegally drives `input req`.
+  constexpr std::string_view kBadConnModport = R"sv(
+    interface hs_if(input logic clk);
+      logic req;
+      logic ack;
+      modport slave(input clk, input req, output ack);
+    endinterface
+    module generic_consumer(hs_if bus);
+      initial bus.req <= 1'b1;
+    endmodule
+    module top;
+      logic clk = 0;
+      hs_if bif(clk);
+      generic_consumer u_c(.bus(bif.slave));
+    endmodule
+  )sv";
+  const auto bad2 = CompileString("bad_mp_conn.sv", std::string(kBadConnModport));
+  ASSERT_FALSE(bad2.has_value());
+  EXPECT_NE(bad2.error().message.find("illegal drive of modport input signal"), std::string::npos);
+
+  // Negative 3: virtual interface with modport illegally drives `input req`.
+  constexpr std::string_view kBadVifModport = R"sv(
+    interface hs_if(input logic clk);
+      logic req;
+      logic ack;
+      modport slave(input clk, input req, output ack);
+    endinterface
+    module top;
+      logic clk = 0;
+      hs_if bif(clk);
+      virtual hs_if.slave vif;
+      initial begin
+        vif = bif;
+        vif.req = 1'b1;
+      end
+    endmodule
+  )sv";
+  const auto bad3 = CompileString("bad_vif_mp.sv", std::string(kBadVifModport));
+  ASSERT_FALSE(bad3.has_value());
+  EXPECT_NE(bad3.error().message.find("illegal drive of modport input signal"), std::string::npos);
+
+  // Negative 4: signal not listed in modport is rejected.
+  constexpr std::string_view kBadUnlisted = R"sv(
+    interface hs_if(input logic clk);
+      logic req;
+      logic secret;
+      modport slave(input clk, input req);
+    endinterface
+    module bad_reader(hs_if.slave bus);
+      logic x;
+      initial x = bus.secret;
+    endmodule
+    module top;
+      logic clk = 0;
+      hs_if bif(clk);
+      bad_reader u_r(.bus(bif));
+    endmodule
+  )sv";
+  const auto bad4 = CompileString("bad_mp_unlisted.sv", std::string(kBadUnlisted));
+  ASSERT_FALSE(bad4.has_value());
+  EXPECT_NE(bad4.error().message.find("is not listed in modport"), std::string::npos);
+}
+
+TEST(SvppClockingBindTest, InterfaceArraysDynamicIndexingClockingAndPortPassing) {
+  constexpr std::string_view kSv = R"sv(
+    interface ch_if #(parameter int W = 8) (input logic clk);
+      logic [W-1:0] data;
+      logic [W-1:0] resp;
+      clocking cb @(posedge clk);
+        default input #1step output #0;
+        input resp;
+        output data;
+      endclocking
+      modport worker(input clk, input data, output resp);
+    endinterface
+
+    module worker_m(ch_if.worker ch);
+      always_ff @(posedge ch.clk) begin
+        ch.resp <= ch.data + 8'd1;
+      end
+    endmodule
+
+    module top;
+      logic clk = 0;
+      always #5 clk = ~clk;
+
+      ch_if #(.W(8)) ifs[4](clk);
+      virtual ch_if #(.W(8)) v;
+
+      genvar g;
+      generate
+        for (g = 0; g < 4; g = g + 1) begin : gen_w
+          worker_m u_w(.ch(ifs[g]));
+        end
+      endgenerate
+
+      initial begin
+        for (int i = 0; i < 4; i++) begin
+          ifs[i].data = 8'h10 + i;
+        end
+        @(ifs[0].cb);  // t=5: workers latch resp = 0x11, 0x12, 0x13, 0x14
+        @(ifs[2].cb);  // t=15: cb.resp sampled at t=15 Preponed == 0x11..0x14
+        for (int i = 0; i < 4; i++) begin
+          v = ifs[i];
+          $display("CH%0d cb_resp=%0h v_resp=%0h", i, ifs[i].cb.resp, v.resp);
+        end
+        // Drive channel 3 via clocking block and verify response on next cycle
+        ifs[3].cb.data <= 8'h50;
+        @(ifs[3].cb);  // t=25: worker latches resp = 0x51
+        #1;
+        $display("CH3_NEW resp=%0h", ifs[3].resp);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = RunSv(kSv, 100);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "CH0 cb_resp=11 v_resp=11\n"
+            "CH1 cb_resp=12 v_resp=12\n"
+            "CH2 cb_resp=13 v_resp=13\n"
+            "CH3 cb_resp=14 v_resp=14\n"
+            "CH3_NEW resp=51\n");
+}
+
+TEST(SvppClockingBindTest, ParameterizedVirtualInterfacesAndUvmConfigDb) {
+  constexpr std::string_view kSv = R"sv(
+    import uvm_pkg::*;
+
+    interface param_if #(parameter int DATA_W = 8) (input logic clk);
+      logic [DATA_W-1:0] data;
+      clocking cb @(posedge clk);
+        default input #1step output #0;
+        input data;
+        output data;
+      endclocking
+    endinterface
+
+    class ParamDriver #(int W = 32);
+      virtual param_if #(.DATA_W(W)) vif;
+      function bit bind_vif();
+        return uvm_config_db #(virtual param_if #(W))::get(null, "*", "vif", vif);
+      endfunction
+      task drive_and_check(input logic [W-1:0] val);
+        @(vif.cb);
+        vif.cb.data <= val;
+        @(vif.cb);
+        $display("W=%0d sampled=%0h", W, vif.cb.data);
+      endtask
+    endclass
+
+    module top;
+      logic clk = 0;
+      always #5 clk = ~clk;
+
+      param_if #(.DATA_W(32)) if32(clk);
+      param_if #(.DATA_W(16)) if16(clk);
+
+      initial begin
+        ParamDriver #(32) drv32;
+        ParamDriver #(16) drv16;
+        bit ok32, ok16;
+        // Register BOTH 32-bit and 16-bit parameterized virtual interfaces under the SAME key "vif"!
+        uvm_config_db #(virtual param_if #(.DATA_W(32)))::set(null, "*", "vif", if32);
+        uvm_config_db #(virtual param_if #(16))::set(null, "*", "vif", if16);
+
+        drv32 = new();
+        drv16 = new();
+        ok32 = drv32.bind_vif();
+        ok16 = drv16.bind_vif();
+        $display("BIND ok32=%0b ok16=%0b", ok32, ok16);
+        drv32.drive_and_check(32'hDEAD_BEEF);
+        drv16.drive_and_check(16'hCAFE);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const std::filesystem::path uvm_pkg_path =
+      std::filesystem::path(SVPP_SHARE_DIR) / "uvm" / "uvm_pkg.sv";
+  const std::filesystem::path tmp_sv =
+      std::filesystem::temp_directory_path() / "svpp_param_vif_uvm_test.sv";
+  {
+    std::ofstream ofs(tmp_sv);
+    ASSERT_TRUE(ofs.good());
+    ofs << kSv;
+  }
+
+  CompileOptions copts;
+  copts.include_dirs.push_back(std::filesystem::path(SVPP_SHARE_DIR) / "uvm");
+  auto design = CompileFiles({uvm_pkg_path, tmp_sv}, copts);
+  std::error_code ec;
+  std::filesystem::remove(tmp_sv, ec);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  RunOptions ropts;
+  ropts.max_time = 200;
+  Kernel kernel(*design, ropts);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "BIND ok32=1 ok16=1\n"
+            "W=32 sampled=deadbeef\n"
+            "W=16 sampled=cafe\n");
+
+  // Negative check: assigning mismatched parameterized interface width fails cleanly.
+  constexpr std::string_view kBadParamVif = R"sv(
+    interface param_if #(parameter int DATA_W = 8) (input logic clk);
+      logic [DATA_W-1:0] data;
+    endinterface
+    module top;
+      logic clk = 0;
+      param_if #(.DATA_W(16)) if16(clk);
+      virtual param_if #(.DATA_W(32)) vif32;
+      initial vif32 = if16;
+    endmodule
+  )sv";
+  const auto bad = CompileString("bad_param_vif.sv", std::string(kBadParamVif));
+  ASSERT_FALSE(bad.has_value());
+  EXPECT_NE(bad.error().message.find("incompatible parameterized virtual interface"),
+            std::string::npos);
+}
+
+TEST(SvppClockingBindTest, ClockingInputZeroSkewObservedAndModuleScopedBind) {
+  constexpr std::string_view kSv = R"sv(
+    module sub_dut(input logic clk, input logic [7:0] d, output logic [7:0] q);
+      always_ff @(posedge clk) q <= d;
+    endmodule
+
+    module sub_mon(input logic clk, input logic [7:0] q);
+      always @(posedge clk) #1 $display("BOUND_MON t=%0t q=%0h", $time, q);
+    endmodule
+
+    module top;
+      logic clk = 0;
+      logic [7:0] d = 8'h42;
+      logic [7:0] q;
+      always #5 clk = ~clk;
+
+      sub_dut u_sub(.clk(clk), .d(d), .q(q));
+      // Module-scoped relative-path `bind`!
+      bind u_sub sub_mon u_m(.clk(clk), .q(q));
+
+      clocking cb_obs @(posedge clk);
+        default input #0 output #0;
+        input q;
+      endclocking
+
+      clocking cb_prep @(posedge clk);
+        default input #1step output #0;
+        input q;
+      endclocking
+
+      initial begin
+        @(cb_prep);  // t=5: u_sub latches q <= 0x42 in NBA; Observed captures #0 -> 0x42, #1step -> xx
+        #1;          // t=6: mid-cycle read of latched values!
+        $display("SAMP prep=%0h obs=%0h", cb_prep.q, cb_obs.q);
+        #2;
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = RunSv(kSv, 50);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "SAMP prep=xx obs=42\n"
+            "BOUND_MON t=6 q=42\n");
+}
+
+}  // namespace
