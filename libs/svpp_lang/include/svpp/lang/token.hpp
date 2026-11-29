@@ -147,6 +147,8 @@ enum class TokenKind : uint8_t {
   kKwUnion,
   kKwEnum,
   kKwPacked,
+  kKwTagged,
+  kKwMatches,
 
   // Keywords — Directions, lifetimes & qualifiers
   kKwInput,

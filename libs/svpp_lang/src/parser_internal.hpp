@@ -144,6 +144,17 @@ class Parser {
   Result<ExprPtr> ParseUnary();
   Result<ExprPtr> ParsePrimaryAndPostfix();
   Result<ExprPtr> ParsePrimary();
+  // IEEE 1800 §7.3/§7.12/§11.4.14/§11.9 & UVM 1.2 extensions (`parser_types_ext.cpp`).
+  Result<DataType> ParseUnionType();
+  Result<ExprPtr> ParseTaggedExpr(SourceLoc loc);
+  Result<ExprPtr> ParseMatchesExpr(ExprPtr lhs, SourceLoc loc);
+  Result<ExprPtr> ParseStreamExpr(SourceLoc loc);
+  Status ParseCallArgList(std::vector<ExprPtr>& args, std::vector<std::string>& arg_names,
+                          bool allow_type_arg);
+  Status ParseArrayWithClause(CallExpr& call);
+  Result<std::string> ExpectMemberName();
+  Result<TypedefDecl> ParseSingleTypedef();
+  [[nodiscard]] bool CanStartTaggedOperand() const noexcept;
   [[nodiscard]] bool IsNamedTypeBeforeIdent() const noexcept;
   [[nodiscard]] bool IsDataTypeAheadForParam() const noexcept;
   [[nodiscard]] bool LooksLikeLocalVarDecl() const noexcept;

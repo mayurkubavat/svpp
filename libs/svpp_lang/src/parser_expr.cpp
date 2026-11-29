@@ -39,6 +39,13 @@ Result<ExprPtr> Parser::ParseExprPrec(int min_prec) {
       continue;
     }
 
+    // `expr matches tagged Member [.var | .* | pat]` (IEEE 1800-2023 §12.6, precedence 6).
+    if (min_prec <= 6 && Match(TokenKind::kKwMatches)) {
+      const SourceLoc loc = tokens_[pos_ - 1].loc;
+      SVPP_ASSIGN_OR_RETURN(lhs, ParseMatchesExpr(std::move(lhs), loc));
+      continue;
+    }
+
     // `expr inside { a, [lo:hi], [v +:- tol], [v +:% pct], b }` (precedence 8).
     if (min_prec <= 8 && Match(TokenKind::kKwInside)) {
       const SourceLoc loc = tokens_[pos_ - 1].loc;
@@ -147,14 +154,10 @@ Result<ExprPtr> Parser::ParsePrimaryAndPostfix() {
 
   while (!AtEof()) {
     const SourceLoc loc = Peek().loc;
-    // Member access `.field` (including `super.new(...)` and `obj.randomize with { ... }`)
+    // Member access `.field` (including `super.new(...)`, `.unique`, `.and`/`.or`/`.xor`,
+    // `obj.randomize with { ... }`, and `arr.find with (expr)`).
     if (Match(TokenKind::kDot)) {
-      std::string mem;
-      if (Match(TokenKind::kKwNew)) {
-        mem = "new";
-      } else {
-        SVPP_ASSIGN_OR_RETURN(mem, ExpectIdent("member name"));
-      }
+      SVPP_ASSIGN_OR_RETURN(std::string mem, ExpectMemberName());
       expr = std::make_unique<Expr>(
           Expr{.node = MemberExpr{.base = std::move(expr), .member = std::move(mem)}, .loc = loc});
       if (const auto* m = std::get_if<MemberExpr>(&expr->node);
@@ -174,6 +177,12 @@ Result<ExprPtr> Parser::ParsePrimaryAndPostfix() {
         call.callee = std::move(expr);
         call.has_with_clause = true;
         SVPP_RETURN_IF_ERROR(ParseConstraintBlockItems(call.with_constraints));
+        expr = std::make_unique<Expr>(Expr{.node = std::move(call), .loc = loc});
+      } else if (Check(TokenKind::kKwWith) && Peek(1).Is(TokenKind::kLParen)) {
+        Advance();  // 'with'
+        CallExpr call;
+        call.callee = std::move(expr);
+        SVPP_RETURN_IF_ERROR(ParseArrayWithClause(call));
         expr = std::make_unique<Expr>(Expr{.node = std::move(call), .loc = loc});
       }
       continue;
@@ -214,16 +223,17 @@ Result<ExprPtr> Parser::ParsePrimaryAndPostfix() {
       }
       continue;
     }
-    // Function / method / system call `(args...)` (+ optional `with { ... }` on `randomize()`)
+    // Function / method / system call `(args...)` (+ optional `with { ... }` or `with (expr)`)
     if (Match(TokenKind::kLParen)) {
       CallExpr call;
       call.callee = std::move(expr);
-      if (!Check(TokenKind::kRParen)) {
-        do {
-          SVPP_ASSIGN_OR_RETURN(ExprPtr arg, ParseExpr());
-          call.args.push_back(std::move(arg));
-        } while (Match(TokenKind::kComma));
-      }
+      const bool allow_type_arg = [&]() {
+        if (const auto* id = std::get_if<IdentExpr>(&call.callee->node); id != nullptr) {
+          return id->name == "$bits";
+        }
+        return false;
+      }();
+      SVPP_RETURN_IF_ERROR(ParseCallArgList(call.args, call.arg_names, allow_type_arg));
       SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
       const bool is_randomize_call = [&]() {
         if (const auto* mem = std::get_if<MemberExpr>(&call.callee->node); mem != nullptr) {
@@ -247,6 +257,10 @@ Result<ExprPtr> Parser::ParsePrimaryAndPostfix() {
         }
         call.has_with_clause = true;
         SVPP_RETURN_IF_ERROR(ParseConstraintBlockItems(call.with_constraints));
+      } else if (!is_randomize_call && Check(TokenKind::kKwWith) &&
+                 Peek(1).Is(TokenKind::kLParen)) {
+        Advance();  // 'with'
+        SVPP_RETURN_IF_ERROR(ParseArrayWithClause(call));
       }
       expr = std::make_unique<Expr>(Expr{.node = std::move(call), .loc = loc});
       continue;
@@ -294,8 +308,12 @@ Result<ExprPtr> Parser::ParsePrimary() {
   const SourceLoc loc = t.loc;
 
   if (t.Is(TokenKind::kIntLiteral)) {
-    Advance();
-    return std::make_unique<Expr>(Expr{.node = IntLiteralExpr{.raw = t.text}, .loc = loc});
+    std::string raw = Advance().text;
+    // Macro-expanded sized literal: `` `WIDTH'h1 `` produces `64` followed by `'h1`.
+    if (Check(TokenKind::kIntLiteral) && !Peek().text.empty() && Peek().text[0] == '\'') {
+      raw += Advance().text;
+    }
+    return std::make_unique<Expr>(Expr{.node = IntLiteralExpr{.raw = std::move(raw)}, .loc = loc});
   }
   if (t.Is(TokenKind::kRealLiteral)) {
     Advance();
@@ -322,8 +340,11 @@ Result<ExprPtr> Parser::ParsePrimary() {
   if (Match(TokenKind::kKwSuper)) {
     return std::make_unique<Expr>(Expr{.node = SuperExpr{}, .loc = loc});
   }
+  if (Match(TokenKind::kKwTagged)) {
+    return ParseTaggedExpr(loc);
+  }
 
-  // `new(...)` or `new[size]`
+  // `new(...)` (including named `new(.field(val))`) or `new[size]`
   if (Match(TokenKind::kKwNew)) {
     NewExpr ne;
     if (Match(TokenKind::kLBracket)) {
@@ -331,12 +352,7 @@ Result<ExprPtr> Parser::ParsePrimary() {
       SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
     }
     if (Match(TokenKind::kLParen)) {
-      if (!Check(TokenKind::kRParen)) {
-        do {
-          SVPP_ASSIGN_OR_RETURN(ExprPtr arg, ParseExpr());
-          ne.args.push_back(std::move(arg));
-        } while (Match(TokenKind::kComma));
-      }
+      SVPP_RETURN_IF_ERROR(ParseCallArgList(ne.args, ne.arg_names, /*allow_type_arg=*/false));
       SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
     }
     return std::make_unique<Expr>(Expr{.node = std::move(ne), .loc = loc});
@@ -461,8 +477,12 @@ Result<ExprPtr> Parser::ParsePrimary() {
     return std::make_unique<Expr>(Expr{.node = std::move(pat), .loc = loc});
   }
 
-  // Concatenation `{a, b}` or replication `{N{a, b}}`
+  // Streaming concatenation `{>>[slice]{...}}` / `{<<[slice]{...}}`,
+  // normal concatenation `{a, b}`, or replication `{N{a, b}}`
   if (Match(TokenKind::kLBrace)) {
+    if (Check(TokenKind::kShr) || Check(TokenKind::kShl)) {
+      return ParseStreamExpr(loc);
+    }
     if (Match(TokenKind::kRBrace)) {
       return std::make_unique<Expr>(Expr{.node = ConcatExpr{}, .loc = loc});
     }

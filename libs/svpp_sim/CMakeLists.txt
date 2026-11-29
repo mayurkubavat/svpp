@@ -8,6 +8,8 @@ add_library(
   src/kernel_state.cpp
   src/clocking_runtime.cpp
   src/kernel_expr.cpp
+  src/kernel_types_ext.cpp
+  src/kernel_array_methods.cpp
   src/kernel_hvl.cpp
   src/kernel_crv_cov.cpp
   src/kernel_systasks.cpp

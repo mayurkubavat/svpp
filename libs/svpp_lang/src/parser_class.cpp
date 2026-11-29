@@ -117,13 +117,14 @@ Result<SubprogramDecl> Parser::ParseSubprogramDecl(bool is_virtual, bool is_stat
       continue;
     }
     if (Check(TokenKind::kKwTypedef)) {
-      std::vector<ModuleItem> tmp_items;
-      if (auto tst = ParseTypedefDecl(tmp_items); !tst.has_value()) {
+      if (auto td = ParseSingleTypedef(); !td.has_value()) {
         if (!Recovering()) {
-          return std::unexpected(std::move(tst).error());
+          return std::unexpected(std::move(td).error());
         }
-        RecordError(tst.error());
+        RecordError(td.error());
         Synchronize(SyncScope::kSubprogram);
+      } else {
+        sub.local_typedefs.push_back(std::move(*td));
       }
       continue;
     }
@@ -166,17 +167,21 @@ Result<SubprogramDecl> Parser::ParseSubprogramDecl(bool is_virtual, bool is_stat
 
 Status Parser::ParseSubprogramArgs(std::vector<SubprogramArg>& args) {
   PortDir sticky_dir = PortDir::kInput;
+  bool sticky_const = false;
   DataType sticky_type;
   while (!AtEof() && !Check(TokenKind::kRParen)) {
     const SourceLoc loc = Peek().loc;
     if (IsDirectionToken(Peek().kind)) {
       sticky_dir = TokenToPortDir(Advance().kind);
+      sticky_const = false;
       sticky_type = DataType{};
     }
     if (Match(TokenKind::kKwConst)) {
+      sticky_const = true;
       // `const ref ...`
       if (IsDirectionToken(Peek().kind)) {
         sticky_dir = TokenToPortDir(Advance().kind);
+        sticky_type = DataType{};
       }
     }
     if (IsBuiltinTypeStart(Peek().kind) || IsNamedTypeBeforeIdent()) {
@@ -189,6 +194,7 @@ Status Parser::ParseSubprogramArgs(std::vector<SubprogramArg>& args) {
     SVPP_ASSIGN_OR_RETURN(std::string name, ExpectIdent("argument name"));
     SubprogramArg arg;
     arg.dir = sticky_dir;
+    arg.is_const = sticky_const;
     arg.type = CloneDataType(sticky_type);
     arg.name = std::move(name);
     arg.loc = loc;

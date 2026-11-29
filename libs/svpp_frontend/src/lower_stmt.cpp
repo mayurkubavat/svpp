@@ -19,15 +19,21 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
         } else if constexpr (std::is_same_v<T, lang::BlockStmt>) {
           ir::BlockIrStmt blk;
           blk.label = node.label;
-          // Save/restore local scope name shadows on block exit.
+          // Save/restore local scope name shadows & block-local typedefs on block exit.
           auto saved_slots =
               (fb != nullptr) ? fb->slot_by_name : std::unordered_map<std::string, uint32_t>{};
           auto saved_types = (fb != nullptr)
                                  ? fb->type_by_name
                                  : std::unordered_map<std::string, lang::ResolvedType>{};
+          auto saved_typedefs = block_typedefs_;
+          for (const auto& td : node.local_typedefs) {
+            if (td != nullptr && !td->name.empty()) {
+              block_typedefs_.insert_or_assign(td->name, ResolveDataTypeFull(td->type, sidx));
+            }
+          }
           if (fb != nullptr) {
             for (const lang::VarDecl& lv : node.local_vars) {
-              const lang::ResolvedType lrt = ResolveAstTypeQuick(lv.type, sidx);
+              const lang::ResolvedType lrt = ResolveDataTypeFull(lv.type, sidx);
               const uint32_t slot =
                   AddLocalSlot(*fb, lv.name, lrt, DefaultInitForType(lrt), lv.unpacked_dims);
               const ir::LocalSlotMeta& lmeta = (*fb->slots)[slot];
@@ -49,6 +55,11 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                 if (const auto* ne = std::get_if<lang::NewExpr>(&lv.init->node); ne != nullptr) {
                   SVPP_ASSIGN_OR_RETURN(
                       init_e, LowerNewExpr(*ne, init_lhs, *lv.init, sidx, fb, pkg_ctx, lv.loc));
+                } else if (const auto* pat = std::get_if<lang::AssignPatternExpr>(&lv.init->node);
+                           pat != nullptr && (lmeta.hvl_kind == ir::HvlKind::kQueue ||
+                                              lmeta.hvl_kind == ir::HvlKind::kDynArray)) {
+                  SVPP_ASSIGN_OR_RETURN(
+                      init_e, LowerCollectionLiteral(*pat, init_lhs, sidx, fb, pkg_ctx, lv.loc));
                 } else {
                   SVPP_ASSIGN_OR_RETURN(init_e, LowerExpr(*lv.init, sidx, fb, &lrt, pkg_ctx));
                 }
@@ -77,16 +88,73 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
             fb->slot_by_name = std::move(saved_slots);
             fb->type_by_name = std::move(saved_types);
           }
+          block_typedefs_ = std::move(saved_typedefs);
           return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(blk), .loc = stmt.loc});
         } else if constexpr (std::is_same_v<T, lang::AssignStmt>) {
+          // Fixed-size unpacked array literal assignment: `arr = '{e0, e1, ...};`
+          if (const auto* pat = std::get_if<lang::AssignPatternExpr>(&node.rhs->node);
+              pat != nullptr && sidx.has_value()) {
+            if (const auto* lid = std::get_if<lang::IdentExpr>(&node.lhs->node);
+                lid != nullptr && lid->package_scope.empty() && lid->scope_chain.empty()) {
+              if (const auto aid = LookupScopeArray(*sidx, lid->name); aid.has_value()) {
+                const ir::SimArray& arr = design_.arrays[aid->Index()];
+                const auto atit = scopes_[*sidx].array_elem_types.find(lid->name);
+                const lang::ResolvedType* elem_hint =
+                    (atit != scopes_[*sidx].array_elem_types.end()) ? &atit->second : nullptr;
+                ir::BlockIrStmt blk;
+                const int32_t left = arr.dims.empty() ? 0 : arr.dims[0].left;
+                const int32_t step =
+                    (!arr.dims.empty() && arr.dims[0].left > arr.dims[0].right) ? -1 : 1;
+                for (size_t i = 0; i < pat->items.size() && i < arr.total_elems; ++i) {
+                  if (pat->items[i].value == nullptr) {
+                    continue;
+                  }
+                  SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ev, LowerExpr(*pat->items[i].value, sidx, fb,
+                                                                    elem_hint, pkg_ctx));
+                  std::vector<ir::IrExprPtr> idxs;
+                  idxs.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
+                      .node = ir::ConstExpr{.value = Logic4::FromI64(
+                                                32, left + static_cast<int32_t>(i) * step, true)},
+                      .loc = stmt.loc,
+                  }));
+                  blk.stmts.push_back(
+                      std::make_unique<ir::IrStmt>(
+                          ir::IrStmt{
+                              .node =
+                                  ir::AssignIrStmt{
+                                      .non_blocking = (node.kind == lang::AssignKind::kNonBlocking),
+                                      .lhs =
+                                          ir::IrLvalue{.target =
+                                                           ir::ArrayLval{.array = *aid,
+                                                                         .indices = std::move(idxs),
+                                                                         .slice = std::nullopt},
+                                                       .width = arr.elem_width,
+                                                       .is_signed = arr.elem_signed,
+                                                       .four_state = arr.elem_four_state},
+                                      .rhs = std::move(ev),
+                                      .intra_delay = nullptr,
+                                  },
+                              .loc = stmt.loc,
+                          }));
+                }
+                return std::make_unique<ir::IrStmt>(
+                    ir::IrStmt{.node = std::move(blk), .loc = stmt.loc});
+              }
+            }
+          }
           SVPP_RETURN_IF_ERROR(ValidateVifAssignment(*node.lhs, *node.rhs, sidx, fb, stmt.loc));
           const lang::ResolvedType* hint = InferLhsStructType(*node.lhs, sidx, fb);
           SVPP_ASSIGN_OR_RETURN(ir::IrLvalue lhs, LowerLvalue(*node.lhs, sidx, fb));
-          // Special case: `lhs = new(...)` or `lhs = new[n]` passes target `HvlKind`/`ClassId`!
+          // Special case: `lhs = new(...)`, `lhs = new[n]`, or `q = '{1, 2, 3}`!
           ir::IrExprPtr rhs;
           if (const auto* ne = std::get_if<lang::NewExpr>(&node.rhs->node); ne != nullptr) {
             SVPP_ASSIGN_OR_RETURN(
                 rhs, LowerNewExpr(*ne, lhs, *node.lhs, sidx, fb, pkg_ctx, node.rhs->loc));
+          } else if (const auto* pat = std::get_if<lang::AssignPatternExpr>(&node.rhs->node);
+                     pat != nullptr && (lhs.hvl_kind == ir::HvlKind::kQueue ||
+                                        lhs.hvl_kind == ir::HvlKind::kDynArray)) {
+            SVPP_ASSIGN_OR_RETURN(
+                rhs, LowerCollectionLiteral(*pat, lhs, sidx, fb, pkg_ctx, node.rhs->loc));
           } else {
             SVPP_ASSIGN_OR_RETURN(rhs, LowerExpr(*node.rhs, sidx, fb, hint, pkg_ctx));
           }
@@ -134,40 +202,44 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
           SVPP_ASSIGN_OR_RETURN(ir::IrLvalue lhs, LowerLvalue(*node.lhs, sidx, fb));
           const auto* sl = std::get_if<ir::SignalLval>(&lhs.target);
           if (sl == nullptr) {
-            return std::unexpected(Error::Make(ErrorCode::kElaboration,
-                                               "force/release target must be a signal", stmt.loc));
+            return std::unexpected(
+                Error::Make(ErrorCode::kElaboration,
+                            "force/release/assign/deassign target must be a signal", stmt.loc));
           }
           ir::IrExprPtr rhs;
+          std::vector<SignalId> rhs_reads;
           if (node.rhs != nullptr) {
             SVPP_ASSIGN_OR_RETURN(rhs, LowerExpr(*node.rhs, sidx, fb, nullptr, pkg_ctx));
+            CollectExprReads(*rhs, rhs_reads);
+            std::ranges::sort(rhs_reads);
+            rhs_reads.erase(std::ranges::unique(rhs_reads).begin(), rhs_reads.end());
+          }
+          ir::ForceReleaseIrStmt::Kind fk = ir::ForceReleaseIrStmt::Kind::kForce;
+          if (node.kind == lang::ForceReleaseStmt::Kind::kRelease) {
+            fk = ir::ForceReleaseIrStmt::Kind::kRelease;
+          } else if (node.kind == lang::ForceReleaseStmt::Kind::kAssign) {
+            fk = ir::ForceReleaseIrStmt::Kind::kAssign;
+          } else if (node.kind == lang::ForceReleaseStmt::Kind::kDeassign) {
+            fk = ir::ForceReleaseIrStmt::Kind::kDeassign;
           }
           return std::make_unique<ir::IrStmt>(ir::IrStmt{
               .node =
                   ir::ForceReleaseIrStmt{
-                      .is_force = (node.kind == lang::ForceReleaseStmt::Kind::kForce),
+                      .kind = fk,
                       .signal = sl->signal,
                       .rhs = std::move(rhs),
+                      .rhs_reads = std::move(rhs_reads),
                   },
               .loc = stmt.loc,
           });
         } else if constexpr (std::is_same_v<T, lang::ExprStmt>) {
           return LowerExprAsStmt(*node.expr, sidx, fb, pkg_ctx);
         } else if constexpr (std::is_same_v<T, lang::IfStmt>) {
-          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr cond,
-                                LowerExpr(*node.cond, sidx, fb, nullptr, pkg_ctx));
-          SVPP_ASSIGN_OR_RETURN(ir::IrStmtPtr tb, LowerStmt(*node.then_branch, sidx, fb, pkg_ctx));
-          ir::IrStmtPtr eb;
-          if (node.else_branch != nullptr) {
-            SVPP_ASSIGN_OR_RETURN(eb, LowerStmt(*node.else_branch, sidx, fb, pkg_ctx));
-          }
-          return std::make_unique<ir::IrStmt>(ir::IrStmt{
-              .node = ir::IfIrStmt{.cond = std::move(cond),
-                                   .cond_text = FormatAstExpr(*node.cond),
-                                   .then_branch = std::move(tb),
-                                   .else_branch = std::move(eb)},
-              .loc = stmt.loc,
-          });
+          return LowerMatchesIfStmt(node, sidx, fb, pkg_ctx, stmt.loc);
         } else if constexpr (std::is_same_v<T, lang::CaseStmt>) {
+          if (node.kind == lang::CaseKind::kCaseMatches) {
+            return LowerMatchesCaseStmt(node, sidx, fb, pkg_ctx, stmt.loc);
+          }
           ir::CaseIrStmt cs;
           if (node.kind == lang::CaseKind::kCasex)
             cs.kind = ir::IrCaseKind::kCasex;
@@ -400,7 +472,9 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
         } else if constexpr (std::is_same_v<T, lang::ReturnStmt>) {
           ir::IrExprPtr val;
           if (node.value != nullptr) {
-            SVPP_ASSIGN_OR_RETURN(val, LowerExpr(*node.value, sidx, fb, nullptr, pkg_ctx));
+            const lang::ResolvedType* ret_hint =
+                current_return_type_.has_value() ? &(*current_return_type_) : nullptr;
+            SVPP_ASSIGN_OR_RETURN(val, LowerExpr(*node.value, sidx, fb, ret_hint, pkg_ctx));
           }
           return std::make_unique<ir::IrStmt>(
               ir::IrStmt{.node = ir::ReturnIrStmt{.value = std::move(val)}, .loc = stmt.loc});
@@ -449,6 +523,12 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
   if (const auto* cast = std::get_if<lang::CastExpr>(&expr.node);
       cast != nullptr && cast->target_type == "void" && cast->operand != nullptr) {
     return LowerExprAsStmt(*cast->operand, sidx, fb, pkg_ctx);
+  }
+
+  // 0b. §7.12 in-place array ordering statement (`sort`, `rsort`, `reverse`, `shuffle`).
+  if (auto am_stmt = TryLowerArrayMethodStmt(expr, sidx, fb, pkg_ctx, expr.loc);
+      am_stmt.has_value()) {
+    return std::move(*am_stmt);
   }
 
   // 1. `i++` / `i--` / `++i` / `--i` desugared into `i = i +/- 1`.
@@ -721,6 +801,11 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
         return false;
       }();
       if (!is_child_module_call) {
+        if (mem->member == "push_back" || mem->member == "push_front" ||
+            mem->member == "pop_back" || mem->member == "pop_front" || mem->member == "insert" ||
+            mem->member == "delete" || mem->member == "itoa" || mem->member == "putc") {
+          SVPP_RETURN_IF_ERROR(CheckNotConstRefWrite(*mem->base, fb, expr.loc));
+        }
         if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb);
             cdef != nullptr) {
           SVPP_RETURN_IF_ERROR(CheckMethodAccess(*cdef, mem->member, expr.loc));
@@ -733,8 +818,15 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
           mc.receiver_lval = std::move(*rlv);
         }
         mc.method = mem->member;
-        for (const lang::ExprPtr& a : call->args) {
-          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae, LowerExpr(*a, sidx, fb, nullptr, pkg_ctx));
+        const lang::ResolvedType* q_elem_hint =
+            (mem->member == "push_back" || mem->member == "push_front" || mem->member == "insert")
+                ? InferBaseStructType(*mem->base, sidx, fb)
+                : nullptr;
+        for (size_t ai = 0; ai < call->args.size(); ++ai) {
+          const lang::ExprPtr& a = call->args[ai];
+          const lang::ResolvedType* ah =
+              (mem->member == "insert") ? (ai == 1u ? q_elem_hint : nullptr) : q_elem_hint;
+          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae, LowerExpr(*a, sidx, fb, ah, pkg_ctx));
           mc.args.push_back(std::move(ae));
           if (auto lv = LowerLvalue(*a, sidx, fb); lv.has_value()) {
             mc.arg_lvals.emplace_back(std::move(*lv));
@@ -792,25 +884,10 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
     // User task / void-function call (local, package-scoped, or hierarchical
     // `u_b0.do_write(...)`).
     SVPP_ASSIGN_OR_RETURN(const uint32_t sub_id, ResolveCallee(*call->callee, sidx, pkg_ctx));
-    const ir::SimSubprogram& callee_sub = design_.subprograms[sub_id];
     ir::TaskCallIrStmt tc;
     tc.subprogram_id = sub_id;
-    for (size_t i = 0; i < call->args.size(); ++i) {
-      const lang::ResolvedType* arg_hint = nullptr;
-      if (i < callee_sub.args.size()) {
-        // Check if formal argument is a struct typedef so `'{...}` actuals lower properly!
-        arg_hint = LookupSubprogramArgType(sub_id, i);
-      }
-      SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae,
-                            LowerExpr(*call->args[i], sidx, fb, arg_hint, pkg_ctx));
-      tc.args.push_back(std::move(ae));
-      if (i < callee_sub.args.size() && callee_sub.args[i].dir != ir::ArgDir::kInput) {
-        SVPP_ASSIGN_OR_RETURN(ir::IrLvalue lv, LowerLvalue(*call->args[i], sidx, fb));
-        tc.arg_lvals.emplace_back(std::move(lv));
-      } else {
-        tc.arg_lvals.emplace_back(std::nullopt);
-      }
-    }
+    SVPP_RETURN_IF_ERROR(LowerOrderedCallArgs(sub_id, call->args, call->arg_names, sidx, fb,
+                                              pkg_ctx, expr.loc, tc.args, tc.arg_lvals));
     return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(tc), .loc = expr.loc});
   }
 

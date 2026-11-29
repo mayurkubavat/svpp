@@ -752,6 +752,7 @@ uint32_t Lowerer::RegisterSubprogramStub(std::string full_path, std::optional<si
     ir_sub.args.push_back(ir::SubprogramArgMeta{
         .name = arg.name,
         .dir = ad,
+        .is_const = arg.is_const,
         .local_slot = 0,
         .width = art.width,
         .is_signed = art.is_signed,
@@ -773,10 +774,18 @@ Status Lowerer::LowerAllSubprogramBodies() {
     LocalFrameBuilder fb;
     fb.slots = &ir_sub.locals;
     current_class_ = ps.owner_class;
+    auto saved_typedefs = block_typedefs_;
+    for (const lang::TypedefDecl& td : sub.local_typedefs) {
+      if (!td.name.empty()) {
+        block_typedefs_.insert_or_assign(td.name, ResolveDataTypeFull(td.type, ps.scope_idx));
+      }
+    }
+    current_return_type_.reset();
 
     // Slot 0: implicit function-name return variable (IEEE 1800 §13.4.1).
     if (!ir_sub.returns_void) {
-      const lang::ResolvedType ret_rt = ResolveAstTypeQuick(sub.return_type, ps.scope_idx);
+      const lang::ResolvedType ret_rt = ResolveDataTypeFull(sub.return_type, ps.scope_idx);
+      current_return_type_ = ret_rt;
       const std::string ret_name = [&]() {
         const size_t pos = sub.name.rfind("::");
         return (pos != std::string::npos) ? sub.name.substr(pos + 2u) : sub.name;
@@ -789,7 +798,7 @@ Status Lowerer::LowerAllSubprogramBodies() {
 
     // Arguments.
     for (const lang::SubprogramArg& arg : sub.args) {
-      const lang::ResolvedType art = ResolveAstTypeQuick(arg.type, ps.scope_idx);
+      const lang::ResolvedType art = ResolveDataTypeFull(arg.type, ps.scope_idx);
       Logic4 arg_init = DefaultInitForType(art);
       std::string arg_init_str;
       if (arg.default_value != nullptr) {
@@ -805,6 +814,17 @@ Status Lowerer::LowerAllSubprogramBodies() {
         }
       }
       const uint32_t slot = AddLocalSlot(fb, arg.name, art, std::move(arg_init), arg.unpacked_dims);
+      if (arg.dir == lang::PortDir::kRef && arg.is_const) {
+        fb.const_ref_names.insert(arg.name);
+      }
+      if (arg.dir == lang::PortDir::kRef && !arg.unpacked_dims.empty() &&
+          (arg.unpacked_dims[0].kind == lang::RangeDim::Kind::kRange ||
+           arg.unpacked_dims[0].kind == lang::RangeDim::Kind::kSize)) {
+        (*fb.slots)[slot].hvl_kind = ir::HvlKind::kFixedArrayRef;
+        (*fb.slots)[slot].width = 64u;
+        (*fb.slots)[slot].hvl_elem_width = art.width;
+        (*fb.slots)[slot].hvl_elem_signed = art.is_signed;
+      }
       if (!arg_init_str.empty()) {
         (*fb.slots)[slot].init_str = std::move(arg_init_str);
       }
@@ -822,6 +842,7 @@ Status Lowerer::LowerAllSubprogramBodies() {
       ir_sub.args.push_back(ir::SubprogramArgMeta{
           .name = arg.name,
           .dir = ad,
+          .is_const = arg.is_const,
           .local_slot = slot,
           .width = art.width,
           .is_signed = art.is_signed,
@@ -908,6 +929,8 @@ Status Lowerer::LowerAllSubprogramBodies() {
       ir_sub.body.push_back(std::move(ir_st));
     }
     current_class_ = ClassId::Invalid();
+    current_return_type_.reset();
+    block_typedefs_ = std::move(saved_typedefs);
   }
   return OkStatus();
 }

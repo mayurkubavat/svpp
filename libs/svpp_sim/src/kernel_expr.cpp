@@ -30,8 +30,8 @@ double Kernel::Impl::EvalValAsDouble(const EvalVal& v) noexcept {
 Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const StateBuffer& state,
                                              const ir::IrExpr& expr,
                                              const std::vector<Logic4>& locals, uint64_t now,
-                                             uint32_t rec_depth,
-                                             std::optional<uint32_t> ctx_width) {
+                                             uint32_t rec_depth, std::optional<uint32_t> ctx_width,
+                                             std::optional<bool> ctx_signed) {
   return std::visit(
       [&](const auto& node) -> EvalVal {
         using T = std::decay_t<decltype(node)>;
@@ -58,6 +58,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
           const auto r = state.ReadEffective(node.signal);
           return EvalVal{.is_string = false, .logic = r.has_value() ? *r : Logic4::AllX(1)};
         } else if constexpr (std::is_same_v<T, ir::LocalReadExpr>) {
+          if (active_ref_bindings_ != nullptr && node.slot < active_ref_bindings_->size() &&
+              (*active_ref_bindings_)[node.slot].has_value()) {
+            return ReadRefBinding(design, state, *(*active_ref_bindings_)[node.slot], now,
+                                  rec_depth + 1);
+          }
           if (node.slot < locals.size()) {
             if (current_local_metas_ != nullptr && node.slot < current_local_metas_->size()) {
               const ir::LocalSlotMeta& lm = (*current_local_metas_)[node.slot];
@@ -92,12 +97,65 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
           return EvalVal{.is_string = false,
                          .logic = v.has_value() ? *v : Logic4::AllX(arr.elem_width)};
         } else if constexpr (std::is_same_v<T, ir::UnaryIrExpr>) {
-          const EvalVal op =
-              EvalExpr(design, state, *node.operand, locals, now, rec_depth, ctx_width);
+          const bool ctx_det =
+              (node.op == ir::IrUnaryOp::kPlus || node.op == ir::IrUnaryOp::kMinus ||
+               node.op == ir::IrUnaryOp::kBitNot);
+          if (ctx_det) {
+            const ExprTypeInfo oi = InferExprTypeInfo(design, *node.operand, locals);
+            const uint32_t w = std::max(ctx_width.value_or(0u), oi.width);
+            const bool sg = ctx_signed.value_or(oi.is_signed);
+            const EvalVal op =
+                EvalExpr(design, state, *node.operand, locals, now, rec_depth, w, sg);
+            if (op.is_real) {
+              const double rv = (node.op == ir::IrUnaryOp::kMinus) ? -op.real_val : op.real_val;
+              return EvalVal{.is_string = false,
+                             .is_real = true,
+                             .real_val = rv,
+                             .logic = Logic4::FromU64(64, std::bit_cast<uint64_t>(rv), false)};
+            }
+            const uint32_t eff_w = std::max(w, op.logic.Width());
+            return EvalVal{.is_string = false,
+                           .logic = EvalUnary(node.op, op.logic.Resize(eff_w, sg))};
+          }
+          const EvalVal op = EvalExpr(design, state, *node.operand, locals, now, rec_depth);
           return EvalVal{.is_string = false, .logic = EvalUnary(node.op, op.logic)};
         } else if constexpr (std::is_same_v<T, ir::BinaryIrExpr>) {
-          const EvalVal l = EvalExpr(design, state, *node.lhs, locals, now, rec_depth);
-          const EvalVal r = EvalExpr(design, state, *node.rhs, locals, now, rec_depth);
+          const bool is_logical =
+              (node.op == ir::IrBinaryOp::kLogAnd || node.op == ir::IrBinaryOp::kLogOr ||
+               node.op == ir::IrBinaryOp::kImplies || node.op == ir::IrBinaryOp::kIff);
+          const bool is_cmp =
+              (node.op == ir::IrBinaryOp::kEq || node.op == ir::IrBinaryOp::kNeq ||
+               node.op == ir::IrBinaryOp::kCaseEq || node.op == ir::IrBinaryOp::kCaseNeq ||
+               node.op == ir::IrBinaryOp::kWildEq || node.op == ir::IrBinaryOp::kWildNeq ||
+               node.op == ir::IrBinaryOp::kLt || node.op == ir::IrBinaryOp::kLe ||
+               node.op == ir::IrBinaryOp::kGt || node.op == ir::IrBinaryOp::kGe);
+          const bool is_shift_or_pow =
+              (node.op == ir::IrBinaryOp::kShl || node.op == ir::IrBinaryOp::kShr ||
+               node.op == ir::IrBinaryOp::kAShl || node.op == ir::IrBinaryOp::kAShr ||
+               node.op == ir::IrBinaryOp::kPow);
+          if (is_logical) {
+            const EvalVal l = EvalExpr(design, state, *node.lhs, locals, now, rec_depth);
+            const EvalVal r = EvalExpr(design, state, *node.rhs, locals, now, rec_depth);
+            return EvalVal{.is_string = false, .logic = EvalBinary(node.op, l.logic, r.logic)};
+          }
+          if (is_shift_or_pow) {
+            const ExprTypeInfo li = InferExprTypeInfo(design, *node.lhs, locals);
+            const uint32_t w = std::max(ctx_width.value_or(0u), li.width);
+            const bool sg = ctx_signed.value_or(li.is_signed);
+            const EvalVal l = EvalExpr(design, state, *node.lhs, locals, now, rec_depth, w, sg);
+            const EvalVal r = EvalExpr(design, state, *node.rhs, locals, now, rec_depth);
+            const uint32_t eff_w = std::max(w, l.logic.Width());
+            return EvalVal{.is_string = false,
+                           .logic = EvalBinary(node.op, l.logic.Resize(eff_w, sg), r.logic)};
+          }
+          const ExprTypeInfo li = InferExprTypeInfo(design, *node.lhs, locals);
+          const ExprTypeInfo ri = InferExprTypeInfo(design, *node.rhs, locals);
+          const uint32_t w = is_cmp ? std::max(li.width, ri.width)
+                                    : std::max({ctx_width.value_or(0u), li.width, ri.width});
+          const bool sg = is_cmp ? (li.is_signed && ri.is_signed)
+                                 : ctx_signed.value_or(li.is_signed && ri.is_signed);
+          const EvalVal l = EvalExpr(design, state, *node.lhs, locals, now, rec_depth, w, sg);
+          const EvalVal r = EvalExpr(design, state, *node.rhs, locals, now, rec_depth, w, sg);
           if (l.is_string && r.is_string) {
             if (node.op == ir::IrBinaryOp::kEq || node.op == ir::IrBinaryOp::kCaseEq) {
               return EvalVal{.is_string = false, .logic = Bool1(l.str == r.str)};
@@ -146,27 +204,37 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
                 break;
             }
           }
-          return EvalVal{.is_string = false, .logic = EvalBinary(node.op, l.logic, r.logic)};
+          const uint32_t eff_w = std::max({w, l.logic.Width(), r.logic.Width()});
+          return EvalVal{
+              .is_string = false,
+              .logic = EvalBinary(node.op, l.logic.Resize(eff_w, sg), r.logic.Resize(eff_w, sg))};
         } else if constexpr (std::is_same_v<T, ir::TernaryIrExpr>) {
           const EvalVal c = EvalExpr(design, state, *node.cond, locals, now, rec_depth);
+          const ExprTypeInfo ti = InferExprTypeInfo(design, *node.then_expr, locals);
+          const ExprTypeInfo ei = InferExprTypeInfo(design, *node.else_expr, locals);
+          const uint32_t w = std::max({ctx_width.value_or(0u), ti.width, ei.width});
+          const bool sg = ctx_signed.value_or(ti.is_signed && ei.is_signed);
           if (c.logic.IsKnown()) {
             const bool cond_true = c.logic.IsTrue();
             if (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr) {
               owner_kernel_->code_cov_->RecordBranchHit(&expr, cond_true ? 0u : 1u);
             }
-            return EvalExpr(design, state, cond_true ? *node.then_expr : *node.else_expr, locals,
-                            now, rec_depth, ctx_width);
+            EvalVal res = EvalExpr(design, state, cond_true ? *node.then_expr : *node.else_expr,
+                                   locals, now, rec_depth, w, sg);
+            if (!res.is_string && !res.is_real) {
+              res.logic = res.logic.Resize(std::max(w, res.logic.Width()), sg);
+            }
+            return res;
           }
           const EvalVal tv =
-              EvalExpr(design, state, *node.then_expr, locals, now, rec_depth, ctx_width);
+              EvalExpr(design, state, *node.then_expr, locals, now, rec_depth, w, sg);
           const EvalVal ev =
-              EvalExpr(design, state, *node.else_expr, locals, now, rec_depth, ctx_width);
-          const uint32_t w = std::max(tv.logic.Width(), ev.logic.Width());
-          const bool sg = tv.logic.IsSigned() && ev.logic.IsSigned();
-          const Logic4 st = tv.logic.Resize(w, sg);
-          const Logic4 se = ev.logic.Resize(w, sg);
-          Logic4 out(w, sg);
-          for (uint32_t b = 0; b < w; ++b) {
+              EvalExpr(design, state, *node.else_expr, locals, now, rec_depth, w, sg);
+          const uint32_t eff_w = std::max({w, tv.logic.Width(), ev.logic.Width()});
+          const Logic4 st = tv.logic.Resize(eff_w, sg);
+          const Logic4 se = ev.logic.Resize(eff_w, sg);
+          Logic4 out(eff_w, sg);
+          for (uint32_t b = 0; b < eff_w; ++b) {
             out.SetBit(b, (st.Bit(b) == se.Bit(b)) ? st.Bit(b) : Bit4::kX);
           }
           return EvalVal{.is_string = false, .logic = std::move(out)};
@@ -233,7 +301,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
           };
         } else if constexpr (std::is_same_v<T, ir::CastIrExpr>) {
           const std::optional<uint32_t> hint =
-              node.target_width > 0 ? std::optional<uint32_t>(node.target_width) : ctx_width;
+              node.target_width > 0 ? std::optional<uint32_t>(node.target_width) : std::nullopt;
           const EvalVal op = EvalExpr(design, state, *node.operand, locals, now, rec_depth, hint);
           if (node.to_real) {
             const double rv = EvalValAsDouble(op);
@@ -248,9 +316,13 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
             const auto iv = static_cast<int64_t>(std::llround(op.real_val));
             return EvalVal{.is_string = false, .logic = Logic4::FromI64(w, iv, sg)};
           }
-          const uint32_t w = node.target_width > 0 ? node.target_width : op.logic.Width();
+          if (node.target_width > 0) {
+            const bool sg = node.target_signed.value_or(op.logic.IsSigned());
+            return EvalVal{.is_string = false,
+                           .logic = ResizeForAssign(op.logic, node.target_width, sg)};
+          }
           const bool sg = node.target_signed.value_or(op.logic.IsSigned());
-          return EvalVal{.is_string = false, .logic = op.logic.Resize(w, sg)};
+          return EvalVal{.is_string = false, .logic = op.logic.Resize(op.logic.Width(), sg)};
         } else if constexpr (std::is_same_v<T, ir::SysFuncIrExpr>) {
           switch (node.kind) {
             case ir::SysFuncKind::kTime:
@@ -289,6 +361,22 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
               if (node.args.empty())
                 return EvalVal{};
               const EvalVal a = EvalExpr(design, state, *node.args[0], locals, now, rec_depth);
+              const ir::HvlKind hk = InferReceiverHvlKind(design, *node.args[0]);
+              if (hk == ir::HvlKind::kQueue) {
+                const auto h = static_cast<uint32_t>(a.logic.ToU64().value_or(0));
+                if (const auto* q = hvl_heap.GetQueue(h); q != nullptr) {
+                  return EvalVal{
+                      .is_string = false,
+                      .logic = Logic4::FromU64(32, q->elems.size() * q->elem_width, true)};
+                }
+              } else if (hk == ir::HvlKind::kDynArray) {
+                const auto h = static_cast<uint32_t>(a.logic.ToU64().value_or(0));
+                if (const auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
+                  return EvalVal{
+                      .is_string = false,
+                      .logic = Logic4::FromU64(32, da->elems.size() * da->elem_width, true)};
+                }
+              }
               return EvalVal{.is_string = false,
                              .logic = Logic4::FromU64(32, a.logic.Width(), true)};
             }
@@ -555,6 +643,12 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
               .is_string = false,
               .logic = Logic4::FromI64(32, static_cast<int64_t>(std::llround(pct)), true),
           };
+        } else if constexpr (std::is_same_v<T, ir::StreamIrExpr>) {
+          return EvalStreamExpr(design, state, node, locals, now, rec_depth);
+        } else if constexpr (std::is_same_v<T, ir::ArrayMethodIrExpr>) {
+          return EvalArrayMethodExpr(design, state, node, locals, now, rec_depth);
+        } else if constexpr (std::is_same_v<T, ir::CollectionLitIrExpr>) {
+          return EvalCollectionLit(design, state, node, locals, now, rec_depth);
         }
       },
       expr.node);

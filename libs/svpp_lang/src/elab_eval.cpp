@@ -2,6 +2,8 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
+#include <cmath>
 #include <string_view>
 #include <vector>
 
@@ -204,10 +206,28 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
               const uint32_t res = (v <= 1) ? 0u : Clog2U64(static_cast<uint64_t>(v));
               return ConstValue{Logic4::FromU64(32, res, true)};
             }
-            if (id->name == "$bits" && node.args.size() == 1) {
+            if (id->name == "$bits" && node.args.size() == 1 && node.args[0] != nullptr) {
+              if (const auto* ta = std::get_if<TypeArgExpr>(&node.args[0]->node);
+                  ta != nullptr && ta->type != nullptr) {
+                SVPP_ASSIGN_OR_RETURN(const uint32_t w,
+                                      EvalTypeBitWidthElab(*ta->type, env, pkg_envs));
+                return ConstValue{Logic4::FromU64(32, w, true)};
+              }
               if (const auto* tid = std::get_if<IdentExpr>(&node.args[0]->node); tid != nullptr) {
-                if (const auto tit = env.typedefs.find(tid->name); tit != env.typedefs.end()) {
+                const ElabScopeEnv* lookup = &env;
+                if (!tid->package_scope.empty()) {
+                  if (const auto pit = pkg_envs.find(tid->package_scope); pit != pkg_envs.end()) {
+                    lookup = &pit->second;
+                  }
+                }
+                if (const auto tit = lookup->typedefs.find(tid->name);
+                    tit != lookup->typedefs.end()) {
                   return ConstValue{Logic4::FromU64(32, tit->second.width, true)};
+                }
+                if (const auto pit = lookup->params.find(tid->name); pit != lookup->params.end()) {
+                  if (const auto* lv = std::get_if<Logic4>(&pit->second); lv != nullptr) {
+                    return ConstValue{Logic4::FromU64(32, lv->Width(), true)};
+                  }
                 }
               }
               return ConstValue{Logic4::FromU64(32, 32, true)};
@@ -216,13 +236,237 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
           return std::unexpected(Error::Make(
               ErrorCode::kElaboration, "unsupported function call in constant expression", e.loc));
         } else if constexpr (std::is_same_v<T, CastExpr>) {
-          return EvalElabConst(*node.operand, env, pkg_envs);
+          SVPP_ASSIGN_OR_RETURN(ConstValue inner, EvalElabConst(*node.operand, env, pkg_envs));
+          if (auto* lv = std::get_if<Logic4>(&inner); lv != nullptr) {
+            if (node.target_type == "signed") {
+              return ConstValue{lv->Resize(lv->Width(), true)};
+            }
+            if (node.target_type == "unsigned") {
+              return ConstValue{lv->Resize(lv->Width(), false)};
+            }
+            if (node.width_expr != nullptr) {
+              SVPP_ASSIGN_OR_RETURN(const int64_t w,
+                                    EvalElabConstI64(*node.width_expr, env, pkg_envs));
+              const auto uw = static_cast<uint32_t>(std::max<int64_t>(1, w));
+              return ConstValue{lv->Resize(uw, lv->IsSigned())};
+            }
+          }
+          return inner;
         } else {
           return std::unexpected(Error::Make(ErrorCode::kElaboration,
                                              "non-constant expression in elaboration", e.loc));
         }
       },
       e.node);
+}
+
+Result<ResolvedType> ResolveStructOrUnionElab(
+    const DataType& dt, const std::function<Result<ResolvedType>(const DataType&)>& resolve_field) {
+  ResolvedType rt;
+  rt.kind = dt.kind;
+  rt.net_kind = dt.net_kind;
+  rt.is_signed = dt.is_signed;
+  rt.type_name = dt.type_name;
+  rt.modport_name = dt.modport_name;
+
+  std::vector<ResolvedType> field_types;
+  field_types.reserve(dt.struct_fields.size());
+  bool any_four_state = false;
+  for (const StructFieldDecl& f : dt.struct_fields) {
+    if (f.type->kind == BaseTypeKind::kVoid) {
+      ResolvedType vt;
+      vt.kind = BaseTypeKind::kVoid;
+      vt.width = 0;
+      vt.four_state = false;
+      field_types.push_back(std::move(vt));
+      continue;
+    }
+    SVPP_ASSIGN_OR_RETURN(ResolvedType ft, resolve_field(*f.type));
+    any_four_state = any_four_state || ft.four_state;
+    field_types.push_back(std::move(ft));
+  }
+
+  if (dt.kind == BaseTypeKind::kStructPacked) {
+    uint32_t total_bits = 0;
+    for (const ResolvedType& ft : field_types) {
+      total_bits += ft.width;
+    }
+    uint32_t cursor = total_bits;
+    for (size_t i = 0; i < dt.struct_fields.size(); ++i) {
+      const ResolvedType& ft = field_types[i];
+      cursor -= ft.width;
+      rt.struct_fields.push_back(ResolvedStructField{
+          .name = dt.struct_fields[i].name,
+          .lsb_offset = cursor,
+          .width = ft.width,
+          .is_signed = ft.is_signed,
+          .four_state = ft.four_state,
+          .is_void = false,
+          .tag_index = 0,
+          .packed_elem_width = ft.packed_elem_width,
+          .sub_fields = ft.struct_fields,
+      });
+    }
+    rt.width = std::max<uint32_t>(1, total_bits);
+    rt.msb = static_cast<int32_t>(rt.width - 1);
+    rt.lsb = 0;
+    rt.four_state = any_four_state;
+    return rt;
+  }
+
+  // Packed union (`union packed`) or Tagged union (`union tagged`, IEEE 1800-2023 §7.3).
+  rt.is_union = true;
+  uint32_t max_payload = 0;
+  for (const ResolvedType& ft : field_types) {
+    if (ft.kind != BaseTypeKind::kVoid) {
+      max_payload = std::max(max_payload, ft.width);
+    }
+  }
+  if (dt.kind == BaseTypeKind::kUnionTagged) {
+    rt.is_tagged_union = true;
+    const auto num_members = static_cast<uint32_t>(dt.struct_fields.size());
+    rt.tag_width = std::max<uint32_t>(1u, Clog2U64(num_members));
+    rt.tag_lsb = max_payload;
+    for (size_t i = 0; i < dt.struct_fields.size(); ++i) {
+      const ResolvedType& ft = field_types[i];
+      const bool is_void_m = (ft.kind == BaseTypeKind::kVoid);
+      rt.struct_fields.push_back(ResolvedStructField{
+          .name = dt.struct_fields[i].name,
+          .lsb_offset = 0,
+          .width = is_void_m ? 0u : ft.width,
+          .is_signed = ft.is_signed,
+          .four_state = ft.four_state,
+          .is_void = is_void_m,
+          .tag_index = static_cast<uint32_t>(i),
+          .packed_elem_width = ft.packed_elem_width,
+          .sub_fields = ft.struct_fields,
+      });
+    }
+    rt.width = std::max<uint32_t>(1u, rt.tag_width + max_payload);
+    rt.msb = static_cast<int32_t>(rt.width - 1);
+    rt.lsb = 0;
+    rt.four_state = any_four_state;
+    return rt;
+  }
+
+  // Packed union (`union packed`): all members alias at bit 0.
+  for (size_t i = 0; i < dt.struct_fields.size(); ++i) {
+    const ResolvedType& ft = field_types[i];
+    rt.struct_fields.push_back(ResolvedStructField{
+        .name = dt.struct_fields[i].name,
+        .lsb_offset = 0,
+        .width = ft.width,
+        .is_signed = ft.is_signed,
+        .four_state = ft.four_state,
+        .is_void = false,
+        .tag_index = 0,
+        .packed_elem_width = ft.packed_elem_width,
+        .sub_fields = ft.struct_fields,
+    });
+  }
+  rt.width = std::max<uint32_t>(1u, max_payload);
+  rt.msb = static_cast<int32_t>(rt.width - 1);
+  rt.lsb = 0;
+  rt.four_state = any_four_state;
+  return rt;
+}
+
+Result<uint32_t> EvalTypeBitWidthElab(
+    const DataType& dt, const ElabScopeEnv& env,
+    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs) {
+  uint32_t base_w = 1;
+  switch (dt.kind) {
+    case BaseTypeKind::kLogic:
+    case BaseTypeKind::kBit:
+      base_w = 1;
+      break;
+    case BaseTypeKind::kByte:
+      base_w = 8;
+      break;
+    case BaseTypeKind::kShortint:
+      base_w = 16;
+      break;
+    case BaseTypeKind::kInt:
+    case BaseTypeKind::kInteger:
+      base_w = 32;
+      break;
+    case BaseTypeKind::kLongint:
+    case BaseTypeKind::kTime:
+    case BaseTypeKind::kReal:
+      base_w = 64;
+      break;
+    case BaseTypeKind::kVoid:
+      base_w = 0;
+      break;
+    case BaseTypeKind::kEnum:
+      if (dt.enum_base != nullptr) {
+        SVPP_ASSIGN_OR_RETURN(base_w, EvalTypeBitWidthElab(*dt.enum_base, env, pkg_envs));
+      } else {
+        base_w = 32;
+      }
+      break;
+    case BaseTypeKind::kStructPacked: {
+      uint32_t sum = 0;
+      for (const StructFieldDecl& f : dt.struct_fields) {
+        SVPP_ASSIGN_OR_RETURN(const uint32_t fw, EvalTypeBitWidthElab(*f.type, env, pkg_envs));
+        sum += fw;
+      }
+      base_w = std::max<uint32_t>(1u, sum);
+      break;
+    }
+    case BaseTypeKind::kUnionPacked:
+    case BaseTypeKind::kUnionTagged: {
+      uint32_t max_w = 0;
+      for (const StructFieldDecl& f : dt.struct_fields) {
+        if (f.type->kind == BaseTypeKind::kVoid) {
+          continue;
+        }
+        SVPP_ASSIGN_OR_RETURN(const uint32_t fw, EvalTypeBitWidthElab(*f.type, env, pkg_envs));
+        max_w = std::max(max_w, fw);
+      }
+      if (dt.kind == BaseTypeKind::kUnionTagged) {
+        const uint32_t tw = std::max<uint32_t>(1u, Clog2U64(dt.struct_fields.size()));
+        base_w = std::max<uint32_t>(1u, tw + max_w);
+      } else {
+        base_w = std::max<uint32_t>(1u, max_w);
+      }
+      break;
+    }
+    case BaseTypeKind::kNamed: {
+      const ElabScopeEnv* lookup = &env;
+      if (!dt.package_name.empty()) {
+        if (const auto pit = pkg_envs.find(dt.package_name); pit != pkg_envs.end()) {
+          lookup = &pit->second;
+        }
+      }
+      if (const auto tit = lookup->typedefs.find(dt.type_name); tit != lookup->typedefs.end()) {
+        base_w = tit->second.width;
+      } else {
+        base_w = 32;
+      }
+      break;
+    }
+    default:
+      base_w = 32;
+      break;
+  }
+  uint32_t total = base_w;
+  if (!dt.packed_dims.empty()) {
+    if (dt.kind == BaseTypeKind::kLogic || dt.kind == BaseTypeKind::kBit) {
+      total = 1;
+    }
+    for (const RangeDim& d : dt.packed_dims) {
+      if (d.kind == RangeDim::Kind::kRange && d.msb != nullptr && d.lsb != nullptr) {
+        SVPP_ASSIGN_OR_RETURN(const int64_t hi, EvalElabConstI64(*d.msb, env, pkg_envs));
+        SVPP_ASSIGN_OR_RETURN(const int64_t lo, EvalElabConstI64(*d.lsb, env, pkg_envs));
+        total *= static_cast<uint32_t>(std::abs(hi - lo) + 1);
+      } else if (d.kind == RangeDim::Kind::kSize && d.msb != nullptr) {
+        SVPP_ASSIGN_OR_RETURN(const int64_t sz, EvalElabConstI64(*d.msb, env, pkg_envs));
+        total *= static_cast<uint32_t>(std::max<int64_t>(1, sz));
+      }
+    }
+  }
+  return total;
 }
 
 }  // namespace svpp::lang::detail

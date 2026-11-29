@@ -14,6 +14,9 @@ add_library(
   src/lower_stmt.cpp
   src/lower_lvalue.cpp
   src/lower_expr.cpp
+  src/lower_types_ext.cpp
+  src/lower_stream_ext.cpp
+  src/lower_array_methods.cpp
   src/lower_sva.cpp
   src/lower_helpers.cpp)
 

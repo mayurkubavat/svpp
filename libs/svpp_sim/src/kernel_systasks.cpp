@@ -198,37 +198,44 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(
         const double rv = EvalValAsDouble(av);
         flocs[slot] = Logic4::FromU64(64, std::bit_cast<uint64_t>(rv), false);
       } else {
-        flocs[slot] = av.logic.Resize(sub.args[i].width, sub.args[i].is_signed);
+        flocs[slot] = ResizeForAssign(av.logic, sub.args[i].width, sub.args[i].is_signed);
       }
     }
   }
+
+  const auto& effective_lvals =
+      (override_arg_lvals != nullptr) ? *override_arg_lvals : call.arg_lvals;
+  const auto ref_bindings =
+      BuildRefBindings(sub, effective_lvals, caller_locals_for_calls_, std::nullopt);
 
   bool returned = false;
   bool broke = false;
   bool continued = false;
   const auto* saved_local_metas = current_local_metas_;
   std::vector<Logic4>* saved_caller_locs = caller_locals_for_calls_;
+  const auto* saved_refs = active_ref_bindings_;
   current_local_metas_ = &sub.locals;
   caller_locals_for_calls_ = &flocs;
+  active_ref_bindings_ = ref_bindings.empty() ? nullptr : &ref_bindings;
   for (const ir::IrStmtPtr& st : sub.body) {
     ExecSyncStmt(design, state, *st, sub, flocs, now, rec_depth + 1, returned, broke, continued);
     if (returned || runtime_error.has_value() || stop_requested) {
       break;
     }
   }
+  active_ref_bindings_ = saved_refs;
   caller_locals_for_calls_ = saved_caller_locs;
   current_local_metas_ = saved_local_metas;
   if (runtime_error.has_value() || stop_requested) {
     return EvalVal{.is_string = false, .logic = Logic4::AllX(32)};
   }
 
-  // Writeback `output` / `inout` / `ref` arguments to caller!
-  const auto& effective_lvals =
-      (override_arg_lvals != nullptr) ? *override_arg_lvals : call.arg_lvals;
+  // Writeback `output` / `inout` arguments to caller (`ref` mutated caller live!).
   if (mut_state_for_calls_ != nullptr) {
     for (size_t i = 0; i < sub.args.size() && i < effective_lvals.size(); ++i) {
       const std::optional<ir::IrLvalue>& lv = effective_lvals[i];
-      if (sub.args[i].dir != ir::ArgDir::kInput && lv.has_value()) {
+      if ((sub.args[i].dir == ir::ArgDir::kOutput || sub.args[i].dir == ir::ArgDir::kInout) &&
+          lv.has_value()) {
         std::vector<Logic4>& clocs =
             (caller_locals_for_calls_ != nullptr) ? *caller_locals_for_calls_ : flocs;
         const uint32_t slot = sub.args[i].local_slot;
@@ -278,19 +285,40 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
               break;
           }
         } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
-          const EvalVal rhs =
-              EvalExpr(design, state, *node.rhs, locals, now, rec_depth, node.lhs.width);
-          if (auto* lv = std::get_if<ir::LocalLval>(&node.lhs.target)) {
-            if (rhs.is_string && node.lhs.hvl_kind == ir::HvlKind::kString) {
-              WriteLocalLval(*lv, Logic4::FromU64(64, InternLocalString(rhs.str), false), locals,
-                             design, state, now, rec_depth);
-            } else {
-              WriteLocalLval(*lv, rhs.logic, locals, design, state, now, rec_depth);
+          if (const auto* slv = std::get_if<ir::StreamLval>(&node.lhs.target);
+              slv != nullptr && mut_state_for_calls_ != nullptr) {
+            const Logic4 sb =
+                EvalStreamSourceBits(design, state, *node.rhs, locals, now, rec_depth);
+            CommitStreamLval(design, *mut_state_for_calls_, *slv, sb, locals, now, current_proc_);
+          } else {
+            EvalVal rhs =
+                EvalExpr(design, state, *node.rhs, locals, now, rec_depth, node.lhs.width);
+            const bool is_stream = std::holds_alternative<ir::StreamIrExpr>(node.rhs->node);
+            if (is_stream && !rhs.is_string && mut_state_for_calls_ != nullptr &&
+                TryAssignStreamToCollection(design, *mut_state_for_calls_, node.lhs, rhs.logic,
+                                            locals, now)) {
+              return;
             }
-          } else if (mut_state_for_calls_ != nullptr) {
-            CommitBlockingLvalue(
-                design, *mut_state_for_calls_, node.lhs, rhs.logic, locals, now, current_proc_,
-                rhs.is_string ? std::optional<std::string_view>(rhs.str) : std::nullopt);
+            if (is_stream && !rhs.is_string && node.lhs.width > rhs.logic.Width()) {
+              rhs.logic =
+                  rhs.logic.Resize(node.lhs.width, false).Shl(node.lhs.width - rhs.logic.Width());
+            }
+            const auto* lv = std::get_if<ir::LocalLval>(&node.lhs.target);
+            const bool is_ref_slot = (lv != nullptr && active_ref_bindings_ != nullptr &&
+                                      lv->slot < active_ref_bindings_->size() &&
+                                      (*active_ref_bindings_)[lv->slot].has_value());
+            if (lv != nullptr && !is_ref_slot) {
+              if (rhs.is_string && node.lhs.hvl_kind == ir::HvlKind::kString) {
+                WriteLocalLval(*lv, Logic4::FromU64(64, InternLocalString(rhs.str), false), locals,
+                               design, state, now, rec_depth);
+              } else {
+                WriteLocalLval(*lv, rhs.logic, locals, design, state, now, rec_depth);
+              }
+            } else if (mut_state_for_calls_ != nullptr) {
+              CommitBlockingLvalue(
+                  design, *mut_state_for_calls_, node.lhs, rhs.logic, locals, now, current_proc_,
+                  rhs.is_string ? std::optional<std::string_view>(rhs.str) : std::nullopt);
+            }
           }
         } else if constexpr (std::is_same_v<T, ir::IfIrStmt>) {
           const EvalVal c = EvalExpr(design, state, *node.cond, locals, now, rec_depth);
@@ -464,24 +492,30 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
                 }
               }
             }
+            const auto nrefs = BuildRefBindings(nested, node.arg_lvals, &locals, std::nullopt);
             bool nr = false;
             bool nb = false;
             bool nc = false;
             const auto* saved_nested_metas = current_local_metas_;
             std::vector<Logic4>* saved_nested_caller = caller_locals_for_calls_;
+            const auto* saved_nested_refs = active_ref_bindings_;
             current_local_metas_ = &nested.locals;
             caller_locals_for_calls_ = &nlocs;
+            active_ref_bindings_ = nrefs.empty() ? nullptr : &nrefs;
             for (const ir::IrStmtPtr& st : nested.body) {
               ExecSyncStmt(design, state, *st, nested, nlocs, now, rec_depth + 1, nr, nb, nc);
               if (nr || runtime_error.has_value() || stop_requested) {
                 break;
               }
             }
+            active_ref_bindings_ = saved_nested_refs;
             caller_locals_for_calls_ = saved_nested_caller;
             current_local_metas_ = saved_nested_metas;
             if (!runtime_error.has_value() && mut_state_for_calls_ != nullptr) {
               for (size_t i = 0; i < nested.args.size() && i < node.arg_lvals.size(); ++i) {
-                if (nested.args[i].dir != ir::ArgDir::kInput && node.arg_lvals[i].has_value()) {
+                if ((nested.args[i].dir == ir::ArgDir::kOutput ||
+                     nested.args[i].dir == ir::ArgDir::kInout) &&
+                    node.arg_lvals[i].has_value()) {
                   const uint32_t slot = nested.args[i].local_slot;
                   std::optional<std::string> str_opt;
                   if (slot < nested.locals.size() &&
@@ -526,6 +560,19 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
           ExecCovDbStmt(design, state, node, locals, now, rec_depth + 1);
         } else if constexpr (std::is_same_v<T, ir::HvlMethodCallIrStmt>) {
           ExecSyncHvlMethodStmt(design, state, node, locals, now, rec_depth);
+        } else if constexpr (std::is_same_v<T, ir::ArrayMethodIrStmt>) {
+          if (mut_state_for_calls_ != nullptr) {
+            ExecArrayMethodStmt(design, *mut_state_for_calls_, node, locals, now, rec_depth + 1);
+          }
+        } else if constexpr (std::is_same_v<T, ir::ForceReleaseIrStmt>) {
+          if (mut_state_for_calls_ != nullptr) {
+            if (node.kind == ir::ForceReleaseIrStmt::Kind::kAssign && node.rhs != nullptr) {
+              ApplyProcAssign(design, *mut_state_for_calls_, node.signal, node.rhs.get(),
+                              node.rhs_reads, locals, now, current_proc_);
+            } else if (node.kind == ir::ForceReleaseIrStmt::Kind::kDeassign) {
+              ApplyProcDeassign(node.signal);
+            }
+          }
         }
       },
       stmt.node);
@@ -538,7 +585,7 @@ void Kernel::Impl::WriteLocalLval(const ir::LocalLval& lv, const Logic4& rhs,
     return;
   }
   if (!lv.slice.has_value()) {
-    Logic4 v = rhs.Resize(lv.width, lv.is_signed);
+    Logic4 v = ResizeForAssign(rhs, lv.width, lv.is_signed);
     if (!lv.four_state)
       v = v.ToTwoState();
     locals[lv.slot] = std::move(v);

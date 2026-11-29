@@ -202,6 +202,8 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
       tf.subprogram_id = mit->second;
       tf.index = 0;
       tf.out_lvals = &node.arg_lvals;
+      tf.ref_bindings =
+          BuildRefBindings(sub, node.arg_lvals, nullptr, procs[pid.Index()].frames.size());
       tf.saved_locals = std::move(procs[pid.Index()].locals);
       tf.saved_this = procs[pid.Index()].current_this;
       procs[pid.Index()].locals = std::move(callee_locals);
