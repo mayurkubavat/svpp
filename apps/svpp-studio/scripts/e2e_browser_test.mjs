@@ -12,7 +12,7 @@
 // =============================================================================
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -42,8 +42,10 @@ function findStudioBinary(explicitPath) {
     path.join(REPO_ROOT, "out/build/release/apps/svpp-studio/host/svpp-studio"),
     path.join(REPO_ROOT, "build/dev/apps/svpp-studio/host/svpp-studio"),
   ];
-  for (const c of candidates) {
-    if (existsSync(c)) return c;
+  const found = candidates.filter((c) => existsSync(c));
+  if (found.length > 0) {
+    found.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
+    return found[0];
   }
   throw new Error(`Unable to locate svpp-studio binary. Checked:\n${candidates.join("\n")}`);
 }
@@ -327,13 +329,26 @@ async function run() {
     await sleep(150);
     await cdp.clickTestId("tb-sim-run-50");
     await cdp.waitForCondition(
-      "sim advanced past t=0",
+      "sim advanced past t=0 and idle",
       `const txt = document.querySelector('[data-testid="sim-clock-pill"]')?.textContent ?? "";
        const m = txt.match(/t=(\\d+)/);
-       return m && Number(m[1]) >= 20;`,
+       const resetBtn = document.querySelector('[data-testid="tb-sim-reset"]');
+       return m && Number(m[1]) >= 20 && resetBtn && !resetBtn.disabled;`,
+    );
+    // Reset then exercise Run to End deterministically (in case +50t already reached $finish)
+    await cdp.clickTestId("tb-sim-reset");
+    await cdp.waitForCondition(
+      "sim reset before run-to-end",
+      `const btn = document.querySelector('[data-testid="tb-sim-run-end"]');
+       return (document.querySelector('[data-testid="sim-clock-pill"]')?.textContent ?? "").includes("t=0") && btn && !btn.disabled;`,
     );
     await cdp.clickTestId("tb-sim-run-end");
-    await sleep(200);
+    await cdp.waitForCondition(
+      "sim ran to end",
+      `const txt = document.querySelector('[data-testid="sim-clock-pill"]')?.textContent ?? "";
+       const m = txt.match(/t=(\\d+)/);
+       return m && Number(m[1]) >= 50;`,
+    );
 
     await cdp.clickTestId("tb-zoom-in");
     await cdp.clickTestId("tb-zoom-out");
