@@ -7,7 +7,16 @@ import { create } from "zustand";
 import { backend, isTauriRuntime } from "../backend";
 import { applyTheme, DEFAULT_THEME_ID, loadSavedTheme, STUDIO_THEMES, type ThemeId } from "../themes";
 import type {
+  ChatMetricsPayload,
+  CopilotErrorEvent,
   CopilotMessage,
+  CopilotMode,
+  CopilotSettings,
+  CopilotThreadSummary,
+  CopilotTokenEvent,
+  CopilotToolCallRecord,
+  CopilotToolDoneEvent,
+  CopilotToolStartEvent,
   DemoKey,
   LayoutPreset,
   OllamaChunkEvent,
@@ -50,6 +59,10 @@ export interface StudioStore {
   ollamaStatus: OllamaStatusPayload | null;
   sseMode: SseTransportMode;
   copilotMessages: CopilotMessage[];
+  copilotThreads: CopilotThreadSummary[];
+  activeThreadId: string;
+  copilotSettings: CopilotSettings;
+  copilotMetrics: ChatMetricsPayload | null;
   statusMessage: string | null;
   errorMessage: string | null;
   activeDockPanel: string | null;
@@ -61,6 +74,11 @@ export interface StudioStore {
   handleOllamaStatus: (status: OllamaStatusPayload) => void;
   handleOllamaChunk: (chunk: OllamaChunkEvent) => void;
   handleOllamaJob: (job: OllamaJobStatus) => Promise<void>;
+  handleCopilotToolStart: (ev: CopilotToolStartEvent) => void;
+  handleCopilotToolDone: (ev: CopilotToolDoneEvent) => void;
+  handleCopilotToken: (ev: CopilotTokenEvent) => void;
+  handleCopilotDone: (job: OllamaJobStatus) => Promise<void>;
+  handleCopilotError: (ev: CopilotErrorEvent) => void;
   setSseMode: (mode: SseTransportMode) => void;
 
   loadDemo: (demo: DemoKey) => Promise<void>;
@@ -106,7 +124,16 @@ export interface StudioStore {
   dismissDecision: (decisionId: number) => Promise<void>;
 
   checkOllamaStatus: (refresh?: boolean) => Promise<void>;
-  askOllama: (question: string) => Promise<void>;
+  setOllamaModel: (model: string | null) => Promise<void>;
+  setCopilotMode: (mode: CopilotMode) => Promise<void>;
+  updateCopilotSettings: (partial: Partial<CopilotSettings>) => Promise<void>;
+  refreshThreads: () => Promise<void>;
+  newCopilotThread: (title?: string) => Promise<void>;
+  switchCopilotThread: (threadId: string) => Promise<void>;
+  clearCopilotThread: () => Promise<void>;
+  compactCopilotThread: () => Promise<void>;
+  jumpToSignalTime: (signal: string | null, time: number) => Promise<void>;
+  askOllama: (question: string, mentions?: string[]) => Promise<void>;
   diagnoseOllama: (signal?: string, time?: number) => Promise<void>;
   cancelOllama: () => Promise<void>;
 }
@@ -152,6 +179,24 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   ollamaStatus: null,
   sseMode: isTauriRuntime() ? "sse" : "mock",
   copilotMessages: [],
+  copilotThreads: [
+    {
+      id: "thread-1",
+      title: "New Chat",
+      turn_count: 0,
+      compaction_count: 0,
+      message_count: 0,
+      updated_at_ms: 0,
+    },
+  ],
+  activeThreadId: "thread-1",
+  copilotSettings: {
+    mode: "agent",
+    keep_alive: "60m",
+    custom_instructions: "",
+    selected_model: null,
+  },
+  copilotMetrics: null,
   statusMessage: null,
   errorMessage: null,
   activeDockPanel: null,
@@ -160,6 +205,13 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
     applyThemeAttr(get().theme);
     await get().refreshAll();
     void get().checkOllamaStatus(true);
+    void get().refreshThreads();
+    try {
+      const settings = await backend.getCopilotSettings();
+      set({ copilotSettings: settings });
+    } catch {
+      // Non-fatal in preview/legacy mode.
+    }
   },
 
   async refreshAll() {
@@ -209,21 +261,139 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   },
 
   handleOllamaChunk(chunk) {
+    get().handleCopilotToken({
+      job_id: chunk.job_id,
+      thread_id: chunk.thread_id ?? get().activeThreadId,
+      delta: chunk.delta,
+      accumulated_len: chunk.accumulated_len,
+    });
+  },
+
+  handleCopilotToken(ev) {
     set((s) => {
-      const idx = s.copilotMessages.findIndex((m) => m.jobId === chunk.job_id);
+      let idx = s.copilotMessages.findIndex((m) => m.jobId === ev.job_id);
+      if (idx < 0) {
+        idx = s.copilotMessages.findIndex((m) => m.streaming);
+      }
       if (idx < 0) return s;
       const next = [...s.copilotMessages];
       const cur = next[idx];
       next[idx] = {
         ...cur,
-        detail: cur.detail + chunk.delta,
+        jobId: cur.jobId ?? ev.job_id,
+        detail: cur.detail + ev.delta,
         streaming: true,
       };
       return {
         copilotMessages: next,
-        aiProgressLabel: `Streaming… (${chunk.accumulated_len} chars)`,
+        aiProgressLabel: `Streaming… (${ev.accumulated_len} chars)`,
       };
     });
+  },
+
+  handleCopilotToolStart(ev) {
+    set((s) => {
+      let idx = s.copilotMessages.findIndex((m) => m.jobId === ev.job_id);
+      if (idx < 0) {
+        idx = s.copilotMessages.findIndex((m) => m.streaming);
+      }
+      const next = [...s.copilotMessages];
+      const rec: CopilotToolCallRecord = {
+        call_id: ev.call_id,
+        tool: ev.tool,
+        arguments_json: ev.arguments_json,
+        status: "running",
+        ok: true,
+        summary: "Running…",
+        output_json: "",
+      };
+      if (idx >= 0) {
+        const cur = next[idx];
+        const existing = cur.toolCalls ?? [];
+        const updatedTools = existing.some((t) => t.call_id === ev.call_id)
+          ? existing.map((t) => (t.call_id === ev.call_id ? rec : t))
+          : [...existing, rec];
+        next[idx] = { ...cur, jobId: cur.jobId ?? ev.job_id, toolCalls: updatedTools, streaming: true };
+      } else {
+        next.push({
+          id: `job-${ev.job_id}`,
+          jobId: ev.job_id,
+          threadId: ev.thread_id,
+          role: "assistant",
+          headline: "Copilot",
+          detail: "",
+          streaming: true,
+          citations: [],
+          toolCalls: [rec],
+        });
+      }
+      return {
+        copilotMessages: next,
+        aiProgressLabel: `Running ${ev.tool}…`,
+      };
+    });
+  },
+
+  handleCopilotToolDone(ev) {
+    set((s) => {
+      let idx = s.copilotMessages.findIndex((m) => m.jobId === ev.job_id);
+      if (idx < 0) {
+        idx = s.copilotMessages.findIndex((m) => m.streaming);
+      }
+      if (idx < 0) return s;
+      const next = [...s.copilotMessages];
+      const cur = next[idx];
+      const existing = cur.toolCalls ?? [];
+      const doneRec: CopilotToolCallRecord = {
+        call_id: ev.call_id,
+        tool: ev.tool,
+        arguments_json: existing.find((t) => t.call_id === ev.call_id)?.arguments_json ?? "{}",
+        status: ev.ok ? "done" : "error",
+        ok: ev.ok,
+        summary: ev.summary,
+        output_json: ev.output_json,
+        evidence_json: ev.evidence_json,
+        proposed_decision: ev.proposed_decision,
+      };
+      const updatedTools = existing.some((t) => t.call_id === ev.call_id)
+        ? existing.map((t) => (t.call_id === ev.call_id ? doneRec : t))
+        : [...existing, doneRec];
+      const mergedCits = [...cur.citations];
+      for (const c of ev.citations ?? []) {
+        if (!mergedCits.includes(c)) mergedCits.push(c);
+      }
+      next[idx] = {
+        ...cur,
+        toolCalls: updatedTools,
+        citations: mergedCits,
+        usedEvidence: cur.usedEvidence || Boolean(ev.evidence_json),
+      };
+      return {
+        copilotMessages: next,
+        aiProgressLabel: `Completed ${ev.tool}`,
+      };
+    });
+  },
+
+  handleCopilotError(ev) {
+    set((s) => {
+      const idx = s.copilotMessages.findIndex((m) => m.jobId === ev.job_id || m.streaming);
+      if (idx < 0) {
+        return { errorMessage: ev.error };
+      }
+      const next = [...s.copilotMessages];
+      const cur = next[idx];
+      next[idx] = {
+        ...cur,
+        streaming: false,
+        detail: cur.detail || ev.error,
+      };
+      return { copilotMessages: next, errorMessage: ev.error };
+    });
+  },
+
+  async handleCopilotDone(job) {
+    await get().handleOllamaJob(job);
   },
 
   async handleOllamaJob(job) {
@@ -232,20 +402,36 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
       stopAiFallbackPoller();
     }
     set((s) => {
-      const idx = s.copilotMessages.findIndex((m) => m.jobId === job.job_id);
+      // Guarantee at most ONE live assistant turn: match by jobId OR active streaming slot.
+      let idx = s.copilotMessages.findIndex((m) => m.jobId === job.job_id);
+      if (idx < 0) {
+        idx = s.copilotMessages.findIndex((m) => m.streaming);
+      }
       const nextMsgs = [...s.copilotMessages];
+      const prev = idx >= 0 ? nextMsgs[idx] : undefined;
+      const incomingTools: CopilotToolCallRecord[] | undefined = job.tool_calls?.map((t) => ({
+        ...t,
+        status: t.ok ? "done" : "error",
+      }));
+      const mergedTools =
+        incomingTools && incomingTools.length > 0 ? incomingTools : prev?.toolCalls;
+
       const msg: CopilotMessage = {
-        id: idx >= 0 ? nextMsgs[idx].id : `job-${job.job_id}`,
+        id: prev ? prev.id : `job-${job.job_id}`,
         jobId: job.job_id,
+        threadId: job.thread_id ?? prev?.threadId ?? s.activeThreadId,
         role: job.status === "error" ? "error" : "assistant",
-        headline: job.headline || (job.used_evidence ? "Ollama Answer" : "Ollama Assistant"),
-        detail: terminal ? job.detail : (job.partial_text || (idx >= 0 ? nextMsgs[idx].detail : "")),
-        model: job.model || undefined,
+        headline: job.headline || (job.used_evidence ? "Copilot" : "Copilot"),
+        detail: terminal ? job.detail : (job.partial_text || (prev ? prev.detail : "")),
+        model: job.model || prev?.model || undefined,
         intent: job.intent,
         usedEvidence: job.used_evidence,
         streaming: job.status === "running",
         cancelled: job.cancelled,
-        citations: job.citations ?? [],
+        toolsFallbackUsed: job.tools_fallback_used ?? prev?.toolsFallbackUsed,
+        citations: job.citations && job.citations.length > 0 ? job.citations : (prev?.citations ?? []),
+        toolCalls: mergedTools,
+        metrics: job.metrics ?? prev?.metrics,
       };
       if (idx >= 0) {
         nextMsgs[idx] = msg;
@@ -253,9 +439,17 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
         nextMsgs.push(msg);
       }
 
+      // Clean up any other stale streaming flag so zero orphaned "Thinking..." bubbles exist.
+      const cleanedMsgs = nextMsgs.map((m, i) =>
+        terminal && m.streaming && i !== (idx >= 0 ? idx : nextMsgs.length - 1)
+          ? { ...m, streaming: false }
+          : m,
+      );
+
       const isActive = s.activeAiJobId === job.job_id || s.activeAiJobId === null;
       return {
-        copilotMessages: nextMsgs,
+        copilotMessages: cleanedMsgs,
+        copilotMetrics: job.metrics ?? s.copilotMetrics,
         aiLoading: isActive ? !terminal : s.aiLoading,
         activeAiJobId: isActive && terminal ? null : (job.status === "running" ? job.job_id : s.activeAiJobId),
         aiProgressLabel: terminal
@@ -266,8 +460,11 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
       };
     });
 
-    if (terminal && job.used_evidence) {
-      await get().refreshAll();
+    if (terminal) {
+      void get().refreshThreads();
+      if (job.used_evidence) {
+        await get().refreshAll();
+      }
     }
   },
 
@@ -630,47 +827,242 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
 
   async checkOllamaStatus(refresh = true) {
     try {
-      const st = await backend.checkOllamaStatus(refresh);
-      set({ ollamaStatus: st });
+      const st = await backend.listOllamaModels(refresh);
+      set((s) => ({
+        ollamaStatus: st,
+        copilotSettings: {
+          ...s.copilotSettings,
+          selected_model: st.selected_model ?? s.copilotSettings.selected_model ?? st.active_model,
+        },
+      }));
     } catch {
       // Keep previous status; never crash UI on probe failure.
     }
   },
 
-  async askOllama(question) {
+  async setOllamaModel(model) {
+    try {
+      const st = await backend.setOllamaModel(model);
+      set((s) => ({
+        ollamaStatus: st,
+        copilotSettings: {
+          ...s.copilotSettings,
+          selected_model: st.selected_model ?? model,
+        },
+      }));
+    } catch (e) {
+      set({ errorMessage: String(e) });
+    }
+  },
+
+  async setCopilotMode(mode) {
+    set((s) => ({ copilotSettings: { ...s.copilotSettings, mode } }));
+    try {
+      const updated = await backend.setCopilotSettings({ mode });
+      set({ copilotSettings: updated });
+    } catch {
+      // Keep local selection.
+    }
+  },
+
+  async updateCopilotSettings(partial) {
+    set((s) => ({ copilotSettings: { ...s.copilotSettings, ...partial } }));
+    try {
+      const updated = await backend.setCopilotSettings(partial);
+      set({ copilotSettings: updated });
+    } catch (e) {
+      set({ errorMessage: String(e) });
+    }
+  },
+
+  async refreshThreads() {
+    try {
+      const list = await backend.listThreads();
+      set({
+        copilotThreads: list.threads,
+        activeThreadId: list.active_thread_id,
+      });
+    } catch {
+      // Ignore in legacy preview.
+    }
+  },
+
+  async newCopilotThread(title) {
+    try {
+      const th = await backend.newThread(title);
+      set({
+        activeThreadId: th.id,
+        copilotMessages: [],
+        copilotMetrics: th.metrics ?? null,
+      });
+      await get().refreshThreads();
+    } catch (e) {
+      set({ errorMessage: String(e) });
+    }
+  },
+
+  async switchCopilotThread(threadId) {
+    try {
+      const th = await backend.switchThread(threadId);
+      const restored: CopilotMessage[] = (th.messages ?? []).map((m) => ({
+        id: m.id,
+        jobId: m.job_id,
+        threadId: th.id,
+        role: m.role,
+        headline: m.headline,
+        detail: m.detail,
+        model: m.model || undefined,
+        intent: m.intent,
+        usedEvidence: m.used_evidence,
+        cancelled: m.cancelled,
+        citations: m.citations ?? [],
+        toolCalls: (m.tool_calls ?? []).map((tc) => ({
+          ...tc,
+          status: tc.ok ? "done" : "error",
+        })),
+      }));
+      set({
+        activeThreadId: th.id,
+        copilotMessages: restored,
+        copilotMetrics: th.metrics ?? null,
+      });
+      await get().refreshThreads();
+    } catch (e) {
+      set({ errorMessage: String(e) });
+    }
+  },
+
+  async clearCopilotThread() {
+    try {
+      const th = await backend.clearThread(get().activeThreadId);
+      set({
+        copilotMessages: [],
+        copilotMetrics: th.metrics ?? null,
+        statusMessage: "Cleared active Copilot thread",
+      });
+      await get().refreshThreads();
+    } catch (e) {
+      set({ errorMessage: String(e) });
+    }
+  },
+
+  async compactCopilotThread() {
+    try {
+      const model =
+        get().copilotSettings.selected_model ?? get().ollamaStatus?.active_model ?? null;
+      const res = await backend.compactThread(get().activeThreadId, model);
+      set((s) => ({
+        copilotMetrics: res.metrics,
+        statusMessage: `Compacted thread #${res.compaction_count} (${res.metrics.context_pct}% ctx)`,
+        copilotMessages: [
+          ...s.copilotMessages,
+          {
+            id: `compact-${Date.now()}`,
+            threadId: res.thread_id,
+            role: "assistant",
+            headline: `Context Compacted (#${res.compaction_count})`,
+            detail: res.summary,
+            citations: [],
+            metrics: res.metrics,
+          },
+        ],
+      }));
+      await get().refreshThreads();
+    } catch (e) {
+      set({ errorMessage: String(e) });
+    }
+  },
+
+  async jumpToSignalTime(signal, time) {
+    if (signal) {
+      set({ selectedSignal: signal });
+    }
+    const ws = get().workspace;
+    if (!ws) return;
+    const vp = ws.ui_state.viewport;
+    const endMax = Math.max(20, ws.end_time);
+    const clamped = Math.max(0, Math.min(Math.round(time), endMax));
+    const span = Math.max(20, vp.t_end - vp.t_start);
+    const ns =
+      clamped < vp.t_start || clamped > vp.t_end ? Math.max(0, clamped - Math.floor(span / 2)) : vp.t_start;
+    const ne =
+      clamped < vp.t_start || clamped > vp.t_end ? Math.min(endMax, Math.max(ns + 20, ns + span)) : vp.t_end;
+    set({ activeDockPanel: "waveform" });
+    await get().focusTime(ns, ne, clamped, vp.cursor_secondary);
+  },
+
+  async askOllama(question, mentions = []) {
     const trimmed = question.trim();
     if (!trimmed) return;
+    if (trimmed === "/compact") {
+      await get().compactCopilotThread();
+      return;
+    }
+    if (trimmed === "/clear") {
+      await get().clearCopilotThread();
+      return;
+    }
+
+    const chosenModel =
+      get().copilotSettings.selected_model ?? get().ollamaStatus?.active_model ?? null;
+    const copilotMode = get().copilotSettings.mode;
+    const threadId = get().activeThreadId;
+
     set((s) => ({
       aiLoading: true,
       aiProgressLabel: "Thinking…",
       errorMessage: null,
       copilotMessages: [
-        ...s.copilotMessages,
-        { id: `u-${Date.now()}`, role: "user", headline: "You", detail: trimmed, citations: [] },
+        ...s.copilotMessages.map((m) => (m.streaming ? { ...m, streaming: false } : m)),
+        {
+          id: `u-${Date.now()}`,
+          threadId,
+          role: "user",
+          headline: "You",
+          detail: trimmed,
+          citations: [],
+        },
       ],
     }));
 
     if (isTauriRuntime()) {
       try {
-        const job = await backend.startOllamaJob({ mode: "ask", question: trimmed });
-        set((s) => ({
-          activeAiJobId: job.job_id,
-          copilotMessages: [
-            ...s.copilotMessages,
-            {
+        const job = await backend.startOllamaJob({
+          mode: "ask",
+          copilotMode,
+          model: chosenModel,
+          threadId,
+          question: trimmed,
+          signal: get().selectedSignal,
+          time: get().workspace?.ui_state.viewport.cursor_primary ?? null,
+          mentions,
+        });
+        set((s) => {
+          // Upsert by jobId so an early SSE `ollama_job` never produces a duplicate bubble!
+          const existingIdx = s.copilotMessages.findIndex((m) => m.jobId === job.job_id);
+          const nextMsgs = [...s.copilotMessages];
+          if (existingIdx < 0) {
+            nextMsgs.push({
               id: `job-${job.job_id}`,
               jobId: job.job_id,
+              threadId: job.thread_id ?? threadId,
               role: "assistant",
-              headline: job.headline || "Ollama Assistant",
+              headline: job.headline || "Copilot",
               detail: job.partial_text || "",
+              model: chosenModel ?? undefined,
               intent: job.intent,
               usedEvidence: job.used_evidence,
-              streaming: true,
+              streaming: job.status === "running",
               citations: [],
-            },
-          ],
-        }));
-        // Safety poll in case SSE is degraded to polling mode.
+              toolCalls: [],
+            });
+          }
+          return {
+            activeAiJobId: job.status === "running" ? job.job_id : null,
+            aiLoading: job.status === "running",
+            copilotMessages: nextMsgs,
+          };
+        });
         stopAiFallbackPoller();
         aiFallbackPollTimer = setInterval(async () => {
           const curId = get().activeAiJobId;
@@ -696,8 +1088,8 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
           aiProgressLabel: null,
           errorMessage: msg,
           copilotMessages: [
-            ...s.copilotMessages,
-            { id: `e-${Date.now()}`, role: "error", headline: "Ollama Error", detail: msg, citations: [] },
+            ...s.copilotMessages.map((m) => (m.streaming ? { ...m, streaming: false } : m)),
+            { id: `e-${Date.now()}`, role: "error", headline: "Copilot Error", detail: msg, citations: [] },
           ],
         }));
         return;
@@ -705,17 +1097,24 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
     }
 
     try {
-      const res = await backend.askOllama(trimmed);
+      const res = await backend.askOllama(trimmed, {
+        model: chosenModel,
+        copilotMode,
+        threadId,
+        mentions,
+      });
       set((s) => ({
         aiLoading: false,
         activeAiJobId: null,
         aiProgressLabel: null,
         workspace: res.workspace,
+        copilotMetrics: res.metrics ?? s.copilotMetrics,
         copilotMessages: [
-          ...s.copilotMessages,
+          ...s.copilotMessages.map((m) => (m.streaming ? { ...m, streaming: false } : m)),
           {
             id: `a-${Date.now()}`,
             jobId: res.job_id,
+            threadId: res.thread_id ?? threadId,
             role: "assistant",
             headline: res.headline,
             detail: res.detail,
@@ -723,10 +1122,17 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
             intent: res.intent,
             usedEvidence: res.used_evidence,
             cancelled: res.cancelled,
+            toolsFallbackUsed: res.tools_fallback_used,
             citations: res.citations,
+            toolCalls: (res.tool_calls ?? []).map((tc) => ({
+              ...tc,
+              status: tc.ok ? "done" : "error",
+            })),
+            metrics: res.metrics,
           },
         ],
       }));
+      void get().refreshThreads();
       if (res.used_evidence) {
         await get().refreshWaveform();
       }
@@ -738,41 +1144,60 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
         aiProgressLabel: null,
         errorMessage: msg,
         copilotMessages: [
-          ...s.copilotMessages,
-          { id: `e-${Date.now()}`, role: "error", headline: "Ollama Error", detail: msg, citations: [] },
+          ...s.copilotMessages.map((m) => (m.streaming ? { ...m, streaming: false } : m)),
+          { id: `e-${Date.now()}`, role: "error", headline: "Copilot Error", detail: msg, citations: [] },
         ],
       }));
     }
   },
 
   async diagnoseOllama(signal, time) {
-    set({ aiLoading: true, aiProgressLabel: "Collecting svpp.evidence/1…", errorMessage: null });
+    const chosenModel =
+      get().copilotSettings.selected_model ?? get().ollamaStatus?.active_model ?? null;
+    const threadId = get().activeThreadId;
+    set((s) => ({
+      aiLoading: true,
+      aiProgressLabel: "Collecting svpp.evidence/1…",
+      errorMessage: null,
+      copilotMessages: s.copilotMessages.map((m) => (m.streaming ? { ...m, streaming: false } : m)),
+    }));
 
     if (isTauriRuntime()) {
       try {
         const job = await backend.startOllamaJob({
           mode: "diagnose",
+          copilotMode: get().copilotSettings.mode,
+          model: chosenModel,
+          threadId,
           signal: signal ?? null,
           time: time ?? null,
           includeEvidence: true,
         });
-        set((s) => ({
-          activeAiJobId: job.job_id,
-          copilotMessages: [
-            ...s.copilotMessages,
-            {
+        set((s) => {
+          const existingIdx = s.copilotMessages.findIndex((m) => m.jobId === job.job_id);
+          const nextMsgs = [...s.copilotMessages];
+          if (existingIdx < 0) {
+            nextMsgs.push({
               id: `job-${job.job_id}`,
               jobId: job.job_id,
+              threadId: job.thread_id ?? threadId,
               role: "assistant",
               headline: job.headline || "Diagnosis",
               detail: job.partial_text || "",
+              model: chosenModel ?? undefined,
               intent: job.intent,
               usedEvidence: true,
-              streaming: true,
+              streaming: job.status === "running",
               citations: [],
-            },
-          ],
-        }));
+              toolCalls: [],
+            });
+          }
+          return {
+            activeAiJobId: job.status === "running" ? job.job_id : null,
+            aiLoading: job.status === "running",
+            copilotMessages: nextMsgs,
+          };
+        });
         stopAiFallbackPoller();
         aiFallbackPollTimer = setInterval(async () => {
           const curId = get().activeAiJobId;
@@ -798,8 +1223,8 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
           aiProgressLabel: null,
           errorMessage: msg,
           copilotMessages: [
-            ...s.copilotMessages,
-            { id: `e-${Date.now()}`, role: "error", headline: "Ollama Diagnose Error", detail: msg, citations: [] },
+            ...s.copilotMessages.map((m) => (m.streaming ? { ...m, streaming: false } : m)),
+            { id: `e-${Date.now()}`, role: "error", headline: "Copilot Diagnose Error", detail: msg, citations: [] },
           ],
         }));
         return;
@@ -813,11 +1238,13 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
         activeAiJobId: null,
         aiProgressLabel: null,
         workspace: res.workspace,
+        copilotMetrics: res.metrics ?? s.copilotMetrics,
         copilotMessages: [
-          ...s.copilotMessages,
+          ...s.copilotMessages.map((m) => (m.streaming ? { ...m, streaming: false } : m)),
           {
             id: `d-${Date.now()}`,
             jobId: res.job_id,
+            threadId: res.thread_id ?? threadId,
             role: "assistant",
             headline: res.headline,
             detail: res.detail,
@@ -826,6 +1253,11 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
             usedEvidence: true,
             cancelled: res.cancelled,
             citations: res.citations,
+            toolCalls: (res.tool_calls ?? []).map((tc) => ({
+              ...tc,
+              status: tc.ok ? "done" : "error",
+            })),
+            metrics: res.metrics,
           },
         ],
       }));
@@ -838,8 +1270,8 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
         aiProgressLabel: null,
         errorMessage: msg,
         copilotMessages: [
-          ...s.copilotMessages,
-          { id: `e-${Date.now()}`, role: "error", headline: "Ollama Diagnose Error", detail: msg, citations: [] },
+          ...s.copilotMessages.map((m) => (m.streaming ? { ...m, streaming: false } : m)),
+          { id: `e-${Date.now()}`, role: "error", headline: "Copilot Diagnose Error", detail: msg, citations: [] },
         ],
       }));
     }

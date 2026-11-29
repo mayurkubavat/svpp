@@ -8,14 +8,14 @@
 // `svpp_lang`, `svpp_ir`, `svpp_frontend`, `svpp_sim`, `svpp_wavedb`, `svpp_query`,
 // and `svpp_mcp`). Talks ONLY to loopback (`127.0.0.1` / `localhost`) Ollama
 // over raw POSIX sockets (macOS + Linux, zero libcurl/OpenSSL, `-fno-exceptions`):
-//   - `OllamaClient` : `GET /api/tags`, `POST /api/generate` (non-streaming &
-//                      streaming NDJSON with cooperative cancellation & timeouts),
-//                      and `ProbeHealth` reachability/model check
+//   - `OllamaClient` : `GET /api/tags`, `GET /api/ps`, `POST /api/show`,
+//                      `POST /api/chat` (stateful multi-turn streaming NDJSON +
+//                      native tool calling + KV-cache metrics + `keep_alive`),
+//                      `POST /api/generate`, and `ProbeHealth`
 //   - `ModelRouter`  : routes `kFast` (`gemma3:12b`) & `kCoder` (`qwen2.5-coder:7b`)
 //                      with automatic fallback against installed `/api/tags`
 //   - `ClassifyPromptIntent`: distinguishes conversational / general SV prompts
-//                      from targeted debug / signal / X-origin / cone queries so
-//                      `svpp.evidence/1` packets are attached only when relevant
+//                      from targeted debug / signal / X-origin / cone queries
 //   - `AiCompanion`  : evidence-grounded `DiagnoseFromEvidence*`, `TriageDivergence`,
 //                      and conversational `ChatStream`
 // =============================================================================
@@ -37,6 +37,8 @@ namespace svpp::ai {
 
 inline constexpr std::string_view kDefaultFastModel = "gemma3:12b";
 inline constexpr std::string_view kDefaultCoderModel = "qwen2.5-coder:7b";
+inline constexpr std::string_view kDefaultKeepAlive = "60m";
+inline constexpr uint32_t kDefaultContextLength = 32768u;
 
 enum class ModelRole : uint8_t {
   kFast,
@@ -57,14 +59,88 @@ struct OllamaEndpoint {
   uint32_t timeout_ms = 5000;
 };
 
+struct OllamaModelCapabilities {
+  bool tools = true;
+  bool chat = true;
+  bool vision = false;
+  bool vision_only_warning = false;
+};
+
+struct OllamaModelInfo {
+  std::string name;
+  uint64_t size_bytes = 0;
+  std::string parameter_size;
+  std::string quantization;
+  std::string family;
+  bool loaded_in_vram = false;
+  uint32_t context_length = kDefaultContextLength;
+  OllamaModelCapabilities capabilities;
+};
+
 struct OllamaHealth {
   bool reachable = false;
   std::string host = "127.0.0.1";
   uint16_t port = 11434;
   std::vector<std::string> models;
+  std::vector<OllamaModelInfo> model_infos;
   std::optional<std::string> fast_model;
   std::optional<std::string> coder_model;
   std::string error;
+};
+
+/// Single native tool invocation returned by Ollama `/api/chat`.
+struct ChatToolCall {
+  std::string id;
+  std::string name;
+  std::string arguments_json;
+};
+
+/// Single message entry in an append-only `/api/chat` conversation history.
+struct ChatMessage {
+  std::string role;  ///< "system" | "user" | "assistant" | "tool"
+  std::string content;
+  std::string tool_name;
+  std::string tool_call_id;
+  std::vector<ChatToolCall> tool_calls;
+};
+
+/// Compact OpenAI/Ollama-compatible tool schema passed in fixed order inside `tools[]`.
+struct ChatToolSpec {
+  std::string name;
+  std::string description;
+  std::string parameters_json;  ///< Raw JSON object string for `function.parameters`
+};
+
+/// KV-cache and context-window telemetry parsed from Ollama's final NDJSON chunk.
+struct ChatMetrics {
+  uint64_t prompt_eval_count = 0;
+  uint64_t prompt_eval_duration_ns = 0;
+  uint64_t eval_count = 0;
+  uint64_t eval_duration_ns = 0;
+  uint32_t context_length = kDefaultContextLength;
+  double context_pct = 0.0;
+  double prompt_eval_ms = 0.0;
+  bool kv_cache_likely_hit = false;
+  bool auto_compact_recommended = false;
+};
+
+/// Multi-turn `/api/chat` request payload.
+struct ChatRequest {
+  std::string model;
+  std::vector<ChatMessage> messages;
+  std::vector<ChatToolSpec> tools;
+  std::string keep_alive = std::string(kDefaultKeepAlive);
+  uint32_t max_tokens = 1024;
+  std::optional<uint32_t> num_ctx;
+  bool stream = true;
+};
+
+/// Parsed result of a single `/api/chat` round (assistant text and/or tool calls + metrics).
+struct ChatResponse {
+  std::string content;
+  std::vector<ChatToolCall> tool_calls;
+  ChatMetrics metrics;
+  bool tools_rejected_400 = false;
 };
 
 /// Callback invoked for each streamed text delta returned by Ollama.
@@ -84,9 +160,34 @@ class OllamaClient {
   [[nodiscard]] Result<std::vector<std::string>> ListModels(
       const std::atomic<bool>* cancel = nullptr) const;
 
-  /// Probes local Ollama reachability and resolves default fast/coder models.
+  /// Lists installed models (`GET /api/tags`), currently VRAM-loaded status (`GET /api/ps`),
+  /// and inferred capability hints (`tools`, `chat`, `vision`).
+  [[nodiscard]] Result<std::vector<OllamaModelInfo>> ListModelInfos(
+      const std::atomic<bool>* cancel = nullptr, uint32_t timeout_override_ms = 0) const;
+
+  /// Best-effort context window query (`POST /api/show`), returning `kDefaultContextLength`
+  /// when unavailable.
+  [[nodiscard]] uint32_t QueryModelContextLength(std::string_view model,
+                                                 const std::atomic<bool>* cancel = nullptr) const;
+
+  /// Probes local Ollama reachability, installed/VRAM models, and default fast/coder models.
   [[nodiscard]] OllamaHealth ProbeHealth(const ModelRouter& router,
                                          uint32_t probe_timeout_ms = 1500) const;
+
+  /// Infers local model capabilities (`tools`, `chat`, `vision`, `vision_only_warning`).
+  [[nodiscard]] static OllamaModelCapabilities InferModelCapabilities(std::string_view model_name,
+                                                                      std::string_view family = "");
+
+  /// Serializes a `/api/chat` request body deterministically (preserving exact prefix bytes
+  /// for KV-cache hits across append-only multi-turn conversations).
+  [[nodiscard]] static std::string BuildChatRequestJson(const ChatRequest& req);
+
+  /// Runs a streaming multi-turn chat round via `POST /api/chat`.
+  /// When Ollama returns HTTP 400 and `req.tools` is non-empty, returns a `ChatResponse`
+  /// with `tools_rejected_400 = true` so callers can seamlessly retry without `tools`.
+  [[nodiscard]] Result<ChatResponse> ChatStream(const ChatRequest& req,
+                                                const StreamCallback& on_chunk,
+                                                const std::atomic<bool>* cancel = nullptr) const;
 
   /// Runs a single non-streaming completion via `POST /api/generate`.
   [[nodiscard]] Result<std::string> Generate(std::string_view model, std::string_view system_prompt,

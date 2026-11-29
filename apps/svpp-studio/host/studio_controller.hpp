@@ -5,8 +5,8 @@
 // Owns the active simulation workspace (`SimDesign`, `Kernel`, `WaveDb`,
 // `HeadlessUiBridge`, `AiCompanion`), exposes the JSON RPC contract consumed by
 // `apps/svpp-studio/src/backend.ts`, broadcasts live SSE events (`/ui/events`),
-// manages non-blocking/cancellable local Ollama jobs, and synchronizes live
-// `FileMailboxUiBridge` commands arriving from `sv++ mcp`.
+// manages non-blocking/cancellable multi-turn `/api/chat` Ollama agent jobs,
+// and synchronizes live `FileMailboxUiBridge` commands arriving from `sv++ mcp`.
 //
 // Lock ordering invariant (strict DAG, zero deadlocks):
 //   `ai_join_mu_` (top-level only, never held with any other lock)
@@ -32,6 +32,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "svpp/ai/chat_session.hpp"
 #include "svpp/ai/ollama.hpp"
 #include "svpp/base/error.hpp"
 #include "svpp/base/ui.hpp"
@@ -47,13 +48,16 @@ namespace svpp::studio {
 /// Single event published to Server-Sent Events (`/ui/events`) subscribers.
 struct StudioEvent {
   uint64_t id = 0;
-  std::string event;  ///< "ui_state" | "ollama_status" | "ollama_chunk" | "ollama_job"
+  std::string event;  ///< "ui_state" | "ollama_status" | "ollama_chunk" | "ollama_job" |
+                      ///< "copilot_tool_start" | "copilot_tool_done" | "copilot_token" |
+                      ///< "copilot_done" | "copilot_error"
   std::string data_json;
 };
 
 /// Snapshot of the active or most recent Ollama job (sync or async).
 struct OllamaJobSnapshot {
   std::string job_id;
+  std::string thread_id;
   std::string status = "idle";  ///< "idle" | "running" | "completed" | "cancelled" | "error"
   std::string mode = "ask";     ///< "ask" | "diagnose"
   std::string intent = "conversational";
@@ -63,12 +67,16 @@ struct OllamaJobSnapshot {
   std::string detail;
   std::string partial_text;
   std::vector<std::string> citations;
+  std::vector<ai::ChatUiToolRecord> tool_calls;
+  ai::ChatMetrics metrics;
+  bool tools_fallback_used = false;
   std::string error;
   bool cancelled = false;
   uint64_t updated_at_ms = 0;
 };
 
-/// Cached local Ollama reachability & model resolution snapshot.
+/// Cached local Ollama reachability, live model discovery (`/api/tags` + `/api/ps`),
+/// and active model selection snapshot.
 struct CachedOllamaStatus {
   bool checked = false;
   bool reachable = false;
@@ -76,10 +84,20 @@ struct CachedOllamaStatus {
   std::string host = "127.0.0.1";
   uint16_t port = 11434;
   std::vector<std::string> models;
+  std::vector<ai::OllamaModelInfo> model_infos;
   std::optional<std::string> fast_model;
   std::optional<std::string> coder_model;
+  std::optional<std::string> selected_model;
   std::string error;
   uint64_t checked_at_ms = 0;
+};
+
+/// User-configurable Copilot agent settings persisted in memory for the session.
+struct CopilotSettings {
+  std::string mode = "agent";  ///< "agent" | "ask"
+  std::string keep_alive = std::string(ai::kDefaultKeepAlive);
+  std::string custom_instructions;
+  std::optional<std::string> selected_model;
 };
 
 /// Thread-safe backend controller serving both the GUI webview and HTTP/SSE driver.
@@ -149,24 +167,38 @@ class StudioController {
     uint32_t line = 0;
   };
 
+  struct PendingToolProposal {
+    uint64_t decision_id = 0;
+    std::string tool_name;
+    std::string arguments_json;
+  };
+
   struct OllamaRunParams {
     std::string mode = "ask";  ///< "ask" | "diagnose"
+    std::string copilot_mode;  ///< optional override: "agent" | "ask"
+    std::string model;         ///< optional per-chat model override
+    std::string thread_id;     ///< optional thread id (defaults to active thread)
     std::string question;
     std::string signal;
     std::optional<uint64_t> time;
+    std::vector<std::string> mentions;
     bool explicit_evidence = false;
   };
 
   struct OllamaExecutionResult {
     std::string job_id;
+    std::string thread_id;
     std::string status;
     std::string intent;
     bool used_evidence = false;
     bool cancelled = false;
+    bool tools_fallback_used = false;
     std::string model;
     std::string headline;
     std::string detail;
     std::vector<std::string> citations;
+    std::vector<ai::ChatUiToolRecord> tool_calls;
+    ai::ChatMetrics metrics;
     std::string error;
   };
 
@@ -180,6 +212,10 @@ class StudioController {
   void PublishMailboxStateUnlocked();
   void PublishEvent(std::string event, std::string data_json);
 
+  // Copilot tools (`copilot_tools.cpp`).
+  [[nodiscard]] ai::ToolExecutionResult ExecuteCopilotTool(const ai::ChatToolCall& call,
+                                                           std::string_view copilot_mode);
+
   // AI / Ollama RPC handlers (`studio_controller_ai.cpp`).
   [[nodiscard]] std::optional<Result<std::string>> TryHandleAiRpc(std::string_view method,
                                                                   yyjson_val* args);
@@ -188,6 +224,8 @@ class StudioController {
       const OllamaRunParams& params, const std::string& job_id,
       const std::shared_ptr<std::atomic<bool>>& cancel_token);
   void CancelActiveOllamaJobLocked();
+  ai::ChatThread& EnsureActiveThreadLocked();
+  ai::ChatThread* FindThreadLocked(std::string_view id);
 
   mutable std::mutex mu_;
   std::optional<std::filesystem::path> mailbox_dir_;
@@ -207,17 +245,22 @@ class StudioController {
   std::vector<ConsoleLine> console_;
   std::optional<std::string> last_evidence_json_;
   std::optional<SourceFocus> focused_source_;
+  std::vector<PendingToolProposal> pending_tool_proposals_;
   ai::OllamaEndpoint ollama_endpoint_;
   NativeFilePicker native_file_picker_;
   uint64_t mcp_commands_processed_ = 0;
   std::optional<std::string> mcp_last_command_;
 
-  // Async/cancellable Ollama state (lock order: `mu_` -> `ai_mu_`).
+  // Async/cancellable Ollama & multi-turn Copilot thread state (lock order: `mu_` -> `ai_mu_`).
   mutable std::mutex ai_mu_;
   CachedOllamaStatus ollama_status_;
   OllamaJobSnapshot active_job_;
   std::shared_ptr<std::atomic<bool>> active_cancel_;
   uint64_t job_seq_ = 0;
+  CopilotSettings copilot_settings_;
+  std::vector<ai::ChatThread> threads_;
+  std::string active_thread_id_;
+  uint64_t thread_seq_ = 0;
 
   // Serializes background Ollama worker thread creation/joining (never held with `mu_`/`ai_mu_`).
   std::mutex ai_join_mu_;

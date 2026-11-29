@@ -334,6 +334,24 @@ export interface McpBridgeStatus {
   last_command: string | null;
 }
 
+export interface OllamaModelCapabilities {
+  tools: boolean;
+  chat: boolean;
+  vision: boolean;
+  vision_only_warning: boolean;
+}
+
+export interface OllamaModelInfo {
+  name: string;
+  size_bytes: number;
+  parameter_size: string;
+  quantization: string;
+  family: string;
+  loaded_in_vram: boolean;
+  context_length: number;
+  capabilities: OllamaModelCapabilities;
+}
+
 export interface OllamaStatusPayload {
   checked: boolean;
   reachable: boolean;
@@ -341,17 +359,131 @@ export interface OllamaStatusPayload {
   host: string;
   port: number;
   models: string[];
+  model_infos?: OllamaModelInfo[];
   fast_model: string | null;
   coder_model: string | null;
+  selected_model?: string | null;
   active_model: string | null;
   error: string | null;
   checked_at_ms: number;
+}
+
+export interface ChatMetricsPayload {
+  prompt_eval_count: number;
+  prompt_eval_duration_ns: number;
+  eval_count: number;
+  eval_duration_ns: number;
+  context_length: number;
+  context_pct: number;
+  prompt_eval_ms: number;
+  kv_cache_likely_hit: boolean;
+  auto_compact_recommended: boolean;
+}
+
+export interface CopilotToolCallRecord {
+  call_id: string;
+  tool: string;
+  arguments_json: string;
+  status: "running" | "done" | "error";
+  ok: boolean;
+  summary: string;
+  output_json: string;
+  evidence_json?: string | null;
+  proposed_decision?: boolean;
+}
+
+export type CopilotMode = "agent" | "ask";
+
+export interface CopilotSettings {
+  mode: CopilotMode;
+  keep_alive: string;
+  custom_instructions: string;
+  selected_model: string | null;
+}
+
+export interface CopilotThreadSummary {
+  id: string;
+  title: string;
+  turn_count: number;
+  compaction_count: number;
+  message_count: number;
+  updated_at_ms: number;
+  metrics?: ChatMetricsPayload;
+}
+
+export interface CopilotThreadListPayload {
+  active_thread_id: string;
+  threads: CopilotThreadSummary[];
+}
+
+export interface CopilotThreadDetailPayload {
+  id: string;
+  title: string;
+  turn_count: number;
+  compaction_count: number;
+  keep_alive: string;
+  metrics?: ChatMetricsPayload;
+  messages: {
+    id: string;
+    job_id?: string;
+    role: "user" | "assistant" | "error";
+    headline: string;
+    detail: string;
+    model?: string;
+    intent?: PromptIntentKind;
+    used_evidence?: boolean;
+    cancelled?: boolean;
+    citations?: string[];
+    tool_calls?: Omit<CopilotToolCallRecord, "status">[];
+  }[];
+}
+
+export interface CopilotCompactResult {
+  thread_id: string;
+  compaction_count: number;
+  summary: string;
+  metrics: ChatMetricsPayload;
+}
+
+export interface CopilotToolStartEvent {
+  job_id: string;
+  thread_id: string;
+  call_id: string;
+  tool: string;
+  arguments_json: string;
+}
+
+export interface CopilotToolDoneEvent {
+  job_id: string;
+  thread_id: string;
+  call_id: string;
+  tool: string;
+  ok: boolean;
+  summary: string;
+  output_json: string;
+  evidence_json: string | null;
+  citations: string[];
+  proposed_decision: boolean;
+}
+
+export interface CopilotTokenEvent {
+  job_id: string;
+  thread_id: string;
+  delta: string;
+  accumulated_len: number;
+}
+
+export interface CopilotErrorEvent {
+  job_id: string;
+  thread_id: string;
+  error: string;
 }
 
 export type OllamaJobState = "idle" | "running" | "completed" | "cancelled" | "error";
 
 export interface OllamaJobStatus {
   job_id: string;
+  thread_id?: string;
   status: OllamaJobState;
   mode: "ask" | "diagnose";
   intent: PromptIntentKind;
@@ -361,6 +493,9 @@ export interface OllamaJobStatus {
   detail: string;
   partial_text: string;
   citations: string[];
+  tool_calls?: Omit<CopilotToolCallRecord, "status">[];
+  metrics?: ChatMetricsPayload;
+  tools_fallback_used?: boolean;
   error: string | null;
   cancelled: boolean;
   updated_at_ms: number;
@@ -368,15 +503,20 @@ export interface OllamaJobStatus {
 
 export interface OllamaChunkEvent {
   job_id: string;
+  thread_id?: string;
   delta: string;
   accumulated_len: number;
 }
 
 export interface StartOllamaJobRequest {
   mode: "ask" | "diagnose";
+  copilotMode?: CopilotMode;
+  model?: string | null;
+  threadId?: string | null;
   question?: string;
   signal?: string | null;
   time?: number | null;
+  mentions?: string[];
   includeEvidence?: boolean;
 }
 
@@ -445,19 +585,24 @@ export interface SourceFilePayload {
 
 export interface OllamaResponsePayload {
   job_id?: string;
+  thread_id?: string;
   intent?: PromptIntentKind;
   used_evidence?: boolean;
   cancelled?: boolean;
+  tools_fallback_used?: boolean;
   model: string;
   headline: string;
   detail: string;
   citations: string[];
+  tool_calls?: Omit<CopilotToolCallRecord, "status">[];
+  metrics?: ChatMetricsPayload;
   workspace: WorkspaceSummary;
 }
 
 export interface CopilotMessage {
   id: string;
   jobId?: string;
+  threadId?: string;
   role: "user" | "assistant" | "error";
   headline: string;
   detail: string;
@@ -466,5 +611,8 @@ export interface CopilotMessage {
   usedEvidence?: boolean;
   streaming?: boolean;
   cancelled?: boolean;
+  toolsFallbackUsed?: boolean;
   citations: string[];
+  toolCalls?: CopilotToolCallRecord[];
+  metrics?: ChatMetricsPayload;
 }

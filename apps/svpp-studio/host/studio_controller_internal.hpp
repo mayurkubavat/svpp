@@ -145,12 +145,33 @@ inline uint64_t NowEpochMs() {
                                    .count());
 }
 
+[[nodiscard]] std::vector<std::string> ExtractCitations(const wavedb::EvidencePacket& pkt);
+[[nodiscard]] std::vector<std::string> ParseStringArray(yyjson_val* args, const char* key);
+[[nodiscard]] std::string TruncateTitle(std::string_view q);
+
 [[nodiscard]] yyjson_mut_val* BuildOllamaStatusObj(yyjson_mut_doc* doc,
                                                    const CachedOllamaStatus& status);
 [[nodiscard]] std::string SerializeOllamaStatusJson(const CachedOllamaStatus& status);
 
+[[nodiscard]] yyjson_mut_val* BuildChatMetricsObj(yyjson_mut_doc* doc,
+                                                  const ai::ChatMetrics& metrics);
 [[nodiscard]] yyjson_mut_val* BuildOllamaJobObj(yyjson_mut_doc* doc, const OllamaJobSnapshot& job);
 [[nodiscard]] std::string SerializeOllamaJobJson(const OllamaJobSnapshot& job);
+[[nodiscard]] std::string SerializeCopilotSettingsJson(const CopilotSettings& settings);
+[[nodiscard]] std::string SerializeThreadListJson(const std::vector<ai::ChatThread>& threads,
+                                                  std::string_view active_thread_id);
+[[nodiscard]] std::string SerializeThreadDetailJson(const ai::ChatThread& thread);
+[[nodiscard]] std::string SerializeTokenEventJson(std::string_view job_id,
+                                                  std::string_view thread_id,
+                                                  std::string_view delta, size_t accumulated_len);
+[[nodiscard]] std::string SerializeToolStartJson(std::string_view job_id,
+                                                 std::string_view thread_id,
+                                                 const ai::ToolCallEvent& ev);
+[[nodiscard]] std::string SerializeToolDoneJson(std::string_view job_id, std::string_view thread_id,
+                                                const ai::ToolDoneEvent& ev);
+[[nodiscard]] std::string SerializeCopilotErrorJson(std::string_view job_id,
+                                                    std::string_view thread_id,
+                                                    std::string_view error);
 
 [[nodiscard]] std::string BuildDiffTracesEvidenceJson(const wavedb::EvidencePacket& pkt,
                                                       size_t compared_ports);

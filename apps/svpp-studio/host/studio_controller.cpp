@@ -24,6 +24,10 @@ StudioController::StudioController(std::optional<std::filesystem::path> mailbox_
   ollama_status_.host = ollama_endpoint_.host;
   ollama_status_.port = ollama_endpoint_.port;
   ollama_status_.url = fmt::format("http://{}:{}", ollama_endpoint_.host, ollama_endpoint_.port);
+  {
+    const std::scoped_lock ai_lk(ai_mu_);
+    (void)EnsureActiveThreadLocked();
+  }
   if (const auto st = LoadDemo("x-origin"); !st.has_value()) {
     console_.push_back(ConsoleLine{
         .source = "error",
@@ -161,14 +165,39 @@ std::string StudioController::GetOllamaStatusJson() {
 
 Result<std::string> StudioController::ApplyUiCommandJson(std::string_view cmd_json) {
   SVPP_ASSIGN_OR_RETURN(UiCommand cmd, UiCommandFromJson(cmd_json));
+  std::optional<PendingToolProposal> approved_proposal;
   std::string out_json;
   {
     const std::scoped_lock lk(mu_);
     const UiState st = ui_.Apply(cmd);
+    if (const auto* res = std::get_if<CmdResolveDecision>(&cmd);
+        res != nullptr && res->option_id == "approve") {
+      auto it = std::ranges::find_if(pending_tool_proposals_, [&](const PendingToolProposal& p) {
+        return p.decision_id == res->decision_id;
+      });
+      if (it != pending_tool_proposals_.end()) {
+        approved_proposal = *it;
+        pending_tool_proposals_.erase(it);
+      }
+    } else if (const auto* dis = std::get_if<CmdDismissDecision>(&cmd); dis != nullptr) {
+      std::erase_if(pending_tool_proposals_, [&](const PendingToolProposal& p) {
+        return p.decision_id == dis->decision_id;
+      });
+    }
     PublishMailboxStateUnlocked();
     out_json = st.ToJson();
   }
   PublishEvent("ui_state", out_json);
+  if (approved_proposal.has_value()) {
+    const ai::ChatToolCall tc{
+        .id = fmt::format("approved-{}", approved_proposal->decision_id),
+        .name = approved_proposal->tool_name,
+        .arguments_json = approved_proposal->arguments_json,
+    };
+    (void)ExecuteCopilotTool(tc, "agent");
+    const std::scoped_lock lk(mu_);
+    out_json = ui_.Snapshot().ToJson();
+  }
   return out_json;
 }
 

@@ -80,7 +80,7 @@ function applyPresetLayout(api: DockviewApi, preset: LayoutPreset) {
     const pProp = api.addPanel({
       id: "panel-proposals",
       component: "slot",
-      title: "Proposals & Copilot",
+      title: "Copilot",
       params: { slot: "proposals" },
       position: { referencePanel: pTrace, direction: "right" },
     });
@@ -126,7 +126,7 @@ function applyPresetLayout(api: DockviewApi, preset: LayoutPreset) {
     const pProposals = api.addPanel({
       id: "panel-proposals",
       component: "slot",
-      title: "Proposals & Copilot",
+      title: "Copilot",
       params: { slot: "proposals" },
       position: { referencePanel: pTrace, direction: "right" },
     });
