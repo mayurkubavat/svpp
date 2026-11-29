@@ -30,6 +30,7 @@ import type {
   CopilotToolDoneEvent,
   CopilotToolStartEvent,
   CoverageReportPayload,
+  DeltaCyclesPayload,
   DemoKey,
   DiagnosticsReportPayload,
   EvidencePacket,
@@ -902,6 +903,51 @@ export const backend = {
       });
     }
     return createMockWaveformWindow(mockState);
+  },
+
+  async getDeltaCycles(time?: number, signals?: string[]): Promise<DeltaCyclesPayload> {
+    if (isTauriRuntime()) {
+      return invoke<DeltaCyclesPayload>("get_delta_cycles", {
+        time: time ?? null,
+        signals: signals ?? null,
+      });
+    }
+    const wave = createMockWaveformWindow(mockState);
+    const qTime = time ?? wave.cursor_primary ?? wave.end_time;
+    const targetRows =
+      signals && signals.length > 0
+        ? wave.rows.filter((r) => signals.includes(r.path))
+        : wave.rows;
+    const transitions = targetRows.flatMap((row, idx) => {
+      const seg = row.segments.find((s) => s.t_start === qTime);
+      if (!seg) return [];
+      return [
+        {
+          path: row.path,
+          width: row.width,
+          time: qTime,
+          delta: idx % 3,
+          value: seg.value,
+          hex: seg.hex,
+          has_x: seg.has_x,
+          has_z: seg.has_z,
+          forced: seg.forced,
+          source_loc: mockState.focused_source
+            ? `${mockState.focused_source.file}:${mockState.focused_source.line}`
+            : null,
+        },
+      ];
+    });
+    return {
+      time: qTime,
+      timeunit_exp: wave.timeunit_exp,
+      timeprecision_exp: wave.timeprecision_exp,
+      time_precision_step: wave.time_precision_step,
+      time_unit_label: wave.time_unit_label,
+      timescale_str: wave.timescale_str,
+      total: transitions.length,
+      transitions,
+    };
   },
 
   async runInspectState(

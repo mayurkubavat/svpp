@@ -60,6 +60,20 @@ struct WaveTransition {
   bool forced = false;
 };
 
+/// Single zero-time delta-cycle transition observed at a specific simulation timestamp.
+struct DeltaTransitionEntry {
+  std::string path;
+  uint32_t width = 1;
+  uint64_t time = 0;
+  uint32_t delta = 0;
+  std::string value;
+  std::string hex;
+  bool has_x = false;
+  bool has_z = false;
+  bool forced = false;
+  std::string source_loc;
+};
+
 struct WaveSignalRecord {
   SignalId id = SignalId::Invalid();
   std::string path;
@@ -271,6 +285,8 @@ class WaveDb {
 
   void SetTimescaleExp(int8_t exp) noexcept { timescale_exp_ = exp; }
   [[nodiscard]] int8_t TimescaleExp() const noexcept { return timescale_exp_; }
+  void SetTimeunitExp(int8_t exp) noexcept { timeunit_exp_ = exp; }
+  [[nodiscard]] int8_t TimeunitExp() const noexcept { return timeunit_exp_; }
 
   /// Memory cap & truncation inspection (`--max-wave-mb`).
   void SetMemoryCapMb(uint64_t max_mb) noexcept {
@@ -290,6 +306,12 @@ class WaveDb {
   [[nodiscard]] std::optional<WaveTransition> ValueAt(SignalId sig, uint64_t time) const;
   [[nodiscard]] std::optional<WaveTransition> ValueAtPath(std::string_view path,
                                                           uint64_t time) const;
+
+  /// Returns all zero-time delta-cycle transitions recorded at exact timestamp `time`,
+  /// ordered by `(delta, path)`.
+  [[nodiscard]] std::vector<DeltaTransitionEntry> TransitionsAtTime(
+      uint64_t time, const std::vector<std::string>& filter_signals = {},
+      size_t max_entries = 128) const;
 
   [[nodiscard]] std::optional<SignalId> FindSignal(std::string_view path) const;
   [[nodiscard]] const std::vector<WaveSignalRecord>& Signals() const noexcept { return signals_; }
@@ -339,6 +361,7 @@ class WaveDb {
   uint64_t dropped_branches_ = 0;
   uint64_t dropped_events_ = 0;
   int8_t timescale_exp_ = -9;
+  int8_t timeunit_exp_ = -9;
 
   [[nodiscard]] bool TryAccountBytes(uint64_t delta_bytes) noexcept;
 };

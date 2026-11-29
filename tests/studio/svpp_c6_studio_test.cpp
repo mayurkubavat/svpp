@@ -159,4 +159,62 @@ TEST(SvppStudioHostTest, DemosWaveformWhatIfAndLoopbackDriverServer) {
   std::filesystem::remove_all(tmp_mb);
 }
 
+TEST(SvppStudioHostTest, TimescaleMetadataAndDeltaCyclesRpc) {
+  const auto tmp_dir = std::filesystem::temp_directory_path() / "svpp_t4_timescale_delta_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  const auto sv_path = tmp_dir / "ts_delta.sv";
+  {
+    std::ofstream out(sv_path);
+    out << "`timescale 1ns / 1ps\n"
+           "module ts_delta;\n"
+           "  logic a, b, c;\n"
+           "  assign b = a;\n"
+           "  assign c = b;\n"
+           "  initial begin\n"
+           "    a = 1'b0;\n"
+           "    #10;\n"
+           "    a = 1'b1;\n"
+           "    #10;\n"
+           "    $finish;\n"
+           "  end\n"
+           "endmodule\n";
+  }
+
+  svpp::studio::StudioController ctrl(std::nullopt, 0);
+  ASSERT_TRUE(ctrl.LoadFile(sv_path, 50).has_value());
+
+  const auto ws_res = ctrl.DispatchRpc("get_workspace_summary", "{}");
+  ASSERT_TRUE(ws_res.has_value());
+  EXPECT_NE(ws_res->find("\"timeunit_exp\":-9"), std::string::npos) << *ws_res;
+  EXPECT_NE(ws_res->find("\"timeprecision_exp\":-12"), std::string::npos) << *ws_res;
+  EXPECT_NE(ws_res->find("\"time_precision_step\":1"), std::string::npos) << *ws_res;
+  EXPECT_NE(ws_res->find("\"time_unit_label\":\"ps\""), std::string::npos) << *ws_res;
+  EXPECT_NE(ws_res->find("\"timescale_str\":\"1ns / 1ps\""), std::string::npos) << *ws_res;
+
+  // Focus C1 at t=10 where a -> b -> c propagate across zero-time delta cycles.
+  ASSERT_TRUE(ctrl.ApplyUiCommandJson(
+                      R"({"action":"focus_time","t_start":0,"t_end":20,"cursor_primary":10})")
+                  .has_value());
+
+  const auto wave_res = ctrl.DispatchRpc("get_waveform_window", "{}");
+  ASSERT_TRUE(wave_res.has_value());
+  EXPECT_NE(wave_res->find("\"timeunit_exp\":-9"), std::string::npos) << *wave_res;
+  EXPECT_NE(wave_res->find("\"timeprecision_exp\":-12"), std::string::npos) << *wave_res;
+  EXPECT_NE(wave_res->find("\"timescale_str\":\"1ns / 1ps\""), std::string::npos) << *wave_res;
+  EXPECT_NE(wave_res->find("\"delta_cycles\":["), std::string::npos) << *wave_res;
+  EXPECT_NE(wave_res->find("ts_delta.a"), std::string::npos) << *wave_res;
+  EXPECT_NE(wave_res->find("ts_delta.c"), std::string::npos) << *wave_res;
+
+  const auto dc_res = ctrl.DispatchRpc("get_delta_cycles", R"({"time":10})");
+  ASSERT_TRUE(dc_res.has_value());
+  EXPECT_NE(dc_res->find("\"time\":10"), std::string::npos) << *dc_res;
+  EXPECT_NE(dc_res->find("\"timescale_str\":\"1ns / 1ps\""), std::string::npos) << *dc_res;
+  EXPECT_NE(dc_res->find("\"transitions\":["), std::string::npos) << *dc_res;
+  EXPECT_NE(dc_res->find("\"delta\":"), std::string::npos) << *dc_res;
+
+  std::filesystem::remove_all(tmp_dir);
+}
+
 }  // namespace
