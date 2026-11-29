@@ -545,6 +545,17 @@ bool DriverServer::HandleClient(int client_fd) {
     return false;
   }
 
+  if (method == "POST" && path == "/api/wcp") {
+    auto res = controller_.DispatchWcpCommand(body);
+    if (res.has_value()) {
+      SendHttpResponse(client_fd, "200 OK", "application/json; charset=utf-8", *res);
+    } else {
+      SendHttpResponse(client_fd, "400 Bad Request", "application/json; charset=utf-8",
+                       MakeErrorJson(res.error().message));
+    }
+    return false;
+  }
+
   if (method == "POST" && path == "/api/rpc") {
     yyjson_doc* doc = yyjson_read(body.data(), body.size(), 0);
     if (doc == nullptr) {

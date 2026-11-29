@@ -127,10 +127,11 @@ export function SourceView({
   liveSignals,
   breakpoints = [],
   c1,
-  theme = "apple-calendar-light",
+  theme = "graphite-mono-light",
   onSelectFile,
   onJumpBranch,
   onToggleLineBreakpoint,
+  onAddSignalToWave,
 }: {
   file: string | null;
   text: string;
@@ -145,6 +146,7 @@ export function SourceView({
   onSelectFile: (path: string) => void;
   onJumpBranch?: (file: string, line: number) => void;
   onToggleLineBreakpoint?: (file: string, line: number) => void;
+  onAddSignalToWave?: (path: string) => void;
 }) {
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
@@ -306,8 +308,61 @@ export function SourceView({
     }
   }, [overlayExtension, focusLine]);
 
+  const focusedSignal = useMemo(() => {
+    if (liveSignals.length === 0 || !text) return null;
+    const lines = text.split("\n");
+    const idx = Math.max(0, Math.min(lines.length - 1, focusLine - 1));
+    const code = (lines[idx] ?? "").split("//")[0] ?? "";
+    for (const sig of liveSignals) {
+      if (!sig.name) continue;
+      if (new RegExp(`\\b${escapeRegExp(sig.name)}\\b`).test(code)) {
+        return sig;
+      }
+    }
+    return null;
+  }, [liveSignals, text, focusLine]);
+
+  const resolveSignalAtSelection = (): SignalSummary | null => {
+    const view = viewRef.current;
+    if (view) {
+      const sel = view.state.selection.main;
+      const doc = view.state.doc;
+      let token = "";
+      if (sel.from !== sel.to) {
+        token = doc.sliceString(sel.from, sel.to).trim();
+      } else {
+        const line = doc.lineAt(sel.head);
+        const col = sel.head - line.from;
+        const left = line.text.slice(0, col).match(/[a-zA-Z_]\w*$/)?.[0] ?? "";
+        const right = line.text.slice(col).match(/^[a-zA-Z0-9_]+/)?.[0] ?? "";
+        token = left + right;
+      }
+      if (token) {
+        const hit = liveSignals.find((s) => s.name === token || s.path === token);
+        if (hit) return hit;
+      }
+    }
+    return focusedSignal;
+  };
+
+  const onSourceKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if ((e.ctrlKey || e.altKey) && !e.metaKey && e.key.toLowerCase() === "w" && onAddSignalToWave) {
+      const sig = resolveSignalAtSelection();
+      if (sig) {
+        e.preventDefault();
+        e.stopPropagation();
+        onAddSignalToWave(sig.path);
+      }
+    }
+  };
+
   return (
-    <div className="source-wrap" data-testid="source-view">
+    <div
+      className="source-wrap"
+      data-testid="source-view"
+      tabIndex={-1}
+      onKeyDown={onSourceKeyDown}
+    >
       <div className="source-bar" data-testid="source-bar">
         {sourceFiles.length > 1 ? (
           <div className="source-file-switcher">
@@ -355,6 +410,17 @@ export function SourceView({
           </div>
         )}
         <div className="source-meta-group">
+          {onAddSignalToWave && focusedSignal && (
+            <button
+              type="button"
+              className="source-file-pill mono"
+              data-testid="source-add-wave-btn"
+              title={`Add ${focusedSignal.path} to waveform (Ctrl+W)`}
+              onClick={() => onAddSignalToWave(focusedSignal.path)}
+            >
+              + Wave ({focusedSignal.name})
+            </button>
+          )}
           {focusLine > 0 && onToggleLineBreakpoint && file && (
             <button
               type="button"

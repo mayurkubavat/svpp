@@ -235,6 +235,16 @@ target_compile_definitions(svpp_c6_studio_test PRIVATE
 svpp_apply_test_cxx(svpp_c6_studio_test)
 gtest_discover_tests(svpp_c6_studio_test)
 
+add_executable(svpp_wcp_cli_test studio/svpp_wcp_cli_test.cpp)
+target_link_libraries(svpp_wcp_cli_test PRIVATE svpp::studio_core yyjson::yyjson GTest::gtest_main)
+target_compile_definitions(svpp_wcp_cli_test PRIVATE
+  SVPP_STUDIO_DIST_DIR="${CMAKE_SOURCE_DIR}/apps/svpp-studio/dist"
+  SVPP_CLI_BIN_PATH="$<TARGET_FILE:svpp>"
+)
+add_dependencies(svpp_wcp_cli_test svpp)
+svpp_apply_test_cxx(svpp_wcp_cli_test)
+gtest_discover_tests(svpp_wcp_cli_test)
+
 add_executable(svpp_studio_reliability_test studio/svpp_studio_reliability_test.cpp)
 target_link_libraries(svpp_studio_reliability_test PRIVATE svpp::studio_core yyjson::yyjson GTest::gtest_main)
 target_compile_definitions(svpp_studio_reliability_test PRIVATE

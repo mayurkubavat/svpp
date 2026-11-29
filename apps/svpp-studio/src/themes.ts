@@ -3,8 +3,14 @@
 // ConeSchematic, and Evidence badges) bind to semantic CSS custom properties
 // driven by `document.documentElement.dataset.theme` and persisted in
 // `localStorage` under `svpp.theme`.
+//
+// Default: `graphite-mono-light` (IDE-Grade Chrome, Color System & Motion),
+// paired with `graphite-mono-dark`, plus Apple Calendar Light/Dark,
+// Silicon Dark, and High Contrast Light.
 
 export type ThemeId =
+  | "graphite-mono-light"
+  | "graphite-mono-dark"
   | "apple-calendar-light"
   | "apple-calendar-dark"
   | "silicon-dark"
@@ -42,10 +48,120 @@ export interface WaveformPalette {
   annInfo: string;
 }
 
-export const DEFAULT_THEME_ID: ThemeId = "apple-calendar-light";
+export const DEFAULT_THEME_ID: ThemeId = "graphite-mono-light";
 export const THEME_STORAGE_KEY = "svpp.theme";
 
 export const STUDIO_THEMES: readonly StudioTheme[] = [
+  {
+    id: "graphite-mono-light",
+    label: "Graphite Mono Light",
+    shortLabel: "Graphite Light",
+    colorScheme: "light",
+    tokens: {
+      "--bg": "#ffffff",
+      "--chrome": "#f6f6f7",
+      "--sidebar": "#f3f3f5",
+      "--surface": "#ffffff",
+      "--surface-2": "#f9f9fa",
+      "--elevated": "#ffffff",
+      "--cmd-bg": "rgba(0, 0, 0, 0.048)",
+      "--border": "#e4e4e7",
+      "--border-strong": "#d4d4d8",
+      "--text": "#18181b",
+      "--text-2": "#3f3f46",
+      "--muted": "#71717a",
+      "--accent": "#18181b",
+      "--accent-soft": "rgba(24, 24, 27, 0.08)",
+      "--accent-ink": "#ffffff",
+      "--copilot-accent": "#4f46e5",
+      "--copilot-accent-soft": "rgba(79, 70, 229, 0.10)",
+      "--copilot-accent-border": "rgba(79, 70, 229, 0.30)",
+      "--hl-line": "rgba(220, 38, 38, 0.08)",
+      "--hover": "rgba(24, 24, 27, 0.055)",
+      "--st-one": "#15803d",
+      "--st-zero": "#2563eb",
+      "--st-cex": "#dc2626",
+      "--st-z": "#b45309",
+      "--st-error": "#dc2626",
+      "--st-covered": "#2563eb",
+      "--wave-bg": "#ffffff",
+      "--wave-row-alt": "#fafafa",
+      "--wave-row-cone": "rgba(220, 38, 38, 0.08)",
+      "--wave-ruler-bg": "#f6f6f7",
+      "--wave-grid": "rgba(0, 0, 0, 0.055)",
+      "--wave-border": "#d4d4d8",
+      "--wave-text": "#18181b",
+      "--wave-muted": "#71717a",
+      "--wave-one": "#15803d",
+      "--wave-zero": "#18181b",
+      "--wave-x": "#dc2626",
+      "--wave-x-fill": "rgba(220, 38, 38, 0.09)",
+      "--wave-z": "#b45309",
+      "--wave-z-fill": "rgba(180, 83, 9, 0.10)",
+      "--wave-bus-fill": "rgba(37, 99, 235, 0.07)",
+      "--wave-bus-stroke": "#2563eb",
+      "--wave-c1": "#18181b",
+      "--wave-c2": "#4f46e5",
+      "--wave-ann-err": "#dc2626",
+      "--wave-ann-warn": "#b45309",
+      "--wave-ann-info": "#4f46e5",
+    },
+  },
+  {
+    id: "graphite-mono-dark",
+    label: "Graphite Mono Dark",
+    shortLabel: "Graphite Dark",
+    colorScheme: "dark",
+    tokens: {
+      "--bg": "#16181c",
+      "--chrome": "#111214",
+      "--sidebar": "#111214",
+      "--surface": "#16181c",
+      "--surface-2": "#131417",
+      "--elevated": "#1e2026",
+      "--cmd-bg": "rgba(255, 255, 255, 0.065)",
+      "--border": "#25272e",
+      "--border-strong": "#363942",
+      "--text": "#f4f4f5",
+      "--text-2": "#d4d4d8",
+      "--muted": "#8e9199",
+      "--accent": "#e4e4e7",
+      "--accent-soft": "rgba(228, 228, 231, 0.12)",
+      "--accent-ink": "#111214",
+      "--copilot-accent": "#818cf8",
+      "--copilot-accent-soft": "rgba(129, 140, 248, 0.16)",
+      "--copilot-accent-border": "rgba(129, 140, 248, 0.42)",
+      "--hl-line": "rgba(251, 113, 133, 0.13)",
+      "--hover": "rgba(255, 255, 255, 0.06)",
+      "--st-one": "#4ade80",
+      "--st-zero": "#60a5fa",
+      "--st-cex": "#fb7185",
+      "--st-z": "#fbbf24",
+      "--st-error": "#fb7185",
+      "--st-covered": "#60a5fa",
+      "--wave-bg": "#16181c",
+      "--wave-row-alt": "#1a1c21",
+      "--wave-row-cone": "rgba(251, 113, 133, 0.13)",
+      "--wave-ruler-bg": "#111214",
+      "--wave-grid": "rgba(255, 255, 255, 0.055)",
+      "--wave-border": "#363942",
+      "--wave-text": "#f4f4f5",
+      "--wave-muted": "#8e9199",
+      "--wave-one": "#4ade80",
+      "--wave-zero": "#94a3b8",
+      "--wave-x": "#fb7185",
+      "--wave-x-fill": "rgba(251, 113, 133, 0.16)",
+      "--wave-z": "#fbbf24",
+      "--wave-z-fill": "rgba(251, 191, 36, 0.14)",
+      "--wave-bus-fill": "rgba(96, 165, 250, 0.12)",
+      "--wave-bus-stroke": "#60a5fa",
+      "--wave-c1": "#f4f4f5",
+      "--wave-c2": "#818cf8",
+      "--wave-ann-err": "#fb7185",
+      "--wave-ann-warn": "#fbbf24",
+      "--wave-ann-info": "#818cf8",
+    },
+  },
   {
     id: "apple-calendar-light",
     label: "Apple Calendar Light",
@@ -54,8 +170,11 @@ export const STUDIO_THEMES: readonly StudioTheme[] = [
     tokens: {
       "--bg": "#ffffff",
       "--chrome": "#f5f5f7",
+      "--sidebar": "#f5f5f7",
       "--surface": "#ffffff",
       "--surface-2": "#f5f5f7",
+      "--elevated": "#ffffff",
+      "--cmd-bg": "rgba(0, 0, 0, 0.045)",
       "--border": "#e5e5ea",
       "--border-strong": "#d1d1d6",
       "--text": "#1d1d1f",
@@ -106,8 +225,11 @@ export const STUDIO_THEMES: readonly StudioTheme[] = [
     tokens: {
       "--bg": "#1c1c1e",
       "--chrome": "#2c2c2e",
+      "--sidebar": "#232325",
       "--surface": "#1c1c1e",
       "--surface-2": "#2c2c2e",
+      "--elevated": "#323235",
+      "--cmd-bg": "rgba(255, 255, 255, 0.07)",
       "--border": "#38383a",
       "--border-strong": "#48484a",
       "--text": "#f5f5f7",
@@ -158,8 +280,11 @@ export const STUDIO_THEMES: readonly StudioTheme[] = [
     tokens: {
       "--bg": "#1e1e1c",
       "--chrome": "#232321",
+      "--sidebar": "#1f1f1d",
       "--surface": "#1b1b19",
       "--surface-2": "#2a2a27",
+      "--elevated": "#2d2d29",
+      "--cmd-bg": "rgba(255, 255, 255, 0.065)",
       "--border": "#353430",
       "--border-strong": "#46443e",
       "--text": "#e6e3dc",
@@ -210,8 +335,11 @@ export const STUDIO_THEMES: readonly StudioTheme[] = [
     tokens: {
       "--bg": "#ffffff",
       "--chrome": "#f0f0f2",
+      "--sidebar": "#f0f0f2",
       "--surface": "#ffffff",
       "--surface-2": "#f2f2f5",
+      "--elevated": "#ffffff",
+      "--cmd-bg": "rgba(0, 0, 0, 0.06)",
       "--border": "#9a9aa0",
       "--border-strong": "#44444a",
       "--text": "#000000",
@@ -257,10 +385,12 @@ export const STUDIO_THEMES: readonly StudioTheme[] = [
 ];
 
 const THEME_MAP: Record<ThemeId, StudioTheme> = {
-  "apple-calendar-light": STUDIO_THEMES[0],
-  "apple-calendar-dark": STUDIO_THEMES[1],
-  "silicon-dark": STUDIO_THEMES[2],
-  "high-contrast": STUDIO_THEMES[3],
+  "graphite-mono-light": STUDIO_THEMES[0],
+  "graphite-mono-dark": STUDIO_THEMES[1],
+  "apple-calendar-light": STUDIO_THEMES[2],
+  "apple-calendar-dark": STUDIO_THEMES[3],
+  "silicon-dark": STUDIO_THEMES[4],
+  "high-contrast": STUDIO_THEMES[5],
 };
 
 export function isThemeId(value: unknown): value is ThemeId {
@@ -311,7 +441,7 @@ export function readWaveformPalette(themeId: ThemeId): WaveformPalette {
 
   const pick = (cssVar: string): string => {
     const raw = computed?.getPropertyValue(cssVar).trim();
-    return raw || fallback[cssVar] || "#1d1d1f";
+    return raw || fallback[cssVar] || "#18181b";
   };
 
   return {

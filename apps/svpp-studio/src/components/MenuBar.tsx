@@ -204,10 +204,33 @@ export function MenuBar({
   const openIdx = open ? effectiveMenus.findIndex((m) => m.label === open) : -1;
   const activeMenu = openIdx >= 0 ? effectiveMenus[openIdx] : null;
 
+  const isInteractiveTitlebarTarget = (target: EventTarget | null): boolean => {
+    if (!(target instanceof HTMLElement)) return false;
+    return Boolean(target.closest('button, input, select, textarea, a, [role="menuitem"], [role="button"]'));
+  };
+
+  const postNativeWindowAction = (action: "startDragging" | "toggleZoom") => {
+    if (!macOverlay) return;
+    const w = window as unknown as {
+      webkit?: { messageHandlers?: { svppWindow?: { postMessage: (msg: unknown) => void } } };
+    };
+    w.webkit?.messageHandlers?.svppWindow?.postMessage({ action });
+  };
+
   return (
     <header
       className={`menubar unified-toolbar ${macOverlay ? "mac-overlay" : ""}`}
       data-testid="unified-top-toolbar"
+      onMouseDown={(e) => {
+        if (e.button === 0 && !isInteractiveTitlebarTarget(e.target)) {
+          postNativeWindowAction("startDragging");
+        }
+      }}
+      onDoubleClick={(e) => {
+        if (!isInteractiveTitlebarTarget(e.target)) {
+          postNativeWindowAction("toggleZoom");
+        }
+      }}
       {...dragProps}
     >
       <div className="menubar-leading">

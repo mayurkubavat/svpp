@@ -364,3 +364,57 @@ export function ScopePackageIcon({ size = 14, ...rest }: IconProps) {
     </Svg>
   );
 }
+
+export function PaneLeftIcon({ size = 14, active = true, ...rest }: IconProps & { active?: boolean }) {
+  return (
+    <Svg size={size} {...rest}>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <rect
+        x="4"
+        y="5"
+        width="5"
+        height="14"
+        rx="1"
+        fill="currentColor"
+        stroke="none"
+        opacity={active ? 0.88 : 0.16}
+      />
+    </Svg>
+  );
+}
+
+export function PaneBottomIcon({ size = 14, active = true, ...rest }: IconProps & { active?: boolean }) {
+  return (
+    <Svg size={size} {...rest}>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <rect
+        x="4"
+        y="13"
+        width="16"
+        height="6"
+        rx="1"
+        fill="currentColor"
+        stroke="none"
+        opacity={active ? 0.88 : 0.16}
+      />
+    </Svg>
+  );
+}
+
+export function PaneRightIcon({ size = 14, active = true, ...rest }: IconProps & { active?: boolean }) {
+  return (
+    <Svg size={size} {...rest}>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <rect
+        x="15"
+        y="5"
+        width="5"
+        height="14"
+        rx="1"
+        fill="currentColor"
+        stroke="none"
+        opacity={active ? 0.88 : 0.16}
+      />
+    </Svg>
+  );
+}

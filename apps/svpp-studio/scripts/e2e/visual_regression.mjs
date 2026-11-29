@@ -367,10 +367,10 @@ export async function captureCanonicalStates(cdp, outDir, opts = {}) {
     `);
     await sleep(80);
 
-    // 1. Light default
-    await cdp.selectOption('[data-testid="theme-switcher"]', "apple-calendar-light");
+    // 1. Light default (Graphite Mono Light)
+    await cdp.selectOption('[data-testid="theme-switcher"]', "graphite-mono-light");
     await sleep(120);
-    await snap("light_default", "SV++ Studio — Apple Calendar Light (1440x900)");
+    await snap("light_default", "SV++ Studio — Graphite Mono Light (1440x900)");
 
     // 2. Light narrow Copilot (~240px)
     const copilotSel = await cdp.evalJs(`
@@ -391,10 +391,10 @@ export async function captureCanonicalStates(cdp, outDir, opts = {}) {
       }
     }
 
-    // 3. Dark default
-    await cdp.selectOption('[data-testid="theme-switcher"]', "apple-calendar-dark");
+    // 3. Dark default (Graphite Mono Dark)
+    await cdp.selectOption('[data-testid="theme-switcher"]', "graphite-mono-dark");
     await sleep(120);
-    await snap("dark_default", "SV++ Studio — Apple Calendar Dark (1440x900)");
+    await snap("dark_default", "SV++ Studio — Graphite Mono Dark (1440x900)");
 
     // 4. Dark with View MenuBar Portal dropdown open over dark Dockview headers
     const viewTrigger = await cdp.evalJs(`
@@ -440,7 +440,7 @@ export async function captureCanonicalStates(cdp, outDir, opts = {}) {
     await snap("hicon_default", "SV++ Studio — High Contrast Light (1440x900)");
   } finally {
     try {
-      await cdp.selectOption('[data-testid="theme-switcher"]', "apple-calendar-light");
+      await cdp.selectOption('[data-testid="theme-switcher"]', "graphite-mono-light");
       await cdp.setViewport(1440, 900, 2);
     } catch {
       // ignore teardown errors

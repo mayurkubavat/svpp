@@ -14,6 +14,7 @@ import {
   type ITabRenderer,
 } from "dockview";
 import "dockview/dist/styles/dockview.css";
+import { registerDockviewApiForAutomation } from "../testing/studioAutomationBus";
 import type { LayoutPreset } from "../types";
 
 export interface DockSlots {
@@ -219,26 +220,36 @@ export function clearOrphanedDockviewDropzones(root: HTMLElement | Document | nu
   return removed;
 }
 
+export interface PaneVisibility {
+  left: boolean;
+  bottom: boolean;
+  right: boolean;
+}
+
 export function WorkbenchDock({
   preset,
   slots,
   dark,
   activePanel,
+  paneVisibility,
 }: {
   preset: LayoutPreset;
   slots: DockSlots;
   dark: boolean;
   activePanel?: string | null;
+  paneVisibility?: PaneVisibility;
 }) {
   const hostRef = useRef<HTMLDivElement>(null);
   const apiRef = useRef<DockviewApi | null>(null);
   const appliedPreset = useRef<string | null>(null);
+  const prevVisRef = useRef<PaneVisibility>({ left: true, bottom: true, right: true });
   const [panels, setPanels] = useState<MountedPanel[]>([]);
 
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
     const api = createDockview(host, {
+      theme: { name: "svpp", className: "dockview-theme-svpp" },
       defaultTabComponent: "clean",
       createTabComponent: (): ITabRenderer => {
         const el = document.createElement("span");
@@ -270,6 +281,7 @@ export function WorkbenchDock({
       },
     });
     apiRef.current = api;
+    registerDockviewApiForAutomation(api);
     appliedPreset.current = preset;
     applyPresetLayout(api, preset);
 
@@ -390,6 +402,7 @@ export function WorkbenchDock({
       window.removeEventListener("drop", onDragFinish);
       window.removeEventListener("blur", onWindowBlur);
       window.removeEventListener("keydown", onKeyDown, true);
+      registerDockviewApiForAutomation(null);
       api.dispose();
       apiRef.current = null;
       setPanels([]);
@@ -400,8 +413,85 @@ export function WorkbenchDock({
     if (apiRef.current && appliedPreset.current !== preset) {
       appliedPreset.current = preset;
       applyPresetLayout(apiRef.current, preset);
+      prevVisRef.current = { left: true, bottom: true, right: true };
     }
   }, [preset]);
+
+  useEffect(() => {
+    const api = apiRef.current;
+    if (!api || !paneVisibility) return;
+    const prev = prevVisRef.current;
+    prevVisRef.current = { ...paneVisibility };
+
+    if (prev.left !== paneVisibility.left) {
+      const pTree = api.getPanel("panel-tree");
+      if (!paneVisibility.left && pTree) {
+        pTree.api.close();
+      } else if (paneVisibility.left && !pTree) {
+        const added = api.addPanel({
+          id: "panel-tree",
+          component: "slot",
+          title: "Design Tree",
+          params: { slot: "tree" },
+          position: { direction: "left" },
+        });
+        added.group.api.setSize({ width: 255 });
+      }
+    }
+
+    if (prev.right !== paneVisibility.right) {
+      const pProp = api.getPanel("panel-proposals");
+      if (!paneVisibility.right && pProp) {
+        pProp.api.close();
+      } else if (paneVisibility.right && !pProp) {
+        const added = api.addPanel({
+          id: "panel-proposals",
+          component: "slot",
+          title: "Copilot",
+          params: { slot: "proposals" },
+          position: { direction: "right" },
+        });
+        added.group.api.setSize({ width: 325 });
+      }
+    }
+
+    if (prev.bottom !== paneVisibility.bottom) {
+      const bottomIds = ["panel-source", "panel-schematic", "panel-evidence"];
+      if (!paneVisibility.bottom) {
+        for (const id of bottomIds) {
+          api.getPanel(id)?.api.close();
+        }
+      } else if (!api.getPanel("panel-source")) {
+        const refTrace = api.getPanel("panel-trace");
+        const pSource = api.addPanel({
+          id: "panel-source",
+          component: "slot",
+          title: "RTL Source",
+          params: { slot: "source" },
+          position: refTrace ? { referencePanel: refTrace, direction: "below" } : { direction: "below" },
+        });
+        if (!api.getPanel("panel-schematic")) {
+          api.addPanel({
+            id: "panel-schematic",
+            component: "slot",
+            title: "Causal Schematic",
+            params: { slot: "schematic" },
+            position: { referencePanel: pSource, direction: "right" },
+          });
+        }
+        if (!api.getPanel("panel-evidence")) {
+          api.addPanel({
+            id: "panel-evidence",
+            component: "slot",
+            title: "Evidence & Console",
+            params: { slot: "evidence" },
+            position: { referencePanel: pSource, direction: "within" },
+          });
+        }
+        pSource.api.setActive();
+      }
+    }
+  }, [paneVisibility]);
 
   useEffect(() => {
     if (!activePanel || !apiRef.current) return;

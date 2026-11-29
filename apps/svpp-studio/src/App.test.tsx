@@ -17,7 +17,7 @@ describe("SV++ Studio workbench", () => {
       selectedSignal: null,
       radix: "hex",
       layoutPreset: "debug",
-      theme: "apple-calendar-light",
+      theme: "graphite-mono-light",
       showWelcome: false,
       paletteOpen: false,
       shortcutsOpen: false,
@@ -67,8 +67,12 @@ describe("SV++ Studio workbench", () => {
     fireEvent.keyDown(window, { key: "Escape" });
 
     const switcher = screen.getByTestId("theme-switcher") as HTMLSelectElement;
-    expect(switcher.value).toBe("apple-calendar-light");
-    expect(document.documentElement.dataset.theme).toBe("apple-calendar-light");
+    expect(switcher.value).toBe("graphite-mono-light");
+    expect(document.documentElement.dataset.theme).toBe("graphite-mono-light");
+
+    fireEvent.change(switcher, { target: { value: "graphite-mono-dark" } });
+    expect(document.documentElement.dataset.theme).toBe("graphite-mono-dark");
+    expect(window.localStorage.getItem("svpp.theme")).toBe("graphite-mono-dark");
 
     fireEvent.change(switcher, { target: { value: "apple-calendar-dark" } });
     expect(document.documentElement.dataset.theme).toBe("apple-calendar-dark");

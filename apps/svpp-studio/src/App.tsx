@@ -1,5 +1,9 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { backend, isTauriRuntime } from "./backend";
+import {
+  installStudioAutomationBus,
+  registerPaneVisibilityForAutomation,
+} from "./testing/studioAutomationBus";
 import { extractBranchOutcomes } from "./contracts/evidenceContract";
 import { AssertionsPanel } from "./components/AssertionsPanel";
 import { BreakpointsPanel } from "./components/BreakpointsPanel";
@@ -10,7 +14,14 @@ import { CoveragePanel } from "./components/CoveragePanel";
 import { DesignTree } from "./components/DesignTree";
 import { DiagnosticsPanel } from "./components/DiagnosticsPanel";
 import { EvidenceConsole } from "./components/EvidenceConsole";
-import { CommandIcon, HelpIcon, ThemeIcon } from "./components/Icons";
+import {
+  CommandIcon,
+  HelpIcon,
+  PaneBottomIcon,
+  PaneLeftIcon,
+  PaneRightIcon,
+  ThemeIcon,
+} from "./components/Icons";
 import { MenuBar, type MenuDef } from "./components/MenuBar";
 import { PowerPanel } from "./components/PowerPanel";
 import { ProposalsCopilot } from "./components/ProposalsCopilot";
@@ -19,7 +30,7 @@ import { SourceView } from "./components/SourceView";
 import { TraceView } from "./components/TraceView";
 import { WelcomePane } from "./components/WelcomePane";
 import { WhatIfDrawer } from "./components/WhatIfDrawer";
-import { WorkbenchDock, type DockSlots } from "./components/WorkbenchDock";
+import { WorkbenchDock, type DockSlots, type PaneVisibility } from "./components/WorkbenchDock";
 import { isMcpAppSurface, mcpBridge } from "./mcpApp";
 import { useStudioStore } from "./store/studioStore";
 import { getThemeById, STUDIO_THEMES, type ThemeId } from "./themes";
@@ -93,11 +104,32 @@ export function App() {
     statusMessage,
     errorMessage,
     activeDockPanel,
+    showSvaOverlay,
+    showUpfOverlay,
   } = store;
+
+  const sessionImportRef = useRef<HTMLInputElement>(null);
+  const [importKind, setImportKind] = useState<"gtkw" | "session">("gtkw");
 
   const [diffRef, setDiffRef] = useState("");
   const [diffDut, setDiffDut] = useState("");
   const [diffClk, setDiffClk] = useState("");
+  const [paneVisibility, setPaneVisibility] = useState<PaneVisibility>({
+    left: true,
+    bottom: true,
+    right: true,
+  });
+  const paneVisibilityRef = useRef(paneVisibility);
+  paneVisibilityRef.current = paneVisibility;
+
+  useEffect(() => {
+    registerPaneVisibilityForAutomation(() => paneVisibilityRef.current, setPaneVisibility);
+    installStudioAutomationBus();
+  }, []);
+
+  useEffect(() => {
+    setPaneVisibility({ left: true, bottom: true, right: true });
+  }, [layoutPreset]);
 
   useEffect(() => {
     void store.init();
@@ -106,6 +138,9 @@ export function App() {
       .subscribeStudioEvents({
         onUiState: (nextState) => {
           void useStudioStore.getState().handleLiveUiState(nextState);
+        },
+        onWcpSignalColor: (ev) => {
+          useStudioStore.getState().handleWcpSignalColor(ev);
         },
         onOllamaStatus: (st) => {
           useStudioStore.getState().handleOllamaStatus(st);
@@ -154,6 +189,21 @@ export function App() {
         st.setPaletteOpen(!st.paletteOpen);
         return;
       }
+      if (mod && e.altKey && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        setPaneVisibility((v) => ({ ...v, right: !v.right }));
+        return;
+      }
+      if (mod && !e.altKey && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        setPaneVisibility((v) => ({ ...v, left: !v.left }));
+        return;
+      }
+      if (mod && e.key.toLowerCase() === "j") {
+        e.preventDefault();
+        setPaneVisibility((v) => ({ ...v, bottom: !v.bottom }));
+        return;
+      }
       if (mod && e.key.toLowerCase() === "o") {
         e.preventDefault();
         void st.pickAndLoadFile();
@@ -162,6 +212,11 @@ export function App() {
       if (mod && e.key.toLowerCase() === "s") {
         e.preventDefault();
         st.saveSvppwLayout();
+        return;
+      }
+      if (mod && e.shiftKey && e.key.toLowerCase() === "r") {
+        e.preventDefault();
+        void st.reloadWorkspace();
         return;
       }
       if (isTypingTarget(e.target)) return;
@@ -242,7 +297,26 @@ export function App() {
         label: "File",
         items: [
           { label: "Open File (.sv / .vcd / .fst)…", keys: "⌘O", onClick: () => void store.pickAndLoadFile() },
+          { label: "Hot Reload Design (Preserve Signals)", keys: "⇧⌘R", onClick: () => void store.reloadWorkspace() },
+          { sep: true },
           { label: "Save Waveform Layout (.svppw)…", keys: "⌘S", onClick: () => store.saveSvppwLayout() },
+          {
+            label: "Import GTKWave (.gtkw)…",
+            onClick: () => {
+              setImportKind("gtkw");
+              sessionImportRef.current?.click();
+            },
+          },
+          { label: "Export GTKWave (.gtkw)", onClick: () => store.exportGtkw() },
+          {
+            label: "Import Session (.svpp-session)…",
+            onClick: () => {
+              setImportKind("session");
+              sessionImportRef.current?.click();
+            },
+          },
+          { label: "Export Session (.svpp-session)", onClick: () => store.exportSession() },
+          { sep: true },
           { label: "Compare Traces (diff_traces)…", keys: "D", onClick: () => store.setDiffModalOpen(true) },
           { sep: true },
           { label: "Launchpad / Welcome", checked: showWelcome, onClick: () => store.setShowWelcome(!showWelcome) },
@@ -279,11 +353,33 @@ export function App() {
           { label: "Layout: Wave + Source", checked: layoutPreset === "wave-source", onClick: () => store.setLayoutPreset("wave-source") },
           { label: "Layout: Full (6 Panes)", checked: layoutPreset === "full", onClick: () => store.setLayoutPreset("full") },
           { sep: true },
+          {
+            label: "Show Primary Sidebar (Explorer)",
+            keys: "⌘B",
+            checked: paneVisibility.left,
+            onClick: () => setPaneVisibility((v) => ({ ...v, left: !v.left })),
+          },
+          {
+            label: "Show Bottom Panel (RTL & Cone)",
+            keys: "⌘J",
+            checked: paneVisibility.bottom,
+            onClick: () => setPaneVisibility((v) => ({ ...v, bottom: !v.bottom })),
+          },
+          {
+            label: "Show Copilot Agent Pane",
+            keys: "⌥⌘B",
+            checked: paneVisibility.right,
+            onClick: () => setPaneVisibility((v) => ({ ...v, right: !v.right })),
+          },
+          { sep: true },
           { label: "Panel: Coverage & UCIS", checked: activeDockPanel === "coverage", onClick: () => store.openDockPanel("coverage") },
           { label: "Panel: UPF 3.1 Power", checked: activeDockPanel === "power", onClick: () => store.openDockPanel("power") },
           { label: "Panel: SVA Assertions", checked: activeDockPanel === "assertions", onClick: () => store.openDockPanel("assertions") },
           { label: "Panel: Diagnostics", checked: activeDockPanel === "diagnostics", onClick: () => store.openDockPanel("diagnostics") },
           { label: "Panel: Breakpoints & Forces", keys: "B", checked: activeDockPanel === "breakpoints", onClick: () => store.openDockPanel("breakpoints") },
+          { sep: true },
+          { label: "Overlay: SVA Assertion Markers", checked: showSvaOverlay, onClick: () => store.setShowSvaOverlay(!showSvaOverlay) },
+          { label: "Overlay: UPF 3.1 Power Bands", checked: showUpfOverlay, onClick: () => store.setShowUpfOverlay(!showUpfOverlay) },
           { sep: true },
           { label: "Zoom In", keys: "+", onClick: () => void store.zoomBy(0.65) },
           { label: "Zoom Out", keys: "-", onClick: () => void store.zoomBy(1.5) },
@@ -305,6 +401,12 @@ export function App() {
             keys: "C",
             disabled: !selectedSignal,
             onClick: () => selectedSignal && void store.runCone(selectedSignal),
+          },
+          {
+            label: "Trace Active Loads (Selected)",
+            keys: "L",
+            disabled: !selectedSignal,
+            onClick: () => selectedSignal && void store.runTraceLoads(selectedSignal),
           },
           {
             label: "Find X-Origin (Selected)",
@@ -335,7 +437,17 @@ export function App() {
         ],
       },
     ],
-    [workspace, layoutPreset, theme, showWelcome, selectedSignal, activeDockPanel],
+    [
+      workspace,
+      layoutPreset,
+      theme,
+      showWelcome,
+      selectedSignal,
+      activeDockPanel,
+      paneVisibility,
+      showSvaOverlay,
+      showUpfOverlay,
+    ],
   );
 
   const paletteCommands: PaletteCommand[] = useMemo(
@@ -344,7 +456,19 @@ export function App() {
       { id: "demo-c", group: "Demo", label: "Load 4-bit Sync Counter", detail: "demo/sync_counter.sv", run: () => void store.loadDemo("counter") },
       { id: "demo-t", group: "Demo", label: "Load Tri-State Bus", detail: "demo/tristate_bus.sv", run: () => void store.loadDemo("tristate") },
       { id: "file-open", group: "File", label: "Open .sv / .vcd / .fst File…", shortcut: "⌘O", run: () => void store.pickAndLoadFile() },
+      { id: "file-reload", group: "File", label: "Hot Reload Design (Preserve Signals & Cursors)", shortcut: "⇧⌘R", run: () => void store.reloadWorkspace() },
       { id: "layout-save", group: "Wave", label: "Save Waveform Layout (.svppw)", shortcut: "⌘S", run: () => store.saveSvppwLayout() },
+      { id: "gtkw-export", group: "Wave", label: "Export GTKWave Layout (.gtkw)", run: () => store.exportGtkw() },
+      { id: "session-export", group: "File", label: "Export Canonical Debug Session (.svpp-session)", run: () => store.exportSession() },
+      { id: "overlay-sva", group: "Wave", label: "Toggle SVA Assertion Track Markers", run: () => store.setShowSvaOverlay(!useStudioStore.getState().showSvaOverlay) },
+      { id: "overlay-upf", group: "Wave", label: "Toggle UPF 3.1 Power-Domain Shading Bands", run: () => store.setShowUpfOverlay(!useStudioStore.getState().showUpfOverlay) },
+      {
+        id: "trace-loads",
+        group: "Evidence",
+        label: "Trace Active Downstream Loads (Fan-Out @ C1)",
+        shortcut: "L",
+        run: () => selectedSignal && void store.runTraceLoads(selectedSignal),
+      },
       { id: "diff-open", group: "Evidence", label: "Run SC↔RTL Diff Traces", detail: "Seam 5 diff_traces", shortcut: "D", run: () => store.setDiffModalOpen(true) },
       { id: "whatif-open", group: "Sim", label: "Open What-If Counterfactual Force Probe", detail: "Zero side-effect snapshot + rollback", shortcut: "W", run: () => store.openWhatIf(selectedSignal, "whatif") },
       { id: "force-open", group: "Sim", label: "Force / Release / Deposit Signal", detail: "Live simulator override", run: () => store.openWhatIf(selectedSignal, "force") },
@@ -364,6 +488,27 @@ export function App() {
       { id: "layout-debug", group: "Layout", label: "Preset: Debug", run: () => store.setLayoutPreset("debug") },
       { id: "layout-ws", group: "Layout", label: "Preset: Wave + Source", run: () => store.setLayoutPreset("wave-source") },
       { id: "layout-full", group: "Layout", label: "Preset: Full (6 Panes)", run: () => store.setLayoutPreset("full") },
+      {
+        id: "pane-left",
+        group: "Layout",
+        label: "Toggle Primary Sidebar (Design Explorer)",
+        shortcut: "⌘B",
+        run: () => setPaneVisibility((v) => ({ ...v, left: !v.left })),
+      },
+      {
+        id: "pane-bottom",
+        group: "Layout",
+        label: "Toggle Bottom Panel (RTL & Schematic)",
+        shortcut: "⌘J",
+        run: () => setPaneVisibility((v) => ({ ...v, bottom: !v.bottom })),
+      },
+      {
+        id: "pane-right",
+        group: "Layout",
+        label: "Toggle Copilot Agent Pane",
+        shortcut: "⌥⌘B",
+        run: () => setPaneVisibility((v) => ({ ...v, right: !v.right })),
+      },
       { id: "zoom-in", group: "Wave", label: "Zoom In", shortcut: "+", run: () => void store.zoomBy(0.65) },
       { id: "zoom-out", group: "Wave", label: "Zoom Out", shortcut: "-", run: () => void store.zoomBy(1.5) },
       { id: "zoom-fit", group: "Wave", label: "Fit All Waveforms", shortcut: "F", run: () => void store.fitAll() },
@@ -471,6 +616,7 @@ export function App() {
           onSelectFile={(f) => void store.focusSource(f, 1)}
           onJumpBranch={(f, ln) => void store.focusSource(f, ln)}
           onToggleLineBreakpoint={(f, ln) => void store.toggleLineBreakpoint(f, ln)}
+          onAddSignalToWave={(p) => void store.addSignalsToWaveform([p])}
         />
       ),
       schematic: (
@@ -726,6 +872,42 @@ export function App() {
             <span className="pill-compact-label">{mcpLabel}</span>
           </span>
 
+          <div className="seg-group" role="group" aria-label="Pane visibility" data-testid="pane-layout-toggles">
+            <button
+              type="button"
+              className={`ico-btn ${paneVisibility.left ? "ico-active" : ""}`}
+              aria-label="Toggle Explorer sidebar"
+              aria-pressed={paneVisibility.left}
+              data-testid="tb-toggle-left"
+              title="Toggle Primary Sidebar (⌘B)"
+              onClick={() => setPaneVisibility((v) => ({ ...v, left: !v.left }))}
+            >
+              <PaneLeftIcon active={paneVisibility.left} />
+            </button>
+            <button
+              type="button"
+              className={`ico-btn ${paneVisibility.bottom ? "ico-active" : ""}`}
+              aria-label="Toggle Bottom panel"
+              aria-pressed={paneVisibility.bottom}
+              data-testid="tb-toggle-bottom"
+              title="Toggle Bottom Panel (⌘J)"
+              onClick={() => setPaneVisibility((v) => ({ ...v, bottom: !v.bottom }))}
+            >
+              <PaneBottomIcon active={paneVisibility.bottom} />
+            </button>
+            <button
+              type="button"
+              className={`ico-btn ${paneVisibility.right ? "ico-active" : ""}`}
+              aria-label="Toggle Copilot pane"
+              aria-pressed={paneVisibility.right}
+              data-testid="tb-toggle-right"
+              title="Toggle Copilot Agent Pane (⌥⌘B)"
+              onClick={() => setPaneVisibility((v) => ({ ...v, right: !v.right }))}
+            >
+              <PaneRightIcon active={paneVisibility.right} />
+            </button>
+          </div>
+
           <div className="seg-group" role="group" aria-label="Appearance and help">
             <button
               type="button"
@@ -747,13 +929,17 @@ export function App() {
             >
               {STUDIO_THEMES.map((t) => {
                 const compactLabel =
-                  t.id === "apple-calendar-light"
-                    ? "Light"
-                    : t.id === "apple-calendar-dark"
-                      ? "Dark"
-                      : t.id === "silicon-dark"
-                        ? "Silicon"
-                        : "Hi-Con";
+                  t.id === "graphite-mono-light"
+                    ? "Graphite"
+                    : t.id === "graphite-mono-dark"
+                      ? "Graphite Dk"
+                      : t.id === "apple-calendar-light"
+                        ? "Cal Light"
+                        : t.id === "apple-calendar-dark"
+                          ? "Cal Dark"
+                          : t.id === "silicon-dark"
+                            ? "Silicon"
+                            : "Hi-Con";
                 return (
                   <option key={t.id} value={t.id}>
                     {compactLabel}
@@ -786,12 +972,19 @@ export function App() {
       </MenuBar>
 
       {(statusMessage || errorMessage) && (
-        <div className={`banner ${errorMessage ? "banner-err" : "banner-ok"} small`}>
-          <span className="mono">{errorMessage ?? statusMessage}</span>
-          <span className="spacer" />
-          <button type="button" className="btn small" onClick={() => store.clearBanner()}>
-            ×
-          </button>
+        <div className="toast-region" data-testid="studio-toast" role="status" aria-live="polite">
+          <div className={`banner ${errorMessage ? "banner-err" : "banner-ok"} small`}>
+            <span className="banner-dot" aria-hidden="true" />
+            <span className="mono">{errorMessage ?? statusMessage}</span>
+            <button
+              type="button"
+              className="btn small"
+              aria-label="Dismiss notification"
+              onClick={() => store.clearBanner()}
+            >
+              ×
+            </button>
+          </div>
         </div>
       )}
 
@@ -811,6 +1004,7 @@ export function App() {
             slots={slots}
             dark={getThemeById(theme).colorScheme === "dark"}
             activePanel={activeDockPanel}
+            paneVisibility={paneVisibility}
           />
         )}
       </main>
@@ -934,6 +1128,28 @@ export function App() {
           </div>
         </div>
       )}
+
+      <input
+        ref={sessionImportRef}
+        type="file"
+        accept={importKind === "gtkw" ? ".gtkw,.txt" : ".svpp-session,.svppw,.json"}
+        data-testid="session-import-input"
+        style={{ display: "none" }}
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          e.target.value = "";
+          if (!f) return;
+          void f.text().then((txt) => {
+            if (importKind === "gtkw" || f.name.endsWith(".gtkw")) {
+              void store.importGtkw(txt);
+            } else if (f.name.endsWith(".svppw")) {
+              void store.loadSvppwLayout(txt);
+            } else {
+              void store.importSession(txt);
+            }
+          });
+        }}
+      />
     </div>
   );
 }

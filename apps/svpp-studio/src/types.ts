@@ -82,6 +82,50 @@ export interface SvppwLayout {
   viewport?: UiViewport;
 }
 
+export interface SvppSessionFile {
+  schema: "svpp.session/1";
+  version: 1;
+  source_path: string | null;
+  demo_key: string | null;
+  signals: string[];
+  groups: TraceGroup[];
+  signalConfigs: Record<string, TraceSignalConfig>;
+  expandedBuses: string[];
+  markers: WaveMarker[];
+  radix?: Radix;
+  viewport?: UiViewport;
+  theme?: ThemeMode;
+  layoutPreset?: LayoutPreset;
+  showSvaOverlay?: boolean;
+  showUpfOverlay?: boolean;
+}
+
+export interface WcpSignalColorEvent {
+  signal: string;
+  color: string;
+}
+
+export interface ActiveLoadEntry {
+  signal: string;
+  width: number;
+  process_kind: string;
+  source_loc: string;
+  self_feedback: boolean;
+  value: string;
+  has_x: boolean;
+  has_z: boolean;
+  last_change_time: number;
+}
+
+export interface ActiveLoadsPayload {
+  schema: "svpp.loads/1";
+  signal: string;
+  query_time: number;
+  source_value: string;
+  count: number;
+  loads: ActiveLoadEntry[];
+}
+
 export type PromptIntentKind =
   | "conversational"
   | "general_sv"

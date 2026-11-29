@@ -15,6 +15,7 @@ import {
 } from "./mockData";
 import type {
   ActiveForceEntry,
+  ActiveLoadsPayload,
   AssertionsReportPayload,
   BreakpointEntry,
   BreakpointKind,
@@ -48,6 +49,7 @@ import type {
   StartOllamaJobRequest,
   UiState,
   WaveformWindowPayload,
+  WcpSignalColorEvent,
   WhatIfForceInput,
   WhatIfResponse,
   WorkspaceSummary,
@@ -57,6 +59,7 @@ export type UnlistenFn = () => void;
 
 export interface StudioEventHandlers {
   onUiState?: (state: UiState) => void;
+  onWcpSignalColor?: (ev: WcpSignalColorEvent) => void;
   onOllamaStatus?: (status: OllamaStatusPayload) => void;
   onOllamaChunk?: (chunk: OllamaChunkEvent) => void;
   onOllamaJob?: (job: OllamaJobStatus) => void;
@@ -178,6 +181,19 @@ export function connectLiveEventStream(
         if (typeof raw !== "string") return;
         try {
           emitUiState(JSON.parse(raw) as UiState);
+        } catch {
+          // Ignore malformed frame.
+        }
+      });
+      es.addEventListener("wcp_signal_color", (ev: Event) => {
+        if (closed) return;
+        const raw = (ev as MessageEvent).data;
+        if (typeof raw !== "string") return;
+        try {
+          const parsed = JSON.parse(raw) as WcpSignalColorEvent;
+          if (parsed && typeof parsed.signal === "string" && typeof parsed.color === "string") {
+            handlers.onWcpSignalColor?.(parsed);
+          }
         } catch {
           // Ignore malformed frame.
         }
@@ -1983,5 +1999,65 @@ export const backend = {
     }
     mockBreakpoints = mockBreakpoints.filter((b) => b.id !== id);
     return { breakpoints: structuredClone(mockBreakpoints) };
+  },
+
+  async reloadWorkspace(): Promise<WorkspaceSummary> {
+    if (isTauriRuntime()) {
+      return invoke<WorkspaceSummary>("reload_workspace", {});
+    }
+    // Preserve watched signals and cursors in mock mode
+    const prevWatched = [...mockState.ui_state.watched_signals];
+    const prevVp = { ...mockState.ui_state.viewport };
+    const demoKey = (mockState.demo_key ?? "x-origin") as DemoKey;
+    const fresh = createMockWorkspace(demoKey);
+    fresh.ui_state.watched_signals = prevWatched.length ? prevWatched : fresh.ui_state.watched_signals;
+    fresh.ui_state.viewport = prevVp;
+    fresh.ui_state.revision = mockState.ui_state.revision + 1;
+    mockState = fresh;
+    notifyMock();
+    return structuredClone(mockState);
+  },
+
+  async traceActiveLoads(signal: string, time?: number): Promise<ActiveLoadsPayload> {
+    if (isTauriRuntime()) {
+      return invoke<ActiveLoadsPayload>("trace_active_loads", {
+        signal,
+        ...(time !== undefined ? { time } : {}),
+      });
+    }
+    const qTime = time ?? mockState.ui_state.viewport.cursor_primary ?? mockState.end_time;
+    const allSigs = mockState.scopes.flatMap((sc) => sc.signals);
+    const idx = allSigs.findIndex((s) => s.path === signal);
+    const nextSig = idx >= 0 && idx + 1 < allSigs.length ? allSigs[idx + 1] : null;
+    const loads = nextSig
+      ? [
+          {
+            signal: nextSig.path,
+            width: nextSig.width,
+            process_kind: "always_ff",
+            source_loc: mockState.source_path ? `${mockState.source_path}:18` : "demo/x_origin_pipe.sv:18",
+            self_feedback: false,
+            value: "8'hXX",
+            has_x: true,
+            has_z: false,
+            last_change_time: qTime,
+          },
+        ]
+      : [];
+    return {
+      schema: "svpp.loads/1",
+      signal,
+      query_time: qTime,
+      source_value: "8'hXX",
+      count: loads.length,
+      loads,
+    };
+  },
+
+  async sendWcp(command: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (isTauriRuntime()) {
+      return invokeEndpoint<Record<string, unknown>>("/api/wcp", command);
+    }
+    return { type: "response", ok: true, command: String(command.command ?? "noop") };
   },
 };

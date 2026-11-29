@@ -16,18 +16,21 @@ describe("SV++ Studio swappable theme engine", () => {
     delete document.documentElement.dataset.theme;
   });
 
-  it("defaults to apple-calendar-light when localStorage is empty or invalid", () => {
-    expect(DEFAULT_THEME_ID).toBe("apple-calendar-light");
-    expect(loadSavedTheme()).toBe("apple-calendar-light");
+  it("defaults to graphite-mono-light when localStorage is empty or invalid", () => {
+    expect(DEFAULT_THEME_ID).toBe("graphite-mono-light");
+    expect(loadSavedTheme()).toBe("graphite-mono-light");
 
     window.localStorage.setItem(THEME_STORAGE_KEY, "nonexistent-preset");
-    expect(loadSavedTheme()).toBe("apple-calendar-light");
+    expect(loadSavedTheme()).toBe("graphite-mono-light");
     expect(isThemeId("nonexistent-preset")).toBe(false);
-    expect(isThemeId("apple-calendar-light")).toBe(true);
+    expect(isThemeId("graphite-mono-light")).toBe(true);
+    expect(isThemeId("graphite-mono-dark")).toBe(true);
   });
 
-  it("applies dataset.theme, CSS custom properties, and persists svpp.theme across all 4 presets", () => {
+  it("applies dataset.theme, CSS custom properties, and persists svpp.theme across all 6 presets", () => {
     expect(STUDIO_THEMES.map((t) => t.id)).toEqual([
+      "graphite-mono-light",
+      "graphite-mono-dark",
       "apple-calendar-light",
       "apple-calendar-dark",
       "silicon-dark",
@@ -45,21 +48,27 @@ describe("SV++ Studio swappable theme engine", () => {
         preset.tokens["--accent"],
       );
       expect(document.documentElement.style.getPropertyValue("--bg")).toBe(preset.tokens["--bg"]);
+      expect(document.documentElement.style.getPropertyValue("--sidebar")).toBe(
+        preset.tokens["--sidebar"],
+      );
     }
   });
 
-  it("resolves Apple Calendar Light and dark waveform canvas palettes directly from CSS tokens", () => {
-    applyTheme("apple-calendar-light");
-    const lightPal = readWaveformPalette("apple-calendar-light");
+  it("resolves Graphite Mono Light and Dark waveform canvas palettes directly from CSS tokens", () => {
+    applyTheme("graphite-mono-light");
+    const lightPal = readWaveformPalette("graphite-mono-light");
     expect(lightPal.bg).toBe("#ffffff");
-    expect(lightPal.c1).toBe("#ff3b30");
-    expect(lightPal.one).toBe("#34c759");
-    expect(lightPal.busStroke).toBe("#007aff");
+    expect(lightPal.c1).toBe("#18181b");
+    expect(lightPal.c2).toBe("#4f46e5");
+    expect(lightPal.one).toBe("#15803d");
+    expect(lightPal.busStroke).toBe("#2563eb");
 
-    applyTheme("apple-calendar-dark");
-    const darkPal = readWaveformPalette("apple-calendar-dark");
-    expect(darkPal.bg).toBe("#1c1c1e");
-    expect(darkPal.c1).toBe("#ff453a");
-    expect(getThemeById("apple-calendar-dark").colorScheme).toBe("dark");
+    applyTheme("graphite-mono-dark");
+    const darkPal = readWaveformPalette("graphite-mono-dark");
+    expect(darkPal.bg).toBe("#16181c");
+    expect(darkPal.c1).toBe("#f4f4f5");
+    expect(darkPal.c2).toBe("#818cf8");
+    expect(darkPal.one).toBe("#4ade80");
+    expect(getThemeById("graphite-mono-dark").colorScheme).toBe("dark");
   });
 });

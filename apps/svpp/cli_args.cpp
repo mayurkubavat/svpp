@@ -33,6 +33,7 @@ void PrintHelp() {
       "  sv++ cov-merge   <in1.xml> [in2.xml ...] -o <out.xml>\n"
       "  sv++ cov-report  <db.xml> [--json]\n"
       "  sv++ mcp         [--ui-bridge-dir <dir>] [--sim-only]\n"
+      "  sv++ studio      [--port <N>] <status|open|add-signals|cursor|zoom|sim|reload|loads|wcp>\n"
       "  sv++ -gui        [file.sv]\n"
       "\n"
       "Simulation Options:\n"

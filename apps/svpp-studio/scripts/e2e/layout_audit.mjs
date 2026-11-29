@@ -12,8 +12,8 @@
 import { sleep } from "./cdp_client.mjs";
 
 export const AUDIT_THEMES = [
-  { id: "apple-calendar-light", label: "Light" },
-  { id: "apple-calendar-dark", label: "Dark" },
+  { id: "graphite-mono-light", label: "Graphite Light" },
+  { id: "graphite-mono-dark", label: "Graphite Dark" },
   { id: "high-contrast", label: "Hi-Con" },
 ];
 
@@ -559,9 +559,9 @@ export async function runThemeAndViewportSweep(cdp, opts = {}) {
       }
     }
   } finally {
-    // Restore canonical Light @ 1440x900 after sweep
+    // Restore canonical Graphite Mono Light @ 1440x900 after sweep
     try {
-      await cdp.selectOption('[data-testid="theme-switcher"]', "apple-calendar-light");
+      await cdp.selectOption('[data-testid="theme-switcher"]', "graphite-mono-light");
       await cdp.setViewport(1440, 900, 2);
     } catch {
       // ignore teardown errors

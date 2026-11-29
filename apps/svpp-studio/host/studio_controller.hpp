@@ -185,6 +185,17 @@ class StudioController {
   [[nodiscard]] Result<std::string> DispatchRpc(std::string_view method,
                                                 std::string_view args_json);
 
+  /// Dispatches a Waveform Control Protocol v0 (WCP) JSON command (`POST /api/wcp`).
+  [[nodiscard]] Result<std::string> DispatchWcpCommand(std::string_view wcp_json);
+
+  /// Hot-reloads the active file or demo while preserving watched signals & viewport cursors.
+  [[nodiscard]] Status ReloadWorkspace();
+
+  /// Traces downstream active loads (fan-out) reading `signal_path` at `query_time`
+  /// (`svpp.loads/1`).
+  [[nodiscard]] Result<std::string> TraceActiveLoadsJson(std::string_view signal_path,
+                                                         uint64_t query_time);
+
   /// Polls the filesystem atomic mailbox (`inbox/` -> `outbox/`) for live `sv++ mcp` commands.
   void PollMailboxOnce();
 

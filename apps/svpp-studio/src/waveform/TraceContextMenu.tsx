@@ -23,6 +23,7 @@ export interface TraceContextMenuProps {
   onSetSignalConfig?: (path: string, partial: Partial<TraceSignalConfig>) => void;
   onToggleExpandBus?: (path: string) => void;
   onRunCone: (path: string) => void;
+  onTraceLoads?: (path: string) => void;
   onRunXOrigin: (path: string) => void;
   onWhyValue?: (path: string) => void;
   onOpenForce?: (path: string) => void;
@@ -59,6 +60,7 @@ export function TraceContextMenu({
   onSetSignalConfig,
   onToggleExpandBus,
   onRunCone,
+  onTraceLoads,
   onRunXOrigin,
   onWhyValue,
   onOpenForce,
@@ -148,6 +150,21 @@ export function TraceContextMenu({
           <span>Trace Driver Cone</span>
           <span className="muted mono small">Ctrl+D</span>
         </button>
+        {onTraceLoads && (
+          <button
+            type="button"
+            role="menuitem"
+            className="menu-item"
+            data-testid="ctx-action-loads"
+            onClick={() => {
+              onTraceLoads(row.path);
+              onClose();
+            }}
+          >
+            <span>Trace Active Loads</span>
+            <span className="muted mono small">L</span>
+          </button>
+        )}
         <button
           type="button"
           role="menuitem"

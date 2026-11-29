@@ -11,6 +11,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { computeHitTestPoints, modifierBitmask, resolveKeyDefinition } from "./cdp_client.mjs";
+import { createMockOllamaServer, createSeededRng, pickWeighted } from "./complex_ops.mjs";
 import {
   FEATURE_COVERAGE_MATRIX,
   isQuantizedToTimescale,
@@ -251,7 +252,7 @@ describe("Layer 4 pure-Node PNG codec & pixel-diff comparator", () => {
 });
 
 describe("CLI argument parser", () => {
-  it("parses --bin, --suite, --out-dir, --check-goldens, and --continue-on-failure", () => {
+  it("parses --bin, --suite, --out-dir, --check-goldens, --fuzz-seed, and --continue-on-failure", () => {
     const parsed = parseArgs([
       "node",
       "e2e_browser_test.mjs",
@@ -263,10 +264,58 @@ describe("CLI argument parser", () => {
       "out/shots",
       "--check-goldens",
       "--continue-on-failure",
+      "--fuzz-seed",
+      "4242",
+      "--fuzz-steps",
+      "18",
     ]);
     assert.ok(parsed.hostBin.endsWith("out/build/release/apps/svpp-studio/svpp-studio"));
     assert.deepEqual(parsed.suites, ["menubar", "layout", "visual"]);
     assert.equal(parsed.checkGoldens, true);
     assert.equal(parsed.continueOnFailure, true);
+    assert.equal(parsed.fuzzSeed, 4242);
+    assert.equal(parsed.fuzzSteps, 18);
+  });
+});
+
+describe("Complex operations harness helpers (PRNG & controllable mock Ollama server)", () => {
+  it("produces deterministic reproducible sequences from createSeededRng and pickWeighted", () => {
+    const a = createSeededRng(20261129);
+    const b = createSeededRng(20261129);
+    const seqA = Array.from({ length: 10 }, () => a());
+    const seqB = Array.from({ length: 10 }, () => b());
+    assert.deepEqual(seqA, seqB);
+
+    const items = [
+      { name: "low", weight: 1 },
+      { name: "high", weight: 9 },
+    ];
+    let highCount = 0;
+    for (let i = 0; i < 100; ++i) {
+      if (pickWeighted(a, items).name === "high") highCount++;
+    }
+    assert.ok(highCount > 70, `Expected weighted high pick >70/100, got ${highCount}`);
+  });
+
+  it("serves real /api/tags, /api/ps, and /api/show responses from createMockOllamaServer", async () => {
+    const srv = createMockOllamaServer();
+    const port = await srv.start();
+    try {
+      const tagsRes = await fetch(`http://127.0.0.1:${port}/api/tags`);
+      assert.equal(tagsRes.status, 200);
+      const tags = await tagsRes.json();
+      assert.equal(tags.models[0].name, "qwen2.5-coder:7b");
+
+      const showRes = await fetch(`http://127.0.0.1:${port}/api/show`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "qwen2.5-coder:7b" }),
+      });
+      assert.equal(showRes.status, 200);
+      const show = await showRes.json();
+      assert.ok(show.capabilities.includes("tools"));
+    } finally {
+      await srv.close();
+    }
   });
 });

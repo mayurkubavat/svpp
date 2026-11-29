@@ -76,6 +76,28 @@ Result<std::string> StudioController::DispatchRpc(std::string_view method,
       const std::scoped_lock lk(mu_);
       return BuildWorkspaceSummaryJsonUnlocked();
     }
+    if (method == "reload_workspace") {
+      SVPP_RETURN_IF_ERROR(ReloadWorkspace());
+      const std::scoped_lock lk(mu_);
+      return BuildWorkspaceSummaryJsonUnlocked();
+    }
+    if (method == "wcp_command") {
+      return DispatchWcpCommand(args_json);
+    }
+    if (method == "trace_active_loads") {
+      const auto sig = detail::OptStr(args, "signal");
+      if (!sig.has_value() || sig->empty()) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kInvalidOption, "trace_active_loads: missing 'signal'"));
+      }
+      uint64_t q_time = 0;
+      {
+        const std::scoped_lock lk(mu_);
+        q_time = detail::OptU64(args, "time")
+                     .value_or(ui_.Snapshot().viewport.cursor_primary.value_or(last_run_.end_time));
+      }
+      return TraceActiveLoadsJson(*sig, q_time);
+    }
     if (method == "get_ui_state") {
       return GetUiStateJson();
     }

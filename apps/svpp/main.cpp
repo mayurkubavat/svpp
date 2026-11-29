@@ -368,6 +368,9 @@ int main(int argc, char** argv) {
     if (sub == "cocotb") {
       return HandleCocotbSubcommand(argc, argv);
     }
+    if (sub == "studio") {
+      return HandleStudioSubcommand(argc, argv);
+    }
   }
 
   ParsedInputs in;

@@ -110,8 +110,42 @@ export const FEATURE_COVERAGE_MATRIX = [
   { id: "F-50", suite: "workbench", layer: "L2", feature: "Force/Release: Live force 8'hAA & release verified via /rpc/get_workspace_summary" },
 
   // Layer 4 Visual Regression & Runtime Hygiene (2)
-  { id: "F-51", suite: "visual", layer: "L4", feature: "Visual Regression: 6 canonical PNGs (Light/Dark/Hi-Con, Menu, Narrow Copilot, Wave)" },
+  { id: "F-51", suite: "visual", layer: "L4", feature: "Visual Regression: 6 canonical PNGs (Graphite Light/Dark/Hi-Con, Menu, Narrow Copilot, Wave)" },
   { id: "F-52", suite: "workbench", layer: "L2", feature: "Runtime Hygiene: ZERO console.error & ZERO uncaught page exceptions" },
+
+  // Complex Operations, Automation Bus, Focus Contracts & Motion (6)
+  { id: "F-53", suite: "complex", layer: "L2", feature: "Automation Bus: window.__SVPP_STUDIO__ typed dispatch, Dockview snapshot & Canvas2D audit" },
+  { id: "F-54", suite: "complex", layer: "L2", feature: "Cmd+K Command Center: focus trap, fuzzy search execution & exact Escape focus restoration" },
+  { id: "F-55", suite: "complex", layer: "L2", feature: "IDE 3-Pane Toggles: Cmd+B / Cmd+J / Opt+Cmd+B & toolbar buttons preserve zero collisions" },
+  { id: "F-56", suite: "complex", layer: "L3", feature: "VaporView Keys 1-6 & 0: live per-signal color override with zero Canvas2D NaN violations" },
+  { id: "F-57", suite: "complex", layer: "L2", feature: "Portal Context Menu: edge-row right-click viewport clamping within [0,W]x[0,H]" },
+  { id: "F-58", suite: "complex", layer: "L2", feature: "Floating Toast: bottom-center status toast causes 0px workbench layout shift & dismisses" },
+
+  // Real Chunk-by-Chunk HTTP SSE AI Agent Streaming (4)
+  { id: "F-59", suite: "sse", layer: "L2", feature: "Copilot Live Discovery: mock Ollama /api/tags + /api/ps + /api/show populates model picker" },
+  { id: "F-60", suite: "sse", layer: "L2", feature: "Copilot Live Tool-Call SSE: find_x_origin execution card + expandable svpp.evidence/1" },
+  { id: "F-61", suite: "sse", layer: "L2", feature: "Copilot Live Cancellation: Stop button aborts open stream with zero stuck streaming pills" },
+  { id: "F-62", suite: "sse", layer: "L2", feature: "Copilot Error Recovery: abrupt mid-stream server drop recovers gracefully without crash" },
+
+  // Deterministic Seeded Model-Based UI Fuzzer (3)
+  { id: "F-63", suite: "fuzz", layer: "L3", feature: "Model-Based Fuzzer: seeded 32-step randomized multi-pane/theme/zoom/color walk" },
+  { id: "F-64", suite: "fuzz", layer: "L3", feature: "Continuous Invariant Oracle: 0 Canvas2D NaN violations & 0 invalid Dockview rects per step" },
+  { id: "F-65", suite: "fuzz", layer: "L3", feature: "Fuzzer Hygiene: 0 orphaned dropzones & 0 toolbar button collisions across random resizes" },
+
+  // GUI <-> CLI <-> C++23 Kernel Differential Parity (3)
+  { id: "F-66", suite: "parity", layer: "L3", feature: "GUI<->CLI Parity: sv++ inspect signal inventory, widths, values & X-flags match Studio RPC" },
+  { id: "F-67", suite: "parity", layer: "L3", feature: "GUI<->CLI Parity: sv++ x-origin causal root matches Studio run_x_origin evidence packet" },
+  { id: "F-68", suite: "parity", layer: "L3", feature: "Kernel Hot-Reload Hygiene: 3 consecutive load_file cycles preserve identical state (0 leaks)" },
+
+  // Phase 3A/3B: Live `sv++ studio` Remote CLI, WCP v0, Interchange, Verdi Cross-Probe & SVA/UPF Overlays (8)
+  { id: "F-69", suite: "phase3", layer: "L3", feature: "Remote CLI + WCP SSE: `sv++ studio cursor` live-syncs C1/C2 cursors in Chromium" },
+  { id: "F-70", suite: "phase3", layer: "L3", feature: "Remote CLI + WCP SSE: `sv++ studio color` live-recolors waveform track via wcp_signal_color" },
+  { id: "F-71", suite: "phase3", layer: "L3", feature: "Workspace Hot-Reload: `sv++ studio reload` preserves watched signals & cursors live" },
+  { id: "F-72", suite: "phase3", layer: "L3", feature: "Verdi Active Loads: `sv++ studio loads` & `L` hotkey trace downstream fan-out (`svpp.loads/1`)" },
+  { id: "F-73", suite: "phase3", layer: "L2", feature: "GTKWave Interchange: bidirectional `.gtkw` export/import roundtrip" },
+  { id: "F-74", suite: "phase3", layer: "L2", feature: "Canonical Session: recursively sorted-key `.svpp-session` idempotent roundtrip" },
+  { id: "F-75", suite: "phase3", layer: "L2", feature: "Verdi Cross-Probe: `N`/`Shift+N` edge stepping, canvas double-click driver jump & `Ctrl+W`" },
+  { id: "F-76", suite: "phase3", layer: "L3", feature: "SVA/UPF Canvas2D Overlays: assertion glyphs & UPF 3.1 domain bands with 0 NaN violations" },
 ];
 
 // -----------------------------------------------------------------------------
@@ -215,7 +249,7 @@ async function getWaveformMeta(cdp, baseUrl) {
 
 export async function runMenuBarSuite(cdp) {
   const menuLabels = ["File", "Demos", "View", "Evidence", "Help"];
-  const testedThemes = ["apple-calendar-light", "apple-calendar-dark"];
+  const testedThemes = ["graphite-mono-light", "graphite-mono-dark"];
 
   for (const themeId of testedThemes) {
     await cdp.selectOption('[data-testid="theme-switcher"]', themeId);
@@ -254,13 +288,13 @@ export async function runMenuBarSuite(cdp) {
   }
 
   // Click real items through the unoccluded Portal menus:
-  // 1) View -> Theme: Apple Calendar Light
+  // 1) View -> Theme: Graphite Mono Light
   await cdp.realClick(await findMenuTriggerSelector(cdp, "View"));
   let dropSel = await findOpenMenuDropdownSelector(cdp, "View");
-  await clickMenuItemByText(cdp, dropSel, "Apple Calendar Light");
+  await clickMenuItemByText(cdp, dropSel, "Graphite Mono Light");
   await cdp.waitForCondition(
-    "View menu switched theme to Light",
-    `return document.documentElement.dataset.theme === "apple-calendar-light";`,
+    "View menu switched theme to Graphite Mono Light",
+    `return document.documentElement.dataset.theme === "graphite-mono-light";`,
     4000,
   );
 
@@ -1018,7 +1052,7 @@ export async function runWorkbenchSuite(cdp, baseUrl) {
   await cdp.realClick('[data-testid="tb-theme-toggle"]', { verifyUnoccluded: true });
   const themeAfter = await cdp.evalJs(`return document.documentElement.dataset.theme || "";`);
   assert(themeBefore !== themeAfter, `Theme toggle did not switch theme (${themeBefore} -> ${themeAfter})`);
-  await cdp.selectOption('[data-testid="theme-switcher"]', "apple-calendar-light");
+  await cdp.selectOption('[data-testid="theme-switcher"]', "graphite-mono-light");
 
   await cdp.realClick('[data-testid="tb-command-palette"]', { verifyUnoccluded: true });
   const palSel = await cdp.waitForAnySelector(['.palette-modal', '[role="dialog"]'], 4000);

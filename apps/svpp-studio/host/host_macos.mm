@@ -112,7 +112,9 @@ BOOL IsSupportedDocumentExtension(NSString* path) {
 
 }  // namespace
 
-@interface SvppAppDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate>
+@interface SvppAppDelegate
+    : NSObject <NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate,
+                WKScriptMessageHandler>
 @property(nonatomic, strong) NSWindow* mainWindow;
 @property(nonatomic, strong) WKWebView* webView;
 @property(nonatomic, copy) NSString* initialUrl;
@@ -242,17 +244,24 @@ BOOL IsSupportedDocumentExtension(NSString* path) {
   if (self.mainWindow == nil) {
     NSRect frame = NSMakeRect(0, 0, 1440, 900);
     NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
-                              NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
+                              NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable |
+                              NSWindowStyleMaskFullSizeContentView;
     NSWindow* window = [[NSWindow alloc] initWithContentRect:frame
                                                    styleMask:style
                                                      backing:NSBackingStoreBuffered
                                                        defer:NO];
     [window setTitle:self.windowTitle];
+    [window setTitleVisibility:NSWindowTitleHidden];
+    [window setTitlebarAppearsTransparent:YES];
+    [window setMovableByWindowBackground:NO];
     [window setReleasedWhenClosed:NO];
     [window setDelegate:self];
     [window center];
 
     WKWebViewConfiguration* config = [[WKWebViewConfiguration alloc] init];
+    WKUserContentController* ucc = [[WKUserContentController alloc] init];
+    [ucc addScriptMessageHandler:self name:@"svppWindow"];
+    [config setUserContentController:ucc];
     WKWebView* webview = [[WKWebView alloc] initWithFrame:frame configuration:config];
     [webview setAutoresizingMask:(NSViewWidthSizable | NSViewHeightSizable)];
     [webview setNavigationDelegate:self];
@@ -271,6 +280,32 @@ BOOL IsSupportedDocumentExtension(NSString* path) {
   }
   [self.mainWindow makeKeyAndOrderFront:nil];
   [[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
+}
+
+- (void)userContentController:(WKUserContentController*)userContentController
+      didReceiveScriptMessage:(WKScriptMessage*)message {
+  (void)userContentController;
+  if (![[message name] isEqualToString:@"svppWindow"] || self.mainWindow == nil) {
+    return;
+  }
+  id body = [message body];
+  NSString* action = nil;
+  if ([body isKindOfClass:[NSDictionary class]]) {
+    id raw = [(NSDictionary*)body objectForKey:@"action"];
+    if ([raw isKindOfClass:[NSString class]]) {
+      action = (NSString*)raw;
+    }
+  } else if ([body isKindOfClass:[NSString class]]) {
+    action = (NSString*)body;
+  }
+  if ([action isEqualToString:@"startDragging"]) {
+    NSEvent* ev = [NSApp currentEvent];
+    if (ev != nil) {
+      [self.mainWindow performWindowDragWithEvent:ev];
+    }
+  } else if ([action isEqualToString:@"toggleZoom"]) {
+    [self.mainWindow performZoom:nil];
+  }
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification*)notification {
@@ -295,6 +330,8 @@ BOOL IsSupportedDocumentExtension(NSString* path) {
 - (void)windowWillClose:(NSNotification*)notification {
   if ([notification object] == self.mainWindow) {
     self.webViewReady = NO;
+    [[[self.webView configuration] userContentController]
+        removeScriptMessageHandlerForName:@"svppWindow"];
     [self.webView setNavigationDelegate:nil];
     self.webView = nil;
     self.mainWindow = nil;

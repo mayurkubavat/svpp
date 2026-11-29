@@ -228,6 +228,13 @@ export function TraceView({
   const whySignalValue = useStudioStore((s) => s.whySignalValue);
   const goToSignalSource = useStudioStore((s) => s.goToSignalSource);
   const focusSource = useStudioStore((s) => s.focusSource);
+  const storeRunCone = useStudioStore((s) => s.runCone);
+  const runTraceLoads = useStudioStore((s) => s.runTraceLoads);
+  const openDockPanel = useStudioStore((s) => s.openDockPanel);
+  const assertionsReport = useStudioStore((s) => s.assertionsReport);
+  const powerReport = useStudioStore((s) => s.powerReport);
+  const showSvaOverlay = useStudioStore((s) => s.showSvaOverlay);
+  const showUpfOverlay = useStudioStore((s) => s.showUpfOverlay);
 
   const rootRef = useRef<HTMLDivElement>(null);
   const canvasHostRef = useRef<HTMLDivElement>(null);
@@ -256,6 +263,12 @@ export function TraceView({
   const [isPanning, setIsPanning] = useState(false);
 
   const gestureRef = useRef<PointerGesture | null>(null);
+  const camRef = useRef<{ start: number; end: number; initialized: boolean; rafId: number }>({
+    start: 0,
+    end: 100,
+    initialized: false,
+    rafId: 0,
+  });
 
   const timescale = useMemo(
     () => resolveTimescale(waveform, workspace),
@@ -515,7 +528,16 @@ export function TraceView({
         onRunCone(selectedSignal);
         return;
       }
-      if (e.key === "Tab" && selectedSignal && (insideWave || document.activeElement === document.body)) {
+      if (lower === "l" && !e.metaKey && !e.ctrlKey && !e.altKey && selectedSignal) {
+        e.preventDefault();
+        void runTraceLoads(selectedSignal);
+        return;
+      }
+      if (
+        (e.key === "Tab" || (lower === "n" && !e.metaKey && !e.ctrlKey && !e.altKey)) &&
+        selectedSignal &&
+        (e.key !== "Tab" || insideWave || document.activeElement === document.body)
+      ) {
         const row = rows.find((r) => r.path === selectedSignal) ?? null;
         if (row) {
           e.preventDefault();
@@ -533,6 +555,23 @@ export function TraceView({
           e.preventDefault();
           onRemoveSignal(selectedSignal);
         }
+        return;
+      }
+      // VaporView-style keys 1-6 (and 0 for Default) recolor the selected signal on the fly
+      if (
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        selectedSignal &&
+        onSetSignalConfig &&
+        /^[0-6]$/.test(e.key)
+      ) {
+        const idx = Number(e.key);
+        const preset = TRACE_COLOR_PRESETS[idx];
+        if (preset) {
+          e.preventDefault();
+          onSetSignalConfig(selectedSignal, { color: preset.id });
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -549,34 +588,97 @@ export function TraceView({
     zoomBack,
     zoomForward,
     onRunCone,
+    runTraceLoads,
     centerCursorAt,
     onRemoveSignal,
+    onSetSignalConfig,
   ]);
 
-  // Paint HiDPI Canvas
+  // Paint HiDPI Canvas with smooth GPU-friendly rAF camera lerp (ProMotion 60/120Hz safe;
+  // snaps immediately under prefers-reduced-motion, active drag/pan, or jsdom).
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    renderWaveformCanvas({
-      canvas,
-      canvasW,
-      totalH,
-      displayRows,
-      annotations,
-      markers: waveMarkers,
-      tStart,
-      tEnd,
-      c1,
-      c2,
-      radix,
-      theme,
-      timescale,
-      hover: hoverIndicator,
-    });
+    const cam = camRef.current;
+    if (cam.rafId) {
+      cancelAnimationFrame(cam.rafId);
+      cam.rafId = 0;
+    }
+
+    const paint = (curStart: number, curEnd: number) => {
+      renderWaveformCanvas({
+        canvas,
+        canvasW,
+        totalH,
+        displayRows,
+        annotations,
+        markers: waveMarkers,
+        assertions: assertionsReport?.items ?? [],
+        powerReport,
+        showSvaOverlay,
+        showUpfOverlay,
+        tStart: curStart,
+        tEnd: curEnd,
+        c1,
+        c2,
+        radix,
+        theme,
+        timescale,
+        hover: hoverIndicator,
+      });
+    };
+
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const isJsdom = typeof navigator !== "undefined" && /jsdom/i.test(navigator.userAgent);
+    const spanChanged =
+      cam.initialized &&
+      (Math.abs(tStart - cam.start) > 0.05 || Math.abs(tEnd - cam.end) > 0.05);
+
+    if (!cam.initialized || !spanChanged || reducedMotion || isJsdom || gestureRef.current !== null) {
+      cam.start = tStart;
+      cam.end = tEnd;
+      cam.initialized = true;
+      paint(tStart, tEnd);
+      return;
+    }
+
+    const fromStart = cam.start;
+    const fromEnd = cam.end;
+    const durMs = 150;
+    const t0 = performance.now();
+
+    const stepFrame = (now: number) => {
+      const u = Math.min(1, (now - t0) / durMs);
+      const ease = 1 - Math.pow(1 - u, 3);
+      cam.start = fromStart + (tStart - fromStart) * ease;
+      cam.end = fromEnd + (tEnd - fromEnd) * ease;
+      paint(cam.start, cam.end);
+      if (u < 1) {
+        cam.rafId = requestAnimationFrame(stepFrame);
+      } else {
+        cam.start = tStart;
+        cam.end = tEnd;
+        cam.rafId = 0;
+      }
+    };
+    cam.rafId = requestAnimationFrame(stepFrame);
+    return () => {
+      if (cam.rafId) {
+        cancelAnimationFrame(cam.rafId);
+        cam.rafId = 0;
+      }
+    };
   }, [
     displayRows,
     annotations,
     waveMarkers,
+    assertionsReport,
+    powerReport,
+    showSvaOverlay,
+    showUpfOverlay,
     canvasW,
     totalH,
     tStart,
@@ -798,6 +900,16 @@ export function TraceView({
     if (localY <= RULER_H) {
       const snappedT = xToSnappedTime(localX);
       handleDropMarkerAt(snappedT);
+      return;
+    }
+    const drow = findDisplayRowAtY(displayRows, localY);
+    if (drow && (drow.kind === "signal" || drow.kind === "bit")) {
+      const info = computePointerTime(localX, localY);
+      const targetPath = drow.kind === "bit" ? drow.parentPath : drow.row.path;
+      onSelectSignal(targetPath);
+      onFocusTime(tStart, tEnd, info.time, c2);
+      openDockPanel("source");
+      void storeRunCone(targetPath, info.time);
     }
   };
 
@@ -855,6 +967,8 @@ export function TraceView({
       data-precision-step={String(step)}
       data-time-unit={timescale.time_unit_label}
       data-timescale-str={timescale.timescale_str}
+      data-sva-overlay={showSvaOverlay ? "true" : "false"}
+      data-upf-overlay={showUpfOverlay ? "true" : "false"}
       onDragOver={onContainerDragOver}
       onDragLeave={onContainerDragLeave}
       onDrop={onContainerDrop}
@@ -1335,6 +1449,7 @@ export function TraceView({
           onSetSignalConfig={onSetSignalConfig}
           onToggleExpandBus={onToggleExpandBus}
           onRunCone={onRunCone}
+          onTraceLoads={(p) => void runTraceLoads(p)}
           onRunXOrigin={onRunXOrigin}
           onWhyValue={(p) => void whySignalValue(p)}
           onOpenForce={onOpenForce}

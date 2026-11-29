@@ -2,6 +2,9 @@
 
 import { readWaveformPalette, type ThemeId } from "../themes";
 import type {
+  AssertionSummary,
+  PowerDomainSummary,
+  PowerReportPayload,
   Radix,
   SignalTraceRow,
   TraceDisplayMode,
@@ -23,6 +26,7 @@ import {
   niceTimescaleTickStep,
   type TimescaleMeta,
 } from "./timescale";
+import { createValidatingContext, recordCanvasRenderMeta } from "./validatingCanvasProxy";
 
 export const RULER_H = 26;
 export const GROUP_ROW_H = 26;
@@ -89,6 +93,10 @@ export interface RenderWaveformParams {
   displayRows: readonly DisplayRow[];
   annotations: readonly UiAnnotation[];
   markers: readonly WaveMarker[];
+  assertions?: readonly AssertionSummary[];
+  powerReport?: PowerReportPayload | null;
+  showSvaOverlay?: boolean;
+  showUpfOverlay?: boolean;
   tStart: number;
   tEnd: number;
   c1: number | null;
@@ -99,6 +107,136 @@ export interface RenderWaveformParams {
   hover: HoverSnapIndicator | null;
 }
 
+function matchPowerDomain(
+  signalPath: string,
+  domains: readonly PowerDomainSummary[],
+): PowerDomainSummary | null {
+  let best: PowerDomainSummary | null = null;
+  let bestLen = -1;
+  for (const d of domains) {
+    const scope = (d.scope ?? "").trim();
+    if (!scope) continue;
+    const isMatch =
+      scope === "*" ||
+      signalPath === scope ||
+      signalPath.startsWith(`${scope}.`) ||
+      signalPath.startsWith(`${scope}/`);
+    if (isMatch && scope.length > bestLen) {
+      best = d;
+      bestLen = scope.length;
+    }
+  }
+  return best;
+}
+
+interface PowerBandSpan {
+  t0: number;
+  t1: number;
+  state: string;
+}
+
+function buildPowerSpans(
+  domain: PowerDomainSummary,
+  powerReport: PowerReportPayload,
+  safeStart: number,
+  safeEnd: number,
+): PowerBandSpan[] {
+  const transitions = [...(powerReport.transitions ?? [])]
+    .filter((tr) => Number.isFinite(tr.time))
+    .sort((a, b) => a.time - b.time);
+
+  if (transitions.length === 0) {
+    return [{ t0: safeStart, t1: safeEnd, state: (domain.state || "ON").toUpperCase() }];
+  }
+
+  const spans: PowerBandSpan[] = [];
+  let curState = (transitions[0].from_state || domain.state || "ON").toUpperCase();
+  let curT = safeStart;
+
+  for (const tr of transitions) {
+    if (tr.time <= safeStart) {
+      curState = (tr.to_state || curState).toUpperCase();
+      continue;
+    }
+    if (tr.time >= safeEnd) {
+      break;
+    }
+    if (tr.time > curT) {
+      spans.push({ t0: curT, t1: tr.time, state: curState });
+      curT = tr.time;
+    }
+    curState = (tr.to_state || curState).toUpperCase();
+  }
+  if (curT < safeEnd) {
+    spans.push({ t0: curT, t1: safeEnd, state: curState });
+  }
+  return spans;
+}
+
+function paintPowerBandForRow(
+  ctx: CanvasRenderingContext2D,
+  domain: PowerDomainSummary,
+  powerReport: PowerReportPayload,
+  y0: number,
+  rowH: number,
+  safeStart: number,
+  safeEnd: number,
+  safeW: number,
+  timeToX: (t: number) => number,
+): void {
+  const spans = buildPowerSpans(domain, powerReport, safeStart, safeEnd);
+  for (const sp of spans) {
+    const st = sp.state;
+    if (st === "ON" || st === "FULL_ON" || st === "ACTIVE") continue;
+    const x1 = Math.max(0, Math.min(safeW, timeToX(sp.t0)));
+    const x2 = Math.max(0, Math.min(safeW, timeToX(sp.t1)));
+    const w = x2 - x1;
+    if (!Number.isFinite(w) || w <= 0.5) continue;
+
+    const isOff = st.includes("OFF") || st.includes("CORRUPT") || st.includes("SHUT");
+    const isIso = st.includes("ISO");
+    const fill = isOff
+      ? "rgba(220, 38, 38, 0.11)"
+      : isIso
+        ? "rgba(217, 119, 6, 0.11)"
+        : "rgba(37, 99, 235, 0.11)";
+    const accent = isOff ? "#dc2626" : isIso ? "#d97706" : "#2563eb";
+    const tag = isOff ? "OFF" : isIso ? "ISO" : "RET";
+
+    ctx.save();
+    ctx.fillStyle = fill;
+    ctx.fillRect(x1, y0, w, rowH);
+
+    // Subtle diagonal hatch for powered-off domain bands
+    if (isOff) {
+      ctx.beginPath();
+      ctx.rect(x1, y0, w, rowH);
+      ctx.clip();
+      ctx.strokeStyle = "rgba(220, 38, 38, 0.22)";
+      ctx.lineWidth = 0.85;
+      for (let hx = x1 - rowH; hx < x2 + rowH; hx += 9) {
+        ctx.beginPath();
+        ctx.moveTo(hx, y0 + rowH);
+        ctx.lineTo(hx + rowH, y0);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+
+    ctx.save();
+    ctx.fillStyle = accent;
+    ctx.fillRect(x1, y0, w, 1.5);
+    if (w >= 44 && rowH >= 20) {
+      ctx.font = '600 8.5px "IBM Plex Mono", ui-monospace, monospace';
+      ctx.textAlign = "right";
+      ctx.textBaseline = "top";
+      ctx.fillStyle = accent;
+      ctx.fillText(`${domain.name}:${tag}`, x2 - 4, y0 + 2.5);
+    }
+    ctx.restore();
+  }
+}
+
 export function renderWaveformCanvas({
   canvas,
   canvasW,
@@ -106,6 +244,10 @@ export function renderWaveformCanvas({
   displayRows,
   annotations,
   markers,
+  assertions = [],
+  powerReport = null,
+  showSvaOverlay = true,
+  showUpfOverlay = true,
   tStart,
   tEnd,
   c1,
@@ -115,42 +257,55 @@ export function renderWaveformCanvas({
   timescale,
   hover,
 }: RenderWaveformParams): void {
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
+  const rawCtx = canvas.getContext("2d");
+  if (!rawCtx) return;
 
+  recordCanvasRenderMeta({
+    width: canvasW,
+    height: totalH,
+    rowCount: displayRows.length,
+    tStart,
+    tEnd,
+  });
+  const ctx = createValidatingContext(rawCtx);
+
+  const safeW = Number.isFinite(canvasW) && canvasW > 0 ? canvasW : 240;
+  const safeH = Number.isFinite(totalH) && totalH > 0 ? totalH : RULER_H + 36;
   const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
-  canvas.width = Math.round(canvasW * dpr);
-  canvas.height = Math.round(totalH * dpr);
+  canvas.width = Math.round(safeW * dpr);
+  canvas.height = Math.round(safeH * dpr);
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
   const pal = readWaveformPalette(theme);
-  const span = Math.max(1, tEnd - tStart);
-  const timeToX = (t: number) => ((t - tStart) / span) * canvasW;
+  const safeStart = Number.isFinite(tStart) ? tStart : 0;
+  const safeEnd = Number.isFinite(tEnd) && tEnd > safeStart ? tEnd : safeStart + 1;
+  const span = Math.max(1e-9, safeEnd - safeStart);
+  const timeToX = (t: number) => ((t - safeStart) / span) * safeW;
 
   // Background + Ruler
   ctx.fillStyle = pal.bg;
-  ctx.fillRect(0, 0, canvasW, totalH);
+  ctx.fillRect(0, 0, safeW, safeH);
   ctx.fillStyle = pal.rulerBg;
-  ctx.fillRect(0, 0, canvasW, RULER_H);
+  ctx.fillRect(0, 0, safeW, RULER_H);
   ctx.strokeStyle = pal.border;
   ctx.lineWidth = 1;
   ctx.beginPath();
   ctx.moveTo(0, RULER_H + 0.5);
-  ctx.lineTo(canvasW, RULER_H + 0.5);
+  ctx.lineTo(safeW, RULER_H + 0.5);
   ctx.stroke();
 
   // SV Timescale Ruler Ticks
-  const step = niceTimescaleTickStep(span, canvasW, timescale.time_precision_step);
-  const firstTick = Math.ceil(tStart / step) * step;
+  const step = Math.max(1e-9, niceTimescaleTickStep(span, safeW, timescale.time_precision_step));
+  const firstTick = Math.ceil(safeStart / step) * step;
   ctx.font = '10.5px "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
   ctx.textBaseline = "middle";
-  for (let t = firstTick; t <= tEnd; t += step) {
+  for (let t = firstTick; t <= safeEnd; t += step) {
     const x = Math.round(timeToX(t)) + 0.5;
     ctx.strokeStyle = pal.grid;
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(x, RULER_H);
-    ctx.lineTo(x, totalH);
+    ctx.lineTo(x, safeH);
     ctx.stroke();
 
     ctx.strokeStyle = pal.muted;
@@ -192,10 +347,18 @@ export function renderWaveformCanvas({
 
     if (row.in_cone) {
       ctx.fillStyle = pal.rowCone;
-      ctx.fillRect(0, y0, canvasW, rowH);
+      ctx.fillRect(0, y0, safeW, rowH);
     } else if (idx % 2 === 1) {
       ctx.fillStyle = pal.rowAlt;
-      ctx.fillRect(0, y0, canvasW, rowH);
+      ctx.fillRect(0, y0, safeW, rowH);
+    }
+
+    // UPF 3.1 Power-Domain Track Shading Band (ON / ISOLATED / RETENTION / OFF hatch)
+    if (showUpfOverlay && powerReport && powerReport.domains.length > 0) {
+      const dom = matchPowerDomain(row.path, powerReport.domains);
+      if (dom) {
+        paintPowerBandForRow(ctx, dom, powerReport, y0, rowH, safeStart, safeEnd, safeW, timeToX);
+      }
     }
 
     ctx.strokeStyle = pal.grid;
@@ -476,7 +639,7 @@ export function renderWaveformCanvas({
 
   // Named Markers (vertical dashed lines across all lanes)
   for (const m of markers) {
-    if (m.time < tStart || m.time > tEnd) continue;
+    if (m.time < safeStart || m.time > safeEnd) continue;
     const x = Math.round(timeToX(m.time)) + 0.5;
     const col = markerHex(m.color);
     ctx.save();
@@ -485,9 +648,64 @@ export function renderWaveformCanvas({
     ctx.lineWidth = 1.4;
     ctx.beginPath();
     ctx.moveTo(x, RULER_H);
-    ctx.lineTo(x, totalH);
+    ctx.lineTo(x, safeH);
     ctx.stroke();
     ctx.restore();
+  }
+
+  // Native SVA Assertion Timeline Glyphs (PASS / FAIL / VACUOUS / COVERED)
+  if (showSvaOverlay && assertions.length > 0) {
+    for (const item of assertions) {
+      const ts = item.status === "FAIL" ? item.first_fail_time : item.first_hit_time;
+      if (ts === null || ts === undefined || !Number.isFinite(ts)) continue;
+      if (ts < safeStart || ts > safeEnd) continue;
+      const x = Math.round(timeToX(ts)) + 0.5;
+      if (!Number.isFinite(x)) continue;
+
+      const isFail = item.status === "FAIL";
+      const isVacuous = item.status === "VACUOUS";
+      const isDisabled = item.status === "DISABLED";
+      const col = isFail
+        ? pal.annErr
+        : isVacuous
+          ? pal.annWarn
+          : isDisabled
+            ? pal.muted
+            : "#10b981";
+
+      ctx.save();
+      ctx.strokeStyle = col;
+      ctx.globalAlpha = isFail ? 0.72 : 0.42;
+      ctx.setLineDash(isFail ? [3, 2] : [2, 4]);
+      ctx.lineWidth = isFail ? 1.4 : 1;
+      ctx.beginPath();
+      ctx.moveTo(x, RULER_H);
+      ctx.lineTo(x, safeH);
+      ctx.stroke();
+
+      // Ruler glyph diamond at bottom edge of ruler
+      const cy = RULER_H - 6.5;
+      ctx.globalAlpha = 1;
+      ctx.setLineDash([]);
+      ctx.fillStyle = col;
+      ctx.beginPath();
+      ctx.moveTo(x, cy - 4.5);
+      ctx.lineTo(x + 4.5, cy);
+      ctx.lineTo(x, cy + 4.5);
+      ctx.lineTo(x - 4.5, cy);
+      ctx.closePath();
+      ctx.fill();
+
+      const badge = isFail ? `✕ ${item.label}` : isVacuous ? `◇ ${item.label}` : `✓ ${item.label}`;
+      if (x + 8 < safeW - 24) {
+        ctx.font = '600 9px "IBM Plex Mono", ui-monospace, monospace';
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = col;
+        ctx.fillText(badge.slice(0, 18), x + 7, cy);
+      }
+      ctx.restore();
+    }
   }
 
   // Hover Snap Hairline & Edge Diamond

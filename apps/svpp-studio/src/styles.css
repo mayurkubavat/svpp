@@ -1,13 +1,133 @@
-/* SV++ Studio workbench: Apple Calendar Light default with swappable presets
-   (`apple-calendar-light`, `apple-calendar-dark`, `silicon-dark`, `high-contrast`).
+/* SV++ Studio workbench: Graphite Mono IDE-Grade Chrome & Motion default
+   (`graphite-mono-light`, `graphite-mono-dark`, `apple-calendar-light`,
+   `apple-calendar-dark`, `silicon-dark`, `high-contrast`).
    Local SF Pro / IBM Plex font stacks only (zero runtime fetch). */
 
 :root,
+:root[data-theme="graphite-mono-light"] {
+  --bg: #ffffff;
+  --chrome: #f6f6f7;
+  --sidebar: #f3f3f5;
+  --surface: #ffffff;
+  --surface-2: #f9f9fa;
+  --elevated: #ffffff;
+  --cmd-bg: rgba(0, 0, 0, 0.048);
+  --border: #e4e4e7;
+  --border-strong: #d4d4d8;
+  --text: #18181b;
+  --text-2: #3f3f46;
+  --muted: #71717a;
+  --accent: #18181b;
+  --accent-soft: rgba(24, 24, 27, 0.08);
+  --accent-ink: #ffffff;
+  --copilot-accent: #4f46e5;
+  --copilot-accent-soft: rgba(79, 70, 229, 0.10);
+  --copilot-accent-border: rgba(79, 70, 229, 0.30);
+  --hl-line: rgba(220, 38, 38, 0.08);
+  --hover: rgba(24, 24, 27, 0.055);
+
+  --st-one: #15803d;
+  --st-zero: #2563eb;
+  --st-cex: #dc2626;
+  --st-z: #b45309;
+  --st-error: #dc2626;
+  --st-covered: #2563eb;
+
+  --wave-bg: #ffffff;
+  --wave-row-alt: #fafafa;
+  --wave-row-cone: rgba(220, 38, 38, 0.08);
+  --wave-ruler-bg: #f6f6f7;
+  --wave-grid: rgba(0, 0, 0, 0.055);
+  --wave-border: #d4d4d8;
+  --wave-text: #18181b;
+  --wave-muted: #71717a;
+  --wave-one: #15803d;
+  --wave-zero: #18181b;
+  --wave-x: #dc2626;
+  --wave-x-fill: rgba(220, 38, 38, 0.09);
+  --wave-z: #b45309;
+  --wave-z-fill: rgba(180, 83, 9, 0.10);
+  --wave-bus-fill: rgba(37, 99, 235, 0.07);
+  --wave-bus-stroke: #2563eb;
+  --wave-c1: #18181b;
+  --wave-c2: #4f46e5;
+  --wave-ann-err: #dc2626;
+  --wave-ann-warn: #b45309;
+  --wave-ann-info: #4f46e5;
+
+  --ease-snappy: cubic-bezier(0.2, 0.9, 0.2, 1);
+  --dur-fast: 140ms;
+  --dur-med: 200ms;
+
+  --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "IBM Plex Sans", "Segoe UI", Roboto, sans-serif;
+  --font-mono: "SF Mono", "IBM Plex Mono", ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace;
+
+  color-scheme: light;
+  font: 12.5px/1.4 var(--font-ui);
+  color: var(--text);
+}
+
+:root[data-theme="graphite-mono-dark"] {
+  --bg: #16181c;
+  --chrome: #111214;
+  --sidebar: #111214;
+  --surface: #16181c;
+  --surface-2: #131417;
+  --elevated: #1e2026;
+  --cmd-bg: rgba(255, 255, 255, 0.065);
+  --border: #25272e;
+  --border-strong: #363942;
+  --text: #f4f4f5;
+  --text-2: #d4d4d8;
+  --muted: #8e9199;
+  --accent: #e4e4e7;
+  --accent-soft: rgba(228, 228, 231, 0.12);
+  --accent-ink: #111214;
+  --copilot-accent: #818cf8;
+  --copilot-accent-soft: rgba(129, 140, 248, 0.16);
+  --copilot-accent-border: rgba(129, 140, 248, 0.42);
+  --hl-line: rgba(251, 113, 133, 0.13);
+  --hover: rgba(255, 255, 255, 0.06);
+
+  --st-one: #4ade80;
+  --st-zero: #60a5fa;
+  --st-cex: #fb7185;
+  --st-z: #fbbf24;
+  --st-error: #fb7185;
+  --st-covered: #60a5fa;
+
+  --wave-bg: #16181c;
+  --wave-row-alt: #1a1c21;
+  --wave-row-cone: rgba(251, 113, 133, 0.13);
+  --wave-ruler-bg: #111214;
+  --wave-grid: rgba(255, 255, 255, 0.055);
+  --wave-border: #363942;
+  --wave-text: #f4f4f5;
+  --wave-muted: #8e9199;
+  --wave-one: #4ade80;
+  --wave-zero: #94a3b8;
+  --wave-x: #fb7185;
+  --wave-x-fill: rgba(251, 113, 133, 0.16);
+  --wave-z: #fbbf24;
+  --wave-z-fill: rgba(251, 191, 36, 0.14);
+  --wave-bus-fill: rgba(96, 165, 250, 0.12);
+  --wave-bus-stroke: #60a5fa;
+  --wave-c1: #f4f4f5;
+  --wave-c2: #818cf8;
+  --wave-ann-err: #fb7185;
+  --wave-ann-warn: #fbbf24;
+  --wave-ann-info: #818cf8;
+  color-scheme: dark;
+}
+
 :root[data-theme="apple-calendar-light"] {
   --bg: #ffffff;
   --chrome: #f5f5f7;
+  --sidebar: #f5f5f7;
   --surface: #ffffff;
   --surface-2: #f5f5f7;
+  --elevated: #ffffff;
+  --cmd-bg: rgba(0, 0, 0, 0.045);
   --border: #e5e5ea;
   --border-strong: #d1d1d6;
   --text: #1d1d1f;
@@ -274,7 +394,7 @@ select {
   z-index: 20;
 }
 .menubar.mac-overlay {
-  height: 36px;
+  min-height: 38px;
   padding-left: 78px;
   user-select: none;
 }
@@ -415,14 +535,98 @@ select {
 .cursor-pill.c2 { color: var(--st-zero); border-color: rgba(86, 178, 240, 0.45); }
 .cursor-pill.dt { color: var(--st-one); border-color: rgba(93, 187, 130, 0.45); }
 
-.banner {
-  display: flex;
-  align-items: center;
-  padding: 3px 10px;
-  border-bottom: 1px solid var(--border);
+/* ---- GPU-Only Motion Keyframes & Reduced Motion Guard ---- */
+@keyframes svppPopIn {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
 }
-.banner-ok { background: var(--accent-soft); color: var(--accent); }
-.banner-err { background: rgba(242, 118, 107, 0.14); color: var(--st-error); }
+
+@keyframes svppToastIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes svppStepReveal {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes svppSoftPulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.42;
+    transform: scale(0.84);
+  }
+}
+
+/* Floating bottom-center Toast (replaces layout-shifting full-width top banner without obscuring Copilot composer) */
+.toast-region {
+  position: fixed;
+  left: 50%;
+  bottom: 28px;
+  transform: translateX(-50%);
+  z-index: 950;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  max-width: min(520px, calc(100vw - 28px));
+}
+.banner {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--elevated, var(--surface));
+  color: var(--text);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.16), 0 2px 6px rgba(0, 0, 0, 0.08);
+  animation: svppToastIn var(--dur-med, 200ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.2, 1)) both;
+}
+.banner-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+}
+.banner-ok {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.banner-ok .banner-dot {
+  background: var(--st-one);
+}
+.banner-err {
+  border-color: var(--st-error);
+  color: var(--st-error);
+}
+.banner-err .banner-dot {
+  background: var(--st-error);
+}
 
 .workbench-host {
   flex: 1 1 0;
@@ -436,10 +640,11 @@ select {
   display: flex;
   align-items: center;
   gap: 12px;
-  height: 23px;
+  height: 22px;
   padding: 0 10px;
   background: var(--chrome);
-  border-top: 1px solid var(--border-strong);
+  border-top: 1px solid var(--border);
+  font-variant-numeric: tabular-nums;
   flex: 0 0 auto;
 }
 
@@ -1444,7 +1649,9 @@ select {
 .palette-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(15, 15, 14, 0.45);
+  background: rgba(9, 9, 11, 0.34);
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
   display: flex;
   justify-content: center;
   align-items: flex-start;
@@ -1456,11 +1663,12 @@ select {
   max-height: 70vh;
   display: flex;
   flex-direction: column;
-  background: var(--surface);
+  background: var(--elevated, var(--surface));
   border: 1px solid var(--border-strong);
-  border-radius: 8px;
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.32);
+  border-radius: 10px;
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.34), 0 0 0 1px rgba(128, 128, 128, 0.12);
   overflow: hidden;
+  animation: svppPopIn var(--dur-fast, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.2, 1)) both;
 }
 .palette-head { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
 .palette-input { flex: 1; border: 0; outline: none; background: transparent; font-size: 13.5px; color: var(--text); }
@@ -1559,11 +1767,13 @@ select {
 .welcome-mcp-row { display: flex; align-items: center; gap: 6px; }
 .welcome-code { flex: 1; overflow-x: auto; padding: 4px 7px; border-radius: 4px; background: var(--surface); border: 1px solid var(--border); }
 
-/* ---- Dockview Theme (InFormal warm graphite & teal) ---- */
+/* ---- Dockview Theme (IDE-Grade Graphite Mono Chrome & VS Code Animated Sashes) ---- */
 .workbench-dockview { flex: 1; min-height: 0; min-width: 0; height: 100%; width: 100%; }
-.workbench-dockview.dockview-theme-svpp {
+.workbench-dockview.dockview-theme-svpp,
+.workbench-dockview.dockview-theme-svpp .dv-dockview,
+.dockview-theme-svpp {
   --dv-tabs-and-actions-container-font-size: 11.5px;
-  --dv-tabs-and-actions-container-height: 26px;
+  --dv-tabs-and-actions-container-height: 30px;
   --dv-tab-font-size: 11.5px;
   --dv-border-radius: 0px;
   --dv-tab-margin: 0;
@@ -1575,12 +1785,12 @@ select {
   --dv-inactivegroup-visiblepanel-tab-background-color: var(--surface);
   --dv-inactivegroup-hiddenpanel-tab-background-color: var(--chrome);
   --dv-activegroup-visiblepanel-tab-color: var(--text);
-  --dv-activegroup-hiddenpanel-tab-color: var(--text-2);
+  --dv-activegroup-hiddenpanel-tab-color: var(--muted);
   --dv-inactivegroup-visiblepanel-tab-color: var(--text-2);
   --dv-inactivegroup-hiddenpanel-tab-color: var(--muted);
   --dv-tab-divider-color: var(--border);
-  --dv-separator-border: var(--border-strong);
-  --dv-sash-color: var(--border-strong);
+  --dv-separator-border: var(--border);
+  --dv-sash-color: var(--border);
   --dv-active-sash-color: var(--copilot-accent);
   --dv-drag-over-background-color: var(--copilot-accent-soft);
   --dv-drag-over-border-color: var(--copilot-accent);
@@ -1598,10 +1808,63 @@ select {
   border-radius: 4px;
   box-shadow: inset 0 0 0 1px var(--copilot-accent-border);
 }
-.workbench-dockview.dockview-theme-svpp .dv-tabs-and-actions-container { border-bottom: 1px solid var(--border); }
-.workbench-dockview.dockview-theme-svpp .dv-tab.dv-active-tab { box-shadow: inset 0 2px 0 var(--accent); }
+.workbench-dockview.dockview-theme-svpp .dv-tabs-and-actions-container {
+  background-color: var(--chrome);
+  border-bottom: 1px solid var(--border);
+}
+.workbench-dockview.dockview-theme-svpp .dv-groupview > .dv-tabs-and-actions-container .dv-tabs-container > .dv-tab {
+  position: relative;
+  background-color: var(--chrome);
+  color: var(--muted);
+  border-right: 1px solid var(--border);
+  transition: background-color var(--dur-fast, 140ms) ease, color var(--dur-fast, 140ms) ease;
+}
+.workbench-dockview.dockview-theme-svpp .dv-groupview > .dv-tabs-and-actions-container .dv-tabs-container > .dv-tab:hover {
+  background-color: var(--hover);
+  color: var(--text);
+}
+.workbench-dockview.dockview-theme-svpp .dv-groupview > .dv-tabs-and-actions-container .dv-tabs-container > .dv-tab.dv-active-tab {
+  background-color: var(--surface);
+  color: var(--text);
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+/* VS Code signature 1px -> 3px animated accent hover sash */
+.workbench-dockview.dockview-theme-svpp .dv-sash {
+  background-color: transparent;
+  transition: background-color var(--dur-fast, 140ms) ease, box-shadow var(--dur-fast, 140ms) ease;
+}
+.workbench-dockview.dockview-theme-svpp .dv-sash:hover,
+.workbench-dockview.dockview-theme-svpp .dv-sash:active {
+  background-color: var(--copilot-accent) !important;
+  box-shadow: 0 0 0 1px var(--copilot-accent);
+}
 .dock-slot-panel { height: 100%; width: 100%; display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; background: var(--surface); }
-.dv-clean-tab-label { padding: 0 10px; font-size: 11.5px; font-weight: 500; line-height: 26px; white-space: nowrap; }
+.dv-clean-tab-label { padding: 0 10px; font-size: 11.5px; font-weight: 500; line-height: 30px; white-space: nowrap; }
+
+/* Subtle surface hierarchy for left Explorer & right Copilot sidebars */
+.explorer-split,
+.copilot-pane {
+  background: var(--sidebar, var(--surface));
+}
+.tool-call-card {
+  animation: svppStepReveal var(--dur-med, 200ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.2, 1)) both;
+}
+.tool-pulse-dot,
+.driver-dot.busy {
+  animation: svppSoftPulse 1.4s ease-in-out infinite;
+}
+.mode-btn {
+  transition: background-color var(--dur-fast, 140ms) var(--ease-snappy, cubic-bezier(0.2, 0.9, 0.2, 1)),
+    color var(--dur-fast, 140ms) ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}
 
 /* ============================================================================
    v1.0.0 Unified Segmented Toolbar, Pro Waveform UX & Feature Panels
@@ -1611,7 +1874,7 @@ select {
   height: auto;
   min-height: 36px;
   padding: 3px 6px;
-  gap: 4px;
+  gap: 3px;
   row-gap: 3px;
   flex-wrap: wrap;
   background: var(--chrome);
@@ -1621,16 +1884,16 @@ select {
 .menubar-leading {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 1px;
   flex: 0 0 auto;
   max-width: 100%;
 }
 .menubar.unified-toolbar .menubar-brand {
-  padding-right: 6px;
-  gap: 5px;
+  padding-right: 4px;
+  gap: 4px;
 }
 .menubar.unified-toolbar .menu-title {
-  padding: 0 5px;
+  padding: 0 4px;
   font-size: 11.5px;
 }
 .menubar-menus {
@@ -1643,7 +1906,7 @@ select {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 3px;
   row-gap: 3px;
   flex: 1 1 auto;
   min-width: 0;
@@ -1652,10 +1915,14 @@ select {
   display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 3px;
   margin-left: auto;
   flex-shrink: 0;
   max-width: 100%;
+}
+.unified-toolbar .ico-btn {
+  min-width: 22px;
+  padding: 0 3px;
 }
 .unified-toolbar .cursor-pill,
 .unified-toolbar .sim-clock-pill,
@@ -1665,6 +1932,9 @@ select {
   padding: 1px 5px;
   font-size: 10.5px;
 }
+.unified-toolbar .pill-compact-label {
+  max-width: 52px;
+}
 .unified-toolbar .seg-group .theme-select {
   margin-left: 0;
   height: 24px;
@@ -1672,16 +1942,16 @@ select {
   border-right: 1px solid var(--border);
   border-radius: 0;
   background: transparent;
-  padding: 0 4px;
+  padding: 0 3px;
   width: auto;
-  min-width: 54px;
-  max-width: 68px;
+  min-width: 50px;
+  max-width: 64px;
 }
 .unified-toolbar [data-testid="tb-demo-select"] {
-  max-width: 112px;
+  max-width: 96px;
 }
 .unified-toolbar [data-testid="tb-radix-select"] {
-  max-width: 64px;
+  max-width: 52px;
 }
 @media (max-width: 1240px) {
   .menubar-vsep {

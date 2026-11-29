@@ -102,6 +102,7 @@ std::filesystem::path FindDistDir(const std::filesystem::path& exe_path) {
 
 int main(int argc, char** argv) {
   uint16_t driver_port = 7474;
+  std::optional<uint16_t> ollama_port;
   bool web_only = false;
   std::optional<std::filesystem::path> open_file;
   std::optional<std::filesystem::path> mailbox_dir;
@@ -124,6 +125,8 @@ int main(int argc, char** argv) {
       web_only = true;
     } else if (arg == "--driver" && i + 1 < argc) {
       driver_port = static_cast<uint16_t>(std::strtoul(argv[++i], nullptr, 10));
+    } else if (arg == "--ollama-port" && i + 1 < argc) {
+      ollama_port = static_cast<uint16_t>(std::strtoul(argv[++i], nullptr, 10));
     } else if (arg == "--dist" && i + 1 < argc) {
       dist_dir = argv[++i];
     } else if (arg == "--ui-bridge-dir" && i + 1 < argc) {
@@ -138,6 +141,9 @@ int main(int argc, char** argv) {
 
   svpp::studio::StudioController controller(mailbox_dir, driver_port);
   controller.SetExecutablePath(exe_path);
+  if (ollama_port.has_value()) {
+    controller.SetOllamaEndpoint({.host = "127.0.0.1", .port = *ollama_port, .timeout_ms = 10000});
+  }
   if (!web_only) {
     controller.SetNativeFilePicker(svpp::studio::PickNativeDesktopFile);
     controller.SetNativeFolderPicker(svpp::studio::PickNativeDesktopFolder);

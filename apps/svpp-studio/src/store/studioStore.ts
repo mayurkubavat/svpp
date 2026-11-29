@@ -7,6 +7,13 @@ import { create } from "zustand";
 import { backend, isTauriRuntime } from "../backend";
 import { applyTheme, DEFAULT_THEME_ID, loadSavedTheme, STUDIO_THEMES, type ThemeId } from "../themes";
 import {
+  normalizeWcpColor,
+  parseGtkw,
+  parseSvppSession,
+  serializeGtkw,
+  serializeSvppSession,
+} from "../waveform/gtkw";
+import {
   createMarker,
   deleteMarker,
   normalizeMarkers,
@@ -16,6 +23,7 @@ import {
 import { resolveTimescale, snapToTimescale } from "../waveform/timescale";
 import type {
   ActiveForceEntry,
+  ActiveLoadsPayload,
   AssertionsReportPayload,
   BreakpointEntry,
   BreakpointKind,
@@ -41,6 +49,7 @@ import type {
   SimControlAction,
   SourceFocus,
   SseTransportMode,
+  SvppSessionFile,
   SvppwLayout,
   ThemeMode,
   TraceColorPreset,
@@ -49,6 +58,7 @@ import type {
   UiState,
   WaveMarker,
   WaveformWindowPayload,
+  WcpSignalColorEvent,
   WhatIfForceInput,
   WhatIfResponse,
   WorkspaceSummary,
@@ -100,11 +110,24 @@ export interface StudioStore {
   statusMessage: string | null;
   errorMessage: string | null;
   activeDockPanel: string | null;
+  lastActiveLoads: ActiveLoadsPayload | null;
+  showSvaOverlay: boolean;
+  showUpfOverlay: boolean;
 
   init: () => Promise<void>;
   refreshAll: () => Promise<void>;
   refreshWaveform: () => Promise<void>;
   handleLiveUiState: (state: UiState) => Promise<void>;
+  handleWcpSignalColor: (ev: WcpSignalColorEvent) => void;
+  reloadWorkspace: () => Promise<void>;
+  runTraceLoads: (signal: string, time?: number) => Promise<ActiveLoadsPayload | null>;
+  setShowSvaOverlay: (enabled: boolean) => void;
+  setShowUpfOverlay: (enabled: boolean) => void;
+  exportGtkw: (download?: boolean) => string;
+  importGtkw: (gtkwText: string) => Promise<void>;
+  serializeSvppSession: () => SvppSessionFile;
+  exportSession: (download?: boolean) => string;
+  importSession: (jsonText: string) => Promise<void>;
   handleOllamaStatus: (status: OllamaStatusPayload) => void;
   handleOllamaChunk: (chunk: OllamaChunkEvent) => void;
   handleOllamaJob: (job: OllamaJobStatus) => Promise<void>;
@@ -258,6 +281,9 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   waveMarkers: [],
   snapToEdge: true,
   zoomHistory: [],
+  lastActiveLoads: null,
+  showSvaOverlay: true,
+  showUpfOverlay: true,
   zoomHistoryIndex: -1,
   coverageReport: null,
   powerReport: null,
@@ -1889,6 +1915,223 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
       await get().deleteBreakpoint(existing.id);
     } else {
       await get().addBreakpoint({ kind: "line", file, line });
+    }
+  },
+
+  handleWcpSignalColor(ev) {
+    const color = normalizeWcpColor(ev.color);
+    get().setSignalConfig(ev.signal, { color });
+    set({ statusMessage: `WCP colored ${ev.signal} → ${color}` });
+  },
+
+  async reloadWorkspace() {
+    try {
+      const ws = await backend.reloadWorkspace();
+      const wave = await backend.getWaveformWindow();
+      set({
+        workspace: ws,
+        waveform: wave,
+        statusMessage: `Hot-reloaded ${ws.title} (preserved ${ws.ui_state.watched_signals.length} signals & cursors)`,
+        errorMessage: null,
+      });
+      await get().refreshPanels();
+    } catch (e) {
+      set({ errorMessage: String(e) });
+    }
+  },
+
+  async runTraceLoads(signal, time) {
+    const ws = get().workspace;
+    const t = time ?? ws?.ui_state.viewport.cursor_primary ?? ws?.end_time ?? 0;
+    try {
+      const res = await backend.traceActiveLoads(signal, t);
+      set({
+        selectedSignal: signal,
+        lastActiveLoads: res,
+        statusMessage:
+          res.count > 0
+            ? `Active loads of ${signal} @ t=${t}: ${res.count} (${res.loads.map((l) => l.signal.split(".").pop()).join(", ")})`
+            : `No active downstream loads for ${signal} @ t=${t}`,
+        errorMessage: null,
+      });
+      const firstLoc = res.loads.find((l) => l.source_loc && l.source_loc.includes(":"))?.source_loc;
+      if (firstLoc) {
+        const colon = firstLoc.lastIndexOf(":");
+        const file = firstLoc.slice(0, colon);
+        const line = Number.parseInt(firstLoc.slice(colon + 1), 10);
+        if (file && Number.isFinite(line) && line > 0) {
+          await get().focusSource(file, line);
+        }
+      }
+      return res;
+    } catch (e) {
+      set({ errorMessage: String(e) });
+      return null;
+    }
+  },
+
+  setShowSvaOverlay(showSvaOverlay) {
+    set({ showSvaOverlay });
+  },
+
+  setShowUpfOverlay(showUpfOverlay) {
+    set({ showUpfOverlay });
+  },
+
+  exportGtkw(download = true) {
+    const s = get();
+    const gtkw = serializeGtkw({
+      signals: [...(s.workspace?.ui_state.watched_signals ?? [])],
+      groups: s.traceGroups,
+      signalConfigs: s.traceSignalConfigs,
+      markers: s.waveMarkers,
+      viewport: s.workspace?.ui_state.viewport,
+      radix: s.radix,
+      dumpfile: s.workspace?.source_path ?? null,
+    });
+    if (download && typeof window !== "undefined" && typeof Blob !== "undefined") {
+      try {
+        const blob = new Blob([gtkw], { type: "text/plain" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "waveform.gtkw";
+        a.click();
+        URL.revokeObjectURL(url);
+      } catch {
+        // jsdom fallback
+      }
+    }
+    set({
+      statusMessage: `Exported GTKWave .gtkw (${s.workspace?.ui_state.watched_signals.length ?? 0} signals)`,
+    });
+    return gtkw;
+  },
+
+  async importGtkw(gtkwText) {
+    try {
+      const parsed = parseGtkw(gtkwText);
+      if (parsed.signals.length === 0) {
+        throw new Error("No signals found in .gtkw file");
+      }
+      await backend.applyUiCommand({ action: "set_watched_signals", signals: parsed.signals });
+      const ts = resolveTimescale(get().waveform, get().workspace);
+      const endMax = Math.max(20, get().workspace?.end_time ?? get().waveform?.end_time ?? 100);
+      if (parsed.viewport) {
+        await backend.applyUiCommand({
+          action: "focus_time",
+          t_start: snapToTimescale(parsed.viewport.t_start, ts.time_precision_step, 0, endMax),
+          t_end: snapToTimescale(parsed.viewport.t_end, ts.time_precision_step, 0, endMax),
+          cursor_primary:
+            parsed.viewport.cursor_primary !== null
+              ? snapToTimescale(parsed.viewport.cursor_primary, ts.time_precision_step, 0, endMax)
+              : null,
+          cursor_secondary:
+            parsed.viewport.cursor_secondary !== null
+              ? snapToTimescale(parsed.viewport.cursor_secondary, ts.time_precision_step, 0, endMax)
+              : null,
+        });
+      }
+      const restoredMarkers = normalizeMarkers(parsed.markers, ts.time_precision_step, endMax);
+      set({
+        traceGroups: parsed.groups,
+        traceSignalConfigs: parsed.signalConfigs,
+        waveMarkers: restoredMarkers,
+        statusMessage: `Imported .gtkw (${parsed.signals.length} signals, ${parsed.groups.length} groups, ${restoredMarkers.length} markers)`,
+        errorMessage: null,
+      });
+      await get().refreshAll();
+    } catch (e) {
+      set({ errorMessage: String(e) });
+    }
+  },
+
+  serializeSvppSession() {
+    const s = get();
+    const vp = s.workspace?.ui_state.viewport;
+    return {
+      schema: "svpp.session/1",
+      version: 1,
+      source_path: s.workspace?.source_path ?? null,
+      demo_key: s.workspace?.demo_key ?? null,
+      signals: [...(s.workspace?.ui_state.watched_signals ?? [])],
+      groups: structuredClone(s.traceGroups),
+      signalConfigs: structuredClone(s.traceSignalConfigs),
+      expandedBuses: [...s.expandedBuses],
+      markers: structuredClone(s.waveMarkers),
+      radix: s.radix,
+      viewport: vp ? { ...vp } : undefined,
+      theme: s.theme,
+      layoutPreset: s.layoutPreset,
+      showSvaOverlay: s.showSvaOverlay,
+      showUpfOverlay: s.showUpfOverlay,
+    };
+  },
+
+  exportSession(download = true) {
+    const session = get().serializeSvppSession();
+    const json = serializeSvppSession(session);
+    if (download && typeof window !== "undefined" && typeof Blob !== "undefined") {
+      try {
+        const blob = new Blob([json], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "debug.svpp-session";
+        a.click();
+        URL.revokeObjectURL(url);
+      } catch {
+        // jsdom fallback
+      }
+    }
+    set({
+      statusMessage: `Exported canonical .svpp-session (${session.signals.length} signals, ${session.markers.length} markers)`,
+    });
+    return json;
+  },
+
+  async importSession(jsonText) {
+    try {
+      const parsed = parseSvppSession(jsonText);
+      if (parsed.theme) {
+        applyThemeAttr(parsed.theme);
+      }
+      await backend.applyUiCommand({ action: "set_watched_signals", signals: parsed.signals });
+      const ts = resolveTimescale(get().waveform, get().workspace);
+      const endMax = Math.max(20, get().workspace?.end_time ?? get().waveform?.end_time ?? 100);
+      if (parsed.viewport) {
+        await backend.applyUiCommand({
+          action: "focus_time",
+          t_start: snapToTimescale(parsed.viewport.t_start, ts.time_precision_step, 0, endMax),
+          t_end: snapToTimescale(parsed.viewport.t_end, ts.time_precision_step, 0, endMax),
+          cursor_primary:
+            parsed.viewport.cursor_primary !== null && parsed.viewport.cursor_primary !== undefined
+              ? snapToTimescale(parsed.viewport.cursor_primary, ts.time_precision_step, 0, endMax)
+              : null,
+          cursor_secondary:
+            parsed.viewport.cursor_secondary !== null &&
+            parsed.viewport.cursor_secondary !== undefined
+              ? snapToTimescale(parsed.viewport.cursor_secondary, ts.time_precision_step, 0, endMax)
+              : null,
+        });
+      }
+      const restoredMarkers = normalizeMarkers(parsed.markers, ts.time_precision_step, endMax);
+      set({
+        traceGroups: parsed.groups,
+        traceSignalConfigs: parsed.signalConfigs,
+        expandedBuses: parsed.expandedBuses,
+        waveMarkers: restoredMarkers,
+        radix: parsed.radix ?? get().radix,
+        theme: parsed.theme ?? get().theme,
+        layoutPreset: parsed.layoutPreset ?? get().layoutPreset,
+        showSvaOverlay: parsed.showSvaOverlay ?? true,
+        showUpfOverlay: parsed.showUpfOverlay ?? true,
+        statusMessage: `Imported .svpp-session (${parsed.signals.length} signals, ${restoredMarkers.length} markers)`,
+        errorMessage: null,
+      });
+      await get().refreshAll();
+    } catch (e) {
+      set({ errorMessage: String(e) });
     }
   },
 }));

@@ -33,6 +33,13 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { assert, CdpClient, sleep } from "./e2e/cdp_client.mjs";
 import {
+  runComplexWorkflowsSuite,
+  runGuiCliParitySuite,
+  runModelBasedFuzzSuite,
+  runPhase3LiveCliAndOverlaysSuite,
+  runStreamingSseCopilotSuite,
+} from "./e2e/complex_ops.mjs";
+import {
   FEATURE_COVERAGE_MATRIX,
   runDndSuite,
   runExplorerSuite,
@@ -60,6 +67,8 @@ export function parseArgs(argv) {
     updateGoldens: false,
     jsonReport: null,
     continueOnFailure: false,
+    fuzzSeed: 20261129,
+    fuzzSteps: 32,
   };
   for (let i = 2; i < argv.length; ++i) {
     const a = argv[i];
@@ -71,7 +80,20 @@ export function parseArgs(argv) {
       const raw = argv[++i].trim();
       out.explicitSuite = true;
       if (raw === "all") {
-        out.suites = ["menubar", "explorer", "dnd", "waveform", "layout", "workbench", "visual"];
+        out.suites = [
+          "menubar",
+          "explorer",
+          "dnd",
+          "waveform",
+          "layout",
+          "workbench",
+          "complex",
+          "sse",
+          "fuzz",
+          "parity",
+          "phase3",
+          "visual",
+        ];
       } else {
         out.suites = raw
           .split(",")
@@ -92,6 +114,10 @@ export function parseArgs(argv) {
       out.jsonReport = path.resolve(argv[++i]);
     } else if (a === "--continue-on-failure") {
       out.continueOnFailure = true;
+    } else if (a === "--fuzz-seed" && argv[i + 1]) {
+      out.fuzzSeed = Number.parseInt(argv[++i], 10) || 20261129;
+    } else if (a === "--fuzz-steps" && argv[i + 1]) {
+      out.fuzzSteps = Math.max(1, Number.parseInt(argv[++i], 10) || 32);
     }
   }
   if ((out.outDir || out.checkGoldens || out.updateGoldens) && !out.suites.includes("visual")) {
@@ -335,6 +361,11 @@ async function main() {
       waveform: () => runWaveformCanvasSuite(cdp, baseUrl),
       layout: () => runThemeAndViewportSweep(cdp, { continueOnFailure: args.continueOnFailure }),
       workbench: () => runWorkbenchSuite(cdp, baseUrl),
+      complex: () => runComplexWorkflowsSuite(cdp),
+      sse: () => runStreamingSseCopilotSuite({ hostBin, distDir, chromeBin }),
+      fuzz: () => runModelBasedFuzzSuite(cdp, { seed: args.fuzzSeed, steps: args.fuzzSteps }),
+      parity: () => runGuiCliParitySuite(cdp, { baseUrl, hostBin, repoRoot: REPO_ROOT }),
+      phase3: () => runPhase3LiveCliAndOverlaysSuite(cdp, { baseUrl, hostBin, repoRoot: REPO_ROOT }),
       visual: () => {
         const outDir = args.outDir || path.join(REPO_ROOT, "out/visual-e2e");
         const goldensDir = args.goldensDir || path.join(STUDIO_DIR, "testdata/visual-goldens");
