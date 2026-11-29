@@ -1039,6 +1039,58 @@ export async function runPhase3LiveCliAndOverlaysSuite(cdp, { baseUrl, hostBin, 
   await cdp.evalJs(`await window.__SVPP_STUDIO__.dispatch("setOverlayToggles", { sva: true, upf: true });`);
   await sleep(120);
 
+  // 7. Phase 3C-1: Live `sv++ studio rewind 25`, per-signal protocol decoder & SimCompare Red Mismatch Strip
+  const rewJson = JSON.parse(runCli(["rewind", "25"]));
+  assert(rewJson.schema === "svpp.rewind/1" && rewJson.current_time === 25, `CLI rewind failed: ${JSON.stringify(rewJson)}`);
+  runCli(["sim", "run-end"]);
+
+  await cdp.evalJs(`
+    await window.__SVPP_STUDIO__.dispatch("setSignalDecoder", { signal: "x_origin_pipe.data_in", decoder: "fsm_enum" });
+    await window.__SVPP_STUDIO__.dispatch("setMarchingMode", { enabled: true });
+    await window.__SVPP_STUDIO__.dispatch("setDiffOverlay", {
+      overlay: {
+        schema: "svpp.diff_overlay/1",
+        ref_label: "golden.sv",
+        mismatch_count: 1,
+        first_divergence_time: 20,
+        spans: [{ signal: "x_origin_pipe.stage1_q", t_start: 20, t_end: 45, ref_value: "8'h00", dut_value: "8'hxx", classification: "x_mismatch" }],
+      },
+    });
+  `);
+  await cdp.waitForSelector('[data-testid="wave-diff-strip"]', 4000);
+  await cdp.realClick('[data-testid="wave-diff-span-0"]');
+  await cdp.waitForCondition(
+    "SimCompare mismatch click snapped C1=20, C2=45",
+    `const vp = window.__SVPP_STUDIO__?.getState()?.viewport;
+     return vp && vp.cursor_primary === 20 && vp.cursor_secondary === 45;`,
+    4000,
+  );
+  await cdp.realClick('[data-testid="wave-diff-clear-btn"]');
+  await cdp.evalJs(`await window.__SVPP_STUDIO__.dispatch("setMarchingMode", { enabled: false });`);
+
+  // 8. Phase 3C-2: Live `sv++ studio uvm` + UVM/RAL panel + closed-loop C++23 `verifyRtlPatch` receipt
+  const uvmJson = JSON.parse(runCli(["uvm"]));
+  assert(uvmJson.schema === "svpp.uvm/1" && Array.isArray(uvmJson.ral_registers), `CLI uvm failed: ${JSON.stringify(uvmJson)}`);
+  await cdp.evalJs(`await window.__SVPP_STUDIO__.dispatch("openPanel", { panel: "uvm" });`);
+  await cdp.waitForSelector('[data-testid="uvm-panel"]', 5000);
+  await cdp.realClick('[data-testid="uvm-tab-topology"]');
+  await cdp.realClick('[data-testid="uvm-tab-objections"]');
+  await cdp.realClick('[data-testid="uvm-tab-ral"]');
+
+  const patchCheck = await cdp.evalJs(`
+    const bad = await window.__SVPP_STUDIO__.dispatch("verifyRtlPatch", {
+      path: "demo/x_origin_pipe.sv",
+      source: "module bad(;; endmodule",
+    });
+    const good = await window.__SVPP_STUDIO__.dispatch("verifyRtlPatch", {
+      path: "demo/x_origin_pipe.sv",
+      source: "module x_origin_pipe; logic clk=0; logic [7:0] data_out=8'h0; always #5 clk=~clk; initial #20 $finish; endmodule",
+    });
+    return { badVerdict: bad.receipt?.verdict, goodVerdict: good.receipt?.verdict, xElim: good.receipt?.x_eliminated };
+  `);
+  assert(patchCheck.badVerdict === "FAIL", `Expected FAIL for invalid SV patch: ${JSON.stringify(patchCheck)}`);
+  assert(patchCheck.goodVerdict === "PASS" && patchCheck.xElim === true, `Expected PASS+x_eliminated: ${JSON.stringify(patchCheck)}`);
+
   const audit = await cdp.evalJs(`return window.__SVPP_STUDIO__.getCanvasAudit();`);
   const nanCount = Array.isArray(audit.nanViolations) ? audit.nanViolations.length : Number(audit.nanViolations ?? 0);
   assert(nanCount === 0, `Phase 3 Canvas2D NaN violations: ${JSON.stringify(audit)}`);
@@ -1053,6 +1105,9 @@ export async function runPhase3LiveCliAndOverlaysSuite(cdp, { baseUrl, hostBin, 
     hotReloadPreservedState: true,
     activeLoadsCount: loadsJson.count,
     canonicalSessionIdempotent: roundtrip.canonicalEqual,
+    rewindVerified: rewJson.current_time === 25,
+    uvmRalCount: uvmJson.ral_registers.length,
+    verifyPatchVerified: true,
     canvasNanViolations: nanCount,
   };
 }

@@ -9,6 +9,7 @@ import type {
   TraceRowHeight,
   TraceSignalConfig,
 } from "../types";
+import { BUILTIN_DECODERS } from "./decoders";
 import { TRACE_COLOR_PRESETS } from "./formatters";
 
 export interface TraceContextMenuProps {
@@ -278,6 +279,29 @@ export function TraceContextMenu({
             >
               Analog (Linear)
             </button>
+          </div>
+        </div>
+
+        {/* Protocol / Value Decoder (Sandboxed, Zero-Fork) */}
+        <div className="ctx-section">
+          <span className="ctx-label muted small">Decoder</span>
+          <div className="ctx-pill-row">
+            {BUILTIN_DECODERS.map((dec) => (
+              <button
+                key={dec.id}
+                type="button"
+                role="menuitem"
+                className={`ctx-pill ${(cfg.decoder ?? "none") === dec.id ? "on" : ""}`}
+                data-testid={`ctx-decoder-${dec.id}`}
+                title={dec.label}
+                onClick={() => {
+                  onSetSignalConfig?.(row.path, { decoder: dec.id });
+                  onClose();
+                }}
+              >
+                {dec.shortLabel}
+              </button>
+            ))}
           </div>
         </div>
 

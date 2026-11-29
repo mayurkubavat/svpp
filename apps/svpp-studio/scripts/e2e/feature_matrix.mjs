@@ -146,6 +146,12 @@ export const FEATURE_COVERAGE_MATRIX = [
   { id: "F-74", suite: "phase3", layer: "L2", feature: "Canonical Session: recursively sorted-key `.svpp-session` idempotent roundtrip" },
   { id: "F-75", suite: "phase3", layer: "L2", feature: "Verdi Cross-Probe: `N`/`Shift+N` edge stepping, canvas double-click driver jump & `Ctrl+W`" },
   { id: "F-76", suite: "phase3", layer: "L3", feature: "SVA/UPF Canvas2D Overlays: assertion glyphs & UPF 3.1 domain bands with 0 NaN violations" },
+  { id: "F-77", suite: "phase3", layer: "L3", feature: "SimCompare Diff Overlay: Canvas2D red mismatch spans & Mismatch Strip snapping C1/C2" },
+  { id: "F-78", suite: "phase3", layer: "L3", feature: "Sandboxed Protocol Decoders: zero-fork FSM/AXI4/APB/RV32I/Q8.8 bus decoding on Canvas2D" },
+  { id: "F-79", suite: "phase3", layer: "L3", feature: "Simulation Rewind & Marching Mode: `sv++ studio rewind <t>` deterministic checkpoint reverse-debug" },
+  { id: "F-80", suite: "phase3", layer: "L2", feature: "UVM & RAL Inspector: live Topology, Objections & RAL mirror-drift table (`svpp.uvm/1`)" },
+  { id: "F-81", suite: "phase3", layer: "L2", feature: "Coverage-Hole-to-Waveform: hole-effect priority & one-click `+ Wave` witness loading" },
+  { id: "F-82", suite: "phase3", layer: "L3", feature: "Verifiable AI Playbooks: closed-loop in-memory C++23 `verify_rtl_patch` PASS/FAIL receipts" },
 ];
 
 // -----------------------------------------------------------------------------

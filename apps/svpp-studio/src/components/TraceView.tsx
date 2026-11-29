@@ -233,8 +233,12 @@ export function TraceView({
   const openDockPanel = useStudioStore((s) => s.openDockPanel);
   const assertionsReport = useStudioStore((s) => s.assertionsReport);
   const powerReport = useStudioStore((s) => s.powerReport);
+  const diffOverlay = useStudioStore((s) => s.diffOverlay);
   const showSvaOverlay = useStudioStore((s) => s.showSvaOverlay);
   const showUpfOverlay = useStudioStore((s) => s.showUpfOverlay);
+  const showDiffOverlay = useStudioStore((s) => s.showDiffOverlay);
+  const marchingMode = useStudioStore((s) => s.marchingMode);
+  const clearDiffOverlay = useStudioStore((s) => s.clearDiffOverlay);
 
   const rootRef = useRef<HTMLDivElement>(null);
   const canvasHostRef = useRef<HTMLDivElement>(null);
@@ -594,6 +598,19 @@ export function TraceView({
     onSetSignalConfig,
   ]);
 
+  // Marching Mode: track right edge as live simulation advances
+  const prevEndRef = useRef(endMax);
+  useEffect(() => {
+    if (!marchingMode || endMax <= prevEndRef.current) {
+      prevEndRef.current = endMax;
+      return;
+    }
+    const span = Math.max(20, tEnd - tStart);
+    const nextStart = Math.max(0, endMax - span);
+    prevEndRef.current = endMax;
+    onFocusTime(nextStart, endMax, endMax, c2);
+  }, [marchingMode, endMax, tStart, tEnd, c2, onFocusTime]);
+
   // Paint HiDPI Canvas with smooth GPU-friendly rAF camera lerp (ProMotion 60/120Hz safe;
   // snaps immediately under prefers-reduced-motion, active drag/pan, or jsdom).
   useEffect(() => {
@@ -615,8 +632,10 @@ export function TraceView({
         markers: waveMarkers,
         assertions: assertionsReport?.items ?? [],
         powerReport,
+        diffSpans: diffOverlay?.spans ?? [],
         showSvaOverlay,
         showUpfOverlay,
+        showDiffOverlay,
         tStart: curStart,
         tEnd: curEnd,
         c1,
@@ -677,8 +696,10 @@ export function TraceView({
     waveMarkers,
     assertionsReport,
     powerReport,
+    diffOverlay,
     showSvaOverlay,
     showUpfOverlay,
+    showDiffOverlay,
     canvasW,
     totalH,
     tStart,
@@ -969,6 +990,8 @@ export function TraceView({
       data-timescale-str={timescale.timescale_str}
       data-sva-overlay={showSvaOverlay ? "true" : "false"}
       data-upf-overlay={showUpfOverlay ? "true" : "false"}
+      data-diff-overlay={showDiffOverlay ? "true" : "false"}
+      data-marching={marchingMode ? "true" : "false"}
       onDragOver={onContainerDragOver}
       onDragLeave={onContainerDragLeave}
       onDrop={onContainerDrop}
@@ -1027,6 +1050,48 @@ export function TraceView({
         }}
         onSearchStep={handleSearchStep}
       />
+
+      {/* SimCompare Golden-vs-Actual Mismatch Strip (sorted by earliest T_div) */}
+      {showDiffOverlay && diffOverlay && diffOverlay.spans.length > 0 && (
+        <div className="wave-diff-strip small mono" data-testid="wave-diff-strip">
+          <span className="strong" style={{ color: "#ef4444" }}>
+            SimCompare: {diffOverlay.mismatch_count} mismatch
+            {diffOverlay.mismatch_count === 1 ? "" : "es"}
+            {diffOverlay.first_divergence_time !== null
+              ? ` (T_div=${formatTimeWithUnit(diffOverlay.first_divergence_time, timescale)})`
+              : ""}
+          </span>
+          <div className="wave-diff-chips">
+            {diffOverlay.spans.slice(0, 6).map((sp, idx) => (
+              <button
+                key={`${sp.signal}-${sp.t_start}-${idx}`}
+                type="button"
+                className="wave-tb-btn mono"
+                data-testid={`wave-diff-span-${idx}`}
+                title={`Snap C1=${sp.t_start}, C2=${sp.t_end} (ref=${sp.ref_value} vs dut=${sp.dut_value})`}
+                onClick={() => {
+                  onSelectSignal(sp.signal);
+                  const pad = Math.max(10, sp.t_end - sp.t_start);
+                  const ns = Math.max(0, sp.t_start - pad);
+                  const ne = Math.min(endMax, Math.max(ns + 20, sp.t_end + pad));
+                  onFocusTime(ns, ne, sp.t_start, sp.t_end);
+                }}
+              >
+                ≠ {sp.signal.split(".").pop()} @{formatTimeWithUnit(sp.t_start, timescale)}
+              </button>
+            ))}
+          </div>
+          <span className="spacer" />
+          <button
+            type="button"
+            className="wave-tb-btn"
+            data-testid="wave-diff-clear-btn"
+            onClick={() => void clearDiffOverlay()}
+          >
+            Clear Diff
+          </button>
+        </div>
+      )}
 
       {/* Compact Named Markers Strip / Panel */}
       {markersPanelOpen && (

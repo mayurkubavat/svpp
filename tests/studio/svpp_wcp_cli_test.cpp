@@ -218,4 +218,90 @@ TEST(SvppStudioPhase3Test, TraceActiveLoadsAndRemoteStudioCli) {
   std::filesystem::remove_all(tmp_mb);
 }
 
+TEST(SvppStudioPhase3Test, Phase3CRewindSimCompareUvmAndVerifyPatch) {
+  const auto tmp_dir = std::filesystem::temp_directory_path() / "svpp_phase3c_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  svpp::studio::StudioController ctrl(tmp_dir / "mb", 0);
+  svpp::studio::DriverServer server(ctrl, SVPP_STUDIO_DIST_DIR, 0);
+  ASSERT_TRUE(server.Start().has_value());
+  ASSERT_GT(server.Port(), 0u);
+
+  // 1. Live `sv++ studio rewind 25` restores deterministically to t=25 — even after
+  //    prior reset/step/run_to_end cycles have populated checkpoints & drained event queues!
+  EXPECT_EQ(RunStudioCli(server.Port(), "sim reset").exit_code, 0);
+  EXPECT_EQ(RunStudioCli(server.Port(), "sim step-time").exit_code, 0);
+  EXPECT_EQ(RunStudioCli(server.Port(), "sim run-end").exit_code, 0);
+  const CmdOutput rew_out = RunStudioCli(server.Port(), "rewind 25");
+  EXPECT_EQ(rew_out.exit_code, 0) << rew_out.stdout_text;
+  EXPECT_NE(rew_out.stdout_text.find("\"schema\":\"svpp.rewind/1\""), std::string::npos);
+  EXPECT_NE(rew_out.stdout_text.find("\"current_time\":25"), std::string::npos);
+
+  // Restore full run before checking UVM & Verify Patch.
+  EXPECT_EQ(RunStudioCli(server.Port(), "sim run-end").exit_code, 0);
+
+  // 2. Live `sv++ studio uvm` returns topology, objections & RAL mirror-drift report.
+  const CmdOutput uvm_out = RunStudioCli(server.Port(), "uvm");
+  EXPECT_EQ(uvm_out.exit_code, 0) << uvm_out.stdout_text;
+  EXPECT_NE(uvm_out.stdout_text.find("\"schema\":\"svpp.uvm/1\""), std::string::npos);
+  EXPECT_NE(uvm_out.stdout_text.find("\"ral_registers\""), std::string::npos);
+  EXPECT_NE(uvm_out.stdout_text.find("\"mismatch\":true"), std::string::npos);
+
+  // 3. Closed-loop `verify_rtl_patch`: broken syntax -> FAIL receipt.
+  const std::string fail_patch = HttpRequest(
+      server.Port(), "POST", "/api/rpc",
+      R"({"method":"verify_rtl_patch","args":{"path":"demo/x_origin_pipe.sv","source":"module broken(;; endmodule"}})");
+  EXPECT_NE(fail_patch.find("200 OK"), std::string::npos);
+  EXPECT_NE(fail_patch.find("\"verdict\":\"FAIL\""), std::string::npos);
+  EXPECT_NE(fail_patch.find("\"compile_ok\":false"), std::string::npos);
+
+  // 4. Closed-loop `verify_rtl_patch`: clean X-free fixed SV -> PASS receipt with
+  // x_eliminated=true.
+  const std::string good_sv =
+      "module x_origin_pipe; logic clk = 0; logic rst_n = 0; logic [7:0] data_in = 8'h12; "
+      "logic [7:0] stage1_q = 8'h0; logic [7:0] stage2_q = 8'h0; logic [7:0] data_out = 8'h0; "
+      "always #5 clk = ~clk; "
+      "always_ff @(posedge clk) begin if (!rst_n) begin stage1_q <= 8'h0; stage2_q <= 8'h0; "
+      "data_out <= 8'h0; end else begin stage1_q <= data_in; stage2_q <= stage1_q; "
+      "data_out <= stage2_q; end end "
+      "initial begin #12 rst_n = 1; #60 $finish; end endmodule";
+  const std::string pass_patch = HttpRequest(
+      server.Port(), "POST", "/api/rpc",
+      std::string(
+          R"({"method":"verify_rtl_patch","args":{"path":"demo/x_origin_pipe.sv","source":")") +
+          good_sv + R"("}})");
+  EXPECT_NE(pass_patch.find("200 OK"), std::string::npos);
+  EXPECT_NE(pass_patch.find("\"verdict\":\"PASS\""), std::string::npos);
+  EXPECT_NE(pass_patch.find("\"compile_ok\":true"), std::string::npos);
+  EXPECT_NE(pass_patch.find("\"x_eliminated\":true"), std::string::npos);
+
+  // 5. SimCompare Diff Overlay: compare golden clean SV against active X-bugged demo.
+  const auto golden_path = tmp_dir / "golden_clean.sv";
+  {
+    FILE* f = std::fopen(golden_path.c_str(), "wb");
+    ASSERT_NE(f, nullptr);
+    std::fwrite(good_sv.data(), 1, good_sv.size(), f);
+    std::fclose(f);
+  }
+  const std::string diff_res =
+      HttpRequest(server.Port(), "POST", "/api/rpc",
+                  std::string(R"({"method":"run_diff_traces","args":{"refPath":")") +
+                      golden_path.string() + R"("}})");
+  EXPECT_NE(diff_res.find("200 OK"), std::string::npos);
+
+  const std::string ov_res =
+      HttpRequest(server.Port(), "POST", "/api/rpc", R"({"method":"get_diff_overlay","args":{}})");
+  EXPECT_NE(ov_res.find("200 OK"), std::string::npos);
+  EXPECT_NE(ov_res.find("\"schema\":\"svpp.diff_overlay/1\""), std::string::npos);
+  EXPECT_NE(ov_res.find("\"spans\":["), std::string::npos);
+
+  const std::string clr_res = HttpRequest(server.Port(), "POST", "/api/rpc",
+                                          R"({"method":"clear_diff_overlay","args":{}})");
+  EXPECT_NE(clr_res.find("\"mismatch_count\":0"), std::string::npos);
+
+  server.Stop();
+  std::filesystem::remove_all(tmp_dir);
+}
+
 }  // namespace

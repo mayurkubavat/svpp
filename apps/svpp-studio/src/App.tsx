@@ -28,6 +28,7 @@ import { ProposalsCopilot } from "./components/ProposalsCopilot";
 import { ShortcutSheet } from "./components/ShortcutSheet";
 import { SourceView } from "./components/SourceView";
 import { TraceView } from "./components/TraceView";
+import { UvmPanel } from "./components/UvmPanel";
 import { WelcomePane } from "./components/WelcomePane";
 import { WhatIfDrawer } from "./components/WhatIfDrawer";
 import { WorkbenchDock, type DockSlots, type PaneVisibility } from "./components/WorkbenchDock";
@@ -106,6 +107,9 @@ export function App() {
     activeDockPanel,
     showSvaOverlay,
     showUpfOverlay,
+    showDiffOverlay,
+    marchingMode,
+    uvmReport,
   } = store;
 
   const sessionImportRef = useRef<HTMLInputElement>(null);
@@ -377,9 +381,12 @@ export function App() {
           { label: "Panel: SVA Assertions", checked: activeDockPanel === "assertions", onClick: () => store.openDockPanel("assertions") },
           { label: "Panel: Diagnostics", checked: activeDockPanel === "diagnostics", onClick: () => store.openDockPanel("diagnostics") },
           { label: "Panel: Breakpoints & Forces", keys: "B", checked: activeDockPanel === "breakpoints", onClick: () => store.openDockPanel("breakpoints") },
+          { label: "Panel: UVM & RAL Inspector", checked: activeDockPanel === "uvm", onClick: () => store.openDockPanel("uvm") },
           { sep: true },
           { label: "Overlay: SVA Assertion Markers", checked: showSvaOverlay, onClick: () => store.setShowSvaOverlay(!showSvaOverlay) },
           { label: "Overlay: UPF 3.1 Power Bands", checked: showUpfOverlay, onClick: () => store.setShowUpfOverlay(!showUpfOverlay) },
+          { label: "Overlay: SimCompare Diff Spans", checked: showDiffOverlay, onClick: () => store.setShowDiffOverlay(!showDiffOverlay) },
+          { label: "Waveform: Marching Mode", checked: marchingMode, onClick: () => store.setMarchingMode(!marchingMode) },
           { sep: true },
           { label: "Zoom In", keys: "+", onClick: () => void store.zoomBy(0.65) },
           { label: "Zoom Out", keys: "-", onClick: () => void store.zoomBy(1.5) },
@@ -425,6 +432,14 @@ export function App() {
             disabled: !workspace?.sim_control.available,
             onClick: () => store.openWhatIf(selectedSignal, "force"),
           },
+          {
+            label: "Rewind Simulation to C1",
+            disabled: !workspace?.sim_control.available,
+            onClick: () => {
+              const t = workspace?.ui_state.viewport.cursor_primary ?? 0;
+              void store.rewindToTime(t);
+            },
+          },
           { sep: true },
           { label: "Diagnose @ C1 with Ollama", onClick: () => void store.diagnoseOllama() },
         ],
@@ -447,6 +462,8 @@ export function App() {
       paneVisibility,
       showSvaOverlay,
       showUpfOverlay,
+      showDiffOverlay,
+      marchingMode,
     ],
   );
 
@@ -462,6 +479,18 @@ export function App() {
       { id: "session-export", group: "File", label: "Export Canonical Debug Session (.svpp-session)", run: () => store.exportSession() },
       { id: "overlay-sva", group: "Wave", label: "Toggle SVA Assertion Track Markers", run: () => store.setShowSvaOverlay(!useStudioStore.getState().showSvaOverlay) },
       { id: "overlay-upf", group: "Wave", label: "Toggle UPF 3.1 Power-Domain Shading Bands", run: () => store.setShowUpfOverlay(!useStudioStore.getState().showUpfOverlay) },
+      { id: "overlay-diff", group: "Wave", label: "Toggle SimCompare Red Diff Spans", run: () => store.setShowDiffOverlay(!useStudioStore.getState().showDiffOverlay) },
+      { id: "wave-marching", group: "Wave", label: "Toggle Waveform Marching Mode", run: () => store.setMarchingMode(!useStudioStore.getState().marchingMode) },
+      {
+        id: "sim-rewind",
+        group: "Sim",
+        label: "Rewind Simulation to Cursor C1 (Reverse Debug)",
+        run: () => {
+          const t = useStudioStore.getState().workspace?.ui_state.viewport.cursor_primary ?? 0;
+          void store.rewindToTime(t);
+        },
+      },
+      { id: "panel-uvm", group: "Panel", label: "Open UVM Topology, Objections & RAL Inspector", run: () => store.openDockPanel("uvm") },
       {
         id: "trace-loads",
         group: "Evidence",
@@ -677,6 +706,7 @@ export function App() {
           onJumpSignalTime={(sig, t) => void store.jumpToSignalTime(sig, t)}
           onOpenCone={(sig) => void store.runCone(sig)}
           onOpenWhatIf={(sig) => store.openWhatIf(sig, "whatif")}
+          onVerifyPatch={(p, code, msgId) => void store.verifyRtlPatch(p, code, msgId)}
         />
       ),
       evidence: (
@@ -694,7 +724,12 @@ export function App() {
       coverage: (
         <CoveragePanel
           report={coverageReport}
+          knownSignals={allSignals.map((s) => s.path)}
           onRefresh={() => void store.refreshCoverage()}
+          onAddSignalsToWave={(paths) => {
+            void store.addSignalsToWaveform(paths);
+            store.openDockPanel("waveform");
+          }}
         />
       ),
       power: (
@@ -755,6 +790,14 @@ export function App() {
           onReleaseSignal={(p) => void store.releaseSignal(p)}
         />
       ),
+      uvm: (
+        <UvmPanel
+          report={uvmReport}
+          onRefresh={() => void store.refreshUvm()}
+          onJumpSignalTime={(sig, t) => void store.jumpToSignalTime(sig, t)}
+          onAddSignalsToWave={(paths) => void store.addSignalsToWaveform(paths)}
+        />
+      ),
     }),
     [
       workspace,
@@ -773,6 +816,7 @@ export function App() {
       powerReport,
       assertionsReport,
       diagnosticsReport,
+      uvmReport,
       activeForces,
       breakpoints,
       copilotMessages,

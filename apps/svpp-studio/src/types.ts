@@ -11,6 +11,7 @@ export type SseTransportMode = "sse" | "polling" | "mock";
 
 export type TraceDisplayMode = "digital" | "analog" | "analog_linear";
 export type TraceRowHeight = "compact" | "normal" | "tall";
+export type TraceDecoderId = "none" | "fsm_enum" | "axi4_resp" | "apb_phase" | "riscv_rv32i" | "fixed_q8";
 export type TraceColorPreset =
   | "default"
   | "indigo"
@@ -25,6 +26,7 @@ export interface TraceSignalConfig {
   color?: TraceColorPreset;
   displayMode?: TraceDisplayMode;
   rowHeight?: TraceRowHeight;
+  decoder?: TraceDecoderId;
   groupId?: string | null;
 }
 
@@ -124,6 +126,89 @@ export interface ActiveLoadsPayload {
   source_value: string;
   count: number;
   loads: ActiveLoadEntry[];
+}
+
+export interface DiffMismatchSpan {
+  signal: string;
+  t_start: number;
+  t_end: number;
+  ref_value: string;
+  dut_value: string;
+  classification: string;
+}
+
+export interface DiffOverlayPayload {
+  schema: "svpp.diff_overlay/1";
+  ref_label: string;
+  mismatch_count: number;
+  first_divergence_time: number | null;
+  spans: DiffMismatchSpan[];
+}
+
+export interface RewindResponse {
+  schema: "svpp.rewind/1";
+  target_time: number;
+  restored_checkpoint_time: number;
+  used_snapshot: boolean;
+  current_time: number;
+  checkpoints_available: number;
+}
+
+export interface UvmComponentSummary {
+  name: string;
+  path: string;
+  role: string;
+  signal_count: number;
+  ports: string[];
+  connected: boolean;
+}
+
+export interface UvmObjectionEvent {
+  component: string;
+  phase: string;
+  action: string;
+  time: number;
+  count: number;
+  loc: string;
+}
+
+export interface UvmRalRegister {
+  block: string;
+  name: string;
+  signal_path: string;
+  offset: string;
+  access: string;
+  width: number;
+  desired: string;
+  mirrored: string;
+  hardware: string;
+  mismatch: boolean;
+  last_access_time: number;
+}
+
+export interface UvmReportPayload {
+  schema: "svpp.uvm/1";
+  query_time: number;
+  has_uvm_classes: boolean;
+  components: UvmComponentSummary[];
+  objections: UvmObjectionEvent[];
+  ral_registers: UvmRalRegister[];
+}
+
+export interface VerifyPatchReceipt {
+  schema: "svpp.verify_patch/1";
+  path: string;
+  verdict: "PASS" | "FAIL";
+  compile_ok: boolean;
+  compile_errors: string[];
+  assertions_passed: number;
+  assertions_failed: number;
+  x_signals_before: number;
+  x_signals_after: number;
+  x_eliminated: boolean;
+  end_time: number;
+  diff_count: number;
+  summary: string;
 }
 
 export type PromptIntentKind =
@@ -734,6 +819,7 @@ export interface CopilotMessage {
   citations: string[];
   toolCalls?: CopilotToolCallRecord[];
   metrics?: ChatMetricsPayload;
+  verifyReceipt?: VerifyPatchReceipt | null;
 }
 
 // =============================================================================

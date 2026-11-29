@@ -29,6 +29,7 @@ export interface DockSlots {
   assertions?: React.ReactNode;
   diagnostics?: React.ReactNode;
   breakpoints?: React.ReactNode;
+  uvm?: React.ReactNode;
 }
 
 interface MountedPanel {
@@ -181,6 +182,8 @@ const PANEL_ALIAS: Record<string, string> = {
   assertions: "panel-assertions",
   diagnostics: "panel-diagnostics",
   breakpoints: "panel-breakpoints",
+  uvm: "panel-uvm",
+  ral: "panel-uvm",
 };
 
 const DYNAMIC_PANEL_META: Record<string, { slot: keyof DockSlots; title: string }> = {
@@ -189,6 +192,7 @@ const DYNAMIC_PANEL_META: Record<string, { slot: keyof DockSlots; title: string 
   "panel-assertions": { slot: "assertions", title: "SVA Assertions" },
   "panel-diagnostics": { slot: "diagnostics", title: "Diagnostics" },
   "panel-breakpoints": { slot: "breakpoints", title: "Breakpoints & Forces" },
+  "panel-uvm": { slot: "uvm", title: "UVM & RAL" },
 };
 
 export function clearOrphanedDockviewDropzones(root: HTMLElement | Document | null = document): number {

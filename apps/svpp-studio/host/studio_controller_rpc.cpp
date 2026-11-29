@@ -98,6 +98,29 @@ Result<std::string> StudioController::DispatchRpc(std::string_view method,
       }
       return TraceActiveLoadsJson(*sig, q_time);
     }
+    if (method == "sim_rewind") {
+      const uint64_t target_t = detail::OptU64(args, "time").value_or(0u);
+      return RewindToTimeJson(target_t);
+    }
+    if (method == "get_diff_overlay") {
+      return BuildDiffOverlayJson();
+    }
+    if (method == "clear_diff_overlay") {
+      ClearDiffOverlay();
+      return BuildDiffOverlayJson();
+    }
+    if (method == "get_uvm_report") {
+      return BuildUvmReportJson();
+    }
+    if (method == "verify_rtl_patch") {
+      const auto patched = detail::OptStr(args, "source");
+      if (!patched.has_value() || patched->empty()) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kInvalidOption, "verify_rtl_patch: missing 'source'"));
+      }
+      const std::string vpath = detail::OptStr(args, "path").value_or("");
+      return VerifyRtlPatchJson(vpath, *patched, detail::OptU64(args, "maxTime"));
+    }
     if (method == "get_ui_state") {
       return GetUiStateJson();
     }
@@ -260,6 +283,7 @@ Result<std::string> StudioController::DispatchRpc(std::string_view method,
         const wavedb::WaveDb& dut_db = custom_dut.has_value() ? *custom_dut : wavedb_;
         const auto pkt = wavedb::WaveDb::DiffTraces(ref_db, dut_db, "*");
         query::SyncUiFromEvidence(ui_, pkt);
+        PopulateDiffSpansFromPacketUnlocked(pkt, *ref_path_str);
         const size_t compared = std::max(ref_db.Signals().size(), dut_db.Signals().size());
         out = detail::BuildDiffTracesEvidenceJson(pkt, compared);
         last_evidence_json_ = out;
@@ -545,6 +569,7 @@ Result<std::string> StudioController::DispatchRpc(std::string_view method,
           step_res = kernel_->Run();
         }
         SVPP_ASSIGN_OR_RETURN(last_run_, std::move(step_res));
+        CaptureRewindCheckpointUnlocked();
         SyncBreakpointsFromKernelUnlocked();
         const auto end_t = std::max<uint64_t>({20u, last_run_.end_time, wavedb_.MaxTime()});
         (void)ui_.Apply(CmdFocusTime{

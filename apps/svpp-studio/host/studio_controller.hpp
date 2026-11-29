@@ -196,6 +196,23 @@ class StudioController {
   [[nodiscard]] Result<std::string> TraceActiveLoadsJson(std::string_view signal_path,
                                                          uint64_t query_time);
 
+  /// Phase 3C: Rewinds live simulation deterministically to `target_time` via nearest checkpoint.
+  [[nodiscard]] Result<std::string> RewindToTimeJson(uint64_t target_time);
+
+  /// Phase 3C: Returns active SimCompare golden-vs-actual mismatch spans (`svpp.diff_overlay/1`).
+  [[nodiscard]] std::string BuildDiffOverlayJson() const;
+
+  /// Phase 3C: Clears active SimCompare diff overlay spans.
+  void ClearDiffOverlay();
+
+  /// Phase 3C: Returns UVM topology, objection timeline & RAL mirror-drift report (`svpp.uvm/1`).
+  [[nodiscard]] std::string BuildUvmReportJson() const;
+
+  /// Phase 3C: Compiles & simulates candidate RTL patch in-memory, emitting `svpp.verify_patch/1`.
+  [[nodiscard]] Result<std::string> VerifyRtlPatchJson(
+      std::string_view virtual_path, std::string_view patched_source,
+      std::optional<uint64_t> max_time = std::nullopt);
+
   /// Polls the filesystem atomic mailbox (`inbox/` -> `outbox/`) for live `sv++ mcp` commands.
   void PollMailboxOnce();
 
@@ -351,6 +368,23 @@ class StudioController {
     std::string snippet;
     uint32_t caret_len = 1;
   };
+
+  void CaptureRewindCheckpointUnlocked();
+  void PopulateDiffSpansFromPacketUnlocked(const wavedb::EvidencePacket& pkt,
+                                           std::string_view ref_label);
+
+  struct DiffMismatchSpan {
+    std::string signal;
+    uint64_t t_start = 0;
+    uint64_t t_end = 0;
+    std::string ref_value;
+    std::string dut_value;
+    std::string classification;
+  };
+
+  std::vector<sim::KernelSnapshot> rewind_checkpoints_;
+  std::string diff_ref_label_;
+  std::vector<DiffMismatchSpan> diff_spans_;
 
   std::vector<PendingToolProposal> pending_tool_proposals_;
   std::vector<ActiveForceState> active_forces_;

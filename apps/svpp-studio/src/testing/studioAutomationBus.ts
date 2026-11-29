@@ -74,6 +74,11 @@ export interface StudioStateSnapshot {
   sourceLine: number;
   showSvaOverlay: boolean;
   showUpfOverlay: boolean;
+  showDiffOverlay: boolean;
+  marchingMode: boolean;
+  diffMismatchCount: number;
+  uvmRalCount: number;
+  lastVerifyVerdict: string | null;
   lastActiveLoadsCount: number;
   canvasAudit: CanvasAuditStats;
 }
@@ -169,6 +174,11 @@ export function getStudioStateSnapshot(): StudioStateSnapshot {
     sourceLine: s.sourceLine,
     showSvaOverlay: s.showSvaOverlay,
     showUpfOverlay: s.showUpfOverlay,
+    showDiffOverlay: s.showDiffOverlay,
+    marchingMode: s.marchingMode,
+    diffMismatchCount: s.diffOverlay?.mismatch_count ?? 0,
+    uvmRalCount: s.uvmReport?.ral_registers.length ?? 0,
+    lastVerifyVerdict: s.lastVerifyReceipt?.verdict ?? null,
     lastActiveLoadsCount: s.lastActiveLoads?.count ?? 0,
     canvasAudit: getGlobalCanvasAudit(),
   };
@@ -251,11 +261,40 @@ export async function dispatchStudioCommand(
     case "setOverlayToggles":
       if (typeof params.sva === "boolean") s.setShowSvaOverlay(params.sva);
       if (typeof params.upf === "boolean") s.setShowUpfOverlay(params.upf);
+      if (typeof params.diff === "boolean") s.setShowDiffOverlay(params.diff);
       return {
         ok: true,
         showSvaOverlay: useStudioStore.getState().showSvaOverlay,
         showUpfOverlay: useStudioStore.getState().showUpfOverlay,
+        showDiffOverlay: useStudioStore.getState().showDiffOverlay,
       };
+    case "rewindToTime": {
+      const res = await s.rewindToTime(Number(params.time ?? 0));
+      return { ok: true, rewind: res };
+    }
+    case "setMarchingMode":
+      s.setMarchingMode(Boolean(params.enabled));
+      return { ok: true, marchingMode: useStudioStore.getState().marchingMode };
+    case "setSignalDecoder":
+      s.setSignalConfig(String(params.signal ?? ""), {
+        decoder: String(params.decoder ?? "none") as import("../types").TraceDecoderId,
+      });
+      return { ok: true, configs: useStudioStore.getState().traceSignalConfigs };
+    case "refreshUvm":
+      await s.refreshUvm();
+      return { ok: true, uvm: useStudioStore.getState().uvmReport };
+    case "verifyRtlPatch": {
+      const receipt = await s.verifyRtlPatch(
+        String(params.path ?? "patched.sv"),
+        String(params.source ?? ""),
+      );
+      return { ok: true, receipt };
+    }
+    case "setDiffOverlay":
+      useStudioStore.setState({
+        diffOverlay: (params.overlay as import("../types").DiffOverlayPayload) ?? null,
+      });
+      return { ok: true, mismatchCount: useStudioStore.getState().diffOverlay?.mismatch_count ?? 0 };
     default:
       throw new Error(`Unknown StudioCommandBus command: ${command}`);
   }

@@ -148,6 +148,26 @@ export interface ProposalsCopilotProps {
   onJumpSignalTime?: (signal: string | null, time: number) => void;
   onOpenCone?: (signal: string) => void;
   onOpenWhatIf?: (signal?: string | null) => void;
+  onVerifyPatch?: (path: string, patchedCode: string, messageId: string) => void;
+}
+
+function extractSvCodeBlock(markdown: string): string | null {
+  const m = markdown.match(/```(?:sv|systemverilog|verilog)\s*\n([\s\S]*?)```/i);
+  if (m && m[1]?.trim()) return m[1].trim();
+  const generic = markdown.match(/```\s*\n([\s\S]*?\bmodule\b[\s\S]*?\bendmodule\b[\s\S]*?)```/i);
+  return generic && generic[1]?.trim() ? generic[1].trim() : null;
+}
+
+function extractTimestampChips(text: string): number[] {
+  const out = new Set<number>();
+  const re = /\[(\d+)\s*(?:ns|ps|fs|us|ms|t)?\]|@t=(\d+)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const val = Number.parseInt(m[1] ?? m[2] ?? "", 10);
+    if (Number.isFinite(val) && val >= 0) out.add(val);
+    if (out.size >= 4) break;
+  }
+  return Array.from(out);
 }
 
 export function ProposalsCopilot({
@@ -184,6 +204,7 @@ export function ProposalsCopilot({
   onJumpSignalTime,
   onOpenCone,
   onOpenWhatIf,
+  onVerifyPatch,
 }: ProposalsCopilotProps) {
   const [notes, setNotes] = useState<Record<number, string>>({});
   const [prompt, setPrompt] = useState("");
@@ -692,38 +713,75 @@ export function ProposalsCopilot({
                   </div>
                 )}
 
-                {/* One-click DV follow-up action chips */}
-                {m.role === "assistant" && !m.streaming && isEvidenceBacked && (
-                  <div className="dv-followup-row" data-testid="dv-followup-chips">
-                    {focusSig && onOpenCone && (
-                      <button
-                        type="button"
-                        className="dv-action-chip small"
-                        onClick={() => onOpenCone(focusSig)}
-                      >
-                        Open Causal Cone
-                      </button>
-                    )}
-                    {c1 !== null && onJumpSignalTime && (
-                      <button
-                        type="button"
-                        className="dv-action-chip small"
-                        onClick={() => onJumpSignalTime(focusSig, c1)}
-                      >
-                        Jump C1
-                      </button>
-                    )}
-                    {onOpenWhatIf && (
-                      <button
-                        type="button"
-                        className="dv-action-chip small"
-                        onClick={() => onOpenWhatIf(focusSig)}
-                      >
-                        What-If
-                      </button>
-                    )}
-                  </div>
-                )}
+                {/* One-click DV follow-up action chips, clickable [timestamp] chips & Verify Patch receipt */}
+                {m.role === "assistant" && !m.streaming && (() => {
+                  const candidatePatch = extractSvCodeBlock(m.detail);
+                  const tsChips = extractTimestampChips(m.detail);
+                  const showRow = isEvidenceBacked || candidatePatch !== null || tsChips.length > 0 || !!m.verifyReceipt;
+                  if (!showRow) return null;
+                  return (
+                    <div className="dv-followup-row" data-testid="dv-followup-chips">
+                      {isEvidenceBacked && focusSig && onOpenCone && (
+                        <button
+                          type="button"
+                          className="dv-action-chip small"
+                          onClick={() => onOpenCone(focusSig)}
+                        >
+                          Open Causal Cone
+                        </button>
+                      )}
+                      {isEvidenceBacked && c1 !== null && onJumpSignalTime && (
+                        <button
+                          type="button"
+                          className="dv-action-chip small"
+                          onClick={() => onJumpSignalTime(focusSig, c1)}
+                        >
+                          Jump C1
+                        </button>
+                      )}
+                      {isEvidenceBacked && onOpenWhatIf && (
+                        <button
+                          type="button"
+                          className="dv-action-chip small"
+                          onClick={() => onOpenWhatIf(focusSig)}
+                        >
+                          What-If
+                        </button>
+                      )}
+                      {tsChips.map((ts) => (
+                        <button
+                          key={`ts-${ts}`}
+                          type="button"
+                          className="dv-action-chip small mono"
+                          data-testid={`copilot-ts-chip-${ts}`}
+                          onClick={() => onJumpSignalTime?.(focusSig, ts)}
+                        >
+                          @{ts}
+                        </button>
+                      ))}
+                      {candidatePatch && onVerifyPatch && (
+                        <button
+                          type="button"
+                          className="dv-action-chip small strong"
+                          data-testid="copilot-verify-patch-btn"
+                          title="Compile & simulate candidate patch in-memory with sv++ (zero disk edits)"
+                          onClick={() => onVerifyPatch(sourceFiles[0] ?? "patched.sv", candidatePatch, m.id)}
+                        >
+                          Verify Patch (sv++)
+                        </button>
+                      )}
+                      {m.verifyReceipt && (
+                        <span
+                          className={`cov-bin-chip mono small ${m.verifyReceipt.verdict === "PASS" ? "bin-hit" : "bin-illegal"}`}
+                          data-testid="copilot-verify-receipt"
+                          title={m.verifyReceipt.summary}
+                        >
+                          sv++ {m.verifyReceipt.verdict} · X:{m.verifyReceipt.x_signals_before}→{m.verifyReceipt.x_signals_after}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             );
           })

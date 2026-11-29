@@ -34,6 +34,7 @@ import type {
   DeltaCyclesPayload,
   DemoKey,
   DiagnosticsReportPayload,
+  DiffOverlayPayload,
   EvidencePacket,
   ForceActionResponse,
   OllamaChunkEvent,
@@ -43,11 +44,14 @@ import type {
   OllamaStatusPayload,
   PowerReportPayload,
   PromptIntentKind,
+  RewindResponse,
   SimControlAction,
   SourceFilePayload,
   SseTransportMode,
   StartOllamaJobRequest,
   UiState,
+  UvmReportPayload,
+  VerifyPatchReceipt,
   WaveformWindowPayload,
   WcpSignalColorEvent,
   WhatIfForceInput,
@@ -2059,5 +2063,144 @@ export const backend = {
       return invokeEndpoint<Record<string, unknown>>("/api/wcp", command);
     }
     return { type: "response", ok: true, command: String(command.command ?? "noop") };
+  },
+
+  async simRewind(time: number): Promise<RewindResponse> {
+    if (isTauriRuntime()) {
+      return invoke<RewindResponse>("sim_rewind", { time });
+    }
+    const clamped = Math.max(0, Math.min(Math.round(time), mockState.end_time));
+    mockState = {
+      ...mockState,
+      sim_control: { ...mockState.sim_control, time: clamped },
+      ui_state: {
+        ...mockState.ui_state,
+        revision: mockState.ui_state.revision + 1,
+        viewport: { ...mockState.ui_state.viewport, cursor_primary: clamped },
+      },
+    };
+    notifyMock();
+    return {
+      schema: "svpp.rewind/1",
+      target_time: clamped,
+      restored_checkpoint_time: 0,
+      used_snapshot: true,
+      current_time: clamped,
+      checkpoints_available: 2,
+    };
+  },
+
+  async getDiffOverlay(): Promise<DiffOverlayPayload> {
+    if (isTauriRuntime()) {
+      return invoke<DiffOverlayPayload>("get_diff_overlay", {});
+    }
+    return {
+      schema: "svpp.diff_overlay/1",
+      ref_label: "",
+      mismatch_count: 0,
+      first_divergence_time: null,
+      spans: [],
+    };
+  },
+
+  async clearDiffOverlay(): Promise<DiffOverlayPayload> {
+    if (isTauriRuntime()) {
+      return invoke<DiffOverlayPayload>("clear_diff_overlay", {});
+    }
+    return {
+      schema: "svpp.diff_overlay/1",
+      ref_label: "",
+      mismatch_count: 0,
+      first_divergence_time: null,
+      spans: [],
+    };
+  },
+
+  async getUvmReport(): Promise<UvmReportPayload> {
+    if (isTauriRuntime()) {
+      return invoke<UvmReportPayload>("get_uvm_report", {});
+    }
+    const qTime = mockState.ui_state.viewport.cursor_primary ?? mockState.end_time;
+    const components = mockState.scopes.map((sc) => ({
+      name: sc.scope.split(".").pop() ?? sc.scope,
+      path: sc.scope,
+      role: "dut_module",
+      signal_count: sc.signals.length,
+      ports: sc.signals.slice(0, 4).map((s) => s.name),
+      connected: true,
+    }));
+    const ral_registers = mockState.scopes
+      .flatMap((sc) => sc.signals.map((s) => ({ sc, s })))
+      .filter(({ s }) => s.width >= 2)
+      .map(({ sc, s }, idx) => ({
+        block: sc.scope.split(".").pop() ?? sc.scope,
+        name: s.name,
+        signal_path: s.path,
+        offset: `0x${(idx * 4).toString(16).toUpperCase().padStart(4, "0")}`,
+        access: "RW",
+        width: s.width,
+        desired: s.has_x ? `${s.width}'h0` : s.value_at_c1,
+        mirrored: s.has_x ? `${s.width}'h0` : s.value_at_c1,
+        hardware: s.value_at_c1,
+        mismatch: s.has_x,
+        last_access_time: qTime,
+      }));
+    return {
+      schema: "svpp.uvm/1",
+      query_time: qTime,
+      has_uvm_classes: false,
+      components,
+      objections: [
+        {
+          component: components[0]?.path ?? "uvm_test_top",
+          phase: "run_phase",
+          action: "raise",
+          time: 0,
+          count: 1,
+          loc: `${mockState.source_path ?? "top.sv"}:1`,
+        },
+        {
+          component: components[0]?.path ?? "uvm_test_top",
+          phase: "run_phase",
+          action: "drop",
+          time: mockState.end_time,
+          count: 0,
+          loc: `${mockState.source_path ?? "top.sv"}:1`,
+        },
+      ],
+      ral_registers,
+    };
+  },
+
+  async verifyRtlPatch(
+    path: string,
+    source: string,
+    maxTime?: number,
+  ): Promise<VerifyPatchReceipt> {
+    if (isTauriRuntime()) {
+      return invoke<VerifyPatchReceipt>("verify_rtl_patch", {
+        path,
+        source,
+        ...(maxTime !== undefined ? { maxTime } : {}),
+      });
+    }
+    const hasSyntaxError = /\bsyntax_error\b|;;/.test(source) || !/\bmodule\b/.test(source);
+    return {
+      schema: "svpp.verify_patch/1",
+      path: path || mockState.source_path || "patched.sv",
+      verdict: hasSyntaxError ? "FAIL" : "PASS",
+      compile_ok: !hasSyntaxError,
+      compile_errors: hasSyntaxError ? [`${path || "patched.sv"}:1: syntax error in candidate patch`] : [],
+      assertions_passed: hasSyntaxError ? 0 : 1,
+      assertions_failed: 0,
+      x_signals_before: 2,
+      x_signals_after: hasSyntaxError ? 2 : 0,
+      x_eliminated: !hasSyntaxError,
+      end_time: hasSyntaxError ? 0 : mockState.end_time,
+      diff_count: hasSyntaxError ? 0 : 1,
+      summary: hasSyntaxError
+        ? "FAIL: 1 compile error(s)"
+        : `PASS: compiled & simulated to t=${mockState.end_time} (X: 2->0, SVA fail: 0, diffs: 1)`,
+    };
   },
 };

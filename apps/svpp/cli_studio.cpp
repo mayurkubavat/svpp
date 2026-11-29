@@ -474,6 +474,29 @@ int HandleStudioSubcommand(int argc, char** argv) {
     return EmitHttpResult(PostLoopbackJson(port, "/api/rpc", body));
   }
 
+  if (cmd == "rewind") {
+    if (pos.size() < 2) {
+      fmt::print(stderr, "usage: sv++ studio rewind <time>\n");
+      return static_cast<int>(svpp::ExitCode::kUsage);
+    }
+    const auto ts = ParseU64(pos[1]);
+    if (!ts.has_value()) {
+      fmt::print(stderr, "error: invalid rewind timestamp '{}'\n", pos[1]);
+      return static_cast<int>(svpp::ExitCode::kUsage);
+    }
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* args = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_uint(doc, args, "time", *ts);
+    const std::string body = BuildRpcBody("sim_rewind", doc, args);
+    return EmitHttpResult(PostLoopbackJson(port, "/api/rpc", body));
+  }
+
+  if (cmd == "uvm") {
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    const std::string body = BuildRpcBody("get_uvm_report", doc, yyjson_mut_obj(doc));
+    return EmitHttpResult(PostLoopbackJson(port, "/api/rpc", body));
+  }
+
   if (cmd == "wcp") {
     if (pos.size() < 2) {
       fmt::print(stderr, "usage: sv++ studio wcp '<json>'\n");

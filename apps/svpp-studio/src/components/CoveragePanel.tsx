@@ -15,15 +15,32 @@ function pctColorClass(pct: number): string {
 
 export function CoveragePanel({
   report,
+  knownSignals = [],
   onRefresh,
   onExportUcis,
+  onAddSignalsToWave,
 }: {
   report: CoverageReportPayload | null;
+  knownSignals?: string[];
   onRefresh: () => void;
   onExportUcis?: (xml: string) => void;
+  onAddSignalsToWave?: (paths: string[]) => void;
 }) {
   const [holesOnly, setHolesOnly] = useState(false);
   const [exportedNote, setExportedNote] = useState<string | null>(null);
+
+  const resolveHoleSignals = (holeName: string): string[] => {
+    const tokens = holeName
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length >= 2 && t !== "cp" && t !== "cx" && t !== "cg");
+    const matched = knownSignals.filter((sig) => {
+      const low = sig.toLowerCase();
+      return tokens.some((tok) => low.includes(tok));
+    });
+    if (matched.length > 0) return matched.slice(0, 4);
+    return knownSignals.slice(0, 2);
+  };
 
   const filteredGroups = useMemo(() => {
     if (!report) return [];
@@ -168,35 +185,79 @@ export function CoveragePanel({
                       <span className="spacer" />
                       <span className="mono strong">{cg.pct.toFixed(1)}%</span>
                     </div>
-                    {cg.coverpoints.map((cp) => (
-                      <div key={cp.name} className="cov-cp-block">
-                        <div className="cov-cp-head small mono">
-                          <span>{cp.name}</span>
-                          <span>{cp.pct.toFixed(1)}%</span>
-                        </div>
-                        <div className="cov-bins-list">
-                          {cp.bins.map((b) => (
-                            <span
-                              key={b.name}
-                              data-testid={`cov-bin-${cp.name}-${b.name}`}
-                              className={`cov-bin-chip mono small ${b.pct < 100 ? "bin-hole" : "bin-hit"} ${b.illegal ? "bin-illegal" : ""}`}
-                            >
-                              {b.name}: {b.hits}/{b.goal}
-                            </span>
-                          ))}
-                        </div>
-                      </div>
-                    ))}
-                    {cg.crosses.length > 0 && (
-                      <div className="cov-crosses">
-                        {cg.crosses.map((x) => (
-                          <div key={x.name} className="cov-cp-head small mono">
-                            <span>cross {x.name}</span>
+                    {cg.coverpoints.map((cp) => {
+                      const missedBins = cp.bins.filter((b) => b.pct < 100).length;
+                      return (
+                        <div key={cp.name} className="cov-cp-block">
+                          <div className="cov-cp-head small mono">
                             <span>
-                              {x.pct.toFixed(1)}% ({x.covered}/{x.total})
+                              {cp.name}
+                              {missedBins > 0 ? ` · impact:${missedBins}` : ""}
+                            </span>
+                            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                              <span>{cp.pct.toFixed(1)}%</span>
+                              {cp.pct < 100 && onAddSignalsToWave && (
+                                <button
+                                  type="button"
+                                  className="btn small mono"
+                                  data-testid={`cov-hole-add-wave-${cg.name}-${cp.name}`}
+                                  title={`Add related witness signals for ${cp.name} to Waveform`}
+                                  onClick={() => {
+                                    const sigs = resolveHoleSignals(`${cg.name}_${cp.name}`);
+                                    if (sigs.length > 0) onAddSignalsToWave(sigs);
+                                  }}
+                                >
+                                  + Wave
+                                </button>
+                              )}
                             </span>
                           </div>
-                        ))}
+                          <div className="cov-bins-list">
+                            {cp.bins.map((b) => (
+                              <span
+                                key={b.name}
+                                data-testid={`cov-bin-${cp.name}-${b.name}`}
+                                className={`cov-bin-chip mono small ${b.pct < 100 ? "bin-hole" : "bin-hit"} ${b.illegal ? "bin-illegal" : ""}`}
+                              >
+                                {b.name}: {b.hits}/{b.goal}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })}
+                    {cg.crosses.length > 0 && (
+                      <div className="cov-crosses">
+                        {cg.crosses.map((x) => {
+                          const holeEffect = Math.max(0, x.total - x.covered) * 2;
+                          return (
+                            <div key={x.name} className="cov-cp-head small mono">
+                              <span>
+                                cross {x.name}
+                                {holeEffect > 0 ? ` · hole-effect:${holeEffect}` : ""}
+                              </span>
+                              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                                <span>
+                                  {x.pct.toFixed(1)}% ({x.covered}/{x.total})
+                                </span>
+                                {x.pct < 100 && onAddSignalsToWave && (
+                                  <button
+                                    type="button"
+                                    className="btn small mono"
+                                    data-testid={`cov-cross-add-wave-${cg.name}-${x.name}`}
+                                    title={`Add witness signals for cross ${x.name} to Waveform`}
+                                    onClick={() => {
+                                      const sigs = resolveHoleSignals(`${cg.name}_${x.name}`);
+                                      if (sigs.length > 0) onAddSignalsToWave(sigs);
+                                    }}
+                                  >
+                                    + Wave
+                                  </button>
+                                )}
+                              </span>
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
                   </div>

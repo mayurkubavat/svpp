@@ -40,12 +40,14 @@ import type {
   CoverageReportPayload,
   DemoKey,
   DiagnosticsReportPayload,
+  DiffOverlayPayload,
   LayoutPreset,
   OllamaChunkEvent,
   OllamaJobStatus,
   OllamaStatusPayload,
   PowerReportPayload,
   Radix,
+  RewindResponse,
   SimControlAction,
   SourceFocus,
   SseTransportMode,
@@ -56,6 +58,8 @@ import type {
   TraceGroup,
   TraceSignalConfig,
   UiState,
+  UvmReportPayload,
+  VerifyPatchReceipt,
   WaveMarker,
   WaveformWindowPayload,
   WcpSignalColorEvent,
@@ -113,6 +117,11 @@ export interface StudioStore {
   lastActiveLoads: ActiveLoadsPayload | null;
   showSvaOverlay: boolean;
   showUpfOverlay: boolean;
+  showDiffOverlay: boolean;
+  diffOverlay: DiffOverlayPayload | null;
+  marchingMode: boolean;
+  uvmReport: UvmReportPayload | null;
+  lastVerifyReceipt: VerifyPatchReceipt | null;
 
   init: () => Promise<void>;
   refreshAll: () => Promise<void>;
@@ -123,6 +132,17 @@ export interface StudioStore {
   runTraceLoads: (signal: string, time?: number) => Promise<ActiveLoadsPayload | null>;
   setShowSvaOverlay: (enabled: boolean) => void;
   setShowUpfOverlay: (enabled: boolean) => void;
+  setShowDiffOverlay: (enabled: boolean) => void;
+  setMarchingMode: (enabled: boolean) => void;
+  refreshDiffOverlay: () => Promise<void>;
+  clearDiffOverlay: () => Promise<void>;
+  rewindToTime: (time: number) => Promise<RewindResponse | null>;
+  refreshUvm: () => Promise<void>;
+  verifyRtlPatch: (
+    path: string,
+    source: string,
+    messageId?: string,
+  ) => Promise<VerifyPatchReceipt | null>;
   exportGtkw: (download?: boolean) => string;
   importGtkw: (gtkwText: string) => Promise<void>;
   serializeSvppSession: () => SvppSessionFile;
@@ -284,6 +304,11 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   lastActiveLoads: null,
   showSvaOverlay: true,
   showUpfOverlay: true,
+  showDiffOverlay: true,
+  diffOverlay: null,
+  marchingMode: false,
+  uvmReport: null,
+  lastVerifyReceipt: null,
   zoomHistoryIndex: -1,
   coverageReport: null,
   powerReport: null,
@@ -725,6 +750,7 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
     else if (panelKey === "assertions") void get().refreshAssertions();
     else if (panelKey === "diagnostics") void get().refreshDiagnostics();
     else if (panelKey === "breakpoints") void get().refreshBreakpoints();
+    else if (panelKey === "uvm" || panelKey === "ral") void get().refreshUvm();
   },
 
   clearBanner() {
@@ -926,6 +952,7 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
         statusMessage: `diff_traces completed (${pkt.status ?? "ok"})`,
         errorMessage: null,
       });
+      await get().refreshDiffOverlay();
       await get().refreshAll();
     } catch (e) {
       set({ errorMessage: String(e) });
@@ -1976,6 +2003,81 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
 
   setShowUpfOverlay(showUpfOverlay) {
     set({ showUpfOverlay });
+  },
+
+  setShowDiffOverlay(showDiffOverlay) {
+    set({ showDiffOverlay });
+  },
+
+  setMarchingMode(marchingMode) {
+    set({
+      marchingMode,
+      statusMessage: marchingMode
+        ? "Marching Mode enabled (waveform tracks live simulation edge)"
+        : "Marching Mode paused",
+    });
+  },
+
+  async refreshDiffOverlay() {
+    try {
+      const ov = await backend.getDiffOverlay();
+      set({ diffOverlay: ov });
+    } catch {
+      // keep previous diff overlay
+    }
+  },
+
+  async clearDiffOverlay() {
+    try {
+      const ov = await backend.clearDiffOverlay();
+      set({ diffOverlay: ov, statusMessage: "Cleared SimCompare diff overlay" });
+    } catch (e) {
+      set({ errorMessage: String(e) });
+    }
+  },
+
+  async rewindToTime(time) {
+    try {
+      const res = await backend.simRewind(time);
+      set({
+        statusMessage: `Rewound simulation to t=${res.current_time} (ckpt=${res.restored_checkpoint_time})`,
+        errorMessage: null,
+      });
+      await get().refreshAll();
+      return res;
+    } catch (e) {
+      set({ errorMessage: String(e) });
+      return null;
+    }
+  },
+
+  async refreshUvm() {
+    try {
+      const rep = await backend.getUvmReport();
+      set({ uvmReport: rep });
+    } catch {
+      // keep previous UVM report
+    }
+  },
+
+  async verifyRtlPatch(path, source, messageId) {
+    try {
+      const receipt = await backend.verifyRtlPatch(path, source);
+      set((s) => ({
+        lastVerifyReceipt: receipt,
+        statusMessage: `sv++ Verify Patch: ${receipt.summary}`,
+        errorMessage: null,
+        copilotMessages: messageId
+          ? s.copilotMessages.map((m) =>
+              m.id === messageId ? { ...m, verifyReceipt: receipt } : m,
+            )
+          : s.copilotMessages,
+      }));
+      return receipt;
+    } catch (e) {
+      set({ errorMessage: String(e) });
+      return null;
+    }
   },
 
   exportGtkw(download = true) {

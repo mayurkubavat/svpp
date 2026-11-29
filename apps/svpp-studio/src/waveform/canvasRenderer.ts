@@ -3,6 +3,7 @@
 import { readWaveformPalette, type ThemeId } from "../themes";
 import type {
   AssertionSummary,
+  DiffMismatchSpan,
   PowerDomainSummary,
   PowerReportPayload,
   Radix,
@@ -13,6 +14,7 @@ import type {
   UiAnnotation,
   WaveMarker,
 } from "../types";
+import { decodeSegmentWithPlugin } from "./decoders";
 import {
   colorHexForPreset,
   computeAnalogScale,
@@ -95,8 +97,10 @@ export interface RenderWaveformParams {
   markers: readonly WaveMarker[];
   assertions?: readonly AssertionSummary[];
   powerReport?: PowerReportPayload | null;
+  diffSpans?: readonly DiffMismatchSpan[];
   showSvaOverlay?: boolean;
   showUpfOverlay?: boolean;
+  showDiffOverlay?: boolean;
   tStart: number;
   tEnd: number;
   c1: number | null;
@@ -246,8 +250,10 @@ export function renderWaveformCanvas({
   markers,
   assertions = [],
   powerReport = null,
+  diffSpans = [],
   showSvaOverlay = true,
   showUpfOverlay = true,
+  showDiffOverlay = true,
   tStart,
   tEnd,
   c1,
@@ -603,8 +609,13 @@ export function renderWaveformCanvas({
         ctx.stroke();
 
         if (w > 26) {
-          const label = formatSegValue(seg, row.width, rowRadix);
-          ctx.fillStyle = seg.has_x ? pal.x : seg.has_z ? pal.z : pal.text;
+          const decoded = decodeSegmentWithPlugin(cfg.decoder, seg, row.width);
+          const label = decoded ? decoded.text : formatSegValue(seg, row.width, rowRadix);
+          ctx.fillStyle = seg.has_x
+            ? pal.x
+            : seg.has_z
+              ? pal.z
+              : (decoded?.color ?? pal.text);
           ctx.save();
           ctx.beginPath();
           ctx.rect(x1 + bevel + 2, top, Math.max(0, w - bevel * 2 - 4), bot - top);
@@ -612,6 +623,32 @@ export function renderWaveformCanvas({
           ctx.fillText(label, x1 + bevel + 4, mid + 0.5);
           ctx.restore();
         }
+      }
+    }
+
+    // SimCompare Golden-vs-Actual Red Mismatch Spans Overlay
+    if (showDiffOverlay && diffSpans.length > 0) {
+      for (const sp of diffSpans) {
+        if (sp.signal !== row.path) continue;
+        if (sp.t_end < safeStart || sp.t_start > safeEnd) continue;
+        const dx1 = Math.max(0, Math.min(safeW, timeToX(sp.t_start)));
+        const dx2 = Math.max(dx1 + 3, Math.min(safeW, timeToX(sp.t_end)));
+        const dw = dx2 - dx1;
+        if (!Number.isFinite(dw) || dw <= 0.5) continue;
+        ctx.save();
+        ctx.fillStyle = "rgba(239, 68, 68, 0.18)";
+        ctx.fillRect(dx1, y0 + 1, dw, Math.max(2, rowH - 2));
+        ctx.strokeStyle = "#ef4444";
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(dx1 + 0.5, y0 + 1.5, Math.max(1, dw - 1), Math.max(1, rowH - 3));
+        if (dw >= 18 && rowH >= 18) {
+          ctx.font = '700 9px "IBM Plex Mono", ui-monospace, monospace';
+          ctx.fillStyle = "#ef4444";
+          ctx.textAlign = "right";
+          ctx.textBaseline = "top";
+          ctx.fillText("≠", dx2 - 3, y0 + 2);
+        }
+        ctx.restore();
       }
     }
   });

@@ -519,3 +519,20 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* Phase 3C SimCompare Golden-vs-Actual Mismatch Strip */
+.wave-diff-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  background: rgba(239, 68, 68, 0.08);
+  border-bottom: 1px solid rgba(239, 68, 68, 0.25);
+  flex-wrap: wrap;
+}
+.wave-diff-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
