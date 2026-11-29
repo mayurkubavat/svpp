@@ -12,6 +12,57 @@ namespace svpp::studio {
 
 namespace detail {
 
+std::vector<std::string> ExtractCitations(const wavedb::EvidencePacket& pkt) {
+  std::vector<std::string> citations;
+  if (pkt.x_origin_loc.has_value() && !pkt.x_origin_loc->empty()) {
+    citations.push_back(*pkt.x_origin_loc);
+  }
+  for (const auto& node : pkt.cone) {
+    if (!node.source_loc.empty() &&
+        std::ranges::find(citations, node.source_loc) == citations.end()) {
+      citations.push_back(node.source_loc);
+    }
+  }
+  return citations;
+}
+
+std::vector<std::string> ParseStringArray(yyjson_val* args, const char* key) {
+  std::vector<std::string> out;
+  if (args == nullptr || !yyjson_is_obj(args)) {
+    return out;
+  }
+  yyjson_val* arr = yyjson_obj_get(args, key);
+  if (arr == nullptr || !yyjson_is_arr(arr)) {
+    return out;
+  }
+  size_t idx = 0;
+  size_t max = 0;
+  yyjson_val* it = nullptr;
+  yyjson_arr_foreach(arr, idx, max, it) {
+    if (yyjson_is_str(it)) {
+      out.emplace_back(yyjson_get_str(it), yyjson_get_len(it));
+    }
+  }
+  return out;
+}
+
+std::string TruncateTitle(std::string_view q) {
+  std::string t;
+  t.reserve(std::min<size_t>(q.size(), 44u));
+  for (char c : q) {
+    if (c == '\n' || c == '\r') {
+      t.push_back(' ');
+    } else {
+      t.push_back(c);
+    }
+    if (t.size() >= 42u) {
+      t.append("…");
+      break;
+    }
+  }
+  return t.empty() ? "New Chat" : t;
+}
+
 yyjson_mut_val* BuildOllamaStatusObj(yyjson_mut_doc* doc, const CachedOllamaStatus& status) {
   yyjson_mut_val* obj = yyjson_mut_obj(doc);
   yyjson_mut_obj_add_bool(doc, obj, "checked", status.checked);
@@ -24,6 +75,29 @@ yyjson_mut_val* BuildOllamaStatusObj(yyjson_mut_doc* doc, const CachedOllamaStat
     yyjson_mut_arr_add_strncpy(doc, models, m.data(), m.size());
   }
   yyjson_mut_obj_add_val(doc, obj, "models", models);
+
+  yyjson_mut_val* infos = yyjson_mut_arr(doc);
+  for (const ai::OllamaModelInfo& mi : status.model_infos) {
+    yyjson_mut_val* io = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_strncpy(doc, io, "name", mi.name.data(), mi.name.size());
+    yyjson_mut_obj_add_uint(doc, io, "size_bytes", mi.size_bytes);
+    yyjson_mut_obj_add_strncpy(doc, io, "parameter_size", mi.parameter_size.data(),
+                               mi.parameter_size.size());
+    yyjson_mut_obj_add_strncpy(doc, io, "quantization", mi.quantization.data(),
+                               mi.quantization.size());
+    yyjson_mut_obj_add_strncpy(doc, io, "family", mi.family.data(), mi.family.size());
+    yyjson_mut_obj_add_bool(doc, io, "loaded_in_vram", mi.loaded_in_vram);
+    yyjson_mut_obj_add_uint(doc, io, "context_length", mi.context_length);
+    yyjson_mut_val* caps = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_bool(doc, caps, "tools", mi.capabilities.tools);
+    yyjson_mut_obj_add_bool(doc, caps, "chat", mi.capabilities.chat);
+    yyjson_mut_obj_add_bool(doc, caps, "vision", mi.capabilities.vision);
+    yyjson_mut_obj_add_bool(doc, caps, "vision_only_warning", mi.capabilities.vision_only_warning);
+    yyjson_mut_obj_add_val(doc, io, "capabilities", caps);
+    yyjson_mut_arr_append(infos, io);
+  }
+  yyjson_mut_obj_add_val(doc, obj, "model_infos", infos);
+
   if (status.fast_model.has_value()) {
     yyjson_mut_obj_add_strncpy(doc, obj, "fast_model", status.fast_model->data(),
                                status.fast_model->size());
@@ -36,8 +110,16 @@ yyjson_mut_val* BuildOllamaStatusObj(yyjson_mut_doc* doc, const CachedOllamaStat
   } else {
     yyjson_mut_obj_add_null(doc, obj, "coder_model");
   }
+  if (status.selected_model.has_value()) {
+    yyjson_mut_obj_add_strncpy(doc, obj, "selected_model", status.selected_model->data(),
+                               status.selected_model->size());
+  } else {
+    yyjson_mut_obj_add_null(doc, obj, "selected_model");
+  }
   const std::optional<std::string>& active =
-      status.coder_model.has_value() ? status.coder_model : status.fast_model;
+      status.selected_model.has_value()
+          ? status.selected_model
+          : (status.coder_model.has_value() ? status.coder_model : status.fast_model);
   if (active.has_value()) {
     yyjson_mut_obj_add_strncpy(doc, obj, "active_model", active->data(), active->size());
   } else {
@@ -58,9 +140,47 @@ std::string SerializeOllamaStatusJson(const CachedOllamaStatus& status) {
   return WriteMut(doc);
 }
 
+yyjson_mut_val* BuildChatMetricsObj(yyjson_mut_doc* doc, const ai::ChatMetrics& metrics) {
+  yyjson_mut_val* obj = yyjson_mut_obj(doc);
+  yyjson_mut_obj_add_uint(doc, obj, "prompt_eval_count", metrics.prompt_eval_count);
+  yyjson_mut_obj_add_uint(doc, obj, "prompt_eval_duration_ns", metrics.prompt_eval_duration_ns);
+  yyjson_mut_obj_add_uint(doc, obj, "eval_count", metrics.eval_count);
+  yyjson_mut_obj_add_uint(doc, obj, "eval_duration_ns", metrics.eval_duration_ns);
+  yyjson_mut_obj_add_uint(doc, obj, "context_length", metrics.context_length);
+  yyjson_mut_obj_add_real(doc, obj, "context_pct", metrics.context_pct);
+  yyjson_mut_obj_add_real(doc, obj, "prompt_eval_ms", metrics.prompt_eval_ms);
+  yyjson_mut_obj_add_bool(doc, obj, "kv_cache_likely_hit", metrics.kv_cache_likely_hit);
+  yyjson_mut_obj_add_bool(doc, obj, "auto_compact_recommended", metrics.auto_compact_recommended);
+  return obj;
+}
+
+namespace {
+
+yyjson_mut_val* BuildToolRecordObj(yyjson_mut_doc* doc, const ai::ChatUiToolRecord& tr) {
+  yyjson_mut_val* o = yyjson_mut_obj(doc);
+  yyjson_mut_obj_add_strncpy(doc, o, "call_id", tr.call_id.data(), tr.call_id.size());
+  yyjson_mut_obj_add_strncpy(doc, o, "tool", tr.tool_name.data(), tr.tool_name.size());
+  yyjson_mut_obj_add_strncpy(doc, o, "arguments_json", tr.arguments_json.data(),
+                             tr.arguments_json.size());
+  yyjson_mut_obj_add_bool(doc, o, "ok", tr.ok);
+  yyjson_mut_obj_add_strncpy(doc, o, "summary", tr.summary.data(), tr.summary.size());
+  yyjson_mut_obj_add_strncpy(doc, o, "output_json", tr.output_json.data(), tr.output_json.size());
+  if (tr.evidence_json.has_value()) {
+    yyjson_mut_obj_add_strncpy(doc, o, "evidence_json", tr.evidence_json->data(),
+                               tr.evidence_json->size());
+  } else {
+    yyjson_mut_obj_add_null(doc, o, "evidence_json");
+  }
+  yyjson_mut_obj_add_bool(doc, o, "proposed_decision", tr.proposed_decision);
+  return o;
+}
+
+}  // namespace
+
 yyjson_mut_val* BuildOllamaJobObj(yyjson_mut_doc* doc, const OllamaJobSnapshot& job) {
   yyjson_mut_val* obj = yyjson_mut_obj(doc);
   yyjson_mut_obj_add_strncpy(doc, obj, "job_id", job.job_id.data(), job.job_id.size());
+  yyjson_mut_obj_add_strncpy(doc, obj, "thread_id", job.thread_id.data(), job.thread_id.size());
   yyjson_mut_obj_add_strncpy(doc, obj, "status", job.status.data(), job.status.size());
   yyjson_mut_obj_add_strncpy(doc, obj, "mode", job.mode.data(), job.mode.size());
   yyjson_mut_obj_add_strncpy(doc, obj, "intent", job.intent.data(), job.intent.size());
@@ -75,6 +195,13 @@ yyjson_mut_val* BuildOllamaJobObj(yyjson_mut_doc* doc, const OllamaJobSnapshot& 
     yyjson_mut_arr_add_strncpy(doc, cits, c.data(), c.size());
   }
   yyjson_mut_obj_add_val(doc, obj, "citations", cits);
+  yyjson_mut_val* tcs = yyjson_mut_arr(doc);
+  for (const ai::ChatUiToolRecord& tr : job.tool_calls) {
+    yyjson_mut_arr_append(tcs, BuildToolRecordObj(doc, tr));
+  }
+  yyjson_mut_obj_add_val(doc, obj, "tool_calls", tcs);
+  yyjson_mut_obj_add_val(doc, obj, "metrics", BuildChatMetricsObj(doc, job.metrics));
+  yyjson_mut_obj_add_bool(doc, obj, "tools_fallback_used", job.tools_fallback_used);
   if (!job.error.empty()) {
     yyjson_mut_obj_add_strncpy(doc, obj, "error", job.error.data(), job.error.size());
   } else {
@@ -89,6 +216,151 @@ std::string SerializeOllamaJobJson(const OllamaJobSnapshot& job) {
   yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
   yyjson_mut_doc_set_root(doc, BuildOllamaJobObj(doc, job));
   return WriteMut(doc);
+}
+
+std::string SerializeCopilotSettingsJson(const CopilotSettings& settings) {
+  yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+  yyjson_mut_val* r = yyjson_mut_obj(doc);
+  yyjson_mut_doc_set_root(doc, r);
+  yyjson_mut_obj_add_strncpy(doc, r, "mode", settings.mode.data(), settings.mode.size());
+  yyjson_mut_obj_add_strncpy(doc, r, "keep_alive", settings.keep_alive.data(),
+                             settings.keep_alive.size());
+  yyjson_mut_obj_add_strncpy(doc, r, "custom_instructions", settings.custom_instructions.data(),
+                             settings.custom_instructions.size());
+  if (settings.selected_model.has_value()) {
+    yyjson_mut_obj_add_strncpy(doc, r, "selected_model", settings.selected_model->data(),
+                               settings.selected_model->size());
+  } else {
+    yyjson_mut_obj_add_null(doc, r, "selected_model");
+  }
+  return WriteMut(doc);
+}
+
+std::string SerializeThreadListJson(const std::vector<ai::ChatThread>& threads,
+                                    std::string_view active_thread_id) {
+  yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+  yyjson_mut_val* r = yyjson_mut_obj(doc);
+  yyjson_mut_doc_set_root(doc, r);
+  yyjson_mut_obj_add_strncpy(doc, r, "active_thread_id", active_thread_id.data(),
+                             active_thread_id.size());
+  yyjson_mut_val* arr = yyjson_mut_arr(doc);
+  for (const ai::ChatThread& th : threads) {
+    yyjson_mut_val* o = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_strncpy(doc, o, "id", th.id.data(), th.id.size());
+    yyjson_mut_obj_add_strncpy(doc, o, "title", th.title.data(), th.title.size());
+    yyjson_mut_obj_add_uint(doc, o, "turn_count", th.turn_count);
+    yyjson_mut_obj_add_uint(doc, o, "compaction_count", th.compaction_count);
+    yyjson_mut_obj_add_uint(doc, o, "message_count", th.ui_messages.size());
+    yyjson_mut_obj_add_uint(doc, o, "updated_at_ms", th.updated_at_ms);
+    yyjson_mut_obj_add_val(doc, o, "metrics", BuildChatMetricsObj(doc, th.last_metrics));
+    yyjson_mut_arr_append(arr, o);
+  }
+  yyjson_mut_obj_add_val(doc, r, "threads", arr);
+  return WriteMut(doc);
+}
+
+std::string SerializeThreadDetailJson(const ai::ChatThread& thread) {
+  yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+  yyjson_mut_val* r = yyjson_mut_obj(doc);
+  yyjson_mut_doc_set_root(doc, r);
+  yyjson_mut_obj_add_strncpy(doc, r, "id", thread.id.data(), thread.id.size());
+  yyjson_mut_obj_add_strncpy(doc, r, "title", thread.title.data(), thread.title.size());
+  yyjson_mut_obj_add_uint(doc, r, "turn_count", thread.turn_count);
+  yyjson_mut_obj_add_uint(doc, r, "compaction_count", thread.compaction_count);
+  yyjson_mut_obj_add_strncpy(doc, r, "keep_alive", thread.keep_alive.data(),
+                             thread.keep_alive.size());
+  yyjson_mut_obj_add_val(doc, r, "metrics", BuildChatMetricsObj(doc, thread.last_metrics));
+  yyjson_mut_val* msgs = yyjson_mut_arr(doc);
+  for (const ai::ChatUiMessage& m : thread.ui_messages) {
+    yyjson_mut_val* mo = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_strncpy(doc, mo, "id", m.id.data(), m.id.size());
+    yyjson_mut_obj_add_strncpy(doc, mo, "job_id", m.job_id.data(), m.job_id.size());
+    yyjson_mut_obj_add_strncpy(doc, mo, "role", m.role.data(), m.role.size());
+    yyjson_mut_obj_add_strncpy(doc, mo, "headline", m.headline.data(), m.headline.size());
+    yyjson_mut_obj_add_strncpy(doc, mo, "detail", m.detail.data(), m.detail.size());
+    yyjson_mut_obj_add_strncpy(doc, mo, "model", m.model.data(), m.model.size());
+    yyjson_mut_obj_add_strncpy(doc, mo, "intent", m.intent.data(), m.intent.size());
+    yyjson_mut_obj_add_bool(doc, mo, "used_evidence", m.used_evidence);
+    yyjson_mut_obj_add_bool(doc, mo, "cancelled", m.cancelled);
+    yyjson_mut_val* cits = yyjson_mut_arr(doc);
+    for (const std::string& c : m.citations) {
+      yyjson_mut_arr_add_strncpy(doc, cits, c.data(), c.size());
+    }
+    yyjson_mut_obj_add_val(doc, mo, "citations", cits);
+    yyjson_mut_val* tcs = yyjson_mut_arr(doc);
+    for (const ai::ChatUiToolRecord& tr : m.tool_calls) {
+      yyjson_mut_arr_append(tcs, BuildToolRecordObj(doc, tr));
+    }
+    yyjson_mut_obj_add_val(doc, mo, "tool_calls", tcs);
+    yyjson_mut_arr_append(msgs, mo);
+  }
+  yyjson_mut_obj_add_val(doc, r, "messages", msgs);
+  return WriteMut(doc);
+}
+
+std::string SerializeTokenEventJson(std::string_view job_id, std::string_view thread_id,
+                                    std::string_view delta, size_t accumulated_len) {
+  yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+  yyjson_mut_val* r = yyjson_mut_obj(d);
+  yyjson_mut_doc_set_root(d, r);
+  yyjson_mut_obj_add_strncpy(d, r, "job_id", job_id.data(), job_id.size());
+  yyjson_mut_obj_add_strncpy(d, r, "thread_id", thread_id.data(), thread_id.size());
+  yyjson_mut_obj_add_strncpy(d, r, "delta", delta.data(), delta.size());
+  yyjson_mut_obj_add_uint(d, r, "accumulated_len", accumulated_len);
+  return WriteMut(d);
+}
+
+std::string SerializeToolStartJson(std::string_view job_id, std::string_view thread_id,
+                                   const ai::ToolCallEvent& ev) {
+  yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+  yyjson_mut_val* r = yyjson_mut_obj(d);
+  yyjson_mut_doc_set_root(d, r);
+  yyjson_mut_obj_add_strncpy(d, r, "job_id", job_id.data(), job_id.size());
+  yyjson_mut_obj_add_strncpy(d, r, "thread_id", thread_id.data(), thread_id.size());
+  yyjson_mut_obj_add_strncpy(d, r, "call_id", ev.call_id.data(), ev.call_id.size());
+  yyjson_mut_obj_add_strncpy(d, r, "tool", ev.tool_name.data(), ev.tool_name.size());
+  yyjson_mut_obj_add_strncpy(d, r, "arguments_json", ev.arguments_json.data(),
+                             ev.arguments_json.size());
+  return WriteMut(d);
+}
+
+std::string SerializeToolDoneJson(std::string_view job_id, std::string_view thread_id,
+                                  const ai::ToolDoneEvent& ev) {
+  yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+  yyjson_mut_val* r = yyjson_mut_obj(d);
+  yyjson_mut_doc_set_root(d, r);
+  yyjson_mut_obj_add_strncpy(d, r, "job_id", job_id.data(), job_id.size());
+  yyjson_mut_obj_add_strncpy(d, r, "thread_id", thread_id.data(), thread_id.size());
+  yyjson_mut_obj_add_strncpy(d, r, "call_id", ev.call_id.data(), ev.call_id.size());
+  yyjson_mut_obj_add_strncpy(d, r, "tool", ev.tool_name.data(), ev.tool_name.size());
+  yyjson_mut_obj_add_bool(d, r, "ok", ev.result.ok);
+  yyjson_mut_obj_add_strncpy(d, r, "summary", ev.result.summary.data(), ev.result.summary.size());
+  yyjson_mut_obj_add_strncpy(d, r, "output_json", ev.result.output_json.data(),
+                             ev.result.output_json.size());
+  if (ev.result.evidence_json.has_value()) {
+    yyjson_mut_obj_add_strncpy(d, r, "evidence_json", ev.result.evidence_json->data(),
+                               ev.result.evidence_json->size());
+  } else {
+    yyjson_mut_obj_add_null(d, r, "evidence_json");
+  }
+  yyjson_mut_val* cits = yyjson_mut_arr(d);
+  for (const std::string& c : ev.result.citations) {
+    yyjson_mut_arr_add_strncpy(d, cits, c.data(), c.size());
+  }
+  yyjson_mut_obj_add_val(d, r, "citations", cits);
+  yyjson_mut_obj_add_bool(d, r, "proposed_decision", ev.result.proposed_decision);
+  return WriteMut(d);
+}
+
+std::string SerializeCopilotErrorJson(std::string_view job_id, std::string_view thread_id,
+                                      std::string_view error) {
+  yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+  yyjson_mut_val* r = yyjson_mut_obj(d);
+  yyjson_mut_doc_set_root(d, r);
+  yyjson_mut_obj_add_strncpy(d, r, "job_id", job_id.data(), job_id.size());
+  yyjson_mut_obj_add_strncpy(d, r, "thread_id", thread_id.data(), thread_id.size());
+  yyjson_mut_obj_add_strncpy(d, r, "error", error.data(), error.size());
+  return WriteMut(d);
 }
 
 std::string BuildDiffTracesEvidenceJson(const wavedb::EvidencePacket& pkt, size_t compared_ports) {

@@ -50,6 +50,10 @@ export function App() {
     ollamaStatus,
     sseMode,
     copilotMessages,
+    copilotThreads,
+    activeThreadId,
+    copilotSettings,
+    copilotMetrics,
     statusMessage,
     errorMessage,
     activeDockPanel,
@@ -70,11 +74,20 @@ export function App() {
         onOllamaStatus: (st) => {
           useStudioStore.getState().handleOllamaStatus(st);
         },
-        onOllamaChunk: (chunk) => {
-          useStudioStore.getState().handleOllamaChunk(chunk);
+        onCopilotToolStart: (ev) => {
+          useStudioStore.getState().handleCopilotToolStart(ev);
         },
-        onOllamaJob: (job) => {
-          void useStudioStore.getState().handleOllamaJob(job);
+        onCopilotToolDone: (ev) => {
+          useStudioStore.getState().handleCopilotToolDone(ev);
+        },
+        onCopilotToken: (ev) => {
+          useStudioStore.getState().handleCopilotToken(ev);
+        },
+        onCopilotDone: (job) => {
+          void useStudioStore.getState().handleCopilotDone(job);
+        },
+        onCopilotError: (ev) => {
+          useStudioStore.getState().handleCopilotError(ev);
         },
         onTransportChange: (mode) => {
           useStudioStore.getState().setSseMode(mode);
@@ -339,13 +352,31 @@ export function App() {
           aiLoading={aiLoading}
           aiProgressLabel={aiProgressLabel}
           c1={workspace?.ui_state.viewport.cursor_primary ?? null}
+          c2={workspace?.ui_state.viewport.cursor_secondary ?? null}
+          selectedSignal={selectedSignal}
+          knownSignals={allSignals.map((s) => s.path)}
+          sourceFiles={workspace?.source_files ?? []}
+          threads={copilotThreads}
+          activeThreadId={activeThreadId}
+          settings={copilotSettings}
+          metrics={copilotMetrics}
           onResolveDecision={(id, opt, note) => void store.resolveDecision(id, opt, note)}
           onDismissDecision={(id) => void store.dismissDecision(id)}
-          onAskOllama={(q) => void store.askOllama(q)}
+          onAskOllama={(q, m) => void store.askOllama(q, m)}
           onDiagnoseOllama={() => void store.diagnoseOllama()}
           onCancelOllama={() => void store.cancelOllama()}
           onRefreshOllamaStatus={() => void store.checkOllamaStatus(true)}
+          onSelectModel={(m) => void store.setOllamaModel(m)}
+          onModeChange={(mode) => void store.setCopilotMode(mode)}
+          onUpdateSettings={(partial) => void store.updateCopilotSettings(partial)}
+          onNewThread={() => void store.newCopilotThread()}
+          onSwitchThread={(id) => void store.switchCopilotThread(id)}
+          onClearThread={() => void store.clearCopilotThread()}
+          onCompactThread={() => void store.compactCopilotThread()}
           onJumpSource={(f, ln) => void store.focusSource(f, ln)}
+          onJumpSignalTime={(sig, t) => void store.jumpToSignalTime(sig, t)}
+          onOpenCone={(sig) => void store.runCone(sig)}
+          onOpenWhatIf={(sig) => store.openWhatIf(sig)}
         />
       ),
       evidence: (
@@ -361,7 +392,25 @@ export function App() {
         />
       ),
     }),
-    [workspace, waveform, sourcePath, sourceText, sourceLine, selectedSignal, radix, theme, allSignals, copilotMessages, aiLoading, aiProgressLabel, ollamaStatus],
+    [
+      workspace,
+      waveform,
+      sourcePath,
+      sourceText,
+      sourceLine,
+      selectedSignal,
+      radix,
+      theme,
+      allSignals,
+      copilotMessages,
+      copilotThreads,
+      activeThreadId,
+      copilotSettings,
+      copilotMetrics,
+      aiLoading,
+      aiProgressLabel,
+      ollamaStatus,
+    ],
   );
 
   const rev = workspace?.ui_state.revision ?? 0;
@@ -381,10 +430,16 @@ export function App() {
       : ollamaStatus?.checked
         ? "offline"
         : "";
+  const displayedModel =
+    copilotSettings.selected_model ??
+    ollamaStatus?.selected_model ??
+    ollamaStatus?.active_model ??
+    ollamaStatus?.models[0] ??
+    "online";
   const ollamaPillLabel = aiLoading
     ? "Ollama: thinking…"
     : ollamaStatus?.reachable
-      ? `Ollama: ${ollamaStatus.active_model ?? ollamaStatus.models[0] ?? "online"}`
+      ? `Ollama: ${displayedModel}`
       : ollamaStatus?.checked
         ? "Ollama: offline"
         : "Ollama: checking…";

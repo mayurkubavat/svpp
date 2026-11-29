@@ -134,7 +134,7 @@ export function MenuBar({
   return (
     <div className={`menubar ${macOverlay ? "mac-overlay" : ""}`} ref={bar} {...dragProps}>
       <span className="menubar-brand" title="SV++ Verification Workbench" {...dragProps}>
-        <Logo size={18} />
+        <Logo size={26} />
         <span className="brand-name strong">SV++</span>
       </span>
       <div role="menubar" aria-label="Main menu" style={{ display: "contents" }}>

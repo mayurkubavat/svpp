@@ -15,10 +15,20 @@ import {
 } from "./mockData";
 import type {
   CancelOllamaJobResponse,
+  CopilotCompactResult,
+  CopilotErrorEvent,
+  CopilotMode,
+  CopilotSettings,
+  CopilotThreadDetailPayload,
+  CopilotThreadListPayload,
+  CopilotTokenEvent,
+  CopilotToolDoneEvent,
+  CopilotToolStartEvent,
   DemoKey,
   EvidencePacket,
   OllamaChunkEvent,
   OllamaJobStatus,
+  OllamaModelInfo,
   OllamaResponsePayload,
   OllamaStatusPayload,
   PromptIntentKind,
@@ -40,6 +50,11 @@ export interface StudioEventHandlers {
   onOllamaStatus?: (status: OllamaStatusPayload) => void;
   onOllamaChunk?: (chunk: OllamaChunkEvent) => void;
   onOllamaJob?: (job: OllamaJobStatus) => void;
+  onCopilotToolStart?: (ev: CopilotToolStartEvent) => void;
+  onCopilotToolDone?: (ev: CopilotToolDoneEvent) => void;
+  onCopilotToken?: (ev: CopilotTokenEvent) => void;
+  onCopilotDone?: (job: OllamaJobStatus) => void;
+  onCopilotError?: (ev: CopilotErrorEvent) => void;
   onTransportChange?: (mode: SseTransportMode) => void;
 }
 
@@ -177,6 +192,69 @@ export function connectLiveEventStream(
           // Ignore malformed frame.
         }
       });
+      es.addEventListener("copilot_tool_start", (ev: Event) => {
+        if (closed) return;
+        const raw = (ev as MessageEvent).data;
+        if (typeof raw !== "string") return;
+        try {
+          const parsed = JSON.parse(raw) as CopilotToolStartEvent;
+          if (parsed && typeof parsed.tool === "string") {
+            handlers.onCopilotToolStart?.(parsed);
+          }
+        } catch {
+          // Ignore malformed frame.
+        }
+      });
+      es.addEventListener("copilot_tool_done", (ev: Event) => {
+        if (closed) return;
+        const raw = (ev as MessageEvent).data;
+        if (typeof raw !== "string") return;
+        try {
+          const parsed = JSON.parse(raw) as CopilotToolDoneEvent;
+          if (parsed && typeof parsed.tool === "string") {
+            handlers.onCopilotToolDone?.(parsed);
+          }
+        } catch {
+          // Ignore malformed frame.
+        }
+      });
+      es.addEventListener("copilot_token", (ev: Event) => {
+        if (closed) return;
+        const raw = (ev as MessageEvent).data;
+        if (typeof raw !== "string") return;
+        try {
+          const parsed = JSON.parse(raw) as CopilotTokenEvent;
+          if (parsed && typeof parsed.delta === "string") {
+            handlers.onCopilotToken?.(parsed);
+          }
+        } catch {
+          // Ignore malformed frame.
+        }
+      });
+      es.addEventListener("copilot_done", (ev: Event) => {
+        if (closed) return;
+        const raw = (ev as MessageEvent).data;
+        if (typeof raw !== "string") return;
+        try {
+          const parsed = parseOllamaJob(JSON.parse(raw));
+          if (parsed) handlers.onCopilotDone?.(parsed);
+        } catch {
+          // Ignore malformed frame.
+        }
+      });
+      es.addEventListener("copilot_error", (ev: Event) => {
+        if (closed) return;
+        const raw = (ev as MessageEvent).data;
+        if (typeof raw !== "string") return;
+        try {
+          const parsed = JSON.parse(raw) as CopilotErrorEvent;
+          if (parsed && typeof parsed.error === "string") {
+            handlers.onCopilotError?.(parsed);
+          }
+        } catch {
+          // Ignore malformed frame.
+        }
+      });
       es.onerror = () => {
         if (closed) return;
         startPolling();
@@ -204,19 +282,74 @@ let mockJobSeq = 0;
 let mockActiveJob: OllamaJobStatus | null = null;
 let mockCancelRequested = false;
 
+const DEFAULT_MOCK_MODEL_INFOS: OllamaModelInfo[] = [
+  {
+    name: "qwen2.5-coder:7b",
+    size_bytes: 4_700_000_000,
+    parameter_size: "7.6B",
+    quantization: "Q4_K_M",
+    family: "qwen2",
+    loaded_in_vram: true,
+    context_length: 32768,
+    capabilities: { tools: true, chat: true, vision: false, vision_only_warning: false },
+  },
+  {
+    name: "gemma3:12b",
+    size_bytes: 8_100_000_000,
+    parameter_size: "12.2B",
+    quantization: "Q4_K_M",
+    family: "gemma3",
+    loaded_in_vram: false,
+    context_length: 32768,
+    capabilities: { tools: false, chat: true, vision: false, vision_only_warning: false },
+  },
+  {
+    name: "qwen2.5vl:7b",
+    size_bytes: 6_000_000_000,
+    parameter_size: "8.3B",
+    quantization: "Q4_K_M",
+    family: "qwen25vl",
+    loaded_in_vram: false,
+    context_length: 32768,
+    capabilities: { tools: false, chat: true, vision: true, vision_only_warning: true },
+  },
+];
+
 let mockOllamaStatus: OllamaStatusPayload = {
   checked: true,
   reachable: true,
   url: "http://127.0.0.1:11434",
   host: "127.0.0.1",
   port: 11434,
-  models: ["gemma3:12b", "qwen2.5-coder:7b"],
+  models: ["qwen2.5-coder:7b", "gemma3:12b", "qwen2.5vl:7b"],
+  model_infos: structuredClone(DEFAULT_MOCK_MODEL_INFOS),
   fast_model: "gemma3:12b",
   coder_model: "qwen2.5-coder:7b",
+  selected_model: "qwen2.5-coder:7b",
   active_model: "qwen2.5-coder:7b",
   error: null,
   checked_at_ms: Date.now(),
 };
+
+let mockCopilotSettings: CopilotSettings = {
+  mode: "agent",
+  keep_alive: "60m",
+  custom_instructions: "",
+  selected_model: "qwen2.5-coder:7b",
+};
+
+let mockThreadSeq = 1;
+let mockThreads: CopilotThreadDetailPayload[] = [
+  {
+    id: "thread-1",
+    title: "New Chat",
+    turn_count: 0,
+    compaction_count: 0,
+    keep_alive: "60m",
+    messages: [],
+  },
+];
+let mockActiveThreadId = "thread-1";
 
 function notifyMock() {
   for (const cb of mockListeners) cb(mockState.ui_state);
@@ -263,13 +396,33 @@ export function resetMockBackend(demo: DemoKey = "x-origin"): void {
     url: "http://127.0.0.1:11434",
     host: "127.0.0.1",
     port: 11434,
-    models: ["gemma3:12b", "qwen2.5-coder:7b"],
+    models: ["qwen2.5-coder:7b", "gemma3:12b", "qwen2.5vl:7b"],
+    model_infos: structuredClone(DEFAULT_MOCK_MODEL_INFOS),
     fast_model: "gemma3:12b",
     coder_model: "qwen2.5-coder:7b",
+    selected_model: "qwen2.5-coder:7b",
     active_model: "qwen2.5-coder:7b",
     error: null,
     checked_at_ms: Date.now(),
   };
+  mockCopilotSettings = {
+    mode: "agent",
+    keep_alive: "60m",
+    custom_instructions: "",
+    selected_model: "qwen2.5-coder:7b",
+  };
+  mockThreadSeq = 1;
+  mockThreads = [
+    {
+      id: "thread-1",
+      title: "New Chat",
+      turn_count: 0,
+      compaction_count: 0,
+      keep_alive: "60m",
+      messages: [],
+    },
+  ];
+  mockActiveThreadId = "thread-1";
 }
 
 function applyMockUiCommand(cmd: Record<string, unknown>): UiState {
@@ -896,13 +1049,157 @@ export const backend = {
     return structuredClone(mockOllamaStatus);
   },
 
+  async listOllamaModels(refresh = true): Promise<OllamaStatusPayload> {
+    if (isTauriRuntime()) {
+      return invoke<OllamaStatusPayload>("list_ollama_models", { refresh });
+    }
+    return this.checkOllamaStatus(refresh);
+  },
+
+  async setOllamaModel(model: string | null): Promise<OllamaStatusPayload> {
+    if (isTauriRuntime()) {
+      return invoke<OllamaStatusPayload>("set_ollama_model", { model: model ?? "" });
+    }
+    mockCopilotSettings = { ...mockCopilotSettings, selected_model: model };
+    mockOllamaStatus = {
+      ...mockOllamaStatus,
+      selected_model: model,
+      active_model: model ?? mockOllamaStatus.coder_model ?? mockOllamaStatus.fast_model,
+      checked_at_ms: Date.now(),
+    };
+    for (const h of mockEventListeners) h.onOllamaStatus?.(structuredClone(mockOllamaStatus));
+    return structuredClone(mockOllamaStatus);
+  },
+
+  async getCopilotSettings(): Promise<CopilotSettings> {
+    if (isTauriRuntime()) {
+      return invoke<CopilotSettings>("get_copilot_settings");
+    }
+    return structuredClone(mockCopilotSettings);
+  },
+
+  async setCopilotSettings(partial: Partial<CopilotSettings>): Promise<CopilotSettings> {
+    if (isTauriRuntime()) {
+      return invoke<CopilotSettings>("set_copilot_settings", partial as Record<string, unknown>);
+    }
+    mockCopilotSettings = {
+      ...mockCopilotSettings,
+      ...(partial.mode ? { mode: partial.mode as CopilotMode } : {}),
+      ...(partial.keep_alive !== undefined ? { keep_alive: partial.keep_alive } : {}),
+      ...(partial.custom_instructions !== undefined
+        ? { custom_instructions: partial.custom_instructions }
+        : {}),
+      ...(partial.selected_model !== undefined ? { selected_model: partial.selected_model } : {}),
+    };
+    if (partial.selected_model !== undefined) {
+      mockOllamaStatus = {
+        ...mockOllamaStatus,
+        selected_model: partial.selected_model,
+        active_model:
+          partial.selected_model ?? mockOllamaStatus.coder_model ?? mockOllamaStatus.fast_model,
+      };
+    }
+    return structuredClone(mockCopilotSettings);
+  },
+
+  async listThreads(): Promise<CopilotThreadListPayload> {
+    if (isTauriRuntime()) {
+      return invoke<CopilotThreadListPayload>("list_threads");
+    }
+    return {
+      active_thread_id: mockActiveThreadId,
+      threads: mockThreads.map((t) => ({
+        id: t.id,
+        title: t.title,
+        turn_count: t.turn_count,
+        compaction_count: t.compaction_count,
+        message_count: t.messages.length,
+        updated_at_ms: Date.now(),
+        metrics: t.metrics,
+      })),
+    };
+  },
+
+  async newThread(title?: string): Promise<CopilotThreadDetailPayload> {
+    if (isTauriRuntime()) {
+      return invoke<CopilotThreadDetailPayload>("new_thread", { title: title ?? "" });
+    }
+    const th: CopilotThreadDetailPayload = {
+      id: `thread-${++mockThreadSeq}`,
+      title: title?.trim() || "New Chat",
+      turn_count: 0,
+      compaction_count: 0,
+      keep_alive: mockCopilotSettings.keep_alive,
+      messages: [],
+    };
+    mockThreads.push(th);
+    mockActiveThreadId = th.id;
+    return structuredClone(th);
+  },
+
+  async switchThread(threadId: string): Promise<CopilotThreadDetailPayload> {
+    if (isTauriRuntime()) {
+      return invoke<CopilotThreadDetailPayload>("switch_thread", { thread_id: threadId });
+    }
+    const found = mockThreads.find((t) => t.id === threadId) ?? mockThreads[0];
+    mockActiveThreadId = found.id;
+    return structuredClone(found);
+  },
+
+  async clearThread(threadId?: string): Promise<CopilotThreadDetailPayload> {
+    if (isTauriRuntime()) {
+      return invoke<CopilotThreadDetailPayload>("clear_thread", { thread_id: threadId ?? "" });
+    }
+    const targetId = threadId || mockActiveThreadId;
+    const found = mockThreads.find((t) => t.id === targetId) ?? mockThreads[0];
+    found.messages = [];
+    found.turn_count = 0;
+    found.title = "New Chat";
+    found.metrics = undefined;
+    return structuredClone(found);
+  },
+
+  async compactThread(threadId?: string, model?: string | null): Promise<CopilotCompactResult> {
+    if (isTauriRuntime()) {
+      return invoke<CopilotCompactResult>("compact_thread", {
+        thread_id: threadId ?? "",
+        model: model ?? null,
+      });
+    }
+    const targetId = threadId || mockActiveThreadId;
+    const found = mockThreads.find((t) => t.id === targetId) ?? mockThreads[0];
+    found.compaction_count += 1;
+    const metrics = {
+      prompt_eval_count: 180,
+      prompt_eval_duration_ns: 45_000_000,
+      eval_count: 64,
+      eval_duration_ns: 120_000_000,
+      context_length: 32768,
+      context_pct: 4.2,
+      prompt_eval_ms: 45,
+      kv_cache_likely_hit: true,
+      auto_compact_recommended: false,
+    };
+    found.metrics = metrics;
+    return {
+      thread_id: found.id,
+      compaction_count: found.compaction_count,
+      summary: `Compacted conversation into pinned memory block #${found.compaction_count}.`,
+      metrics,
+    };
+  },
+
   async startOllamaJob(req: StartOllamaJobRequest): Promise<OllamaJobStatus> {
     if (isTauriRuntime()) {
       return invoke<OllamaJobStatus>("start_ollama_job", {
         mode: req.mode,
+        copilotMode: req.copilotMode ?? null,
+        model: req.model ?? null,
+        threadId: req.threadId ?? null,
         question: req.question ?? "",
         signal: req.signal ?? null,
         time: req.time ?? null,
+        mentions: req.mentions ?? [],
         includeEvidence: req.includeEvidence ?? false,
       });
     }
@@ -981,43 +1278,88 @@ export const backend = {
     );
   },
 
-  async askOllama(question: string): Promise<OllamaResponsePayload> {
+  async askOllama(
+    question: string,
+    opts?: { model?: string | null; copilotMode?: CopilotMode; threadId?: string | null; mentions?: string[] },
+  ): Promise<OllamaResponsePayload> {
     if (isTauriRuntime()) {
-      return invoke<OllamaResponsePayload>("ask_ollama", { question });
+      return invoke<OllamaResponsePayload>("ask_ollama", {
+        question,
+        model: opts?.model ?? null,
+        copilotMode: opts?.copilotMode ?? null,
+        threadId: opts?.threadId ?? null,
+        mentions: opts?.mentions ?? [],
+      });
     }
+    const chosenModel = opts?.model ?? mockOllamaStatus.active_model ?? "qwen2.5-coder:7b";
     const cls = classifyMockIntent(question);
+    const activeThread = mockThreads.find((t) => t.id === (opts?.threadId ?? mockActiveThreadId)) ?? mockThreads[0];
+    const priorTurns = activeThread.turn_count;
+    activeThread.turn_count += 1;
+    if (activeThread.title === "New Chat") {
+      activeThread.title = question.slice(0, 36);
+    }
+    const metrics = {
+      prompt_eval_count: priorTurns > 0 ? 96 : 512,
+      prompt_eval_duration_ns: priorTurns > 0 ? 48_000_000 : 210_000_000,
+      eval_count: 88,
+      eval_duration_ns: 280_000_000,
+      context_length: 32768,
+      context_pct: Math.min(95, Number((((priorTurns + 1) * 4.5)).toFixed(1))),
+      prompt_eval_ms: priorTurns > 0 ? 48 : 210,
+      kv_cache_likely_hit: priorTurns > 0,
+      auto_compact_recommended: false,
+    };
+    activeThread.metrics = metrics;
+
     if (!cls.usedEvidence) {
       const detail =
-        "Hi! I'm the local SV++ Studio assistant. SV++ is a pure C++23 IEEE 1800-2023 SystemVerilog & SystemC simulator/debugger. Ask any general SV question, or mention a signal, waveform, or X-origin to inspect deterministic svpp.evidence/1 context.";
+        "Hi! I'm the local **SV++ Studio Copilot**. Ask any IEEE 1800 SystemVerilog, UPF, CRV, or FC4SC question, or mention `@signal` / `@C1` to inspect deterministic waveforms and X-origins.";
       mockState = {
         ...mockState,
-        console: [...mockState.console, { source: "ollama", headline: "Ollama Assistant", detail }],
+        console: [...mockState.console, { source: "ollama", headline: "Copilot", detail }],
       };
       return {
         job_id: `mock-ai-${++mockJobSeq}`,
+        thread_id: activeThread.id,
         intent: cls.intent,
         used_evidence: false,
         cancelled: mockCancelRequested,
-        model: "gemma3:12b (preview)",
-        headline: "Ollama Assistant",
+        model: chosenModel,
+        headline: "Copilot",
         detail,
         citations: [],
+        tool_calls: [],
+        metrics,
         workspace: structuredClone(mockState),
       };
     }
 
-    const detail = `Grounded in svpp.evidence/1: x_origin_pipe.stage1_q is left uninitialized during !rst_n at demo/x_origin_pipe.sv:6 and propagates into stage2_q at demo/x_origin_pipe.sv:33 and data_out at demo/x_origin_pipe.sv:34. Add \`stage1_q <= 8'h00;\` inside the reset branch at demo/x_origin_pipe.sv:15.`;
+    const detail = `### X-Origin Root Cause\n**x_origin_pipe.stage1_q** is omitted from reset at demo/x_origin_pipe.sv:6 and propagates to \`stage2_q @ t=25\` (demo/x_origin_pipe.sv:33) and \`data_out @ t=35\` (demo/x_origin_pipe.sv:34).\n\n\`\`\`systemverilog\nif (!rst_n) begin\n  stage1_q <= 8'h00;\nend\n\`\`\``;
+    const mockTools = [
+      {
+        call_id: `call-${mockJobSeq + 1}`,
+        tool: "find_x_origin",
+        arguments_json: JSON.stringify({ signal: "x_origin_pipe.data_out", time: 35 }),
+        ok: true,
+        summary: "3 drivers · origin x_origin_pipe.stage1_q @ t=15",
+        output_json: JSON.stringify(createMockXOriginEvidence(), null, 2),
+        evidence_json: JSON.stringify(createMockXOriginEvidence()),
+        proposed_decision: false,
+      },
+    ];
     mockState = {
       ...mockState,
-      console: [...mockState.console, { source: "ollama", headline: "Ollama Answer (find_x_origin)", detail }],
+      console: [...mockState.console, { source: "ollama", headline: "Copilot (find_x_origin)", detail }],
     };
     return {
       job_id: `mock-ai-${++mockJobSeq}`,
+      thread_id: activeThread.id,
       intent: cls.intent,
       used_evidence: true,
       cancelled: false,
-      model: "qwen2.5-coder:7b (preview)",
-      headline: "Ollama Answer (find_x_origin)",
+      model: chosenModel,
+      headline: "Copilot (find_x_origin)",
       detail,
       citations: [
         "demo/x_origin_pipe.sv:6",
@@ -1025,6 +1367,8 @@ export const backend = {
         "demo/x_origin_pipe.sv:33",
         "demo/x_origin_pipe.sv:34",
       ],
+      tool_calls: mockTools,
+      metrics,
       workspace: structuredClone(mockState),
     };
   },

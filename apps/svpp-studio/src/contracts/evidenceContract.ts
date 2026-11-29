@@ -321,8 +321,12 @@ export function parseOllamaStatus(raw: unknown): OllamaStatusPayload | null {
     host: typeof r.host === "string" ? r.host : "127.0.0.1",
     port: typeof r.port === "number" ? r.port : 11434,
     models: Array.isArray(r.models) ? r.models.filter((m): m is string => typeof m === "string") : [],
+    model_infos: Array.isArray(r.model_infos)
+      ? (r.model_infos as OllamaStatusPayload["model_infos"])
+      : undefined,
     fast_model: typeof r.fast_model === "string" ? r.fast_model : null,
     coder_model: typeof r.coder_model === "string" ? r.coder_model : null,
+    selected_model: typeof r.selected_model === "string" ? r.selected_model : null,
     active_model: typeof r.active_model === "string" ? r.active_model : null,
     error: typeof r.error === "string" ? r.error : null,
     checked_at_ms: typeof r.checked_at_ms === "number" ? r.checked_at_ms : 0,
@@ -335,6 +339,7 @@ export function parseOllamaJob(raw: unknown): OllamaJobStatus | null {
   if (typeof r.status !== "string") return null;
   return {
     job_id: typeof r.job_id === "string" ? r.job_id : "",
+    thread_id: typeof r.thread_id === "string" ? r.thread_id : undefined,
     status: r.status as OllamaJobStatus["status"],
     mode: r.mode === "diagnose" ? "diagnose" : "ask",
     intent: (typeof r.intent === "string" ? r.intent : "conversational") as PromptIntentKind,
@@ -346,6 +351,14 @@ export function parseOllamaJob(raw: unknown): OllamaJobStatus | null {
     citations: Array.isArray(r.citations)
       ? r.citations.filter((c): c is string => typeof c === "string")
       : [],
+    tool_calls: Array.isArray(r.tool_calls)
+      ? (r.tool_calls as OllamaJobStatus["tool_calls"])
+      : undefined,
+    metrics:
+      r.metrics && typeof r.metrics === "object"
+        ? (r.metrics as OllamaJobStatus["metrics"])
+        : undefined,
+    tools_fallback_used: Boolean(r.tools_fallback_used),
     error: typeof r.error === "string" ? r.error : null,
     cancelled: Boolean(r.cancelled),
     updated_at_ms: typeof r.updated_at_ms === "number" ? r.updated_at_ms : 0,
