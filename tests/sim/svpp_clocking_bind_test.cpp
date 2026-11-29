@@ -690,4 +690,74 @@ TEST(SvppClockingBindTest, ClockingInputZeroSkewObservedAndModuleScopedBind) {
             "BOUND_MON t=6 q=42\n");
 }
 
+TEST(SvppClockingBindTest, BindAndInstantiateRegularSignalPortsConnectedToInterfaceSignals) {
+  constexpr std::string_view kSv = R"sv(
+    interface sig_bus_if(input logic clk);
+      logic req;
+      logic [7:0] data;
+      logic [7:0] resp;
+      modport master(input clk, output req, output data, input resp);
+    endinterface
+
+    module echo_rtl(
+      input logic clk,
+      input logic req,
+      input logic [7:0] data,
+      output logic [7:0] resp
+    );
+      always_ff @(posedge clk) begin
+        if (req) resp <= data + 8'd1;
+      end
+    endmodule
+
+    module sva_if_probe #(parameter int ID = 0) (
+      input logic clk,
+      input logic req,
+      input logic [7:0] data
+    );
+      p_nonzero: assert property (@(posedge clk) req |-> (data != 8'h00));
+      always @(posedge clk) begin
+        if (req) $display("PROBE%0d t=%0t data=%0h", ID, $time, data);
+      end
+    endmodule
+
+    // Bind regular-signal probe directly to `bus.<sig>` and `ifs[0].<sig>` inside `top`!
+    bind top sva_if_probe #(.ID(0)) u_p0 (.clk(bus.clk), .req(bus.req), .data(bus.data));
+    bind top sva_if_probe #(.ID(1)) u_p1 (.clk(ifs[0].clk), .req(ifs[0].req), .data(ifs[0].data));
+
+    module top;
+      logic clk = 0;
+      always #5 clk = ~clk;
+
+      sig_bus_if bus(clk);
+      sig_bus_if ifs[2](clk);
+
+      // Regular signal ports connected to `bus.<sig>` and `ifs[0].<sig>`!
+      echo_rtl u_e0(.clk(bus.clk), .req(bus.req), .data(bus.data), .resp(bus.resp));
+      echo_rtl u_e1(.clk(ifs[0].clk), .req(ifs[0].req), .data(ifs[0].data), .resp(ifs[0].resp));
+
+      initial begin
+        bus.req = 0; bus.data = 8'h00;
+        ifs[0].req = 0; ifs[0].data = 8'h00;
+        #2;
+        bus.req = 1; bus.data = 8'h40;
+        ifs[0].req = 1; ifs[0].data = 8'h70;
+        #5;  // t=7 (after posedge at t=5)
+        $display("RESP bus=%0h ifs0=%0h", bus.resp, ifs[0].resp);
+        bus.req = 0; ifs[0].req = 0;
+        #5;
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = RunSv(kSv, 100);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->assertions_passed, 2u);
+  EXPECT_EQ(res->assertions_failed, 0u);
+  EXPECT_NE(res->stdout_text.find("PROBE0 t=5 data=40"), std::string::npos);
+  EXPECT_NE(res->stdout_text.find("PROBE1 t=5 data=70"), std::string::npos);
+  EXPECT_NE(res->stdout_text.find("RESP bus=41 ifs0=71"), std::string::npos);
+}
+
 }  // namespace
