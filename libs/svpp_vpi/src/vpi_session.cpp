@@ -67,10 +67,98 @@ void FillVpiValue(const Logic4& lv, p_vpi_value value_p, std::deque<std::string>
       value_p->value.str = intern(std::move(bits));
       break;
     }
+    case vpiOctStrVal: {
+      std::string oct;
+      const uint32_t ndigits = (lv.Width() + 2u) / 3u;
+      oct.reserve(ndigits);
+      for (uint32_t d = ndigits; d-- > 0;) {
+        uint32_t val = 0;
+        bool any_x = false;
+        bool any_z = false;
+        bool all_z = true;
+        bool all_x = true;
+        for (uint32_t k = 0; k < 3u; ++k) {
+          const uint32_t bit = d * 3u + k;
+          const Bit4 b = (bit < lv.Width()) ? lv.Bit(bit) : Bit4::kZero;
+          if (b == Bit4::kOne) {
+            val |= (1u << k);
+            all_z = false;
+            all_x = false;
+          } else if (b == Bit4::kZero) {
+            all_z = false;
+            all_x = false;
+          } else if (b == Bit4::kZ) {
+            any_z = true;
+            all_x = false;
+          } else {
+            any_x = true;
+            all_z = false;
+          }
+        }
+        if (all_x) {
+          oct.push_back('x');
+        } else if (all_z) {
+          oct.push_back('z');
+        } else if (any_x) {
+          oct.push_back('X');
+        } else if (any_z) {
+          oct.push_back('Z');
+        } else {
+          oct.push_back(static_cast<char>('0' + val));
+        }
+      }
+      value_p->value.str = intern(std::move(oct));
+      break;
+    }
     case vpiHexStrVal: {
-      const std::string sv = lv.FormatCompactSv();
-      const size_t pos = sv.find("'h");
-      value_p->value.str = intern(pos != std::string::npos ? sv.substr(pos + 2) : sv);
+      std::string hex;
+      const uint32_t nnib = (lv.Width() + 3u) / 4u;
+      hex.reserve(nnib);
+      for (uint32_t n = nnib; n-- > 0;) {
+        uint32_t val = 0;
+        bool any_x = false;
+        bool any_z = false;
+        bool all_z = true;
+        bool all_x = true;
+        uint32_t bits_in_nib = 0;
+        for (uint32_t k = 0; k < 4u; ++k) {
+          const uint32_t bit = n * 4u + k;
+          if (bit >= lv.Width()) {
+            continue;
+          }
+          ++bits_in_nib;
+          const Bit4 b = lv.Bit(bit);
+          if (b == Bit4::kOne) {
+            val |= (1u << k);
+            all_z = false;
+            all_x = false;
+          } else if (b == Bit4::kZero) {
+            all_z = false;
+            all_x = false;
+          } else if (b == Bit4::kZ) {
+            any_z = true;
+            all_x = false;
+          } else {
+            any_x = true;
+            all_z = false;
+          }
+        }
+        if (bits_in_nib == 0u) {
+          hex.push_back('0');
+        } else if (all_x) {
+          hex.push_back('x');
+        } else if (all_z) {
+          hex.push_back('z');
+        } else if (any_x) {
+          hex.push_back('X');
+        } else if (any_z) {
+          hex.push_back('Z');
+        } else {
+          constexpr std::string_view kHex = "0123456789abcdef";
+          hex.push_back(kHex[val & 0xFu]);
+        }
+      }
+      value_p->value.str = intern(std::move(hex));
       break;
     }
     case vpiDecStrVal: {
@@ -193,12 +281,24 @@ Logic4 DecodeVpiValue(const p_vpi_value value_p, uint32_t width, bool is_signed)
 }
 
 VpiSession::Impl::Impl(const ir::SimDesign& d, sim::Kernel& k) : design(d), kernel(k) {
+  scope_param_handles.resize(design.scopes.size());
   for (const ir::SimScope& sc : design.scopes) {
     auto h = std::make_unique<HandleObj>();
     h->kind = HandleKind::kScope;
     h->index = static_cast<uint32_t>(sc.id.Index());
     scope_handles[h->index] = h.get();
     handles.push_back(std::move(h));
+
+    for (uint32_t p = 0; p < static_cast<uint32_t>(sc.localparams.size()); ++p) {
+      auto ph = std::make_unique<HandleObj>();
+      ph->kind = HandleKind::kParameter;
+      ph->index = static_cast<uint32_t>(sc.id.Index());
+      ph->sub_index = p;
+      vpiHandle raw_p = ph.get();
+      scope_param_handles[sc.id.Index()].push_back(raw_p);
+      param_by_path.emplace(sc.full_path + "." + sc.localparams[p].first, raw_p);
+      handles.push_back(std::move(ph));
+    }
   }
   for (const ir::SimSignal& sig : design.signals) {
     auto h = std::make_unique<HandleObj>();
@@ -240,6 +340,13 @@ vpiHandle VpiSession::Impl::MakeConstIntHandle(int32_t val) {
   return raw;
 }
 
+void VpiSession::Impl::RecordError(PLI_INT32 level, std::string code, std::string msg) {
+  has_error = true;
+  error_level = level;
+  error_code = std::move(code);
+  error_msg = std::move(msg);
+}
+
 void VpiSession::Impl::FireOneCallback(size_t idx, const Logic4* val_override) {
   if (idx >= callbacks.size() || !callbacks[idx].active || callbacks[idx].rtn == nullptr) {
     return;
@@ -276,7 +383,13 @@ void VpiSession::Impl::FireOneCallback(size_t idx, const Logic4* val_override) {
   cb.time = &tm;
   cb.value = (val_override != nullptr && fmt_req != vpiSuppressVal) ? &val : nullptr;
   cb.user_data = udata;
+
+  const bool prev_ro = in_read_only_synch;
+  if (reason == cbReadOnlySynch) {
+    in_read_only_synch = true;
+  }
   (void)rtn(&cb);
+  in_read_only_synch = prev_ro;
 }
 
 void VpiSession::Impl::FireReason(PLI_INT32 reason) {
@@ -284,6 +397,18 @@ void VpiSession::Impl::FireReason(PLI_INT32 reason) {
   for (size_t i = 0; i < n; ++i) {
     if (callbacks[i].active && callbacks[i].reason == reason && callbacks[i].rtn != nullptr) {
       FireOneCallback(i);
+    }
+  }
+}
+
+void VpiSession::Impl::FireSignalReason(PLI_INT32 reason, vpiHandle target,
+                                        const Logic4* val_override) {
+  const size_t n = callbacks.size();
+  for (size_t i = 0; i < n; ++i) {
+    if (callbacks[i].active && callbacks[i].reason == reason &&
+        (callbacks[i].obj == nullptr || callbacks[i].obj == target) &&
+        callbacks[i].rtn != nullptr) {
+      FireOneCallback(i, val_override);
     }
   }
 }

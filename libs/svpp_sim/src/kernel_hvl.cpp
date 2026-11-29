@@ -650,7 +650,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalDpiCall(
   for (size_t i = 0; i < sub.args.size(); ++i) {
     DpiArgVal dv;
     dv.bits = Logic4::Zero(sub.args[i].width, sub.args[i].is_signed);
-    if (sub.args[i].dir != ir::ArgDir::kOutput && i < args.size()) {
+    if (sub.args[i].is_open_array && i < args.size()) {
+      (void)MarshalDpiOpenArrayIn(design, state, sub.args[i], *args[i], caller_locals, now,
+                                  rec_depth, dv);
+    } else if (sub.args[i].dir != ir::ArgDir::kOutput && i < args.size()) {
       const EvalVal av =
           EvalExpr(design, state, *args[i], caller_locals, now, rec_depth + 1, sub.args[i].width);
       dv.is_string = av.is_string || (sub.args[i].dpi_type == ir::DpiTypeKind::kString);
@@ -778,12 +781,17 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalDpiCall(
         std::vector<Logic4> fallback_locs = caller_locals;
         std::vector<Logic4>& clocs =
             (caller_locals_for_calls_ != nullptr) ? *caller_locals_for_calls_ : fallback_locs;
-        CommitBlockingLvalue(design, *mut_state_for_calls_, *lv,
-                             dpi_args[i].bits.Resize(sub.args[i].width, sub.args[i].is_signed),
-                             clocs, now, current_proc_,
-                             dpi_args[i].is_string
-                                 ? std::optional<std::string_view>(dpi_args[i].str)
-                                 : std::nullopt);
+        if (sub.args[i].is_open_array && dpi_args[i].is_open_array) {
+          MarshalDpiOpenArrayOut(design, *mut_state_for_calls_, sub.args[i], *lv, clocs,
+                                 dpi_args[i]);
+        } else {
+          CommitBlockingLvalue(design, *mut_state_for_calls_, *lv,
+                               dpi_args[i].bits.Resize(sub.args[i].width, sub.args[i].is_signed),
+                               clocs, now, current_proc_,
+                               dpi_args[i].is_string
+                                   ? std::optional<std::string_view>(dpi_args[i].str)
+                                   : std::nullopt);
+        }
       }
     }
   }

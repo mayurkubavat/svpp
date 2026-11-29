@@ -652,13 +652,22 @@ ir::DpiTypeKind Lowerer::ClassifyDpiType(const lang::DataType& dt, const lang::R
     case lang::BaseTypeKind::kByte:
       return dt.explicit_unsigned ? ir::DpiTypeKind::kUint32 : ir::DpiTypeKind::kInt32;
     case lang::BaseTypeKind::kBit:
-      return dt.packed_dims.empty() ? ir::DpiTypeKind::kUint32 : ir::DpiTypeKind::kBitVec;
+      return dt.packed_dims.empty() ? ir::DpiTypeKind::kBitScalar : ir::DpiTypeKind::kBitVec;
     case lang::BaseTypeKind::kLogic:
+      return dt.packed_dims.empty() ? ir::DpiTypeKind::kLogicScalar : ir::DpiTypeKind::kLogicVec;
     case lang::BaseTypeKind::kInteger:
     case lang::BaseTypeKind::kTime:
       return ir::DpiTypeKind::kLogicVec;
+    case lang::BaseTypeKind::kStructPacked:
+      return rt.four_state ? ir::DpiTypeKind::kLogicVec : ir::DpiTypeKind::kBitVec;
     default:
-      return rt.four_state ? ir::DpiTypeKind::kLogicVec : ir::DpiTypeKind::kInt32;
+      if (rt.four_state) {
+        return ir::DpiTypeKind::kLogicVec;
+      }
+      if (!rt.struct_fields.empty() || !dt.packed_dims.empty() || rt.width > 32u) {
+        return ir::DpiTypeKind::kBitVec;
+      }
+      return ir::DpiTypeKind::kInt32;
   }
 }
 
@@ -708,6 +717,7 @@ uint32_t Lowerer::RegisterDpiImportStub(std::string full_path, std::optional<siz
         .is_signed = art.is_signed,
         .four_state = art.four_state,
         .is_real = (arg.type.kind == lang::BaseTypeKind::kReal),
+        .is_open_array = !arg.unpacked_dims.empty(),
         .dpi_type = ClassifyDpiType(arg.type, art),
     });
   }

@@ -172,14 +172,27 @@ struct RunResult {
   StopEvent stop_event;
 };
 
+/// Unpacked open-array descriptor marshaled across the `svpp_sim` <-> `svpp_dpi` boundary
+/// for IEEE 1800-2023 §35.5.6.1 `svOpenArrayHandle` arguments.
+struct DpiOpenArrayData {
+  std::vector<Logic4> elements;
+  std::vector<ir::ArrayDimInfo> dims;  ///< Unpacked dimension bounds (left, right, count).
+  uint32_t elem_width = 32;
+  bool elem_signed = true;
+  bool elem_four_state = false;
+  ir::DpiTypeKind elem_dpi_type = ir::DpiTypeKind::kInt32;
+};
+
 /// Value passed across the `svpp_sim` <-> `svpp_dpi` runtime boundary (keeps `svpp_sim` free of
-/// `dlopen`/`svdpi.h` while preserving full 4-state & string fidelity).
+/// `dlopen`/`svdpi.h` while preserving full 4-state, string & open-array fidelity).
 struct DpiArgVal {
   Logic4 bits = Logic4::Zero(32, true);
   std::string str;
   double real_val = 0.0;
   bool is_string = false;
   bool is_real = false;
+  bool is_open_array = false;
+  DpiOpenArrayData open_array;
 };
 
 /// Abstract DPI-C invocation bridge implemented by `svpp::dpi::DpiRuntime` in `libs/svpp_dpi`.
@@ -220,6 +233,11 @@ class Kernel {
 
   /// Invokes an SV subprogram directly from C/C++ (used by `export "DPI-C"` callbacks).
   [[nodiscard]] Result<Logic4> InvokeSubprogram(uint32_t subprogram_id, std::vector<Logic4> args);
+
+  /// Invokes an SV function or task directly from C/C++ with full `output`/`inout` argument
+  /// writeback and 4-state preservation (used by IEEE 1800 §35.8 `export "DPI-C"` trampolines).
+  [[nodiscard]] Result<Logic4> InvokeSubprogramFull(uint32_t subprogram_id,
+                                                    std::vector<Logic4>& args);
 
   // Cooperative VPI / co-simulation scheduling & value-injection hooks (IEEE 1800 §36-§38).
   void ScheduleAfterDelay(uint64_t delay, ExternalCallback cb);

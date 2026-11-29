@@ -19,6 +19,7 @@ add_library(
   src/checkpoint.cpp
   src/code_coverage.cpp
   src/code_coverage_report.cpp
+  src/dpi_export_runtime.cpp
   src/uvm_runtime.cpp)
 
 add_library(svpp::sim ALIAS svpp_sim)

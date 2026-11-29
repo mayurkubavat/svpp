@@ -6,14 +6,18 @@
 // ---------------------
 // Implements the IEEE 1800-2023 §35 Direct Programming Interface (DPI-C):
 //   - Bit-exact planar marshaling (`Logic4ToSvLogicVec` / `SvLogicVecToLogic4`
-//     using `aval = val ^ xz, bval = xz` per IEEE 1800 §35.5.5).
+//     using `aval = val ^ xz, bval = xz` per IEEE 1800 §35.5.5, plus 2-state
+//     `Logic4ToSvBitVec` / `SvBitVecToLogic4`).
+//   - Open-array marshaling (`svOpenArrayHandle`: `svLeft`, `svRight`, `svLow`,
+//     `svHigh`, `svIncrement`, `svLength`, `svSize`, `svDimensions`,
+//     `svGetArrayPtr`, `svGetArrElemPtr1`..`3`).
 //   - Active DPI scope context (`svGetScope`, `svSetScope`, `svGetScopeFromName`,
 //     `svGetNameFromScope`, `svPutUserData`, `svGetUserData`).
 //   - Portable POSIX `dlopen`/`dlsym`/`dlclose` shared-library loader (macOS &
 //     Linux) for compiled C/C++ DPI libraries (`-sv_lib <path>`).
 //   - `DpiRuntime`: implements `svpp::sim::DpiDispatcher` so live SV `import "DPI-C"`
-//     calls execute directly inside `svpp::sim::Kernel` and `export "DPI-C"`
-//     callbacks dispatch from C back into live SV subprograms.
+//     calls execute directly inside `svpp::sim::Kernel` and scope-aware
+//     `export "DPI-C"` functions & tasks dispatch from C back into live SV.
 // =============================================================================
 
 #pragma once
@@ -41,6 +45,13 @@ namespace svpp::dpi {
 /// Converts IEEE 1800 §35.5.5 `svLogicVecVal` words back to `svpp::Logic4`.
 [[nodiscard]] Logic4 SvLogicVecToLogic4(const svLogicVecVal* vec, uint32_t width,
                                         bool is_signed = false);
+
+/// Converts `svpp::Logic4` to IEEE 1800 §35.5.5 2-state `svBitVecVal` words.
+[[nodiscard]] std::vector<svBitVecVal> Logic4ToSvBitVec(const Logic4& v);
+
+/// Converts IEEE 1800 §35.5.5 2-state `svBitVecVal` words back to `svpp::Logic4`.
+[[nodiscard]] Logic4 SvBitVecToLogic4(const svBitVecVal* vec, uint32_t width,
+                                      bool is_signed = false);
 
 /// RAII wrapper around a dynamically loaded C/C++ DPI-C shared library (`dlopen`).
 class DpiLibrary {
@@ -94,11 +105,19 @@ class DpiScopeTable {
   std::vector<std::unique_ptr<ScopeEntry>> scopes_;
 };
 
-/// C->SV `export "DPI-C"` callback registry.
+/// C->SV `export "DPI-C"` scalar callback registry.
 using ExportCallback = std::function<int64_t(int64_t)>;
 
+/// Full multi-arg / 4-state / output-writeback C->SV export entry metadata.
+struct ExportFullEntry {
+  const ir::SimSubprogram* sub = nullptr;
+  std::function<Result<Logic4>(std::vector<Logic4>&)> invoke;
+};
+
 void RegisterExportCallback(std::string name, ExportCallback cb);
+void RegisterScopedExport(svScope scope, std::string name, ExportFullEntry entry);
 [[nodiscard]] Result<int64_t> InvokeExportCallback(std::string_view name, int64_t arg);
+[[nodiscard]] Result<Logic4> InvokeExportFull(std::string_view name, std::vector<Logic4>& args);
 void ClearExportCallbacks();
 
 /// Live DPI-C runtime attaching one or more `-sv_lib` libraries to a `Kernel`.
@@ -144,9 +163,3 @@ class DpiRuntime final : public sim::DpiDispatcher {
 void RetainDpiAbiSymbols() noexcept;
 
 }  // namespace svpp::dpi
-
-extern "C" {
-/// C-callable trampoline allowing loaded DPI libraries to invoke registered `export "DPI-C"` SV
-/// functions (`int64_t` scalar bridge).
-int64_t svpp_dpi_invoke_export(const char* name, int64_t arg);
-}

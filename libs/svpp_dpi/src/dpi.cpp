@@ -3,11 +3,14 @@
 #include <dlfcn.h>
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <unordered_map>
+
+#include "dpi_internal.hpp"
 
 namespace svpp::dpi {
 
@@ -19,11 +22,56 @@ struct ActiveDpiState {
   std::unordered_map<svScope, std::string> name_by_scope;
   std::unordered_map<svScope, std::unordered_map<void*, void*>> user_data;
   std::unordered_map<std::string, ExportCallback> exports;
+  std::unordered_map<svScope, std::unordered_map<std::string, ExportFullEntry>> scoped_exports;
+  std::unordered_map<std::string, ExportFullEntry> default_exports;
 };
 
 ActiveDpiState& State() {
   static thread_local ActiveDpiState st;
   return st;
+}
+
+const ExportFullEntry* FindScopedExport(std::string_view name) {
+  auto& st = State();
+  const std::string key(name);
+  if (st.current_scope != nullptr) {
+    if (const auto sit = st.scoped_exports.find(st.current_scope); sit != st.scoped_exports.end()) {
+      if (const auto eit = sit->second.find(key); eit != sit->second.end()) {
+        return &eit->second;
+      }
+    }
+  }
+  if (const auto dit = st.default_exports.find(key); dit != st.default_exports.end()) {
+    return &dit->second;
+  }
+  return nullptr;
+}
+
+svLogic Bit4ToSvLogic(Bit4 b) noexcept {
+  switch (b) {
+    case Bit4::kZero:
+      return sv_0;
+    case Bit4::kOne:
+      return sv_1;
+    case Bit4::kZ:
+      return sv_z;
+    case Bit4::kX:
+      return sv_x;
+  }
+  return sv_x;
+}
+
+Bit4 SvLogicToBit4(svLogic s) noexcept {
+  switch (s & 3u) {
+    case sv_0:
+      return Bit4::kZero;
+    case sv_1:
+      return Bit4::kOne;
+    case sv_z:
+      return Bit4::kZ;
+    default:
+      return Bit4::kX;
+  }
 }
 
 #if defined(__clang__)
@@ -102,13 +150,31 @@ std::vector<svLogicVecVal> Logic4ToSvLogicVec(const Logic4& v) {
 }
 
 Logic4 SvLogicVecToLogic4(const svLogicVecVal* vec, uint32_t width, bool is_signed) {
-  const size_t nwords = (width + 31u) / 32u;
+  const size_t nwords = std::max<size_t>(1u, (static_cast<size_t>(width) + 31u) / 32u);
   std::vector<uint32_t> val(nwords, 0u);
   std::vector<uint32_t> xz(nwords, 0u);
   if (vec != nullptr) {
     for (size_t i = 0; i < nwords; ++i) {
       xz[i] = vec[i].bval;
       val[i] = vec[i].aval ^ vec[i].bval;
+    }
+  }
+  return Logic4::FromPlanes(width, is_signed, std::move(val), std::move(xz));
+}
+
+std::vector<svBitVecVal> Logic4ToSvBitVec(const Logic4& v) {
+  const Logic4 two = v.ToTwoState();
+  const auto val = two.ValWords();
+  return {val.begin(), val.end()};
+}
+
+Logic4 SvBitVecToLogic4(const svBitVecVal* vec, uint32_t width, bool is_signed) {
+  const size_t nwords = std::max<size_t>(1u, (static_cast<size_t>(width) + 31u) / 32u);
+  std::vector<uint32_t> val(nwords, 0u);
+  std::vector<uint32_t> xz(nwords, 0u);
+  if (vec != nullptr) {
+    for (size_t i = 0; i < nwords; ++i) {
+      val[i] = vec[i];
     }
   }
   return Logic4::FromPlanes(width, is_signed, std::move(val), std::move(xz));
@@ -193,6 +259,7 @@ void DpiScopeTable::Deactivate() {
     State().scope_by_name.erase(s->name);
     State().name_by_scope.erase(h);
     State().user_data.erase(h);
+    State().scoped_exports.erase(h);
     if (State().current_scope == h) {
       State().current_scope = nullptr;
     }
@@ -203,7 +270,24 @@ void RegisterExportCallback(std::string name, ExportCallback cb) {
   State().exports.insert_or_assign(std::move(name), std::move(cb));
 }
 
+void RegisterScopedExport(svScope scope, std::string name, ExportFullEntry entry) {
+  auto& st = State();
+  if (scope != nullptr) {
+    st.scoped_exports[scope].insert_or_assign(name, entry);
+  }
+  st.default_exports.try_emplace(std::move(name), std::move(entry));
+}
+
 Result<int64_t> InvokeExportCallback(std::string_view name, int64_t arg) {
+  if (const ExportFullEntry* fe = FindScopedExport(name); fe != nullptr && fe->invoke) {
+    std::vector<Logic4> sv_args;
+    if (fe->sub != nullptr && !fe->sub->args.empty()) {
+      const auto& a0 = fe->sub->args[0];
+      sv_args.push_back(Logic4::FromI64(a0.width, arg, a0.is_signed));
+    }
+    SVPP_ASSIGN_OR_RETURN(Logic4 res, fe->invoke(sv_args));
+    return static_cast<int64_t>(res.Resize(64, res.IsSigned()).ToU64().value_or(0));
+  }
   const auto it = State().exports.find(std::string(name));
   if (it == State().exports.end()) {
     return std::unexpected(
@@ -212,8 +296,19 @@ Result<int64_t> InvokeExportCallback(std::string_view name, int64_t arg) {
   return it->second(arg);
 }
 
+Result<Logic4> InvokeExportFull(std::string_view name, std::vector<Logic4>& args) {
+  const ExportFullEntry* fe = FindScopedExport(name);
+  if (fe == nullptr || !fe->invoke) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kRuntime, fmt::format("unknown DPI export '{}'", name)));
+  }
+  return fe->invoke(args);
+}
+
 void ClearExportCallbacks() {
   State().exports.clear();
+  State().scoped_exports.clear();
+  State().default_exports.clear();
 }
 
 // =============================================================================
@@ -245,18 +340,23 @@ void DpiRuntime::Attach(const ir::SimDesign& design, sim::Kernel& kernel) {
 
   for (const ir::SimDpiExport& exp : design.dpi_exports) {
     const uint32_t sub_id = exp.subprogram_id;
-    RegisterExportCallback(exp.c_name, [&kernel, &design, sub_id](int64_t arg) -> int64_t {
-      std::vector<Logic4> sv_args;
-      if (sub_id < design.subprograms.size() && !design.subprograms[sub_id].args.empty()) {
-        const auto& a0 = design.subprograms[sub_id].args[0];
-        sv_args.push_back(Logic4::FromI64(a0.width, arg, a0.is_signed));
+    const ir::SimSubprogram* sub_ptr =
+        (sub_id < design.subprograms.size()) ? &design.subprograms[sub_id] : nullptr;
+    svScope exp_scope = nullptr;
+    if (exp.scope.IsValid() && exp.scope.Index() < design.scopes.size()) {
+      const std::string& spath = design.scopes[exp.scope.Index()].full_path;
+      if (const auto sit = scope_handles_.find(spath); sit != scope_handles_.end()) {
+        exp_scope = sit->second;
       }
-      auto res = kernel.InvokeSubprogram(sub_id, std::move(sv_args));
-      if (!res.has_value()) {
-        return 0;
-      }
-      return static_cast<int64_t>(res->Resize(64, res->IsSigned()).ToU64().value_or(0));
-    });
+    }
+
+    ExportFullEntry entry{
+        .sub = sub_ptr,
+        .invoke = [&kernel, sub_id](std::vector<Logic4>& sv_args) -> Result<Logic4> {
+          return kernel.InvokeSubprogramFull(sub_id, sv_args);
+        },
+    };
+    RegisterScopedExport(exp_scope, exp.c_name, std::move(entry));
   }
 
   kernel.SetDpiDispatcher(this);
@@ -304,10 +404,13 @@ Result<sim::DpiArgVal> DpiRuntime::CallImport(const ir::SimSubprogram& sub,
     }
   }
 
-  // Backing storage for pointer arguments (`svLogicVecVal*`, `svBitVecVal*`, `int32_t*`, etc.).
+  // Backing storage for pointer & open-array arguments.
   struct ArgStorage {
     std::vector<svLogicVecVal> logic_vec;
     std::vector<svBitVecVal> bit_vec;
+    std::unique_ptr<detail::OpenArrayBox> open_array;
+    svLogic logic_scalar = sv_x;
+    svBit bit_scalar = sv_0;
     int32_t i32 = 0;
     uint32_t u32 = 0;
     int64_t i64 = 0;
@@ -321,6 +424,13 @@ Result<sim::DpiArgVal> DpiRuntime::CallImport(const ir::SimSubprogram& sub,
     const sim::DpiArgVal& av = args[i];
     const bool is_out = (meta.dir != ir::ArgDir::kInput);
 
+    if (meta.is_open_array && av.is_open_array) {
+      storage[i].open_array = std::make_unique<detail::OpenArrayBox>();
+      detail::MarshalOpenArrayToBox(av.open_array, *storage[i].open_array);
+      raw_args[i] = reinterpret_cast<uintptr_t>(storage[i].open_array.get());
+      continue;
+    }
+
     switch (meta.dpi_type) {
       case ir::DpiTypeKind::kLogicVec: {
         storage[i].logic_vec = Logic4ToSvLogicVec(av.bits.Resize(meta.width, meta.is_signed));
@@ -331,13 +441,23 @@ Result<sim::DpiArgVal> DpiRuntime::CallImport(const ir::SimSubprogram& sub,
         break;
       }
       case ir::DpiTypeKind::kBitVec: {
-        const Logic4 two = av.bits.Resize(meta.width, meta.is_signed).ToTwoState();
-        const auto vw = two.ValWords();
-        storage[i].bit_vec.assign(vw.begin(), vw.end());
+        storage[i].bit_vec = Logic4ToSvBitVec(av.bits.Resize(meta.width, meta.is_signed));
         if (storage[i].bit_vec.empty()) {
           storage[i].bit_vec.push_back(0u);
         }
         raw_args[i] = reinterpret_cast<uintptr_t>(storage[i].bit_vec.data());
+        break;
+      }
+      case ir::DpiTypeKind::kLogicScalar: {
+        storage[i].logic_scalar = Bit4ToSvLogic(av.bits.Bit(0));
+        raw_args[i] = is_out ? reinterpret_cast<uintptr_t>(&storage[i].logic_scalar)
+                             : static_cast<uintptr_t>(storage[i].logic_scalar);
+        break;
+      }
+      case ir::DpiTypeKind::kBitScalar: {
+        storage[i].bit_scalar = (av.bits.Bit(0) == Bit4::kOne) ? sv_1 : sv_0;
+        raw_args[i] = is_out ? reinterpret_cast<uintptr_t>(&storage[i].bit_scalar)
+                             : static_cast<uintptr_t>(storage[i].bit_scalar);
         break;
       }
       case ir::DpiTypeKind::kString: {
@@ -389,6 +509,12 @@ Result<sim::DpiArgVal> DpiRuntime::CallImport(const ir::SimSubprogram& sub,
       ret.is_string = true;
       ret.str = (s != nullptr) ? std::string(s) : std::string{};
       ret.bits = Logic4::Zero(1);
+    } else if (sub.return_dpi_type == ir::DpiTypeKind::kLogicScalar) {
+      Logic4 lv(1, false);
+      lv.SetBit(0, SvLogicToBit4(static_cast<svLogic>(raw_ret & 0xFFu)));
+      ret.bits = std::move(lv);
+    } else if (sub.return_dpi_type == ir::DpiTypeKind::kBitScalar) {
+      ret.bits = Logic4::FromU64(1, raw_ret & 1u, false);
     } else if (sub.return_dpi_type == ir::DpiTypeKind::kInt64 ||
                sub.return_dpi_type == ir::DpiTypeKind::kChandle) {
       ret.bits = Logic4::FromU64(sub.return_width, raw_ret, sub.return_signed);
@@ -408,16 +534,26 @@ Result<sim::DpiArgVal> DpiRuntime::CallImport(const ir::SimSubprogram& sub,
     if (meta.dir == ir::ArgDir::kInput) {
       continue;
     }
+    if (meta.is_open_array && args[i].is_open_array && storage[i].open_array != nullptr) {
+      detail::MarshalBoxToOpenArray(*storage[i].open_array, args[i].open_array);
+      continue;
+    }
     switch (meta.dpi_type) {
       case ir::DpiTypeKind::kLogicVec:
         args[i].bits = SvLogicVecToLogic4(storage[i].logic_vec.data(), meta.width, meta.is_signed);
         break;
-      case ir::DpiTypeKind::kBitVec: {
-        std::vector<uint32_t> xz(storage[i].bit_vec.size(), 0u);
-        args[i].bits =
-            Logic4::FromPlanes(meta.width, meta.is_signed, storage[i].bit_vec, std::move(xz));
+      case ir::DpiTypeKind::kBitVec:
+        args[i].bits = SvBitVecToLogic4(storage[i].bit_vec.data(), meta.width, meta.is_signed);
+        break;
+      case ir::DpiTypeKind::kLogicScalar: {
+        Logic4 lv(1, false);
+        lv.SetBit(0, SvLogicToBit4(storage[i].logic_scalar));
+        args[i].bits = std::move(lv);
         break;
       }
+      case ir::DpiTypeKind::kBitScalar:
+        args[i].bits = Logic4::FromU64(1, (storage[i].bit_scalar & 1u) != 0u ? 1u : 0u, false);
+        break;
       case ir::DpiTypeKind::kString:
         args[i].is_string = true;
         args[i].str = (storage[i].cstr != nullptr) ? std::string(storage[i].cstr) : std::string{};
@@ -453,6 +589,10 @@ void RetainDpiAbiSymbols() noexcept {
   anchor ^= reinterpret_cast<uintptr_t>(&svPutBitselBit);
   anchor ^= reinterpret_cast<uintptr_t>(&svPutBitselLogic);
   anchor ^= reinterpret_cast<uintptr_t>(&svpp_dpi_invoke_export);
+  anchor ^= reinterpret_cast<uintptr_t>(&svpp_dpi_invoke_export_args);
+  anchor ^= reinterpret_cast<uintptr_t>(&svpp_dpi_invoke_export_logic);
+  anchor ^= reinterpret_cast<uintptr_t>(&svpp_dpi_invoke_export_task);
+  detail::RetainOpenArrayAbiSymbols();
 }
 
 }  // namespace svpp::dpi
@@ -562,6 +702,90 @@ int64_t svpp_dpi_invoke_export(const char* name, int64_t arg) {
   }
   auto res = svpp::dpi::InvokeExportCallback(name, arg);
   return res.has_value() ? *res : 0;
+}
+
+int svpp_dpi_invoke_export_args(const char* name, int nargs, const int64_t* in_args,
+                                int64_t* out_args, int64_t* ret_val) {
+  if (name == nullptr || nargs < 0) {
+    return -1;
+  }
+  const svpp::dpi::ExportFullEntry* fe = svpp::dpi::FindScopedExport(name);
+  if (fe == nullptr || !fe->invoke) {
+    return -1;
+  }
+  const auto n = static_cast<size_t>(nargs);
+  std::vector<svpp::Logic4> sv_args;
+  sv_args.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
+    const uint32_t w =
+        (fe->sub != nullptr && i < fe->sub->args.size()) ? fe->sub->args[i].width : 64u;
+    const bool sg =
+        (fe->sub != nullptr && i < fe->sub->args.size()) ? fe->sub->args[i].is_signed : true;
+    const int64_t val = (in_args != nullptr) ? in_args[i] : 0;
+    sv_args.push_back(svpp::Logic4::FromI64(w, val, sg));
+  }
+  auto res = fe->invoke(sv_args);
+  if (!res.has_value()) {
+    return -1;
+  }
+  if (out_args != nullptr) {
+    for (size_t i = 0; i < n && i < sv_args.size(); ++i) {
+      out_args[i] =
+          static_cast<int64_t>(sv_args[i].Resize(64, sv_args[i].IsSigned()).ToU64().value_or(0));
+    }
+  }
+  if (ret_val != nullptr) {
+    *ret_val = static_cast<int64_t>(res->Resize(64, res->IsSigned()).ToU64().value_or(0));
+  }
+  return 0;
+}
+
+int svpp_dpi_invoke_export_logic(const char* name, int nargs, svLogicVecVal* const* vec_args,
+                                 svLogicVecVal* ret_vec) {
+  if (name == nullptr || nargs < 0) {
+    return -1;
+  }
+  const svpp::dpi::ExportFullEntry* fe = svpp::dpi::FindScopedExport(name);
+  if (fe == nullptr || !fe->invoke || fe->sub == nullptr) {
+    return -1;
+  }
+  const auto n = static_cast<size_t>(nargs);
+  std::vector<svpp::Logic4> sv_args;
+  sv_args.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
+    const uint32_t w = (i < fe->sub->args.size()) ? fe->sub->args[i].width : 32u;
+    const bool sg = (i < fe->sub->args.size()) ? fe->sub->args[i].is_signed : false;
+    const svLogicVecVal* vp = (vec_args != nullptr) ? vec_args[i] : nullptr;
+    sv_args.push_back(svpp::dpi::SvLogicVecToLogic4(vp, w, sg));
+  }
+  auto res = fe->invoke(sv_args);
+  if (!res.has_value()) {
+    return -1;
+  }
+  if (vec_args != nullptr) {
+    for (size_t i = 0; i < n && i < fe->sub->args.size() && i < sv_args.size(); ++i) {
+      if (fe->sub->args[i].dir != svpp::ir::ArgDir::kInput && vec_args[i] != nullptr) {
+        const auto out_v = svpp::dpi::Logic4ToSvLogicVec(
+            sv_args[i].Resize(fe->sub->args[i].width, fe->sub->args[i].is_signed));
+        for (size_t w = 0; w < out_v.size(); ++w) {
+          vec_args[i][w] = out_v[w];
+        }
+      }
+    }
+  }
+  if (ret_vec != nullptr && !fe->sub->returns_void && !fe->sub->is_task) {
+    const auto rv =
+        svpp::dpi::Logic4ToSvLogicVec(res->Resize(fe->sub->return_width, fe->sub->return_signed));
+    for (size_t w = 0; w < rv.size(); ++w) {
+      ret_vec[w] = rv[w];
+    }
+  }
+  return 0;
+}
+
+int svpp_dpi_invoke_export_task(const char* name, int nargs, const int64_t* in_args,
+                                int64_t* out_args) {
+  return svpp_dpi_invoke_export_args(name, nargs, in_args, out_args, nullptr);
 }
 
 }  // extern "C"

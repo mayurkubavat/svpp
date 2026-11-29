@@ -69,9 +69,16 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
 
   class LockstepHook final : public sim::PhaseHook {
    public:
-    LockstepHook(ScModelAdapter& sc, std::vector<ResolvedBinding>& binds, CosimReport& rep,
-                 XGuardMode mode, std::optional<Error>& fatal)
-        : sc_(sc), binds_(binds), rep_(rep), mode_(mode), fatal_(fatal) {}
+    LockstepHook(sim::Kernel& kernel, ScModelAdapter& sc, std::vector<ResolvedBinding>& binds,
+                 CosimReport& rep, XGuardMode mode, std::optional<uint64_t> max_time,
+                 std::optional<Error>& fatal)
+        : kernel_(kernel),
+          sc_(sc),
+          binds_(binds),
+          rep_(rep),
+          mode_(mode),
+          max_time_(max_time),
+          fatal_(fatal) {}
 
     void OnValueChange(uint64_t time, uint32_t delta, SignalId sig, const Logic4& value,
                        ProcessId driver) override {
@@ -119,32 +126,53 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
       // 3. Settle zero-time SystemC delta cycles at `time` (combinational & clocked SC_METHODs).
       sc_.SettleDeltas(time);
 
-      // 4. Read SC outputs & record both SV and SC settled values for `DiffTraces`.
+      // 4. Read SC outputs, optionally drive SC->SV ports, and record both sides for `DiffTraces`.
       for (const ResolvedBinding& rb : binds_) {
         if (rb.cfg.sv_to_sc) {
           continue;
         }
+        const auto sc_val = sc_.ReadPort(rb.cfg.sc_port);
+        if (rb.cfg.drive_sv && sc_val.has_value()) {
+          const auto dep = kernel_.ExternalDeposit(rb.sv_sig, *sc_val);
+          if (!dep.has_value()) {
+            fatal_ = dep.error();
+            return;
+          }
+        }
         if (const auto sv_val = state.ReadEffective(rb.sv_sig); sv_val.has_value()) {
           rep_.sv_wavedb.RecordTransition(rb.sv_sig, time, 0, *sv_val);
         }
-        if (const auto sc_val = sc_.ReadPort(rb.cfg.sc_port); sc_val.has_value()) {
+        if (sc_val.has_value()) {
           rep_.sc_wavedb.RecordTransition(rb.sc_wave_sig, time, 0, *sc_val);
         }
+      }
+
+      // 5. Schedule next independent SystemC event timestamp (e.g. asynchronous SC clock domain)
+      //    onto `sv++`'s time wheel so multi-clock lockstep never skips an SC clock edge.
+      if (const auto next_sc = sc_.NextEventTime(time);
+          next_sc.has_value() && *next_sc > time &&
+          (!max_time_.has_value() || *next_sc <= *max_time_) &&
+          (!last_scheduled_sc_time_.has_value() || *next_sc > *last_scheduled_sc_time_)) {
+        last_scheduled_sc_time_ = next_sc;
+        kernel_.ScheduleAfterDelay(*next_sc - time, []() {});
       }
     }
 
    private:
+    sim::Kernel& kernel_;
     ScModelAdapter& sc_;
     std::vector<ResolvedBinding>& binds_;
     CosimReport& rep_;
     XGuardMode mode_;
+    std::optional<uint64_t> max_time_;
+    std::optional<uint64_t> last_scheduled_sc_time_;
     std::optional<Error>& fatal_;
   };
 
   std::optional<Error> fatal_err;
-  LockstepHook hook(sc_model_, resolved, report, xguard_mode_, fatal_err);
-
+  const std::optional<uint64_t> max_time_opt = options.max_time;
   sim::Kernel kernel(design_, std::move(options));
+  LockstepHook hook(kernel, sc_model_, resolved, report, xguard_mode_, max_time_opt, fatal_err);
   for (const ir::SimSignal& s : design_.signals) {
     if (const auto init_v = kernel.State().ReadEffective(s.id); init_v.has_value()) {
       report.sv_wavedb.RecordTransition(s.id, 0, 0, *init_v);
