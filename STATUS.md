@@ -49,5 +49,6 @@
 
 ## Pending User Actions
 
-- Run `./scripts/package_macos_release.sh --mode mas --version 1.5.0 --build 1` and `./scripts/package_macos_release.sh --mode direct --version 1.5.0 --build 1` interactively from a signed-in macOS console session (headless `codesign` with `Apple Distribution: Mayur Kubavat (D5QC3DXKLB)` waits on a macOS `SecurityAgent` Keychain private-key ACL prompt, so Apple-signed `.pkg` / `.dmg` + `pkgutil --check-signature` require interactive Keychain approval or GitHub Actions CI secrets).
+- **App Store Review (`v1.5.0`, Apple ID `6840538592`):** Build `1.5.0 (1)` submitted (`Waiting for Review`, Pricing `$0.00`, 175 countries). Direct `.dmg` (`out/dist/macos/direct/SV++-1.5.0-arm64.dmg`) is Apple-signed and ready for optional `notarytool` notarization + GitHub Release when desired.
+- **Parked Ecosystem Plan:** Pure C++23 shared `svlang/c++` / `svcc/c++` unification plan and underlying deep research archived at `docs/internals/11-cpp23-shared-eda-ecosystem-plan.md` and `research/2026-11-29-cpp23-shared-eda-infra-research.md` (deferred while focusing on `sv++` features).
 - Review and commit/upstream the uncommitted local patches in the 5 Accellera fork repos (`systemc`, `uvm-systemc`, `systemc-lp`, `crave`, `fc4sc`) cataloged in `research/fork-issues-flushed.md` when ready.
