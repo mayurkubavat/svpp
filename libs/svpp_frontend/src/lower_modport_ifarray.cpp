@@ -49,6 +49,19 @@ std::optional<size_t> NormalizeIfArrayOffset(int32_t left, int32_t right, int64_
   return (off < count) ? std::optional<size_t>(off) : std::nullopt;
 }
 
+bool IsDeclaredModportOnInstance(const lang::ElaboratedInstance* iface_elab,
+                                 std::string_view name) noexcept {
+  if (iface_elab == nullptr || !iface_elab->is_interface || name.empty()) {
+    return false;
+  }
+  for (const lang::ModportDecl* mp : iface_elab->modports) {
+    if (mp != nullptr && mp->name == name) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 void Lowerer::PopulateInstanceArrays(size_t ctx_idx, const lang::ElaboratedInstance& inst) {
@@ -73,6 +86,24 @@ void Lowerer::PopulateInstanceArrays(size_t ctx_idx, const lang::ElaboratedInsta
 bool Lowerer::TryBindInterfacePort(size_t ctx_idx, size_t parent_ctx_idx,
                                    const lang::ElaboratedSignal& port,
                                    const lang::Expr* conn_expr) {
+  // Regular directional signal ports (`input`/`output`/`inout`/`ref`) are NEVER interface ports.
+  if (port.port_dir != lang::PortDir::kNone) {
+    return false;
+  }
+  if (port.type.kind == lang::BaseTypeKind::kNamed) {
+    const std::string base_t = StripIfaceParams(port.type.type_name);
+    if (base_t != "interface") {
+      const auto mit = elab_.module_decls.find(base_t);
+      if (mit == elab_.module_decls.end() || !mit->second->is_interface) {
+        return false;
+      }
+    }
+  } else if (port.type.kind != lang::BaseTypeKind::kLogic || port.type.width != 1u ||
+             port.type.net_kind != lang::NetKind::kNone) {
+    // Only untyped non-ANSI ports (`module m(bus);`) may have default `kLogic` without direction.
+    return false;
+  }
+
   const ScopeContext& pctx = scopes_[parent_ctx_idx];
   std::string modport = port.type.modport_name;
 
@@ -109,18 +140,24 @@ bool Lowerer::TryBindInterfacePort(size_t ctx_idx, size_t parent_ctx_idx,
 
   // Unwrap optional `.modport` at connection site (`bus.slave` or `ifs[k].slave`).
   const lang::Expr* target_expr = conn_expr;
+  std::string conn_member;
   if (const auto* mem = std::get_if<lang::MemberExpr>(&conn_expr->node); mem != nullptr) {
+    conn_member = mem->member;
     if (modport.empty()) {
       modport = mem->member;
     }
     target_expr = mem->base.get();
   }
 
-  // Case 2: `bus.modport` where `bus` is a child interface scope.
+  // Case 2: `bus.modport` where `bus` is a child interface scope and `conn_member` is a modport.
   if (const auto* bid = std::get_if<lang::IdentExpr>(&target_expr->node); bid != nullptr) {
     if (const auto if_it = pctx.child_scopes.find(bid->name);
         if_it != pctx.child_scopes.end() && scopes_[if_it->second].elab != nullptr &&
         scopes_[if_it->second].elab->is_interface) {
+      if (!conn_member.empty() &&
+          !IsDeclaredModportOnInstance(scopes_[if_it->second].elab, conn_member)) {
+        return false;
+      }
       scopes_[ctx_idx].child_scopes.emplace(port.name, if_it->second);
       if (!modport.empty()) {
         scopes_[ctx_idx].interface_port_modports.insert_or_assign(port.name, modport);
@@ -138,7 +175,12 @@ bool Lowerer::TryBindInterfacePort(size_t ctx_idx, size_t parent_ctx_idx,
           if (auto off = NormalizeIfArrayOffset(ait->second.left, ait->second.right, *idx_val,
                                                 ait->second.elem_scope_indices.size());
               off.has_value()) {
-            scopes_[ctx_idx].child_scopes.emplace(port.name, ait->second.elem_scope_indices[*off]);
+            const size_t elem_sidx = ait->second.elem_scope_indices[*off];
+            if (!conn_member.empty() &&
+                !IsDeclaredModportOnInstance(scopes_[elem_sidx].elab, conn_member)) {
+              return false;
+            }
+            scopes_[ctx_idx].child_scopes.emplace(port.name, elem_sidx);
             if (!modport.empty()) {
               scopes_[ctx_idx].interface_port_modports.insert_or_assign(port.name, modport);
             }
