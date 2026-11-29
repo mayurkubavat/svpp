@@ -270,6 +270,12 @@ struct Kernel::Impl {
   };
 
   struct SvaMonitorState {
+    SvaMonitorState() = default;
+    SvaMonitorState(const SvaMonitorState&) = delete;
+    SvaMonitorState& operator=(const SvaMonitorState&) = delete;
+    SvaMonitorState(SvaMonitorState&&) = default;
+    SvaMonitorState& operator=(SvaMonitorState&&) = default;
+
     uint32_t cycle = 0;
     std::deque<StateBuffer>
         history;  ///< Preponed state snapshots at prior clock ticks (back=prev).

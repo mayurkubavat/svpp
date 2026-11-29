@@ -20,7 +20,7 @@ description: |
 base: core24
 grade: stable
 confinement: strict
-license: proprietary
+license: Proprietary
 website: https://github.com/mayurkubavat/svpp
 source-code: https://github.com/mayurkubavat/svpp
 issues: https://github.com/mayurkubavat/svpp/issues
@@ -75,24 +75,23 @@ parts:
     after: [studio-ui]
     build-packages:
       - build-essential
-      - clang
+      - clang-20
       - cmake
       - ninja-build
       - pkg-config
       - git
       - libfmt-dev
       - zlib1g-dev
-      - libwebkit2gtk-4.1-dev
     stage-packages:
       - libfmt9
       - zlib1g
-      - libwebkit2gtk-4.1-0
     override-build: |
       set -euo pipefail
       cmake -S "$CRAFT_PART_SRC" -B "$CRAFT_PART_BUILD" -G Ninja \
-        -DCMAKE_C_COMPILER=clang \
-        -DCMAKE_CXX_COMPILER=clang++ \
+        -DCMAKE_C_COMPILER=clang-20 \
+        -DCMAKE_CXX_COMPILER=clang++-20 \
         -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
+        -DCMAKE_EXE_LINKER_FLAGS="-L${SNAPCRAFT_GNOME_SDK}/usr/lib/${CRAFT_ARCH_TRIPLET_BUILD_FOR} -Wl,-rpath-link,${SNAPCRAFT_GNOME_SDK}/usr/lib/${CRAFT_ARCH_TRIPLET_BUILD_FOR}" \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_CXX_STANDARD=23 \
         -DCMAKE_CXX_EXTENSIONS=OFF \
