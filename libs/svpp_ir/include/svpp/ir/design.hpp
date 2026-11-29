@@ -324,6 +324,8 @@ enum class SysFuncKind : uint8_t {
   kFgets,
   kFscanf,
   kGetCoverage,
+  kTestPlusargs,
+  kValuePlusargs,
 };
 
 struct SysFuncIrExpr {

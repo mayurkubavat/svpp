@@ -28,7 +28,8 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
   uint64_t activation_loop_iters = 0;
 
   while (!procs[pid.Index()].frames.empty() && !procs[pid.Index()].finished &&
-         !procs[pid.Index()].suspended && !procs[pid.Index()].killed && !stop_requested) {
+         !procs[pid.Index()].suspended && !procs[pid.Index()].killed && !stop_requested &&
+         !pending_stop.has_value()) {
     // Re-fetch on every iteration because `ForkIrStmt` may append to `procs`!
     caller_locals_for_calls_ = &procs[pid.Index()].locals;
     current_this_ = procs[pid.Index()].current_this;
@@ -181,6 +182,21 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
       continue;
     }
 
+    // Check line breakpoints before executing `cur_stmt` (push back & pause cleanly on hit).
+    if (debugger.HasActiveBreakpoints() && cur_stmt->loc.IsKnown()) {
+      if (skip_line_bp_once.has_value() && *skip_line_bp_once == cur_stmt->loc) {
+        skip_line_bp_once.reset();
+      } else if (auto hit = debugger.CheckLineHit(design, cur_stmt->loc, now, current_delta);
+                 hit.has_value()) {
+        procs[pid.Index()].frames.push_back(
+            ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = cur_stmt});
+        RequeueActiveFront(pid);
+        skip_line_bp_once = cur_stmt->loc;
+        pending_stop = std::move(*hit);
+        break;
+      }
+    }
+
     bool suspended = false;
     Status st = OkStatus();
     std::visit(
@@ -206,19 +222,11 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
             if (node.is_force && node.rhs != nullptr) {
               const EvalVal v =
                   EvalExpr(design, state, *node.rhs, procs[pid.Index()].locals, now, 0);
-              const auto prev = state.ReadEffective(node.signal);
-              const auto changed = state.Force(node.signal, v.logic);
-              const auto cur = state.ReadEffective(node.signal);
-              if (changed.has_value() && *changed && prev.has_value() && cur.has_value()) {
-                OnSignalChanged(node.signal, *prev, *cur, pid);
-              }
+              const Status f_st = ApplyForce(design, state, node.signal, v.logic, pid);
+              (void)f_st;
             } else {
-              const auto prev = state.ReadEffective(node.signal);
-              const auto changed = state.Release(node.signal);
-              const auto cur = state.ReadEffective(node.signal);
-              if (changed.has_value() && *changed && prev.has_value() && cur.has_value()) {
-                OnSignalChanged(node.signal, *prev, *cur, pid);
-              }
+              const Status r_st = ApplyRelease(design, state, node.signal, pid);
+              (void)r_st;
             }
           } else if constexpr (std::is_same_v<T, ir::IfIrStmt>) {
             const EvalVal c =
@@ -705,6 +713,11 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
       procs[pid.Index()].finished = true;
       NotifyProcessFinished(pid);
     }
+  }
+  if (pending_stop.has_value() && !procs[pid.Index()].frames.empty() &&
+      !procs[pid.Index()].finished && !procs[pid.Index()].waiting_event &&
+      !procs[pid.Index()].waiting_delay && !procs[pid.Index()].waiting_fork) {
+    RequeueActiveFront(pid);
   }
   mut_state_for_calls_ = nullptr;
   caller_locals_for_calls_ = nullptr;

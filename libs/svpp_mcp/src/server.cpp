@@ -151,13 +151,18 @@ using detail::ParseMcpLpLint;
 using detail::ParseValLiteral;
 using detail::WriteMutDoc;
 
-constexpr std::array<const char*, 28> kToolNames = {
+constexpr std::array<const char*, 33> kToolNames = {
     "session_open",
     "session_status",
     "session_close",
     "sim_run",
     "sim_step",
     "sim_script",
+    "sim_force",
+    "sim_release",
+    "sim_deposit",
+    "sim_breakpoint",
+    "wave_write_fst",
     "design_hierarchy",
     "signal_read",
     "signal_force",
@@ -498,37 +503,51 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
 
     if (*tool_name == "sim_run" || *tool_name == "sim_step") {
       SVPP_ASSIGN_OR_RETURN(Session * s, lookup_session());
-      sim::RunOptions ropts = s->options;
-      if (const auto mt = GetOptU64(args, "max_time"); mt.has_value()) {
-        ropts.max_time = mt;
-      } else if (*tool_name == "sim_step") {
-        ropts.max_time = s->kernel->CurrentTime() + GetOptU64(args, "delta_time").value_or(1u);
-      }
-      // Re-run cleanly with updated time horizon while recording full WaveDb.
-      s->wavedb = wavedb::WaveDb();
-      s->kernel = std::make_unique<sim::Kernel>(s->design, ropts);
-      if (!s->sim_only && factories_.create_solver) {
-        s->solver = factories_.create_solver(s->seed, s->solver_name);
-        if (s->solver != nullptr) {
-          s->kernel->SetConstraintSolver(s->solver.get());
+      const bool explicit_reset = GetOptBool(args, "reset").value_or(false);
+      if (explicit_reset || (s->has_run && s->kernel->IsFinished())) {
+        sim::RunOptions ropts = s->options;
+        s->wavedb = wavedb::WaveDb();
+        s->kernel = std::make_unique<sim::Kernel>(s->design, ropts);
+        if (!s->sim_only && factories_.create_solver) {
+          s->solver = factories_.create_solver(s->seed, s->solver_name);
+          if (s->solver != nullptr) {
+            s->kernel->SetConstraintSolver(s->solver.get());
+          }
         }
-      }
-      if (!s->sim_only && factories_.create_coverage) {
-        s->coverage = factories_.create_coverage();
-        if (s->coverage != nullptr) {
-          s->kernel->SetCoverageCollector(s->coverage.get());
+        if (!s->sim_only && factories_.create_coverage) {
+          s->coverage = factories_.create_coverage();
+          if (s->coverage != nullptr) {
+            s->kernel->SetCoverageCollector(s->coverage.get());
+          }
         }
-      }
-      if (s->lp_options.has_value() && factories_.create_power_engine) {
-        s->power_engine = factories_.create_power_engine(*s->lp_options);
-        if (s->power_engine != nullptr) {
-          s->kernel->SetPowerIntentEngine(s->power_engine.get());
+        if (s->lp_options.has_value() && factories_.create_power_engine) {
+          s->power_engine = factories_.create_power_engine(*s->lp_options);
+          if (s->power_engine != nullptr) {
+            s->kernel->SetPowerIntentEngine(s->power_engine.get());
+          }
         }
+        s->recorder = std::make_unique<wavedb::WaveDbRecorder>(s->wavedb, s->design);
+        s->recorder->CaptureInitial(s->kernel->State());
+        s->kernel->SetPhaseHook(s->recorder.get());
       }
-      s->recorder = std::make_unique<wavedb::WaveDbRecorder>(s->wavedb, s->design);
-      s->recorder->CaptureInitial(s->kernel->State());
-      s->kernel->SetPhaseHook(s->recorder.get());
-      SVPP_ASSIGN_OR_RETURN(s->last_result, s->kernel->Run());
+
+      if (*tool_name == "sim_step") {
+        const std::string mode = GetOptStr(args, "mode").value_or("time");
+        if (mode == "delta") {
+          const uint64_t n = GetOptU64(args, "steps").value_or(1u);
+          SVPP_ASSIGN_OR_RETURN(s->last_result, s->kernel->StepDelta(n));
+        } else if (const auto dt = GetOptU64(args, "delta_time"); dt.has_value()) {
+          SVPP_ASSIGN_OR_RETURN(s->last_result, s->kernel->RunFor(*dt));
+        } else {
+          const uint64_t n = GetOptU64(args, "steps").value_or(1u);
+          SVPP_ASSIGN_OR_RETURN(s->last_result, s->kernel->StepTime(n));
+        }
+      } else if (const auto mt = GetOptU64(args, "max_time"); mt.has_value()) {
+        SVPP_ASSIGN_OR_RETURN(s->last_result, s->kernel->RunUntil(*mt));
+      } else {
+        SVPP_ASSIGN_OR_RETURN(s->last_result, s->kernel->Run());
+      }
+
       s->has_run = true;
       s->journal.Record(s->last_result.end_time, *tool_name, s->id,
                         fmt::format("deltas={}", s->last_result.delta_count));
@@ -539,6 +558,20 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
       yyjson_mut_obj_add_uint(d, r, "end_time", s->last_result.end_time);
       yyjson_mut_obj_add_uint(d, r, "delta_count", s->last_result.delta_count);
       yyjson_mut_obj_add_uint(d, r, "wall_us", s->last_result.wall_us);
+      const std::string_view sr = sim::StopReasonName(s->last_result.stop_event.reason);
+      yyjson_mut_obj_add_strncpy(d, r, "stop_reason", sr.data(), sr.size());
+      if (s->last_result.stop_event.breakpoint_id > 0u) {
+        yyjson_mut_obj_add_uint(d, r, "breakpoint_id", s->last_result.stop_event.breakpoint_id);
+      }
+      if (!s->last_result.stop_event.location.empty()) {
+        yyjson_mut_obj_add_strncpy(d, r, "stop_location", s->last_result.stop_event.location.data(),
+                                   s->last_result.stop_event.location.size());
+      }
+      if (!s->last_result.stop_event.signal_path.empty()) {
+        yyjson_mut_obj_add_strncpy(d, r, "stop_signal",
+                                   s->last_result.stop_event.signal_path.data(),
+                                   s->last_result.stop_event.signal_path.size());
+      }
       yyjson_mut_obj_add_uint(d, r, "assertions_passed", s->last_result.assertions_passed);
       yyjson_mut_obj_add_uint(d, r, "assertions_failed", s->last_result.assertions_failed);
       yyjson_mut_obj_add_uint(d, r, "assertions_vacuous", s->last_result.assertions_vacuous);
@@ -596,7 +629,8 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
       return WriteMutDoc(d);
     }
 
-    if (*tool_name == "signal_force" || *tool_name == "signal_release") {
+    if (*tool_name == "signal_force" || *tool_name == "signal_release" ||
+        *tool_name == "sim_force" || *tool_name == "sim_release" || *tool_name == "sim_deposit") {
       SVPP_ASSIGN_OR_RETURN(Session * s, lookup_session());
       const auto path = GetOptStr(args, "path");
       if (!path.has_value()) {
@@ -605,28 +639,32 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
       const auto sid = s->design.FindSignal(*path);
       if (!sid.has_value()) {
         return std::unexpected(
-            Error::Make(ErrorCode::kInvalidOption, fmt::format("unknown signal '{}'", *path)));
+            Error::Make(ErrorCode::kSignalNotFound, fmt::format("unknown signal '{}'", *path)));
       }
-      if (*tool_name == "signal_force") {
+      if (*tool_name == "signal_force" || *tool_name == "sim_force") {
         const auto lit = GetOptStr(args, "value");
         if (!lit.has_value()) {
           return std::unexpected(Error::Make(ErrorCode::kInvalidOption, "missing 'value'"));
         }
         const ir::SimSignal& meta = s->design.signals[sid->Index()];
         SVPP_ASSIGN_OR_RETURN(const Logic4 val, ParseValLiteral(*lit, meta.width, meta.is_signed));
-        const auto f_res = s->kernel->MutableState().Force(*sid, val);
-        if (!f_res.has_value()) {
-          return std::unexpected(f_res.error());
-        }
+        SVPP_RETURN_IF_ERROR(s->kernel->ForceSignal(*path, val));
         s->journal.Record(s->kernel->CurrentTime(), "force", *path, *lit);
-      } else {
-        const auto r_res = s->kernel->MutableState().Release(*sid);
-        if (!r_res.has_value()) {
-          return std::unexpected(r_res.error());
+      } else if (*tool_name == "sim_deposit") {
+        const auto lit = GetOptStr(args, "value");
+        if (!lit.has_value()) {
+          return std::unexpected(Error::Make(ErrorCode::kInvalidOption, "missing 'value'"));
         }
+        const ir::SimSignal& meta = s->design.signals[sid->Index()];
+        SVPP_ASSIGN_OR_RETURN(const Logic4 val, ParseValLiteral(*lit, meta.width, meta.is_signed));
+        SVPP_RETURN_IF_ERROR(s->kernel->DepositSignal(*path, val));
+        s->journal.Record(s->kernel->CurrentTime(), "deposit", *path, *lit);
+      } else {
+        SVPP_RETURN_IF_ERROR(s->kernel->ReleaseSignal(*path));
         s->journal.Record(s->kernel->CurrentTime(), "release", *path, "");
       }
-      return fmt::format(R"({{"ok":true,"path":"{}"}})", *path);
+      return fmt::format(R"({{"ok":true,"path":"{}","forced":{}}})", *path,
+                         s->kernel->State().IsForced(*sid) ? "true" : "false");
     }
 
     return McpToolDispatcher::DispatchAnalysisOrUiTool(*this, *tool_name, args);

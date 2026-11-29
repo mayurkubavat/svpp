@@ -13,6 +13,7 @@ using namespace detail;
 Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
     : design_(design), options_(std::move(options)), impl_(std::make_unique<Impl>()) {
   impl_->owner_kernel_ = this;
+  impl_->prng_state = (options_.prng_seed != 0u) ? options_.prng_seed : 0x9E3779B97F4A7C15ULL;
   if (options_.max_mem_bytes_override.has_value()) {
     impl_->hvl_heap.SetMemoryCapBytes(*options_.max_mem_bytes_override);
   } else if (options_.max_mem_mb > 0u) {
@@ -79,6 +80,7 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
   }
   impl_->static_fanout.resize(design_.signals.size());
   impl_->array_fanout.resize(design_.arrays.size());
+  impl_->continuous_writers.resize(design_.signals.size());
   impl_->dynamic_waiters.resize(design_.signals.size());
   impl_->procs.resize(design_.processes.size());
   impl_->sva_monitors.resize(design_.assertions.size());
@@ -115,6 +117,11 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
       for (const ir::Sensitivity& s : proc.sensitivity) {
         impl_->static_fanout[s.signal.Index()].push_back(proc.id);
       }
+      for (SignalId wsig : proc.write_signals) {
+        if (wsig.IsValid() && wsig.Index() < impl_->continuous_writers.size()) {
+          impl_->continuous_writers[wsig.Index()].push_back(proc.id);
+        }
+      }
       for (ArrayId aid : proc.read_arrays) {
         if (aid.IsValid() && aid.Index() < impl_->array_fanout.size()) {
           impl_->array_fanout[aid.Index()].push_back(proc.id);
@@ -137,131 +144,250 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
 
 Kernel::~Kernel() = default;
 
+Status Kernel::Impl::EnsureInitialized() {
+  if (initialized) {
+    return OkStatus();
+  }
+  initialized = true;
+
+  ReportHeapLimitIfExceeded();
+  if (runtime_error.has_value()) {
+    return std::unexpected(*runtime_error);
+  }
+
+  const ir::SimDesign& design = owner_kernel_->design_;
+  StateBuffer& state = owner_kernel_->state_;
+
+  if (owner_kernel_->solver_ != nullptr) {
+    for (const ir::ConstraintClassIR& cc : design.constraint_classes) {
+      SVPP_RETURN_IF_ERROR(owner_kernel_->solver_->RegisterClass(cc));
+    }
+  }
+  if (owner_kernel_->coverage_ != nullptr) {
+    for (const ir::SimCovergroup& scg : design.covergroups) {
+      SVPP_RETURN_IF_ERROR(owner_kernel_->coverage_->RegisterCovergroup(scg.spec));
+    }
+  }
+
+  if (owner_kernel_->lp_ != nullptr) {
+    lp_prev_state.clear();
+    lp_prev_state.reserve(design.signals.size());
+    for (size_t i = 0; i < design.signals.size(); ++i) {
+      lp_prev_state.push_back(
+          state.ReadEffective(SignalId(static_cast<uint32_t>(i))).value_or(Logic4::AllX(1)));
+    }
+    SVPP_RETURN_IF_ERROR(owner_kernel_->lp_->OnElaborate(design, state));
+    auto pevs = owner_kernel_->lp_->DrainPendingEvents();
+    for (auto& ev : pevs) {
+      if (owner_kernel_->hook_ != nullptr) {
+        owner_kernel_->hook_->OnPowerDomainEvent(ev);
+      }
+      power_events.push_back(std::move(ev));
+    }
+    auto psts = owner_kernel_->lp_->DrainPendingPstTransitions();
+    for (auto& tr : psts) {
+      if (owner_kernel_->hook_ != nullptr) {
+        owner_kernel_->hook_->OnPstTransitionEvent(tr);
+      }
+      pst_transitions.push_back(std::move(tr));
+    }
+    for (size_t i = 0; i < design.signals.size(); ++i) {
+      const SignalId sid(static_cast<uint32_t>(i));
+      if (const auto cur = state.ReadEffective(sid); cur.has_value()) {
+        if (!EvalCaseEq(lp_prev_state[i], *cur, false).IsTrue()) {
+          const Logic4 prev = lp_prev_state[i];
+          OnSignalChanged(sid, prev, *cur, ProcessId::Invalid());
+        }
+      }
+    }
+  }
+
+  if (owner_kernel_->options_.vcd_path.has_value()) {
+    SVPP_RETURN_IF_ERROR(vcd.Open(*owner_kernel_->options_.vcd_path, design));
+    std::vector<Logic4> init_vals;
+    init_vals.reserve(design.signals.size());
+    for (size_t i = 0; i < design.signals.size(); ++i) {
+      init_vals.push_back(
+          state.ReadEffective(SignalId(static_cast<uint32_t>(i))).value_or(Logic4::AllX(1)));
+    }
+    vcd.WriteInitial(0, init_vals);
+  }
+
+  RecordClockingHistory(0, state);
+  return OkStatus();
+}
+
+Status Kernel::Impl::RunFinalBlocksIfNeeded() {
+  if (finalized) {
+    return OkStatus();
+  }
+  finalized = true;
+  const ir::SimDesign& design = owner_kernel_->design_;
+  StateBuffer& state = owner_kernel_->state_;
+
+  if (!stopped_externally) {
+    for (const ir::SimProcess& proc : design.processes) {
+      if (proc.kind == ir::SimProcessKind::kFinal && proc.body != nullptr) {
+        stop_requested = false;
+        pending_stop.reset();
+        ProcRuntime& pr = procs[proc.id.Index()];
+        pr.finished = false;
+        pr.frames.push_back(ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = proc.body.get()});
+        SVPP_RETURN_IF_ERROR(RunProceduralProcess(design, state, proc.id, owner_kernel_->now_,
+                                                  owner_kernel_->options_.work_dir));
+      }
+    }
+  }
+
+  FlushAndCloseOutputs();
+
+  if (owner_kernel_->lp_ != nullptr) {
+    SVPP_RETURN_IF_ERROR(owner_kernel_->lp_->OnPostStop(state));
+    auto pevs = owner_kernel_->lp_->DrainPendingEvents();
+    for (auto& ev : pevs) {
+      if (owner_kernel_->hook_ != nullptr) {
+        owner_kernel_->hook_->OnPowerDomainEvent(ev);
+      }
+      power_events.push_back(std::move(ev));
+    }
+    auto psts = owner_kernel_->lp_->DrainPendingPstTransitions();
+    for (auto& tr : psts) {
+      if (owner_kernel_->hook_ != nullptr) {
+        owner_kernel_->hook_->OnPstTransitionEvent(tr);
+      }
+      pst_transitions.push_back(std::move(tr));
+    }
+  }
+  return OkStatus();
+}
+
 Result<RunResult> Kernel::Run() {
+  return impl_->RunSlice(Impl::RunSliceOpts{
+      .max_time = options_.max_time,
+      .strict_time_limit = options_.strict_time_limit,
+      .run_final_on_done = true,
+      .stop_on_time_limit_pauses = false,
+  });
+}
+
+Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
   const auto wall_start = std::chrono::steady_clock::now();
+  const ir::SimDesign& design = owner_kernel_->design_;
+  const RunOptions& options = owner_kernel_->options_;
+  StateBuffer& state = owner_kernel_->state_;
+  uint64_t& now = owner_kernel_->now_;
 
-  struct OutputFlushGuard {
-    Kernel::Impl& impl;
-    ~OutputFlushGuard() noexcept { impl.FlushAndCloseOutputs(); }
-  } flush_guard{*impl_};
+  SVPP_RETURN_IF_ERROR(EnsureInitialized());
 
-  impl_->ReportHeapLimitIfExceeded();
-  if (impl_->runtime_error.has_value()) {
-    return std::unexpected(*impl_->runtime_error);
-  }
-
-  if (solver_ != nullptr) {
-    for (const ir::ConstraintClassIR& cc : design_.constraint_classes) {
-      SVPP_RETURN_IF_ERROR(solver_->RegisterClass(cc));
-    }
-  }
-  if (coverage_ != nullptr) {
-    for (const ir::SimCovergroup& scg : design_.covergroups) {
-      SVPP_RETURN_IF_ERROR(coverage_->RegisterCovergroup(scg.spec));
-    }
+  pending_stop.reset();
+  if (finished) {
+    return RunResult{
+        .end_time = now,
+        .delta_count = delta_count,
+        .wall_us = 0,
+        .finished_by_system_task = stop_requested && !stopped_externally,
+        .hit_time_limit = false,
+        .stopped_externally = stopped_externally,
+        .stdout_text = stdout_buf,
+        .assertions_passed = assertions_passed,
+        .assertions_failed = assertions_failed,
+        .assertions_vacuous = assertions_vacuous,
+        .assertions_covered = assertions_covered,
+        .assertion_events = assertion_events,
+        .illegal_bin_hits = illegal_bin_hits,
+        .power_events = power_events,
+        .pst_transitions = pst_transitions,
+        .stop_event =
+            StopEvent{.reason = StopReason::kFinished, .time = now, .delta = current_delta},
+    };
   }
 
   auto drain_lp_events = [&]() {
-    if (lp_ == nullptr) {
+    if (owner_kernel_->lp_ == nullptr) {
       return;
     }
-    auto pevs = lp_->DrainPendingEvents();
+    auto pevs = owner_kernel_->lp_->DrainPendingEvents();
     for (auto& ev : pevs) {
-      if (hook_ != nullptr) {
-        hook_->OnPowerDomainEvent(ev);
+      if (owner_kernel_->hook_ != nullptr) {
+        owner_kernel_->hook_->OnPowerDomainEvent(ev);
       }
-      impl_->power_events.push_back(std::move(ev));
+      power_events.push_back(std::move(ev));
     }
-    auto psts = lp_->DrainPendingPstTransitions();
+    auto psts = owner_kernel_->lp_->DrainPendingPstTransitions();
     for (auto& tr : psts) {
-      if (hook_ != nullptr) {
-        hook_->OnPstTransitionEvent(tr);
+      if (owner_kernel_->hook_ != nullptr) {
+        owner_kernel_->hook_->OnPstTransitionEvent(tr);
       }
-      impl_->pst_transitions.push_back(std::move(tr));
+      pst_transitions.push_back(std::move(tr));
     }
   };
 
   auto notify_lp_changes = [&](const std::vector<SignalId>& changed) {
     for (SignalId sig : changed) {
-      if (!sig.IsValid() || sig.Index() >= design_.signals.size()) {
+      if (!sig.IsValid() || sig.Index() >= design.signals.size()) {
         continue;
       }
-      const auto cur = state_.ReadEffective(sig);
+      const auto cur = state.ReadEffective(sig);
       if (!cur.has_value()) {
         continue;
       }
-      const Logic4 prev =
-          (sig.Index() < impl_->lp_prev_state.size()) ? impl_->lp_prev_state[sig.Index()] : *cur;
-      impl_->OnSignalChanged(sig, prev, *cur, ProcessId::Invalid());
+      const Logic4 prev = (sig.Index() < lp_prev_state.size()) ? lp_prev_state[sig.Index()] : *cur;
+      OnSignalChanged(sig, prev, *cur, ProcessId::Invalid());
     }
   };
 
-  if (lp_ != nullptr) {
-    impl_->lp_prev_state.clear();
-    impl_->lp_prev_state.reserve(design_.signals.size());
-    for (size_t i = 0; i < design_.signals.size(); ++i) {
-      impl_->lp_prev_state.push_back(
-          state_.ReadEffective(SignalId(static_cast<uint32_t>(i))).value_or(Logic4::AllX(1)));
-    }
-    SVPP_RETURN_IF_ERROR(lp_->OnElaborate(design_, state_));
-    drain_lp_events();
-    for (size_t i = 0; i < design_.signals.size(); ++i) {
-      const SignalId sid(static_cast<uint32_t>(i));
-      if (const auto cur = state_.ReadEffective(sid); cur.has_value()) {
-        if (!EvalCaseEq(impl_->lp_prev_state[i], *cur, false).IsTrue()) {
-          const Logic4 prev = impl_->lp_prev_state[i];
-          impl_->OnSignalChanged(sid, prev, *cur, ProcessId::Invalid());
-        }
-      }
-    }
-  }
-
-  if (options_.vcd_path.has_value()) {
-    SVPP_RETURN_IF_ERROR(impl_->vcd.Open(*options_.vcd_path, design_));
-    std::vector<Logic4> init_vals;
-    init_vals.reserve(design_.signals.size());
-    for (size_t i = 0; i < design_.signals.size(); ++i) {
-      init_vals.push_back(
-          state_.ReadEffective(SignalId(static_cast<uint32_t>(i))).value_or(Logic4::AllX(1)));
-    }
-    impl_->vcd.WriteInitial(0, init_vals);
-  }
+  auto has_pending_work_at_now = [&]() noexcept {
+    return !active_queue.empty() || !inactive_queue.empty() || !nba_signal_queue.empty() ||
+           !nba_array_queue.empty() || !nba_event_triggers.empty() || !pending_sva_ticks.empty() ||
+           !pending_cov_samples.empty() || !rw_synch_callbacks.empty();
+  };
 
   bool hit_time_limit = false;
-  impl_->RecordClockingHistory(0, state_);
+  bool paused_by_step = false;
+  uint64_t deltas_this_slice = 0;
+  uint64_t time_steps_this_slice = 0;
 
-  while (!impl_->stop_requested && !impl_->CheckExternalStop()) {
-    impl_->current_delta = 0;
-    // IEEE 1800-2023 §4.4.2.1: capture Preponed-region state at entry of each time slot
-    // so clocking-block `#1step` input reads see the exact pre-edge values!
-    impl_->preponed_state = state_;
+  while (!stop_requested && !CheckExternalStop() && !pending_stop.has_value()) {
+    // Check time breakpoint at current timestamp before executing work at `now`.
+    if (debugger.HasActiveBreakpoints()) {
+      if (auto thit = debugger.CheckTimeHit(now, current_delta); thit.has_value()) {
+        pending_stop = std::move(*thit);
+        break;
+      }
+    }
+
+    // If starting a fresh time slot, capture Preponed state (IEEE 1800-2023 §4.4.2.1).
+    if (current_delta == 0u) {
+      preponed_state = state;
+    }
 
     // -------------------------------------------------------------------------
-    // Delta-cycle convergence loop at current timestamp `now_`
+    // Delta-cycle convergence loop at current timestamp `now`
     // -------------------------------------------------------------------------
-    while (!impl_->stop_requested && !impl_->CheckExternalStop()) {
+    while (!stop_requested && !CheckExternalStop() && !pending_stop.has_value()) {
       // 1. ACTIVE REGION
-      if (!impl_->active_queue.empty()) {
-        ++impl_->delta_count;
-        ++impl_->current_delta;
-        if (options_.max_deltas_per_time > 0u &&
-            impl_->current_delta > options_.max_deltas_per_time) {
+      if (!active_queue.empty()) {
+        time_slot_settled = false;
+        ++delta_count;
+        ++current_delta;
+        ++deltas_this_slice;
+        if (options.max_deltas_per_time > 0u && current_delta > options.max_deltas_per_time) {
           return std::unexpected(Error::Make(
               ErrorCode::kWatchdogTimeout,
               fmt::format(
                   "delta-cycle limit ({}) exceeded at time {} (zero-delay combinational loop?)",
-                  options_.max_deltas_per_time, now_)));
+                  options.max_deltas_per_time, now)));
         }
 
         // Drain current Active wave.
         std::vector<ProcessId> parallel_wave;
         std::vector<ProcessId> serial_wave;
-        while (!impl_->active_queue.empty()) {
-          const ProcessId pid = impl_->active_queue.front();
-          impl_->active_queue.pop_front();
-          impl_->procs[pid.Index()].queued_active = false;
-          const bool is_par = pid.Index() < impl_->plan.parallel_eligible.size() &&
-                              impl_->plan.parallel_eligible[pid.Index()];
+        while (!active_queue.empty()) {
+          const ProcessId pid = active_queue.front();
+          active_queue.pop_front();
+          procs[pid.Index()].queued_active = false;
+          const bool is_par =
+              pid.Index() < plan.parallel_eligible.size() && plan.parallel_eligible[pid.Index()];
           if (is_par) {
             parallel_wave.push_back(pid);
           } else {
@@ -272,14 +398,14 @@ Result<RunResult> Kernel::Run() {
         // Evaluate pure combinational continuous assigns & gates (parallel or scalar).
         if (!parallel_wave.empty()) {
 #ifdef SVPP_HAS_TASKFLOW
-          if (options_.backend == BackendKind::kCpuParallel && impl_->executor != nullptr &&
+          if (options.backend == BackendKind::kCpuParallel && executor != nullptr &&
               parallel_wave.size() >= 2u) {
-            const uint32_t nparts = impl_->plan.num_partitions;
+            const uint32_t nparts = plan.num_partitions;
             std::vector<std::vector<ProcessId>> per_part(nparts);
             for (ProcessId pid : parallel_wave) {
-              per_part[impl_->plan.process_partition[pid.Index()]].push_back(pid);
+              per_part[plan.process_partition[pid.Index()]].push_back(pid);
             }
-            for (SimWriteLog& log : impl_->parallel_logs) {
+            for (SimWriteLog& log : parallel_logs) {
               log.Clear();
             }
 
@@ -288,27 +414,26 @@ Result<RunResult> Kernel::Run() {
               if (per_part[p].empty()) {
                 continue;
               }
-              flow.emplace([this, p, &per_part]() {
+              flow.emplace([this, &design, &state, now, p, &per_part]() {
 #ifdef __APPLE__
                 pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 #endif
-                SimWriteLog& log = impl_->parallel_logs[p];
+                SimWriteLog& log = parallel_logs[p];
                 for (ProcessId pid : per_part[p]) {
-                  impl_->EvalCombinationalIntoLog(design_, state_, design_.processes[pid.Index()],
-                                                  now_, log);
+                  EvalCombinationalIntoLog(design, state, design.processes[pid.Index()], now, log);
                 }
               });
             }
-            impl_->executor->run(flow).wait();
-            if (impl_->runtime_error.has_value()) {
-              return std::unexpected(*impl_->runtime_error);
+            executor->run(flow).wait();
+            if (runtime_error.has_value()) {
+              return std::unexpected(*runtime_error);
             }
 
             // Deterministic merge in strict ascending ProcessId order!
             std::vector<SimWriteLog::DirectWrite> merged_direct;
             std::vector<SimWriteLog::NetDriverWrite> merged_net;
             std::vector<SimWriteLog::ArrayWrite> merged_array;
-            for (SimWriteLog& log : impl_->parallel_logs) {
+            for (SimWriteLog& log : parallel_logs) {
               for (auto& w : log.direct_writes)
                 merged_direct.push_back(std::move(w));
               for (auto& w : log.net_writes)
@@ -324,182 +449,195 @@ Result<RunResult> Kernel::Run() {
                               [](const auto& a, const auto& b) { return a.proc.raw < b.proc.raw; });
             for (const auto& w : merged_direct) {
               if (!w.slice_lsb.has_value()) {
-                impl_->CommitSignalWrite(design_, state_, w.sig, w.value, w.proc);
+                CommitSignalWrite(design, state, w.sig, w.value, w.proc);
               } else {
-                const auto cur = state_.ReadDriven(w.sig);
+                const auto cur = state.ReadDriven(w.sig);
                 if (cur.has_value()) {
                   const Logic4 updated =
                       ApplySliceWrite(*cur, w.value, *w.slice_lsb, w.slice_width);
-                  impl_->CommitSignalWrite(design_, state_, w.sig, updated, w.proc);
+                  CommitSignalWrite(design, state, w.sig, updated, w.proc);
                 }
               }
             }
             for (const auto& w : merged_net) {
-              impl_->CommitNetDriverWrite(design_, state_, w.net, w.driver, w.value, w.proc);
+              CommitNetDriverWrite(design, state, w.net, w.driver, w.value, w.proc);
             }
             for (const auto& w : merged_array) {
-              impl_->CommitArrayWrite(state_, w.arr, w.linear_idx, w.value, w.slice_lsb,
-                                      w.slice_width);
+              CommitArrayWrite(state, w.arr, w.linear_idx, w.value, w.slice_lsb, w.slice_width);
             }
           } else
 #endif
           {
-            SimWriteLog& log = impl_->parallel_logs[0];
+            SimWriteLog& log = parallel_logs[0];
             log.Clear();
             for (ProcessId pid : parallel_wave) {
-              const ir::SimProcess& proc = design_.processes[pid.Index()];
-              impl_->EvalCombinationalIntoLog(design_, state_, proc, now_, log);
-              if (impl_->runtime_error.has_value() || impl_->stop_requested) {
+              const ir::SimProcess& proc = design.processes[pid.Index()];
+              EvalCombinationalIntoLog(design, state, proc, now, log);
+              if (runtime_error.has_value() || stop_requested) {
                 break;
               }
             }
-            if (impl_->runtime_error.has_value()) {
-              return std::unexpected(*impl_->runtime_error);
+            if (runtime_error.has_value()) {
+              return std::unexpected(*runtime_error);
             }
             for (const auto& w : log.direct_writes) {
               if (!w.slice_lsb.has_value()) {
-                impl_->CommitSignalWrite(design_, state_, w.sig, w.value, w.proc);
+                CommitSignalWrite(design, state, w.sig, w.value, w.proc);
               } else {
-                const auto cur = state_.ReadDriven(w.sig);
+                const auto cur = state.ReadDriven(w.sig);
                 if (cur.has_value()) {
                   const Logic4 updated =
                       ApplySliceWrite(*cur, w.value, *w.slice_lsb, w.slice_width);
-                  impl_->CommitSignalWrite(design_, state_, w.sig, updated, w.proc);
+                  CommitSignalWrite(design, state, w.sig, updated, w.proc);
                 }
               }
             }
             for (const auto& w : log.net_writes) {
-              impl_->CommitNetDriverWrite(design_, state_, w.net, w.driver, w.value, w.proc);
+              CommitNetDriverWrite(design, state, w.net, w.driver, w.value, w.proc);
             }
             for (const auto& w : log.array_writes) {
-              impl_->CommitArrayWrite(state_, w.arr, w.linear_idx, w.value, w.slice_lsb,
-                                      w.slice_width);
+              CommitArrayWrite(state, w.arr, w.linear_idx, w.value, w.slice_lsb, w.slice_width);
             }
           }
-          if (impl_->runtime_error.has_value()) {
-            return std::unexpected(*impl_->runtime_error);
+          if (runtime_error.has_value()) {
+            return std::unexpected(*runtime_error);
           }
-          if (impl_->stop_requested) {
+          if (stop_requested || pending_stop.has_value()) {
+            for (ProcessId rem : serial_wave) {
+              EnqueueActive(rem);
+            }
             break;
           }
         }
 
         // Execute procedural processes in deterministic order.
-        for (ProcessId pid : serial_wave) {
-          if (impl_->CheckExternalStop()) {
+        for (size_t si = 0; si < serial_wave.size(); ++si) {
+          const ProcessId pid = serial_wave[si];
+          if (CheckExternalStop()) {
             break;
           }
-          if (pid.Index() < design_.processes.size()) {
-            const ir::SimProcess& proc = design_.processes[pid.Index()];
+          if (pid.Index() < design.processes.size()) {
+            const ir::SimProcess& proc = design.processes[pid.Index()];
             if (proc.kind == ir::SimProcessKind::kAlwaysComb) {
-              Impl::ProcRuntime& pr = impl_->procs[pid.Index()];
-              pr.frames.clear();
-              pr.finished = false;
-              pr.frames.push_back(
-                  Impl::ExecFrame{.kind = Impl::ExecFrame::Kind::kStmt, .stmt = proc.body.get()});
+              ProcRuntime& pr = procs[pid.Index()];
+              if (pr.frames.empty()) {
+                pr.finished = false;
+                pr.frames.push_back(
+                    ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = proc.body.get()});
+              }
             }
           }
-          SVPP_RETURN_IF_ERROR(
-              impl_->RunProceduralProcess(design_, state_, pid, now_, options_.work_dir));
-          if (impl_->runtime_error.has_value()) {
-            return std::unexpected(*impl_->runtime_error);
+          SVPP_RETURN_IF_ERROR(RunProceduralProcess(design, state, pid, now, options.work_dir));
+          if (runtime_error.has_value()) {
+            return std::unexpected(*runtime_error);
           }
-          if (impl_->stop_requested) {
+          if (pending_stop.has_value()) {
+            for (size_t rk = si + 1u; rk < serial_wave.size(); ++rk) {
+              EnqueueActive(serial_wave[rk]);
+            }
             break;
           }
+          if (stop_requested) {
+            break;
+          }
+        }
+        if (pending_stop.has_value()) {
+          break;
+        }
+        if (slice.max_deltas > 0u && deltas_this_slice >= slice.max_deltas) {
+          paused_by_step = true;
+          break;
         }
         continue;
       }
 
       // 2. INACTIVE REGION (`#0` resumptions)
-      if (!impl_->inactive_queue.empty()) {
-        while (!impl_->inactive_queue.empty()) {
-          impl_->EnqueueActive(impl_->inactive_queue.front());
-          impl_->inactive_queue.pop_front();
+      if (!inactive_queue.empty()) {
+        while (!inactive_queue.empty()) {
+          EnqueueActive(inactive_queue.front());
+          inactive_queue.pop_front();
         }
         continue;
       }
 
       // 3. NBA REGION (non-blocking `<=` updates & `->>` non-blocking event triggers)
-      if (!impl_->nba_signal_queue.empty() || !impl_->nba_array_queue.empty() ||
-          !impl_->nba_event_triggers.empty()) {
-        std::vector<Impl::NbaSignalWrite> sig_writes = std::move(impl_->nba_signal_queue);
-        std::vector<Impl::NbaArrayWrite> arr_writes = std::move(impl_->nba_array_queue);
-        std::vector<uint32_t> ev_triggers = std::move(impl_->nba_event_triggers);
-        impl_->nba_signal_queue.clear();
-        impl_->nba_array_queue.clear();
-        impl_->nba_event_triggers.clear();
+      if (!nba_signal_queue.empty() || !nba_array_queue.empty() || !nba_event_triggers.empty()) {
+        std::vector<NbaSignalWrite> sig_writes = std::move(nba_signal_queue);
+        std::vector<NbaArrayWrite> arr_writes = std::move(nba_array_queue);
+        std::vector<uint32_t> ev_triggers = std::move(nba_event_triggers);
+        nba_signal_queue.clear();
+        nba_array_queue.clear();
+        nba_event_triggers.clear();
 
         for (const auto& w : sig_writes) {
           if (!w.slice_lsb.has_value()) {
-            impl_->CommitSignalWrite(design_, state_, w.sig, w.value, w.driver);
+            CommitSignalWrite(design, state, w.sig, w.value, w.driver);
           } else {
-            const auto cur = state_.ReadDriven(w.sig);
+            const auto cur = state.ReadDriven(w.sig);
             if (cur.has_value()) {
               const Logic4 updated = ApplySliceWrite(*cur, w.value, *w.slice_lsb, w.slice_width);
-              impl_->CommitSignalWrite(design_, state_, w.sig, updated, w.driver);
+              CommitSignalWrite(design, state, w.sig, updated, w.driver);
             }
           }
         }
         for (const auto& w : arr_writes) {
-          impl_->CommitArrayWrite(state_, w.arr, w.linear_idx, w.value, w.slice_lsb, w.slice_width);
+          CommitArrayWrite(state, w.arr, w.linear_idx, w.value, w.slice_lsb, w.slice_width);
         }
         for (uint32_t eh : ev_triggers) {
-          impl_->TriggerEventHandle(eh, now_);
+          TriggerEventHandle(eh, now);
+        }
+        if (pending_stop.has_value()) {
+          break;
         }
         continue;
       }
 
       // 3a. OBSERVED REGION (IEEE 1800-2023 §4.4.2.5 — Concurrent SVA & event covergroups)
-      if (!impl_->pending_sva_ticks.empty()) {
-        impl_->EvaluatePendingSvaTicks(design_, state_, now_);
-        if (!impl_->active_queue.empty() || !impl_->inactive_queue.empty() ||
-            !impl_->nba_signal_queue.empty()) {
+      if (!pending_sva_ticks.empty()) {
+        EvaluatePendingSvaTicks(design, state, now);
+        if (has_pending_work_at_now()) {
           continue;
         }
       }
-      if (!impl_->pending_cov_samples.empty()) {
-        std::vector<uint32_t> cov_handles = std::move(impl_->pending_cov_samples);
-        impl_->pending_cov_samples.clear();
+      if (!pending_cov_samples.empty()) {
+        std::vector<uint32_t> cov_handles = std::move(pending_cov_samples);
+        pending_cov_samples.clear();
         const std::vector<ir::IrExprPtr> empty_args;
         const std::vector<Logic4> empty_locals;
         for (uint32_t ch : cov_handles) {
-          impl_->SampleCovergroupInstance(design_, state_, ch, empty_args, empty_locals, now_, 0);
-          if (impl_->stop_requested) {
+          SampleCovergroupInstance(design, state, ch, empty_args, empty_locals, now, 0);
+          if (stop_requested) {
             break;
           }
         }
       }
 
       // 3b. READ-WRITE SYNCH REGION (IEEE 1800 §38.4.2 / VPI `cbReadWriteSynch`)
-      if (!impl_->rw_synch_callbacks.empty()) {
-        std::vector<ExternalCallback> cbs = std::move(impl_->rw_synch_callbacks);
-        impl_->rw_synch_callbacks.clear();
+      if (!rw_synch_callbacks.empty()) {
+        std::vector<Kernel::ExternalCallback> cbs = std::move(rw_synch_callbacks);
+        rw_synch_callbacks.clear();
         for (auto& cb : cbs) {
           if (cb) {
             cb();
           }
-          if (impl_->stop_requested) {
+          if (stop_requested || pending_stop.has_value()) {
             break;
           }
         }
-        if (!impl_->active_queue.empty() || !impl_->inactive_queue.empty() ||
-            !impl_->nba_signal_queue.empty() || !impl_->nba_array_queue.empty() ||
-            !impl_->nba_event_triggers.empty() || !impl_->rw_synch_callbacks.empty()) {
+        if (has_pending_work_at_now() && !pending_stop.has_value()) {
           continue;
         }
       }
 
       // 3c. IEEE 1801 UPF POWER NETWORK EVALUATION (post-delta convergence)
-      if (lp_ != nullptr) {
+      if (owner_kernel_->lp_ != nullptr) {
         std::vector<SignalId> lp_changed;
-        SVPP_RETURN_IF_ERROR(lp_->OnPostDelta(now_, impl_->current_delta, state_, lp_changed));
+        SVPP_RETURN_IF_ERROR(
+            owner_kernel_->lp_->OnPostDelta(now, current_delta, state, lp_changed));
         drain_lp_events();
         if (!lp_changed.empty()) {
           notify_lp_changes(lp_changed);
-          if (!impl_->active_queue.empty() || !impl_->inactive_queue.empty() ||
-              !impl_->nba_signal_queue.empty() || !impl_->nba_array_queue.empty() ||
-              !impl_->nba_event_triggers.empty()) {
+          if (has_pending_work_at_now() && !pending_stop.has_value()) {
             continue;
           }
         }
@@ -509,13 +647,16 @@ Result<RunResult> Kernel::Run() {
       break;
     }
 
-    if (impl_->runtime_error.has_value()) {
-      return std::unexpected(*impl_->runtime_error);
+    if (runtime_error.has_value()) {
+      return std::unexpected(*runtime_error);
+    }
+    if (pending_stop.has_value() || paused_by_step) {
+      break;
     }
 
-    if (lp_ != nullptr && !impl_->stop_requested) {
+    if (owner_kernel_->lp_ != nullptr && !stop_requested && !time_slot_settled) {
       std::vector<SignalId> lp_changed;
-      SVPP_RETURN_IF_ERROR(lp_->OnPreTimestep(now_, state_, lp_changed));
+      SVPP_RETURN_IF_ERROR(owner_kernel_->lp_->OnPreTimestep(now, state, lp_changed));
       drain_lp_events();
       if (!lp_changed.empty()) {
         notify_lp_changes(lp_changed);
@@ -523,60 +664,89 @@ Result<RunResult> Kernel::Run() {
     }
 
     // 4. POSTPONED / READ-ONLY SYNCH REGION (`$strobe` + VPI `cbReadOnlySynch` + PhaseHook)
-    if (!impl_->strobe_queue.empty()) {
-      std::vector<Impl::StrobeEntry> strobes = std::move(impl_->strobe_queue);
-      impl_->strobe_queue.clear();
-      for (const auto& entry : strobes) {
-        impl_->stdout_buf +=
-            impl_->FormatDisplay(design_, state_, *entry.stmt, entry.locals_snapshot, now_);
+    bool settled_this_iter = false;
+    if (!time_slot_settled) {
+      if (!strobe_queue.empty()) {
+        std::vector<StrobeEntry> strobes = std::move(strobe_queue);
+        strobe_queue.clear();
+        for (const auto& entry : strobes) {
+          stdout_buf += FormatDisplay(design, state, *entry.stmt, entry.locals_snapshot, now);
+        }
+      }
+      while (!ro_synch_callbacks.empty() && !stop_requested) {
+        std::vector<Kernel::ExternalCallback> cbs = std::move(ro_synch_callbacks);
+        ro_synch_callbacks.clear();
+        for (auto& cb : cbs) {
+          if (cb) {
+            cb();
+          }
+          if (stop_requested) {
+            break;
+          }
+        }
+      }
+      RecordClockingHistory(now, state);
+      if (!stop_requested && owner_kernel_->hook_ != nullptr) {
+        owner_kernel_->hook_->OnPostponed(now, state);
+      }
+      time_slot_settled = true;
+      settled_this_iter = true;
+    }
+
+    if (stop_requested) {
+      break;
+    }
+
+    if (slice.max_time_steps > 0u && settled_this_iter) {
+      ++time_steps_this_slice;
+      if (time_steps_this_slice >= slice.max_time_steps) {
+        paused_by_step = true;
+        break;
       }
     }
-    while (!impl_->ro_synch_callbacks.empty() && !impl_->stop_requested) {
-      std::vector<ExternalCallback> cbs = std::move(impl_->ro_synch_callbacks);
-      impl_->ro_synch_callbacks.clear();
-      for (auto& cb : cbs) {
-        if (cb) {
-          cb();
-        }
-        if (impl_->stop_requested) {
+
+    // 5. ADVANCE TIME WHEEL
+    if (time_wheel.empty()) {
+      break;
+    }
+    const uint64_t next_time = time_wheel.begin()->first;
+
+    // Respect enabled time breakpoints even if they fall between scheduled time-wheel slots.
+    if (const auto bp_t = debugger.NextTimeBreakpoint(now); bp_t.has_value() && *bp_t < next_time) {
+      if (!slice.max_time.has_value() || *bp_t <= *slice.max_time) {
+        now = *bp_t;
+        current_delta = 0;
+        time_slot_settled = false;
+        if (auto thit = debugger.CheckTimeHit(now, 0); thit.has_value()) {
+          pending_stop = std::move(*thit);
           break;
         }
       }
     }
-    impl_->RecordClockingHistory(now_, state_);
-    if (!impl_->stop_requested && hook_ != nullptr) {
-      hook_->OnPostponed(now_, state_);
-    }
 
-    if (impl_->stop_requested) {
-      break;
-    }
-
-    // 5. ADVANCE TIME WHEEL
-    if (impl_->time_wheel.empty()) {
-      break;
-    }
-    const uint64_t next_time = impl_->time_wheel.begin()->first;
-    if (options_.max_time.has_value() && next_time > *options_.max_time) {
+    if (slice.max_time.has_value() && next_time > *slice.max_time) {
       hit_time_limit = true;
-      now_ = *options_.max_time;
+      now = *slice.max_time;
+      current_delta = 0;
       break;
     }
-    now_ = next_time;
-    Impl::TimeSlot slot = std::move(impl_->time_wheel.begin()->second);
-    impl_->time_wheel.erase(impl_->time_wheel.begin());
+    now = next_time;
+    current_delta = 0;
+    time_slot_settled = false;
+    TimeSlot slot = std::move(time_wheel.begin()->second);
+    time_wheel.erase(time_wheel.begin());
     for (ProcessId pid : slot.wake_procs) {
-      impl_->procs[pid.Index()].waiting_delay = false;
-      impl_->EnqueueActive(pid);
+      procs[pid.Index()].waiting_delay = false;
+      EnqueueActive(pid);
     }
-    if (!impl_->next_sim_time_callbacks.empty()) {
-      std::vector<ExternalCallback> cbs = std::move(impl_->next_sim_time_callbacks);
-      impl_->next_sim_time_callbacks.clear();
+    if (!next_sim_time_callbacks.empty()) {
+      std::vector<Kernel::ExternalCallback> cbs = std::move(next_sim_time_callbacks);
+      next_sim_time_callbacks.clear();
       for (auto& cb : cbs) {
         if (cb) {
           cb();
         }
-        if (impl_->stop_requested) {
+        if (stop_requested) {
           break;
         }
       }
@@ -585,40 +755,68 @@ Result<RunResult> Kernel::Run() {
       if (cb) {
         cb();
       }
-      if (impl_->stop_requested) {
+      if (stop_requested) {
         break;
       }
     }
   }
 
-  const bool finished_by_sys = impl_->stop_requested && !impl_->stopped_externally;
-
-  // Execute `final` blocks before returning (skipped on external stop/signal).
-  if (!impl_->stopped_externally) {
-    for (const ir::SimProcess& proc : design_.processes) {
-      if (proc.kind == ir::SimProcessKind::kFinal && proc.body != nullptr) {
-        impl_->stop_requested = false;
-        Impl::ProcRuntime& pr = impl_->procs[proc.id.Index()];
-        pr.finished = false;
-        pr.frames.push_back(
-            Impl::ExecFrame{.kind = Impl::ExecFrame::Kind::kStmt, .stmt = proc.body.get()});
-        SVPP_RETURN_IF_ERROR(
-            impl_->RunProceduralProcess(design_, state_, proc.id, now_, options_.work_dir));
-      }
+  const bool finished_by_sys = stop_requested && !stopped_externally;
+  const bool paused_debug = pending_stop.has_value() || paused_by_step ||
+                            (hit_time_limit && slice.stop_on_time_limit_pauses);
+  if (!paused_debug && !stopped_externally) {
+    if (finished_by_sys || (!hit_time_limit && time_wheel.empty() && !has_pending_work_at_now())) {
+      finished = true;
     }
   }
 
-  impl_->FlushAndCloseOutputs();
-
-  if (lp_ != nullptr) {
-    SVPP_RETURN_IF_ERROR(lp_->OnPostStop(state_));
-    drain_lp_events();
+  if (slice.run_final_on_done && !paused_debug) {
+    SVPP_RETURN_IF_ERROR(RunFinalBlocksIfNeeded());
   }
 
-  if (hit_time_limit && options_.strict_time_limit) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kTimeLimit,
-                    fmt::format("simulation reached --max-time {}", *options_.max_time)));
+  if (hit_time_limit && slice.strict_time_limit) {
+    return std::unexpected(Error::Make(
+        ErrorCode::kTimeLimit, fmt::format("simulation reached --max-time {}", *slice.max_time)));
+  }
+
+  StopEvent stop_ev;
+  if (pending_stop.has_value()) {
+    stop_ev = *pending_stop;
+  } else if (paused_by_step) {
+    stop_ev = StopEvent{
+        .reason = StopReason::kStepComplete,
+        .time = now,
+        .delta = current_delta,
+        .detail = fmt::format("step complete at t={} delta={}", now, current_delta),
+    };
+  } else if (stopped_externally) {
+    stop_ev = StopEvent{
+        .reason = StopReason::kExternalStop,
+        .time = now,
+        .delta = current_delta,
+        .detail = fmt::format("stopped externally at t={}", now),
+    };
+  } else if (finished_by_sys) {
+    stop_ev = StopEvent{
+        .reason = StopReason::kFinished,
+        .time = now,
+        .delta = current_delta,
+        .detail = fmt::format("simulation finished at t={}", now),
+    };
+  } else if (hit_time_limit) {
+    stop_ev = StopEvent{
+        .reason = StopReason::kTimeLimit,
+        .time = now,
+        .delta = current_delta,
+        .detail = fmt::format("reached time limit t={}", now),
+    };
+  } else {
+    stop_ev = StopEvent{
+        .reason = StopReason::kEventExhausted,
+        .time = now,
+        .delta = current_delta,
+        .detail = fmt::format("event queue exhausted at t={}", now),
+    };
   }
 
   const auto wall_end = std::chrono::steady_clock::now();
@@ -626,21 +824,22 @@ Result<RunResult> Kernel::Run() {
       std::chrono::duration_cast<std::chrono::microseconds>(wall_end - wall_start).count());
 
   return RunResult{
-      .end_time = now_,
-      .delta_count = impl_->delta_count,
+      .end_time = now,
+      .delta_count = delta_count,
       .wall_us = wall_us,
       .finished_by_system_task = finished_by_sys,
       .hit_time_limit = hit_time_limit,
-      .stopped_externally = impl_->stopped_externally,
-      .stdout_text = std::move(impl_->stdout_buf),
-      .assertions_passed = impl_->assertions_passed,
-      .assertions_failed = impl_->assertions_failed,
-      .assertions_vacuous = impl_->assertions_vacuous,
-      .assertions_covered = impl_->assertions_covered,
-      .assertion_events = std::move(impl_->assertion_events),
-      .illegal_bin_hits = std::move(impl_->illegal_bin_hits),
-      .power_events = std::move(impl_->power_events),
-      .pst_transitions = std::move(impl_->pst_transitions),
+      .stopped_externally = stopped_externally,
+      .stdout_text = stdout_buf,
+      .assertions_passed = assertions_passed,
+      .assertions_failed = assertions_failed,
+      .assertions_vacuous = assertions_vacuous,
+      .assertions_covered = assertions_covered,
+      .assertion_events = assertion_events,
+      .illegal_bin_hits = illegal_bin_hits,
+      .power_events = power_events,
+      .pst_transitions = pst_transitions,
+      .stop_event = std::move(stop_ev),
   };
 }
 
@@ -745,36 +944,11 @@ Status Kernel::ExternalDeposit(SignalId sig, const Logic4& val) {
 }
 
 Status Kernel::ExternalForce(SignalId sig, const Logic4& val) {
-  if (!sig.IsValid() || sig.Index() >= design_.signals.size()) {
-    return std::unexpected(Error::Make(ErrorCode::kSignalNotFound, "invalid SignalId"));
-  }
-  const auto prev = state_.ReadEffective(sig);
-  const ir::SimSignal& meta = design_.signals[sig.Index()];
-  Logic4 sized = val.Resize(meta.width, meta.is_signed);
-  if (!meta.four_state) {
-    sized = sized.ToTwoState();
-  }
-  SVPP_ASSIGN_OR_RETURN(const bool changed, state_.Force(sig, sized));
-  if (changed && prev.has_value()) {
-    if (const auto cur = state_.ReadEffective(sig); cur.has_value()) {
-      impl_->OnSignalChanged(sig, *prev, *cur, ProcessId::Invalid());
-    }
-  }
-  return OkStatus();
+  return impl_->ApplyForce(design_, state_, sig, val, ProcessId::Invalid());
 }
 
 Status Kernel::ExternalRelease(SignalId sig) {
-  if (!sig.IsValid() || sig.Index() >= design_.signals.size()) {
-    return std::unexpected(Error::Make(ErrorCode::kSignalNotFound, "invalid SignalId"));
-  }
-  const auto prev = state_.ReadEffective(sig);
-  SVPP_ASSIGN_OR_RETURN(const bool changed, state_.Release(sig));
-  if (changed && prev.has_value()) {
-    if (const auto cur = state_.ReadEffective(sig); cur.has_value()) {
-      impl_->OnSignalChanged(sig, *prev, *cur, ProcessId::Invalid());
-    }
-  }
-  return OkStatus();
+  return impl_->ApplyRelease(design_, state_, sig, ProcessId::Invalid());
 }
 
 }  // namespace svpp::sim

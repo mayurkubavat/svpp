@@ -51,6 +51,7 @@
 #include "svpp/ir/partition.hpp"
 #include "svpp/sim/cov_port.hpp"
 #include "svpp/sim/crv_port.hpp"
+#include "svpp/sim/debug_control.hpp"
 #include "svpp/sim/hvl_heap.hpp"
 #include "svpp/sim/lp_port.hpp"
 
@@ -87,6 +88,8 @@ struct RunOptions {
   const std::atomic<bool>* stop_flag = nullptr;    ///< Optional async-signal-safe external stop.
   std::optional<std::filesystem::path> vcd_path;
   std::filesystem::path work_dir = std::filesystem::current_path();
+  std::vector<std::string> plusargs;  ///< CLI `+ARG` values (without leading `+`).
+  uint64_t prng_seed = 1;             ///< Deterministic kernel PRNG seed.
 };
 
 using KernelConfig = RunOptions;
@@ -165,6 +168,7 @@ struct RunResult {
   std::vector<IllegalBinHit> illegal_bin_hits;
   std::vector<PowerDomainEvent> power_events;
   std::vector<PstTransitionEvent> pst_transitions;
+  StopEvent stop_event;
 };
 
 /// Value passed across the `svpp_sim` <-> `svpp_dpi` runtime boundary (keeps `svpp_sim` free of
@@ -232,7 +236,38 @@ class Kernel {
   [[nodiscard]] Status ExternalForce(SignalId sig, const Logic4& val);
   [[nodiscard]] Status ExternalRelease(SignalId sig);
 
+  // Interactive debug signal control (IEEE 1800 §10.6.2) by hierarchical path.
+  [[nodiscard]] Status ForceSignal(std::string_view path, const Logic4& val);
+  [[nodiscard]] Status ReleaseSignal(std::string_view path);
+  [[nodiscard]] Status DepositSignal(std::string_view path, const Logic4& val);
+  [[nodiscard]] std::vector<ActiveForceInfo> ActiveForces() const;
+
+  // Interactive debugger & fine-grained stepping (supports resuming across pauses/breakpoints).
+  [[nodiscard]] DebugController& Debugger() noexcept;
+  [[nodiscard]] const DebugController& Debugger() const noexcept;
+  [[nodiscard]] Result<RunResult> RunFor(uint64_t duration);
+  [[nodiscard]] Result<RunResult> RunUntil(uint64_t target_time);
+  [[nodiscard]] Result<RunResult> StepTime(uint64_t steps = 1);
+  [[nodiscard]] Result<RunResult> StepDelta(uint64_t deltas = 1);
+
+  // Plusargs queries (IEEE 1800 §21.6) & deterministic kernel PRNG.
+  [[nodiscard]] bool TestPlusarg(std::string_view prefix) const noexcept;
+  [[nodiscard]] std::optional<ParsedPlusargValue> ValuePlusarg(std::string_view fmt_str,
+                                                               uint32_t width = 32,
+                                                               bool is_signed = true) const;
+  [[nodiscard]] uint64_t PrngState() const noexcept;
+  void SetPrngState(uint64_t state) noexcept;
+  [[nodiscard]] uint64_t NextPrng() noexcept;
+
+  // Disk checkpoint / restart (`libs/svpp_sim/src/checkpoint.cpp`).
+  [[nodiscard]] Status SaveCheckpoint(const std::filesystem::path& path) const;
+  [[nodiscard]] Status LoadCheckpoint(const std::filesystem::path& path);
+
+  [[nodiscard]] bool IsFinished() const noexcept;
   [[nodiscard]] uint64_t CurrentTime() const noexcept { return now_; }
+  [[nodiscard]] uint32_t CurrentDelta() const noexcept;
+  [[nodiscard]] uint64_t TotalDeltas() const noexcept;
+  [[nodiscard]] const ir::SimDesign& Design() const noexcept { return design_; }
   [[nodiscard]] const StateBuffer& State() const noexcept { return state_; }
   [[nodiscard]] StateBuffer& MutableState() noexcept { return state_; }
   [[nodiscard]] const HvlHeap& Heap() const noexcept;

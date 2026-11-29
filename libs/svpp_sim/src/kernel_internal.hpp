@@ -85,6 +85,7 @@ struct Kernel::Impl {
   // Signal / unpacked array -> sensitive processes waiting on it (static continuous/gate/comb).
   std::vector<std::vector<ProcessId>> static_fanout;
   std::vector<std::vector<ProcessId>> array_fanout;
+  std::vector<std::vector<ProcessId>> continuous_writers;
 
   struct DynamicWaiter {
     ProcessId proc = ProcessId::Invalid();
@@ -230,12 +231,31 @@ struct Kernel::Impl {
 
   VcdWriter vcd;
   std::string stdout_buf;
+  bool initialized = false;
+  bool finalized = false;
+  bool finished = false;
+  bool time_slot_settled = false;
   bool stop_requested = false;
   bool stopped_externally = false;
   uint64_t delta_count = 0;
   uint32_t current_delta = 0;
   uint32_t sync_call_depth = 0;
   uint64_t sync_loop_iters = 0;
+  uint64_t prng_state = 0x9E3779B97F4A7C15ULL;
+
+  // Interactive debugger & breakpoint state (`debug_control.cpp`).
+  DebugController debugger;
+  std::optional<StopEvent> pending_stop;
+  std::optional<SourceLoc> skip_line_bp_once;
+
+  struct RunSliceOpts {
+    std::optional<uint64_t> max_time;
+    bool strict_time_limit = false;
+    bool run_final_on_done = true;
+    bool stop_on_time_limit_pauses = false;
+    uint64_t max_time_steps = 0;
+    uint64_t max_deltas = 0;
+  };
 
   // Local string pool, file I/O descriptors, and positive clocking input-skew history.
   const std::vector<ir::LocalSlotMeta>* current_local_metas_ = nullptr;
@@ -332,6 +352,14 @@ struct Kernel::Impl {
                       uint32_t rec_depth);
   void CommitSignalWrite(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
                          const Logic4& new_val, ProcessId driver);
+  Status ApplyForce(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
+                    const Logic4& val, ProcessId driver);
+  Status ApplyRelease(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
+                      ProcessId driver);
+  void RequeueActiveFront(ProcessId pid);
+  Result<RunResult> RunSlice(const RunSliceOpts& slice);
+  Status EnsureInitialized();
+  Status RunFinalBlocksIfNeeded();
   void CommitArrayWrite(StateBuffer& state, ArrayId arr, uint32_t linear_idx, const Logic4& val,
                         std::optional<int64_t> slice_lsb = std::nullopt, uint32_t slice_width = 0);
   void CommitNetDriverWrite(const ir::SimDesign& design, StateBuffer& state, NetId net_id,

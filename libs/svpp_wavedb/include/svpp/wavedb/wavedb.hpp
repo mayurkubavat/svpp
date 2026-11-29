@@ -186,6 +186,19 @@ struct WaveDbStats {
   [[nodiscard]] std::string ToJson() const;
 };
 
+/// Selective IEEE 1800 §21.7.1.2 `$dumpvars(depth, scope)` filter for VCD/FST export.
+struct FstDumpFilter {
+  uint32_t depth = 0;  ///< `0` = all levels under `scope`; `1` = direct signals in `scope` only.
+  std::string
+      scope;  ///< Empty = entire design; otherwise hierarchical scope prefix (e.g. `top.u0`).
+  int8_t timescale_exp = -9;  ///< Base-10 log seconds (`-9` = `1ns`, `-12` = `1ps`).
+  uint64_t vc_block_max_bytes =
+      4ULL * 1024ULL * 1024ULL;  ///< Max raw VC bytes before flushing a block.
+};
+
+/// Returns true if hierarchical signal `path` is included by `filter` (`$dumpvars(depth, scope)`).
+[[nodiscard]] bool MatchesDumpFilter(std::string_view path, const FstDumpFilter& filter) noexcept;
+
 /// Time-indexed 4-state waveform database with optional `SimDesign` driver metadata.
 class WaveDb {
  public:
@@ -239,6 +252,25 @@ class WaveDb {
   /// Loads an IEEE 1364 `.vcd` waveform file into a standalone `WaveDb`.
   [[nodiscard]] static Result<WaveDb> LoadVcd(const std::filesystem::path& path,
                                               uint64_t max_wave_bytes = 0);
+
+  /// Loads a standard GTKWave binary `.fst` waveform file into a standalone `WaveDb`.
+  [[nodiscard]] static Result<WaveDb> LoadFst(const std::filesystem::path& path,
+                                              uint64_t max_wave_bytes = 0);
+
+  /// Auto-detects `.fst` vs `.vcd` (by extension or binary header) and loads into a `WaveDb`.
+  [[nodiscard]] static Result<WaveDb> LoadAuto(const std::filesystem::path& path,
+                                               uint64_t max_wave_bytes = 0);
+
+  /// Writes this `WaveDb` in standard GTKWave binary FST format (zlib-compressed).
+  [[nodiscard]] Status WriteFst(const std::filesystem::path& path,
+                                const FstDumpFilter& filter = {}) const;
+
+  /// Writes this `WaveDb` in IEEE 1364 VCD text format.
+  [[nodiscard]] Status WriteVcd(const std::filesystem::path& path,
+                                const FstDumpFilter& filter = {}) const;
+
+  void SetTimescaleExp(int8_t exp) noexcept { timescale_exp_ = exp; }
+  [[nodiscard]] int8_t TimescaleExp() const noexcept { return timescale_exp_; }
 
   /// Memory cap & truncation inspection (`--max-wave-mb`).
   void SetMemoryCapMb(uint64_t max_mb) noexcept {
@@ -306,6 +338,7 @@ class WaveDb {
   uint64_t dropped_transitions_ = 0;
   uint64_t dropped_branches_ = 0;
   uint64_t dropped_events_ = 0;
+  int8_t timescale_exp_ = -9;
 
   [[nodiscard]] bool TryAccountBytes(uint64_t delta_bytes) noexcept;
 };

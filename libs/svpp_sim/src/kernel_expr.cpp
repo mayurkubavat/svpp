@@ -423,6 +423,45 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
                   .logic = Logic4::FromI64(32, static_cast<int64_t>(std::llround(pct)), true),
               };
             }
+            case ir::SysFuncKind::kTestPlusargs: {
+              if (node.args.empty() || owner_kernel_ == nullptr) {
+                return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+              }
+              const EvalVal pv = EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
+              const bool matched = owner_kernel_->TestPlusarg(pv.str);
+              return EvalVal{
+                  .is_string = false,
+                  .logic = Logic4::FromU64(32, matched ? 1u : 0u, true),
+              };
+            }
+            case ir::SysFuncKind::kValuePlusargs: {
+              if (node.args.size() < 2u || owner_kernel_ == nullptr) {
+                return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+              }
+              const EvalVal fv = EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
+              const ir::IrLvalue* dst_lv =
+                  (node.arg_lvals.size() >= 2u && node.arg_lvals[1].has_value())
+                      ? &(*node.arg_lvals[1])
+                      : nullptr;
+              const uint32_t w = (dst_lv != nullptr) ? dst_lv->width : 32u;
+              const bool sg = (dst_lv != nullptr) ? dst_lv->is_signed : true;
+              const auto parsed = owner_kernel_->ValuePlusarg(fv.str, w, sg);
+              if (!parsed.has_value()) {
+                return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+              }
+              if (dst_lv != nullptr && mut_state_for_calls_ != nullptr) {
+                std::vector<Logic4> fallback_locs = locals;
+                std::vector<Logic4>& target_locs = (caller_locals_for_calls_ != nullptr)
+                                                       ? *caller_locals_for_calls_
+                                                       : fallback_locs;
+                CommitBlockingLvalue(design, *mut_state_for_calls_, *dst_lv, parsed->bits,
+                                     target_locs, now, current_proc_,
+                                     parsed->is_string
+                                         ? std::optional<std::string_view>(parsed->str)
+                                         : std::nullopt);
+              }
+              return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, 1u, true)};
+            }
             case ir::SysFuncKind::kPast: {
               if (node.args.empty()) {
                 return EvalVal{.is_string = false, .logic = Logic4::AllX(1)};

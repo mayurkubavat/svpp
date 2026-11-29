@@ -40,6 +40,8 @@ struct ParsedInputs {
   std::string lp_corrupt_str = "x";
   uint64_t lp_seed = 0x5EED1801ULL;
   std::optional<std::filesystem::path> lp_ucis_path;
+  std::vector<std::string> plusargs;
+  std::optional<svpp::ir::TimescaleInfo> timescale_override;
   RuntimeLimitOptions limits;
 };
 
@@ -82,5 +84,8 @@ int HandleCosimSubcommand(int argc, char** argv);
 int HandleCocotbSubcommand(int argc, char** argv);
 int HandleCovMergeSubcommand(int argc, char** argv);
 int HandleCovReportSubcommand(int argc, char** argv);
+svpp::Result<svpp::ir::TimescaleInfo> ParseTimescaleFlag(std::string_view spec);
+int RunInteractiveConsole(svpp::ir::SimDesign& design, svpp::sim::Kernel& kernel,
+                          svpp::wavedb::WaveDb& wavedb, std::istream& in, std::ostream& out);
 
 }  // namespace svpp::cli

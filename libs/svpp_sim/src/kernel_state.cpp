@@ -161,6 +161,14 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
     }
     dynamic_waiters[sig.Index()] = std::move(remaining);
   }
+
+  // Check interactive watchpoints (after fanout/waiters are queued so resume is deterministic).
+  if (owner_kernel_ != nullptr && debugger.HasActiveBreakpoints() && !pending_stop.has_value()) {
+    if (auto hit = debugger.CheckWatchHit(sig, new_val, owner_kernel_->now_, current_delta);
+        hit.has_value()) {
+      pending_stop = std::move(*hit);
+    }
+  }
 }
 
 void Kernel::Impl::EnqueueActive(ProcessId pid) {
