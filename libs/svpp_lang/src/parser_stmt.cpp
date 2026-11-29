@@ -17,6 +17,51 @@ Result<StmtPtr> Parser::ParseStmt() {
     return std::make_unique<Stmt>(Stmt{.node = EmptyStmt{}, .loc = loc});
   }
 
+  // IEEE 1800-2023 §9.3.5 statement label prefix `label : stmt` (`name: begin`, `name: fork`, ...).
+  if (t.Is(TokenKind::kIdent) && Peek(1).Is(TokenKind::kColon)) {
+    const std::string stmt_label = Advance().text;
+    Advance();  // ':'
+    SVPP_ASSIGN_OR_RETURN(StmtPtr labeled, ParseStmt());
+    if (auto* blk = std::get_if<BlockStmt>(&labeled->node); blk != nullptr && blk->label.empty()) {
+      blk->label = stmt_label;
+    } else if (auto* fk = std::get_if<ForkStmt>(&labeled->node);
+               fk != nullptr && fk->label.empty()) {
+      fk->label = stmt_label;
+    } else if (auto* ia = std::get_if<ImmediateAssertStmt>(&labeled->node);
+               ia != nullptr && ia->label.empty()) {
+      ia->label = stmt_label;
+    }
+    return labeled;
+  }
+
+  // IEEE 1800-2023 §18.16 `randcase` & §18.17 `randsequence` statements.
+  if (CheckIdentKw("randcase")) {
+    return ParseRandcaseStmt(loc);
+  }
+  if (CheckIdentKw("randsequence")) {
+    return ParseRandsequenceStmt(loc);
+  }
+
+  // IEEE 1800-2023 §16.17 procedural `expect (property_spec) [pass_stmt] [else fail_stmt]`.
+  if (CheckIdentKw("expect") && Peek(1).Is(TokenKind::kLParen)) {
+    Advance();  // 'expect'
+    SVPP_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'(' after 'expect'"));
+    SVPP_ASSIGN_OR_RETURN(SvaPropertyExpr ignored_prop, ParseSvaPropertyExpr());
+    (void)ignored_prop;
+    SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+    if (!Check(TokenKind::kSemicolon) && !Check(TokenKind::kKwElse)) {
+      SVPP_ASSIGN_OR_RETURN(StmtPtr pass_s, ParseStmt());
+      (void)pass_s;
+    } else {
+      (void)Match(TokenKind::kSemicolon);
+    }
+    if (Match(TokenKind::kKwElse)) {
+      SVPP_ASSIGN_OR_RETURN(StmtPtr fail_s, ParseStmt());
+      (void)fail_s;
+    }
+    return std::make_unique<Stmt>(Stmt{.node = EmptyStmt{}, .loc = loc});
+  }
+
   // `begin [: label] ... end`
   if (Match(TokenKind::kKwBegin)) {
     BlockStmt blk;
@@ -538,6 +583,15 @@ Result<StmtPtr> Parser::ParseAssignOrExprStmt(SourceLoc loc, bool expect_semi) {
       SVPP_ASSIGN_OR_RETURN(intra_cycle_delay, ParseDelayExpr());
     } else if (Match(TokenKind::kAt)) {
       SVPP_ASSIGN_OR_RETURN(intra_ev, ParseEventControl());
+    } else if (Match(TokenKind::kKwRepeat)) {
+      // IEEE 1800-2023 §9.4.5 intra-assignment `repeat (expr) @(event)`.
+      SVPP_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'(' after 'repeat'"));
+      SVPP_ASSIGN_OR_RETURN(ExprPtr ignored_cnt, ParseExpr());
+      (void)ignored_cnt;
+      SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+      if (Match(TokenKind::kAt)) {
+        SVPP_ASSIGN_OR_RETURN(intra_ev, ParseEventControl());
+      }
     }
     SVPP_ASSIGN_OR_RETURN(ExprPtr rhs, ParseExpr());
     if (expect_semi) {
@@ -605,6 +659,11 @@ Result<EventControl> Parser::ParseEventControl() {
     else if (Match(TokenKind::kKwEdge))
       edge = EdgeKind::kEdge;
     SVPP_ASSIGN_OR_RETURN(ExprPtr e, ParseExpr());
+    // IEEE 1800-2023 §9.4.2.3 conditional event control: `@(posedge clk iff cond)`.
+    if (Match(TokenKind::kKwIff)) {
+      SVPP_ASSIGN_OR_RETURN(ExprPtr ignored_iff, ParseExpr());
+      (void)ignored_iff;
+    }
     ec.terms.push_back(EventTerm{.edge = edge, .expr = std::move(e)});
     if (!Match(TokenKind::kKwOr) && !Match(TokenKind::kComma)) {
       break;
@@ -617,6 +676,14 @@ Result<EventControl> Parser::ParseEventControl() {
 Result<ExprPtr> Parser::ParseDelayExpr() {
   if (Match(TokenKind::kLParen)) {
     SVPP_ASSIGN_OR_RETURN(ExprPtr e, ParseExpr());
+    if (Match(TokenKind::kColon)) {
+      SVPP_ASSIGN_OR_RETURN(ExprPtr typ, ParseExpr());
+      SVPP_RETURN_IF_ERROR(Expect(TokenKind::kColon, "':' in min:typ:max delay"));
+      SVPP_ASSIGN_OR_RETURN(ExprPtr max_e, ParseExpr());
+      (void)max_e;
+      SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+      return typ;
+    }
     SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
     return e;
   }

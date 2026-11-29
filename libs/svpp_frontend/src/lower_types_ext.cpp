@@ -610,6 +610,9 @@ Result<ir::IrStmtPtr> Lowerer::LowerMatchesCaseStmt(const lang::CaseStmt& node,
       auto saved_types = fb->type_by_name;
       const lang::ResolvedType bind_rt = FieldToResolvedType(*member);
       const uint32_t bslot = AddLocalSlot(*fb, pat->bind_var, bind_rt, DefaultInitForType(bind_rt));
+      for (const std::string& extra_bv : pat->extra_bind_vars) {
+        (void)AddLocalSlot(*fb, extra_bv, bind_rt, DefaultInitForType(bind_rt));
+      }
       const ir::LocalSlotMeta& lmeta = (*fb->slots)[bslot];
       SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr sel_p,
                             LowerExpr(*node.selector, sidx, fb, nullptr, pkg_ctx));

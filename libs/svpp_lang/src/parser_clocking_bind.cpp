@@ -126,7 +126,8 @@ Status Parser::ParseModportDecl(std::vector<ModuleItem>& items) {
 
 Status Parser::ParseClockingDecl(std::vector<ModuleItem>& items) {
   const SourceLoc loc = Peek().loc;
-  const bool is_default = Match(TokenKind::kKwDefault);
+  const bool is_default =
+      Match(TokenKind::kKwDefault) || (CheckIdentKw("global") && (Advance(), true));
   SVPP_RETURN_IF_ERROR(Expect(TokenKind::kKwClocking, "'clocking'"));
 
   ClockingDecl cb;

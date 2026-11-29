@@ -49,6 +49,7 @@ struct CompileOptions {
   std::unordered_map<std::string, std::string> param_overrides;
   lang::FeatureFlags features{};
   DiagnosticFilter diag_filter{};
+  bool allow_no_modules = false;
 };
 
 /// Multi-diagnostic compilation output retaining `SourceManager` for snippet/caret rendering.

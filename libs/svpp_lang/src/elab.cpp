@@ -95,6 +95,9 @@ class Elaborator {
     design.module_decls = modules_;
 
     if (unit_.modules.empty()) {
+      if (opts_.allow_no_modules && !opts_.top_module.has_value()) {
+        return design;
+      }
       const Error err =
           Error::Make(ErrorCode::kElaboration, "no module declarations found in compilation unit");
       RecordElabError(DiagnosticCode::kElabNoModules, err);

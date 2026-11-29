@@ -153,6 +153,14 @@ target_link_libraries(svpp_types_expr_ieee_test PRIVATE svpp::frontend svpp::sim
 svpp_apply_test_cxx(svpp_types_expr_ieee_test)
 gtest_discover_tests(svpp_types_expr_ieee_test)
 
+add_executable(svpp_ieee_clauses_test sim/svpp_ieee_clauses_test.cpp)
+target_link_libraries(svpp_ieee_clauses_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+if(SVPP_HAS_CRAVE)
+  target_compile_definitions(svpp_ieee_clauses_test PRIVATE SVPP_HAS_CRAVE=1)
+endif()
+svpp_apply_test_cxx(svpp_ieee_clauses_test)
+gtest_discover_tests(svpp_ieee_clauses_test)
+
 add_executable(svpp_track2_integration_test sim/svpp_track2_integration_test.cpp)
 target_link_libraries(svpp_track2_integration_test PRIVATE svpp::frontend svpp::sim svpp::dpi svpp::sc GTest::gtest_main)
 set_target_properties(svpp_track2_integration_test PROPERTIES ENABLE_EXPORTS ON)

@@ -175,6 +175,7 @@ int HandleCheckSubcommand(int argc, char** argv) {
 #endif
   }
 
+  in.comp_opts.allow_no_modules = true;
   const svpp::frontend::CompileResult comp =
       svpp::frontend::CompileFilesWithDiagnostics(in.files, in.comp_opts);
   const bool structured = (in.diag_opts.format != svpp::DiagnosticFormat::kHuman);

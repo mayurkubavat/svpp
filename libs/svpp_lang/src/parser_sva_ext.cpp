@@ -441,14 +441,14 @@ Result<SvaPropExprPtr> Parser::ParseSvaPropExpr() {
 
 Result<SvaPropExprPtr> Parser::ParseSvaPropOr() {
   SVPP_ASSIGN_OR_RETURN(SvaPropExprPtr lhs, ParseSvaPropAnd());
-  while (Match(TokenKind::kKwOr)) {
-    const SourceLoc loc = tokens_[pos_ - 1].loc;
+  while (Match(TokenKind::kKwOr) || Match(TokenKind::kKwIff)) {
+    const Token op_tok = tokens_[pos_ - 1];
     SVPP_ASSIGN_OR_RETURN(SvaPropExprPtr rhs, ParseSvaPropAnd());
     auto p = std::make_unique<SvaPropExpr>();
-    p->kind = SvaPropExpr::Kind::kOr;
+    p->kind = op_tok.Is(TokenKind::kKwIff) ? SvaPropExpr::Kind::kAnd : SvaPropExpr::Kind::kOr;
     p->lhs = std::move(lhs);
     p->rhs = std::move(rhs);
-    p->loc = loc;
+    p->loc = op_tok.loc;
     lhs = std::move(p);
   }
   return lhs;

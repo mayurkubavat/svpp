@@ -370,7 +370,8 @@ Result<CompilationUnit> Parser::ParseCompilationUnit(Timescale timescale) {
       Synchronize(SyncScope::kTopLevel);
       continue;
     }
-    if (Check(TokenKind::kKwModule) || Check(TokenKind::kKwInterface) ||
+    if (Check(TokenKind::kKwModule) || CheckIdentKw("macromodule") ||
+        (Check(TokenKind::kKwInterface) && !Peek(1).Is(TokenKind::kKwClass)) ||
         Check(TokenKind::kKwProgram)) {
       auto mod = ParseModuleDecl();
       if (!mod.has_value()) {
@@ -793,11 +794,18 @@ Status Parser::ParseModuleItem(std::vector<ModuleItem>& items) {
     return OkStatus();
   }
   if (t.Is(TokenKind::kKwClass) ||
-      (t.Is(TokenKind::kKwVirtual) && Peek(1).Is(TokenKind::kKwClass))) {
+      ((t.Is(TokenKind::kKwVirtual) || t.Is(TokenKind::kKwInterface)) &&
+       Peek(1).Is(TokenKind::kKwClass))) {
     SVPP_ASSIGN_OR_RETURN(ClassDecl cls, ParseClassDecl());
     const SourceLoc loc = cls.loc;
     items.push_back(ModuleItem{.node = std::move(cls), .loc = loc});
     return OkStatus();
+  }
+  if (CheckIdentKw("nettype")) {
+    return ParseNettypeDecl(items);
+  }
+  if (CheckIdentKw("let") && Peek(1).Is(TokenKind::kIdent)) {
+    return ParseLetDecl(items);
   }
   if (t.Is(TokenKind::kKwConstraint) ||
       (t.Is(TokenKind::kKwStatic) && Peek(1).Is(TokenKind::kKwConstraint))) {
@@ -816,8 +824,8 @@ Status Parser::ParseModuleItem(std::vector<ModuleItem>& items) {
   if (t.Is(TokenKind::kKwModport)) {
     return ParseModportDecl(items);
   }
-  if (t.Is(TokenKind::kKwClocking) ||
-      (t.Is(TokenKind::kKwDefault) && Peek(1).Is(TokenKind::kKwClocking))) {
+  if (t.Is(TokenKind::kKwClocking) || ((t.Is(TokenKind::kKwDefault) || CheckIdentKw("global")) &&
+                                       Peek(1).Is(TokenKind::kKwClocking))) {
     return ParseClockingDecl(items);
   }
   if (t.Is(TokenKind::kKwAssign)) {

@@ -189,6 +189,7 @@ struct ElaborateOptions {
   std::unordered_map<std::string, std::string> param_overrides;
   uint32_t max_hierarchy_depth = 64;
   uint32_t max_generate_iters = 4096;
+  bool allow_no_modules = false;  ///< Permit module-less $unit (package/class/directive check).
   const SourceManager* sources = nullptr;  ///< Optional source table for span/macro enrichment.
   DiagnosticBag* diagnostics = nullptr;    ///< Optional multi-diagnostic collector.
 };

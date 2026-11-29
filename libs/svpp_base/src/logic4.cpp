@@ -452,6 +452,39 @@ std::optional<Logic4> Logic4::ParseSvLiteral(std::string_view raw) {
       return out;
     }
 
+    if (base == 'o') {
+      Logic4 out(width, is_signed);
+      uint32_t bit_idx = 0;
+      for (auto it = digits.rbegin(); it != digits.rend() && bit_idx < width; ++it) {
+        const char ch = static_cast<char>(std::tolower(static_cast<unsigned char>(*it)));
+        if (ch == 'x' || ch == 'z' || ch == '?') {
+          const Bit4 fill = (ch == 'x') ? Bit4::kX : Bit4::kZ;
+          for (uint32_t k = 0; k < 3 && bit_idx < width; ++k, ++bit_idx) {
+            out.SetBit(bit_idx, fill);
+          }
+        } else if (ch >= '0' && ch <= '7') {
+          const auto oct = static_cast<uint32_t>(ch - '0');
+          for (uint32_t k = 0; k < 3 && bit_idx < width; ++k, ++bit_idx) {
+            out.SetBit(bit_idx, ((oct >> k) & 1u) != 0u ? Bit4::kOne : Bit4::kZero);
+          }
+        } else {
+          return std::nullopt;
+        }
+      }
+      if (bit_idx < width) {
+        const char top =
+            static_cast<char>(std::tolower(static_cast<unsigned char>(digits.front())));
+        if (top == 'x' || top == 'z' || top == '?') {
+          const Bit4 fill = (top == 'x') ? Bit4::kX : Bit4::kZ;
+          for (uint32_t i = bit_idx; i < width; ++i) {
+            out.SetBit(i, fill);
+          }
+        }
+      }
+      out.MaskTop();
+      return out;
+    }
+
     if (base == 'h') {
       Logic4 out(width, is_signed);
       uint32_t bit_idx = 0;
