@@ -96,6 +96,9 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
   if (owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr) {
     owner_kernel_->hook_->OnValueChange(owner_kernel_->now_, current_delta, sig, new_val, driver);
   }
+  if (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr) {
+    owner_kernel_->code_cov_->RecordSignalChange(sig, old_val, new_val);
+  }
   if (vcd.IsOpen() && owner_kernel_ != nullptr) {
     vcd.RecordChange(owner_kernel_->now_, sig, new_val);
   }

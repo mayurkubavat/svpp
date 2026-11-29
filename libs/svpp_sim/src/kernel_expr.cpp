@@ -12,6 +12,7 @@
 #include <unordered_set>
 
 #include "kernel_internal.hpp"
+#include "svpp/sim/uvm_runtime.hpp"
 
 namespace svpp::sim {
 
@@ -150,8 +151,12 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
         } else if constexpr (std::is_same_v<T, ir::TernaryIrExpr>) {
           const EvalVal c = EvalExpr(design, state, *node.cond, locals, now, rec_depth);
           if (c.logic.IsKnown()) {
-            return EvalExpr(design, state, c.logic.IsTrue() ? *node.then_expr : *node.else_expr,
-                            locals, now, rec_depth, ctx_width);
+            const bool cond_true = c.logic.IsTrue();
+            if (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr) {
+              owner_kernel_->code_cov_->RecordBranchHit(&expr, cond_true ? 0u : 1u);
+            }
+            return EvalExpr(design, state, cond_true ? *node.then_expr : *node.else_expr, locals,
+                            now, rec_depth, ctx_width);
           }
           const EvalVal tv =
               EvalExpr(design, state, *node.then_expr, locals, now, rec_depth, ctx_width);
@@ -466,6 +471,40 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
               }
               return EvalVal{.is_string = false,
                              .logic = Bool1(pb != Bit4::kZero && cb == Bit4::kZero)};
+            }
+            case ir::SysFuncKind::kTestPlusargs: {
+              if (node.args.empty() || owner_kernel_ == nullptr) {
+                return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+              }
+              const EvalVal pv = EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
+              const bool hit = EvalTestPlusargs(owner_kernel_->options_.plusargs, pv.str);
+              return EvalVal{.is_string = false, .logic = Logic4::FromI64(32, hit ? 1 : 0, true)};
+            }
+            case ir::SysFuncKind::kValuePlusargs: {
+              if (node.args.size() < 2u || owner_kernel_ == nullptr) {
+                return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+              }
+              const EvalVal fv = EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
+              const ir::IrLvalue* dst =
+                  (node.arg_lvals.size() > 1u && node.arg_lvals[1].has_value())
+                      ? &(*node.arg_lvals[1])
+                      : nullptr;
+              const uint32_t dw = (dst != nullptr) ? dst->width : 32u;
+              const bool dsg = (dst != nullptr) ? dst->is_signed : true;
+              const ParsedPlusargValue parsed =
+                  EvalValuePlusargs(owner_kernel_->options_.plusargs, fv.str, dw, dsg);
+              if (parsed.matched && dst != nullptr && mut_state_for_calls_ != nullptr) {
+                std::vector<Logic4> fallback_locs = locals;
+                std::vector<Logic4>& target_locs = (caller_locals_for_calls_ != nullptr)
+                                                       ? *caller_locals_for_calls_
+                                                       : fallback_locs;
+                CommitBlockingLvalue(
+                    design, *mut_state_for_calls_, *dst, parsed.bits, target_locs, now,
+                    current_proc_,
+                    parsed.is_string ? std::optional<std::string_view>(parsed.str) : std::nullopt);
+              }
+              return EvalVal{.is_string = false,
+                             .logic = Logic4::FromI64(32, parsed.matched ? 1 : 0, true)};
             }
           }
           return EvalVal{};

@@ -36,6 +36,7 @@ if(_svpp_rpath_dirs)
   set_target_properties(svpp PROPERTIES BUILD_RPATH "${_svpp_rpath_dirs}")
 endif()
 set_target_properties(svpp PROPERTIES ENABLE_EXPORTS ON)
+target_compile_definitions(svpp PRIVATE SVPP_SHARE_DIR="${CMAKE_SOURCE_DIR}/share")
 svpp_apply_strict_cxx(svpp)
 
 # Provide user-facing `sv++` command symlink right beside canonical `svpp` binary.

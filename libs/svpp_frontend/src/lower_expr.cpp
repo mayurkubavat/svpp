@@ -89,6 +89,12 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
             return std::make_unique<ir::IrExpr>(ir::IrExpr{
                 .node = ir::SysFuncIrExpr{.kind = ir::SysFuncKind::kStime}, .loc = expr.loc});
           }
+          // Class-scoped static field or class parameter (`Class#(T)::field`, `Class::param`).
+          if (!node.scope_chain.empty() || !node.package_scope.empty()) {
+            if (auto se = TryLowerScopedStaticExpr(node, sidx, expr.loc); se.has_value()) {
+              return std::move(*se);
+            }
+          }
           // Local variable / argument / static local in function/task/block.
           if (fb != nullptr && node.package_scope.empty()) {
             if (const auto lit = fb->slot_by_name.find(node.name); lit != fb->slot_by_name.end()) {
@@ -145,36 +151,47 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                   ir::IrExpr{.node = ir::ConstExpr{.value = eit->second}, .loc = expr.loc});
             }
           }
-          // Package-scoped enum literal lookup (e.g. `FULL_ON` inside `package UPF;` or
-          // `UPF::FULL_ON`).
+          // Package-scoped or imported enum literal lookup (e.g. `FULL_ON`, `UVM_LOW`).
           {
+            auto search_pkg_enums = [&](const std::string& pname) -> ir::IrExprPtr {
+              const auto pit = elab_.packages.find(pname);
+              if (pit == elab_.packages.end()) {
+                return nullptr;
+              }
+              for (const lang::ModuleItem& pitem : pit->second->items) {
+                if (const auto* td = std::get_if<lang::TypedefDecl>(&pitem.node);
+                    td != nullptr && td->type.kind == lang::BaseTypeKind::kEnum) {
+                  int64_t next_val = 0;
+                  for (const auto& em : td->type.enum_members) {
+                    int64_t cur_val = next_val;
+                    if (em.value != nullptr) {
+                      if (auto ev = EvalStaticI64(*em.value, sidx.value_or(0)); ev.has_value()) {
+                        cur_val = *ev;
+                      }
+                    }
+                    if (em.name == node.name) {
+                      return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                          .node = ir::ConstExpr{.value = Logic4::FromI64(32u, cur_val, true)},
+                          .loc = expr.loc,
+                      });
+                    }
+                    next_val = cur_val + 1;
+                  }
+                }
+              }
+              return nullptr;
+            };
             const std::string& target_pkg =
                 !node.package_scope.empty() ? node.package_scope : pkg_ctx;
             if (!target_pkg.empty()) {
-              if (const auto pit = elab_.packages.find(target_pkg); pit != elab_.packages.end()) {
-                for (const lang::ModuleItem& pitem : pit->second->items) {
-                  if (const auto* td = std::get_if<lang::TypedefDecl>(&pitem.node);
-                      td != nullptr && td->type.kind == lang::BaseTypeKind::kEnum) {
-                    int64_t next_val = 0;
-                    const uint32_t ew = (td->type.enum_base != nullptr &&
-                                         td->type.enum_base->kind == lang::BaseTypeKind::kInt)
-                                            ? 32u
-                                            : 32u;
-                    for (const auto& em : td->type.enum_members) {
-                      int64_t cur_val = next_val;
-                      if (em.value != nullptr) {
-                        if (auto ev = EvalStaticI64(*em.value, sidx.value_or(0)); ev.has_value()) {
-                          cur_val = *ev;
-                        }
-                      }
-                      if (em.name == node.name) {
-                        return std::make_unique<ir::IrExpr>(ir::IrExpr{
-                            .node = ir::ConstExpr{.value = Logic4::FromI64(ew, cur_val, true)},
-                            .loc = expr.loc,
-                        });
-                      }
-                      next_val = cur_val + 1;
-                    }
+              if (auto found = search_pkg_enums(target_pkg); found != nullptr) {
+                return found;
+              }
+            } else {
+              for (const lang::ImportDecl& imp : elab_.unit_imports) {
+                if (imp.symbol_name == "*" || imp.symbol_name == node.name) {
+                  if (auto found = search_pkg_enums(imp.package_name); found != nullptr) {
+                    return found;
                   }
                 }
               }
@@ -200,16 +217,29 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               });
             }
           }
-          // Bare field or class value-parameter read inside a class method.
+          // Bare field, static field, or class value/string parameter read inside a class method.
           if (current_class_.IsValid()) {
             if (current_class_.Index() < class_param_envs_.size()) {
-              const auto& vparams = class_param_envs_[current_class_.Index()].val_params;
-              if (const auto vpit = vparams.find(node.name); vpit != vparams.end()) {
+              const auto& penv = class_param_envs_[current_class_.Index()];
+              if (const auto vpit = penv.val_params.find(node.name);
+                  vpit != penv.val_params.end()) {
                 return std::make_unique<ir::IrExpr>(
                     ir::IrExpr{.node = ir::ConstExpr{.value = vpit->second}, .loc = expr.loc});
               }
+              if (const auto spit = penv.str_params.find(node.name);
+                  spit != penv.str_params.end()) {
+                return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                    .node = ir::StringConstExpr{.value = spit->second}, .loc = expr.loc});
+              }
             }
             const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
+            if (const auto sfit = cdef.static_fields.find(node.name);
+                sfit != cdef.static_fields.end()) {
+              return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                  .node = ir::SignalReadExpr{.signal = sfit->second},
+                  .loc = expr.loc,
+              });
+            }
             if (cdef.field_index.contains(node.name)) {
               return std::make_unique<ir::IrExpr>(ir::IrExpr{
                   .node =
@@ -351,12 +381,21 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               .loc = expr.loc,
           });
         } else if constexpr (std::is_same_v<T, lang::IndexExpr>) {
-          // Class array field read (`obj.arr[i]` or `arr[i]` inside class).
+          auto is_hvl_coll = [](ir::HvlKind hk) {
+            return hk == ir::HvlKind::kQueue || hk == ir::HvlKind::kDynArray ||
+                   hk == ir::HvlKind::kAssocArray;
+          };
+          // Class collection field read (`obj.arr[i]`, `obj.q[i]`, `obj.map[k]`).
           if (const auto* mem = std::get_if<lang::MemberExpr>(&node.base->node); mem != nullptr) {
             if (const ir::SimClassDef* cdef = InferClassDefOfExpr(*mem->base, sidx, fb);
                 cdef != nullptr) {
               if (const auto fit = cdef->field_index.find(mem->member);
-                  fit != cdef->field_index.end() && cdef->fields[fit->second].is_array) {
+                  fit != cdef->field_index.end() &&
+                  (cdef->fields[fit->second].is_array ||
+                   is_hvl_coll(cdef->fields[fit->second].hvl_kind))) {
+                const ir::HvlKind hk = is_hvl_coll(cdef->fields[fit->second].hvl_kind)
+                                           ? cdef->fields[fit->second].hvl_kind
+                                           : ir::HvlKind::kDynArray;
                 SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr he,
                                       LowerExpr(*node.base, sidx, fb, nullptr, pkg_ctx));
                 SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
@@ -365,30 +404,70 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                     .node = ir::HvlIndexReadIrExpr{.handle_sig = SignalId::Invalid(),
                                                    .local_slot = std::nullopt,
                                                    .handle_expr = std::move(he),
-                                                   .kind = ir::HvlKind::kDynArray,
+                                                   .kind = hk,
                                                    .key_expr = std::move(ke)},
                     .loc = expr.loc,
                 });
               }
             }
           }
-          if (const auto* aid = std::get_if<lang::IdentExpr>(&node.base->node);
-              aid != nullptr && current_class_.IsValid()) {
-            const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
-            if (const auto fit = cdef.field_index.find(aid->name);
-                fit != cdef.field_index.end() && cdef.fields[fit->second].is_array) {
-              SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr he,
-                                    LowerExpr(*node.base, sidx, fb, nullptr, pkg_ctx));
-              SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
-                                    LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
-              return std::make_unique<ir::IrExpr>(ir::IrExpr{
-                  .node = ir::HvlIndexReadIrExpr{.handle_sig = SignalId::Invalid(),
-                                                 .local_slot = std::nullopt,
-                                                 .handle_expr = std::move(he),
-                                                 .kind = ir::HvlKind::kDynArray,
-                                                 .key_expr = std::move(ke)},
-                  .loc = expr.loc,
-              });
+          if (const auto* aid = std::get_if<lang::IdentExpr>(&node.base->node); aid != nullptr) {
+            // Class-scoped static collection read (`Class#(T)::m_db[key]`).
+            if (!aid->scope_chain.empty() || !aid->package_scope.empty()) {
+              if (auto slv = TryLowerScopedStaticLval(*aid, sidx); slv.has_value()) {
+                if (const auto* sl = std::get_if<ir::SignalLval>(&slv->target);
+                    sl != nullptr && is_hvl_coll(design_.signals[sl->signal.Index()].hvl_kind)) {
+                  SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
+                                        LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
+                  return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                      .node =
+                          ir::HvlIndexReadIrExpr{
+                              .handle_sig = sl->signal,
+                              .local_slot = std::nullopt,
+                              .kind = design_.signals[sl->signal.Index()].hvl_kind,
+                              .key_expr = std::move(ke)},
+                      .loc = expr.loc,
+                  });
+                }
+              }
+            }
+            if (current_class_.IsValid()) {
+              const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
+              if (const auto sfit = cdef.static_fields.find(aid->name);
+                  sfit != cdef.static_fields.end() &&
+                  is_hvl_coll(design_.signals[sfit->second.Index()].hvl_kind)) {
+                SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
+                                      LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
+                return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                    .node =
+                        ir::HvlIndexReadIrExpr{
+                            .handle_sig = sfit->second,
+                            .local_slot = std::nullopt,
+                            .kind = design_.signals[sfit->second.Index()].hvl_kind,
+                            .key_expr = std::move(ke)},
+                    .loc = expr.loc,
+                });
+              }
+              if (const auto fit = cdef.field_index.find(aid->name);
+                  fit != cdef.field_index.end() &&
+                  (cdef.fields[fit->second].is_array ||
+                   is_hvl_coll(cdef.fields[fit->second].hvl_kind))) {
+                const ir::HvlKind hk = is_hvl_coll(cdef.fields[fit->second].hvl_kind)
+                                           ? cdef.fields[fit->second].hvl_kind
+                                           : ir::HvlKind::kDynArray;
+                SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr he,
+                                      LowerExpr(*node.base, sidx, fb, nullptr, pkg_ctx));
+                SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
+                                      LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
+                return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                    .node = ir::HvlIndexReadIrExpr{.handle_sig = SignalId::Invalid(),
+                                                   .local_slot = std::nullopt,
+                                                   .handle_expr = std::move(he),
+                                                   .kind = hk,
+                                                   .key_expr = std::move(ke)},
+                    .loc = expr.loc,
+                });
+              }
             }
           }
           // HVL collection read (`q[i]`, `q[$]`, `dyn[i]`, `map[k]`).
@@ -637,13 +716,18 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               sf.kind = ir::SysFuncKind::kFscanf;
             else if (cid->name == "$get_coverage")
               sf.kind = ir::SysFuncKind::kGetCoverage;
+            else if (cid->name == "$test$plusargs")
+              sf.kind = ir::SysFuncKind::kTestPlusargs;
+            else if (cid->name == "$value$plusargs")
+              sf.kind = ir::SysFuncKind::kValuePlusargs;
             else
               sf.kind = ir::SysFuncKind::kTime;
             for (const lang::ExprPtr& a : node.args) {
               SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ia, LowerExpr(*a, sidx, fb, nullptr, pkg_ctx));
               sf.args.push_back(std::move(ia));
               if (sf.kind == ir::SysFuncKind::kCast || sf.kind == ir::SysFuncKind::kFgets ||
-                  sf.kind == ir::SysFuncKind::kFscanf) {
+                  sf.kind == ir::SysFuncKind::kFscanf ||
+                  sf.kind == ir::SysFuncKind::kValuePlusargs) {
                 if (auto lv = LowerLvalue(*a, sidx, fb); lv.has_value()) {
                   sf.arg_lvals.emplace_back(std::move(*lv));
                 } else {
@@ -747,6 +831,49 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               ir::HvlMethodCallIrExpr mc;
               mc.receiver = std::move(recv);
               mc.method = mem->member;
+              for (const lang::ExprPtr& a : node.args) {
+                SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae, LowerExpr(*a, sidx, fb, nullptr, pkg_ctx));
+                mc.args.push_back(std::move(ae));
+                if (auto lv = LowerLvalue(*a, sidx, fb); lv.has_value()) {
+                  mc.arg_lvals.emplace_back(std::move(*lv));
+                } else {
+                  mc.arg_lvals.emplace_back(std::nullopt);
+                }
+              }
+              return std::make_unique<ir::IrExpr>(
+                  ir::IrExpr{.node = std::move(mc), .loc = expr.loc});
+            }
+          }
+
+          // Bare class method call inside a class (`get_name()`, `get()`, `create(...)`).
+          if (const auto* cid = std::get_if<lang::IdentExpr>(&node.callee->node);
+              cid != nullptr && cid->package_scope.empty() && cid->scope_chain.empty() &&
+              current_class_.IsValid()) {
+            const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
+            if (const auto smit = cdef.static_methods.find(cid->name);
+                smit != cdef.static_methods.end()) {
+              const ir::SimSubprogram& callee_sub = design_.subprograms[smit->second];
+              ir::FuncCallIrExpr fc;
+              fc.subprogram_id = smit->second;
+              for (size_t i = 0; i < node.args.size(); ++i) {
+                SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae,
+                                      LowerExpr(*node.args[i], sidx, fb, nullptr, pkg_ctx));
+                fc.args.push_back(std::move(ae));
+                if (i < callee_sub.args.size() && callee_sub.args[i].dir != ir::ArgDir::kInput) {
+                  SVPP_ASSIGN_OR_RETURN(ir::IrLvalue lv, LowerLvalue(*node.args[i], sidx, fb));
+                  fc.arg_lvals.emplace_back(std::move(lv));
+                } else {
+                  fc.arg_lvals.emplace_back(std::nullopt);
+                }
+              }
+              return std::make_unique<ir::IrExpr>(
+                  ir::IrExpr{.node = std::move(fc), .loc = expr.loc});
+            }
+            if (cdef.vtable.contains(cid->name)) {
+              ir::HvlMethodCallIrExpr mc;
+              mc.receiver = std::make_unique<ir::IrExpr>(
+                  ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = expr.loc});
+              mc.method = cid->name;
               for (const lang::ExprPtr& a : node.args) {
                 SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae, LowerExpr(*a, sidx, fb, nullptr, pkg_ctx));
                 mc.args.push_back(std::move(ae));

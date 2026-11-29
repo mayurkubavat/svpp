@@ -203,8 +203,14 @@ struct NullExpr {};
 struct ThisExpr {};
 struct SuperExpr {};
 
+struct ScopeSegment {
+  std::string name;
+  std::vector<ClassParamArg> param_args;
+};
+
 struct IdentExpr {
-  std::string package_scope;  ///< Optional `pkg::` qualifier.
+  std::string package_scope;              ///< Optional simple `pkg::` qualifier.
+  std::vector<ScopeSegment> scope_chain;  ///< Full `A#(T)::B::` chain when parameterized or nested.
   std::string name;
 };
 
@@ -851,6 +857,8 @@ struct ClassDecl {
   std::vector<ClassParamArg> base_param_args;
   bool is_virtual = false;
   std::vector<ParamDecl> params;
+  std::vector<ParamDecl> local_params;
+  std::vector<TypedefDecl> typedefs;
   std::vector<VarDecl> fields;
   std::vector<SubprogramDecl> methods;
   std::vector<ConstraintDecl> constraints;

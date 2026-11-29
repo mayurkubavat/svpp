@@ -236,6 +236,14 @@ Result<ir::SimDesign> Lowerer::Run() {
     RecordLowerError(st.error());
   }
 
+  // Pass 3b: Emit class static property initializers (IEEE 1800 §8.9) BEFORE module `initial`s.
+  if (auto st = EmitClassStaticInitProcess(); !st.has_value()) {
+    if (!Recovering()) {
+      return std::unexpected(std::move(st).error());
+    }
+    RecordLowerError(st.error());
+  }
+
   // Pass 4: Lower port connections (input/output), initializers, continuous assigns,
   // gate primitives, clocking blocks, and procedural processes across all scopes.
   for (size_t sidx = 0; sidx < scopes_.size(); ++sidx) {
@@ -272,6 +280,13 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
                                           ScopeId parent_scope,
                                           std::optional<size_t> parent_ctx_idx) {
   const ScopeId sid(static_cast<uint32_t>(design_.scopes.size()));
+  std::vector<std::pair<std::string, Logic4>> scope_lparams;
+  scope_lparams.reserve(inst.params.size());
+  for (const auto& [pname, pval] : inst.params) {
+    if (const auto* lv = std::get_if<Logic4>(&pval); lv != nullptr) {
+      scope_lparams.emplace_back(pname, *lv);
+    }
+  }
   design_.scopes.push_back(ir::SimScope{
       .id = sid,
       .parent = parent_scope,
@@ -281,6 +296,7 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
       .children = {},
       .signals = {},
       .arrays = {},
+      .localparams = std::move(scope_lparams),
   });
   design_.scope_by_path.emplace(inst.full_path, sid);
   if (parent_scope.IsValid()) {
@@ -314,10 +330,31 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
     }
   }
 
-  // Allocate ports (and bind `inout` ports directly to parent physical `SimNet`s).
+  // Allocate ports (and bind `inout` & interface ports directly to parent physical nets/scopes).
   {
     const ScopedGenCtx inst_gen_guard(active_gen_ctx_, inst.gen_ctx.get());
     for (const lang::ElaboratedSignal& port : inst.ports) {
+      if (parent_ctx_idx.has_value()) {
+        const auto cit = port_conn_map.find(port.name);
+        if (cit != port_conn_map.end()) {
+          std::string parent_if_name;
+          if (cit->second == nullptr) {
+            parent_if_name = port.name;
+          } else if (const auto* pid = std::get_if<lang::IdentExpr>(&cit->second->node);
+                     pid != nullptr) {
+            parent_if_name = pid->name;
+          }
+          if (!parent_if_name.empty()) {
+            if (const auto if_it = scopes_[*parent_ctx_idx].child_scopes.find(parent_if_name);
+                if_it != scopes_[*parent_ctx_idx].child_scopes.end() &&
+                scopes_[if_it->second].elab != nullptr &&
+                scopes_[if_it->second].elab->is_interface) {
+              scopes_[ctx_idx].child_scopes.emplace(port.name, if_it->second);
+              continue;
+            }
+          }
+        }
+      }
       if (port.port_dir == lang::PortDir::kInout && parent_ctx_idx.has_value()) {
         const auto cit = port_conn_map.find(port.name);
         if (cit != port_conn_map.end()) {

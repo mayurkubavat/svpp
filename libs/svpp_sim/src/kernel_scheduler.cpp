@@ -160,6 +160,9 @@ Result<RunResult> Kernel::Run() {
       SVPP_RETURN_IF_ERROR(coverage_->RegisterCovergroup(scg.spec));
     }
   }
+  if (code_cov_ != nullptr) {
+    code_cov_->RecordInitialState(state_);
+  }
 
   auto drain_lp_events = [&]() {
     if (lp_ == nullptr) {

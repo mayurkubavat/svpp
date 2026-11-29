@@ -38,6 +38,7 @@
 #include <string_view>
 #include <vector>
 
+#include "cli_cov_uvm.hpp"
 #include "cli_internal.hpp"
 #include "svpp/dpi/dpi.hpp"
 #include "svpp/mcp/server.hpp"
@@ -377,6 +378,7 @@ int main(int argc, char** argv) {
   uint32_t crv_seed = 1;
   std::string solver_name = "z3";
   std::optional<std::filesystem::path> cov_out_path;
+  CovUvmCliOptions cov_uvm_opts;
   std::string backend_name = "scalar";
 
   for (int i = 1; i < argc; ++i) {
@@ -447,6 +449,9 @@ int main(int argc, char** argv) {
       run_opts.vcd_path = argv[++i];
       continue;
     }
+    if (TryConsumeCovUvmOption(argc, argv, i, cov_uvm_opts, run_opts)) {
+      continue;
+    }
     svpp::Status st = svpp::OkStatus();
     if (TryConsumeCommonOption(argc, argv, i, in, run_opts.max_time, st)) {
       if (!st.has_value()) {
@@ -492,6 +497,11 @@ int main(int argc, char** argv) {
     PrintHelp();
     return static_cast<int>(svpp::ExitCode::kUsage);
   }
+  if (auto ust = PrepareUvmCompileInputs(argv[0], cov_uvm_opts, in.comp_opts, in.files);
+      !ust.has_value()) {
+    PrintCliError(ust.error(), in.diag_opts, json_mode || stats_json);
+    return static_cast<int>(ust.error().CliExitCode());
+  }
 
   if (!sim_only) {
 #ifdef SVPP_HAS_CRAVE
@@ -519,6 +529,11 @@ int main(int argc, char** argv) {
   run_opts.stop_flag = sig_guard.StopFlag();
 
   svpp::sim::Kernel kernel(design, run_opts);
+  std::unique_ptr<svpp::sim::CodeCoverageCollector> code_cov;
+  if (cov_uvm_opts.NeedsCodeCoverage()) {
+    code_cov = std::make_unique<svpp::sim::CodeCoverageCollector>(design);
+    kernel.SetCodeCoverageCollector(code_cov.get());
+  }
 
   auto lp_engine_res = MakePowerEngineIfConfigured(in);
   if (!lp_engine_res.has_value()) {
@@ -596,6 +611,13 @@ int main(int argc, char** argv) {
       PrintCliError(st.error(), in.diag_opts, json_mode || stats_json);
       return static_cast<int>(st.error().CliExitCode());
     }
+  }
+
+  if (auto cst = EmitCodeCovAndUcisOutputs(cov_uvm_opts, code_cov.get(), cov_collector.get(),
+                                           json_mode || stats_json);
+      !cst.has_value()) {
+    PrintCliError(cst.error(), in.diag_opts, json_mode || stats_json);
+    return static_cast<int>(cst.error().CliExitCode());
   }
 
   if (stats_json) {

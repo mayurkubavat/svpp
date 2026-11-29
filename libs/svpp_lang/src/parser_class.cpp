@@ -278,7 +278,37 @@ Result<ClassDecl> Parser::ParseClassDecl() {
     if (hit_unsupported) {
       continue;
     }
-    if (Check(TokenKind::kKwConstraint)) {
+    if (Check(TokenKind::kKwTypedef)) {
+      std::vector<ModuleItem> tmp_items;
+      if (auto tst = ParseTypedefDecl(tmp_items); !tst.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(tst).error());
+        }
+        RecordError(tst.error());
+        Synchronize(SyncScope::kClass);
+        continue;
+      }
+      for (ModuleItem& mi : tmp_items) {
+        if (auto* td = std::get_if<TypedefDecl>(&mi.node); td != nullptr) {
+          cls.typedefs.push_back(std::move(*td));
+        }
+      }
+    } else if (Check(TokenKind::kKwParameter) || Check(TokenKind::kKwLocalparam)) {
+      std::vector<ModuleItem> tmp_items;
+      if (auto pst = ParseParamStmt(tmp_items); !pst.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(pst).error());
+        }
+        RecordError(pst.error());
+        Synchronize(SyncScope::kClass);
+        continue;
+      }
+      for (ModuleItem& mi : tmp_items) {
+        if (auto* pd = std::get_if<ParamDecl>(&mi.node); pd != nullptr) {
+          cls.local_params.push_back(std::move(*pd));
+        }
+      }
+    } else if (Check(TokenKind::kKwConstraint)) {
       auto cdecl = ParseConstraintDecl(is_static, is_extern);
       if (!cdecl.has_value()) {
         if (!Recovering()) {
@@ -341,19 +371,24 @@ Result<ClassDecl> Parser::ParseClassDecl() {
     return false;
   }
   size_t i = 1;
-  if (Peek(i).Is(TokenKind::kDoubleColon) && Peek(i + 1).Is(TokenKind::kIdent)) {
-    i += 2;
-  }
-  if (Peek(i).Is(TokenKind::kHash) && Peek(i + 1).Is(TokenKind::kLParen)) {
-    i += 2;
-    int depth = 1;
-    while (pos_ + i < tokens_.size() && depth > 0) {
-      if (Peek(i).Is(TokenKind::kLParen))
-        ++depth;
-      else if (Peek(i).Is(TokenKind::kRParen))
-        --depth;
-      ++i;
+  while (pos_ + i < tokens_.size()) {
+    if (Peek(i).Is(TokenKind::kDoubleColon) && Peek(i + 1).Is(TokenKind::kIdent)) {
+      i += 2;
+      continue;
     }
+    if (Peek(i).Is(TokenKind::kHash) && Peek(i + 1).Is(TokenKind::kLParen)) {
+      i += 2;
+      int depth = 1;
+      while (pos_ + i < tokens_.size() && depth > 0) {
+        if (Peek(i).Is(TokenKind::kLParen))
+          ++depth;
+        else if (Peek(i).Is(TokenKind::kRParen))
+          --depth;
+        ++i;
+      }
+      continue;
+    }
+    break;
   }
   if (Peek(i).Is(TokenKind::kDot) && Peek(i + 1).Is(TokenKind::kIdent)) {
     i += 2;
@@ -423,7 +458,7 @@ Status Parser::ParseClassParamArgs(std::vector<ClassParamArg>& out) {
       SVPP_ASSIGN_OR_RETURN(arg.param_name, ExpectIdent("parameter name"));
       SVPP_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
       if (!Check(TokenKind::kRParen)) {
-        if (IsBuiltinTypeStart(Peek().kind) ||
+        if (IsBuiltinTypeStart(Peek().kind) || Check(TokenKind::kKwVirtual) ||
             (Peek().Is(TokenKind::kIdent) && Peek(1).Is(TokenKind::kHash))) {
           arg.is_type = true;
           SVPP_ASSIGN_OR_RETURN(DataType tv, ParseDataType());
@@ -434,7 +469,7 @@ Status Parser::ParseClassParamArgs(std::vector<ClassParamArg>& out) {
       }
       SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
     } else {
-      if (IsBuiltinTypeStart(Peek().kind) ||
+      if (IsBuiltinTypeStart(Peek().kind) || Check(TokenKind::kKwVirtual) ||
           (Peek().Is(TokenKind::kIdent) && Peek(1).Is(TokenKind::kHash))) {
         arg.is_type = true;
         SVPP_ASSIGN_OR_RETURN(DataType tv, ParseDataType());
@@ -475,9 +510,28 @@ ExprPtr Parser::CloneExprSimple(const Expr* e) {
         if constexpr (std::is_same_v<T, IntLiteralExpr> || std::is_same_v<T, RealLiteralExpr> ||
                       std::is_same_v<T, TimeLiteralExpr> || std::is_same_v<T, StringLiteralExpr> ||
                       std::is_same_v<T, DollarExpr> || std::is_same_v<T, NullExpr> ||
-                      std::is_same_v<T, ThisExpr> || std::is_same_v<T, SuperExpr> ||
-                      std::is_same_v<T, IdentExpr>) {
+                      std::is_same_v<T, ThisExpr> || std::is_same_v<T, SuperExpr>) {
           return std::make_unique<Expr>(Expr{.node = node, .loc = e->loc});
+        } else if constexpr (std::is_same_v<T, IdentExpr>) {
+          IdentExpr cid;
+          cid.package_scope = node.package_scope;
+          cid.name = node.name;
+          for (const ScopeSegment& seg : node.scope_chain) {
+            ScopeSegment cseg;
+            cseg.name = seg.name;
+            for (const ClassParamArg& a : seg.param_args) {
+              ClassParamArg ca;
+              ca.param_name = a.param_name;
+              ca.is_type = a.is_type;
+              if (a.type_val != nullptr) {
+                ca.type_val = std::make_unique<DataType>(CloneDataType(*a.type_val));
+              }
+              ca.expr_val = CloneExprSimple(a.expr_val.get());
+              cseg.param_args.push_back(std::move(ca));
+            }
+            cid.scope_chain.push_back(std::move(cseg));
+          }
+          return std::make_unique<Expr>(Expr{.node = std::move(cid), .loc = e->loc});
         } else if constexpr (std::is_same_v<T, UnaryExpr>) {
           return std::make_unique<Expr>(Expr{
               .node = UnaryExpr{.op = node.op, .operand = CloneExprSimple(node.operand.get())},

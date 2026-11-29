@@ -8,6 +8,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include "elab_class.hpp"
 #include "elab_eval.hpp"
 
 namespace svpp::lang {
@@ -63,6 +64,7 @@ class Elaborator {
           }
         }
       } else if (const auto* imp = std::get_if<ImportDecl>(&item.node); imp != nullptr) {
+        design.unit_imports.push_back(*imp);
         if (auto st = ApplyImport(*imp, unit_scope_); !st.has_value()) {
           if (!Recovering()) {
             return std::unexpected(std::move(st).error());
@@ -148,6 +150,7 @@ class Elaborator {
       }
       design.roots.push_back(std::move(*inst));
     }
+    detail::DiscoverAllClassSpecializations(unit_, pkg_envs_, unit_scope_, class_specializations_);
     design.class_specializations = std::move(class_specializations_);
 
     if (opts_.diagnostics != nullptr && opts_.diagnostics->ErrorCount() > errs_before) {
@@ -754,28 +757,19 @@ class Elaborator {
           if (!dt.class_param_args.empty()) {
             ClassSpecialization spec;
             spec.base_class_name = dt.type_name;
-            std::string mangled = dt.type_name + "#(";
-            for (size_t ai = 0; ai < dt.class_param_args.size(); ++ai) {
-              const ClassParamArg& arg = dt.class_param_args[ai];
-              if (ai > 0) {
-                mangled += ',';
-              }
-              if (!arg.param_name.empty()) {
-                mangled += "." + arg.param_name + "=";
-              }
+            for (const ClassParamArg& arg : dt.class_param_args) {
               ClassSpecArg sa;
               sa.param_name = arg.param_name;
               if (arg.is_type && arg.type_val != nullptr) {
                 sa.is_type = true;
                 SVPP_ASSIGN_OR_RETURN(sa.type_val, ResolveType(*arg.type_val, env));
-                mangled += fmt::format("T{}_{}_{}_{}", static_cast<int>(sa.type_val.kind),
-                                       sa.type_val.width, sa.type_val.is_signed ? "s" : "u",
-                                       sa.type_val.type_name);
               } else if (arg.expr_val != nullptr) {
-                if (auto iv = EvalConstI64(*arg.expr_val, env); iv.has_value()) {
-                  sa.is_type = false;
+                if (const auto* sl = std::get_if<StringLiteralExpr>(&arg.expr_val->node);
+                    sl != nullptr) {
+                  sa.is_string = true;
+                  sa.string_val = sl->value;
+                } else if (auto iv = EvalConstI64(*arg.expr_val, env); iv.has_value()) {
                   sa.value_val = Logic4::FromI64(32, *iv, true);
-                  mangled += std::to_string(*iv);
                 } else if (const auto* id = std::get_if<IdentExpr>(&arg.expr_val->node);
                            id != nullptr) {
                   DataType named_dt;
@@ -784,14 +778,11 @@ class Elaborator {
                   named_dt.package_name = id->package_scope;
                   sa.is_type = true;
                   SVPP_ASSIGN_OR_RETURN(sa.type_val, ResolveType(named_dt, env));
-                  mangled += fmt::format("T{}_{}_{}_{}", static_cast<int>(sa.type_val.kind),
-                                         sa.type_val.width, sa.type_val.is_signed ? "s" : "u",
-                                         sa.type_val.type_name);
                 }
               }
               spec.args.push_back(std::move(sa));
             }
-            mangled += ')';
+            const std::string mangled = FormatClassSpecMangledName(dt.type_name, spec.args);
             spec.mangled_name = mangled;
             rt.type_name = mangled;
             class_specializations_.emplace(mangled, std::move(spec));

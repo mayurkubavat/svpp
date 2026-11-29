@@ -93,7 +93,7 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
   if (rkind == ir::HvlKind::kMailbox) {
     auto* mb = hvl_heap.GetMailbox(h);
     if (mb != nullptr) {
-      if (node.method == "put" && !node.args.empty()) {
+      if ((node.method == "put" || node.method == "try_put") && !node.args.empty()) {
         if (mb->bound == 0u || mb->queue.size() < mb->bound) {
           const EvalVal item =
               EvalExpr(design, state, *node.args[0], procs[pid.Index()].locals, now, 0);
@@ -109,7 +109,7 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
             mb->get_waiters.pop_front();
             EnqueueActive(w);
           }
-        } else {
+        } else if (node.method == "put") {
           mb->put_waiters.push_back(pid);
           procs[pid.Index()].frames.push_back(
               ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = cur_stmt});
@@ -262,14 +262,22 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
       std::vector<Logic4> callee_locals;
       callee_locals.reserve(sub.locals.size());
       for (const ir::LocalSlotMeta& m : sub.locals) {
-        callee_locals.push_back(m.init_val);
+        if (m.hvl_kind == ir::HvlKind::kString && !m.init_str.empty()) {
+          callee_locals.push_back(Logic4::FromU64(64, InternLocalString(m.init_str), false));
+        } else {
+          callee_locals.push_back(m.init_val);
+        }
       }
       for (size_t i = 0; i < sub.args.size() && i < node.args.size(); ++i) {
         if (sub.args[i].dir != ir::ArgDir::kOutput) {
           const EvalVal av = EvalExpr(design, state, *node.args[i], procs[pid.Index()].locals, now,
                                       0, sub.args[i].width);
-          callee_locals[sub.args[i].local_slot] =
-              av.logic.Resize(sub.args[i].width, sub.args[i].is_signed);
+          const uint32_t slot = sub.args[i].local_slot;
+          if (slot < sub.locals.size() && sub.locals[slot].hvl_kind == ir::HvlKind::kString) {
+            callee_locals[slot] = Logic4::FromU64(64, InternLocalString(av.str), false);
+          } else {
+            callee_locals[slot] = av.logic.Resize(sub.args[i].width, sub.args[i].is_signed);
+          }
         }
       }
       ExecFrame tf;

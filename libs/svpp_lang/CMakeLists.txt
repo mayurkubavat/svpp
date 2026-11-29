@@ -11,7 +11,8 @@ add_library(
   src/parser_stmt.cpp
   src/parser_expr.cpp
   src/elab.cpp
-  src/elab_eval.cpp)
+  src/elab_eval.cpp
+  src/elab_class.cpp)
 
 add_library(svpp::lang ALIAS svpp_lang)
 

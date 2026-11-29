@@ -320,10 +320,10 @@ struct Kernel::Impl {
                       const ir::SimSubprogram& sub, const std::vector<ir::IrExprPtr>& args,
                       const std::vector<std::optional<ir::IrLvalue>>& arg_lvals,
                       const std::vector<Logic4>& caller_locals, uint64_t now, uint32_t rec_depth);
-  EvalVal EvalPureOrMutatingFunc(const ir::SimDesign& design, const StateBuffer& state,
-                                 const ir::FuncCallIrExpr& call,
-                                 const std::vector<Logic4>& caller_locals, uint64_t now,
-                                 uint32_t rec_depth);
+  EvalVal EvalPureOrMutatingFunc(
+      const ir::SimDesign& design, const StateBuffer& state, const ir::FuncCallIrExpr& call,
+      const std::vector<Logic4>& caller_locals, uint64_t now, uint32_t rec_depth,
+      const std::vector<std::optional<ir::IrLvalue>>* override_arg_lvals = nullptr);
   void ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& state, const ir::IrStmt& stmt,
                     const ir::SimSubprogram& sub, std::vector<Logic4>& locals, uint64_t now,
                     uint32_t rec_depth, bool& returned, bool& broke, bool& continued);
@@ -379,6 +379,9 @@ struct Kernel::Impl {
   Status ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer& state, ProcessId pid,
                            const ir::IrStmt* cur_stmt, const ir::HvlMethodCallIrStmt& node,
                            uint64_t now, bool& suspended);
+  void ExecSyncHvlMethodStmt(const ir::SimDesign& design, const StateBuffer& state,
+                             const ir::HvlMethodCallIrStmt& node, std::vector<Logic4>& locals,
+                             uint64_t now, uint32_t rec_depth);
 
   // Runtime safety watchdogs, resource caps, and output flushing (`kernel_safety.cpp`).
   [[nodiscard]] bool CheckExternalStop() noexcept;

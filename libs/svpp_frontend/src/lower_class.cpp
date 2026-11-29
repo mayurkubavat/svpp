@@ -80,41 +80,20 @@ void Lowerer::RegisterAllClassDefinitions() {
     class_ast_by_id_.push_back(cls);
     class_param_envs_.emplace_back();
     BindDefaultClassParams(cid, *cls);
-    // Apply specialization overrides (positional or named).
-    ClassParamEnv& penv = class_param_envs_[cid.Index()];
-    for (size_t ai = 0; ai < spec.args.size(); ++ai) {
-      const lang::ClassSpecArg& a = spec.args[ai];
-      const lang::ParamDecl* target_param = nullptr;
-      if (!a.param_name.empty()) {
-        for (const lang::ParamDecl& p : cls->params) {
-          if (p.name == a.param_name) {
-            target_param = &p;
-            break;
-          }
-        }
-      } else if (ai < cls->params.size()) {
-        target_param = &cls->params[ai];
-      }
-      if (target_param == nullptr) {
-        continue;
-      }
-      if (target_param->is_type_param || a.is_type) {
-        penv.type_params.insert_or_assign(target_param->name, a.type_val);
-      } else {
-        penv.val_params.insert_or_assign(target_param->name, a.value_val);
-      }
-    }
+    ApplyClassSpecOverrides(cid, *cls, spec);
   }
 
-  // 2. Link base classes & flatten inherited fields.
+  // 1c. Populate class-local parameters and class-body typedefs (e.g. `type_id`).
+  for (size_t i = 0; i < design_.classes.size(); ++i) {
+    PopulateClassLocalParamsAndTypedefs(design_.classes[i].id, *class_ast_by_id_[i]);
+  }
+
+  // 2. Link base classes (including parameterized base classes) & flatten inherited fields.
   for (size_t i = 0; i < design_.classes.size(); ++i) {
     const lang::ClassDecl* cls = class_ast_by_id_[i];
-    if (!cls->base_name.empty()) {
-      if (const auto bit = design_.class_by_name.find(cls->base_name);
-          bit != design_.class_by_name.end()) {
-        design_.classes[i].base_class = bit->second;
-      }
-    }
+    current_class_ = design_.classes[i].id;
+    design_.classes[i].base_class = ResolveBaseClassId(design_.classes[i].id, *cls);
+    current_class_ = ClassId::Invalid();
   }
   for (size_t i = 0; i < design_.classes.size(); ++i) {
     // Collect inheritance chain root -> derived.
@@ -129,10 +108,25 @@ void Lowerer::RegisterAllClassDefinitions() {
     }
     std::ranges::reverse(chain);
     ir::SimClassDef& def = design_.classes[i];
-    current_class_ = def.id;
     for (size_t ci : chain) {
       const lang::ClassDecl* cdecl = class_ast_by_id_[ci];
+      // Resolve fields in the defining class's parameter environment (handles `uvm_driver#(T)`).
+      current_class_ = design_.classes[ci].id;
       for (const lang::VarDecl& f : cdecl->fields) {
+        if (f.is_static) {
+          if (ci == i) {
+            RegisterClassStaticField(def, f);
+          } else {
+            // Ensure base class static field exists and inherit its SignalId handle.
+            RegisterClassStaticField(design_.classes[ci], f);
+            if (const auto sfit = design_.classes[ci].static_fields.find(f.name);
+                sfit != design_.classes[ci].static_fields.end() &&
+                !def.static_fields.contains(f.name)) {
+              def.static_fields.emplace(f.name, sfit->second);
+            }
+          }
+          continue;
+        }
         if (def.field_index.contains(f.name)) {
           continue;
         }
@@ -140,6 +134,8 @@ void Lowerer::RegisterAllClassDefinitions() {
         ir::HvlKind hk = ClassifyHvlKind(frt, {});
         bool is_array = false;
         bool is_dyn_array = false;
+        bool key_is_str = false;
+        const bool elem_is_str = (frt.kind == lang::BaseTypeKind::kString);
         uint32_t fixed_arr_sz = 0;
         if (!f.unpacked_dims.empty()) {
           const lang::RangeDim& ud = f.unpacked_dims[0];
@@ -151,6 +147,7 @@ void Lowerer::RegisterAllClassDefinitions() {
             hk = ir::HvlKind::kQueue;
           } else if (ud.kind == lang::RangeDim::Kind::kAssociative) {
             hk = ir::HvlKind::kAssocArray;
+            key_is_str = (ud.assoc_key_type == "string");
           } else {
             hk = ir::HvlKind::kDynArray;
             is_array = true;
@@ -186,13 +183,25 @@ void Lowerer::RegisterAllClassDefinitions() {
         } else if (f.rand_qual == lang::AstRandQual::kRandc) {
           rqual = ir::RandQualifier::kRandc;
         }
+        Logic4 f_init = (is_array || hk != ir::HvlKind::kNone) ? Logic4::Zero(64, false)
+                                                               : DefaultInitForType(frt);
+        std::string f_init_str;
+        if (f.init != nullptr) {
+          if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&f.init->node); sl != nullptr) {
+            f_init_str = sl->value;
+          } else if (hk == ir::HvlKind::kNone) {
+            if (auto cv = EvalStaticLogic(*f.init, 0); cv.has_value()) {
+              f_init = cv->Resize(frt.width, frt.is_signed);
+            }
+          }
+        }
         const auto fidx = static_cast<uint32_t>(def.fields.size());
         def.field_index.emplace(f.name, fidx);
         def.fields.push_back(ir::ClassFieldMeta{
             .name = f.name,
             .field_index = fidx,
-            .width = is_array ? 64u : frt.width,
-            .is_signed = is_array ? false : frt.is_signed,
+            .width = (is_array || hk != ir::HvlKind::kNone) ? 64u : frt.width,
+            .is_signed = (is_array || hk != ir::HvlKind::kNone) ? false : frt.is_signed,
             .four_state = frt.four_state,
             .hvl_kind = hk,
             .class_id = fcid,
@@ -202,7 +211,10 @@ void Lowerer::RegisterAllClassDefinitions() {
             .fixed_array_size = fixed_arr_sz,
             .elem_width = frt.width,
             .elem_signed = frt.is_signed,
-            .init_val = is_array ? Logic4::Zero(64, false) : DefaultInitForType(frt),
+            .hvl_key_is_string = key_is_str,
+            .hvl_elem_is_string = elem_is_str,
+            .init_val = std::move(f_init),
+            .init_str = std::move(f_init_str),
         });
       }
     }
@@ -215,16 +227,22 @@ void Lowerer::RegisterAllClassDefinitions() {
 }
 
 void Lowerer::BindDefaultClassParams(ClassId cid, const lang::ClassDecl& cls) {
+  const ClassId saved = current_class_;
+  current_class_ = cid;
   ClassParamEnv& penv = class_param_envs_[cid.Index()];
   for (const lang::ParamDecl& p : cls.params) {
     if (p.is_type_param) {
       penv.type_params.insert_or_assign(p.name, ResolveAstTypeQuick(p.type, std::nullopt));
     } else if (p.default_value != nullptr) {
-      if (auto cv = EvalStaticLogic(*p.default_value, 0); cv.has_value()) {
+      if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&p.default_value->node);
+          sl != nullptr) {
+        penv.str_params.insert_or_assign(p.name, sl->value);
+      } else if (auto cv = EvalStaticLogic(*p.default_value, 0); cv.has_value()) {
         penv.val_params.insert_or_assign(p.name, *cv);
       }
     }
   }
+  current_class_ = saved;
 }
 
 std::optional<uint32_t> Lowerer::RegisterEnumType(const lang::ResolvedType& rt) {
@@ -289,7 +307,7 @@ ir::HvlKind Lowerer::ClassifyHvlKind(const lang::ResolvedType& rt,
   if (rt.kind == lang::BaseTypeKind::kNamed) {
     if (rt.type_name == "semaphore")
       return ir::HvlKind::kSemaphore;
-    if (rt.type_name == "mailbox")
+    if (rt.type_name == "mailbox" || rt.type_name.starts_with("mailbox#("))
       return ir::HvlKind::kMailbox;
     if (rt.type_name == "process")
       return ir::HvlKind::kProcess;
@@ -389,12 +407,12 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
     }
   }
 
-  // 0. Class methods (inheriting vtable entries from base class first, binding `extern` bodies).
+  // 0. Class methods (register own methods first, then compose vtables root -> derived so
+  // specialized base classes appended later in `design_.classes` inherit properly!).
+  std::vector<std::unordered_map<std::string, uint32_t>> own_vtable(design_.classes.size());
+  std::vector<std::unordered_map<std::string, uint32_t>> own_static(design_.classes.size());
   for (size_t ci = 0; ci < design_.classes.size(); ++ci) {
     ir::SimClassDef& cdef = design_.classes[ci];
-    if (cdef.base_class.IsValid()) {
-      cdef.vtable = design_.classes[cdef.base_class.Index()].vtable;
-    }
     const lang::ClassDecl* cast = class_ast_by_id_[ci];
     current_class_ = cdef.id;
     for (const lang::SubprogramDecl& m : cast->methods) {
@@ -414,7 +432,10 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
       if (m.name == "new") {
         cdef.constructor_id = id;
       } else {
-        cdef.vtable.insert_or_assign(m.name, id);
+        own_vtable[ci].insert_or_assign(m.name, id);
+        if (m.is_static) {
+          own_static[ci].insert_or_assign(m.name, id);
+        }
       }
       pending_subprograms_.push_back(PendingSubprogram{
           .id = id,
@@ -425,6 +446,27 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
       });
     }
     current_class_ = ClassId::Invalid();
+  }
+  for (size_t ci = 0; ci < design_.classes.size(); ++ci) {
+    std::vector<size_t> chain;
+    size_t cur = ci;
+    for (size_t guard = 0; guard < 32u; ++guard) {
+      chain.push_back(cur);
+      if (!design_.classes[cur].base_class.IsValid()) {
+        break;
+      }
+      cur = design_.classes[cur].base_class.Index();
+    }
+    std::ranges::reverse(chain);
+    ir::SimClassDef& cdef = design_.classes[ci];
+    for (size_t ancestor : chain) {
+      for (const auto& [mname, mid] : own_vtable[ancestor]) {
+        cdef.vtable.insert_or_assign(mname, mid);
+      }
+      for (const auto& [mname, mid] : own_static[ancestor]) {
+        cdef.static_methods.insert_or_assign(mname, mid);
+      }
+    }
   }
 
   // 1. Package subprograms (skipping out-of-block `Class::method` already bound above).
@@ -438,6 +480,19 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
         pkg_subprograms_[pname].emplace(sub->name, id);
         pending_subprograms_.push_back(
             PendingSubprogram{.id = id, .scope_idx = std::nullopt, .pkg_name = pname, .decl = sub});
+      }
+    }
+  }
+
+  // 1b. Import `$unit`-level `import pkg::*;` subprograms into `unit_subprograms_`.
+  for (const lang::ImportDecl& imp : elab_.unit_imports) {
+    if (const auto pit = pkg_subprograms_.find(imp.package_name); pit != pkg_subprograms_.end()) {
+      if (imp.symbol_name == "*") {
+        for (const auto& [fn, id] : pit->second) {
+          unit_subprograms_.insert_or_assign(fn, id);
+        }
+      } else if (const auto fit = pit->second.find(imp.symbol_name); fit != pit->second.end()) {
+        unit_subprograms_.insert_or_assign(fit->first, fit->second);
       }
     }
   }
@@ -631,6 +686,29 @@ uint32_t Lowerer::RegisterSubprogramStub(std::string full_path, std::optional<si
     ir_sub.returns_void = true;
   }
 
+  // Pre-populate argument directions & widths so forward calls in `LowerAllSubprogramBodies`
+  // know which arguments are `output`/`inout`/`ref` before the callee's body is lowered!
+  for (const lang::SubprogramArg& arg : sub.args) {
+    const lang::ResolvedType art = ResolveAstTypeQuick(arg.type, scope_idx);
+    ir::ArgDir ad = ir::ArgDir::kInput;
+    if (arg.dir == lang::PortDir::kOutput) {
+      ad = ir::ArgDir::kOutput;
+    } else if (arg.dir == lang::PortDir::kInout) {
+      ad = ir::ArgDir::kInout;
+    } else if (arg.dir == lang::PortDir::kRef) {
+      ad = ir::ArgDir::kRef;
+    }
+    ir_sub.args.push_back(ir::SubprogramArgMeta{
+        .name = arg.name,
+        .dir = ad,
+        .local_slot = 0,
+        .width = art.width,
+        .is_signed = art.is_signed,
+        .four_state = art.four_state,
+        .is_real = (arg.type.kind == lang::BaseTypeKind::kReal),
+    });
+  }
+
   design_.subprograms.push_back(std::move(ir_sub));
   return id;
 }
@@ -639,6 +717,7 @@ Status Lowerer::LowerAllSubprogramBodies() {
   for (const PendingSubprogram& ps : pending_subprograms_) {
     ir::SimSubprogram& ir_sub = design_.subprograms[ps.id];
     const lang::SubprogramDecl& sub = *ps.decl;
+    ir_sub.args.clear();
 
     LocalFrameBuilder fb;
     fb.slots = &ir_sub.locals;
@@ -661,9 +740,13 @@ Status Lowerer::LowerAllSubprogramBodies() {
     for (const lang::SubprogramArg& arg : sub.args) {
       const lang::ResolvedType art = ResolveAstTypeQuick(arg.type, ps.scope_idx);
       Logic4 arg_init = DefaultInitForType(art);
+      std::string arg_init_str;
       if (arg.default_value != nullptr) {
-        if (const auto* rl = std::get_if<lang::RealLiteralExpr>(&arg.default_value->node);
-            rl != nullptr) {
+        if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&arg.default_value->node);
+            sl != nullptr) {
+          arg_init_str = sl->value;
+        } else if (const auto* rl = std::get_if<lang::RealLiteralExpr>(&arg.default_value->node);
+                   rl != nullptr) {
           arg_init = Logic4::FromU64(64, std::bit_cast<uint64_t>(rl->value), false);
         } else if (auto cv = EvalStaticLogic(*arg.default_value, ps.scope_idx.value_or(0));
                    cv.has_value()) {
@@ -671,6 +754,9 @@ Status Lowerer::LowerAllSubprogramBodies() {
         }
       }
       const uint32_t slot = AddLocalSlot(fb, arg.name, art, std::move(arg_init));
+      if (!arg_init_str.empty()) {
+        (*fb.slots)[slot].init_str = std::move(arg_init_str);
+      }
       const bool is_real_arg = (arg.type.kind == lang::BaseTypeKind::kReal);
       if (is_real_arg) {
         (*fb.slots)[slot].is_real = true;

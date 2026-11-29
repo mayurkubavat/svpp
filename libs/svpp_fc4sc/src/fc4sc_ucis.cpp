@@ -445,4 +445,73 @@ std::string FormatCoverageReportJson(const sim::CoverageReport& report) {
   return oss.str();
 }
 
+Status SaveUnifiedUcis(const sim::CoverageCollector* func_cov,
+                       const sim::CodeCoverageReport* code_cov, std::string_view path) noexcept {
+  try {
+    if (path.empty()) {
+      return std::unexpected(
+          detail::MakeSafeErrorObj(ErrorCode::kIo, "SaveUnifiedUcis: empty output path"));
+    }
+    if (func_cov == nullptr && code_cov == nullptr) {
+      return std::unexpected(detail::MakeSafeErrorObj(
+          ErrorCode::kInvalidOption, "SaveUnifiedUcis: no coverage data to write"));
+    }
+    if (func_cov == nullptr) {
+      return sim::WriteCodeCoverageUcisXml(*code_cov, path, nullptr);
+    }
+    if (code_cov == nullptr) {
+      return func_cov->SaveUcis(path);
+    }
+    // Save FC4SC functional UCIS XML first, then splice RTL code-coverage sections cleanly
+    // inside `<ucis:UCIS>` so both FC4SC `ReadUcisCoverageReport` and unified UCIS consumers
+    // see complete functional + RTL code coverage in one valid XML document.
+    if (auto st = func_cov->SaveUcis(path); !st.has_value()) {
+      return st;
+    }
+    const std::string target_path(path);
+    std::ifstream in(target_path);
+    if (!in.is_open()) {
+      return std::unexpected(detail::MakeSafeErrorObj(
+          ErrorCode::kIo, "SaveUnifiedUcis: unable to re-read UCIS file: ", path));
+    }
+    std::ostringstream buf;
+    buf << in.rdbuf();
+    in.close();
+    std::string xml = buf.str();
+
+    std::ostringstream block;
+    block << "  <instanceCoverages name=\"svpp_rtl_code_coverage\" moduleName=\"top\" "
+             "instanceId=\"999999\">\n";
+    block << sim::FormatCodeCoverageUcisFragment(*code_cov);
+    block << "  </instanceCoverages>\n";
+
+    const size_t close_pos = xml.rfind("</ucis:UCIS>");
+    if (close_pos != std::string::npos) {
+      xml.insert(close_pos, block.str());
+    } else {
+      const sim::CoverageReport frep = func_cov->BuildReport();
+      return sim::WriteCodeCoverageUcisXml(*code_cov, path, &frep);
+    }
+
+    std::ofstream out(std::string(path), std::ios::out | std::ios::trunc);
+    if (!out.is_open()) {
+      return std::unexpected(detail::MakeSafeErrorObj(
+          ErrorCode::kIo, "SaveUnifiedUcis: unable to write merged UCIS file: ", path));
+    }
+    out << xml;
+    out.flush();
+    if (!out.good()) {
+      return std::unexpected(
+          detail::MakeSafeErrorObj(ErrorCode::kIo, "SaveUnifiedUcis: write failed for: ", path));
+    }
+    return {};
+  } catch (const std::exception& ex) {
+    return std::unexpected(
+        detail::MakeSafeErrorObj(ErrorCode::kIo, "SaveUnifiedUcis: ", ex.what()));
+  } catch (...) {
+    return std::unexpected(
+        detail::MakeSafeErrorObj(ErrorCode::kIo, "SaveUnifiedUcis: unknown error"));
+  }
+}
+
 }  // namespace svpp::fc4sc_adapter
