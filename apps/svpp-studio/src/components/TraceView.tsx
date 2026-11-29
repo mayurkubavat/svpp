@@ -42,8 +42,61 @@ function colorHexForPreset(preset?: TraceColorPreset): string | null {
   return TRACE_COLOR_PRESETS.find((c) => c.id === preset)?.hex ?? null;
 }
 
-function decodeAscii(bin: string, width: number): string {
-  if (/[xzXZ]/.test(bin)) return `${width}'h?`;
+function stripBinPrefix(raw: string): string {
+  return raw.trim().replace(/^(?:0[bB]|\d+'[sS]?[bB])/, "").replace(/_/g, "");
+}
+
+function stripHexPrefix(raw: string): string {
+  return raw.trim().replace(/^(?:0[xX]|\d+'[sS]?[hH])/, "").replace(/_/g, "");
+}
+
+function isAllLogicChar(s: string, ch: string): boolean {
+  return s.length > 0 && s.toLowerCase().split("").every((c) => c === ch);
+}
+
+function computeUnsignedDecFromBin(bin: string): string | null {
+  if (!bin || !/^[01]+$/.test(bin)) return null;
+  try {
+    return BigInt(`0b${bin}`).toString(10);
+  } catch {
+    return null;
+  }
+}
+
+function computeSignedDecFromBin(bin: string, width: number): string | null {
+  if (!bin || !/^[01]+$/.test(bin)) return null;
+  const w = Math.max(width, bin.length);
+  const padded = bin.padStart(w, "0");
+  try {
+    const raw = BigInt(`0b${padded}`);
+    if (padded[0] === "1") {
+      return (raw - (BigInt(1) << BigInt(w))).toString(10);
+    }
+    return raw.toString(10);
+  } catch {
+    return null;
+  }
+}
+
+function binToHexNormalized(bin: string, width: number): string {
+  const w = Math.max(1, width);
+  const padCh = bin.length > 0 && /[xXzZ]/.test(bin[0]) ? bin[0].toLowerCase() : "0";
+  const padded = bin.length >= w ? bin.slice(bin.length - w) : padCh.repeat(w - bin.length) + bin;
+  const nibbles = Math.ceil(w / 4);
+  const full = padded.padStart(nibbles * 4, padCh);
+  let out = "";
+  for (let i = 0; i < full.length; i += 4) {
+    const chunk = full.slice(i, i + 4).toLowerCase();
+    if (chunk.includes("x")) out += "x";
+    else if (chunk.includes("z")) out += "z";
+    else out += Number.parseInt(chunk, 2).toString(16);
+  }
+  return out;
+}
+
+function decodeAscii(rawBin: string, width: number): string {
+  const bin = stripBinPrefix(rawBin);
+  if (!bin || /[xzXZ]/.test(bin)) return `${width}'hx`;
   const padded = bin.padStart(Math.ceil(Math.max(1, bin.length) / 8) * 8, "0");
   let out = "";
   for (let i = 0; i < padded.length; i += 8) {
@@ -59,44 +112,89 @@ function decodeAscii(bin: string, width: number): string {
   return `"${out}"`;
 }
 
-function formatSegValue(seg: WaveSegment, width: number, radix: Radix): string {
-  if (width <= 1) return seg.bit4 ?? seg.value;
-  if (seg.has_x && seg.hex.toLowerCase().replace(/x/g, "") === "") return `${width}'hx`;
-  if (seg.has_z && seg.hex.toLowerCase().replace(/z/g, "") === "") return `${width}'bz`;
+function formatNormalizedBus(
+  width: number,
+  rawHex: string,
+  rawBin: string,
+  rawDec: string | null,
+  rawSigned: string | null,
+  hasX: boolean,
+  hasZ: boolean,
+  radix: Radix,
+  canvasStyle: boolean,
+): string {
+  const bin = stripBinPrefix(rawBin);
+  const hexStripped = stripHexPrefix(rawHex);
+  const allX = (bin.length > 0 && isAllLogicChar(bin, "x")) || isAllLogicChar(hexStripped, "x");
+  const allZ = (bin.length > 0 && isAllLogicChar(bin, "z")) || isAllLogicChar(hexStripped, "z");
+
+  if (allX) return `${width}'hx`;
+  if (allZ) return `${width}'hz`;
+
   switch (radix) {
-    case "bin":
-      return `0b${seg.bin}`;
-    case "dec":
-      return seg.dec ?? seg.value;
-    case "signed":
-      return seg.signed_dec ?? seg.value;
+    case "bin": {
+      const b = bin || hexStripped;
+      return canvasStyle ? `0b${b}` : `${width}'b${b}`;
+    }
+    case "dec": {
+      const dec = rawDec ?? computeUnsignedDecFromBin(bin);
+      if (dec !== null) return dec;
+      return hasX ? `${width}'hx` : hasZ ? `${width}'hz` : rawHex;
+    }
+    case "signed": {
+      const sdec = rawSigned ?? computeSignedDecFromBin(bin, width);
+      if (sdec !== null) return sdec;
+      return hasX ? `${width}'hx` : hasZ ? `${width}'hz` : rawHex;
+    }
     case "ascii":
-      return decodeAscii(seg.bin, width);
+      return decodeAscii(bin, width);
     case "hex":
-    default:
-      return `0x${seg.hex}`;
+    default: {
+      const cleanHex =
+        bin.length > 0
+          ? binToHexNormalized(bin, width)
+          : /^[0-9a-fA-FxXzZ]+$/.test(hexStripped)
+            ? hexStripped.toLowerCase()
+            : rawHex;
+      if (isAllLogicChar(cleanHex, "x")) return `${width}'hx`;
+      if (isAllLogicChar(cleanHex, "z")) return `${width}'hz`;
+      return canvasStyle ? `0x${cleanHex}` : `${width}'h${cleanHex}`;
+    }
   }
 }
 
-function formatC1Value(row: SignalTraceRow, radix: Radix): string {
+export function formatSegValue(seg: WaveSegment, width: number, radix: Radix): string {
+  if (width <= 1) return seg.bit4 ?? seg.value;
+  return formatNormalizedBus(
+    width,
+    seg.hex,
+    seg.bin,
+    seg.dec,
+    seg.signed_dec,
+    seg.has_x,
+    seg.has_z,
+    radix,
+    true,
+  );
+}
+
+export function formatC1Value(row: SignalTraceRow, radix: Radix): string {
   if (row.width <= 1) return row.value_at_c1;
-  switch (radix) {
-    case "bin":
-      return `${row.width}'b${row.bin_at_c1}`;
-    case "dec":
-      return row.dec_at_c1 ?? row.value_at_c1;
-    case "signed":
-      return row.signed_dec_at_c1 ?? row.value_at_c1;
-    case "ascii":
-      return decodeAscii(row.bin_at_c1, row.width);
-    case "hex":
-    default:
-      return `${row.width}'h${row.hex_at_c1}`;
-  }
+  return formatNormalizedBus(
+    row.width,
+    row.hex_at_c1,
+    row.bin_at_c1,
+    row.dec_at_c1,
+    row.signed_dec_at_c1,
+    row.has_x_at_c1,
+    row.has_z_at_c1,
+    radix,
+    false,
+  );
 }
 
 function extractBitChar(bin: string, width: number, bitIndex: number): "0" | "1" | "X" | "Z" {
-  const clean = bin.replace(/^0b/i, "").replace(/_/g, "");
+  const clean = stripBinPrefix(bin);
   const padChar = clean.length > 0 && /[xXzZ]/.test(clean[0]) ? clean[0].toUpperCase() : "0";
   const padded = clean.length >= width ? clean.slice(clean.length - width) : padChar.repeat(width - clean.length) + clean;
   const pos = width - 1 - bitIndex;
@@ -157,7 +255,12 @@ function parseAnalogNumber(seg: WaveSegment): number | null {
     const n = Number(seg.dec);
     if (Number.isFinite(n)) return n;
   }
-  const parsed = Number.parseInt(seg.hex, 16);
+  const fromBin = computeUnsignedDecFromBin(stripBinPrefix(seg.bin));
+  if (fromBin !== null) {
+    const n = Number(fromBin);
+    if (Number.isFinite(n)) return n;
+  }
+  const parsed = Number.parseInt(stripHexPrefix(seg.hex), 16);
   return Number.isFinite(parsed) ? parsed : null;
 }
 

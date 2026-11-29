@@ -23,6 +23,7 @@ import {
   SvlangLogo,
   SvppLogo,
 } from "../components/Logo";
+import { formatC1Value, formatSegValue } from "../components/TraceView";
 import { useStudioStore } from "../store/studioStore";
 import { STUDIO_THEMES } from "../themes";
 
@@ -609,5 +610,83 @@ describe("SV++ Studio v1.0.0 — Layer 1 Exhaustive UI Audit Matrix", () => {
     expect(created).toBeDefined();
     const afterDel = await backend.deleteBreakpoint(created!.id);
     expect(afterDel.breakpoints.some((b) => b.id === created!.id)).toBe(false);
+  });
+
+  // ---------------------------------------------------------------------------
+  // 9. Real C++ Host Waveform Formatting Regression (No Double Prefix, Dec/Signed/ASCII)
+  // ---------------------------------------------------------------------------
+  it("normalizes live C++ host SV-prefixed hex and null dec/signed fields without double prefixes", () => {
+    const segKnown = {
+      t_start: 0,
+      t_end: 20,
+      value: "8'h41",
+      hex: "8'h41",
+      bin: "01000001",
+      dec: null,
+      signed_dec: null,
+      bit4: null,
+      has_x: false,
+      has_z: false,
+      forced: false,
+    };
+    const segNeg = {
+      ...segKnown,
+      value: "8'hff",
+      hex: "8'hff",
+      bin: "11111111",
+    };
+    const segAllX = {
+      ...segKnown,
+      value: "8'bxxxxxxxx",
+      hex: "8'bxxxxxxxx",
+      bin: "xxxxxxxx",
+      has_x: true,
+    };
+
+    const rowKnown = {
+      path: "x_origin_pipe.data_in",
+      scope: "x_origin_pipe",
+      name: "data_in",
+      width: 8,
+      signed: false,
+      in_cone: false,
+      value_at_c1: "8'h41",
+      hex_at_c1: "8'h41",
+      bin_at_c1: "01000001",
+      dec_at_c1: null,
+      signed_dec_at_c1: null,
+      has_x_at_c1: false,
+      has_z_at_c1: false,
+      transitions: 1,
+      segments: [segKnown],
+    };
+    const rowAllX = {
+      ...rowKnown,
+      path: "x_origin_pipe.stage1_q",
+      name: "stage1_q",
+      value_at_c1: "8'bxxxxxxxx",
+      hex_at_c1: "8'bxxxxxxxx",
+      bin_at_c1: "xxxxxxxx",
+      has_x_at_c1: true,
+      segments: [segAllX],
+    };
+
+    // No `0x8'h` or `8'h8'h` double prefixes!
+    expect(formatSegValue(segKnown, 8, "hex")).toBe("0x41");
+    expect(formatC1Value(rowKnown, "hex")).toBe("8'h41");
+    expect(formatSegValue(segKnown, 8, "dec")).toBe("65");
+    expect(formatC1Value(rowKnown, "dec")).toBe("65");
+    expect(formatSegValue(segKnown, 8, "ascii")).toBe('"A"');
+    expect(formatC1Value(rowKnown, "ascii")).toBe('"A"');
+    expect(formatSegValue(segKnown, 8, "bin")).toBe("0b01000001");
+    expect(formatC1Value(rowKnown, "bin")).toBe("8'b01000001");
+
+    // 2's complement Signed computed from bin when signed_dec is null
+    expect(formatSegValue(segNeg, 8, "signed")).toBe("-1");
+    expect(formatSegValue(segNeg, 8, "dec")).toBe("255");
+
+    // All-X compacts cleanly to `8'hx` (never `8'h8'bxxxxxxxx` or `0x8'bxxxxxxxx`)
+    expect(formatSegValue(segAllX, 8, "hex")).toBe("8'hx");
+    expect(formatC1Value(rowAllX, "hex")).toBe("8'hx");
   });
 });

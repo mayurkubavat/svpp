@@ -702,11 +702,21 @@ export function App() {
               value={theme}
               onChange={(e) => store.setTheme(e.target.value as ThemeId)}
             >
-              {STUDIO_THEMES.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.shortLabel}
-                </option>
-              ))}
+              {STUDIO_THEMES.map((t) => {
+                const compactLabel =
+                  t.id === "apple-calendar-light"
+                    ? "Light"
+                    : t.id === "apple-calendar-dark"
+                      ? "Dark"
+                      : t.id === "silicon-dark"
+                        ? "Silicon"
+                        : "Hi-Con";
+                return (
+                  <option key={t.id} value={t.id}>
+                    {compactLabel}
+                  </option>
+                );
+              })}
             </select>
             <button
               type="button"

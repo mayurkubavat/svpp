@@ -9,6 +9,24 @@ import type { ScopeNode, SignalSummary } from "../types";
 
 export const DND_SIGNALS_MIME = "application/x-svpp-signals";
 
+function compactTreeValue(sig: SignalSummary): string {
+  const v = sig.value_at_c1.trim();
+  if (sig.width <= 1) return v;
+  const binMatch = v.match(/^(\d+)'[bB]([01xXzZ_]+)$/);
+  if (binMatch) {
+    const bits = binMatch[2].replace(/_/g, "").toLowerCase();
+    if (bits.length > 0 && bits.split("").every((c) => c === "x")) return `${sig.width}'hx`;
+    if (bits.length > 0 && bits.split("").every((c) => c === "z")) return `${sig.width}'hz`;
+  }
+  const hexMatch = v.match(/^(\d+)'[hH]([0-9a-fA-FxXzZ_]+)$/);
+  if (hexMatch) {
+    const digits = hexMatch[2].replace(/_/g, "").toLowerCase();
+    if (digits.length > 0 && digits.split("").every((c) => c === "x")) return `${sig.width}'hx`;
+    if (digits.length > 0 && digits.split("").every((c) => c === "z")) return `${sig.width}'hz`;
+  }
+  return v;
+}
+
 function valueClass(sig: SignalSummary): string {
   if (sig.has_x) return "val-x";
   if (sig.has_z) return "val-z";
@@ -178,9 +196,9 @@ export function DesignTree({
 
                         <span
                           className={`val-badge mono ${valueClass(sig)}`}
-                          title={`Value @ C1=${c1 ?? "end"}`}
+                          title={`${sig.value_at_c1} @ C1=${c1 ?? "end"}`}
                         >
-                          {sig.value_at_c1}
+                          {compactTreeValue(sig)}
                         </span>
 
                         <div className="tree-sig-actions">
