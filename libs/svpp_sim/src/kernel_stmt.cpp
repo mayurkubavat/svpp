@@ -435,12 +435,7 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
                 std::vector<Logic4> callee_locals;
                 callee_locals.reserve(sub.locals.size());
                 for (const ir::LocalSlotMeta& m : sub.locals) {
-                  if (m.hvl_kind == ir::HvlKind::kString && !m.init_str.empty()) {
-                    callee_locals.push_back(
-                        Logic4::FromU64(64, InternLocalString(m.init_str), false));
-                  } else {
-                    callee_locals.push_back(m.init_val);
-                  }
+                  callee_locals.push_back(AllocInitialLocalValue(m));
                 }
                 for (size_t i = 0; i < sub.args.size() && i < node.args.size(); ++i) {
                   if (sub.args[i].dir != ir::ArgDir::kOutput) {

@@ -3,6 +3,7 @@ add_library(
   src/source.cpp
   src/lexer.cpp
   src/preprocessor.cpp
+  src/preprocessor_macro.cpp
   src/parser_core.cpp
   src/parser_decl.cpp
   src/parser_clocking_bind.cpp

@@ -359,6 +359,34 @@ struct Kernel::Impl {
   EvalVal EvalHvlMethodExpr(const ir::SimDesign& design, const StateBuffer& state,
                             const ir::HvlMethodCallIrExpr& mc, const std::vector<Logic4>& locals,
                             uint64_t now, uint32_t rec_depth);
+  // Modular HVL built-in methods (`hvl_builtins.cpp`: string §6.16, assoc §7.9, queue §7.10).
+  Logic4 AllocInitialLocalValue(const ir::LocalSlotMeta& m);
+  std::optional<EvalVal> EvalStringBuiltinMethod(const ir::SimDesign& design,
+                                                 const StateBuffer& state, const EvalVal& recv,
+                                                 const ir::HvlMethodCallIrExpr& mc,
+                                                 const std::vector<Logic4>& locals, uint64_t now,
+                                                 uint32_t rec_depth);
+  bool ExecStringBuiltinStmt(const ir::SimDesign& design, StateBuffer& state, const EvalVal& recv,
+                             const ir::HvlMethodCallIrStmt& node, std::vector<Logic4>& locals,
+                             uint64_t now, ProcessId pid, uint32_t rec_depth);
+  std::optional<EvalVal> EvalQueueBuiltinMethod(uint32_t handle, const ir::HvlMethodCallIrExpr& mc);
+  Status ExecQueueBuiltinStmt(const ir::SimDesign& design, const StateBuffer& state,
+                              uint32_t handle, const ir::HvlMethodCallIrStmt& node,
+                              const std::vector<Logic4>& locals, uint64_t now, SourceLoc loc,
+                              uint32_t rec_depth);
+  bool StepAssocArrayIter(const ir::SimDesign& design, StateBuffer& state, uint32_t handle,
+                          std::string_view method, const std::vector<ir::IrExprPtr>& args,
+                          const std::vector<std::optional<ir::IrLvalue>>& arg_lvals,
+                          std::vector<Logic4>& locals, uint64_t now, ProcessId pid,
+                          uint32_t rec_depth);
+  std::optional<EvalVal> EvalAssocArrayBuiltinMethod(const ir::SimDesign& design,
+                                                     const StateBuffer& state, uint32_t handle,
+                                                     const ir::HvlMethodCallIrExpr& mc,
+                                                     const std::vector<Logic4>& locals,
+                                                     uint64_t now, uint32_t rec_depth);
+  void ExecAssocArrayBuiltinStmt(const ir::SimDesign& design, StateBuffer& state, uint32_t handle,
+                                 const ir::HvlMethodCallIrStmt& node, std::vector<Logic4>& locals,
+                                 uint64_t now, ProcessId pid, uint32_t rec_depth);
   void SampleCovergroupInstance(const ir::SimDesign& design, const StateBuffer& state,
                                 uint32_t cg_handle, const std::vector<ir::IrExprPtr>& args,
                                 const std::vector<Logic4>& caller_locals, uint64_t now,

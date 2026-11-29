@@ -231,6 +231,11 @@ void Lowerer::RegisterClassStaticField(ir::SimClassDef& def, const lang::VarDecl
       .loc = f.loc,
   });
   def.static_fields.emplace(f.name, ssid);
+  def.static_field_access.emplace(f.name, ir::ClassMemberAccess{
+                                              .is_local = f.is_local,
+                                              .is_protected = f.is_protected,
+                                              .owner_class = def.id,
+                                          });
 }
 
 Status Lowerer::EmitClassStaticInitProcess() {

@@ -157,6 +157,16 @@ class Lowerer {
       std::vector<std::pair<std::string, ir::IrExprPtr>>& captures);
   const ir::SimClassDef* InferClassDefOfExpr(const lang::Expr& e, std::optional<size_t> sidx,
                                              const LocalFrameBuilder* fb) const;
+  const ir::SimClassDef* ResolveExprClassDef(const lang::Expr& e, std::optional<size_t> sidx,
+                                             const LocalFrameBuilder* fb) const;
+  [[nodiscard]] bool IsSubclassOrSame(ClassId derived, ClassId base) const noexcept;
+  Status CheckMemberVisibility(std::string_view member_name, const ir::ClassMemberAccess& access,
+                               SourceLoc loc) const;
+  Status CheckFieldAccess(const ir::SimClassDef& cdef, std::string_view field_name,
+                          SourceLoc loc) const;
+  Status CheckMethodAccess(const ir::SimClassDef& cdef, std::string_view method_name,
+                           SourceLoc loc) const;
+  Status ValidateClassHierarchy();
   Result<ir::RandomizeIrExpr> LowerRandomizeCall(const lang::CallExpr& call,
                                                  std::optional<size_t> sidx, LocalFrameBuilder* fb,
                                                  const std::string& pkg_ctx);
@@ -198,7 +208,7 @@ class Lowerer {
                                          SourceLoc loc);
   std::optional<uint32_t> RegisterEnumType(const lang::ResolvedType& rt);
   uint32_t AddLocalSlot(LocalFrameBuilder& fb, std::string name, const lang::ResolvedType& rt,
-                        Logic4 init);
+                        Logic4 init, const std::vector<lang::RangeDim>& unpacked_dims = {});
   ir::HvlKind ClassifyHvlKind(const lang::ResolvedType& rt,
                               const std::vector<lang::ResolvedUnpackedDim>& udims) const;
   void CollectCovergroupsFromInstance(const lang::ElaboratedInstance& inst);

@@ -563,6 +563,9 @@ struct SubprogramDecl {
   bool is_virtual = false;
   bool is_static = false;
   bool is_extern = false;
+  bool is_pure = false;
+  bool is_local = false;
+  bool is_protected = false;
   DataType return_type;
   std::string name;
   std::vector<SubprogramArg> args;

@@ -92,6 +92,10 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
           // Class-scoped static field or class parameter (`Class#(T)::field`, `Class::param`).
           if (!node.scope_chain.empty() || !node.package_scope.empty()) {
             if (auto se = TryLowerScopedStaticExpr(node, sidx, expr.loc); se.has_value()) {
+              if (const auto cid = ResolveScopedClassTarget(node, sidx); cid.has_value()) {
+                SVPP_RETURN_IF_ERROR(
+                    CheckFieldAccess(design_.classes[cid->Index()], node.name, expr.loc));
+              }
               return std::move(*se);
             }
           }
@@ -235,12 +239,14 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
             const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
             if (const auto sfit = cdef.static_fields.find(node.name);
                 sfit != cdef.static_fields.end()) {
+              SVPP_RETURN_IF_ERROR(CheckFieldAccess(cdef, node.name, expr.loc));
               return std::make_unique<ir::IrExpr>(ir::IrExpr{
                   .node = ir::SignalReadExpr{.signal = sfit->second},
                   .loc = expr.loc,
               });
             }
             if (cdef.field_index.contains(node.name)) {
+              SVPP_RETURN_IF_ERROR(CheckFieldAccess(cdef, node.name, expr.loc));
               return std::make_unique<ir::IrExpr>(ir::IrExpr{
                   .node =
                       ir::ObjFieldReadIrExpr{.obj_expr = std::make_unique<ir::IrExpr>(ir::IrExpr{
@@ -304,6 +310,10 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
             }
           }
           // OOP object field / virtual interface signal read (`this.x`, `obj.x`, `vif.data`).
+          if (const ir::SimClassDef* cdef = ResolveExprClassDef(*node.base, sidx, fb);
+              cdef != nullptr) {
+            SVPP_RETURN_IF_ERROR(CheckFieldAccess(*cdef, node.member, expr.loc));
+          }
           SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr obj_e,
                                 LowerExpr(*node.base, sidx, fb, nullptr, pkg_ctx));
           return std::make_unique<ir::IrExpr>(ir::IrExpr{
@@ -400,6 +410,25 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                                                    .local_slot = std::nullopt,
                                                    .handle_expr = std::move(he),
                                                    .kind = hk,
+                                                   .key_expr = std::move(ke)},
+                    .loc = expr.loc,
+                });
+              }
+            }
+          }
+          // Local HVL collection read (`q[i]`, `q[$]`, `dyn[i]`, `map[k]`).
+          if (const auto* hid = std::get_if<lang::IdentExpr>(&node.base->node);
+              hid != nullptr && fb != nullptr && hid->scope_chain.empty() &&
+              hid->package_scope.empty()) {
+            if (const auto lit = fb->slot_by_name.find(hid->name); lit != fb->slot_by_name.end()) {
+              const ir::LocalSlotMeta& lmeta = (*fb->slots)[lit->second];
+              if (is_hvl_coll(lmeta.hvl_kind)) {
+                SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
+                                      LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
+                return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                    .node = ir::HvlIndexReadIrExpr{.handle_sig = SignalId::Invalid(),
+                                                   .local_slot = lit->second,
+                                                   .kind = lmeta.hvl_kind,
                                                    .key_expr = std::move(ke)},
                     .loc = expr.loc,
                 });
@@ -694,6 +723,7 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                   fmt::format("base class '{}' has no method '{}'", base_def.name, mem->member),
                   expr.loc));
             }
+            SVPP_RETURN_IF_ERROR(CheckMethodAccess(base_def, mem->member, expr.loc));
             const ir::SimSubprogram& callee_sub = design_.subprograms[mit->second];
             ir::FuncCallIrExpr fc;
             fc.subprogram_id = mit->second;
@@ -750,6 +780,10 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               return false;
             }();
             if (!is_child_mod) {
+              if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb);
+                  cdef != nullptr) {
+                SVPP_RETURN_IF_ERROR(CheckMethodAccess(*cdef, mem->member, expr.loc));
+              }
               SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr recv,
                                     LowerExpr(*mem->base, sidx, fb, nullptr, pkg_ctx));
               ir::HvlMethodCallIrExpr mc;
@@ -776,6 +810,7 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
             const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
             if (const auto smit = cdef.static_methods.find(cid->name);
                 smit != cdef.static_methods.end()) {
+              SVPP_RETURN_IF_ERROR(CheckMethodAccess(cdef, cid->name, expr.loc));
               const ir::SimSubprogram& callee_sub = design_.subprograms[smit->second];
               ir::FuncCallIrExpr fc;
               fc.subprogram_id = smit->second;
@@ -794,6 +829,7 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                   ir::IrExpr{.node = std::move(fc), .loc = expr.loc});
             }
             if (cdef.vtable.contains(cid->name)) {
+              SVPP_RETURN_IF_ERROR(CheckMethodAccess(cdef, cid->name, expr.loc));
               ir::HvlMethodCallIrExpr mc;
               mc.receiver = std::make_unique<ir::IrExpr>(
                   ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = expr.loc});

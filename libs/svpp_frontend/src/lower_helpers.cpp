@@ -268,6 +268,10 @@ Result<uint32_t> Lowerer::ResolveCallee(const lang::Expr& callee, std::optional<
   if (const auto* id = std::get_if<lang::IdentExpr>(&callee.node); id != nullptr) {
     if (!id->scope_chain.empty() || !id->package_scope.empty()) {
       if (const auto csub = TryResolveScopedClassMethod(*id, sidx); csub.has_value()) {
+        if (const auto cid = ResolveScopedClassTarget(*id, sidx); cid.has_value()) {
+          SVPP_RETURN_IF_ERROR(
+              CheckMethodAccess(design_.classes[cid->Index()], id->name, callee.loc));
+        }
         return *csub;
       }
     }

@@ -36,45 +36,20 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
     return;
   }
 
-  if (rkind == ir::HvlKind::kQueue) {
-    auto* q = hvl_heap.GetQueue(h);
-    if (q == nullptr) {
+  if (recv.is_string || rkind == ir::HvlKind::kString) {
+    if (mut_state_for_calls_ != nullptr &&
+        ExecStringBuiltinStmt(design, *mut_state_for_calls_, recv, node, locals, now, current_proc_,
+                              rec_depth)) {
       return;
     }
-    if (node.method == "push_back" && !node.args.empty()) {
-      const EvalVal v = EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
-      HvlValue hv = v.is_string ? HvlValue::FromString(v.str) : HvlValue::FromLogic(v.logic);
-      if (CheckHeapBudget(HvlHeap::EstimateValueBytes(hv))) {
-        q->elems.push_back(std::move(hv));
-      }
-    } else if (node.method == "push_front" && !node.args.empty()) {
-      const EvalVal v = EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
-      HvlValue hv = v.is_string ? HvlValue::FromString(v.str) : HvlValue::FromLogic(v.logic);
-      if (CheckHeapBudget(HvlHeap::EstimateValueBytes(hv))) {
-        q->elems.push_front(std::move(hv));
-      }
-    } else if (node.method == "pop_back" && !q->elems.empty()) {
-      hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(q->elems.back()));
-      q->elems.pop_back();
-    } else if (node.method == "pop_front" && !q->elems.empty()) {
-      hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(q->elems.front()));
-      q->elems.pop_front();
-    } else if (node.method == "delete") {
-      if (node.args.empty()) {
-        for (const HvlValue& e : q->elems) {
-          hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(e));
-        }
-        q->elems.clear();
-      } else {
-        const auto idx =
-            static_cast<size_t>(EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1)
-                                    .logic.ToU64()
-                                    .value_or(0));
-        if (idx < q->elems.size()) {
-          hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(q->elems[idx]));
-          q->elems.erase(q->elems.begin() + static_cast<std::ptrdiff_t>(idx));
-        }
-      }
+  }
+
+  if (rkind == ir::HvlKind::kQueue) {
+    if (auto st = ExecQueueBuiltinStmt(design, state, h, node, locals, now, SourceLoc::Unknown(),
+                                       rec_depth);
+        !st.has_value()) {
+      runtime_error = st.error();
+      stop_requested = true;
     }
     return;
   }
@@ -92,22 +67,9 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
   }
 
   if (rkind == ir::HvlKind::kAssocArray) {
-    if (node.method == "delete") {
-      if (auto* aa = hvl_heap.GetAssocArray(h); aa != nullptr) {
-        if (node.args.empty()) {
-          aa->int_map.clear();
-          aa->str_map.clear();
-        } else {
-          const EvalVal kv = EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
-          if (aa->key_is_string) {
-            aa->str_map.erase(kv.str);
-          } else {
-            const auto key =
-                static_cast<int64_t>(kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
-            aa->int_map.erase(key);
-          }
-        }
-      }
+    if (mut_state_for_calls_ != nullptr) {
+      ExecAssocArrayBuiltinStmt(design, *mut_state_for_calls_, h, node, locals, now, current_proc_,
+                                rec_depth);
     }
     return;
   }
