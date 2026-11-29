@@ -170,6 +170,13 @@ class Parser {
   Status ParseCallArgList(std::vector<ExprPtr>& args, std::vector<std::string>& arg_names,
                           bool allow_type_arg);
   Status ParseArrayWithClause(CallExpr& call);
+  // IEEE 1800 §6.6.7/§6.23/§11.12/§18.16/§18.17 clause extensions (`parser_clauses.cpp`).
+  Status ParseNettypeDecl(std::vector<ModuleItem>& items);
+  Status ParseLetDecl(std::vector<ModuleItem>& items);
+  Result<DataType> ParseTypeOpDataType();
+  Result<ExprPtr> ParseTypeOpExpr(SourceLoc loc);
+  Result<StmtPtr> ParseRandcaseStmt(SourceLoc loc);
+  Result<StmtPtr> ParseRandsequenceStmt(SourceLoc loc);
   Result<std::string> ExpectMemberName();
   Result<TypedefDecl> ParseSingleTypedef();
   [[nodiscard]] bool CanStartTaggedOperand() const noexcept;

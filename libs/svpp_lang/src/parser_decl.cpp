@@ -461,12 +461,21 @@ Result<DataType> Parser::ParseDataType() {
   DataType dt;
   dt.loc = Peek().loc;
 
-  // Optional `var` keyword (`var logic [7:0] x;`).
+  // Optional `var` keyword (`var logic [7:0] x;`, `var type(a+b) c;`).
   (void)Match(TokenKind::kKwVar);
+
+  // IEEE 1800-2023 §6.23 `type(expr_or_type)` data type operator.
+  if (Check(TokenKind::kKwType) && Peek(1).Is(TokenKind::kLParen)) {
+    return ParseTypeOpDataType();
+  }
 
   // Optional net kind (`wire`, `tri`, `tri0`, `tri1`, ...).
   if (IsNetKindToken(Peek().kind)) {
     dt.net_kind = TokenToNetKind(Advance().kind);
+    // Optional `scalared` / `vectored` qualifier (IEEE 1800 §6.9.2).
+    if (CheckIdentKw("scalared") || CheckIdentKw("vectored")) {
+      Advance();
+    }
     // Net may optionally be followed by `logic`/`reg`/`bit`/named type/signing/dims.
     if (Check(TokenKind::kKwLogic) || Check(TokenKind::kKwReg)) {
       Advance();
@@ -479,7 +488,15 @@ Result<DataType> Parser::ParseDataType() {
       dt.type_name = Advance().text;
     }
     ParseOptionalSigning(dt);
+    if (CheckIdentKw("scalared") || CheckIdentKw("vectored")) {
+      Advance();
+    }
     SVPP_RETURN_IF_ERROR(ParsePackedDims(dt.packed_dims));
+    // Optional net declaration delay: `wire #10 w;` or `wire #(1,2) [7:0] w;` (IEEE 1800 §10.3.3).
+    if (Match(TokenKind::kHash)) {
+      SVPP_ASSIGN_OR_RETURN(ExprPtr ignored_delay, ParseDelayExpr());
+      (void)ignored_delay;
+    }
     return dt;
   }
 
@@ -539,12 +556,48 @@ Result<DataType> Parser::ParseDataType() {
     while (!AtEof() && !Check(TokenKind::kRBrace)) {
       const SourceLoc eloc = Peek().loc;
       SVPP_ASSIGN_OR_RETURN(std::string ename, ExpectIdent("enum member name"));
+      // IEEE 1800-2023 §6.19.2 enum name sequence / range: `step[10]`, `stop[11:13]`.
+      std::optional<std::pair<int64_t, int64_t>> seq_range;
+      if (Match(TokenKind::kLBracket)) {
+        const Token t0 = Expect(TokenKind::kIntLiteral, "enum sequence bound").value_or(Token{});
+        if (!t0.Is(TokenKind::kIntLiteral)) {
+          return std::unexpected(
+              Error::Make(ErrorCode::kCompile, "expected integer in enum range", eloc));
+        }
+        const int64_t first_n = std::strtoll(t0.text.c_str(), nullptr, 10);
+        if (Match(TokenKind::kColon)) {
+          SVPP_ASSIGN_OR_RETURN(Token t1, Expect(TokenKind::kIntLiteral, "enum upper bound"));
+          const int64_t second_n = std::strtoll(t1.text.c_str(), nullptr, 10);
+          seq_range = std::make_pair(first_n, second_n);
+        } else {
+          seq_range = std::make_pair(int64_t{0}, first_n - 1);
+        }
+        SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
+      }
       ExprPtr val;
       if (Match(TokenKind::kAssign)) {
         SVPP_ASSIGN_OR_RETURN(val, ParseExpr());
       }
-      dt.enum_members.push_back(
-          EnumMemberDecl{.name = std::move(ename), .value = std::move(val), .loc = eloc});
+      if (seq_range.has_value()) {
+        const int64_t lo = seq_range->first;
+        const int64_t hi = seq_range->second;
+        const int64_t step = (lo <= hi) ? 1 : -1;
+        bool first_elem = true;
+        for (int64_t k = lo;; k += step) {
+          dt.enum_members.push_back(EnumMemberDecl{
+              .name = ename + std::to_string(k),
+              .value = first_elem ? std::move(val) : nullptr,
+              .loc = eloc,
+          });
+          first_elem = false;
+          if (k == hi) {
+            break;
+          }
+        }
+      } else {
+        dt.enum_members.push_back(
+            EnumMemberDecl{.name = std::move(ename), .value = std::move(val), .loc = eloc});
+      }
       if (!Match(TokenKind::kComma)) {
         break;
       }

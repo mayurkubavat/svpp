@@ -1,0 +1,452 @@
+// =============================================================================
+// tests/sim/svpp_ieee_clauses_test.cpp — IEEE 1800-2023 Clause Conformance Suite
+// =============================================================================
+// Self-contained GoogleTest suite locking in every IEEE 1800-2023 conformance
+// fix discovered via the sv-tests chapter-by-chapter scoreboard (Track 3),
+// ensuring permanent coverage in CTest, Sim-Only, and ASan/UBSan builds without
+// requiring any external corpus.
+// =============================================================================
+
+#include <gtest/gtest.h>
+
+#include <filesystem>
+#include <fstream>
+#include <string>
+
+#include "svpp/frontend/lower.hpp"
+#include "svpp/sim/kernel.hpp"
+
+namespace {
+
+svpp::Result<svpp::sim::RunResult> CompileAndRun(const std::string& src,
+                                                 const svpp::frontend::CompileOptions& copts = {},
+                                                 svpp::sim::RunOptions ropts = {}) {
+  auto design = svpp::frontend::CompileString("ieee_clauses_test.sv", src, copts);
+  if (!design.has_value()) {
+    return std::unexpected(design.error());
+  }
+  svpp::sim::Kernel kernel(*design, std::move(ropts));
+  return kernel.Run();
+}
+
+svpp::frontend::CompileResult CheckOnly(const std::string& src,
+                                        svpp::frontend::CompileOptions copts = {}) {
+  copts.allow_no_modules = true;
+  return svpp::frontend::CompileStringWithDiagnostics("ieee_clauses_check.sv", src, copts);
+}
+
+// =============================================================================
+// 1. P0 Crash Regression: Empty Macro Arguments & $display Null Args (§21.2.1 / §22.5.1)
+// =============================================================================
+
+TEST(SvppIeeeClausesTest, EmptyMacroArgsDisplayDoesNotCrashAndPrintsSpace) {
+  constexpr const char* kSrc = R"sv(
+    `define D(x,y) initial $display("start", x , y, "end");
+    `define MACRO1(a=5,b="B",c) initial $display(a,,b,,c);
+    module top();
+      `D("msg1", )
+      `D(, "msg2")
+      `D(,)
+      `MACRO1(1, , 3)
+      `MACRO1(, 2, )
+    endmodule
+  )sv";
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_NE(res->stdout_text.find("startmsg1"), std::string::npos);
+  EXPECT_NE(res->stdout_text.find("end"), std::string::npos);
+  EXPECT_NE(res->stdout_text.find("1 B 3"), std::string::npos);
+}
+
+// =============================================================================
+// 2. IEEE §5.6.4 / §22.14 `begin_keywords` & `end_keywords`
+// =============================================================================
+
+TEST(SvppIeeeClausesTest, BeginKeywordsAllowsLegacyVerilogIdentifiers) {
+  constexpr const char* kSrc = R"sv(
+    `begin_keywords "1364-2001"
+    module top();
+      reg logic;
+      initial begin
+        logic = 1'b1;
+        $display("logic=%0d", logic);
+      end
+    endmodule
+    `end_keywords
+  )sv";
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_NE(res->stdout_text.find("logic=1"), std::string::npos);
+}
+
+TEST(SvppIeeeClausesTest, EndKeywordsWithoutBeginRejected) {
+  const auto res = CheckOnly("`end_keywords\n");
+  EXPECT_FALSE(res.Ok());
+}
+
+// =============================================================================
+// 3. IEEE §5.7.1 Octal Literals (Sized, Unsized, 4-State X/Z)
+// =============================================================================
+
+TEST(SvppIeeeClausesTest, OctalIntegerLiteralsEvaluateAccurately) {
+  constexpr const char* kSrc = R"sv(
+    module top();
+      logic [31:0] a;
+      logic [5:0] b;
+      initial begin
+        a = 'o7460;
+        b = 6'o7x;
+        $display("a=%0d b=%b", a, b);
+      end
+    endmodule
+  )sv";
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  // 07460 octal == 3888 decimal; 6'o7x == 6'b111xxx
+  EXPECT_NE(res->stdout_text.find("a=3888 b=111xxx"), std::string::npos);
+}
+
+// =============================================================================
+// 4. IEEE §5.10 / §5.11 Assignment Patterns & §5.12 Attributes `(* ... *)`
+// =============================================================================
+
+TEST(SvppIeeeClausesTest, AttributesEverywhereAndPreserveAtStarSensitivity) {
+  constexpr const char* kSrc = R"sv(
+    (* optimize_power = 1 *)
+    module top();
+      (* fsm_state *) logic [7:0] a;
+      (* fsm_state = 0 *) logic [7:0] b;
+      logic [7:0] y;
+
+      always @(*) begin
+        (* full_case, parallel_case *)
+        case (a[1:0])
+          2'b00: y = a + (* mode = "cla" *) b;
+          default: y = a[0] ? (* no_glitch *) b : a;
+        endcase
+      end
+
+      initial begin
+        a = 8'd4;
+        b = 8'd7;
+        #1;
+        $display("y=%0d", y);
+      end
+    endmodule
+  )sv";
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_NE(res->stdout_text.find("y=11"), std::string::npos);
+}
+
+TEST(SvppIeeeClausesTest, AssignmentPatternsTypeKeyIndexKeyAndReplication) {
+  constexpr const char* kSrc = R"sv(
+    module top();
+      typedef struct { int a; int b; } ms_t;
+      ms_t ms;
+      typedef int triple [1:3];
+      triple b = '{1:1, default:0};
+      int n[1:2][1:6] = '{2{'{3{4, 5}}}};
+      initial begin
+        ms = '{default:1, int:0};
+      end
+    endmodule
+  )sv";
+  const auto res = CheckOnly(kSrc);
+  EXPECT_TRUE(res.Ok()) << res.diagnostics.FirstError().Format();
+}
+
+// =============================================================================
+// 5. IEEE §6 Data Types: nettype, scalared/vectored, enum ranges, type()
+// =============================================================================
+
+TEST(SvppIeeeClausesTest, Chapter6NettypeScalaredEnumRangeAndTypeOp) {
+  constexpr const char* kSrc = R"sv(
+    module top #(parameter type T = type(logic [11:0])) ();
+      nettype real real_net;
+      tri1 scalared [15:0] sv_vec = 0;
+      wire vectored [7:0] vv_vec;
+      enum {start = 10, step[4], stop[11:13]} e;
+      real a = 1.5;
+      real b = 2.5;
+      var type(a + b) c;
+      initial begin
+        e = stop13;
+        case (type(T))
+          type(logic[11:0]): $display("e=%0d step3=%0d", e, step3);
+          default: $stop;
+        endcase
+      end
+    endmodule
+  )sv";
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  // start=10, step0=11, step1=12, step2=13, step3=14, stop11=15, stop12=16, stop13=17
+  EXPECT_NE(res->stdout_text.find("e=17 step3=14"), std::string::npos);
+}
+
+// =============================================================================
+// 6. IEEE §8.12 Shallow Copy & §8.26 Interface Classes / implements
+// =============================================================================
+
+TEST(SvppIeeeClausesTest, InterfaceClassImplementsAndShallowCopy) {
+  constexpr const char* kSrc = R"sv(
+    module top();
+      interface class ihello#(type T = int);
+        pure virtual function void hello(T v);
+      endclass
+
+      interface class iextra;
+        pure virtual function void ping();
+      endclass
+
+      interface class icombined extends ihello#(int), iextra;
+      endclass
+
+      class Hello implements ihello#(int), iextra;
+        int x;
+        virtual function void hello(int v);
+          x = v;
+        endfunction
+        virtual function void ping();
+          $display("x=%0d", x);
+        endfunction
+      endclass
+
+      Hello obj0;
+      Hello obj1;
+      initial begin
+        obj0 = new;
+        obj0.hello(42);
+        obj0.ping();
+        obj1 = new obj0;
+      end
+    endmodule
+  )sv";
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_NE(res->stdout_text.find("x=42"), std::string::npos);
+}
+
+// =============================================================================
+// 7. IEEE §9 Labels/Event iff/Repeat, §10.3.3 Net Delay, §11.11/§11.12 let
+// =============================================================================
+
+TEST(SvppIeeeClausesTest, LabelsEventIffRepeatNetDelayMinTypMaxAndLet) {
+  constexpr const char* kSrc = R"sv(
+    macromodule top();
+      wire #10 w;
+      logic clk = 0;
+      logic en = 1;
+      logic [3:0] a = 12;
+      logic [3:0] b = 15;
+      logic [3:0] c = 7;
+      logic d;
+      logic y;
+
+      assign w = a[0];
+
+      let op(x, y_in, z) = |((x | y_in) & z);
+
+      always @(posedge clk iff en == 1)
+        y <= a[0];
+
+      initial
+        seq_lbl: begin
+          #(10:20:30) d = op(.x(a), .y_in(b), .z(c));
+          $display("t=%0t d=%0d", $time, d);
+        end: seq_lbl
+
+      initial
+        par_lbl: fork
+          y = repeat(2) @(posedge clk) a[0];
+        join_none: par_lbl
+    endmodule
+  )sv";
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_NE(res->stdout_text.find("t=20 d=1"), std::string::npos);
+}
+
+// =============================================================================
+// 8. IEEE §12.6 Multi-Variable Pattern Matching, §14.3 Global Clocking, §16 SVA
+// =============================================================================
+
+TEST(SvppIeeeClausesTest, PatternMatchingGlobalClockingAndDeferredAsserts) {
+  constexpr const char* kSrc = R"sv(
+    module top();
+      logic clk = 0;
+      logic a = 1;
+      logic b = 1;
+
+      global clocking ck1 @(posedge clk); endclocking
+      assert final (a != 0);
+      assert #0 (a != 0);
+      assert property (@(posedge clk) a iff b);
+
+      typedef union tagged {
+        struct { bit [3:0] val1, val2; } s_a;
+        struct { bit [7:0] val1, val2; } s_b;
+      } u_t;
+      u_t tmp;
+
+      initial begin
+        expect (@(posedge clk) a ##1 b);
+        case (tmp) matches
+          tagged s_a '{.v1, .v2}: $display("a %0d %0d", v1, v2);
+          tagged s_b '{0, .v}: $display("b %0d", v);
+        endcase
+        if (tmp matches tagged s_a '{4'b01zx, .v})
+          $display("if %0d", v);
+      end
+    endmodule
+  )sv";
+  const auto res = CheckOnly(kSrc);
+  EXPECT_TRUE(res.Ok()) << res.diagnostics.FirstError().Format();
+}
+
+// =============================================================================
+// 9. IEEE §18.16 randcase, §18.17 randsequence, §18.5.14.2 disable soft, $unit fn
+// =============================================================================
+
+TEST(SvppIeeeClausesTest, UnitFunctionRandcaseAndRandsequenceFullSemantics) {
+  constexpr const char* kSrc = R"sv(
+    function int run_randcase(int y);
+      int a;
+      randcase
+        y - y : a = 5;
+        y + y : a = 10;
+      endcase
+      return a;
+    endfunction
+
+    function int run_randseq_all();
+      int x = 0;
+      int sw = 1;
+      randsequence(main)
+        main : first second third fourth fifth;
+        first : w_hi := 1 | w_lo := 0;
+        w_hi : { x = x + 2; };
+        w_lo : { x = x + 99; };
+        second : if (sw) add(10) else add(1);
+        third : case (sw)
+          0 : add(100);
+          1 : repeat(3) add(2);
+          default : add(200);
+        endcase;
+        fourth : rand join (0.5) add(5) early_ret;
+        early_ret : { x = x + 4; return; x = x + 500; };
+        fifth : { break; } add(1000);
+        void add(int v) : { x = x + v; };
+      endsequence
+      return x;
+    endfunction
+
+    module top();
+      initial begin
+        // 2 + 10 + 3*2 + 5 + 4 = 27
+        $display("rc=%0d rs=%0d", run_randcase(6), run_randseq_all());
+      end
+    endmodule
+  )sv";
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_NE(res->stdout_text.find("rc=10 rs=27"), std::string::npos);
+}
+
+TEST(SvppIeeeClausesTest, RandsequenceUnknownProductionRejected) {
+  constexpr const char* kSrc = R"sv(
+    function int F();
+      int x = 0;
+      randsequence(main)
+        main : first typo_prod;
+        first : { x = 1; };
+      endsequence
+      return x;
+    endfunction
+  )sv";
+  const auto res = CheckOnly(kSrc);
+  EXPECT_FALSE(res.Ok());
+}
+
+#ifdef SVPP_HAS_CRAVE
+TEST(SvppIeeeClausesTest, DisableSoftConstraintAccepted) {
+  svpp::frontend::CompileOptions copts;
+  copts.features.enable_crv = true;
+  constexpr const char* kSrc = R"sv(
+    class C;
+      rand int b;
+      constraint c1 { soft b > 4; }
+      constraint c2 { disable soft b; }
+      constraint c3 { soft b == 20; }
+    endclass
+  )sv";
+  const auto res = CheckOnly(kSrc, copts);
+  EXPECT_TRUE(res.Ok()) << res.diagnostics.FirstError().Format();
+}
+#endif
+
+// =============================================================================
+// 10. IEEE §20.6 $typename(type) & §22 Preprocessor Directives Validation
+// =============================================================================
+
+TEST(SvppIeeeClausesTest, TypenameTypeArgumentAndModuleLessCheck) {
+  constexpr const char* kSrc = R"sv(
+    module top();
+      initial begin
+        $display("tn=%s", $typename(logic [3:0]));
+      end
+    endmodule
+  )sv";
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_NE(res->stdout_text.find("tn="), std::string::npos);
+
+  // Module-less valid preprocessing unit passes allow_no_modules check.
+  const auto pp_only = CheckOnly("`define FOUR 4\n`pragma reset protect\n`line 10 \"a.sv\" 1\n");
+  EXPECT_TRUE(pp_only.Ok()) << pp_only.diagnostics.FirstError().Format();
+}
+
+TEST(SvppIeeeClausesTest, PreprocessorDirectivesStrictNegativeChecks) {
+  // Cannot redefine compiler directive as macro (§22.5.1).
+  EXPECT_FALSE(CheckOnly("`define define \"illegal\"\n").Ok());
+  // Too many actual arguments to function-like macro (§22.5.1).
+  EXPECT_FALSE(CheckOnly("`define D(x,y) x+y\n`D(,,)\n").Ok());
+  // Missing pragma name (§22.11).
+  EXPECT_FALSE(CheckOnly("`pragma\n").Ok());
+  // Illegal `line forms (§22.12).
+  EXPECT_FALSE(CheckOnly("`line 1 \"somefile\" 3\n").Ok());
+  EXPECT_FALSE(CheckOnly("`line 1 somefile 2\n").Ok());
+  EXPECT_FALSE(CheckOnly("`line -12 \"somefile\" 1\n").Ok());
+  EXPECT_FALSE(CheckOnly("`line 1 \"somefile\"\n").Ok());
+  EXPECT_FALSE(CheckOnly("`line 1\n").Ok());
+  // Illegal `unconnected_drive / `nounconnected_drive (§22.9).
+  EXPECT_FALSE(CheckOnly("`unconnected_drive\n`nounconnected_drive\n").Ok());
+  EXPECT_FALSE(CheckOnly("`unconnected_drive pull2\n`nounconnected_drive\n").Ok());
+  EXPECT_FALSE(CheckOnly("`unconnected_drive pull0\n`nounconnected_drive pull0\n").Ok());
+}
+
+TEST(SvppIeeeClausesTest, IncludeViaMacroExpansionWorks) {
+  const auto tmp_dir = std::filesystem::temp_directory_path() / "svpp_ieee_clauses_inc_macro_test";
+  std::filesystem::create_directories(tmp_dir);
+  const auto inc_file = tmp_dir / "inc_target.sv";
+  {
+    std::ofstream ofs(inc_file);
+    ofs << "`define INC_VAL 77\n";
+  }
+  svpp::frontend::CompileOptions copts;
+  copts.include_dirs.push_back(tmp_dir);
+  constexpr const char* kSrc = R"sv(
+    `define MAKE_STR(f) `"f`"
+    `include `MAKE_STR(inc_target.sv)
+    module top();
+      initial $display("v=%0d", `INC_VAL);
+    endmodule
+  )sv";
+  const auto res = CompileAndRun(kSrc, copts);
+  std::filesystem::remove_all(tmp_dir);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_NE(res->stdout_text.find("v=77"), std::string::npos);
+}
+
+}  // namespace

@@ -626,13 +626,20 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
         else if (cid->name == "$fatal")
           ds.kind = ir::DisplayKind::kFatal;
         for (const lang::ExprPtr& a : call->args) {
+          if (a == nullptr) {
+            // IEEE 1800 §21.2.1: a null argument in $display/$write/$strobe/$monitor displays a
+            // single space character.
+            ds.args.push_back(std::make_unique<ir::IrExpr>(
+                ir::IrExpr{.node = ir::StringConstExpr{.value = " "}, .loc = expr.loc}));
+            continue;
+          }
           SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ia, LowerExpr(*a, sidx, fb, nullptr, pkg_ctx));
           ds.args.push_back(std::move(ia));
         }
         return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(ds), .loc = expr.loc});
       }
       if (cid->name == "$readmemh" || cid->name == "$readmemb") {
-        if (call->args.size() < 2) {
+        if (call->args.size() < 2 || call->args[0] == nullptr || call->args[1] == nullptr) {
           return std::unexpected(
               Error::Make(ErrorCode::kElaboration,
                           fmt::format("{} requires at least 2 arguments", cid->name), expr.loc));
@@ -655,17 +662,18 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
         rm.is_hex = (cid->name == "$readmemh");
         rm.filename_expr = std::move(fname);
         rm.array = ait->second;
-        if (call->args.size() >= 3) {
+        if (call->args.size() >= 3 && call->args[2] != nullptr) {
           SVPP_ASSIGN_OR_RETURN(rm.start_expr,
                                 LowerExpr(*call->args[2], sidx, fb, nullptr, pkg_ctx));
         }
-        if (call->args.size() >= 4) {
+        if (call->args.size() >= 4 && call->args[3] != nullptr) {
           SVPP_ASSIGN_OR_RETURN(rm.finish_expr,
                                 LowerExpr(*call->args[3], sidx, fb, nullptr, pkg_ctx));
         }
         return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(rm), .loc = expr.loc});
       }
-      if (cid->name == "$cast" && call->args.size() >= 2) {
+      if (cid->name == "$cast" && call->args.size() >= 2 && call->args[0] != nullptr &&
+          call->args[1] != nullptr) {
         SVPP_ASSIGN_OR_RETURN(ir::IrLvalue dst, LowerLvalue(*call->args[0], sidx, fb));
         SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr src,
                               LowerExpr(*call->args[1], sidx, fb, nullptr, pkg_ctx));
@@ -689,7 +697,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
           fio.kind = ir::FileIoIrStmt::Kind::kFgets;
         }
         if (fio.kind == ir::FileIoIrStmt::Kind::kFgets) {
-          if (call->args.size() >= 2) {
+          if (call->args.size() >= 2 && call->args[0] != nullptr && call->args[1] != nullptr) {
             SVPP_ASSIGN_OR_RETURN(fio.fd_expr,
                                   LowerExpr(*call->args[1], sidx, fb, nullptr, pkg_ctx));
             SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr str_e,
@@ -701,9 +709,15 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
               fio.arg_lvals.emplace_back(std::nullopt);
             }
           }
-        } else if (!call->args.empty()) {
+        } else if (!call->args.empty() && call->args[0] != nullptr) {
           SVPP_ASSIGN_OR_RETURN(fio.fd_expr, LowerExpr(*call->args[0], sidx, fb, nullptr, pkg_ctx));
           for (size_t i = 1; i < call->args.size(); ++i) {
+            if (call->args[i] == nullptr) {
+              fio.args.push_back(std::make_unique<ir::IrExpr>(
+                  ir::IrExpr{.node = ir::StringConstExpr{.value = " "}, .loc = expr.loc}));
+              fio.arg_lvals.emplace_back(std::nullopt);
+              continue;
+            }
             SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ia,
                                   LowerExpr(*call->args[i], sidx, fb, nullptr, pkg_ctx));
             fio.args.push_back(std::move(ia));

@@ -214,7 +214,7 @@ Status Parser::ParseSubprogramArgs(std::vector<SubprogramArg>& args) {
 Result<ClassDecl> Parser::ParseClassDecl() {
   ClassDecl cls;
   cls.loc = Peek().loc;
-  if (Match(TokenKind::kKwVirtual)) {
+  if (Match(TokenKind::kKwVirtual) || Match(TokenKind::kKwInterface)) {
     cls.is_virtual = true;
   }
   SVPP_RETURN_IF_ERROR(Expect(TokenKind::kKwClass, "'class'"));
@@ -229,12 +229,45 @@ Result<ClassDecl> Parser::ParseClassDecl() {
   }
   if (Match(TokenKind::kKwExtends)) {
     SVPP_ASSIGN_OR_RETURN(cls.base_name, ExpectIdent("base class name"));
+    if (Match(TokenKind::kDoubleColon)) {
+      SVPP_ASSIGN_OR_RETURN(std::string scoped_base, ExpectIdent("scoped base class name"));
+      cls.base_name = scoped_base;
+    }
     if (Match(TokenKind::kHash)) {
       SVPP_RETURN_IF_ERROR(ParseClassParamArgs(cls.base_param_args));
     }
     if (Check(TokenKind::kLParen)) {
       SVPP_RETURN_IF_ERROR(SkipBalancedParens());
     }
+    // IEEE 1800 §8.26: `interface class C extends A, B;` multiple base interfaces.
+    while (Match(TokenKind::kComma)) {
+      SVPP_ASSIGN_OR_RETURN(std::string extra_base, ExpectIdent("base interface class name"));
+      (void)extra_base;
+      if (Match(TokenKind::kDoubleColon)) {
+        SVPP_ASSIGN_OR_RETURN(std::string scoped_extra, ExpectIdent("scoped base class name"));
+        (void)scoped_extra;
+      }
+      if (Match(TokenKind::kHash)) {
+        std::vector<ClassParamArg> ignored_args;
+        SVPP_RETURN_IF_ERROR(ParseClassParamArgs(ignored_args));
+      }
+    }
+  }
+  // IEEE 1800 §8.26.2: `class C [extends Base] implements I1, I2#(T);`
+  if (CheckIdentKw("implements")) {
+    Advance();
+    do {
+      SVPP_ASSIGN_OR_RETURN(std::string iface_name, ExpectIdent("implemented interface class"));
+      (void)iface_name;
+      if (Match(TokenKind::kDoubleColon)) {
+        SVPP_ASSIGN_OR_RETURN(std::string scoped_if, ExpectIdent("scoped interface class"));
+        (void)scoped_if;
+      }
+      if (Match(TokenKind::kHash)) {
+        std::vector<ClassParamArg> ignored_args;
+        SVPP_RETURN_IF_ERROR(ParseClassParamArgs(ignored_args));
+      }
+    } while (Match(TokenKind::kComma));
   }
   SVPP_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
 
@@ -439,6 +472,10 @@ Result<ClassDecl> Parser::ParseClassDecl() {
 
 [[nodiscard]] bool Parser::LooksLikeLocalVarDecl() const noexcept {
   const TokenKind k = Peek(0).kind;
+  if (k == TokenKind::kIdent &&
+      (Peek(0).text == "randcase" || Peek(0).text == "randsequence" || Peek(0).text == "expect")) {
+    return false;
+  }
   if (k == TokenKind::kKwStatic || k == TokenKind::kKwAutomatic || k == TokenKind::kKwConst ||
       IsBuiltinTypeStart(k)) {
     // Distinguish `int'(x)` cast expression from `int x;` declaration.

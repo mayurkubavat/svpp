@@ -548,6 +548,17 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
     }
   }
 
+  // 1c. Register `$unit`-level functions/tasks (skipping out-of-block `Class::method`).
+  for (const auto& [uname, usub] : elab_.unit_subprograms) {
+    if (usub == nullptr || uname.find("::") != std::string::npos) {
+      continue;
+    }
+    const uint32_t id = RegisterSubprogramStub("$unit::" + uname, std::nullopt, *usub);
+    unit_subprograms_.insert_or_assign(uname, id);
+    pending_subprograms_.push_back(
+        PendingSubprogram{.id = id, .scope_idx = std::nullopt, .pkg_name = {}, .decl = usub});
+  }
+
   // 2. Instance subprograms & package imports into each scope.
   for (size_t sidx = 0; sidx < scopes_.size(); ++sidx) {
     ScopeContext& ctx = scopes_[sidx];

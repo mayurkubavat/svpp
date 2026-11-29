@@ -690,6 +690,7 @@ CompileResult RunCompilePipeline(std::shared_ptr<lang::SourceManager> sm,
   lang::ElaborateOptions elab_opts;
   elab_opts.top_module = options.top_module;
   elab_opts.param_overrides = options.param_overrides;
+  elab_opts.allow_no_modules = options.allow_no_modules;
   elab_opts.sources = res.sources.get();
   elab_opts.diagnostics = &res.diagnostics;
   auto elab = lang::Elaborate(*cu, elab_opts);

@@ -132,6 +132,45 @@ Result<ExprPtr> Parser::ParseMatchesExpr(ExprPtr lhs, SourceLoc loc) {
     } else {
       SVPP_ASSIGN_OR_RETURN(me.bind_var, ExpectIdent("pattern variable name"));
     }
+  } else if (Match(TokenKind::kTickLBrace)) {
+    // IEEE 1800-2023 §12.6 structure/array pattern inside `tagged m '{.v1, 0}`:
+    me.is_wildcard = true;
+    if (!Check(TokenKind::kRBrace)) {
+      do {
+        if (Match(TokenKind::kDotStar)) {
+          // wildcard element
+        } else if (Match(TokenKind::kDot)) {
+          if (!Match(TokenKind::kStar)) {
+            SVPP_ASSIGN_OR_RETURN(std::string bname, ExpectIdent("pattern bind variable"));
+            if (me.bind_var.empty()) {
+              me.bind_var = std::move(bname);
+            } else {
+              me.extra_bind_vars.push_back(std::move(bname));
+            }
+          }
+        } else if (Check(TokenKind::kIdent) && Peek(1).Is(TokenKind::kColon)) {
+          Advance();
+          Advance();
+          if (Match(TokenKind::kDot)) {
+            if (!Match(TokenKind::kStar)) {
+              SVPP_ASSIGN_OR_RETURN(std::string bname, ExpectIdent("pattern bind variable"));
+              if (me.bind_var.empty()) {
+                me.bind_var = std::move(bname);
+              } else {
+                me.extra_bind_vars.push_back(std::move(bname));
+              }
+            }
+          } else {
+            SVPP_ASSIGN_OR_RETURN(ExprPtr ignored_p, ParseExpr());
+            (void)ignored_p;
+          }
+        } else {
+          SVPP_ASSIGN_OR_RETURN(ExprPtr ignored_p, ParseExpr());
+          (void)ignored_p;
+        }
+      } while (Match(TokenKind::kComma));
+    }
+    SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRBrace, "'}' in pattern"));
   } else if (CanStartTaggedOperand()) {
     SVPP_ASSIGN_OR_RETURN(me.literal_pat, ParseExprPrec(9));
   } else {

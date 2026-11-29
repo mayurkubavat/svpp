@@ -307,6 +307,45 @@ class Scanner {
         }
         continue;
       }
+      // IEEE 1800-2023 §5.12 attribute instance `(* attr_spec, ... *)`.
+      // Preserve `@(*)` combinational sensitivity lists where `(*` is followed directly by `)`.
+      if (c == '(' && pos_ + 1 < src_.size() && src_[pos_ + 1] == '*') {
+        size_t look = pos_ + 2;
+        while (look < src_.size() && std::isspace(static_cast<unsigned char>(src_[look])) != 0) {
+          ++look;
+        }
+        if (look < src_.size() && src_[look] != ')') {
+          pos_ += 2;
+          bool in_str = false;
+          while (pos_ + 1 < src_.size()) {
+            if (in_str) {
+              if (src_[pos_] == '\\' && pos_ + 1 < src_.size()) {
+                pos_ += 2;
+                continue;
+              }
+              if (src_[pos_] == '"') {
+                in_str = false;
+              }
+              ++pos_;
+              continue;
+            }
+            if (src_[pos_] == '"') {
+              in_str = true;
+              ++pos_;
+              continue;
+            }
+            if (src_[pos_] == '*' && src_[pos_ + 1] == ')') {
+              pos_ += 2;
+              break;
+            }
+            if (src_[pos_] == '\n') {
+              at_line_start_ = true;
+            }
+            ++pos_;
+          }
+          continue;
+        }
+      }
       break;
     }
   }

@@ -137,7 +137,21 @@ Result<AstConstraintItem> Parser::ParseConstraintItem() {
     return AstConstraintItem{.node = std::move(ie), .loc = loc};
   }
 
-  // 5. Optional `soft` prefix (IEEE 1800 §18.5.14)
+  // 5. `disable soft <ref>;` (IEEE 1800 §18.5.14.2) & optional `soft` prefix (§18.5.14)
+  if (Match(TokenKind::kKwDisable)) {
+    if (!CheckIdentKw("soft")) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kCompile, "expected 'soft' after 'disable' in constraint", loc));
+    }
+    Advance();  // 'soft'
+    SVPP_ASSIGN_OR_RETURN(ExprPtr target, ParseExpr());
+    (void)target;
+    SVPP_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
+    AstConstraintExpr nop;
+    nop.expr = std::make_unique<Expr>(Expr{.node = IntLiteralExpr{.raw = "1"}, .loc = loc});
+    return AstConstraintItem{.node = std::move(nop), .loc = loc};
+  }
+  // 5b. Optional `soft` prefix (IEEE 1800 §18.5.14)
   bool is_soft = false;
   if (Check(TokenKind::kIdent) && Peek().text == "soft" && !Peek(1).Is(TokenKind::kSemicolon) &&
       !Peek(1).Is(TokenKind::kAssign)) {

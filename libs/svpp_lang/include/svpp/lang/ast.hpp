@@ -328,9 +328,10 @@ struct TaggedExpr {
 struct MatchesExpr {
   ExprPtr expr;
   std::string member;
-  std::string bind_var;      ///< Non-empty for `.v` pattern binding.
-  bool is_wildcard = false;  ///< True for `.*` or omitted sub-pattern.
-  ExprPtr literal_pat;       ///< Non-null for constant/expression sub-pattern (`tagged Valid 42`).
+  std::string bind_var;                      ///< Non-empty for `.v` pattern binding.
+  std::vector<std::string> extra_bind_vars;  ///< Additional `.v2` bindings in struct patterns.
+  bool is_wildcard = false;                  ///< True for `.*` or omitted sub-pattern.
+  ExprPtr literal_pat;                       ///< Non-null for constant/expression sub-pattern.
 };
 
 /// IEEE 1800-2023 §11.4.14 streaming concatenation (`{>>{...}}`, `{<<8{...}}`, `{<<byte{...}}`).

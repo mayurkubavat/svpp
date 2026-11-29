@@ -251,7 +251,7 @@ Result<ExprPtr> Parser::ParsePrimaryAndPostfix() {
       } else {
         const bool allow_type_arg = [&]() {
           if (const auto* id = std::get_if<IdentExpr>(&call.callee->node); id != nullptr) {
-            return id->name == "$bits";
+            return id->name == "$bits" || id->name == "$typename";
           }
           return false;
         }();
@@ -367,7 +367,8 @@ Result<ExprPtr> Parser::ParsePrimary() {
     return ParseTaggedExpr(loc);
   }
 
-  // `new(...)` (including named `new(.field(val))`) or `new[size]`
+  // `new(...)` (including named `new(.field(val))`), `new[size]`, or shallow copy `new orig`
+  // (§8.12)
   if (Match(TokenKind::kKwNew)) {
     NewExpr ne;
     if (Match(TokenKind::kLBracket)) {
@@ -377,8 +378,17 @@ Result<ExprPtr> Parser::ParsePrimary() {
     if (Match(TokenKind::kLParen)) {
       SVPP_RETURN_IF_ERROR(ParseCallArgList(ne.args, ne.arg_names, /*allow_type_arg=*/false));
       SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+    } else if (Check(TokenKind::kIdent)) {
+      SVPP_ASSIGN_OR_RETURN(ExprPtr copy_src, ParsePrimaryAndPostfix());
+      ne.args.push_back(std::move(copy_src));
+      ne.arg_names.emplace_back();
     }
     return std::make_unique<Expr>(Expr{.node = std::move(ne), .loc = loc});
+  }
+
+  // IEEE 1800-2023 §6.23 `type(expr_or_type)` operator in expressions.
+  if (t.Is(TokenKind::kKwType) && Peek(1).Is(TokenKind::kLParen)) {
+    return ParseTypeOpExpr(loc);
   }
 
   // Keyword type cast: `signed'(x)`, `unsigned'(x)`, `int'(x)`, `logic'(x)`, `void'(x)`, ...
@@ -469,14 +479,22 @@ Result<ExprPtr> Parser::ParsePrimary() {
     return std::make_unique<Expr>(Expr{.node = std::move(id), .loc = loc});
   }
 
-  // Parenthesized expression `(expr)`
+  // Parenthesized expression `(expr)` or min:typ:max `(min : typ : max)` (§11.11)
   if (Match(TokenKind::kLParen)) {
     SVPP_ASSIGN_OR_RETURN(ExprPtr inner, ParseExpr());
+    if (Match(TokenKind::kColon)) {
+      SVPP_ASSIGN_OR_RETURN(ExprPtr typ, ParseExpr());
+      SVPP_RETURN_IF_ERROR(Expect(TokenKind::kColon, "':' in min:typ:max expression"));
+      SVPP_ASSIGN_OR_RETURN(ExprPtr max_e, ParseExpr());
+      (void)max_e;
+      SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+      return typ;
+    }
     SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
     return inner;
   }
 
-  // Assignment pattern `'{a, b}` or `'{tag: 4'h5, default: '0}`
+  // Assignment pattern `'{a, b}`, `'{tag: 4'h5, default: '0}`, `'{int: 0}`, `'{1: 1}`, `'{N{a, b}}`
   if (Match(TokenKind::kTickLBrace)) {
     AssignPatternExpr pat;
     if (!Check(TokenKind::kRBrace)) {
@@ -485,14 +503,47 @@ Result<ExprPtr> Parser::ParsePrimary() {
           SVPP_RETURN_IF_ERROR(Expect(TokenKind::kColon, "':' after 'default'"));
           SVPP_ASSIGN_OR_RETURN(ExprPtr val, ParseExpr());
           pat.items.push_back(PatternItem{.key = "default", .value = std::move(val)});
+        } else if (IsBuiltinTypeStart(Peek().kind) && !Peek(1).Is(TokenKind::kTick)) {
+          // Type-keyed assignment pattern item (`int: 0`, `logic [3:0]: '1`, §5.10).
+          const std::string tkey = Peek().text;
+          SVPP_ASSIGN_OR_RETURN(DataType ignored_dt, ParseDataType());
+          (void)ignored_dt;
+          SVPP_RETURN_IF_ERROR(Expect(TokenKind::kColon, "':' after type key"));
+          SVPP_ASSIGN_OR_RETURN(ExprPtr val, ParseExpr());
+          pat.items.push_back(PatternItem{.key = tkey, .value = std::move(val)});
         } else if (Check(TokenKind::kIdent) && Peek(1).Is(TokenKind::kColon)) {
           std::string key = Advance().text;
           Advance();  // ':'
           SVPP_ASSIGN_OR_RETURN(ExprPtr val, ParseExpr());
           pat.items.push_back(PatternItem{.key = std::move(key), .value = std::move(val)});
         } else {
-          SVPP_ASSIGN_OR_RETURN(ExprPtr val, ParseExpr());
-          pat.items.push_back(PatternItem{.key = std::nullopt, .value = std::move(val)});
+          SVPP_ASSIGN_OR_RETURN(ExprPtr first, ParseExpr());
+          if (Match(TokenKind::kColon)) {
+            // Expression/index-keyed assignment pattern item (`1: 1`, `2+1: x`, §5.11).
+            SVPP_ASSIGN_OR_RETURN(ExprPtr val, ParseExpr());
+            std::string kstr;
+            if (const auto* il = std::get_if<IntLiteralExpr>(&first->node); il != nullptr) {
+              kstr = il->raw;
+            }
+            pat.items.push_back(PatternItem{.key = std::move(kstr), .value = std::move(val)});
+          } else if (Match(TokenKind::kLBrace)) {
+            // Replicated assignment pattern `'{N{a, b}}` (§5.10 / §5.11).
+            ReplicateExpr rep;
+            rep.count = std::move(first);
+            if (!Check(TokenKind::kRBrace)) {
+              do {
+                SVPP_ASSIGN_OR_RETURN(ExprPtr elem, ParseExpr());
+                rep.elements.push_back(std::move(elem));
+              } while (Match(TokenKind::kComma));
+            }
+            SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRBrace, "'}'"));
+            pat.items.push_back(PatternItem{
+                .key = std::nullopt,
+                .value = std::make_unique<Expr>(Expr{.node = std::move(rep), .loc = loc}),
+            });
+          } else {
+            pat.items.push_back(PatternItem{.key = std::nullopt, .value = std::move(first)});
+          }
         }
       } while (Match(TokenKind::kComma));
     }

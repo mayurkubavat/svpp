@@ -161,6 +161,16 @@ using pp_detail::ReadLogicalLine;
 using pp_detail::SkipSpacesNoNewline;
 using pp_detail::Trim;
 
+bool IsCompilerDirectiveName(std::string_view name) noexcept {
+  return name == "define" || name == "undef" || name == "undefineall" || name == "include" ||
+         name == "ifdef" || name == "ifndef" || name == "elsif" || name == "else" ||
+         name == "endif" || name == "timescale" || name == "default_nettype" ||
+         name == "resetall" || name == "celldefine" || name == "endcelldefine" ||
+         name == "unconnected_drive" || name == "nounconnected_drive" || name == "line" ||
+         name == "pragma" || name == "begin_keywords" || name == "end_keywords" ||
+         name == "__FILE__" || name == "__LINE__";
+}
+
 void SkipDefineParamWs(std::string_view text, size_t& pos) noexcept {
   while (pos < text.size()) {
     if (text[pos] == ' ' || text[pos] == '\t' || text[pos] == '\r') {
@@ -205,6 +215,12 @@ Status Preprocessor::ParseDefine(std::string_view text, size_t& pos, SourceLoc l
   MacroDef def;
   def.name = std::string(text.substr(id_start, pos - id_start));
   def.def_loc = loc;
+  if (IsCompilerDirectiveName(def.name)) {
+    (void)ReadLogicalLine(text, pos);
+    return EmitOrFail(DiagnosticCode::kPpDirectiveSyntax,
+                      fmt::format("cannot redefine compiler directive '`{}' as macro", def.name),
+                      loc, static_cast<uint32_t>(7 + def.name.size()));
+  }
 
   // Function-like macro requires `(` IMMEDIATELY after the name (no whitespace, IEEE 1800 §22.5.1).
   if (pos < text.size() && text[pos] == '(') {
@@ -370,6 +386,13 @@ Result<std::string> Preprocessor::SubstituteMacro(const MacroDef& def,
                                                   SourceLoc call_loc) const {
   std::unordered_map<std::string_view, std::string> bindings;
   if (def.function_like) {
+    if (args.size() > def.params.size()) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kCompile,
+                      fmt::format("macro '`{}' expects at most {} arguments, got {}", def.name,
+                                  def.params.size(), args.size()),
+                      call_loc));
+    }
     for (size_t i = 0; i < def.params.size(); ++i) {
       if (i < args.size() && !args[i].empty()) {
         bindings.emplace(def.params[i], args[i]);

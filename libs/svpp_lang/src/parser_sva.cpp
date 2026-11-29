@@ -176,6 +176,44 @@ Status Parser::ParseConcurrentAssertDecl(std::vector<ModuleItem>& items, std::st
   } else if (kw.Is(TokenKind::kKwCover)) {
     ca.kind = ConcurrentAssertDecl::Kind::kCover;
   }
+  // IEEE 1800-2023 §16.4 module-level deferred immediate assertion:
+  // `assert #0 (cond) ...`, `assert final (cond) ...`, `assume final (cond)`, `cover #0 (cond)`.
+  if (Check(TokenKind::kHash) || Check(TokenKind::kKwFinal) || Check(TokenKind::kLParen)) {
+    ImmediateAssertStmt ia;
+    if (kw.Is(TokenKind::kKwAssume)) {
+      ia.kind = ImmediateAssertStmt::Kind::kAssume;
+    } else if (kw.Is(TokenKind::kKwCover)) {
+      ia.kind = ImmediateAssertStmt::Kind::kCover;
+    }
+    if (Match(TokenKind::kHash)) {
+      SVPP_RETURN_IF_ERROR(Expect(TokenKind::kIntLiteral, "'0' after '#'"));
+      ia.defer_kind = ImmediateAssertStmt::DeferKind::kObserved;
+    } else if (Match(TokenKind::kKwFinal)) {
+      ia.defer_kind = ImmediateAssertStmt::DeferKind::kFinal;
+    }
+    SVPP_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
+    SVPP_ASSIGN_OR_RETURN(ia.cond, ParseExpr());
+    SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+    if (!Check(TokenKind::kSemicolon) && !Check(TokenKind::kKwElse)) {
+      SVPP_ASSIGN_OR_RETURN(ia.pass_stmt, ParseStmt());
+    } else if (Match(TokenKind::kSemicolon)) {
+      items.push_back(ModuleItem{.node = ProcessDecl{.kind = ProcessKind::kAlwaysComb,
+                                                     .body = std::make_unique<Stmt>(Stmt{
+                                                         .node = std::move(ia), .loc = kw.loc}),
+                                                     .loc = kw.loc},
+                                 .loc = kw.loc});
+      return OkStatus();
+    }
+    if (Match(TokenKind::kKwElse)) {
+      SVPP_ASSIGN_OR_RETURN(ia.fail_stmt, ParseStmt());
+    }
+    items.push_back(ModuleItem{.node = ProcessDecl{.kind = ProcessKind::kAlwaysComb,
+                                                   .body = std::make_unique<Stmt>(
+                                                       Stmt{.node = std::move(ia), .loc = kw.loc}),
+                                                   .loc = kw.loc},
+                               .loc = kw.loc});
+    return OkStatus();
+  }
   SVPP_RETURN_IF_ERROR(Expect(TokenKind::kKwProperty, "'property'"));
   SVPP_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'('"));
   SVPP_ASSIGN_OR_RETURN(ca.prop, ParseSvaPropertyExpr());
