@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://svpp.dev/schemas/svpp.uvm.v1.schema.json",
+  "title": "svpp.uvm/1",
+  "description": "Frozen v1 UVM topology, objection timeline, and RAL register mirror report.",
+  "type": "object",
+  "required": ["schema", "query_time", "has_uvm_classes", "components", "objections", "ral_registers"],
+  "properties": {
+    "schema": { "const": "svpp.uvm/1" },
+    "query_time": { "type": "integer", "minimum": 0 },
+    "has_uvm_classes": { "type": "boolean" },
+    "components": { "type": "array" },
+    "objections": { "type": "array" },
+    "ral_registers": { "type": "array" }
+  },
+  "additionalProperties": true
+}

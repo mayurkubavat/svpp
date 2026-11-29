@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://svpp.dev/schemas/svpp.wave_diagram.v1.schema.json",
+  "title": "svpp.wave_diagram/1",
+  "description": "Frozen v1 composable waveform diagram overlay patch (causal arrows, relation arrows, reference clock, dead-zone time folds).",
+  "type": "object",
+  "required": ["schema"],
+  "properties": {
+    "schema": { "const": "svpp.wave_diagram/1" },
+    "mode": { "type": "string", "enum": ["merge", "replace", "clear"] },
+    "showCausalArrows": { "type": "boolean" },
+    "refClock": {
+      "type": ["object", "null"],
+      "properties": {
+        "signal": { "type": "string" },
+        "edge": { "type": "string", "enum": ["posedge", "negedge"] },
+        "showTockRuler": { "type": "boolean" },
+        "showArrowheads": { "type": "boolean" },
+        "t0": { "type": "number" }
+      }
+    },
+    "relations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "fromSignal", "fromTime", "toSignal", "toTime"],
+        "properties": {
+          "id": { "type": "string" },
+          "fromSignal": { "type": "string" },
+          "fromTime": { "type": "number" },
+          "toSignal": { "type": "string" },
+          "toTime": { "type": "number" },
+          "style": { "type": "string", "enum": ["spline", "ortho", "straight", "span"] },
+          "label": { "type": "string" },
+          "color": { "type": "string" },
+          "dashed": { "type": "boolean" }
+        }
+      }
+    },
+    "timeFolds": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "tStart", "tEnd"],
+        "properties": {
+          "id": { "type": "string" },
+          "tStart": { "type": "number" },
+          "tEnd": { "type": "number" },
+          "label": { "type": "string" }
+        }
+      }
+    }
+  },
+  "additionalProperties": true
+}

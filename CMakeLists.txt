@@ -56,6 +56,7 @@ add_subdirectory(libs/svpp_ai)
 add_subdirectory(libs/svpp_sc)
 add_subdirectory(libs/svpp_dpi)
 add_subdirectory(libs/svpp_vpi)
+add_subdirectory(libs/svpp_sdk)
 if(SVPP_HAS_CRAVE)
   add_subdirectory(libs/svpp_crave)
 endif()
@@ -76,3 +77,34 @@ endif()
 if(SVPP_ENABLE_FUZZERS)
   add_subdirectory(tests/fuzz)
 endif()
+
+# Standard install layout (`cmake --install`) for frozen v1 CLI, SDK headers, DPI/VPI headers & UVM
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+
+install(TARGETS svpp RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+install(FILES libs/svpp_sdk/include/svpp/sdk.hpp
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/svpp")
+install(FILES libs/svpp_dpi/include/svpp/dpi/svdpi.h
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/svpp/dpi")
+install(FILES libs/svpp_vpi/include/svpp/vpi/vpi_user.h
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/svpp/vpi")
+install(DIRECTORY share/uvm
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/svpp")
+
+configure_package_config_file(
+  "${CMAKE_CURRENT_SOURCE_DIR}/cmake/svppConfig.cmake.in"
+  "${CMAKE_CURRENT_BINARY_DIR}/svppConfig.cmake"
+  INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/svpp"
+  PATH_VARS CMAKE_INSTALL_INCLUDEDIR CMAKE_INSTALL_BINDIR CMAKE_INSTALL_DATADIR
+)
+write_basic_package_version_file(
+  "${CMAKE_CURRENT_BINARY_DIR}/svppConfigVersion.cmake"
+  VERSION "${PROJECT_VERSION}"
+  COMPATIBILITY SameMajorVersion
+)
+install(FILES
+  "${CMAKE_CURRENT_BINARY_DIR}/svppConfig.cmake"
+  "${CMAKE_CURRENT_BINARY_DIR}/svppConfigVersion.cmake"
+  DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/svpp"
+)

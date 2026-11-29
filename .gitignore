@@ -2,6 +2,7 @@
 /Cargo.lock
 *.vcd
 *.fst
+tr_db.log
 .DS_Store
 apps/svpp-studio/node_modules
 apps/svpp-studio/dist

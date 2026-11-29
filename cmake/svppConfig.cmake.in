@@ -1,0 +1,10 @@
+@PACKAGE_INIT@
+
+# Frozen v1 public install package for sv++ (CLI + svpp::v1 SDK headers + DPI/VPI headers)
+set(SVPP_VERSION "@PROJECT_VERSION@")
+set_and_check(SVPP_INCLUDE_DIR "@PACKAGE_CMAKE_INSTALL_INCLUDEDIR@")
+set_and_check(SVPP_BIN_DIR "@PACKAGE_CMAKE_INSTALL_BINDIR@")
+set_and_check(SVPP_SHARE_DIR "@PACKAGE_CMAKE_INSTALL_DATADIR@/svpp")
+set(SVPP_EXECUTABLE "${SVPP_BIN_DIR}/svpp@CMAKE_EXECUTABLE_SUFFIX@")
+
+check_required_components(svpp)

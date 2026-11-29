@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://svpp.dev/schemas/svpp.diagnostics.v1.schema.json",
+  "title": "svpp.diagnostics/1",
+  "description": "Frozen v1 multi-diagnostic JSON output emitted by `sv++ --diag-format=json` and `svpp::v1::CompileSummary::diagnostics_json`.",
+  "type": "object",
+  "required": ["schema", "error_count", "warning_count", "diagnostics"],
+  "properties": {
+    "schema": { "const": "svpp.diagnostics/1" },
+    "error_count": { "type": "integer", "minimum": 0 },
+    "warning_count": { "type": "integer", "minimum": 0 },
+    "suppressed_count": { "type": "integer", "minimum": 0 },
+    "truncated": { "type": "boolean" },
+    "diagnostics": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["severity", "message"],
+        "properties": {
+          "code": { "type": "string" },
+          "severity": { "type": "string", "enum": ["error", "warning", "note"] },
+          "message": { "type": "string" },
+          "file": { "type": "string" },
+          "line": { "type": "integer", "minimum": 0 },
+          "col": { "type": "integer", "minimum": 0 }
+        }
+      }
+    }
+  },
+  "additionalProperties": true
+}

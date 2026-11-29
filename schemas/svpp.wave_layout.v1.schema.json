@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://svpp.dev/schemas/svpp.wave_layout.v1.schema.json",
+  "title": "svpp.wave_layout/1",
+  "description": "Frozen v1 persistent .svppw waveform layout schema (traces, nested groups, per-signal config, cursors, markers, diagram overlays).",
+  "type": "object",
+  "required": ["schema", "signals"],
+  "properties": {
+    "schema": { "const": "svpp.wave_layout/1" },
+    "radix": { "type": "string", "enum": ["hex", "bin", "dec", "signed", "oct", "ascii"] },
+    "signals": { "type": "array", "items": { "type": "string" } },
+    "groups": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "name"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "collapsed": { "type": "boolean" },
+          "parentId": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "signalConfigs": { "type": "object" },
+    "expandedBuses": { "type": "array", "items": { "type": "string" } },
+    "cursors": { "type": "object" },
+    "markers": { "type": "array" },
+    "relations": { "type": "array" },
+    "timeFolds": { "type": "array" },
+    "refClock": { "type": ["object", "null"] }
+  },
+  "additionalProperties": true
+}

@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://svpp.dev/schemas/svpp.evidence.v1.schema.json",
+  "title": "svpp.evidence/1",
+  "description": "Frozen v1 bounded deterministic evidence packet emitted by WaveDb, CLI, MCP, and SV++ Workbench.",
+  "type": "object",
+  "required": ["schema", "kind", "truncated"],
+  "properties": {
+    "schema": { "const": "svpp.evidence/1" },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "inspect_state",
+        "active_driver_cone",
+        "find_x_origin",
+        "query_wave_window",
+        "diff_traces"
+      ]
+    },
+    "query_time": { "type": "integer", "minimum": 0 },
+    "query": { "type": "string" },
+    "summary": { "type": "string" },
+    "truncated": { "type": "boolean" },
+    "compaction_stage": { "type": "integer", "minimum": 0, "maximum": 4 },
+    "first_divergence_time": { "type": ["integer", "null"], "minimum": 0 },
+    "signals": { "type": "array" },
+    "cone": { "type": "array" },
+    "diffs": { "type": "array" },
+    "transitions": { "type": "array" },
+    "payload": { "type": "object" }
+  },
+  "additionalProperties": true
+}

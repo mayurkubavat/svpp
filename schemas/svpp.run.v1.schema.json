@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://svpp.dev/schemas/svpp.run.v1.schema.json",
+  "title": "svpp.run/1",
+  "description": "Frozen v1 structured JSON run summary emitted by `sv++ --json`.",
+  "type": "object",
+  "required": ["schema", "status", "backend", "end_time", "delta_count", "wall_us", "finished", "stdout"],
+  "properties": {
+    "schema": { "const": "svpp.run/1" },
+    "status": { "type": "string" },
+    "backend": { "type": "string", "enum": ["scalar", "parallel"] },
+    "end_time": { "type": "integer", "minimum": 0 },
+    "delta_count": { "type": "integer", "minimum": 0 },
+    "wall_us": { "type": "integer", "minimum": 0 },
+    "finished": { "type": "boolean" },
+    "hit_time_limit": { "type": "boolean" },
+    "interrupted": { "type": "boolean" },
+    "stdout": { "type": "string" }
+  },
+  "additionalProperties": true
+}

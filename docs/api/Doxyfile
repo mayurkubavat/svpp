@@ -1,0 +1,36 @@
+# Doxygen configuration for sv++ C++23 Public SDK & Library API Documentation
+# Run: doxygen docs/api/Doxyfile
+
+PROJECT_NAME           = "sv++ (SVPP)"
+PROJECT_NUMBER         = 1.5.7
+PROJECT_BRIEF          = "C++23 IEEE 1800-2023 SystemVerilog, UVM 1.2, UPF 3.1 & SystemC 3.0 Simulator"
+OUTPUT_DIRECTORY       = out/docs/doxygen
+INPUT                  = libs/svpp_sdk/include \
+                         libs/svpp_dpi/include \
+                         libs/svpp_vpi/include \
+                         libs/svpp_base/include \
+                         libs/svpp_lang/include \
+                         libs/svpp_ir/include \
+                         libs/svpp_frontend/include \
+                         libs/svpp_sim/include \
+                         libs/svpp_wavedb/include \
+                         libs/svpp_query/include \
+                         libs/svpp_mcp/include \
+                         libs/svpp_ai/include \
+                         libs/svpp_sc/include \
+                         libs/svpp_crave/include \
+                         libs/svpp_fc4sc/include \
+                         libs/svpp_lp/include
+RECURSIVE              = YES
+FILE_PATTERNS          = *.hpp *.h
+EXTRACT_ALL            = NO
+EXTRACT_PRIVATE        = NO
+EXTRACT_STATIC         = NO
+GENERATE_HTML          = YES
+GENERATE_XML           = YES
+GENERATE_LATEX         = NO
+JAVADOC_AUTOBRIEF      = YES
+QT_AUTOBRIEF           = YES
+QUIET                  = YES
+WARN_IF_UNDOCUMENTED   = NO
+WARN_AS_ERROR          = NO

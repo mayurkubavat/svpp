@@ -1,0 +1,177 @@
+{
+  "schema": "svpp.mcp_tools_lock/1",
+  "frozen_version": "1.0",
+  "tool_count": 34,
+  "tools": [
+    {
+      "name": "session_open",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "session_status",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "session_close",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "sim_run",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "sim_step",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "sim_script",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "sim_force",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "sim_release",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "sim_deposit",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "sim_breakpoint",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "wave_write_fst",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "design_hierarchy",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "signal_read",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "signal_force",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "signal_release",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "trace_query",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "why_changed",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "why_x",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "what_if",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "journal_export",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "inspect_state",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "active_driver_cone",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "find_x_origin",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "query_wave_window",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "diff_traces",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "coverage_summary",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "unsat_diagnostics",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "power_summary",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "ui_snapshot",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "ui_wait_decision",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "ui_control",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "ui_wave_diagram",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "ui_propose_decision",
+      "required": [],
+      "properties": {}
+    },
+    {
+      "name": "ui_resolve_decision",
+      "required": [],
+      "properties": {}
+    }
+  ]
+}

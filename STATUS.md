@@ -4,8 +4,13 @@
 
 ## Current Milestone
 
-**`v1.5.7` (+ Zero-Error Upstream Accellera UVM 1.2, 8-Target Golden Examples Gate & Complete Keyboard-Only Workbench) verified on `main`.**
+**`v1.5.7` (+ Frozen `v1` APIs, `svpp::v1` C++23 SDK Facade, Generated API Docs, CI Workflow & Zero-Error Accellera UVM 1.2 + 8-Target Golden Gate) verified on `main`.**
 
+- **Frozen `v1` Public APIs, `svpp::v1` C++23 SDK Facade, Generated Docs & Continuous CI (`libs/svpp_sdk/`, `schemas/`, `docs/api/`, `scripts/{gen_api_docs,verify_api_freeze}.py`, `.github/workflows/ci.yml`):**
+  - Added PIMPL-isolated frozen `v1` C++23 embedder SDK (`libs/svpp_sdk/include/svpp/sdk.hpp` — `svpp::v1::Session`, zero AST/IR/Kernel header leakage, `-fno-exceptions -fno-rtti` safe) + `SvppSdkV1Test` + standard `cmake --install` / `find_package(svpp)` config (`cmake/svppConfig.cmake.in`).
+  - Froze all 7 `svpp.*/1` JSON wire schemas (`schemas/svpp.{evidence,wave_diagram,wave_layout,run,stats,diagnostics,uvm}.v1.schema.json`), the 34-tool MCP surface (`schemas/mcp_tools.v1.lock.json`), and the CLI subcommand/option/exit-code contract (`schemas/cli_contract.v1.lock.json`).
+  - Added `scripts/gen_api_docs.py` + `docs/api/Doxyfile` generating `docs/api/{README,cpp-sdk-v1,mcp-tools-v1,cli-v1,schemas-v1}.md` and `scripts/verify_api_freeze.py` (5/5 PASS: SDK isolation, MCP backward-compat, CLI backward-compat, live JSON schema validation, and doc freshness).
+  - Added `.github/workflows/ci.yml` covering Linux C++23 Release build, CTest, `cmake --install`, `verify_api_freeze.py`, UVM 1.2 golden checks, and Frontend Vitest + E2E unit tests; ignored `tr_db.log` in `.gitignore`.
 - **Zero-Error Upstream Accellera UVM 1.2 & IEEE 1800-2023 Golden Examples Matrix (`libs/svpp_frontend/`, `examples/`, `scripts/golden_gate.py`, `tests/sim/svpp_ieee_gotchas_test.cpp`):**
   - Fixed package-scoped typedef lookup in `Lowerer::ResolveDataTypeFull` (`libs/svpp_frontend/src/lower_types_ext.cpp`), resolving the final 2 `uvm_reg_map_addr_range` packed-struct assignment pattern errors so unmodified upstream Accellera UVM 1.2 (`share/uvm/uvm_pkg.sv`, ~25k+ LOC) checks with **`error_count=0, warning_count=0`**.
   - Fixed IEEE 1800-2023 §6.8 / §19.4 module-scope non-constant variable declaration initializers (`libs/svpp_frontend/src/lower_behavior.cpp`: `covergroup cg = new();`, `cls obj = new();`, `string s = "ok";`) so they execute in a t=0 initializer process before user `initial` blocks instead of being silently dropped.
