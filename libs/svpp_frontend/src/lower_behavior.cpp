@@ -13,7 +13,8 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
   const ScopeContext& ctx = scopes_[sidx];
   const lang::ElaboratedInstance& elab = *ctx.elab;
 
-  // 1. Evaluate constant signal initializers (`logic clk = 0; logic [7:0] mem_reg = BASE;`).
+  // 1. Evaluate constant signal initializers (`logic clk = 0;`) and lower net declaration
+  //    assignments (`wire [7:0] y = a + b;`, IEEE 1800-2023 §10.3.1) into continuous assigns.
   for (const lang::ElaboratedSignal& esig : elab.signals) {
     if (esig.init_expr == nullptr || !esig.unpacked_dims.empty()) {
       continue;
@@ -22,7 +23,18 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
     if (sit == ctx.signals.end()) {
       continue;
     }
-    if (auto cv = EvalStaticLogic(*esig.init_expr, sidx); cv.has_value()) {
+    const ScopedGenCtx gen_guard(active_gen_ctx_, esig.gen_ctx.get());
+    if (esig.type.net_kind != lang::NetKind::kNone) {
+      auto rhs = LowerExpr(*esig.init_expr, sidx, nullptr, &esig.type, "");
+      if (!rhs.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(rhs).error());
+        }
+        RecordLowerError(rhs.error());
+        continue;
+      }
+      AddDirectContAssign(ctx.scope_id, sit->second, std::move(*rhs), esig.loc);
+    } else if (auto cv = EvalStaticLogic(*esig.init_expr, sidx); cv.has_value()) {
       ir::SimSignal& s = design_.signals[sit->second.Index()];
       s.init_val = cv->Resize(s.width, s.is_signed);
       if (!s.four_state) {
@@ -37,6 +49,7 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
     if (celab.inst_ast == nullptr) {
       continue;
     }
+    const ScopedGenCtx child_gen_guard(active_gen_ctx_, celab.gen_ctx.get());
     const lang::ModuleInstDecl& iast = *celab.inst_ast;
     std::unordered_map<std::string, const lang::Expr*> pmap;
     for (size_t i = 0; i < iast.port_conns.size(); ++i) {
@@ -101,7 +114,11 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
   }
 
   // 3. Lower continuous `assign` declarations.
-  for (const lang::ContinuousAssignDecl* ca : elab.assigns) {
+  for (size_t ai = 0; ai < elab.assigns.size(); ++ai) {
+    const lang::ContinuousAssignDecl* ca = elab.assigns[ai];
+    const lang::GenerateContext* gctx =
+        ai < elab.assign_gen_ctxs.size() ? elab.assign_gen_ctxs[ai].get() : nullptr;
+    const ScopedGenCtx gen_guard(active_gen_ctx_, gctx);
     if (auto st = LowerContinuousAssign(sidx, *ca); !st.has_value()) {
       if (!Recovering()) {
         return std::unexpected(std::move(st).error());
@@ -111,7 +128,11 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
   }
 
   // 4. Lower gate primitives (`bufif1`, `bufif0`, `notif1`, `notif0`, `and`, `or`, ...).
-  for (const lang::GateInstDecl* gate : elab.gates) {
+  for (size_t gi = 0; gi < elab.gates.size(); ++gi) {
+    const lang::GateInstDecl* gate = elab.gates[gi];
+    const lang::GenerateContext* gctx =
+        gi < elab.gate_gen_ctxs.size() ? elab.gate_gen_ctxs[gi].get() : nullptr;
+    const ScopedGenCtx gen_guard(active_gen_ctx_, gctx);
     if (auto st = LowerGateInst(sidx, *gate); !st.has_value()) {
       if (!Recovering()) {
         return std::unexpected(std::move(st).error());
@@ -121,7 +142,11 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
   }
 
   // 5. Lower procedural processes (`initial`, `final`, `always`, `always_ff`, `always_comb`).
-  for (const lang::ProcessDecl* p : elab.processes) {
+  for (size_t pi = 0; pi < elab.processes.size(); ++pi) {
+    const lang::ProcessDecl* p = elab.processes[pi];
+    const lang::GenerateContext* gctx =
+        pi < elab.process_gen_ctxs.size() ? elab.process_gen_ctxs[pi].get() : nullptr;
+    const ScopedGenCtx gen_guard(active_gen_ctx_, gctx);
     ir::SimProcess proc;
     proc.id = ProcessId(static_cast<uint32_t>(design_.processes.size()));
     proc.scope = ctx.scope_id;
@@ -395,21 +420,23 @@ Status Lowerer::LowerGateInst(size_t sidx, const lang::GateInstDecl& gate) {
 }
 
 void Lowerer::FinalizeProcessSensitivities() {
-  // 1. Collect signals directly read by every subprogram.
+  // 1. Collect signals & unpacked arrays directly read by every subprogram.
   std::vector<std::vector<SignalId>> sub_reads(design_.subprograms.size());
+  std::vector<std::vector<ArrayId>> sub_array_reads(design_.subprograms.size());
   for (size_t i = 0; i < design_.subprograms.size(); ++i) {
     for (const ir::IrStmtPtr& st : design_.subprograms[i].body) {
-      CollectStmtReads(*st, sub_reads[i]);
+      CollectStmtReads(*st, sub_reads[i], nullptr, &sub_array_reads[i], nullptr);
     }
   }
 
-  // 2. Populate `read_signals`, `write_signals`, and sensitivity lists for continuous assigns,
-  // gates, and always_comb.
+  // 2. Populate `read_signals`, `read_arrays`, `write_signals`, and sensitivity lists for
+  // continuous assigns, gates, and always_comb.
   for (ir::SimProcess& proc : design_.processes) {
     std::vector<SignalId> reads;
+    std::vector<ArrayId> array_reads;
     std::vector<SignalId> writes;
     if (proc.cont_rhs != nullptr) {
-      CollectExprReads(*proc.cont_rhs, reads, &sub_reads);
+      CollectExprReads(*proc.cont_rhs, reads, &sub_reads, &array_reads, &sub_array_reads);
     }
     if (proc.cont_net_target.has_value() && proc.cont_net_target->net.IsValid() &&
         proc.cont_net_target->net.Index() < design_.nets.size()) {
@@ -421,13 +448,13 @@ void Lowerer::FinalizeProcessSensitivities() {
     if (proc.gate_spec.has_value()) {
       const auto& gs = *proc.gate_spec;
       if (gs.data_expr != nullptr) {
-        CollectExprReads(*gs.data_expr, reads, &sub_reads);
+        CollectExprReads(*gs.data_expr, reads, &sub_reads, &array_reads, &sub_array_reads);
       }
       if (gs.ctrl_expr != nullptr) {
-        CollectExprReads(*gs.ctrl_expr, reads, &sub_reads);
+        CollectExprReads(*gs.ctrl_expr, reads, &sub_reads, &array_reads, &sub_array_reads);
       }
       for (const ir::IrExprPtr& ex : gs.extra_inputs) {
-        CollectExprReads(*ex, reads, &sub_reads);
+        CollectExprReads(*ex, reads, &sub_reads, &array_reads, &sub_array_reads);
       }
       if (const auto& dt = gs.direct_target; dt.has_value()) {
         CollectLvalWrites(*dt, writes);
@@ -442,12 +469,16 @@ void Lowerer::FinalizeProcessSensitivities() {
       }
     }
     if (proc.body != nullptr) {
-      CollectStmtReads(*proc.body, reads, &sub_reads);
+      CollectStmtReads(*proc.body, reads, &sub_reads, &array_reads, &sub_array_reads);
       CollectStmtWrites(*proc.body, writes);
     }
     std::ranges::sort(reads);
     reads.erase(std::ranges::unique(reads).begin(), reads.end());
     proc.read_signals = reads;
+
+    std::ranges::sort(array_reads);
+    array_reads.erase(std::ranges::unique(array_reads).begin(), array_reads.end());
+    proc.read_arrays = array_reads;
 
     std::ranges::sort(writes);
     writes.erase(std::ranges::unique(writes).begin(), writes.end());
@@ -465,48 +496,59 @@ void Lowerer::FinalizeProcessSensitivities() {
 }
 
 void Lowerer::CollectExprReads(const ir::IrExpr& e, std::vector<SignalId>& out,
-                               const std::vector<std::vector<SignalId>>* sub_reads) const {
+                               const std::vector<std::vector<SignalId>>* sub_reads,
+                               std::vector<ArrayId>* out_arrays,
+                               const std::vector<std::vector<ArrayId>>* sub_array_reads) const {
   std::visit(
       [&](const auto& node) {
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, ir::SignalReadExpr>) {
           out.push_back(node.signal);
         } else if constexpr (std::is_same_v<T, ir::ArrayReadExpr>) {
+          if (out_arrays != nullptr && node.array.IsValid()) {
+            out_arrays->push_back(node.array);
+          }
           for (const ir::IrExprPtr& idx : node.indices) {
-            CollectExprReads(*idx, out, sub_reads);
+            CollectExprReads(*idx, out, sub_reads, out_arrays, sub_array_reads);
           }
         } else if constexpr (std::is_same_v<T, ir::UnaryIrExpr>) {
-          CollectExprReads(*node.operand, out, sub_reads);
+          CollectExprReads(*node.operand, out, sub_reads, out_arrays, sub_array_reads);
         } else if constexpr (std::is_same_v<T, ir::BinaryIrExpr>) {
-          CollectExprReads(*node.lhs, out, sub_reads);
-          CollectExprReads(*node.rhs, out, sub_reads);
+          CollectExprReads(*node.lhs, out, sub_reads, out_arrays, sub_array_reads);
+          CollectExprReads(*node.rhs, out, sub_reads, out_arrays, sub_array_reads);
         } else if constexpr (std::is_same_v<T, ir::TernaryIrExpr>) {
-          CollectExprReads(*node.cond, out, sub_reads);
-          CollectExprReads(*node.then_expr, out, sub_reads);
-          CollectExprReads(*node.else_expr, out, sub_reads);
+          CollectExprReads(*node.cond, out, sub_reads, out_arrays, sub_array_reads);
+          CollectExprReads(*node.then_expr, out, sub_reads, out_arrays, sub_array_reads);
+          CollectExprReads(*node.else_expr, out, sub_reads, out_arrays, sub_array_reads);
         } else if constexpr (std::is_same_v<T, ir::ConcatIrExpr> ||
                              std::is_same_v<T, ir::ReplicateIrExpr>) {
           for (const ir::IrExprPtr& p : node.parts) {
-            CollectExprReads(*p, out, sub_reads);
+            CollectExprReads(*p, out, sub_reads, out_arrays, sub_array_reads);
           }
         } else if constexpr (std::is_same_v<T, ir::SliceIrExpr>) {
-          CollectExprReads(*node.base, out, sub_reads);
+          CollectExprReads(*node.base, out, sub_reads, out_arrays, sub_array_reads);
           if (node.lsb_expr != nullptr) {
-            CollectExprReads(*node.lsb_expr, out, sub_reads);
+            CollectExprReads(*node.lsb_expr, out, sub_reads, out_arrays, sub_array_reads);
           }
         } else if constexpr (std::is_same_v<T, ir::CastIrExpr>) {
-          CollectExprReads(*node.operand, out, sub_reads);
+          CollectExprReads(*node.operand, out, sub_reads, out_arrays, sub_array_reads);
         } else if constexpr (std::is_same_v<T, ir::SysFuncIrExpr>) {
           for (const ir::IrExprPtr& a : node.args) {
-            CollectExprReads(*a, out, sub_reads);
+            CollectExprReads(*a, out, sub_reads, out_arrays, sub_array_reads);
           }
         } else if constexpr (std::is_same_v<T, ir::FuncCallIrExpr>) {
           for (const ir::IrExprPtr& a : node.args) {
-            CollectExprReads(*a, out, sub_reads);
+            CollectExprReads(*a, out, sub_reads, out_arrays, sub_array_reads);
           }
           if (sub_reads != nullptr && node.subprogram_id < sub_reads->size()) {
             for (SignalId sr : (*sub_reads)[node.subprogram_id]) {
               out.push_back(sr);
+            }
+          }
+          if (out_arrays != nullptr && sub_array_reads != nullptr &&
+              node.subprogram_id < sub_array_reads->size()) {
+            for (ArrayId ar : (*sub_array_reads)[node.subprogram_id]) {
+              out_arrays->push_back(ar);
             }
           }
         }
@@ -515,59 +557,67 @@ void Lowerer::CollectExprReads(const ir::IrExpr& e, std::vector<SignalId>& out,
 }
 
 void Lowerer::CollectStmtReads(const ir::IrStmt& s, std::vector<SignalId>& out,
-                               const std::vector<std::vector<SignalId>>* sub_reads) const {
+                               const std::vector<std::vector<SignalId>>* sub_reads,
+                               std::vector<ArrayId>* out_arrays,
+                               const std::vector<std::vector<ArrayId>>* sub_array_reads) const {
   std::visit(
       [&](const auto& node) {
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, ir::BlockIrStmt>) {
           for (const ir::IrStmtPtr& st : node.stmts)
-            CollectStmtReads(*st, out, sub_reads);
+            CollectStmtReads(*st, out, sub_reads, out_arrays, sub_array_reads);
         } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
-          CollectExprReads(*node.rhs, out, sub_reads);
+          CollectExprReads(*node.rhs, out, sub_reads, out_arrays, sub_array_reads);
         } else if constexpr (std::is_same_v<T, ir::IfIrStmt>) {
-          CollectExprReads(*node.cond, out, sub_reads);
-          CollectStmtReads(*node.then_branch, out, sub_reads);
+          CollectExprReads(*node.cond, out, sub_reads, out_arrays, sub_array_reads);
+          CollectStmtReads(*node.then_branch, out, sub_reads, out_arrays, sub_array_reads);
           if (node.else_branch != nullptr)
-            CollectStmtReads(*node.else_branch, out, sub_reads);
+            CollectStmtReads(*node.else_branch, out, sub_reads, out_arrays, sub_array_reads);
         } else if constexpr (std::is_same_v<T, ir::CaseIrStmt>) {
-          CollectExprReads(*node.selector, out, sub_reads);
+          CollectExprReads(*node.selector, out, sub_reads, out_arrays, sub_array_reads);
           for (const ir::CaseIrItem& ci : node.items) {
             for (const ir::IrExprPtr& p : ci.patterns)
-              CollectExprReads(*p, out, sub_reads);
-            CollectStmtReads(*ci.body, out, sub_reads);
+              CollectExprReads(*p, out, sub_reads, out_arrays, sub_array_reads);
+            CollectStmtReads(*ci.body, out, sub_reads, out_arrays, sub_array_reads);
           }
         } else if constexpr (std::is_same_v<T, ir::ForIrStmt>) {
           for (const ir::IrStmtPtr& st : node.init)
-            CollectStmtReads(*st, out, sub_reads);
+            CollectStmtReads(*st, out, sub_reads, out_arrays, sub_array_reads);
           if (node.cond != nullptr)
-            CollectExprReads(*node.cond, out, sub_reads);
+            CollectExprReads(*node.cond, out, sub_reads, out_arrays, sub_array_reads);
           for (const ir::IrStmtPtr& st : node.step)
-            CollectStmtReads(*st, out, sub_reads);
-          CollectStmtReads(*node.body, out, sub_reads);
+            CollectStmtReads(*st, out, sub_reads, out_arrays, sub_array_reads);
+          CollectStmtReads(*node.body, out, sub_reads, out_arrays, sub_array_reads);
         } else if constexpr (std::is_same_v<T, ir::WhileIrStmt>) {
-          CollectExprReads(*node.cond, out, sub_reads);
-          CollectStmtReads(*node.body, out, sub_reads);
+          CollectExprReads(*node.cond, out, sub_reads, out_arrays, sub_array_reads);
+          CollectStmtReads(*node.body, out, sub_reads, out_arrays, sub_array_reads);
         } else if constexpr (std::is_same_v<T, ir::RepeatIrStmt>) {
-          CollectExprReads(*node.count, out, sub_reads);
-          CollectStmtReads(*node.body, out, sub_reads);
+          CollectExprReads(*node.count, out, sub_reads, out_arrays, sub_array_reads);
+          CollectStmtReads(*node.body, out, sub_reads, out_arrays, sub_array_reads);
         } else if constexpr (std::is_same_v<T, ir::ForeverIrStmt>) {
-          CollectStmtReads(*node.body, out, sub_reads);
+          CollectStmtReads(*node.body, out, sub_reads, out_arrays, sub_array_reads);
         } else if constexpr (std::is_same_v<T, ir::DelayIrStmt>) {
-          CollectStmtReads(*node.body, out, sub_reads);
+          CollectStmtReads(*node.body, out, sub_reads, out_arrays, sub_array_reads);
         } else if constexpr (std::is_same_v<T, ir::EventWaitIrStmt>) {
-          CollectStmtReads(*node.body, out, sub_reads);
+          CollectStmtReads(*node.body, out, sub_reads, out_arrays, sub_array_reads);
         } else if constexpr (std::is_same_v<T, ir::ReturnIrStmt>) {
           if (node.value != nullptr)
-            CollectExprReads(*node.value, out, sub_reads);
+            CollectExprReads(*node.value, out, sub_reads, out_arrays, sub_array_reads);
         } else if constexpr (std::is_same_v<T, ir::DisplayIrStmt>) {
           for (const ir::IrExprPtr& a : node.args)
-            CollectExprReads(*a, out, sub_reads);
+            CollectExprReads(*a, out, sub_reads, out_arrays, sub_array_reads);
         } else if constexpr (std::is_same_v<T, ir::TaskCallIrStmt>) {
           for (const ir::IrExprPtr& a : node.args)
-            CollectExprReads(*a, out, sub_reads);
+            CollectExprReads(*a, out, sub_reads, out_arrays, sub_array_reads);
           if (sub_reads != nullptr && node.subprogram_id < sub_reads->size()) {
             for (SignalId sr : (*sub_reads)[node.subprogram_id]) {
               out.push_back(sr);
+            }
+          }
+          if (out_arrays != nullptr && sub_array_reads != nullptr &&
+              node.subprogram_id < sub_array_reads->size()) {
+            for (ArrayId ar : (*sub_array_reads)[node.subprogram_id]) {
+              out_arrays->push_back(ar);
             }
           }
         }

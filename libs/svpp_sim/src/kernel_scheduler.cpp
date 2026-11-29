@@ -78,6 +78,7 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
     }
   }
   impl_->static_fanout.resize(design_.signals.size());
+  impl_->array_fanout.resize(design_.arrays.size());
   impl_->dynamic_waiters.resize(design_.signals.size());
   impl_->procs.resize(design_.processes.size());
   impl_->sva_monitors.resize(design_.assertions.size());
@@ -113,6 +114,11 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
         proc.kind == ir::SimProcessKind::kAlwaysComb) {
       for (const ir::Sensitivity& s : proc.sensitivity) {
         impl_->static_fanout[s.signal.Index()].push_back(proc.id);
+      }
+      for (ArrayId aid : proc.read_arrays) {
+        if (aid.IsValid() && aid.Index() < impl_->array_fanout.size()) {
+          impl_->array_fanout[aid.Index()].push_back(proc.id);
+        }
       }
       impl_->EnqueueActive(proc.id);
     } else if (proc.kind == ir::SimProcessKind::kInitial) {
@@ -301,15 +307,20 @@ Result<RunResult> Kernel::Run() {
             // Deterministic merge in strict ascending ProcessId order!
             std::vector<SimWriteLog::DirectWrite> merged_direct;
             std::vector<SimWriteLog::NetDriverWrite> merged_net;
+            std::vector<SimWriteLog::ArrayWrite> merged_array;
             for (SimWriteLog& log : impl_->parallel_logs) {
               for (auto& w : log.direct_writes)
                 merged_direct.push_back(std::move(w));
               for (auto& w : log.net_writes)
                 merged_net.push_back(std::move(w));
+              for (auto& w : log.array_writes)
+                merged_array.push_back(std::move(w));
             }
             std::ranges::sort(merged_direct,
                               [](const auto& a, const auto& b) { return a.proc.raw < b.proc.raw; });
             std::ranges::sort(merged_net,
+                              [](const auto& a, const auto& b) { return a.proc.raw < b.proc.raw; });
+            std::ranges::sort(merged_array,
                               [](const auto& a, const auto& b) { return a.proc.raw < b.proc.raw; });
             for (const auto& w : merged_direct) {
               if (!w.slice_lsb.has_value()) {
@@ -325,6 +336,10 @@ Result<RunResult> Kernel::Run() {
             }
             for (const auto& w : merged_net) {
               impl_->CommitNetDriverWrite(design_, state_, w.net, w.driver, w.value, w.proc);
+            }
+            for (const auto& w : merged_array) {
+              impl_->CommitArrayWrite(state_, w.arr, w.linear_idx, w.value, w.slice_lsb,
+                                      w.slice_width);
             }
           } else
 #endif
@@ -355,6 +370,10 @@ Result<RunResult> Kernel::Run() {
             }
             for (const auto& w : log.net_writes) {
               impl_->CommitNetDriverWrite(design_, state_, w.net, w.driver, w.value, w.proc);
+            }
+            for (const auto& w : log.array_writes) {
+              impl_->CommitArrayWrite(state_, w.arr, w.linear_idx, w.value, w.slice_lsb,
+                                      w.slice_width);
             }
           }
           if (impl_->runtime_error.has_value()) {
@@ -423,17 +442,7 @@ Result<RunResult> Kernel::Run() {
           }
         }
         for (const auto& w : arr_writes) {
-          if (!w.slice_lsb.has_value()) {
-            const auto wr = state_.WriteArrayElem(w.arr, w.linear_idx, w.value);
-            (void)wr;
-          } else {
-            const auto cur = state_.ReadArrayElem(w.arr, w.linear_idx);
-            if (cur.has_value()) {
-              const Logic4 updated = ApplySliceWrite(*cur, w.value, *w.slice_lsb, w.slice_width);
-              const auto wr = state_.WriteArrayElem(w.arr, w.linear_idx, updated);
-              (void)wr;
-            }
-          }
+          impl_->CommitArrayWrite(state_, w.arr, w.linear_idx, w.value, w.slice_lsb, w.slice_width);
         }
         for (uint32_t eh : ev_triggers) {
           impl_->TriggerEventHandle(eh, now_);

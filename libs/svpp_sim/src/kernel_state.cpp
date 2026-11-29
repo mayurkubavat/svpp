@@ -171,6 +171,27 @@ void Kernel::Impl::EnqueueActive(ProcessId pid) {
   }
 }
 
+void Kernel::Impl::CommitArrayWrite(StateBuffer& state, ArrayId arr, uint32_t linear_idx,
+                                    const Logic4& val, std::optional<int64_t> slice_lsb,
+                                    uint32_t slice_width) {
+  const auto old_val = state.ReadArrayElem(arr, linear_idx);
+  if (!old_val.has_value()) {
+    return;
+  }
+  const Logic4 updated =
+      slice_lsb.has_value() ? ApplySliceWrite(*old_val, val, *slice_lsb, slice_width) : val;
+  const auto wr = state.WriteArrayElem(arr, linear_idx, updated);
+  if (!wr.has_value()) {
+    return;
+  }
+  const auto after_val = state.ReadArrayElem(arr, linear_idx);
+  if (after_val.has_value() && *after_val != *old_val && arr.Index() < array_fanout.size()) {
+    for (ProcessId pid : array_fanout[arr.Index()]) {
+      EnqueueActive(pid);
+    }
+  }
+}
+
 void Kernel::Impl::ScheduleClockingSkewWrite(const ir::SimDesign& design, StateBuffer& state,
                                              SignalId sig, Logic4 val, uint64_t delay, uint64_t now,
                                              ProcessId driver) {
@@ -225,12 +246,8 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
             return;  // IEEE 1800 §7.4.6: OOB / X-index array writes are ignored!
           }
           if (!target.slice.has_value()) {
-            const auto wr = state.WriteArrayElem(target.array, *lin, rhs);
-            (void)wr;
+            CommitArrayWrite(state, target.array, *lin, rhs);
           } else {
-            const auto cur = state.ReadArrayElem(target.array, *lin);
-            if (!cur.has_value())
-              return;
             int64_t lsb = target.slice->const_lsb;
             if (target.slice->lsb_expr != nullptr) {
               const EvalVal iv = EvalExpr(design, state, *target.slice->lsb_expr, locals, now, 0);
@@ -239,9 +256,7 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
               lsb = static_cast<int64_t>(
                   iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
             }
-            const Logic4 updated = ApplySliceWrite(*cur, rhs, lsb, target.slice->width);
-            const auto wr = state.WriteArrayElem(target.array, *lin, updated);
-            (void)wr;
+            CommitArrayWrite(state, target.array, *lin, rhs, lsb, target.slice->width);
           }
         } else if constexpr (std::is_same_v<T, ir::LocalLval>) {
           if (rhs_str.has_value() && lv.hvl_kind == ir::HvlKind::kString) {

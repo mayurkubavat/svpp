@@ -221,9 +221,13 @@ class Lowerer {
   Status LowerScopeAssertions(size_t sidx);
   void FinalizeProcessSensitivities();
   void CollectExprReads(const ir::IrExpr& e, std::vector<SignalId>& out,
-                        const std::vector<std::vector<SignalId>>* sub_reads = nullptr) const;
+                        const std::vector<std::vector<SignalId>>* sub_reads = nullptr,
+                        std::vector<ArrayId>* out_arrays = nullptr,
+                        const std::vector<std::vector<ArrayId>>* sub_array_reads = nullptr) const;
   void CollectStmtReads(const ir::IrStmt& s, std::vector<SignalId>& out,
-                        const std::vector<std::vector<SignalId>>* sub_reads = nullptr) const;
+                        const std::vector<std::vector<SignalId>>* sub_reads = nullptr,
+                        std::vector<ArrayId>* out_arrays = nullptr,
+                        const std::vector<std::vector<ArrayId>>* sub_array_reads = nullptr) const;
   void CollectLvalWrites(const ir::IrLvalue& lv, std::vector<SignalId>& out) const;
   void CollectStmtWrites(const ir::IrStmt& s, std::vector<SignalId>& out) const;
   static std::string FormatAstExpr(const lang::Expr& expr, uint32_t depth = 0);
@@ -238,10 +242,28 @@ class Lowerer {
   Result<Logic4> EvalStaticLogic(const lang::Expr& e, size_t sidx) const;
   Result<int64_t> EvalStaticI64(const lang::Expr& e, size_t sidx) const;
   uint32_t InferAstExprWidth(const lang::Expr& e, size_t sidx, const LocalFrameBuilder* fb) const;
+  [[nodiscard]] std::optional<SignalId> LookupScopeSignal(size_t sidx,
+                                                          const std::string& name) const;
+  [[nodiscard]] std::optional<ArrayId> LookupScopeArray(size_t sidx, const std::string& name) const;
+  [[nodiscard]] const lang::ConstValue* LookupScopeParam(size_t sidx,
+                                                         const std::string& name) const;
+
+  struct ScopedGenCtx {
+    const lang::GenerateContext*& slot;
+    const lang::GenerateContext* prev;
+    ScopedGenCtx(const lang::GenerateContext*& s, const lang::GenerateContext* next) noexcept
+        : slot(s), prev(s) {
+      slot = next;
+    }
+    ~ScopedGenCtx() noexcept { slot = prev; }
+    ScopedGenCtx(const ScopedGenCtx&) = delete;
+    ScopedGenCtx& operator=(const ScopedGenCtx&) = delete;
+  };
 
   const lang::SourceManager& sources_;
   const lang::ElaboratedDesign& elab_;
   DiagnosticBag* diags_ = nullptr;
+  const lang::GenerateContext* active_gen_ctx_ = nullptr;
   ir::SimDesign design_;
   std::vector<ScopeContext> scopes_;
   std::vector<const lang::ClassDecl*> class_decls_;

@@ -631,6 +631,36 @@ void Kernel::Impl::EvalCombinationalIntoLog(const ir::SimDesign& design, const S
               .slice_width = slice_w,
               .value = std::move(rv.logic),
           });
+        } else if (const auto* al = std::get_if<ir::ArrayLval>(&asgn->lhs.target); al != nullptr) {
+          const ir::SimArray& arr = design.arrays[al->array.Index()];
+          const auto lin =
+              EvalArrayLinearIndex(design, state, arr, al->indices, empty_locals, now, 0);
+          if (lin.has_value()) {
+            std::optional<int64_t> slice_lsb;
+            uint32_t slice_w = 0;
+            if (al->slice.has_value()) {
+              int64_t lsb = al->slice->const_lsb;
+              if (al->slice->lsb_expr != nullptr) {
+                const EvalVal iv =
+                    EvalExpr(design, state, *al->slice->lsb_expr, empty_locals, now, 0);
+                if (!iv.logic.IsKnown()) {
+                  return;
+                }
+                lsb = static_cast<int64_t>(
+                    iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
+              }
+              slice_lsb = lsb;
+              slice_w = al->slice->width;
+            }
+            log.array_writes.push_back(SimWriteLog::ArrayWrite{
+                .proc = proc.id,
+                .arr = al->array,
+                .linear_idx = *lin,
+                .slice_lsb = slice_lsb,
+                .slice_width = slice_w,
+                .value = std::move(rv.logic),
+            });
+          }
         }
       }
     }
@@ -662,14 +692,32 @@ std::string Kernel::Impl::FormatDisplayArgs(const ir::SimDesign& design, const S
         ++p;
         continue;
       }
-      bool zero_width = false;
-      if (p < fmt_str.size() && fmt_str[p] == '0') {
-        zero_width = true;
-        ++p;
+      bool has_width = false;
+      bool leading_zero = false;
+      uint32_t field_width = 0;
+      if (p < fmt_str.size() && std::isdigit(static_cast<unsigned char>(fmt_str[p])) != 0) {
+        has_width = true;
+        leading_zero = (fmt_str[p] == '0');
+        while (p < fmt_str.size() && std::isdigit(static_cast<unsigned char>(fmt_str[p])) != 0) {
+          const auto d = static_cast<uint32_t>(fmt_str[p] - '0');
+          if (field_width < 1024u) {
+            field_width = field_width * 10u + d;
+          }
+          ++p;
+        }
       }
-      while (p < fmt_str.size() && std::isdigit(static_cast<unsigned char>(fmt_str[p])) != 0) {
-        ++p;
-      }
+      const bool zero_width = has_width && (field_width == 0u);
+      auto apply_pad = [&](std::string s, bool is_decimal) -> std::string {
+        if (!has_width || field_width == 0u || s.size() >= field_width) {
+          return s;
+        }
+        const size_t pad_len = field_width - s.size();
+        const char pad_ch = leading_zero ? '0' : (is_decimal ? ' ' : '0');
+        if (pad_ch == '0' && !s.empty() && s[0] == '-') {
+          return "-" + std::string(pad_len, '0') + s.substr(1);
+        }
+        return std::string(pad_len, pad_ch) + s;
+      };
       if (p >= fmt_str.size()) {
         break;
       }
@@ -680,14 +728,14 @@ std::string Kernel::Impl::FormatDisplayArgs(const ir::SimDesign& design, const S
       const EvalVal arg = EvalExpr(design, state, *args[i++], locals, now, 0);
       switch (spec) {
         case 'd':
-          out += FormatDecimal(arg.logic, zero_width);
+          out += apply_pad(FormatDecimal(arg.logic, zero_width), true);
           break;
         case 'h':
         case 'x':
-          out += FormatHex(arg.logic, zero_width);
+          out += apply_pad(FormatHex(arg.logic, has_width), false);
           break;
         case 'b':
-          out += FormatBinary(arg.logic, zero_width);
+          out += apply_pad(FormatBinary(arg.logic, has_width), false);
           break;
         case 't':
           out += fmt::format("{}", arg.logic.ToU64().value_or(now));

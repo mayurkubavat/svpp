@@ -364,7 +364,8 @@ class Elaborator {
     }
 
     // 4. Process module body items (including generate expansion).
-    SVPP_RETURN_IF_ERROR(ElaborateItems(mod.items, env, out, "", depth, /*skip_imports=*/true));
+    SVPP_RETURN_IF_ERROR(
+        ElaborateItems(mod.items, env, out, "", nullptr, depth, /*skip_imports=*/true));
 
     out.params = std::move(env.params);
     out.typedefs = std::move(env.typedefs);
@@ -373,7 +374,8 @@ class Elaborator {
   }
 
   Status ElaborateItems(const std::vector<ModuleItem>& items, ScopeEnv& env,
-                        ElaboratedInstance& out, const std::string& gen_prefix, uint32_t depth,
+                        ElaboratedInstance& out, const std::string& gen_prefix,
+                        const std::shared_ptr<GenerateContext>& gen_ctx, uint32_t depth,
                         bool skip_imports = false) {
     for (const ModuleItem& item : items) {
       auto item_st = std::visit(
@@ -390,6 +392,9 @@ class Elaborator {
                 env.typedefs.insert_or_assign(node.name, std::move(rt));
               } else if (node.default_value != nullptr) {
                 SVPP_ASSIGN_OR_RETURN(ConstValue cv, EvalConst(*node.default_value, env));
+                if (gen_ctx != nullptr) {
+                  gen_ctx->params.insert_or_assign(node.name, cv);
+                }
                 env.params.insert_or_assign(node.name, std::move(cv));
               }
               return OkStatus();
@@ -416,20 +421,24 @@ class Elaborator {
                   .unpacked_dims = std::move(udims),
                   .init_expr = node.init.get(),
                   .is_static = !node.is_automatic,
+                  .gen_ctx = gen_ctx,
                   .loc = node.loc,
               });
               return OkStatus();
             } else if constexpr (std::is_same_v<T, ContinuousAssignDecl>) {
               out.assigns.push_back(&node);
+              out.assign_gen_ctxs.push_back(gen_ctx);
               return OkStatus();
             } else if constexpr (std::is_same_v<T, ProcessDecl>) {
               if (node.body != nullptr) {
                 ScanStmtClassSpecs(*node.body, env);
               }
               out.processes.push_back(&node);
+              out.process_gen_ctxs.push_back(gen_ctx);
               return OkStatus();
             } else if constexpr (std::is_same_v<T, GateInstDecl>) {
               out.gates.push_back(&node);
+              out.gate_gen_ctxs.push_back(gen_ctx);
               return OkStatus();
             } else if constexpr (std::is_same_v<T, SubprogramDecl>) {
               out.subprograms.push_back(&node);
@@ -468,7 +477,12 @@ class Elaborator {
                         ? gen_prefix
                         : (gen_prefix.empty() ? node.then_label
                                               : gen_prefix + "." + node.then_label);
-                return ElaborateItems(node.then_items, env, out, sub, depth);
+                auto sub_ctx = std::make_shared<GenerateContext>();
+                sub_ctx->prefix = sub;
+                if (gen_ctx != nullptr) {
+                  sub_ctx->params = gen_ctx->params;
+                }
+                return ElaborateItems(node.then_items, env, out, sub, sub_ctx, depth);
               }
               if (!node.else_items.empty()) {
                 const std::string sub =
@@ -476,7 +490,12 @@ class Elaborator {
                         ? gen_prefix
                         : (gen_prefix.empty() ? node.else_label
                                               : gen_prefix + "." + node.else_label);
-                return ElaborateItems(node.else_items, env, out, sub, depth);
+                auto sub_ctx = std::make_shared<GenerateContext>();
+                sub_ctx->prefix = sub;
+                if (gen_ctx != nullptr) {
+                  sub_ctx->params = gen_ctx->params;
+                }
+                return ElaborateItems(node.else_items, env, out, sub, sub_ctx, depth);
               }
               return OkStatus();
             } else if constexpr (std::is_same_v<T, GenerateForDecl>) {
@@ -489,7 +508,8 @@ class Elaborator {
                                   "generate-for loop exceeded maximum iteration limit", node.loc));
                 }
                 ScopeEnv iter_env = env;
-                iter_env.params.insert_or_assign(node.var_name, Logic4::FromI64(32, cur, true));
+                const Logic4 genvar_val = Logic4::FromI64(32, cur, true);
+                iter_env.params.insert_or_assign(node.var_name, genvar_val);
                 SVPP_ASSIGN_OR_RETURN(const int64_t cond, EvalConstI64(*node.cond_expr, iter_env));
                 if (cond == 0) {
                   break;
@@ -499,7 +519,14 @@ class Elaborator {
                                             : fmt::format("{}[{}]", node.block_label, cur);
                 const std::string sub =
                     gen_prefix.empty() ? lbl : fmt::format("{}.{}", gen_prefix, lbl);
-                SVPP_RETURN_IF_ERROR(ElaborateItems(node.body_items, iter_env, out, sub, depth));
+                auto iter_gen_ctx = std::make_shared<GenerateContext>();
+                iter_gen_ctx->prefix = sub;
+                if (gen_ctx != nullptr) {
+                  iter_gen_ctx->params = gen_ctx->params;
+                }
+                iter_gen_ctx->params.insert_or_assign(node.var_name, genvar_val);
+                SVPP_RETURN_IF_ERROR(
+                    ElaborateItems(node.body_items, iter_env, out, sub, iter_gen_ctx, depth));
 
                 // Step expression: supports `i = i + 1` (stored as RHS `i + 1`) or `i++`.
                 if (const auto* u = std::get_if<UnaryExpr>(&node.step_expr->node);
@@ -567,6 +594,7 @@ class Elaborator {
               SVPP_ASSIGN_OR_RETURN(
                   ElaboratedInstance child,
                   ElaborateModule(child_mod, cname, cpath, child_overrides, &node, depth + 1));
+              child.gen_ctx = gen_ctx;
               out.children.push_back(std::move(child));
               return OkStatus();
             }

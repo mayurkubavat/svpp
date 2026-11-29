@@ -315,43 +315,46 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
   }
 
   // Allocate ports (and bind `inout` ports directly to parent physical `SimNet`s).
-  for (const lang::ElaboratedSignal& port : inst.ports) {
-    if (port.port_dir == lang::PortDir::kInout && parent_ctx_idx.has_value()) {
-      const auto cit = port_conn_map.find(port.name);
-      if (cit != port_conn_map.end()) {
-        std::vector<InoutSlice> slices;
-        if (cit->second == nullptr) {
-          // Implicit `.name` or `.*` connection.
-          SVPP_RETURN_IF_ERROR(ResolveParentInoutByName(*parent_ctx_idx, port.name, 0,
-                                                        port.type.width, port.loc, slices));
-        } else {
-          SVPP_RETURN_IF_ERROR(
-              ResolveParentInoutExpr(*parent_ctx_idx, *cit->second, 0, port.type.width, slices));
-        }
-        // Merge child port pull kind (`tri0`/`tri1`) onto every backing parent SimNet!
-        const NetKind child_nk = ConvertNetKind(port.type.net_kind);
-        for (const InoutSlice& sl : slices) {
-          ir::SimSignal& psig = design_.signals[sl.phys_sig.Index()];
-          const NetKind merged = MergeNetKind(psig.net_kind, child_nk);
-          psig.net_kind = merged;
-          const NetId nid = EnsureBackingNet(sl.phys_sig);
-          design_.nets[nid.Index()].kind = merged;
-          if (merged == NetKind::kTri0) {
-            psig.init_val = Logic4::Zero(psig.width, psig.is_signed);
-          } else if (merged == NetKind::kTri1) {
-            Logic4 ones = Logic4::Zero(psig.width, psig.is_signed);
-            for (uint32_t b = 0; b < psig.width; ++b) {
-              ones.SetBit(b, Bit4::kOne);
-            }
-            psig.init_val = std::move(ones);
+  {
+    const ScopedGenCtx inst_gen_guard(active_gen_ctx_, inst.gen_ctx.get());
+    for (const lang::ElaboratedSignal& port : inst.ports) {
+      if (port.port_dir == lang::PortDir::kInout && parent_ctx_idx.has_value()) {
+        const auto cit = port_conn_map.find(port.name);
+        if (cit != port_conn_map.end()) {
+          std::vector<InoutSlice> slices;
+          if (cit->second == nullptr) {
+            // Implicit `.name` or `.*` connection.
+            SVPP_RETURN_IF_ERROR(ResolveParentInoutByName(*parent_ctx_idx, port.name, 0,
+                                                          port.type.width, port.loc, slices));
+          } else {
+            SVPP_RETURN_IF_ERROR(
+                ResolveParentInoutExpr(*parent_ctx_idx, *cit->second, 0, port.type.width, slices));
           }
+          // Merge child port pull kind (`tri0`/`tri1`) onto every backing parent SimNet!
+          const NetKind child_nk = ConvertNetKind(port.type.net_kind);
+          for (const InoutSlice& sl : slices) {
+            ir::SimSignal& psig = design_.signals[sl.phys_sig.Index()];
+            const NetKind merged = MergeNetKind(psig.net_kind, child_nk);
+            psig.net_kind = merged;
+            const NetId nid = EnsureBackingNet(sl.phys_sig);
+            design_.nets[nid.Index()].kind = merged;
+            if (merged == NetKind::kTri0) {
+              psig.init_val = Logic4::Zero(psig.width, psig.is_signed);
+            } else if (merged == NetKind::kTri1) {
+              Logic4 ones = Logic4::Zero(psig.width, psig.is_signed);
+              for (uint32_t b = 0; b < psig.width; ++b) {
+                ones.SetBit(b, Bit4::kOne);
+              }
+              psig.init_val = std::move(ones);
+            }
+          }
+          scopes_[ctx_idx].inout_aliases.emplace(port.name, std::move(slices));
+          scopes_[ctx_idx].signal_types.emplace(port.name, port.type);
+          continue;
         }
-        scopes_[ctx_idx].inout_aliases.emplace(port.name, std::move(slices));
-        scopes_[ctx_idx].signal_types.emplace(port.name, port.type);
-        continue;
       }
+      AllocateSignalOrArray(ctx_idx, port, /*is_port=*/true);
     }
-    AllocateSignalOrArray(ctx_idx, port, /*is_port=*/true);
   }
 
   // Allocate internal signals & unpacked arrays.

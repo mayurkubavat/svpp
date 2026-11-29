@@ -438,9 +438,8 @@ Result<Logic4> Lowerer::EvalStaticLogic(const lang::Expr& e, size_t sidx) const 
   }
   if (const auto* id = std::get_if<lang::IdentExpr>(&e.node);
       id != nullptr && sidx < scopes_.size()) {
-    const auto& params = scopes_[sidx].elab->params;
-    if (const auto pit = params.find(id->name); pit != params.end()) {
-      if (const auto* lv = std::get_if<Logic4>(&pit->second)) {
+    if (const lang::ConstValue* pv = LookupScopeParam(sidx, id->name); pv != nullptr) {
+      if (const auto* lv = std::get_if<Logic4>(pv)) {
         return *lv;
       }
     }
@@ -484,9 +483,8 @@ uint32_t Lowerer::InferAstExprWidth(const lang::Expr& e, size_t sidx,
                                     const LocalFrameBuilder* fb) const {
   if (const auto* id = std::get_if<lang::IdentExpr>(&e.node); id != nullptr) {
     if (sidx < scopes_.size()) {
-      if (const auto sit = scopes_[sidx].signals.find(id->name);
-          sit != scopes_[sidx].signals.end()) {
-        return design_.signals[sit->second.Index()].width;
+      if (const auto sig = LookupScopeSignal(sidx, id->name); sig.has_value()) {
+        return design_.signals[sig->Index()].width;
       }
       if (const auto ait = scopes_[sidx].inout_aliases.find(id->name);
           ait != scopes_[sidx].inout_aliases.end()) {
@@ -506,13 +504,89 @@ uint32_t Lowerer::InferAstExprWidth(const lang::Expr& e, size_t sidx,
     const auto a = EvalStaticI64(*sl->lhs, sidx);
     const auto b = EvalStaticI64(*sl->rhs, sidx);
     if (a.has_value() && b.has_value()) {
-      return static_cast<uint32_t>(std::abs(*a - *b) + 1);
+      if (sl->kind == lang::SliceKind::kConstRange) {
+        return static_cast<uint32_t>(std::abs(*a - *b) + 1);
+      }
+      return static_cast<uint32_t>(std::max<int64_t>(1, *b));
     }
   }
   if (std::holds_alternative<lang::IndexExpr>(e.node)) {
     return 1;
   }
   return 1;
+}
+
+std::optional<SignalId> Lowerer::LookupScopeSignal(size_t sidx, const std::string& name) const {
+  if (sidx >= scopes_.size()) {
+    return std::nullopt;
+  }
+  const ScopeContext& ctx = scopes_[sidx];
+  if (active_gen_ctx_ != nullptr && !active_gen_ctx_->prefix.empty()) {
+    std::string_view pfx = active_gen_ctx_->prefix;
+    while (!pfx.empty()) {
+      std::string qualified;
+      qualified.reserve(pfx.size() + 1 + name.size());
+      qualified.append(pfx);
+      qualified.push_back('.');
+      qualified.append(name);
+      if (const auto sit = ctx.signals.find(qualified); sit != ctx.signals.end()) {
+        return sit->second;
+      }
+      const size_t dot = pfx.rfind('.');
+      if (dot == std::string_view::npos) {
+        break;
+      }
+      pfx = pfx.substr(0, dot);
+    }
+  }
+  if (const auto sit = ctx.signals.find(name); sit != ctx.signals.end()) {
+    return sit->second;
+  }
+  return std::nullopt;
+}
+
+std::optional<ArrayId> Lowerer::LookupScopeArray(size_t sidx, const std::string& name) const {
+  if (sidx >= scopes_.size()) {
+    return std::nullopt;
+  }
+  const ScopeContext& ctx = scopes_[sidx];
+  if (active_gen_ctx_ != nullptr && !active_gen_ctx_->prefix.empty()) {
+    std::string_view pfx = active_gen_ctx_->prefix;
+    while (!pfx.empty()) {
+      std::string qualified;
+      qualified.reserve(pfx.size() + 1 + name.size());
+      qualified.append(pfx);
+      qualified.push_back('.');
+      qualified.append(name);
+      if (const auto ait = ctx.arrays.find(qualified); ait != ctx.arrays.end()) {
+        return ait->second;
+      }
+      const size_t dot = pfx.rfind('.');
+      if (dot == std::string_view::npos) {
+        break;
+      }
+      pfx = pfx.substr(0, dot);
+    }
+  }
+  if (const auto ait = ctx.arrays.find(name); ait != ctx.arrays.end()) {
+    return ait->second;
+  }
+  return std::nullopt;
+}
+
+const lang::ConstValue* Lowerer::LookupScopeParam(size_t sidx, const std::string& name) const {
+  if (active_gen_ctx_ != nullptr) {
+    if (const auto pit = active_gen_ctx_->params.find(name); pit != active_gen_ctx_->params.end()) {
+      return &pit->second;
+    }
+  }
+  if (sidx < scopes_.size()) {
+    const auto& params = scopes_[sidx].elab->params;
+    if (const auto pit = params.find(name); pit != params.end()) {
+      return &pit->second;
+    }
+  }
+  return nullptr;
 }
 
 }  // namespace svpp::frontend::detail
