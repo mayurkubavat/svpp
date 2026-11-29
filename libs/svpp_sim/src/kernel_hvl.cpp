@@ -864,7 +864,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalDpiCall(
     return EvalVal{.is_string = true, .logic = Logic4::Zero(64, false), .str = "SV++"};
   }
   if (sub.dpi_c_name == "uvm_dpi_get_tool_version_c") {
-    return EvalVal{.is_string = true, .logic = Logic4::Zero(64, false), .str = "1.5.0"};
+    return EvalVal{.is_string = true, .logic = Logic4::Zero(64, false), .str = "1.5.7"};
   }
   if (sub.dpi_c_name == "uvm_dpi_regcomp") {
     const std::string pat = !dpi_args.empty() ? dpi_args[0].str : std::string{};

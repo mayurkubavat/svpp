@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.28)
 
 project(
   svpp
-  VERSION 1.5.0
+  VERSION 1.5.7
   DESCRIPTION "Clean-room C++23 IEEE 1800-2023 SystemVerilog & IEEE 1666 SystemC simulator"
   HOMEPAGE_URL "https://github.com/mayurkubavat/svpp"
   LANGUAGES C CXX)
