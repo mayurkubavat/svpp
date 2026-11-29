@@ -90,6 +90,12 @@ export function TraceContextMenu({
   }, [x, y]);
 
   useEffect(() => {
+    // Auto-focus first actionable item when the context menu opens
+    const firstBtn = menuRef.current?.querySelector<HTMLButtonElement>(
+      'button[role="menuitem"]:not(:disabled), button:not(:disabled)',
+    );
+    firstBtn?.focus();
+
     const onPointerDown = (e: Event) => {
       const target = e.target instanceof Node ? e.target : null;
       if (menuRef.current && target && menuRef.current.contains(target)) return;
@@ -98,21 +104,82 @@ export function TraceContextMenu({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
         onClose();
+        return;
+      }
+      const root = menuRef.current;
+      if (!root) return;
+      const items = Array.from(
+        root.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"),
+      );
+      if (items.length === 0) return;
+      const activeIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+
+      if (e.key === "ArrowDown" || e.key === "ArrowRight") {
+        e.preventDefault();
+        e.stopPropagation();
+        const next = items[(activeIdx + 1 + items.length) % items.length];
+        next?.focus();
+        return;
+      }
+      if (e.key === "ArrowUp" || e.key === "ArrowLeft") {
+        e.preventDefault();
+        e.stopPropagation();
+        const prev = items[(activeIdx <= 0 ? items.length - 1 : activeIdx - 1)];
+        prev?.focus();
+        return;
+      }
+      if (e.key === "Home") {
+        e.preventDefault();
+        e.stopPropagation();
+        items[0]?.focus();
+        return;
+      }
+      if (e.key === "End") {
+        e.preventDefault();
+        e.stopPropagation();
+        items[items.length - 1]?.focus();
+        return;
+      }
+      if ((e.key === "Enter" || e.key === " ") && activeIdx >= 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        items[activeIdx]?.click();
+        return;
+      }
+      // Single-letter quick radix selection inside the open trace menu (h/b/u/d/s/o/a)
+      if (!e.metaKey && !e.ctrlKey && !e.altKey) {
+        const radixMap: Record<string, Radix> = {
+          h: "hex",
+          b: "bin",
+          u: "dec",
+          d: "dec",
+          s: "signed",
+          o: "oct",
+          a: "ascii",
+        };
+        const r = radixMap[e.key.toLowerCase()];
+        if (r && row) {
+          e.preventDefault();
+          e.stopPropagation();
+          onSetSignalConfig?.(row.path, { radix: r });
+          onClose();
+        }
       }
     };
     const onResize = () => onClose();
     document.addEventListener("pointerdown", onPointerDown, true);
     document.addEventListener("mousedown", onPointerDown, true);
-    document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("resize", onResize);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown, true);
       document.removeEventListener("mousedown", onPointerDown, true);
-      document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("resize", onResize);
     };
-  }, [onClose]);
+  }, [onClose, onSetSignalConfig, row.path]);
 
   const activeRadix: Radix = cfg.radix ?? globalRadix;
   const activeMode = cfg.displayMode ?? "digital";

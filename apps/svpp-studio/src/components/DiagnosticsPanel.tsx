@@ -4,6 +4,7 @@
 // - Click-to-jump `file:line` directly into `SourceView`
 
 import { useMemo, useState } from "react";
+import { useListKeyboardNav } from "../hooks/useListKeyboardNav";
 import { RefreshIcon } from "./Icons";
 import type { DiagnosticsReportPayload } from "../types";
 
@@ -24,8 +25,18 @@ export function DiagnosticsPanel({
     return report.items.filter((d) => d.severity === severityFilter);
   }, [report, severityFilter]);
 
+  const { activeIdx, setActiveIdx, onKeyDown } = useListKeyboardNav({
+    items,
+    onActivate: (d) => onJumpSource(d.file, d.line),
+  });
+
   return (
-    <div className="pane-column feature-panel" data-testid="diagnostics-panel">
+    <div
+      className="pane-column feature-panel"
+      data-testid="diagnostics-panel"
+      tabIndex={0}
+      onKeyDown={onKeyDown}
+    >
       <div className="pane-bar">
         <span className="strong small">Diagnostics</span>
         {report && (
@@ -66,16 +77,20 @@ export function DiagnosticsPanel({
           <p className="empty small">Zero compiler diagnostics in current filter.</p>
         ) : (
           <div className="diag-list">
-            {items.map((d) => {
+            {items.map((d, idx) => {
               const pad = Math.max(0, (d.col || 1) - 1);
               const caret = "^".repeat(Math.max(1, d.caret_len ?? 1));
               return (
                 <button
                   key={d.id}
                   type="button"
-                  className={`diag-card diag-${d.severity}`}
+                  className={`diag-card diag-${d.severity} ${idx === activeIdx ? "kbd-row-active" : ""}`}
                   data-testid={`diag-item-${d.code}`}
-                  onClick={() => onJumpSource(d.file, d.line)}
+                  data-kbd-active={idx === activeIdx ? "true" : undefined}
+                  onClick={() => {
+                    setActiveIdx(idx);
+                    onJumpSource(d.file, d.line);
+                  }}
                 >
                   <div className="diag-head small">
                     <span

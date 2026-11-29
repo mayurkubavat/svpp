@@ -415,6 +415,26 @@ export function WorkbenchDock({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         scheduleCleanup(true);
+        return;
+      }
+      // Keyboard tab switching inside active Dockview group: Ctrl+PageUp/PageDown or ⌘⇧[/]
+      const mod = e.metaKey || e.ctrlKey;
+      const isPrevTab =
+        (e.ctrlKey && e.key === "PageUp") || (mod && e.shiftKey && (e.key === "[" || e.key === "{"));
+      const isNextTab =
+        (e.ctrlKey && e.key === "PageDown") || (mod && e.shiftKey && (e.key === "]" || e.key === "}"));
+      if ((isPrevTab || isNextTab) && apiRef.current) {
+        const dockApi = apiRef.current;
+        const activeGroup = dockApi.activeGroup ?? dockApi.groups[0];
+        const groupPanels = activeGroup?.panels ?? [];
+        if (groupPanels.length > 1) {
+          e.preventDefault();
+          const curId = activeGroup.activePanel?.id;
+          const idx = Math.max(0, groupPanels.findIndex((p) => p.id === curId));
+          const delta = isNextTab ? 1 : -1;
+          const next = groupPanels[(idx + delta + groupPanels.length) % groupPanels.length];
+          next?.api.setActive();
+        }
       }
     };
 

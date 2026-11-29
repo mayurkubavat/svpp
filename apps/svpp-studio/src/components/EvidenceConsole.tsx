@@ -2,6 +2,7 @@
 // Rung 3 SC↔RTL `diff_traces` divergence table + runner, and Activity / `$display` Console.
 
 import { useState } from "react";
+import { useListKeyboardNav } from "../hooks/useListKeyboardNav";
 import {
   extractEvidenceMetaLabel,
   normalizeDiffTracesPayload,
@@ -31,9 +32,20 @@ export function EvidenceConsole({
 
   const diffPayload = normalizeDiffTracesPayload(evidence);
   const prettyJson = evidence ? JSON.stringify(evidence, null, 2) : "";
+  const divergences = diffPayload?.divergences ?? [];
+
+  const { activeIdx, setActiveIdx, onKeyDown } = useListKeyboardNav({
+    items: tab === "diff" ? divergences : [],
+    onActivate: (d) => onJumpTime(d.time),
+  });
 
   return (
-    <div className="pane-column" data-testid="evidence-console">
+    <div
+      className="pane-column"
+      data-testid="evidence-console"
+      tabIndex={0}
+      onKeyDown={onKeyDown}
+    >
       <div className="subtabs">
         <button
           type="button"
@@ -175,7 +187,16 @@ export function EvidenceConsole({
                     </thead>
                     <tbody>
                       {diffPayload.divergences.map((d, i) => (
-                        <tr key={i} onClick={() => onJumpTime(d.time)} style={{ cursor: "pointer" }}>
+                        <tr
+                          key={i}
+                          data-kbd-active={i === activeIdx ? "true" : undefined}
+                          className={i === activeIdx ? "kbd-row-active" : undefined}
+                          onClick={() => {
+                            setActiveIdx(i);
+                            onJumpTime(d.time);
+                          }}
+                          style={{ cursor: "pointer" }}
+                        >
                           <td>{d.time}</td>
                           <td>{d.ref_signal}</td>
                           <td>{d.dut_signal}</td>

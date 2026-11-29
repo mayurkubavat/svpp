@@ -3,6 +3,7 @@
 //   isolation & retention strategies, and corrupted signal counts
 // - Static/runtime power-lint findings table with clickable source navigation
 
+import { useListKeyboardNav } from "../hooks/useListKeyboardNav";
 import { RefreshIcon } from "./Icons";
 import type { PowerReportPayload } from "../types";
 
@@ -31,8 +32,19 @@ export function PowerPanel({
     if (Number.isFinite(ln) && ln > 0) onJumpSource(f, ln);
   };
 
+  const lintItems = report?.lint_findings ?? [];
+  const { activeIdx, setActiveIdx, onKeyDown } = useListKeyboardNav({
+    items: lintItems,
+    onActivate: (f) => jumpLoc(f.loc),
+  });
+
   return (
-    <div className="pane-column feature-panel" data-testid="power-panel">
+    <div
+      className="pane-column feature-panel"
+      data-testid="power-panel"
+      tabIndex={0}
+      onKeyDown={onKeyDown}
+    >
       <div className="pane-bar">
         <span className="strong small">UPF 3.1 Power</span>
         {report && (
@@ -114,8 +126,14 @@ export function PowerPanel({
                     </tr>
                   </thead>
                   <tbody>
-                    {report.lint_findings.map((f) => (
-                      <tr key={f.id} data-testid={`power-lint-${f.code}`}>
+                    {report.lint_findings.map((f, idx) => (
+                      <tr
+                        key={f.id}
+                        data-testid={`power-lint-${f.code}`}
+                        data-kbd-active={idx === activeIdx ? "true" : undefined}
+                        className={idx === activeIdx ? "kbd-row-active" : undefined}
+                        onClick={() => setActiveIdx(idx)}
+                      >
                         <td>
                           <span
                             className={`status-pill ${

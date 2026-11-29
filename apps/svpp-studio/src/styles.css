@@ -1575,7 +1575,11 @@ select {
   font-size: 11.5px;
   min-width: 0;
 }
-.composer-ac-item:hover { background: var(--copilot-accent-soft); }
+.composer-ac-item:hover,
+.composer-ac-item.is-active {
+  background: var(--copilot-accent-soft);
+  outline: 1px solid var(--copilot-accent-border);
+}
 .ac-tag {
   padding: 0 4px;
   border-radius: 3px;
@@ -2579,6 +2583,18 @@ select {
   gap: 5px;
   background: var(--surface-2);
   border-bottom: 1px solid var(--border);
+}
+.trace-group-row.is-kbd-focused {
+  background: var(--accent-soft);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.kbd-row-active {
+  background: var(--accent-soft) !important;
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+.cone-node-kbd-focused {
+  filter: drop-shadow(0 0 3px var(--accent));
 }
 .trace-subgroup-row {
   background: var(--surface);

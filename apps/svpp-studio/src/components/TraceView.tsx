@@ -174,7 +174,7 @@ export function TraceView({
   onSelectSignal,
   onFocusTime,
   onZoomBy,
-  onReorderSignal: _onReorderSignal,
+  onReorderSignal,
   onMoveSignalTo,
   onAddSignals,
   onRemoveSignal,
@@ -282,6 +282,8 @@ export function TraceView({
   const [addingGroup, setAddingGroup] = useState(false);
   const [addingSubgroupParentId, setAddingSubgroupParentId] = useState<string | null>(null);
   const [newSubgroupDraft, setNewSubgroupDraft] = useState("");
+  const [focusedGroupId, setFocusedGroupId] = useState<string | null>(null);
+  const [focusedBitKey, setFocusedBitKey] = useState<string | null>(null);
 
   const [markersPanelOpen, setMarkersPanelOpen] = useState(false);
   const [deltaPopoverOpen, setDeltaPopoverOpen] = useState(false);
@@ -623,16 +625,242 @@ export function TraceView({
     ],
   );
 
-  // Waveform keyboard shortcuts: M, [, ], Tab / Shift+Tab, Ctrl+D, Delete/Backspace
+  // Waveform keyboard shortcuts: ↑/↓/Home/End/PgUp/PgDn row navigation, ←/→ pan & ⇧←/⇧→ C1 step,
+  // Enter/Space expand/collapse bus/group, Alt+↑/↓ reorder, G/⇧G group, ⌘F search, Shift+F10 menu,
+  // M, A, [, ], Tab/⇧Tab/N, Ctrl+D, L, Delete/Backspace, 0–6 color.
   useEffect(() => {
+    const scrollDisplayRowIntoView = (item: DisplayRow) => {
+      const grid = traceGridRef.current;
+      if (!grid) return;
+      const viewH = grid.clientHeight || viewportH;
+      if (viewH <= RULER_H + 8) return;
+      const topBound = grid.scrollTop + RULER_H;
+      const botBound = grid.scrollTop + viewH;
+      let nextScroll: number | null = null;
+      if (item.y < topBound) {
+        nextScroll = Math.max(0, item.y - RULER_H);
+      } else if (item.y + item.height > botBound) {
+        nextScroll = Math.max(0, item.y + item.height - viewH);
+      }
+      if (nextScroll !== null) {
+        grid.scrollTop = nextScroll;
+        setScrollTop(Math.floor(nextScroll));
+      }
+    };
+
+    const currentDisplayIdx = (): number => {
+      if (focusedGroupId) {
+        const gi = displayRows.findIndex(
+          (d) => d.kind === "group" && d.group.id === focusedGroupId,
+        );
+        if (gi >= 0) return gi;
+      }
+      if (focusedBitKey) {
+        const bi = displayRows.findIndex(
+          (d) => d.kind === "bit" && `${d.parentPath}[${d.bitIndex}]` === focusedBitKey,
+        );
+        if (bi >= 0) return bi;
+      }
+      if (selectedSignal) {
+        const si = displayRows.findIndex(
+          (d) => d.kind === "signal" && d.row.path === selectedSignal,
+        );
+        if (si >= 0) return si;
+      }
+      return -1;
+    };
+
+    const focusDisplayRowAt = (idx: number) => {
+      if (displayRows.length === 0) return;
+      const clamped = Math.max(0, Math.min(displayRows.length - 1, idx));
+      const item = displayRows[clamped];
+      if (!item) return;
+      if (item.kind === "group") {
+        setFocusedGroupId(item.group.id);
+        setFocusedBitKey(null);
+      } else if (item.kind === "bit") {
+        setFocusedGroupId(null);
+        setFocusedBitKey(`${item.parentPath}[${item.bitIndex}]`);
+        onSelectSignal(item.parentPath);
+      } else {
+        setFocusedGroupId(null);
+        setFocusedBitKey(null);
+        onSelectSignal(item.row.path);
+      }
+      scrollDisplayRowIntoView(item);
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (isTypingElement(e.target)) return;
       const lower = e.key.toLowerCase();
+      const mod = e.metaKey || e.ctrlKey;
       const targetNode = e.target instanceof Node ? e.target : null;
       const insideWave =
         rootRef.current !== null &&
         (rootRef.current.contains(document.activeElement) ||
           (targetNode !== null && rootRef.current.contains(targetNode)));
+      const waveCanHandleNav = insideWave || document.activeElement === document.body;
+
+      // ⌘F / Ctrl+F inside svWave -> focus wave value/edge search box
+      if (mod && !e.altKey && !e.shiftKey && lower === "f" && waveCanHandleNav) {
+        const inp = rootRef.current?.querySelector<HTMLInputElement>(
+          '[data-testid="wave-search-input"]',
+        );
+        if (inp) {
+          e.preventDefault();
+          inp.focus();
+          inp.select();
+          return;
+        }
+      }
+
+      // Alt+↑ / Alt+↓ -> reorder selected signal up/down
+      if (
+        e.altKey &&
+        !mod &&
+        (e.key === "ArrowUp" || e.key === "ArrowDown") &&
+        selectedSignal &&
+        onReorderSignal &&
+        waveCanHandleNav
+      ) {
+        if (rows.some((r) => r.path === selectedSignal)) {
+          e.preventDefault();
+          onReorderSignal(selectedSignal, e.key === "ArrowUp" ? -1 : 1);
+          return;
+        }
+      }
+
+      // ↑ / ↓ / Home / End / PageUp / PageDown -> navigate visible waveform rows (signals, bits, groups)
+      if (
+        !mod &&
+        !e.altKey &&
+        waveCanHandleNav &&
+        displayRows.length > 0 &&
+        (e.key === "ArrowDown" ||
+          e.key === "ArrowUp" ||
+          e.key === "Home" ||
+          e.key === "End" ||
+          e.key === "PageDown" ||
+          e.key === "PageUp")
+      ) {
+        e.preventDefault();
+        const cur = currentDisplayIdx();
+        const pageStep = Math.max(4, Math.floor((viewportH || 280) / 30));
+        if (e.key === "Home") {
+          focusDisplayRowAt(0);
+        } else if (e.key === "End") {
+          focusDisplayRowAt(displayRows.length - 1);
+        } else if (e.key === "PageDown") {
+          focusDisplayRowAt(cur < 0 ? 0 : cur + pageStep);
+        } else if (e.key === "PageUp") {
+          focusDisplayRowAt(cur < 0 ? 0 : cur - pageStep);
+        } else if (e.key === "ArrowDown") {
+          focusDisplayRowAt(cur < 0 ? 0 : cur + 1);
+        } else {
+          focusDisplayRowAt(cur <= 0 ? 0 : cur - 1);
+        }
+        return;
+      }
+
+      // ← / → -> collapse/expand focused group, or Shift+←/→ step C1 by 1 tick, or pan timeline
+      if (!mod && !e.altKey && waveCanHandleNav && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+        if (focusedGroupId) {
+          const grp = traceGroups.find((g) => g.id === focusedGroupId);
+          if (grp) {
+            e.preventDefault();
+            if (e.key === "ArrowLeft" && !grp.collapsed) {
+              onToggleGroup?.(grp.id);
+            } else if (e.key === "ArrowRight" && grp.collapsed) {
+              onToggleGroup?.(grp.id);
+            }
+            return;
+          }
+        }
+        e.preventDefault();
+        const dir = e.key === "ArrowRight" ? 1 : -1;
+        if (e.shiftKey) {
+          const baseC1 = c1 ?? snapToTimescale(tStart, step, 0, endMax);
+          const nextC1 = snapToTimescale(
+            Math.max(0, Math.min(endMax, baseC1 + dir * step)),
+            step,
+            0,
+            endMax,
+          );
+          onFocusTime(tStart, tEnd, nextC1, c2);
+        } else {
+          const span = Math.max(step, tEnd - tStart);
+          const panDelta = Math.max(step, Math.round(span * 0.15)) * dir;
+          let ns = snapToTimescale(Math.max(0, tStart + panDelta), step, 0, endMax);
+          let ne = snapToTimescale(ns + span, step, 0, endMax);
+          if (ne > endMax) {
+            ne = endMax;
+            ns = Math.max(0, snapToTimescale(ne - span, step, 0, endMax));
+          }
+          onFocusTime(ns, Math.max(ns + step, ne), c1, c2);
+        }
+        return;
+      }
+
+      // Enter -> expand/collapse focused group or multi-bit bus
+      if (!mod && !e.altKey && e.key === "Enter" && waveCanHandleNav) {
+        if (focusedGroupId) {
+          e.preventDefault();
+          onToggleGroup?.(focusedGroupId);
+          return;
+        }
+        if (selectedSignal) {
+          const srow = rows.find((r) => r.path === selectedSignal);
+          if (srow && srow.width > 1 && onToggleExpandBus) {
+            e.preventDefault();
+            onToggleExpandBus(srow.path);
+            return;
+          }
+        }
+      }
+
+      // G / Shift+G -> create new signal group or subgroup
+      if (!mod && !e.altKey && lower === "g" && waveCanHandleNav && onCreateGroup) {
+        e.preventDefault();
+        if (e.shiftKey) {
+          const parentId =
+            focusedGroupId ??
+            (selectedSignal ? (traceSignalConfigs[selectedSignal]?.groupId ?? null) : null);
+          if (parentId) {
+            setAddingSubgroupParentId(parentId);
+            setNewSubgroupDraft("");
+            return;
+          }
+        }
+        setAddingGroup(true);
+        setNewGroupDraft("");
+        return;
+      }
+
+      // Shift+F10 or ContextMenu key -> open TraceContextMenu for selected signal
+      if (
+        ((e.shiftKey && e.key === "F10") || e.key === "ContextMenu") &&
+        selectedSignal &&
+        waveCanHandleNav
+      ) {
+        const srow = rows.find((r) => r.path === selectedSignal);
+        if (srow) {
+          e.preventDefault();
+          const escapedSig =
+            typeof CSS !== "undefined" && typeof CSS.escape === "function"
+              ? CSS.escape(selectedSignal)
+              : selectedSignal.replace(/["\\]/g, "\\$&");
+          const rowEl = rootRef.current?.querySelector<HTMLElement>(
+            `[data-testid="trace-row-${escapedSig}"]`,
+          );
+          const rect = rowEl?.getBoundingClientRect() ?? rootRef.current?.getBoundingClientRect();
+          setContextMenu({
+            path: srow.path,
+            x: rect ? rect.left + Math.min(180, Math.max(24, rect.width * 0.5)) : 240,
+            y: rect ? rect.top + Math.min(28, rect.height) : 200,
+          });
+          return;
+        }
+      }
 
       if (lower === "m" && !e.metaKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
@@ -718,15 +946,28 @@ export function TraceView({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     c1,
+    c2,
     tStart,
     tEnd,
     step,
     endMax,
+    viewportH,
     selectedSignal,
+    focusedGroupId,
+    focusedBitKey,
     rows,
+    displayRows,
+    traceGroups,
+    traceSignalConfigs,
     handleDropMarkerAt,
     zoomBack,
     zoomForward,
+    onFocusTime,
+    onSelectSignal,
+    onReorderSignal,
+    onToggleExpandBus,
+    onToggleGroup,
+    onCreateGroup,
     onRunCone,
     runTraceLoads,
     centerCursorAt,
@@ -1578,7 +1819,7 @@ export function TraceView({
                 return (
                   <div
                     key={`grp-${group.id}`}
-                    className={`trace-group-row ${depth > 0 ? "trace-subgroup-row" : ""}`}
+                    className={`trace-group-row ${depth > 0 ? "trace-subgroup-row" : ""} ${focusedGroupId === group.id ? "is-kbd-focused" : ""}`}
                     style={{
                       height: drow.height,
                       paddingLeft: `${6 + depth * 14}px`,
@@ -1586,6 +1827,7 @@ export function TraceView({
                     }}
                     data-testid={`trace-group-${group.id}`}
                     data-group-depth={String(depth)}
+                    data-kbd-focused={focusedGroupId === group.id ? "true" : "false"}
                     onDragOver={(e) => {
                       if (!hasAllowedWaveDndMime(e.dataTransfer)) return;
                       e.preventDefault();

@@ -328,7 +328,7 @@ async function main() {
     // -------------------------------------------------------------------------
     await clickMenuItem(cdp, "View", "Layout: Debug");
     await sleep(220);
-    await clickMenuItem(cdp, "Demos", "Tri-State Bus Contention");
+    await clickMenuItem(cdp, "Help", "Tri-State Bus Contention");
     await sleep(320);
     const busSigRow = '[data-testid="tree-sig-tristate_top.bus"]';
     if (await cdp.evalJs(`return !!document.querySelector(${JSON.stringify(busSigRow)});`)) {
@@ -358,7 +358,7 @@ async function main() {
     // Light Debug layout on X-Origin Pipeline highlighting svCov (Coverage & UCIS)
     // and svDebug (Breakpoints & Forces) docked alongside svTree/svWave.
     // -------------------------------------------------------------------------
-    await clickMenuItem(cdp, "Demos", "X-Origin Pipeline Bug");
+    await clickMenuItem(cdp, "Help", "X-Origin Pipeline Bug");
     await sleep(300);
     await clickMenuItem(cdp, "View", "Panel: svDebug");
     await sleep(180);

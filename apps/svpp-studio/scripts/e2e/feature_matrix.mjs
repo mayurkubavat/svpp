@@ -254,7 +254,7 @@ async function getWaveformMeta(cdp, baseUrl) {
 // -----------------------------------------------------------------------------
 
 export async function runMenuBarSuite(cdp) {
-  const menuLabels = ["File", "Demos", "View", "Evidence", "Help"];
+  const menuLabels = ["File", "View", "Evidence", "Help"];
   const testedThemes = ["graphite-mono-light", "graphite-mono-dark"];
 
   for (const themeId of testedThemes) {
@@ -304,21 +304,21 @@ export async function runMenuBarSuite(cdp) {
     4000,
   );
 
-  // 2) Demos -> 4-bit Sync Counter -> then back to X-Origin Pipeline Bug
-  await cdp.realClick(await findMenuTriggerSelector(cdp, "Demos"));
-  dropSel = await findOpenMenuDropdownSelector(cdp, "Demos");
+  // 2) Help -> Demo: 4-bit Sync Counter -> then back to X-Origin Pipeline Bug
+  await cdp.realClick(await findMenuTriggerSelector(cdp, "Help"));
+  dropSel = await findOpenMenuDropdownSelector(cdp, "Help");
   await clickMenuItemByText(cdp, dropSel, "Sync Counter");
   await cdp.waitForCondition(
-    "Demos menu loaded Sync Counter",
+    "Help menu loaded Sync Counter",
     `return (document.querySelector('[data-testid="tb-demo-select"]')?.value ?? "") === "counter";`,
     6000,
   );
 
-  await cdp.realClick(await findMenuTriggerSelector(cdp, "Demos"));
-  dropSel = await findOpenMenuDropdownSelector(cdp, "Demos");
+  await cdp.realClick(await findMenuTriggerSelector(cdp, "Help"));
+  dropSel = await findOpenMenuDropdownSelector(cdp, "Help");
   await clickMenuItemByText(cdp, dropSel, "X-Origin Pipeline Bug");
   await cdp.waitForCondition(
-    "Demos menu restored X-Origin Pipe",
+    "Help menu restored X-Origin Pipe",
     `return (document.querySelector('[data-testid="tb-demo-select"]')?.value ?? "") === "x-origin";`,
     6000,
   );

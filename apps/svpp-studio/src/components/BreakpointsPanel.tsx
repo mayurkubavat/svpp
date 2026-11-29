@@ -4,6 +4,7 @@
 // - Live Force / Release / Deposit quick manager
 
 import { useState } from "react";
+import { useListKeyboardNav } from "../hooks/useListKeyboardNav";
 import { PlusIcon, TrashIcon } from "./Icons";
 import type {
   ActiveForceEntry,
@@ -75,8 +76,32 @@ export function BreakpointsPanel({
     }
   };
 
+  const { activeIdx, setActiveIdx, onKeyDown } = useListKeyboardNav({
+    items: breakpoints,
+    onActivate: (bp) => {
+      if (bp.kind === "line" && bp.file && bp.line) {
+        onJumpSource(bp.file, bp.line);
+      } else {
+        onToggleBreakpoint(bp.id);
+      }
+    },
+  });
+
   return (
-    <div className="pane-column feature-panel" data-testid="breakpoints-panel">
+    <div
+      className="pane-column feature-panel"
+      data-testid="breakpoints-panel"
+      tabIndex={0}
+      onKeyDown={(e) => {
+        onKeyDown(e);
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+        if ((e.key === "Delete" || e.key === "Backspace") && breakpoints[activeIdx]) {
+          e.preventDefault();
+          onDeleteBreakpoint(breakpoints[activeIdx].id);
+        }
+      }}
+    >
       <div className="pane-bar">
         <span className="strong small">Breakpoints &amp; Forces</span>
         <span className="status-pill mono small">{breakpoints.length} bp</span>
@@ -181,8 +206,14 @@ export function BreakpointsPanel({
                 </tr>
               </thead>
               <tbody>
-                {breakpoints.map((bp) => (
-                  <tr key={bp.id} data-testid={`bp-row-${bp.id}`}>
+                {breakpoints.map((bp, idx) => (
+                  <tr
+                    key={bp.id}
+                    data-testid={`bp-row-${bp.id}`}
+                    data-kbd-active={idx === activeIdx ? "true" : undefined}
+                    className={idx === activeIdx ? "kbd-row-active" : undefined}
+                    onClick={() => setActiveIdx(idx)}
+                  >
                     <td>
                       <input
                         type="checkbox"

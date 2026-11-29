@@ -3,7 +3,8 @@
 // Dedicated UVM Topology, Objection Timeline & RAL Register Inspector Panel
 // =============================================================================
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
+import { useListKeyboardNav } from "../hooks/useListKeyboardNav";
 import { RefreshIcon } from "./Icons";
 import type { UvmReportPayload } from "../types";
 
@@ -24,8 +25,37 @@ export function UvmPanel({
 
   const driftCount = report?.ral_registers.filter((r) => r.mismatch).length ?? 0;
 
+  const activeList = useMemo(() => {
+    if (!report) return [];
+    if (tab === "ral") return report.ral_registers;
+    if (tab === "objections") return report.objections;
+    return report.components;
+  }, [report, tab]);
+
+  const { activeIdx, setActiveIdx, onKeyDown } = useListKeyboardNav<unknown>({
+    items: activeList,
+    onActivate: (_item, idx) => {
+      if (!report) return;
+      if (tab === "ral") {
+        const reg = report.ral_registers[idx];
+        if (reg) {
+          onAddSignalsToWave?.([reg.signal_path]);
+          onJumpSignalTime?.(reg.signal_path, reg.last_access_time);
+        }
+      } else if (tab === "objections") {
+        const ob = report.objections[idx];
+        if (ob) onJumpSignalTime?.(null, ob.time);
+      }
+    },
+  });
+
   return (
-    <div className="pane-column feature-panel" data-testid="uvm-panel">
+    <div
+      className="pane-column feature-panel"
+      data-testid="uvm-panel"
+      tabIndex={0}
+      onKeyDown={onKeyDown}
+    >
       <div className="pane-bar">
         <span className="strong small">UVM &amp; RAL Inspector</span>
         {report && (
@@ -129,9 +159,11 @@ export function UvmPanel({
                 {report.objections.map((ob, idx) => (
                   <div
                     key={`${ob.component}-${ob.time}-${idx}`}
-                    className="cov-cp-head small mono"
+                    className={`cov-cp-head small mono ${idx === activeIdx ? "kbd-row-active" : ""}`}
                     data-testid={`uvm-objection-${idx}`}
+                    data-kbd-active={idx === activeIdx ? "true" : undefined}
                     style={{ padding: "4px 0" }}
+                    onClick={() => setActiveIdx(idx)}
                   >
                     <span>
                       [{ob.phase}] {ob.component} —{" "}
@@ -174,10 +206,13 @@ export function UvmPanel({
                     </tr>
                   </thead>
                   <tbody>
-                    {report.ral_registers.map((r) => (
+                    {report.ral_registers.map((r, idx) => (
                       <tr
                         key={r.signal_path}
                         data-testid={`uvm-ral-${r.name}`}
+                        data-kbd-active={idx === activeIdx ? "true" : undefined}
+                        className={idx === activeIdx ? "kbd-row-active" : undefined}
+                        onClick={() => setActiveIdx(idx)}
                         style={{
                           borderBottom: "1px solid var(--border-subtle, var(--border))",
                           background: r.mismatch ? "rgba(239, 68, 68, 0.08)" : undefined,

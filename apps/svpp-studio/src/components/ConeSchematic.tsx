@@ -193,8 +193,60 @@ export function ConeSchematic({
 
   const selectedNode = layout.nodes.find((n) => n.id === selectedId) ?? layout.nodes[0] ?? null;
 
+  const onConeKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key === "+" || e.key === "=") {
+      e.preventDefault();
+      setZoom((z) => Math.min(1.8, z + 0.15));
+      return;
+    }
+    if (e.key === "-" || e.key === "_") {
+      e.preventDefault();
+      setZoom((z) => Math.max(0.55, z - 0.15));
+      return;
+    }
+    if (e.key === "0") {
+      e.preventDefault();
+      setZoom(1);
+      return;
+    }
+    if (layout.nodes.length === 0) return;
+    const curIdx = selectedNode ? layout.nodes.findIndex((n) => n.id === selectedNode.id) : 0;
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+      e.preventDefault();
+      const next = layout.nodes[(curIdx + 1) % layout.nodes.length];
+      if (next) setSelectedId(next.id);
+      return;
+    }
+    if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const prev = layout.nodes[(curIdx - 1 + layout.nodes.length) % layout.nodes.length];
+      if (prev) setSelectedId(prev.id);
+      return;
+    }
+    if (e.key === "Home") {
+      e.preventDefault();
+      setSelectedId(layout.nodes[0].id);
+      return;
+    }
+    if (e.key === "End") {
+      e.preventDefault();
+      setSelectedId(layout.nodes[layout.nodes.length - 1].id);
+      return;
+    }
+    if ((e.key === "Enter" || e.key === " ") && selectedNode) {
+      e.preventDefault();
+      onFocusNode(selectedNode.signal, selectedNode.time, selectedNode.loc);
+    }
+  };
+
   return (
-    <div className="schematic-pane" data-testid="cone-schematic">
+    <div
+      className="schematic-pane"
+      data-testid="cone-schematic"
+      tabIndex={0}
+      onKeyDown={onConeKeyDown}
+    >
       <div className="pane-bar">
         <span className="mono small strong ellipsis">{graph.title}</span>
         <span className="spacer" />
@@ -264,7 +316,9 @@ export function ConeSchematic({
                   <g
                     key={n.id}
                     transform={`translate(${n.x},${n.y})`}
-                    className="schem-node"
+                    data-testid={`cone-node-${n.id}`}
+                    data-selected={isSel ? "true" : undefined}
+                    className={`schem-node ${isSel ? "cone-node-kbd-focused" : ""}`}
                     onClick={() => {
                       setSelectedId(n.id);
                       onFocusNode(n.signal, n.time, n.loc);

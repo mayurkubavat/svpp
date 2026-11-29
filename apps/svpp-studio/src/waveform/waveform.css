@@ -542,3 +542,9 @@
   gap: 4px;
   flex-wrap: wrap;
 }
+
+.trace-context-menu button:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: -1px;
+  background: var(--accent-soft);
+}

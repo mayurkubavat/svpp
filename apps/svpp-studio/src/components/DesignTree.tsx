@@ -298,6 +298,8 @@ export function DesignTree({
   } | null>(null);
 
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const filterInputRef = useRef<HTMLInputElement | null>(null);
+  const signalsListRef = useRef<HTMLDivElement | null>(null);
 
   const treeRoots = useMemo(() => buildHierarchyTree(scopes), [scopes]);
   const visibleNodes = useMemo(
@@ -513,7 +515,23 @@ export function DesignTree({
         : [];
 
   return (
-    <div ref={rootRef} className="pane-column explorer-split" data-testid="design-tree">
+    <div
+      ref={rootRef}
+      className="pane-column explorer-split"
+      data-testid="design-tree"
+      onKeyDown={(e) => {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        const isInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+        if (isInput) return;
+        const mod = e.metaKey || e.ctrlKey;
+        if ((!mod && !e.altKey && e.key === "/") || (mod && !e.altKey && e.key.toLowerCase() === "f")) {
+          e.preventDefault();
+          e.stopPropagation();
+          filterInputRef.current?.focus();
+          filterInputRef.current?.select();
+        }
+      }}
+    >
       {/* Top Pane: VCS / Xcelium (SimVision)-Style Collapsible Design Hierarchy Tree */}
       <section
         className="explorer-hier-pane"
@@ -631,6 +649,7 @@ export function DesignTree({
       >
         <div className="pane-bar explorer-filter-bar">
           <input
+            ref={filterInputRef}
             className="pane-filter mono small"
             data-testid="explorer-signal-filter"
             type="search"
@@ -638,6 +657,17 @@ export function DesignTree({
             aria-label="Filter signals or scopes"
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                if (filter) setFilter("");
+                signalsListRef.current?.focus();
+              } else if (e.key === "ArrowDown") {
+                e.preventDefault();
+                signalsListRef.current?.focus();
+              }
+            }}
           />
           <span className="muted small mono explorer-sig-count" title="Visible / total signals">
             {filteredSignals.length === allSignals.length
@@ -653,6 +683,7 @@ export function DesignTree({
         </div>
 
         <div
+          ref={signalsListRef}
           className="signals-table-body"
           role="listbox"
           aria-label="Scope signals"

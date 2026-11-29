@@ -6,7 +6,7 @@
 // - Unified bottom composer with @mention & /slash autocomplete, removable context chips,
 //   Agent/Ask mode toggle, Live Model Picker (VRAM dot + capability badges), and Send/Stop control
 
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { isConversationalIntent } from "../contracts/evidenceContract";
 import type {
   ChatMetricsPayload,
@@ -209,11 +209,17 @@ export function ProposalsCopilot({
   const [notes, setNotes] = useState<Record<number, string>>({});
   const [prompt, setPrompt] = useState("");
   const [mentions, setMentions] = useState<string[]>([]);
+  const [acIdx, setAcIdx] = useState(0);
+  const [dismissedPrompt, setDismissedPrompt] = useState<string | null>(null);
+  const [promptHistory, setPromptHistory] = useState<string[]>([]);
+  const [historyIdx, setHistoryIdx] = useState(-1);
+  const [historyDraft, setHistoryDraft] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [draftInstructions, setDraftInstructions] = useState(settings?.custom_instructions ?? "");
   const [draftKeepAlive, setDraftKeepAlive] = useState(settings?.keep_alive ?? "60m");
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const composerRef = useRef<HTMLFormElement | null>(null);
+  const activeOptionRef = useRef<HTMLButtonElement | null>(null);
 
   const mcpIdSet = new Set(mcpDecisionIds ?? []);
   const mode: CopilotMode = settings?.mode ?? "agent";
@@ -282,13 +288,34 @@ export function ProposalsCopilot({
     return SLASH_COMMANDS.filter((c) => c.cmd.slice(1).includes(q));
   }, [slashMatch]);
 
+  const mentionOpen = mentionCandidates.length > 0 && dismissedPrompt !== prompt;
+  const slashOpen = !mentionOpen && slashCandidates.length > 0 && dismissedPrompt !== prompt;
+  const activeCount = mentionOpen ? mentionCandidates.length : slashOpen ? slashCandidates.length : 0;
+  const safeAcIdx = activeCount > 0 ? Math.min(acIdx, activeCount - 1) : 0;
+
+  useEffect(() => {
+    setAcIdx(0);
+  }, [mentionOpen, slashOpen, mentionCandidates.length, slashCandidates.length]);
+
+  useEffect(() => {
+    if (activeCount > 0) {
+      activeOptionRef.current?.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [safeAcIdx, activeCount]);
+
   const insertMention = (token: string) => {
     setMentions((prev) => (prev.includes(token) ? prev : [...prev, token]));
     setPrompt((prev) => prev.replace(/(?:^|\s)@[A-Za-z0-9_./-]*$/, (m) => (m.startsWith(" ") ? " " : "")));
+    setDismissedPrompt(null);
+    setAcIdx(0);
     inputRef.current?.focus();
   };
 
   const executeSlashCommand = (cmd: string) => {
+    setPromptHistory((prev) => (prev[prev.length - 1] === cmd ? prev : [...prev.slice(-49), cmd]));
+    setHistoryIdx(-1);
+    setHistoryDraft("");
+    setDismissedPrompt(null);
     setPrompt("");
     if (cmd === "/compact") {
       onCompactThread?.();
@@ -327,6 +354,10 @@ export function ProposalsCopilot({
         return;
       }
     }
+    setPromptHistory((prev) => (prev[prev.length - 1] === trimmed ? prev : [...prev.slice(-49), trimmed]));
+    setHistoryIdx(-1);
+    setHistoryDraft("");
+    setDismissedPrompt(null);
     onAskOllama(trimmed, mentions);
     setPrompt("");
     setMentions([]);
@@ -371,7 +402,16 @@ export function ProposalsCopilot({
         ];
 
   return (
-    <div className="pane-column copilot-pane" data-testid="proposals-copilot">
+    <div
+      className="pane-column copilot-pane"
+      data-testid="proposals-copilot"
+      onKeyDown={(e) => {
+        if (e.key === "Escape" && aiLoading) {
+          e.preventDefault();
+          onCancelOllama?.();
+        }
+      }}
+    >
       {/* Responsive Antigravity-style Copilot header (wraps cleanly at narrow widths 200-320px) */}
       <header className="copilot-header" data-testid="copilot-header">
         <select
@@ -799,8 +839,8 @@ export function ProposalsCopilot({
       >
         {/* @ mention autocomplete popover (portaled above composer so it never clips) */}
         <PortalMenu
-          open={mentionCandidates.length > 0}
-          onClose={() => setPrompt((prev) => prev.replace(/(?:^|\s)@[A-Za-z0-9_./-]*$/, ""))}
+          open={mentionOpen}
+          onClose={() => setDismissedPrompt(prompt)}
           anchorEl={composerRef.current}
           placement="top-start"
           ignoreOutsideRef={composerRef}
@@ -811,25 +851,34 @@ export function ProposalsCopilot({
           minWidth={220}
           maxWidth={340}
         >
-          {mentionCandidates.map((item) => (
-            <button
-              key={item.token}
-              type="button"
-              role="option"
-              className="composer-ac-item"
-              onClick={() => insertMention(item.token)}
-            >
-              <span className="mono strong">{item.token}</span>
-              <span className="ac-tag mono">{item.tag}</span>
-              <span className="muted small ellipsis">{item.detail}</span>
-            </button>
-          ))}
+          {mentionCandidates.map((item, idx) => {
+            const active = idx === safeAcIdx;
+            return (
+              <button
+                key={item.token}
+                ref={active ? activeOptionRef : undefined}
+                id={`mention-opt-${idx}`}
+                type="button"
+                role="option"
+                aria-selected={active}
+                data-active={active ? "true" : undefined}
+                className={`composer-ac-item ${active ? "is-active" : ""}`}
+                onMouseEnter={() => setAcIdx(idx)}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => insertMention(item.token)}
+              >
+                <span className="mono strong">{item.token}</span>
+                <span className="ac-tag mono">{item.tag}</span>
+                <span className="muted small ellipsis">{item.detail}</span>
+              </button>
+            );
+          })}
         </PortalMenu>
 
         {/* / slash command autocomplete popover (portaled above composer) */}
         <PortalMenu
-          open={slashCandidates.length > 0}
-          onClose={() => setPrompt("")}
+          open={slashOpen}
+          onClose={() => setDismissedPrompt(prompt)}
           anchorEl={composerRef.current}
           placement="top-start"
           ignoreOutsideRef={composerRef}
@@ -840,18 +889,27 @@ export function ProposalsCopilot({
           minWidth={220}
           maxWidth={340}
         >
-          {slashCandidates.map((sc) => (
-            <button
-              key={sc.cmd}
-              type="button"
-              role="option"
-              className="composer-ac-item"
-              onClick={() => executeSlashCommand(sc.cmd)}
-            >
-              <span className="mono strong">{sc.label}</span>
-              <span className="muted small ellipsis">{sc.desc}</span>
-            </button>
-          ))}
+          {slashCandidates.map((sc, idx) => {
+            const active = idx === safeAcIdx;
+            return (
+              <button
+                key={sc.cmd}
+                ref={active ? activeOptionRef : undefined}
+                id={`slash-opt-${idx}`}
+                type="button"
+                role="option"
+                aria-selected={active}
+                data-active={active ? "true" : undefined}
+                className={`composer-ac-item ${active ? "is-active" : ""}`}
+                onMouseEnter={() => setAcIdx(idx)}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => executeSlashCommand(sc.cmd)}
+              >
+                <span className="mono strong">{sc.label}</span>
+                <span className="muted small ellipsis">{sc.desc}</span>
+              </button>
+            );
+          })}
         </PortalMenu>
 
         {/* Removable @mention context chips inside composer */}
@@ -879,10 +937,152 @@ export function ProposalsCopilot({
           rows={2}
           placeholder="Ask Copilot… (@signal, @C1, /diagnose, /compact)"
           aria-label="Ask Ollama"
+          aria-expanded={mentionOpen || slashOpen}
+          aria-activedescendant={
+            mentionOpen
+              ? `mention-opt-${safeAcIdx}`
+              : slashOpen
+                ? `slash-opt-${safeAcIdx}`
+                : undefined
+          }
           value={prompt}
           disabled={aiLoading}
-          onChange={(e) => setPrompt(e.target.value)}
+          onChange={(e) => {
+            setPrompt(e.target.value);
+            if (dismissedPrompt !== null) setDismissedPrompt(null);
+            if (historyIdx !== -1) setHistoryIdx(-1);
+          }}
           onKeyDown={(e) => {
+            if (mentionOpen) {
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setAcIdx((i) => (i + 1) % mentionCandidates.length);
+                return;
+              }
+              if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setAcIdx((i) => (i - 1 + mentionCandidates.length) % mentionCandidates.length);
+                return;
+              }
+              if (e.key === "Home") {
+                e.preventDefault();
+                setAcIdx(0);
+                return;
+              }
+              if (e.key === "End") {
+                e.preventDefault();
+                setAcIdx(mentionCandidates.length - 1);
+                return;
+              }
+              if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                e.preventDefault();
+                const chosen = mentionCandidates[safeAcIdx];
+                if (chosen) insertMention(chosen.token);
+                return;
+              }
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setDismissedPrompt(prompt);
+                return;
+              }
+            }
+            if (slashOpen) {
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setAcIdx((i) => (i + 1) % slashCandidates.length);
+                return;
+              }
+              if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setAcIdx((i) => (i - 1 + slashCandidates.length) % slashCandidates.length);
+                return;
+              }
+              if (e.key === "Home") {
+                e.preventDefault();
+                setAcIdx(0);
+                return;
+              }
+              if (e.key === "End") {
+                e.preventDefault();
+                setAcIdx(slashCandidates.length - 1);
+                return;
+              }
+              if (e.key === "Tab") {
+                e.preventDefault();
+                const chosen = slashCandidates[safeAcIdx];
+                if (chosen) {
+                  setPrompt(chosen.cmd);
+                }
+                return;
+              }
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                const chosen = slashCandidates[safeAcIdx];
+                if (chosen) executeSlashCommand(chosen.cmd);
+                return;
+              }
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setDismissedPrompt(prompt);
+                return;
+              }
+            }
+
+            if (e.key === "Escape") {
+              if (aiLoading) {
+                e.preventDefault();
+                onCancelOllama?.();
+              }
+              return;
+            }
+            if (e.key === "Tab" && e.shiftKey) {
+              e.preventDefault();
+              onModeChange?.(mode === "agent" ? "ask" : "agent");
+              return;
+            }
+            if (e.key === "ArrowUp" && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
+              const selStart = e.currentTarget.selectionStart ?? 0;
+              const canRecall =
+                promptHistory.length > 0 &&
+                (historyIdx >= 0 || prompt.length === 0 || (selStart === 0 && !prompt.includes("\n")));
+              if (canRecall) {
+                e.preventDefault();
+                if (historyIdx === -1) {
+                  setHistoryDraft(prompt);
+                  const nextIdx = promptHistory.length - 1;
+                  setHistoryIdx(nextIdx);
+                  setPrompt(promptHistory[nextIdx]);
+                  setDismissedPrompt(promptHistory[nextIdx]);
+                } else if (historyIdx > 0) {
+                  const nextIdx = historyIdx - 1;
+                  setHistoryIdx(nextIdx);
+                  setPrompt(promptHistory[nextIdx]);
+                  setDismissedPrompt(promptHistory[nextIdx]);
+                }
+                return;
+              }
+            }
+            if (
+              e.key === "ArrowDown" &&
+              !e.shiftKey &&
+              !e.metaKey &&
+              !e.ctrlKey &&
+              !e.altKey &&
+              historyIdx >= 0
+            ) {
+              e.preventDefault();
+              if (historyIdx < promptHistory.length - 1) {
+                const nextIdx = historyIdx + 1;
+                setHistoryIdx(nextIdx);
+                setPrompt(promptHistory[nextIdx]);
+                setDismissedPrompt(promptHistory[nextIdx]);
+              } else {
+                setHistoryIdx(-1);
+                setPrompt(historyDraft);
+                setDismissedPrompt(null);
+              }
+              return;
+            }
             if (e.key === "Enter" && !e.shiftKey) {
               e.preventDefault();
               handleSubmit();

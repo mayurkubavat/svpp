@@ -4,6 +4,7 @@
 // - `<100%` coverage hole filter toggle + UCIS XML export action
 
 import { useMemo, useState } from "react";
+import { useListKeyboardNav } from "../hooks/useListKeyboardNav";
 import { DownloadIcon, RefreshIcon } from "./Icons";
 import type { CoverageReportPayload } from "../types";
 
@@ -91,8 +92,36 @@ export function CoveragePanel({
       ]
     : [];
 
+  const navCoverpoints = useMemo(
+    () =>
+      filteredGroups.flatMap((cg) =>
+        cg.coverpoints.map((cp) => ({
+          key: `${cg.name}::${cp.name}`,
+          groupName: cg.name,
+          cpName: cp.name,
+        })),
+      ),
+    [filteredGroups],
+  );
+
+  const { activeIdx, setActiveIdx, onKeyDown } = useListKeyboardNav({
+    items: navCoverpoints,
+    onActivate: (item) => {
+      if (!onAddSignalsToWave) return;
+      const sigs = resolveHoleSignals(`${item.groupName}_${item.cpName}`);
+      if (sigs.length > 0) onAddSignalsToWave(sigs);
+    },
+  });
+
+  const activeCpKey = navCoverpoints[activeIdx]?.key ?? null;
+
   return (
-    <div className="pane-column feature-panel" data-testid="coverage-panel">
+    <div
+      className="pane-column feature-panel"
+      data-testid="coverage-panel"
+      tabIndex={0}
+      onKeyDown={onKeyDown}
+    >
       <div className="pane-bar">
         <span className="strong small">Coverage &amp; UCIS</span>
         {report && (
@@ -187,8 +216,18 @@ export function CoveragePanel({
                     </div>
                     {cg.coverpoints.map((cp) => {
                       const missedBins = cp.bins.filter((b) => b.pct < 100).length;
+                      const cpKey = `${cg.name}::${cp.name}`;
+                      const cpIdx = navCoverpoints.findIndex((n) => n.key === cpKey);
+                      const isActive = cpKey === activeCpKey;
                       return (
-                        <div key={cp.name} className="cov-cp-block">
+                        <div
+                          key={cp.name}
+                          className={`cov-cp-block ${isActive ? "kbd-row-active" : ""}`}
+                          data-kbd-active={isActive ? "true" : undefined}
+                          onClick={() => {
+                            if (cpIdx >= 0) setActiveIdx(cpIdx);
+                          }}
+                        >
                           <div className="cov-cp-head small mono">
                             <span>
                               {cp.name}

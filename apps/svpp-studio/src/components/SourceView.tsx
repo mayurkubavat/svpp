@@ -4,7 +4,7 @@
 // - Causal cone signal line highlight
 // - Live inline signal values `@ C1` synced to TraceView cursor
 
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Compartment, EditorState, RangeSetBuilder } from "@codemirror/state";
 import {
   Decoration,
@@ -150,6 +150,9 @@ export function SourceView({
 }) {
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const gotoInputRef = useRef<HTMLInputElement>(null);
+  const [gotoOpen, setGotoOpen] = useState(false);
+  const [gotoDraft, setGotoDraft] = useState("");
   const overlayComp = useRef(new Compartment());
   const themeComp = useRef(new Compartment());
   const lastScrolledFocusRef = useRef<{ file: string | null; line: number; docText: string } | null>(
@@ -358,8 +361,88 @@ export function SourceView({
     return focusedSignal;
   };
 
+  const resolveCurrentLine = (): number => {
+    const view = viewRef.current;
+    if (view) {
+      const head = view.state.selection.main.head;
+      const lno = view.state.doc.lineAt(head).number;
+      if (head === 0 && focusLine > 1 && focusLine <= view.state.doc.lines) {
+        return focusLine;
+      }
+      return lno;
+    }
+    return focusLine > 0 ? focusLine : 1;
+  };
+
+  const commitGoToLine = (raw: string) => {
+    const parsed = Number.parseInt(raw.trim(), 10);
+    setGotoOpen(false);
+    setGotoDraft("");
+    if (!Number.isFinite(parsed) || parsed < 1) {
+      viewRef.current?.focus();
+      return;
+    }
+    const view = viewRef.current;
+    if (view) {
+      const clamped = Math.max(1, Math.min(view.state.doc.lines, parsed));
+      const line = view.state.doc.line(clamped);
+      try {
+        view.dispatch({
+          selection: { anchor: line.from },
+          effects: EditorView.scrollIntoView(line.from, { y: "center" }),
+        });
+      } catch {
+        view.dispatch({ selection: { anchor: line.from } });
+      }
+      view.focus();
+      if (file && onJumpBranch) onJumpBranch(file, clamped);
+    } else if (file && onJumpBranch) {
+      onJumpBranch(file, parsed);
+    }
+  };
+
   const onSourceKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if ((e.ctrlKey || e.altKey) && !e.metaKey && e.key.toLowerCase() === "w" && onAddSignalToWave) {
+    const mod = e.metaKey || e.ctrlKey;
+    const lower = e.key.toLowerCase();
+
+    // F9 or Cmd/Ctrl+Shift+B -> toggle breakpoint on current line
+    if (
+      (e.key === "F9" || (mod && e.shiftKey && lower === "b")) &&
+      onToggleLineBreakpoint &&
+      file
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      onToggleLineBreakpoint(file, resolveCurrentLine());
+      return;
+    }
+
+    // Cmd/Ctrl+G -> open inline Go-to-Line prompt
+    if (mod && !e.shiftKey && !e.altKey && lower === "g") {
+      e.preventDefault();
+      e.stopPropagation();
+      setGotoDraft(String(resolveCurrentLine()));
+      setGotoOpen(true);
+      requestAnimationFrame(() => {
+        gotoInputRef.current?.focus();
+        gotoInputRef.current?.select();
+      });
+      return;
+    }
+
+    // Alt+Left / Alt+Right -> switch open RTL source files
+    if (e.altKey && !mod && (e.key === "ArrowLeft" || e.key === "ArrowRight") && sourceFiles.length > 1) {
+      e.preventDefault();
+      e.stopPropagation();
+      const idx = file ? sourceFiles.indexOf(file) : -1;
+      const cur = idx >= 0 ? idx : 0;
+      const dir = e.key === "ArrowRight" ? 1 : -1;
+      const next = sourceFiles[(cur + dir + sourceFiles.length) % sourceFiles.length];
+      if (next) onSelectFile(next);
+      return;
+    }
+
+    if ((e.ctrlKey || e.altKey) && !e.metaKey && lower === "w" && onAddSignalToWave) {
       const sig = resolveSignalAtSelection();
       if (sig) {
         e.preventDefault();
@@ -423,6 +506,37 @@ export function SourceView({
           </div>
         )}
         <div className="source-meta-group">
+          {gotoOpen && (
+            <form
+              className="trace-group-inline-form"
+              data-testid="source-goto-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                commitGoToLine(gotoDraft);
+              }}
+            >
+              <input
+                ref={gotoInputRef}
+                type="text"
+                inputMode="numeric"
+                className="trace-group-input mono small"
+                data-testid="source-goto-input"
+                aria-label="Go to line number"
+                placeholder="Line #"
+                value={gotoDraft}
+                onChange={(e) => setGotoDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    setGotoOpen(false);
+                    setGotoDraft("");
+                    viewRef.current?.focus();
+                  }
+                }}
+              />
+            </form>
+          )}
           {onAddSignalToWave && focusedSignal && (
             <button
               type="button"

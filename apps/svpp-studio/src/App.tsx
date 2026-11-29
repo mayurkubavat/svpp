@@ -229,6 +229,47 @@ export function App() {
         void st.reloadWorkspace();
         return;
       }
+      // Direct pane focus shortcuts: ⌘1 svTree, ⌘2 svWave, ⌘3 svSource, ⌘4 svCone, ⌘5 svAgent
+      if (mod && !e.shiftKey && !e.altKey && /^[1-5]$/.test(e.key)) {
+        e.preventDefault();
+        const paneIdx = Number(e.key);
+        const focusEl = (getEl: () => HTMLElement | null) => {
+          const el = getEl();
+          if (el) {
+            el.focus();
+          } else {
+            requestAnimationFrame(() => getEl()?.focus());
+          }
+        };
+        if (paneIdx === 1) {
+          setPaneVisibility((v) => ({ ...v, left: true }));
+          focusEl(
+            () =>
+              document.querySelector<HTMLElement>('[data-testid="design-hierarchy-tree"]') ??
+              document.querySelector<HTMLElement>('[data-testid="design-signals-table"] .signals-table-body'),
+          );
+        } else if (paneIdx === 2) {
+          focusEl(
+            () =>
+              document.querySelector<HTMLElement>('[data-testid="trace-view"]') ??
+              document.querySelector<HTMLElement>('[data-testid="trace-grid"]'),
+          );
+        } else if (paneIdx === 3) {
+          setPaneVisibility((v) => ({ ...v, bottom: true }));
+          st.openDockPanel("source");
+          focusEl(() => document.querySelector<HTMLElement>('[data-testid="source-view"]'));
+        } else if (paneIdx === 4) {
+          setPaneVisibility((v) => ({ ...v, bottom: true }));
+          st.openDockPanel("cone");
+          focusEl(() => document.querySelector<HTMLElement>('[data-testid="cone-schematic"]'));
+        } else if (paneIdx === 5) {
+          setPaneVisibility((v) => ({ ...v, right: true }));
+          focusEl(() =>
+            document.querySelector<HTMLElement>('[data-testid="proposals-copilot"] textarea'),
+          );
+        }
+        return;
+      }
       if (isTypingTarget(e.target)) return;
 
       const lower = e.key.toLowerCase();
@@ -334,29 +375,6 @@ export function App() {
         ],
       },
       {
-        label: "Demos",
-        items: [
-          {
-            label: "X-Origin Pipeline Bug",
-            hint: "demo/x_origin_pipe.sv",
-            checked: workspace?.demo_key === "x-origin",
-            onClick: () => void store.loadDemo("x-origin"),
-          },
-          {
-            label: "4-bit Sync Counter",
-            hint: "demo/sync_counter.sv",
-            checked: workspace?.demo_key === "counter",
-            onClick: () => void store.loadDemo("counter"),
-          },
-          {
-            label: "Tri-State Bus Contention",
-            hint: "demo/tristate_bus.sv",
-            checked: workspace?.demo_key === "tristate",
-            onClick: () => void store.loadDemo("tristate"),
-          },
-        ],
-      },
-      {
         label: "View",
         items: [
           { label: "Layout: Debug", checked: layoutPreset === "debug", onClick: () => store.setLayoutPreset("debug") },
@@ -455,6 +473,25 @@ export function App() {
         items: [
           { label: "Command Palette", keys: "⌘K", onClick: () => store.setPaletteOpen(true) },
           { label: "Keyboard & Workflow Guide", keys: "?", onClick: () => store.setShortcutsOpen(true) },
+          { sep: true },
+          {
+            label: "Demo: X-Origin Pipeline Bug",
+            hint: "demo/x_origin_pipe.sv",
+            checked: workspace?.demo_key === "x-origin",
+            onClick: () => void store.loadDemo("x-origin"),
+          },
+          {
+            label: "Demo: 4-bit Sync Counter",
+            hint: "demo/sync_counter.sv",
+            checked: workspace?.demo_key === "counter",
+            onClick: () => void store.loadDemo("counter"),
+          },
+          {
+            label: "Demo: Tri-State Bus Contention",
+            hint: "demo/tristate_bus.sv",
+            checked: workspace?.demo_key === "tristate",
+            onClick: () => void store.loadDemo("tristate"),
+          },
         ],
       },
     ],

@@ -3,6 +3,7 @@
 // - Hit/fail counts + click-to-jump C1 to first failure/hit timestamp & source location
 
 import { useMemo, useState } from "react";
+import { useListKeyboardNav } from "../hooks/useListKeyboardNav";
 import { RefreshIcon } from "./Icons";
 import type { AssertionsReportPayload, AssertionStatusKind } from "../types";
 
@@ -48,8 +49,25 @@ export function AssertionsPanel({
     if (Number.isFinite(ln) && ln > 0) onJumpSource(f, ln);
   };
 
+  const { activeIdx, setActiveIdx, onKeyDown } = useListKeyboardNav({
+    items,
+    onActivate: (a) => {
+      const targetTime = a.first_fail_time ?? a.first_hit_time;
+      if (targetTime !== null) {
+        onJumpTime(targetTime, a.label);
+      } else {
+        jumpLoc(a.loc);
+      }
+    },
+  });
+
   return (
-    <div className="pane-column feature-panel" data-testid="assertions-panel">
+    <div
+      className="pane-column feature-panel"
+      data-testid="assertions-panel"
+      tabIndex={0}
+      onKeyDown={onKeyDown}
+    >
       <div className="pane-bar">
         <span className="strong small">SVA Assertions</span>
         {report && (
@@ -101,10 +119,16 @@ export function AssertionsPanel({
               </tr>
             </thead>
             <tbody>
-              {items.map((a) => {
+              {items.map((a, idx) => {
                 const targetTime = a.first_fail_time ?? a.first_hit_time;
                 return (
-                  <tr key={a.id} data-testid={`assertion-row-${a.label}`}>
+                  <tr
+                    key={a.id}
+                    data-testid={`assertion-row-${a.label}`}
+                    data-kbd-active={idx === activeIdx ? "true" : undefined}
+                    className={idx === activeIdx ? "kbd-row-active" : undefined}
+                    onClick={() => setActiveIdx(idx)}
+                  >
                     <td>
                       <span className={`status-pill mono ${badgeClass(a.status)}`}>{a.status}</span>
                     </td>
