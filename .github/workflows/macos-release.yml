@@ -16,7 +16,7 @@ on:
         description: "Marketing version (CFBundleShortVersionString)"
         type: string
         required: true
-        default: "1.0.0"
+        default: "1.5.0"
       notarize:
         description: "Notarize & staple Direct DMG via Apple notarytool"
         type: boolean
@@ -66,14 +66,38 @@ jobs:
           cache: npm
           cache-dependency-path: apps/svpp-studio/package-lock.json
 
-      - name: Build SV++ Studio UI & C++23 release binaries (Sim-Only portable)
+      - name: Build SV++ Studio UI
         run: |
           (cd apps/svpp-studio && npm ci && npm run build)
-          cmake -B out/build/release -G Ninja \
+
+      - name: Build C++23 Mac App Store binary (-DSVPP_MAS_SANDBOX=ON)
+        if: steps.meta.outputs.mode == 'mas' || steps.meta.outputs.mode == 'both'
+        run: |
+          cmake -B out/build/release-mas -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_STANDARD=23 \
+            -DCMAKE_CXX_EXTENSIONS=OFF \
+            -DSVPP_BUILD_TESTS=OFF \
+            -DSVPP_ENABLE_WARNINGS_AS_ERRORS=ON \
             -DSVPP_ENABLE_CRAVE=OFF \
             -DSVPP_ENABLE_FC4SC=OFF \
-            -DSVPP_ENABLE_LP=OFF
+            -DSVPP_ENABLE_LP=OFF \
+            -DSVPP_MAS_SANDBOX=ON
+          cmake --build out/build/release-mas --target svpp-studio -j 4
+
+      - name: Build C++23 Direct release binaries (Sim-Only portable)
+        if: steps.meta.outputs.mode == 'direct' || steps.meta.outputs.mode == 'both'
+        run: |
+          cmake -B out/build/release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_STANDARD=23 \
+            -DCMAKE_CXX_EXTENSIONS=OFF \
+            -DSVPP_BUILD_TESTS=OFF \
+            -DSVPP_ENABLE_WARNINGS_AS_ERRORS=ON \
+            -DSVPP_ENABLE_CRAVE=OFF \
+            -DSVPP_ENABLE_FC4SC=OFF \
+            -DSVPP_ENABLE_LP=OFF \
+            -DSVPP_MAS_SANDBOX=OFF
           cmake --build out/build/release --target svpp svpp-studio -j 4
 
       # Required GitHub Actions Repository Secrets (zero secrets stored in git):
@@ -140,7 +164,7 @@ jobs:
             echo "ASC_API_KEY_PATH=${RUNNER_TEMP}/AuthKey.p8" >> "$GITHUB_ENV"
           fi
 
-      - name: Package Mac App Store (.pkg)
+      - name: Package & Verify Mac App Store (.pkg)
         if: steps.meta.outputs.mode == 'mas' || steps.meta.outputs.mode == 'both'
         run: |
           ./scripts/package_macos_release.sh \
@@ -149,7 +173,7 @@ jobs:
             --version "${{ steps.meta.outputs.version }}" \
             --build "${{ steps.meta.outputs.build }}"
 
-      - name: Package Direct Notarized (.dmg)
+      - name: Package & Verify Direct Notarized (.dmg)
         if: steps.meta.outputs.mode == 'direct' || steps.meta.outputs.mode == 'both'
         env:
           ASC_API_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
