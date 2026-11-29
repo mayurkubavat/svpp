@@ -354,6 +354,11 @@ package uvm_pkg;
     endfunction
 
     function void raise_objection(uvm_object obj, string description = "", int count = 1);
+      int stale;
+      if (m_objection_count <= 0) begin
+        while (m_done_mb.try_get(stale)) begin
+        end
+      end
       m_objection_count = m_objection_count + count;
     endfunction
 
@@ -371,7 +376,7 @@ package uvm_pkg;
 
     task wait_for_done();
       int token;
-      if (m_objection_count > 0) begin
+      while (m_objection_count > 0) begin
         m_done_mb.get(token);
       end
     endtask

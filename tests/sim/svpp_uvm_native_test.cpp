@@ -791,4 +791,96 @@ TEST(SvppUvmNativeTest, CliUvmFlagPlusargAndCodeCovEndToEnd) {
   std::filesystem::remove_all(tmp_dir);
 }
 
+TEST(SvppUvmNativeTest, ObjectionStaleTokenZeroTimeDropDoesNotTerminateRunPhaseEarly) {
+  constexpr const char* kSrc = R"sv(
+`include "uvm_macros.svh"
+import uvm_pkg::*;
+
+class zero_time_comp extends uvm_component;
+  `uvm_component_utils(zero_time_comp)
+  int ran;
+
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+    ran = 0;
+  endfunction
+
+  virtual task run_phase(uvm_phase phase);
+    // Raises and immediately drops at t=0, which would leave a stale token if unguarded.
+    phase.raise_objection(this);
+    ran = 1;
+    phase.drop_objection(this);
+  endtask
+endclass
+
+class long_comp extends uvm_component;
+  `uvm_component_utils(long_comp)
+  int finished;
+
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+    finished = 0;
+  endfunction
+
+  virtual task run_phase(uvm_phase phase);
+    phase.raise_objection(this);
+    #25;
+    finished = 1;
+    phase.drop_objection(this);
+  endtask
+endclass
+
+class objection_race_test extends uvm_test;
+  `uvm_component_utils(objection_race_test)
+  zero_time_comp fast_c;
+  long_comp slow_c;
+
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+  endfunction
+
+  virtual function void build_phase(uvm_phase phase);
+    super.build_phase(phase);
+    // Created in order so fast_c runs and drops at t=0 BEFORE slow_c raises at t=0.
+    fast_c = zero_time_comp::type_id::create("fast_c", this);
+    slow_c = long_comp::type_id::create("slow_c", this);
+  endfunction
+
+  virtual function void check_phase(uvm_phase phase);
+    super.check_phase(phase);
+    uvm_config_db #(int)::set(null, "*", "fast_ran", fast_c.ran);
+    uvm_config_db #(int)::set(null, "*", "slow_finished", slow_c.finished);
+  endfunction
+endclass
+
+module top;
+  int out_fast_ran;
+  int out_slow_finished;
+
+  initial begin
+    uvm_root r;
+    out_fast_ran = 0;
+    out_slow_finished = 0;
+    r = uvm_root::get();
+    r.finish_on_completion = 1'b0;
+    run_test("objection_race_test");
+    void'(uvm_config_db #(int)::get(null, "*", "fast_ran", out_fast_ran));
+    void'(uvm_config_db #(int)::get(null, "*", "slow_finished", out_slow_finished));
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto lower = CompileWithUvm(kSrc, "uvm_objection_race_test.sv");
+  ASSERT_TRUE(lower.Ok()) << "Compile failed:\n" << FormatCompileErrors(lower);
+
+  svpp::sim::Kernel kernel(*lower.design, svpp::sim::RunOptions{.max_time = 200});
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+
+  EXPECT_EQ(ReadSignalU64(*lower.design, kernel, "top.out_fast_ran"), 1u);
+  EXPECT_EQ(ReadSignalU64(*lower.design, kernel, "top.out_slow_finished"), 1u);
+  EXPECT_GE(res->end_time, 25u);
+}
+
 }  // namespace
