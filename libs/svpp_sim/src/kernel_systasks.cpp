@@ -330,31 +330,9 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
                          broke, continued);
           }
         } else if constexpr (std::is_same_v<T, ir::CaseIrStmt>) {
-          const EvalVal sel = EvalExpr(design, state, *node.selector, locals, now, rec_depth);
-          const ir::CaseIrItem* def_item = nullptr;
-          bool matched = false;
-          for (const ir::CaseIrItem& item : node.items) {
-            if (item.is_default) {
-              def_item = &item;
-              continue;
-            }
-            for (const ir::IrExprPtr& pat : item.patterns) {
-              const EvalVal pv = EvalExpr(design, state, *pat, locals, now, rec_depth);
-              const bool eq = (node.kind == ir::IrCaseKind::kCase)
-                                  ? EvalCaseEq(sel.logic, pv.logic, false).IsTrue()
-                                  : EvalWildEq(sel.logic, pv.logic, false).IsTrue();
-              if (eq) {
-                ExecSyncStmt(design, state, *item.body, sub, locals, now, rec_depth, returned,
-                             broke, continued);
-                matched = true;
-                break;
-              }
-            }
-            if (matched)
-              break;
-          }
-          if (!matched && def_item != nullptr) {
-            ExecSyncStmt(design, state, *def_item->body, sub, locals, now, rec_depth, returned,
+          const CaseSelectResult cs = EvalCaseSelect(design, state, node, locals, now, rec_depth);
+          if (cs.chosen_body != nullptr) {
+            ExecSyncStmt(design, state, *cs.chosen_body, sub, locals, now, rec_depth, returned,
                          broke, continued);
           }
         } else if constexpr (std::is_same_v<T, ir::ForIrStmt>) {
@@ -598,6 +576,8 @@ void Kernel::Impl::WriteLocalLval(const ir::LocalLval& lv, const Logic4& rhs,
       lsb = static_cast<int64_t>(iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
     }
     locals[lv.slot] = ApplySliceWrite(locals[lv.slot], rhs, lsb, lv.slice->width);
+    if (!lv.four_state)
+      locals[lv.slot] = locals[lv.slot].ToTwoState();
   }
 }
 

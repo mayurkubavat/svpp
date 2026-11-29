@@ -581,61 +581,9 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
             }
           }
           // Bit-select on a packed vector (`target[i]`, `r[0]`, `gnt[0]`).
-          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr b_e,
-                                LowerExpr(*node.base, sidx, fb, nullptr, pkg_ctx));
-          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr i_e,
-                                LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
-          return std::make_unique<ir::IrExpr>(ir::IrExpr{
-              .node = ir::SliceIrExpr{.base = std::move(b_e),
-                                      .lsb_expr = std::move(i_e),
-                                      .width = 1,
-                                      .result_signed = false,
-                                      .base_lsb = 0,
-                                      .base_descending = true,
-                                      .raw_zero_based = true},
-              .loc = expr.loc,
-          });
+          return LowerPackedBitSelect(node, sidx, fb, pkg_ctx, expr.loc);
         } else if constexpr (std::is_same_v<T, lang::SliceExpr>) {
-          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr b_e,
-                                LowerExpr(*node.base, sidx, fb, nullptr, pkg_ctx));
-          if (node.kind == lang::SliceKind::kConstRange) {
-            SVPP_ASSIGN_OR_RETURN(const int64_t hi, EvalStaticI64(*node.lhs, sidx.value_or(0)));
-            SVPP_ASSIGN_OR_RETURN(const int64_t lo, EvalStaticI64(*node.rhs, sidx.value_or(0)));
-            const auto w = static_cast<uint32_t>(std::abs(hi - lo) + 1);
-            const auto lsb = static_cast<uint32_t>(std::min(hi, lo));
-            return std::make_unique<ir::IrExpr>(ir::IrExpr{
-                .node = ir::SliceIrExpr{.base = std::move(b_e),
-                                        .lsb_expr = MakeConstU32(lsb, expr.loc),
-                                        .width = w,
-                                        .result_signed = false,
-                                        .base_lsb = 0,
-                                        .base_descending = true,
-                                        .raw_zero_based = true},
-                .loc = expr.loc,
-            });
-          }
-          SVPP_ASSIGN_OR_RETURN(const int64_t w_i64, EvalStaticI64(*node.rhs, sidx.value_or(0)));
-          const auto w = static_cast<uint32_t>(std::max<int64_t>(1, w_i64));
-          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr base_idx,
-                                LowerExpr(*node.lhs, sidx, fb, nullptr, pkg_ctx));
-          if (node.kind == lang::SliceKind::kIndexedMinus) {
-            base_idx = std::make_unique<ir::IrExpr>(ir::IrExpr{
-                .node = ir::BinaryIrExpr{.op = ir::IrBinaryOp::kSub,
-                                         .lhs = std::move(base_idx),
-                                         .rhs = MakeConstU32(w - 1, expr.loc)},
-                .loc = expr.loc,
-            });
-          }
-          return std::make_unique<ir::IrExpr>(ir::IrExpr{
-              .node = ir::SliceIrExpr{.base = std::move(b_e),
-                                      .lsb_expr = std::move(base_idx),
-                                      .width = w,
-                                      .result_signed = false,
-                                      .base_lsb = 0,
-                                      .base_descending = true,
-                                      .raw_zero_based = true},
-              .loc = expr.loc,
-          });
+          return LowerPackedSliceExpr(node, sidx, fb, pkg_ctx, expr.loc);
         } else if constexpr (std::is_same_v<T, lang::AssignPatternExpr>) {
           // Lower `'{...}` packed struct assignment pattern to a bit-exact `ConcatIrExpr`!
           if (struct_hint == nullptr || struct_hint->struct_fields.empty()) {
@@ -697,6 +645,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
           return LowerMatchesExpr(node, sidx, fb, pkg_ctx, expr.loc);
         } else if constexpr (std::is_same_v<T, lang::StreamExpr>) {
           return LowerStreamExpr(node, sidx, fb, pkg_ctx, expr.loc);
+        } else if constexpr (std::is_same_v<T, lang::InsideExpr>) {
+          return LowerInsideExpr(node, sidx, fb, pkg_ctx, expr.loc);
         } else if constexpr (std::is_same_v<T, lang::CallExpr>) {
           // §7.12 `item.index(1)` inside `with (expr)` array method clause!
           if (const auto* mem = std::get_if<lang::MemberExpr>(&node.callee->node);

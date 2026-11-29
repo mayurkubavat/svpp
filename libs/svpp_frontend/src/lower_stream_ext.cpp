@@ -276,23 +276,30 @@ Result<ir::IrExprPtr> Lowerer::LowerCastExprExt(const lang::CastExpr& node,
     cast.target_width = 32;
     cast.target_signed = true;
     cast.from_real_to_int = true;
+    cast.to_two_state = true;
   } else if (node.target_type == "integer") {
     cast.target_width = 32;
     cast.target_signed = true;
   } else if (node.target_type == "shortint") {
     cast.target_width = 16;
     cast.target_signed = true;
+    cast.to_two_state = true;
   } else if (node.target_type == "longint") {
     cast.target_width = 64;
     cast.target_signed = true;
+    cast.to_two_state = true;
   } else if (node.target_type == "byte") {
     cast.target_width = 8;
     cast.target_signed = true;
+    cast.to_two_state = true;
   } else if (node.target_type == "time") {
     cast.target_width = 64;
     cast.target_signed = false;
-  } else if (node.target_type == "logic" || node.target_type == "reg" ||
-             node.target_type == "bit") {
+  } else if (node.target_type == "bit") {
+    cast.target_width = 1;
+    cast.target_signed = false;
+    cast.to_two_state = true;
+  } else if (node.target_type == "logic" || node.target_type == "reg") {
     cast.target_width = 1;
     cast.target_signed = false;
   } else if (!node.target_type.empty()) {
@@ -302,6 +309,7 @@ Result<ir::IrExprPtr> Lowerer::LowerCastExprExt(const lang::CastExpr& node,
     lang::ResolvedType rt = ResolveDataTypeFull(named_dt, sidx);
     cast.target_width = rt.width;
     cast.target_signed = rt.is_signed;
+    cast.to_two_state = !rt.four_state;
     type_hint = std::move(rt);
   } else if (node.width_expr != nullptr) {
     SVPP_ASSIGN_OR_RETURN(const int64_t w, EvalStaticI64(*node.width_expr, sidx.value_or(0)));

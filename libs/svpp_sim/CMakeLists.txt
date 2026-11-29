@@ -9,6 +9,7 @@ add_library(
   src/kernel_state.cpp
   src/clocking_runtime.cpp
   src/kernel_expr.cpp
+  src/kernel_expr_4state.cpp
   src/kernel_types_ext.cpp
   src/kernel_array_methods.cpp
   src/kernel_hvl.cpp

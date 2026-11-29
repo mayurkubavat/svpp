@@ -245,6 +245,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
             cs.kind = ir::IrCaseKind::kCasex;
           else if (node.kind == lang::CaseKind::kCasez)
             cs.kind = ir::IrCaseKind::kCasez;
+          else if (node.kind == lang::CaseKind::kCaseInside)
+            cs.kind = ir::IrCaseKind::kCaseInside;
           else
             cs.kind = ir::IrCaseKind::kCase;
           cs.selector_text = FormatAstExpr(*node.selector);

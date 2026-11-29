@@ -298,48 +298,16 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
                   ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = node.else_branch.get()});
             }
           } else if constexpr (std::is_same_v<T, ir::CaseIrStmt>) {
-            const EvalVal sel =
-                EvalExpr(design, state, *node.selector, procs[pid.Index()].locals, now, 0);
-            const ir::CaseIrItem* def_item = nullptr;
-            int32_t def_item_idx = -1;
-            bool matched = false;
-            int32_t matched_arm = -1;
-            int32_t matched_item_idx = -1;
-            int32_t arm_idx = 0;
-            for (size_t ii = 0; ii < node.items.size(); ++ii) {
-              const ir::CaseIrItem& item = node.items[ii];
-              if (item.is_default) {
-                def_item = &item;
-                def_item_idx = static_cast<int32_t>(ii);
-                continue;
-              }
-              for (const ir::IrExprPtr& pat : item.patterns) {
-                const EvalVal pv = EvalExpr(design, state, *pat, procs[pid.Index()].locals, now, 0);
-                const bool eq = (node.kind == ir::IrCaseKind::kCase)
-                                    ? EvalCaseEq(sel.logic, pv.logic, false).IsTrue()
-                                    : EvalWildEq(sel.logic, pv.logic, false).IsTrue();
-                if (eq) {
-                  procs[pid.Index()].frames.push_back(
-                      ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = item.body.get()});
-                  matched = true;
-                  matched_arm = arm_idx;
-                  matched_item_idx = static_cast<int32_t>(ii);
-                  break;
-                }
-              }
-              if (matched)
-                break;
-              ++arm_idx;
-            }
-            if (!matched && def_item != nullptr) {
+            const CaseSelectResult cs =
+                EvalCaseSelect(design, state, node, procs[pid.Index()].locals, now, 0);
+            if (cs.chosen_body != nullptr) {
               procs[pid.Index()].frames.push_back(
-                  ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = def_item->body.get()});
-              matched_item_idx = def_item_idx;
+                  ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = cs.chosen_body});
             }
             if (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr &&
-                matched_item_idx >= 0) {
+                cs.matched_item_idx >= 0) {
               owner_kernel_->code_cov_->RecordBranchHit(cur_stmt,
-                                                        static_cast<uint32_t>(matched_item_idx));
+                                                        static_cast<uint32_t>(cs.matched_item_idx));
             }
             if (owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr) {
               const char* ckind = "case";
@@ -347,6 +315,8 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
                 ckind = "casex";
               } else if (node.kind == ir::IrCaseKind::kCasez) {
                 ckind = "casez";
+              } else if (node.kind == ir::IrCaseKind::kCaseInside) {
+                ckind = "case_inside";
               }
               owner_kernel_->hook_->OnBranchDecision(BranchDecision{
                   .time = now,
@@ -355,9 +325,9 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
                   .loc = cur_stmt->loc,
                   .kind = ckind,
                   .condition = node.selector_text,
-                  .evaluated = sel.logic.FormatCompactSv(),
-                  .taken = matched || (def_item != nullptr),
-                  .arm_index = matched_arm,
+                  .evaluated = cs.selector_val.logic.FormatCompactSv(),
+                  .taken = cs.chosen_body != nullptr,
+                  .arm_index = cs.matched_arm,
               });
             }
           } else if constexpr (std::is_same_v<T, ir::ForIrStmt>) {

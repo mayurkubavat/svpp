@@ -216,6 +216,16 @@ Result<StmtPtr> Parser::ParseStmt() {
           if (cs.kind == CaseKind::kCaseMatches && Check(TokenKind::kKwTagged)) {
             SVPP_ASSIGN_OR_RETURN(ExprPtr pat, ParseMatchesExpr(nullptr, Peek().loc));
             item.patterns.push_back(std::move(pat));
+          } else if (cs.kind == CaseKind::kCaseInside && Match(TokenKind::kLBracket)) {
+            const SourceLoc rloc = tokens_[pos_ - 1].loc;
+            SVPP_ASSIGN_OR_RETURN(ExprPtr lo, ParseExpr());
+            SVPP_RETURN_IF_ERROR(Expect(TokenKind::kColon, "':'"));
+            SVPP_ASSIGN_OR_RETURN(ExprPtr hi, ParseExpr());
+            SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRBracket, "']'"));
+            InsideExpr ie;
+            ie.ranges.push_back(InsideRange{.low = std::move(lo), .high = std::move(hi)});
+            item.patterns.push_back(
+                std::make_unique<Expr>(Expr{.node = std::move(ie), .loc = rloc}));
           } else {
             SVPP_ASSIGN_OR_RETURN(ExprPtr pat, ParseExpr());
             item.patterns.push_back(std::move(pat));

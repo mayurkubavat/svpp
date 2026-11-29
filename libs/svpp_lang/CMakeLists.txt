@@ -17,6 +17,7 @@ add_library(
   src/parser_clauses.cpp
   src/elab.cpp
   src/elab_eval.cpp
+  src/elab_eval_ops.cpp
   src/elab_class.cpp
   src/elab_clocking_bind.cpp
   src/elab_program_checker.cpp)

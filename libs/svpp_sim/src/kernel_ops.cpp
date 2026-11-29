@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 #include "kernel_internal.hpp"
 
@@ -121,6 +122,45 @@ Logic4 EvalCaseEq(const Logic4& a, const Logic4& b, bool negate) {
     }
   }
   return Bool1(!negate);
+}
+
+Logic4 EvalCaseZEq(const Logic4& a, const Logic4& b) {
+  // IEEE 1800-2023 §12.5.1: `casez` treats Z/? as don't-care in EITHER selector or item;
+  // X is NOT a don't-care (matches only X or Z).
+  const uint32_t w = std::max(a.Width(), b.Width());
+  const bool both_signed = a.IsSigned() && b.IsSigned();
+  const Logic4 sa = a.Resize(w, both_signed);
+  const Logic4 sb = b.Resize(w, both_signed);
+  for (uint32_t i = 0; i < w; ++i) {
+    const Bit4 ba = sa.Bit(i);
+    const Bit4 bb = sb.Bit(i);
+    if (ba == Bit4::kZ || bb == Bit4::kZ) {
+      continue;
+    }
+    if (ba != bb) {
+      return Bool1(false);
+    }
+  }
+  return Bool1(true);
+}
+
+Logic4 EvalCaseXEq(const Logic4& a, const Logic4& b) {
+  // IEEE 1800-2023 §12.5.1: `casex` treats BOTH X and Z/? as don't-care in EITHER operand.
+  const uint32_t w = std::max(a.Width(), b.Width());
+  const bool both_signed = a.IsSigned() && b.IsSigned();
+  const Logic4 sa = a.Resize(w, both_signed);
+  const Logic4 sb = b.Resize(w, both_signed);
+  for (uint32_t i = 0; i < w; ++i) {
+    const Bit4 ba = sa.Bit(i);
+    const Bit4 bb = sb.Bit(i);
+    if (ba == Bit4::kX || ba == Bit4::kZ || bb == Bit4::kX || bb == Bit4::kZ) {
+      continue;
+    }
+    if (ba != bb) {
+      return Bool1(false);
+    }
+  }
+  return Bool1(true);
 }
 
 Logic4 EvalWildEq(const Logic4& a, const Logic4& b, bool negate) {
@@ -266,7 +306,9 @@ Logic4 EvalBinary(ir::IrBinaryOp op, const Logic4& a, const Logic4& b) {
       return Bit1(Bit4::kX);
     }
     case ir::IrBinaryOp::kIff: {
-      if (!a.IsKnown() || !b.IsKnown())
+      const bool a_det = a.IsTrue() || a.IsKnown();
+      const bool b_det = b.IsTrue() || b.IsKnown();
+      if (!a_det || !b_det)
         return Bit1(Bit4::kX);
       return Bool1(a.IsTrue() == b.IsTrue());
     }
@@ -303,6 +345,40 @@ Logic4 EvalBinary(ir::IrBinaryOp op, const Logic4& a, const Logic4& b) {
     case ir::IrBinaryOp::kAShl:
     case ir::IrBinaryOp::kAShr:
       return EvalShift(a, b, op);
+    case ir::IrBinaryOp::kPow: {
+      // IEEE 1800-2023 Table 11-21: result width is L(a) ONLY (RHS is self-determined).
+      const uint32_t w = a.Width();
+      const bool sg = a.IsSigned() && b.IsSigned();
+      if (!a.IsKnown() || !b.IsKnown())
+        return Logic4::AllX(w, sg);
+      if (b.IsSigned() && b.Bit(b.Width() - 1) == Bit4::kOne) {
+        // IEEE 1800-2023 Table 11-4: negative exponent rules (distinguish signed vs unsigned base).
+        const auto ua = a.ToU64();
+        if (ua.has_value() && *ua == 0u)
+          return Logic4::AllX(w, sg);
+        if (ua.has_value() && *ua == 1u)
+          return Logic4::FromU64(w, 1u, sg);
+        if (a.IsSigned()) {
+          bool all_ones = true;
+          for (uint32_t i = 0; i < a.Width(); ++i) {
+            if (a.Bit(i) != Bit4::kOne) {
+              all_ones = false;
+              break;
+            }
+          }
+          if (all_ones)
+            return Logic4::FromI64(w, (b.Bit(0) == Bit4::kOne) ? -1 : 1, sg);
+        }
+        return Logic4::Zero(w, sg);
+      }
+      const uint64_t base = a.ToU64().value_or(0);
+      const uint64_t exp = b.ToU64().value_or(0);
+      uint64_t res = 1;
+      for (uint64_t k = 0; k < exp && k < 64u; ++k) {
+        res *= base;
+      }
+      return Logic4::FromU64(w, res, sg);
+    }
     default:
       break;
   }
@@ -352,6 +428,10 @@ Logic4 EvalBinary(ir::IrBinaryOp op, const Logic4& a, const Logic4& b) {
           const auto ib = static_cast<int64_t>(sb.Resize(64, true).ToU64().value_or(0));
           if (ib == 0)
             return Logic4::AllX(w, true);
+          if (ia == std::numeric_limits<int64_t>::min() && ib == -1) {
+            return (op == ir::IrBinaryOp::kDiv) ? Logic4::FromI64(w, ia, true)
+                                                : Logic4::Zero(w, true);
+          }
           const int64_t res = (op == ir::IrBinaryOp::kDiv) ? (ia / ib) : (ia % ib);
           return Logic4::FromI64(w, res, true);
         }
@@ -363,17 +443,6 @@ Logic4 EvalBinary(ir::IrBinaryOp op, const Logic4& a, const Logic4& b) {
         return Logic4::FromU64(w, res, false);
       }
       return Logic4::Zero(w, both_signed);
-    }
-    case ir::IrBinaryOp::kPow: {
-      if (!sa.IsKnown() || !sb.IsKnown())
-        return Logic4::AllX(w, both_signed);
-      const uint64_t base = sa.ToU64().value_or(0);
-      const uint64_t exp = sb.ToU64().value_or(0);
-      uint64_t res = 1;
-      for (uint64_t k = 0; k < exp && k < 64u; ++k) {
-        res *= base;
-      }
-      return Logic4::FromU64(w, res, both_signed);
     }
     default:
       return Logic4::AllX(w, both_signed);

@@ -214,7 +214,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
           const ExprTypeInfo ei = InferExprTypeInfo(design, *node.else_expr, locals);
           const uint32_t w = std::max({ctx_width.value_or(0u), ti.width, ei.width});
           const bool sg = ctx_signed.value_or(ti.is_signed && ei.is_signed);
-          if (c.logic.IsKnown()) {
+          if (c.logic.IsTrue() || c.logic.IsKnown()) {
             const bool cond_true = c.logic.IsTrue();
             if (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr) {
               owner_kernel_->code_cov_->RecordBranchHit(&expr, cond_true ? 0u : 1u);
@@ -235,13 +235,20 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
           const Logic4 se = ev.logic.Resize(eff_w, sg);
           Logic4 out(eff_w, sg);
           for (uint32_t b = 0; b < eff_w; ++b) {
-            out.SetBit(b, (st.Bit(b) == se.Bit(b)) ? st.Bit(b) : Bit4::kX);
+            // IEEE 1800-2023 §11.4.11 Table 11-20: 0/0 -> 0, 1/1 -> 1, all else (incl. Z/Z) -> X.
+            const Bit4 bt = st.Bit(b);
+            const Bit4 be = se.Bit(b);
+            out.SetBit(b, (bt == be && (bt == Bit4::kZero || bt == Bit4::kOne)) ? bt : Bit4::kX);
           }
           return EvalVal{.is_string = false, .logic = std::move(out)};
         } else if constexpr (std::is_same_v<T, ir::ConcatIrExpr>) {
           std::vector<EvalVal> evals;
           bool any_str = false;
           for (const ir::IrExprPtr& p : node.parts) {
+            if (const auto* rep = std::get_if<ir::ReplicateIrExpr>(&p->node);
+                rep != nullptr && rep->count == 0u) {
+              continue;  // IEEE 1800 §11.4.12.1: zero replication `{0{...}}` contributes 0 bits.
+            }
             EvalVal pv = EvalExpr(design, state, *p, locals, now, rec_depth);
             any_str = any_str || pv.is_string;
             evals.push_back(std::move(pv));
@@ -295,9 +302,15 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
           }
           const auto raw_idx =
               static_cast<int64_t>(idx.logic.Resize(64, idx.logic.IsSigned()).ToU64().value_or(0));
+          const int64_t adj_idx = raw_idx + static_cast<int64_t>(node.index_offset);
+          const int64_t phys_lsb =
+              node.raw_zero_based
+                  ? adj_idx
+                  : (node.base_descending ? (adj_idx - static_cast<int64_t>(node.base_lsb))
+                                          : (static_cast<int64_t>(node.base_lsb) - adj_idx));
           return EvalVal{
               .is_string = false,
-              .logic = ExtractSlice(base.logic, raw_idx, node.width, node.result_signed),
+              .logic = ExtractSlice(base.logic, phys_lsb, node.width, node.result_signed),
           };
         } else if constexpr (std::is_same_v<T, ir::CastIrExpr>) {
           const std::optional<uint32_t> hint =
@@ -318,11 +331,18 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
           }
           if (node.target_width > 0) {
             const bool sg = node.target_signed.value_or(op.logic.IsSigned());
-            return EvalVal{.is_string = false,
-                           .logic = ResizeForAssign(op.logic, node.target_width, sg)};
+            Logic4 out = ResizeForAssign(op.logic, node.target_width, sg);
+            if (node.to_two_state) {
+              out = out.ToTwoState();
+            }
+            return EvalVal{.is_string = false, .logic = std::move(out)};
           }
           const bool sg = node.target_signed.value_or(op.logic.IsSigned());
-          return EvalVal{.is_string = false, .logic = op.logic.Resize(op.logic.Width(), sg)};
+          Logic4 out = op.logic.Resize(op.logic.Width(), sg);
+          if (node.to_two_state) {
+            out = out.ToTwoState();
+          }
+          return EvalVal{.is_string = false, .logic = std::move(out)};
         } else if constexpr (std::is_same_v<T, ir::SysFuncIrExpr>) {
           switch (node.kind) {
             case ir::SysFuncKind::kTime:
@@ -617,6 +637,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
           return EvalArrayMethodExpr(design, state, node, locals, now, rec_depth);
         } else if constexpr (std::is_same_v<T, ir::CollectionLitIrExpr>) {
           return EvalCollectionLit(design, state, node, locals, now, rec_depth);
+        } else if constexpr (std::is_same_v<T, ir::InsideIrExpr>) {
+          return EvalInsideExpr(design, state, node, locals, now, rec_depth);
         }
       },
       expr.node);

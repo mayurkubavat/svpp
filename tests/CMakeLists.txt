@@ -161,6 +161,14 @@ endif()
 svpp_apply_test_cxx(svpp_ieee_clauses_test)
 gtest_discover_tests(svpp_ieee_clauses_test)
 
+add_executable(svpp_expr_4state_oracle_test sim/svpp_expr_4state_oracle_test.cpp)
+target_link_libraries(svpp_expr_4state_oracle_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+target_compile_definitions(
+  svpp_expr_4state_oracle_test
+  PRIVATE SVPP_EXPR_4STATE_DIR="${CMAKE_SOURCE_DIR}/tests/compliance/expr_4state")
+svpp_apply_test_cxx(svpp_expr_4state_oracle_test)
+gtest_discover_tests(svpp_expr_4state_oracle_test)
+
 add_executable(svpp_track2_integration_test sim/svpp_track2_integration_test.cpp)
 target_link_libraries(svpp_track2_integration_test PRIVATE svpp::frontend svpp::sim svpp::dpi svpp::sc GTest::gtest_main)
 set_target_properties(svpp_track2_integration_test PROPERTIES ENABLE_EXPORTS ON)

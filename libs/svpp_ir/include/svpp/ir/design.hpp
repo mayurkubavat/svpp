@@ -289,13 +289,14 @@ struct ReplicateIrExpr {
 /// Bit-select or part-select on any expression (with optional dynamic LSB/index).
 struct SliceIrExpr {
   IrExprPtr base;
-  IrExprPtr lsb_expr;  ///< Normalized 0-based bit offset from LSB of `base`.
+  IrExprPtr lsb_expr;  ///< Normalized 0-based bit offset (if `raw_zero_based`) or raw index.
   uint32_t width = 1;  ///< Constant slice width.
   bool result_signed = false;
-  int32_t base_lsb = 0;         ///< Base vector's declared LSB (subtracted when dynamic index).
+  int32_t base_lsb = 0;         ///< Base vector's declared LSB.
   bool base_descending = true;  ///< True for `[msb:lsb]` with `msb >= lsb`.
   bool raw_zero_based =
       false;  ///< True when `lsb_expr` is already 0-based (e.g. packed struct field).
+  int32_t index_offset = 0;  ///< Signed offset applied before LSB normalization (for `-:`/`+:`).
 };
 
 struct CastIrExpr {
@@ -303,7 +304,20 @@ struct CastIrExpr {
   std::optional<bool> target_signed;
   bool to_real = false;
   bool from_real_to_int = false;
+  bool to_two_state = false;  ///< True for 2-state target types (`bit`, `byte`, `int`, etc.).
   IrExprPtr operand;
+};
+
+/// Single element or inclusive range `[low:high]` inside an `inside` expression (§11.4.13).
+struct InsideIrRange {
+  IrExprPtr low;
+  IrExprPtr high;  ///< Null for single expression/wildcard; non-null for `[low:high]`.
+};
+
+/// IEEE 1800-2023 §11.4.13 set membership expression (`val inside { ... }`).
+struct InsideIrExpr {
+  IrExprPtr value;  ///< Null when embedded as a `[low:high]` pattern inside `case (...) inside`.
+  std::vector<InsideIrRange> ranges;
 };
 
 enum class IrEdge : uint8_t {
@@ -500,7 +514,7 @@ using IrExprVariant =
                  HvlMethodCallIrExpr, HvlIndexReadIrExpr, ObjFieldReadIrExpr, ThisIrExpr,
                  NullIrExpr, DollarIrExpr, ScopeHandleIrExpr, ScopeArrayIndexIrExpr,
                  RandomizeIrExpr, CrvModeIrExpr, CovTypeQueryIrExpr, StreamIrExpr,
-                 ArrayMethodIrExpr, CollectionLitIrExpr>;
+                 ArrayMethodIrExpr, CollectionLitIrExpr, InsideIrExpr>;
 
 struct IrExpr {
   IrExprVariant node;
@@ -637,6 +651,7 @@ enum class IrCaseKind : uint8_t {
   kCase,
   kCasex,
   kCasez,
+  kCaseInside,
 };
 
 struct CaseIrItem {

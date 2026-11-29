@@ -97,10 +97,10 @@ enum class NetKind : uint8_t {
     case 'U':
     case 'w':
     case 'W':
-    case '?':
       return Bit4::kX;
     case 'z':
     case 'Z':
+    case '?':
       return Bit4::kZ;
     default:
       return std::nullopt;
