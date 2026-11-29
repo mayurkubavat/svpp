@@ -43,6 +43,8 @@ jobs:
 
       - name: Resolve version & target channel
         id: meta
+        env:
+          HAS_SNAP_CREDS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS != '' }}
         run: |
           if [[ "${{ github.event_name }}" == "push" ]]; then
             VER="${GITHUB_REF_NAME#v}"
@@ -55,6 +57,11 @@ jobs:
             sed -i -E "s/^version: .*/version: \"${VER}\"/" snap/snapcraft.yaml
           fi
           echo "channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
+          if [[ "${CHANNEL}" != "none" && "${HAS_SNAP_CREDS}" == "true" ]]; then
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Build SV++ Snap (${{ matrix.arch }})
         id: build
@@ -70,7 +77,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish to Ubuntu App Center / Snap Store
-        if: steps.meta.outputs.channel != 'none' && secrets.SNAPCRAFT_STORE_CREDENTIALS != ''
+        if: steps.meta.outputs.should_publish == 'true'
         uses: snapcore/action-publish@v1
         env:
           SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
