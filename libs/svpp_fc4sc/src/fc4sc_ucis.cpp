@@ -72,19 +72,10 @@ namespace detail {
             ErrorCode::kIo, "SaveUcis: unable to open for writing: ", target));
       }
     }
-    {
-      // Fork Issue FC4SC-05: guard `std::localtime()` inside `xml_printer::print_data_xml`.
-      std::scoped_lock<std::mutex> lock(detail::XmlSaveMutex());
-      xml_printer::coverage_save(target, ctx_.get());
-    }
+    xml_printer::coverage_save(target, ctx_.get());
     return {};
   } catch (const std::exception& ex) {
     return std::unexpected(detail::MakeSafeErrorObj(ErrorCode::kIo, "SaveUcis: ", ex.what()));
-  } catch (const std::string& msg) {
-    return std::unexpected(detail::MakeSafeErrorObj(ErrorCode::kIo, "SaveUcis: ", msg));
-  } catch (const char* msg) {
-    return std::unexpected(
-        detail::MakeSafeErrorObj(ErrorCode::kIo, "SaveUcis: ", msg != nullptr ? msg : ""));
   } catch (...) {
     return std::unexpected(detail::MakeSafeErrorObj(ErrorCode::kIo, "SaveUcis: unknown error"));
   }
@@ -100,11 +91,6 @@ namespace detail {
     return loaded;
   } catch (const std::exception& ex) {
     return std::unexpected(detail::MakeSafeErrorObj(ErrorCode::kIo, "LoadUcis: ", ex.what()));
-  } catch (const std::string& msg) {
-    return std::unexpected(detail::MakeSafeErrorObj(ErrorCode::kIo, "LoadUcis: ", msg));
-  } catch (const char* msg) {
-    return std::unexpected(
-        detail::MakeSafeErrorObj(ErrorCode::kIo, "LoadUcis: ", msg != nullptr ? msg : ""));
   } catch (...) {
     return std::unexpected(detail::MakeSafeErrorObj(ErrorCode::kIo, "LoadUcis: unknown error"));
   }
@@ -338,11 +324,6 @@ Status MergeUcisCoverageFiles(const std::vector<std::string>& inputs,
     return {};
   } catch (const std::exception& ex) {
     return std::unexpected(detail::MakeSafeErrorObj(ErrorCode::kIo, "cov-merge: ", ex.what()));
-  } catch (const std::string& msg) {
-    return std::unexpected(detail::MakeSafeErrorObj(ErrorCode::kIo, "cov-merge: ", msg));
-  } catch (const char* msg) {
-    return std::unexpected(
-        detail::MakeSafeErrorObj(ErrorCode::kIo, "cov-merge: ", msg != nullptr ? msg : ""));
   } catch (...) {
     return std::unexpected(detail::MakeSafeErrorObj(ErrorCode::kIo, "cov-merge: unknown error"));
   }
@@ -365,11 +346,6 @@ Result<sim::CoverageReport> ReadUcisCoverageReport(std::string_view path) noexce
     return report;
   } catch (const std::exception& ex) {
     return std::unexpected(detail::MakeSafeErrorObj(ErrorCode::kIo, "cov-report: ", ex.what()));
-  } catch (const std::string& msg) {
-    return std::unexpected(detail::MakeSafeErrorObj(ErrorCode::kIo, "cov-report: ", msg));
-  } catch (const char* msg) {
-    return std::unexpected(
-        detail::MakeSafeErrorObj(ErrorCode::kIo, "cov-report: ", msg != nullptr ? msg : ""));
   } catch (...) {
     return std::unexpected(detail::MakeSafeErrorObj(ErrorCode::kIo, "cov-report: unknown error"));
   }

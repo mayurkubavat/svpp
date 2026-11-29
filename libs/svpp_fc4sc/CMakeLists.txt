@@ -19,4 +19,5 @@ target_link_libraries(svpp_fc4sc
     fmt::fmt
 )
 
+target_compile_definitions(svpp_fc4sc PRIVATE FC4SC_NO_GLOBAL_USING)
 svpp_apply_adapter_cxx(svpp_fc4sc)

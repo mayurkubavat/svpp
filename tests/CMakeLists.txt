@@ -179,7 +179,6 @@ if(SVPP_HAS_CRAVE AND SVPP_HAS_FC4SC)
   )
   target_compile_definitions(svpp_cdg_test PRIVATE
     SVPP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
-    SC_CPLUSPLUS=201703L
   )
   if(SVPP_CRAVE_RPATH_DIRS)
     set_target_properties(svpp_cdg_test PROPERTIES BUILD_RPATH "${SVPP_CRAVE_RPATH_DIRS}")

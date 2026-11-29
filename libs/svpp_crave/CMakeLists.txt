@@ -18,5 +18,4 @@ target_link_libraries(svpp_crave
     fmt::fmt
 )
 
-target_compile_definitions(svpp_crave PRIVATE SC_CPLUSPLUS=201703L)
 svpp_apply_adapter_cxx(svpp_crave)

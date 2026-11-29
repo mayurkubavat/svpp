@@ -36,45 +36,12 @@
 
 #include "crave_internal.hpp"
 
-// Workaround for Fork Issue CRAVE-01 (`research/fork-issues-flushed.md`):
-// `crave-targets.cmake` unconditionally lists `SystemC::systemc` (`libsystemc.dylib`)
-// in `INTERFACE_LINK_LIBRARIES`. On macOS, `libsystemc.dylib` references `_sc_main`
-// in the flat namespace, causing `dyld` to abort non-SystemC hosts at startup.
-// Providing a weak default-visibility `sc_main` satisfies `dyld` while still
-// allowing any real SystemC binary to override `sc_main`.
-extern "C" __attribute__((weak, visibility("default"))) int sc_main(int /*argc*/, char** /*argv*/) {
-  return 0;
-}
-
-// Workaround for Fork Issue CRAVE-03 (`research/fork-issues-flushed.md`):
-// Prebuilt `libcrave.a` is compiled without `-fsanitize=address`, while ASan builds
-// instrument libc++ `std::vector` annotations in `svl` TUs. Passing `std::vector`
-// across `VariableDefaultSolver::analyseHards()` triggers false-positive libc++
-// container-overflow reports unless `detect_container_overflow=0` is set for
-// binaries linking prebuilt `libcrave.a`.
-#if defined(__SANITIZE_ADDRESS__)
-#define SVPP_CRAVE_HAS_ASAN 1
-#elif defined(__has_feature)
-#if __has_feature(address_sanitizer)
-#define SVPP_CRAVE_HAS_ASAN 1
-#endif
-#endif
-#if defined(SVPP_CRAVE_HAS_ASAN)
-extern "C" __attribute__((weak, visibility("default"))) const char* __asan_default_options() {
-  return "detect_container_overflow=0";
-}
-#endif
-
 namespace svpp::crave_adapter {
 
 namespace {
 
-/// Process-wide mutex guarding CRAVE's non-thread-safe process globals:
-///   - `crave::FactoryMetaSMT::solver_type_` (see `research/fork-issues-flushed.md` CRAVE-01)
-///   - `crave::set_sv_signedness()`
-///   - `crave::new_var_id()` / `crave::new_constraint_id()`
-///   - global `RandcState` map (`crave::set_randc`, `snapshot_randc_state`, `restore_randc_state`)
-///   - CUDD global manager state in metaSMT
+/// Process-wide mutex serializing shared CRAVE solver access across concurrent
+/// `SvppCraveSolver` instances (defense-in-depth alongside upstream CRAVE-04 fixes).
 std::mutex& CraveGlobalMutex() {
   static std::mutex mu;
   return mu;
@@ -264,17 +231,14 @@ class SvppCraveSolver final : public sim::ConstraintSolver {
   Result<sim::SolveOutcome> SolveImpl(const sim::SolveRequest& req) {
     std::scoped_lock lock(CraveGlobalMutex());
 
-    // Silence CRAVE's default INFO logging spam to stderr (Fork Issue CRAVE-02).
-    crave::logging_severity = crave::ERROR;
-
-    // Configure CRAVE solver backend & IEEE 1800 SV signedness rules under global lock.
+    // Select per-thread CRAVE backend & IEEE 1800 SV signedness rules.
     const crave::SolverTypes stype = (backend_ == CraveBackend::kCudd) ? crave::CUDD : crave::Z3;
     if (!crave::FactoryMetaSMT::isDefined(stype)) {
       return std::unexpected(Error::Make(
           ErrorCode::kRuntime,
           fmt::format("CRAVE backend '{}' is not available in this build", backend_name_)));
     }
-    crave::FactoryMetaSMT::setSolverType(backend_ == CraveBackend::kCudd ? "CUDD" : "Z3");
+    crave::ScopedSolverBackendGuard backend_guard(stype);
     crave::set_sv_signedness(true);
     crave::ScopedRngGuard rng_guard(&rng_);
 
