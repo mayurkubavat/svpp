@@ -427,6 +427,22 @@ Result<ClassDecl> Parser::ParseClassDecl() {
   if (Peek(i).Is(TokenKind::kDot) && Peek(i + 1).Is(TokenKind::kIdent)) {
     i += 2;
   }
+  // Skip optional signing and packed dimensions after a named type (e.g., `data_t [N-1:0] x`).
+  if (Peek(i).Is(TokenKind::kKwSigned) || Peek(i).Is(TokenKind::kKwUnsigned)) {
+    ++i;
+  }
+  while (pos_ + i < tokens_.size() && Peek(i).Is(TokenKind::kLBracket)) {
+    ++i;
+    int depth = 1;
+    while (pos_ + i < tokens_.size() && depth > 0) {
+      if (Peek(i).Is(TokenKind::kLBracket)) {
+        ++depth;
+      } else if (Peek(i).Is(TokenKind::kRBracket)) {
+        --depth;
+      }
+      ++i;
+    }
+  }
   return Peek(i).Is(TokenKind::kIdent);
 }
 

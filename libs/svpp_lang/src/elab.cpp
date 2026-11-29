@@ -39,6 +39,9 @@ class Elaborator {
           return std::unexpected(std::move(st).error());
         }
         RecordElabError(DiagnosticCode::kElabGeneral, st.error());
+      } else if (const auto pit = pkg_envs_.find(pkg.name); pit != pkg_envs_.end()) {
+        design.package_params.insert_or_assign(pkg.name, pit->second.params);
+        design.package_enums.insert_or_assign(pkg.name, pit->second.enums);
       }
     }
 
@@ -240,13 +243,18 @@ class Elaborator {
   Status CollectPackageSymbols(const PackageDecl& pkg) {
     ScopeEnv env;
     for (const ModuleItem& item : pkg.items) {
+      if (const auto* sub = std::get_if<SubprogramDecl>(&item.node);
+          sub != nullptr && !sub->is_task) {
+        env.functions.insert_or_assign(sub->name, sub);
+      }
+    }
+    for (const ModuleItem& item : pkg.items) {
       if (const auto* imp = std::get_if<ImportDecl>(&item.node); imp != nullptr) {
         SVPP_RETURN_IF_ERROR(ApplyImport(*imp, env));
       } else if (const auto* p = std::get_if<ParamDecl>(&item.node); p != nullptr) {
-        if (p->default_value != nullptr) {
-          SVPP_ASSIGN_OR_RETURN(ConstValue cv, EvalConst(*p->default_value, env));
-          env.params.insert_or_assign(p->name, std::move(cv));
-        }
+        SVPP_RETURN_IF_ERROR(detail::BindParamDeclElab(
+            *p, env, nullptr, pkg_envs_,
+            [this, &env](const DataType& dt) { return ResolveType(dt, env); }));
       } else if (const auto* td = std::get_if<TypedefDecl>(&item.node); td != nullptr) {
         SVPP_ASSIGN_OR_RETURN(ResolvedType rt, ResolveType(td->type, env));
         if (td->type.kind == BaseTypeKind::kEnum) {
@@ -276,20 +284,29 @@ class Elaborator {
     if (imp.symbol_name == "*") {
       for (const auto& [k, v] : src.params)
         env.params.insert_or_assign(k, v);
+      for (const auto& [k, v] : src.array_params)
+        env.array_params.insert_or_assign(k, v);
+      for (const auto& [k, v] : src.param_types)
+        env.param_types.insert_or_assign(k, v);
       for (const auto& [k, v] : src.typedefs)
         env.typedefs.insert_or_assign(k, v);
       for (const auto& [k, v] : src.enums)
         env.enums.insert_or_assign(k, v);
+      for (const auto& [k, v] : src.functions)
+        env.functions.insert_or_assign(k, v);
     } else {
-      if (const auto pit = src.params.find(imp.symbol_name); pit != src.params.end()) {
+      if (const auto pit = src.params.find(imp.symbol_name); pit != src.params.end())
         env.params.insert_or_assign(pit->first, pit->second);
-      }
-      if (const auto tit = src.typedefs.find(imp.symbol_name); tit != src.typedefs.end()) {
+      if (const auto ait = src.array_params.find(imp.symbol_name); ait != src.array_params.end())
+        env.array_params.insert_or_assign(ait->first, ait->second);
+      if (const auto ptit = src.param_types.find(imp.symbol_name); ptit != src.param_types.end())
+        env.param_types.insert_or_assign(ptit->first, ptit->second);
+      if (const auto tit = src.typedefs.find(imp.symbol_name); tit != src.typedefs.end())
         env.typedefs.insert_or_assign(tit->first, tit->second);
-      }
-      if (const auto eit = src.enums.find(imp.symbol_name); eit != src.enums.end()) {
+      if (const auto eit = src.enums.find(imp.symbol_name); eit != src.enums.end())
         env.enums.insert_or_assign(eit->first, eit->second);
-      }
+      if (const auto fit = src.functions.find(imp.symbol_name); fit != src.functions.end())
+        env.functions.insert_or_assign(fit->first, fit->second);
     }
     return OkStatus();
   }
@@ -329,7 +346,7 @@ class Elaborator {
     out.inst_ast = inst_ast;
     out.loc = mod.loc;
 
-    // 1. Apply any header imports first.
+    // 1. Apply any header imports & register module-level constant functions first.
     for (const ModuleItem& item : mod.items) {
       if (const auto* imp = std::get_if<ImportDecl>(&item.node); imp != nullptr) {
         if (auto st = ApplyImport(*imp, env); !st.has_value()) {
@@ -339,6 +356,9 @@ class Elaborator {
           RecordElabError(DiagnosticCode::kElabUnknownPackage, st.error(),
                           static_cast<uint32_t>(imp->package_name.size()));
         }
+      } else if (const auto* sub = std::get_if<SubprogramDecl>(&item.node);
+                 sub != nullptr && !sub->is_task) {
+        env.functions.insert_or_assign(sub->name, sub);
       }
     }
 
@@ -402,6 +422,8 @@ class Elaborator {
     SVPP_RETURN_IF_ERROR(detail::NormalizeProgramAndCheckerInstance(mod, out));
 
     out.params = std::move(env.params);
+    out.array_params = std::move(env.array_params);
+    out.param_types = std::move(env.param_types);
     out.typedefs = std::move(env.typedefs);
     out.enum_constants = std::move(env.enums);
     return out;
@@ -421,17 +443,9 @@ class Elaborator {
               }
               return ApplyImport(node, env);
             } else if constexpr (std::is_same_v<T, ParamDecl>) {
-              if (node.is_type_param) {
-                SVPP_ASSIGN_OR_RETURN(ResolvedType rt, ResolveType(node.type, env));
-                env.typedefs.insert_or_assign(node.name, std::move(rt));
-              } else if (node.default_value != nullptr) {
-                SVPP_ASSIGN_OR_RETURN(ConstValue cv, EvalConst(*node.default_value, env));
-                if (gen_ctx != nullptr) {
-                  gen_ctx->params.insert_or_assign(node.name, cv);
-                }
-                env.params.insert_or_assign(node.name, std::move(cv));
-              }
-              return OkStatus();
+              return detail::BindParamDeclElab(
+                  node, env, gen_ctx.get(), pkg_envs_,
+                  [this, &env](const DataType& dt) { return ResolveType(dt, env); });
             } else if constexpr (std::is_same_v<T, TypedefDecl>) {
               SVPP_ASSIGN_OR_RETURN(ResolvedType rt, ResolveType(node.type, env));
               if (node.type.kind == BaseTypeKind::kEnum) {
@@ -815,12 +829,11 @@ class Elaborator {
       }
     }
 
-    // Apply packed dimensions (`logic [7:0]`, `logic [3:0][7:0]`, ...).
+    // Apply packed dimensions (`logic [7:0]`, `logic [3:0][7:0]`, `data_t [N-1:0]`, ...).
     if (!dt.packed_dims.empty()) {
-      uint32_t packed_mult = rt.width;
-      if (dt.kind == BaseTypeKind::kLogic || dt.kind == BaseTypeKind::kBit) {
-        packed_mult = 1;
-      }
+      const uint32_t base_w =
+          (dt.kind == BaseTypeKind::kLogic || dt.kind == BaseTypeKind::kBit) ? 1u : rt.width;
+      uint32_t packed_mult = base_w;
       int32_t first_msb = 0;
       int32_t first_lsb = 0;
       uint32_t first_span = 1;
@@ -848,9 +861,10 @@ class Elaborator {
         }
       }
       rt.width = std::max<uint32_t>(1, packed_mult);
-      rt.msb = (dt.packed_dims.size() == 1) ? first_msb : static_cast<int32_t>(rt.width - 1);
-      rt.lsb = (dt.packed_dims.size() == 1) ? first_lsb : 0;
-      if (dt.packed_dims.size() >= 2 && first_span > 0) {
+      const bool multi_packed = (dt.packed_dims.size() >= 2) || (base_w > 1u);
+      rt.msb = multi_packed ? static_cast<int32_t>(rt.width - 1) : first_msb;
+      rt.lsb = multi_packed ? 0 : first_lsb;
+      if (multi_packed && first_span > 0) {
         rt.packed_elem_width = rt.width / first_span;
       }
     }

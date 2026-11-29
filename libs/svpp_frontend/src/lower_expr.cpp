@@ -81,7 +81,7 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
           return std::make_unique<ir::IrExpr>(
               ir::IrExpr{.node = ir::DollarIrExpr{}, .loc = expr.loc});
         } else if constexpr (std::is_same_v<T, lang::IdentExpr>) {
-          if (node.name == "$time") {
+          if (node.name == "$time" || node.name == "$realtime") {
             return std::make_unique<ir::IrExpr>(ir::IrExpr{
                 .node = ir::SysFuncIrExpr{.kind = ir::SysFuncKind::kTime}, .loc = expr.loc});
           }
@@ -161,6 +161,12 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               return std::make_unique<ir::IrExpr>(
                   ir::IrExpr{.node = ir::ConstExpr{.value = eit->second}, .loc = expr.loc});
             }
+          }
+          // Package-scoped or imported parameter/enum lookup (e.g. `ibex_pkg::IbexMuBiOff`,
+          // `UVM_LOW`).
+          if (auto pkg_c = TryLowerPackageConstIdent(node, sidx, pkg_ctx, expr.loc);
+              pkg_c != nullptr) {
+            return pkg_c;
           }
           // Package-scoped or imported enum literal lookup (e.g. `FULL_ON`, `UVM_LOW`).
           {
@@ -580,6 +586,10 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               }
             }
           }
+          if (auto p2d = TryLower2dPackedOrArrayParamRval(node, sidx, fb, pkg_ctx, expr.loc);
+              p2d.has_value()) {
+            return std::move(*p2d);
+          }
           // Bit-select on a packed vector (`target[i]`, `r[0]`, `gnt[0]`).
           SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr b_e,
                                 LowerExpr(*node.base, sidx, fb, nullptr, pkg_ctx));
@@ -807,6 +817,10 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                 }));
                 continue;
               }
+              if (a == nullptr) {
+                sf.args.push_back(MakeConstU32(0u, expr.loc));
+                continue;
+              }
               SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ia, LowerExpr(*a, sidx, fb, nullptr, pkg_ctx));
               sf.args.push_back(std::move(ia));
               if (sf.kind == ir::SysFuncKind::kCast || sf.kind == ir::SysFuncKind::kFgets ||
@@ -911,15 +925,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               ir::HvlMethodCallIrExpr mc;
               mc.receiver = std::move(recv);
               mc.method = mem->member;
-              for (const lang::ExprPtr& a : node.args) {
-                SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae, LowerExpr(*a, sidx, fb, nullptr, pkg_ctx));
-                mc.args.push_back(std::move(ae));
-                if (auto lv = LowerLvalue(*a, sidx, fb); lv.has_value()) {
-                  mc.arg_lvals.emplace_back(std::move(*lv));
-                } else {
-                  mc.arg_lvals.emplace_back(std::nullopt);
-                }
-              }
+              SVPP_RETURN_IF_ERROR(LowerHvlCallArgs(node.args, sidx, fb, pkg_ctx, nullptr, false,
+                                                    expr.loc, mc.args, mc.arg_lvals));
               return std::make_unique<ir::IrExpr>(
                   ir::IrExpr{.node = std::move(mc), .loc = expr.loc});
             }
@@ -956,15 +963,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               mc.receiver = std::make_unique<ir::IrExpr>(
                   ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = expr.loc});
               mc.method = cid->name;
-              for (const lang::ExprPtr& a : node.args) {
-                SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae, LowerExpr(*a, sidx, fb, nullptr, pkg_ctx));
-                mc.args.push_back(std::move(ae));
-                if (auto lv = LowerLvalue(*a, sidx, fb); lv.has_value()) {
-                  mc.arg_lvals.emplace_back(std::move(*lv));
-                } else {
-                  mc.arg_lvals.emplace_back(std::nullopt);
-                }
-              }
+              SVPP_RETURN_IF_ERROR(LowerHvlCallArgs(node.args, sidx, fb, pkg_ctx, nullptr, false,
+                                                    expr.loc, mc.args, mc.arg_lvals));
               return std::make_unique<ir::IrExpr>(
                   ir::IrExpr{.node = std::move(mc), .loc = expr.loc});
             }

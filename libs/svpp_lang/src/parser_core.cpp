@@ -661,6 +661,7 @@ Status Parser::ParseParamPortList(std::vector<ParamDecl>& out) {
       p.type = CloneDataType(last_type);
       p.name = std::move(pname);
       p.loc = loc;
+      SVPP_RETURN_IF_ERROR(ParseUnpackedDims(p.unpacked_dims));
       if (Match(TokenKind::kAssign)) {
         SVPP_ASSIGN_OR_RETURN(p.default_value, ParseExpr());
       }

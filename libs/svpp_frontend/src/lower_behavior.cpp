@@ -57,6 +57,9 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
     std::unordered_map<std::string, const lang::Expr*> pmap;
     for (size_t i = 0; i < iast.port_conns.size(); ++i) {
       const lang::NamedConn& nc = iast.port_conns[i];
+      if (nc.is_unconnected) {
+        continue;
+      }
       if (nc.is_wildcard) {
         for (const lang::ElaboratedSignal& p : celab.ports) {
           if (!pmap.contains(p.name)) {
@@ -305,7 +308,8 @@ Status Lowerer::LowerContinuousAssign(size_t sidx, const lang::ContinuousAssignD
   }
 
   SVPP_ASSIGN_OR_RETURN(ir::IrLvalue lhs, LowerLvalue(*ca.lhs, sidx, nullptr));
-  SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr rhs, LowerExpr(*ca.rhs, sidx, nullptr, nullptr, ""));
+  const lang::ResolvedType* struct_hint = InferLhsStructType(*ca.lhs, sidx, nullptr);
+  SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr rhs, LowerExpr(*ca.rhs, sidx, nullptr, struct_hint, ""));
   AddLvalContAssign(ctx.scope_id, std::move(lhs), std::move(rhs), ca.loc);
   return OkStatus();
 }
@@ -447,6 +451,7 @@ void Lowerer::FinalizeProcessSensitivities() {
     std::vector<SignalId> reads;
     std::vector<ArrayId> array_reads;
     std::vector<SignalId> writes;
+    std::vector<ArrayId> array_writes;
     if (proc.cont_rhs != nullptr) {
       CollectExprReads(*proc.cont_rhs, reads, &sub_reads, &array_reads, &sub_array_reads);
     }
@@ -482,14 +487,22 @@ void Lowerer::FinalizeProcessSensitivities() {
     }
     if (proc.body != nullptr) {
       CollectStmtReads(*proc.body, reads, &sub_reads, &array_reads, &sub_array_reads);
-      CollectStmtWrites(*proc.body, writes);
+      CollectStmtWrites(*proc.body, writes, &array_writes);
     }
     std::ranges::sort(reads);
     reads.erase(std::ranges::unique(reads).begin(), reads.end());
     proc.read_signals = reads;
 
+    std::ranges::sort(array_writes);
+    array_writes.erase(std::ranges::unique(array_writes).begin(), array_writes.end());
     std::ranges::sort(array_reads);
     array_reads.erase(std::ranges::unique(array_reads).begin(), array_reads.end());
+    if (proc.kind == ir::SimProcessKind::kAlwaysComb && !array_writes.empty()) {
+      // IEEE 1800-2023 §9.2.2.2.1(b): exclude unpacked arrays written within the same
+      // `always_comb`.
+      std::erase_if(array_reads,
+                    [&](ArrayId aid) { return std::ranges::binary_search(array_writes, aid); });
+    }
     proc.read_arrays = array_reads;
 
     std::ranges::sort(writes);
@@ -501,6 +514,11 @@ void Lowerer::FinalizeProcessSensitivities() {
         proc.kind == ir::SimProcessKind::kAlwaysComb) {
       proc.sensitivity.clear();
       for (SignalId sid : proc.read_signals) {
+        // IEEE 1800-2023 §9.2.2.2.1(b): exclude signals written within the same `always_comb`.
+        if (proc.kind == ir::SimProcessKind::kAlwaysComb &&
+            std::ranges::binary_search(proc.write_signals, sid)) {
+          continue;
+        }
         proc.sensitivity.push_back(ir::Sensitivity{.signal = sid, .edge = ir::IrEdge::kLevel});
       }
     }
@@ -676,7 +694,8 @@ void Lowerer::CollectStmtReads(const ir::IrStmt& s, std::vector<SignalId>& out,
       s.node);
 }
 
-void Lowerer::CollectLvalWrites(const ir::IrLvalue& lv, std::vector<SignalId>& out) const {
+void Lowerer::CollectLvalWrites(const ir::IrLvalue& lv, std::vector<SignalId>& out,
+                                std::vector<ArrayId>* out_arrays) const {
   std::visit(
       [&](const auto& t) {
         using T = std::decay_t<decltype(t)>;
@@ -684,14 +703,19 @@ void Lowerer::CollectLvalWrites(const ir::IrLvalue& lv, std::vector<SignalId>& o
           if (t.signal.IsValid()) {
             out.push_back(t.signal);
           }
+        } else if constexpr (std::is_same_v<T, ir::ArrayLval> ||
+                             std::is_same_v<T, ir::ArrayRefLval>) {
+          if (out_arrays != nullptr && t.array.IsValid()) {
+            out_arrays->push_back(t.array);
+          }
         } else if constexpr (std::is_same_v<T, ir::ConcatLval>) {
           for (const ir::IrLvalue& p : t.parts) {
-            CollectLvalWrites(p, out);
+            CollectLvalWrites(p, out, out_arrays);
           }
         } else if constexpr (std::is_same_v<T, ir::StreamLval>) {
           for (const ir::StreamLvalItem& it : t.items) {
             if (it.lval != nullptr) {
-              CollectLvalWrites(*it.lval, out);
+              CollectLvalWrites(*it.lval, out, out_arrays);
             }
           }
         }
@@ -699,39 +723,40 @@ void Lowerer::CollectLvalWrites(const ir::IrLvalue& lv, std::vector<SignalId>& o
       lv.target);
 }
 
-void Lowerer::CollectStmtWrites(const ir::IrStmt& s, std::vector<SignalId>& out) const {
+void Lowerer::CollectStmtWrites(const ir::IrStmt& s, std::vector<SignalId>& out,
+                                std::vector<ArrayId>* out_arrays) const {
   std::visit(
       [&](const auto& node) {
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, ir::BlockIrStmt>) {
           for (const ir::IrStmtPtr& st : node.stmts) {
-            CollectStmtWrites(*st, out);
+            CollectStmtWrites(*st, out, out_arrays);
           }
         } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
-          CollectLvalWrites(node.lhs, out);
+          CollectLvalWrites(node.lhs, out, out_arrays);
         } else if constexpr (std::is_same_v<T, ir::IfIrStmt>) {
-          CollectStmtWrites(*node.then_branch, out);
+          CollectStmtWrites(*node.then_branch, out, out_arrays);
           if (node.else_branch != nullptr) {
-            CollectStmtWrites(*node.else_branch, out);
+            CollectStmtWrites(*node.else_branch, out, out_arrays);
           }
         } else if constexpr (std::is_same_v<T, ir::CaseIrStmt>) {
           for (const ir::CaseIrItem& ci : node.items) {
-            CollectStmtWrites(*ci.body, out);
+            CollectStmtWrites(*ci.body, out, out_arrays);
           }
         } else if constexpr (std::is_same_v<T, ir::ForIrStmt>) {
           for (const ir::IrStmtPtr& st : node.init) {
-            CollectStmtWrites(*st, out);
+            CollectStmtWrites(*st, out, out_arrays);
           }
           for (const ir::IrStmtPtr& st : node.step) {
-            CollectStmtWrites(*st, out);
+            CollectStmtWrites(*st, out, out_arrays);
           }
-          CollectStmtWrites(*node.body, out);
+          CollectStmtWrites(*node.body, out, out_arrays);
         } else if constexpr (std::is_same_v<T, ir::WhileIrStmt> ||
                              std::is_same_v<T, ir::RepeatIrStmt> ||
                              std::is_same_v<T, ir::ForeverIrStmt> ||
                              std::is_same_v<T, ir::DelayIrStmt> ||
                              std::is_same_v<T, ir::EventWaitIrStmt>) {
-          CollectStmtWrites(*node.body, out);
+          CollectStmtWrites(*node.body, out, out_arrays);
         }
       },
       s.node);

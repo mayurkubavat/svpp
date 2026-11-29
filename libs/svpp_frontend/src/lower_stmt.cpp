@@ -845,18 +845,9 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
             (mem->member == "push_back" || mem->member == "push_front" || mem->member == "insert")
                 ? InferBaseStructType(*mem->base, sidx, fb)
                 : nullptr;
-        for (size_t ai = 0; ai < call->args.size(); ++ai) {
-          const lang::ExprPtr& a = call->args[ai];
-          const lang::ResolvedType* ah =
-              (mem->member == "insert") ? (ai == 1u ? q_elem_hint : nullptr) : q_elem_hint;
-          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae, LowerExpr(*a, sidx, fb, ah, pkg_ctx));
-          mc.args.push_back(std::move(ae));
-          if (auto lv = LowerLvalue(*a, sidx, fb); lv.has_value()) {
-            mc.arg_lvals.emplace_back(std::move(*lv));
-          } else {
-            mc.arg_lvals.emplace_back(std::nullopt);
-          }
-        }
+        SVPP_RETURN_IF_ERROR(LowerHvlCallArgs(call->args, sidx, fb, pkg_ctx, q_elem_hint,
+                                              mem->member == "insert", expr.loc, mc.args,
+                                              mc.arg_lvals));
         return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(mc), .loc = expr.loc});
       }
     }
@@ -891,15 +882,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
         mc.receiver =
             std::make_unique<ir::IrExpr>(ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = expr.loc});
         mc.method = cid->name;
-        for (const lang::ExprPtr& a : call->args) {
-          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae, LowerExpr(*a, sidx, fb, nullptr, pkg_ctx));
-          mc.args.push_back(std::move(ae));
-          if (auto lv = LowerLvalue(*a, sidx, fb); lv.has_value()) {
-            mc.arg_lvals.emplace_back(std::move(*lv));
-          } else {
-            mc.arg_lvals.emplace_back(std::nullopt);
-          }
-        }
+        SVPP_RETURN_IF_ERROR(LowerHvlCallArgs(call->args, sidx, fb, pkg_ctx, nullptr, false,
+                                              expr.loc, mc.args, mc.arg_lvals));
         return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(mc), .loc = expr.loc});
       }
     }

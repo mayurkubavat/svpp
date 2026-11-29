@@ -232,6 +232,7 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
               }
               return ConstValue{Logic4::FromU64(32, 32, true)};
             }
+            return EvalElabConstFuncCall(node, *id, env, pkg_envs, e.loc);
           }
           return std::unexpected(Error::Make(
               ErrorCode::kElaboration, "unsupported function call in constant expression", e.loc));
@@ -250,11 +251,15 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
               const auto uw = static_cast<uint32_t>(std::max<int64_t>(1, w));
               return ConstValue{lv->Resize(uw, lv->IsSigned())};
             }
+            if (!node.target_type.empty()) {
+              if (const auto tit = env.typedefs.find(node.target_type); tit != env.typedefs.end()) {
+                return ConstValue{lv->Resize(tit->second.width, tit->second.is_signed)};
+              }
+            }
           }
           return inner;
         } else {
-          return std::unexpected(Error::Make(ErrorCode::kElaboration,
-                                             "non-constant expression in elaboration", e.loc));
+          return EvalElabComplexExpr(e, env, pkg_envs);
         }
       },
       e.node);
