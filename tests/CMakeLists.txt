@@ -153,6 +153,12 @@ target_link_libraries(svpp_types_expr_ieee_test PRIVATE svpp::frontend svpp::sim
 svpp_apply_test_cxx(svpp_types_expr_ieee_test)
 gtest_discover_tests(svpp_types_expr_ieee_test)
 
+add_executable(svpp_track2_integration_test sim/svpp_track2_integration_test.cpp)
+target_link_libraries(svpp_track2_integration_test PRIVATE svpp::frontend svpp::sim svpp::dpi svpp::sc GTest::gtest_main)
+set_target_properties(svpp_track2_integration_test PROPERTIES ENABLE_EXPORTS ON)
+svpp_apply_test_cxx(svpp_track2_integration_test)
+gtest_discover_tests(svpp_track2_integration_test)
+
 add_executable(svpp_clocking_bind_test sim/svpp_clocking_bind_test.cpp)
 target_link_libraries(svpp_clocking_bind_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
 target_compile_definitions(svpp_clocking_bind_test PRIVATE SVPP_SHARE_DIR="${CMAKE_SOURCE_DIR}/share")
