@@ -1,0 +1,348 @@
+#!/usr/bin/env bash
+# =============================================================================
+# scripts/package_macos_release.sh — Signed macOS Release Packager for SV++
+#
+# Modes:
+#   --mode mas     Mac App Store sandboxed SV++.app + signed SV++-<ver>.pkg
+#   --mode direct  Direct-distributed SV++.app (Studio + CLI) + signed .dmg
+#                  (optional --notarize via xcrun notarytool + stapler)
+#
+# Zero secrets live in this script. Signing identities come from Keychain
+# (or env vars) and notarization uses a Keychain profile or ASC API key.
+# =============================================================================
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "${REPO_ROOT}"
+
+MODE=""
+VERSION="1.0.0"
+BUILD_NUMBER="1"
+MIN_MACOS="14.0"
+OUT_DIR="${REPO_ROOT}/out/dist/macos"
+SKIP_BUILD=0
+DO_NOTARIZE=0
+NOTARY_PROFILE="${SVPP_NOTARY_PROFILE:-}"
+PROFILE_PATH="${SVPP_MAS_PROVISIONING_PROFILE:-}"
+
+TEAM_ID="${SVPP_APPLE_TEAM_ID:-D5QC3DXKLB}"
+MAS_APP_SIGN_ID="${SVPP_MAS_APP_SIGN_ID:-Apple Distribution: Mayur Kubavat (${TEAM_ID})}"
+MAS_INSTALLER_SIGN_ID="${SVPP_MAS_INSTALLER_SIGN_ID:-3rd Party Mac Developer Installer: Mayur Kubavat (${TEAM_ID})}"
+DIRECT_APP_SIGN_ID="${SVPP_DIRECT_APP_SIGN_ID:-Developer ID Application: Mayur Kubavat (${TEAM_ID})}"
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/package_macos_release.sh --mode <mas|direct> [options]
+
+Options:
+  --mode <mas|direct>       Release channel (required)
+  --version <semver>        CFBundleShortVersionString (default: 1.0.0)
+  --build <int>             CFBundleVersion (default: 1)
+  --min-macos <ver>         LSMinimumSystemVersion (default: 14.0)
+  --out-dir <dir>           Output directory (default: out/dist/macos)
+  --profile <path>          .provisionprofile for --mode mas (auto-detected if omitted)
+  --skip-build              Reuse existing out/build/release binaries & apps/svpp-studio/dist
+  --notarize                Notarize & staple --mode direct .dmg (requires --notary-profile
+                            or ASC_API_KEY_PATH / ASC_API_KEY_ID / ASC_API_ISSUER_ID)
+  --notary-profile <name>   Keychain profile name created with `xcrun notarytool store-credentials`
+  -h, --help                Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --mode) MODE="${2:?}"; shift 2 ;;
+    --version) VERSION="${2:?}"; shift 2 ;;
+    --build) BUILD_NUMBER="${2:?}"; shift 2 ;;
+    --min-macos) MIN_MACOS="${2:?}"; shift 2 ;;
+    --out-dir) OUT_DIR="${2:?}"; shift 2 ;;
+    --profile) PROFILE_PATH="${2:?}"; shift 2 ;;
+    --skip-build) SKIP_BUILD=1; shift ;;
+    --notarize) DO_NOTARIZE=1; shift ;;
+    --notary-profile) NOTARY_PROFILE="${2:?}"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "ERROR: unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+if [[ "${MODE}" != "mas" && "${MODE}" != "direct" ]]; then
+  echo "ERROR: --mode must be 'mas' or 'direct'" >&2
+  usage >&2
+  exit 2
+fi
+
+if [[ "${SKIP_BUILD}" -eq 0 ]]; then
+  echo "==> Building SV++ Studio frontend (apps/svpp-studio/dist/)"
+  (
+    cd apps/svpp-studio
+    if [[ ! -d node_modules ]]; then
+      npm ci
+    fi
+    npm run build
+  )
+
+  echo "==> Building C++23 release binaries"
+  cmake --preset release
+  if [[ "${MODE}" == "mas" ]]; then
+    cmake --build --preset release --target svpp-studio -j 6
+  else
+    cmake --build --preset release --target svpp svpp-studio -j 6
+  fi
+fi
+
+STUDIO_BIN="${REPO_ROOT}/out/build/release/apps/svpp-studio/host/svpp-studio"
+CLI_BIN="${REPO_ROOT}/out/build/release/apps/svpp/svpp"
+DIST_DIR="${REPO_ROOT}/apps/svpp-studio/dist"
+
+if [[ ! -x "${STUDIO_BIN}" && -x "/Applications/SV++.app/Contents/MacOS/svpp-studio" && "${SKIP_BUILD}" -eq 1 ]]; then
+  STUDIO_BIN="/Applications/SV++.app/Contents/MacOS/svpp-studio"
+fi
+if [[ ! -x "${CLI_BIN}" && -x "/Applications/SV++.app/Contents/MacOS/svpp" && "${SKIP_BUILD}" -eq 1 ]]; then
+  CLI_BIN="/Applications/SV++.app/Contents/MacOS/svpp"
+fi
+if [[ ! -f "${DIST_DIR}/index.html" && -f "/Applications/SV++.app/Contents/Resources/dist/index.html" && "${SKIP_BUILD}" -eq 1 ]]; then
+  DIST_DIR="/Applications/SV++.app/Contents/Resources/dist"
+fi
+
+if [[ ! -x "${STUDIO_BIN}" ]]; then
+  echo "ERROR: svpp-studio binary not found at ${STUDIO_BIN}" >&2
+  exit 1
+fi
+if [[ "${MODE}" == "direct" && ! -x "${CLI_BIN}" ]]; then
+  echo "ERROR: svpp CLI binary not found at ${CLI_BIN}" >&2
+  exit 1
+fi
+if [[ ! -f "${DIST_DIR}/index.html" ]]; then
+  echo "ERROR: Studio frontend dist not found at ${DIST_DIR}/index.html" >&2
+  exit 1
+fi
+
+STAGE_DIR="${OUT_DIR}/${MODE}"
+APP_DIR="${STAGE_DIR}/SV++.app"
+MACOS_DIR="${APP_DIR}/Contents/MacOS"
+FRAMEWORKS_DIR="${APP_DIR}/Contents/Frameworks"
+RESOURCES_DIR="${APP_DIR}/Contents/Resources"
+
+rm -rf "${STAGE_DIR}"
+mkdir -p "${MACOS_DIR}" "${FRAMEWORKS_DIR}" "${RESOURCES_DIR}/dist"
+
+echo "==> Generating SV++ AppIcon.icns"
+python3 scripts/generate_app_icon.py --icns "${RESOURCES_DIR}/AppIcon.icns"
+
+echo "==> Assembling ${APP_DIR} (mode=${MODE}, version=${VERSION} (${BUILD_NUMBER}))"
+cp "${STUDIO_BIN}" "${MACOS_DIR}/svpp-studio"
+chmod 755 "${MACOS_DIR}/svpp-studio"
+
+if [[ "${MODE}" == "direct" ]]; then
+  cp "${CLI_BIN}" "${MACOS_DIR}/svpp"
+  chmod 755 "${MACOS_DIR}/svpp"
+  ln -sf svpp "${MACOS_DIR}/sv++"
+fi
+
+cp -R "${DIST_DIR}/." "${RESOURCES_DIR}/dist/"
+if [[ -d "${REPO_ROOT}/share/uvm" ]]; then
+  mkdir -p "${APP_DIR}/Contents/share/uvm"
+  cp -R "${REPO_ROOT}/share/uvm/." "${APP_DIR}/Contents/share/uvm/"
+fi
+
+# Render Info.plist from template and validate with plutil
+sed \
+  -e "s/@VERSION@/${VERSION}/g" \
+  -e "s/@BUILD_NUMBER@/${BUILD_NUMBER}/g" \
+  -e "s/@MIN_MACOS@/${MIN_MACOS}/g" \
+  "${REPO_ROOT}/packaging/macos/Info.plist.in" > "${APP_DIR}/Contents/Info.plist"
+plutil -lint "${APP_DIR}/Contents/Info.plist" >/dev/null
+
+# Recursively vendor non-system dylibs into Contents/Frameworks/ and rewrite load paths
+resolve_rpath_lib() {
+  local ref="$1"
+  local source_bin="$2"
+  local rel="${ref#@rpath/}"
+  local rpath candidate
+
+  while IFS= read -r rpath; do
+    [[ -z "${rpath}" ]] && continue
+    candidate="${rpath}/${rel}"
+    if [[ -f "${candidate}" ]]; then
+      echo "${candidate}"
+      return 0
+    fi
+  done < <(otool -l "${source_bin}" | awk '/cmd LC_RPATH/{f=1;next} f && /path /{print $2; f=0}')
+
+  for candidate in \
+    "/opt/homebrew/lib/${rel}" \
+    /opt/homebrew/opt/*/lib/"${rel}" \
+    "${HOME}/.local/opt/accellera"/*/lib/"${rel}" \
+    "${HOME}/.local/opt/accellera"/*/lib-macosxarm64/"${rel}"; do
+    if [[ -f "${candidate}" ]]; then
+      echo "${candidate}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+vendor_deps_for_binary() {
+  local target="$1"
+  local dep real_dep base dest
+  while IFS= read -r dep; do
+    [[ -z "${dep}" ]] && continue
+    case "${dep}" in
+      /System/Library/*|/usr/lib/*|@executable_path/*|@loader_path/*) continue ;;
+      @rpath/*)
+        real_dep="$(resolve_rpath_lib "${dep}" "${target}")" || {
+          echo "ERROR: could not resolve ${dep} referenced by ${target}" >&2
+          exit 1
+        }
+        ;;
+      *)
+        real_dep="${dep}"
+        ;;
+    esac
+    if [[ ! -f "${real_dep}" ]]; then
+      echo "ERROR: missing dylib ${real_dep} referenced by ${target}" >&2
+      exit 1
+    fi
+    base="$(basename "${real_dep}")"
+    dest="${FRAMEWORKS_DIR}/${base}"
+    if [[ ! -f "${dest}" ]]; then
+      cp -L "${real_dep}" "${dest}"
+      chmod 755 "${dest}"
+      install_name_tool -id "@executable_path/../Frameworks/${base}" "${dest}"
+    fi
+    install_name_tool -change "${dep}" "@executable_path/../Frameworks/${base}" "${target}"
+  done < <(otool -L "${target}" | tail -n +2 | awk '{print $1}')
+}
+
+echo "==> Vendoring non-system dylibs into Contents/Frameworks/"
+vendor_deps_for_binary "${MACOS_DIR}/svpp-studio"
+if [[ "${MODE}" == "direct" ]]; then
+  vendor_deps_for_binary "${MACOS_DIR}/svpp"
+fi
+
+# Fixed-point pass for transitive dependencies inside Contents/Frameworks/
+prev_count=-1
+while true; do
+  shopt -s nullglob
+  dylibs=("${FRAMEWORKS_DIR}"/*.dylib)
+  shopt -u nullglob
+  curr_count="${#dylibs[@]}"
+  for dylib in "${dylibs[@]}"; do
+    vendor_deps_for_binary "${dylib}"
+  done
+  if [[ "${curr_count}" -eq "${prev_count}" ]]; then
+    break
+  fi
+  prev_count="${curr_count}"
+done
+
+# Verify zero external /opt/homebrew, /usr/local, /Users, or unresolved @rpath refs remain
+echo "==> Auditing Mach-O load commands for standalone portability"
+audit_targets=("${MACOS_DIR}/svpp-studio")
+if [[ "${MODE}" == "direct" ]]; then
+  audit_targets+=("${MACOS_DIR}/svpp")
+fi
+shopt -s nullglob
+for dylib in "${FRAMEWORKS_DIR}"/*.dylib; do
+  audit_targets+=("${dylib}")
+done
+shopt -u nullglob
+
+for bin in "${audit_targets[@]}"; do
+  bad_refs="$(otool -L "${bin}" | tail -n +2 | awk '{print $1}' | grep -E '^(/opt/homebrew|/usr/local|/Users|@rpath/)' || true)"
+  if [[ -n "${bad_refs}" ]]; then
+    echo "ERROR: non-portable dylib reference(s) remain in ${bin}:" >&2
+    echo "${bad_refs}" >&2
+    exit 1
+  fi
+done
+
+if [[ "${MODE}" == "mas" ]]; then
+  # Locate Mac App Store provisioning profile if not passed explicitly
+  if [[ -z "${PROFILE_PATH}" ]]; then
+    shopt -s nullglob
+    for cand in "${HOME}/Library/MobileDevice/Provisioning Profiles"/*.provisionprofile; do
+      if security cms -D -i "${cand}" 2>/dev/null | grep -q "com.mayurkubavat.svpp"; then
+        PROFILE_PATH="${cand}"
+        break
+      fi
+    done
+    shopt -u nullglob
+  fi
+  if [[ -z "${PROFILE_PATH}" || ! -f "${PROFILE_PATH}" ]]; then
+    echo "ERROR: Mac App Store provisioning profile for com.mayurkubavat.svpp not found. Pass --profile <path>." >&2
+    exit 1
+  fi
+  cp "${PROFILE_PATH}" "${APP_DIR}/Contents/embedded.provisionprofile"
+
+  SIGN_ID="${MAS_APP_SIGN_ID}"
+  ENTITLEMENTS="${REPO_ROOT}/packaging/macos/entitlements-mas.plist"
+else
+  SIGN_ID="${DIRECT_APP_SIGN_ID}"
+  ENTITLEMENTS="${REPO_ROOT}/packaging/macos/entitlements-direct.plist"
+fi
+
+plutil -lint "${ENTITLEMENTS}" >/dev/null
+
+echo "==> Signing vendored frameworks and SV++.app with: ${SIGN_ID}"
+shopt -s nullglob
+for dylib in "${FRAMEWORKS_DIR}"/*.dylib; do
+  codesign --force --sign "${SIGN_ID}" --options runtime --timestamp "${dylib}"
+done
+shopt -u nullglob
+
+if [[ "${MODE}" == "direct" ]]; then
+  codesign --force --sign "${SIGN_ID}" --options runtime --timestamp \
+    --entitlements "${ENTITLEMENTS}" "${MACOS_DIR}/svpp"
+fi
+
+codesign --force --sign "${SIGN_ID}" --options runtime --timestamp \
+  --entitlements "${ENTITLEMENTS}" "${APP_DIR}"
+
+echo "==> Verifying code signature"
+codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
+
+if [[ "${MODE}" == "mas" ]]; then
+  PKG_PATH="${STAGE_DIR}/SV++-${VERSION}-mas.pkg"
+  echo "==> Building signed Mac App Store installer package: ${PKG_PATH}"
+  productbuild \
+    --component "${APP_DIR}" /Applications \
+    --sign "${MAS_INSTALLER_SIGN_ID}" \
+    "${PKG_PATH}"
+  pkgutil --check-signature "${PKG_PATH}"
+  echo "SUCCESS: Mac App Store package ready at ${PKG_PATH}"
+else
+  DMG_ROOT="${STAGE_DIR}/dmg-root"
+  DMG_PATH="${STAGE_DIR}/SV++-${VERSION}-arm64.dmg"
+  mkdir -p "${DMG_ROOT}"
+  cp -R "${APP_DIR}" "${DMG_ROOT}/SV++.app"
+  ln -s /Applications "${DMG_ROOT}/Applications"
+
+  echo "==> Creating signed DMG: ${DMG_PATH}"
+  hdiutil create -volname "SV++ ${VERSION}" \
+    -srcfolder "${DMG_ROOT}" \
+    -ov -format UDZO \
+    "${DMG_PATH}"
+  codesign --force --sign "${SIGN_ID}" --timestamp "${DMG_PATH}"
+  codesign --verify --verbose=2 "${DMG_PATH}"
+  rm -rf "${DMG_ROOT}"
+
+  if [[ "${DO_NOTARIZE}" -eq 1 ]]; then
+    echo "==> Submitting ${DMG_PATH} to Apple notary service"
+    if [[ -n "${NOTARY_PROFILE}" ]]; then
+      xcrun notarytool submit "${DMG_PATH}" --keychain-profile "${NOTARY_PROFILE}" --wait
+    elif [[ -n "${ASC_API_KEY_PATH:-}" && -n "${ASC_API_KEY_ID:-}" && -n "${ASC_API_ISSUER_ID:-}" ]]; then
+      xcrun notarytool submit "${DMG_PATH}" \
+        --key "${ASC_API_KEY_PATH}" \
+        --key-id "${ASC_API_KEY_ID}" \
+        --issuer "${ASC_API_ISSUER_ID}" \
+        --wait
+    else
+      echo "ERROR: --notarize requires --notary-profile <name> or ASC_API_KEY_PATH/ID/ISSUER_ID env vars." >&2
+      exit 1
+    fi
+    xcrun stapler staple "${DMG_PATH}"
+    xcrun stapler validate "${DMG_PATH}"
+  fi
+  echo "SUCCESS: Direct release DMG ready at ${DMG_PATH}"
+fi
