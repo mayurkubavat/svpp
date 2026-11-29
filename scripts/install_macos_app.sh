@@ -41,6 +41,10 @@ cp "${BIN_PATH}" "${MACOS_DIR}/svpp-studio"
 cp "${CLI_PATH}" "${MACOS_DIR}/svpp"
 ln -sf svpp "${MACOS_DIR}/sv++"
 cp -R apps/svpp-studio/dist/. "${RESOURCES_DIR}/dist/"
+if [[ -d share/uvm ]]; then
+    mkdir -p "${BUNDLE_DIR}/Contents/share/uvm"
+    cp -R share/uvm/. "${BUNDLE_DIR}/Contents/share/uvm/"
+fi
 chmod +x "${MACOS_DIR}/svpp-studio" "${MACOS_DIR}/svpp"
 
 if [[ -f "${ICON_TMP_DIR}/AppIcon.icns" ]]; then
@@ -59,9 +63,9 @@ cat > "${BUNDLE_DIR}/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key>
   <string>com.mayurkubavat.svpp</string>
   <key>CFBundleVersion</key>
-  <string>0.9.5</string>
+  <string>1.0.0</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.9.5</string>
+  <string>1.0.0</string>
   <key>CFBundleExecutable</key>
   <string>svpp-studio</string>
   <key>CFBundleIconFile</key>
@@ -79,5 +83,9 @@ mkdir -p "${LOCAL_BIN_DIR}"
 cp "${CLI_PATH}" "${LOCAL_BIN_DIR}/svpp"
 chmod +x "${LOCAL_BIN_DIR}/svpp"
 ln -sf svpp "${LOCAL_BIN_DIR}/sv++"
+if [[ -d share/uvm ]]; then
+    mkdir -p "${HOME}/.local/share/uvm"
+    cp -R share/uvm/. "${HOME}/.local/share/uvm/"
+fi
 
 echo "Installed ${BUNDLE_DIR} and ${LOCAL_BIN_DIR}/sv++ cleanly."

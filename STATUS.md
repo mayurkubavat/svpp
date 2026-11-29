@@ -1,10 +1,10 @@
 # STATUS — sv++ (`svpp`)
 
-> Private GitHub repository (currently `mayurkubavat/svl`, pending user rename to `mayurkubavat/svpp`; local clone `~/Silicon/git/svl`). Update before ending a session.
+> Private GitHub repository `mayurkubavat/svpp` (local clone `~/Silicon/git/svpp`). Update before ending a session.
 
 ## Current Milestone
 
-**`v1.0.0` (SV++ Studio UI Overhaul + Suite D3 Branding, Native C++23 FST + Interactive Debug/Checkpoints, RTL Code Coverage + Unified UCIS, and Native SV UVM 1.2 Execution Foundation) integrated, wired end-to-end, and verified on branch `feat/v100-studio-vcs` (branched off `main` @ `ed2c2c3`).**
+**`v1.0.0` (SV++ Studio UI Overhaul + Suite D3 Branding, Native C++23 FST + Interactive Debug/Checkpoints, RTL Code Coverage + Unified UCIS, and Native SV UVM 1.2 Execution Foundation) shipped on `main`, pushed to `origin/main`, and installed to `/Applications/SV++.app` + `~/.local/bin/sv++`.**
 
 - **Track A — SV++ Studio UI Overhaul, Suite D3 Branding & Layer 1 UI Audit (`wt/studio-ui`):**
   - Extended `scripts/generate_app_icon.py` (`--suite`) generating unified D3 squircle + graphite die-keyline SVGs into `docs/branding/` for all 4 sibling tools (`sv++`, `InFormal`, `svlang`, `SiliconPaper`) and exported reusable suite icons in `Logo.tsx`.
@@ -35,7 +35,7 @@
 | **`v0.9.5` Tracks 3, 4 & 5 (Fuzz, Diff/Soak, 5-Fork Fixes & Studio Copilot)** | 6 LibFuzzer ASan+UBSan harnesses + 3 crash/hang/OOM fixes, 6 real-RTL differential fixtures (`iverilog`/`verilator`/`insim`) + 5 SV semantic fixes + RSS soak suite, 33/34 Accellera 5-fork upstream fixes (uncommitted) + `detect_container_overflow=0` & adapter workaround retirement + `v0.9.5` bump, Antigravity-style multi-turn `/api/chat` KV-cached Copilot with 9 native `sv++` tools & HITL Ask/Agent UX | `tests/fuzz/`, `tests/fixtures/rtl/`, `tests/sim/svpp_soak_test.cpp`, `scripts/{run_fuzz_smoke.sh,diff_corpus.py}`, `libs/svpp_{crave,fc4sc,lp,ai}/`, `research/fork-issues-flushed.md`, `apps/svpp-studio/` |
 | **`v1.0.0` Studio UX, Native FST, Debug/Checkpoints, Code Cov & Native SV UVM 1.2** | Unified D3 suite logos, single segmented icon toolbar, Pro Waveform UX (DnD, groups, bit-expand, context menu, `.svppw`), Coverage/UPF/SVA/Diagnostics/Breakpoints panels wired to live C++23 kernel, native GTKWave FST codec (`zlib`), Force/Release/Deposit, Breakpoints, `-i` interactive console, `--save`/`--restart` checkpoints, `+plusargs`, `-timescale`, RTL Code Coverage + Unified UCIS, pure-SV UVM 1.2 package (`share/uvm/`) + ALU RTL UVM testbench, Layer 1 Vitest & Layer 2 real-browser CDP E2E | `docs/branding/`, `share/uvm/`, `libs/svpp_{wavedb,sim,lang,frontend,fc4sc,mcp}/`, `apps/svpp/`, `apps/svpp-studio/`, `apps/svpp-studio/scripts/e2e_browser_test.mjs`, `tests/{wavedb,sim,cli}/` |
 
-## Verification Summary (`feat/v100-studio-vcs`, `v1.0.0`)
+## Verification Summary (`main`, `v1.0.0`)
 
 - `./scripts/gate.sh`: **ALL 6 STAGES PASSED** (`clang-format`, `dev` **139/139** in `11.21s`, `clang-tidy -warnings-as-errors=*` on all library `.cpp` files, strict acyclic DAG + zero-HTTP + leaf-adapter purity + file-size guardrail with max `.cpp` = `957` LOC in `libs/svpp_sim/src/kernel_scheduler.cpp`, `asan-ubsan` **138/138** in `29.36s`, `tsan` **138/138** in `68.96s`, `release` **139/139** in `6.96s`) with `SVPP_ENABLE_CRAVE=ON`, `SVPP_ENABLE_FC4SC=ON`, `SVPP_ENABLE_LP=ON`, `SVPP_HAS_UVM_SYSTEMC=ON`.
 - Clean Sim-Only / LP-OFF build (`cmake -S . -B out/build/sim-only -DSVPP_ENABLE_CRAVE=OFF -DSVPP_ENABLE_FC4SC=OFF -DSVPP_ENABLE_LP=OFF -G Ninja`): **107/107 CTest passed** (`4.10s`), zero CRAVE/FC4SC/LP dependencies.
@@ -47,5 +47,4 @@
 
 ## Pending User Actions
 
-- Review and merge `feat/v100-studio-vcs` into `main` (and bump release version tag to `1.0.0` / push to `origin` / remove `out/wt/*` worktrees / reinstall `/Applications/SV++.app` & `~/.local/bin/sv++` via `./scripts/install_macos_app.sh` when desired).
 - Review and commit/upstream the uncommitted local patches in the 5 Accellera fork repos (`systemc`, `uvm-systemc`, `systemc-lp`, `crave`, `fc4sc`) cataloged in `research/fork-issues-flushed.md` when ready.
