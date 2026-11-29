@@ -4,8 +4,13 @@
 
 ## Current Milestone
 
-**`v1.5.7` (+ Complete Keyboard-Only Workbench Navigation & `Demos`-in-`Help` Menu Cleanup) verified on `main`.**
+**`v1.5.7` (+ Zero-Error Upstream Accellera UVM 1.2, 8-Target Golden Examples Gate & Complete Keyboard-Only Workbench) verified on `main`.**
 
+- **Zero-Error Upstream Accellera UVM 1.2 & IEEE 1800-2023 Golden Examples Matrix (`libs/svpp_frontend/`, `examples/`, `scripts/golden_gate.py`, `tests/sim/svpp_ieee_gotchas_test.cpp`):**
+  - Fixed package-scoped typedef lookup in `Lowerer::ResolveDataTypeFull` (`libs/svpp_frontend/src/lower_types_ext.cpp`), resolving the final 2 `uvm_reg_map_addr_range` packed-struct assignment pattern errors so unmodified upstream Accellera UVM 1.2 (`share/uvm/uvm_pkg.sv`, ~25k+ LOC) checks with **`error_count=0, warning_count=0`**.
+  - Fixed IEEE 1800-2023 §6.8 / §19.4 module-scope non-constant variable declaration initializers (`libs/svpp_frontend/src/lower_behavior.cpp`: `covergroup cg = new();`, `cls obj = new();`, `string s = "ok";`) so they execute in a t=0 initializer process before user `initial` blocks instead of being silently dropped.
+  - Added 3 new curated self-checking golden example suites (`examples/uvm_apb_reg_slave/`, `examples/async_fifo_sva_cov/`, `examples/dpi_vpi_cosim/`, `examples/systemc_rtl_cosim/`) and unified `scripts/golden_gate.py` (**8/8 PASS**: Accellera UVM 1.2 clean check, UVM APB3 Agent/SCB/Factory override, UVM RAL + `uvm_tlm_analysis_fifo` + CRV, Multi-clock Async FIFO + concurrent SVA + 100% FC4SC/UCIS + scalar==parallel parity, UPF 3.1 multi-domain SoC, IEEE 1800 DPI-C shared-lib import/export CRC-32, `diff-traces` equivalence & `T_div=85` bug detection, and OpenTitan `ibex_core` UVM 1.2).
+  - Verified with full 6-stage `./scripts/gate.sh` (`clang-format`, `clang-tidy` 109/109, Debug 260/260, ASan+UBSan, TSan, Release 260/260) and `python3 scripts/golden_gate.py` (8/8).
 - **Complete Keyboard-Only UI Navigation & `Demos` Inside `Help` Menu (`apps/svpp-studio/src/`):**
   - Consolidated the top-level menu bar to `File | View | Evidence | Help` by moving all 3 built-in demo launchers (`X-Origin Pipeline Bug`, `4-bit Sync Counter`, `Tri-State Bus Contention`) inside `Help` (updated `feature_matrix.mjs` & `capture_mas_screenshots.mjs`).
   - **Global Pane Focus & Dock Tabs (`App.tsx`, `WorkbenchDock.tsx`):** `⌘1`–`⌘5` / `Ctrl+1`–`5` jump straight to `svTree`, `svWave`, `svSource`, `svCone`, and `svAgent`; `Ctrl+PageUp/PageDown` and `⌘⇧[`/`⌘⇧]` cycle active Dockview group tabs.

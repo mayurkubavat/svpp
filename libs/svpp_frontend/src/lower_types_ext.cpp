@@ -86,13 +86,37 @@ lang::ResolvedType Lowerer::ResolveDataTypeFull(const lang::DataType& dt,
     if (const auto bit = block_typedefs_.find(dt.type_name); bit != block_typedefs_.end()) {
       return bit->second;
     }
+    const auto lookup_pkg_typedef =
+        [&](const std::string& pkg_name) -> std::optional<lang::ResolvedType> {
+      const auto pit = elab_.packages.find(pkg_name);
+      if (pit == elab_.packages.end() || pit->second == nullptr) {
+        return std::nullopt;
+      }
+      for (const lang::ModuleItem& pitem : pit->second->items) {
+        if (const auto* td = std::get_if<lang::TypedefDecl>(&pitem.node);
+            td != nullptr && td->name == dt.type_name &&
+            (td->type.kind != lang::BaseTypeKind::kNamed || td->type.type_name != dt.type_name)) {
+          return ResolveDataTypeFull(td->type, sidx);
+        }
+      }
+      return std::nullopt;
+    };
     if (!dt.package_name.empty()) {
-      if (const auto pit = elab_.packages.find(dt.package_name); pit != elab_.packages.end()) {
-        for (const lang::ModuleItem& pitem : pit->second->items) {
-          if (const auto* td = std::get_if<lang::TypedefDecl>(&pitem.node);
-              td != nullptr && td->name == dt.type_name) {
-            return ResolveDataTypeFull(td->type, sidx);
-          }
+      if (auto found = lookup_pkg_typedef(dt.package_name); found.has_value()) {
+        return std::move(*found);
+      }
+    } else {
+      if (!current_pkg_ctx_.empty()) {
+        if (auto found = lookup_pkg_typedef(current_pkg_ctx_); found.has_value()) {
+          return std::move(*found);
+        }
+      }
+      for (const auto& [pname, _] : elab_.packages) {
+        if (pname == current_pkg_ctx_) {
+          continue;
+        }
+        if (auto found = lookup_pkg_typedef(pname); found.has_value()) {
+          return std::move(*found);
         }
       }
     }

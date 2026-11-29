@@ -13,8 +13,14 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
   const ScopeContext& ctx = scopes_[sidx];
   const lang::ElaboratedInstance& elab = *ctx.elab;
 
-  // 1. Evaluate constant signal initializers (`logic clk = 0;`) and lower net declaration
-  //    assignments (`wire [7:0] y = a + b;`, IEEE 1800-2023 §10.3.1) into continuous assigns.
+  // 1. Evaluate constant signal initializers (`logic clk = 0;`), lower net declaration
+  //    assignments (`wire [7:0] y = a + b;`, IEEE 1800-2023 §10.3.1) into continuous assigns,
+  //    and emit a t=0 initializer process for non-constant module-scope variable initializers
+  //    (`cg_t cg = new();`, `cls_t c = new();`, `string s = "hi";`, IEEE 1800-2023 §6.8 / §19.4).
+  ir::BlockIrStmt var_init_blk;
+  std::vector<ir::LocalSlotMeta> var_init_locals;
+  LocalFrameBuilder var_init_fb;
+  var_init_fb.slots = &var_init_locals;
   for (const lang::ElaboratedSignal& esig : elab.signals) {
     if (esig.init_expr == nullptr || !esig.unpacked_dims.empty()) {
       continue;
@@ -24,6 +30,7 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
       continue;
     }
     const ScopedGenCtx gen_guard(active_gen_ctx_, esig.gen_ctx.get());
+    const ir::SimSignal& sig_ref = design_.signals[sit->second.Index()];
     if (esig.type.net_kind != lang::NetKind::kNone) {
       auto rhs = LowerExpr(*esig.init_expr, sidx, nullptr, &esig.type, "");
       if (!rhs.has_value()) {
@@ -34,13 +41,61 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
         continue;
       }
       AddDirectContAssign(ctx.scope_id, sit->second, std::move(*rhs), esig.loc);
-    } else if (auto cv = EvalStaticLogic(*esig.init_expr, sidx); cv.has_value()) {
+    } else if (sig_ref.hvl_kind == ir::HvlKind::kNone &&
+               EvalStaticLogic(*esig.init_expr, sidx).has_value()) {
+      const auto cv = EvalStaticLogic(*esig.init_expr, sidx);
       ir::SimSignal& s = design_.signals[sit->second.Index()];
       s.init_val = cv->Resize(s.width, s.is_signed);
       if (!s.four_state) {
         s.init_val = s.init_val.ToTwoState();
       }
+    } else if (sig_ref.hvl_kind != ir::HvlKind::kNone ||
+               !std::holds_alternative<lang::AssignPatternExpr>(esig.init_expr->node) ||
+               !esig.type.struct_fields.empty()) {
+      ir::IrLvalue lhs{
+          .target = ir::SignalLval{.signal = sit->second, .slice = std::nullopt},
+          .width = sig_ref.width,
+          .is_signed = sig_ref.is_signed,
+          .four_state = sig_ref.four_state,
+          .hvl_kind = sig_ref.hvl_kind,
+          .class_id = sig_ref.class_id,
+          .covergroup_id = sig_ref.covergroup_id,
+          .enum_id = sig_ref.enum_id,
+      };
+      Result<ir::IrExprPtr> rhs =
+          std::unexpected(Error::Make(ErrorCode::kInternal, "unreachable", esig.loc));
+      if (const auto* ne = std::get_if<lang::NewExpr>(&esig.init_expr->node); ne != nullptr) {
+        rhs = LowerNewExpr(*ne, lhs, *esig.init_expr, sidx, &var_init_fb, "", esig.loc);
+      } else {
+        rhs = LowerExpr(*esig.init_expr, sidx, &var_init_fb, &esig.type, "");
+      }
+      if (!rhs.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(rhs).error());
+        }
+        RecordLowerError(rhs.error());
+        continue;
+      }
+      var_init_blk.stmts.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
+          .node = ir::AssignIrStmt{.non_blocking = false,
+                                   .lhs = std::move(lhs),
+                                   .rhs = std::move(*rhs),
+                                   .intra_delay = nullptr},
+          .loc = esig.loc,
+      }));
     }
+  }
+  if (!var_init_blk.stmts.empty()) {
+    const ProcessId pid(static_cast<uint32_t>(design_.processes.size()));
+    design_.processes.push_back(ir::SimProcess{
+        .id = pid,
+        .scope = ctx.scope_id,
+        .kind = ir::SimProcessKind::kInitial,
+        .locals = std::move(var_init_locals),
+        .body = std::make_unique<ir::IrStmt>(
+            ir::IrStmt{.node = std::move(var_init_blk), .loc = elab.loc}),
+        .loc = elab.loc,
+    });
   }
 
   // 2. Lower child module `input` / `output` port connections into continuous assigns.

@@ -577,4 +577,58 @@ endmodule
   std::filesystem::remove_all(tmp_dir);
 }
 
+// 7. IEEE 1800-2023 §6.8 / §10.9.2 / §19.4: Package-scoped packed struct assignment patterns
+//    inside package class methods (Accellera UVM 1.2 `uvm_reg_map_addr_range`) and module-scope
+//    non-constant variable declaration initializers (`cls_t obj = new();`, `string s = "ok";`).
+TEST(SvppIeeeGotchasTest, PackagePackedStructPatternAndModuleVarInit) {
+  constexpr const char* kSrc = R"sv(
+package range_pkg;
+  typedef logic [15:0] addr_t;
+  typedef struct packed {
+    addr_t min_a;
+    addr_t max_a;
+    logic [7:0] stride;
+  } range_t;
+
+  class map_helper;
+    function range_t make_range(addr_t lo, addr_t hi, logic [7:0] st);
+      range_t r = '{ lo, hi, st };
+      return r;
+    endfunction
+  endclass
+endpackage
+
+class box_c;
+  int val;
+  function new(int v = 77);
+    val = v;
+  endfunction
+endclass
+
+module top;
+  import range_pkg::*;
+  box_c      b = new(99);
+  map_helper h = new();
+  int        box_ok;
+  int        struct_ok;
+
+  initial begin
+    range_t r;
+    box_ok = (b != null && b.val == 99) ? 1 : 0;
+    r = h.make_range(16'h0100, 16'h01FF, 8'h04);
+    struct_ok = (r.min_a == 16'h0100 && r.max_a == 16'h01FF && r.stride == 8'h04) ? 1 : 0;
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto res = CompileSv(kSrc, "gotchas_pkg_struct_varinit.sv");
+  ASSERT_TRUE(res.Ok()) << FormatErrors(res);
+  Kernel kernel(*res.design);
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.box_ok"), 1u);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.struct_ok"), 1u);
+}
+
 }  // namespace
