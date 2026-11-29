@@ -59,9 +59,9 @@ cat > "${BUNDLE_DIR}/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key>
   <string>com.mayurkubavat.svpp</string>
   <key>CFBundleVersion</key>
-  <string>0.8.0</string>
+  <string>0.9.5</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.8.0</string>
+  <string>0.9.5</string>
   <key>CFBundleExecutable</key>
   <string>svpp-studio</string>
   <key>CFBundleIconFile</key>

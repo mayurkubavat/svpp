@@ -254,6 +254,6 @@ class DiagnosticBag {
 
 /// Renders diagnostics as OASIS SARIF v2.1.0 JSON for CI / IDE code scanning.
 [[nodiscard]] std::string RenderSarif(const DiagnosticBag& bag, const SourceLookup& src = {},
-                                      std::string_view tool_version = "0.9.0");
+                                      std::string_view tool_version = "0.9.5");
 
 }  // namespace svpp
