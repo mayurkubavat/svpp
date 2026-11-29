@@ -31,6 +31,8 @@ Logic4 Bool1(bool v);
 std::optional<int> CompareLogic4(const Logic4& a, const Logic4& b, bool as_signed);
 Logic4 EvalLogicalEq(const Logic4& a, const Logic4& b, bool negate);
 Logic4 EvalCaseEq(const Logic4& a, const Logic4& b, bool negate);
+Logic4 EvalCaseZEq(const Logic4& a, const Logic4& b);
+Logic4 EvalCaseXEq(const Logic4& a, const Logic4& b);
 Logic4 EvalWildEq(const Logic4& a, const Logic4& b, bool negate);
 Logic4 EvalShift(const Logic4& lhs, const Logic4& rhs, ir::IrBinaryOp op);
 Logic4 EvalUnary(ir::IrUnaryOp op, const Logic4& v);
@@ -444,6 +446,21 @@ struct Kernel::Impl {
   EvalVal EvalCollectionLit(const ir::SimDesign& design, const StateBuffer& state,
                             const ir::CollectionLitIrExpr& clit, const std::vector<Logic4>& locals,
                             uint64_t now, uint32_t rec_depth);
+  // IEEE 1800 §11.4.13 / §12.5 4-state `inside` & `case`/`casez`/`casex`
+  // (`kernel_expr_4state.cpp`).
+  struct CaseSelectResult {
+    EvalVal selector_val;
+    bool matched = false;
+    int32_t matched_arm = -1;
+    int32_t matched_item_idx = -1;
+    const ir::IrStmt* chosen_body = nullptr;
+  };
+  EvalVal EvalInsideExpr(const ir::SimDesign& design, const StateBuffer& state,
+                         const ir::InsideIrExpr& ie, const std::vector<Logic4>& locals,
+                         uint64_t now, uint32_t rec_depth);
+  CaseSelectResult EvalCaseSelect(const ir::SimDesign& design, const StateBuffer& state,
+                                  const ir::CaseIrStmt& stmt, const std::vector<Logic4>& locals,
+                                  uint64_t now, uint32_t rec_depth);
   EvalVal EvalArrayMethodExpr(const ir::SimDesign& design, const StateBuffer& state,
                               const ir::ArrayMethodIrExpr& am, const std::vector<Logic4>& locals,
                               uint64_t now, uint32_t rec_depth);

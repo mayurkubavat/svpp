@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace svpp::lang::detail {
@@ -36,17 +38,22 @@ std::vector<std::string> SuggestConstIdent(std::string_view needle, const ElabSc
   return DidYouMean(needle, cands);
 }
 
+Result<Logic4> ExpectLogicConst(Result<ConstValue> res, SourceLoc loc) {
+  SVPP_ASSIGN_OR_RETURN(ConstValue cv, std::move(res));
+  auto* lv = std::get_if<Logic4>(&cv);
+  if (lv == nullptr) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kElaboration, "expected integer constant expression", loc));
+  }
+  return std::move(*lv);
+}
+
 }  // namespace
 
 Result<int64_t> EvalElabConstI64(const Expr& e, const ElabScopeEnv& env,
                                  const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs) {
-  SVPP_ASSIGN_OR_RETURN(ConstValue cv, EvalElabConst(e, env, pkg_envs));
-  const auto* lv = std::get_if<Logic4>(&cv);
-  if (lv == nullptr) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kElaboration, "expected integer constant expression", e.loc));
-  }
-  const auto wide = lv->Resize(64, lv->IsSigned()).ToU64();
+  SVPP_ASSIGN_OR_RETURN(Logic4 lv, ExpectLogicConst(EvalElabConst(e, env, pkg_envs), e.loc));
+  const auto wide = lv.Resize(64, lv.IsSigned()).ToU64();
   if (!wide.has_value()) {
     return std::unexpected(
         Error::Make(ErrorCode::kElaboration, "constant expression contains X/Z", e.loc));
@@ -54,12 +61,48 @@ Result<int64_t> EvalElabConstI64(const Expr& e, const ElabScopeEnv& env,
   return static_cast<int64_t>(*wide);
 }
 
+Result<ConstValue> EvalTypedParamElab(
+    const ParamDecl& param, const ElabScopeEnv& env,
+    const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs,
+    const std::function<Result<ResolvedType>(const DataType&)>& resolve_type) {
+  const bool has_explicit_type = !param.type.packed_dims.empty() ||
+                                 param.type.kind != BaseTypeKind::kLogic || param.type.is_signed ||
+                                 param.type.explicit_unsigned;
+  std::optional<ResolvedType> target_rt;
+  std::optional<uint32_t> ctx_w;
+  if (has_explicit_type && param.type.kind != BaseTypeKind::kString &&
+      param.type.kind != BaseTypeKind::kReal) {
+    if (auto rt = resolve_type(param.type); rt.has_value()) {
+      ctx_w = rt->width;
+      target_rt = std::move(*rt);
+    }
+  }
+  SVPP_ASSIGN_OR_RETURN(ConstValue cv, EvalElabConst(*param.default_value, env, pkg_envs, ctx_w));
+  if (target_rt.has_value()) {
+    if (auto* lv = std::get_if<Logic4>(&cv); lv != nullptr) {
+      Logic4 sized = lv->Resize(target_rt->width, lv->IsSigned())
+                         .Resize(target_rt->width, target_rt->is_signed);
+      if (!target_rt->four_state) {
+        sized = sized.ToTwoState();
+      }
+      cv = std::move(sized);
+    }
+  }
+  return cv;
+}
+
 Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
-                                 const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs) {
+                                 const std::unordered_map<std::string, ElabScopeEnv>& pkg_envs,
+                                 std::optional<uint32_t> ctx_width,
+                                 std::optional<bool> ctx_signed) {
   return std::visit(
       [&](const auto& node) -> Result<ConstValue> {
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, IntLiteralExpr>) {
+          Bit4 fb = Bit4::kZero;
+          if (IsUnsizedFillRaw(node.raw, fb)) {
+            return ConstValue{FillConstBits(ctx_width.value_or(1u), fb, false)};
+          }
           auto parsed = Logic4::ParseSvLiteral(node.raw);
           if (!parsed.has_value()) {
             return std::unexpected(Error::Make(
@@ -88,118 +131,189 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
                           fmt::format("unknown constant identifier '{}'", node.name), e.loc)
                   .WithSuggestions(SuggestConstIdent(node.name, *lookup)));
         } else if constexpr (std::is_same_v<T, UnaryExpr>) {
-          SVPP_ASSIGN_OR_RETURN(const int64_t v, EvalElabConstI64(*node.operand, env, pkg_envs));
-          switch (node.op) {
-            case UnaryOp::kPlus:
-              return ConstValue{Logic4::FromI64(32, v, true)};
-            case UnaryOp::kMinus:
-              return ConstValue{Logic4::FromI64(32, -v, true)};
-            case UnaryOp::kBitNot:
-              return ConstValue{
-                  Logic4::FromI64(32, static_cast<int64_t>(~static_cast<uint64_t>(v)), true)};
-            case UnaryOp::kLogNot:
-              return ConstValue{Logic4::FromU64(1, v == 0 ? 1u : 0u)};
-            default:
-              return ConstValue{Logic4::FromI64(32, v, true)};
+          const bool ctx_det = (node.op == UnaryOp::kPlus || node.op == UnaryOp::kMinus ||
+                                node.op == UnaryOp::kBitNot);
+          if (ctx_det) {
+            const ConstTypeInfo oi = InferConstType(*node.operand, env, pkg_envs);
+            const uint32_t w = std::max(ctx_width.value_or(0u), oi.width);
+            const bool sg = ctx_signed.value_or(oi.is_signed);
+            SVPP_ASSIGN_OR_RETURN(
+                Logic4 v,
+                ExpectLogicConst(EvalElabConst(*node.operand, env, pkg_envs, w, sg), e.loc));
+            const uint32_t eff_w = std::max(w, v.Width());
+            return ConstValue{EvalConstUnaryLogic(node.op, v.Resize(eff_w, sg))};
           }
+          SVPP_ASSIGN_OR_RETURN(
+              Logic4 v, ExpectLogicConst(EvalElabConst(*node.operand, env, pkg_envs), e.loc));
+          return ConstValue{EvalConstUnaryLogic(node.op, v)};
         } else if constexpr (std::is_same_v<T, BinaryExpr>) {
-          SVPP_ASSIGN_OR_RETURN(const int64_t a, EvalElabConstI64(*node.lhs, env, pkg_envs));
-          SVPP_ASSIGN_OR_RETURN(const int64_t b, EvalElabConstI64(*node.rhs, env, pkg_envs));
-          int64_t r = 0;
-          switch (node.op) {
-            case BinaryOp::kAdd:
-              r = a + b;
-              break;
-            case BinaryOp::kSub:
-              r = a - b;
-              break;
-            case BinaryOp::kMul:
-              r = a * b;
-              break;
-            case BinaryOp::kDiv:
-              r = (b != 0) ? (a / b) : 0;
-              break;
-            case BinaryOp::kMod:
-              r = (b != 0) ? (a % b) : 0;
-              break;
-            case BinaryOp::kPow: {
-              r = 1;
-              for (int64_t k = 0; k < b && k < 63; ++k) {
-                r *= a;
-              }
-              break;
-            }
-            case BinaryOp::kBitAnd:
-              r = static_cast<int64_t>(static_cast<uint64_t>(a) & static_cast<uint64_t>(b));
-              break;
-            case BinaryOp::kBitOr:
-              r = static_cast<int64_t>(static_cast<uint64_t>(a) | static_cast<uint64_t>(b));
-              break;
-            case BinaryOp::kBitXor:
-              r = static_cast<int64_t>(static_cast<uint64_t>(a) ^ static_cast<uint64_t>(b));
-              break;
-            case BinaryOp::kBitXnor:
-              r = static_cast<int64_t>(~(static_cast<uint64_t>(a) ^ static_cast<uint64_t>(b)));
-              break;
-            case BinaryOp::kLogAnd:
-              r = (a != 0 && b != 0) ? 1 : 0;
-              break;
-            case BinaryOp::kLogOr:
-              r = (a != 0 || b != 0) ? 1 : 0;
-              break;
-            case BinaryOp::kEq:
-            case BinaryOp::kCaseEq:
-            case BinaryOp::kWildEq:
-              r = (a == b) ? 1 : 0;
-              break;
-            case BinaryOp::kNeq:
-            case BinaryOp::kCaseNeq:
-            case BinaryOp::kWildNeq:
-              r = (a != b) ? 1 : 0;
-              break;
-            case BinaryOp::kLt:
-              r = (a < b) ? 1 : 0;
-              break;
-            case BinaryOp::kLe:
-              r = (a <= b) ? 1 : 0;
-              break;
-            case BinaryOp::kGt:
-              r = (a > b) ? 1 : 0;
-              break;
-            case BinaryOp::kGe:
-              r = (a >= b) ? 1 : 0;
-              break;
-            case BinaryOp::kShl:
-            case BinaryOp::kAShl: {
-              const auto sh = static_cast<uint32_t>(static_cast<uint64_t>(b) & 63u);
-              r = static_cast<int64_t>(static_cast<uint64_t>(a) << sh);
-              break;
-            }
-            case BinaryOp::kShr: {
-              const auto sh = static_cast<uint32_t>(static_cast<uint64_t>(b) & 63u);
-              r = static_cast<int64_t>(static_cast<uint64_t>(a) >> sh);
-              break;
-            }
-            case BinaryOp::kAShr: {
-              const auto sh = static_cast<uint32_t>(static_cast<uint64_t>(b) & 63u);
-              const auto ua = static_cast<uint64_t>(a);
-              const uint64_t fill = (a < 0 && sh > 0) ? (~uint64_t{0} << (64u - sh)) : 0u;
-              r = static_cast<int64_t>((ua >> sh) | fill);
-              break;
-            }
-            case BinaryOp::kImplies:
-              r = (a == 0 || b != 0) ? 1 : 0;
-              break;
-            case BinaryOp::kIff:
-              r = ((a != 0) == (b != 0)) ? 1 : 0;
-              break;
+          const bool is_logical = (node.op == BinaryOp::kLogAnd || node.op == BinaryOp::kLogOr ||
+                                   node.op == BinaryOp::kImplies || node.op == BinaryOp::kIff);
+          const bool is_cmp = (node.op == BinaryOp::kEq || node.op == BinaryOp::kNeq ||
+                               node.op == BinaryOp::kCaseEq || node.op == BinaryOp::kCaseNeq ||
+                               node.op == BinaryOp::kWildEq || node.op == BinaryOp::kWildNeq ||
+                               node.op == BinaryOp::kLt || node.op == BinaryOp::kLe ||
+                               node.op == BinaryOp::kGt || node.op == BinaryOp::kGe);
+          const bool is_shift_or_pow = (node.op == BinaryOp::kShl || node.op == BinaryOp::kShr ||
+                                        node.op == BinaryOp::kAShl || node.op == BinaryOp::kAShr ||
+                                        node.op == BinaryOp::kPow);
+          if (is_logical) {
+            SVPP_ASSIGN_OR_RETURN(Logic4 a,
+                                  ExpectLogicConst(EvalElabConst(*node.lhs, env, pkg_envs), e.loc));
+            SVPP_ASSIGN_OR_RETURN(Logic4 b,
+                                  ExpectLogicConst(EvalElabConst(*node.rhs, env, pkg_envs), e.loc));
+            return ConstValue{EvalConstBinaryLogic(node.op, a, b)};
           }
-          return ConstValue{Logic4::FromI64(32, r, true)};
+          if (is_shift_or_pow) {
+            const ConstTypeInfo li = InferConstType(*node.lhs, env, pkg_envs);
+            const uint32_t w = std::max(ctx_width.value_or(0u), li.width);
+            const bool sg = ctx_signed.value_or(li.is_signed);
+            SVPP_ASSIGN_OR_RETURN(
+                Logic4 a, ExpectLogicConst(EvalElabConst(*node.lhs, env, pkg_envs, w, sg), e.loc));
+            SVPP_ASSIGN_OR_RETURN(Logic4 b,
+                                  ExpectLogicConst(EvalElabConst(*node.rhs, env, pkg_envs), e.loc));
+            const uint32_t eff_w = std::max(w, a.Width());
+            return ConstValue{EvalConstBinaryLogic(node.op, a.Resize(eff_w, sg), b)};
+          }
+          const ConstTypeInfo li = InferConstType(*node.lhs, env, pkg_envs);
+          const ConstTypeInfo ri = InferConstType(*node.rhs, env, pkg_envs);
+          const uint32_t w = is_cmp ? std::max(li.width, ri.width)
+                                    : std::max({ctx_width.value_or(0u), li.width, ri.width});
+          const bool sg = is_cmp ? (li.is_signed && ri.is_signed)
+                                 : ctx_signed.value_or(li.is_signed && ri.is_signed);
+          SVPP_ASSIGN_OR_RETURN(
+              Logic4 a, ExpectLogicConst(EvalElabConst(*node.lhs, env, pkg_envs, w, sg), e.loc));
+          SVPP_ASSIGN_OR_RETURN(
+              Logic4 b, ExpectLogicConst(EvalElabConst(*node.rhs, env, pkg_envs, w, sg), e.loc));
+          const uint32_t eff_w = std::max({w, a.Width(), b.Width()});
+          return ConstValue{
+              EvalConstBinaryLogic(node.op, a.Resize(eff_w, sg), b.Resize(eff_w, sg))};
         } else if constexpr (std::is_same_v<T, TernaryExpr>) {
-          SVPP_ASSIGN_OR_RETURN(const int64_t c, EvalElabConstI64(*node.cond, env, pkg_envs));
-          return EvalElabConst(c != 0 ? *node.then_expr : *node.else_expr, env, pkg_envs);
+          SVPP_ASSIGN_OR_RETURN(Logic4 c,
+                                ExpectLogicConst(EvalElabConst(*node.cond, env, pkg_envs), e.loc));
+          const ConstTypeInfo ti = InferConstType(*node.then_expr, env, pkg_envs);
+          const ConstTypeInfo ei = InferConstType(*node.else_expr, env, pkg_envs);
+          const uint32_t w = std::max({ctx_width.value_or(0u), ti.width, ei.width});
+          const bool sg = ctx_signed.value_or(ti.is_signed && ei.is_signed);
+          if (c.IsTrue() || c.IsKnown()) {
+            SVPP_ASSIGN_OR_RETURN(ConstValue res,
+                                  EvalElabConst(c.IsTrue() ? *node.then_expr : *node.else_expr, env,
+                                                pkg_envs, w, sg));
+            if (auto* lv = std::get_if<Logic4>(&res); lv != nullptr) {
+              *lv = lv->Resize(std::max(w, lv->Width()), sg);
+            }
+            return res;
+          }
+          SVPP_ASSIGN_OR_RETURN(
+              Logic4 tv,
+              ExpectLogicConst(EvalElabConst(*node.then_expr, env, pkg_envs, w, sg), e.loc));
+          SVPP_ASSIGN_OR_RETURN(
+              Logic4 ev,
+              ExpectLogicConst(EvalElabConst(*node.else_expr, env, pkg_envs, w, sg), e.loc));
+          const uint32_t eff_w = std::max({w, tv.Width(), ev.Width()});
+          const Logic4 st = tv.Resize(eff_w, sg);
+          const Logic4 se = ev.Resize(eff_w, sg);
+          Logic4 out(eff_w, sg);
+          for (uint32_t b = 0; b < eff_w; ++b) {
+            const Bit4 bt = st.Bit(b);
+            const Bit4 be = se.Bit(b);
+            out.SetBit(b, (bt == be && (bt == Bit4::kZero || bt == Bit4::kOne)) ? bt : Bit4::kX);
+          }
+          return ConstValue{std::move(out)};
+        } else if constexpr (std::is_same_v<T, ConcatExpr>) {
+          std::vector<Logic4> parts;
+          uint32_t total_w = 0;
+          for (const ExprPtr& el : node.elements) {
+            if (const auto* rep = std::get_if<ReplicateExpr>(&el->node); rep != nullptr) {
+              SVPP_ASSIGN_OR_RETURN(const int64_t cnt,
+                                    EvalElabConstI64(*rep->count, env, pkg_envs));
+              if (cnt <= 0) {
+                continue;
+              }
+            }
+            SVPP_ASSIGN_OR_RETURN(Logic4 pv,
+                                  ExpectLogicConst(EvalElabConst(*el, env, pkg_envs), el->loc));
+            total_w += pv.Width();
+            parts.push_back(std::move(pv));
+          }
+          Logic4 out(std::max<uint32_t>(1u, total_w), false);
+          uint32_t cursor = total_w;
+          for (const Logic4& pv : parts) {
+            cursor -= pv.Width();
+            for (uint32_t b = 0; b < pv.Width(); ++b) {
+              out.SetBit(cursor + b, pv.Bit(b));
+            }
+          }
+          return ConstValue{std::move(out)};
+        } else if constexpr (std::is_same_v<T, ReplicateExpr>) {
+          SVPP_ASSIGN_OR_RETURN(const int64_t cnt, EvalElabConstI64(*node.count, env, pkg_envs));
+          std::vector<Logic4> parts;
+          uint32_t unit_w = 0;
+          for (const ExprPtr& el : node.elements) {
+            SVPP_ASSIGN_OR_RETURN(Logic4 pv,
+                                  ExpectLogicConst(EvalElabConst(*el, env, pkg_envs), el->loc));
+            unit_w += pv.Width();
+            parts.push_back(std::move(pv));
+          }
+          const uint32_t n = static_cast<uint32_t>(std::max<int64_t>(0, cnt));
+          const uint32_t total_w = std::max<uint32_t>(1u, unit_w * n);
+          Logic4 out(total_w, false);
+          uint32_t cursor = unit_w * n;
+          for (uint32_t rep = 0; rep < n; ++rep) {
+            for (const Logic4& pv : parts) {
+              cursor -= pv.Width();
+              for (uint32_t b = 0; b < pv.Width(); ++b) {
+                out.SetBit(cursor + b, pv.Bit(b));
+              }
+            }
+          }
+          return ConstValue{std::move(out)};
+        } else if constexpr (std::is_same_v<T, IndexExpr>) {
+          SVPP_ASSIGN_OR_RETURN(Logic4 base,
+                                ExpectLogicConst(EvalElabConst(*node.base, env, pkg_envs), e.loc));
+          SVPP_ASSIGN_OR_RETURN(const int64_t idx, EvalElabConstI64(*node.index, env, pkg_envs));
+          if (idx < 0 || std::cmp_greater_equal(idx, base.Width())) {
+            return ConstValue{Logic4::AllX(1, false)};
+          }
+          return ConstValue{Bit1Const(base.Bit(static_cast<uint32_t>(idx)))};
+        } else if constexpr (std::is_same_v<T, SliceExpr>) {
+          SVPP_ASSIGN_OR_RETURN(Logic4 base,
+                                ExpectLogicConst(EvalElabConst(*node.base, env, pkg_envs), e.loc));
+          int64_t lsb = 0;
+          uint32_t width = 1;
+          if (node.kind == SliceKind::kConstRange) {
+            SVPP_ASSIGN_OR_RETURN(const int64_t hi, EvalElabConstI64(*node.lhs, env, pkg_envs));
+            SVPP_ASSIGN_OR_RETURN(const int64_t lo, EvalElabConstI64(*node.rhs, env, pkg_envs));
+            width = static_cast<uint32_t>(std::abs(hi - lo) + 1);
+            lsb = std::min(hi, lo);
+          } else {
+            SVPP_ASSIGN_OR_RETURN(const int64_t start, EvalElabConstI64(*node.lhs, env, pkg_envs));
+            SVPP_ASSIGN_OR_RETURN(const int64_t w_i64, EvalElabConstI64(*node.rhs, env, pkg_envs));
+            width = static_cast<uint32_t>(std::max<int64_t>(1, w_i64));
+            lsb = (node.kind == SliceKind::kIndexedMinus)
+                      ? (start - static_cast<int64_t>(width) + 1)
+                      : start;
+          }
+          Logic4 out(width, false);
+          for (uint32_t i = 0; i < width; ++i) {
+            const int64_t bit = lsb + static_cast<int64_t>(i);
+            out.SetBit(i, (bit < 0 || std::cmp_greater_equal(bit, base.Width()))
+                              ? Bit4::kX
+                              : base.Bit(static_cast<uint32_t>(bit)));
+          }
+          return ConstValue{std::move(out)};
         } else if constexpr (std::is_same_v<T, CallExpr>) {
           if (const auto* id = std::get_if<IdentExpr>(&node.callee->node); id != nullptr) {
+            if (id->name == "$signed" && node.args.size() == 1) {
+              SVPP_ASSIGN_OR_RETURN(
+                  Logic4 v, ExpectLogicConst(EvalElabConst(*node.args[0], env, pkg_envs), e.loc));
+              return ConstValue{v.Resize(v.Width(), true)};
+            }
+            if (id->name == "$unsigned" && node.args.size() == 1) {
+              SVPP_ASSIGN_OR_RETURN(
+                  Logic4 v, ExpectLogicConst(EvalElabConst(*node.args[0], env, pkg_envs), e.loc));
+              return ConstValue{v.Resize(v.Width(), false)};
+            }
             if (id->name == "$clog2" && node.args.size() == 1) {
               SVPP_ASSIGN_OR_RETURN(const int64_t v,
                                     EvalElabConstI64(*node.args[0], env, pkg_envs));
@@ -236,20 +350,54 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
           return std::unexpected(Error::Make(
               ErrorCode::kElaboration, "unsupported function call in constant expression", e.loc));
         } else if constexpr (std::is_same_v<T, CastExpr>) {
-          SVPP_ASSIGN_OR_RETURN(ConstValue inner, EvalElabConst(*node.operand, env, pkg_envs));
+          std::optional<uint32_t> target_w;
+          std::optional<bool> target_sg;
+          bool to_two_state = false;
+          if (node.target_type == "signed") {
+            target_sg = true;
+          } else if (node.target_type == "unsigned") {
+            target_sg = false;
+          } else if (node.target_type == "byte") {
+            target_w = 8u;
+            target_sg = true;
+            to_two_state = true;
+          } else if (node.target_type == "shortint") {
+            target_w = 16u;
+            target_sg = true;
+            to_two_state = true;
+          } else if (node.target_type == "int") {
+            target_w = 32u;
+            target_sg = true;
+            to_two_state = true;
+          } else if (node.target_type == "integer") {
+            target_w = 32u;
+            target_sg = true;
+          } else if (node.target_type == "longint") {
+            target_w = 64u;
+            target_sg = true;
+            to_two_state = true;
+          } else if (node.target_type == "bit") {
+            target_w = 1u;
+            target_sg = false;
+            to_two_state = true;
+          } else if (node.target_type == "logic") {
+            target_w = 1u;
+            target_sg = false;
+          } else if (node.width_expr != nullptr) {
+            SVPP_ASSIGN_OR_RETURN(const int64_t w,
+                                  EvalElabConstI64(*node.width_expr, env, pkg_envs));
+            target_w = static_cast<uint32_t>(std::max<int64_t>(1, w));
+          }
+          SVPP_ASSIGN_OR_RETURN(ConstValue inner,
+                                EvalElabConst(*node.operand, env, pkg_envs, target_w));
           if (auto* lv = std::get_if<Logic4>(&inner); lv != nullptr) {
-            if (node.target_type == "signed") {
-              return ConstValue{lv->Resize(lv->Width(), true)};
+            const uint32_t w = target_w.value_or(lv->Width());
+            const bool sg = target_sg.value_or(lv->IsSigned());
+            Logic4 out = lv->Resize(w, lv->IsSigned()).Resize(w, sg);
+            if (to_two_state) {
+              out = out.ToTwoState();
             }
-            if (node.target_type == "unsigned") {
-              return ConstValue{lv->Resize(lv->Width(), false)};
-            }
-            if (node.width_expr != nullptr) {
-              SVPP_ASSIGN_OR_RETURN(const int64_t w,
-                                    EvalElabConstI64(*node.width_expr, env, pkg_envs));
-              const auto uw = static_cast<uint32_t>(std::max<int64_t>(1, w));
-              return ConstValue{lv->Resize(uw, lv->IsSigned())};
-            }
+            return ConstValue{std::move(out)};
           }
           return inner;
         } else {

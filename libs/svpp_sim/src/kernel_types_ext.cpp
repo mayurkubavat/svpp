@@ -105,11 +105,16 @@ Kernel::Impl::ExprTypeInfo Kernel::Impl::InferExprTypeInfo(
           }
           return {.width = std::max<uint32_t>(1u, sum), .is_signed = false};
         } else if constexpr (std::is_same_v<T, ir::ReplicateIrExpr>) {
+          if (node.count == 0u) {
+            return {.width = 0u, .is_signed = false};
+          }
           uint32_t sum = 0;
           for (const ir::IrExprPtr& p : node.parts) {
             sum += InferExprTypeInfo(design, *p, locals).width;
           }
           return {.width = std::max<uint32_t>(1u, sum * node.count), .is_signed = false};
+        } else if constexpr (std::is_same_v<T, ir::InsideIrExpr>) {
+          return {.width = 1u, .is_signed = false};
         } else if constexpr (std::is_same_v<T, ir::UnaryIrExpr>) {
           if (node.op == ir::IrUnaryOp::kPlus || node.op == ir::IrUnaryOp::kMinus ||
               node.op == ir::IrUnaryOp::kBitNot) {

@@ -348,6 +348,15 @@ class Lowerer {
   Result<ir::IrExprPtr> LowerCastExprExt(const lang::CastExpr& node, std::optional<size_t> sidx,
                                          LocalFrameBuilder* fb, const std::string& pkg_ctx,
                                          SourceLoc loc);
+  Result<ir::IrExprPtr> LowerPackedBitSelect(const lang::IndexExpr& node,
+                                             std::optional<size_t> sidx, LocalFrameBuilder* fb,
+                                             const std::string& pkg_ctx, SourceLoc loc);
+  Result<ir::IrExprPtr> LowerPackedSliceExpr(const lang::SliceExpr& node,
+                                             std::optional<size_t> sidx, LocalFrameBuilder* fb,
+                                             const std::string& pkg_ctx, SourceLoc loc);
+  Result<ir::IrExprPtr> LowerInsideExpr(const lang::InsideExpr& node, std::optional<size_t> sidx,
+                                        LocalFrameBuilder* fb, const std::string& pkg_ctx,
+                                        SourceLoc loc);
   Status CheckNotConstRefWrite(const lang::Expr& expr, const LocalFrameBuilder* fb,
                                SourceLoc loc) const;
   Status LowerOrderedCallArgs(uint32_t sub_id, const std::vector<lang::ExprPtr>& ast_args,

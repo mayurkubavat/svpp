@@ -425,7 +425,11 @@ class Elaborator {
                 SVPP_ASSIGN_OR_RETURN(ResolvedType rt, ResolveType(node.type, env));
                 env.typedefs.insert_or_assign(node.name, std::move(rt));
               } else if (node.default_value != nullptr) {
-                SVPP_ASSIGN_OR_RETURN(ConstValue cv, EvalConst(*node.default_value, env));
+                SVPP_ASSIGN_OR_RETURN(
+                    ConstValue cv,
+                    detail::EvalTypedParamElab(node, env, pkg_envs_, [&](const DataType& dt) {
+                      return ResolveType(dt, env);
+                    }));
                 if (gen_ctx != nullptr) {
                   gen_ctx->params.insert_or_assign(node.name, cv);
                 }
