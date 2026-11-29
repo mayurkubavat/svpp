@@ -432,6 +432,11 @@ void SvppFc4scCollector::ApplyCovergroupOptions(fc4sc::dynamic_covergroup& cg,
   if (topt.comment.has_value()) {
     cg.type_option().comment = *topt.comment;
   }
+  for (auto* cvp_base : cg.cvps) {
+    if (auto* d = cvp_base->get_data()) {
+      d->sync_options_from_parent();
+    }
+  }
 }
 
 Status SvppFc4scCollector::RegisterCovergroupImpl(const ir::CovergroupIR& cg) {
@@ -458,41 +463,86 @@ Status SvppFc4scCollector::RegisterCovergroupImpl(const ir::CovergroupIR& cg) {
         std::function<bool(bool)>([](bool c) { return c; }));
     fc4sc::coverpoint<int64_t>* raw_cp = cp_fact.get_cvp_fact();
     ApplyCoverpointOptions(*raw_cp, cp.options, cp.type_options);
+    if (!cp.options.auto_bin_max.has_value() && cg.options.auto_bin_max.has_value()) {
+      raw_cp->option().auto_bin_max = *cg.options.auto_bin_max;
+    }
+    if (!cp.options.at_least.has_value() && cg.options.at_least.has_value()) {
+      raw_cp->option().at_least = *cg.options.at_least;
+    }
+
+    CpCustomMeta cp_meta;
+    auto* raw_cpd = dynamic_cast<fc4sc::coverpoint_base_data_model*>(raw_cp->get_data());
+    auto track_added = [](std::vector<size_t>& idx_vec,
+                          std::vector<std::vector<ir::WildcardPatternIR>>* wc_vec, size_t before,
+                          size_t after, size_t spec_idx,
+                          const std::vector<ir::WildcardPatternIR>& wcs) {
+      for (size_t k = before; k < after; ++k) {
+        idx_vec.push_back(spec_idx);
+        if (wc_vec != nullptr) {
+          wc_vec->push_back(wcs);
+        }
+      }
+    };
 
     // Pass 1: ignore & illegal value/transition bins first, collecting excluded intervals.
     std::vector<Interval64> excl_intervals;
     bool has_regular_bin = false;
-    for (const ir::BinSpecIR& b : cp.bins) {
+    for (size_t bi = 0; bi < cp.bins.size(); ++bi) {
+      const ir::BinSpecIR& b = cp.bins[bi];
+      if (b.has_iff) {
+        cp_meta.any_bin_iff = true;
+      }
+      if (!b.wildcard_patterns.empty()) {
+        cp_meta.any_sparse_wc = true;
+      }
       if (b.kind == ir::BinKind::kIgnore) {
         const auto ivs = ResolveRanges(b.ranges, dom_lo, dom_hi);
         excl_intervals.insert(excl_intervals.end(), ivs.begin(), ivs.end());
+        const size_t before = raw_cpd != nullptr ? raw_cpd->ignore_bins_data.size() : 0u;
         if (!ivs.empty()) {
           fc4sc::ignore_bin<int64_t>(b.name, ivs).add_to_cvp(*raw_cp);
+        } else if (!b.wildcard_patterns.empty()) {
+          fc4sc::ignore_bin<int64_t>(b.name, fc4sc::interval<int64_t>(0, 0)).add_to_cvp(*raw_cp);
         }
+        const size_t after = raw_cpd != nullptr ? raw_cpd->ignore_bins_data.size() : 0u;
+        track_added(cp_meta.ignore_spec_idx, &cp_meta.ignore_wildcards, before, after, bi,
+                    b.wildcard_patterns);
       } else if (b.kind == ir::BinKind::kIllegal) {
         const auto ivs = ResolveRanges(b.ranges, dom_lo, dom_hi);
         excl_intervals.insert(excl_intervals.end(), ivs.begin(), ivs.end());
+        const size_t before = raw_cpd != nullptr ? raw_cpd->illegal_bins_data.size() : 0u;
         if (!ivs.empty()) {
           fc4sc::illegal_bin<int64_t>(b.name, ivs).add_to_cvp(*raw_cp);
+        } else if (!b.wildcard_patterns.empty()) {
+          fc4sc::illegal_bin<int64_t>(b.name, fc4sc::interval<int64_t>(0, 0)).add_to_cvp(*raw_cp);
         }
+        const size_t after = raw_cpd != nullptr ? raw_cpd->illegal_bins_data.size() : 0u;
+        track_added(cp_meta.illegal_spec_idx, &cp_meta.illegal_wildcards, before, after, bi,
+                    b.wildcard_patterns);
       } else if (b.kind == ir::BinKind::kIgnoreTransition) {
         std::vector<fc4sc::trans<int64_t>> ts;
         ts.reserve(b.transitions.size());
         for (const auto& seq : b.transitions) {
           ts.push_back(MakeTransFromSteps(seq, dom_lo, dom_hi));
         }
+        const size_t before = raw_cpd != nullptr ? raw_cpd->ignore_bins_data.size() : 0u;
         if (!ts.empty()) {
           AddTransitionBinList<fc4sc::ignore_transition_bin<int64_t>>(*raw_cp, b.name, ts);
         }
+        const size_t after = raw_cpd != nullptr ? raw_cpd->ignore_bins_data.size() : 0u;
+        track_added(cp_meta.ignore_spec_idx, &cp_meta.ignore_wildcards, before, after, bi, {});
       } else if (b.kind == ir::BinKind::kIllegalTransition) {
         std::vector<fc4sc::trans<int64_t>> ts;
         ts.reserve(b.transitions.size());
         for (const auto& seq : b.transitions) {
           ts.push_back(MakeTransFromSteps(seq, dom_lo, dom_hi));
         }
+        const size_t before = raw_cpd != nullptr ? raw_cpd->illegal_bins_data.size() : 0u;
         if (!ts.empty()) {
           AddTransitionBinList<fc4sc::illegal_transition_bin<int64_t>>(*raw_cp, b.name, ts);
         }
+        const size_t after = raw_cpd != nullptr ? raw_cpd->illegal_bins_data.size() : 0u;
+        track_added(cp_meta.illegal_spec_idx, &cp_meta.illegal_wildcards, before, after, bi, {});
       } else if (b.kind == ir::BinKind::kExplicit || b.kind == ir::BinKind::kArray ||
                  b.kind == ir::BinKind::kFixedArray || b.kind == ir::BinKind::kTransition ||
                  b.kind == ir::BinKind::kTransitionArray) {
@@ -503,12 +553,16 @@ Status SvppFc4scCollector::RegisterCovergroupImpl(const ir::CovergroupIR& cg) {
 
     // Pass 2: explicit value/array/fixed/transition bins, OR bit-width-aware auto bins.
     if (has_regular_bin) {
-      for (const ir::BinSpecIR& b : cp.bins) {
+      for (size_t bi = 0; bi < cp.bins.size(); ++bi) {
+        const ir::BinSpecIR& b = cp.bins[bi];
+        const size_t before = raw_cpd != nullptr ? raw_cpd->bins_data.size() : 0u;
         switch (b.kind) {
           case ir::BinKind::kExplicit: {
             const auto ivs = ResolveRanges(b.ranges, dom_lo, dom_hi);
             if (!ivs.empty()) {
               fc4sc::bin<int64_t>(b.name, ivs).add_to_cvp(*raw_cp);
+            } else if (!b.wildcard_patterns.empty()) {
+              fc4sc::bin<int64_t>(b.name, fc4sc::interval<int64_t>(0, 0)).add_to_cvp(*raw_cp);
             }
             break;
           }
@@ -614,6 +668,9 @@ Status SvppFc4scCollector::RegisterCovergroupImpl(const ir::CovergroupIR& cg) {
           case ir::BinKind::kIllegalTransition:
             break;
         }
+        const size_t after = raw_cpd != nullptr ? raw_cpd->bins_data.size() : 0u;
+        track_added(cp_meta.regular_spec_idx, &cp_meta.regular_wildcards, before, after, bi,
+                    b.wildcard_patterns);
       }
     } else {
       // IEEE 1800-2023 §19.5.1 automatic bins over the coverpoint's exact bit-width domain.
@@ -633,17 +690,25 @@ Status SvppFc4scCollector::RegisterCovergroupImpl(const ir::CovergroupIR& cg) {
     }
 
     // Pass 3: default & default sequence bins last so `update_default_bins()` sees all intervals.
-    for (const ir::BinSpecIR& b : cp.bins) {
+    for (size_t bi = 0; bi < cp.bins.size(); ++bi) {
+      const ir::BinSpecIR& b = cp.bins[bi];
+      const size_t before = raw_cpd != nullptr ? raw_cpd->default_bins_data.size() : 0u;
       if (b.kind == ir::BinKind::kDefault) {
         fc4sc::default_bin<int64_t>(b.name).add_to_cvp(*raw_cp);
       } else if (b.kind == ir::BinKind::kDefaultSequence) {
         fc4sc::default_sequence_bin<int64_t>(b.name).add_to_cvp(*raw_cp);
       }
+      const size_t after = raw_cpd != nullptr ? raw_cpd->default_bins_data.size() : 0u;
+      track_added(cp_meta.default_spec_idx, nullptr, before, after, bi, {});
     }
 
+    if (cp_meta.NeedsCustom()) {
+      state->needs_custom_sample = true;
+    }
     cp_ptrs[cp.name] = raw_cp;
     state->cp_factories.push_back(std::move(cp_fact));
     state->cp_names.push_back(cp.name);
+    state->cp_custom.push_back(std::move(cp_meta));
   }
 
   // Build crosses (arity 2..8) using `cross_bin_array` as a runtime restriction bag (FC4SC-03).
@@ -660,11 +725,19 @@ Status SvppFc4scCollector::RegisterCovergroupImpl(const ir::CovergroupIR& cg) {
       cross_cps.push_back(it->second);
     }
 
+    CrossCustomMeta cx_meta;
+    cx_meta.name = crs.name;
+    cx_meta.has_iff = crs.has_iff;
     const std::vector<std::tuple<int64_t>> empty_queue;
     fc4sc::cross_bin_array restrictions("", empty_queue);
-    for (const ir::CrossBinSpecIR& cb : crs.bins) {
+    for (size_t cbi = 0; cbi < crs.bins.size(); ++cbi) {
+      const ir::CrossBinSpecIR& cb = crs.bins[cbi];
+      if (cb.has_iff) {
+        cx_meta.any_bin_iff = true;
+      }
       if (cb.kind == ir::BinKind::kDefault) {
         restrictions.bins.push_back(fc4sc::default_cross_bin(cb.name));
+        cx_meta.user_bin_spec_idx.push_back(cbi);
         continue;
       }
       if (cb.select == nullptr) {
@@ -678,14 +751,22 @@ Status SvppFc4scCollector::RegisterCovergroupImpl(const ir::CovergroupIR& cg) {
       } else {
         restrictions.bins.emplace_back(cb.name, sel);
       }
+      cx_meta.user_bin_spec_idx.push_back(cbi);
     }
 
     AddCrossByArity(*state->factory, crs.name, cross_cps, restrictions, !restrictions.bins.empty());
     if (!state->factory->cvps.empty()) {
       if (auto* raw_crs = dynamic_cast<fc4sc::cross_base*>(state->factory->cvps.back())) {
         ApplyCrossOptions(*raw_crs, crs.options, crs.type_options);
+        if (!crs.options.at_least.has_value() && cg.options.at_least.has_value()) {
+          raw_crs->option().at_least = *cg.options.at_least;
+        }
       }
     }
+    if (cx_meta.NeedsCustom()) {
+      state->needs_custom_sample = true;
+    }
+    state->cross_custom.emplace(crs.name, std::move(cx_meta));
   }
 
   types_[cg.name] = std::move(state);

@@ -270,6 +270,191 @@ class SvppCraveSolver final : public sim::ConstraintSolver {
       blocks.push_back(&ic);
     }
 
+    // Two-phase solve when dynamic array `.size()` constraints are present (IEEE 1800 §18.5.8).
+    const std::unordered_set<std::string> dyn_arrays =
+        detail::CollectSizeConstrainedDynArrays(fields, blocks, req);
+    if (dyn_arrays.empty()) {
+      return SolveFixedSizes(req, fields, blocks, {}, /*record_unsat=*/true);
+    }
+
+    const uint32_t size_cap = detail::ComputeDynArraySizeCap(blocks);
+    std::vector<std::vector<std::pair<std::string, size_t>>> blocked_tuples;
+    sim::SolveOutcome last_unsat;
+    constexpr int kMaxSizeRetries = 16;
+
+    for (int attempt = 0; attempt < kMaxSizeRetries; ++attempt) {
+      SVPP_ASSIGN_OR_RETURN(
+          auto phase1, SolvePhase1Sizes(req, fields, blocks, dyn_arrays, size_cap, blocked_tuples));
+      if (!phase1.second.sat) {
+        unsat_history_.push_back(phase1.second);
+        return phase1.second;
+      }
+      SVPP_ASSIGN_OR_RETURN(sim::SolveOutcome phase2,
+                            SolveFixedSizes(req, fields, blocks, phase1.first,
+                                            /*record_unsat=*/false));
+      if (phase2.sat) {
+        return phase2;
+      }
+      last_unsat = std::move(phase2);
+      std::vector<std::pair<std::string, size_t>> tuple;
+      tuple.reserve(phase1.first.size());
+      for (const auto& [aname, alen] : phase1.first) {
+        tuple.emplace_back(aname, alen);
+      }
+      blocked_tuples.push_back(std::move(tuple));
+    }
+    unsat_history_.push_back(last_unsat);
+    return last_unsat;
+  }
+
+  Result<std::pair<std::unordered_map<std::string, size_t>, sim::SolveOutcome>> SolvePhase1Sizes(
+      const sim::SolveRequest& req, const std::vector<ir::RandFieldDecl>& fields,
+      const std::vector<const ir::ConstraintBlockIR*>& blocks,
+      const std::unordered_set<std::string>& dyn_arrays, uint32_t size_cap,
+      const std::vector<std::vector<std::pair<std::string, size_t>>>& blocked_tuples) {
+    crave::VariableContainer vcon;
+    crave::Context ctx(&vcon);
+    crave::ConstraintManager cm;
+    crave::SolveOrder solve_order;
+
+    std::unordered_map<std::string, VarInfo> vars;
+    std::unordered_map<std::string, VarInfo> size_vars;
+    std::unordered_map<std::string, size_t> fixed_sizes;
+    std::unordered_map<std::string, std::vector<std::string>> array_elem_names;
+
+    auto alloc_tmp_var = [&](uint32_t width, bool is_signed, bool is_rand) -> VarInfo {
+      const uint32_t w = std::max<uint32_t>(1u, width);
+      const int vid = crave::new_var_id();
+      crave::NodePtr node = ctx.new_var(static_cast<unsigned>(vid), w, is_signed);
+      return VarInfo{
+          .id = vid,
+          .width = w,
+          .is_signed = is_signed,
+          .is_rand = is_rand,
+          .is_randc = false,
+          .node = node,
+      };
+    };
+
+    for (const ir::RandFieldDecl& f : fields) {
+      bool effective_rand = (f.qual != ir::RandQualifier::kNone);
+      if (const auto mit = req.field_rand_mode.find(f.name); mit != req.field_rand_mode.end()) {
+        effective_rand = effective_rand && mit->second;
+      }
+      if (f.is_array) {
+        if (dyn_arrays.contains(f.name)) {
+          VarInfo svi = alloc_tmp_var(32u, false, true);
+          crave::FixWidthVisitor fwv;
+          crave::NodePtr cap_c(new crave::LessEqualOpr(
+              svi.node, new crave::Constant(static_cast<uint64_t>(size_cap), 32u, false)));
+          const int cid = crave::new_constraint_id();
+          cm.makeConstraint(fmt::format("__size_cap_{}", f.name), cid, fwv.fixWidth(*cap_c), &ctx,
+                            false, false);
+          size_vars.emplace(f.name, std::move(svi));
+        } else {
+          size_t arr_len = f.fixed_array_size;
+          const auto ait = req.array_values.find(f.name);
+          if (ait != req.array_values.end() && !ait->second.empty()) {
+            arr_len = ait->second.size();
+          }
+          fixed_sizes[f.name] = arr_len;
+          std::vector<std::string> elem_names;
+          elem_names.reserve(arr_len);
+          for (size_t idx = 0; idx < arr_len; ++idx) {
+            const std::string ename = ArrayElemKey(f.name, idx);
+            elem_names.push_back(ename);
+            VarInfo evi = alloc_tmp_var(f.elem_width, f.elem_signed, effective_rand);
+            vars.emplace(ename, evi);
+          }
+          array_elem_names.emplace(f.name, std::move(elem_names));
+        }
+      } else if (effective_rand) {
+        // Note: treat randc as regular rand in Phase 1 so randc cycle state isn't consumed twice.
+        VarInfo vi = alloc_tmp_var(f.width, f.is_signed, true);
+        crave::FixWidthVisitor fwv;
+        crave::NodePtr taut(new crave::EqualOpr(vi.node, vi.node));
+        const int cid = crave::new_constraint_id();
+        cm.makeConstraint(fmt::format("__p1_var_{}", f.name), cid, fwv.fixWidth(*taut), &ctx, false,
+                          false);
+        vars.emplace(f.name, std::move(vi));
+      }
+    }
+
+    detail::LowerContext lc{
+        .req = req,
+        .vcon = vcon,
+        .ctx = ctx,
+        .cm = cm,
+        .solve_order = solve_order,
+        .vars = vars,
+        .array_sizes = fixed_sizes,
+        .array_elem_names = array_elem_names,
+        .array_size_vars = &size_vars,
+    };
+
+    for (const ir::ConstraintBlockIR* blk : blocks) {
+      lc.item_seq = 0;
+      for (const ir::ConstraintItem& item : blk->items) {
+        SVPP_RETURN_IF_ERROR(detail::EmitPhase1ConstraintItem(
+            lc, blk->name, item, crave::NodePtr(), blk->is_soft, dyn_arrays));
+      }
+    }
+
+    // Add blocking clauses forbidding size tuples that caused Phase 2 UNSAT.
+    for (size_t bi = 0; bi < blocked_tuples.size(); ++bi) {
+      crave::NodePtr clause;
+      for (const auto& [aname, prev_len] : blocked_tuples[bi]) {
+        const auto svit = size_vars.find(aname);
+        if (svit == size_vars.end()) {
+          continue;
+        }
+        crave::NodePtr neq(new crave::NotEqualOpr(
+            svit->second.node, new crave::Constant(static_cast<uint64_t>(prev_len), 32u, false)));
+        clause = clause ? crave::NodePtr(new crave::LogicalOrOpr(clause, neq)) : neq;
+      }
+      if (clause) {
+        crave::FixWidthVisitor fwv;
+        const int cid = crave::new_constraint_id();
+        cm.makeConstraint(fmt::format("__p1_block_{}", bi), cid, fwv.fixWidth(*clause), &ctx, false,
+                          false);
+      }
+    }
+
+    crave::ConstraintPartitioner partitioner;
+    partitioner.mergeConstraints(cm);
+    partitioner.partition(&vcon);
+    crave::VariableGenerator var_gen(vcon);
+    if (!solve_order.empty()) {
+      var_gen.setSolveOrder(solve_order);
+    }
+    var_gen.reset(partitioner.getPartitions());
+
+    sim::SolveOutcome p1_out;
+    p1_out.sat = var_gen.solve();
+    if (!p1_out.sat) {
+      p1_out.unsat_cores = var_gen.analyseContradiction();
+      p1_out.diagnostic =
+          fmt::format("UNSAT in dynamic array size phase under {}", backend_name_);
+      return std::make_pair(std::unordered_map<std::string, size_t>{}, std::move(p1_out));
+    }
+
+    std::unordered_map<std::string, size_t> solved_sizes;
+    for (const auto& [aname, svi] : size_vars) {
+      std::string bits;
+      if (var_gen.read(svi.id, bits)) {
+        const Logic4 lv = DecodeCraveBits(bits, 32u, false, rng_);
+        solved_sizes[aname] = static_cast<size_t>(lv.ToU64().value_or(0u));
+      } else {
+        solved_sizes[aname] = 0u;
+      }
+    }
+    return std::make_pair(std::move(solved_sizes), std::move(p1_out));
+  }
+
+  Result<sim::SolveOutcome> SolveFixedSizes(
+      const sim::SolveRequest& req, const std::vector<ir::RandFieldDecl>& fields,
+      const std::vector<const ir::ConstraintBlockIR*>& blocks,
+      const std::unordered_map<std::string, size_t>& size_overrides, bool record_unsat) {
     // Build an isolated per-solve VariableContainer + Context + ConstraintManager.
     crave::VariableContainer vcon;
     crave::Context ctx(&vcon);
@@ -329,7 +514,9 @@ class SvppCraveSolver final : public sim::ConstraintSolver {
       if (f.is_array) {
         size_t arr_len = f.fixed_array_size;
         const auto ait = req.array_values.find(f.name);
-        if (ait != req.array_values.end() && !ait->second.empty()) {
+        if (const auto soit = size_overrides.find(f.name); soit != size_overrides.end()) {
+          arr_len = soit->second;
+        } else if (ait != req.array_values.end() && !ait->second.empty()) {
           arr_len = ait->second.size();
         }
         array_sizes[f.name] = arr_len;
@@ -436,7 +623,9 @@ class SvppCraveSolver final : public sim::ConstraintSolver {
         }
       }
       outcome.diagnostic = diag.str();
-      unsat_history_.push_back(outcome);
+      if (record_unsat) {
+        unsat_history_.push_back(outcome);
+      }
       return outcome;
     }
 

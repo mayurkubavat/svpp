@@ -50,7 +50,7 @@ struct IllegalBinHit {
   SourceLoc loc = SourceLoc::Unknown();
 };
 
-/// Single evaluated coverpoint sample passed from `Kernel` to `CoverageCollector::Sample()`.
+/// Single evaluated coverpoint (or cross `iff`) sample passed from `Kernel` to `CoverageCollector::Sample()`.
 struct SamplePointValue {
   std::string coverpoint_name;
   int64_t signed_val = 0;
@@ -58,6 +58,9 @@ struct SamplePointValue {
   bool is_signed = false;
   bool iff_pass = true;
   bool has_xz = false;
+  bool is_cross = false;
+  /// Per-bin `iff` guard results parallel to `CoverpointIR::bins` (or `CrossIR::bins`); empty = all pass.
+  std::vector<uint8_t> bin_iff_pass;
 };
 
 /// Structured summary of one bin for JSON/CLI/MCP/CDG reporting.
@@ -97,6 +100,10 @@ struct CovergroupSummary {
   double type_coverage_pct = 0.0;
   uint32_t weight = 1;
   uint32_t goal = 100;
+  bool per_instance = false;
+  bool merge_instances = false;
+  uint32_t at_least = 1;
+  uint32_t auto_bin_max = 64;
   std::vector<CoverpointSummary> coverpoints;
   std::vector<CrossSummary> crosses;
 };

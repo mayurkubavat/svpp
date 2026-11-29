@@ -5,7 +5,9 @@ add_library(
   src/lower_class.cpp
   src/lower_uvm_class.cpp
   src/lower_crv.cpp
+  src/lower_crv_ext.cpp
   src/lower_cov.cpp
+  src/lower_cov_ext.cpp
   src/lower_stmt.cpp
   src/lower_lvalue.cpp
   src/lower_expr.cpp

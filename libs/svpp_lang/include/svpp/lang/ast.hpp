@@ -778,9 +778,12 @@ struct AstTransStep {
 struct AstBinDecl {
   std::string name;
   uint8_t kind = 0;  ///< Maps 1:1 to `ir::BinKind`.
+  bool is_wildcard = false;
   ExprPtr fixed_count;
   std::vector<AstBinRange> ranges;
   std::vector<std::vector<AstTransStep>> transitions;
+  ExprPtr with_expr;
+  ExprPtr iff_expr;
   SourceLoc loc = SourceLoc::Unknown();
 };
 
@@ -828,6 +831,7 @@ struct AstCrossBinDecl {
   std::string name;
   uint8_t kind = 0;  ///< `0`=explicit, `4`=ignore, `5`=illegal (matches `ir::BinKind`).
   AstCrossSelectExprPtr select;
+  ExprPtr iff_expr;
   SourceLoc loc = SourceLoc::Unknown();
 };
 

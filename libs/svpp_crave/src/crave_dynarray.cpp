@@ -1,0 +1,308 @@
+#include <algorithm>
+#include <cstdint>
+#include <unordered_set>
+
+#include "crave_internal.hpp"
+
+namespace svpp::crave_adapter::detail {
+
+namespace {
+
+constexpr uint32_t kDefaultDynArraySizeCap = 256u;
+constexpr uint32_t kHardDynArraySizeCap = 4096u;
+
+void CollectSizeRefsExpr(const ir::ConstraintExpr& expr,
+                         std::unordered_set<std::string>& out_names, uint32_t& max_const) {
+  std::visit(
+      [&](const auto& node) {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, ir::CConstExpr>) {
+          if (const auto u = node.value.ToU64(); u.has_value() && *u <= kHardDynArraySizeCap) {
+            max_const = std::max<uint32_t>(max_const, static_cast<uint32_t>(*u));
+          }
+        } else if constexpr (std::is_same_v<T, ir::CArraySizeExpr>) {
+          out_names.insert(node.array_name);
+        } else if constexpr (std::is_same_v<T, ir::CArrayIndexExpr>) {
+          if (node.index) {
+            CollectSizeRefsExpr(*node.index, out_names, max_const);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CUnaryExpr>) {
+          if (node.operand) {
+            CollectSizeRefsExpr(*node.operand, out_names, max_const);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CBinaryExpr>) {
+          if (node.lhs) {
+            CollectSizeRefsExpr(*node.lhs, out_names, max_const);
+          }
+          if (node.rhs) {
+            CollectSizeRefsExpr(*node.rhs, out_names, max_const);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CTernaryExpr>) {
+          if (node.cond) {
+            CollectSizeRefsExpr(*node.cond, out_names, max_const);
+          }
+          if (node.then_expr) {
+            CollectSizeRefsExpr(*node.then_expr, out_names, max_const);
+          }
+          if (node.else_expr) {
+            CollectSizeRefsExpr(*node.else_expr, out_names, max_const);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CSliceExpr>) {
+          if (node.base) {
+            CollectSizeRefsExpr(*node.base, out_names, max_const);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CCastExpr>) {
+          if (node.operand) {
+            CollectSizeRefsExpr(*node.operand, out_names, max_const);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CSysFuncExpr>) {
+          if (node.arg) {
+            CollectSizeRefsExpr(*node.arg, out_names, max_const);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CInsideExpr>) {
+          if (node.value) {
+            CollectSizeRefsExpr(*node.value, out_names, max_const);
+          }
+          for (const ir::CInsideRange& r : node.ranges) {
+            if (r.low) {
+              CollectSizeRefsExpr(*r.low, out_names, max_const);
+            }
+            if (r.high) {
+              CollectSizeRefsExpr(*r.high, out_names, max_const);
+            }
+          }
+        }
+      },
+      expr.node);
+}
+
+void CollectSizeRefsItem(const ir::ConstraintItem& item,
+                         std::unordered_set<std::string>& out_names, uint32_t& max_const) {
+  std::visit(
+      [&](const auto& node) {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, ir::ConstraintExprItem>) {
+          if (node.expr) {
+            CollectSizeRefsExpr(*node.expr, out_names, max_const);
+          }
+        } else if constexpr (std::is_same_v<T, ir::DistConstraintItem>) {
+          if (node.target) {
+            CollectSizeRefsExpr(*node.target, out_names, max_const);
+          }
+          for (const ir::DistItemIR& di : node.items) {
+            if (di.low) {
+              CollectSizeRefsExpr(*di.low, out_names, max_const);
+            }
+            if (di.high) {
+              CollectSizeRefsExpr(*di.high, out_names, max_const);
+            }
+            if (di.weight) {
+              CollectSizeRefsExpr(*di.weight, out_names, max_const);
+            }
+          }
+        } else if constexpr (std::is_same_v<T, ir::ImplicationConstraintItem>) {
+          if (node.cond) {
+            CollectSizeRefsExpr(*node.cond, out_names, max_const);
+          }
+          for (const ir::ConstraintItem& sub : node.body) {
+            CollectSizeRefsItem(sub, out_names, max_const);
+          }
+        } else if constexpr (std::is_same_v<T, ir::IfElseConstraintItem>) {
+          if (node.cond) {
+            CollectSizeRefsExpr(*node.cond, out_names, max_const);
+          }
+          for (const ir::ConstraintItem& sub : node.then_body) {
+            CollectSizeRefsItem(sub, out_names, max_const);
+          }
+          for (const ir::ConstraintItem& sub : node.else_body) {
+            CollectSizeRefsItem(sub, out_names, max_const);
+          }
+        } else if constexpr (std::is_same_v<T, ir::UniqueConstraintItem>) {
+          for (const ir::ConstraintExprPtr& t : node.targets) {
+            if (t) {
+              CollectSizeRefsExpr(*t, out_names, max_const);
+            }
+          }
+        } else if constexpr (std::is_same_v<T, ir::ForeachConstraintItem>) {
+          for (const ir::ConstraintItem& sub : node.body) {
+            CollectSizeRefsItem(sub, out_names, max_const);
+          }
+        }
+      },
+      item.node);
+}
+
+bool ExprRefsDynArrayElem(const ir::ConstraintExpr& expr,
+                          const std::unordered_set<std::string>& dyn_arrays) {
+  return std::visit(
+      [&](const auto& node) -> bool {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, ir::CArrayIndexExpr>) {
+          if (dyn_arrays.contains(node.array_name)) {
+            return true;
+          }
+          return node.index && ExprRefsDynArrayElem(*node.index, dyn_arrays);
+        } else if constexpr (std::is_same_v<T, ir::CUnaryExpr>) {
+          return node.operand && ExprRefsDynArrayElem(*node.operand, dyn_arrays);
+        } else if constexpr (std::is_same_v<T, ir::CBinaryExpr>) {
+          return (node.lhs && ExprRefsDynArrayElem(*node.lhs, dyn_arrays)) ||
+                 (node.rhs && ExprRefsDynArrayElem(*node.rhs, dyn_arrays));
+        } else if constexpr (std::is_same_v<T, ir::CTernaryExpr>) {
+          return (node.cond && ExprRefsDynArrayElem(*node.cond, dyn_arrays)) ||
+                 (node.then_expr && ExprRefsDynArrayElem(*node.then_expr, dyn_arrays)) ||
+                 (node.else_expr && ExprRefsDynArrayElem(*node.else_expr, dyn_arrays));
+        } else if constexpr (std::is_same_v<T, ir::CSliceExpr>) {
+          return node.base && ExprRefsDynArrayElem(*node.base, dyn_arrays);
+        } else if constexpr (std::is_same_v<T, ir::CCastExpr>) {
+          return node.operand && ExprRefsDynArrayElem(*node.operand, dyn_arrays);
+        } else if constexpr (std::is_same_v<T, ir::CSysFuncExpr>) {
+          return node.arg && ExprRefsDynArrayElem(*node.arg, dyn_arrays);
+        } else if constexpr (std::is_same_v<T, ir::CInsideExpr>) {
+          if (node.value && ExprRefsDynArrayElem(*node.value, dyn_arrays)) {
+            return true;
+          }
+          for (const ir::CInsideRange& r : node.ranges) {
+            if ((r.low && ExprRefsDynArrayElem(*r.low, dyn_arrays)) ||
+                (r.high && ExprRefsDynArrayElem(*r.high, dyn_arrays))) {
+              return true;
+            }
+          }
+          return false;
+        } else {
+          return false;
+        }
+      },
+      expr.node);
+}
+
+}  // namespace
+
+std::unordered_set<std::string> CollectSizeConstrainedDynArrays(
+    const std::vector<ir::RandFieldDecl>& fields,
+    const std::vector<const ir::ConstraintBlockIR*>& blocks, const sim::SolveRequest& req) {
+  std::unordered_set<std::string> size_refs;
+  uint32_t unused_max = 0;
+  for (const ir::ConstraintBlockIR* blk : blocks) {
+    for (const ir::ConstraintItem& item : blk->items) {
+      CollectSizeRefsItem(item, size_refs, unused_max);
+    }
+  }
+  std::unordered_set<std::string> result;
+  for (const ir::RandFieldDecl& f : fields) {
+    if (!f.is_array || !f.is_dynamic_array || !size_refs.contains(f.name)) {
+      continue;
+    }
+    bool effective_rand = (f.qual != ir::RandQualifier::kNone);
+    if (const auto mit = req.field_rand_mode.find(f.name); mit != req.field_rand_mode.end()) {
+      effective_rand = effective_rand && mit->second;
+    }
+    if (effective_rand) {
+      result.insert(f.name);
+    }
+  }
+  return result;
+}
+
+uint32_t ComputeDynArraySizeCap(const std::vector<const ir::ConstraintBlockIR*>& blocks) {
+  std::unordered_set<std::string> unused_refs;
+  uint32_t max_const = kDefaultDynArraySizeCap;
+  for (const ir::ConstraintBlockIR* blk : blocks) {
+    for (const ir::ConstraintItem& item : blk->items) {
+      CollectSizeRefsItem(item, unused_refs, max_const);
+    }
+  }
+  return std::min(std::max(max_const, kDefaultDynArraySizeCap), kHardDynArraySizeCap);
+}
+
+Status EmitPhase1ConstraintItem(LowerContext& lc, const std::string& bname,
+                                const ir::ConstraintItem& item, const crave::NodePtr& guard,
+                                bool block_soft,
+                                const std::unordered_set<std::string>& dyn_arrays) {
+  return std::visit(
+      [&](const auto& node) -> Status {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, ir::ConstraintExprItem>) {
+          if (!node.expr || ExprRefsDynArrayElem(*node.expr, dyn_arrays)) {
+            return OkStatus();
+          }
+          return EmitConstraintItem(lc, bname, item, guard, block_soft);
+        } else if constexpr (std::is_same_v<T, ir::DistConstraintItem>) {
+          if (!node.target || ExprRefsDynArrayElem(*node.target, dyn_arrays)) {
+            return OkStatus();
+          }
+          for (const ir::DistItemIR& di : node.items) {
+            if ((di.low && ExprRefsDynArrayElem(*di.low, dyn_arrays)) ||
+                (di.high && ExprRefsDynArrayElem(*di.high, dyn_arrays)) ||
+                (di.weight && ExprRefsDynArrayElem(*di.weight, dyn_arrays))) {
+              return OkStatus();
+            }
+          }
+          return EmitConstraintItem(lc, bname, item, guard, block_soft);
+        } else if constexpr (std::is_same_v<T, ir::SolveOrderItem>) {
+          return EmitConstraintItem(lc, bname, item, guard, block_soft);
+        } else if constexpr (std::is_same_v<T, ir::ImplicationConstraintItem>) {
+          if (!node.cond || ExprRefsDynArrayElem(*node.cond, dyn_arrays)) {
+            return OkStatus();
+          }
+          SVPP_ASSIGN_OR_RETURN(crave::NodePtr cond, LowerConstraintExpr(lc, *node.cond));
+          crave::NodePtr combined =
+              guard ? crave::NodePtr(new crave::LogicalAndOpr(guard, cond)) : cond;
+          for (const ir::ConstraintItem& sub : node.body) {
+            SVPP_RETURN_IF_ERROR(
+                EmitPhase1ConstraintItem(lc, bname, sub, combined, block_soft, dyn_arrays));
+          }
+          return OkStatus();
+        } else if constexpr (std::is_same_v<T, ir::IfElseConstraintItem>) {
+          if (!node.cond || ExprRefsDynArrayElem(*node.cond, dyn_arrays)) {
+            return OkStatus();
+          }
+          SVPP_ASSIGN_OR_RETURN(crave::NodePtr cond, LowerConstraintExpr(lc, *node.cond));
+          crave::NodePtr then_g =
+              guard ? crave::NodePtr(new crave::LogicalAndOpr(guard, cond)) : cond;
+          for (const ir::ConstraintItem& sub : node.then_body) {
+            SVPP_RETURN_IF_ERROR(
+                EmitPhase1ConstraintItem(lc, bname, sub, then_g, block_soft, dyn_arrays));
+          }
+          if (!node.else_body.empty()) {
+            crave::NodePtr not_c(new crave::NotOpr(cond));
+            crave::NodePtr else_g =
+                guard ? crave::NodePtr(new crave::LogicalAndOpr(guard, not_c)) : not_c;
+            for (const ir::ConstraintItem& sub : node.else_body) {
+              SVPP_RETURN_IF_ERROR(
+                  EmitPhase1ConstraintItem(lc, bname, sub, else_g, block_soft, dyn_arrays));
+            }
+          }
+          return OkStatus();
+        } else if constexpr (std::is_same_v<T, ir::UniqueConstraintItem>) {
+          for (const ir::ConstraintExprPtr& t : node.targets) {
+            if (!t || ExprRefsDynArrayElem(*t, dyn_arrays)) {
+              return OkStatus();
+            }
+            if (const auto* vr = std::get_if<ir::CVarRefExpr>(&t->node);
+                vr != nullptr && dyn_arrays.contains(vr->name)) {
+              return OkStatus();
+            }
+          }
+          return EmitConstraintItem(lc, bname, item, guard, block_soft);
+        } else if constexpr (std::is_same_v<T, ir::ForeachConstraintItem>) {
+          if (dyn_arrays.contains(node.array_name)) {
+            return OkStatus();
+          }
+          const size_t sz =
+              lc.array_sizes.contains(node.array_name) ? lc.array_sizes.at(node.array_name) : 0u;
+          const auto saved = lc.iter_env;
+          for (size_t i = 0; i < sz; ++i) {
+            lc.iter_env[node.iter_var] = static_cast<int64_t>(i);
+            for (const ir::ConstraintItem& sub : node.body) {
+              SVPP_RETURN_IF_ERROR(
+                  EmitPhase1ConstraintItem(lc, bname, sub, guard, block_soft, dyn_arrays));
+            }
+          }
+          lc.iter_env = saved;
+          return OkStatus();
+        }
+      },
+      item.node);
+}
+
+}  // namespace svpp::crave_adapter::detail

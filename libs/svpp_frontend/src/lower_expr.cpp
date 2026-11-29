@@ -795,28 +795,16 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
 
           // HVL method call expression (`sem.try_get()`, `q.size()`, `q.pop_front()`,
           // `map.exists()`, `s.toupper()`, `obj.compute()`).
+          if (auto mode_expr = TryLowerCrvModeExpr(node, sidx, fb, pkg_ctx, expr.loc);
+              mode_expr.has_value()) {
+            return std::move(*mode_expr);
+          }
           if (const auto* mem = std::get_if<lang::MemberExpr>(&node.callee->node); mem != nullptr) {
             if (mem->member == "randomize") {
               SVPP_ASSIGN_OR_RETURN(ir::RandomizeIrExpr re,
                                     LowerRandomizeCall(node, sidx, fb, pkg_ctx));
               return std::make_unique<ir::IrExpr>(
                   ir::IrExpr{.node = std::move(re), .loc = expr.loc});
-            }
-            if ((mem->member == "rand_mode" || mem->member == "constraint_mode") &&
-                node.args.empty()) {
-              ir::CrvModeIrExpr mq;
-              mq.is_constraint_mode = (mem->member == "constraint_mode");
-              if (const auto* inner = std::get_if<lang::MemberExpr>(&mem->base->node);
-                  inner != nullptr) {
-                SVPP_ASSIGN_OR_RETURN(mq.obj_expr,
-                                      LowerExpr(*inner->base, sidx, fb, nullptr, pkg_ctx));
-                mq.target_name = inner->member;
-              } else {
-                SVPP_ASSIGN_OR_RETURN(mq.obj_expr,
-                                      LowerExpr(*mem->base, sidx, fb, nullptr, pkg_ctx));
-              }
-              return std::make_unique<ir::IrExpr>(
-                  ir::IrExpr{.node = std::move(mq), .loc = expr.loc});
             }
             const bool is_child_mod = [&]() {
               if (const auto* bid = std::get_if<lang::IdentExpr>(&mem->base->node);

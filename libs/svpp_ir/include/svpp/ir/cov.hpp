@@ -80,12 +80,21 @@ struct TransStepIR {
   uint32_t max_rep = 1;
 };
 
+/// Bitmask pattern `(sample & mask) == (value & mask)` for sparse `wildcard bins`.
+struct WildcardPatternIR {
+  uint64_t value = 0;
+  uint64_t mask = 0;
+};
+
 /// Coverpoint bin declaration.
 struct BinSpecIR {
   std::string name;
   BinKind kind = BinKind::kExplicit;
+  bool is_wildcard = false;
+  bool has_iff = false;
   uint32_t fixed_count = 0;  ///< Non-zero for `bins b[N]`.
   std::vector<BinRangeIR> ranges;
+  std::vector<WildcardPatternIR> wildcard_patterns;
   std::vector<std::vector<TransStepIR>> transitions;
   SourceLoc loc = SourceLoc::Unknown();
 };
@@ -132,6 +141,7 @@ struct CrossSelectExpr {
 struct CrossBinSpecIR {
   std::string name;
   BinKind kind = BinKind::kIgnore;  ///< `kExplicit`, `kIgnore`, or `kIllegal`.
+  bool has_iff = false;
   CrossSelectExprPtr select;
   SourceLoc loc = SourceLoc::Unknown();
 };
@@ -140,6 +150,7 @@ struct CrossBinSpecIR {
 struct CrossIR {
   std::string name;
   std::vector<std::string> coverpoints;
+  bool has_iff = false;
   std::vector<CrossBinSpecIR> bins;
   CoverageOptionsIR options;
   CoverageOptionsIR type_options;

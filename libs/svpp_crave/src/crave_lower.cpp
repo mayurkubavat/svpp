@@ -213,6 +213,12 @@ Result<crave::NodePtr> LowerConstraintExpr(LowerContext& lc, const ir::Constrain
           return crave::NodePtr(
               new crave::Constant(0u, std::max<uint32_t>(1u, node.width), node.is_signed));
         } else if constexpr (std::is_same_v<T, ir::CArraySizeExpr>) {
+          if (lc.array_size_vars != nullptr) {
+            if (const auto svit = lc.array_size_vars->find(node.array_name);
+                svit != lc.array_size_vars->end()) {
+              return svit->second.node;
+            }
+          }
           const size_t sz =
               lc.array_sizes.contains(node.array_name) ? lc.array_sizes.at(node.array_name) : 0u;
           return crave::NodePtr(new crave::Constant(static_cast<uint64_t>(sz), 32u, true));
@@ -428,10 +434,16 @@ Status EmitConstraintItem(LowerContext& lc, const std::string& bname,
           return OkStatus();
         } else if constexpr (std::is_same_v<T, ir::DistConstraintItem>) {
           // Lower `x dist { v := w, [lo:hi] :/ w }` using CRAVE's distribution machinery.
-          const auto* vref = std::get_if<ir::CVarRefExpr>(&node.target->node);
-          const bool is_active_var =
-              vref != nullptr && lc.vars.contains(vref->name) && lc.vars.at(vref->name).is_rand;
-          if (!is_active_var || guard) {
+          const VarInfo* target_vi = nullptr;
+          if (const auto* vref = std::get_if<ir::CVarRefExpr>(&node.target->node);
+              vref != nullptr && lc.vars.contains(vref->name) && lc.vars.at(vref->name).is_rand) {
+            target_vi = &lc.vars.at(vref->name);
+          } else if (const auto* szref = std::get_if<ir::CArraySizeExpr>(&node.target->node);
+                     szref != nullptr && lc.array_size_vars != nullptr &&
+                     lc.array_size_vars->contains(szref->array_name)) {
+            target_vi = &lc.array_size_vars->at(szref->array_name);
+          }
+          if (target_vi == nullptr || guard) {
             // Fallback when target is a state var or under a conditional guard:
             // enforce membership in the non-zero-weight ranges.
             SVPP_ASSIGN_OR_RETURN(crave::NodePtr tgt, LowerConstraintExpr(lc, *node.target));
@@ -460,7 +472,7 @@ Status EmitConstraintItem(LowerContext& lc, const std::string& bname,
             return OkStatus();
           }
 
-          const VarInfo& vi = lc.vars.at(vref->name);
+          const VarInfo& vi = *target_vi;
           crave::distribution<int64_t> sdist;
           crave::distribution<uint64_t> udist;
           bool has_nonzero = false;

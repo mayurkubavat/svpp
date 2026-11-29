@@ -365,6 +365,23 @@ Result<ExprPtr> Parser::ParsePrimary() {
         Expr{.node = IdentExpr{.package_scope = {}, .name = t.text}, .loc = loc});
   }
 
+  // `local::ident` or `local::this` caller-scope escape inside `randomize() with { ... }`
+  // (IEEE 1800-2023 §18.7.1).
+  if (t.Is(TokenKind::kKwLocal) && Peek(1).Is(TokenKind::kDoubleColon)) {
+    Advance();  // 'local'
+    Advance();  // '::'
+    std::string target;
+    if (Match(TokenKind::kKwThis)) {
+      target = "this";
+    } else {
+      SVPP_ASSIGN_OR_RETURN(target, ExpectIdent("identifier after 'local::'"));
+    }
+    IdentExpr id;
+    id.package_scope = "local";
+    id.name = std::move(target);
+    return std::make_unique<Expr>(Expr{.node = std::move(id), .loc = loc});
+  }
+
   // Simple, package-scoped, or parameterized class-scoped identifier:
   // `foo`, `math_pkg::pkg_parity`, `uvm_config_db#(virtual bus_if)::set`, `my_tx::type_id::create`
   if (t.Is(TokenKind::kIdent)) {

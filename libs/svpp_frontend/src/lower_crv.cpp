@@ -151,6 +151,9 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
     return make_node(ir::CVarRefExpr{.name = cap_key, .width = width, .is_signed = is_signed});
   };
 
+  if (HasLocalScopeRoot(expr)) {
+    return LowerLocalScopeConstraintExpr(expr, sidx, fb, pkg_ctx, captures);
+  }
   if (const auto* lit = std::get_if<lang::IntLiteralExpr>(&expr.node); lit != nullptr) {
     auto parsed = Logic4::ParseSvLiteral(lit->raw);
     if (!parsed.has_value()) {
@@ -670,6 +673,18 @@ const ir::SimClassDef* Lowerer::InferClassDefOfExpr(const lang::Expr& e, std::op
       }
     }
   }
+  if (const auto* mem = std::get_if<lang::MemberExpr>(&e.node); mem != nullptr) {
+    if (const ir::SimClassDef* base_cls = InferClassDefOfExpr(*mem->base, sidx, fb);
+        base_cls != nullptr) {
+      if (const auto fit = base_cls->field_index.find(mem->member);
+          fit != base_cls->field_index.end()) {
+        const ClassId cid = base_cls->fields[fit->second].class_id;
+        if (cid.IsValid()) {
+          return &design_.classes[cid.Index()];
+        }
+      }
+    }
+  }
   return nullptr;
 }
 
@@ -718,6 +733,17 @@ Result<ir::RandomizeIrExpr> Lowerer::LowerRandomizeCall(const lang::CallExpr& ca
     re.is_std_randomize = false;
     target_cls = InferClassDefOfExpr(*mem->base, sidx, fb);
     SVPP_ASSIGN_OR_RETURN(re.receiver, LowerExpr(*mem->base, sidx, fb, nullptr, pkg_ctx));
+    // IEEE 1800-2023 §18.11: `obj.randomize(null)` checks constraints without randomizing;
+    // `obj.randomize(f1, f2)` randomizes only the named fields.
+    if (call.args.size() == 1u && std::holds_alternative<lang::NullExpr>(call.args[0]->node)) {
+      re.check_only = true;
+    } else {
+      for (const lang::ExprPtr& arg : call.args) {
+        if (const auto* aid = std::get_if<lang::IdentExpr>(&arg->node); aid != nullptr) {
+          re.only_fields.push_back(aid->name);
+        }
+      }
+    }
   }
 
   if (call.has_with_clause) {

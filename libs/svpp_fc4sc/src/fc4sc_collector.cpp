@@ -360,6 +360,7 @@ Result<uint32_t> SvppFc4scCollector::InstantiateImpl(std::string_view type_name,
   inst->type_name = std::string(type_name);
   inst->inst_name = unique_name;
   inst->loc = type.ir.loc;
+  inst->type_state = &type;
   inst->cp_names = type.cp_names;
   inst->cp_count = type.cp_names.size();
   if (inst->cp_count > 0U) {
@@ -411,6 +412,9 @@ Result<std::vector<sim::IllegalBinHit>> SvppFc4scCollector::SampleImpl(
     inst.staged_iffs[i] = false;
   }
   for (const sim::SamplePointValue& sv : values) {
+    if (sv.is_cross) {
+      continue;
+    }
     const auto idx_it = inst.cp_index.find(sv.coverpoint_name);
     if (idx_it == inst.cp_index.end()) {
       continue;
@@ -423,6 +427,19 @@ Result<std::vector<sim::IllegalBinHit>> SvppFc4scCollector::SampleImpl(
     }
     inst.staged_vals[idx] = sv.is_signed ? sv.signed_val : static_cast<int64_t>(sv.unsigned_val);
     inst.staged_iffs[idx] = true;
+  }
+
+  // Use custom per-bin/cross `iff` & sparse-wildcard path when required; otherwise fast FC4SC path.
+  bool has_cross_record = false;
+  for (const sim::SamplePointValue& sv : values) {
+    if (sv.is_cross || !sv.bin_iff_pass.empty()) {
+      has_cross_record = true;
+      break;
+    }
+  }
+  if ((inst.type_state != nullptr && inst.type_state->needs_custom_sample) || has_cross_record) {
+    SampleCovergroupCustom(inst, sim_time, values, hits, recorded_illegal_hits_);
+    return hits;
   }
 
   // Sample via upstream `sample_collect_illegal()` (FC4SC-07, FC4SC-10): collects

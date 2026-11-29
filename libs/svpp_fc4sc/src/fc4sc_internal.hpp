@@ -36,6 +36,29 @@ using Interval64 = fc4sc::interval_t<int64_t>;
 void ParseIllegalExceptionMessage(std::string_view msg, std::string& bin_name,
                                   int64_t& value) noexcept;
 
+struct CpCustomMeta {
+  bool any_bin_iff = false;
+  bool any_sparse_wc = false;
+  std::vector<size_t> regular_spec_idx;
+  std::vector<size_t> ignore_spec_idx;
+  std::vector<size_t> illegal_spec_idx;
+  std::vector<size_t> default_spec_idx;
+  std::vector<std::vector<ir::WildcardPatternIR>> regular_wildcards;
+  std::vector<std::vector<ir::WildcardPatternIR>> ignore_wildcards;
+  std::vector<std::vector<ir::WildcardPatternIR>> illegal_wildcards;
+
+  [[nodiscard]] bool NeedsCustom() const noexcept { return any_bin_iff || any_sparse_wc; }
+};
+
+struct CrossCustomMeta {
+  std::string name;
+  bool has_iff = false;
+  bool any_bin_iff = false;
+  std::vector<size_t> user_bin_spec_idx;
+
+  [[nodiscard]] bool NeedsCustom() const noexcept { return has_iff || any_bin_iff; }
+};
+
 struct BinHitSnapshot {
   std::vector<uint64_t> interval_hits;
   std::map<int64_t, uint64_t> default_value_hits;
@@ -111,6 +134,9 @@ class SvppFc4scCollector final : public sim::CoverageCollector {
     std::unique_ptr<fc4sc::dynamic_covergroup_factory> factory;
     std::vector<CpFactory> cp_factories;
     std::vector<std::string> cp_names;
+    std::vector<CpCustomMeta> cp_custom;
+    std::unordered_map<std::string, CrossCustomMeta> cross_custom;
+    bool needs_custom_sample = false;
   };
 
   struct InstState {
@@ -119,6 +145,7 @@ class SvppFc4scCollector final : public sim::CoverageCollector {
     SourceLoc loc = SourceLoc::Unknown();
     std::vector<std::string> cp_names;
     std::unordered_map<std::string, size_t> cp_index;
+    const TypeState* type_state = nullptr;
     // Stable per-element addresses (`std::deque<bool>` is NOT bit-packed) so
     // `bind_sample` / `bind_condition` references remain valid for instance lifetime.
     std::deque<int64_t> staged_vals;
@@ -127,6 +154,11 @@ class SvppFc4scCollector final : public sim::CoverageCollector {
     std::unique_ptr<fc4sc::dynamic_covergroup> cg;
     bool started = true;
   };
+
+  static void SampleCovergroupCustom(InstState& inst, uint64_t sim_time,
+                                     std::span<const sim::SamplePointValue> values,
+                                     std::vector<sim::IllegalBinHit>& hits,
+                                     std::vector<sim::IllegalBinHit>& recorded_illegal_hits);
 
   static void ApplyCoverpointOptions(fc4sc::coverpoint<int64_t>& cp,
                                      const ir::CoverageOptionsIR& opt,

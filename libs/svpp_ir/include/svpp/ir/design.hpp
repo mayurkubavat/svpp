@@ -385,7 +385,9 @@ struct ScopeHandleIrExpr {
 /// `obj.randomize() [with { ... }]` or `std::randomize(vars...) [with { ... }]` (IEEE 1800 §18).
 struct RandomizeIrExpr {
   bool is_std_randomize = false;
+  bool check_only = false;
   IrExprPtr receiver;
+  std::vector<std::string> only_fields;
   std::vector<struct IrLvalue> std_targets;
   std::vector<std::string> std_target_names;
   std::vector<RandFieldDecl> std_target_decls;
@@ -945,6 +947,13 @@ struct SimCoverpointRuntime {
   bool is_signed = false;
   IrExprPtr expr;
   IrExprPtr iff_expr;
+  std::vector<IrExprPtr> bin_iff_exprs;
+};
+
+struct SimCrossRuntime {
+  std::string name;
+  IrExprPtr iff_expr;
+  std::vector<IrExprPtr> bin_iff_exprs;
 };
 
 struct SimCovergroup {
@@ -956,6 +965,7 @@ struct SimCovergroup {
   std::vector<Sensitivity> event_sensitivity;
   std::vector<LocalSlotMeta> sample_arg_slots;
   std::vector<SimCoverpointRuntime> runtime_coverpoints;
+  std::vector<SimCrossRuntime> runtime_crosses;
 };
 
 /// Immutable, dense-indexed design representation consumed by `svpp_sim` & `svpp_wavedb`.

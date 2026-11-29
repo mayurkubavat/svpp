@@ -109,6 +109,11 @@ namespace detail {
         continue;
       }
       const InstState& inst = *it->second;
+      for (auto* cvp_base : inst.cg->cvps) {
+        if (auto* d = cvp_base->get_data()) {
+          d->sync_options_from_parent();
+        }
+      }
       sim::CovergroupSummary cgs;
       cgs.type_name = inst.type_name;
       cgs.inst_name = inst.inst_name;
@@ -116,6 +121,10 @@ namespace detail {
       cgs.type_coverage_pct = GetTypeCoverage(inst.type_name);
       cgs.weight = inst.cg->option().weight;
       cgs.goal = inst.cg->option().goal;
+      cgs.per_instance = inst.cg->option().per_instance;
+      cgs.merge_instances = inst.cg->type_option().merge_instances;
+      cgs.at_least = inst.cg->option().at_least;
+      cgs.auto_bin_max = inst.cg->option().auto_bin_max;
 
       for (auto* cvp_base : inst.cg->cvps) {
         if (auto* cp = dynamic_cast<fc4sc::coverpoint<int64_t>*>(cvp_base)) {
@@ -223,6 +232,12 @@ void CollectCovergroupsFromXml(const fc4sc::ucis_db::xml_node& node,
         if (const auto* opts = cg_inst->element("options")) {
           cgs.weight = static_cast<uint32_t>(ParseU64(opts->get("weight"), 1));
           cgs.goal = static_cast<uint32_t>(ParseU64(opts->get("goal"), 100));
+          cgs.at_least = static_cast<uint32_t>(ParseU64(opts->get("at_least"), 1));
+          cgs.auto_bin_max = static_cast<uint32_t>(ParseU64(opts->get("auto_bin_max"), 64));
+          const std::string pi = opts->get("per_instance");
+          cgs.per_instance = (pi == "true" || pi == "1");
+          const std::string mi = opts->get("merge_instances");
+          cgs.merge_instances = (mi == "true" || mi == "1");
         }
 
         double weighted_sum = 0.0;
