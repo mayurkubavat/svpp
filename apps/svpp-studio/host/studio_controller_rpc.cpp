@@ -81,6 +81,15 @@ Result<std::string> StudioController::DispatchRpc(std::string_view method,
       return BuildWaveformWindowJsonUnlocked(filter, detail::OptU64(args, "tStart"),
                                              detail::OptU64(args, "tEnd"));
     }
+    if (method == "get_delta_cycles") {
+      const std::scoped_lock lk(mu_);
+      const UiState st = ui_.Snapshot();
+      const uint64_t query_time =
+          detail::OptU64(args, "time")
+              .value_or(st.viewport.cursor_primary.value_or(last_run_.end_time));
+      const std::vector<std::string> filter = detail::ParseStringArray(args, "signals");
+      return BuildDeltaCyclesJsonUnlocked(query_time, filter);
+    }
     if (method == "run_inspect_state") {
       const std::scoped_lock lk(mu_);
       const auto pkt = wavedb_.InspectState(
@@ -320,8 +329,7 @@ Result<std::string> StudioController::DispatchRpc(std::string_view method,
         }
         SVPP_ASSIGN_OR_RETURN(last_run_, std::move(step_res));
         SyncBreakpointsFromKernelUnlocked();
-        const uint64_t end_t =
-            std::max<uint64_t>(20u, std::max(last_run_.end_time, wavedb_.MaxTime()));
+        const auto end_t = std::max<uint64_t>({20u, last_run_.end_time, wavedb_.MaxTime()});
         (void)ui_.Apply(CmdFocusTime{
             .t_start = 0,
             .t_end = end_t,

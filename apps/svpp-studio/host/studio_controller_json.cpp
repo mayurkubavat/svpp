@@ -175,6 +175,106 @@ yyjson_mut_val* BuildToolRecordObj(yyjson_mut_doc* doc, const ai::ChatUiToolReco
   return o;
 }
 
+std::string_view FormatTimescaleExpPart(int32_t exp) noexcept {
+  switch (exp) {
+    case 0:
+      return "1s";
+    case -1:
+      return "100ms";
+    case -2:
+      return "10ms";
+    case -3:
+      return "1ms";
+    case -4:
+      return "100us";
+    case -5:
+      return "10us";
+    case -6:
+      return "1us";
+    case -7:
+      return "100ns";
+    case -8:
+      return "10ns";
+    case -9:
+      return "1ns";
+    case -10:
+      return "100ps";
+    case -11:
+      return "10ps";
+    case -12:
+      return "1ps";
+    case -13:
+      return "100fs";
+    case -14:
+      return "10fs";
+    case -15:
+      return "1fs";
+    default:
+      return "";
+  }
+}
+
+std::string_view TimeUnitLabelForExp(int32_t exp) noexcept {
+  if (exp > 0 || exp < -15) {
+    return "ticks";
+  }
+  if (exp == 0) {
+    return "s";
+  }
+  if (exp >= -3) {
+    return "ms";
+  }
+  if (exp >= -6) {
+    return "us";
+  }
+  if (exp >= -9) {
+    return "ns";
+  }
+  if (exp >= -12) {
+    return "ps";
+  }
+  return "fs";
+}
+
+void AddTimescaleFields(yyjson_mut_doc* doc, yyjson_mut_val* obj, int32_t unit_exp,
+                        int32_t precision_exp) {
+  const std::string_view unit_part = FormatTimescaleExpPart(unit_exp);
+  const std::string_view prec_part = FormatTimescaleExpPart(precision_exp);
+  const std::string_view label = TimeUnitLabelForExp(precision_exp);
+  const std::string ts_str = (!unit_part.empty() && !prec_part.empty())
+                                 ? fmt::format("{} / {}", unit_part, prec_part)
+                                 : std::string("1 tick");
+  yyjson_mut_obj_add_int(doc, obj, "timeunit_exp", unit_exp);
+  yyjson_mut_obj_add_int(doc, obj, "timeprecision_exp", precision_exp);
+  yyjson_mut_obj_add_uint(doc, obj, "time_precision_step", 1u);
+  yyjson_mut_obj_add_strncpy(doc, obj, "time_unit_label", label.data(), label.size());
+  yyjson_mut_obj_add_strncpy(doc, obj, "timescale_str", ts_str.data(), ts_str.size());
+}
+
+yyjson_mut_val* BuildDeltaTransitionsArr(yyjson_mut_doc* doc,
+                                         const std::vector<wavedb::DeltaTransitionEntry>& entries) {
+  yyjson_mut_val* arr = yyjson_mut_arr(doc);
+  for (const wavedb::DeltaTransitionEntry& e : entries) {
+    yyjson_mut_val* o = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_strncpy(doc, o, "path", e.path.data(), e.path.size());
+    yyjson_mut_obj_add_uint(doc, o, "width", e.width);
+    yyjson_mut_obj_add_uint(doc, o, "time", e.time);
+    yyjson_mut_obj_add_uint(doc, o, "delta", e.delta);
+    yyjson_mut_obj_add_strncpy(doc, o, "value", e.value.data(), e.value.size());
+    yyjson_mut_obj_add_strncpy(doc, o, "hex", e.hex.data(), e.hex.size());
+    yyjson_mut_obj_add_bool(doc, o, "has_x", e.has_x);
+    yyjson_mut_obj_add_bool(doc, o, "has_z", e.has_z);
+    yyjson_mut_obj_add_bool(doc, o, "forced", e.forced);
+    if (!e.source_loc.empty()) {
+      yyjson_mut_obj_add_strncpy(doc, o, "source_loc", e.source_loc.data(), e.source_loc.size());
+    } else {
+      yyjson_mut_obj_add_null(doc, o, "source_loc");
+    }
+    yyjson_mut_arr_append(arr, o);
+  }
+  return arr;
+}
+
 }  // namespace
 
 yyjson_mut_val* BuildOllamaJobObj(yyjson_mut_doc* doc, const OllamaJobSnapshot& job) {
@@ -436,6 +536,8 @@ std::string StudioController::BuildWorkspaceSummaryJsonUnlocked() const {
   }
   yyjson_mut_obj_add_strncpy(doc, root, "source_path", source_path_.data(), source_path_.size());
   yyjson_mut_obj_add_uint(doc, root, "end_time", last_run_.end_time);
+  detail::AddTimescaleFields(doc, root, design_.timescale.unit_exp,
+                             design_.timescale.precision_exp);
   yyjson_mut_obj_add_uint(doc, root, "signal_count", design_.signals.size());
   yyjson_mut_obj_add_uint(doc, root, "assertions_passed", last_run_.assertions_passed);
   yyjson_mut_obj_add_uint(doc, root, "assertions_failed", last_run_.assertions_failed);
@@ -587,6 +689,8 @@ std::string StudioController::BuildWaveformWindowJsonUnlocked(
   yyjson_mut_obj_add_uint(doc, root, "t_start", ts);
   yyjson_mut_obj_add_uint(doc, root, "t_end", te);
   yyjson_mut_obj_add_uint(doc, root, "end_time", last_run_.end_time);
+  detail::AddTimescaleFields(doc, root, design_.timescale.unit_exp,
+                             design_.timescale.precision_exp);
   if (st.viewport.cursor_primary.has_value()) {
     yyjson_mut_obj_add_uint(doc, root, "cursor_primary", *st.viewport.cursor_primary);
   } else {
@@ -663,6 +767,22 @@ std::string StudioController::BuildWaveformWindowJsonUnlocked(
     yyjson_mut_arr_append(rows, row);
   }
   yyjson_mut_obj_add_val(doc, root, "rows", rows);
+  const auto deltas = wavedb_.TransitionsAtTime(c1, target_list, 128u);
+  yyjson_mut_obj_add_val(doc, root, "delta_cycles", detail::BuildDeltaTransitionsArr(doc, deltas));
+  return detail::WriteMut(doc);
+}
+
+std::string StudioController::BuildDeltaCyclesJsonUnlocked(
+    uint64_t query_time, const std::vector<std::string>& filter_sigs) const {
+  const auto deltas = wavedb_.TransitionsAtTime(query_time, filter_sigs, 256u);
+  yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+  yyjson_mut_val* root = yyjson_mut_obj(doc);
+  yyjson_mut_doc_set_root(doc, root);
+  yyjson_mut_obj_add_uint(doc, root, "time", query_time);
+  detail::AddTimescaleFields(doc, root, design_.timescale.unit_exp,
+                             design_.timescale.precision_exp);
+  yyjson_mut_obj_add_uint(doc, root, "total", deltas.size());
+  yyjson_mut_obj_add_val(doc, root, "transitions", detail::BuildDeltaTransitionsArr(doc, deltas));
   return detail::WriteMut(doc);
 }
 

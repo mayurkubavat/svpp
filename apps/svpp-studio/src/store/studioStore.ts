@@ -6,6 +6,14 @@
 import { create } from "zustand";
 import { backend, isTauriRuntime } from "../backend";
 import { applyTheme, DEFAULT_THEME_ID, loadSavedTheme, STUDIO_THEMES, type ThemeId } from "../themes";
+import {
+  createMarker,
+  deleteMarker,
+  normalizeMarkers,
+  recolorMarker,
+  renameMarker,
+} from "../waveform/markers";
+import { resolveTimescale, snapToTimescale } from "../waveform/timescale";
 import type {
   ActiveForceEntry,
   AssertionsReportPayload,
@@ -35,9 +43,11 @@ import type {
   SseTransportMode,
   SvppwLayout,
   ThemeMode,
+  TraceColorPreset,
   TraceGroup,
   TraceSignalConfig,
   UiState,
+  WaveMarker,
   WaveformWindowPayload,
   WhatIfForceInput,
   WhatIfResponse,
@@ -66,6 +76,10 @@ export interface StudioStore {
   traceGroups: TraceGroup[];
   traceSignalConfigs: Record<string, TraceSignalConfig>;
   expandedBuses: string[];
+  waveMarkers: WaveMarker[];
+  snapToEdge: boolean;
+  zoomHistory: { t_start: number; t_end: number }[];
+  zoomHistoryIndex: number;
   coverageReport: CoverageReportPayload | null;
   powerReport: PowerReportPayload | null;
   assertionsReport: AssertionsReportPayload | null;
@@ -132,6 +146,16 @@ export interface StudioStore {
   serializeSvppwLayout: () => SvppwLayout;
   saveSvppwLayout: () => string;
   loadSvppwLayout: (jsonText: string) => Promise<void>;
+  addWaveMarker: (time: number, label?: string, color?: TraceColorPreset) => WaveMarker;
+  renameWaveMarker: (id: string, label: string) => void;
+  recolorWaveMarker: (id: string, color: TraceColorPreset) => void;
+  deleteWaveMarker: (id: string) => void;
+  setSnapToEdge: (enabled: boolean) => void;
+  zoomToWindow: (tStart: number, tEnd: number) => Promise<void>;
+  zoomBack: () => Promise<void>;
+  zoomForward: () => Promise<void>;
+  whySignalValue: (path: string) => Promise<void>;
+  goToSignalSource: (path: string) => Promise<void>;
 
   refreshCoverage: () => Promise<void>;
   refreshPower: () => Promise<void>;
@@ -231,6 +255,10 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   traceGroups: [],
   traceSignalConfigs: {},
   expandedBuses: [],
+  waveMarkers: [],
+  snapToEdge: true,
+  zoomHistory: [],
+  zoomHistoryIndex: -1,
   coverageReport: null,
   powerReport: null,
   assertionsReport: null,
@@ -548,6 +576,8 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
         showWelcome: false,
         sourcePath: null,
         sourceText: "",
+        zoomHistory: [],
+        zoomHistoryIndex: -1,
         statusMessage: `Loaded ${ws.title}`,
         errorMessage: null,
       });
@@ -570,6 +600,8 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
         showWelcome: false,
         sourcePath: null,
         sourceText: "",
+        zoomHistory: [],
+        zoomHistoryIndex: -1,
         statusMessage: `Loaded ${ws.title}`,
         errorMessage: null,
       });
@@ -718,16 +750,21 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
 
   async focusTime(tStart, tEnd, c1, c2) {
     const ws = get().workspace;
-    const endMax = Math.max(20, ws?.end_time ?? 100);
-    const ns = Math.max(0, Math.min(Math.round(tStart), endMax - 1));
-    const ne = Math.max(ns + 1, Math.min(Math.round(tEnd), endMax));
+    const wave = get().waveform;
+    const ts = resolveTimescale(wave, ws);
+    const step = ts.time_precision_step;
+    const endMax = Math.max(20, ws?.end_time ?? wave?.end_time ?? 100);
+    const ns = snapToTimescale(tStart, step, 0, Math.max(0, endMax - step));
+    const ne = Math.max(ns + step, snapToTimescale(tEnd, step, ns + step, endMax));
+    const snappedC1 = c1 !== null ? snapToTimescale(c1, step, 0, endMax) : null;
+    const snappedC2 = c2 !== null ? snapToTimescale(c2, step, 0, endMax) : null;
     try {
       await backend.applyUiCommand({
         action: "focus_time",
         t_start: ns,
         t_end: ne,
-        cursor_primary: c1 !== null ? Math.max(0, Math.round(c1)) : null,
-        cursor_secondary: c2 !== null ? Math.max(0, Math.round(c2)) : null,
+        cursor_primary: snappedC1,
+        cursor_secondary: snappedC2,
       });
       await get().refreshAll();
     } catch (e) {
@@ -739,16 +776,22 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
     const ws = get().workspace;
     if (!ws) return;
     const vp = ws.ui_state.viewport;
+    const ts = resolveTimescale(get().waveform, ws);
+    const step = ts.time_precision_step;
     const endMax = Math.max(20, ws.end_time);
-    const span = Math.max(2, vp.t_end - vp.t_start);
+    const span = Math.max(step * 2, vp.t_end - vp.t_start);
     const anchor =
       anchorTime ??
       (vp.cursor_primary !== null && vp.cursor_primary >= vp.t_start && vp.cursor_primary <= vp.t_end
         ? vp.cursor_primary
         : vp.t_start + span / 2);
-    const newSpan = Math.max(4, Math.min(endMax, Math.round(span * factor)));
+    const minSpan = Math.max(step * 4, 4);
+    const newSpan = Math.max(
+      minSpan,
+      Math.min(endMax, Math.round((span * factor) / step) * step || step),
+    );
     const rel = Math.max(0, Math.min(1, (anchor - vp.t_start) / span));
-    let ns = Math.round(anchor - newSpan * rel);
+    let ns = snapToTimescale(anchor - newSpan * rel, step, 0, endMax);
     let ne = ns + newSpan;
     if (ns < 0) {
       ns = 0;
@@ -756,16 +799,21 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
     }
     if (ne > endMax) {
       ne = endMax;
-      ns = Math.max(0, endMax - newSpan);
+      ns = snapToTimescale(Math.max(0, endMax - newSpan), step, 0, endMax);
     }
-    await get().focusTime(ns, Math.max(ns + 1, ne), vp.cursor_primary, vp.cursor_secondary);
+    await get().focusTime(ns, Math.max(ns + step, ne), vp.cursor_primary, vp.cursor_secondary);
   },
 
   async fitAll() {
     const ws = get().workspace;
     if (!ws) return;
     const vp = ws.ui_state.viewport;
-    await get().focusTime(0, Math.max(20, ws.end_time), vp.cursor_primary, vp.cursor_secondary);
+    const fullEnd = Math.max(20, ws.end_time);
+    if (vp.t_start !== 0 || vp.t_end !== fullEnd) {
+      await get().zoomToWindow(0, fullEnd);
+      return;
+    }
+    await get().focusTime(0, fullEnd, vp.cursor_primary, vp.cursor_secondary);
   },
 
   async toggleWatchSignal(path) {
@@ -1496,6 +1544,7 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
       groups: structuredClone(s.traceGroups),
       signalConfigs: structuredClone(s.traceSignalConfigs),
       expandedBuses: [...s.expandedBuses],
+      markers: structuredClone(s.waveMarkers),
       radix: s.radix,
       viewport: vp ? { ...vp } : undefined,
     };
@@ -1517,7 +1566,10 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
         // jsdom fallback
       }
     }
-    set({ statusMessage: `Saved .svppw layout (${layout.signals.length} signals, ${layout.groups.length} groups)` });
+    const markerCnt = layout.markers?.length ?? 0;
+    set({
+      statusMessage: `Saved .svppw layout (${layout.signals.length} signals, ${layout.groups.length} groups, ${markerCnt} markers)`,
+    });
     return json;
   },
 
@@ -1528,26 +1580,180 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
         throw new Error("Invalid .svppw layout file (expected schema svpp.wave_layout/1)");
       }
       await backend.applyUiCommand({ action: "set_watched_signals", signals: parsed.signals });
+      const ts = resolveTimescale(get().waveform, get().workspace);
+      const endMax = Math.max(20, get().workspace?.end_time ?? get().waveform?.end_time ?? 100);
       if (parsed.viewport) {
         await backend.applyUiCommand({
           action: "focus_time",
-          t_start: parsed.viewport.t_start,
-          t_end: parsed.viewport.t_end,
-          cursor_primary: parsed.viewport.cursor_primary ?? null,
-          cursor_secondary: parsed.viewport.cursor_secondary ?? null,
+          t_start: snapToTimescale(parsed.viewport.t_start, ts.time_precision_step, 0, endMax),
+          t_end: snapToTimescale(parsed.viewport.t_end, ts.time_precision_step, 0, endMax),
+          cursor_primary:
+            parsed.viewport.cursor_primary !== null && parsed.viewport.cursor_primary !== undefined
+              ? snapToTimescale(parsed.viewport.cursor_primary, ts.time_precision_step, 0, endMax)
+              : null,
+          cursor_secondary:
+            parsed.viewport.cursor_secondary !== null && parsed.viewport.cursor_secondary !== undefined
+              ? snapToTimescale(parsed.viewport.cursor_secondary, ts.time_precision_step, 0, endMax)
+              : null,
         });
       }
+      const restoredMarkers = normalizeMarkers(parsed.markers, ts.time_precision_step, endMax);
       set({
         traceGroups: Array.isArray(parsed.groups) ? parsed.groups : [],
         traceSignalConfigs: parsed.signalConfigs ?? {},
         expandedBuses: Array.isArray(parsed.expandedBuses) ? parsed.expandedBuses : [],
+        waveMarkers: restoredMarkers,
         radix: parsed.radix ?? get().radix,
-        statusMessage: `Loaded .svppw layout (${parsed.signals.length} signals)`,
+        statusMessage: `Loaded .svppw layout (${parsed.signals.length} signals, ${restoredMarkers.length} markers)`,
         errorMessage: null,
       });
       await get().refreshAll();
     } catch (e) {
       set({ errorMessage: String(e) });
+    }
+  },
+
+  addWaveMarker(time, label, color) {
+    const s = get();
+    const ts = resolveTimescale(s.waveform, s.workspace);
+    const endMax = Math.max(20, s.workspace?.end_time ?? s.waveform?.end_time ?? 100);
+    const { marker, markers } = createMarker(
+      s.waveMarkers,
+      time,
+      ts.time_precision_step,
+      0,
+      endMax,
+      label,
+      color,
+    );
+    set({
+      waveMarkers: markers,
+      statusMessage: `Added marker ${marker.label} @ ${marker.time}${ts.time_unit_label === "ticks" ? "t" : ts.time_unit_label}`,
+    });
+    return marker;
+  },
+
+  renameWaveMarker(id, label) {
+    set((s) => ({ waveMarkers: renameMarker(s.waveMarkers, id, label) }));
+  },
+
+  recolorWaveMarker(id, color) {
+    set((s) => ({ waveMarkers: recolorMarker(s.waveMarkers, id, color) }));
+  },
+
+  deleteWaveMarker(id) {
+    set((s) => ({ waveMarkers: deleteMarker(s.waveMarkers, id) }));
+  },
+
+  setSnapToEdge(snapToEdge) {
+    set({ snapToEdge });
+  },
+
+  async zoomToWindow(tStart, tEnd) {
+    const s = get();
+    const ws = s.workspace;
+    const wave = s.waveform;
+    const vp = ws?.ui_state.viewport;
+    const ts = resolveTimescale(wave, ws);
+    const step = ts.time_precision_step;
+    const endMax = Math.max(20, ws?.end_time ?? wave?.end_time ?? 100);
+    const prevStart = vp?.t_start ?? wave?.t_start ?? 0;
+    const prevEnd = vp?.t_end ?? wave?.t_end ?? endMax;
+    const ns = snapToTimescale(Math.min(tStart, tEnd), step, 0, Math.max(0, endMax - step));
+    const ne = Math.max(ns + step, snapToTimescale(Math.max(tStart, tEnd), step, ns + step, endMax));
+
+    set((cur) => {
+      const base =
+        cur.zoomHistory.length === 0
+          ? [{ t_start: prevStart, t_end: prevEnd }]
+          : cur.zoomHistory.slice(0, cur.zoomHistoryIndex + 1);
+      const last = base[base.length - 1];
+      const nextHist =
+        last && last.t_start === ns && last.t_end === ne
+          ? base
+          : [...base, { t_start: ns, t_end: ne }].slice(-40);
+      return {
+        zoomHistory: nextHist,
+        zoomHistoryIndex: nextHist.length - 1,
+      };
+    });
+
+    await get().focusTime(
+      ns,
+      ne,
+      vp?.cursor_primary ?? wave?.cursor_primary ?? null,
+      vp?.cursor_secondary ?? wave?.cursor_secondary ?? null,
+    );
+  },
+
+  async zoomBack() {
+    const s = get();
+    if (s.zoomHistoryIndex <= 0 || s.zoomHistory.length === 0) return;
+    const nextIdx = s.zoomHistoryIndex - 1;
+    const target = s.zoomHistory[nextIdx];
+    if (!target) return;
+    set({ zoomHistoryIndex: nextIdx });
+    const vp = s.workspace?.ui_state.viewport;
+    await get().focusTime(
+      target.t_start,
+      target.t_end,
+      vp?.cursor_primary ?? s.waveform?.cursor_primary ?? null,
+      vp?.cursor_secondary ?? s.waveform?.cursor_secondary ?? null,
+    );
+  },
+
+  async zoomForward() {
+    const s = get();
+    if (s.zoomHistoryIndex < 0 || s.zoomHistoryIndex >= s.zoomHistory.length - 1) return;
+    const nextIdx = s.zoomHistoryIndex + 1;
+    const target = s.zoomHistory[nextIdx];
+    if (!target) return;
+    set({ zoomHistoryIndex: nextIdx });
+    const vp = s.workspace?.ui_state.viewport;
+    await get().focusTime(
+      target.t_start,
+      target.t_end,
+      vp?.cursor_primary ?? s.waveform?.cursor_primary ?? null,
+      vp?.cursor_secondary ?? s.waveform?.cursor_secondary ?? null,
+    );
+  },
+
+  async whySignalValue(path) {
+    const s = get();
+    const c1 = s.workspace?.ui_state.viewport.cursor_primary ?? s.waveform?.cursor_primary ?? s.workspace?.end_time ?? 0;
+    const row = s.waveform?.rows.find((r) => r.path === path);
+    const valStr = row ? row.value_at_c1 : "current value";
+    set({ selectedSignal: path });
+    await get().runCone(path, c1);
+    set({
+      activeDockPanel: "proposals",
+      statusMessage: `Analyzing why ${path} = ${valStr} @ t=${c1}`,
+    });
+    void get().askOllama(`Why does ${path} have value ${valStr} at time ${c1}?`, [path]);
+  },
+
+  async goToSignalSource(path) {
+    const s = get();
+    set({ selectedSignal: path });
+    const shortName = path.split(".").pop() ?? path;
+    const srcText = s.sourceText;
+    const srcFile = s.sourcePath ?? s.workspace?.source_files[0] ?? null;
+    if (srcFile && srcText) {
+      const lines = srcText.split(/\r?\n/);
+      const re = new RegExp(`\\b${shortName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`);
+      const foundIdx = lines.findIndex((ln) => re.test(ln));
+      if (foundIdx >= 0) {
+        set({ activeDockPanel: "source" });
+        await get().focusSource(srcFile, foundIdx + 1);
+        return;
+      }
+    }
+    // Fallback: compute driver cone which populates focused_source from WaveDb
+    await get().runCone(path);
+    const focus = get().workspace?.focused_source;
+    if (focus) {
+      set({ activeDockPanel: "source" });
+      await get().focusSource(focus.file, focus.line);
     }
   },
 

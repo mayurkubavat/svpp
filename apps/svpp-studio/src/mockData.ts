@@ -292,6 +292,11 @@ export function createMockWorkspace(demo: DemoKey = "x-origin"): WorkspaceSummar
       demo_key: "tristate",
       source_path: null,
       end_time: 120,
+      timeunit_exp: -9,
+      timeprecision_exp: -12,
+      time_precision_step: 1,
+      time_unit_label: "ps",
+      timescale_str: "1ns / 1ps",
       signal_count: 7,
       driver_port: 7474,
       mcp_bridge: {
@@ -361,6 +366,11 @@ export function createMockWorkspace(demo: DemoKey = "x-origin"): WorkspaceSummar
       demo_key: "counter",
       source_path: null,
       end_time: 160,
+      timeunit_exp: -9,
+      timeprecision_exp: -9,
+      time_precision_step: 1,
+      time_unit_label: "ns",
+      timescale_str: "1ns / 1ns",
       signal_count: 5,
       driver_port: 7474,
       mcp_bridge: {
@@ -470,6 +480,11 @@ export function createMockWorkspace(demo: DemoKey = "x-origin"): WorkspaceSummar
     demo_key: "x-origin",
     source_path: null,
     end_time: 140,
+    timeunit_exp: -9,
+    timeprecision_exp: -9,
+    time_precision_step: 1,
+    time_unit_label: "ns",
+    timescale_str: "1ns / 1ns",
     signal_count: 9,
     driver_port: 7474,
     mcp_bridge: {
@@ -608,12 +623,39 @@ export function createMockWaveformWindow(ws: WorkspaceSummary): WaveformWindowPa
     };
   };
 
+  const rows = ws.ui_state.watched_signals.map(buildRow);
+  const c1 = vp.cursor_primary ?? ws.end_time;
+  const deltaCycles = rows.flatMap((row, idx) => {
+    const hit = row.segments.find((seg) => seg.t_start === c1);
+    if (!hit) return [];
+    return [
+      {
+        path: row.path,
+        width: row.width,
+        time: c1,
+        delta: idx % 3,
+        value: hit.value,
+        hex: hit.hex,
+        has_x: hit.has_x,
+        has_z: hit.has_z,
+        forced: hit.forced,
+        source_loc: ws.focused_source ? `${ws.focused_source.file}:${ws.focused_source.line}` : null,
+      },
+    ];
+  });
+
   return {
     t_start: tStart,
     t_end: tEnd,
     end_time: ws.end_time,
+    timeunit_exp: ws.timeunit_exp ?? -9,
+    timeprecision_exp: ws.timeprecision_exp ?? -9,
+    time_precision_step: ws.time_precision_step ?? 1,
+    time_unit_label: ws.time_unit_label ?? "ns",
+    timescale_str: ws.timescale_str ?? "1ns / 1ns",
     cursor_primary: vp.cursor_primary,
     cursor_secondary: vp.cursor_secondary,
-    rows: ws.ui_state.watched_signals.map(buildRow),
+    rows,
+    delta_cycles: deltaCycles,
   };
 }

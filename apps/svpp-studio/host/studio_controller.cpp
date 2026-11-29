@@ -19,6 +19,11 @@ namespace {
 
 constexpr size_t kMaxBufferedEvents = 128;
 
+constexpr int32_t SignedExpToI32(int8_t exp) noexcept {
+  const auto u = static_cast<uint8_t>(exp);
+  return (u >= 128u) ? (static_cast<int32_t>(u) - 256) : static_cast<int32_t>(u);
+}
+
 }  // namespace
 
 StudioController::StudioController(std::optional<std::filesystem::path> mailbox_dir,
@@ -122,6 +127,8 @@ Status StudioController::LoadWaveformFileUnlocked(const std::filesystem::path& p
   diagnostics_.clear();
 
   ir::SimDesign synth;
+  synth.timescale.unit_exp = SignedExpToI32(db.TimeunitExp());
+  synth.timescale.precision_exp = SignedExpToI32(db.TimescaleExp());
   std::unordered_map<std::string, ScopeId> scope_ids;
   auto get_scope = [&](const std::string& sc_path) -> ScopeId {
     if (const auto it = scope_ids.find(sc_path); it != scope_ids.end()) {

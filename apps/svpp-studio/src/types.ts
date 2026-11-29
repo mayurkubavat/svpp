@@ -3,13 +3,14 @@
 
 import type { ThemeId } from "./themes";
 
-export type Radix = "hex" | "bin" | "dec" | "signed" | "ascii";
+export type Radix = "hex" | "bin" | "dec" | "signed" | "oct" | "ascii";
 export type LayoutPreset = "debug" | "wave-source" | "full";
 export type ThemeMode = ThemeId;
 export type DemoKey = "x-origin" | "counter" | "tristate";
 export type SseTransportMode = "sse" | "polling" | "mock";
 
-export type TraceDisplayMode = "digital" | "analog";
+export type TraceDisplayMode = "digital" | "analog" | "analog_linear";
+export type TraceRowHeight = "compact" | "normal" | "tall";
 export type TraceColorPreset =
   | "default"
   | "indigo"
@@ -23,6 +24,7 @@ export interface TraceSignalConfig {
   radix?: Radix;
   color?: TraceColorPreset;
   displayMode?: TraceDisplayMode;
+  rowHeight?: TraceRowHeight;
   groupId?: string | null;
 }
 
@@ -33,6 +35,41 @@ export interface TraceGroup {
   color?: TraceColorPreset;
 }
 
+export interface WaveMarker {
+  id: string;
+  label: string;
+  time: number;
+  color: TraceColorPreset;
+  note?: string;
+}
+
+export interface TimescaleFields {
+  timeunit_exp?: number;
+  timeprecision_exp?: number;
+  time_precision_step?: number;
+  time_unit_label?: string;
+  timescale_str?: string;
+}
+
+export interface DeltaCycleEntry {
+  path: string;
+  width: number;
+  time: number;
+  delta: number;
+  value: string;
+  hex: string;
+  has_x: boolean;
+  has_z: boolean;
+  forced: boolean;
+  source_loc: string | null;
+}
+
+export interface DeltaCyclesPayload extends TimescaleFields {
+  time: number;
+  total: number;
+  transitions: DeltaCycleEntry[];
+}
+
 export interface SvppwLayout {
   schema: "svpp.wave_layout/1";
   version: 1;
@@ -40,6 +77,7 @@ export interface SvppwLayout {
   groups: TraceGroup[];
   signalConfigs: Record<string, TraceSignalConfig>;
   expandedBuses: string[];
+  markers?: WaveMarker[];
   radix?: Radix;
   viewport?: UiViewport;
 }
@@ -132,13 +170,14 @@ export interface SignalTraceRow {
   segments: WaveSegment[];
 }
 
-export interface WaveformWindowPayload {
+export interface WaveformWindowPayload extends TimescaleFields {
   t_start: number;
   t_end: number;
   end_time: number;
   cursor_primary: number | null;
   cursor_secondary: number | null;
   rows: SignalTraceRow[];
+  delta_cycles?: DeltaCycleEntry[];
 }
 
 export interface SourceFocus {
@@ -588,7 +627,7 @@ export interface WhatIfResponse {
   changed_signals: WhatIfSignalDiff[];
 }
 
-export interface WorkspaceSummary {
+export interface WorkspaceSummary extends TimescaleFields {
   title: string;
   demo_key: string | null;
   source_path: string | null;

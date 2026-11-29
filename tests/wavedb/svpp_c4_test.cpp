@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -411,6 +412,53 @@ TEST(SvppMcpTest, ForceDepositBreakpointAndWaveWriteFstTools) {
   ASSERT_TRUE(loaded.has_value()) << loaded.error().Format();
   EXPECT_TRUE(loaded->FindSignal("top.cnt").has_value());
   std::filesystem::remove(fst_out);
+}
+
+TEST(WaveDbTimescaleDeltaTest, VcdTimescaleAndDeltaTransitionsAtTime) {
+  // 1. Direct WaveDb delta-cycle transitions ordering at a single timestamp.
+  svpp::wavedb::WaveDb db;
+  const auto s_a = db.AddSignal("top.a", 1, false);
+  const auto s_b = db.AddSignal("top.b", 8, false);
+  db.SetTimeunitExp(-9);
+  db.SetTimescaleExp(-12);
+  EXPECT_EQ(db.TimeunitExp(), -9);
+  EXPECT_EQ(db.TimescaleExp(), -12);
+
+  db.RecordTransition(s_a, 10, 0, svpp::Logic4::FromU64(1, 0));
+  db.RecordTransition(s_b, 10, 1, svpp::Logic4::FromU64(8, 0x12));
+  db.RecordTransition(s_a, 10, 2, svpp::Logic4::FromU64(1, 1));
+  db.RecordTransition(s_b, 20, 0, svpp::Logic4::FromU64(8, 0x34));
+
+  const auto at10 = db.TransitionsAtTime(10);
+  ASSERT_EQ(at10.size(), 3u);
+  EXPECT_EQ(at10[0].path, "top.a");
+  EXPECT_EQ(at10[0].delta, 0u);
+  EXPECT_EQ(at10[1].path, "top.b");
+  EXPECT_EQ(at10[1].delta, 1u);
+  EXPECT_EQ(at10[2].path, "top.a");
+  EXPECT_EQ(at10[2].delta, 2u);
+
+  const auto filtered = db.TransitionsAtTime(10, {"top.b"});
+  ASSERT_EQ(filtered.size(), 1u);
+  EXPECT_EQ(filtered[0].path, "top.b");
+  EXPECT_EQ(filtered[0].delta, 1u);
+
+  // 2. VCD `$timescale 10ps $end` parsing sets both timeunit & timeprecision exponents.
+  const auto vcd_path = std::filesystem::temp_directory_path() / "svpp_timescale_vcd_test.vcd";
+  {
+    std::ofstream out(vcd_path);
+    out << "$timescale\n  10ps\n$end\n"
+           "$scope module top $end\n"
+           "$var wire 1 ! clk $end\n"
+           "$upscope $end\n"
+           "$enddefinitions $end\n"
+           "#0\n0!\n#5\n1!\n";
+  }
+  auto vcd_db = svpp::wavedb::WaveDb::LoadVcd(vcd_path);
+  ASSERT_TRUE(vcd_db.has_value()) << vcd_db.error().Format();
+  EXPECT_EQ(vcd_db->TimescaleExp(), -11);
+  EXPECT_EQ(vcd_db->TimeunitExp(), -11);
+  std::filesystem::remove(vcd_path);
 }
 
 }  // namespace

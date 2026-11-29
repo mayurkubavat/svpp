@@ -362,6 +362,7 @@ void WaveDb::RegisterDesign(const ir::SimDesign& design) {
   dropped_branches_ = 0;
   dropped_events_ = 0;
   timescale_exp_ = static_cast<int8_t>(design.timescale.precision_exp);
+  timeunit_exp_ = static_cast<int8_t>(design.timescale.unit_exp);
 
   source_files_.reserve(design.files.size());
   for (const ir::SourceFileInfo& f : design.files) {
@@ -569,7 +570,47 @@ Result<WaveDb> WaveDb::LoadVcd(const std::filesystem::path& path, uint64_t max_w
   std::vector<std::string> scope_stack;
   std::unordered_map<std::string, std::vector<SignalId>> id_map;
   bool in_header = true;
+  bool in_timescale = false;
   uint64_t cur_time = 0;
+
+  auto parse_vcd_timescale = [](std::string_view raw) -> std::optional<int8_t> {
+    size_t i = 0;
+    while (i < raw.size() && (raw[i] >= '0' && raw[i] <= '9')) {
+      ++i;
+    }
+    if (i == 0u || i >= raw.size()) {
+      return std::nullopt;
+    }
+    const std::string_view mag = raw.substr(0, i);
+    const std::string_view unit = raw.substr(i);
+    int8_t mag_off = 0;
+    if (mag == "1") {
+      mag_off = 0;
+    } else if (mag == "10") {
+      mag_off = 1;
+    } else if (mag == "100") {
+      mag_off = 2;
+    } else {
+      return std::nullopt;
+    }
+    int8_t base = -9;
+    if (unit == "s") {
+      base = 0;
+    } else if (unit == "ms") {
+      base = -3;
+    } else if (unit == "us") {
+      base = -6;
+    } else if (unit == "ns") {
+      base = -9;
+    } else if (unit == "ps") {
+      base = -12;
+    } else if (unit == "fs") {
+      base = -15;
+    } else {
+      return std::nullopt;
+    }
+    return static_cast<int8_t>(base + mag_off);
+  };
 
   std::string line;
   while (std::getline(in, line)) {
@@ -579,7 +620,42 @@ Result<WaveDb> WaveDb::LoadVcd(const std::filesystem::path& path, uint64_t max_w
       continue;
     }
     if (in_header) {
-      if (tok == "$scope") {
+      if (in_timescale) {
+        if (tok == "$end") {
+          in_timescale = false;
+        } else {
+          if (const auto exp = parse_vcd_timescale(tok); exp.has_value()) {
+            db.SetTimescaleExp(*exp);
+            db.SetTimeunitExp(*exp);
+          }
+          std::string next_tok;
+          while (iss >> next_tok) {
+            if (next_tok == "$end") {
+              in_timescale = false;
+              break;
+            }
+            if (const auto exp = parse_vcd_timescale(next_tok); exp.has_value()) {
+              db.SetTimescaleExp(*exp);
+              db.SetTimeunitExp(*exp);
+            }
+          }
+        }
+        continue;
+      }
+      if (tok == "$timescale") {
+        in_timescale = true;
+        std::string ts_tok;
+        while (iss >> ts_tok) {
+          if (ts_tok == "$end") {
+            in_timescale = false;
+            break;
+          }
+          if (const auto exp = parse_vcd_timescale(ts_tok); exp.has_value()) {
+            db.SetTimescaleExp(*exp);
+            db.SetTimeunitExp(*exp);
+          }
+        }
+      } else if (tok == "$scope") {
         std::string kind;
         std::string name;
         if (iss >> kind >> name) {
@@ -697,6 +773,61 @@ std::optional<WaveTransition> WaveDb::ValueAt(SignalId sig, uint64_t time) const
 std::optional<WaveTransition> WaveDb::ValueAtPath(std::string_view path, uint64_t time) const {
   const auto sid = FindSignal(path);
   return sid.has_value() ? ValueAt(*sid, time) : std::nullopt;
+}
+
+std::vector<DeltaTransitionEntry> WaveDb::TransitionsAtTime(
+    uint64_t time, const std::vector<std::string>& filter_signals, size_t max_entries) const {
+  std::vector<DeltaTransitionEntry> out;
+  auto collect_signal = [&](const WaveSignalRecord& rec) {
+    const auto& tx = rec.transitions;
+    if (tx.empty()) {
+      return;
+    }
+    auto it =
+        std::ranges::lower_bound(tx, time, {}, [](const WaveTransition& w) { return w.time; });
+    for (; it != tx.end() && it->time == time; ++it) {
+      std::string loc;
+      if (it->driver.IsValid() && it->driver.Index() < process_meta_.size()) {
+        loc = process_meta_[it->driver.Index()].source_loc;
+      }
+      const std::string val_str = it->value.FormatCompactSv();
+      out.push_back(DeltaTransitionEntry{
+          .path = rec.path,
+          .width = rec.width,
+          .time = it->time,
+          .delta = it->delta,
+          .value = val_str,
+          .hex = val_str,
+          .has_x = it->value.HasX(),
+          .has_z = it->value.HasZ(),
+          .forced = it->forced,
+          .source_loc = std::move(loc),
+      });
+    }
+  };
+
+  if (!filter_signals.empty()) {
+    for (const std::string& p : filter_signals) {
+      if (const auto sid = FindSignal(p); sid.has_value() && sid->Index() < signals_.size()) {
+        collect_signal(signals_[sid->Index()]);
+      }
+    }
+  } else {
+    for (const WaveSignalRecord& rec : signals_) {
+      collect_signal(rec);
+    }
+  }
+
+  std::ranges::sort(out, [](const DeltaTransitionEntry& a, const DeltaTransitionEntry& b) {
+    if (a.delta != b.delta) {
+      return a.delta < b.delta;
+    }
+    return a.path < b.path;
+  });
+  if (out.size() > max_entries) {
+    out.resize(max_entries);
+  }
+  return out;
 }
 
 size_t WaveDb::TotalTransitions() const noexcept {

@@ -212,6 +212,8 @@ class StudioController {
   std::string BuildWaveformWindowJsonUnlocked(const std::vector<std::string>& filter_sigs,
                                               std::optional<uint64_t> t_start,
                                               std::optional<uint64_t> t_end) const;
+  std::string BuildDeltaCyclesJsonUnlocked(uint64_t query_time,
+                                           const std::vector<std::string>& filter_sigs) const;
   void PublishMailboxStateUnlocked();
   void PublishEvent(std::string event, std::string data_json);
 

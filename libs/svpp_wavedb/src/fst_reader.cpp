@@ -412,6 +412,7 @@ Result<WaveDb> WaveDb::LoadFst(const std::filesystem::path& path, uint64_t max_w
 
   WaveDb db;
   db.SetTimescaleExp(hdr_timescale);
+  db.SetTimeunitExp(hdr_timescale);
   if (max_wave_bytes > 0u) {
     db.SetMemoryCapBytes(max_wave_bytes);
   }
