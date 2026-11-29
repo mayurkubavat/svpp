@@ -77,9 +77,14 @@ void FillVpiValue(const Logic4& lv, p_vpi_value value_p, std::deque<std::string>
         bool any_z = false;
         bool all_z = true;
         bool all_x = true;
+        uint32_t bits_in_oct = 0;
         for (uint32_t k = 0; k < 3u; ++k) {
           const uint32_t bit = d * 3u + k;
-          const Bit4 b = (bit < lv.Width()) ? lv.Bit(bit) : Bit4::kZero;
+          if (bit >= lv.Width()) {
+            continue;
+          }
+          ++bits_in_oct;
+          const Bit4 b = lv.Bit(bit);
           if (b == Bit4::kOne) {
             val |= (1u << k);
             all_z = false;
@@ -95,7 +100,9 @@ void FillVpiValue(const Logic4& lv, p_vpi_value value_p, std::deque<std::string>
             all_z = false;
           }
         }
-        if (all_x) {
+        if (bits_in_oct == 0u) {
+          oct.push_back('0');
+        } else if (all_x) {
           oct.push_back('x');
         } else if (all_z) {
           oct.push_back('z');

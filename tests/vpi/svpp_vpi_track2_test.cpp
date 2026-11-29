@@ -101,6 +101,9 @@ TEST(SvppVpiTrack2Test, FourStateVectorAndHexFormatsRoundTrip) {
   constexpr std::string_view kSv = R"sv(
     module top;
       logic [11:0] bus = 12'b1010_xxxx_zzzz;
+      logic [3:0]  nib_x = 4'bxxxx;
+      logic [3:0]  nib_z = 4'bzzzz;
+      logic [3:0]  nib_mix = 4'b1xxx;
       initial begin
         #5;
         $finish;
@@ -121,6 +124,18 @@ TEST(SvppVpiTrack2Test, FourStateVectorAndHexFormatsRoundTrip) {
   vh.format = vpiHexStrVal;
   vpi_get_value(h, &vh);
   EXPECT_STREQ(vh.value.str, "axz");
+
+  // IEEE 1800 §38.3.2 octal formatting on non-multiple-of-3 widths (4-bit).
+  s_vpi_value vo{};
+  vo.format = vpiOctStrVal;
+  vpi_get_value(vpi_handle_by_name("top.nib_x", nullptr), &vo);
+  EXPECT_STREQ(vo.value.str, "xx");
+  vo.format = vpiOctStrVal;
+  vpi_get_value(vpi_handle_by_name("top.nib_z", nullptr), &vo);
+  EXPECT_STREQ(vo.value.str, "zz");
+  vo.format = vpiOctStrVal;
+  vpi_get_value(vpi_handle_by_name("top.nib_mix", nullptr), &vo);
+  EXPECT_STREQ(vo.value.str, "1x");
 
   s_vpi_value vb{};
   vb.format = vpiBinStrVal;

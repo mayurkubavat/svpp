@@ -241,4 +241,38 @@ TEST(SvppDpiTrack2Test, WideVectorsPackedStructsAndScalarLogicMarshaling) {
   EXPECT_NE(res->stdout_text.find("SC x=x/x z=z/z o=0/0"), std::string::npos) << res->stdout_text;
 }
 
+TEST(SvppDpiTrack2Test, ScalarLogicAndBitOpenArrayVecValAsanSafe) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      import "DPI-C" function void c_open_array_scalar_vecval(
+          inout logic l_arr[], inout bit b_arr[]);
+
+      logic l_arr[0:3];
+      bit   b_arr[0:3];
+
+      initial begin
+        l_arr[0] = 1'b0; l_arr[1] = 1'b1; l_arr[2] = 1'bx; l_arr[3] = 1'bz;
+        b_arr[0] = 1'b0; b_arr[1] = 1'b1; b_arr[2] = 1'b0; b_arr[3] = 1'b1;
+        c_open_array_scalar_vecval(l_arr, b_arr);
+        $display("SC_OA l=%b%b%b%b b=%b%b%b%b",
+                 l_arr[0], l_arr[1], l_arr[2], l_arr[3],
+                 b_arr[0], b_arr[1], b_arr[2], b_arr[3]);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("dpi_scalar_oa.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::Kernel kernel(*design);
+  svpp::dpi::DpiRuntime dpi;
+  ASSERT_TRUE(dpi.LoadLibrary(SVPP_DPI_TRACK2_LIB_PATH).has_value());
+  dpi.Attach(*design, kernel);
+
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_NE(res->stdout_text.find("SC_OA l=10xz b=1010"), std::string::npos) << res->stdout_text;
+}
+
 }  // namespace

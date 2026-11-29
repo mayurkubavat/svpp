@@ -547,7 +547,24 @@ void svPutBitArrElem1VecVal(const svOpenArrayHandle d, const svBitVecVal* s, int
   if (ptr == nullptr) {
     return;
   }
-  std::memcpy(ptr, s, box->WordsPerElem() * sizeof(svBitVecVal));
+  if (box->elem_dpi_type == svpp::ir::DpiTypeKind::kBitScalar) {
+    *static_cast<svBit*>(ptr) = static_cast<svBit>(s[0] & 1u);
+    return;
+  }
+  if (box->elem_dpi_type == svpp::ir::DpiTypeKind::kLogicScalar) {
+    *static_cast<svLogic*>(ptr) = ((s[0] & 1u) != 0u) ? sv_1 : sv_0;
+    return;
+  }
+  if (box->elem_dpi_type != svpp::ir::DpiTypeKind::kBitVec &&
+      box->elem_dpi_type != svpp::ir::DpiTypeKind::kInt32 &&
+      box->elem_dpi_type != svpp::ir::DpiTypeKind::kUint32) {
+    return;
+  }
+  const size_t nbytes = box->WordsPerElem() * sizeof(svBitVecVal);
+  if (box->elem_stride_bytes < nbytes) {
+    return;
+  }
+  std::memcpy(ptr, s, nbytes);
 }
 
 void svGetBitArrElem1VecVal(svBitVecVal* d, const svOpenArrayHandle s, int indx1) {
@@ -559,7 +576,25 @@ void svGetBitArrElem1VecVal(svBitVecVal* d, const svOpenArrayHandle s, int indx1
   if (ptr == nullptr) {
     return;
   }
-  std::memcpy(d, ptr, box->WordsPerElem() * sizeof(svBitVecVal));
+  if (box->elem_dpi_type == svpp::ir::DpiTypeKind::kBitScalar) {
+    d[0] = static_cast<svBitVecVal>(*static_cast<const svBit*>(ptr) & 1u);
+    return;
+  }
+  if (box->elem_dpi_type == svpp::ir::DpiTypeKind::kLogicScalar) {
+    const svLogic v = *static_cast<const svLogic*>(ptr);
+    d[0] = (v == sv_1) ? 1u : 0u;
+    return;
+  }
+  if (box->elem_dpi_type != svpp::ir::DpiTypeKind::kBitVec &&
+      box->elem_dpi_type != svpp::ir::DpiTypeKind::kInt32 &&
+      box->elem_dpi_type != svpp::ir::DpiTypeKind::kUint32) {
+    return;
+  }
+  const size_t nbytes = box->WordsPerElem() * sizeof(svBitVecVal);
+  if (box->elem_stride_bytes < nbytes) {
+    return;
+  }
+  std::memcpy(d, ptr, nbytes);
 }
 
 void svPutLogicArrElem1VecVal(const svOpenArrayHandle d, const svLogicVecVal* s, int indx1) {
@@ -571,7 +606,24 @@ void svPutLogicArrElem1VecVal(const svOpenArrayHandle d, const svLogicVecVal* s,
   if (ptr == nullptr) {
     return;
   }
-  std::memcpy(ptr, s, box->WordsPerElem() * sizeof(svLogicVecVal));
+  if (box->elem_dpi_type == svpp::ir::DpiTypeKind::kLogicScalar) {
+    const uint32_t a = s[0].aval & 1u;
+    const uint32_t b = s[0].bval & 1u;
+    *static_cast<svLogic*>(ptr) = static_cast<svLogic>((b << 1u) | a);
+    return;
+  }
+  if (box->elem_dpi_type == svpp::ir::DpiTypeKind::kBitScalar) {
+    *static_cast<svBit*>(ptr) = ((s[0].bval & 1u) == 0u && (s[0].aval & 1u) != 0u) ? sv_1 : sv_0;
+    return;
+  }
+  if (box->elem_dpi_type != svpp::ir::DpiTypeKind::kLogicVec) {
+    return;
+  }
+  const size_t nbytes = box->WordsPerElem() * sizeof(svLogicVecVal);
+  if (box->elem_stride_bytes < nbytes) {
+    return;
+  }
+  std::memcpy(ptr, s, nbytes);
 }
 
 void svGetLogicArrElem1VecVal(svLogicVecVal* d, const svOpenArrayHandle s, int indx1) {
@@ -583,7 +635,25 @@ void svGetLogicArrElem1VecVal(svLogicVecVal* d, const svOpenArrayHandle s, int i
   if (ptr == nullptr) {
     return;
   }
-  std::memcpy(d, ptr, box->WordsPerElem() * sizeof(svLogicVecVal));
+  if (box->elem_dpi_type == svpp::ir::DpiTypeKind::kLogicScalar) {
+    const auto v = static_cast<uint32_t>(*static_cast<const svLogic*>(ptr));
+    d[0].aval = v & 1u;
+    d[0].bval = (v >> 1u) & 1u;
+    return;
+  }
+  if (box->elem_dpi_type == svpp::ir::DpiTypeKind::kBitScalar) {
+    d[0].aval = static_cast<uint32_t>(*static_cast<const svBit*>(ptr) & 1u);
+    d[0].bval = 0u;
+    return;
+  }
+  if (box->elem_dpi_type != svpp::ir::DpiTypeKind::kLogicVec) {
+    return;
+  }
+  const size_t nbytes = box->WordsPerElem() * sizeof(svLogicVecVal);
+  if (box->elem_stride_bytes < nbytes) {
+    return;
+  }
+  std::memcpy(d, ptr, nbytes);
 }
 
 }  // extern "C"

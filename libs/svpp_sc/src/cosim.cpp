@@ -3,6 +3,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <unordered_set>
 
 namespace svpp::sc {
 
@@ -152,8 +153,7 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
       if (const auto next_sc = sc_.NextEventTime(time);
           next_sc.has_value() && *next_sc > time &&
           (!max_time_.has_value() || *next_sc <= *max_time_) &&
-          (!last_scheduled_sc_time_.has_value() || *next_sc > *last_scheduled_sc_time_)) {
-        last_scheduled_sc_time_ = next_sc;
+          scheduled_sc_times_.insert(*next_sc).second) {
         kernel_.ScheduleAfterDelay(*next_sc - time, []() {});
       }
     }
@@ -165,7 +165,7 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
     CosimReport& rep_;
     XGuardMode mode_;
     std::optional<uint64_t> max_time_;
-    std::optional<uint64_t> last_scheduled_sc_time_;
+    std::unordered_set<uint64_t> scheduled_sc_times_;
     std::optional<Error>& fatal_;
   };
 

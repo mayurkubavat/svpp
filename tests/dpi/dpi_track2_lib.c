@@ -185,3 +185,25 @@ svLogic c_scalar_logic_invert(svLogic in_bit, svLogic* out_bit) {
   }
   return res;
 }
+
+/* 6. Scalar 1-bit `logic[]` and `bit[]` open arrays accessed via `*ArrElem1VecVal` (ASan safe!). */
+void c_open_array_scalar_vecval(svOpenArrayHandle l_arr, svOpenArrayHandle b_arr) {
+  int l_low = svLow(l_arr, 1);
+  int l_high = svHigh(l_arr, 1);
+  for (int i = l_low; i <= l_high; ++i) {
+    svLogicVecVal v = {0u, 0u};
+    svGetLogicArrElem1VecVal(&v, l_arr, i);
+    if (v.bval == 0u) {
+      v.aval ^= 1u; /* Flip known 0/1; preserve X/Z! */
+    }
+    svPutLogicArrElem1VecVal(l_arr, &v, i);
+  }
+  int b_low = svLow(b_arr, 1);
+  int b_high = svHigh(b_arr, 1);
+  for (int i = b_low; i <= b_high; ++i) {
+    svBitVecVal bv = 0u;
+    svGetBitArrElem1VecVal(&bv, b_arr, i);
+    bv ^= 1u;
+    svPutBitArrElem1VecVal(b_arr, &bv, i);
+  }
+}
