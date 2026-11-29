@@ -154,8 +154,9 @@ describe("SV++ Studio workbench", () => {
     render(<App />);
     await waitFor(() => expect(screen.getByTestId("design-tree")).toBeInTheDocument());
 
-    // Open What-If drawer from DesignTree signal button (`W?` on stage1_q).
-    fireEvent.click(screen.getByRole("button", { name: "What-If x_origin_pipe.stage1_q" }));
+    // Select stage1_q in the clean Signals table and open What-If drawer from toolbar.
+    fireEvent.click(screen.getByTestId("tree-sig-x_origin_pipe.stage1_q"));
+    fireEvent.click(screen.getByTestId("tb-whatif"));
     await waitFor(() => {
       expect(screen.getByTestId("whatif-drawer")).toBeInTheDocument();
     });

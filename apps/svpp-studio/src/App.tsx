@@ -30,6 +30,26 @@ function isTypingTarget(target: EventTarget | null): boolean {
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
 }
 
+function findSignalDeclLine(sourceText: string, signalPath: string): number {
+  const leaf = signalPath.split(".").pop()?.trim() ?? signalPath.trim();
+  if (!leaf || !sourceText) return 1;
+  const escaped = leaf.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const declRe = new RegExp(
+    `\\b(?:input|output|inout|logic|wire|reg|bit|tri|int|integer|byte|shortint|longint|parameter|localparam)\\b[^;\\n]*\\b${escaped}\\b`,
+  );
+  const wordRe = new RegExp(`\\b${escaped}\\b`);
+  const lines = sourceText.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const code = lines[i].split("//")[0] ?? lines[i];
+    if (declRe.test(code)) return i + 1;
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const code = lines[i].split("//")[0] ?? lines[i];
+    if (wordRe.test(code)) return i + 1;
+  }
+  return 1;
+}
+
 export function App() {
   const store = useStudioStore();
   const {
@@ -379,7 +399,32 @@ export function App() {
           onAddSignals={(paths) => void store.addSignalsToWaveform(paths)}
           onRunCone={(p) => void store.runCone(p)}
           onRunXOrigin={(p) => void store.runXOrigin(p)}
+          onWhyValue={(p) => {
+            const sig = allSignals.find((s) => s.path === p);
+            if (sig?.has_x) {
+              void store.runXOrigin(p);
+            } else {
+              void store.runCone(p);
+            }
+            useStudioStore.setState({
+              statusMessage: `Explaining value of ${p} @ C1=${workspace?.ui_state.viewport.cursor_primary ?? "end"}`,
+            });
+          }}
           onOpenWhatIf={(p) => store.openWhatIf(p, "whatif")}
+          onOpenForce={(p) => store.openWhatIf(p, "force")}
+          onGoToSource={(p) => {
+            const targetFile = sourcePath ?? workspace?.source_files[0] ?? null;
+            if (!targetFile) return;
+            const line = findSignalDeclLine(sourceText, p);
+            store.openDockPanel("source");
+            void store.focusSource(targetFile, line);
+            useStudioStore.setState({
+              statusMessage: `Jumped to ${p} declaration at ${targetFile}:${line}`,
+            });
+          }}
+          onCopyPath={(p) => {
+            useStudioStore.setState({ statusMessage: `Copied ${p}` });
+          }}
         />
       ),
       trace: (
@@ -650,8 +695,6 @@ export function App() {
           onLoadLayoutJson={(txt) => void store.loadSvppwLayout(txt)}
           onOpenPanel={(panel) => store.openDockPanel(panel)}
         />
-
-        <span className="spacer" />
 
         {/* Compact Status Dots + Theme + Command Palette + Shortcuts */}
         <div className="toolbar-right-cluster">

@@ -308,7 +308,7 @@ export function SourceView({
 
   return (
     <div className="source-wrap" data-testid="source-view">
-      <div className="source-bar">
+      <div className="source-bar" data-testid="source-bar">
         {sourceFiles.length > 1 ? (
           <div className="source-file-switcher">
             {sourceFiles.map((f) => (
@@ -316,6 +316,7 @@ export function SourceView({
                 key={f}
                 type="button"
                 className={`source-file-pill mono ${f === file ? "on" : ""}`}
+                title={f}
                 onClick={() => onSelectFile(f)}
               >
                 {f.split("/").pop() ?? f}
@@ -327,7 +328,6 @@ export function SourceView({
             {file ?? "No source file"}
           </span>
         )}
-        <span className="spacer" />
         {branchOutcomes.length > 0 && (
           <div className="source-branch-pills" data-testid="source-branch-pills">
             {branchOutcomes.slice(0, 3).map((br, idx) => {
@@ -339,7 +339,7 @@ export function SourceView({
                 <button
                   key={`${loc}-${idx}`}
                   type="button"
-                  className={`source-file-pill mono ${br.taken ? "on" : ""}`}
+                  className={`source-file-pill source-branch-pill mono ${br.taken ? "on" : ""}`}
                   title={`Jump to ${br.kind} (${br.condition}) = ${br.evaluated} [${br.taken ? "taken" : "not taken"}]`}
                   onClick={() => {
                     if (onJumpBranch && bFile && Number.isFinite(bLine) && bLine > 0) {
@@ -354,26 +354,28 @@ export function SourceView({
             })}
           </div>
         )}
-        {focusLine > 0 && onToggleLineBreakpoint && file && (
-          <button
-            type="button"
-            className="source-file-pill mono"
-            data-testid="source-toggle-bp-btn"
-            title={`Toggle line breakpoint at ${file}:${focusLine}`}
-            onClick={() => onToggleLineBreakpoint(file, focusLine)}
-          >
-            {breakpoints.some(
-              (b) => b.kind === "line" && b.line === focusLine && (!b.file || b.file === file),
-            )
-              ? `● BP :${focusLine}`
-              : `○ BP :${focusLine}`}
-          </button>
-        )}
-        {focusLine > 0 && (
-          <span className="source-live-badge mono">
-            line {focusLine} · C1={c1 ?? "—"}
-          </span>
-        )}
+        <div className="source-meta-group">
+          {focusLine > 0 && onToggleLineBreakpoint && file && (
+            <button
+              type="button"
+              className="source-file-pill mono"
+              data-testid="source-toggle-bp-btn"
+              title={`Toggle line breakpoint at ${file}:${focusLine}`}
+              onClick={() => onToggleLineBreakpoint(file, focusLine)}
+            >
+              {breakpoints.some(
+                (b) => b.kind === "line" && b.line === focusLine && (!b.file || b.file === file),
+              )
+                ? `● BP :${focusLine}`
+                : `○ BP :${focusLine}`}
+            </button>
+          )}
+          {focusLine > 0 && (
+            <span className="source-live-badge mono" data-testid="source-live-badge">
+              line {focusLine} · C1={c1 ?? "—"}
+            </span>
+          )}
+        </div>
       </div>
       <div ref={hostRef} className="cm-source-host" />
     </div>

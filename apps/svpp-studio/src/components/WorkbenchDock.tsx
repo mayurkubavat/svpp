@@ -190,6 +190,35 @@ const DYNAMIC_PANEL_META: Record<string, { slot: keyof DockSlots; title: string 
   "panel-breakpoints": { slot: "breakpoints", title: "Breakpoints & Forces" },
 };
 
+export function clearOrphanedDockviewDropzones(root: HTMLElement | Document | null = document): number {
+  if (!root) return 0;
+  let removed = 0;
+  const overlaySelectors = [
+    ".dv-drop-target-container",
+    ".dv-drop-target-dropzone",
+    ".dv-drop-target-selection",
+    ".dv-drop-target-anchor",
+    ".dv-dnd-compass",
+    ".dv-dnd-compass-edge-preview",
+  ].join(", ");
+
+  for (const el of Array.from(root.querySelectorAll(overlaySelectors))) {
+    el.remove();
+    removed += 1;
+  }
+
+  const staleClasses = ["dv-drop-target", "dv-tab-dragging", "dv-dragged", "dv-tab-ghost-drag"];
+  for (const cls of staleClasses) {
+    if (root instanceof HTMLElement) {
+      root.classList.remove(cls);
+    }
+    for (const el of Array.from(root.querySelectorAll(`.${cls}`))) {
+      el.classList.remove(cls);
+    }
+  }
+  return removed;
+}
+
 export function WorkbenchDock({
   preset,
   slots,
@@ -244,7 +273,123 @@ export function WorkbenchDock({
     appliedPreset.current = preset;
     applyPresetLayout(api, preset);
 
+    // Safety cleanup so cancelled / cross-window / Escape drags can NEVER leave
+    // an orphaned Dockview dropzone box stuck over any pane OR desync Dockview's
+    // internal Droptarget.targetElement / DropTargetAnchorContainer._model state.
+    let dragActive = false;
+    let dispatchingSynthetic = false;
+    let rafId: number | null = null;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    let dragSourceTarget: EventTarget | null = null;
+    const enteredTargets = new Set<EventTarget>();
+
+    const notifyDockviewDragCancel = (notifyDragSource: boolean) => {
+      const targets = Array.from(enteredTargets);
+      enteredTargets.clear();
+      const sourceToEnd = notifyDragSource ? dragSourceTarget : null;
+      if (notifyDragSource) dragSourceTarget = null;
+      if (targets.length === 0 && !sourceToEnd) return;
+
+      dispatchingSynthetic = true;
+      try {
+        for (const target of targets) {
+          try {
+            // 1. Dispatch bubbling `dragleave` so DragAndDropObserver clears `this.target`
+            //    and Droptarget resets `this._state = undefined` (preventing `_onDrop`).
+            target.dispatchEvent(new Event("dragleave", { bubbles: true }));
+            // 2. Now that `this._state` is undefined, dispatch bubbling `dragend` so
+            //    Droptarget synchronously runs `removeDropTarget()` and
+            //    `DropTargetAnchorContainer.clear()` (resetting `this._model = undefined`).
+            target.dispatchEvent(new Event("dragend", { bubbles: true }));
+          } catch {
+            // ignore detached/exotic targets
+          }
+        }
+        if (sourceToEnd && !targets.includes(sourceToEnd)) {
+          try {
+            sourceToEnd.dispatchEvent(new Event("dragend", { bubbles: true }));
+          } catch {
+            // ignore detached/exotic targets
+          }
+        }
+      } finally {
+        dispatchingSynthetic = false;
+      }
+    };
+
+    const cancelScheduledCleanup = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (timerId !== null) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
+    };
+
+    const scheduleCleanup = (immediate = false) => {
+      dragActive = false;
+      cancelScheduledCleanup();
+      if (immediate) {
+        notifyDockviewDragCancel(true);
+        clearOrphanedDockviewDropzones(host);
+      }
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        if (!dragActive) {
+          notifyDockviewDragCancel(false);
+          clearOrphanedDockviewDropzones(host);
+        }
+      });
+      timerId = setTimeout(() => {
+        timerId = null;
+        if (!dragActive) {
+          notifyDockviewDragCancel(false);
+          clearOrphanedDockviewDropzones(host);
+        }
+      }, 60);
+    };
+
+    const onDragEnterCapture = (e: DragEvent) => {
+      if (e.target) {
+        enteredTargets.add(e.target);
+      }
+    };
+    const onDragStart = (e: DragEvent) => {
+      dragActive = true;
+      dragSourceTarget = e.target;
+      enteredTargets.clear();
+      cancelScheduledCleanup();
+    };
+    const onDragFinish = () => {
+      if (dispatchingSynthetic) return;
+      dragSourceTarget = null;
+      scheduleCleanup(false);
+    };
+    const onWindowBlur = () => scheduleCleanup(true);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        scheduleCleanup(true);
+      }
+    };
+
+    host.addEventListener("dragenter", onDragEnterCapture, true);
+    window.addEventListener("dragstart", onDragStart, true);
+    window.addEventListener("dragend", onDragFinish);
+    window.addEventListener("drop", onDragFinish);
+    window.addEventListener("blur", onWindowBlur);
+    window.addEventListener("keydown", onKeyDown, true);
+
     return () => {
+      cancelScheduledCleanup();
+      enteredTargets.clear();
+      host.removeEventListener("dragenter", onDragEnterCapture, true);
+      window.removeEventListener("dragstart", onDragStart, true);
+      window.removeEventListener("dragend", onDragFinish);
+      window.removeEventListener("drop", onDragFinish);
+      window.removeEventListener("blur", onWindowBlur);
+      window.removeEventListener("keydown", onKeyDown, true);
       api.dispose();
       apiRef.current = null;
       setPanels([]);

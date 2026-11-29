@@ -1,13 +1,191 @@
-// Filterable hierarchical scope & signal tree with bit widths,
-// live 4-state value badges @ C1 (X red, Z amber, 1 emerald, 0 cyan),
-// HTML5 Drag-and-Drop (individual signals, buses, or whole scopes -> TraceView),
-// double-click & compact hover `+` add to waveform, Cone, X-Origin, and What-If/Force.
+// VCS / Xcelium (SimVision)-style split Design Explorer:
+// - Top pane (`design-hierarchy-tree`): collapsible nested SV scope/instance tree
+//   with monochrome 14px SVG scope icons, kind badge, signal count, and keyboard arrow navigation.
+// - Bottom pane (`design-signals-table`): clean 3-column signals table
+//   (`Signal Name | Kind/Width | Value @ C1`) with instant filter, Cmd/Ctrl & Shift multi-select,
+//   double-click add, HTML5 DnD (`application/x-svpp-signal` + `application/x-svpp-signals`),
+//   keyboard shortcuts (`Enter` add to wave, `Ctrl+D` trace driver cone), and ZERO inline row buttons.
+// - Right-click Portal context menu (`explorer-signal-context-menu`) rendered at `z-index: 10000`.
 
-import { useMemo, useState } from "react";
-import { PlusIcon } from "./Icons";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  ChevronDownIcon,
+  ChevronRightIcon,
+  ScopeGenerateIcon,
+  ScopeInstanceIcon,
+  ScopeInterfaceIcon,
+  ScopeModuleIcon,
+  ScopePackageIcon,
+} from "./Icons";
+import { PortalMenu } from "./PortalMenu";
 import type { ScopeNode, SignalSummary } from "../types";
 
+export const DND_SIGNAL_MIME = "application/x-svpp-signal";
 export const DND_SIGNALS_MIME = "application/x-svpp-signals";
+
+export type HierarchyScopeKind = "module" | "instance" | "interface" | "generate" | "package";
+
+export interface HierarchyTreeNode {
+  fullPath: string;
+  label: string;
+  parentPath: string | null;
+  depth: number;
+  kind: HierarchyScopeKind;
+  directSignals: SignalSummary[];
+  subtreeSignals: SignalSummary[];
+  totalSignalCount: number;
+  children: HierarchyTreeNode[];
+}
+
+export function inferScopeKind(segment: string, depth: number): HierarchyScopeKind {
+  const low = segment.toLowerCase();
+  if (segment.includes("::") || low.endsWith("_pkg") || low.startsWith("pkg_") || low === "pkg") {
+    return "package";
+  }
+  if (segment.includes("[") || low.startsWith("gen_") || low.startsWith("g_") || low === "gen") {
+    return "generate";
+  }
+  if (
+    low.endsWith("_if") ||
+    low.endsWith("_intf") ||
+    low.startsWith("if_") ||
+    low === "intf" ||
+    low.includes("interface")
+  ) {
+    return "interface";
+  }
+  return depth === 0 ? "module" : "instance";
+}
+
+export function scopeKindBadge(kind: HierarchyScopeKind): string {
+  switch (kind) {
+    case "module":
+      return "mod";
+    case "instance":
+      return "inst";
+    case "interface":
+      return "if";
+    case "generate":
+      return "gen";
+    case "package":
+      return "pkg";
+  }
+}
+
+export function buildHierarchyTree(scopes: ScopeNode[]): HierarchyTreeNode[] {
+  const nodeMap = new Map<string, HierarchyTreeNode>();
+  const roots: HierarchyTreeNode[] = [];
+
+  const ensureNode = (fullPath: string, label: string, parentPath: string | null, depth: number) => {
+    const existing = nodeMap.get(fullPath);
+    if (existing) return existing;
+    const node: HierarchyTreeNode = {
+      fullPath,
+      label,
+      parentPath,
+      depth,
+      kind: inferScopeKind(label, depth),
+      directSignals: [],
+      subtreeSignals: [],
+      totalSignalCount: 0,
+      children: [],
+    };
+    nodeMap.set(fullPath, node);
+    if (parentPath === null) {
+      roots.push(node);
+    } else {
+      const parent = nodeMap.get(parentPath);
+      if (parent && !parent.children.some((c) => c.fullPath === fullPath)) {
+        parent.children.push(node);
+      }
+    }
+    return node;
+  };
+
+  for (const sc of scopes) {
+    const raw = (sc.scope || "top").trim();
+    const parts = raw.split(".").filter(Boolean);
+    const segments = parts.length > 0 ? parts : ["top"];
+    let acc = "";
+    let parent: string | null = null;
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      acc = acc ? `${acc}.${seg}` : seg;
+      const node = ensureNode(acc, seg, parent, i);
+      if (i === segments.length - 1) {
+        node.directSignals = [...node.directSignals, ...sc.signals];
+      }
+      parent = acc;
+    }
+  }
+
+  const computeSubtree = (node: HierarchyTreeNode): SignalSummary[] => {
+    const seen = new Set<string>();
+    const combined: SignalSummary[] = [];
+    for (const s of node.directSignals) {
+      if (!seen.has(s.path)) {
+        seen.add(s.path);
+        combined.push(s);
+      }
+    }
+    for (const child of node.children) {
+      for (const s of computeSubtree(child)) {
+        if (!seen.has(s.path)) {
+          seen.add(s.path);
+          combined.push(s);
+        }
+      }
+    }
+    node.subtreeSignals = combined;
+    node.totalSignalCount = combined.length;
+    return combined;
+  };
+
+  for (const root of roots) {
+    computeSubtree(root);
+  }
+  return roots;
+}
+
+function flattenVisibleTree(
+  nodes: HierarchyTreeNode[],
+  collapsed: Record<string, boolean>,
+): HierarchyTreeNode[] {
+  const out: HierarchyTreeNode[] = [];
+  const walk = (list: HierarchyTreeNode[]) => {
+    for (const n of list) {
+      out.push(n);
+      if (n.children.length > 0 && !collapsed[n.fullPath]) {
+        walk(n.children);
+      }
+    }
+  };
+  walk(nodes);
+  return out;
+}
+
+function ScopeIcon({ kind }: { kind: HierarchyScopeKind }) {
+  switch (kind) {
+    case "module":
+      return <ScopeModuleIcon size={14} className="hier-icon" />;
+    case "interface":
+      return <ScopeInterfaceIcon size={14} className="hier-icon" />;
+    case "generate":
+      return <ScopeGenerateIcon size={14} className="hier-icon" />;
+    case "package":
+      return <ScopePackageIcon size={14} className="hier-icon" />;
+    case "instance":
+    default:
+      return <ScopeInstanceIcon size={14} className="hier-icon" />;
+  }
+}
+
+function formatKindWidth(sig: SignalSummary): string {
+  if (sig.width <= 1) {
+    return sig.signed ? "signed" : "logic";
+  }
+  return `${sig.signed ? "signed" : "logic"} [${sig.width - 1}:0]`;
+}
 
 function compactTreeValue(sig: SignalSummary): string {
   const v = sig.value_at_c1.trim();
@@ -37,12 +215,53 @@ function valueClass(sig: SignalSummary): string {
 function attachDragPayload(e: React.DragEvent, paths: string[]) {
   const payload = JSON.stringify(paths);
   try {
+    e.dataTransfer.setData(DND_SIGNAL_MIME, payload);
     e.dataTransfer.setData(DND_SIGNALS_MIME, payload);
     e.dataTransfer.setData("text/plain", paths.join("\n"));
     e.dataTransfer.effectAllowed = "copy";
   } catch {
     // jsdom / constrained drag environments may omit setData
   }
+}
+
+function copyTextFallback(text: string) {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      void navigator.clipboard.writeText(text);
+      return;
+    }
+  } catch {
+    // fallback below
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    document.body.removeChild(ta);
+  } catch {
+    // noop in environments without clipboard
+  }
+}
+
+export interface DesignTreeProps {
+  scopes: ScopeNode[];
+  selectedSignal: string | null;
+  c1: number | null;
+  simAvailable?: boolean;
+  onSelectSignal: (path: string) => void;
+  onToggleWatch: (path: string) => void;
+  onAddSignals?: (paths: string[]) => void;
+  onRunCone: (path: string) => void;
+  onRunXOrigin: (path: string) => void;
+  onWhyValue?: (path: string) => void;
+  onOpenWhatIf?: (path: string) => void;
+  onOpenForce?: (path: string) => void;
+  onGoToSource?: (path: string) => void;
+  onCopyPath?: (path: string) => void;
 }
 
 export function DesignTree({
@@ -55,39 +274,91 @@ export function DesignTree({
   onAddSignals,
   onRunCone,
   onRunXOrigin,
+  onWhyValue,
   onOpenWhatIf,
-}: {
-  scopes: ScopeNode[];
-  selectedSignal: string | null;
-  c1: number | null;
-  simAvailable?: boolean;
-  onSelectSignal: (path: string) => void;
-  onToggleWatch: (path: string) => void;
-  onAddSignals?: (paths: string[]) => void;
-  onRunCone: (path: string) => void;
-  onRunXOrigin: (path: string) => void;
-  onOpenWhatIf?: (path: string) => void;
-}) {
+  onOpenForce,
+  onGoToSource,
+  onCopyPath,
+}: DesignTreeProps) {
   const [filter, setFilter] = useState("");
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [selectedScope, setSelectedScope] = useState<string | null>(null);
+  const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
+  const [anchorPath, setAnchorPath] = useState<string | null>(null);
+  const [splitPct, setSplitPct] = useState(38);
+  const [sigContextMenu, setSigContextMenu] = useState<{
+    x: number;
+    y: number;
+    sig: SignalSummary;
+  } | null>(null);
+  const [scopeContextMenu, setScopeContextMenu] = useState<{
+    x: number;
+    y: number;
+    node: HierarchyTreeNode;
+  } | null>(null);
 
-  const filteredScopes = useMemo(() => {
+  const rootRef = useRef<HTMLDivElement | null>(null);
+
+  const treeRoots = useMemo(() => buildHierarchyTree(scopes), [scopes]);
+  const visibleNodes = useMemo(
+    () => flattenVisibleTree(treeRoots, collapsed),
+    [treeRoots, collapsed],
+  );
+  const nodeByPath = useMemo(() => {
+    const m = new Map<string, HierarchyTreeNode>();
+    const walk = (list: HierarchyTreeNode[]) => {
+      for (const n of list) {
+        m.set(n.fullPath, n);
+        walk(n.children);
+      }
+    };
+    walk(treeRoots);
+    return m;
+  }, [treeRoots]);
+
+  const allSignals = useMemo(() => scopes.flatMap((sc) => sc.signals), [scopes]);
+
+  // Keep selectedScope valid when design/demo changes.
+  useEffect(() => {
+    if (selectedScope && nodeByPath.has(selectedScope)) return;
+    const firstWithSignals = visibleNodes.find((n) => n.directSignals.length > 0) ?? visibleNodes[0];
+    setSelectedScope(firstWithSignals ? firstWithSignals.fullPath : null);
+  }, [nodeByPath, visibleNodes, selectedScope]);
+
+  // Sync external selectedSignal into selection set if nothing selected locally.
+  useEffect(() => {
+    if (!selectedSignal) return;
+    setSelectedPaths((prev) => (prev.includes(selectedSignal) ? prev : [selectedSignal]));
+  }, [selectedSignal]);
+
+  const activeScopeNode = selectedScope ? (nodeByPath.get(selectedScope) ?? null) : null;
+
+  const baseSignals = useMemo(() => {
+    if (!activeScopeNode) return allSignals;
+    if (activeScopeNode.directSignals.length > 0) return activeScopeNode.directSignals;
+    return activeScopeNode.subtreeSignals;
+  }, [activeScopeNode, allSignals]);
+
+  const filteredSignals = useMemo(() => {
     const q = filter.trim().toLowerCase();
-    if (!q) return scopes;
-    return scopes
-      .map((sc) => ({
-        scope: sc.scope,
-        signals: sc.signals.filter(
-          (s) =>
-            s.path.toLowerCase().includes(q) ||
-            s.name.toLowerCase().includes(q) ||
-            s.value_at_c1.toLowerCase().includes(q),
-        ),
-      }))
-      .filter((sc) => sc.signals.length > 0);
-  }, [scopes, filter]);
-
-  const totalSignals = scopes.reduce((acc, s) => acc + s.signals.length, 0);
+    if (!q) return baseSignals;
+    const inScope = baseSignals.filter(
+      (s) =>
+        s.name.toLowerCase().includes(q) ||
+        s.path.toLowerCase().includes(q) ||
+        s.value_at_c1.toLowerCase().includes(q) ||
+        formatKindWidth(s).toLowerCase().includes(q),
+    );
+    if (inScope.length > 0 || !activeScopeNode) return inScope;
+    // Fallback to global search when active scope has 0 matches so quick search always finds signals.
+    return allSignals.filter(
+      (s) =>
+        s.name.toLowerCase().includes(q) ||
+        s.path.toLowerCase().includes(q) ||
+        s.value_at_c1.toLowerCase().includes(q) ||
+        formatKindWidth(s).toLowerCase().includes(q),
+    );
+  }, [baseSignals, allSignals, activeScopeNode, filter]);
 
   const addSignalPaths = (paths: string[]) => {
     if (paths.length === 0) return;
@@ -98,170 +369,552 @@ export function DesignTree({
     }
   };
 
+  const toggleCollapse = (fullPath: string) => {
+    setCollapsed((prev) => ({ ...prev, [fullPath]: !prev[fullPath] }));
+  };
+
+  const handleTreeKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (visibleNodes.length === 0) return;
+    const curIdx = selectedScope
+      ? visibleNodes.findIndex((n) => n.fullPath === selectedScope)
+      : 0;
+    const idx = curIdx >= 0 ? curIdx : 0;
+    const cur = visibleNodes[idx];
+
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      const next = visibleNodes[Math.min(visibleNodes.length - 1, idx + 1)];
+      if (next) setSelectedScope(next.fullPath);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      const prev = visibleNodes[Math.max(0, idx - 1)];
+      if (prev) setSelectedScope(prev.fullPath);
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      if (cur.children.length > 0) {
+        if (collapsed[cur.fullPath]) {
+          toggleCollapse(cur.fullPath);
+        } else {
+          setSelectedScope(cur.children[0].fullPath);
+        }
+      }
+    } else if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      if (cur.children.length > 0 && !collapsed[cur.fullPath]) {
+        toggleCollapse(cur.fullPath);
+      } else if (cur.parentPath) {
+        setSelectedScope(cur.parentPath);
+      }
+    } else if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      setSelectedScope(cur.fullPath);
+    }
+  };
+
+  const handleSignalClick = (sig: SignalSummary, e: React.MouseEvent) => {
+    const isMeta = e.metaKey || e.ctrlKey;
+    if (e.shiftKey && anchorPath) {
+      const aIdx = filteredSignals.findIndex((s) => s.path === anchorPath);
+      const bIdx = filteredSignals.findIndex((s) => s.path === sig.path);
+      if (aIdx >= 0 && bIdx >= 0) {
+        const [lo, hi] = aIdx <= bIdx ? [aIdx, bIdx] : [bIdx, aIdx];
+        const range = filteredSignals.slice(lo, hi + 1).map((s) => s.path);
+        setSelectedPaths(range);
+        onSelectSignal(sig.path);
+        return;
+      }
+    }
+    if (isMeta) {
+      setSelectedPaths((prev) =>
+        prev.includes(sig.path) ? prev.filter((p) => p !== sig.path) : [...prev, sig.path],
+      );
+      setAnchorPath(sig.path);
+      onSelectSignal(sig.path);
+      return;
+    }
+    setSelectedPaths([sig.path]);
+    setAnchorPath(sig.path);
+    onSelectSignal(sig.path);
+  };
+
+  const handleSignalsKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (filteredSignals.length === 0) return;
+    const activePath = selectedSignal ?? selectedPaths[selectedPaths.length - 1] ?? null;
+    const curIdx = activePath ? filteredSignals.findIndex((s) => s.path === activePath) : -1;
+    const activeSig = curIdx >= 0 ? filteredSignals[curIdx] : filteredSignals[0];
+
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const nextIdx =
+        e.key === "ArrowDown"
+          ? Math.min(filteredSignals.length - 1, curIdx + 1)
+          : Math.max(0, curIdx <= 0 ? 0 : curIdx - 1);
+      const target = filteredSignals[nextIdx];
+      if (!target) return;
+      if (e.shiftKey && anchorPath) {
+        const aIdx = filteredSignals.findIndex((s) => s.path === anchorPath);
+        if (aIdx >= 0) {
+          const [lo, hi] = aIdx <= nextIdx ? [aIdx, nextIdx] : [nextIdx, aIdx];
+          setSelectedPaths(filteredSignals.slice(lo, hi + 1).map((s) => s.path));
+        } else {
+          setSelectedPaths([target.path]);
+          setAnchorPath(target.path);
+        }
+      } else {
+        setSelectedPaths([target.path]);
+        setAnchorPath(target.path);
+      }
+      onSelectSignal(target.path);
+      return;
+    }
+
+    if (e.key === "Enter" && activeSig) {
+      e.preventDefault();
+      const toAdd =
+        selectedPaths.length > 0 && selectedPaths.includes(activeSig.path)
+          ? selectedPaths
+          : [activeSig.path];
+      addSignalPaths(toAdd);
+      return;
+    }
+
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "d" && activeSig) {
+      e.preventDefault();
+      e.stopPropagation();
+      onRunCone(activeSig.path);
+    }
+  };
+
+  const startSplitResize = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const container = rootRef.current;
+    if (!container) return;
+    const rect = container.getBoundingClientRect();
+    if (rect.height <= 0) return;
+
+    const onMove = (ev: MouseEvent) => {
+      const pct = ((ev.clientY - rect.top) / rect.height) * 100;
+      setSplitPct(Math.max(20, Math.min(72, Math.round(pct))));
+    };
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const multipleScopes = nodeByPath.size > 1;
+  const ctxPaths =
+    sigContextMenu && selectedPaths.includes(sigContextMenu.sig.path) && selectedPaths.length > 1
+      ? selectedPaths
+      : sigContextMenu
+        ? [sigContextMenu.sig.path]
+        : [];
+
   return (
-    <div className="pane-column" data-testid="design-tree">
-      <div className="pane-bar">
-        <input
-          className="pane-filter mono small"
-          type="search"
-          placeholder="Filter signals or scopes…"
-          aria-label="Filter signals or scopes"
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-        />
-        <span className="muted small mono" title="Total signals in WaveDb">
-          {totalSignals} sigs
-        </span>
-      </div>
+    <div ref={rootRef} className="pane-column explorer-split" data-testid="design-tree">
+      {/* Top Pane: VCS / Xcelium (SimVision)-Style Collapsible Design Hierarchy Tree */}
+      <section
+        className="explorer-hier-pane"
+        style={{ flexBasis: `${splitPct}%` }}
+        aria-label="Design hierarchy pane"
+      >
+        <div className="explorer-section-bar">
+          <span className="explorer-section-title strong small">Hierarchy</span>
+          <span className="muted small mono">{nodeByPath.size}</span>
+          {multipleScopes && (
+            <button
+              type="button"
+              className={`explorer-scope-pill mono ${selectedScope === null ? "on" : ""}`}
+              data-testid="explorer-all-scopes-btn"
+              title="Show signals from all scopes"
+              onClick={() => setSelectedScope(null)}
+            >
+              All
+            </button>
+          )}
+        </div>
 
-      <div className="pane-body tree-scroll" role="tree" aria-label="Design hierarchy">
-        {filteredScopes.length === 0 ? (
-          <p className="empty small">No matching signals.</p>
-        ) : (
-          filteredScopes.map((sc) => {
-            const isClosed = !!collapsed[sc.scope];
-            const scopePaths = sc.signals.map((s) => s.path);
-            return (
-              <div key={sc.scope} className="tree-scope" role="treeitem" aria-expanded={!isClosed}>
+        <div
+          className="explorer-hier-scroll"
+          role="tree"
+          aria-label="Design hierarchy"
+          data-testid="design-hierarchy-tree"
+          tabIndex={0}
+          onKeyDown={handleTreeKeyDown}
+        >
+          {visibleNodes.length === 0 ? (
+            <p className="empty small">No design scopes loaded.</p>
+          ) : (
+            visibleNodes.map((node) => {
+              const hasChildren = node.children.length > 0;
+              const isClosed = !!collapsed[node.fullPath];
+              const isSelected = selectedScope === node.fullPath;
+              const dragPaths =
+                node.directSignals.length > 0
+                  ? node.directSignals.map((s) => s.path)
+                  : node.subtreeSignals.map((s) => s.path);
+
+              return (
                 <div
-                  className="tree-scope-head-wrap"
+                  key={node.fullPath}
+                  role="treeitem"
+                  aria-expanded={hasChildren ? !isClosed : undefined}
+                  aria-selected={isSelected}
+                  data-testid={`tree-scope-${node.fullPath}`}
+                  data-scope-kind={node.kind}
+                  data-depth={node.depth}
                   draggable
-                  data-testid={`tree-scope-${sc.scope}`}
-                  onDragStart={(e) => attachDragPayload(e, scopePaths)}
-                >
-                  <button
-                    type="button"
-                    className="tree-scope-head"
-                    onClick={() =>
-                      setCollapsed((prev) => ({ ...prev, [sc.scope]: !prev[sc.scope] }))
+                  className={`hier-row ${isSelected ? "selected" : ""}`}
+                  style={{ paddingLeft: `${8 + node.depth * 14}px` }}
+                  title={`${node.fullPath} (${node.kind}, ${node.totalSignalCount} signals) — drag to add to Waveform`}
+                  onDragStart={(e) => attachDragPayload(e, dragPaths)}
+                  onClick={() => setSelectedScope(node.fullPath)}
+                  onDoubleClick={() => {
+                    if (hasChildren) {
+                      toggleCollapse(node.fullPath);
+                    } else {
+                      addSignalPaths(dragPaths);
                     }
-                  >
-                    <span className="tree-caret">{isClosed ? "▸" : "▾"}</span>
-                    <span className="mono strong ellipsis">{sc.scope}</span>
-                    <span className="spacer" />
-                    <span className="muted small mono">{sc.signals.length}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="tree-add-btn"
-                    aria-label={`Add scope ${sc.scope} to waveform`}
-                    data-testid={`tree-add-scope-${sc.scope}`}
-                    title={`Add all ${sc.signals.length} signals in ${sc.scope} to waveform (or drag scope)`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      addSignalPaths(scopePaths);
-                    }}
-                  >
-                    <PlusIcon size={12} />
-                  </button>
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setSelectedScope(node.fullPath);
+                    setSigContextMenu(null);
+                    setScopeContextMenu({ x: e.clientX, y: e.clientY, node });
+                  }}
+                >
+                  {hasChildren ? (
+                    <span
+                      className="hier-chevron"
+                      data-testid={`tree-scope-toggle-${node.fullPath}`}
+                      aria-hidden="true"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleCollapse(node.fullPath);
+                      }}
+                    >
+                      {isClosed ? <ChevronRightIcon size={12} /> : <ChevronDownIcon size={12} />}
+                    </span>
+                  ) : (
+                    <span className="hier-chevron-spacer" aria-hidden="true" />
+                  )}
+
+                  <ScopeIcon kind={node.kind} />
+                  <span className="hier-label mono ellipsis">{node.label}</span>
+                  <span className={`hier-kind-badge mono kind-${node.kind}`}>
+                    {scopeKindBadge(node.kind)}
+                  </span>
+                  <span className="hier-count muted mono">{node.totalSignalCount}</span>
                 </div>
+              );
+            })
+          )}
+        </div>
+      </section>
 
-                {!isClosed && (
-                  <div className="tree-signals" role="group">
-                    {sc.signals.map((sig) => (
-                      <div
-                        key={sig.path}
-                        draggable
-                        data-testid={`tree-sig-${sig.path}`}
-                        className={`tree-sig-row ${sig.in_cone ? "in-cone" : ""} ${selectedSignal === sig.path ? "selected" : ""}`}
-                        onDragStart={(e) => attachDragPayload(e, [sig.path])}
-                        onClick={() => onSelectSignal(sig.path)}
-                        onDoubleClick={() => addSignalPaths([sig.path])}
-                        onContextMenu={(e) => {
-                          if (!simAvailable || !onOpenWhatIf) return;
-                          e.preventDefault();
-                          onSelectSignal(sig.path);
-                          onOpenWhatIf(sig.path);
-                        }}
-                      >
-                        <button
-                          type="button"
-                          className={`pin-btn ${sig.watched ? "pinned" : ""}`}
-                          title={sig.watched ? "Unpin from waveform" : "Pin to waveform"}
-                          aria-label={`${sig.watched ? "Unpin" : "Pin"} ${sig.path}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onToggleWatch(sig.path);
-                          }}
-                        >
-                          {sig.watched ? "●" : "○"}
-                        </button>
+      {/* Draggable horizontal split divider */}
+      <div
+        className="explorer-splitter"
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Resize hierarchy and signals panes"
+        onMouseDown={startSplitResize}
+      />
 
-                        <span className="tree-sig-name mono ellipsis" title={`${sig.path} (drag or double-click to add)`}>
-                          {sig.name}
-                          {sig.width > 1 && (
-                            <span className="sig-width muted">[{sig.width - 1}:0]</span>
-                          )}
-                        </span>
+      {/* Bottom Pane: Clean SimVision-Style Signals Table (ZERO inline row buttons) */}
+      <section
+        className="explorer-signals-pane"
+        data-testid="design-signals-table"
+        aria-label="Design signals table"
+      >
+        <div className="pane-bar explorer-filter-bar">
+          <input
+            className="pane-filter mono small"
+            data-testid="explorer-signal-filter"
+            type="search"
+            placeholder={activeScopeNode ? `Filter ${activeScopeNode.label}…` : "Filter signals…"}
+            aria-label="Filter signals or scopes"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+          />
+          <span className="muted small mono explorer-sig-count" title="Visible / total signals">
+            {filteredSignals.length === allSignals.length
+              ? `${allSignals.length} sigs`
+              : `${filteredSignals.length}/${allSignals.length}`}
+          </span>
+        </div>
 
-                        <span
-                          className={`val-badge mono ${valueClass(sig)}`}
-                          title={`${sig.value_at_c1} @ C1=${c1 ?? "end"}`}
-                        >
-                          {compactTreeValue(sig)}
-                        </span>
+        <div className="signals-table-head mono" role="row">
+          <span className="sig-col-name">Signal Name</span>
+          <span className="sig-col-kind">Kind / Width</span>
+          <span className="sig-col-val">Value @ C1</span>
+        </div>
 
-                        <div className="tree-sig-actions">
-                          <button
-                            type="button"
-                            className="mini-btn tree-hover-add"
-                            aria-label={`Add ${sig.path} to waveform`}
-                            data-testid={`tree-add-${sig.path}`}
-                            title={`Add ${sig.path} to waveform`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              addSignalPaths([sig.path]);
-                            }}
-                          >
-                            +
-                          </button>
-                          <button
-                            type="button"
-                            className="mini-btn"
-                            title={`Compute active_driver_cone for ${sig.path}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onRunCone(sig.path);
-                            }}
-                          >
-                            Cone
-                          </button>
-                          <button
-                            type="button"
-                            className={`mini-btn ${sig.has_x ? "mini-danger" : ""}`}
-                            title={`Trace find_x_origin for ${sig.path}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onRunXOrigin(sig.path);
-                            }}
-                          >
-                            X?
-                          </button>
-                          {simAvailable && onOpenWhatIf && (
-                            <button
-                              type="button"
-                              className="mini-btn"
-                              title={`Run counterfactual what_if force probe on ${sig.path}`}
-                              aria-label={`What-If ${sig.path}`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onSelectSignal(sig.path);
-                                onOpenWhatIf(sig.path);
-                              }}
-                            >
-                              W?
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            );
-          })
+        <div
+          className="signals-table-body"
+          role="listbox"
+          aria-label="Scope signals"
+          aria-multiselectable="true"
+          tabIndex={0}
+          onKeyDown={handleSignalsKeyDown}
+        >
+          {filteredSignals.length === 0 ? (
+            <p className="empty small">No matching signals.</p>
+          ) : (
+            filteredSignals.map((sig) => {
+              const isSelected =
+                selectedSignal === sig.path || selectedPaths.includes(sig.path);
+              const dragPaths =
+                selectedPaths.includes(sig.path) && selectedPaths.length > 1
+                  ? selectedPaths
+                  : [sig.path];
+              return (
+                <div
+                  key={sig.path}
+                  role="option"
+                  aria-selected={isSelected}
+                  draggable
+                  data-testid={`tree-sig-${sig.path}`}
+                  data-watched={sig.watched ? "true" : "false"}
+                  className={`sig-row ${sig.in_cone ? "in-cone" : ""} ${isSelected ? "selected" : ""}`}
+                  title={`${sig.path} (${formatKindWidth(sig)}) = ${sig.value_at_c1} @ C1=${c1 ?? "end"} — double-click or drag to Waveform, right-click for actions`}
+                  onDragStart={(e) => attachDragPayload(e, dragPaths)}
+                  onClick={(e) => handleSignalClick(sig, e)}
+                  onDoubleClick={() => addSignalPaths(dragPaths)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setScopeContextMenu(null);
+                    if (!selectedPaths.includes(sig.path)) {
+                      setSelectedPaths([sig.path]);
+                      setAnchorPath(sig.path);
+                    }
+                    onSelectSignal(sig.path);
+                    setSigContextMenu({ x: e.clientX, y: e.clientY, sig });
+                  }}
+                >
+                  <span className="sig-col-name mono ellipsis">
+                    <span
+                      className={`sig-watch-dot ${sig.watched ? "watched" : ""}`}
+                      aria-hidden="true"
+                    />
+                    <span className="sig-leaf-name ellipsis">{sig.name}</span>
+                  </span>
+                  <span className="sig-col-kind mono muted ellipsis">
+                    {formatKindWidth(sig)}
+                  </span>
+                  <span className="sig-col-val">
+                    <span
+                      className={`val-badge mono ${valueClass(sig)}`}
+                      title={`${sig.value_at_c1} @ C1=${c1 ?? "end"}`}
+                    >
+                      {compactTreeValue(sig)}
+                    </span>
+                  </span>
+                </div>
+              );
+            })
+          )}
+        </div>
+      </section>
+
+      {/* Portal Right-Click Context Menu for Signals */}
+      <PortalMenu
+        open={sigContextMenu !== null}
+        onClose={() => setSigContextMenu(null)}
+        position={sigContextMenu ? { x: sigContextMenu.x, y: sigContextMenu.y } : null}
+        role="menu"
+        ariaLabel={sigContextMenu ? `Signal actions for ${sigContextMenu.sig.path}` : "Signal actions"}
+        testId="explorer-signal-context-menu"
+        className="menu-pop explorer-context-menu"
+        minWidth={230}
+      >
+        {sigContextMenu && (
+          <>
+            <div className="ctx-menu-head mono small ellipsis" title={sigContextMenu.sig.path}>
+              {ctxPaths.length > 1
+                ? `${ctxPaths.length} signals selected`
+                : sigContextMenu.sig.path}
+            </div>
+            <button
+              type="button"
+              role="menuitem"
+              className="menu-item"
+              data-testid="ctx-explorer-add-wave"
+              onClick={() => {
+                addSignalPaths(ctxPaths);
+                setSigContextMenu(null);
+              }}
+            >
+              <span className="menu-check" />
+              <span>
+                {ctxPaths.length > 1
+                  ? `Add ${ctxPaths.length} Signals to Waveform`
+                  : "Add to Waveform"}
+              </span>
+              <span className="menu-keys mono">↵</span>
+            </button>
+            <div className="menu-sep" role="separator" />
+            <button
+              type="button"
+              role="menuitem"
+              className="menu-item"
+              data-testid="ctx-explorer-cone"
+              onClick={() => {
+                onRunCone(sigContextMenu.sig.path);
+                setSigContextMenu(null);
+              }}
+            >
+              <span className="menu-check" />
+              <span>Trace Driver Cone</span>
+              <span className="menu-keys mono">Ctrl+D</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="menu-item"
+              data-testid="ctx-explorer-xorigin"
+              onClick={() => {
+                onRunXOrigin(sigContextMenu.sig.path);
+                setSigContextMenu(null);
+              }}
+            >
+              <span className="menu-check" />
+              <span>Find X-Origin</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="menu-item"
+              data-testid="ctx-explorer-why"
+              onClick={() => {
+                if (onWhyValue) {
+                  onWhyValue(sigContextMenu.sig.path);
+                } else {
+                  onRunCone(sigContextMenu.sig.path);
+                }
+                setSigContextMenu(null);
+              }}
+            >
+              <span className="menu-check" />
+              <span>Why Value</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="menu-item"
+              data-testid="ctx-explorer-force"
+              disabled={!simAvailable || (!onOpenForce && !onOpenWhatIf)}
+              onClick={() => {
+                if (onOpenForce) {
+                  onOpenForce(sigContextMenu.sig.path);
+                } else {
+                  onOpenWhatIf?.(sigContextMenu.sig.path);
+                }
+                setSigContextMenu(null);
+              }}
+            >
+              <span className="menu-check" />
+              <span>Force / Deposit / Release</span>
+            </button>
+            <div className="menu-sep" role="separator" />
+            <button
+              type="button"
+              role="menuitem"
+              className="menu-item"
+              data-testid="ctx-explorer-source"
+              onClick={() => {
+                onGoToSource?.(sigContextMenu.sig.path);
+                setSigContextMenu(null);
+              }}
+            >
+              <span className="menu-check" />
+              <span>Go to Source Declaration</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              className="menu-item"
+              data-testid="ctx-explorer-copy"
+              onClick={() => {
+                copyTextFallback(sigContextMenu.sig.path);
+                onCopyPath?.(sigContextMenu.sig.path);
+                setSigContextMenu(null);
+              }}
+            >
+              <span className="menu-check" />
+              <span>Copy Hierarchical Path</span>
+            </button>
+          </>
         )}
-      </div>
+      </PortalMenu>
+
+      {/* Portal Right-Click Context Menu for Scopes */}
+      <PortalMenu
+        open={scopeContextMenu !== null}
+        onClose={() => setScopeContextMenu(null)}
+        position={scopeContextMenu ? { x: scopeContextMenu.x, y: scopeContextMenu.y } : null}
+        role="menu"
+        ariaLabel={
+          scopeContextMenu
+            ? `Scope actions for ${scopeContextMenu.node.fullPath}`
+            : "Scope actions"
+        }
+        testId="explorer-scope-context-menu"
+        className="menu-pop explorer-context-menu"
+        minWidth={220}
+      >
+        {scopeContextMenu && (
+          <>
+            <div className="ctx-menu-head mono small ellipsis" title={scopeContextMenu.node.fullPath}>
+              {scopeContextMenu.node.fullPath}
+            </div>
+            <button
+              type="button"
+              role="menuitem"
+              className="menu-item"
+              data-testid="ctx-scope-add-wave"
+              onClick={() => {
+                addSignalPaths(scopeContextMenu.node.subtreeSignals.map((s) => s.path));
+                setScopeContextMenu(null);
+              }}
+            >
+              <span className="menu-check" />
+              <span>Add Scope Signals to Waveform ({scopeContextMenu.node.totalSignalCount})</span>
+            </button>
+            {multipleScopes && (
+              <button
+                type="button"
+                role="menuitem"
+                className="menu-item"
+                data-testid="ctx-scope-show-all"
+                onClick={() => {
+                  setSelectedScope(null);
+                  setScopeContextMenu(null);
+                }}
+              >
+                <span className="menu-check" />
+                <span>Show All Scopes</span>
+              </button>
+            )}
+            <button
+              type="button"
+              role="menuitem"
+              className="menu-item"
+              data-testid="ctx-scope-copy"
+              onClick={() => {
+                copyTextFallback(scopeContextMenu.node.fullPath);
+                onCopyPath?.(scopeContextMenu.node.fullPath);
+                setScopeContextMenu(null);
+              }}
+            >
+              <span className="menu-check" />
+              <span>Copy Scope Path</span>
+            </button>
+          </>
+        )}
+      </PortalMenu>
     </div>
   );
 }

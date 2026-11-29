@@ -1,8 +1,10 @@
-// Unified macOS-native dense single top MenuBar & Toolbar shell with
-// D3 `SvppLogo`, keyboard-navigable menus, and inline segmented toolbar slot.
+// Unified macOS-native dense top MenuBar & Toolbar shell with
+// D3 `SvppLogo`, Portal-rendered keyboard-navigable menus (never occluded
+// behind Dockview pane headers), and responsive inline segmented toolbar slot.
 
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { SvppLogo } from "./Logo";
+import { PortalMenu } from "./PortalMenu";
 
 export type MenuItem =
   | {
@@ -31,7 +33,7 @@ export function MenuBar({
   children?: React.ReactNode;
 }) {
   const [open, setOpen] = useState<string | null>(null);
-  const bar = useRef<HTMLDivElement>(null);
+  const menusRef = useRef<HTMLDivElement | null>(null);
   const titleRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const popRef = useRef<HTMLDivElement | null>(null);
   const focusPopOnOpen = useRef<"first" | "last" | null>(null);
@@ -47,24 +49,6 @@ export function MenuBar({
     const items = enabledItems();
     if (!items.length) return;
     (edge === "first" ? items[0] : items[items.length - 1]).focus();
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    const close = (e: MouseEvent) => !bar.current?.contains(e.target as Node) && setOpen(null);
-    const esc = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      e.preventDefault();
-      const trigger = titleRefs.current[open];
-      setOpen(null);
-      trigger?.focus();
-    };
-    document.addEventListener("mousedown", close);
-    document.addEventListener("keydown", esc);
-    return () => {
-      document.removeEventListener("mousedown", close);
-      document.removeEventListener("keydown", esc);
-    };
   }, [open]);
 
   const moveTopMenu = (curIdx: number, delta: number, openAndFocus: boolean) => {
@@ -130,76 +114,88 @@ export function MenuBar({
   };
 
   const dragProps = macOverlay ? { "data-tauri-drag-region": "" } : {};
+  const openIdx = open ? menus.findIndex((m) => m.label === open) : -1;
+  const activeMenu = openIdx >= 0 ? menus[openIdx] : null;
 
   return (
     <header
       className={`menubar unified-toolbar ${macOverlay ? "mac-overlay" : ""}`}
       data-testid="unified-top-toolbar"
-      ref={bar}
       {...dragProps}
     >
-      <span className="menubar-brand" title="SV++ Verification Workbench" {...dragProps}>
-        <SvppLogo size={24} />
-        <span className="brand-name strong">SV++</span>
-      </span>
-      <div role="menubar" aria-label="Main menu" className="menubar-menus">
-        {menus.map((m, idx) => (
-          <div key={m.label} className="menu">
-            <button
-              ref={(el) => {
-                titleRefs.current[m.label] = el;
-              }}
-              type="button"
-              className={`menu-title ${open === m.label ? "on" : ""}`}
-              role="menuitem"
-              aria-haspopup="true"
-              aria-expanded={open === m.label}
-              onClick={() => setOpen((o) => (o === m.label ? null : m.label))}
-              onMouseEnter={() => open && setOpen(m.label)}
-              onKeyDown={(e) => onTitleKeyDown(m, idx, e)}
-            >
-              {m.label}
-            </button>
-            {open === m.label && (
-              <div
-                ref={popRef}
-                className="menu-pop"
-                role="menu"
-                aria-label={m.label}
-                onKeyDown={(e) => onPopKeyDown(idx, e)}
+      <div className="menubar-leading">
+        <span className="menubar-brand" title="SV++ Verification Workbench" {...dragProps}>
+          <SvppLogo size={22} />
+          <span className="brand-name strong">SV++</span>
+        </span>
+        <div ref={menusRef} role="menubar" aria-label="Main menu" className="menubar-menus">
+          {menus.map((m, idx) => (
+            <div key={m.label} className="menu">
+              <button
+                ref={(el) => {
+                  titleRefs.current[m.label] = el;
+                }}
+                type="button"
+                className={`menu-title ${open === m.label ? "on" : ""}`}
+                data-testid={`menu-trigger-${m.label}`}
+                role="menuitem"
+                aria-haspopup="true"
+                aria-expanded={open === m.label}
+                onClick={() => setOpen((o) => (o === m.label ? null : m.label))}
+                onMouseEnter={() => open && setOpen(m.label)}
+                onKeyDown={(e) => onTitleKeyDown(m, idx, e)}
               >
-                {m.items.map((it, i) =>
-                  "sep" in it ? (
-                    <div key={i} className="menu-sep" role="separator" />
-                  ) : (
-                    <button
-                      key={i}
-                      type="button"
-                      role="menuitem"
-                      className="menu-item"
-                      disabled={it.disabled}
-                      title={it.title}
-                      onClick={() => {
-                        setOpen(null);
-                        it.onClick?.();
-                      }}
-                    >
-                      <span className="menu-check">{it.checked ? "✓" : ""}</span>
-                      <span>{it.label}</span>
-                      {it.hint && <span className="menu-hint mono">{it.hint}</span>}
-                      {it.keys && <span className="menu-keys mono">{it.keys}</span>}
-                    </button>
-                  ),
-                )}
-              </div>
-            )}
-          </div>
-        ))}
+                {m.label}
+              </button>
+            </div>
+          ))}
+        </div>
       </div>
-      <span className="vsep" />
+      <span className="vsep menubar-vsep" />
       <div className="unified-toolbar-body" role="toolbar" aria-label="Workbench controls">
         {children}
       </div>
+
+      {activeMenu && (
+        <PortalMenu
+          open={true}
+          onClose={() => setOpen(null)}
+          anchorEl={titleRefs.current[activeMenu.label]}
+          ignoreOutsideRef={menusRef}
+          returnFocusEl={titleRefs.current[activeMenu.label]}
+          role="menu"
+          ariaLabel={activeMenu.label}
+          testId={`menu-dropdown-${activeMenu.label}`}
+          className="menu-pop"
+          minWidth={230}
+          menuRef={popRef}
+          onKeyDown={(e) => onPopKeyDown(openIdx, e)}
+        >
+          {activeMenu.items.map((it, i) =>
+            "sep" in it ? (
+              <div key={i} className="menu-sep" role="separator" />
+            ) : (
+              <button
+                key={i}
+                type="button"
+                role="menuitem"
+                className="menu-item"
+                disabled={it.disabled}
+                title={it.title}
+                onClick={() => {
+                  setOpen(null);
+                  it.onClick?.();
+                }}
+              >
+                <span className="menu-check">{it.checked ? "✓" : ""}</span>
+                <span>{it.label}</span>
+                {it.hint && <span className="menu-hint mono">{it.hint}</span>}
+                {it.keys && <span className="menu-keys mono">{it.keys}</span>}
+              </button>
+            ),
+          )}
+        </PortalMenu>
+      )}
     </header>
   );
 }

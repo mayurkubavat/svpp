@@ -299,3 +299,68 @@ export function DownloadIcon(props: IconProps) {
     </Svg>
   );
 }
+
+export function ChevronRightIcon({ size = 12, ...rest }: IconProps) {
+  return (
+    <Svg size={size} {...rest}>
+      <polyline points="9 6 15 12 9 18" />
+    </Svg>
+  );
+}
+
+export function ChevronDownIcon({ size = 12, ...rest }: IconProps) {
+  return (
+    <Svg size={size} {...rest}>
+      <polyline points="6 9 12 15 18 9" />
+    </Svg>
+  );
+}
+
+export function ScopeModuleIcon({ size = 14, ...rest }: IconProps) {
+  return (
+    <Svg size={size} {...rest}>
+      <rect x="4" y="4" width="16" height="16" rx="2.5" />
+      <rect x="8.5" y="8.5" width="7" height="7" rx="1" />
+      <path d="M9 1v3M15 1v3M9 20v3M15 20v3M1 9h3M1 15h3M20 9h3M20 15h3" />
+    </Svg>
+  );
+}
+
+export function ScopeInstanceIcon({ size = 14, ...rest }: IconProps) {
+  return (
+    <Svg size={size} {...rest}>
+      <rect x="3" y="4" width="18" height="16" rx="2.5" />
+      <line x1="8" y1="4" x2="8" y2="20" />
+      <line x1="12" y1="9" x2="17" y2="9" />
+      <line x1="12" y1="14" x2="17" y2="14" />
+    </Svg>
+  );
+}
+
+export function ScopeInterfaceIcon({ size = 14, ...rest }: IconProps) {
+  return (
+    <Svg size={size} {...rest}>
+      <path d="M7 7h10v10H7z" />
+      <path d="M2 10h5M2 14h5M17 10h5M17 14h5" />
+    </Svg>
+  );
+}
+
+export function ScopeGenerateIcon({ size = 14, ...rest }: IconProps) {
+  return (
+    <Svg size={size} {...rest}>
+      <rect x="3" y="4" width="12" height="10" rx="1.5" />
+      <path d="M7 14v3a1.5 1.5 0 0 0 1.5 1.5H19a1.5 1.5 0 0 0 1.5-1.5V9.5A1.5 1.5 0 0 0 19 8h-4" />
+    </Svg>
+  );
+}
+
+export function ScopePackageIcon({ size = 14, ...rest }: IconProps) {
+  return (
+    <Svg size={size} {...rest}>
+      <path d="M12 2.5L20 7v10l-8 4.5L4 17V7l8-4.5z" />
+      <polyline points="4 7 12 11.5 20 7" />
+      <line x1="12" y1="11.5" x2="12" y2="21.5" />
+    </Svg>
+  );
+}

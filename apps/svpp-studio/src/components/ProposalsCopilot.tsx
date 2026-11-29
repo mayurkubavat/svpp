@@ -20,6 +20,7 @@ import type {
   UiDecision,
 } from "../types";
 import { MarkdownRenderer } from "./MarkdownRenderer";
+import { PortalMenu } from "./PortalMenu";
 
 function parseLoc(citation: string): { file: string; line: number } | null {
   const idx = citation.lastIndexOf(":");
@@ -191,6 +192,7 @@ export function ProposalsCopilot({
   const [draftInstructions, setDraftInstructions] = useState(settings?.custom_instructions ?? "");
   const [draftKeepAlive, setDraftKeepAlive] = useState(settings?.keep_alive ?? "60m");
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const composerRef = useRef<HTMLFormElement | null>(null);
 
   const mcpIdSet = new Set(mcpDecisionIds ?? []);
   const mode: CopilotMode = settings?.mode ?? "agent";
@@ -349,8 +351,8 @@ export function ProposalsCopilot({
 
   return (
     <div className="pane-column copilot-pane" data-testid="proposals-copilot">
-      {/* Minimal 1-row Antigravity-style Copilot header */}
-      <header className="copilot-header">
+      {/* Responsive Antigravity-style Copilot header (wraps cleanly at narrow widths 200-320px) */}
+      <header className="copilot-header" data-testid="copilot-header">
         <select
           className="copilot-thread-select small"
           aria-label="Copilot thread"
@@ -388,46 +390,46 @@ export function ProposalsCopilot({
           <span className="ellipsis">{statusText}</span>
         </button>
 
-        <span className="spacer" />
+        <div className="copilot-header-actions">
+          <button
+            type="button"
+            className={`copilot-icon-btn mono ${metrics?.auto_compact_recommended ? "accent-pulse" : ""}`}
+            data-testid="copilot-compact-btn"
+            title="Compact conversation (/compact)"
+            aria-label="Compact conversation"
+            disabled={aiLoading}
+            onClick={() => onCompactThread?.()}
+          >
+            /c
+          </button>
 
-        <button
-          type="button"
-          className={`copilot-icon-btn mono ${metrics?.auto_compact_recommended ? "accent-pulse" : ""}`}
-          data-testid="copilot-compact-btn"
-          title="Compact conversation (/compact)"
-          aria-label="Compact conversation"
-          disabled={aiLoading}
-          onClick={() => onCompactThread?.()}
-        >
-          /c
-        </button>
+          <button
+            type="button"
+            className={`copilot-icon-btn ${settingsOpen ? "on" : ""}`}
+            data-testid="copilot-settings-btn"
+            title="Copilot settings (system instructions & keep_alive)"
+            aria-label="Copilot settings"
+            onClick={() => {
+              setDraftInstructions(settings?.custom_instructions ?? "");
+              setDraftKeepAlive(settings?.keep_alive ?? "60m");
+              setSettingsOpen((v) => !v);
+            }}
+          >
+            ⚙
+          </button>
 
-        <button
-          type="button"
-          className={`copilot-icon-btn ${settingsOpen ? "on" : ""}`}
-          data-testid="copilot-settings-btn"
-          title="Copilot settings (system instructions & keep_alive)"
-          aria-label="Copilot settings"
-          onClick={() => {
-            setDraftInstructions(settings?.custom_instructions ?? "");
-            setDraftKeepAlive(settings?.keep_alive ?? "60m");
-            setSettingsOpen((v) => !v);
-          }}
-        >
-          ⚙
-        </button>
-
-        <button
-          type="button"
-          className="copilot-icon-btn"
-          data-testid="copilot-new-thread-btn"
-          title="New Chat"
-          aria-label="New chat"
-          disabled={aiLoading}
-          onClick={() => onNewThread?.()}
-        >
-          +
-        </button>
+          <button
+            type="button"
+            className="copilot-icon-btn"
+            data-testid="copilot-new-thread-btn"
+            title="New Chat"
+            aria-label="New chat"
+            disabled={aiLoading}
+            onClick={() => onNewThread?.()}
+          >
+            +
+          </button>
+        </div>
       </header>
 
       {/* Settings popover (custom system instructions + keep_alive residency) */}
@@ -730,48 +732,69 @@ export function ProposalsCopilot({
 
       {/* Unified Antigravity-style Bottom Composer Box */}
       <form
+        ref={composerRef}
         className="copilot-composer"
         onSubmit={(e) => {
           e.preventDefault();
           handleSubmit();
         }}
       >
-        {/* @ mention autocomplete popover */}
-        {mentionCandidates.length > 0 && (
-          <div className="composer-autocomplete" role="listbox" aria-label="Mention suggestions" data-testid="mention-popover">
-            {mentionCandidates.map((item) => (
-              <button
-                key={item.token}
-                type="button"
-                role="option"
-                className="composer-ac-item"
-                onClick={() => insertMention(item.token)}
-              >
-                <span className="mono strong">{item.token}</span>
-                <span className="ac-tag mono">{item.tag}</span>
-                <span className="muted small ellipsis">{item.detail}</span>
-              </button>
-            ))}
-          </div>
-        )}
+        {/* @ mention autocomplete popover (portaled above composer so it never clips) */}
+        <PortalMenu
+          open={mentionCandidates.length > 0}
+          onClose={() => setPrompt((prev) => prev.replace(/(?:^|\s)@[A-Za-z0-9_./-]*$/, ""))}
+          anchorEl={composerRef.current}
+          placement="top-start"
+          ignoreOutsideRef={composerRef}
+          role="listbox"
+          ariaLabel="Mention suggestions"
+          testId="mention-popover"
+          className="composer-autocomplete-portal"
+          minWidth={220}
+          maxWidth={340}
+        >
+          {mentionCandidates.map((item) => (
+            <button
+              key={item.token}
+              type="button"
+              role="option"
+              className="composer-ac-item"
+              onClick={() => insertMention(item.token)}
+            >
+              <span className="mono strong">{item.token}</span>
+              <span className="ac-tag mono">{item.tag}</span>
+              <span className="muted small ellipsis">{item.detail}</span>
+            </button>
+          ))}
+        </PortalMenu>
 
-        {/* / slash command autocomplete popover */}
-        {slashCandidates.length > 0 && (
-          <div className="composer-autocomplete" role="listbox" aria-label="Slash commands" data-testid="slash-popover">
-            {slashCandidates.map((sc) => (
-              <button
-                key={sc.cmd}
-                type="button"
-                role="option"
-                className="composer-ac-item"
-                onClick={() => executeSlashCommand(sc.cmd)}
-              >
-                <span className="mono strong">{sc.label}</span>
-                <span className="muted small ellipsis">{sc.desc}</span>
-              </button>
-            ))}
-          </div>
-        )}
+        {/* / slash command autocomplete popover (portaled above composer) */}
+        <PortalMenu
+          open={slashCandidates.length > 0}
+          onClose={() => setPrompt("")}
+          anchorEl={composerRef.current}
+          placement="top-start"
+          ignoreOutsideRef={composerRef}
+          role="listbox"
+          ariaLabel="Slash commands"
+          testId="slash-popover"
+          className="composer-autocomplete-portal"
+          minWidth={220}
+          maxWidth={340}
+        >
+          {slashCandidates.map((sc) => (
+            <button
+              key={sc.cmd}
+              type="button"
+              role="option"
+              className="composer-ac-item"
+              onClick={() => executeSlashCommand(sc.cmd)}
+            >
+              <span className="mono strong">{sc.label}</span>
+              <span className="muted small ellipsis">{sc.desc}</span>
+            </button>
+          ))}
+        </PortalMenu>
 
         {/* Removable @mention context chips inside composer */}
         {mentions.length > 0 && (
@@ -817,7 +840,7 @@ export function ProposalsCopilot({
         )}
 
         {/* Clean bottom toolbar: Mode toggle | Live Model Picker | Send / Stop */}
-        <div className="composer-toolbar">
+        <div className="composer-toolbar" data-testid="copilot-composer-toolbar">
           <div className="mode-toggle" role="group" aria-label="Copilot execution mode">
             <button
               type="button"
@@ -876,12 +899,10 @@ export function ProposalsCopilot({
             </select>
           </div>
 
-          <span className="spacer" />
-
           {aiLoading && onCancelOllama ? (
             <button
               type="button"
-              className="btn small btn-danger"
+              className="btn small btn-danger copilot-send-action"
               data-testid="ollama-cancel-btn"
               onClick={onCancelOllama}
             >
@@ -890,7 +911,7 @@ export function ProposalsCopilot({
           ) : (
             <button
               type="submit"
-              className="btn small copilot-send-btn"
+              className="btn small copilot-send-btn copilot-send-action"
               data-testid="copilot-send-btn"
               disabled={!prompt.trim() || aiLoading}
             >
