@@ -41,9 +41,12 @@ void Kernel::Impl::RecordClockingHistory(uint64_t t, const StateBuffer& st) {
 
 void Kernel::Impl::CommitSignalWrite(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
                                      const Logic4& new_val, ProcessId driver) {
+  if (!in_proc_assign_commit_ && proc_assigns.contains(sig.raw)) {
+    return;
+  }
   const ir::SimSignal& meta = design.signals[sig.Index()];
   const auto prev = state.ReadEffective(sig);
-  Logic4 sized = new_val.Resize(meta.width, meta.is_signed);
+  Logic4 sized = ResizeForAssign(new_val, meta.width, meta.is_signed);
   if (!meta.four_state) {
     sized = sized.ToTwoState();
   }
@@ -160,6 +163,8 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
   if (owner_kernel_ != nullptr) {
     OnClockingEventsForSignal(owner_kernel_->design_, owner_kernel_->state_, sig, old_val, new_val,
                               owner_kernel_->now_);
+    ReevalProcAssignsOnDepChange(owner_kernel_->design_, owner_kernel_->state_, sig,
+                                 owner_kernel_->now_);
   }
 
   // Wake dynamic event waiters (`@(posedge clk)`, `@(negedge rst)`, `@(*)`).
@@ -298,6 +303,12 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
             CommitArrayWrite(state, target.array, *lin, rhs, lsb, target.slice->width);
           }
         } else if constexpr (std::is_same_v<T, ir::LocalLval>) {
+          if (active_ref_bindings_ != nullptr && target.slot < active_ref_bindings_->size() &&
+              (*active_ref_bindings_)[target.slot].has_value()) {
+            WriteRefBinding(design, state, *(*active_ref_bindings_)[target.slot], target.slice, rhs,
+                            rhs_str, locals, now, driver);
+            return;
+          }
           if (rhs_str.has_value() && lv.hvl_kind == ir::HvlKind::kString) {
             const uint64_t sid = InternLocalString(*rhs_str);
             WriteLocalLval(target, Logic4::FromU64(64, sid, false), locals, design, state, now, 0);
@@ -313,6 +324,23 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
             CommitBlockingLvalue(design, state, part, slice, locals, now, driver);
           }
         } else if constexpr (std::is_same_v<T, ir::HvlIndexLval>) {
+          if (target.kind == ir::HvlKind::kFixedArrayRef && target.local_slot.has_value() &&
+              active_ref_bindings_ != nullptr &&
+              *target.local_slot < active_ref_bindings_->size() &&
+              (*active_ref_bindings_)[*target.local_slot].has_value() &&
+              (*active_ref_bindings_)[*target.local_slot]->fixed_array.IsValid()) {
+            const ArrayId aid = (*active_ref_bindings_)[*target.local_slot]->fixed_array;
+            const ir::SimArray& arr = design.arrays[aid.Index()];
+            const EvalVal kv = EvalExpr(design, state, *target.key_expr, locals, now, 0);
+            if (kv.logic.IsKnown()) {
+              const auto idx_i64 = static_cast<int64_t>(
+                  kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
+              if (const auto norm = arr.NormalizeIndex(0, idx_i64); norm.has_value()) {
+                CommitArrayWrite(state, aid, *norm, rhs);
+              }
+            }
+            return;
+          }
           uint32_t h = 0u;
           if (target.handle_expr != nullptr) {
             const EvalVal hv = EvalExpr(design, state, *target.handle_expr, locals, now, 0);
@@ -322,6 +350,12 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                                           .value_or(Logic4::Zero(64))
                                           .ToU64()
                                           .value_or(0));
+          } else if (target.local_slot.has_value() && active_ref_bindings_ != nullptr &&
+                     *target.local_slot < active_ref_bindings_->size() &&
+                     (*active_ref_bindings_)[*target.local_slot].has_value()) {
+            const EvalVal hv =
+                ReadRefBinding(design, state, *(*active_ref_bindings_)[*target.local_slot], now, 0);
+            h = static_cast<uint32_t>(hv.logic.ToU64().value_or(0));
           } else if (target.local_slot.has_value() && *target.local_slot < locals.size()) {
             h = static_cast<uint32_t>(locals[*target.local_slot].ToU64().value_or(0));
           }
@@ -396,6 +430,10 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                                              : HvlValue::FromLogic(rhs);
             }
           }
+        } else if constexpr (std::is_same_v<T, ir::StreamLval>) {
+          CommitStreamLval(design, state, target, rhs, locals, now, driver);
+        } else if constexpr (std::is_same_v<T, ir::ArrayRefLval>) {
+          // Non-writable whole-array reference marker (only used as `ref` arg binding).
         }
       },
       lv.target);

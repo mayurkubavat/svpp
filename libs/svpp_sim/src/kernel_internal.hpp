@@ -110,6 +110,14 @@ struct Kernel::Impl {
   };
   std::vector<std::vector<DynamicWaiter>> dynamic_waiters;
 
+  /// Live pass-by-reference argument binding (IEEE 1800-2023 §13.5.2).
+  struct RefBinding {
+    const ir::IrLvalue* lval = nullptr;
+    std::vector<Logic4>* sync_locals = nullptr;
+    std::optional<size_t> proc_frame_owner;
+    ArrayId fixed_array = ArrayId::Invalid();
+  };
+
   // Procedural execution stack frame (supports arbitrary suspension inside tasks & loops).
   struct ExecFrame {
     enum class Kind : uint8_t {
@@ -129,6 +137,7 @@ struct Kernel::Impl {
     int64_t remaining = 0;       ///< Remaining count for `Repeat` or `CycleDelay` (`##N`).
     uint32_t subprogram_id = 0;  ///< For `kTaskCall`.
     const std::vector<std::optional<ir::IrLvalue>>* out_lvals = nullptr;
+    std::vector<std::optional<RefBinding>> ref_bindings;  ///< Live `ref` arg bindings.
     std::vector<Logic4> saved_locals;           ///< Caller locals restored on task return.
     ObjectId saved_this = ObjectId::Invalid();  ///< Caller `this` handle restored on method return.
     SignalId cycle_clk = SignalId::Invalid();
@@ -359,9 +368,20 @@ struct Kernel::Impl {
 
   StateBuffer* mut_state_for_calls_ = nullptr;
   std::vector<Logic4>* caller_locals_for_calls_ = nullptr;
+  const std::vector<std::optional<RefBinding>>* active_ref_bindings_ = nullptr;
   Kernel* owner_kernel_ = nullptr;
   ProcessId current_proc_ = ProcessId::Invalid();
   ObjectId current_this_ = ObjectId::Invalid();
+
+  // IEEE 1800-2023 §10.6.1 procedural continuous `assign` / `deassign` runtime state.
+  struct ProcAssignEntry {
+    const ir::IrExpr* rhs = nullptr;
+    std::vector<Logic4> locals_snapshot;
+    std::vector<SignalId> rhs_reads;
+  };
+  std::unordered_map<uint32_t, ProcAssignEntry> proc_assigns;
+  std::vector<std::vector<SignalId>> proc_assign_fanout;
+  bool in_proc_assign_commit_ = false;
 
   void RecordClockingHistory(uint64_t t, const StateBuffer& st);
   void InitClockingRuntime(const ir::SimDesign& design);
@@ -399,7 +419,56 @@ struct Kernel::Impl {
   static double EvalValAsDouble(const EvalVal& v) noexcept;
   EvalVal EvalExpr(const ir::SimDesign& design, const StateBuffer& state, const ir::IrExpr& expr,
                    const std::vector<Logic4>& locals, uint64_t now, uint32_t rec_depth,
-                   std::optional<uint32_t> ctx_width = std::nullopt);
+                   std::optional<uint32_t> ctx_width = std::nullopt,
+                   std::optional<bool> ctx_signed = std::nullopt);
+  // IEEE 1800 §7.12/§10.6/§11.4.14/§11.6/§11.8/§13.5.2 runtime (`kernel_types_ext.cpp`).
+  struct ExprTypeInfo {
+    uint32_t width = 32;
+    bool is_signed = false;
+  };
+  static Logic4 ResizeForAssign(const Logic4& rhs, uint32_t target_w, bool target_signed);
+  ExprTypeInfo InferExprTypeInfo(const ir::SimDesign& design, const ir::IrExpr& expr,
+                                 const std::vector<Logic4>& locals) const;
+  EvalVal EvalStreamExpr(const ir::SimDesign& design, const StateBuffer& state,
+                         const ir::StreamIrExpr& se, const std::vector<Logic4>& locals,
+                         uint64_t now, uint32_t rec_depth);
+  Logic4 EvalStreamSourceBits(const ir::SimDesign& design, const StateBuffer& state,
+                              const ir::IrExpr& rhs_expr, const std::vector<Logic4>& locals,
+                              uint64_t now, uint32_t rec_depth);
+  void CommitStreamLval(const ir::SimDesign& design, StateBuffer& state, const ir::StreamLval& slv,
+                        const Logic4& src_bits, std::vector<Logic4>& locals, uint64_t now,
+                        ProcessId driver);
+  bool TryAssignStreamToCollection(const ir::SimDesign& design, StateBuffer& state,
+                                   const ir::IrLvalue& lhs, const Logic4& stream_bits,
+                                   std::vector<Logic4>& locals, uint64_t now);
+  EvalVal EvalCollectionLit(const ir::SimDesign& design, const StateBuffer& state,
+                            const ir::CollectionLitIrExpr& clit, const std::vector<Logic4>& locals,
+                            uint64_t now, uint32_t rec_depth);
+  EvalVal EvalArrayMethodExpr(const ir::SimDesign& design, const StateBuffer& state,
+                              const ir::ArrayMethodIrExpr& am, const std::vector<Logic4>& locals,
+                              uint64_t now, uint32_t rec_depth);
+  void ExecArrayMethodStmt(const ir::SimDesign& design, StateBuffer& state,
+                           const ir::ArrayMethodIrStmt& am, std::vector<Logic4>& locals,
+                           uint64_t now, uint32_t rec_depth);
+  const std::vector<std::optional<RefBinding>>* ActiveRefBindingsForProc(ProcessId pid) const;
+  std::vector<Logic4>* ResolveRefLocals(const RefBinding& rb);
+  EvalVal ReadRefBinding(const ir::SimDesign& design, const StateBuffer& state,
+                         const RefBinding& rb, uint64_t now, uint32_t rec_depth);
+  void WriteRefBinding(const ir::SimDesign& design, StateBuffer& state, const RefBinding& rb,
+                       const std::optional<ir::BitSliceTarget>& slice, const Logic4& rhs,
+                       std::optional<std::string_view> rhs_str, const std::vector<Logic4>& locals,
+                       uint64_t now, ProcessId driver);
+  std::vector<std::optional<RefBinding>> BuildRefBindings(
+      const ir::SimSubprogram& sub, const std::vector<std::optional<ir::IrLvalue>>& arg_lvals,
+      std::vector<Logic4>* sync_caller_locals, std::optional<size_t> proc_frame_owner) const;
+  void ApplyProcAssign(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
+                       const ir::IrExpr* rhs, const std::vector<SignalId>& rhs_reads,
+                       const std::vector<Logic4>& locals, uint64_t now, ProcessId driver);
+  void ApplyProcDeassign(SignalId sig);
+  void ReevalProcAssignsOnDepChange(const ir::SimDesign& design, StateBuffer& state,
+                                    SignalId dep_sig, uint64_t now);
+  void ReapplyProcAssignOnRelease(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
+                                  uint64_t now);
   std::optional<uint32_t> EvalArrayLinearIndex(const ir::SimDesign& design,
                                                const StateBuffer& state, const ir::SimArray& arr,
                                                const std::vector<ir::IrExprPtr>& idx_exprs,

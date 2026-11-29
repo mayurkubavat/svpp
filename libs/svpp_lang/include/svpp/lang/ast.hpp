@@ -78,6 +78,8 @@ enum class BaseTypeKind : uint8_t {
   kChandle,   ///< Opaque C pointer (DPI-C).
   kVoid,
   kStructPacked,
+  kUnionPacked,
+  kUnionTagged,
   kEnum,
   kNamed,  ///< User `typedef`, `class`, `interface`, `semaphore`, `mailbox`.
   kVirtualInterface,
@@ -290,9 +292,13 @@ struct AstConstraintItem;
 struct CallExpr {
   ExprPtr callee;  ///< `IdentExpr` (func/system task) or `MemberExpr` (`obj.method`).
   std::vector<ExprPtr> args;
+  std::vector<std::string> arg_names;  ///< Parallel to `args`; non-empty for `.arg(val)` calls.
   std::unique_ptr<EventControl> clocking_arg;  ///< Optional `@(event)` arg for `$past`/`$rose`/etc.
   bool has_with_clause = false;
   std::vector<AstConstraintItem> with_constraints;
+  bool has_array_with = false;
+  std::string array_with_iter;  ///< Iterator name (`"item"` or explicit `(x)`).
+  ExprPtr array_with_expr;      ///< `with (expr)` predicate/key for §7.12 array methods.
 };
 
 struct CastExpr {
@@ -304,13 +310,43 @@ struct CastExpr {
 struct NewExpr {
   ExprPtr array_size;  ///< Non-null for `new[n]` dynamic array allocation.
   std::vector<ExprPtr> args;
+  std::vector<std::string> arg_names;  ///< Parallel to `args`; non-empty for `new(.field(val))`.
+};
+
+/// Explicit data-type argument expression (e.g. `$bits(byte)`, `$bits(logic [15:0])`).
+struct TypeArgExpr {
+  std::unique_ptr<DataType> type;
+};
+
+/// IEEE 1800-2023 §11.9 tagged union expression (`tagged Invalid`, `tagged Valid 42`).
+struct TaggedExpr {
+  std::string member;
+  ExprPtr value;  ///< Null for `void` members (e.g. `tagged Invalid`).
+};
+
+/// IEEE 1800-2023 §12.6 pattern-match expression (`u matches tagged Valid .v`).
+struct MatchesExpr {
+  ExprPtr expr;
+  std::string member;
+  std::string bind_var;      ///< Non-empty for `.v` pattern binding.
+  bool is_wildcard = false;  ///< True for `.*` or omitted sub-pattern.
+  ExprPtr literal_pat;       ///< Non-null for constant/expression sub-pattern (`tagged Valid 42`).
+};
+
+/// IEEE 1800-2023 §11.4.14 streaming concatenation (`{>>{...}}`, `{<<8{...}}`, `{<<byte{...}}`).
+struct StreamExpr {
+  bool is_left = false;                  ///< `false` = `>>`, `true` = `<<`.
+  std::unique_ptr<DataType> slice_type;  ///< Optional type slice size (`byte`, `int`, ...).
+  ExprPtr slice_expr;                    ///< Optional integer slice size (`8`, `4`, ...).
+  std::vector<ExprPtr> elements;
 };
 
 using ExprVariant =
     std::variant<IntLiteralExpr, RealLiteralExpr, TimeLiteralExpr, StringLiteralExpr, DollarExpr,
                  NullExpr, ThisExpr, SuperExpr, IdentExpr, MemberExpr, IndexExpr, SliceExpr,
                  ConcatExpr, ReplicateExpr, AssignPatternExpr, UnaryExpr, BinaryExpr, TernaryExpr,
-                 InsideExpr, CallExpr, CastExpr, NewExpr>;
+                 InsideExpr, CallExpr, CastExpr, NewExpr, TypeArgExpr, TaggedExpr, MatchesExpr,
+                 StreamExpr>;
 
 struct Expr {
   ExprVariant node;
@@ -374,12 +410,16 @@ enum class CaseKind : uint8_t {
   kCasex,
   kCasez,
   kCaseInside,
+  kCaseMatches,
 };
 
 struct EmptyStmt {};
 
+struct TypedefDecl;
+
 struct BlockStmt {
   std::string label;
+  std::vector<std::unique_ptr<TypedefDecl>> local_typedefs;
   std::vector<VarDecl> local_vars;
   std::vector<StmtPtr> stmts;
 };
@@ -555,6 +595,7 @@ struct ImportDecl {
 
 struct SubprogramArg {
   PortDir dir = PortDir::kInput;
+  bool is_const = false;
   DataType type;
   std::string name;
   std::vector<RangeDim> unpacked_dims;
@@ -574,6 +615,7 @@ struct SubprogramDecl {
   DataType return_type;
   std::string name;
   std::vector<SubprogramArg> args;
+  std::vector<TypedefDecl> local_typedefs;
   std::vector<VarDecl> local_vars;
   std::vector<StmtPtr> body;
   SourceLoc loc = SourceLoc::Unknown();

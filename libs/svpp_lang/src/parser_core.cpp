@@ -617,18 +617,27 @@ Result<ModuleDecl> Parser::ParseModuleDecl() {
 
 Status Parser::ParseParamPortList(std::vector<ParamDecl>& out) {
   bool last_local = false;
+  bool last_is_type = false;
   DataType last_type;
   while (!AtEof() && !Check(TokenKind::kRParen)) {
     const SourceLoc loc = Peek().loc;
     if (Match(TokenKind::kKwParameter)) {
       last_local = false;
+      last_is_type = false;
       last_type = DataType{};
     } else if (Match(TokenKind::kKwLocalparam)) {
       last_local = true;
+      last_is_type = false;
       last_type = DataType{};
     }
 
     if (Match(TokenKind::kKwType)) {
+      last_is_type = true;
+    } else if (last_is_type && (IsBuiltinTypeStart(Peek().kind) || Check(TokenKind::kLBracket))) {
+      last_is_type = false;
+    }
+
+    if (last_is_type) {
       SVPP_ASSIGN_OR_RETURN(std::string pname, ExpectIdent("type parameter name"));
       ParamDecl p;
       p.is_localparam = last_local;

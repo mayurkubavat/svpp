@@ -415,6 +415,8 @@ Status Kernel::Impl::ApplyRelease(const ir::SimDesign& design, StateBuffer& stat
       EnqueueActive(cpid);
     }
   }
+  ReapplyProcAssignOnRelease(design, state, sig,
+                             owner_kernel_ != nullptr ? owner_kernel_->now_ : 0u);
 
   if (prev.has_value()) {
     if (const auto cur = state.ReadEffective(sig); cur.has_value()) {

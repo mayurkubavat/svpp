@@ -34,6 +34,7 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
     caller_locals_for_calls_ = &procs[pid.Index()].locals;
     current_this_ = procs[pid.Index()].current_this;
     current_local_metas_ = ActiveLocalMetasForProc(design, pid);
+    active_ref_bindings_ = ActiveRefBindingsForProc(pid);
     ExecFrame& top = procs[pid.Index()].frames.back();
 
     if (top.kind == ExecFrame::Kind::kCycleDelay) {
@@ -224,28 +225,50 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
             procs[pid.Index()].frames.push_back(
                 ExecFrame{.kind = ExecFrame::Kind::kBlock, .stmt = cur_stmt, .index = 0});
           } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
-            const EvalVal rhs = EvalExpr(design, state, *node.rhs, procs[pid.Index()].locals, now,
-                                         0, node.lhs.width);
-            if (node.intra_cycle_delay != nullptr) {
-              ScheduleIntraCycleDrive(design, state, node, rhs.logic, procs[pid.Index()].locals,
-                                      now, pid);
-            } else if (node.non_blocking) {
-              ScheduleNbaLvalue(design, state, node.lhs, rhs.logic, procs[pid.Index()].locals, now,
-                                pid);
+            if (const auto* slv = std::get_if<ir::StreamLval>(&node.lhs.target); slv != nullptr) {
+              const Logic4 sb =
+                  EvalStreamSourceBits(design, state, *node.rhs, procs[pid.Index()].locals, now, 0);
+              CommitStreamLval(design, state, *slv, sb, procs[pid.Index()].locals, now, pid);
             } else {
-              CommitBlockingLvalue(
-                  design, state, node.lhs, rhs.logic, procs[pid.Index()].locals, now, pid,
-                  rhs.is_string ? std::optional<std::string_view>(rhs.str) : std::nullopt);
+              EvalVal rhs = EvalExpr(design, state, *node.rhs, procs[pid.Index()].locals, now, 0,
+                                     node.lhs.width);
+              const bool is_stream_rhs = std::holds_alternative<ir::StreamIrExpr>(node.rhs->node);
+              if (is_stream_rhs && !rhs.is_string &&
+                  TryAssignStreamToCollection(design, state, node.lhs, rhs.logic,
+                                              procs[pid.Index()].locals, now)) {
+                // Stream unpacked directly into target queue or dynamic array.
+              } else {
+                if (is_stream_rhs && !rhs.is_string && node.lhs.width > rhs.logic.Width()) {
+                  rhs.logic = rhs.logic.Resize(node.lhs.width, false)
+                                  .Shl(node.lhs.width - rhs.logic.Width());
+                }
+                if (node.intra_cycle_delay != nullptr) {
+                  ScheduleIntraCycleDrive(design, state, node, rhs.logic, procs[pid.Index()].locals,
+                                          now, pid);
+                } else if (node.non_blocking) {
+                  ScheduleNbaLvalue(design, state, node.lhs, rhs.logic, procs[pid.Index()].locals,
+                                    now, pid);
+                } else {
+                  CommitBlockingLvalue(
+                      design, state, node.lhs, rhs.logic, procs[pid.Index()].locals, now, pid,
+                      rhs.is_string ? std::optional<std::string_view>(rhs.str) : std::nullopt);
+                }
+              }
             }
           } else if constexpr (std::is_same_v<T, ir::ForceReleaseIrStmt>) {
-            if (node.is_force && node.rhs != nullptr) {
+            if (node.kind == ir::ForceReleaseIrStmt::Kind::kForce && node.rhs != nullptr) {
               const EvalVal v =
                   EvalExpr(design, state, *node.rhs, procs[pid.Index()].locals, now, 0);
               const Status f_st = ApplyForce(design, state, node.signal, v.logic, pid);
               (void)f_st;
-            } else {
+            } else if (node.kind == ir::ForceReleaseIrStmt::Kind::kRelease) {
               const Status r_st = ApplyRelease(design, state, node.signal, pid);
               (void)r_st;
+            } else if (node.kind == ir::ForceReleaseIrStmt::Kind::kAssign && node.rhs != nullptr) {
+              ApplyProcAssign(design, state, node.signal, node.rhs.get(), node.rhs_reads,
+                              procs[pid.Index()].locals, now, pid);
+            } else if (node.kind == ir::ForceReleaseIrStmt::Kind::kDeassign) {
+              ApplyProcDeassign(node.signal);
             }
           } else if constexpr (std::is_same_v<T, ir::IfIrStmt>) {
             const EvalVal c =
@@ -466,6 +489,8 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
                 tf.subprogram_id = node.subprogram_id;
                 tf.index = 0;
                 tf.out_lvals = &node.arg_lvals;
+                tf.ref_bindings = BuildRefBindings(sub, node.arg_lvals, nullptr,
+                                                   procs[pid.Index()].frames.size());
                 tf.saved_locals = std::move(procs[pid.Index()].locals);
                 tf.saved_this = procs[pid.Index()].current_this;
                 procs[pid.Index()].locals = std::move(callee_locals);
@@ -727,6 +752,8 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
             ExecCrvModeStmt(design, state, node, procs[pid.Index()].locals, now, 0);
           } else if constexpr (std::is_same_v<T, ir::CovDbIrStmt>) {
             ExecCovDbStmt(design, state, node, procs[pid.Index()].locals, now, 0);
+          } else if constexpr (std::is_same_v<T, ir::ArrayMethodIrStmt>) {
+            ExecArrayMethodStmt(design, state, node, procs[pid.Index()].locals, now, 0);
           }
         },
         cur_stmt->node);
@@ -738,6 +765,7 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
       mut_state_for_calls_ = nullptr;
       caller_locals_for_calls_ = nullptr;
       current_local_metas_ = nullptr;
+      active_ref_bindings_ = nullptr;
       return st;
     }
     if (suspended) {
@@ -749,6 +777,7 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
     mut_state_for_calls_ = nullptr;
     caller_locals_for_calls_ = nullptr;
     current_local_metas_ = nullptr;
+    active_ref_bindings_ = nullptr;
     return std::unexpected(*runtime_error);
   }
 
@@ -769,6 +798,7 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
   mut_state_for_calls_ = nullptr;
   caller_locals_for_calls_ = nullptr;
   current_local_metas_ = nullptr;
+  active_ref_bindings_ = nullptr;
   return OkStatus();
 }
 
@@ -781,10 +811,12 @@ void Kernel::Impl::FinishTaskCallFrame(const ir::SimDesign& design, StateBuffer&
   pr.locals = std::move(tf.saved_locals);
   pr.current_this = tf.saved_this;
   current_this_ = tf.saved_this;
+  active_ref_bindings_ = ActiveRefBindingsForProc(pid);
   if (tf.out_lvals != nullptr) {
     for (size_t i = 0; i < sub.args.size() && i < tf.out_lvals->size(); ++i) {
       const std::optional<ir::IrLvalue>& lv = (*tf.out_lvals)[i];
-      if (sub.args[i].dir != ir::ArgDir::kInput && lv.has_value()) {
+      if ((sub.args[i].dir == ir::ArgDir::kOutput || sub.args[i].dir == ir::ArgDir::kInout) &&
+          lv.has_value()) {
         const uint32_t slot = sub.args[i].local_slot;
         std::optional<std::string> str_opt;
         if (slot < sub.locals.size() && sub.locals[slot].hvl_kind == ir::HvlKind::kString) {

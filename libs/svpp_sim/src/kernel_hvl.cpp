@@ -251,6 +251,13 @@ ir::HvlKind Kernel::Impl::InferReceiverHvlKind(const ir::SimDesign& design,
       sf != nullptr && sf->kind == ir::SysFuncKind::kProcessSelf) {
     return ir::HvlKind::kProcess;
   }
+  if (const auto* am = std::get_if<ir::ArrayMethodIrExpr>(&recv.node); am != nullptr) {
+    if (am->kind != ir::ArrayMethodKind::kSum && am->kind != ir::ArrayMethodKind::kProduct &&
+        am->kind != ir::ArrayMethodKind::kAnd && am->kind != ir::ArrayMethodKind::kOr &&
+        am->kind != ir::ArrayMethodKind::kXor) {
+      return ir::HvlKind::kQueue;
+    }
+  }
   if (const auto* of = std::get_if<ir::ObjFieldReadIrExpr>(&recv.node); of != nullptr) {
     if (std::holds_alternative<ir::ThisIrExpr>(of->obj_expr->node) && current_this_.IsValid()) {
       if (const auto* obj = hvl_heap.GetObject(current_this_);
@@ -290,6 +297,29 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
                                                      const ir::HvlIndexReadIrExpr& rd,
                                                      const std::vector<Logic4>& locals,
                                                      uint64_t now, uint32_t rec_depth) {
+  if (rd.kind == ir::HvlKind::kFixedArrayRef && rd.local_slot.has_value() &&
+      active_ref_bindings_ != nullptr && *rd.local_slot < active_ref_bindings_->size()) {
+    const std::optional<RefBinding>& rb_opt = (*active_ref_bindings_)[*rd.local_slot];
+    if (rb_opt.has_value() && rb_opt->fixed_array.IsValid()) {
+      const ArrayId aid = rb_opt->fixed_array;
+      const ir::SimArray& arr = design.arrays[aid.Index()];
+      const EvalVal kv = EvalExpr(design, state, *rd.key_expr, locals, now, rec_depth);
+      if (!kv.logic.IsKnown()) {
+        return EvalVal{.is_string = false,
+                       .logic = arr.elem_four_state
+                                    ? Logic4::AllX(arr.elem_width, arr.elem_signed)
+                                    : Logic4::Zero(arr.elem_width, arr.elem_signed)};
+      }
+      const auto idx_i64 =
+          static_cast<int64_t>(kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
+      if (const auto norm = arr.NormalizeIndex(0, idx_i64); norm.has_value()) {
+        const auto v = state.ReadArrayElem(aid, *norm);
+        return EvalVal{.is_string = false,
+                       .logic = v.has_value() ? *v : Logic4::AllX(arr.elem_width)};
+      }
+      return EvalVal{.is_string = false, .logic = Logic4::Zero(arr.elem_width, arr.elem_signed)};
+    }
+  }
   uint32_t h = 0u;
   if (rd.handle_expr != nullptr) {
     const EvalVal hv = EvalExpr(design, state, *rd.handle_expr, locals, now, rec_depth + 1);
@@ -297,8 +327,18 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
   } else if (rd.handle_sig.IsValid()) {
     h = static_cast<uint32_t>(
         state.ReadEffective(rd.handle_sig).value_or(Logic4::Zero(64)).ToU64().value_or(0));
-  } else if (rd.local_slot.has_value() && *rd.local_slot < locals.size()) {
-    h = static_cast<uint32_t>(locals[*rd.local_slot].ToU64().value_or(0));
+  } else if (rd.local_slot.has_value()) {
+    const uint32_t slot = *rd.local_slot;
+    if (active_ref_bindings_ != nullptr && slot < active_ref_bindings_->size() &&
+        (*active_ref_bindings_)[slot].has_value()) {
+      const std::optional<RefBinding>& rb_opt = (*active_ref_bindings_)[slot];
+      if (rb_opt.has_value()) {
+        const EvalVal hv = ReadRefBinding(design, state, *rb_opt, now, rec_depth + 1);
+        h = static_cast<uint32_t>(hv.logic.ToU64().value_or(0));
+      }
+    } else if (slot < locals.size()) {
+      h = static_cast<uint32_t>(locals[slot].ToU64().value_or(0));
+    }
   }
   const EvalVal kv = EvalExpr(design, state, *rd.key_expr, locals, now, rec_depth);
 

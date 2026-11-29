@@ -148,6 +148,11 @@ target_link_libraries(svpp_hvl_v06_test PRIVATE svpp::frontend svpp::sim GTest::
 svpp_apply_test_cxx(svpp_hvl_v06_test)
 gtest_discover_tests(svpp_hvl_v06_test)
 
+add_executable(svpp_types_expr_ieee_test sim/svpp_types_expr_ieee_test.cpp)
+target_link_libraries(svpp_types_expr_ieee_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_types_expr_ieee_test)
+gtest_discover_tests(svpp_types_expr_ieee_test)
+
 add_executable(svpp_clocking_bind_test sim/svpp_clocking_bind_test.cpp)
 target_link_libraries(svpp_clocking_bind_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
 target_compile_definitions(svpp_clocking_bind_test PRIVATE SVPP_SHARE_DIR="${CMAKE_SOURCE_DIR}/share")

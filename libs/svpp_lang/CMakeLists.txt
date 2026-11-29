@@ -13,6 +13,7 @@ add_library(
   src/parser_crv_cov.cpp
   src/parser_stmt.cpp
   src/parser_expr.cpp
+  src/parser_types_ext.cpp
   src/elab.cpp
   src/elab_eval.cpp
   src/elab_class.cpp

@@ -269,7 +269,28 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                                              expr.loc)
                                      .WithSuggestions(SuggestIdentifier(node.name, sidx, fb)));
         } else if constexpr (std::is_same_v<T, lang::MemberExpr>) {
-          // Packed struct member read (`p1.s8`, `o2.inner.tag`, `tbl[2].data`)!
+          // §7.12 `item.index` inside `with (expr)` array method clause!
+          if (node.member == "index" && fb != nullptr && !fb->array_with_index_slots.empty()) {
+            if (const auto* bid = std::get_if<lang::IdentExpr>(&node.base->node);
+                bid != nullptr && bid->package_scope.empty() && bid->scope_chain.empty()) {
+              if (const auto iit = fb->array_with_index_slots.find(bid->name);
+                  iit != fb->array_with_index_slots.end()) {
+                return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                    .node = ir::LocalReadExpr{.slot = iit->second,
+                                              .width = 32,
+                                              .is_signed = true,
+                                              .four_state = false},
+                    .loc = expr.loc,
+                });
+              }
+            }
+          }
+          // Bare §7.12 array locator/reduction method (`arr.min`, `arr.sum`, `arr.unique`).
+          if (auto bare_am = TryLowerBareArrayMethodExpr(node, sidx, fb, pkg_ctx, expr.loc);
+              bare_am.has_value()) {
+            return std::move(*bare_am);
+          }
+          // Packed struct / union member read (`p1.s8`, `o2.inner.tag`, `tbl[2].data`)!
           if (const auto chain = TryResolveStructMemberChain(expr, sidx, fb); chain.has_value()) {
             SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr base_e,
                                   LowerExpr(*chain->root_expr, sidx, fb, nullptr, pkg_ctx));
@@ -336,8 +357,63 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
           }
           auto is_hvl_coll = [](ir::HvlKind hk) {
             return hk == ir::HvlKind::kQueue || hk == ir::HvlKind::kDynArray ||
-                   hk == ir::HvlKind::kAssocArray;
+                   hk == ir::HvlKind::kAssocArray || hk == ir::HvlKind::kFixedArrayRef;
           };
+          // Index into locator result queue (`arr.min()[0]`, `arr.find(x) with (x>5)[0]`).
+          if (std::holds_alternative<lang::CallExpr>(node.base->node) ||
+              std::holds_alternative<lang::MemberExpr>(node.base->node)) {
+            if (const auto* ce = std::get_if<lang::CallExpr>(&node.base->node); ce != nullptr) {
+              if (auto am = TryLowerArrayMethodExpr(*ce, sidx, fb, pkg_ctx, node.base->loc);
+                  am.has_value()) {
+                SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr he, std::move(*am));
+                SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
+                                      LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
+                return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                    .node = ir::HvlIndexReadIrExpr{.handle_sig = SignalId::Invalid(),
+                                                   .local_slot = std::nullopt,
+                                                   .handle_expr = std::move(he),
+                                                   .kind = ir::HvlKind::kQueue,
+                                                   .key_expr = std::move(ke)},
+                    .loc = expr.loc,
+                });
+              }
+            }
+          }
+          // 2D packed array indexing inside struct/union (`u.bytes[i]` where `bytes` is
+          // `[3:0][7:0]`).
+          if (const auto chain = TryResolveStructMemberChain(*node.base, sidx, fb);
+              chain.has_value() && chain->leaf_field != nullptr &&
+              chain->leaf_field->packed_elem_width > 0u) {
+            const uint32_t ew = chain->leaf_field->packed_elem_width;
+            SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr root_e,
+                                  LowerExpr(*chain->root_expr, sidx, fb, nullptr, pkg_ctx));
+            SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr idx_e,
+                                  LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
+            ir::IrExprPtr scaled = std::make_unique<ir::IrExpr>(ir::IrExpr{
+                .node = ir::BinaryIrExpr{.op = ir::IrBinaryOp::kMul,
+                                         .lhs = std::move(idx_e),
+                                         .rhs = MakeConstU32(ew, expr.loc)},
+                .loc = expr.loc,
+            });
+            if (chain->lsb_offset > 0u) {
+              scaled = std::make_unique<ir::IrExpr>(ir::IrExpr{
+                  .node = ir::BinaryIrExpr{.op = ir::IrBinaryOp::kAdd,
+                                           .lhs = std::move(scaled),
+                                           .rhs = MakeConstU32(chain->lsb_offset, expr.loc)},
+                  .loc = expr.loc,
+              });
+            }
+            return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                .node = ir::SliceIrExpr{.base = std::move(root_e),
+                                        .lsb_expr = std::move(scaled),
+                                        .width = ew,
+                                        .result_signed = false,
+                                        .base_lsb = 0,
+                                        .base_descending = true,
+                                        .raw_zero_based = true},
+                .loc = expr.loc,
+            });
+          }
           // Class collection field read (`obj.arr[i]`, `obj.q[i]`, `obj.map[k]`).
           if (const auto* mem = std::get_if<lang::MemberExpr>(&node.base->node); mem != nullptr) {
             if (const ir::SimClassDef* cdef = InferClassDefOfExpr(*mem->base, sidx, fb);
@@ -614,29 +690,45 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               .loc = expr.loc,
           });
         } else if constexpr (std::is_same_v<T, lang::CastExpr>) {
-          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr op,
-                                LowerExpr(*node.operand, sidx, fb, nullptr, pkg_ctx));
-          ir::CastIrExpr cast;
-          cast.operand = std::move(op);
-          if (node.target_type == "signed") {
-            cast.target_signed = true;
-          } else if (node.target_type == "unsigned") {
-            cast.target_signed = false;
-          } else if (node.target_type == "real" || node.target_type == "shortreal" ||
-                     node.target_type == "realtime") {
-            cast.target_width = 64;
-            cast.to_real = true;
-          } else if (node.target_type == "int") {
-            cast.target_width = 32;
-            cast.target_signed = true;
-            cast.from_real_to_int = true;
-          } else if (node.width_expr != nullptr) {
-            SVPP_ASSIGN_OR_RETURN(const int64_t w,
-                                  EvalStaticI64(*node.width_expr, sidx.value_or(0)));
-            cast.target_width = static_cast<uint32_t>(std::max<int64_t>(1, w));
-          }
-          return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(cast), .loc = expr.loc});
+          return LowerCastExprExt(node, sidx, fb, pkg_ctx, expr.loc);
+        } else if constexpr (std::is_same_v<T, lang::TaggedExpr>) {
+          return LowerTaggedExpr(node, struct_hint, sidx, fb, pkg_ctx, expr.loc);
+        } else if constexpr (std::is_same_v<T, lang::MatchesExpr>) {
+          return LowerMatchesExpr(node, sidx, fb, pkg_ctx, expr.loc);
+        } else if constexpr (std::is_same_v<T, lang::StreamExpr>) {
+          return LowerStreamExpr(node, sidx, fb, pkg_ctx, expr.loc);
         } else if constexpr (std::is_same_v<T, lang::CallExpr>) {
+          // §7.12 `item.index(1)` inside `with (expr)` array method clause!
+          if (const auto* mem = std::get_if<lang::MemberExpr>(&node.callee->node);
+              mem != nullptr && mem->member == "index" && fb != nullptr &&
+              !fb->array_with_index_slots.empty()) {
+            if (const auto* bid = std::get_if<lang::IdentExpr>(&mem->base->node);
+                bid != nullptr && bid->package_scope.empty() && bid->scope_chain.empty()) {
+              if (const auto iit = fb->array_with_index_slots.find(bid->name);
+                  iit != fb->array_with_index_slots.end()) {
+                return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                    .node = ir::LocalReadExpr{.slot = iit->second,
+                                              .width = 32,
+                                              .is_signed = true,
+                                              .four_state = false},
+                    .loc = expr.loc,
+                });
+              }
+            }
+          }
+          // `$bits(type)` / `$bits(typedef)` / `$bits(fixed_array)` compile-time resolution.
+          if (const auto* cid = std::get_if<lang::IdentExpr>(&node.callee->node);
+              cid != nullptr && cid->name == "$bits") {
+            if (auto bits_e = TryLowerBitsCall(node, sidx, fb, pkg_ctx, expr.loc);
+                bits_e.has_value()) {
+              return std::move(*bits_e);
+            }
+          }
+          // §7.12 array locator / reduction method call (`arr.find(...) with (...)`, `arr.sum()`).
+          if (auto am_e = TryLowerArrayMethodExpr(node, sidx, fb, pkg_ctx, expr.loc);
+              am_e.has_value()) {
+            return std::move(*am_e);
+          }
           // `process::self()` fine-grained process handle (IEEE 1800-2023 §9.7).
           if (const auto* cid = std::get_if<lang::IdentExpr>(&node.callee->node);
               cid != nullptr && cid->package_scope == "process" && cid->name == "self") {
@@ -807,6 +899,9 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               return false;
             }();
             if (!is_child_mod) {
+              if (mem->member == "pop_front" || mem->member == "pop_back") {
+                SVPP_RETURN_IF_ERROR(CheckNotConstRefWrite(*mem->base, fb, expr.loc));
+              }
               if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb);
                   cdef != nullptr) {
                 SVPP_RETURN_IF_ERROR(CheckMethodAccess(*cdef, mem->member, expr.loc));
@@ -876,21 +971,10 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
           }
 
           SVPP_ASSIGN_OR_RETURN(const uint32_t sub_id, ResolveCallee(*node.callee, sidx, pkg_ctx));
-          const ir::SimSubprogram& callee_sub = design_.subprograms[sub_id];
           ir::FuncCallIrExpr fc;
           fc.subprogram_id = sub_id;
-          for (size_t i = 0; i < node.args.size(); ++i) {
-            const lang::ResolvedType* arg_hint = LookupSubprogramArgType(sub_id, i);
-            SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae,
-                                  LowerExpr(*node.args[i], sidx, fb, arg_hint, pkg_ctx));
-            fc.args.push_back(std::move(ae));
-            if (i < callee_sub.args.size() && callee_sub.args[i].dir != ir::ArgDir::kInput) {
-              SVPP_ASSIGN_OR_RETURN(ir::IrLvalue lv, LowerLvalue(*node.args[i], sidx, fb));
-              fc.arg_lvals.emplace_back(std::move(lv));
-            } else {
-              fc.arg_lvals.emplace_back(std::nullopt);
-            }
-          }
+          SVPP_RETURN_IF_ERROR(LowerOrderedCallArgs(sub_id, node.args, node.arg_names, sidx, fb,
+                                                    pkg_ctx, expr.loc, fc.args, fc.arg_lvals));
           return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(fc), .loc = expr.loc});
         } else {
           return std::make_unique<ir::IrExpr>(ir::IrExpr{
