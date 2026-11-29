@@ -326,6 +326,40 @@ Status SvppLpEngine::OnElaborateImpl(const ir::SimDesign& design, StateBuffer& s
         RecordChanged(sid, *active_changed_);
       }
     };
+    bs.ops.clamp_fn = [this, sid, w, sg](sc_lp::clamp_value_e cv) {
+      if (live_state_ == nullptr) {
+        return;
+      }
+      Logic4 clamp = Logic4::Zero(w, sg);
+      switch (cv) {
+        case sc_lp::clamp_value_e::ZERO:
+          clamp = Logic4::Zero(w, sg);
+          break;
+        case sc_lp::clamp_value_e::ONE:
+          clamp = MakeAllOnes(w, sg);
+          break;
+        case sc_lp::clamp_value_e::HIGH_Z:
+          clamp = Logic4::AllZ(w, sg);
+          break;
+        case sc_lp::clamp_value_e::LATCH:
+          clamp = live_state_->ReadEffective(sid).value_or(Logic4::Zero(w, sg));
+          break;
+      }
+      const auto res = live_state_->Force(sid, clamp);
+      if (res.has_value() && *res && active_changed_ != nullptr) {
+        RecordChanged(sid, *active_changed_);
+      }
+    };
+    bs.ops.release_clamp_fn = [this, sid]() {
+      if (live_state_ == nullptr) {
+        return;
+      }
+      const auto res = live_state_->Release(sid);
+      if (res.has_value() && *res && active_changed_ != nullptr) {
+        RecordChanged(sid, *active_changed_);
+      }
+    };
+    bs.ops.sink_domain = bs.sink_domain;
 
     bound_signals_.push_back(std::move(bs));
   }

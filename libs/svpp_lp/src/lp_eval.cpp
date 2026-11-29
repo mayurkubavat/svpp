@@ -23,9 +23,6 @@ Status SvppLpEngine::OnPostDeltaImpl(uint64_t time, uint32_t delta, StateBuffer&
       std::scoped_lock<std::mutex> lock(LpGlobalMutex());
       sc_lp::sclp_simcontext::instance().evaluate_power_network();
     }
-    // Also enforce SV 4-state isolation clamping (`StateBuffer::Force`/`Release`), which
-    // `systemc-lp`'s `bound_iso` omits for `external_var_ops` (Fork Issue `SCLP-02`).
-    EvaluateIsolations(time, delta, state, changed);
     active_changed_ = nullptr;
     return OkStatus();
   }
