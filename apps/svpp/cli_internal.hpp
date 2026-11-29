@@ -51,6 +51,7 @@ struct RecordedSim {
   svpp::sim::RunResult run_result;
 };
 
+void PrintBriefUsage();
 void PrintHelp();
 std::string WriteMut(yyjson_mut_doc* doc);
 std::string FormatRunJson(const svpp::sim::RunResult& res, std::string_view backend_name);

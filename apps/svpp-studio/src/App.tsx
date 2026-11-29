@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { backend, isTauriRuntime } from "./backend";
+import { backend, isNativeMacOsRuntime, isTauriRuntime } from "./backend";
 import {
   installStudioAutomationBus,
   registerPaneVisibilityForAutomation,
@@ -142,6 +142,9 @@ export function App() {
       .subscribeStudioEvents({
         onUiState: (nextState) => {
           void useStudioStore.getState().handleLiveUiState(nextState);
+        },
+        onLayoutLoaded: (rawJson) => {
+          void useStudioStore.getState().loadSvppwLayout(rawJson);
         },
         onWcpSignalColor: (ev) => {
           useStudioStore.getState().handleWcpSignalColor(ev);
@@ -547,6 +550,24 @@ export function App() {
         label: `Theme: ${t.label}`,
         run: () => store.setTheme(t.id),
       })),
+      {
+        id: "toggle-fullscreen",
+        group: "View",
+        label: "Toggle Full Screen",
+        shortcut: "⌃⌘F",
+        run: () => {
+          const w = window as unknown as {
+            webkit?: { messageHandlers?: { svppWindow?: { postMessage: (msg: unknown) => void } } };
+          };
+          if (w.webkit?.messageHandlers?.svppWindow) {
+            w.webkit.messageHandlers.svppWindow.postMessage({ action: "toggleFullScreen" });
+          } else if (document.fullscreenElement) {
+            void document.exitFullscreen?.();
+          } else {
+            void document.documentElement.requestFullscreen?.();
+          }
+        },
+      },
       { id: "welcome", group: "View", label: "Toggle Welcome Launchpad", run: () => store.setShowWelcome(!showWelcome) },
       { id: "shortcuts", group: "Help", label: "Open Keyboard & Workflow Guide", shortcut: "?", run: () => store.setShortcutsOpen(true) },
       ...allSignals.slice(0, 24).map((sig) => ({
@@ -623,7 +644,7 @@ export function App() {
           onOpenForce={(p) => store.openWhatIf(p, "force")}
           onSetSignalConfig={(p, cfg) => store.setSignalConfig(p, cfg)}
           onToggleExpandBus={(p) => store.toggleExpandBus(p)}
-          onCreateGroup={(nm, initSig) => store.createTraceGroup(nm, initSig)}
+          onCreateGroup={(nm, initSig, parentId) => store.createTraceGroup(nm, initSig, parentId)}
           onRenameGroup={(id, nm) => store.renameTraceGroup(id, nm)}
           onToggleGroup={(id) => store.toggleTraceGroup(id)}
           onDeleteGroup={(id) => store.deleteTraceGroup(id)}
@@ -863,7 +884,7 @@ export function App() {
 
   return (
     <div className={`app ${isMcpAppSurface ? "mcp-app-mode" : ""}`}>
-      <MenuBar menus={menus} macOverlay={isTauriRuntime()}>
+      <MenuBar menus={menus} macOverlay={isNativeMacOsRuntime()}>
         <ContextBar
           workspace={workspace}
           radix={radix}

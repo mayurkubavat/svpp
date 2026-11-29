@@ -205,12 +205,29 @@ export function MenuBar({
   const activeMenu = openIdx >= 0 ? effectiveMenus[openIdx] : null;
 
   const isInteractiveTitlebarTarget = (target: EventTarget | null): boolean => {
-    if (!(target instanceof HTMLElement)) return false;
-    return Boolean(target.closest('button, input, select, textarea, a, [role="menuitem"], [role="button"]'));
+    const el =
+      target instanceof Element
+        ? target
+        : target instanceof Node
+          ? target.parentElement
+          : null;
+    if (!el) return false;
+    return Boolean(
+      el.closest(
+        'button, input, select, textarea, a, label, [role="menuitem"], [role="button"], .ico-btn, .seg-group, .menubar-menus, .driver-pill, .cursor-pill, .sim-clock-pill',
+      ),
+    );
   };
 
-  const postNativeWindowAction = (action: "startDragging" | "toggleZoom") => {
+  const postNativeWindowAction = (action: "startDragging" | "toggleZoom" | "toggleFullScreen") => {
     if (!macOverlay) return;
+    if (
+      action === "startDragging" &&
+      typeof document !== "undefined" &&
+      document.documentElement?.dataset?.fullscreen === "true"
+    ) {
+      return;
+    }
     const w = window as unknown as {
       webkit?: { messageHandlers?: { svppWindow?: { postMessage: (msg: unknown) => void } } };
     };
@@ -222,7 +239,7 @@ export function MenuBar({
       className={`menubar unified-toolbar ${macOverlay ? "mac-overlay" : ""}`}
       data-testid="unified-top-toolbar"
       onMouseDown={(e) => {
-        if (e.button === 0 && !isInteractiveTitlebarTarget(e.target)) {
+        if (e.button === 0 && e.detail <= 1 && !isInteractiveTitlebarTarget(e.target)) {
           postNativeWindowAction("startDragging");
         }
       }}

@@ -63,6 +63,7 @@ export type UnlistenFn = () => void;
 
 export interface StudioEventHandlers {
   onUiState?: (state: UiState) => void;
+  onLayoutLoaded?: (rawJson: string) => void;
   onWcpSignalColor?: (ev: WcpSignalColorEvent) => void;
   onOllamaStatus?: (status: OllamaStatusPayload) => void;
   onOllamaChunk?: (chunk: OllamaChunkEvent) => void;
@@ -82,6 +83,21 @@ export const isTauriRuntime = (): boolean =>
   window.location.protocol === "http:" &&
   (window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost") &&
   window.location.port !== "";
+
+export const isNativeMacOsRuntime = (): boolean => {
+  if (typeof window === "undefined") return false;
+  const w = window as unknown as {
+    __SVPP_NATIVE_MACOS__?: boolean;
+    webkit?: { messageHandlers?: { svppWindow?: unknown } };
+  };
+  if (w.__SVPP_NATIVE_MACOS__ || w.webkit?.messageHandlers?.svppWindow) {
+    return true;
+  }
+  return (
+    typeof document !== "undefined" &&
+    document.documentElement?.dataset?.platform === "macos"
+  );
+};
 
 async function invoke<T>(method: string, args: Record<string, unknown> = {}): Promise<T> {
   const resp = await fetch("/api/rpc", {
@@ -187,6 +203,13 @@ export function connectLiveEventStream(
           emitUiState(JSON.parse(raw) as UiState);
         } catch {
           // Ignore malformed frame.
+        }
+      });
+      es.addEventListener("layout_loaded", (ev: Event) => {
+        if (closed) return;
+        const raw = (ev as MessageEvent).data;
+        if (typeof raw === "string" && raw.trim().startsWith("{")) {
+          handlers.onLayoutLoaded?.(raw);
         }
       });
       es.addEventListener("wcp_signal_color", (ev: Event) => {
@@ -994,6 +1017,15 @@ export const backend = {
       }
     }
     return applyMockUiCommand(command);
+  },
+
+  async getLoadedLayout(): Promise<string | null> {
+    if (isTauriRuntime()) {
+      const raw = await invoke<unknown>("get_loaded_layout", {});
+      if (!raw) return null;
+      return typeof raw === "string" ? raw : JSON.stringify(raw);
+    }
+    return null;
   },
 
   async getWaveformWindow(

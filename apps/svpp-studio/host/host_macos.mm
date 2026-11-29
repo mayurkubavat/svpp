@@ -223,7 +223,18 @@ BOOL IsSupportedDocumentExtension(NSString* path) {
   [editMenuItem setSubmenu:editMenu];
   [menubar addItem:editMenuItem];
 
-  // 4. Window Menu
+  // 4. View Menu (Apple HIG standard native Full Screen)
+  NSMenuItem* viewMenuItem = [[NSMenuItem alloc] init];
+  NSMenu* viewMenu = [[NSMenu alloc] initWithTitle:@"View"];
+  NSMenuItem* fullScreenItem = [viewMenu addItemWithTitle:@"Enter Full Screen"
+                                                   action:@selector(toggleFullScreen:)
+                                            keyEquivalent:@"f"];
+  [fullScreenItem setKeyEquivalentModifierMask:(NSEventModifierFlagControl |
+                                                NSEventModifierFlagCommand)];
+  [viewMenuItem setSubmenu:viewMenu];
+  [menubar addItem:viewMenuItem];
+
+  // 5. Window Menu
   NSMenuItem* windowMenuItem = [[NSMenuItem alloc] init];
   NSMenu* windowMenu = [[NSMenu alloc] initWithTitle:@"Window"];
   [windowMenu addItemWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
@@ -240,6 +251,21 @@ BOOL IsSupportedDocumentExtension(NSString* path) {
   [app setWindowsMenu:windowMenu];
 }
 
+- (void)syncFullscreenStateToWebView:(BOOL)isFullScreen {
+  if (self.webView == nil) {
+    return;
+  }
+  NSString* flag = isFullScreen ? @"true" : @"false";
+  NSString* js = [NSString
+      stringWithFormat:
+          @"document.documentElement.dataset.platform = 'macos';"
+           "document.documentElement.dataset.fullscreen = '%@';"
+           "window.dispatchEvent(new CustomEvent('svpp:native-fullscreen', { detail: { fullscreen: %@ } }));"
+           "window.dispatchEvent(new Event('resize'));",
+          flag, flag];
+  [self.webView evaluateJavaScript:js completionHandler:nil];
+}
+
 - (void)ensureMainWindowVisible {
   if (self.mainWindow == nil) {
     NSRect frame = NSMakeRect(0, 0, 1440, 900);
@@ -254,12 +280,23 @@ BOOL IsSupportedDocumentExtension(NSString* path) {
     [window setTitleVisibility:NSWindowTitleHidden];
     [window setTitlebarAppearsTransparent:YES];
     [window setMovableByWindowBackground:NO];
+    [window setMinSize:NSMakeSize(960, 600)];
+    [window setCollectionBehavior:NSWindowCollectionBehaviorFullScreenPrimary];
     [window setReleasedWhenClosed:NO];
     [window setDelegate:self];
     [window center];
 
     WKWebViewConfiguration* config = [[WKWebViewConfiguration alloc] init];
     WKUserContentController* ucc = [[WKUserContentController alloc] init];
+    NSString* initJs =
+        @"window.__SVPP_NATIVE_MACOS__ = true;"
+         "document.documentElement.dataset.platform = 'macos';"
+         "document.documentElement.dataset.fullscreen = 'false';";
+    WKUserScript* initScript =
+        [[WKUserScript alloc] initWithSource:initJs
+                               injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                            forMainFrameOnly:YES];
+    [ucc addUserScript:initScript];
     [ucc addScriptMessageHandler:self name:@"svppWindow"];
     [config setUserContentController:ucc];
     WKWebView* webview = [[WKWebView alloc] initWithFrame:frame configuration:config];
@@ -282,6 +319,34 @@ BOOL IsSupportedDocumentExtension(NSString* path) {
   [[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
 }
 
+- (NSApplicationPresentationOptions)window:(NSWindow*)window
+      willUseFullScreenPresentationOptions:(NSApplicationPresentationOptions)proposedOptions {
+  (void)window;
+  (void)proposedOptions;
+  return (NSApplicationPresentationFullScreen | NSApplicationPresentationAutoHideMenuBar |
+          NSApplicationPresentationAutoHideDock);
+}
+
+- (void)windowWillEnterFullScreen:(NSNotification*)notification {
+  (void)notification;
+  [self syncFullscreenStateToWebView:YES];
+}
+
+- (void)windowDidEnterFullScreen:(NSNotification*)notification {
+  (void)notification;
+  [self syncFullscreenStateToWebView:YES];
+}
+
+- (void)windowWillExitFullScreen:(NSNotification*)notification {
+  (void)notification;
+  [self syncFullscreenStateToWebView:NO];
+}
+
+- (void)windowDidExitFullScreen:(NSNotification*)notification {
+  (void)notification;
+  [self syncFullscreenStateToWebView:NO];
+}
+
 - (void)userContentController:(WKUserContentController*)userContentController
       didReceiveScriptMessage:(WKScriptMessage*)message {
   (void)userContentController;
@@ -299,12 +364,15 @@ BOOL IsSupportedDocumentExtension(NSString* path) {
     action = (NSString*)body;
   }
   if ([action isEqualToString:@"startDragging"]) {
+    const BOOL isFullScreen = (([self.mainWindow styleMask] & NSWindowStyleMaskFullScreen) != 0);
     NSEvent* ev = [NSApp currentEvent];
-    if (ev != nil) {
+    if (!isFullScreen && ev != nil && [ev type] == NSEventTypeLeftMouseDown) {
       [self.mainWindow performWindowDragWithEvent:ev];
     }
   } else if ([action isEqualToString:@"toggleZoom"]) {
     [self.mainWindow performZoom:nil];
+  } else if ([action isEqualToString:@"toggleFullScreen"]) {
+    [self.mainWindow toggleFullScreen:nil];
   }
 }
 
@@ -371,6 +439,10 @@ BOOL IsSupportedDocumentExtension(NSString* path) {
   (void)webView;
   (void)navigation;
   self.webViewReady = YES;
+  if (self.mainWindow != nil) {
+    const BOOL isFullScreen = (([self.mainWindow styleMask] & NSWindowStyleMaskFullScreen) != 0);
+    [self syncFullscreenStateToWebView:isFullScreen];
+  }
   if ([self.pendingOpenPaths count] > 0) {
     NSArray<NSString*>* queued = [self.pendingOpenPaths copy];
     [self.pendingOpenPaths removeAllObjects];

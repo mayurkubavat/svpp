@@ -330,6 +330,90 @@ export async function runMenuBarSuite(cdp) {
   await clickMenuItemByText(cdp, dropSel, "Inspect Full Scope");
   await sleep(150);
 
+  // 3B) macOS Traffic-Light Safe-Area & Fullscreen Inset Transition + Zero Toolbar Layout Shift
+  const macSafeArea = await cdp.evalJs(`
+    const root = document.documentElement;
+    const prevPlat = root.dataset.platform;
+    const prevFs = root.dataset.fullscreen;
+    root.dataset.platform = "macos";
+    root.dataset.fullscreen = "false";
+    const windowedBrand = document.querySelector(".menubar-brand")?.getBoundingClientRect();
+    root.dataset.fullscreen = "true";
+    const fullscreenBrand = document.querySelector(".menubar-brand")?.getBoundingClientRect();
+    if (prevPlat === undefined) delete root.dataset.platform; else root.dataset.platform = prevPlat;
+    if (prevFs === undefined) delete root.dataset.fullscreen; else root.dataset.fullscreen = prevFs;
+    return {
+      windowedLeft: windowedBrand ? Math.round(windowedBrand.left) : -1,
+      fullscreenLeft: fullscreenBrand ? Math.round(fullscreenBrand.left) : -1,
+    };
+  `);
+  assert(
+    macSafeArea.windowedLeft >= 78,
+    `macOS windowed traffic-light safe area violated: .menubar-brand left=${macSafeArea.windowedLeft}px (expected >= 78px)`,
+  );
+  assert(
+    macSafeArea.fullscreenLeft >= 0 && macSafeArea.fullscreenLeft <= 20,
+    `macOS fullscreen failed to reclaim traffic-light gutter: .menubar-brand left=${macSafeArea.fullscreenLeft}px (expected <= 20px)`,
+  );
+
+  // Clicking +, -, Fit in native macOS windowed mode must NOT trigger native startDragging
+  // AND must NOT shift any toolbar button position.
+  await cdp.evalJs(`
+    window.__e2eDragCalls = [];
+    window.__e2ePrevWebkit = window.webkit;
+    window.__e2ePrevPlat = document.documentElement.dataset.platform;
+    window.__e2ePrevFs = document.documentElement.dataset.fullscreen;
+    document.documentElement.dataset.platform = "macos";
+    document.documentElement.dataset.fullscreen = "false";
+    window.webkit = {
+      messageHandlers: {
+        svppWindow: { postMessage: (msg) => window.__e2eDragCalls.push(msg) },
+      },
+    };
+  `);
+  const beforeBtns = await cdp.evalJs(`
+    return ["tb-zoom-in", "tb-zoom-out", "tb-zoom-fit"].map((id) => {
+      const r = document.querySelector('[data-testid="' + id + '"]')?.getBoundingClientRect();
+      return { id, left: r?.left ?? 0, top: r?.top ?? 0 };
+    });
+  `);
+  await cdp.realClick('[data-testid="tb-zoom-in"]', { verifyUnoccluded: true });
+  await sleep(100);
+  await cdp.realClick('[data-testid="tb-zoom-out"]', { verifyUnoccluded: true });
+  await sleep(100);
+  await cdp.realClick('[data-testid="tb-zoom-fit"]', { verifyUnoccluded: true });
+  await sleep(100);
+  const afterBtns = await cdp.evalJs(`
+    const dragCalls = window.__e2eDragCalls ?? [];
+    const btns = ["tb-zoom-in", "tb-zoom-out", "tb-zoom-fit"].map((id) => {
+      const r = document.querySelector('[data-testid="' + id + '"]')?.getBoundingClientRect();
+      return { id, left: r?.left ?? 0, top: r?.top ?? 0 };
+    });
+    if (window.__e2ePrevWebkit === undefined) delete window.webkit;
+    else window.webkit = window.__e2ePrevWebkit;
+    if (window.__e2ePrevPlat === undefined) delete document.documentElement.dataset.platform;
+    else document.documentElement.dataset.platform = window.__e2ePrevPlat;
+    if (window.__e2ePrevFs === undefined) delete document.documentElement.dataset.fullscreen;
+    else document.documentElement.dataset.fullscreen = window.__e2ePrevFs;
+    delete window.__e2eDragCalls;
+    delete window.__e2ePrevWebkit;
+    delete window.__e2ePrevPlat;
+    delete window.__e2ePrevFs;
+    return { dragCalls, btns };
+  `);
+  assert(
+    afterBtns.dragCalls.length === 0,
+    `Clicking +/-/Fit toolbar buttons leaked native window drag: ${JSON.stringify(afterBtns.dragCalls)}`,
+  );
+  for (let i = 0; i < beforeBtns.length; ++i) {
+    const dx = Math.abs(afterBtns.btns[i].left - beforeBtns[i].left);
+    const dy = Math.abs(afterBtns.btns[i].top - beforeBtns[i].top);
+    assert(
+      dx <= 1.5 && dy <= 1.5,
+      `Toolbar button ${beforeBtns[i].id} shifted during zoom clicks: Δx=${dx.toFixed(1)}px, Δy=${dy.toFixed(1)}px`,
+    );
+  }
+
   // 4) Help -> Keyboard & Workflow Guide -> verify unoccluded -> Escape close
   await cdp.realClick(await findMenuTriggerSelector(cdp, "Help"));
   dropSel = await findOpenMenuDropdownSelector(cdp, "Help");
@@ -804,6 +888,57 @@ export async function runWaveformCanvasSuite(cdp, baseUrl) {
   await cdp.realKey("f");
   await sleep(120);
 
+  // 4C-bis. Real C++ Host Zoom Region Retention + Horizontal Timeline Scrollbar
+  // Focus [20, 44] with C1=0 and verify BOTH tStart AND tEnd survive live C++ host roundtrip
+  // (never clamped back to [0, end_time]), clicking '+' stays inside [20, 44] (anti-0ns-snap),
+  // and the horizontal scrollbar pans right while preserving span.
+  await fetch(`${baseUrl}/ui/command`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      action: "focus_time",
+      t_start: 20,
+      t_end: 44,
+      cursor_primary: 0,
+      cursor_secondary: null,
+    }),
+  });
+  await cdp.waitForCondition(
+    "svWave focused to [20, 44]",
+    `const cv = document.querySelector('[data-testid="wave-canvas"]');
+     return cv?.getAttribute('data-t-start') === '20' && cv?.getAttribute('data-t-end') === '44';`,
+    5000,
+  );
+  await cdp.realClick('[data-testid="tb-zoom-in"]', { verifyUnoccluded: true });
+  await sleep(180);
+  const afterBtnZoom = await getWaveformMeta(cdp, baseUrl);
+  assert(
+    afterBtnZoom.tStart >= 20 && afterBtnZoom.tEnd <= 44 && afterBtnZoom.tEnd - afterBtnZoom.tStart < 24,
+    `Toolbar '+' failed to stay inside zoomed region [20, 44]: got [${afterBtnZoom.tStart}, ${afterBtnZoom.tEnd}]`,
+  );
+
+  // Horizontal scrollbar thumb must be strictly narrower than its track when zoomed in,
+  // and clicking right arrow must pan tStart forward while preserving span.
+  const hscrollGeom = await cdp.evalJs(`
+    const track = document.querySelector('[data-testid="wave-hscroll-track"]')?.getBoundingClientRect();
+    const thumb = document.querySelector('[data-testid="wave-hscroll-thumb"]')?.getBoundingClientRect();
+    return { trackW: track?.width ?? 0, thumbW: thumb?.width ?? 0 };
+  `);
+  assert(
+    hscrollGeom.trackW > 40 && hscrollGeom.thumbW > 0 && hscrollGeom.thumbW < hscrollGeom.trackW - 4,
+    `Expected visible proportional horizontal scrollbar thumb when zoomed in, got ${JSON.stringify(hscrollGeom)}`,
+  );
+  const beforePanSpan = afterBtnZoom.tEnd - afterBtnZoom.tStart;
+  await cdp.realClick('[data-testid="wave-hscroll-right"]', { verifyUnoccluded: true });
+  await sleep(160);
+  const afterPan = await getWaveformMeta(cdp, baseUrl);
+  assert(
+    afterPan.tStart > afterBtnZoom.tStart && Math.abs((afterPan.tEnd - afterPan.tStart) - beforePanSpan) <= 2,
+    `Horizontal scrollbar pan-right failed: before=[${afterBtnZoom.tStart},${afterBtnZoom.tEnd}], after=[${afterPan.tStart},${afterPan.tEnd}]`,
+  );
+  await cdp.realClick('[data-testid="tb-zoom-fit"]', { verifyUnoccluded: true });
+  await sleep(140);
+
   // 4D. Named Markers CRUD + Jump + .svppw Roundtrip
   await cdp.realClick({ x: box.left + box.width * 0.3, y: plotY }, { settleMs: 100 });
   const markerTargetMeta = await getWaveformMeta(cdp, baseUrl);
@@ -1155,6 +1290,49 @@ export async function runWorkbenchSuite(cdp, baseUrl) {
     })
   ).json();
   assert(sum2.sim_control?.forced_count === 0, `Expected forced_count=0 after release, got ${sum2.sim_control?.forced_count}`);
+
+  // 6D. svSource Breakpoint Scroll-Position Preservation (adding a breakpoint must NOT jump to top)
+  const srcTabClicked = await cdp.evalJs(`
+    const tabs = Array.from(document.querySelectorAll('.dv-default-tab-content'));
+    const tab = tabs.find((t) => (t.textContent || "").trim() === "svSource");
+    if (tab) { tab.click(); return true; }
+    return false;
+  `);
+  if (srcTabClicked) {
+    await sleep(120);
+    const scrollCheck = await cdp.evalJs(`
+      const scroller = document.querySelector('[data-testid="source-view"] .cm-scroller');
+      if (!scroller) return { ok: false, reason: "no scroller" };
+      const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      if (maxScroll < 8) return { ok: true, skipped: true, maxScroll };
+      scroller.scrollTop = Math.min(maxScroll, Math.max(20, Math.floor(maxScroll * 0.8)));
+      const before = scroller.scrollTop;
+      const gutters = Array.from(document.querySelectorAll('[data-testid="source-view"] .cm-bp-gutter .cm-gutterElement'));
+      const target = gutters[gutters.length - 1];
+      if (!target) return { ok: false, reason: "no bp gutter" };
+      target.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0 }));
+      return { ok: true, skipped: false, before };
+    `);
+    assert(scrollCheck.ok, `svSource breakpoint scroll test setup failed: ${JSON.stringify(scrollCheck)}`);
+    if (!scrollCheck.skipped) {
+      await sleep(220);
+      const afterScroll = await cdp.evalJs(`
+        const scroller = document.querySelector('[data-testid="source-view"] .cm-scroller');
+        return scroller ? scroller.scrollTop : -1;
+      `);
+      assert(
+        Math.abs(afterScroll - scrollCheck.before) <= 2,
+        `svSource jumped scrollTop when adding breakpoint: before=${scrollCheck.before}, after=${afterScroll}`,
+      );
+      // Clean up the added line breakpoint so state stays clean
+      await cdp.evalJs(`
+        const gutters = Array.from(document.querySelectorAll('[data-testid="source-view"] .cm-bp-gutter .cm-gutterElement'));
+        const target = gutters[gutters.length - 1];
+        target?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0 }));
+      `);
+      await sleep(120);
+    }
+  }
 
   return { simTransport: true, panelsVerified: panels.length, breakpointsAndForceRoundtrip: true };
 }

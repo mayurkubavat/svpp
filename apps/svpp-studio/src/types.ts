@@ -34,6 +34,7 @@ export interface TraceGroup {
   id: string;
   name: string;
   collapsed: boolean;
+  parentId?: string | null;
   color?: TraceColorPreset;
 }
 

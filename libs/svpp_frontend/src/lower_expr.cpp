@@ -329,17 +329,85 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               cb_or_arr.has_value()) {
             return std::move(*cb_or_arr);
           }
-          // Hierarchical signal read (`u_if.data`).
-          if (const auto* bid = std::get_if<lang::IdentExpr>(&node.base->node);
-              bid != nullptr && sidx.has_value()) {
-            if (const auto cit = scopes_[*sidx].child_scopes.find(bid->name);
-                cit != scopes_[*sidx].child_scopes.end()) {
-              const ScopeContext& cctx = scopes_[cit->second];
-              if (const auto sit = cctx.signals.find(node.member); sit != cctx.signals.end()) {
-                return std::make_unique<ir::IrExpr>(ir::IrExpr{
-                    .node = ir::SignalReadExpr{.signal = sit->second},
-                    .loc = expr.loc,
-                });
+          // Hierarchical signal read (`u_if.data`, `gen_blk.u_sub.sig`, upward `top_mod.sig`).
+          if (sidx.has_value()) {
+            std::vector<std::string> hsegs;
+            const lang::Expr* cur_base = node.base.get();
+            bool dotted_ok = true;
+            while (const auto* inner_m = std::get_if<lang::MemberExpr>(&cur_base->node)) {
+              hsegs.push_back(inner_m->member);
+              cur_base = inner_m->base.get();
+            }
+            if (const auto* root_id = std::get_if<lang::IdentExpr>(&cur_base->node);
+                root_id != nullptr && root_id->package_scope.empty() &&
+                root_id->scope_chain.empty()) {
+              hsegs.push_back(root_id->name);
+              std::ranges::reverse(hsegs);
+            } else {
+              dotted_ok = false;
+            }
+            if (dotted_ok && !hsegs.empty()) {
+              // 1. Walk downward through child_scopes (supporting generate-prefixed child keys).
+              auto walk_down = [&](size_t start_sidx, size_t seg_idx) -> std::optional<size_t> {
+                size_t cur_s = start_sidx;
+                while (seg_idx < hsegs.size()) {
+                  bool matched = false;
+                  std::string acc;
+                  for (size_t k = seg_idx; k < hsegs.size(); ++k) {
+                    if (!acc.empty()) {
+                      acc.push_back('.');
+                    }
+                    acc += hsegs[k];
+                    if (const auto cit = scopes_[cur_s].child_scopes.find(acc);
+                        cit != scopes_[cur_s].child_scopes.end()) {
+                      cur_s = cit->second;
+                      seg_idx = k + 1u;
+                      matched = true;
+                      break;
+                    }
+                  }
+                  if (!matched) {
+                    return std::nullopt;
+                  }
+                }
+                return cur_s;
+              };
+              auto resolve_in_scope = [&](size_t target_s) -> std::optional<ir::IrExprPtr> {
+                const ScopeContext& tctx = scopes_[target_s];
+                if (const auto sit = tctx.signals.find(node.member); sit != tctx.signals.end()) {
+                  return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                      .node = ir::SignalReadExpr{.signal = sit->second},
+                      .loc = expr.loc,
+                  });
+                }
+                if (const auto ait = tctx.arrays.find(node.member); ait != tctx.arrays.end()) {
+                  return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                      .node = ir::ArrayReadExpr{.array = ait->second, .indices = {}},
+                      .loc = expr.loc,
+                  });
+                }
+                return std::nullopt;
+              };
+              if (const auto down = walk_down(*sidx, 0); down.has_value()) {
+                if (auto found = resolve_in_scope(*down); found.has_value()) {
+                  return std::move(*found);
+                }
+              }
+              // 2. IEEE 1800 §23.8 upward hierarchical reference (`ibex_core.hart_id_i`).
+              ScopeId anc_id = design_.scopes[scopes_[*sidx].scope_id.Index()].parent;
+              for (uint32_t guard = 0; guard < 64u && anc_id.IsValid(); ++guard) {
+                const size_t anc_sidx = anc_id.Index();
+                if (anc_sidx < scopes_.size() && scopes_[anc_sidx].elab != nullptr) {
+                  const lang::ElaboratedInstance& aelab = *scopes_[anc_sidx].elab;
+                  if (aelab.module_name == hsegs[0] || aelab.inst_name == hsegs[0]) {
+                    if (const auto target = walk_down(anc_sidx, 1); target.has_value()) {
+                      if (auto found = resolve_in_scope(*target); found.has_value()) {
+                        return std::move(*found);
+                      }
+                    }
+                  }
+                }
+                anc_id = design_.scopes[anc_id.Index()].parent;
               }
             }
           }

@@ -98,6 +98,13 @@ const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
             sit != scopes_[*sidx].signal_types.end() && !sit->second.struct_fields.empty()) {
           return &sit->second;
         }
+        if (scopes_[*sidx].elab != nullptr) {
+          const auto& ptypes = scopes_[*sidx].elab->param_types;
+          if (const auto pit = ptypes.find(aid->name);
+              pit != ptypes.end() && !pit->second.struct_fields.empty()) {
+            return &pit->second;
+          }
+        }
       }
       if (fb != nullptr) {
         if (const auto tit = fb->type_by_name.find(aid->name);
@@ -519,12 +526,11 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
             .enum_id = s.enum_id,
         };
       }
-      // Whole unpacked array lvalue (e.g., DPI-C `output`/`inout` open array actual).
-      if (const auto ait = scopes_[*sidx].arrays.find(id->name);
-          ait != scopes_[*sidx].arrays.end()) {
-        const ir::SimArray& arr = design_.arrays[ait->second.Index()];
+      // Whole unpacked array lvalue (e.g., whole-array assign or DPI-C open array actual).
+      if (const auto aid = LookupScopeArray(*sidx, id->name); aid.has_value()) {
+        const ir::SimArray& arr = design_.arrays[aid->Index()];
         return ir::IrLvalue{
-            .target = ir::ArrayLval{.array = ait->second, .indices = {}},
+            .target = ir::ArrayLval{.array = *aid, .indices = {}},
             .width = arr.elem_width,
             .is_signed = arr.elem_signed,
             .four_state = arr.elem_four_state,
@@ -653,7 +659,21 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
   if (hn.kind == ir::HvlKind::kClassObject && hn.class_id.IsValid() &&
       hn.class_id.Index() < design_.classes.size()) {
     const ir::SimClassDef& cdef = design_.classes[hn.class_id.Index()];
-    if (cdef.is_virtual) {
+    bool is_template_type_param_default = false;
+    if (cdef.is_virtual && current_class_.IsValid() &&
+        current_class_.Index() < class_ast_by_id_.size() &&
+        current_class_.Index() < class_param_envs_.size()) {
+      const lang::ClassDecl* cur_cls = class_ast_by_id_[current_class_.Index()];
+      if (cur_cls != nullptr && design_.classes[current_class_.Index()].name == cur_cls->name) {
+        for (const auto& [_, tp_rt] : class_param_envs_[current_class_.Index()].type_params) {
+          if (tp_rt.type_name == cdef.name) {
+            is_template_type_param_default = true;
+            break;
+          }
+        }
+      }
+    }
+    if (cdef.is_virtual && !is_template_type_param_default) {
       return std::unexpected(Error::Make(
           ErrorCode::kElaboration,
           fmt::format("cannot directly instantiate abstract (virtual) class '{}'", cdef.name),

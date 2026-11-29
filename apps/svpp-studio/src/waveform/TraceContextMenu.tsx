@@ -30,7 +30,7 @@ export interface TraceContextMenuProps {
   onOpenForce?: (path: string) => void;
   onGoToSource?: (path: string) => void;
   onAssignSignalGroup?: (path: string, groupId: string | null) => void;
-  onCreateGroup?: (name: string, initialSignal?: string) => string;
+  onCreateGroup?: (name: string, initialSignal?: string, parentId?: string | null) => string;
   onRemoveSignal: (path: string) => void;
 }
 
@@ -368,21 +368,33 @@ export function TraceContextMenu({
             >
               Ungrouped
             </button>
-            {traceGroups.map((g) => (
-              <button
-                key={g.id}
-                type="button"
-                role="menuitem"
-                className={`ctx-pill ${cfg.groupId === g.id ? "on" : ""}`}
-                data-testid={`ctx-group-${g.id}`}
-                onClick={() => {
-                  onAssignSignalGroup?.(row.path, g.id);
-                  onClose();
-                }}
-              >
-                {g.name}
-              </button>
-            ))}
+            {traceGroups.map((g) => {
+              const chain: string[] = [g.name];
+              let curParent = g.parentId ?? null;
+              let guard = 0;
+              while (curParent && guard < 8) {
+                const p = traceGroups.find((x) => x.id === curParent);
+                if (!p) break;
+                chain.unshift(p.name);
+                curParent = p.parentId ?? null;
+                guard += 1;
+              }
+              return (
+                <button
+                  key={g.id}
+                  type="button"
+                  role="menuitem"
+                  className={`ctx-pill ${cfg.groupId === g.id ? "on" : ""}`}
+                  data-testid={`ctx-group-${g.id}`}
+                  onClick={() => {
+                    onAssignSignalGroup?.(row.path, g.id);
+                    onClose();
+                  }}
+                >
+                  {chain.join(" / ")}
+                </button>
+              );
+            })}
             <button
               type="button"
               role="menuitem"

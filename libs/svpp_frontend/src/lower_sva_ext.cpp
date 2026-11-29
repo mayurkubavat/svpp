@@ -675,7 +675,12 @@ Status Lowerer::LowerScopeAssertionsFull(size_t sidx) {
     named_decls.insert_or_assign(nd->name, nd);
   }
 
-  for (const lang::ConcurrentAssertDecl* ca : ctx.elab->concurrent_asserts) {
+  for (size_t cai = 0; cai < ctx.elab->concurrent_asserts.size(); ++cai) {
+    const lang::ConcurrentAssertDecl* ca = ctx.elab->concurrent_asserts[cai];
+    const lang::GenerateContext* gctx = cai < ctx.elab->concurrent_assert_gen_ctxs.size()
+                                            ? ctx.elab->concurrent_assert_gen_ctxs[cai].get()
+                                            : nullptr;
+    const ScopedGenCtx gen_guard(active_gen_ctx_, gctx);
     ir::SimConcurrentAssert ir_a;
     ir_a.id = static_cast<uint32_t>(design_.assertions.size());
     ir_a.scope = ctx.scope_id;

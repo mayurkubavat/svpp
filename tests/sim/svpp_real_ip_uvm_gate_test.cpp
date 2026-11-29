@@ -476,4 +476,153 @@ TEST(SvppRealIpUvmGateTest, PackageGlobalVarsAndOmittedCallArgsAsanSafe) {
   EXPECT_NE(out.find("GLOB r1=4 r2=22 g=22"), std::string::npos) << out;
 }
 
+TEST(SvppRealIpUvmGateTest, OpenTitanIbexCoreElabAndHierRefPatterns) {
+  constexpr std::string_view kSv = R"sv(
+    package ot_cfg_pkg;
+      typedef struct packed {
+        logic       en;
+        logic [6:0] val;
+      } cfg_t;
+      parameter cfg_t DefaultArr[2] = '{
+        '{en: 1'b1, val: 7'd15},
+        '{en: 1'b0, val: 7'd33}
+      };
+      localparam int W = 8;
+      function automatic logic [W-1:0] double_low(logic [15:0] x);
+        return x[W-1:0] << 1;
+      endfunction
+    endpackage
+
+    module ot_leaf #(
+      parameter ot_cfg_pkg::cfg_t CfgArr[2] = ot_cfg_pkg::DefaultArr,
+      parameter int UseDsp = "no"
+    ) (
+      input  logic       clk_i,
+      output logic [7:0] out_o,
+      output logic       hier_ok_o
+    );
+      logic [7:0] inner_q;
+      if (UseDsp == "yes") begin : g_dsp
+        assign out_o = 8'hFF;
+      end else begin : g_std
+        assign out_o = {CfgArr[0].en, CfgArr[0].val};
+      end
+
+      // Upward IEEE §23.8 hierarchical reference to parent module signal.
+      assign hier_ok_o = ot_core.hart_flag_i;
+
+      always_ff @(posedge clk_i) begin
+        inner_q <= out_o;
+      end
+    endmodule
+
+    module ot_core import ot_cfg_pkg::*; #(
+      parameter cfg_t CoreCfg[2] = ot_cfg_pkg::DefaultArr
+    ) (
+      input  logic       clk_i,
+      input  logic       hart_flag_i,
+      output logic [7:0] res_o,
+      output logic       hier_o
+    );
+      logic [7:0] src_arr [2];
+      assign src_arr[0] = 8'hA5;
+      assign src_arr[1] = 8'h5A;
+
+      if (1) begin : g_sub
+        logic [7:0] unused_arr [2];
+        assign unused_arr = src_arr;
+        ot_leaf #(.CfgArr(CoreCfg), .UseDsp("no")) u_leaf (
+          .clk_i(clk_i),
+          .out_o(res_o),
+          .hier_ok_o(hier_o)
+        );
+      end
+
+      // Downward generate-prefixed hierarchical signal reference.
+      logic [7:0] peek_leaf;
+      assign peek_leaf = g_sub.u_leaf.out_o;
+    endmodule
+
+    module tb_ot_patterns;
+      logic clk = 1'b0;
+      logic [7:0] res;
+      logic hier;
+      ot_core u_core(.clk_i(clk), .hart_flag_i(1'b1), .res_o(res), .hier_o(hier));
+      initial begin
+        #1 clk = 1'b1;
+        #1;
+        $display("OT res=%02x hier=%0d fn=%02x",
+                 res, hier, ot_cfg_pkg::double_low(16'h0015));
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const std::string out = RunBothBackendsAndAssertMatch(kSv, "tb_ot_patterns");
+  EXPECT_NE(out.find("OT res=8f hier=1 fn=2a"), std::string::npos) << out;
+}
+
+TEST(SvppRealIpUvmGateTest, UpstreamUvm12ParameterizedClassAndPureVirtualPatterns) {
+  constexpr std::string_view kSv = R"sv(
+    package uvm_pat_pkg;
+      virtual class base_obj;
+        pure virtual function int score();
+        function int doubled_score();
+          return score() * 2;
+        endfunction
+      endclass
+
+      class res_types;
+        typedef enum bit [1:0] {
+          TYPE_OVERRIDE = 2'b01,
+          NAME_OVERRIDE = 2'b10
+        } override_e;
+      endclass
+
+      class cfg_db #(type T = int);
+        static function int get_tag(int x);
+          return x + 7;
+        endfunction
+      endclass
+
+      typedef cfg_db #(base_obj) cfg_obj_misc;
+
+      class reg_t #(type T = base_obj, string Tname = "base");
+        static function T make_one();
+          T o;
+          o = new();
+          return o;
+        endfunction
+      endclass
+
+      class util_t #(type TYPE = int);
+        static function string label();
+          return TYPE::type_name;
+        endfunction
+      endclass
+
+      class concrete_obj extends base_obj;
+        typedef reg_t #(concrete_obj, "concrete_obj") type_id;
+        virtual function int score();
+          return 21;
+        endfunction
+      endclass
+    endpackage
+
+    module tb_uvm_pat;
+      import uvm_pat_pkg::*;
+      initial begin
+        concrete_obj c = concrete_obj::type_id::make_one();
+        int t = cfg_obj_misc::get_tag(5);
+        int ov = res_types::TYPE_OVERRIDE | res_types::NAME_OVERRIDE;
+        $display("UVM_PAT score=%0d tag=%0d ov=%0d", c.doubled_score(), t, ov);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const std::string out = RunBothBackendsAndAssertMatch(kSv, "tb_uvm_pat");
+  EXPECT_NE(out.find("UVM_PAT score=42 tag=12 ov=3"), std::string::npos) << out;
+}
+
 }  // namespace

@@ -80,18 +80,18 @@ std::filesystem::path FindDistDir(const std::filesystem::path& exe_path) {
   if (!exe_path.empty()) {
     const auto prefix = exe_path.parent_path().parent_path();
     // 1. macOS bundle: SV++.app/Contents/MacOS/svpp-studio -> ../Resources/dist
-    const auto mac_dist = prefix / "Resources" / "dist";
+    auto mac_dist = prefix / "Resources" / "dist";
     if (std::filesystem::exists(mac_dist / "index.html", ec)) {
       return mac_dist;
     }
     // 2. Linux Snap/Flatpak/DEB FHS layout: <prefix>/bin/svpp-studio -> <prefix>/share/svpp/dist
-    const auto linux_dist = prefix / "share" / "svpp" / "dist";
+    auto linux_dist = prefix / "share" / "svpp" / "dist";
     if (std::filesystem::exists(linux_dist / "index.html", ec)) {
       return linux_dist;
     }
   }
   // 3. Development checkout: apps/svpp-studio/dist
-  const auto dev_dist = std::filesystem::current_path(ec) / "apps" / "svpp-studio" / "dist";
+  auto dev_dist = std::filesystem::current_path(ec) / "apps" / "svpp-studio" / "dist";
   if (std::filesystem::exists(dev_dist / "index.html", ec)) {
     return dev_dist;
   }
@@ -105,6 +105,7 @@ int main(int argc, char** argv) {
   std::optional<uint16_t> ollama_port;
   bool web_only = false;
   std::optional<std::filesystem::path> open_file;
+  std::optional<std::filesystem::path> layout_file;
   std::optional<std::filesystem::path> mailbox_dir;
   const std::filesystem::path exe_path = ResolveExecutablePath(argc > 0 ? argv[0] : "svpp-studio");
   std::filesystem::path dist_dir = FindDistDir(exe_path);
@@ -131,11 +132,18 @@ int main(int argc, char** argv) {
       dist_dir = argv[++i];
     } else if (arg == "--ui-bridge-dir" && i + 1 < argc) {
       mailbox_dir = argv[++i];
+    } else if (arg == "--layout" && i + 1 < argc) {
+      layout_file = argv[++i];
     } else if (arg.starts_with("-psn_")) {
       // Ignore macOS LaunchServices process serial number flag.
       continue;
     } else if (!arg.empty() && arg[0] != '-') {
-      open_file = arg;
+      const std::filesystem::path candidate(arg);
+      if (candidate.extension() == ".svppw") {
+        layout_file = candidate;
+      } else {
+        open_file = candidate;
+      }
     }
   }
 
@@ -151,6 +159,11 @@ int main(int argc, char** argv) {
   }
   if (open_file.has_value()) {
     if (auto st = controller.LoadFile(*open_file); !st.has_value()) {
+      fmt::print(stderr, "warning: {}\n", st.error().Format());
+    }
+  }
+  if (layout_file.has_value()) {
+    if (auto st = controller.LoadFile(*layout_file); !st.has_value()) {
       fmt::print(stderr, "warning: {}\n", st.error().Format());
     }
   }

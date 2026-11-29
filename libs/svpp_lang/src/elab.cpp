@@ -330,7 +330,8 @@ class Elaborator {
   Result<ElaboratedInstance> ElaborateModule(
       const ModuleDecl& mod, std::string inst_name, std::string full_path,
       const std::unordered_map<std::string, ConstValue>& overrides, const ModuleInstDecl* inst_ast,
-      uint32_t depth) {
+      uint32_t depth,
+      const std::unordered_map<std::string, std::vector<ConstValue>>* array_overrides = nullptr) {
     if (depth > opts_.max_hierarchy_depth) {
       return std::unexpected(
           Error::Make(ErrorCode::kElaboration,
@@ -372,9 +373,32 @@ class Elaborator {
         env.typedefs.insert_or_assign(p.name, std::move(rt));
         continue;
       }
+      if (array_overrides != nullptr) {
+        if (const auto aoit = array_overrides->find(p.name); aoit != array_overrides->end()) {
+          if (auto ert = ResolveType(p.type, env); ert.has_value()) {
+            env.param_types.insert_or_assign(p.name, std::move(*ert));
+          }
+          env.array_params.insert_or_assign(p.name, aoit->second);
+          continue;
+        }
+      }
       if (const auto oit = overrides.find(p.name); oit != overrides.end()) {
         env.params.insert_or_assign(p.name, oit->second);
       } else if (p.default_value != nullptr) {
+        if (!p.unpacked_dims.empty() ||
+            std::holds_alternative<AssignPatternExpr>(p.default_value->node)) {
+          auto st = detail::BindParamDeclElab(
+              p, env, nullptr, pkg_envs_,
+              [this, &env](const DataType& dt) { return ResolveType(dt, env); });
+          if (!st.has_value()) {
+            if (!Recovering()) {
+              return std::unexpected(std::move(st).error());
+            }
+            RecordElabError(DiagnosticCode::kElabConstExpr, st.error());
+            env.params.insert_or_assign(p.name, Logic4::Zero(32, true));
+          }
+          continue;
+        }
         auto cv = EvalConst(*p.default_value, env);
         if (!cv.has_value()) {
           if (!Recovering()) {
@@ -520,6 +544,7 @@ class Elaborator {
               return OkStatus();
             } else if constexpr (std::is_same_v<T, ConcurrentAssertDecl>) {
               out.concurrent_asserts.push_back(&node);
+              out.concurrent_assert_gen_ctxs.push_back(gen_ctx);
               return OkStatus();
             } else if constexpr (std::is_same_v<T, GenvarDecl>) {
               return OkStatus();
@@ -630,16 +655,35 @@ class Elaborator {
               }
               const ModuleDecl& child_mod = *mit->second;
               std::unordered_map<std::string, ConstValue> child_overrides;
+              std::unordered_map<std::string, std::vector<ConstValue>> child_array_overrides;
               for (size_t i = 0; i < node.param_overrides.size(); ++i) {
                 const NamedConn& ov = node.param_overrides[i];
                 if (ov.expr == nullptr) {
                   continue;
                 }
+                const std::string target_name =
+                    !ov.port_name.empty()
+                        ? ov.port_name
+                        : (i < child_mod.params.size() ? child_mod.params[i].name : std::string{});
+                if (const auto* ov_id = std::get_if<IdentExpr>(&ov.expr->node); ov_id != nullptr) {
+                  const ScopeEnv* lookup = &env;
+                  if (!ov_id->package_scope.empty()) {
+                    if (const auto pit = pkg_envs_.find(ov_id->package_scope);
+                        pit != pkg_envs_.end()) {
+                      lookup = &pit->second;
+                    }
+                  }
+                  if (const auto ait = lookup->array_params.find(ov_id->name);
+                      ait != lookup->array_params.end()) {
+                    if (!target_name.empty()) {
+                      child_array_overrides.insert_or_assign(target_name, ait->second);
+                    }
+                    continue;
+                  }
+                }
                 SVPP_ASSIGN_OR_RETURN(ConstValue val, EvalConst(*ov.expr, env));
-                if (!ov.port_name.empty()) {
-                  child_overrides.insert_or_assign(ov.port_name, std::move(val));
-                } else if (i < child_mod.params.size()) {
-                  child_overrides.insert_or_assign(child_mod.params[i].name, std::move(val));
+                if (!target_name.empty()) {
+                  child_overrides.insert_or_assign(target_name, std::move(val));
                 }
               }
               const std::string cname =
@@ -647,16 +691,18 @@ class Elaborator {
               if (node.array_range.has_value()) {
                 return detail::ElaborateInstanceArray(
                     node, child_mod, cname, child_overrides, env, pkg_envs_, gen_ctx, depth, out,
-                    [this](const ModuleDecl& m, std::string n, std::string p,
-                           const std::unordered_map<std::string, ConstValue>& ov,
-                           const ModuleInstDecl* a, uint32_t d) {
-                      return ElaborateModule(m, std::move(n), std::move(p), ov, a, d);
+                    [this, &child_array_overrides](
+                        const ModuleDecl& m, std::string n, std::string p,
+                        const std::unordered_map<std::string, ConstValue>& ov,
+                        const ModuleInstDecl* a, uint32_t d) {
+                      return ElaborateModule(m, std::move(n), std::move(p), ov, a, d,
+                                             &child_array_overrides);
                     });
               }
               const std::string cpath = out.full_path + "." + cname;
-              SVPP_ASSIGN_OR_RETURN(
-                  ElaboratedInstance child,
-                  ElaborateModule(child_mod, cname, cpath, child_overrides, &node, depth + 1));
+              SVPP_ASSIGN_OR_RETURN(ElaboratedInstance child,
+                                    ElaborateModule(child_mod, cname, cpath, child_overrides, &node,
+                                                    depth + 1, &child_array_overrides));
               child.gen_ctx = gen_ctx;
               out.children.push_back(std::move(child));
               return OkStatus();

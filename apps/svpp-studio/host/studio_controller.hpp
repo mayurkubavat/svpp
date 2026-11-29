@@ -391,6 +391,7 @@ class StudioController {
   std::vector<BreakpointState> breakpoints_;
   uint64_t next_breakpoint_id_ = 0;
   std::vector<DiagnosticRecord> diagnostics_;
+  std::optional<std::string> loaded_layout_json_;
   ai::OllamaEndpoint ollama_endpoint_;
   NativeFilePicker native_file_picker_;
   NativeFolderPicker native_folder_picker_;

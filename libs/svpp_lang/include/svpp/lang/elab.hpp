@@ -173,6 +173,7 @@ struct ElaboratedInstance {
   std::vector<const CovergroupDecl*> covergroups;
   std::vector<const SvaNamedDecl*> sva_decls;
   std::vector<const ConcurrentAssertDecl*> concurrent_asserts;
+  std::vector<std::shared_ptr<GenerateContext>> concurrent_assert_gen_ctxs;
 
   /// Child instances (including `generate` unrolled, instance-array, and `bind` instances).
   std::vector<ElaboratedInstance> children;

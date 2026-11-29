@@ -567,6 +567,17 @@ Result<std::vector<ConstValue>> EvalElabArrayParam(
     }
     return elems;
   }
+  if (const auto* id = std::get_if<IdentExpr>(&p.default_value->node); id != nullptr) {
+    const ElabScopeEnv* lookup = &env;
+    if (!id->package_scope.empty()) {
+      if (const auto pit = pkg_envs.find(id->package_scope); pit != pkg_envs.end()) {
+        lookup = &pit->second;
+      }
+    }
+    if (const auto ait = lookup->array_params.find(id->name); ait != lookup->array_params.end()) {
+      return ait->second;
+    }
+  }
   SVPP_ASSIGN_OR_RETURN(ConstValue single, EvalElabConst(*p.default_value, env, pkg_envs));
   elems.push_back(std::move(single));
   return elems;
@@ -703,6 +714,7 @@ Status BindParamDeclElab(const ParamDecl& p, ElabScopeEnv& env, GenerateContext*
     if (gen_ctx != nullptr) {
       gen_ctx->array_params.insert_or_assign(p.name, elems);
     }
+    env.param_types.insert_or_assign(p.name, std::move(elem_rt));
     env.array_params.insert_or_assign(p.name, std::move(elems));
     return OkStatus();
   }

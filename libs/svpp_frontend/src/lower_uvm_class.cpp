@@ -147,7 +147,31 @@ void Lowerer::PopulateClassLocalParamsAndTypedefs(ClassId cid, const lang::Class
     }
   }
   for (const lang::TypedefDecl& td : cls.typedefs) {
-    penv.typedefs.insert_or_assign(td.name, ResolveAstTypeQuick(td.type, std::nullopt));
+    const lang::ResolvedType rt = ResolveAstTypeQuick(td.type, std::nullopt);
+    if (td.type.kind == lang::BaseTypeKind::kEnum) {
+      int64_t next_v = 0;
+      uint32_t ew = 32u;
+      bool esigned = true;
+      if (td.type.enum_base != nullptr) {
+        const lang::ResolvedType brt = ResolveAstTypeQuick(*td.type.enum_base, std::nullopt);
+        if (brt.width > 0u) {
+          ew = brt.width;
+          esigned = brt.is_signed;
+        }
+      }
+      for (const lang::EnumMemberDecl& em : td.type.enum_members) {
+        if (em.value != nullptr) {
+          if (auto cv = EvalStaticLogic(*em.value, 0); cv.has_value()) {
+            if (auto u = cv->Resize(64, cv->IsSigned()).ToU64(); u.has_value()) {
+              next_v = static_cast<int64_t>(*u);
+            }
+          }
+        }
+        penv.val_params.insert_or_assign(em.name, Logic4::FromI64(ew, next_v, esigned));
+        ++next_v;
+      }
+    }
+    penv.typedefs.insert_or_assign(td.name, rt);
   }
   current_class_ = saved;
 }
@@ -331,7 +355,9 @@ std::optional<ClassId> Lowerer::ResolveScopedClassTarget(const lang::IdentExpr& 
 
   // Resolve first class segment.
   std::string first_name = segs[idx]->name;
+  std::string fallback_base;
   if (!segs[idx]->param_args.empty()) {
+    fallback_base = segs[idx]->name;
     first_name = ResolveClassSpecMangledName(segs[idx]->name, segs[idx]->param_args, sidx);
   } else if (current_class_.IsValid()) {
     ClassId probe = current_class_;
@@ -340,17 +366,79 @@ std::optional<ClassId> Lowerer::ResolveScopedClassTarget(const lang::IdentExpr& 
         const ClassParamEnv& penv = class_param_envs_[probe.Index()];
         if (const auto tdit = penv.typedefs.find(first_name); tdit != penv.typedefs.end()) {
           first_name = tdit->second.type_name;
+          if (const size_t hash_pos = first_name.find('#'); hash_pos != std::string::npos) {
+            fallback_base = first_name.substr(0, hash_pos);
+          }
           break;
         }
         if (const auto tpit = penv.type_params.find(first_name); tpit != penv.type_params.end()) {
           first_name = tpit->second.type_name;
+          if (const size_t hash_pos = first_name.find('#'); hash_pos != std::string::npos) {
+            fallback_base = first_name.substr(0, hash_pos);
+          }
           break;
         }
       }
       probe = design_.classes[probe.Index()].base_class;
     }
   }
-  const auto cit = design_.class_by_name.find(first_name);
+  auto cit = design_.class_by_name.find(first_name);
+  if (cit == design_.class_by_name.end() && !fallback_base.empty()) {
+    cit = design_.class_by_name.find(fallback_base);
+  }
+  if (cit == design_.class_by_name.end()) {
+    // Resolve package-scope or unit-scope typedef aliases (e.g.
+    // `typedef uvm_config_db#(uvm_object) m_uvm_config_obj_misc;`).
+    auto try_typedef = [&](const lang::TypedefDecl& td) -> bool {
+      if (td.name != first_name || td.type.kind != lang::BaseTypeKind::kNamed ||
+          td.type.type_name.empty()) {
+        return false;
+      }
+      if (!td.type.class_param_args.empty()) {
+        const std::string mangled =
+            ResolveClassSpecMangledName(td.type.type_name, td.type.class_param_args, sidx);
+        if (const auto mit = design_.class_by_name.find(mangled);
+            mit != design_.class_by_name.end()) {
+          cit = mit;
+          return true;
+        }
+      }
+      if (const auto bit = design_.class_by_name.find(td.type.type_name);
+          bit != design_.class_by_name.end()) {
+        cit = bit;
+        return true;
+      }
+      return false;
+    };
+    bool found_td = false;
+    if (current_class_.IsValid() && current_class_.Index() < class_pkg_by_id_.size() &&
+        !class_pkg_by_id_[current_class_.Index()].empty()) {
+      if (const auto pit = elab_.packages.find(class_pkg_by_id_[current_class_.Index()]);
+          pit != elab_.packages.end()) {
+        for (const lang::ModuleItem& pitem : pit->second->items) {
+          if (const auto* td = std::get_if<lang::TypedefDecl>(&pitem.node);
+              td != nullptr && try_typedef(*td)) {
+            found_td = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!found_td) {
+      for (const auto& [_, pkg_ptr] : elab_.packages) {
+        for (const lang::ModuleItem& pitem : pkg_ptr->items) {
+          if (const auto* td = std::get_if<lang::TypedefDecl>(&pitem.node);
+              td != nullptr && try_typedef(*td)) {
+            found_td = true;
+            break;
+          }
+        }
+        if (found_td) {
+          break;
+        }
+      }
+    }
+  }
   if (cit == design_.class_by_name.end()) {
     return std::nullopt;
   }
@@ -370,6 +458,15 @@ std::optional<ClassId> Lowerer::ResolveScopedClassTarget(const lang::IdentExpr& 
               nit != design_.class_by_name.end()) {
             next = nit->second;
             break;
+          }
+          if (const size_t hash_pos = tdit->second.type_name.find('#');
+              hash_pos != std::string::npos) {
+            if (const auto bit =
+                    design_.class_by_name.find(tdit->second.type_name.substr(0, hash_pos));
+                bit != design_.class_by_name.end()) {
+              next = bit->second;
+              break;
+            }
           }
         }
         if (const auto tpit = penv.type_params.find(mem); tpit != penv.type_params.end()) {
@@ -394,9 +491,29 @@ std::optional<ClassId> Lowerer::ResolveScopedClassTarget(const lang::IdentExpr& 
 std::optional<ir::IrExprPtr> Lowerer::TryLowerScopedStaticExpr(const lang::IdentExpr& id,
                                                                std::optional<size_t> sidx,
                                                                SourceLoc loc) const {
+  auto try_dependent_template_member = [&]() -> std::optional<ir::IrExprPtr> {
+    if (!current_class_.IsValid() || current_class_.Index() >= class_ast_by_id_.size() ||
+        current_class_.Index() >= class_param_envs_.size()) {
+      return std::nullopt;
+    }
+    const lang::ClassDecl* cls = class_ast_by_id_[current_class_.Index()];
+    if (cls == nullptr || design_.classes[current_class_.Index()].name != cls->name) {
+      return std::nullopt;
+    }
+    const std::string& head = !id.scope_chain.empty() ? id.scope_chain[0].name : id.package_scope;
+    if (head.empty() || !class_param_envs_[current_class_.Index()].type_params.contains(head)) {
+      return std::nullopt;
+    }
+    if (id.name == "type_name") {
+      return std::make_unique<ir::IrExpr>(
+          ir::IrExpr{.node = ir::StringConstExpr{.value = ""}, .loc = loc});
+    }
+    return std::make_unique<ir::IrExpr>(
+        ir::IrExpr{.node = ir::ConstExpr{.value = Logic4::Zero(32u, true)}, .loc = loc});
+  };
   const auto cid = ResolveScopedClassTarget(id, sidx);
   if (!cid.has_value()) {
-    return std::nullopt;
+    return try_dependent_template_member();
   }
   ClassId cur = *cid;
   for (uint32_t guard = 0; guard < 32u && cur.IsValid(); ++guard) {
@@ -424,7 +541,7 @@ std::optional<ir::IrExprPtr> Lowerer::TryLowerScopedStaticExpr(const lang::Ident
     }
     cur = cdef.base_class;
   }
-  return std::nullopt;
+  return try_dependent_template_member();
 }
 
 std::optional<ir::IrLvalue> Lowerer::TryLowerScopedStaticLval(const lang::IdentExpr& id,

@@ -124,6 +124,13 @@ Result<std::string> StudioController::DispatchRpc(std::string_view method,
     if (method == "get_ui_state") {
       return GetUiStateJson();
     }
+    if (method == "get_loaded_layout") {
+      const std::scoped_lock lk(mu_);
+      if (!loaded_layout_json_.has_value()) {
+        return std::string("null");
+      }
+      return *loaded_layout_json_;
+    }
     if (method == "apply_ui_command") {
       if (args != nullptr && yyjson_is_obj(args)) {
         if (yyjson_val* c = yyjson_obj_get(args, "command"); c != nullptr) {

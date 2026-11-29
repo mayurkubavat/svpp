@@ -152,6 +152,9 @@ export function SourceView({
   const viewRef = useRef<EditorView | null>(null);
   const overlayComp = useRef(new Compartment());
   const themeComp = useRef(new Compartment());
+  const lastScrolledFocusRef = useRef<{ file: string | null; line: number; docText: string } | null>(
+    null,
+  );
 
   const cmThemeExtension = useMemo(() => {
     const isDark = getThemeById(theme).colorScheme === "dark";
@@ -298,6 +301,16 @@ export function SourceView({
     const view = viewRef.current;
     if (!view) return;
     view.dispatch({ effects: overlayComp.current.reconfigure(overlayExtension) });
+  }, [overlayExtension]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    const prev = lastScrolledFocusRef.current;
+    if (prev && prev.file === file && prev.line === focusLine && prev.docText === text) {
+      return;
+    }
+    lastScrolledFocusRef.current = { file, line: focusLine, docText: text };
     if (focusLine > 0 && focusLine <= view.state.doc.lines) {
       const line = view.state.doc.line(focusLine);
       try {
@@ -306,7 +319,7 @@ export function SourceView({
         // jsdom has no layout metrics
       }
     }
-  }, [overlayExtension, focusLine]);
+  }, [file, focusLine, text]);
 
   const focusedSignal = useMemo(() => {
     if (liveSignals.length === 0 || !text) return null;

@@ -204,7 +204,7 @@ export function TraceView({
   onOpenForce?: (path: string) => void;
   onSetSignalConfig?: (path: string, partial: Partial<TraceSignalConfig>) => void;
   onToggleExpandBus?: (path: string) => void;
-  onCreateGroup?: (name: string, initialSignal?: string) => string;
+  onCreateGroup?: (name: string, initialSignal?: string, parentId?: string | null) => string;
   onRenameGroup?: (groupId: string, name: string) => void;
   onToggleGroup?: (groupId: string) => void;
   onDeleteGroup?: (groupId: string) => void;
@@ -252,6 +252,8 @@ export function TraceView({
   const [renameDraft, setRenameDraft] = useState("");
   const [newGroupDraft, setNewGroupDraft] = useState("");
   const [addingGroup, setAddingGroup] = useState(false);
+  const [addingSubgroupParentId, setAddingSubgroupParentId] = useState<string | null>(null);
+  const [newSubgroupDraft, setNewSubgroupDraft] = useState("");
 
   const [markersPanelOpen, setMarkersPanelOpen] = useState(false);
   const [deltaPopoverOpen, setDeltaPopoverOpen] = useState(false);
@@ -316,13 +318,34 @@ export function TraceView({
       }
     });
 
+    const childGroupsMap = new Map<string | null, TraceGroup[]>();
+    for (const grp of traceGroups) {
+      const parentKey =
+        grp.parentId && validGroupIds.has(grp.parentId) && grp.parentId !== grp.id
+          ? grp.parentId
+          : null;
+      const list = childGroupsMap.get(parentKey) ?? [];
+      list.push(grp);
+      childGroupsMap.set(parentKey, list);
+    }
+
+    const countGroupDescendants = (gid: string, seen = new Set<string>()): number => {
+      if (seen.has(gid)) return 0;
+      seen.add(gid);
+      let total = (groupedMap.get(gid) ?? []).length;
+      for (const child of childGroupsMap.get(gid) ?? []) {
+        total += countGroupDescendants(child.id, seen);
+      }
+      return total;
+    };
+
     let curY = RULER_H;
 
-    const pushSignalAndBits = (row: SignalTraceRow, rawIndex: number) => {
+    const pushSignalAndBits = (row: SignalTraceRow, rawIndex: number, depth: number) => {
       const cfg = traceSignalConfigs[row.path] ?? {};
       const isExpanded = row.width > 1 && expandedSet.has(row.path);
       const sigH = rowHeightForDisplayKind("signal", cfg);
-      out.push({ kind: "signal", row, cfg, isExpanded, rawIndex, height: sigH, y: curY });
+      out.push({ kind: "signal", row, cfg, isExpanded, rawIndex, depth, height: sigH, y: curY });
       curY += sigH;
       if (isExpanded) {
         const maxBits = Math.min(row.width, 32);
@@ -334,6 +357,7 @@ export function TraceView({
             bitIndex: b,
             row: synthesizeBitRow(row, b),
             cfg,
+            depth,
             height: bitH,
             y: curY,
           });
@@ -342,20 +366,31 @@ export function TraceView({
       }
     };
 
-    for (const grp of traceGroups) {
+    const visitedGroups = new Set<string>();
+    const visitGroup = (grp: TraceGroup, depth: number) => {
+      if (visitedGroups.has(grp.id)) return;
+      visitedGroups.add(grp.id);
       const members = groupedMap.get(grp.id) ?? [];
+      const memberCount = countGroupDescendants(grp.id);
       const grpH = rowHeightForDisplayKind("group");
-      out.push({ kind: "group", group: grp, memberCount: members.length, height: grpH, y: curY });
+      out.push({ kind: "group", group: grp, memberCount, depth, height: grpH, y: curY });
       curY += grpH;
       if (!grp.collapsed) {
         for (const m of members) {
-          pushSignalAndBits(m.row, m.rawIndex);
+          pushSignalAndBits(m.row, m.rawIndex, depth + 1);
+        }
+        for (const child of childGroupsMap.get(grp.id) ?? []) {
+          visitGroup(child, depth + 1);
         }
       }
+    };
+
+    for (const rootGrp of childGroupsMap.get(null) ?? []) {
+      visitGroup(rootGrp, 0);
     }
 
     for (const u of ungrouped) {
-      pushSignalAndBits(u.row, u.rawIndex);
+      pushSignalAndBits(u.row, u.rawIndex, 0);
     }
 
     const total = Math.max(RULER_H + 36, curY + 8);
@@ -738,13 +773,113 @@ export function TraceView({
     }
   };
 
-  // Canvas pointer & wheel gestures
-  const onWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+  // Canvas pointer & wheel gestures (supports horizontal pan via trackpad deltaX / Shift+Wheel,
+  // and pointer-anchored vertical wheel/pinch zoom).
+  const panWindowByDelta = useCallback(
+    (deltaTime: number) => {
+      const span = Math.max(step, tEnd - tStart);
+      if (span >= endMax) return;
+      let ns = tStart + deltaTime;
+      if (ns < 0) ns = 0;
+      if (ns + span > endMax) ns = Math.max(0, endMax - span);
+      const snappedNs = snapToTimescale(ns, step, 0, Math.max(0, endMax - span));
+      const snappedNe = Math.min(endMax, Math.max(snappedNs + step, snappedNs + span));
+      onFocusTime(snappedNs, snappedNe, c1, c2);
+    },
+    [step, tStart, tEnd, endMax, c1, c2, onFocusTime],
+  );
+
+  const wheelHandlerRef = useRef<(e: WheelEvent) => void>(() => {});
+  wheelHandlerRef.current = (e: WheelEvent) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
     e.preventDefault();
-    const rect = e.currentTarget.getBoundingClientRect();
+    const absX = Math.abs(e.deltaX);
+    const absY = Math.abs(e.deltaY);
+    if (!e.ctrlKey && (e.shiftKey || (absX > absY && absX > 0))) {
+      const deltaPx = absX > absY ? e.deltaX : e.deltaY;
+      const span = Math.max(step, tEnd - tStart);
+      const dt = (deltaPx / Math.max(1, canvasW)) * span;
+      panWindowByDelta(dt);
+      return;
+    }
+    if (absY === 0) return;
+    const rect = canvas.getBoundingClientRect();
     const anchor = xToSnappedTime(e.clientX - rect.left);
     const factor = e.deltaY < 0 ? 0.78 : 1.28;
     onZoomBy(factor, anchor);
+  };
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const listener = (e: WheelEvent) => wheelHandlerRef.current(e);
+    canvas.addEventListener("wheel", listener, { passive: false });
+    return () => canvas.removeEventListener("wheel", listener);
+  }, []);
+
+  const hScrollTrackRef = useRef<HTMLDivElement>(null);
+  const hScrollDragRef = useRef<{ startClientX: number; origStart: number; span: number; trackW: number } | null>(
+    null,
+  );
+
+  const visibleSpan = Math.max(step, Math.min(endMax, tEnd - tStart));
+  const isZoomedIn = visibleSpan < endMax - step * 0.5;
+  const hThumbWidthPct = Math.max(6, Math.min(100, (visibleSpan / Math.max(1, endMax)) * 100));
+  const maxStart = Math.max(0, endMax - visibleSpan);
+  const hThumbLeftPct =
+    maxStart > 0 ? Math.max(0, Math.min(100 - hThumbWidthPct, (tStart / maxStart) * (100 - hThumbWidthPct))) : 0;
+
+  const panToStart = useCallback(
+    (rawStart: number) => {
+      const span = Math.max(step, Math.min(endMax, tEnd - tStart));
+      const clamped = Math.max(0, Math.min(Math.max(0, endMax - span), rawStart));
+      const snappedNs = snapToTimescale(clamped, step, 0, Math.max(0, endMax - step));
+      const snappedNe = Math.min(endMax, Math.max(snappedNs + step, snappedNs + span));
+      onFocusTime(snappedNs, snappedNe, c1, c2);
+    },
+    [step, endMax, tStart, tEnd, c1, c2, onFocusTime],
+  );
+
+  const onHScrollTrackMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || !isZoomedIn) return;
+    const track = hScrollTrackRef.current;
+    if (!track) return;
+    const rect = track.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const targetCenter = frac * endMax;
+    panToStart(targetCenter - visibleSpan / 2);
+  };
+
+  const onHScrollThumbMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || !isZoomedIn) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const track = hScrollTrackRef.current;
+    const trackW = track ? Math.max(1, track.getBoundingClientRect().width) : 200;
+    hScrollDragRef.current = {
+      startClientX: e.clientX,
+      origStart: tStart,
+      span: visibleSpan,
+      trackW,
+    };
+    const onMove = (ev: MouseEvent) => {
+      const drag = hScrollDragRef.current;
+      if (!drag) return;
+      const dx = ev.clientX - drag.startClientX;
+      const thumbPx = (hThumbWidthPct / 100) * drag.trackW;
+      const travelPx = Math.max(1, drag.trackW - thumbPx);
+      const dt = (dx / travelPx) * Math.max(0, endMax - drag.span);
+      panToStart(drag.origStart + dt);
+    };
+    const onUp = () => {
+      hScrollDragRef.current = null;
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
   };
 
   const computePointerTime = (localX: number, localY: number) => {
@@ -1193,13 +1328,21 @@ export function TraceView({
             displayRows.map((drow) => {
               if (drow.kind === "group") {
                 const { group, memberCount } = drow;
+                const depth = drow.depth ?? 0;
                 const isRenaming = renamingGroupId === group.id;
+                const isAddingSub = addingSubgroupParentId === group.id;
+                const grpHex = colorHexForPreset(group.color);
                 return (
                   <div
                     key={`grp-${group.id}`}
-                    className="trace-group-row"
-                    style={{ height: drow.height }}
+                    className={`trace-group-row ${depth > 0 ? "trace-subgroup-row" : ""}`}
+                    style={{
+                      height: drow.height,
+                      paddingLeft: `${6 + depth * 14}px`,
+                      ...(grpHex ? { borderLeft: `3px solid ${grpHex}` } : {}),
+                    }}
                     data-testid={`trace-group-${group.id}`}
+                    data-group-depth={String(depth)}
                     onDragOver={(e) => {
                       if (!hasAllowedWaveDndMime(e.dataTransfer)) return;
                       e.preventDefault();
@@ -1252,9 +1395,41 @@ export function TraceView({
                           }}
                         />
                       </form>
+                    ) : isAddingSub ? (
+                      <form
+                        className="trace-group-inline-form"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const nm = newSubgroupDraft.trim();
+                          if (nm && onCreateGroup) {
+                            onCreateGroup(nm, undefined, group.id);
+                          }
+                          setNewSubgroupDraft("");
+                          setAddingSubgroupParentId(null);
+                        }}
+                      >
+                        <input
+                          className="trace-group-input small"
+                          aria-label={`New subgroup under ${group.name}`}
+                          placeholder="Subgroup name…"
+                          autoFocus
+                          value={newSubgroupDraft}
+                          onChange={(e) => setNewSubgroupDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape") {
+                              setAddingSubgroupParentId(null);
+                              setNewSubgroupDraft("");
+                            }
+                          }}
+                        />
+                        <button type="submit" className="icon-tiny" aria-label="Create subgroup">
+                          ✓
+                        </button>
+                      </form>
                     ) : (
                       <span
                         className="strong ellipsis small"
+                        title={group.name}
                         onDoubleClick={() => {
                           setRenamingGroupId(group.id);
                           setRenameDraft(group.name);
@@ -1265,6 +1440,19 @@ export function TraceView({
                     )}
                     <span className="muted mono small">({memberCount})</span>
                     <span className="spacer" />
+                    <button
+                      type="button"
+                      className="icon-tiny"
+                      aria-label={`Add subgroup to ${group.name}`}
+                      data-testid={`trace-add-subgroup-${group.id}`}
+                      title="Add nested subgroup"
+                      onClick={() => {
+                        setAddingSubgroupParentId(group.id);
+                        setNewSubgroupDraft("");
+                      }}
+                    >
+                      +S
+                    </button>
                     <button
                       type="button"
                       className="icon-tiny"
@@ -1292,11 +1480,12 @@ export function TraceView({
 
               if (drow.kind === "bit") {
                 const bitRow = drow.row;
+                const depth = drow.depth ?? 0;
                 return (
                   <div
                     key={bitRow.path}
                     className="trace-label-row trace-bit-row"
-                    style={{ height: drow.height }}
+                    style={{ height: drow.height, paddingLeft: `${10 + depth * 10}px` }}
                     data-testid={`trace-bit-row-${bitRow.path}`}
                     onClick={() => onSelectSignal(drow.parentPath)}
                   >
@@ -1314,6 +1503,7 @@ export function TraceView({
               }
 
               const { row, cfg, isExpanded } = drow;
+              const depth = drow.depth ?? 0;
               const rowRadix: Radix = cfg.radix ?? radix;
               const customHex = colorHexForPreset(cfg.color);
               const modeTag =
@@ -1327,7 +1517,10 @@ export function TraceView({
                 <div
                   key={row.path}
                   draggable
-                  style={{ height: drow.height }}
+                  style={{
+                    height: drow.height,
+                    ...(depth > 0 ? { paddingLeft: `${6 + depth * 10}px` } : {}),
+                  }}
                   data-testid={`trace-row-${row.path}`}
                   data-radix={rowRadix}
                   data-display-mode={cfg.displayMode ?? "digital"}
@@ -1477,7 +1670,6 @@ export function TraceView({
             data-timescale-str={timescale.timescale_str}
             style={{ width: canvasW, height: totalH, display: "block" }}
             aria-label="4-state waveform canvas"
-            onWheel={onWheel}
             onMouseDown={onMouseDown}
             onMouseMove={onMouseMove}
             onMouseUp={(e) => finishGesture(e)}
@@ -1524,6 +1716,59 @@ export function TraceView({
           onRemoveSignal={onRemoveSignal}
         />
       )}
+
+      {/* Horizontal Timeline Scrollbar (aligned with waveform canvas) */}
+      <div className="wave-hscroll-row" data-testid="wave-hscroll" aria-label="Waveform horizontal scrollbar">
+        <div className="wave-hscroll-spacer small muted mono">
+          {isZoomedIn ? `${(endMax / Math.max(1, visibleSpan)).toFixed(1)}×` : "100%"}
+        </div>
+        <div className="wave-hscroll-controls">
+          <button
+            type="button"
+            className="wave-hscroll-btn"
+            data-testid="wave-hscroll-left"
+            aria-label="Pan waveform left"
+            disabled={!isZoomedIn || tStart <= 0}
+            onClick={() => panWindowByDelta(-Math.max(step, visibleSpan * 0.25))}
+            title="Scroll timeline left"
+          >
+            ◀
+          </button>
+          <div
+            ref={hScrollTrackRef}
+            className={`wave-hscroll-track ${isZoomedIn ? "zoomed" : "full"}`}
+            data-testid="wave-hscroll-track"
+            role="scrollbar"
+            aria-orientation="horizontal"
+            aria-valuemin={0}
+            aria-valuemax={endMax}
+            aria-valuenow={tStart}
+            onMouseDown={onHScrollTrackMouseDown}
+          >
+            <div
+              className="wave-hscroll-thumb"
+              data-testid="wave-hscroll-thumb"
+              style={{
+                left: `${hThumbLeftPct}%`,
+                width: `${hThumbWidthPct}%`,
+              }}
+              onMouseDown={onHScrollThumbMouseDown}
+              title={`Viewport [${formatTimeWithUnit(tStart, timescale)} .. ${formatTimeWithUnit(tEnd, timescale)}] of ${formatTimeWithUnit(endMax, timescale)}`}
+            />
+          </div>
+          <button
+            type="button"
+            className="wave-hscroll-btn"
+            data-testid="wave-hscroll-right"
+            aria-label="Pan waveform right"
+            disabled={!isZoomedIn || tEnd >= endMax}
+            onClick={() => panWindowByDelta(Math.max(step, visibleSpan * 0.25))}
+            title="Scroll timeline right"
+          >
+            ▶
+          </button>
+        </div>
+      </div>
 
       {/* Compact Single-Line Footer */}
       <div className="trace-footer small muted mono">

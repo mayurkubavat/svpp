@@ -527,7 +527,7 @@ int main(int argc, char** argv) {
   }
 
   if (in.files.empty()) {
-    PrintHelp();
+    PrintBriefUsage();
     return static_cast<int>(svpp::ExitCode::kUsage);
   }
   if (auto ust = PrepareUvmCompileInputs(argv[0], cov_uvm_opts, in.comp_opts, in.files);

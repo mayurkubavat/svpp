@@ -421,6 +421,7 @@ Status StudioController::LoadLayoutFileUnlocked(const std::filesystem::path& pat
     });
   }
   yyjson_doc_free(doc);
+  loaded_layout_json_ = raw;
 
   console_.push_back(ConsoleLine{
       .source = "layout",
@@ -622,6 +623,7 @@ Status StudioController::LoadWaveformFileUnlocked(const std::filesystem::path& p
   max_time_ = std::max<uint64_t>(20, wavedb_.MaxTime());
   last_evidence_json_.reset();
   focused_source_.reset();
+  loaded_layout_json_.reset();
 
   std::vector<std::string> watch;
   watch.reserve(std::min<size_t>(design_.signals.size(), 12u));
@@ -641,6 +643,22 @@ Status StudioController::LoadWaveformFileUnlocked(const std::filesystem::path& p
           fmt::format("Loaded {} ({} signals)", path.filename().string(), design_.signals.size()),
       .detail = fmt::format("end_time={}", wavedb_.MaxTime()),
   });
+
+  // Auto-apply companion `<stem>.svppw` layout if present next to the waveform file.
+  std::error_code companion_ec;
+  std::filesystem::path companion_layout = path;
+  companion_layout.replace_extension(".svppw");
+  if (std::filesystem::is_regular_file(companion_layout, companion_ec) && !companion_ec) {
+    if (auto layout_st = LoadLayoutFileUnlocked(companion_layout); !layout_st.has_value()) {
+      console_.push_back(ConsoleLine{
+          .source = "layout",
+          .headline =
+              fmt::format("Skipped companion layout {}", companion_layout.filename().string()),
+          .detail = layout_st.error().message,
+      });
+    }
+  }
+
   PublishMailboxStateUnlocked();
   PublishEvent("ui_state", ui_.Snapshot().ToJson());
   return OkStatus();

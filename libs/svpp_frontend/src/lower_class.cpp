@@ -466,6 +466,11 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
       std::string impl_pkg = (ci < class_pkg_by_id_.size()) ? class_pkg_by_id_[ci] : std::string{};
       if (m.is_extern) {
         if (m.is_pure) {
+          const uint32_t stub_id =
+              RegisterSubprogramStub(cdef.name + "::" + m.name, std::nullopt, m);
+          if (m.name != "new") {
+            own_vtable[ci].insert_or_assign(m.name, stub_id);
+          }
           continue;
         }
         const auto oit = extern_defs.find(cast->name + "::" + m.name);
@@ -526,6 +531,7 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
 
   // 1. Package subprograms (skipping out-of-block `Class::method` already bound above).
   for (const auto& [pname, pdecl] : elab_.packages) {
+    current_pkg_ctx_ = pname;
     for (const lang::ModuleItem& item : pdecl->items) {
       if (const auto* sub = std::get_if<lang::SubprogramDecl>(&item.node); sub != nullptr) {
         if (sub->name.find("::") != std::string::npos) {
@@ -538,6 +544,7 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
       }
     }
   }
+  current_pkg_ctx_.clear();
 
   // 1b. Import `$unit`-level `import pkg::*;` subprograms into `unit_subprograms_`.
   for (const lang::ImportDecl& imp : elab_.unit_imports) {
@@ -799,6 +806,15 @@ Status Lowerer::LowerAllSubprogramBodies() {
     LocalFrameBuilder fb;
     fb.slots = &ir_sub.locals;
     current_class_ = ps.owner_class;
+    struct ScopedPkgGuard {
+      std::string& dst;
+      std::string prev;
+      ScopedPkgGuard(std::string& d, std::string next) : dst(d), prev(std::move(d)) {
+        dst = std::move(next);
+      }
+      ~ScopedPkgGuard() { dst = std::move(prev); }
+    };
+    const ScopedPkgGuard pkg_guard(current_pkg_ctx_, ps.pkg_name);
     auto saved_typedefs = block_typedefs_;
     for (const lang::TypedefDecl& td : sub.local_typedefs) {
       if (!td.name.empty()) {

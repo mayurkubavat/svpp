@@ -680,7 +680,10 @@ std::string StudioController::BuildWaveformWindowJsonUnlocked(
     std::optional<uint64_t> t_end) const {
   const UiState st = ui_.Snapshot();
   const uint64_t ts = t_start.value_or(st.viewport.t_start);
-  const uint64_t te = t_end.value_or(std::max<uint64_t>(st.viewport.t_end, last_run_.end_time));
+  const uint64_t default_te = (st.viewport.t_end > ts)
+                                  ? st.viewport.t_end
+                                  : std::max<uint64_t>(ts + 1u, last_run_.end_time);
+  const uint64_t te = t_end.value_or(default_te);
   const uint64_t c1 = st.viewport.cursor_primary.value_or(last_run_.end_time);
 
   yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
@@ -739,7 +742,9 @@ std::string StudioController::BuildWaveformWindowJsonUnlocked(
     yyjson_mut_val* segs = yyjson_mut_arr(doc);
     for (size_t i = 0; i < tx.size(); ++i) {
       const uint64_t seg_start = tx[i].time;
-      const uint64_t seg_end = (i + 1u < tx.size()) ? tx[i + 1u].time : std::max(te, seg_start + 1);
+      const uint64_t seg_end = (i + 1u < tx.size())
+                                   ? tx[i + 1u].time
+                                   : std::max<uint64_t>({te, last_run_.end_time, seg_start + 1u});
       const std::string sv = tx[i].value.FormatCompactSv();
       const std::string sb = tx[i].value.ToVcdBits();
       yyjson_mut_val* seg = yyjson_mut_obj(doc);

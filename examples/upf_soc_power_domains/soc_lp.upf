@@ -1,0 +1,89 @@
+# =============================================================================
+# soc_lp.upf — IEEE 1801 UPF 3.1 Power Intent for Multi-Module SoC
+#   - PD_AO     (Always-On)  : soc_lp_top, u_pmu, u_bridge
+#   - PD_DSP    (Switchable) : u_dsp  (SW_DSP, 3 isolation modes, RET_DSP)
+#   - PD_CRYPTO (Switchable) : u_crypto (SW_CRYPTO, clamp-0 iso, RET_CRYPTO)
+#   - PST_SOC   : ALL_ON, CRYPTO_SLEEP, DSP_SLEEP, DEEP_SLEEP
+# =============================================================================
+
+upf_version 3.1
+set_design_top soc_lp_top
+
+# Supply ports & nets
+create_supply_port VDD_AO
+create_supply_port VSS
+create_supply_net  VDD_AO
+create_supply_net  VDD_DSP_SW
+create_supply_net  VDD_CRYPTO_SW
+create_supply_net  VSS
+
+connect_supply_net VDD_AO -ports {VDD_AO}
+connect_supply_net VSS    -ports {VSS}
+
+add_port_state VDD_AO -state {ON 1.0}
+add_port_state VSS    -state {GND 0.0}
+
+# Supply sets
+create_supply_set SS_AO     -function {power VDD_AO}        -function {ground VSS}
+create_supply_set SS_DSP    -function {power VDD_DSP_SW}    -function {ground VSS}
+create_supply_set SS_CRYPTO -function {power VDD_CRYPTO_SW} -function {ground VSS}
+
+# Power domains
+create_power_domain PD_AO     -include_scope           -supply {primary SS_AO}
+create_power_domain PD_DSP    -elements {u_dsp}        -supply {primary SS_DSP}
+create_power_domain PD_CRYPTO -elements {u_crypto}     -supply {primary SS_CRYPTO}
+
+# Power switches
+create_power_switch SW_DSP \
+  -domain PD_DSP \
+  -input_supply_port  {in VDD_AO} \
+  -output_supply_port {out VDD_DSP_SW} \
+  -control_port       {ctrl dsp_pwr_en} \
+  -ack_port           {ack dsp_pwr_ack} \
+  -on_state           {ON_ST in {ctrl}} \
+  -off_state          {OFF_ST {!ctrl}}
+
+create_power_switch SW_CRYPTO \
+  -domain PD_CRYPTO \
+  -input_supply_port  {in VDD_AO} \
+  -output_supply_port {out VDD_CRYPTO_SW} \
+  -control_port       {ctrl crypto_pwr_en} \
+  -ack_port           {ack crypto_pwr_ack} \
+  -on_state           {ON_ST in {ctrl}} \
+  -off_state          {OFF_ST {!ctrl}}
+
+# PD_DSP Isolation (Clamp-0 result, Clamp-1 busy, Latch-hold config)
+set_isolation ISO_DSP_ZERO -domain PD_DSP -isolation_supply_set SS_AO \
+  -clamp_value 0 -elements {u_dsp.dsp_result_iso0}
+set_isolation_control ISO_DSP_ZERO -domain PD_DSP -isolation_signal dsp_iso_en -isolation_sense high
+
+set_isolation ISO_DSP_ONE -domain PD_DSP -isolation_supply_set SS_AO \
+  -clamp_value 1 -elements {u_dsp.dsp_busy_iso1}
+set_isolation_control ISO_DSP_ONE -domain PD_DSP -isolation_signal dsp_iso_en -isolation_sense high
+
+set_isolation ISO_DSP_LATCH -domain PD_DSP -isolation_supply_set SS_AO \
+  -clamp_value latch -elements {u_dsp.dsp_hold_isolatch}
+set_isolation_control ISO_DSP_LATCH -domain PD_DSP -isolation_signal dsp_iso_en -isolation_sense high
+
+# PD_CRYPTO Isolation (Clamp-0 cipher & valid)
+set_isolation ISO_CRYPTO_ZERO -domain PD_CRYPTO -isolation_supply_set SS_AO \
+  -clamp_value 0 -elements {u_crypto.cipher_out_iso0 u_crypto.cipher_valid_iso0}
+set_isolation_control ISO_CRYPTO_ZERO -domain PD_CRYPTO -isolation_signal crypto_iso_en -isolation_sense high
+
+# Retention strategies (save/restore on posedge of PMU pulse)
+set_retention RET_DSP -domain PD_DSP -retention_supply_set SS_AO \
+  -elements {u_dsp.cfg_gain u_dsp.acc_retained}
+set_retention_control RET_DSP -domain PD_DSP \
+  -save_signal {dsp_ret_save posedge} -restore_signal {dsp_ret_restore posedge}
+
+set_retention RET_CRYPTO -domain PD_CRYPTO -retention_supply_set SS_AO \
+  -elements {u_crypto.key_reg}
+set_retention_control RET_CRYPTO -domain PD_CRYPTO \
+  -save_signal {crypto_ret_save posedge} -restore_signal {crypto_ret_restore posedge}
+
+# Power State Table (4 system states)
+create_pst PST_SOC -supplies {VDD_AO SW_DSP/out SW_CRYPTO/out}
+add_pst_state ALL_ON       -pst PST_SOC -state {ON ON  ON}
+add_pst_state CRYPTO_SLEEP -pst PST_SOC -state {ON ON  OFF}
+add_pst_state DSP_SLEEP    -pst PST_SOC -state {ON OFF ON}
+add_pst_state DEEP_SLEEP   -pst PST_SOC -state {ON OFF OFF}

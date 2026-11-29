@@ -15,9 +15,22 @@
 
 namespace svpp::cli {
 
+void PrintBriefUsage() {
+  fmt::print(
+      "sv++ {} — IEEE 1800-2023 SystemVerilog, IEEE 1666 SystemC & IEEE 1801 UPF simulator\n"
+      "\n"
+      "Usage:\n"
+      "  sv++ [options] <file.sv>...   Compile and simulate design files\n"
+      "  sv++ -gui [file.sv]           Launch the SV++ desktop workbench\n"
+      "  sv++ <command> [options]      Run check, inspect, cone, x-origin, cosim, mcp\n"
+      "\n"
+      "Run 'sv++ --help' for all options and subcommands.\n",
+      kSvppVersion);
+}
+
 void PrintHelp() {
   fmt::print(
-      "sv++ {} (pure C++23 IEEE 1800-2023 SystemVerilog & IEEE 1666 SystemC simulator)\n"
+      "sv++ {} (C++23 IEEE 1800-2023 SystemVerilog & IEEE 1666 SystemC simulator)\n"
       "\n"
       "Usage:\n"
       "  sv++ [options] <file.sv>...\n"
@@ -60,7 +73,7 @@ void PrintHelp() {
       "  --strict-time-limit     Exit with code 5 if --max-time is reached\n"
       "{}"
       "  --vcd <path>            Write IEEE 1364 VCD waveform to <path>\n"
-      "  --fst <path>            Write native GTKWave FST waveform (zlib) to <path>\n"
+      "  --fst <path>            Write compressed FST waveform (zlib) to <path>\n"
       "  --fst-depth <N>         Selective $dumpvars depth for --fst (0 = all)\n"
       "  --fst-scope <scope>     Selective $dumpvars scope prefix for --fst\n"
       "  -i, --interactive       Launch interactive simulation console\n"
@@ -73,7 +86,7 @@ void PrintHelp() {
       "  -Wno-<id>               Suppress warning by code or slug (e.g. -Wno-W1501)\n"
       "  --json                  Emit structured JSON result (`svpp.run/1`)\n"
       "  --stats-json            Emit structured design/run stats (`svpp.stats/1`)\n"
-      "  -gui, --gui             Launch SV++ Studio GUI workbench\n"
+      "  -gui, --gui             Launch the SV++ desktop workbench\n"
       "  -V, --version           Print version and exit\n"
       "  -h, --help              Print this help and exit\n",
       kSvppVersion, RuntimeLimitHelpText());

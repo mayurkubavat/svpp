@@ -181,7 +181,7 @@ export interface StudioStore {
   moveWatchedSignalTo: (fromPath: string, toPath: string) => Promise<void>;
   setSignalConfig: (path: string, partial: Partial<TraceSignalConfig>) => void;
   toggleExpandBus: (path: string) => void;
-  createTraceGroup: (name: string, initialSignal?: string) => string;
+  createTraceGroup: (name: string, initialSignal?: string, parentId?: string | null) => string;
   renameTraceGroup: (groupId: string, name: string) => void;
   toggleTraceGroup: (groupId: string) => void;
   deleteTraceGroup: (groupId: string) => void;
@@ -269,6 +269,7 @@ function applyThemeAttr(theme: ThemeId) {
 }
 
 let aiFallbackPollTimer: ReturnType<typeof setInterval> | null = null;
+let viewportReqSeq = 0;
 function stopAiFallbackPoller() {
   if (aiFallbackPollTimer !== null) {
     clearInterval(aiFallbackPollTimer);
@@ -356,6 +357,14 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
       set({ copilotSettings: settings });
     } catch {
       // Non-fatal in preview/legacy mode.
+    }
+    try {
+      const preloadedLayout = await backend.getLoadedLayout();
+      if (preloadedLayout) {
+        await get().loadSvppwLayout(preloadedLayout);
+      }
+    } catch {
+      // Non-fatal when no companion .svppw layout is attached.
     }
   },
 
@@ -810,6 +819,36 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
     const ne = Math.max(ns + step, snapToTimescale(tEnd, step, ns + step, endMax));
     const snappedC1 = c1 !== null ? snapToTimescale(c1, step, 0, endMax) : null;
     const snappedC2 = c2 !== null ? snapToTimescale(c2, step, 0, endMax) : null;
+    const seq = ++viewportReqSeq;
+
+    // Optimistic viewport update so rapid wheel/pan/button zoom reads fresh bounds
+    // immediately and never snaps backward while an RPC round-trip is in flight.
+    set((s) => ({
+      workspace: s.workspace
+        ? {
+            ...s.workspace,
+            ui_state: {
+              ...s.workspace.ui_state,
+              viewport: {
+                t_start: ns,
+                t_end: ne,
+                cursor_primary: snappedC1,
+                cursor_secondary: snappedC2,
+              },
+            },
+          }
+        : s.workspace,
+      waveform: s.waveform
+        ? {
+            ...s.waveform,
+            t_start: ns,
+            t_end: ne,
+            cursor_primary: snappedC1,
+            cursor_secondary: snappedC2,
+          }
+        : s.waveform,
+    }));
+
     try {
       await backend.applyUiCommand({
         action: "focus_time",
@@ -818,32 +857,52 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
         cursor_primary: snappedC1,
         cursor_secondary: snappedC2,
       });
-      await get().refreshAll();
+      if (seq !== viewportReqSeq) return;
+      const [nextWs, nextWave] = await Promise.all([
+        backend.getWorkspaceSummary(),
+        backend.getWaveformWindow(),
+      ]);
+      if (seq !== viewportReqSeq) return;
+      set((s) => ({
+        workspace: nextWs,
+        waveform: nextWave,
+        ollamaStatus: nextWs.ollama_status?.checked ? nextWs.ollama_status : s.ollamaStatus,
+        errorMessage: null,
+      }));
     } catch (e) {
-      set({ errorMessage: String(e) });
+      if (seq === viewportReqSeq) {
+        set({ errorMessage: String(e) });
+      }
     }
   },
 
   async zoomBy(factor, anchorTime) {
     const ws = get().workspace;
+    const wave = get().waveform;
     if (!ws) return;
     const vp = ws.ui_state.viewport;
-    const ts = resolveTimescale(get().waveform, ws);
+    const ts = resolveTimescale(wave, ws);
     const step = ts.time_precision_step;
-    const endMax = Math.max(20, ws.end_time);
-    const span = Math.max(step * 2, vp.t_end - vp.t_start);
+    const endMax = Math.max(20, ws.end_time ?? wave?.end_time ?? 100);
+    const curStart = vp.t_start;
+    const curEnd = Math.max(curStart + step, vp.t_end);
+    const span = Math.max(step * 2, curEnd - curStart);
+    // Anchor at explicit pointer time (wheel zoom), or at C1 ONLY when C1 lies strictly
+    // inside the visible window (never snapping to 0ns or endMax when C1 sits on an edge
+    // or outside the currently zoomed region). Otherwise anchor at the visible midpoint.
+    const c1 = vp.cursor_primary;
+    const c1StrictlyInside = c1 !== null && c1 > curStart && c1 < curEnd;
     const anchor =
-      anchorTime ??
-      (vp.cursor_primary !== null && vp.cursor_primary >= vp.t_start && vp.cursor_primary <= vp.t_end
-        ? vp.cursor_primary
-        : vp.t_start + span / 2);
+      anchorTime !== undefined
+        ? Math.max(curStart, Math.min(curEnd, anchorTime))
+        : c1StrictlyInside
+          ? c1
+          : curStart + span / 2;
     const minSpan = Math.max(step * 4, 4);
-    const newSpan = Math.max(
-      minSpan,
-      Math.min(endMax, Math.round((span * factor) / step) * step || step),
-    );
-    const rel = Math.max(0, Math.min(1, (anchor - vp.t_start) / span));
-    let ns = snapToTimescale(anchor - newSpan * rel, step, 0, endMax);
+    const rawSpan = Math.round((span * factor) / step) * step || step;
+    const newSpan = Math.max(minSpan, Math.min(endMax, rawSpan));
+    const rel = Math.max(0, Math.min(1, (anchor - curStart) / span));
+    let ns = anchor - newSpan * rel;
     let ne = ns + newSpan;
     if (ns < 0) {
       ns = 0;
@@ -851,9 +910,14 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
     }
     if (ne > endMax) {
       ne = endMax;
-      ns = snapToTimescale(Math.max(0, endMax - newSpan), step, 0, endMax);
+      ns = Math.max(0, endMax - newSpan);
     }
-    await get().focusTime(ns, Math.max(ns + step, ne), vp.cursor_primary, vp.cursor_secondary);
+    const snappedNs = snapToTimescale(ns, step, 0, Math.max(0, endMax - step));
+    const snappedNe = Math.max(
+      snappedNs + step,
+      snapToTimescale(ne, step, snappedNs + step, endMax),
+    );
+    await get().zoomToWindow(snappedNs, snappedNe);
   },
 
   async fitAll() {
@@ -1531,18 +1595,23 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
     });
   },
 
-  createTraceGroup(name, initialSignal) {
+  createTraceGroup(name, initialSignal, parentId = null) {
     const trimmed = name.trim() || `Group ${get().traceGroups.length + 1}`;
     const id = `grp-${Date.now()}-${get().traceGroups.length + 1}`;
     set((s) => {
+      const validParent =
+        parentId && s.traceGroups.some((g) => g.id === parentId) ? parentId : null;
       const nextConfigs = initialSignal
         ? {
-            ...s.traceSignalConfigs,
+            ...s.traceGroups.length >= 0 ? s.traceSignalConfigs : s.traceSignalConfigs,
             [initialSignal]: { ...(s.traceSignalConfigs[initialSignal] ?? {}), groupId: id },
           }
         : s.traceSignalConfigs;
       return {
-        traceGroups: [...s.traceGroups, { id, name: trimmed, collapsed: false }],
+        traceGroups: [
+          ...s.traceGroups,
+          { id, name: trimmed, collapsed: false, ...(validParent ? { parentId: validParent } : {}) },
+        ],
         traceSignalConfigs: nextConfigs,
       };
     });
@@ -1567,12 +1636,23 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
 
   deleteTraceGroup(groupId) {
     set((s) => {
+      const removedIds = new Set<string>([groupId]);
+      let grew = true;
+      while (grew) {
+        grew = false;
+        for (const g of s.traceGroups) {
+          if (g.parentId && removedIds.has(g.parentId) && !removedIds.has(g.id)) {
+            removedIds.add(g.id);
+            grew = true;
+          }
+        }
+      }
       const nextConfigs: Record<string, TraceSignalConfig> = {};
       for (const [k, v] of Object.entries(s.traceSignalConfigs)) {
-        nextConfigs[k] = v.groupId === groupId ? { ...v, groupId: null } : v;
+        nextConfigs[k] = v.groupId && removedIds.has(v.groupId) ? { ...v, groupId: null } : v;
       }
       return {
-        traceGroups: s.traceGroups.filter((g) => g.id !== groupId),
+        traceGroups: s.traceGroups.filter((g) => !removedIds.has(g.id)),
         traceSignalConfigs: nextConfigs,
       };
     });

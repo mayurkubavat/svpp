@@ -748,7 +748,7 @@ select {
 .mini-btn.mini-danger { border-color: var(--st-error); color: var(--st-error); }
 
 /* ---- TraceView ---- */
-.trace-wrap { display: flex; flex-direction: column; flex: 1; min-height: 0; background: var(--surface); }
+.trace-wrap { display: flex; flex-direction: column; flex: 1; height: 100%; min-height: 0; overflow: hidden; background: var(--surface); }
 .trace-overlay-row {
   display: flex;
   align-items: center;
@@ -776,6 +776,25 @@ select {
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) var(--surface-2);
+}
+.trace-grid::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+.trace-grid::-webkit-scrollbar-track {
+  background: var(--surface-2);
+  border-left: 1px solid var(--border);
+}
+.trace-grid::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 5px;
+  border: 2px solid var(--surface-2);
+}
+.trace-grid::-webkit-scrollbar-thumb:hover {
+  background: var(--muted);
 }
 .trace-labels {
   width: 245px;
@@ -784,6 +803,9 @@ select {
   background: var(--surface);
 }
 .trace-label-head {
+  position: sticky;
+  top: 0;
+  z-index: 4;
   display: flex;
   align-items: center;
   height: 26px;
@@ -816,6 +838,84 @@ select {
 }
 .icon-tiny:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
 .trace-canvas-host { flex: 1; min-width: 0; cursor: crosshair; }
+.wave-hscroll-row {
+  display: flex;
+  align-items: center;
+  height: 18px;
+  background: var(--surface-2);
+  border-top: 1px solid var(--border);
+  flex: none;
+  user-select: none;
+}
+.wave-hscroll-spacer {
+  width: 276px;
+  min-width: 256px;
+  flex: none;
+  padding: 0 8px;
+  font-size: 10px;
+  text-align: right;
+  border-right: 1px solid var(--border-strong);
+  font-variant-numeric: tabular-nums;
+}
+.wave-hscroll-controls {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  gap: 2px;
+  padding: 0 2px;
+}
+.wave-hscroll-btn {
+  width: 16px;
+  height: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 3px;
+  font-size: 8px;
+  color: var(--text-2);
+  flex: none;
+}
+.wave-hscroll-btn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+.wave-hscroll-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.wave-hscroll-track {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: 10px;
+  border-radius: 5px;
+  background: var(--border);
+  cursor: pointer;
+}
+.wave-hscroll-track.full {
+  cursor: default;
+}
+.wave-hscroll-thumb {
+  position: absolute;
+  top: 1px;
+  bottom: 1px;
+  min-width: 24px;
+  border-radius: 4px;
+  background: var(--muted);
+  cursor: grab;
+  transition: background-color 120ms ease;
+}
+.wave-hscroll-track.zoomed .wave-hscroll-thumb {
+  background: var(--text-2);
+}
+.wave-hscroll-track.zoomed .wave-hscroll-thumb:hover {
+  background: var(--accent);
+}
+.wave-hscroll-track.zoomed .wave-hscroll-thumb:active {
+  cursor: grabbing;
+}
 .trace-footer {
   display: flex;
   align-items: center;
@@ -1881,6 +1981,19 @@ select {
   border-bottom: 1px solid var(--border);
   overflow: hidden;
 }
+/* macOS windowed mode traffic-light safe-area inset (higher specificity than .menubar.unified-toolbar).
+   Automatically collapses in native macOS fullscreen so the toolbar reclaims the left edge. */
+.menubar.unified-toolbar.mac-overlay,
+:root[data-platform="macos"]:not([data-fullscreen="true"]) .menubar.unified-toolbar {
+  min-height: 38px;
+  padding-left: 80px;
+  user-select: none;
+}
+:root[data-fullscreen="true"] .menubar.unified-toolbar.mac-overlay,
+:root[data-platform="macos"][data-fullscreen="true"] .menubar.unified-toolbar {
+  min-height: 36px;
+  padding-left: 6px;
+}
 .menubar-leading {
   display: inline-flex;
   align-items: center;
@@ -1931,6 +2044,7 @@ select {
   flex-shrink: 0;
   padding: 1px 5px;
   font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
 }
 .unified-toolbar .pill-compact-label {
   max-width: 52px;
@@ -2407,6 +2521,10 @@ select {
   gap: 5px;
   background: var(--surface-2);
   border-bottom: 1px solid var(--border);
+}
+.trace-subgroup-row {
+  background: var(--surface);
+  font-weight: 500;
 }
 .trace-group-inline-form {
   display: inline-flex;

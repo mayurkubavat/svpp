@@ -672,4 +672,26 @@ TEST(SvppCliTest, FstCheckpointTimescalePlusargsAndInteractiveConsole) {
   std::filesystem::remove_all(dir);
 }
 
+TEST(SvppCliTest, BareInvocationIsConciseAndHelpIsClean) {
+  // 1. Bare `sv++` with no arguments prints a short brief banner pointing to `--help`
+  //    instead of dumping the entire multi-screen option table.
+  const auto bare = RunSvpp({});
+  EXPECT_EQ(bare.exit_code, 3) << bare.output;
+  EXPECT_NE(bare.output.find("sv++ "), std::string::npos) << bare.output;
+  EXPECT_NE(bare.output.find("sv++ --help"), std::string::npos) << bare.output;
+  EXPECT_EQ(bare.output.find("--lp-corrupt"), std::string::npos) << bare.output;
+  EXPECT_EQ(bare.output.find("--strict-time-limit"), std::string::npos) << bare.output;
+  const auto bare_lines = std::count(bare.output.begin(), bare.output.end(), '\n');
+  EXPECT_LE(bare_lines, 12) << "Bare `sv++` banner too verbose (" << bare_lines << " lines):\n"
+                            << bare.output;
+
+  // 2. `sv++ --help` prints full usage with zero third-party tool names or banned copy.
+  const auto help = RunSvpp({"--help"});
+  EXPECT_EQ(help.exit_code, 0) << help.output;
+  EXPECT_NE(help.output.find("Simulation Options:"), std::string::npos) << help.output;
+  EXPECT_EQ(help.output.find("pure"), std::string::npos) << help.output;
+  EXPECT_EQ(help.output.find("Studio"), std::string::npos) << help.output;
+  EXPECT_EQ(help.output.find("GTKWave"), std::string::npos) << help.output;
+}
+
 }  // namespace

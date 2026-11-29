@@ -36,13 +36,21 @@ export const BIT_ROW_H = 22;
 const HEX_BEVEL = 5;
 
 export type DisplayRow =
-  | { kind: "group"; group: TraceGroup; memberCount: number; height: number; y: number }
+  | {
+      kind: "group";
+      group: TraceGroup;
+      memberCount: number;
+      depth?: number;
+      height: number;
+      y: number;
+    }
   | {
       kind: "signal";
       row: SignalTraceRow;
       cfg: TraceSignalConfig;
       isExpanded: boolean;
       rawIndex: number;
+      depth?: number;
       height: number;
       y: number;
     }
@@ -52,6 +60,7 @@ export type DisplayRow =
       bitIndex: number;
       row: SignalTraceRow;
       cfg: TraceSignalConfig;
+      depth?: number;
       height: number;
       y: number;
     };

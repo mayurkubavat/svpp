@@ -674,4 +674,34 @@ TEST(SvppStudioReliabilityTest, HostJsonContractMatchesFrontendFixtureSchema) {
   yyjson_doc_free(fdoc);
 }
 
+TEST(SvppStudioReliabilityTest, WaveformWindowHonorsZoomedViewportEndTime) {
+  // Regression guard: `get_waveform_window` without explicit tStart/tEnd MUST return
+  // the active zoomed viewport `[t_start, t_end]` rather than clamping `t_end` back up
+  // to `last_run_.end_time` (which previously snapped zoomed views back to full trace).
+  svpp::studio::StudioController ctrl(std::nullopt, 0);
+  ctrl.SetOllamaEndpoint(
+      svpp::ai::OllamaEndpoint{.host = "127.0.0.1", .port = 1, .timeout_ms = 150});
+
+  const auto focused = ctrl.DispatchRpc(
+      "apply_ui_command",
+      R"({"command":{"action":"focus_time","t_start":20,"t_end":40,"cursor_primary":0,"cursor_secondary":null}})");
+  ASSERT_TRUE(focused.has_value()) << focused.error().message;
+
+  const auto wave = ctrl.DispatchRpc("get_waveform_window", "{}");
+  ASSERT_TRUE(wave.has_value()) << wave.error().message;
+
+  yyjson_doc* doc = yyjson_read(wave->data(), wave->size(), 0);
+  ASSERT_NE(doc, nullptr);
+  yyjson_val* root = yyjson_doc_get_root(doc);
+  ASSERT_NE(root, nullptr);
+
+  const uint64_t ts = yyjson_get_uint(yyjson_obj_get(root, "t_start"));
+  const uint64_t te = yyjson_get_uint(yyjson_obj_get(root, "t_end"));
+  const uint64_t end_time = yyjson_get_uint(yyjson_obj_get(root, "end_time"));
+  EXPECT_EQ(ts, 20u);
+  EXPECT_EQ(te, 40u);
+  EXPECT_GT(end_time, te);
+  yyjson_doc_free(doc);
+}
+
 }  // namespace

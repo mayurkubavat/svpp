@@ -38,14 +38,33 @@ std::vector<std::string> SuggestConstIdent(std::string_view needle, const ElabSc
   return DidYouMean(needle, cands);
 }
 
+// IEEE 1800-2023 §5.9: string literal in an integral context packs big-endian 8 bits/char.
+Logic4 PackStringLiteralToLogic4(std::string_view s) {
+  if (s.empty()) {
+    return Logic4::Zero(8u, false);
+  }
+  const auto width = static_cast<uint32_t>(s.size() * 8u);
+  Logic4 out = Logic4::Zero(width, false);
+  for (size_t i = 0; i < s.size(); ++i) {
+    const auto ch = static_cast<uint32_t>(static_cast<uint8_t>(s[i]));
+    const auto byte_lsb = static_cast<uint32_t>((s.size() - 1u - i) * 8u);
+    for (uint32_t b = 0; b < 8u; ++b) {
+      out.SetBit(byte_lsb + b, ((ch >> b) & 1u) != 0u ? Bit4::kOne : Bit4::kZero);
+    }
+  }
+  return out;
+}
+
 Result<Logic4> ExpectLogicConst(Result<ConstValue> res, SourceLoc loc) {
   SVPP_ASSIGN_OR_RETURN(ConstValue cv, std::move(res));
-  auto* lv = std::get_if<Logic4>(&cv);
-  if (lv == nullptr) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kElaboration, "expected integer constant expression", loc));
+  if (auto* lv = std::get_if<Logic4>(&cv); lv != nullptr) {
+    return std::move(*lv);
   }
-  return std::move(*lv);
+  if (const auto* sv = std::get_if<std::string>(&cv); sv != nullptr) {
+    return PackStringLiteralToLogic4(*sv);
+  }
+  return std::unexpected(
+      Error::Make(ErrorCode::kElaboration, "expected integer constant expression", loc));
 }
 
 }  // namespace
@@ -79,6 +98,9 @@ Result<ConstValue> EvalTypedParamElab(
   }
   SVPP_ASSIGN_OR_RETURN(ConstValue cv, EvalElabConst(*param.default_value, env, pkg_envs, ctx_w));
   if (target_rt.has_value()) {
+    if (const auto* sv = std::get_if<std::string>(&cv); sv != nullptr) {
+      cv = PackStringLiteralToLogic4(*sv);
+    }
     if (auto* lv = std::get_if<Logic4>(&cv); lv != nullptr) {
       Logic4 sized = lv->Resize(target_rt->width, lv->IsSigned())
                          .Resize(target_rt->width, target_rt->is_signed);
@@ -181,10 +203,44 @@ Result<ConstValue> EvalElabConst(const Expr& e, const ElabScopeEnv& env,
                                     : std::max({ctx_width.value_or(0u), li.width, ri.width});
           const bool sg = is_cmp ? (li.is_signed && ri.is_signed)
                                  : ctx_signed.value_or(li.is_signed && ri.is_signed);
-          SVPP_ASSIGN_OR_RETURN(
-              Logic4 a, ExpectLogicConst(EvalElabConst(*node.lhs, env, pkg_envs, w, sg), e.loc));
-          SVPP_ASSIGN_OR_RETURN(
-              Logic4 b, ExpectLogicConst(EvalElabConst(*node.rhs, env, pkg_envs, w, sg), e.loc));
+          SVPP_ASSIGN_OR_RETURN(ConstValue lhs_cv, EvalElabConst(*node.lhs, env, pkg_envs, w, sg));
+          SVPP_ASSIGN_OR_RETURN(ConstValue rhs_cv, EvalElabConst(*node.rhs, env, pkg_envs, w, sg));
+          if (is_cmp) {
+            const auto* ls = std::get_if<std::string>(&lhs_cv);
+            const auto* rs = std::get_if<std::string>(&rhs_cv);
+            if (ls != nullptr && rs != nullptr) {
+              bool res = false;
+              switch (node.op) {
+                case BinaryOp::kEq:
+                case BinaryOp::kCaseEq:
+                case BinaryOp::kWildEq:
+                  res = (*ls == *rs);
+                  break;
+                case BinaryOp::kNeq:
+                case BinaryOp::kCaseNeq:
+                case BinaryOp::kWildNeq:
+                  res = (*ls != *rs);
+                  break;
+                case BinaryOp::kLt:
+                  res = (*ls < *rs);
+                  break;
+                case BinaryOp::kLe:
+                  res = (*ls <= *rs);
+                  break;
+                case BinaryOp::kGt:
+                  res = (*ls > *rs);
+                  break;
+                case BinaryOp::kGe:
+                  res = (*ls >= *rs);
+                  break;
+                default:
+                  break;
+              }
+              return ConstValue{Logic4::FromU64(1u, res ? 1u : 0u, false)};
+            }
+          }
+          SVPP_ASSIGN_OR_RETURN(Logic4 a, ExpectLogicConst(std::move(lhs_cv), e.loc));
+          SVPP_ASSIGN_OR_RETURN(Logic4 b, ExpectLogicConst(std::move(rhs_cv), e.loc));
           const uint32_t eff_w = std::max({w, a.Width(), b.Width()});
           return ConstValue{
               EvalConstBinaryLogic(node.op, a.Resize(eff_w, sg), b.Resize(eff_w, sg))};

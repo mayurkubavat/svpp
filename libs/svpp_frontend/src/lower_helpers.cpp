@@ -424,6 +424,30 @@ Result<Logic4> Lowerer::EvalStaticLogic(const lang::Expr& e, size_t sidx) const 
         return vpit->second;
       }
     }
+    auto lookup_pkg = [&](const std::string& pname) -> std::optional<Logic4> {
+      if (pname.empty()) {
+        return std::nullopt;
+      }
+      if (const auto pit = elab_.package_params.find(pname); pit != elab_.package_params.end()) {
+        if (const auto vit = pit->second.find(id->name); vit != pit->second.end()) {
+          if (const auto* lv = std::get_if<Logic4>(&vit->second)) {
+            return *lv;
+          }
+        }
+      }
+      if (const auto eit = elab_.package_enums.find(pname); eit != elab_.package_enums.end()) {
+        if (const auto vit = eit->second.find(id->name); vit != eit->second.end()) {
+          return vit->second;
+        }
+      }
+      return std::nullopt;
+    };
+    if (auto pv = lookup_pkg(id->package_scope); pv.has_value()) {
+      return *pv;
+    }
+    if (auto pv = lookup_pkg(current_pkg_ctx_); pv.has_value()) {
+      return *pv;
+    }
   }
   if (const auto* id = std::get_if<lang::IdentExpr>(&e.node);
       id != nullptr && sidx < scopes_.size()) {
