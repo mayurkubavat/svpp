@@ -670,6 +670,12 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
       return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(tc), .loc = expr.loc});
     }
 
+    // `rand_mode(v)` / `constraint_mode(v)` setter statement (object-, field-, or class-local).
+    if (auto mode_stmt = TryLowerCrvModeStmt(*call, sidx, fb, pkg_ctx, expr.loc);
+        mode_stmt.has_value()) {
+      return std::move(*mode_stmt);
+    }
+
     // `std::randomize(...) [with { ... }]` or bare class `randomize()` statement
     if (const auto* cid = std::get_if<lang::IdentExpr>(&call->callee->node);
         cid != nullptr && cid->name == "randomize") {
@@ -684,19 +690,6 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
         SVPP_ASSIGN_OR_RETURN(ir::RandomizeIrExpr re, LowerRandomizeCall(*call, sidx, fb, pkg_ctx));
         return std::make_unique<ir::IrStmt>(
             ir::IrStmt{.node = ir::RandomizeIrStmt{.expr = std::move(re)}, .loc = expr.loc});
-      }
-      if ((mem->member == "rand_mode" || mem->member == "constraint_mode") && !call->args.empty()) {
-        const bool is_cm = (mem->member == "constraint_mode");
-        ir::CrvModeIrStmt ms;
-        ms.is_constraint_mode = is_cm;
-        if (const auto* inner = std::get_if<lang::MemberExpr>(&mem->base->node); inner != nullptr) {
-          SVPP_ASSIGN_OR_RETURN(ms.obj_expr, LowerExpr(*inner->base, sidx, fb, nullptr, pkg_ctx));
-          ms.target_name = inner->member;
-        } else {
-          SVPP_ASSIGN_OR_RETURN(ms.obj_expr, LowerExpr(*mem->base, sidx, fb, nullptr, pkg_ctx));
-        }
-        SVPP_ASSIGN_OR_RETURN(ms.value_expr, LowerExpr(*call->args[0], sidx, fb, nullptr, pkg_ctx));
-        return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(ms), .loc = expr.loc});
       }
       // Distinguish hierarchical module task call (`u_b0.do_write(...)`) from HVL method call!
       const bool is_child_module_call = [&]() {

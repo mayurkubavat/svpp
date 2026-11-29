@@ -50,7 +50,7 @@ void Kernel::Impl::SampleCovergroupInstance(const ir::SimDesign& design, const S
   current_local_metas_ = &scg.sample_arg_slots;
 
   std::vector<SamplePointValue> vals;
-  vals.reserve(scg.runtime_coverpoints.size());
+  vals.reserve(scg.runtime_coverpoints.size() + scg.runtime_crosses.size());
   for (const ir::SimCoverpointRuntime& cp : scg.runtime_coverpoints) {
     SamplePointValue sp;
     sp.coverpoint_name = cp.name;
@@ -70,6 +70,55 @@ void Kernel::Impl::SampleCovergroupInstance(const ir::SimDesign& design, const S
         } else {
           sp.unsigned_val = sized.ToU64().value_or(0);
           sp.signed_val = static_cast<int64_t>(sp.unsigned_val);
+        }
+      }
+      bool any_bin_iff = false;
+      for (const ir::IrExprPtr& biff : cp.bin_iff_exprs) {
+        if (biff != nullptr) {
+          any_bin_iff = true;
+          break;
+        }
+      }
+      if (any_bin_iff) {
+        sp.bin_iff_pass.reserve(cp.bin_iff_exprs.size());
+        for (const ir::IrExprPtr& biff : cp.bin_iff_exprs) {
+          if (biff == nullptr) {
+            sp.bin_iff_pass.push_back(1u);
+          } else {
+            const EvalVal biv = EvalExpr(design, state, *biff, cg_locals, now, rec_depth + 1);
+            sp.bin_iff_pass.push_back(biv.logic.IsTrue() ? 1u : 0u);
+          }
+        }
+      }
+    }
+    vals.push_back(std::move(sp));
+  }
+  for (const ir::SimCrossRuntime& cx : scg.runtime_crosses) {
+    bool any_bin_iff = false;
+    for (const ir::IrExprPtr& biff : cx.bin_iff_exprs) {
+      if (biff != nullptr) {
+        any_bin_iff = true;
+        break;
+      }
+    }
+    if (cx.iff_expr == nullptr && !any_bin_iff) {
+      continue;
+    }
+    SamplePointValue sp;
+    sp.coverpoint_name = cx.name;
+    sp.is_cross = true;
+    if (cx.iff_expr != nullptr) {
+      const EvalVal iv = EvalExpr(design, state, *cx.iff_expr, cg_locals, now, rec_depth + 1);
+      sp.iff_pass = iv.logic.IsTrue();
+    }
+    if (sp.iff_pass && any_bin_iff) {
+      sp.bin_iff_pass.reserve(cx.bin_iff_exprs.size());
+      for (const ir::IrExprPtr& biff : cx.bin_iff_exprs) {
+        if (biff == nullptr) {
+          sp.bin_iff_pass.push_back(1u);
+        } else {
+          const EvalVal biv = EvalExpr(design, state, *biff, cg_locals, now, rec_depth + 1);
+          sp.bin_iff_pass.push_back(biv.logic.IsTrue() ? 1u : 0u);
         }
       }
     }
@@ -204,6 +253,17 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
   req.object_id = oid;
   req.field_rand_mode = obj->field_rand_mode;
   req.constraint_mode = obj->constraint_mode;
+  std::unordered_set<std::string> only_set;
+  if (re.check_only) {
+    for (const ir::ClassFieldMeta& fm : cdef.fields) {
+      req.field_rand_mode.insert_or_assign(fm.name, false);
+    }
+  } else if (!re.only_fields.empty()) {
+    only_set.insert(re.only_fields.begin(), re.only_fields.end());
+    for (const ir::ClassFieldMeta& fm : cdef.fields) {
+      req.field_rand_mode.insert_or_assign(fm.name, only_set.contains(fm.name));
+    }
+  }
   for (size_t i = 0; i < cdef.fields.size() && i < obj->fields.size(); ++i) {
     const ir::ClassFieldMeta& fm = cdef.fields[i];
     if (fm.is_array) {
@@ -233,17 +293,23 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
     return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
   }
 
-  // 4. Write solved assignments back to object fields (respecting rand_mode).
+  // 4. Write solved assignments back to object fields (respecting rand_mode / randomize(args)).
   obj = hvl_heap.GetObject(oid);
-  if (obj != nullptr) {
+  if (obj != nullptr && !re.check_only) {
     for (size_t i = 0; i < cdef.fields.size() && i < obj->fields.size(); ++i) {
       const ir::ClassFieldMeta& fm = cdef.fields[i];
-      if (fm.rand_qual == ir::RandQualifier::kNone) {
-        continue;
-      }
-      if (const auto mit = obj->field_rand_mode.find(fm.name);
-          mit != obj->field_rand_mode.end() && !mit->second) {
-        continue;
+      if (!only_set.empty()) {
+        if (!only_set.contains(fm.name)) {
+          continue;
+        }
+      } else {
+        if (fm.rand_qual == ir::RandQualifier::kNone) {
+          continue;
+        }
+        if (const auto mit = obj->field_rand_mode.find(fm.name);
+            mit != obj->field_rand_mode.end() && !mit->second) {
+          continue;
+        }
       }
       if (fm.is_array) {
         if (const auto ait = res->array_assignments.find(fm.name);

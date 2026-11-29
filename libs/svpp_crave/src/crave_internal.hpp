@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "svpp/base/error.hpp"
@@ -40,6 +41,7 @@ struct LowerContext {
   const std::unordered_map<std::string, VarInfo>& vars;
   const std::unordered_map<std::string, size_t>& array_sizes;
   const std::unordered_map<std::string, std::vector<std::string>>& array_elem_names;
+  const std::unordered_map<std::string, VarInfo>* array_size_vars = nullptr;
   std::unordered_map<std::string, int64_t> iter_env;
   size_t item_seq = 0;
 };
@@ -57,5 +59,14 @@ Result<crave::NodePtr> LowerConstraintExpr(LowerContext& lc, const ir::Constrain
 Status EmitConstraintItem(LowerContext& lc, const std::string& bname,
                           const ir::ConstraintItem& item, const crave::NodePtr& guard,
                           bool block_soft);
+
+std::unordered_set<std::string> CollectSizeConstrainedDynArrays(
+    const std::vector<ir::RandFieldDecl>& fields,
+    const std::vector<const ir::ConstraintBlockIR*>& blocks, const sim::SolveRequest& req);
+uint32_t ComputeDynArraySizeCap(const std::vector<const ir::ConstraintBlockIR*>& blocks);
+Status EmitPhase1ConstraintItem(LowerContext& lc, const std::string& bname,
+                                const ir::ConstraintItem& item, const crave::NodePtr& guard,
+                                bool block_soft,
+                                const std::unordered_set<std::string>& dyn_arrays);
 
 }  // namespace svpp::crave_adapter::detail

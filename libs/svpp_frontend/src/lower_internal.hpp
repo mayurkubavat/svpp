@@ -146,6 +146,20 @@ class Lowerer {
   Result<ir::RandomizeIrExpr> LowerRandomizeCall(const lang::CallExpr& call,
                                                  std::optional<size_t> sidx, LocalFrameBuilder* fb,
                                                  const std::string& pkg_ctx);
+  [[nodiscard]] bool HasLocalScopeRoot(const lang::Expr& expr) const;
+  Result<ir::ConstraintExprPtr> LowerLocalScopeConstraintExpr(
+      const lang::Expr& expr, std::optional<size_t> sidx, LocalFrameBuilder* fb,
+      const std::string& pkg_ctx, std::vector<std::pair<std::string, ir::IrExprPtr>>& captures);
+  std::optional<Result<ir::IrStmtPtr>> TryLowerCrvModeStmt(const lang::CallExpr& call,
+                                                           std::optional<size_t> sidx,
+                                                           LocalFrameBuilder* fb,
+                                                           const std::string& pkg_ctx,
+                                                           SourceLoc loc);
+  std::optional<Result<ir::IrExprPtr>> TryLowerCrvModeExpr(const lang::CallExpr& call,
+                                                           std::optional<size_t> sidx,
+                                                           LocalFrameBuilder* fb,
+                                                           const std::string& pkg_ctx,
+                                                           SourceLoc loc);
   void BindDefaultClassParams(ClassId cid, const lang::ClassDecl& cls);
   std::string ResolveClassSpecMangledName(std::string_view base_name,
                                           const std::vector<lang::ClassParamArg>& ast_args,
@@ -183,6 +197,10 @@ class Lowerer {
   ir::BinRangeIR LowerBinRange(const lang::AstBinRange& r, std::optional<size_t> sidx);
   ir::CrossSelectExprPtr LowerCrossSelect(const lang::AstCrossSelectExpr& sel,
                                           std::optional<size_t> sidx);
+  void ExpandWildcardBin(const lang::AstBinDecl& b, uint32_t cp_w, bool cp_signed,
+                         std::optional<size_t> sidx, ir::BinSpecIR& out);
+  void FilterBinRangesWithExpr(const lang::Expr& with_expr, uint32_t cp_w, bool cp_signed,
+                               std::optional<size_t> sidx, std::vector<ir::BinRangeIR>& ranges);
   Status LowerAllCovergroupBodies();
   Result<size_t> AllocateScopeTree(const lang::ElaboratedInstance& inst, ScopeId parent_scope,
                                    std::optional<size_t> parent_ctx_idx);

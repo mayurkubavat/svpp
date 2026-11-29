@@ -1,6 +1,7 @@
 add_library(svpp_crave STATIC
   src/crave_solver.cpp
   src/crave_lower.cpp
+  src/crave_dynarray.cpp
 )
 add_library(svpp::crave ALIAS svpp_crave)
 

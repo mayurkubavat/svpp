@@ -378,6 +378,10 @@ Result<AstTransStep> Parser::ParseTransStep() {
 Result<AstBinDecl> Parser::ParseBinDecl() {
   AstBinDecl bd;
   bd.loc = Peek().loc;
+  if (Check(TokenKind::kIdent) && Peek().text == "wildcard") {
+    Advance();
+    bd.is_wildcard = true;
+  }
   const std::string kw = Advance().text;  // "bins" | "ignore_bins" | "illegal_bins"
   bool is_ignore = (kw == "ignore_bins");
   bool is_illegal = (kw == "illegal_bins");
@@ -403,12 +407,17 @@ Result<AstBinDecl> Parser::ParseBinDecl() {
     } else {
       bd.kind = 3;  // BinKind::kDefault
     }
+    if (Match(TokenKind::kKwIff)) {
+      SVPP_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'(' after 'iff'"));
+      SVPP_ASSIGN_OR_RETURN(bd.iff_expr, ParseExpr());
+      SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+    }
     SVPP_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
     return bd;
   }
 
   if (Check(TokenKind::kLParen)) {
-    // Transition bin list: `(a => b => c), (d => e);`
+    // Transition bin list: `(a => b => c), (d => e) [iff (expr)];`
     do {
       SVPP_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'(' in transition bin"));
       std::vector<AstTransStep> seq;
@@ -419,6 +428,11 @@ Result<AstBinDecl> Parser::ParseBinDecl() {
       SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')' in transition bin"));
       bd.transitions.push_back(std::move(seq));
     } while (Match(TokenKind::kComma));
+    if (Match(TokenKind::kKwIff)) {
+      SVPP_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'(' after 'iff'"));
+      SVPP_ASSIGN_OR_RETURN(bd.iff_expr, ParseExpr());
+      SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+    }
     SVPP_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
     if (is_ignore) {
       bd.kind = 8;  // kIgnoreTransition
@@ -433,6 +447,18 @@ Result<AstBinDecl> Parser::ParseBinDecl() {
   }
 
   SVPP_RETURN_IF_ERROR(ParseBinRangeList(bd.ranges));
+  // Optional `with (item ...)` bin filter (IEEE 1800-2023 §19.5.1.1) and/or `iff (expr)`.
+  while (Check(TokenKind::kKwWith) || Check(TokenKind::kKwIff)) {
+    if (Match(TokenKind::kKwWith)) {
+      SVPP_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'(' after 'with'"));
+      SVPP_ASSIGN_OR_RETURN(bd.with_expr, ParseExpr());
+      SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+    } else if (Match(TokenKind::kKwIff)) {
+      SVPP_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'(' after 'iff'"));
+      SVPP_ASSIGN_OR_RETURN(bd.iff_expr, ParseExpr());
+      SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+    }
+  }
   SVPP_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
   if (is_ignore) {
     bd.kind = 4;  // kIgnore
@@ -481,8 +507,12 @@ Result<AstCoverpointDecl> Parser::ParseCoverpointDecl(std::string label, uint32_
         Peek(1).Is(TokenKind::kDot)) {
       SVPP_ASSIGN_OR_RETURN(AstCovOptionAssign opt, ParseCovOptionAssign());
       cp.options.push_back(std::move(opt));
-    } else if (Check(TokenKind::kIdent) && (Peek().text == "bins" || Peek().text == "ignore_bins" ||
-                                            Peek().text == "illegal_bins")) {
+    } else if (Check(TokenKind::kIdent) &&
+               (Peek().text == "bins" || Peek().text == "ignore_bins" ||
+                Peek().text == "illegal_bins" ||
+                (Peek().text == "wildcard" && Peek(1).Is(TokenKind::kIdent) &&
+                 (Peek(1).text == "bins" || Peek(1).text == "ignore_bins" ||
+                  Peek(1).text == "illegal_bins")))) {
       SVPP_ASSIGN_OR_RETURN(AstBinDecl bd, ParseBinDecl());
       cp.bins.push_back(std::move(bd));
     } else {
@@ -584,6 +614,11 @@ Result<AstCrossDecl> Parser::ParseCrossDecl(std::string label, uint32_t& anon_co
       SVPP_ASSIGN_OR_RETURN(cbd.name, ExpectIdent("cross bin name"));
       SVPP_RETURN_IF_ERROR(Expect(TokenKind::kAssign, "'='"));
       SVPP_ASSIGN_OR_RETURN(cbd.select, ParseCrossSelectOr());
+      if (Match(TokenKind::kKwIff)) {
+        SVPP_RETURN_IF_ERROR(Expect(TokenKind::kLParen, "'(' after 'iff'"));
+        SVPP_ASSIGN_OR_RETURN(cbd.iff_expr, ParseExpr());
+        SVPP_RETURN_IF_ERROR(Expect(TokenKind::kRParen, "')'"));
+      }
       SVPP_RETURN_IF_ERROR(Expect(TokenKind::kSemicolon, "';'"));
       cx.bins.push_back(std::move(cbd));
     } else {

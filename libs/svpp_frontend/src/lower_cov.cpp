@@ -183,19 +183,28 @@ Status Lowerer::LowerAllCovergroupBodies() {
     // Lower `@(event)` sensitivity for automatic event-triggered covergroups.
     if (decl.event.has_value() && sidx.has_value()) {
       for (const lang::EventTerm& term : decl.event->terms) {
+        std::optional<SignalId> ev_sig;
         if (const auto* id = std::get_if<lang::IdentExpr>(&term.expr->node); id != nullptr) {
-          if (const auto sit = scopes_[*sidx].signals.find(id->name);
-              sit != scopes_[*sidx].signals.end()) {
-            ir::IrEdge edge = ir::IrEdge::kLevel;
-            if (term.edge == lang::EdgeKind::kPosedge) {
-              edge = ir::IrEdge::kPosedge;
-            } else if (term.edge == lang::EdgeKind::kNegedge) {
-              edge = ir::IrEdge::kNegedge;
-            } else if (term.edge == lang::EdgeKind::kEdge) {
-              edge = ir::IrEdge::kEdge;
+          ev_sig = LookupScopeSignal(*sidx, id->name);
+        } else if (const auto* mem = std::get_if<lang::MemberExpr>(&term.expr->node);
+                   mem != nullptr) {
+          if (const auto* bid = std::get_if<lang::IdentExpr>(&mem->base->node); bid != nullptr) {
+            if (const auto cit = scopes_[*sidx].child_scopes.find(bid->name);
+                cit != scopes_[*sidx].child_scopes.end()) {
+              ev_sig = LookupScopeSignal(cit->second, mem->member);
             }
-            scg.event_sensitivity.push_back(ir::Sensitivity{.signal = sit->second, .edge = edge});
           }
+        }
+        if (ev_sig.has_value()) {
+          ir::IrEdge edge = ir::IrEdge::kLevel;
+          if (term.edge == lang::EdgeKind::kPosedge) {
+            edge = ir::IrEdge::kPosedge;
+          } else if (term.edge == lang::EdgeKind::kNegedge) {
+            edge = ir::IrEdge::kNegedge;
+          } else if (term.edge == lang::EdgeKind::kEdge) {
+            edge = ir::IrEdge::kEdge;
+          }
+          scg.event_sensitivity.push_back(ir::Sensitivity{.signal = *ev_sig, .edge = edge});
         }
       }
     }
@@ -249,6 +258,8 @@ Status Lowerer::LowerAllCovergroupBodies() {
       cpir.loc = cp.loc;
       ApplyCovOptions(cp.options, sidx, cpir.options, cpir.type_options);
 
+      std::vector<ir::IrExprPtr> bin_iffs;
+      bin_iffs.reserve(cp.bins.size());
       for (const lang::AstBinDecl& b : cp.bins) {
         ir::BinSpecIR bspec;
         bspec.name = b.name;
@@ -261,9 +272,22 @@ Status Lowerer::LowerAllCovergroupBodies() {
                                         .ToU64()
                                         .value_or(1));
         }
-        for (const lang::AstBinRange& r : b.ranges) {
-          bspec.ranges.push_back(LowerBinRange(r, sidx));
+        if (b.is_wildcard) {
+          ExpandWildcardBin(b, cp_w, cp_signed, sidx, bspec);
+        } else {
+          for (const lang::AstBinRange& r : b.ranges) {
+            bspec.ranges.push_back(LowerBinRange(r, sidx));
+          }
         }
+        if (b.with_expr != nullptr) {
+          FilterBinRangesWithExpr(*b.with_expr, cp_w, cp_signed, sidx, bspec.ranges);
+        }
+        ir::IrExprPtr bin_iff_ir;
+        if (b.iff_expr != nullptr) {
+          SVPP_ASSIGN_OR_RETURN(bin_iff_ir, LowerExpr(*b.iff_expr, sidx, &fb, nullptr, ""));
+          bspec.has_iff = true;
+        }
+        bin_iffs.push_back(std::move(bin_iff_ir));
         for (const auto& seq : b.transitions) {
           std::vector<ir::TransStepIR> ir_seq;
           for (const lang::AstTransStep& st : seq) {
@@ -299,6 +323,7 @@ Status Lowerer::LowerAllCovergroupBodies() {
           .is_signed = cp_signed,
           .expr = std::move(cp_expr),
           .iff_expr = std::move(iff_ir),
+          .bin_iff_exprs = std::move(bin_iffs),
       });
     }
 
@@ -308,6 +333,13 @@ Status Lowerer::LowerAllCovergroupBodies() {
       cxir.coverpoints = cx.coverpoints;
       cxir.loc = cx.loc;
       ApplyCovOptions(cx.options, sidx, cxir.options, cxir.type_options);
+      ir::SimCrossRuntime cx_rt;
+      cx_rt.name = cx.name;
+      if (cx.iff_expr != nullptr) {
+        SVPP_ASSIGN_OR_RETURN(cx_rt.iff_expr, LowerExpr(*cx.iff_expr, sidx, &fb, nullptr, ""));
+        cxir.has_iff = true;
+      }
+      cx_rt.bin_iff_exprs.reserve(cx.bins.size());
       for (const lang::AstCrossBinDecl& cb : cx.bins) {
         ir::CrossBinSpecIR cbspec;
         cbspec.name = cb.name;
@@ -316,9 +348,16 @@ Status Lowerer::LowerAllCovergroupBodies() {
         if (cb.select != nullptr) {
           cbspec.select = LowerCrossSelect(*cb.select, sidx);
         }
+        ir::IrExprPtr cb_iff_ir;
+        if (cb.iff_expr != nullptr) {
+          SVPP_ASSIGN_OR_RETURN(cb_iff_ir, LowerExpr(*cb.iff_expr, sidx, &fb, nullptr, ""));
+          cbspec.has_iff = true;
+        }
+        cx_rt.bin_iff_exprs.push_back(std::move(cb_iff_ir));
         cxir.bins.push_back(std::move(cbspec));
       }
       scg.spec.crosses.push_back(std::move(cxir));
+      scg.runtime_crosses.push_back(std::move(cx_rt));
     }
 
     current_class_ = saved_cls;
