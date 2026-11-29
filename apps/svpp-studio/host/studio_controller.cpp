@@ -477,7 +477,20 @@ Result<size_t> StudioController::SaveLayoutToPath(
       payload = BuildDefaultLayoutJsonUnlocked();
     }
   }
-  SVPP_RETURN_IF_ERROR(WriteAtomicFile(path, payload));
+  // Write directly to `path` (never a sibling `.tmp` file) because macOS App Sandbox
+  // `NSSavePanel` grants a security-scoped extension strictly for the exact chosen URL,
+  // not its parent directory.
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  if (!out.is_open()) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kIo, fmt::format("failed to open '{}' for writing", path.string())));
+  }
+  out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+  out.flush();
+  if (!out.good()) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kIo, fmt::format("failed writing layout to '{}'", path.string())));
+  }
   {
     const std::scoped_lock lk(mu_);
     console_.push_back(ConsoleLine{
