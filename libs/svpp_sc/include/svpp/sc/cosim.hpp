@@ -30,6 +30,7 @@
 #include "svpp/base/ids.hpp"
 #include "svpp/base/logic4.hpp"
 #include "svpp/ir/design.hpp"
+#include "svpp/sc/tlm_dmi.hpp"
 #include "svpp/sim/kernel.hpp"
 #include "svpp/wavedb/wavedb.hpp"
 
@@ -66,53 +67,7 @@ struct PortBinding {
   uint32_t width = 1;
   bool sv_to_sc = true;  ///< `true` = input to SC model; `false` = output checked/driven from SC.
   bool sc_is_2state = true;  ///< Enables SV->SC `XGuard` checks on 2-state SC ports.
-};
-
-/// Minimal TLM-2.0 generic payload mirroring `tlm::tlm_generic_payload`.
-enum class TlmCommand : uint8_t {
-  kRead,
-  kWrite,
-  kIgnore,
-};
-
-enum class TlmResponseStatus : uint8_t {
-  kIncomplete,
-  kOk,
-  kAddressError,
-  kCommandError,
-};
-
-struct TlmPayload {
-  TlmCommand command = TlmCommand::kRead;
-  uint64_t address = 0;
-  std::vector<uint8_t> data;
-  TlmResponseStatus status = TlmResponseStatus::kIncomplete;
-};
-
-/// IEEE 1666 TLM-2.0 `tlm_utils::tlm_quantumkeeper` temporal-decoupling tracker.
-class TlmQuantumKeeper {
- public:
-  explicit TlmQuantumKeeper(uint64_t global_quantum = 100) noexcept
-      : global_quantum_(global_quantum) {}
-
-  void SetGlobalQuantum(uint64_t q) noexcept { global_quantum_ = q; }
-  [[nodiscard]] uint64_t GlobalQuantum() const noexcept { return global_quantum_; }
-  [[nodiscard]] uint64_t LocalOffset() const noexcept { return local_offset_; }
-
-  void Inc(uint64_t delay) noexcept { local_offset_ += delay; }
-  [[nodiscard]] bool NeedSync() const noexcept { return local_offset_ >= global_quantum_; }
-  uint64_t Sync() noexcept {
-    const uint64_t flushed = local_offset_;
-    local_offset_ = 0;
-    ++sync_count_;
-    return flushed;
-  }
-  [[nodiscard]] uint64_t SyncCount() const noexcept { return sync_count_; }
-
- private:
-  uint64_t global_quantum_ = 100;
-  uint64_t local_offset_ = 0;
-  uint64_t sync_count_ = 0;
+  bool drive_sv = false;     ///< When `sv_to_sc == false`, deposits SC output back into SV kernel.
 };
 
 /// Pluggable in-process SystemC model adapter invoked on every SV Postponed boundary.
@@ -132,6 +87,13 @@ class ScModelAdapter {
 
   /// Reads a bound SC output port value at the current synchronized time.
   [[nodiscard]] virtual std::optional<Logic4> ReadPort(std::string_view sc_port) const = 0;
+
+  /// Optional: returns the next scheduled independent SystemC event timestamp (> `current_time`)
+  /// so `CosimCoordinator` wakes the SV kernel in lockstep across asynchronous multi-clock domains.
+  [[nodiscard]] virtual std::optional<uint64_t> NextEventTime(uint64_t current_time) const {
+    (void)current_time;
+    return std::nullopt;
+  }
 };
 
 struct CosimReport {

@@ -132,6 +132,13 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                   .loc = expr.loc,
               });
             }
+            // Whole unpacked array handle (e.g., DPI-C open array actual `c_func(arr)`).
+            if (const auto ait = ctx.arrays.find(node.name); ait != ctx.arrays.end()) {
+              return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                  .node = ir::ArrayReadExpr{.array = ait->second, .indices = {}},
+                  .loc = expr.loc,
+              });
+            }
             // Interface instance handle (`vif = u_if;` or `new(u_if)`)!
             if (const auto cit = ctx.child_scopes.find(node.name); cit != ctx.child_scopes.end()) {
               return std::make_unique<ir::IrExpr>(ir::IrExpr{

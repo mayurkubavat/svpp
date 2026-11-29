@@ -448,6 +448,17 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
             .enum_id = s.enum_id,
         };
       }
+      // Whole unpacked array lvalue (e.g., DPI-C `output`/`inout` open array actual).
+      if (const auto ait = scopes_[*sidx].arrays.find(id->name);
+          ait != scopes_[*sidx].arrays.end()) {
+        const ir::SimArray& arr = design_.arrays[ait->second.Index()];
+        return ir::IrLvalue{
+            .target = ir::ArrayLval{.array = ait->second, .indices = {}},
+            .width = arr.elem_width,
+            .is_signed = arr.elem_signed,
+            .four_state = arr.elem_four_state,
+        };
+      }
     }
     // Bare static field or instance field inside a class method (`x = 5;` -> `this.x = 5;`).
     if (current_class_.IsValid()) {

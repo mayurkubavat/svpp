@@ -28,7 +28,7 @@ vpiHandle vpi_handle(PLI_INT32 type, vpiHandle refHandle) {
     if (type == vpiRightRange) {
       return ctx->MakeConstIntHandle(sig.lsb);
     }
-    if (type == vpiScope && sig.scope.IsValid()) {
+    if ((type == vpiScope || type == vpiParent) && sig.scope.IsValid()) {
       return ctx->scope_handles[static_cast<uint32_t>(sig.scope.Index())];
     }
   } else if (obj->kind == svpp::vpi::HandleKind::kArray && obj->index < ctx->design.arrays.size()) {
@@ -41,12 +41,32 @@ vpiHandle vpi_handle(PLI_INT32 type, vpiHandle refHandle) {
         return ctx->MakeConstIntHandle(arr.dims[0].right);
       }
     }
+    if ((type == vpiScope || type == vpiParent) && arr.scope.IsValid()) {
+      return ctx->scope_handles[static_cast<uint32_t>(arr.scope.Index())];
+    }
+  } else if (obj->kind == svpp::vpi::HandleKind::kArrayWord &&
+             obj->index < ctx->design.arrays.size()) {
+    const svpp::ir::SimArray& arr = ctx->design.arrays[obj->index];
+    if (type == vpiParent) {
+      return ctx->array_handles[obj->index];
+    }
     if (type == vpiScope && arr.scope.IsValid()) {
       return ctx->scope_handles[static_cast<uint32_t>(arr.scope.Index())];
     }
+    if (type == vpiIndex && !arr.dims.empty()) {
+      const int32_t u_idx = (arr.dims[0].left <= arr.dims[0].right)
+                                ? (arr.dims[0].left + static_cast<int32_t>(obj->sub_index))
+                                : (arr.dims[0].left - static_cast<int32_t>(obj->sub_index));
+      return ctx->MakeConstIntHandle(u_idx);
+    }
+  } else if (obj->kind == svpp::vpi::HandleKind::kParameter &&
+             obj->index < ctx->design.scopes.size()) {
+    if (type == vpiScope || type == vpiParent || type == vpiModule) {
+      return ctx->scope_handles[obj->index];
+    }
   } else if (obj->kind == svpp::vpi::HandleKind::kScope && obj->index < ctx->design.scopes.size()) {
     const svpp::ir::SimScope& sc = ctx->design.scopes[obj->index];
-    if ((type == vpiScope || type == vpiModule) && sc.parent.IsValid()) {
+    if ((type == vpiScope || type == vpiParent || type == vpiModule) && sc.parent.IsValid()) {
       return ctx->scope_handles[static_cast<uint32_t>(sc.parent.Index())];
     }
   }
@@ -100,6 +120,9 @@ vpiHandle vpi_handle_by_name(const PLI_BYTE8* name, vpiHandle scope) {
       scit != ctx->design.scope_by_path.end()) {
     return ctx->scope_handles[static_cast<uint32_t>(scit->second.Index())];
   }
+  if (const auto pit = ctx->param_by_path.find(full_name); pit != ctx->param_by_path.end()) {
+    return pit->second;
+  }
   return nullptr;
 }
 
@@ -140,6 +163,12 @@ vpiHandle vpi_iterate(PLI_INT32 type, vpiHandle refHandle) {
         for (svpp::SignalId sid : sc.signals) {
           if (ctx->design.signals[sid.Index()].is_port) {
             iter->iter_items.push_back(ctx->signal_handles[static_cast<uint32_t>(sid.Index())]);
+          }
+        }
+      } else if (type == vpiParameter) {
+        if (ref->index < ctx->scope_param_handles.size()) {
+          for (vpiHandle ph : ctx->scope_param_handles[ref->index]) {
+            iter->iter_items.push_back(ph);
           }
         }
       } else if (type == vpiRegArray || type == vpiNetArray || type == vpiMemory) {
@@ -218,9 +247,42 @@ PLI_INT32 vpi_get(PLI_INT32 property, vpiHandle object) {
       case vpiVector:
         return sig.width > 1u ? 1 : 0;
       case vpiDirection:
-        return sig.is_inout ? vpiInout : vpiNoDirection;
+        if (!sig.is_port) {
+          return vpiNoDirection;
+        }
+        if (sig.is_inout) {
+          return vpiInout;
+        }
+        return sig.is_input_port ? vpiInput : vpiOutput;
+      case vpiLineNo:
+        return static_cast<PLI_INT32>(sig.loc.line);
       case vpiArray:
         return 0;
+      default:
+        return 0;
+    }
+  }
+  if (obj->kind == svpp::vpi::HandleKind::kParameter && obj->index < ctx->design.scopes.size()) {
+    const svpp::ir::SimScope& sc = ctx->design.scopes[obj->index];
+    if (obj->sub_index >= sc.localparams.size()) {
+      return 0;
+    }
+    const svpp::Logic4& pv = sc.localparams[obj->sub_index].second;
+    switch (property) {
+      case vpiType:
+        return vpiParameter;
+      case vpiSize:
+        return static_cast<PLI_INT32>(pv.Width());
+      case vpiSigned:
+        return pv.IsSigned() ? 1 : 0;
+      case vpiScalar:
+        return pv.Width() == 1u ? 1 : 0;
+      case vpiVector:
+        return pv.Width() > 1u ? 1 : 0;
+      case vpiLocalParam:
+        return 1;
+      case vpiConstType:
+        return vpiDecConst;
       default:
         return 0;
     }
@@ -286,6 +348,41 @@ PLI_BYTE8* vpi_get_str(PLI_INT32 property, vpiHandle object) {
     if (property == vpiType) {
       return ctx->InternStr((sig.net_kind == svpp::NetKind::kVar) ? "vpiReg" : "vpiNet");
     }
+    if (property == vpiFile) {
+      for (const auto& f : ctx->design.files) {
+        if (f.id == sig.loc.file) {
+          return ctx->InternStr(f.path);
+        }
+      }
+      return ctx->InternStr("");
+    }
+  } else if (obj->kind == svpp::vpi::HandleKind::kParameter &&
+             obj->index < ctx->design.scopes.size()) {
+    const svpp::ir::SimScope& sc = ctx->design.scopes[obj->index];
+    if (obj->sub_index < sc.localparams.size()) {
+      const std::string& pname = sc.localparams[obj->sub_index].first;
+      if (property == vpiName) {
+        return ctx->InternStr(pname);
+      }
+      if (property == vpiFullName) {
+        return ctx->InternStr(sc.full_path + "." + pname);
+      }
+      if (property == vpiType) {
+        return ctx->InternStr("vpiParameter");
+      }
+    }
+  } else if (obj->kind == svpp::vpi::HandleKind::kArrayWord &&
+             obj->index < ctx->design.arrays.size()) {
+    const svpp::ir::SimArray& arr = ctx->design.arrays[obj->index];
+    if (property == vpiName) {
+      return ctx->InternStr(arr.name + "[" + std::to_string(obj->sub_index) + "]");
+    }
+    if (property == vpiFullName) {
+      return ctx->InternStr(arr.full_path + "[" + std::to_string(obj->sub_index) + "]");
+    }
+    if (property == vpiType) {
+      return ctx->InternStr("vpiMemoryWord");
+    }
   } else if (obj->kind == svpp::vpi::HandleKind::kArray && obj->index < ctx->design.arrays.size()) {
     const svpp::ir::SimArray& arr = ctx->design.arrays[obj->index];
     if (property == vpiName) {
@@ -312,6 +409,14 @@ void vpi_get_value(vpiHandle expr, p_vpi_value value_p) {
     svpp::vpi::FillVpiValue(lv, value_p, ctx->str_pool, ctx->vec_pool);
     return;
   }
+  if (obj->kind == svpp::vpi::HandleKind::kParameter && obj->index < ctx->design.scopes.size()) {
+    const svpp::ir::SimScope& sc = ctx->design.scopes[obj->index];
+    if (obj->sub_index < sc.localparams.size()) {
+      svpp::vpi::FillVpiValue(sc.localparams[obj->sub_index].second, value_p, ctx->str_pool,
+                              ctx->vec_pool);
+    }
+    return;
+  }
   if (obj->kind == svpp::vpi::HandleKind::kArrayWord && obj->index < ctx->design.arrays.size()) {
     const svpp::ArrayId aid(obj->index);
     const svpp::Logic4 lv =
@@ -330,6 +435,11 @@ void vpi_get_value(vpiHandle expr, p_vpi_value value_p) {
 vpiHandle vpi_put_value(vpiHandle object, p_vpi_value value_p, p_vpi_time time_p, PLI_INT32 flags) {
   auto* ctx = svpp::vpi::ActiveVpiImpl();
   if (ctx == nullptr || object == nullptr) {
+    return nullptr;
+  }
+  if (ctx->in_read_only_synch) {
+    ctx->RecordError(vpiError, "VPI_RO_SYNCH",
+                     "vpi_put_value is illegal during cbReadOnlySynch (IEEE 1800 §38.4.2)");
     return nullptr;
   }
   const auto* obj = static_cast<const svpp::vpi::HandleObj*>(object);
@@ -351,9 +461,13 @@ vpiHandle vpi_put_value(vpiHandle object, p_vpi_value value_p, p_vpi_time time_p
   const auto base_flag = static_cast<PLI_INT32>(static_cast<uint32_t>(flags) & 0x0FFFu);
 
   if (base_flag == vpiReleaseFlag) {
+    ctx->inertial_gen[sid.raw] += 1u;
     if (const auto r = ctx->kernel.ExternalRelease(sid); !r.has_value()) {
       return nullptr;
     }
+    const svpp::Logic4 cur =
+        ctx->kernel.State().ReadEffective(sid).value_or(svpp::Logic4::AllX(meta.width));
+    ctx->FireSignalReason(cbRelease, object, &cur);
     return object;
   }
   if (value_p == nullptr) {
@@ -366,6 +480,24 @@ vpiHandle vpi_put_value(vpiHandle object, p_vpi_value value_p, p_vpi_time time_p
                              ? svpp::vpi::ReadVpiTime(time_p)
                              : 0u;
 
+  if (base_flag == vpiInertialDelay) {
+    const uint64_t gen = ++ctx->inertial_gen[sid.raw];
+    if (delay > 0u) {
+      ctx->kernel.ScheduleAfterDelay(delay, [ctx, sid, lv, gen]() {
+        if (ctx->inertial_gen[sid.raw] != gen) {
+          return;  // Cancelled by a newer inertial/force/deposit write (IEEE 1800 §36.9).
+        }
+        const auto dep = ctx->kernel.ExternalDeposit(sid, lv);
+        (void)dep;
+      });
+      return object;
+    }
+    if (const auto d = ctx->kernel.ExternalDeposit(sid, lv); !d.has_value()) {
+      return nullptr;
+    }
+    return object;
+  }
+
   if (delay > 0u) {
     ctx->kernel.ScheduleAfterDelay(delay, [ctx, sid, lv]() {
       const auto dep = ctx->kernel.ExternalDeposit(sid, lv);
@@ -374,10 +506,13 @@ vpiHandle vpi_put_value(vpiHandle object, p_vpi_value value_p, p_vpi_time time_p
     return object;
   }
 
+  // Immediate `vpiNoDelay` or `vpiForceFlag` cancels any pending inertial update on `sid`.
+  ctx->inertial_gen[sid.raw] += 1u;
   if (base_flag == vpiForceFlag) {
     if (const auto f = ctx->kernel.ExternalForce(sid, lv); !f.has_value()) {
       return nullptr;
     }
+    ctx->FireSignalReason(cbForce, object, &lv);
   } else {
     if (const auto d = ctx->kernel.ExternalDeposit(sid, lv); !d.has_value()) {
       return nullptr;
@@ -493,10 +628,26 @@ PLI_INT32 vpi_get_vlog_info(p_vpi_vlog_info vlog_info_p) {
 }
 
 PLI_INT32 vpi_chk_error(p_vpi_error_info error_info_p) {
+  auto* ctx = svpp::vpi::ActiveVpiImpl();
   if (error_info_p != nullptr) {
     std::memset(error_info_p, 0, sizeof(s_vpi_error_info));
   }
-  return 0;
+  if (ctx == nullptr || !ctx->has_error) {
+    return 0;
+  }
+  const PLI_INT32 lvl = ctx->error_level;
+  if (error_info_p != nullptr) {
+    error_info_p->state = 1;
+    error_info_p->level = lvl;
+    error_info_p->message = ctx->InternStr(ctx->error_msg);
+    error_info_p->product = ctx->InternStr("svpp");
+    error_info_p->code = ctx->InternStr(ctx->error_code);
+  }
+  ctx->has_error = false;
+  ctx->error_level = 0;
+  ctx->error_code.clear();
+  ctx->error_msg.clear();
+  return lvl;
 }
 
 PLI_INT32 vpi_printf(const PLI_BYTE8* format, ...) {

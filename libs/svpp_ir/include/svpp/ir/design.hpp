@@ -768,6 +768,8 @@ enum class DpiTypeKind : uint8_t {
   kLogicVec,
   kBitVec,
   kChandle,
+  kLogicScalar,
+  kBitScalar,
 };
 
 struct SubprogramArgMeta {
@@ -778,6 +780,7 @@ struct SubprogramArgMeta {
   bool is_signed = false;
   bool four_state = true;
   bool is_real = false;
+  bool is_open_array = false;
   DpiTypeKind dpi_type = DpiTypeKind::kInt32;
 };
 

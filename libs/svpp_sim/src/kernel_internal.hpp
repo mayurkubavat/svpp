@@ -407,6 +407,13 @@ struct Kernel::Impl {
                       const ir::SimSubprogram& sub, const std::vector<ir::IrExprPtr>& args,
                       const std::vector<std::optional<ir::IrLvalue>>& arg_lvals,
                       const std::vector<Logic4>& caller_locals, uint64_t now, uint32_t rec_depth);
+  bool MarshalDpiOpenArrayIn(const ir::SimDesign& design, const StateBuffer& state,
+                             const ir::SubprogramArgMeta& meta, const ir::IrExpr& arg_expr,
+                             const std::vector<Logic4>& caller_locals, uint64_t now,
+                             uint32_t rec_depth, DpiArgVal& out_val);
+  void MarshalDpiOpenArrayOut(const ir::SimDesign& design, StateBuffer& mut_state,
+                              const ir::SubprogramArgMeta& meta, const ir::IrLvalue& lv,
+                              const std::vector<Logic4>& caller_locals, const DpiArgVal& in_val);
   EvalVal EvalPureOrMutatingFunc(
       const ir::SimDesign& design, const StateBuffer& state, const ir::FuncCallIrExpr& call,
       const std::vector<Logic4>& caller_locals, uint64_t now, uint32_t rec_depth,

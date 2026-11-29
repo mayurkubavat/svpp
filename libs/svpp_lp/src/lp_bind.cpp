@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <unordered_set>
 
 #include "lp_internal.hpp"
@@ -86,26 +88,48 @@ SignalId SvppLpEngine::FindSvSignal(std::string_view raw_path) const {
 
 Status SvppLpEngine::LoadUpfIntent() {
   intent_.clear();
+  ext_data_.Clear();
   std::string err;
   bool loaded = false;
+
+  std::string raw_script;
+  std::filesystem::path base_dir;
+  bool have_script = false;
+  if (!options_.upf_path.empty()) {
+    upf_source_ = options_.upf_path.string();
+    std::ifstream ifs(options_.upf_path);
+    if (!ifs.is_open()) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kCompile, fmt::format("failed to open UPF '{}'", upf_source_)));
+    }
+    std::ostringstream buf;
+    buf << ifs.rdbuf();
+    raw_script = buf.str();
+    base_dir = options_.upf_path.parent_path();
+    have_script = true;
+  } else if (!options_.upf_inline.empty()) {
+    upf_source_ = "<inline-upf>";
+    raw_script = options_.upf_inline;
+    base_dir = std::filesystem::current_path();
+    have_script = true;
+  }
+
+  std::string expanded_script;
+  if (have_script) {
+    SVPP_ASSIGN_OR_RETURN(expanded_script,
+                          PreprocessUpfExtensions(raw_script, base_dir, ext_data_));
+  }
+
   {
     std::scoped_lock<std::mutex> lock(LpGlobalMutex());
     if (options_.use_global_simcontext) {
       auto& gctx = sc_lp::sclp_simcontext::instance();
-      if (!options_.upf_path.empty()) {
+      if (have_script) {
         if (!gctx.is_enabled()) {
-          loaded = gctx.load_upf_file(options_.upf_path.string());
+          loaded = gctx.load_upf_string(expanded_script);
         } else {
           loaded = true;
         }
-        upf_source_ = options_.upf_path.string();
-      } else if (!options_.upf_inline.empty()) {
-        if (!gctx.is_enabled()) {
-          loaded = gctx.load_upf_string(options_.upf_inline);
-        } else {
-          loaded = true;
-        }
-        upf_source_ = "<inline-upf>";
       } else {
         loaded = gctx.is_enabled();
         upf_source_ = "<global-sclp>";
@@ -114,16 +138,11 @@ Status SvppLpEngine::LoadUpfIntent() {
         intent_ = gctx.intent();
       }
     } else {
-      if (!options_.upf_path.empty()) {
-        upf_source_ = options_.upf_path.string();
-        loaded = sc_lp::sclp_tcl_loader::load_file(options_.upf_path.string(), intent_, &err);
-      } else if (!options_.upf_inline.empty()) {
-        upf_source_ = "<inline-upf>";
-        loaded = sc_lp::sclp_tcl_loader::load_string(options_.upf_inline, intent_, &err);
-      } else {
+      if (!have_script) {
         return std::unexpected(Error::Make(
             ErrorCode::kInvalidOption, "PowerIntentEngine requires --upf <file> or inline UPF"));
       }
+      loaded = sc_lp::sclp_tcl_loader::load_string(expanded_script, intent_, &err);
     }
   }
   if (!loaded) {
@@ -703,6 +722,9 @@ Status SvppLpEngine::OnElaborateImpl(const ir::SimDesign& design, StateBuffer& s
     }
     psts_.emplace(pname, std::move(rp));
   }
+
+  // 10b. Bind UPF 3.1 level shifters, cell mappings (`map_*`), and `bind_checker` hooks.
+  BindLevelShiftersAndExtensions();
 
   // 11. In global SystemC co-sim mode, register all SV `external_var_ops` & `memory_array_ops`
   //     into `sc_lp::sclp_simcontext::instance()` and install a domain observer so SystemC

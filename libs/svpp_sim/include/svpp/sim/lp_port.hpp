@@ -38,9 +38,11 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "svpp/base/error.hpp"
@@ -87,6 +89,10 @@ enum class LpDomainEventKind : uint8_t {
   kIsoDeassert,
   kSramDisturb,
   kSupplyChange,
+  kLevelShifterViolation,
+  kCrossDomainViolation,
+  kPstViolation,
+  kCheckerViolation,
 };
 
 [[nodiscard]] constexpr std::string_view LpCorruptPolicyName(LpCorruptPolicy p) noexcept {
@@ -141,6 +147,14 @@ enum class LpDomainEventKind : uint8_t {
       return "SRAM_DISTURB";
     case LpDomainEventKind::kSupplyChange:
       return "SUPPLY_CHANGE";
+    case LpDomainEventKind::kLevelShifterViolation:
+      return "LEVEL_SHIFTER_VIOLATION";
+    case LpDomainEventKind::kCrossDomainViolation:
+      return "CROSS_DOMAIN_VIOLATION";
+    case LpDomainEventKind::kPstViolation:
+      return "PST_VIOLATION";
+    case LpDomainEventKind::kCheckerViolation:
+      return "CHECKER_VIOLATION";
   }
   return "ENTER_CORRUPT";
 }
@@ -186,6 +200,51 @@ struct PstSummary {
   std::vector<std::string> legal_states;
 };
 
+/// Level-shifter strategy summary (`set_level_shifter`).
+struct LevelShifterSummary {
+  std::string name;
+  std::string domain;
+  std::string rule;
+  double threshold_v = 0.05;
+  size_t bound_signal_count = 0;
+};
+
+/// Library cell mapping summary (`map_power_switch`, `map_isolation_cell`, `map_retention_cell`).
+struct CellMappingSummary {
+  std::string kind;  ///< `"power_switch"`, `"isolation_cell"`, or `"retention_cell"`
+  std::string strategy_name;
+  std::string domain;
+  std::vector<std::string> lib_cells;
+  bool resolved = false;
+};
+
+/// Power-aware checker binding summary (`bind_checker`).
+struct BoundCheckerSummary {
+  std::string instance_name;
+  std::string checker_module;
+  std::string target_scope;
+  std::string domain;
+  size_t eval_count = 0;
+  size_t violation_count = 0;
+};
+
+/// Runtime sample passed to a `bind_checker` power-aware monitor/assertion callback.
+struct LpCheckerSample {
+  uint64_t time = 0;
+  uint32_t delta = 0;
+  std::string instance_name;
+  std::string checker_module;
+  std::string domain;
+  LpSimState domain_simstate = LpSimState::kNormal;
+  bool iso_asserted = false;
+  bool retention_valid = false;
+  std::vector<std::pair<std::string, Logic4>> port_values;
+};
+
+/// Callback invoked for a UPF `bind_checker -module <name>` instance; return a non-empty string
+/// to report a power-aware assertion/monitor violation (`kCheckerViolation`).
+using LpCheckerCallback = std::function<std::optional<std::string>(const LpCheckerSample&)>;
+
 /// Complete structured low-power telemetry report returned by `PowerIntentEngine::Summary()`.
 struct PowerSummaryReport {
   bool enabled = false;
@@ -196,6 +255,9 @@ struct PowerSummaryReport {
   std::vector<std::string> lint_findings;
   std::vector<PowerDomainSummary> domains;
   std::vector<PstSummary> psts;
+  std::vector<LevelShifterSummary> level_shifters;
+  std::vector<CellMappingSummary> cell_mappings;
+  std::vector<BoundCheckerSummary> bound_checkers;
   std::vector<PowerDomainEvent> events;
   std::vector<PstTransitionEvent> pst_transitions;
 };
@@ -270,6 +332,14 @@ class PowerIntentEngine {
   [[nodiscard]] virtual int GetSupplyState(std::string_view net_or_port) const noexcept = 0;
   [[nodiscard]] virtual double GetSupplyVoltage(std::string_view net_or_port) const noexcept = 0;
   [[nodiscard]] virtual int GetDomainSimstateInt(std::string_view domain) const noexcept = 0;
+
+  /// Registers a power-aware assertion/monitor hook for UPF `bind_checker -module <name>`.
+  virtual void RegisterBindCheckerHook(
+      std::string_view checker_module,
+      LpCheckerCallback callback) noexcept {  // NOLINT(performance-unnecessary-value-param)
+    (void)checker_module;
+    (void)callback;
+  }
 };
 
 }  // namespace svpp::sim
