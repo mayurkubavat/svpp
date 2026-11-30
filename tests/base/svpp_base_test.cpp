@@ -365,7 +365,7 @@ TEST(DiagnosticTest, HumanJsonAndSarifRenderersWithSnippetsCaretsAndMacroStack) 
   EXPECT_NE(human.find("in expansion of macro 'OUTER'"), std::string::npos) << human;
 
   // Validate JSON schema with yyjson.
-  const std::string json_str = RenderJson(bag, lookup);
+  const std::string json_str = svpp::RenderJson(bag, lookup);
   yyjson_doc* jdoc = yyjson_read(json_str.data(), json_str.size(), 0);
   ASSERT_NE(jdoc, nullptr) << json_str;
   yyjson_val* jroot = yyjson_doc_get_root(jdoc);
@@ -380,7 +380,7 @@ TEST(DiagnosticTest, HumanJsonAndSarifRenderersWithSnippetsCaretsAndMacroStack) 
   yyjson_doc_free(jdoc);
 
   // Validate OASIS SARIF v2.1.0 schema with yyjson.
-  const std::string sarif_str = RenderSarif(bag, lookup, "0.9.0");
+  const std::string sarif_str = svpp::RenderSarif(bag, lookup, "0.9.0");
   yyjson_doc* sdoc = yyjson_read(sarif_str.data(), sarif_str.size(), 0);
   ASSERT_NE(sdoc, nullptr) << sarif_str;
   yyjson_val* sroot = yyjson_doc_get_root(sdoc);

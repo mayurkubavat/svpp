@@ -27,7 +27,7 @@ CompileSummary BuildCompileSummary(const frontend::CompileResult& res) {
   sum.ok = res.Ok();
   sum.error_count = static_cast<uint32_t>(res.diagnostics.ErrorCount());
   sum.warning_count = static_cast<uint32_t>(res.diagnostics.WarningCount());
-  sum.diagnostics_json = RenderJson(res.diagnostics);
+  sum.diagnostics_json = svpp::RenderJson(res.diagnostics);
   if (!sum.ok) {
     sum.first_error = res.diagnostics.FirstError().Format();
   }

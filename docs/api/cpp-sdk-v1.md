@@ -46,7 +46,7 @@ Summary of the acyclic library DAG under `libs/` (contributor reference; not ABI
 | Library | Public Headers | Documented Declarations |
 | :--- | ---: | :--- |
 | `svpp_ai` | 2 | `ToolExecutionResult`, `ToolCallEvent`, `ToolDoneEvent`, `ChatUiToolRecord`, `ChatUiMessage`, `ChatThread`, `AgentTurnCallbacks`, `AgentTurnResult` ... |
-| `svpp_base` | 7 | `Arena`, `Chunk`, `DiagnosticSeverity`, `DiagnosticCode`, `DiagnosticSpan`, `DiagnosticNote`, `MacroExpansionFrame`, `Diagnostic` ... |
+| `svpp_base` | 7 | `SignalLayout`, `ArrayLayout`, `BranchKind`, `StagedBranch`, `StagedWrite`, `StagedArrayWrite`, `alignas`, `StateBuffer` ... |
 | `svpp_crave` | 1 | `CraveBackend`, `CraveOptions` |
 | `svpp_dpi` | 1 | `DpiLibrary`, `DpiScopeTable`, `ScopeEntry`, `ExportFullEntry`, `DpiRuntime` |
 | `svpp_fc4sc` | 1 | — |

@@ -1,6 +1,6 @@
 # Pure C++23 Shared EDA Infrastructure & Ecosystem Unification Plan
 
-> **Status:** Deferred / Parked for future execution (current focus remains on `sv++` product features).
+> **Status:** Active — **Stage 0 (`sv::base` in `svlang/c++` + `svpp` consumer via `find_package(svlang 0.6 CONFIG)`) COMPLETED & VERIFIED (2026-11-29)**; Stage 1 (`sv::syntax` + `sv::sema`) next.
 > **Date:** 2026-11-29
 > **Underlying Deep Research Report:** [`docs/archive/research/2026-11-29-cpp23-shared-eda-infra-research.md`](../archive/research/2026-11-29-cpp23-shared-eda-infra-research.md) (317 cited sources across LLVM/MLIR/CIRCT, Slang, Surelog/UHDM, Verilator, Yosys, Roslyn, Clang/LibTooling, and commercial EDA KDB architectures).
 

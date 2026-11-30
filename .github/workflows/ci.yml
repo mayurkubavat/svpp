@@ -20,10 +20,25 @@ jobs:
             build-essential cmake ninja-build pkg-config \
             libfmt-dev zlib1g-dev clang-format python3
 
+      - name: Build & Install svlang/c++ Spine (`find_package(svlang 0.6 CONFIG)`)
+        run: |
+          git clone --depth 1 https://github.com/mayurkubavat/svlang.git /tmp/svlang
+          cmake -S /tmp/svlang/c++ -B /tmp/svlang-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSVLANG_BUILD_TESTS=ON \
+            -DSVLANG_INSTALL=ON \
+            -DSVLANG_VERIFY_INTERFACE_HEADER_SETS=ON
+          cmake --build /tmp/svlang-build -j "$(nproc)"
+          cmake --build /tmp/svlang-build --target all_verify_interface_header_sets
+          ctest --test-dir /tmp/svlang-build --output-on-failure
+          cmake --install /tmp/svlang-build --prefix /tmp/svlang-prefix
+
       - name: Configure & Build Release
         run: |
           cmake -S . -B out/build/release -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH=/tmp/svlang-prefix \
+            -DSVPP_REQUIRE_INSTALLED_SVLANG=ON \
             -DSVPP_BUILD_TESTS=ON \
             -DSVPP_ENABLE_WARNINGS_AS_ERRORS=ON \
             -DSVPP_ENABLE_CRAVE=OFF \

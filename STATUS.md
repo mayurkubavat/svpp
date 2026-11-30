@@ -4,7 +4,12 @@
 
 ## Current Milestone
 
-**`v1.6.0` (Frozen `v1` APIs, `svpp::v1` C++23 SDK Facade, Zero-Error Accellera UVM 1.2 + 8-Target Golden Gate, Modularized Frontend & Repo Cleanup) verified on `main`.**
+**`v1.6.0` + Stage 0 Shared `svlang/c++` Spine (`sv::base` via `find_package(svlang 0.6 CONFIG)`) verified on `main`.**
+
+- **Stage 0 Shared `svlang/c++` Spine Integration (`CMakeLists.txt`, `cmake/Dependencies.cmake`, `libs/svpp_base/`):**
+  - Removed the 5 duplicated `svpp_base/src/{arena,diagnostic,diagnostic_render,error,logic4}.cpp` implementations and converted `libs/svpp_base/include/svpp/base/{arena,diagnostic,error,ids,logic4}.hpp` into thin forwarding shims over `sv::base` (`svlang/c++`, preserving `svpp.diagnostics/1` & SARIF `"sv++"` attribution and `svpp::v1` SDK compatibility).
+  - Wired `cmake/Dependencies.cmake` to resolve `svlang/c++` via `find_package(svlang 0.6 CONFIG)` first (with strict `-DSVPP_REQUIRE_INSTALLED_SVLANG=ON` mode for release packages, plus automatic sibling `../svlang/c++` / `SVLANG_CPP_DIR` / `FetchContent(SOURCE_SUBDIR c++)` fallback for local dev & sanitizer builds).
+  - Regenerated `docs/api/cpp-sdk-v1.md` and verified full `./scripts/gate.sh` (6/6: `dev` 262/262, `clang-tidy`, `asan-ubsan`, `tsan`, `release` 262/262), `golden_gate.py` (8/8), `verify_api_freeze.py` (5/5), and standalone release build with `-DSVPP_REQUIRE_INSTALLED_SVLANG=ON`.
 
 - **Version `1.6.0` Bump, Frontend Modularization & Repo Cleanup (`CMakeLists.txt`, `apps/svpp-studio/src/`, `docs/archive/research/`, `snap/`, `packaging/`, `scripts/`):**
   - Removed untracked legacy Rust leftovers (`Cargo.lock`, `target/`) and archived historical research notes under `docs/archive/research/` (updated `docs/internals/11-cpp23-shared-eda-ecosystem-plan.md` link).
