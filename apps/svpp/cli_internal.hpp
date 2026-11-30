@@ -86,6 +86,8 @@ int HandleCocotbSubcommand(int argc, char** argv);
 int HandleCovMergeSubcommand(int argc, char** argv);
 int HandleCovReportSubcommand(int argc, char** argv);
 int HandleStudioSubcommand(int argc, char** argv);
+int HandleKdbDumpSubcommand(int argc, char** argv);
+int HandleReplayCexSubcommand(int argc, char** argv);
 svpp::Result<svpp::ir::TimescaleInfo> ParseTimescaleFlag(std::string_view spec);
 int RunInteractiveConsole(svpp::ir::SimDesign& design, svpp::sim::Kernel& kernel,
                           svpp::wavedb::WaveDb& wavedb, std::istream& in, std::ostream& out);

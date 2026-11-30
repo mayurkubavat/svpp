@@ -1,6 +1,9 @@
-add_executable(svpp cli_args.cpp cli_diag.cpp cli_evidence.cpp cli_interactive.cpp cli_studio.cpp runtime_limits.cpp main.cpp)
+add_executable(svpp cli_args.cpp cli_diag.cpp cli_evidence.cpp cli_interactive.cpp cli_kdb.cpp cli_studio.cpp runtime_limits.cpp main.cpp)
 
 target_link_libraries(svpp PRIVATE
+  sv::ir_rtl
+  sv::ir_power
+  sv::kdb
   svpp::frontend
   svpp::sim
   svpp::wavedb

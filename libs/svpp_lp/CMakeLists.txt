@@ -19,6 +19,7 @@ target_link_libraries(svpp_lp
   PUBLIC
     svpp::sim
   PRIVATE
+    sv::ir_power
     SystemCLP::systemc-lp
     SystemC::systemc
     fmt::fmt

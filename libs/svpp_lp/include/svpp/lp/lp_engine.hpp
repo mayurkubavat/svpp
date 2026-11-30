@@ -34,7 +34,9 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
+#include "svpp/base/error.hpp"
 #include "svpp/sim/lp_port.hpp"
 
 namespace svpp::lp {
@@ -57,5 +59,13 @@ namespace svpp::lp {
 
 /// Formats a `sim::PowerSummaryReport` as concise human-readable text.
 [[nodiscard]] std::string FormatPowerSummaryText(const sim::PowerSummaryReport& report);
+
+/// Parses a UPF 3.1 file via the shared `sv::ir_power` spine and exports canonical JSON.
+[[nodiscard]] svpp::Result<std::string> ExportStaticUpfIntentJson(
+    const std::filesystem::path& upf_path);
+
+/// Runs static IEEE 1801-2024 LP checks (`LP-DOM/SW/ISO/RET`) via `sv::ir_power`.
+[[nodiscard]] svpp::Result<std::vector<std::string>> StaticLintUpfFile(
+    const std::filesystem::path& upf_path);
 
 }  // namespace svpp::lp

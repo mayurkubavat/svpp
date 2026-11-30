@@ -1,0 +1,340 @@
+// =============================================================================
+// apps/svpp/cli_kdb.cpp — `.svkdb` v1 Persistence, `informal` Bundle & CEX Replay
+// =============================================================================
+
+#include <fmt/format.h>
+#include <yyjson.h>
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "cli_internal.hpp"
+#include "sv/base/diagnostic.hpp"
+#include "sv/ir_power/upf.hpp"
+#include "sv/ir_rtl/lower.hpp"
+#include "sv/kdb/kdb.hpp"
+#include "sv/sema/elab.hpp"
+#include "sv/syntax/parser.hpp"
+#include "sv/syntax/preprocessor.hpp"
+#include "sv/syntax/source.hpp"
+#include "svpp/frontend/lower.hpp"
+#include "svpp/sim/kernel.hpp"
+#include "svpp/wavedb/wavedb.hpp"
+
+namespace svpp::cli {
+
+namespace {
+
+std::string ReadAllText(const std::filesystem::path& p, bool& ok) {
+  std::ifstream ifs(p, std::ios::binary);
+  if (!ifs.is_open()) {
+    ok = false;
+    return {};
+  }
+  std::ostringstream ss;
+  ss << ifs.rdbuf();
+  ok = true;
+  return ss.str();
+}
+
+}  // namespace
+
+int HandleKdbDumpSubcommand(int argc, char** argv) {
+  std::vector<std::filesystem::path> files;
+  std::optional<std::filesystem::path> out_kdb;
+  std::optional<std::filesystem::path> upf_path;
+  std::optional<std::filesystem::path> bundle_dir;
+  std::string top_module;
+  bool json_mode = false;
+
+  for (int i = 2; i < argc; ++i) {
+    const std::string_view arg(argv[i]);
+    if (arg == "-o" && i + 1 < argc) {
+      out_kdb = argv[++i];
+    } else if (arg == "--top" && i + 1 < argc) {
+      top_module = argv[++i];
+    } else if (arg == "--upf" && i + 1 < argc) {
+      upf_path = argv[++i];
+    } else if (arg == "--bundle" && i + 1 < argc) {
+      bundle_dir = argv[++i];
+    } else if (arg == "--json") {
+      json_mode = true;
+    } else if (arg == "-h" || arg == "--help") {
+      fmt::print(
+          "Usage: sv++ kdb-dump <file.sv>... [-o out.svkdb] [--top M] [--upf file.upf] "
+          "[--bundle dir] [--json]\n");
+      return 0;
+    } else if (!arg.empty() && arg[0] == '-') {
+      fmt::print(stderr, "sv++ kdb-dump: unknown option '{}'\n", arg);
+      return static_cast<int>(svpp::ExitCode::kUsage);
+    } else {
+      files.emplace_back(argv[i]);
+    }
+  }
+
+  if (files.empty()) {
+    fmt::print(stderr, "sv++ kdb-dump: missing input SystemVerilog file(s)\n");
+    return static_cast<int>(svpp::ExitCode::kUsage);
+  }
+
+  sv::syntax::SourceManager sources;
+  std::vector<uint32_t> fids;
+  fids.reserve(files.size());
+  for (const auto& f : files) {
+    auto fid = sources.LoadFile(f);
+    if (!fid.has_value()) {
+      fmt::print(stderr, "sv++ kdb-dump: {}\n", fid.error().Format());
+      return static_cast<int>(svpp::ExitCode::kUsage);
+    }
+    fids.push_back(*fid);
+  }
+
+  sv::DiagnosticBag diags;
+  sv::syntax::PreprocessOptions pp_opts;
+  pp_opts.diagnostics = &diags;
+  sv::syntax::Preprocessor pp(sources, pp_opts);
+  auto toks = pp.PreprocessFiles(fids);
+  if (!toks.has_value()) {
+    fmt::print(stderr, "sv++ kdb-dump: {}\n", toks.error().Format());
+    return static_cast<int>(svpp::ExitCode::kCompile);
+  }
+
+  auto unit = sv::syntax::ParseTokens(*toks, {}, &sources, &diags);
+  if (!unit.has_value()) {
+    fmt::print(stderr, "sv++ kdb-dump: {}\n", unit.error().Format());
+    return static_cast<int>(svpp::ExitCode::kCompile);
+  }
+
+  sv::sema::ElaborateOptions elab_opts;
+  if (!top_module.empty()) {
+    elab_opts.top_module = top_module;
+  }
+  elab_opts.sources = &sources;
+  elab_opts.diagnostics = &diags;
+  auto design = sv::sema::Elaborate(*unit, elab_opts);
+  if (!design.has_value()) {
+    fmt::print(stderr, "sv++ kdb-dump: {}\n", design.error().Format());
+    return static_cast<int>(svpp::ExitCode::kCompile);
+  }
+
+  auto nl = sv::ir_rtl::LowerToNetlist(*design, {}, &diags);
+  if (!nl.has_value()) {
+    fmt::print(stderr, "sv++ kdb-dump: {}\n", nl.error().Format());
+    return static_cast<int>(svpp::ExitCode::kCompile);
+  }
+
+  sv::kdb::KdbSnapshot snap;
+  snap.producer = "sv++ / svlang-c++ 0.6.2";
+  snap.netlist = std::move(*nl);
+
+  std::vector<sv::ir_power::LpViolation> lp_violations;
+  if (upf_path.has_value()) {
+    auto upf = sv::ir_power::ParseUpfFile(*upf_path);
+    if (!upf.has_value()) {
+      fmt::print(stderr, "sv++ kdb-dump: {}\n", upf.error().Format());
+      return static_cast<int>(svpp::ExitCode::kCompile);
+    }
+    lp_violations = sv::ir_power::ValidatePowerIntent(*upf, &(*design), &snap.netlist);
+    snap.power_intent = std::move(*upf);
+  }
+
+  if (out_kdb.has_value()) {
+    auto st = sv::kdb::SaveKdbFile(snap, *out_kdb);
+    if (!st.has_value()) {
+      fmt::print(stderr, "sv++ kdb-dump: {}\n", st.error().Format());
+      return static_cast<int>(svpp::ExitCode::kUsage);
+    }
+  }
+
+  std::optional<sv::kdb::InformalBundleResult> bundle_res;
+  if (bundle_dir.has_value()) {
+    auto bres = sv::kdb::EmitInformalBundle(snap, *bundle_dir);
+    if (!bres.has_value()) {
+      fmt::print(stderr, "sv++ kdb-dump: {}\n", bres.error().Format());
+      return static_cast<int>(svpp::ExitCode::kUsage);
+    }
+    bundle_res = std::move(*bres);
+  }
+
+  if (json_mode) {
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "top", snap.netlist.top_name.c_str());
+    yyjson_mut_obj_add_uint(doc, root, "states", snap.netlist.states.size());
+    yyjson_mut_obj_add_uint(doc, root, "ports", snap.netlist.ports.size());
+    yyjson_mut_obj_add_uint(doc, root, "checks", snap.netlist.checks.size());
+    yyjson_mut_obj_add_uint(doc, root, "lp_violations", lp_violations.size());
+    if (out_kdb.has_value()) {
+      const std::string ks = out_kdb->string();
+      yyjson_mut_obj_add_strcpy(doc, root, "kdb_path", ks.c_str());
+    }
+    if (bundle_res.has_value()) {
+      const std::string ms = bundle_res->manifest_path.string();
+      yyjson_mut_obj_add_strcpy(doc, root, "bundle_manifest", ms.c_str());
+    }
+    fmt::print("{}\n", WriteMut(doc));
+  } else {
+    fmt::print("sv++ kdb-dump: top={} ports={} states={} checks={} lp_violations={}\n",
+               snap.netlist.top_name, snap.netlist.ports.size(), snap.netlist.states.size(),
+               snap.netlist.checks.size(), lp_violations.size());
+    for (const auto& v : lp_violations) {
+      fmt::print("  [{}] {} ({})\n", v.rule_id, v.message, v.target.empty() ? v.domain : v.target);
+    }
+  }
+  return 0;
+}
+
+int HandleReplayCexSubcommand(int argc, char** argv) {
+  std::vector<std::filesystem::path> dut_files;
+  std::optional<std::filesystem::path> kdb_path;
+  std::optional<std::filesystem::path> witness_path;
+  std::optional<std::filesystem::path> vcd_path;
+  std::optional<std::filesystem::path> emit_tb_path;
+  bool json_mode = false;
+
+  for (int i = 2; i < argc; ++i) {
+    const std::string_view arg(argv[i]);
+    if (arg == "--kdb" && i + 1 < argc) {
+      kdb_path = argv[++i];
+    } else if (arg == "--witness" && i + 1 < argc) {
+      witness_path = argv[++i];
+    } else if (arg == "--vcd" && i + 1 < argc) {
+      vcd_path = argv[++i];
+    } else if (arg == "--emit-tb" && i + 1 < argc) {
+      emit_tb_path = argv[++i];
+    } else if (arg == "--json") {
+      json_mode = true;
+    } else if (arg == "-h" || arg == "--help") {
+      fmt::print(
+          "Usage: sv++ replay-cex <dut.sv>... --kdb <design.svkdb> --witness <cex.btor2> "
+          "[--vcd out.vcd] [--emit-tb tb.sv] [--json]\n");
+      return 0;
+    } else if (!arg.empty() && arg[0] == '-') {
+      fmt::print(stderr, "sv++ replay-cex: unknown option '{}'\n", arg);
+      return static_cast<int>(svpp::ExitCode::kUsage);
+    } else {
+      dut_files.emplace_back(argv[i]);
+    }
+  }
+
+  if (dut_files.empty() || !kdb_path.has_value() || !witness_path.has_value()) {
+    fmt::print(stderr,
+               "sv++ replay-cex: requires <dut.sv>..., --kdb <design.svkdb>, and --witness "
+               "<cex.btor2>\n");
+    return static_cast<int>(svpp::ExitCode::kUsage);
+  }
+
+  auto snap = sv::kdb::LoadKdbFile(*kdb_path);
+  if (!snap.has_value()) {
+    fmt::print(stderr, "sv++ replay-cex: {}\n", snap.error().Format());
+    return static_cast<int>(svpp::ExitCode::kUsage);
+  }
+
+  bool ok = false;
+  const std::string witness_text = ReadAllText(*witness_path, ok);
+  if (!ok) {
+    fmt::print(stderr, "sv++ replay-cex: cannot read witness '{}'\n", witness_path->string());
+    return static_cast<int>(svpp::ExitCode::kUsage);
+  }
+
+  auto trace = sv::kdb::ParseBtor2Witness(witness_text, snap->netlist);
+  if (!trace.has_value()) {
+    fmt::print(stderr, "sv++ replay-cex: {}\n", trace.error().Format());
+    return static_cast<int>(svpp::ExitCode::kUsage);
+  }
+
+  auto tb_sv = sv::kdb::EmitReplayTestbench(*trace, snap->netlist);
+  if (!tb_sv.has_value()) {
+    fmt::print(stderr, "sv++ replay-cex: {}\n", tb_sv.error().Format());
+    return static_cast<int>(svpp::ExitCode::kCompile);
+  }
+
+  // Write generated replay testbench (either to user-requested `--emit-tb` or a temp file).
+  std::filesystem::path tb_file;
+  bool cleanup_tb = false;
+  if (emit_tb_path.has_value()) {
+    tb_file = *emit_tb_path;
+  } else {
+    const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
+    tb_file = std::filesystem::temp_directory_path() /
+              fmt::format("svpp_cex_replay_{}_{}.sv", snap->netlist.top_name, ts);
+    cleanup_tb = true;
+  }
+  {
+    std::ofstream ofs(tb_file, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+      fmt::print(stderr, "sv++ replay-cex: failed to write replay testbench '{}'\n",
+                 tb_file.string());
+      return static_cast<int>(svpp::ExitCode::kUsage);
+    }
+    ofs.write(tb_sv->data(), static_cast<std::streamsize>(tb_sv->size()));
+  }
+
+  std::vector<std::filesystem::path> sim_files = dut_files;
+  sim_files.push_back(tb_file);
+
+  svpp::frontend::CompileOptions copts;
+  copts.top_module = fmt::format("tb_replay_{}", snap->netlist.top_name);
+  auto design = svpp::frontend::CompileFiles(sim_files, copts);
+  if (cleanup_tb) {
+    std::error_code ec;
+    std::filesystem::remove(tb_file, ec);
+  }
+  if (!design.has_value()) {
+    fmt::print(stderr, "sv++ replay-cex: {}\n", design.error().Format());
+    return static_cast<int>(svpp::ExitCode::kCompile);
+  }
+
+  svpp::sim::Kernel kernel(*design);
+  svpp::wavedb::WaveDb wavedb;
+  std::unique_ptr<svpp::wavedb::WaveDbRecorder> rec;
+  if (vcd_path.has_value()) {
+    rec = std::make_unique<svpp::wavedb::WaveDbRecorder>(wavedb, *design);
+    rec->CaptureInitial(kernel.State());
+    kernel.SetPhaseHook(rec.get());
+  }
+
+  auto run_res = kernel.Run();
+  if (!run_res.has_value()) {
+    fmt::print(stderr, "sv++ replay-cex: {}\n", run_res.error().Format());
+    return static_cast<int>(svpp::ExitCode::kRuntime);
+  }
+
+  if (vcd_path.has_value()) {
+    if (auto vst = wavedb.WriteVcd(*vcd_path); !vst.has_value()) {
+      fmt::print(stderr, "sv++ replay-cex: {}\n", vst.error().Format());
+      return static_cast<int>(svpp::ExitCode::kUsage);
+    }
+  }
+
+  if (json_mode) {
+    yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+    yyjson_mut_val* root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_obj_add_str(doc, root, "top", snap->netlist.top_name.c_str());
+    yyjson_mut_obj_add_str(doc, root, "property_tag", trace->property_tag.c_str());
+    yyjson_mut_obj_add_uint(doc, root, "cycles", trace->frames.size());
+    yyjson_mut_obj_add_uint(doc, root, "end_time", run_res->end_time);
+    yyjson_mut_obj_add_uint(doc, root, "assertions_failed", run_res->assertions_failed);
+    if (vcd_path.has_value()) {
+      const std::string vs = vcd_path->string();
+      yyjson_mut_obj_add_strcpy(doc, root, "vcd_path", vs.c_str());
+    }
+    fmt::print("{}\n", WriteMut(doc));
+  } else {
+    fmt::print("{}", run_res->stdout_text);
+    fmt::print("sv++ replay-cex: top={} property={} cycles={} end_time={} assertions_failed={}\n",
+               snap->netlist.top_name, trace->property_tag, trace->frames.size(), run_res->end_time,
+               run_res->assertions_failed);
+  }
+  return 0;
+}
+
+}  // namespace svpp::cli

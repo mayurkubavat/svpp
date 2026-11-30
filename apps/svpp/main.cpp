@@ -371,6 +371,12 @@ int main(int argc, char** argv) {
     if (sub == "studio") {
       return HandleStudioSubcommand(argc, argv);
     }
+    if (sub == "kdb-dump") {
+      return HandleKdbDumpSubcommand(argc, argv);
+    }
+    if (sub == "replay-cex") {
+      return HandleReplayCexSubcommand(argc, argv);
+    }
   }
 
   ParsedInputs in;

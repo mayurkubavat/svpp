@@ -37,6 +37,7 @@
 #include <unordered_set>
 
 #include "lp_internal.hpp"
+#include "sv/ir_power/upf.hpp"
 
 // Weak default-visibility `sc_main` fallback for non-SystemC binaries that link
 // `svpp_lp` (and transitively `libsystemc.dylib` via `SystemCLP::systemc-lp`).
@@ -650,6 +651,30 @@ std::string FormatPowerSummaryText(const sim::PowerSummaryReport& report) {
        << " legal=" << (p.is_legal ? "true" : "false") << "\n";
   }
   return os.str();
+}
+
+svpp::Result<std::string> ExportStaticUpfIntentJson(const std::filesystem::path& upf_path) {
+  auto intent = sv::ir_power::ParseUpfFile(upf_path);
+  if (!intent.has_value()) {
+    return std::unexpected(svpp::Error::Make(svpp::ErrorCode::kIo, intent.error().Format()));
+  }
+  return sv::ir_power::DumpPowerIntentJson(*intent);
+}
+
+svpp::Result<std::vector<std::string>> StaticLintUpfFile(const std::filesystem::path& upf_path) {
+  auto intent = sv::ir_power::ParseUpfFile(upf_path);
+  if (!intent.has_value()) {
+    return std::unexpected(svpp::Error::Make(svpp::ErrorCode::kIo, intent.error().Format()));
+  }
+  const auto violations = sv::ir_power::ValidatePowerIntent(*intent);
+  std::vector<std::string> out;
+  out.reserve(violations.size());
+  for (const auto& v : violations) {
+    const char* sev = (v.severity == sv::ir_power::LpViolationSeverity::kError) ? "error" : "warn";
+    out.push_back(fmt::format("[{}:{}] {} ({})", v.rule_id, sev, v.message,
+                              v.target.empty() ? v.domain : v.target));
+  }
+  return out;
 }
 
 }  // namespace svpp::lp
