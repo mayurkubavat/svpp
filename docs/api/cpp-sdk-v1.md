@@ -52,7 +52,6 @@ Summary of the acyclic library DAG under `libs/` (contributor reference; not ABI
 | `svpp_fc4sc` | 1 | — |
 | `svpp_frontend` | 1 | `CompileOptions`, `CompileResult` |
 | `svpp_ir` | 4 | `CoverageOptionsIR`, `BinKind`, `BinRangeIR`, `TransRepeatKind`, `TransStepIR`, `WildcardPatternIR`, `BinSpecIR`, `CoverpointIR` ... |
-| `svpp_lang` | 7 | `NetKind`, `PortDir`, `BaseTypeKind`, `RangeDim`, `Kind`, `StructFieldDecl`, `EnumMemberDecl`, `ClassParamArg` ... |
 | `svpp_lp` | 1 | — |
 | `svpp_mcp` | 1 | `SessionFactories`, `McpServer`, `Session` |
 | `svpp_query` | 1 | `EdgeQueryKind`, `EdgeHit`, `FirstXHit`, `TraceIndex`, `WhatIfMutation`, `SignalDiff`, `WhatIfReport`, `JournalEntry` ... |

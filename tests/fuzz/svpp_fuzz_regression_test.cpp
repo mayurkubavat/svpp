@@ -6,11 +6,11 @@
 #include <fstream>
 #include <string>
 
+#include "sv/syntax/preprocessor.hpp"
+#include "sv/syntax/source.hpp"
 #include "svpp/base/diagnostic.hpp"
 #include "svpp/base/logic4.hpp"
 #include "svpp/frontend/lower.hpp"
-#include "svpp/lang/preprocessor.hpp"
-#include "svpp/lang/source.hpp"
 #include "svpp/wavedb/wavedb.hpp"
 
 namespace {

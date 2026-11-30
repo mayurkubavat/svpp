@@ -446,7 +446,6 @@ TEST(SvppMasReadinessTest, MasPurityAuditZeroForbiddenApis) {
   const std::vector<std::filesystem::path> audited_dirs = {
       root / "apps" / "svpp-studio" / "host",
       root / "libs" / "svpp_base",
-      root / "libs" / "svpp_lang",
       root / "libs" / "svpp_ir",
       root / "libs" / "svpp_frontend",
       root / "libs" / "svpp_sim",

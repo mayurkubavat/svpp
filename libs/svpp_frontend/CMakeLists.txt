@@ -30,5 +30,5 @@ target_include_directories(
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
          $<INSTALL_INTERFACE:include>)
 
-target_link_libraries(svpp_frontend PUBLIC svpp::lang svpp::ir)
+target_link_libraries(svpp_frontend PUBLIC sv::sema sv::syntax svpp::ir)
 svpp_apply_strict_cxx(svpp_frontend)

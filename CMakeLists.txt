@@ -43,10 +43,10 @@ include(Sanitizers)
 include(Dependencies)
 
 # Acyclic library DAG (enforced by target_link_libraries + scripts/gate.sh):
-#   svpp_base -> svpp_lang -> svpp_ir -> svpp_frontend -> svpp_sim -> svpp_wavedb -> svpp_query -> svpp_mcp
+#   sv::base -> sv::syntax -> sv::sema (from svlang/c++)
+#   svpp_base -> svpp_ir -> svpp_frontend -> svpp_sim -> svpp_wavedb -> svpp_query -> svpp_mcp
 #   svpp_base + svpp_wavedb -> svpp_ai (isolated loopback-only Ollama companion)
 add_subdirectory(libs/svpp_base)
-add_subdirectory(libs/svpp_lang)
 add_subdirectory(libs/svpp_ir)
 add_subdirectory(libs/svpp_frontend)
 add_subdirectory(libs/svpp_sim)

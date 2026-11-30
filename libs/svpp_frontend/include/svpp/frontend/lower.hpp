@@ -31,13 +31,19 @@
 #include <unordered_map>
 #include <vector>
 
+#include "sv/sema/elab.hpp"
+#include "sv/syntax/parser.hpp"
+#include "sv/syntax/preprocessor.hpp"
+#include "sv/syntax/source.hpp"
 #include "svpp/base/diagnostic.hpp"
 #include "svpp/base/error.hpp"
 #include "svpp/ir/design.hpp"
-#include "svpp/lang/elab.hpp"
-#include "svpp/lang/parser.hpp"
-#include "svpp/lang/preprocessor.hpp"
-#include "svpp/lang/source.hpp"
+
+namespace svpp::lang {
+using namespace sv::syntax;  // NOLINT(google-build-using-namespace)
+using namespace sv::sema;    // NOLINT(google-build-using-namespace)
+using sv::syntax::NetKind;
+}  // namespace svpp::lang
 
 namespace svpp::frontend {
 

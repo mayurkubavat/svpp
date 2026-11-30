@@ -6,14 +6,14 @@
 #include <string>
 #include <vector>
 
+#include "sv/sema/elab.hpp"
+#include "sv/syntax/ast.hpp"
+#include "sv/syntax/lexer.hpp"
+#include "sv/syntax/parser.hpp"
+#include "sv/syntax/preprocessor.hpp"
+#include "sv/syntax/source.hpp"
 #include "svpp/base/diagnostic.hpp"
 #include "svpp/frontend/lower.hpp"
-#include "svpp/lang/ast.hpp"
-#include "svpp/lang/elab.hpp"
-#include "svpp/lang/lexer.hpp"
-#include "svpp/lang/parser.hpp"
-#include "svpp/lang/preprocessor.hpp"
-#include "svpp/lang/source.hpp"
 
 namespace svpp::lang {
 namespace {

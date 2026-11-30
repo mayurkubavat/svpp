@@ -9,7 +9,7 @@ function(svpp_add_fuzz_target target_name source_file)
 endfunction()
 
 svpp_add_fuzz_target(svpp_fuzz_lexer_pp fuzz_lexer_pp.cpp)
-target_link_libraries(svpp_fuzz_lexer_pp PRIVATE svpp::lang svpp::base)
+target_link_libraries(svpp_fuzz_lexer_pp PRIVATE sv::syntax svpp::base)
 
 svpp_add_fuzz_target(svpp_fuzz_parser_elab fuzz_parser_elab.cpp)
 target_link_libraries(svpp_fuzz_parser_elab PRIVATE svpp::frontend svpp::base)

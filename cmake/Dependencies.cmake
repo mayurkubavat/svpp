@@ -6,7 +6,7 @@ if(APPLE AND EXISTS "/opt/homebrew")
   list(PREPEND CMAKE_PREFIX_PATH "/opt/homebrew")
 endif()
 
-# 0. svlang/c++ (`sv::base`) — shared pure-C++23 SystemVerilog compiler & EDA spine.
+# 0. svlang/c++ (`sv::base`, `sv::syntax`, `sv::sema`) — shared pure-C++23 SystemVerilog spine.
 #    Release packages resolve via `find_package(svlang 0.6 CONFIG)`.
 #    Local multi-repo development and sanitizer builds fall back to `SVLANG_CPP_DIR`,
 #    sibling `../svlang/c++`, or `FetchContent(... SOURCE_SUBDIR c++)`.
@@ -16,6 +16,7 @@ if(SVPP_REQUIRE_INSTALLED_SVLANG)
   message(STATUS "svpp: Using installed svlang ${svlang_VERSION} from ${svlang_DIR}")
 elseif(SVLANG_CPP_DIR)
   set(SVLANG_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  set(SVLANG_BUILD_CLI OFF CACHE BOOL "" FORCE)
   set(SVLANG_INSTALL OFF CACHE BOOL "" FORCE)
   set(SVLANG_VERIFY_INTERFACE_HEADER_SETS OFF CACHE BOOL "" FORCE)
   add_subdirectory("${SVLANG_CPP_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/_deps/svlang-build" EXCLUDE_FROM_ALL)
@@ -28,6 +29,7 @@ else()
     message(STATUS "svpp: Using installed svlang ${svlang_VERSION} from ${svlang_DIR}")
   elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../svlang/c++/CMakeLists.txt")
     set(SVLANG_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(SVLANG_BUILD_CLI OFF CACHE BOOL "" FORCE)
     set(SVLANG_INSTALL OFF CACHE BOOL "" FORCE)
     set(SVLANG_VERIFY_INTERFACE_HEADER_SETS OFF CACHE BOOL "" FORCE)
     add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../svlang/c++"
@@ -35,6 +37,7 @@ else()
     message(STATUS "svpp: Using sibling svlang/c++ at ${CMAKE_CURRENT_SOURCE_DIR}/../svlang/c++")
   else()
     set(SVLANG_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(SVLANG_BUILD_CLI OFF CACHE BOOL "" FORCE)
     set(SVLANG_INSTALL OFF CACHE BOOL "" FORCE)
     set(SVLANG_VERIFY_INTERFACE_HEADER_SETS OFF CACHE BOOL "" FORCE)
     FetchContent_Declare(
@@ -47,9 +50,11 @@ else()
     FetchContent_MakeAvailable(svlang)
   endif()
 endif()
-if(NOT TARGET sv::base)
-  message(FATAL_ERROR "svpp: required target sv::base was not provided by svlang/c++")
-endif()
+foreach(_sv_tgt sv::base sv::syntax sv::sema)
+  if(NOT TARGET ${_sv_tgt})
+    message(FATAL_ERROR "svpp: required target ${_sv_tgt} was not provided by svlang/c++")
+  endif()
+endforeach()
 
 # 1. {fmt} — fast, type-safe text formatting.
 find_package(fmt CONFIG QUIET)

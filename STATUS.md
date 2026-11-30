@@ -4,7 +4,11 @@
 
 ## Current Milestone
 
-**`v1.6.0` + Stage 0 Shared `svlang/c++` Spine (`sv::base` via `find_package(svlang 0.6 CONFIG)`) verified on `main`.**
+**`v1.6.0` + Stages 0–1 Shared `svlang/c++` Spine (`sv::base`, `sv::syntax`, `sv::sema` via `find_package(svlang 0.6 CONFIG)`) verified on `main`.**
+
+- **Stage 1 Shared `sv::syntax` & `sv::sema` Migration (`CMakeLists.txt`, `cmake/Dependencies.cmake`, `libs/svpp_frontend/`, `tests/`, `scripts/gate.sh`):**
+  - Deleted `libs/svpp_lang/` (~16.3K LOC, 35 files) completely and linked `svpp_frontend`, `svpp_lang_test`, and fuzz targets directly against `sv::sema` + `sv::syntax` from `svlang/c++` (`find_package(svlang 0.6 CONFIG)`).
+  - Updated `cmake/Dependencies.cmake` to assert `sv::base`, `sv::syntax`, and `sv::sema`, updated `scripts/gate.sh` DAG rules and `SvppMasReadinessTest`, regenerated `docs/api/cpp-sdk-v1.md`, and verified full `./scripts/gate.sh` (6/6), `golden_gate.py` (8/8), `verify_api_freeze.py` (5/5), and strict `-DSVPP_REQUIRE_INSTALLED_SVLANG=ON` release build.
 
 - **Stage 0 Shared `svlang/c++` Spine Integration (`CMakeLists.txt`, `cmake/Dependencies.cmake`, `libs/svpp_base/`):**
   - Removed the 5 duplicated `svpp_base/src/{arena,diagnostic,diagnostic_render,error,logic4}.cpp` implementations and converted `libs/svpp_base/include/svpp/base/{arena,diagnostic,error,ids,logic4}.hpp` into thin forwarding shims over `sv::base` (`svlang/c++`, preserving `svpp.diagnostics/1` & SARIF `"sv++"` attribution and `svpp::v1` SDK compatibility).

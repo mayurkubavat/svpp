@@ -10,13 +10,13 @@ svpp_apply_test_cxx(svpp_base_test)
 gtest_discover_tests(svpp_base_test)
 
 add_executable(svpp_lang_test lang/svpp_lang_test.cpp)
-target_link_libraries(svpp_lang_test PRIVATE svpp::lang svpp::frontend GTest::gtest_main)
+target_link_libraries(svpp_lang_test PRIVATE sv::sema sv::syntax svpp::frontend GTest::gtest_main)
 target_compile_definitions(svpp_lang_test PRIVATE SVPP_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 svpp_apply_test_cxx(svpp_lang_test)
 gtest_discover_tests(svpp_lang_test)
 
 add_executable(svpp_fuzz_regression_test fuzz/svpp_fuzz_regression_test.cpp)
-target_link_libraries(svpp_fuzz_regression_test PRIVATE svpp::lang svpp::frontend svpp::wavedb GTest::gtest_main)
+target_link_libraries(svpp_fuzz_regression_test PRIVATE sv::sema sv::syntax svpp::frontend svpp::wavedb GTest::gtest_main)
 svpp_apply_test_cxx(svpp_fuzz_regression_test)
 gtest_discover_tests(svpp_fuzz_regression_test)
 
