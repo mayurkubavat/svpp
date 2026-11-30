@@ -57,6 +57,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.6.0" date="2026-11-29">
+      <description>
+        <p>Frozen v1 public APIs (PIMPL C++23 embedder SDK, 7 JSON Schemas, 34-tool MCP &amp; CLI lockfiles, automated API docs &amp; CI freeze gate), 0-error/0-warning unmodified Accellera UVM 1.2 compilation with 8 self-checking golden examples, full keyboard-first navigation across all workbench panels, and modularized TypeScript UI architecture.</p>
+      </description>
+    </release>
     <release version="1.5.7" date="2026-11-29">
       <description>
         <p>Unmodified upstream Accellera UVM 1.2 support, IEEE 1800-2023 compiler/runtime compliance fixes, and svWave diagram upgrades (nested signal groups/subgroups, causal and signal-to-signal relation arrows, reference clock edge/cycle ruler, dead-zone time folding, virtualized sticky vertical scrollbar, and composable MCP/CLI diagram control).</p>

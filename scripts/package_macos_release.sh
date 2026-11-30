@@ -18,7 +18,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "${REPO_ROOT}"
 
 MODE=""
-VERSION="1.5.0"
+VERSION="1.6.0"
 BUILD_NUMBER="1"
 MIN_MACOS="14.0"
 OUT_DIR="${REPO_ROOT}/out/dist/macos"
@@ -38,7 +38,7 @@ Usage: scripts/package_macos_release.sh --mode <mas|direct> [options]
 
 Options:
   --mode <mas|direct>       Release channel (required)
-  --version <semver>        CFBundleShortVersionString (default: 1.5.0)
+  --version <semver>        CFBundleShortVersionString (default: 1.6.0)
   --build <int>             CFBundleVersion (default: 1)
   --min-macos <ver>         LSMinimumSystemVersion (default: 14.0)
   --out-dir <dir>           Output directory (default: out/dist/macos)

@@ -5,7 +5,6 @@
 // - SEP-1865 MCP App iframe (`mcpBridge`)
 // - Stateful deterministic browser / Vitest fallback (`mockData`)
 
-import { parseOllamaJob, parseOllamaStatus } from "./contracts/evidenceContract";
 import { isMcpAppSurface, mcpBridge } from "./mcpApp";
 import {
   createMockWaveformWindow,
@@ -13,6 +12,32 @@ import {
   createMockXOriginEvidence,
   DEMO_SOURCES,
 } from "./mockData";
+import {
+  buildMockActiveLoads,
+  buildMockEmptyDiffOverlay,
+  buildMockUvmReport,
+  buildMockVerifyPatchReceipt,
+} from "./backend/mockAnalysis";
+import {
+  buildMockAssertions,
+  buildMockCoverage,
+  buildMockDiagnostics,
+  buildMockPower,
+  classifyMockIntent,
+  createDefaultMockBreakpoints,
+  createDefaultMockCopilotSettings,
+  createDefaultMockOllamaStatus,
+  createDefaultMockThreads,
+} from "./backend/mockFixtures";
+import {
+  connectLiveEventStream,
+  invoke,
+  invokeEndpoint,
+  isNativeMacOsRuntime,
+  isTauriRuntime,
+  type StudioEventHandlers,
+  type UnlistenFn,
+} from "./backend/rpcTransport";
 import type {
   ActiveForceEntry,
   ActiveLoadsPayload,
@@ -22,14 +47,10 @@ import type {
   BreakpointsResponse,
   CancelOllamaJobResponse,
   CopilotCompactResult,
-  CopilotErrorEvent,
   CopilotMode,
   CopilotSettings,
   CopilotThreadDetailPayload,
   CopilotThreadListPayload,
-  CopilotTokenEvent,
-  CopilotToolDoneEvent,
-  CopilotToolStartEvent,
   CoverageReportPayload,
   DeltaCyclesPayload,
   DemoKey,
@@ -37,9 +58,7 @@ import type {
   DiffOverlayPayload,
   EvidencePacket,
   ForceActionResponse,
-  OllamaChunkEvent,
   OllamaJobStatus,
-  OllamaModelInfo,
   OllamaResponsePayload,
   OllamaStatusPayload,
   PowerReportPayload,
@@ -47,315 +66,24 @@ import type {
   RewindResponse,
   SimControlAction,
   SourceFilePayload,
-  SseTransportMode,
   StartOllamaJobRequest,
   UiState,
   UvmReportPayload,
   VerifyPatchReceipt,
   WaveDiagramPatch,
   WaveformWindowPayload,
-  WcpSignalColorEvent,
   WhatIfForceInput,
   WhatIfResponse,
   WorkspaceSummary,
 } from "./types";
 
-export type UnlistenFn = () => void;
-
-export interface StudioEventHandlers {
-  onUiState?: (state: UiState) => void;
-  onLayoutLoaded?: (rawJson: string) => void;
-  onWaveDiagramPatch?: (patch: WaveDiagramPatch) => void;
-  onWcpSignalColor?: (ev: WcpSignalColorEvent) => void;
-  onOllamaStatus?: (status: OllamaStatusPayload) => void;
-  onOllamaChunk?: (chunk: OllamaChunkEvent) => void;
-  onOllamaJob?: (job: OllamaJobStatus) => void;
-  onCopilotToolStart?: (ev: CopilotToolStartEvent) => void;
-  onCopilotToolDone?: (ev: CopilotToolDoneEvent) => void;
-  onCopilotToken?: (ev: CopilotTokenEvent) => void;
-  onCopilotDone?: (job: OllamaJobStatus) => void;
-  onCopilotError?: (ev: CopilotErrorEvent) => void;
-  onTransportChange?: (mode: SseTransportMode) => void;
-}
-
-export const isTauriRuntime = (): boolean =>
-  typeof window !== "undefined" &&
-  !(import.meta as unknown as { env?: { VITEST?: unknown; MODE?: string } }).env?.VITEST &&
-  (import.meta as unknown as { env?: { MODE?: string } }).env?.MODE !== "test" &&
-  window.location.protocol === "http:" &&
-  (window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost") &&
-  window.location.port !== "";
-
-export const isNativeMacOsRuntime = (): boolean => {
-  if (typeof window === "undefined") return false;
-  const w = window as unknown as {
-    __SVPP_NATIVE_MACOS__?: boolean;
-    webkit?: { messageHandlers?: { svppWindow?: unknown } };
-  };
-  if (w.__SVPP_NATIVE_MACOS__ || w.webkit?.messageHandlers?.svppWindow) {
-    return true;
-  }
-  return (
-    typeof document !== "undefined" &&
-    document.documentElement?.dataset?.platform === "macos"
-  );
+export {
+  connectLiveEventStream,
+  isNativeMacOsRuntime,
+  isTauriRuntime,
+  type StudioEventHandlers,
+  type UnlistenFn,
 };
-
-async function invoke<T>(method: string, args: Record<string, unknown> = {}): Promise<T> {
-  const resp = await fetch("/api/rpc", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ method, args }),
-  });
-  if (!resp.ok) {
-    throw new Error(`SV++ host RPC '${method}' failed (${resp.status})`);
-  }
-  return (await resp.json()) as T;
-}
-
-async function invokeEndpoint<T>(
-  endpoint: string,
-  body?: Record<string, unknown>,
-): Promise<T> {
-  const resp = await fetch(endpoint, {
-    method: body ? "POST" : "GET",
-    headers: body ? { "Content-Type": "application/json" } : undefined,
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  if (!resp.ok) {
-    throw new Error(`SV++ host endpoint '${endpoint}' failed (${resp.status})`);
-  }
-  return (await resp.json()) as T;
-}
-
-/**
- * Connects to the C++23 host `/ui/events` SSE stream with automatic fallback to
- * `/ui/state` polling when EventSource is unavailable or disconnects.
- */
-export function connectLiveEventStream(
-  handlers: StudioEventHandlers,
-  options?: {
-    eventsUrl?: string;
-    stateUrl?: string;
-    pollIntervalMs?: number;
-    EventSourceCtor?: typeof EventSource;
-    fetchImpl?: typeof fetch;
-  },
-): UnlistenFn {
-  const eventsUrl = options?.eventsUrl ?? "/ui/events";
-  const stateUrl = options?.stateUrl ?? "/ui/state";
-  const pollIntervalMs = options?.pollIntervalMs ?? 500;
-  const ESCtor =
-    options?.EventSourceCtor ?? (typeof EventSource !== "undefined" ? EventSource : undefined);
-  const fetchFn = options?.fetchImpl ?? fetch;
-
-  let closed = false;
-  let lastRev = -1;
-  let pollTimer: ReturnType<typeof setInterval> | null = null;
-  let es: EventSource | null = null;
-
-  const emitUiState = (st: UiState) => {
-    if (st && typeof st.revision === "number" && st.revision !== lastRev) {
-      lastRev = st.revision;
-      handlers.onUiState?.(st);
-    }
-  };
-
-  const pollOnce = async () => {
-    if (closed) return;
-    try {
-      const resp = await fetchFn(stateUrl);
-      if (!resp.ok || closed) return;
-      const st = (await resp.json()) as UiState;
-      emitUiState(st);
-    } catch {
-      // Ignore transient poll errors while host restarts or shuts down.
-    }
-  };
-
-  const startPolling = () => {
-    if (closed || pollTimer !== null) return;
-    handlers.onTransportChange?.("polling");
-    void pollOnce();
-    pollTimer = setInterval(() => {
-      void pollOnce();
-    }, pollIntervalMs);
-  };
-
-  const stopPolling = () => {
-    if (pollTimer !== null) {
-      clearInterval(pollTimer);
-      pollTimer = null;
-    }
-  };
-
-  if (ESCtor) {
-    try {
-      es = new ESCtor(eventsUrl);
-      es.onopen = () => {
-        if (closed) return;
-        stopPolling();
-        handlers.onTransportChange?.("sse");
-      };
-      es.addEventListener("ui_state", (ev: Event) => {
-        if (closed) return;
-        const raw = (ev as MessageEvent).data;
-        if (typeof raw !== "string") return;
-        try {
-          emitUiState(JSON.parse(raw) as UiState);
-        } catch {
-          // Ignore malformed frame.
-        }
-      });
-      es.addEventListener("layout_loaded", (ev: Event) => {
-        if (closed) return;
-        const raw = (ev as MessageEvent).data;
-        if (typeof raw === "string" && raw.trim().startsWith("{")) {
-          handlers.onLayoutLoaded?.(raw);
-        }
-      });
-      es.addEventListener("wave_diagram_patch", (ev: Event) => {
-        if (closed) return;
-        const raw = (ev as MessageEvent).data;
-        if (typeof raw !== "string") return;
-        try {
-          const parsed = JSON.parse(raw) as WaveDiagramPatch;
-          if (parsed && typeof parsed === "object") {
-            handlers.onWaveDiagramPatch?.(parsed);
-          }
-        } catch {
-          // Ignore malformed frame.
-        }
-      });
-      es.addEventListener("wcp_signal_color", (ev: Event) => {
-        if (closed) return;
-        const raw = (ev as MessageEvent).data;
-        if (typeof raw !== "string") return;
-        try {
-          const parsed = JSON.parse(raw) as WcpSignalColorEvent;
-          if (parsed && typeof parsed.signal === "string" && typeof parsed.color === "string") {
-            handlers.onWcpSignalColor?.(parsed);
-          }
-        } catch {
-          // Ignore malformed frame.
-        }
-      });
-      es.addEventListener("ollama_status", (ev: Event) => {
-        if (closed) return;
-        const raw = (ev as MessageEvent).data;
-        if (typeof raw !== "string") return;
-        try {
-          const parsed = parseOllamaStatus(JSON.parse(raw));
-          if (parsed) handlers.onOllamaStatus?.(parsed);
-        } catch {
-          // Ignore malformed frame.
-        }
-      });
-      es.addEventListener("ollama_chunk", (ev: Event) => {
-        if (closed) return;
-        const raw = (ev as MessageEvent).data;
-        if (typeof raw !== "string") return;
-        try {
-          const parsed = JSON.parse(raw) as OllamaChunkEvent;
-          if (parsed && typeof parsed.delta === "string") {
-            handlers.onOllamaChunk?.(parsed);
-          }
-        } catch {
-          // Ignore malformed frame.
-        }
-      });
-      es.addEventListener("ollama_job", (ev: Event) => {
-        if (closed) return;
-        const raw = (ev as MessageEvent).data;
-        if (typeof raw !== "string") return;
-        try {
-          const parsed = parseOllamaJob(JSON.parse(raw));
-          if (parsed) handlers.onOllamaJob?.(parsed);
-        } catch {
-          // Ignore malformed frame.
-        }
-      });
-      es.addEventListener("copilot_tool_start", (ev: Event) => {
-        if (closed) return;
-        const raw = (ev as MessageEvent).data;
-        if (typeof raw !== "string") return;
-        try {
-          const parsed = JSON.parse(raw) as CopilotToolStartEvent;
-          if (parsed && typeof parsed.tool === "string") {
-            handlers.onCopilotToolStart?.(parsed);
-          }
-        } catch {
-          // Ignore malformed frame.
-        }
-      });
-      es.addEventListener("copilot_tool_done", (ev: Event) => {
-        if (closed) return;
-        const raw = (ev as MessageEvent).data;
-        if (typeof raw !== "string") return;
-        try {
-          const parsed = JSON.parse(raw) as CopilotToolDoneEvent;
-          if (parsed && typeof parsed.tool === "string") {
-            handlers.onCopilotToolDone?.(parsed);
-          }
-        } catch {
-          // Ignore malformed frame.
-        }
-      });
-      es.addEventListener("copilot_token", (ev: Event) => {
-        if (closed) return;
-        const raw = (ev as MessageEvent).data;
-        if (typeof raw !== "string") return;
-        try {
-          const parsed = JSON.parse(raw) as CopilotTokenEvent;
-          if (parsed && typeof parsed.delta === "string") {
-            handlers.onCopilotToken?.(parsed);
-          }
-        } catch {
-          // Ignore malformed frame.
-        }
-      });
-      es.addEventListener("copilot_done", (ev: Event) => {
-        if (closed) return;
-        const raw = (ev as MessageEvent).data;
-        if (typeof raw !== "string") return;
-        try {
-          const parsed = parseOllamaJob(JSON.parse(raw));
-          if (parsed) handlers.onCopilotDone?.(parsed);
-        } catch {
-          // Ignore malformed frame.
-        }
-      });
-      es.addEventListener("copilot_error", (ev: Event) => {
-        if (closed) return;
-        const raw = (ev as MessageEvent).data;
-        if (typeof raw !== "string") return;
-        try {
-          const parsed = JSON.parse(raw) as CopilotErrorEvent;
-          if (parsed && typeof parsed.error === "string") {
-            handlers.onCopilotError?.(parsed);
-          }
-        } catch {
-          // Ignore malformed frame.
-        }
-      });
-      es.onerror = () => {
-        if (closed) return;
-        startPolling();
-      };
-    } catch {
-      startPolling();
-    }
-  } else {
-    startPolling();
-  }
-
-  return () => {
-    closed = true;
-    stopPolling();
-    es?.close();
-    es = null;
-  };
-}
 
 // Stateful in-memory mock controller used outside live host (browser preview / Vitest).
 let mockState: WorkspaceSummary = createMockWorkspace("x-origin");
@@ -366,297 +94,11 @@ let mockActiveJob: OllamaJobStatus | null = null;
 let mockCancelRequested = false;
 let mockActiveForces: ActiveForceEntry[] = [];
 let mockBreakpointSeq = 2;
-let mockBreakpoints: BreakpointEntry[] = [
-  {
-    id: 1,
-    kind: "line",
-    enabled: true,
-    file: "demo/x_origin_pipe.sv",
-    line: 15,
-    hit_count: 1,
-  },
-  {
-    id: 2,
-    kind: "signal",
-    enabled: true,
-    signal: "x_origin_pipe.data_out",
-    condition_value: "8'hxx",
-    hit_count: 1,
-  },
-];
-
-function buildMockCoverage(): CoverageReportPayload {
-  return {
-    overall_pct: 76.4,
-    functional_pct: 72.5,
-    code_coverage: {
-      line: { covered: 28, total: 34, pct: 82.4 },
-      branch: { covered: 11, total: 16, pct: 68.8 },
-      toggle: { covered: 44, total: 56, pct: 78.6 },
-      fsm: { covered: 6, total: 8, pct: 75.0 },
-    },
-    covergroups: [
-      {
-        name: "cg_pipe_txn",
-        pct: 72.5,
-        samples: 24,
-        coverpoints: [
-          {
-            name: "cp_rst_phase",
-            pct: 100.0,
-            bins: [
-              { name: "b_rst_low", hits: 3, goal: 1, pct: 100.0 },
-              { name: "b_rst_high", hits: 21, goal: 1, pct: 100.0 },
-            ],
-          },
-          {
-            name: "cp_data_range",
-            pct: 50.0,
-            bins: [
-              { name: "b_zero", hits: 0, goal: 1, pct: 0.0 },
-              { name: "b_low", hits: 14, goal: 1, pct: 100.0 },
-              { name: "b_mid", hits: 10, goal: 1, pct: 100.0 },
-              { name: "b_high", hits: 0, goal: 1, pct: 0.0 },
-            ],
-          },
-        ],
-        crosses: [
-          { name: "x_rst_x_data", pct: 62.5, covered: 5, total: 8 },
-        ],
-      },
-    ],
-    ucis_available: true,
-    ucis_xml_preview: `<UCIS version="1.0" design="${mockState.title}" overall_pct="76.4" functional_pct="72.5" />`,
-  };
-}
-
-function buildMockPower(): PowerReportPayload {
-  return {
-    upf_version: "IEEE 1801-2018 (UPF 3.1)",
-    active_pst_state: "ACTIVE_NORM",
-    domains: [
-      {
-        name: "PD_TOP",
-        scope: "x_origin_pipe",
-        state: "ON",
-        supply_net: "VDD_AON",
-        voltage: "0.85V",
-        isolation_strategy: null,
-        retention_strategy: null,
-        corrupted_signals: 0,
-      },
-      {
-        name: "PD_PIPE",
-        scope: "x_origin_pipe.stage1",
-        state: "RETENTION",
-        supply_net: "VDD_PIPE_SW",
-        voltage: "0.65V",
-        isolation_strategy: "iso_pipe_clamp0 (clamp=0)",
-        retention_strategy: "ret_stage_ff (save/restore)",
-        corrupted_signals: 1,
-      },
-    ],
-    lint_findings: [
-      {
-        id: "upf-lint-1",
-        severity: "warning",
-        code: "UPF-W204",
-        domain: "PD_PIPE",
-        message: "Register stage1_q lacks retention attribute in PD_PIPE sleep transition.",
-        loc: "demo/x_origin_pipe.sv:6",
-      },
-      {
-        id: "upf-lint-2",
-        severity: "info",
-        code: "UPF-I102",
-        domain: "PD_TOP",
-        message: "Always-on supply VDD_AON verified across 2 power states.",
-        loc: null,
-      },
-    ],
-    transitions: [
-      { time: 0, from_state: "BOOT", to_state: "ACTIVE_NORM" },
-      { time: 15, from_state: "ACTIVE_NORM", to_state: "PIPE_RET" },
-    ],
-  };
-}
-
-function buildMockAssertions(): AssertionsReportPayload {
-  return {
-    passed: 2,
-    failed: 1,
-    vacuous: 1,
-    covered: 1,
-    items: [
-      {
-        id: "sva-1",
-        label: "a_no_x_data_out",
-        kind: "assert",
-        status: "FAIL",
-        pass_count: 2,
-        fail_count: 3,
-        vacuous_count: 0,
-        cover_count: 0,
-        first_fail_time: 35,
-        first_hit_time: 15,
-        loc: "demo/x_origin_pipe.sv:34",
-        message: "data_out became 8'hxx after reset deassertion",
-      },
-      {
-        id: "sva-2",
-        label: "a_rst_clears_stage2",
-        kind: "assert",
-        status: "PASS",
-        pass_count: 4,
-        fail_count: 0,
-        vacuous_count: 0,
-        cover_count: 0,
-        first_fail_time: null,
-        first_hit_time: 10,
-        loc: "demo/x_origin_pipe.sv:16",
-        message: "stage2_q cleanly initialized on !rst_n",
-      },
-      {
-        id: "sva-3",
-        label: "a_stall_hold",
-        kind: "assert",
-        status: "VACUOUS",
-        pass_count: 0,
-        fail_count: 0,
-        vacuous_count: 6,
-        cover_count: 0,
-        first_fail_time: null,
-        first_hit_time: 20,
-        loc: "demo/x_origin_pipe.sv:32",
-        message: "Antecedent never triggered in window",
-      },
-      {
-        id: "sva-4",
-        label: "c_pipe_active",
-        kind: "cover",
-        status: "COVERED",
-        pass_count: 0,
-        fail_count: 0,
-        vacuous_count: 0,
-        cover_count: 5,
-        first_fail_time: null,
-        first_hit_time: 25,
-        loc: "demo/x_origin_pipe.sv:33",
-        message: "Pipeline active transfer covered",
-      },
-    ],
-  };
-}
-
-function buildMockDiagnostics(): DiagnosticsReportPayload {
-  return {
-    error_count: 1,
-    warning_count: 2,
-    items: [
-      {
-        id: "diag-1",
-        code: "W2104",
-        severity: "warning",
-        message: "Sequential register 'stage1_q' is not assigned in async/sync reset branch",
-        file: "demo/x_origin_pipe.sv",
-        line: 15,
-        col: 5,
-        snippet: "    if (!rst_n) begin // stage1_q omitted!",
-        caret_len: 10,
-      },
-      {
-        id: "diag-2",
-        code: "E3012",
-        severity: "error",
-        message: "X-propagation detected on output port 'data_out' at t=35",
-        file: "demo/x_origin_pipe.sv",
-        line: 34,
-        col: 7,
-        snippet: "      data_out <= stage2_q;",
-        caret_len: 8,
-      },
-      {
-        id: "diag-3",
-        code: "W1088",
-        severity: "warning",
-        message: "Implicit width match on 8-bit addition expression",
-        file: "demo/x_origin_pipe.sv",
-        line: 32,
-        col: 19,
-        snippet: "      stage1_q <= stage1_q + data_in;",
-        caret_len: 18,
-      },
-    ],
-  };
-}
-
-const DEFAULT_MOCK_MODEL_INFOS: OllamaModelInfo[] = [
-  {
-    name: "qwen2.5-coder:7b",
-    size_bytes: 4_700_000_000,
-    parameter_size: "7.6B",
-    quantization: "Q4_K_M",
-    family: "qwen2",
-    loaded_in_vram: true,
-    context_length: 32768,
-    capabilities: { tools: true, chat: true, vision: false, vision_only_warning: false },
-  },
-  {
-    name: "gemma3:12b",
-    size_bytes: 8_100_000_000,
-    parameter_size: "12.2B",
-    quantization: "Q4_K_M",
-    family: "gemma3",
-    loaded_in_vram: false,
-    context_length: 32768,
-    capabilities: { tools: false, chat: true, vision: false, vision_only_warning: false },
-  },
-  {
-    name: "qwen2.5vl:7b",
-    size_bytes: 6_000_000_000,
-    parameter_size: "8.3B",
-    quantization: "Q4_K_M",
-    family: "qwen25vl",
-    loaded_in_vram: false,
-    context_length: 32768,
-    capabilities: { tools: false, chat: true, vision: true, vision_only_warning: true },
-  },
-];
-
-let mockOllamaStatus: OllamaStatusPayload = {
-  checked: true,
-  reachable: true,
-  url: "http://127.0.0.1:11434",
-  host: "127.0.0.1",
-  port: 11434,
-  models: ["qwen2.5-coder:7b", "gemma3:12b", "qwen2.5vl:7b"],
-  model_infos: structuredClone(DEFAULT_MOCK_MODEL_INFOS),
-  fast_model: "gemma3:12b",
-  coder_model: "qwen2.5-coder:7b",
-  selected_model: "qwen2.5-coder:7b",
-  active_model: "qwen2.5-coder:7b",
-  error: null,
-  checked_at_ms: Date.now(),
-};
-
-let mockCopilotSettings: CopilotSettings = {
-  mode: "agent",
-  keep_alive: "60m",
-  custom_instructions: "",
-  selected_model: "qwen2.5-coder:7b",
-};
-
+let mockBreakpoints: BreakpointEntry[] = createDefaultMockBreakpoints();
+let mockOllamaStatus: OllamaStatusPayload = createDefaultMockOllamaStatus();
+let mockCopilotSettings: CopilotSettings = createDefaultMockCopilotSettings();
 let mockThreadSeq = 1;
-let mockThreads: CopilotThreadDetailPayload[] = [
-  {
-    id: "thread-1",
-    title: "New Chat",
-    turn_count: 0,
-    compaction_count: 0,
-    keep_alive: "60m",
-    messages: [],
-  },
-];
+let mockThreads: CopilotThreadDetailPayload[] = createDefaultMockThreads();
 let mockActiveThreadId = "thread-1";
 
 function notifyMock() {
@@ -664,93 +106,19 @@ function notifyMock() {
   for (const h of mockEventListeners) h.onUiState?.(mockState.ui_state);
 }
 
-function classifyMockIntent(question: string): { intent: PromptIntentKind; usedEvidence: boolean } {
-  const lower = question.trim().toLowerCase().replace(/[!?.]+$/g, "");
-  if (
-    !lower ||
-    ["hi", "hello", "hey", "thanks", "thank you", "help"].includes(lower) ||
-    lower.includes("what is sv++") ||
-    lower.includes("who are you")
-  ) {
-    return { intent: "conversational", usedEvidence: false };
-  }
-  const hasDebugCue =
-    /\b(x-origin|x origin|x-prop|stage1_q|stage2_q|data_out|bus|count|driver|cone|waveform|trace|diff|t_div|assertion|reset|why is|why did|value of|inspect|diagnose)\b/.test(
-      lower,
-    );
-  if (!hasDebugCue) {
-    if (/\b(systemverilog|verilog|always_ff|always_comb|uvm|sva|systemc|upf)\b/.test(lower)) {
-      return { intent: "general_sv", usedEvidence: false };
-    }
-    return { intent: "conversational", usedEvidence: false };
-  }
-  if (/\b(driver|cone|drives)\b/.test(lower)) {
-    return { intent: "driver_cone_debug", usedEvidence: true };
-  }
-  if (/\b(x-origin|x origin|stage1_q|data_out|\bx\b)\b/.test(lower)) {
-    return { intent: "x_origin_debug", usedEvidence: true };
-  }
-  return { intent: "signal_debug", usedEvidence: true };
-}
-
 export function resetMockBackend(demo: DemoKey = "x-origin"): void {
   mockState = createMockWorkspace(demo);
   mockJobSeq = 0;
   mockActiveJob = null;
   mockCancelRequested = false;
-  mockOllamaStatus = {
-    checked: true,
-    reachable: true,
-    url: "http://127.0.0.1:11434",
-    host: "127.0.0.1",
-    port: 11434,
-    models: ["qwen2.5-coder:7b", "gemma3:12b", "qwen2.5vl:7b"],
-    model_infos: structuredClone(DEFAULT_MOCK_MODEL_INFOS),
-    fast_model: "gemma3:12b",
-    coder_model: "qwen2.5-coder:7b",
-    selected_model: "qwen2.5-coder:7b",
-    active_model: "qwen2.5-coder:7b",
-    error: null,
-    checked_at_ms: Date.now(),
-  };
-  mockCopilotSettings = {
-    mode: "agent",
-    keep_alive: "60m",
-    custom_instructions: "",
-    selected_model: "qwen2.5-coder:7b",
-  };
+  mockOllamaStatus = createDefaultMockOllamaStatus();
+  mockCopilotSettings = createDefaultMockCopilotSettings();
   mockThreadSeq = 1;
-  mockThreads = [
-    {
-      id: "thread-1",
-      title: "New Chat",
-      turn_count: 0,
-      compaction_count: 0,
-      keep_alive: "60m",
-      messages: [],
-    },
-  ];
+  mockThreads = createDefaultMockThreads();
   mockActiveThreadId = "thread-1";
   mockActiveForces = [];
   mockBreakpointSeq = 2;
-  mockBreakpoints = [
-    {
-      id: 1,
-      kind: "line",
-      enabled: true,
-      file: "demo/x_origin_pipe.sv",
-      line: 15,
-      hit_count: 1,
-    },
-    {
-      id: 2,
-      kind: "signal",
-      enabled: true,
-      signal: "x_origin_pipe.data_out",
-      condition_value: "8'hxx",
-      hit_count: 1,
-    },
-  ];
+  mockBreakpoints = createDefaultMockBreakpoints();
 }
 
 function applyMockUiCommand(cmd: Record<string, unknown>): UiState {
@@ -1909,7 +1277,7 @@ export const backend = {
     if (isTauriRuntime()) {
       return invokeEndpoint<CoverageReportPayload>("/rpc/coverage");
     }
-    return structuredClone(buildMockCoverage());
+    return structuredClone(buildMockCoverage(mockState.title));
   },
 
   async getPower(): Promise<PowerReportPayload> {
@@ -2091,33 +1459,7 @@ export const backend = {
         ...(time !== undefined ? { time } : {}),
       });
     }
-    const qTime = time ?? mockState.ui_state.viewport.cursor_primary ?? mockState.end_time;
-    const allSigs = mockState.scopes.flatMap((sc) => sc.signals);
-    const idx = allSigs.findIndex((s) => s.path === signal);
-    const nextSig = idx >= 0 && idx + 1 < allSigs.length ? allSigs[idx + 1] : null;
-    const loads = nextSig
-      ? [
-          {
-            signal: nextSig.path,
-            width: nextSig.width,
-            process_kind: "always_ff",
-            source_loc: mockState.source_path ? `${mockState.source_path}:18` : "demo/x_origin_pipe.sv:18",
-            self_feedback: false,
-            value: "8'hXX",
-            has_x: true,
-            has_z: false,
-            last_change_time: qTime,
-          },
-        ]
-      : [];
-    return {
-      schema: "svpp.loads/1",
-      signal,
-      query_time: qTime,
-      source_value: "8'hXX",
-      count: loads.length,
-      loads,
-    };
+    return buildMockActiveLoads(mockState, signal, time);
   },
 
   async sendWcp(command: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -2156,82 +1498,21 @@ export const backend = {
     if (isTauriRuntime()) {
       return invoke<DiffOverlayPayload>("get_diff_overlay", {});
     }
-    return {
-      schema: "svpp.diff_overlay/1",
-      ref_label: "",
-      mismatch_count: 0,
-      first_divergence_time: null,
-      spans: [],
-    };
+    return buildMockEmptyDiffOverlay();
   },
 
   async clearDiffOverlay(): Promise<DiffOverlayPayload> {
     if (isTauriRuntime()) {
       return invoke<DiffOverlayPayload>("clear_diff_overlay", {});
     }
-    return {
-      schema: "svpp.diff_overlay/1",
-      ref_label: "",
-      mismatch_count: 0,
-      first_divergence_time: null,
-      spans: [],
-    };
+    return buildMockEmptyDiffOverlay();
   },
 
   async getUvmReport(): Promise<UvmReportPayload> {
     if (isTauriRuntime()) {
       return invoke<UvmReportPayload>("get_uvm_report", {});
     }
-    const qTime = mockState.ui_state.viewport.cursor_primary ?? mockState.end_time;
-    const components = mockState.scopes.map((sc) => ({
-      name: sc.scope.split(".").pop() ?? sc.scope,
-      path: sc.scope,
-      role: "dut_module",
-      signal_count: sc.signals.length,
-      ports: sc.signals.slice(0, 4).map((s) => s.name),
-      connected: true,
-    }));
-    const ral_registers = mockState.scopes
-      .flatMap((sc) => sc.signals.map((s) => ({ sc, s })))
-      .filter(({ s }) => s.width >= 2)
-      .map(({ sc, s }, idx) => ({
-        block: sc.scope.split(".").pop() ?? sc.scope,
-        name: s.name,
-        signal_path: s.path,
-        offset: `0x${(idx * 4).toString(16).toUpperCase().padStart(4, "0")}`,
-        access: "RW",
-        width: s.width,
-        desired: s.has_x ? `${s.width}'h0` : s.value_at_c1,
-        mirrored: s.has_x ? `${s.width}'h0` : s.value_at_c1,
-        hardware: s.value_at_c1,
-        mismatch: s.has_x,
-        last_access_time: qTime,
-      }));
-    return {
-      schema: "svpp.uvm/1",
-      query_time: qTime,
-      has_uvm_classes: false,
-      components,
-      objections: [
-        {
-          component: components[0]?.path ?? "uvm_test_top",
-          phase: "run_phase",
-          action: "raise",
-          time: 0,
-          count: 1,
-          loc: `${mockState.source_path ?? "top.sv"}:1`,
-        },
-        {
-          component: components[0]?.path ?? "uvm_test_top",
-          phase: "run_phase",
-          action: "drop",
-          time: mockState.end_time,
-          count: 0,
-          loc: `${mockState.source_path ?? "top.sv"}:1`,
-        },
-      ],
-      ral_registers,
-    };
+    return buildMockUvmReport(mockState);
   },
 
   async verifyRtlPatch(
@@ -2246,23 +1527,6 @@ export const backend = {
         ...(maxTime !== undefined ? { maxTime } : {}),
       });
     }
-    const hasSyntaxError = /\bsyntax_error\b|;;/.test(source) || !/\bmodule\b/.test(source);
-    return {
-      schema: "svpp.verify_patch/1",
-      path: path || mockState.source_path || "patched.sv",
-      verdict: hasSyntaxError ? "FAIL" : "PASS",
-      compile_ok: !hasSyntaxError,
-      compile_errors: hasSyntaxError ? [`${path || "patched.sv"}:1: syntax error in candidate patch`] : [],
-      assertions_passed: hasSyntaxError ? 0 : 1,
-      assertions_failed: 0,
-      x_signals_before: 2,
-      x_signals_after: hasSyntaxError ? 2 : 0,
-      x_eliminated: !hasSyntaxError,
-      end_time: hasSyntaxError ? 0 : mockState.end_time,
-      diff_count: hasSyntaxError ? 0 : 1,
-      summary: hasSyntaxError
-        ? "FAIL: 1 compile error(s)"
-        : `PASS: compiled & simulated to t=${mockState.end_time} (X: 2->0, SVA fail: 0, diffs: 1)`,
-    };
+    return buildMockVerifyPatchReceipt(mockState, path, source);
   },
 };

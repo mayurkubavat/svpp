@@ -1,10 +1,13 @@
-// VCS / Verdi-Grade Interactive 4-State + Analog Waveform Viewer (`TraceView`).
+// Interactive 4-State + Analog Waveform Viewer (`TraceView`).
 // Modularized under `src/waveform/`:
 // - `timescale.ts`: SV timescale precision snapping, unit formatting & magnetic edge snap
 // - `markers.ts` + `MarkerStrip.tsx`: named, color-coded markers + `.svppw` persistence
 // - `waveSearch.ts`: forward/backward value, edge & X/Z search + Tab transition stepping
 // - `formatters.ts`: Hex / Bin / Unsigned / Signed / Octal / ASCII + analog scaling
 // - `canvasRenderer.ts`: HiDPI 2D canvas renderer (digital, analog step, analog linear, variable row heights)
+// - `waveDnd.ts`: strict SV++ signal/trace Drag-and-Drop MIME parsing
+// - `traceRows.ts`: pure hierarchical group + expanded bus display-row builder
+// - `WaveScrollbars.tsx`: always-visible vertical & horizontal EDA scrollbars
 // - `WaveformToolbar.tsx`: zoom history, snap-edge, markers, delta-cycle inspector, search bar
 // - `TraceContextMenu.tsx`: Portal right-click menu (`z-index: 10000`, zero occlusion)
 
@@ -26,7 +29,6 @@ import type {
 import {
   findDisplayRowAtY,
   renderWaveformCanvas,
-  rowHeightForDisplayKind,
   RULER_H,
   type DisplayRow,
   type HoverSnapIndicator,
@@ -39,7 +41,6 @@ import {
   colorHexForPreset,
   formatC1Value,
   formatSegValue,
-  synthesizeBitRow,
   TRACE_COLOR_PRESETS,
 } from "../waveform/formatters";
 import { MarkerRulerFlags, MarkersPanel } from "../waveform/MarkerStrip";
@@ -51,7 +52,23 @@ import {
   snapToTimescale,
 } from "../waveform/timescale";
 import { TraceContextMenu } from "../waveform/TraceContextMenu";
+import { buildTraceDisplayRows } from "../waveform/traceRows";
+import {
+  ALLOWED_WAVE_DND_MIMES,
+  DND_REORDER_MIME,
+  DND_SIGNAL_MIME,
+  DND_SIGNALS_MIME,
+  DND_WAVE_TRACE_MIME,
+  extractDroppedSignals,
+  extractReorderPath,
+  hasAllowedWaveDndMime,
+  isTypingElement,
+} from "../waveform/waveDnd";
 import { WaveformToolbar } from "../waveform/WaveformToolbar";
+import {
+  WaveHorizontalScrollbar,
+  WaveVerticalScrollbar,
+} from "../waveform/WaveScrollbars";
 import {
   findAdjacentTransition,
   findNextWaveMatch,
@@ -59,75 +76,17 @@ import {
 } from "../waveform/waveSearch";
 import "../waveform/waveform.css";
 
-export { formatC1Value, formatSegValue, TRACE_COLOR_PRESETS };
-
-export const DND_SIGNAL_MIME = "application/x-svpp-signal";
-export const DND_SIGNALS_MIME = "application/x-svpp-signals";
-export const DND_WAVE_TRACE_MIME = "application/x-svpp-wave-trace";
-export const DND_REORDER_MIME = "application/x-svpp-reorder";
-
-export const ALLOWED_WAVE_DND_MIMES = [
+export {
+  ALLOWED_WAVE_DND_MIMES,
+  DND_REORDER_MIME,
   DND_SIGNAL_MIME,
   DND_SIGNALS_MIME,
   DND_WAVE_TRACE_MIME,
-  DND_REORDER_MIME,
-] as const;
-
-/**
- * Strict DnD MIME check: returns true ONLY for SV++ signal/trace drags.
- * Never returns true for Dockview panel/tab drags so pane rearrangement is never hijacked.
- */
-export function hasAllowedWaveDndMime(dt: DataTransfer | null | undefined): boolean {
-  if (!dt) return false;
-  const types = Array.from(dt.types ?? []);
-  if (types.some((t) => (ALLOWED_WAVE_DND_MIMES as readonly string[]).includes(t))) {
-    return true;
-  }
-  // jsdom test fallback where mock DataTransfer.types is not updated by setData()
-  for (const mime of ALLOWED_WAVE_DND_MIMES) {
-    try {
-      if (dt.getData(mime)) return true;
-    } catch {
-      // ignore restricted dragover read
-    }
-  }
-  return false;
-}
-
-function extractDroppedSignals(dt: DataTransfer | null): string[] {
-  if (!dt) return [];
-  for (const mime of [DND_SIGNALS_MIME, DND_SIGNAL_MIME]) {
-    const raw = dt.getData(mime);
-    if (!raw) continue;
-    try {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        const list = parsed.filter((s): s is string => typeof s === "string" && s.length > 0);
-        if (list.length > 0) return list;
-      } else if (typeof parsed === "string" && parsed.trim().length > 0) {
-        return [parsed.trim()];
-      }
-    } catch {
-      const lines = raw
-        .split(/\r?\n/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-      if (lines.length > 0) return lines;
-    }
-  }
-  return [];
-}
-
-function extractReorderPath(dt: DataTransfer | null): string {
-  if (!dt) return "";
-  return dt.getData(DND_WAVE_TRACE_MIME) || dt.getData(DND_REORDER_MIME) || "";
-}
-
-function isTypingElement(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  const tag = target.tagName;
-  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
-}
+  formatC1Value,
+  formatSegValue,
+  hasAllowedWaveDndMime,
+  TRACE_COLOR_PRESETS,
+};
 
 interface ContextMenuState {
   x: number;
@@ -337,101 +296,10 @@ export function TraceView({
 
   const expandedSet = useMemo(() => new Set(expandedBuses), [expandedBuses]);
 
-  const { displayRows, totalH } = useMemo(() => {
-    const out: DisplayRow[] = [];
-    const groupedMap = new Map<string, { row: SignalTraceRow; rawIndex: number }[]>();
-    const ungrouped: { row: SignalTraceRow; rawIndex: number }[] = [];
-
-    const validGroupIds = new Set(traceGroups.map((g) => g.id));
-    rows.forEach((row, rawIndex) => {
-      const gid = traceSignalConfigs[row.path]?.groupId ?? null;
-      if (gid && validGroupIds.has(gid)) {
-        const list = groupedMap.get(gid) ?? [];
-        list.push({ row, rawIndex });
-        groupedMap.set(gid, list);
-      } else {
-        ungrouped.push({ row, rawIndex });
-      }
-    });
-
-    const childGroupsMap = new Map<string | null, TraceGroup[]>();
-    for (const grp of traceGroups) {
-      const parentKey =
-        grp.parentId && validGroupIds.has(grp.parentId) && grp.parentId !== grp.id
-          ? grp.parentId
-          : null;
-      const list = childGroupsMap.get(parentKey) ?? [];
-      list.push(grp);
-      childGroupsMap.set(parentKey, list);
-    }
-
-    const countGroupDescendants = (gid: string, seen = new Set<string>()): number => {
-      if (seen.has(gid)) return 0;
-      seen.add(gid);
-      let total = (groupedMap.get(gid) ?? []).length;
-      for (const child of childGroupsMap.get(gid) ?? []) {
-        total += countGroupDescendants(child.id, seen);
-      }
-      return total;
-    };
-
-    let curY = RULER_H;
-
-    const pushSignalAndBits = (row: SignalTraceRow, rawIndex: number, depth: number) => {
-      const cfg = traceSignalConfigs[row.path] ?? {};
-      const isExpanded = row.width > 1 && expandedSet.has(row.path);
-      const sigH = rowHeightForDisplayKind("signal", cfg);
-      out.push({ kind: "signal", row, cfg, isExpanded, rawIndex, depth, height: sigH, y: curY });
-      curY += sigH;
-      if (isExpanded) {
-        const maxBits = Math.min(row.width, 32);
-        const bitH = rowHeightForDisplayKind("bit");
-        for (let b = maxBits - 1; b >= 0; b--) {
-          out.push({
-            kind: "bit",
-            parentPath: row.path,
-            bitIndex: b,
-            row: synthesizeBitRow(row, b),
-            cfg,
-            depth,
-            height: bitH,
-            y: curY,
-          });
-          curY += bitH;
-        }
-      }
-    };
-
-    const visitedGroups = new Set<string>();
-    const visitGroup = (grp: TraceGroup, depth: number) => {
-      if (visitedGroups.has(grp.id)) return;
-      visitedGroups.add(grp.id);
-      const members = groupedMap.get(grp.id) ?? [];
-      const memberCount = countGroupDescendants(grp.id);
-      const grpH = rowHeightForDisplayKind("group");
-      out.push({ kind: "group", group: grp, memberCount, depth, height: grpH, y: curY });
-      curY += grpH;
-      if (!grp.collapsed) {
-        for (const m of members) {
-          pushSignalAndBits(m.row, m.rawIndex, depth + 1);
-        }
-        for (const child of childGroupsMap.get(grp.id) ?? []) {
-          visitGroup(child, depth + 1);
-        }
-      }
-    };
-
-    for (const rootGrp of childGroupsMap.get(null) ?? []) {
-      visitGroup(rootGrp, 0);
-    }
-
-    for (const u of ungrouped) {
-      pushSignalAndBits(u.row, u.rawIndex, 0);
-    }
-
-    const total = Math.max(RULER_H + 36, curY + 8);
-    return { displayRows: out, totalH: total };
-  }, [rows, traceGroups, traceSignalConfigs, expandedSet]);
+  const { displayRows, totalH } = useMemo(
+    () => buildTraceDisplayRows(rows, traceGroups, traceSignalConfigs, expandedSet),
+    [rows, traceGroups, traceSignalConfigs, expandedSet],
+  );
 
   useEffect(() => {
     const host = canvasHostRef.current;
@@ -2182,61 +2050,20 @@ export function TraceView({
         </div>
         </div>
 
-        {/* Always-Visible EDA Vertical Scrollbar (works even when macOS hides overlay scrollbars) */}
-        <div
-          className={`wave-vscroll-col ${canScrollY ? "scrollable" : "full"}`}
-          data-testid="wave-vscroll"
-          aria-label="Waveform vertical scrollbar"
-        >
-          <button
-            type="button"
-            className="wave-vscroll-btn"
-            data-testid="wave-vscroll-up"
-            aria-label="Scroll signals up"
-            disabled={!canScrollY || effectiveScrollTop <= 0}
-            onClick={() => scrollVerticalTo(effectiveScrollTop - Math.max(60, effectiveCanvasH * 0.4))}
-            title="Scroll signals up"
-          >
-            ▲
-          </button>
-          <div
-            ref={vScrollTrackRef}
-            className={`wave-vscroll-track ${canScrollY ? "scrollable" : "full"}`}
-            data-testid="wave-vscroll-track"
-            role="scrollbar"
-            aria-orientation="vertical"
-            aria-valuemin={0}
-            aria-valuemax={maxScrollY}
-            aria-valuenow={effectiveScrollTop}
-            onMouseDown={onVScrollTrackMouseDown}
-          >
-            <div
-              className="wave-vscroll-thumb"
-              data-testid="wave-vscroll-thumb"
-              style={{
-                top: `${vThumbTopPct}%`,
-                height: `${vThumbHeightPct}%`,
-              }}
-              onMouseDown={onVScrollThumbMouseDown}
-              title={
-                canScrollY
-                  ? `Showing ${effectiveCanvasH}px of ${totalH}px (${displayRows.length} rows)`
-                  : `All ${displayRows.length} rows visible`
-              }
-            />
-          </div>
-          <button
-            type="button"
-            className="wave-vscroll-btn"
-            data-testid="wave-vscroll-down"
-            aria-label="Scroll signals down"
-            disabled={!canScrollY || effectiveScrollTop >= maxScrollY}
-            onClick={() => scrollVerticalTo(effectiveScrollTop + Math.max(60, effectiveCanvasH * 0.4))}
-            title="Scroll signals down"
-          >
-            ▼
-          </button>
-        </div>
+        <WaveVerticalScrollbar
+          trackRef={vScrollTrackRef}
+          canScrollY={canScrollY}
+          effectiveScrollTop={effectiveScrollTop}
+          maxScrollY={maxScrollY}
+          effectiveCanvasH={effectiveCanvasH}
+          totalH={totalH}
+          rowCount={displayRows.length}
+          thumbTopPct={vThumbTopPct}
+          thumbHeightPct={vThumbHeightPct}
+          onScrollTo={scrollVerticalTo}
+          onTrackMouseDown={onVScrollTrackMouseDown}
+          onThumbMouseDown={onVScrollThumbMouseDown}
+        />
       </div>
 
       {/* Portal Right-Click Trace Context Menu (z-index: 10000, never occluded!) */}
@@ -2270,58 +2097,21 @@ export function TraceView({
         />
       )}
 
-      {/* Horizontal Timeline Scrollbar (aligned with waveform canvas) */}
-      <div className="wave-hscroll-row" data-testid="wave-hscroll" aria-label="Waveform horizontal scrollbar">
-        <div className="wave-hscroll-spacer small muted mono">
-          {isZoomedIn ? `${(endMax / Math.max(1, visibleSpan)).toFixed(1)}×` : "100%"}
-        </div>
-        <div className="wave-hscroll-controls">
-          <button
-            type="button"
-            className="wave-hscroll-btn"
-            data-testid="wave-hscroll-left"
-            aria-label="Pan waveform left"
-            disabled={!isZoomedIn || tStart <= 0}
-            onClick={() => panWindowByDelta(-Math.max(step, visibleSpan * 0.25))}
-            title="Scroll timeline left"
-          >
-            ◀
-          </button>
-          <div
-            ref={hScrollTrackRef}
-            className={`wave-hscroll-track ${isZoomedIn ? "zoomed" : "full"}`}
-            data-testid="wave-hscroll-track"
-            role="scrollbar"
-            aria-orientation="horizontal"
-            aria-valuemin={0}
-            aria-valuemax={endMax}
-            aria-valuenow={tStart}
-            onMouseDown={onHScrollTrackMouseDown}
-          >
-            <div
-              className="wave-hscroll-thumb"
-              data-testid="wave-hscroll-thumb"
-              style={{
-                left: `${hThumbLeftPct}%`,
-                width: `${hThumbWidthPct}%`,
-              }}
-              onMouseDown={onHScrollThumbMouseDown}
-              title={`Viewport [${formatTimeWithUnit(tStart, timescale)} .. ${formatTimeWithUnit(tEnd, timescale)}] of ${formatTimeWithUnit(endMax, timescale)}`}
-            />
-          </div>
-          <button
-            type="button"
-            className="wave-hscroll-btn"
-            data-testid="wave-hscroll-right"
-            aria-label="Pan waveform right"
-            disabled={!isZoomedIn || tEnd >= endMax}
-            onClick={() => panWindowByDelta(Math.max(step, visibleSpan * 0.25))}
-            title="Scroll timeline right"
-          >
-            ▶
-          </button>
-        </div>
-      </div>
+      <WaveHorizontalScrollbar
+        trackRef={hScrollTrackRef}
+        isZoomedIn={isZoomedIn}
+        tStart={tStart}
+        tEnd={tEnd}
+        endMax={endMax}
+        visibleSpan={visibleSpan}
+        step={step}
+        thumbLeftPct={hThumbLeftPct}
+        thumbWidthPct={hThumbWidthPct}
+        timescale={timescale}
+        onPanDelta={panWindowByDelta}
+        onTrackMouseDown={onHScrollTrackMouseDown}
+        onThumbMouseDown={onHScrollThumbMouseDown}
+      />
 
       {/* Compact Single-Line Footer */}
       <div className="trace-footer small muted mono">
