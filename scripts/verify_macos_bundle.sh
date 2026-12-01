@@ -335,10 +335,11 @@ PYEOF
     if [[ -z "${ent_xml}" ]]; then
       fail "No embedded entitlements found on signed ${app}"
     else
-      if ENT_XML="${ent_xml}" python3 - "${mode}" <<'PYEOF'
-import os, plistlib, sys
+      if ENT_XML="${ent_xml}" python3 - "${mode}" "${contents}/embedded.provisionprofile" <<'PYEOF'
+import os, plistlib, subprocess, sys
 
 mode = sys.argv[1]
+profile_path = sys.argv[2]
 raw = os.environ["ENT_XML"].encode("utf-8", errors="surrogateescape")
 start = raw.find(b"<?xml")
 if start < 0:
@@ -351,6 +352,15 @@ if mode == "mas":
     for req in ("com.apple.security.app-sandbox", "com.apple.security.files.user-selected.read-write"):
         if d.get(req) is not True:
             errors.append(f"MAS bundle missing required entitlement {req}=true")
+    if os.path.isfile(profile_path):
+        cms = subprocess.check_output(["security", "cms", "-D", "-i", profile_path], stderr=subprocess.DEVNULL)
+        prof_ent = plistlib.loads(cms).get("Entitlements", {})
+        for key in ("com.apple.application-identifier", "com.apple.developer.team-identifier"):
+            expected_val = prof_ent.get(key)
+            if expected_val and d.get(key) != expected_val:
+                errors.append(
+                    f"MAS bundle entitlement {key}={d.get(key)!r} does not match provisioning profile {expected_val!r} (ITMS-90886)"
+                )
     forbidden_exact = {
         "com.apple.security.network.server",
         "com.apple.security.cs.disable-library-validation",

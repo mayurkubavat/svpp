@@ -456,12 +456,42 @@ if [[ "${MODE}" == "mas" ]]; then
   cp "${PROFILE_PATH}" "${APP_DIR}/Contents/embedded.provisionprofile"
 
   SIGN_ID="${MAS_APP_SIGN_ID}"
-  ENTITLEMENTS="${REPO_ROOT}/packaging/macos/entitlements-mas.plist"
+  BASE_ENTITLEMENTS="${REPO_ROOT}/packaging/macos/entitlements-mas.plist"
   # Guard against forbidden entitlements in MAS plist (including network.server, Guideline 2.4.5)
-  if grep -Eq 'disable-library-validation|allow-jit|allow-unsigned-executable-memory|temporary-exception|network\.server' "${ENTITLEMENTS}"; then
-    echo "ERROR: forbidden entitlement found in ${ENTITLEMENTS}" >&2
+  if grep -Eq 'disable-library-validation|allow-jit|allow-unsigned-executable-memory|temporary-exception|network\.server' "${BASE_ENTITLEMENTS}"; then
+    echo "ERROR: forbidden entitlement found in ${BASE_ENTITLEMENTS}" >&2
     exit 1
   fi
+  # Merge com.apple.application-identifier & com.apple.developer.team-identifier from the
+  # embedded provisioning profile (matching Xcode archive signing and fixing ITMS-90886 so
+  # MAS builds are eligible for macOS TestFlight without hardcoding Team IDs in git).
+  ENTITLEMENTS="${ASSET_TMP_DIR}/entitlements-mas-merged.plist"
+  python3 - "${BASE_ENTITLEMENTS}" "${APP_DIR}/Contents/embedded.provisionprofile" "${PLIST_PATH}" "${ENTITLEMENTS}" <<'PYEOF'
+import plistlib, subprocess, sys
+
+base_path, profile_path, info_path, out_path = sys.argv[1:5]
+with open(base_path, "rb") as f:
+    ent = plistlib.load(f)
+with open(info_path, "rb") as f:
+    bundle_id = plistlib.load(f).get("CFBundleIdentifier", "")
+
+cms = subprocess.check_output(["security", "cms", "-D", "-i", profile_path], stderr=subprocess.DEVNULL)
+prof = plistlib.loads(cms)
+prof_ent = prof.get("Entitlements", {})
+
+app_id = prof_ent.get("com.apple.application-identifier")
+team_id = prof_ent.get("com.apple.developer.team-identifier")
+if not isinstance(app_id, str) or not app_id.endswith(f".{bundle_id}"):
+    print(f"ERROR: provisioning profile application-identifier {app_id!r} does not match bundle id {bundle_id!r}", file=sys.stderr)
+    sys.exit(1)
+
+ent["com.apple.application-identifier"] = app_id
+if isinstance(team_id, str) and team_id:
+    ent["com.apple.developer.team-identifier"] = team_id
+
+with open(out_path, "wb") as f:
+    plistlib.dump(ent, f, fmt=plistlib.FMT_XML)
+PYEOF
 else
   SIGN_ID="${DIRECT_APP_SIGN_ID}"
   ENTITLEMENTS="${REPO_ROOT}/packaging/macos/entitlements-direct.plist"
