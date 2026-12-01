@@ -62,8 +62,16 @@ TEST(SvppStudioHostTest, DemosWaveformWhatIfAndLoopbackDriverServer) {
   const auto tmp_mb = std::filesystem::temp_directory_path() / "svpp_c6_mailbox_test";
   std::filesystem::remove_all(tmp_mb);
 
+  std::filesystem::path dist_dir = SVPP_STUDIO_DIST_DIR;
+  if (!std::filesystem::exists(dist_dir / "index.html")) {
+    dist_dir = tmp_mb / "dist";
+    std::filesystem::create_directories(dist_dir);
+    std::ofstream html(dist_dir / "index.html");
+    html << "<!doctype html><html><body>SV++ Studio Test Fixture</body></html>\n";
+  }
+
   svpp::studio::StudioController ctrl(tmp_mb, 0);
-  svpp::studio::DriverServer server(ctrl, SVPP_STUDIO_DIST_DIR, 0);
+  svpp::studio::DriverServer server(ctrl, dist_dir, 0);
   ASSERT_TRUE(server.Start().has_value());
   ASSERT_GT(server.Port(), 0u);
 
