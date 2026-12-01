@@ -4,7 +4,7 @@
 // and live `/ui/events` SSE pushes (with graceful polling fallback).
 
 import { create } from "zustand";
-import { backend, isTauriRuntime } from "../backend";
+import { backend, isNativeInProcessBridge, isTauriRuntime } from "../backend";
 import { DEFAULT_THEME_ID, STUDIO_THEMES, type ThemeId } from "../themes";
 import { resolveTimescale, snapToTimescale } from "../waveform/timescale";
 import { createPanelsAndSessionSlice } from "./panelsAndSessionSlice";
@@ -105,7 +105,11 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
     applyThemeAttr(get().theme);
     await get().refreshAll();
     void get().refreshPanels();
-    void get().checkOllamaStatus(true);
+    // In Mac App Store sandbox builds, defer optional local Ollama checks until
+    // the user explicitly toggles svAgent on or clicks the refresh control.
+    if (!isNativeInProcessBridge()) {
+      void get().checkOllamaStatus(true);
+    }
     void get().refreshThreads();
     try {
       const settings = await backend.getCopilotSettings();

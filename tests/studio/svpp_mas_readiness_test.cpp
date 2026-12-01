@@ -483,6 +483,17 @@ TEST(SvppMasReadinessTest, MasPurityAuditZeroForbiddenApis) {
   const std::string ds_raw =
       ReadAllText(root / "apps" / "svpp-studio" / "host" / "driver_server.cpp");
   EXPECT_EQ(ds_raw.find("\"0.0.0.0\""), std::string::npos);
+
+  // Guideline 2.4.5 (MAS): entitlements-mas.plist must NOT request network.server,
+  // Info.plist.in must NOT set NSAllowsArbitraryLoads, and main.cpp must route
+  // SVPP_MAS_SANDBOX through the in-process svpp:// bridge.
+  const std::string mas_ent = ReadAllText(root / "packaging" / "macos" / "entitlements-mas.plist");
+  EXPECT_NE(mas_ent.find("com.apple.security.app-sandbox"), std::string::npos);
+  EXPECT_EQ(mas_ent.find("com.apple.security.network.server"), std::string::npos);
+  const std::string info_plist = ReadAllText(root / "packaging" / "macos" / "Info.plist.in");
+  EXPECT_EQ(info_plist.find("NSAllowsArbitraryLoads"), std::string::npos);
+  const std::string main_raw = ReadAllText(root / "apps" / "svpp-studio" / "host" / "main.cpp");
+  EXPECT_NE(main_raw.find("svpp://app/index.html"), std::string::npos);
 }
 
 }  // namespace

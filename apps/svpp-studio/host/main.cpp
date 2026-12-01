@@ -17,22 +17,27 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
 
+#if !(defined(__APPLE__) && defined(SVPP_MAS_SANDBOX))
 #include "driver_server.hpp"
+#endif
 #include "native_host.hpp"
 #include "studio_controller.hpp"
 
 namespace {
 
+#if !(defined(__APPLE__) && defined(SVPP_MAS_SANDBOX))
 std::atomic<bool> g_stop_web{false};
 
 void OnSignal(int /*sig*/) {
   g_stop_web.store(true);
 }
+#endif
 
 std::filesystem::path ResolveExecutablePath(const char* argv0) {
   std::error_code ec;
@@ -110,6 +115,7 @@ int main(int argc, char** argv) {
   const std::filesystem::path exe_path = ResolveExecutablePath(argc > 0 ? argv[0] : "svpp-studio");
   std::filesystem::path dist_dir = FindDistDir(exe_path);
 
+#if !(defined(__APPLE__) && defined(SVPP_MAS_SANDBOX))
   if (const char* snap_common = std::getenv("SNAP_USER_COMMON");
       snap_common != nullptr && snap_common[0] != '\0') {
     mailbox_dir = std::filesystem::path(snap_common) / "live-bridge";
@@ -119,6 +125,7 @@ int main(int argc, char** argv) {
   } else if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
     mailbox_dir = std::filesystem::path(home) / ".svpp" / "live-bridge";
   }
+#endif
 
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
@@ -147,34 +154,71 @@ int main(int argc, char** argv) {
     }
   }
 
-  svpp::studio::StudioController controller(mailbox_dir, driver_port);
-  controller.SetExecutablePath(exe_path);
+  auto controller = std::make_shared<svpp::studio::StudioController>(mailbox_dir, driver_port);
+  controller->SetExecutablePath(exe_path);
   if (ollama_port.has_value()) {
-    controller.SetOllamaEndpoint({.host = "127.0.0.1", .port = *ollama_port, .timeout_ms = 10000});
+    controller->SetOllamaEndpoint({.host = "127.0.0.1", .port = *ollama_port, .timeout_ms = 10000});
   }
+#if defined(__APPLE__) && defined(SVPP_MAS_SANDBOX)
+  controller->SetNativeFilePicker(svpp::studio::PickNativeDesktopFile);
+  controller->SetNativeFolderPicker(svpp::studio::PickNativeDesktopFolder);
+  controller->SetNativeSavePicker(svpp::studio::PickNativeDesktopSavePath);
+#else
   if (!web_only) {
-    controller.SetNativeFilePicker(svpp::studio::PickNativeDesktopFile);
-    controller.SetNativeFolderPicker(svpp::studio::PickNativeDesktopFolder);
-    controller.SetNativeSavePicker(svpp::studio::PickNativeDesktopSavePath);
+    controller->SetNativeFilePicker(svpp::studio::PickNativeDesktopFile);
+    controller->SetNativeFolderPicker(svpp::studio::PickNativeDesktopFolder);
+    controller->SetNativeSavePicker(svpp::studio::PickNativeDesktopSavePath);
   }
+#endif
   if (open_file.has_value()) {
-    if (auto st = controller.LoadFile(*open_file); !st.has_value()) {
+    if (auto st = controller->LoadFile(*open_file); !st.has_value()) {
       fmt::print(stderr, "warning: {}\n", st.error().Format());
     }
   }
   if (layout_file.has_value()) {
-    if (auto st = controller.LoadFile(*layout_file); !st.has_value()) {
+    if (auto st = controller->LoadFile(*layout_file); !st.has_value()) {
       fmt::print(stderr, "warning: {}\n", st.error().Format());
     }
   }
 
-  svpp::studio::DriverServer server(controller, dist_dir, driver_port);
+#if defined(__APPLE__) && defined(SVPP_MAS_SANDBOX)
+  // Mac App Store App Sandbox mode: never bind/listen on any TCP socket.
+  // Static assets, RPCs, and live UI events flow in-process via
+  // WKURLSchemeHandler (`svpp://app/`) + WKScriptMessageHandlerWithReply.
+  (void)web_only;
+  controller->SetDriverPort(0);
+  const std::string url = "svpp://app/index.html";
+
+  svpp::studio::NativeHostCallbacks callbacks;
+  callbacks.on_open_file = [controller](const std::string& path) -> bool {
+    if (auto st = controller->LoadFile(path); !st.has_value()) {
+      fmt::print(stderr, "warning: {}\n", st.error().Format());
+      return false;
+    }
+    return true;
+  };
+  callbacks.on_open_folder = [controller](const std::string& folder) -> bool {
+    if (auto st = controller->LoadFolder(folder); !st.has_value()) {
+      fmt::print(stderr, "warning: {}\n", st.error().Format());
+      return false;
+    }
+    return true;
+  };
+  callbacks.on_shutdown = []() { svpp::studio::ReleaseNativeSecurityScopedResources(); };
+  callbacks.in_process_controller = controller;
+  callbacks.in_process_dist_dir = dist_dir;
+
+  const int rc = svpp::studio::RunNativeDesktopWindow(url, "SV++", std::move(callbacks));
+  svpp::studio::ReleaseNativeSecurityScopedResources();
+  return rc;
+#else
+  svpp::studio::DriverServer server(*controller, dist_dir, driver_port);
   if (auto st = server.Start(); !st.has_value()) {
     fmt::print(stderr, "error: {}\n", st.error().Format());
     return 1;
   }
   // Propagate the actual bound loopback port (e.g. after ephemeral fallback on EADDRINUSE).
-  controller.SetDriverPort(server.Port());
+  controller->SetDriverPort(server.Port());
 
   const std::string url = fmt::format("http://127.0.0.1:{}/", server.Port());
   if (web_only) {
@@ -189,15 +233,15 @@ int main(int argc, char** argv) {
   }
 
   svpp::studio::NativeHostCallbacks callbacks;
-  callbacks.on_open_file = [&controller](const std::string& path) -> bool {
-    if (auto st = controller.LoadFile(path); !st.has_value()) {
+  callbacks.on_open_file = [controller](const std::string& path) -> bool {
+    if (auto st = controller->LoadFile(path); !st.has_value()) {
       fmt::print(stderr, "warning: {}\n", st.error().Format());
       return false;
     }
     return true;
   };
-  callbacks.on_open_folder = [&controller](const std::string& folder) -> bool {
-    if (auto st = controller.LoadFolder(folder); !st.has_value()) {
+  callbacks.on_open_folder = [controller](const std::string& folder) -> bool {
+    if (auto st = controller->LoadFolder(folder); !st.has_value()) {
       fmt::print(stderr, "warning: {}\n", st.error().Format());
       return false;
     }
@@ -209,4 +253,5 @@ int main(int argc, char** argv) {
   server.Stop();
   svpp::studio::ReleaseNativeSecurityScopedResources();
   return rc;
+#endif
 }

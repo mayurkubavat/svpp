@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -385,6 +386,58 @@ Result<std::string> StudioController::DispatchRpc(std::string_view method,
       yyjson_mut_doc_set_root(d, yyjson_mut_strncpy(d, chosen->data(), chosen->size()));
       return detail::WriteMut(d);
     }
+    if (method == "save_text_file") {
+      auto target_path = detail::OptStr(args, "path");
+      if (!target_path.has_value() || target_path->empty()) {
+        NativeSavePicker picker;
+        {
+          const std::scoped_lock lk(mu_);
+          picker = native_save_picker_;
+        }
+        if (picker) {
+          NativeSaveDialogOptions opts;
+          opts.title = detail::OptStr(args, "title").value_or("Save File");
+          opts.default_name = detail::OptStr(args, "defaultName").value_or("export.txt");
+          if (args != nullptr && yyjson_is_obj(args)) {
+            if (yyjson_val* exts = yyjson_obj_get(args, "extensions");
+                exts != nullptr && yyjson_is_arr(exts)) {
+              size_t idx = 0;
+              size_t max = 0;
+              yyjson_val* item = nullptr;
+              yyjson_arr_foreach(exts, idx, max, item) {
+                if (yyjson_is_str(item)) {
+                  opts.allowed_extensions.emplace_back(yyjson_get_str(item), yyjson_get_len(item));
+                }
+              }
+            }
+          }
+          target_path = picker(opts);
+        }
+      }
+      if (!target_path.has_value() || target_path->empty()) {
+        return std::string(R"({"saved":false,"cancelled":true,"path":null})");
+      }
+      const std::string content = detail::OptStr(args, "content").value_or(std::string{});
+      std::ofstream out(*target_path, std::ios::binary | std::ios::trunc);
+      if (!out.is_open()) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kIo, fmt::format("failed to open '{}' for writing", *target_path)));
+      }
+      out.write(content.data(), static_cast<std::streamsize>(content.size()));
+      if (!out.good()) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kIo, fmt::format("failed to write '{}'", *target_path)));
+      }
+      yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+      yyjson_mut_val* r = yyjson_mut_obj(d);
+      yyjson_mut_doc_set_root(d, r);
+      yyjson_mut_obj_add_bool(d, r, "saved", true);
+      yyjson_mut_obj_add_bool(d, r, "cancelled", false);
+      yyjson_mut_obj_add_strncpy(d, r, "path", target_path->data(), target_path->size());
+      yyjson_mut_obj_add_uint(d, r, "bytes", static_cast<uint64_t>(content.size()));
+      return detail::WriteMut(d);
+    }
+
     if (method == "save_layout" || method == "save_layout_as") {
       auto target_path = detail::OptStr(args, "path");
       if (!target_path.has_value() || target_path->empty()) {

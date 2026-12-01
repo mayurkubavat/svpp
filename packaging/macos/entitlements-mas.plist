@@ -8,10 +8,9 @@
   <!-- Allow opening user-selected RTL/waveform files & project folders and saving reports/layouts -->
   <key>com.apple.security.files.user-selected.read-write</key>
   <true/>
-  <!-- Localhost-only WKWebView loopback bridge (127.0.0.1:7474 with ephemeral port fallback) -->
-  <key>com.apple.security.network.server</key>
-  <true/>
-  <!-- Localhost-only outbound connections (127.0.0.1 bridge & optional local Ollama 127.0.0.1:11434) -->
+  <!-- Optional outbound-only local Ollama connection (127.0.0.1:11434) when user toggles svAgent on.
+       UI <-> C++23 simulation IPC runs strictly in-process via WKURLSchemeHandler +
+       WKScriptMessageHandlerWithReply (zero listening sockets; no inbound listener entitlement). -->
   <key>com.apple.security.network.client</key>
   <true/>
 </dict>

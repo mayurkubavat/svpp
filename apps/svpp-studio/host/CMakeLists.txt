@@ -13,8 +13,10 @@ set(SVPP_STUDIO_HOST_SOURCES
   studio_wcp.cpp
   studio_phase3c.cpp
   copilot_tools.cpp
-  driver_server.cpp
 )
+if(NOT (APPLE AND SVPP_MAS_SANDBOX))
+  list(APPEND SVPP_STUDIO_HOST_SOURCES driver_server.cpp)
+endif()
 
 add_library(svpp_studio_core STATIC ${SVPP_STUDIO_HOST_SOURCES})
 add_library(svpp::studio_core ALIAS svpp_studio_core)

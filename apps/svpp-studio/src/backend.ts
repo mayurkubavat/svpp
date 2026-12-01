@@ -33,11 +33,13 @@ import {
   connectLiveEventStream,
   invoke,
   invokeEndpoint,
+  isNativeInProcessBridge,
   isNativeMacOsRuntime,
   isTauriRuntime,
   type StudioEventHandlers,
   type UnlistenFn,
 } from "./backend/rpcTransport";
+export { isNativeInProcessBridge };
 import type {
   ActiveForceEntry,
   ActiveLoadsPayload,
@@ -334,6 +336,28 @@ export const backend = {
       });
     }
     return null;
+  },
+
+  async saveTextFile(opts: {
+    title?: string;
+    defaultName?: string;
+    extensions?: string[];
+    content: string;
+    path?: string | null;
+  }): Promise<{ saved: boolean; cancelled?: boolean; path: string | null; bytes?: number }> {
+    if (isTauriRuntime()) {
+      return invoke<{ saved: boolean; cancelled?: boolean; path: string | null; bytes?: number }>(
+        "save_text_file",
+        {
+          ...(opts.title ? { title: opts.title } : {}),
+          ...(opts.defaultName ? { defaultName: opts.defaultName } : {}),
+          ...(opts.extensions ? { extensions: opts.extensions } : {}),
+          ...(opts.path ? { path: opts.path } : {}),
+          content: opts.content,
+        },
+      );
+    }
+    return { saved: false, cancelled: true, path: null };
   },
 
   async saveLayoutAs(opts?: {

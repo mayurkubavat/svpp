@@ -1,7 +1,7 @@
 // Waveform groups, per-signal display config, `.svppw` layout persistence,
 // markers, WaveDrom-style relations/folds/refClock, zoom history, and signal-source jump slice.
 
-import { backend } from "../backend";
+import { backend, isTauriRuntime } from "../backend";
 import type {
   SvppwLayout,
   TraceSignalConfig,
@@ -203,6 +203,20 @@ export function createWaveLayoutSlice(
     saveSvppwLayout() {
       const layout = get().serializeSvppwLayout();
       const json = JSON.stringify(layout, null, 2);
+      const markerCnt = layout.markers?.length ?? 0;
+      if (isTauriRuntime()) {
+        void backend
+          .saveLayoutAs({ content: json })
+          .then((res) => {
+            if (res.saved) {
+              set({
+                statusMessage: `Saved .svppw layout (${layout.signals.length} signals, ${layout.groups.length} groups, ${markerCnt} markers)`,
+              });
+            }
+          })
+          .catch((e) => set({ errorMessage: String(e) }));
+        return json;
+      }
       if (typeof window !== "undefined" && typeof Blob !== "undefined") {
         try {
           const blob = new Blob([json], { type: "application/json" });
@@ -216,7 +230,6 @@ export function createWaveLayoutSlice(
           // jsdom fallback
         }
       }
-      const markerCnt = layout.markers?.length ?? 0;
       set({
         statusMessage: `Saved .svppw layout (${layout.signals.length} signals, ${layout.groups.length} groups, ${markerCnt} markers)`,
       });

@@ -49,7 +49,16 @@ const GUIDE_GROUPS: GuideGroup[] = [
       { keys: "↑ / ↓ (empty composer)", label: "Recall previous prompts from session history" },
       { keys: "⇧Tab", label: "Toggle Agent (auto-tool) vs Ask (HITL approval) mode" },
       { keys: "Esc", label: "Dismiss autocomplete popover or cancel active generation" },
-      { keys: "Driver", label: "POST /ui/command pushes real-time svpp://ui-state updates", api: "127.0.0.1:7474" },
+      ...(typeof window !== "undefined" &&
+      (window as unknown as { __SVPP_IN_PROCESS_BRIDGE__?: boolean }).__SVPP_IN_PROCESS_BRIDGE__
+        ? []
+        : [
+            {
+              keys: "Driver",
+              label: "POST /ui/command pushes real-time svpp://ui-state updates",
+              api: "127.0.0.1:7474",
+            },
+          ]),
     ],
   },
   {

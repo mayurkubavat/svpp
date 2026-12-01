@@ -18,18 +18,19 @@ In Apple App Store Connect privacy terms, SV++ falls under **Data Not Collected*
 
 ## 2. Local On-Device Execution
 
-SystemVerilog (IEEE 1800-2023), UVM 1.2, SystemVerilog Assertions (SVA), Constrained Random Verification (CRV), Functional and RTL Code Coverage (UCIS), UPF 3.1 low-power analysis, SystemC co-simulation, and waveform rendering execute locally on your machine.
+SystemVerilog (IEEE 1800-2023), Accellera UVM 1.2, SystemVerilog Assertions (SVA), RTL Code Coverage (Line/Branch/Toggle/FSM + UCIS XML export), and waveform rendering execute locally on your machine. (Direct CLI/desktop editions additionally support optional local CRV, functional coverage, UPF 3.1, and SystemC adapters.)
 
 Your RTL source files, testbenches, waveforms (`.vcd`, `.fst`), layout files (`.svppw`, `.gtkw`, `.svpp-session`), and coverage reports stay on your device.
 
 ---
 
-## 3. Loopback Architecture (`127.0.0.1` Only)
+## 3. Local Architecture (Zero Cloud Dependencies)
 
 SV++ pairs a native C++23 host binary with an embedded webview workbench (`WKWebView` on macOS, `WebKitGTK` on Linux):
 
-- **Internal Loopback Bridge (`127.0.0.1`):** The simulation engine communicates with the embedded workbench UI over the local loopback interface (`127.0.0.1`, default port `7474` with automatic ephemeral port fallback). The server never binds to external interfaces (`0.0.0.0`) and does not accept remote connections.
-- **Optional Local `svAgent` (`127.0.0.1:11434`):** The right-pane `svAgent` window is off by default. Users who toggle it on may optionally connect it to a locally installed Ollama server at `127.0.0.1:11434`. Connections are user-initiated, restricted to loopback (`127.0.0.1`), and never contact cloud APIs. Without Ollama running, SV++ runs offline with no network activity.
+- **Mac App Store In-Process Bridge (Zero Listening Sockets):** The Mac App Store edition runs inside Apple's App Sandbox with **no `com.apple.security.network.server` entitlement** and opens **zero listening network ports**. All UI assets, simulation RPCs, and live waveform/state updates flow strictly in-process via `WKURLSchemeHandler` (`svpp://app/`) and `WKScriptMessageHandlerWithReply`.
+- **Direct / Linux Loopback Bridge (`127.0.0.1` Only):** The non-sandboxed Direct macOS and Linux Snap editions communicate over the local loopback interface (`127.0.0.1`, default port `7474` with automatic ephemeral fallback) so local CLI/MCP automation can interact with the workbench. They never bind to external interfaces (`0.0.0.0`) and never accept remote connections.
+- **Optional Local `svAgent` (`127.0.0.1:11434`):** The right-pane `svAgent` window is off by default and initiates **zero network connections at startup**. Users who toggle it on may optionally connect to a locally installed Ollama server at `127.0.0.1:11434`. Connections are strictly user-initiated, restricted to loopback (`127.0.0.1`), and never contact cloud APIs. Without Ollama running, SV++ runs 100% offline with zero network activity.
 
 ---
 

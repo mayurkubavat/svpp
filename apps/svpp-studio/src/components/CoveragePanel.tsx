@@ -195,9 +195,9 @@ export function CoveragePanel({
               </div>
             </section>
 
-            <section className="panel-section" aria-label="Functional covergroups">
+            <section className="panel-section" aria-label="Covergroups">
               <div className="panel-section-title small strong">
-                Functional Covergroups (FC4SC · {report.functional_pct.toFixed(1)}%)
+                Covergroups ({report.functional_pct.toFixed(1)}%)
               </div>
               {filteredGroups.length === 0 ? (
                 <p className="empty small">

@@ -325,7 +325,7 @@ export function ContextBar({
           aria-label="Coverage Panel"
           data-testid="tb-panel-coverage"
           onClick={() => onOpenPanel("coverage")}
-          title="FC4SC & RTL Code Coverage / UCIS Panel"
+          title="RTL Code Coverage & UCIS Panel"
         >
           <CoverageIcon />
         </button>

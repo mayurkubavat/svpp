@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { backend, isNativeMacOsRuntime, isTauriRuntime } from "./backend";
+import { backend, isNativeInProcessBridge, isNativeMacOsRuntime, isTauriRuntime } from "./backend";
 import {
   installStudioAutomationBus,
   registerPaneVisibilityForAutomation,
@@ -481,14 +481,14 @@ export function App() {
             onClick: () => void store.loadDemo("x-origin"),
           },
           {
-            label: "Demo: 4-bit Sync Counter",
-            hint: "demo/sync_counter.sv",
+            label: "Demo: 8-bit Sync Counter",
+            hint: "demo/counter_top.sv",
             checked: workspace?.demo_key === "counter",
             onClick: () => void store.loadDemo("counter"),
           },
           {
             label: "Demo: Tri-State Bus Contention",
-            hint: "demo/tristate_bus.sv",
+            hint: "demo/tristate_top.sv",
             checked: workspace?.demo_key === "tristate",
             onClick: () => void store.loadDemo("tristate"),
           },
@@ -787,6 +787,13 @@ export function App() {
           report={coverageReport}
           knownSignals={allSignals.map((s) => s.path)}
           onRefresh={() => void store.refreshCoverage()}
+          onExportUcis={
+            isTauriRuntime()
+              ? () => {
+                  void backend.exportUcis();
+                }
+              : undefined
+          }
           onAddSignalsToWave={(paths) => {
             void store.addSignalsToWaveform(paths);
             store.openDockPanel("waveform");
@@ -892,9 +899,12 @@ export function App() {
   );
 
   const rev = workspace?.ui_state.revision ?? 0;
+  const inProcessMas = isNativeInProcessBridge();
   const driverLabel = workspace?.driver_port
     ? `127.0.0.1:${workspace.driver_port} • rev #${rev}`
-    : `driver: off • rev #${rev}`;
+    : inProcessMas
+      ? `sandboxed • rev #${rev}`
+      : `driver: off • rev #${rev}`;
   const mcpMailbox = workspace?.mcp_bridge;
   const mcpLabel = mcpMailbox?.enabled
     ? mcpMailbox.commands_processed > 0
@@ -949,33 +959,37 @@ export function App() {
 
         {/* Compact Status Dots + Theme + Command Palette + Shortcuts */}
         <div className="toolbar-right-cluster">
-          <button
-            type="button"
-            className="driver-pill ollama-pill mono small"
-            data-testid="ollama-status-pill"
-            onClick={() => void store.checkOllamaStatus(true)}
-            title={
-              ollamaStatus?.reachable
-                ? `Local Ollama (${ollamaStatus.url}) · models: ${ollamaStatus.models.join(", ") || "none"}. Click to refresh.`
-                : `Local Ollama (${workspace?.ollama_url ?? "http://127.0.0.1:11434"})${ollamaStatus?.error ? ` · ${ollamaStatus.error}` : ""}. Click to re-check.`
-            }
-          >
-            <span className={`driver-dot ${ollamaDotClass}`} />
-            <span className="pill-compact-label">{ollamaPillLabel}</span>
-          </button>
+          {(!inProcessMas || paneVisibility.right || ollamaStatus?.reachable) && (
+            <button
+              type="button"
+              className="driver-pill ollama-pill mono small"
+              data-testid="ollama-status-pill"
+              onClick={() => void store.checkOllamaStatus(true)}
+              title={
+                ollamaStatus?.reachable
+                  ? `Local Ollama (${ollamaStatus.url}) · models: ${ollamaStatus.models.join(", ") || "none"}. Click to refresh.`
+                  : `Local Ollama (${workspace?.ollama_url ?? "http://127.0.0.1:11434"})${ollamaStatus?.error ? ` · ${ollamaStatus.error}` : ""}. Click to re-check.`
+              }
+            >
+              <span className={`driver-dot ${ollamaDotClass}`} />
+              <span className="pill-compact-label">{ollamaPillLabel}</span>
+            </button>
+          )}
 
-          <span
-            className="driver-pill mcp-pill mono small"
-            data-testid="mcp-bridge-pill"
-            title={
-              mcpMailbox?.enabled
-                ? `Live atomic MCP mailbox bridge: ${mcpMailbox.dir ?? "~/.svpp/live-bridge"}${mcpMailbox.last_command ? ` · last: ${mcpMailbox.last_command}` : ""}`
-                : "MCP mailbox bridge disabled (--no-bridge)"
-            }
-          >
-            <span className={`driver-dot ${mcpMailbox?.enabled ? "online" : ""}`} />
-            <span className="pill-compact-label">{mcpLabel}</span>
-          </span>
+          {(!inProcessMas || mcpMailbox?.enabled) && (
+            <span
+              className="driver-pill mcp-pill mono small"
+              data-testid="mcp-bridge-pill"
+              title={
+                mcpMailbox?.enabled
+                  ? `Live atomic MCP mailbox bridge: ${mcpMailbox.dir ?? "~/.svpp/live-bridge"}${mcpMailbox.last_command ? ` · last: ${mcpMailbox.last_command}` : ""}`
+                  : "MCP mailbox bridge disabled (--no-bridge)"
+              }
+            >
+              <span className={`driver-dot ${mcpMailbox?.enabled ? "online" : ""}`} />
+              <span className="pill-compact-label">{mcpLabel}</span>
+            </span>
+          )}
 
           <div className="seg-group" role="group" aria-label="Pane visibility" data-testid="pane-layout-toggles">
             <button
@@ -1097,6 +1111,7 @@ export function App() {
         {showWelcome ? (
           <WelcomePane
             driverPort={workspace?.driver_port ?? null}
+            inProcessBridge={inProcessMas}
             onLoadDemo={(d) => void store.loadDemo(d)}
             onLoadFile={(p) => void store.loadFile(p)}
             onPickFile={() => void store.pickAndLoadFile()}
@@ -1120,13 +1135,23 @@ export function App() {
           {workspace ? `${workspace.signal_count} signals · end_time=${workspace.end_time} ticks` : "Initializing…"}
         </span>
         <span className="spacer" />
-        <span className="driver-pill mono small" data-testid="driver-status-pill" title="Live loopback AI UI driver status">
-          <span className={`driver-dot ${workspace?.driver_port ? "online" : ""}`} />
+        <span
+          className="driver-pill mono small"
+          data-testid="driver-status-pill"
+          title={
+            inProcessMas
+              ? "In-process macOS App Sandbox bridge (zero open listening ports)"
+              : "Live loopback AI UI driver status"
+          }
+        >
+          <span className={`driver-dot ${workspace?.driver_port || inProcessMas ? "online" : ""}`} />
           {driverLabel}
         </span>
         <span className="muted" style={{ marginLeft: 8 }}>
           {isTauriRuntime()
-            ? `C++23 Native Host (${sseMode.toUpperCase()})`
+            ? inProcessMas
+              ? "C++23 Native Host (In-Process)"
+              : `C++23 Native Host (${sseMode.toUpperCase()})`
             : isMcpAppSurface
               ? "MCP App (SEP-1865)"
               : "Web Preview"}
@@ -1177,9 +1202,9 @@ export function App() {
           <div className="diff-modal" role="dialog" aria-modal="true" aria-label="Diff Traces">
             <div className="shortcut-head">
               <div>
-                <h2 className="shortcut-title">Compare Traces (Seam 5: diff_traces)</h2>
+                <h2 className="shortcut-title">Compare Traces (diff_traces)</h2>
                 <p className="shortcut-sub dim small">
-                  Detect T_div divergence and SV→SC 2-state X-guard violations.
+                  Detect T_div divergence and 4-state signal mismatches between reference and DUT traces.
                 </p>
               </div>
               <button type="button" className="btn small" onClick={() => store.setDiffModalOpen(false)}>
@@ -1196,21 +1221,49 @@ export function App() {
             >
               <label className="modal-field small">
                 <span>Reference Trace (.vcd / .fst / .sv)</span>
-                <input
-                  className="welcome-input mono"
-                  placeholder="/path/to/golden_ref.vcd"
-                  value={diffRef}
-                  onChange={(e) => setDiffRef(e.target.value)}
-                />
+                <div style={{ display: "flex", gap: 6 }}>
+                  <input
+                    className="welcome-input mono"
+                    style={{ flex: 1 }}
+                    placeholder="/path/to/golden_ref.vcd"
+                    value={diffRef}
+                    onChange={(e) => setDiffRef(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn small"
+                    onClick={() => {
+                      void backend.pickNativeFile().then((p) => {
+                        if (p) setDiffRef(p);
+                      });
+                    }}
+                  >
+                    Browse…
+                  </button>
+                </div>
               </label>
               <label className="modal-field small">
                 <span>DUT Trace (optional — defaults to active workspace)</span>
-                <input
-                  className="welcome-input mono"
-                  placeholder="Leave blank to compare against active workspace"
-                  value={diffDut}
-                  onChange={(e) => setDiffDut(e.target.value)}
-                />
+                <div style={{ display: "flex", gap: 6 }}>
+                  <input
+                    className="welcome-input mono"
+                    style={{ flex: 1 }}
+                    placeholder="Leave blank to compare against active workspace"
+                    value={diffDut}
+                    onChange={(e) => setDiffDut(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn small"
+                    onClick={() => {
+                      void backend.pickNativeFile().then((p) => {
+                        if (p) setDiffDut(p);
+                      });
+                    }}
+                  >
+                    Browse…
+                  </button>
+                </div>
               </label>
               <label className="modal-field small">
                 <span>Clock Signal (optional posedge sampling)</span>

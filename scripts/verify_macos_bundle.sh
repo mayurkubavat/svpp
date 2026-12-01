@@ -93,6 +93,14 @@ verify_one_bundle() {
     fail "Missing or empty ${res_dir}/AppIcon.icns"
   fi
 
+  if [[ "${mode}" == "mas" ]]; then
+    if [[ -s "${res_dir}/Assets.car" ]]; then
+      pass "Contents/Resources/Assets.car present"
+    else
+      fail "Missing or empty compiled asset catalog ${res_dir}/Assets.car"
+    fi
+  fi
+
   if [[ -s "${res_dir}/dist/index.html" ]]; then
     pass "Contents/Resources/dist/index.html present"
   else
@@ -141,10 +149,11 @@ verify_one_bundle() {
       fail "Info.plist failed plutil -lint"
     fi
 
-    if python3 - "${info_plist}" <<'PYEOF'
+    if python3 - "${info_plist}" "${mode}" <<'PYEOF'
 import plistlib, sys
 
 plist_path = sys.argv[1]
+mode = sys.argv[2]
 with open(plist_path, "rb") as f:
     d = plistlib.load(f)
 
@@ -168,8 +177,17 @@ for k in ("CFBundleShortVersionString", "CFBundleVersion", "LSMinimumSystemVersi
         errors.append(f"{k}={val!r} is missing or has unsubstituted template token")
 
 ats = d.get("NSAppTransportSecurity")
-if not isinstance(ats, dict) or ats.get("NSAllowsLocalNetworking") is not True:
-    errors.append(f"NSAppTransportSecurity.NSAllowsLocalNetworking must be True (got {ats!r})")
+if isinstance(ats, dict) and ats.get("NSAllowsArbitraryLoads") is True:
+    errors.append("NSAppTransportSecurity.NSAllowsArbitraryLoads must not be True")
+if mode == "mas":
+    if ats is not None:
+        errors.append(f"MAS bundle should not declare NSAppTransportSecurity (got {ats!r})")
+    for k in ("CFBundleIconName", "DTXcode", "DTSDKName"):
+        if not isinstance(d.get(k), str) or not d.get(k).strip():
+            errors.append(f"MAS Info.plist missing {k}")
+elif mode == "direct":
+    if not isinstance(ats, dict) or ats.get("NSAllowsLocalNetworking") is not True:
+        errors.append(f"Direct NSAppTransportSecurity.NSAllowsLocalNetworking must be True (got {ats!r})")
 
 exts = set()
 for dt in d.get("CFBundleDocumentTypes", []):
@@ -257,6 +275,51 @@ PYEOF
     pass "Mach-O otool -L & LC_RPATH purity verified across ${#targets[@]} binary/dylib target(s) (0 external leaks)"
   fi
 
+  # 4b. Verify Mach-O LC_BUILD_VERSION minos <= Info.plist LSMinimumSystemVersion (prevents ITMS-90208 & launch crash)
+  local min_os=""
+  min_os="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "${info_plist}" 2>/dev/null || echo '14.0')"
+  if [[ "${mode}" == "mas" ]]; then
+    if python3 - "${min_os}" "${targets[@]}" <<'PYEOF'
+import re, subprocess, sys
+
+def parse_ver(v: str) -> tuple[int, ...]:
+    parts = [int(x) for x in re.findall(r"\d+", v)]
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:3])
+
+limit = parse_ver(sys.argv[1])
+errors = []
+for bin_path in sys.argv[2:]:
+    out = subprocess.check_output(["otool", "-l", bin_path], text=True)
+    m = re.search(r"cmd LC_BUILD_VERSION[\s\S]*?minos\s+([0-9.]+)", out)
+    if not m:
+        errors.append(f"{bin_path}: missing LC_BUILD_VERSION minos")
+        continue
+    minos = m.group(1)
+    if parse_ver(minos) > limit:
+        errors.append(f"{bin_path}: minos {minos} > LSMinimumSystemVersion {sys.argv[1]}")
+if errors:
+    for e in errors:
+        print(f"    Deployment target error: {e}", file=sys.stderr)
+    sys.exit(1)
+PYEOF
+    then
+      pass "Mach-O LC_BUILD_VERSION minos <= LSMinimumSystemVersion (${min_os}) across ${#targets[@]} target(s)"
+    else
+      fail "Mach-O deployment target (minos) exceeds LSMinimumSystemVersion (${min_os})"
+    fi
+
+    # 4c. Verify MAS binary imports zero server-socket or forbidden process/dlopen symbols
+    local bad_syms=""
+    bad_syms="$(nm -u "${macos_dir}/svpp-studio" | grep -E '(^| )(_bind|_listen|_accept|_system|_popen|_fork|_posix_spawn|_dlopen)$' || true)"
+    if [[ -n "${bad_syms}" ]]; then
+      fail "MAS svpp-studio imports forbidden symbol(s): $(echo "${bad_syms}" | tr '\n' ' ')"
+    else
+      pass "MAS svpp-studio imports zero server-socket (_bind/_listen/_accept) or forbidden process/dlopen symbols"
+    fi
+  fi
+
   # 5. Code signature, entitlements, .pkg & .dmg checks
   if [[ "${SKIP_CODESIGN}" -eq 0 ]]; then
     if codesign --verify --deep --strict --verbose=2 "${app}" >/dev/null 2>&1; then
@@ -289,6 +352,7 @@ if mode == "mas":
         if d.get(req) is not True:
             errors.append(f"MAS bundle missing required entitlement {req}=true")
     forbidden_exact = {
+        "com.apple.security.network.server",
         "com.apple.security.cs.disable-library-validation",
         "com.apple.security.cs.allow-jit",
         "com.apple.security.cs.allow-unsigned-executable-memory",

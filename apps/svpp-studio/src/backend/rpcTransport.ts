@@ -34,20 +34,54 @@ export interface StudioEventHandlers {
   onTransportChange?: (mode: SseTransportMode) => void;
 }
 
+interface NativeRpcMessageHandler {
+  postMessage: (payload: Record<string, unknown>) => Promise<string>;
+}
+
+type NativeEventListener = (eventName: string, rawData: string) => void;
+
+interface SvppNativeWindow extends Window {
+  __SVPP_NATIVE_MACOS__?: boolean;
+  __SVPP_IN_PROCESS_BRIDGE__?: boolean;
+  __svppPendingEvents?: Array<[string, string]>;
+  __svppDispatchEvent?: (eventName: string, rawData: string) => void;
+  __svppEventListeners?: Set<NativeEventListener>;
+  webkit?: {
+    messageHandlers?: {
+      svppWindow?: unknown;
+      svppRpc?: NativeRpcMessageHandler;
+    };
+  };
+}
+
+const getNativeRpcHandler = (): NativeRpcMessageHandler | null => {
+  if (typeof window === "undefined") return null;
+  const w = window as unknown as SvppNativeWindow;
+  const h = w.webkit?.messageHandlers?.svppRpc;
+  return h && typeof h.postMessage === "function" ? h : null;
+};
+
+export const isNativeInProcessBridge = (): boolean => {
+  if (typeof window === "undefined") return false;
+  const w = window as unknown as SvppNativeWindow;
+  if (getNativeRpcHandler() !== null || w.__SVPP_IN_PROCESS_BRIDGE__) {
+    return true;
+  }
+  return window.location.protocol === "svpp:";
+};
+
 export const isTauriRuntime = (): boolean =>
   typeof window !== "undefined" &&
   !(import.meta as unknown as { env?: { VITEST?: unknown; MODE?: string } }).env?.VITEST &&
   (import.meta as unknown as { env?: { MODE?: string } }).env?.MODE !== "test" &&
-  window.location.protocol === "http:" &&
-  (window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost") &&
-  window.location.port !== "";
+  (isNativeInProcessBridge() ||
+    (window.location.protocol === "http:" &&
+      (window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost") &&
+      window.location.port !== ""));
 
 export const isNativeMacOsRuntime = (): boolean => {
   if (typeof window === "undefined") return false;
-  const w = window as unknown as {
-    __SVPP_NATIVE_MACOS__?: boolean;
-    webkit?: { messageHandlers?: { svppWindow?: unknown } };
-  };
+  const w = window as unknown as SvppNativeWindow;
   if (w.__SVPP_NATIVE_MACOS__ || w.webkit?.messageHandlers?.svppWindow) {
     return true;
   }
@@ -58,6 +92,18 @@ export const isNativeMacOsRuntime = (): boolean => {
 };
 
 export async function invoke<T>(method: string, args: Record<string, unknown> = {}): Promise<T> {
+  const nativeRpc = getNativeRpcHandler();
+  if (nativeRpc) {
+    const raw = await nativeRpc.postMessage({
+      kind: "rpc",
+      method,
+      argsJson: JSON.stringify(args),
+    });
+    return JSON.parse(raw) as T;
+  }
+  if (isNativeInProcessBridge()) {
+    throw new Error(`SV++ in-process bridge unavailable for RPC '${method}'`);
+  }
   const resp = await fetch("/api/rpc", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -73,6 +119,18 @@ export async function invokeEndpoint<T>(
   endpoint: string,
   body?: Record<string, unknown>,
 ): Promise<T> {
+  const nativeRpc = getNativeRpcHandler();
+  if (nativeRpc) {
+    const raw = await nativeRpc.postMessage({
+      kind: "endpoint",
+      endpoint,
+      bodyJson: body ? JSON.stringify(body) : "",
+    });
+    return JSON.parse(raw) as T;
+  }
+  if (isNativeInProcessBridge()) {
+    throw new Error(`SV++ in-process bridge unavailable for endpoint '${endpoint}'`);
+  }
   const resp = await fetch(endpoint, {
     method: body ? "POST" : "GET",
     headers: body ? { "Content-Type": "application/json" } : undefined,
@@ -145,6 +203,124 @@ export function connectLiveEventStream(
     }
   };
 
+  const dispatchEventFrame = (eventName: string, raw: string) => {
+    if (closed || typeof raw !== "string") return;
+    try {
+      switch (eventName) {
+        case "ui_state":
+          emitUiState(JSON.parse(raw) as UiState);
+          break;
+        case "layout_loaded":
+          if (raw.trim().startsWith("{")) {
+            handlers.onLayoutLoaded?.(raw);
+          }
+          break;
+        case "wave_diagram_patch": {
+          const parsed = JSON.parse(raw) as WaveDiagramPatch;
+          if (parsed && typeof parsed === "object") {
+            handlers.onWaveDiagramPatch?.(parsed);
+          }
+          break;
+        }
+        case "wcp_signal_color": {
+          const parsed = JSON.parse(raw) as WcpSignalColorEvent;
+          if (parsed && typeof parsed.signal === "string" && typeof parsed.color === "string") {
+            handlers.onWcpSignalColor?.(parsed);
+          }
+          break;
+        }
+        case "ollama_status": {
+          const parsed = parseOllamaStatus(JSON.parse(raw));
+          if (parsed) handlers.onOllamaStatus?.(parsed);
+          break;
+        }
+        case "ollama_chunk": {
+          const parsed = JSON.parse(raw) as OllamaChunkEvent;
+          if (parsed && typeof parsed.delta === "string") {
+            handlers.onOllamaChunk?.(parsed);
+          }
+          break;
+        }
+        case "ollama_job": {
+          const parsed = parseOllamaJob(JSON.parse(raw));
+          if (parsed) handlers.onOllamaJob?.(parsed);
+          break;
+        }
+        case "copilot_tool_start": {
+          const parsed = JSON.parse(raw) as CopilotToolStartEvent;
+          if (parsed && typeof parsed.tool === "string") {
+            handlers.onCopilotToolStart?.(parsed);
+          }
+          break;
+        }
+        case "copilot_tool_done": {
+          const parsed = JSON.parse(raw) as CopilotToolDoneEvent;
+          if (parsed && typeof parsed.tool === "string") {
+            handlers.onCopilotToolDone?.(parsed);
+          }
+          break;
+        }
+        case "copilot_token": {
+          const parsed = JSON.parse(raw) as CopilotTokenEvent;
+          if (parsed && typeof parsed.delta === "string") {
+            handlers.onCopilotToken?.(parsed);
+          }
+          break;
+        }
+        case "copilot_done": {
+          const parsed = parseOllamaJob(JSON.parse(raw));
+          if (parsed) handlers.onCopilotDone?.(parsed);
+          break;
+        }
+        case "copilot_error": {
+          const parsed = JSON.parse(raw) as CopilotErrorEvent;
+          if (parsed && typeof parsed.error === "string") {
+            handlers.onCopilotError?.(parsed);
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    } catch {
+      // Ignore malformed frame.
+    }
+  };
+
+  if (!options?.EventSourceCtor && isNativeInProcessBridge()) {
+    const w = window as unknown as SvppNativeWindow;
+    if (!w.__svppEventListeners) {
+      w.__svppEventListeners = new Set<NativeEventListener>();
+    }
+    w.__svppDispatchEvent = (eventName: string, rawData: string) => {
+      for (const fn of w.__svppEventListeners ?? []) {
+        fn(eventName, rawData);
+      }
+    };
+    const listener: NativeEventListener = (eventName, rawData) => {
+      dispatchEventFrame(eventName, rawData);
+    };
+    w.__svppEventListeners.add(listener);
+    if (Array.isArray(w.__svppPendingEvents) && w.__svppPendingEvents.length > 0) {
+      const queued = w.__svppPendingEvents.splice(0, w.__svppPendingEvents.length);
+      for (const [evName, evData] of queued) {
+        dispatchEventFrame(evName, evData);
+      }
+    }
+    handlers.onTransportChange?.("sse");
+    void invokeEndpoint<UiState>(stateUrl)
+      .then((st) => {
+        if (!closed) emitUiState(st);
+      })
+      .catch(() => {
+        // Ignore transient startup errors.
+      });
+    return () => {
+      closed = true;
+      w.__svppEventListeners?.delete(listener);
+    };
+  }
+
   if (ESCtor) {
     try {
       es = new ESCtor(eventsUrl);
@@ -153,147 +329,27 @@ export function connectLiveEventStream(
         stopPolling();
         handlers.onTransportChange?.("sse");
       };
-      es.addEventListener("ui_state", (ev: Event) => {
-        if (closed) return;
-        const raw = (ev as MessageEvent).data;
-        if (typeof raw !== "string") return;
-        try {
-          emitUiState(JSON.parse(raw) as UiState);
-        } catch {
-          // Ignore malformed frame.
-        }
-      });
-      es.addEventListener("layout_loaded", (ev: Event) => {
-        if (closed) return;
-        const raw = (ev as MessageEvent).data;
-        if (typeof raw === "string" && raw.trim().startsWith("{")) {
-          handlers.onLayoutLoaded?.(raw);
-        }
-      });
-      es.addEventListener("wave_diagram_patch", (ev: Event) => {
-        if (closed) return;
-        const raw = (ev as MessageEvent).data;
-        if (typeof raw !== "string") return;
-        try {
-          const parsed = JSON.parse(raw) as WaveDiagramPatch;
-          if (parsed && typeof parsed === "object") {
-            handlers.onWaveDiagramPatch?.(parsed);
+      for (const eventName of [
+        "ui_state",
+        "layout_loaded",
+        "wave_diagram_patch",
+        "wcp_signal_color",
+        "ollama_status",
+        "ollama_chunk",
+        "ollama_job",
+        "copilot_tool_start",
+        "copilot_tool_done",
+        "copilot_token",
+        "copilot_done",
+        "copilot_error",
+      ]) {
+        es.addEventListener(eventName, (ev: Event) => {
+          const raw = (ev as MessageEvent).data;
+          if (typeof raw === "string") {
+            dispatchEventFrame(eventName, raw);
           }
-        } catch {
-          // Ignore malformed frame.
-        }
-      });
-      es.addEventListener("wcp_signal_color", (ev: Event) => {
-        if (closed) return;
-        const raw = (ev as MessageEvent).data;
-        if (typeof raw !== "string") return;
-        try {
-          const parsed = JSON.parse(raw) as WcpSignalColorEvent;
-          if (parsed && typeof parsed.signal === "string" && typeof parsed.color === "string") {
-            handlers.onWcpSignalColor?.(parsed);
-          }
-        } catch {
-          // Ignore malformed frame.
-        }
-      });
-      es.addEventListener("ollama_status", (ev: Event) => {
-        if (closed) return;
-        const raw = (ev as MessageEvent).data;
-        if (typeof raw !== "string") return;
-        try {
-          const parsed = parseOllamaStatus(JSON.parse(raw));
-          if (parsed) handlers.onOllamaStatus?.(parsed);
-        } catch {
-          // Ignore malformed frame.
-        }
-      });
-      es.addEventListener("ollama_chunk", (ev: Event) => {
-        if (closed) return;
-        const raw = (ev as MessageEvent).data;
-        if (typeof raw !== "string") return;
-        try {
-          const parsed = JSON.parse(raw) as OllamaChunkEvent;
-          if (parsed && typeof parsed.delta === "string") {
-            handlers.onOllamaChunk?.(parsed);
-          }
-        } catch {
-          // Ignore malformed frame.
-        }
-      });
-      es.addEventListener("ollama_job", (ev: Event) => {
-        if (closed) return;
-        const raw = (ev as MessageEvent).data;
-        if (typeof raw !== "string") return;
-        try {
-          const parsed = parseOllamaJob(JSON.parse(raw));
-          if (parsed) handlers.onOllamaJob?.(parsed);
-        } catch {
-          // Ignore malformed frame.
-        }
-      });
-      es.addEventListener("copilot_tool_start", (ev: Event) => {
-        if (closed) return;
-        const raw = (ev as MessageEvent).data;
-        if (typeof raw !== "string") return;
-        try {
-          const parsed = JSON.parse(raw) as CopilotToolStartEvent;
-          if (parsed && typeof parsed.tool === "string") {
-            handlers.onCopilotToolStart?.(parsed);
-          }
-        } catch {
-          // Ignore malformed frame.
-        }
-      });
-      es.addEventListener("copilot_tool_done", (ev: Event) => {
-        if (closed) return;
-        const raw = (ev as MessageEvent).data;
-        if (typeof raw !== "string") return;
-        try {
-          const parsed = JSON.parse(raw) as CopilotToolDoneEvent;
-          if (parsed && typeof parsed.tool === "string") {
-            handlers.onCopilotToolDone?.(parsed);
-          }
-        } catch {
-          // Ignore malformed frame.
-        }
-      });
-      es.addEventListener("copilot_token", (ev: Event) => {
-        if (closed) return;
-        const raw = (ev as MessageEvent).data;
-        if (typeof raw !== "string") return;
-        try {
-          const parsed = JSON.parse(raw) as CopilotTokenEvent;
-          if (parsed && typeof parsed.delta === "string") {
-            handlers.onCopilotToken?.(parsed);
-          }
-        } catch {
-          // Ignore malformed frame.
-        }
-      });
-      es.addEventListener("copilot_done", (ev: Event) => {
-        if (closed) return;
-        const raw = (ev as MessageEvent).data;
-        if (typeof raw !== "string") return;
-        try {
-          const parsed = parseOllamaJob(JSON.parse(raw));
-          if (parsed) handlers.onCopilotDone?.(parsed);
-        } catch {
-          // Ignore malformed frame.
-        }
-      });
-      es.addEventListener("copilot_error", (ev: Event) => {
-        if (closed) return;
-        const raw = (ev as MessageEvent).data;
-        if (typeof raw !== "string") return;
-        try {
-          const parsed = JSON.parse(raw) as CopilotErrorEvent;
-          if (parsed && typeof parsed.error === "string") {
-            handlers.onCopilotError?.(parsed);
-          }
-        } catch {
-          // Ignore malformed frame.
-        }
-      });
+        });
+      }
       es.onerror = () => {
         if (closed) return;
         startPolling();

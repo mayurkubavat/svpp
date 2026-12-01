@@ -6,6 +6,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { connectLiveEventStream } from "../backend";
+import { invoke, invokeEndpoint, isNativeInProcessBridge } from "../backend/rpcTransport";
 import { ConeSchematic } from "../components/ConeSchematic";
 import { EvidenceConsole } from "../components/EvidenceConsole";
 import { ProposalsCopilot } from "../components/ProposalsCopilot";
@@ -302,6 +303,85 @@ describe("C++23 host <-> React UI JSON contracts", () => {
       expect(esInstance!.close).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("routes invoke, invokeEndpoint, and live events through the MAS in-process WKWebView bridge", async () => {
+    const calls: Record<string, unknown>[] = [];
+    const w = window as unknown as {
+      __SVPP_IN_PROCESS_BRIDGE__?: boolean;
+      __svppDispatchEvent?: (eventName: string, rawData: string) => void;
+      __svppEventListeners?: Set<unknown>;
+      webkit?: {
+        messageHandlers?: {
+          svppRpc?: { postMessage: (payload: Record<string, unknown>) => Promise<string> };
+        };
+      };
+    };
+    const prevBridge = w.__SVPP_IN_PROCESS_BRIDGE__;
+    const prevWebkit = w.webkit;
+    const prevDispatch = w.__svppDispatchEvent;
+    const prevListeners = w.__svppEventListeners;
+
+    try {
+      w.__SVPP_IN_PROCESS_BRIDGE__ = true;
+      w.webkit = {
+        messageHandlers: {
+          svppRpc: {
+            postMessage: async (payload: Record<string, unknown>) => {
+              calls.push(payload);
+              if (payload.kind === "endpoint" && payload.endpoint === "/ui/state") {
+                return JSON.stringify({ ...cppFixtures.ui_state, revision: 12 });
+              }
+              return JSON.stringify({ ok: true, method: payload.method ?? payload.endpoint });
+            },
+          },
+        },
+      };
+
+      expect(isNativeInProcessBridge()).toBe(true);
+
+      const rpcRes = await invoke<{ ok: boolean; method: string }>("get_workspace_summary", {
+        a: 1,
+      });
+      expect(rpcRes).toEqual({ ok: true, method: "get_workspace_summary" });
+
+      const epRes = await invokeEndpoint<{ ok: boolean; method: string }>("/rpc/coverage");
+      expect(epRes).toEqual({ ok: true, method: "/rpc/coverage" });
+
+      const seenUi: UiState[] = [];
+      const seenChunks: OllamaChunkEvent[] = [];
+      const unsub = connectLiveEventStream({
+        onUiState: (s) => seenUi.push(s),
+        onOllamaChunk: (c) => seenChunks.push(c),
+      });
+
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(seenUi.some((s) => s.revision === 12)).toBe(true);
+
+      w.__svppDispatchEvent?.(
+        "ui_state",
+        JSON.stringify({ ...cppFixtures.ui_state, revision: 13 }),
+      );
+      w.__svppDispatchEvent?.(
+        "ollama_chunk",
+        JSON.stringify({ job_id: "mas-1", delta: "ok", accumulated_len: 2 }),
+      );
+
+      expect(seenUi.some((s) => s.revision === 13)).toBe(true);
+      expect(seenChunks).toEqual([{ job_id: "mas-1", delta: "ok", accumulated_len: 2 }]);
+
+      unsub();
+      expect(calls.some((c) => c.kind === "rpc" && c.method === "get_workspace_summary")).toBe(
+        true,
+      );
+      expect(calls.some((c) => c.kind === "endpoint" && c.endpoint === "/rpc/coverage")).toBe(true);
+    } finally {
+      w.__SVPP_IN_PROCESS_BRIDGE__ = prevBridge;
+      w.webkit = prevWebkit;
+      w.__svppDispatchEvent = prevDispatch;
+      w.__svppEventListeners = prevListeners;
     }
   });
 });

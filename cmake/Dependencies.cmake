@@ -70,8 +70,15 @@ foreach(_sv_tgt sv::base sv::syntax sv::sema sv::ir_rtl sv::ir_power sv::kdb)
 endforeach()
 
 # 1. {fmt} — fast, type-safe text formatting.
-find_package(fmt CONFIG QUIET)
+option(SVPP_USE_STATIC_FMT
+       "Build and statically link {fmt} (avoids host dylib minos mismatches in macOS releases)" OFF)
+if(NOT SVPP_USE_STATIC_FMT)
+  find_package(fmt CONFIG QUIET)
+endif()
 if(NOT fmt_FOUND)
+  set(FMT_TEST OFF CACHE BOOL "" FORCE)
+  set(FMT_DOC OFF CACHE BOOL "" FORCE)
+  set(FMT_INSTALL OFF CACHE BOOL "" FORCE)
   FetchContent_Declare(
     fmt
     GIT_REPOSITORY https://github.com/fmtlib/fmt.git

@@ -25,10 +25,18 @@ No secrets live in this repository. Signing certificates and private keys stay i
 | **Privacy Policy URL** | `https://github.com/mayurkubavat/svpp/blob/main/PRIVACY.md` | Root `PRIVACY.md` |
 | **Copyright** | `© 2026 Mayur Kubavat` | Matches `NSHumanReadableCopyright` |
 
-### Promotional Text (`<= 170` chars, 150 chars)
+### Promotional Text (`<= 170` chars, 154 chars)
 
 ```text
 C++23 IEEE 1800-2023 SystemVerilog & UVM 1.2 simulator with svWave 4-state waveforms, svTree hierarchy, svCone X-origin schematics, and offline execution.
+```
+
+### What's New in 1.6.0 (Release Notes for App Store Connect)
+
+```text
+• Native In-Process App Sandbox Bridge: Replaced the internal loopback socket with WKURLSchemeHandler + WKScriptMessageHandlerWithReply (zero listening network sockets; com.apple.security.network.server removed).
+• IEEE 1800-2023 & UVM 1.2 Accuracy Fixes: Fixed parameterized base-class super dispatch, interface-nested classes, typed D::new(args) constructors, submodule interface port aliasing, and package-only class specialization discovery.
+• Native macOS File Dialogs: Wired Save Layout (.svppw), Export UCIS XML, Export .gtkw, Export .svpp-session, Compare Traces Browse, and WKWebView file import to native NSOpenPanel / NSSavePanel dialogs.
 ```
 
 ### Keywords (`<= 100` chars, comma-separated, 96 chars)
@@ -40,27 +48,27 @@ SystemVerilog,Verilog,UVM,FPGA,ASIC,RTL,waveform,VCD,FST,EDA,simulator,SVA,hardw
 ### Full App Description
 
 ```text
-SV++ is a native macOS simulator and verification workbench for IEEE 1800-2023 SystemVerilog, UVM 1.2, SVA, and UPF 3.1 written in C++23. It runs offline on Apple Silicon with no license server, cloud dependency, or telemetry.
+SV++ is a native macOS simulator and verification workbench for IEEE 1800-2023 SystemVerilog, Accellera UVM 1.2, and SVA written in C++23. It runs offline on Apple Silicon with no license server, cloud dependency, or telemetry.
 
 SILICON DESIGN & VERIFICATION ENGINE
-• C++23 IEEE 1800-2023 Simulator: 4-state (0/1/X/Z) stratified event scheduler, clocking blocks, interfaces and modports, classes, constrained-random verification (CRV), functional and RTL code coverage (Line/Branch/Toggle/FSM + UCIS XML export), SystemVerilog Assertions (SVA), and IEEE 1801 UPF 3.1 low-power analysis.
-• Built-In Accellera UVM 1.2 + RAL Library: Unmodified upstream Accellera UVM 1.2 (Apache-2.0) library (`uvm_pkg.sv`, `uvm_macros.svh`, `base/`, `seq/`, `reg/`, `tlm1/`, `tlm2/`, `comps/`, `dap/`) included inside the sandboxed app bundle.
-• Offline Built-In Demos & Local Projects: Launch into runnable built-in demos (X-Origin Pipeline Bug, 4-bit Sync Counter, Tri-State Bus Contention) or open local `.sv`, `.svh`, `.v`, `.vcd`, `.fst`, `.gtkw`, and `.svppw` files and multi-file RTL project folders.
+• C++23 IEEE 1800-2023 Simulator: 4-state (0/1/X/Z) stratified event scheduler, clocking blocks, interfaces and modports, classes, RTL code coverage (Line/Branch/Toggle/FSM + UCIS XML export), and SystemVerilog Assertions (SVA).
+• Built-In Accellera UVM 1.2 Library: Unmodified upstream Accellera UVM 1.2 (Apache-2.0) library (`uvm_pkg.sv`, `uvm_macros.svh`, `base/`, `seq/`, `reg/`, `tlm1/`, `tlm2/`, `comps/`, `dap/`) included inside the sandboxed app bundle.
+• Offline Built-In Demos & Local Projects: Launch into runnable built-in demos (X-Origin Pipeline Bug, 8-bit Sync Counter, Tri-State Bus Contention) or open local `.sv`, `.svh`, `.v`, `.vcd`, `.fst`, and `.svppw` files, multi-file RTL project folders, and `.gtkw` / `.svpp-session` trace layouts.
 
 svWave — 4-STATE & ANALOG WAVEFORM VIEWER
 • Digital & Analog Traces: Retina Canvas rendering with Digital, Analog Step, and Analog Linear display modes, expandable multi-bit buses, 6 radices (Hex, Bin, Unsigned, Signed, Octal, ASCII), custom row heights, color swatches, trace groups, and protocol decoders.
 • Cursors & SV Timescale Snapping: Integer SystemVerilog timescale quantization with magnetic 8px edge snapping, primary and secondary cursors (`C1`/`C2`), live Δt and frequency readout, and zero-time delta-cycle inspection.
-• Navigation, Overlays & Interchange: Left-to-right drag zoom with `[` / `]` zoom history, right-to-left drag zoom-full, named ruler markers (`M`), value/edge/X-Z search (`Tab` / `Shift+Tab`), SVA/UPF overlays, `svDiff` mismatch spans, and `.svppw` / `.gtkw` / `.svpp-session` save/restore.
+• Navigation, Overlays & Interchange: Left-to-right drag zoom with `[` / `]` zoom history, right-to-left drag zoom-full, named ruler markers (`M`), value/edge/X-Z search (`Tab` / `Shift+Tab`), SVA overlays, `svDiff` mismatch spans, and `.svppw` / `.gtkw` / `.svpp-session` save/restore via native macOS file dialogs.
 
 svTree, svSource & svCone — HIERARCHY & ROOT-CAUSE DEBUG
 • svTree: Collapsible nested design hierarchy tree paired with a 3-column signals table (Name, Kind/Width, Live Value @ C1), live filter bar, multi-select drag-and-drop to `svWave`, and context-menu root-cause actions.
 • svSource & svCone: Synchronized RTL source viewer paired with ELK-laid-out driver-cone, active-load, and `X`-origin schematics linking signal transitions directly to `file:line` source locations.
-• Live Interactive Debug: Simulation transport controls (Reset, Step Δ, Step Time, Run +50t, Run to End, Rewind), breakpoints, live Force/Deposit/Release, and dockable `svCov` (Coverage & UCIS), `svPower` (UPF 3.1), `svAssert` (SVA), `svDiag` (Diagnostics), `svDebug` (Breakpoints & Forces), and `svUVM` (UVM & RAL) panels.
+• Live Interactive Debug: Simulation transport controls (Reset, Step Δ, Step Time, Run +50t, Run to End, Rewind), breakpoints, live Force/Deposit/Release, and dockable `svCov` (RTL Code Coverage & UCIS), `svAssert` (SVA), `svDiag` (Diagnostics), `svDebug` (Breakpoints & Forces), and `svUVM` (Hierarchy & Register Inspector) panels.
 
 PRIVATE & NATIVE MACOS WORKBENCH
-• Light Default Matching the SV++ Icon: Launches in Graphite Mono Light with `svAgent` toggled off by default; Graphite Mono Dark and High Contrast presets remain selectable in the toolbar.
-• Optional Local `svAgent`: Toggle on (`⌥⌘B`) to connect to a locally running Ollama server on `127.0.0.1:11434`. Never required and never contacts external servers.
-• Private by Design: Data Not Collected. No accounts, no tracking, no analytics, and macOS App Sandbox user-selected file access.
+• Light Default Matching the SV++ Icon: Launches in Graphite Mono Light with `svAgent` toggled off by default; Graphite Mono Dark, Apple Calendar Light/Dark, Silicon Dark, and High Contrast themes remain selectable in the View menu.
+• Optional Local `svAgent`: Toggle on (`⌥⌘B`) to connect to a locally running Ollama server on `127.0.0.1:11434`. Never probed at startup, never required, and never contacts external servers.
+• Private by Design: Data Not Collected. No accounts, no tracking, no analytics, zero listening sockets, and macOS App Sandbox user-selected file access.
 ```
 
 ### App Privacy ("Nutrition Label")
@@ -80,20 +88,20 @@ When distributing in the European Union App Store, App Store Connect requires de
 SV++ is an offline, on-device IEEE 1800-2023 SystemVerilog and UVM 1.2 simulator and waveform workbench. No account, login, license key, or internet connection is required.
 
 QUICK VERIFICATION STEPS (OFFLINE, < 2 MINUTES):
-1. Launch SV++. The built-in "X-Origin Pipeline Bug" RTL demo (`demo/x_origin_pipe.sv`) compiles and simulates automatically on startup, opening svTree, svWave, svSource, and svCone in Graphite Mono Light with svAgent hidden by default.
-2. Switch built-in offline demos via the "Demos" menu ("4-bit Sync Counter", "Tri-State Bus Contention", or back to "X-Origin Pipeline Bug").
+1. Launch SV++. The built-in "X-Origin Pipeline Bug" RTL demo (`demo/x_origin_pipe.sv`) compiles and simulates automatically on startup, opening svTree, svWave, svSource, and svCone in Graphite Mono Light with svAgent hidden by default and zero network connections opened.
+2. Switch built-in offline demos via the top toolbar demo dropdown or the in-app `Help` menu ("8-bit Sync Counter", "Tri-State Bus Contention", or back to "X-Origin Pipeline Bug").
 3. Test svWave controls:
    - Click on the waveform canvas to place C1; Shift+Click to place C2 and view live Δt + frequency.
    - Drag left-to-right on the waveform canvas to zoom in; press `[` to zoom back; drag right-to-left (or press `F`) to fit full trace.
    - Press `M` (or click "+ Marker") to place a named marker flag on the time ruler.
    - Right-click any trace row or svTree signal to open the context menu (Trace Driver Cone, Trace Active Loads, Find X-Origin, Radix, Analog Mode).
-4. Test inspection panels via the "View" menu: svCov (Coverage & UCIS), svDebug (Breakpoints & Forces), svPower (UPF 3.1 Power), svAssert (SVA Assertions), svUVM (UVM & RAL), and Theme switcher (Light / Dark / High Contrast).
-5. Test sandboxed file/folder access (optional): Use File -> Open File... (Cmd+O) to open any `.sv`, `.v`, `.vcd`, `.fst`, `.gtkw`, or `.svppw` file, or File -> Open Folder... (Shift+Cmd+O) to open a multi-file RTL / UVM directory (the bundled UVM 1.2 library is loaded from `SV++.app/Contents/share/uvm`). Use File -> Save svWave Layout... (Cmd+S) to export a `.svppw` file via the native macOS Save Panel.
+4. Test inspection panels via the "View" menu or toolbar icons: svCov (RTL Code Coverage & UCIS export), svDebug (Breakpoints & Forces), svAssert (SVA Assertions), svDiag (Diagnostics), svUVM (Hierarchy & Register Inspector), and the View menu Theme switcher (Graphite Mono Light/Dark, Apple Calendar Light/Dark, Silicon Dark, High Contrast).
+5. Test sandboxed file/folder access (optional): Use File -> Open File... (Cmd+O) to open any `.sv`, `.v`, `.vcd`, `.fst`, or `.svppw` file, File -> Open Folder... (Shift+Cmd+O) to open a multi-file RTL / UVM directory (the bundled UVM 1.2 library is loaded from `SV++.app/Contents/share/uvm`), or File -> Import Trace Layout (.gtkw)... to import a GTKWave file. Use File -> Save Layout... (Cmd+S) to export a `.svppw` file via the native macOS Save Panel.
 
 APP SANDBOX ENTITLEMENT JUSTIFICATION:
-• `com.apple.security.files.user-selected.read-write`: Strictly for user-selected RTL source files/folders (`NSOpenPanel` with security-scoped resources) and exporting waveform layouts (`.svppw`) or coverage reports (`.xml`) via `NSSavePanel`.
-• `com.apple.security.network.server`: The native C++23 host runs an internal HTTP/SSE bridge bound strictly to localhost `127.0.0.1` (default port 7474 with automatic ephemeral loopback fallback; never `0.0.0.0`) so the embedded `WKWebView` communicates with the local simulation engine.
-• `com.apple.security.network.client`: Used solely by the embedded `WKWebView` to reach the internal `127.0.0.1` simulation bridge and, if the user toggles `svAgent` on, an optional local Ollama server at `127.0.0.1:11434`. No external connections are made, and SV++ works offline with no error popups when Ollama is not running.
+• `com.apple.security.network.server` REMOVED (Guideline 2.4.5 resolved): In v1.6.0, the Mac App Store build communicates between the embedded `WKWebView` and the native C++23 simulation engine strictly in-process using `WKURLSchemeHandler` (`svpp://app/`) and `WKScriptMessageHandlerWithReply`. The MAS binary imports zero `_bind`/`_listen`/`_accept` symbols and opens zero listening network sockets.
+• `com.apple.security.files.user-selected.read-write`: Strictly for user-selected RTL source files/folders (`NSOpenPanel` with security-scoped resources) and exporting waveform layouts (`.svppw`, `.gtkw`, `.svpp-session`) or UCIS coverage reports (`.xml`) via `NSSavePanel`.
+• `com.apple.security.network.client`: Used only for optional outbound connections to a user-run local Ollama instance on `127.0.0.1:11434` if the user explicitly toggles `svAgent` on and initiates a check/chat. Zero network connections are made at startup, no external servers are ever contacted, and SV++ runs 100% offline with zero error popups when Ollama is not running.
 ```
 
 ---
@@ -104,7 +112,7 @@ APP SANDBOX ENTITLEMENT JUSTIFICATION:
 | --- | --- |
 | `PRIVACY.md` | App Store "Data Not Collected" privacy policy |
 | `packaging/macos/Info.plist.in` | Bundle metadata (`com.mayurkubavat.svpp`, `Developer Tools`, `ITSAppUsesNonExemptEncryption = false`, ATS local networking, document types) |
-| `packaging/macos/entitlements-mas.plist` | App Store App Sandbox entitlements (`app-sandbox`, `files.user-selected.read-write`, `network.server`, `network.client`; no `disable-library-validation` or JIT exceptions) |
+| `packaging/macos/entitlements-mas.plist` | App Store App Sandbox entitlements (`app-sandbox`, `files.user-selected.read-write`, `network.client`; zero `network.server`, `disable-library-validation`, or JIT exceptions) |
 | `packaging/macos/entitlements-direct.plist` | Hardened Runtime entitlements for Direct Notarized `.dmg` builds (`disable-library-validation` for CLI user DPI-C/VPI `.dylib` loading) |
 | `scripts/package_macos_release.sh` | Builds frontend + C++23 binaries (`-DSVPP_MAS_SANDBOX=ON` for MAS), compiles `Assets.car` + `DT*` metadata, bundles `Contents/share/uvm/*`, vendors non-system `.dylib`s, signs, packs `.pkg`/`.dmg`, and invokes `verify_macos_bundle.sh` |
 | `scripts/verify_macos_bundle.sh` | Bundle signature and purity gate (`codesign --verify --deep --strict`, `pkgutil --check-signature`, `otool -L` + `LC_RPATH` check, `Contents/share/uvm`, `Info.plist`, entitlements) |
@@ -117,30 +125,30 @@ APP SANDBOX ENTITLEMENT JUSTIFICATION:
 
 ### 1. Mac App Store (`.pkg`): Build & Verify Locally
 ```bash
-./scripts/package_macos_release.sh --mode mas --version 1.5.0 --build 1
+./scripts/package_macos_release.sh --mode mas --version 1.6.0 --build 2
 
 ./scripts/verify_macos_bundle.sh \
   --mode mas \
   --app out/dist/macos/mas/SV++.app \
-  --pkg out/dist/macos/mas/SV++-1.5.0-mas.pkg
+  --pkg out/dist/macos/mas/SV++-1.6.0-mas.pkg
 ```
 
 Upload to App Store Connect via Apple Transporter or:
 ```bash
-xcrun altool --upload-package out/dist/macos/mas/SV++-1.5.0-mas.pkg \
+xcrun altool --upload-package out/dist/macos/mas/SV++-1.6.0-mas.pkg \
   --type macos --apple-id 6840538592 --bundle-id com.mayurkubavat.svpp \
-  --bundle-version 1 --bundle-short-version-string 1.5.0 \
+  --bundle-version 2 --bundle-short-version-string 1.6.0 \
   --apiKey <KEY_ID> --apiIssuer <ISSUER_ID>
 ```
 
 ### 2. Direct Notarized (`.dmg` with CLI + DPI-C/VPI)
 ```bash
-./scripts/package_macos_release.sh --mode direct --version 1.5.0 --build 1
+./scripts/package_macos_release.sh --mode direct --version 1.6.0 --build 2
 
 ./scripts/verify_macos_bundle.sh \
   --mode direct \
   --app out/dist/macos/direct/SV++.app \
-  --dmg out/dist/macos/direct/SV++-1.5.0-arm64.dmg
+  --dmg out/dist/macos/direct/SV++-1.6.0-arm64.dmg
 ```
 
 Store notarization credentials once in Keychain, then build, sign, notarize, and staple:
@@ -149,7 +157,7 @@ xcrun notarytool store-credentials "svpp-notary" \
   --apple-id "mkubavat01@gmail.com" \
   --team-id "D5QC3DXKLB"
 
-./scripts/package_macos_release.sh --mode direct --version 1.5.0 --build 1 \
+./scripts/package_macos_release.sh --mode direct --version 1.6.0 --build 2 \
   --notarize --notary-profile svpp-notary
 ```
 

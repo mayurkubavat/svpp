@@ -87,11 +87,13 @@ if [[ "${SKIP_BUILD}" -eq 0 ]]; then
   )
 
   if [[ "${MODE}" == "mas" ]]; then
-    echo "==> Building C++23 Mac App Store sandbox binary (-DSVPP_MAS_SANDBOX=ON)"
+    echo "==> Building C++23 Mac App Store sandbox binary (-DSVPP_MAS_SANDBOX=ON, minos=${MIN_MACOS})"
     cmake -S "${REPO_ROOT}" -B "${MAS_BUILD_DIR}" -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_CXX_STANDARD=23 \
       -DCMAKE_CXX_EXTENSIONS=OFF \
+      -DCMAKE_OSX_DEPLOYMENT_TARGET="${MIN_MACOS}" \
+      -DSVPP_USE_STATIC_FMT=ON \
       -DSVPP_BUILD_TESTS=OFF \
       -DSVPP_ENABLE_WARNINGS_AS_ERRORS=ON \
       -DSVPP_ENABLE_CRAVE=OFF \
@@ -100,8 +102,8 @@ if [[ "${SKIP_BUILD}" -eq 0 ]]; then
       -DSVPP_MAS_SANDBOX=ON
     cmake --build "${MAS_BUILD_DIR}" --target svpp-studio -j 6
   else
-    echo "==> Building C++23 Direct release binaries (svpp + svpp-studio)"
-    cmake --preset release -DSVPP_MAS_SANDBOX=OFF
+    echo "==> Building C++23 Direct release binaries (svpp + svpp-studio, minos=${MIN_MACOS})"
+    cmake --preset release -DCMAKE_OSX_DEPLOYMENT_TARGET="${MIN_MACOS}" -DSVPP_MAS_SANDBOX=OFF
     cmake --build --preset release --target svpp svpp-studio -j 6
   fi
 fi
@@ -266,6 +268,10 @@ plist_set "DTSDKBuild" "${SDK_BUILD}"
 plist_set "DTSDKName" "macosx${SDK_VER}"
 plist_set "DTXcode" "${DT_XCODE}"
 plist_set "DTXcodeBuild" "${XCODE_BUILD}"
+# Strip NSAppTransportSecurity in MAS mode (WKWebView uses svpp:// + svppRpc; no HTTP localhost)
+if [[ "${MODE}" == "mas" ]]; then
+  /usr/libexec/PlistBuddy -c "Delete :NSAppTransportSecurity" "${PLIST_PATH}" 2>/dev/null || true
+fi
 plutil -lint "${PLIST_PATH}" >/dev/null
 
 # Track original source directories of vendored dylibs so @loader_path/* resolves reliably
@@ -451,8 +457,8 @@ if [[ "${MODE}" == "mas" ]]; then
 
   SIGN_ID="${MAS_APP_SIGN_ID}"
   ENTITLEMENTS="${REPO_ROOT}/packaging/macos/entitlements-mas.plist"
-  # Guard against forbidden entitlements in MAS plist
-  if grep -Eq 'disable-library-validation|allow-jit|allow-unsigned-executable-memory|temporary-exception' "${ENTITLEMENTS}"; then
+  # Guard against forbidden entitlements in MAS plist (including network.server, Guideline 2.4.5)
+  if grep -Eq 'disable-library-validation|allow-jit|allow-unsigned-executable-memory|temporary-exception|network\.server' "${ENTITLEMENTS}"; then
     echo "ERROR: forbidden entitlement found in ${ENTITLEMENTS}" >&2
     exit 1
   fi

@@ -1,7 +1,7 @@
 // Verification panels, live force/deposit/breakpoints, hot-reload, active-loads,
 // rewind, UVM/RAL, patch verification, and `.gtkw` / `.svpp-session` import-export slice.
 
-import { backend } from "../backend";
+import { backend, isTauriRuntime } from "../backend";
 import {
   normalizeWcpColor,
   parseGtkw,
@@ -331,6 +331,24 @@ export function createPanelsAndSessionSlice(
         radix: s.radix,
         dumpfile: s.workspace?.source_path ?? null,
       });
+      if (download && isTauriRuntime()) {
+        void backend
+          .saveTextFile({
+            title: "Export GTKWave Layout",
+            defaultName: "waveform.gtkw",
+            extensions: ["gtkw"],
+            content: gtkw,
+          })
+          .then((res) => {
+            if (res.saved) {
+              set({
+                statusMessage: `Exported .gtkw (${s.workspace?.ui_state.watched_signals.length ?? 0} signals)`,
+              });
+            }
+          })
+          .catch((e) => set({ errorMessage: String(e) }));
+        return gtkw;
+      }
       if (download && typeof window !== "undefined" && typeof Blob !== "undefined") {
         try {
           const blob = new Blob([gtkw], { type: "text/plain" });
@@ -413,6 +431,24 @@ export function createPanelsAndSessionSlice(
     exportSession(download = true) {
       const session = get().serializeSvppSession();
       const json = serializeSvppSession(session);
+      if (download && isTauriRuntime()) {
+        void backend
+          .saveTextFile({
+            title: "Export SV++ Session",
+            defaultName: "debug.svpp-session",
+            extensions: ["svpp-session", "json"],
+            content: json,
+          })
+          .then((res) => {
+            if (res.saved) {
+              set({
+                statusMessage: `Exported canonical .svpp-session (${session.signals.length} signals, ${session.markers.length} markers)`,
+              });
+            }
+          })
+          .catch((e) => set({ errorMessage: String(e) }));
+        return json;
+      }
       if (download && typeof window !== "undefined" && typeof Blob !== "undefined") {
         try {
           const blob = new Blob([json], { type: "application/json" });

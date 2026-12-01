@@ -4,7 +4,9 @@
 
 #pragma once
 
+#include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -17,6 +19,11 @@ struct NativeHostCallbacks {
   std::function<bool(const std::string& path)> on_open_file;
   std::function<bool(const std::string& folder_path)> on_open_folder;
   std::function<void()> on_shutdown;
+  /// Optional in-process bridge target (used in Mac App Store sandbox builds to
+  /// serve `dist/` and RPCs directly via `WKURLSchemeHandler` +
+  /// `WKScriptMessageHandlerWithReply` without opening any listening TCP socket).
+  std::shared_ptr<StudioController> in_process_controller;
+  std::filesystem::path in_process_dist_dir;
 };
 
 [[nodiscard]] std::optional<std::string> PickNativeDesktopFile();

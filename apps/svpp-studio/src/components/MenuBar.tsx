@@ -51,7 +51,10 @@ export function MenuBar({
       if (m.label !== "File") return m;
       const refreshItem = m.items.find((it) => !("sep" in it) && it.label === "Refresh Workspace");
       const saveItem = m.items.find(
-        (it) => !("sep" in it) && it.label.startsWith("Save Waveform Layout"),
+        (it) =>
+          !("sep" in it) &&
+          (it.label.startsWith("Save Waveform Layout") ||
+            it.label.startsWith("Save svWave Layout")),
       );
       const hasOpenFile = m.items.some((it) => !("sep" in it) && it.label.startsWith("Open File"));
       const hasOpenFolder = m.items.some(
@@ -87,15 +90,20 @@ export function MenuBar({
             },
           });
         }
-        if (!("sep" in it) && !hasSaveAs && it.label.startsWith("Save Waveform Layout")) {
+        if (
+          !("sep" in it) &&
+          !hasSaveAs &&
+          (it.label.startsWith("Save Waveform Layout") ||
+            it.label.startsWith("Save svWave Layout"))
+        ) {
           nextItems.push({
             label: "Save Layout As…",
             keys: "⇧⌘S",
             onClick: () => {
-              if (isTauriRuntime()) {
+              if (saveLayoutHandlerRef.current) {
+                saveLayoutHandlerRef.current();
+              } else if (isTauriRuntime()) {
                 void backend.saveLayoutAs();
-              } else {
-                saveLayoutHandlerRef.current?.();
               }
             },
           });
@@ -111,10 +119,10 @@ export function MenuBar({
       refreshHandlerRef.current?.();
     };
     const onNativeSaveLayout = () => {
-      if (isTauriRuntime()) {
+      if (saveLayoutHandlerRef.current) {
+        saveLayoutHandlerRef.current();
+      } else if (isTauriRuntime()) {
         void backend.saveLayoutAs();
-      } else {
-        saveLayoutHandlerRef.current?.();
       }
     };
     window.addEventListener("svpp:native-workspace-changed", onNativeWorkspaceChanged);

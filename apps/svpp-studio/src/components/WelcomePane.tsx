@@ -14,20 +14,21 @@ const DEMOS: { key: DemoKey; title: string; file: string; desc: string }[] = [
   },
   {
     key: "counter",
-    title: "4-bit Sync Counter",
-    file: "demo/sync_counter.sv",
+    title: "8-bit Sync Counter",
+    file: "demo/counter_top.sv",
     desc: "Clean synchronous counter with enable/wrap for inspecting driver cones and bus radices.",
   },
   {
     key: "tristate",
     title: "Tri-State Bus Contention",
-    file: "demo/tristate_bus.sv",
+    file: "demo/tristate_top.sv",
     desc: "Multi-driver tri-state bus exhibiting high-Z floating intervals and X contention.",
   },
 ];
 
 export function WelcomePane({
   driverPort,
+  inProcessBridge = false,
   onLoadDemo,
   onLoadFile,
   onPickFile,
@@ -35,6 +36,7 @@ export function WelcomePane({
   onOpenPalette,
 }: {
   driverPort: number | null;
+  inProcessBridge?: boolean;
   onLoadDemo: (demo: DemoKey) => void;
   onLoadFile: (path: string) => void;
   onPickFile: () => void;
@@ -45,7 +47,7 @@ export function WelcomePane({
   const [customPath, setCustomPath] = useState("");
   const [copied, setCopied] = useState(false);
 
-  const driverCmd = `curl -s http://127.0.0.1:${driverPort ?? 7474}/ui/state`;
+  const driverCmd = driverPort ? `curl -s http://127.0.0.1:${driverPort}/ui/state` : "";
 
   return (
     <div
@@ -125,27 +127,43 @@ export function WelcomePane({
             </div>
           </section>
 
-          <section className="welcome-section welcome-ai-box" aria-label="Live AI driver">
-            <h2 className="welcome-h2">Live AI Driver &amp; MCP App</h2>
-            <p className="small muted">
-              External agents can inspect <code>svpp.ui_state/1</code>, drive cursors/cones, and propose HITL decision cards in real time over the local loopback driver.
-            </p>
-            <div className="welcome-mcp-row">
-              <code className="welcome-code">{driverCmd}</code>
-              <button
-                type="button"
-                className="btn small"
-                onClick={() => {
-                  navigator.clipboard?.writeText(driverCmd).then(() => {
-                    setCopied(true);
-                    setTimeout(() => setCopied(false), 1600);
-                  }).catch(() => {});
-                }}
-              >
-                {copied ? "Copied" : "Copy"}
-              </button>
-            </div>
-          </section>
+          {driverPort && driverPort > 0 ? (
+            <section className="welcome-section welcome-ai-box" aria-label="Live AI driver">
+              <h2 className="welcome-h2">Live AI Driver &amp; MCP App</h2>
+              <p className="small muted">
+                External agents can inspect <code>svpp.ui_state/1</code>, drive cursors/cones, and propose HITL decision cards in real time over the local loopback driver.
+              </p>
+              <div className="welcome-mcp-row">
+                <code className="welcome-code">{driverCmd}</code>
+                <button
+                  type="button"
+                  className="btn small"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(driverCmd).then(() => {
+                      setCopied(true);
+                      setTimeout(() => setCopied(false), 1600);
+                    }).catch(() => {});
+                  }}
+                >
+                  {copied ? "Copied" : "Copy"}
+                </button>
+              </div>
+            </section>
+          ) : inProcessBridge ? (
+            <section className="welcome-section welcome-ai-box" aria-label="Sandboxed native engine">
+              <h2 className="welcome-h2">Native Sandboxed Engine</h2>
+              <p className="small muted">
+                Running offline on-device via the in-process C++23 simulation bridge with zero open listening ports. Use <strong>Browse…</strong> or <strong>File → Open Folder…</strong> to load local SystemVerilog projects, waveforms, or layouts.
+              </p>
+            </section>
+          ) : (
+            <section className="welcome-section welcome-ai-box" aria-label="Local workbench">
+              <h2 className="welcome-h2">Offline Verification Workbench</h2>
+              <p className="small muted">
+                Load a built-in demo or click <strong>Browse…</strong> to open local SystemVerilog, VCD/FST waveform, or layout files.
+              </p>
+            </section>
+          )}
         </div>
       </div>
     </div>

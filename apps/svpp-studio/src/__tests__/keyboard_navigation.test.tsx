@@ -124,7 +124,7 @@ describe("SV++ Keyboard-Only Navigation & Help/Demos Menu Consolidation", () => 
     fireEvent.click(screen.getByTestId("menu-trigger-Help"));
     const helpMenu = screen.getByTestId("menu-dropdown-Help");
     expect(within(helpMenu).getByText("Demo: X-Origin Pipeline Bug")).toBeInTheDocument();
-    expect(within(helpMenu).getByText("Demo: 4-bit Sync Counter")).toBeInTheDocument();
+    expect(within(helpMenu).getByText("Demo: 8-bit Sync Counter")).toBeInTheDocument();
     expect(within(helpMenu).getByText("Demo: Tri-State Bus Contention")).toBeInTheDocument();
   });
 
