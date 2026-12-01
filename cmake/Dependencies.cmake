@@ -94,6 +94,12 @@ endif()
 if(TARGET yyjson AND NOT TARGET yyjson::yyjson)
   add_library(yyjson::yyjson ALIAS yyjson)
 endif()
+if(TARGET yyjson)
+  get_target_property(_yy_inc yyjson INTERFACE_INCLUDE_DIRECTORIES)
+  if(_yy_inc)
+    set_target_properties(yyjson PROPERTIES INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${_yy_inc}")
+  endif()
+endif()
 
 # 3. Taskflow — header-only C++20 DAG task-parallel scheduler.
 if(SVPP_ENABLE_PARALLEL)

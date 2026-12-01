@@ -21,7 +21,9 @@ function(svpp_apply_strict_cxx target_name)
     -Wnon-virtual-dtor
     -Woverloaded-virtual
   )
-  if(SVPP_HAS_WNO_MISSING_DESIG_INIT)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(${target_name} PRIVATE -Wno-missing-field-initializers)
+  elseif(SVPP_HAS_WNO_MISSING_DESIG_INIT)
     target_compile_options(${target_name} PRIVATE -Wno-missing-designated-field-initializers)
   endif()
   if(SVPP_ENABLE_WARNINGS_AS_ERRORS)
@@ -40,7 +42,9 @@ function(svpp_apply_test_cxx target_name)
     -Wshadow
     -Wnull-dereference
   )
-  if(SVPP_HAS_WNO_MISSING_DESIG_INIT)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(${target_name} PRIVATE -Wno-missing-field-initializers)
+  elseif(SVPP_HAS_WNO_MISSING_DESIG_INIT)
     target_compile_options(${target_name} PRIVATE -Wno-missing-designated-field-initializers)
   endif()
   if(SVPP_ENABLE_WARNINGS_AS_ERRORS)
@@ -65,7 +69,9 @@ function(svpp_apply_adapter_cxx target_name)
     -Wnon-virtual-dtor
     -Woverloaded-virtual
   )
-  if(SVPP_HAS_WNO_MISSING_DESIG_INIT)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(${target_name} PRIVATE -Wno-missing-field-initializers)
+  elseif(SVPP_HAS_WNO_MISSING_DESIG_INIT)
     target_compile_options(${target_name} PRIVATE -Wno-missing-designated-field-initializers)
   endif()
   if(SVPP_ENABLE_WARNINGS_AS_ERRORS)

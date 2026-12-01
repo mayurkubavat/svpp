@@ -192,20 +192,22 @@ std::string UiState::ToJson() const {
     yyjson_mut_obj_add_val(doc.get(), o, "options", opts);
 
     yyjson_mut_val* st = yyjson_mut_obj(doc.get());
-    switch (dec.state) {
-      case DecisionStateKind::kPending:
-        yyjson_mut_obj_add_str(doc.get(), st, "state", "pending");
-        break;
-      case DecisionStateKind::kResolved:
-        yyjson_mut_obj_add_str(doc.get(), st, "state", "resolved");
-        AddOptStr(doc.get(), st, "option_id", dec.resolved_option_id);
-        AddOptStr(doc.get(), st, "note", dec.resolved_note);
-        break;
-      case DecisionStateKind::kDismissed:
-        yyjson_mut_obj_add_str(doc.get(), st, "state", "dismissed");
-        break;
+    if (st != nullptr) {
+      switch (dec.state) {
+        case DecisionStateKind::kPending:
+          yyjson_mut_obj_add_str(doc.get(), st, "state", "pending");
+          break;
+        case DecisionStateKind::kResolved:
+          yyjson_mut_obj_add_str(doc.get(), st, "state", "resolved");
+          AddOptStr(doc.get(), st, "option_id", dec.resolved_option_id);
+          AddOptStr(doc.get(), st, "note", dec.resolved_note);
+          break;
+        case DecisionStateKind::kDismissed:
+          yyjson_mut_obj_add_str(doc.get(), st, "state", "dismissed");
+          break;
+      }
+      yyjson_mut_obj_add_val(doc.get(), o, "status", st);
     }
-    yyjson_mut_obj_add_val(doc.get(), o, "status", st);
     yyjson_mut_arr_add_val(decs, o);
   }
   yyjson_mut_obj_add_val(doc.get(), root, "decisions", decs);
