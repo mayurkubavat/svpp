@@ -22,7 +22,11 @@ function(svpp_apply_strict_cxx target_name)
     -Woverloaded-virtual
   )
   if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    target_compile_options(${target_name} PRIVATE -Wno-missing-field-initializers)
+    # GCC -O3 emits false-positive -Wnull-dereference inside libstdc++ headers
+    # (std::vector::insert / std::function, GCC PR 108860 / 109480).
+    target_compile_options(${target_name} PRIVATE
+      -Wno-missing-field-initializers
+      -Wno-null-dereference)
   elseif(SVPP_HAS_WNO_MISSING_DESIG_INIT)
     target_compile_options(${target_name} PRIVATE -Wno-missing-designated-field-initializers)
   endif()
@@ -43,7 +47,11 @@ function(svpp_apply_test_cxx target_name)
     -Wnull-dereference
   )
   if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    target_compile_options(${target_name} PRIVATE -Wno-missing-field-initializers)
+    # GCC -O3 emits false-positive -Wnull-dereference inside libstdc++ headers
+    # (std::vector::insert / std::function, GCC PR 108860 / 109480).
+    target_compile_options(${target_name} PRIVATE
+      -Wno-missing-field-initializers
+      -Wno-null-dereference)
   elseif(SVPP_HAS_WNO_MISSING_DESIG_INIT)
     target_compile_options(${target_name} PRIVATE -Wno-missing-designated-field-initializers)
   endif()
@@ -70,7 +78,11 @@ function(svpp_apply_adapter_cxx target_name)
     -Woverloaded-virtual
   )
   if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    target_compile_options(${target_name} PRIVATE -Wno-missing-field-initializers)
+    # GCC -O3 emits false-positive -Wnull-dereference inside libstdc++ headers
+    # (std::vector::insert / std::function, GCC PR 108860 / 109480).
+    target_compile_options(${target_name} PRIVATE
+      -Wno-missing-field-initializers
+      -Wno-null-dereference)
   elseif(SVPP_HAS_WNO_MISSING_DESIG_INIT)
     target_compile_options(${target_name} PRIVATE -Wno-missing-designated-field-initializers)
   endif()

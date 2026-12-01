@@ -40,12 +40,6 @@ if(SVPP_ENABLE_PARALLEL)
   target_compile_definitions(svpp_sim PRIVATE SVPP_HAS_TASKFLOW=1)
   # Taskflow v3.9 uses try/catch inside tf::Executor::_spawn; isolate -fexceptions
   # to the single scheduler translation unit that instantiates tf::Executor.
-  # Under GCC -O3, libstdc++ std_function.h inlined from taskflow/core/executor.hpp
-  # also triggers a false-positive -Wnull-dereference.
-  set(_svpp_sched_opts "-fexceptions")
-  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    list(APPEND _svpp_sched_opts "-Wno-null-dereference")
-  endif()
-  set_source_files_properties(src/kernel_scheduler.cpp PROPERTIES COMPILE_OPTIONS "${_svpp_sched_opts}")
+  set_source_files_properties(src/kernel_scheduler.cpp PROPERTIES COMPILE_OPTIONS "-fexceptions")
 endif()
 svpp_apply_strict_cxx(svpp_sim)
