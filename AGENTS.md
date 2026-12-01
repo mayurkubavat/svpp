@@ -45,10 +45,18 @@ Read `STATUS.md` and `docs/internals/` first. Update `STATUS.md` before ending a
 6. **Self-Documenting Code:** Every header includes a top-of-file architecture banner, ASCII memory/pipeline diagrams where helpful, IEEE LRM clause citations, and matching walkthroughs in `docs/internals/`.
 7. **Obsidian Devlogs (`research/`):** Log major milestones in `research/YYYY-MM-DD-<slug>.md` with YAML frontmatter and link from `research/README.md`.
 
+## macOS App Store (MAS) & Release Invariants
+
+1. **In-Process IPC & Minimum Entitlements (Guideline 2.4.5):** MAS builds (`SVPP_MAS_SANDBOX=ON`) must use `WKURLSchemeHandler` (`svpp://app/`) + `WKScriptMessageHandlerWithReply` (`svppRpc`), exclude `driver_server.cpp`, and import zero `_bind`/`_listen`/`_accept`/`_system`/`_popen`/`_fork`/`_posix_spawn`/`_dlopen` symbols. Keep `packaging/macos/entitlements-mas.plist` limited to `app-sandbox`, `files.user-selected.read-write`, and `network.client` (never `network.server`, never probe Ollama on startup).
+2. **TestFlight Identity & Mach-O Purity (ITMS-90886 / ITMS-90208):** Build MAS with `-DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 -DSVPP_USE_STATIC_FMT=ON` (every Mach-O `LC_BUILD_VERSION minos <= LSMinimumSystemVersion`, 0 Homebrew dylib leaks, compiled `Assets.car`, no `NSAppTransportSecurity` in MAS `Info.plist`). Let `scripts/package_macos_release.sh` merge `com.apple.application-identifier` and `com.apple.developer.team-identifier` from `embedded.provisionprofile` at sign time — never hardcode Team IDs in git.
+3. **Native Sandbox UX & Store Accuracy (Guidelines 2.1 / 2.3 / 5.1):** Route all file open/save/export actions in `WKWebView` through native `NSOpenPanel`/`NSSavePanel` RPCs (never rely on `<a download>`). Keep App Store copy, `PRIVACY.md`, and `2880×1800` Light-theme screenshots strictly aligned with actual MAS capabilities.
+4. **References:** `packaging/macos/README.md`, `packaging/macos/entitlements-mas.plist`, `PRIVACY.md`, `scripts/package_macos_release.sh`, `scripts/verify_macos_bundle.sh`, [App Review Guidelines (2.1 / 2.3 / 2.4.5 / 5.1)](https://developer.apple.com/app-store/review/guidelines/), and [macOS App Sandbox](https://developer.apple.com/documentation/security/app-sandbox).
+
 ## Verification Commands ("Done" Means Green)
 
 ```bash
 ./scripts/gate.sh                                                            # 6-stage format/dev/clang-tidy/DAG+size/ASan+UBSan/TSan/Release gate
 python3 scripts/eval_harness.py --svpp "$(pwd)/out/build/release/apps/svpp/sv++"  # 19/19 parity + scalar==parallel determinism
 (cd apps/svpp-studio && npm test && npm run build)                           # React 18 workbench frontend tests + build
+./scripts/verify_macos_bundle.sh --mode mas                                  # MAS entitlements/ITMS-90886/minos/symbol/codesign gate
 ```
