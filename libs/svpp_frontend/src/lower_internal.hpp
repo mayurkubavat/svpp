@@ -56,6 +56,8 @@ struct ScopeContext {
   std::optional<uint32_t> default_clocking_idx;
   /// Local or imported subprogram name -> subprogram ID.
   std::unordered_map<std::string, uint32_t> subprograms;
+  /// Instance-local classes declared directly inside this module/interface (`class C ...`).
+  std::unordered_map<std::string, ClassId> local_classes;
 };
 
 struct LocalFrameBuilder {
@@ -143,8 +145,16 @@ class Lowerer {
     std::unordered_map<std::string, lang::ResolvedType> typedefs;
   };
 
+  struct CollectedClass {
+    const lang::ClassDecl* decl = nullptr;
+    const lang::ElaboratedInstance* owner_inst = nullptr;
+    std::string pkg_name;
+  };
+
   void CollectClassesFromInstance(const lang::ElaboratedInstance& inst);
   void RegisterAllClassDefinitions();
+  [[nodiscard]] std::optional<ClassId> LookupClassByName(std::string_view name,
+                                                         std::optional<size_t> sidx) const;
   void CollectOutOfBlockConstraints(const lang::ElaboratedInstance& inst,
                                     std::vector<const lang::ConstraintDecl*>& out) const;
   void BuildAllConstraintClassIrs();
@@ -199,6 +209,9 @@ class Lowerer {
   ClassId ResolveBaseClassId(ClassId cid, const lang::ClassDecl& cls) const;
   void RegisterClassStaticField(ir::SimClassDef& def, const lang::VarDecl& f);
   Status EmitClassStaticInitProcess();
+  std::optional<ClassId> ResolveScopedClassChain(const std::vector<lang::ScopeSegment>& scope_chain,
+                                                 std::string_view package_scope,
+                                                 std::optional<size_t> sidx) const;
   std::optional<ClassId> ResolveScopedClassTarget(const lang::IdentExpr& id,
                                                   std::optional<size_t> sidx) const;
   std::optional<ir::IrExprPtr> TryLowerScopedStaticExpr(const lang::IdentExpr& id,
@@ -222,9 +235,11 @@ class Lowerer {
                                          SourceLoc loc);
   std::optional<uint32_t> RegisterEnumType(const lang::ResolvedType& rt);
   uint32_t AddLocalSlot(LocalFrameBuilder& fb, std::string name, const lang::ResolvedType& rt,
-                        Logic4 init, const std::vector<lang::RangeDim>& unpacked_dims = {});
+                        Logic4 init, const std::vector<lang::RangeDim>& unpacked_dims = {},
+                        std::optional<size_t> sidx = std::nullopt);
   ir::HvlKind ClassifyHvlKind(const lang::ResolvedType& rt,
-                              const std::vector<lang::ResolvedUnpackedDim>& udims) const;
+                              const std::vector<lang::ResolvedUnpackedDim>& udims,
+                              std::optional<size_t> sidx = std::nullopt) const;
   void CollectCovergroupsFromInstance(const lang::ElaboratedInstance& inst);
   void RegisterCovergroupEntry(const lang::CovergroupDecl* cg,
                                const lang::ElaboratedInstance* owner_inst, ClassId owner_class);
@@ -292,6 +307,7 @@ class Lowerer {
   uint32_t RegisterSubprogramStub(std::string full_path, std::optional<size_t> scope_idx,
                                   const lang::SubprogramDecl& sub);
   Status LowerAllSubprogramBodies();
+  Status LowerScopeVarInits(size_t sidx);
   Status LowerScopeBehavior(size_t sidx);
   void AddDirectContAssign(ScopeId scope, SignalId target_sig, ir::IrExprPtr rhs, SourceLoc loc);
   void AddLvalContAssign(ScopeId scope, ir::IrLvalue lhs, ir::IrExprPtr rhs, SourceLoc loc);
@@ -487,9 +503,13 @@ class Lowerer {
   const lang::GenerateContext* active_gen_ctx_ = nullptr;
   ir::SimDesign design_;
   std::vector<ScopeContext> scopes_;
-  std::vector<const lang::ClassDecl*> class_decls_;
+  std::unordered_map<const lang::ElaboratedInstance*, size_t> scope_by_elab_;
+  std::vector<CollectedClass> class_decls_;
   std::vector<const lang::ClassDecl*> class_ast_by_id_;
   std::vector<std::string> class_pkg_by_id_;
+  std::vector<const lang::ElaboratedInstance*> class_owner_inst_by_id_;
+  std::unordered_map<const lang::ElaboratedInstance*, std::unordered_map<std::string, ClassId>>
+      inst_local_classes_;
   std::unordered_map<const lang::ClassDecl*, std::string> class_decl_pkg_;
   std::vector<PendingCovergroup> pending_covergroups_;
   std::vector<ClassParamEnv> class_param_envs_;

@@ -11,22 +11,48 @@ namespace svpp::frontend::detail {
 
 void Lowerer::CollectClassesFromInstance(const lang::ElaboratedInstance& inst) {
   for (const lang::ClassDecl* cls : inst.classes) {
-    class_decls_.push_back(cls);
+    class_decls_.push_back(CollectedClass{.decl = cls, .owner_inst = &inst, .pkg_name = {}});
   }
   for (const lang::ElaboratedInstance& child : inst.children) {
     CollectClassesFromInstance(child);
   }
 }
 
+std::optional<ClassId> Lowerer::LookupClassByName(std::string_view name,
+                                                  std::optional<size_t> sidx) const {
+  const std::string key(name);
+  if (sidx.has_value() && *sidx < scopes_.size()) {
+    if (const auto lit = scopes_[*sidx].local_classes.find(key);
+        lit != scopes_[*sidx].local_classes.end()) {
+      return lit->second;
+    }
+  }
+  if (current_class_.IsValid() && current_class_.Index() < class_owner_inst_by_id_.size()) {
+    if (const lang::ElaboratedInstance* owner = class_owner_inst_by_id_[current_class_.Index()];
+        owner != nullptr) {
+      if (const auto oit = inst_local_classes_.find(owner); oit != inst_local_classes_.end()) {
+        if (const auto lit = oit->second.find(key); lit != oit->second.end()) {
+          return lit->second;
+        }
+      }
+    }
+  }
+  if (const auto cit = design_.class_by_name.find(key); cit != design_.class_by_name.end()) {
+    return cit->second;
+  }
+  return std::nullopt;
+}
+
 void Lowerer::RegisterAllClassDefinitions() {
   for (const auto& [cname, cls] : elab_.unit_classes) {
     (void)cname;
-    class_decls_.push_back(cls);
+    class_decls_.push_back(CollectedClass{.decl = cls, .owner_inst = nullptr, .pkg_name = {}});
   }
   for (const auto& [pname, pdecl] : elab_.packages) {
     for (const lang::ModuleItem& item : pdecl->items) {
       if (const auto* cls = std::get_if<lang::ClassDecl>(&item.node); cls != nullptr) {
-        class_decls_.push_back(cls);
+        class_decls_.push_back(
+            CollectedClass{.decl = cls, .owner_inst = nullptr, .pkg_name = pname});
         class_decl_pkg_.emplace(cls, pname);
       }
     }
@@ -36,14 +62,19 @@ void Lowerer::RegisterAllClassDefinitions() {
   }
 
   // 1. Allocate dense ClassId for every base class and parameterized specialization.
-  for (const lang::ClassDecl* cls : class_decls_) {
-    if (design_.class_by_name.contains(cls->name)) {
+  //    IEEE 1800-2023 §6.22 / Annex A.1.6: classes declared inside a module/interface instance
+  //    get distinct per-instance identities (`<full_path>::<name>`).
+  for (const CollectedClass& cc : class_decls_) {
+    const lang::ClassDecl* cls = cc.decl;
+    const std::string canonical =
+        (cc.owner_inst != nullptr) ? (cc.owner_inst->full_path + "::" + cls->name) : cls->name;
+    if (design_.class_by_name.contains(canonical)) {
       continue;
     }
     const ClassId cid(static_cast<uint32_t>(design_.classes.size()));
     design_.classes.push_back(ir::SimClassDef{
         .id = cid,
-        .name = cls->name,
+        .name = canonical,
         .is_virtual = cls->is_virtual,
         .base_class = ClassId::Invalid(),
         .fields = {},
@@ -51,10 +82,16 @@ void Lowerer::RegisterAllClassDefinitions() {
         .vtable = {},
         .constructor_id = std::nullopt,
     });
-    design_.class_by_name.emplace(cls->name, cid);
+    design_.class_by_name.emplace(canonical, cid);
+    if (cc.owner_inst != nullptr) {
+      inst_local_classes_[cc.owner_inst].emplace(cls->name, cid);
+      if (!design_.class_by_name.contains(cls->name)) {
+        design_.class_by_name.emplace(cls->name, cid);
+      }
+    }
     class_ast_by_id_.push_back(cls);
-    const auto pkg_it = class_decl_pkg_.find(cls);
-    class_pkg_by_id_.push_back(pkg_it != class_decl_pkg_.end() ? pkg_it->second : std::string{});
+    class_pkg_by_id_.push_back(cc.pkg_name);
+    class_owner_inst_by_id_.push_back(cc.owner_inst);
     class_param_envs_.emplace_back();
     BindDefaultClassParams(cid, *cls);
   }
@@ -84,6 +121,11 @@ void Lowerer::RegisterAllClassDefinitions() {
     class_ast_by_id_.push_back(cls);
     const auto pkg_it = class_decl_pkg_.find(cls);
     class_pkg_by_id_.push_back(pkg_it != class_decl_pkg_.end() ? pkg_it->second : std::string{});
+    const lang::ElaboratedInstance* base_owner =
+        (base_it->second.Index() < class_owner_inst_by_id_.size())
+            ? class_owner_inst_by_id_[base_it->second.Index()]
+            : nullptr;
+    class_owner_inst_by_id_.push_back(base_owner);
     class_param_envs_.emplace_back();
     BindDefaultClassParams(cid, *cls);
     ApplyClassSpecOverrides(cid, *cls, spec);
@@ -202,9 +244,8 @@ void Lowerer::RegisterAllClassDefinitions() {
             ((hk == ir::HvlKind::kQueue || hk == ir::HvlKind::kDynArray ||
               hk == ir::HvlKind::kAssocArray) &&
              frt.kind == lang::BaseTypeKind::kNamed)) {
-          if (const auto fit = design_.class_by_name.find(frt.type_name);
-              fit != design_.class_by_name.end()) {
-            fcid = fit->second;
+          if (const auto fit = LookupClassByName(frt.type_name, std::nullopt); fit.has_value()) {
+            fcid = *fit;
           }
         }
         ir::RandQualifier rqual = ir::RandQualifier::kNone;
@@ -305,8 +346,9 @@ std::optional<uint32_t> Lowerer::RegisterEnumType(const lang::ResolvedType& rt) 
 
 uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
                                const lang::ResolvedType& rt, Logic4 init,
-                               const std::vector<lang::RangeDim>& unpacked_dims) {
-  ir::HvlKind hk = ClassifyHvlKind(rt, {});
+                               const std::vector<lang::RangeDim>& unpacked_dims,
+                               std::optional<size_t> sidx) {
+  ir::HvlKind hk = ClassifyHvlKind(rt, {}, sidx);
   bool key_is_str = false;
   ClassId key_cid = ClassId::Invalid();
   std::optional<uint32_t> key_eid;
@@ -332,9 +374,8 @@ uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
       ((hk == ir::HvlKind::kQueue || hk == ir::HvlKind::kDynArray ||
         hk == ir::HvlKind::kAssocArray) &&
        rt.kind == lang::BaseTypeKind::kNamed)) {
-    if (const auto cit = design_.class_by_name.find(rt.type_name);
-        cit != design_.class_by_name.end()) {
-      cid = cit->second;
+    if (const auto cit = LookupClassByName(rt.type_name, sidx); cit.has_value()) {
+      cid = *cit;
     }
   } else if (hk == ir::HvlKind::kCovergroup) {
     if (const auto git = design_.covergroup_by_name.find(rt.type_name);
@@ -355,7 +396,8 @@ uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
 }
 
 ir::HvlKind Lowerer::ClassifyHvlKind(const lang::ResolvedType& rt,
-                                     const std::vector<lang::ResolvedUnpackedDim>& udims) const {
+                                     const std::vector<lang::ResolvedUnpackedDim>& udims,
+                                     std::optional<size_t> sidx) const {
   if (!udims.empty()) {
     if (udims[0].kind == lang::RangeDim::Kind::kQueue)
       return ir::HvlKind::kQueue;
@@ -377,7 +419,7 @@ ir::HvlKind Lowerer::ClassifyHvlKind(const lang::ResolvedType& rt,
       return ir::HvlKind::kMailbox;
     if (rt.type_name == "process")
       return ir::HvlKind::kProcess;
-    if (design_.class_by_name.contains(rt.type_name))
+    if (LookupClassByName(rt.type_name, sidx).has_value())
       return ir::HvlKind::kClassObject;
     if (design_.covergroup_by_name.contains(rt.type_name))
       return ir::HvlKind::kCovergroup;
@@ -496,23 +538,42 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
       }
       const lang::SubprogramDecl* impl_decl = &m;
       std::optional<size_t> impl_scope = std::nullopt;
+      if (ci < class_owner_inst_by_id_.size() && class_owner_inst_by_id_[ci] != nullptr) {
+        if (const auto sit = scope_by_elab_.find(class_owner_inst_by_id_[ci]);
+            sit != scope_by_elab_.end()) {
+          impl_scope = sit->second;
+        }
+      }
       std::string impl_pkg = (ci < class_pkg_by_id_.size()) ? class_pkg_by_id_[ci] : std::string{};
       if (m.is_extern) {
         if (m.is_pure) {
-          const uint32_t stub_id =
-              RegisterSubprogramStub(cdef.name + "::" + m.name, std::nullopt, m);
+          const uint32_t stub_id = RegisterSubprogramStub(cdef.name + "::" + m.name, impl_scope, m);
           if (m.name != "new") {
             own_vtable[ci].insert_or_assign(m.name, stub_id);
           }
           continue;
         }
-        const auto oit = extern_defs.find(cast->name + "::" + m.name);
-        if (oit == extern_defs.end()) {
-          continue;
+        const std::string oob_key = cast->name + "::" + m.name;
+        const lang::SubprogramDecl* matched_oob = nullptr;
+        if (impl_scope.has_value()) {
+          for (const lang::SubprogramDecl* sub : scopes_[*impl_scope].elab->subprograms) {
+            if (sub != nullptr && sub->name == oob_key) {
+              matched_oob = sub;
+              break;
+            }
+          }
         }
-        impl_decl = oit->second.decl;
-        impl_scope = oit->second.scope_idx;
-        impl_pkg = oit->second.pkg_name;
+        if (matched_oob != nullptr) {
+          impl_decl = matched_oob;
+        } else {
+          const auto oit = extern_defs.find(oob_key);
+          if (oit == extern_defs.end()) {
+            continue;
+          }
+          impl_decl = oit->second.decl;
+          impl_scope = oit->second.scope_idx;
+          impl_pkg = oit->second.pkg_name;
+        }
       }
       const uint32_t id = RegisterSubprogramStub(cdef.name + "::" + m.name, impl_scope, *impl_decl);
       if (m.name == "new") {
@@ -864,7 +925,8 @@ Status Lowerer::LowerAllSubprogramBodies() {
         const size_t pos = sub.name.rfind("::");
         return (pos != std::string::npos) ? sub.name.substr(pos + 2u) : sub.name;
       }();
-      ir_sub.return_slot = AddLocalSlot(fb, ret_name, ret_rt, DefaultInitForType(ret_rt));
+      ir_sub.return_slot =
+          AddLocalSlot(fb, ret_name, ret_rt, DefaultInitForType(ret_rt), {}, ps.scope_idx);
       if (sub.return_type.kind == lang::BaseTypeKind::kReal) {
         (*fb.slots)[ir_sub.return_slot].is_real = true;
       }
@@ -887,7 +949,8 @@ Status Lowerer::LowerAllSubprogramBodies() {
           arg_init = cv->Resize(art.width, art.is_signed);
         }
       }
-      const uint32_t slot = AddLocalSlot(fb, arg.name, art, std::move(arg_init), arg.unpacked_dims);
+      const uint32_t slot =
+          AddLocalSlot(fb, arg.name, art, std::move(arg_init), arg.unpacked_dims, ps.scope_idx);
       if (arg.dir == lang::PortDir::kRef && arg.is_const) {
         fb.const_ref_names.insert(arg.name);
       }
@@ -932,9 +995,9 @@ Status Lowerer::LowerAllSubprogramBodies() {
       const lang::ResolvedType lrt = ResolveAstTypeQuick(lv.type, ps.scope_idx);
       const bool has_const_init =
           (lv.init != nullptr) && EvalStaticLogic(*lv.init, ps.scope_idx.value_or(0)).has_value();
-      const bool is_static_task_scalar = !method_is_automatic && !lv.is_automatic && sub.is_task &&
-                                         lv.init == nullptr && lv.unpacked_dims.empty() &&
-                                         ClassifyHvlKind(lrt, {}) == ir::HvlKind::kNone;
+      const bool is_static_task_scalar =
+          !method_is_automatic && !lv.is_automatic && sub.is_task && lv.init == nullptr &&
+          lv.unpacked_dims.empty() && ClassifyHvlKind(lrt, {}, ps.scope_idx) == ir::HvlKind::kNone;
       if (lv.is_static || (!method_is_automatic && !lv.is_automatic && has_const_init) ||
           is_static_task_scalar) {
         // Persistent static variable backed by a hidden `SimSignal` in `StateBuffer`!
@@ -974,7 +1037,7 @@ Status Lowerer::LowerAllSubprogramBodies() {
         }
       } else {
         const uint32_t slot =
-            AddLocalSlot(fb, lv.name, lrt, DefaultInitForType(lrt), lv.unpacked_dims);
+            AddLocalSlot(fb, lv.name, lrt, DefaultInitForType(lrt), lv.unpacked_dims, ps.scope_idx);
         const ir::LocalSlotMeta& lmeta = (*fb.slots)[slot];
         if (lv.init != nullptr) {
           ir::IrLvalue init_lhs{

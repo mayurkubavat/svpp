@@ -449,4 +449,79 @@ TEST(SvppIeeeClausesTest, IncludeViaMacroExpansionWorks) {
   EXPECT_NE(res->stdout_text.find("v=77"), std::string::npos);
 }
 
+TEST(SvppIeeeClausesTest, InterfacePortAfterDirectionalPortAndTypedefInheritance) {
+  constexpr const char* kSrc = R"sv(
+    typedef logic [7:0] byte_t;
+
+    interface my_if(input logic clk);
+      logic a, b;
+      modport mp(input a, output b);
+    endinterface
+
+    module child_if_after(input logic clk, my_if bus);
+      always_ff @(posedge clk) bus.b <= bus.a;
+    endmodule
+
+    module child_mp_after(input logic clk, my_if.mp bus);
+      always_ff @(posedge clk) bus.b <= bus.a;
+    endmodule
+
+    module child_gen_after(input logic clk, interface bus);
+      always_ff @(posedge clk) bus.b <= bus.a;
+    endmodule
+
+    module child_if_before(my_if bus, input logic clk);
+      always_ff @(posedge clk) bus.b <= bus.a;
+    endmodule
+
+    module child_typedef_input(input logic clk, byte_t din, output byte_t dout);
+      always_ff @(posedge clk) dout <= din;
+    endmodule
+
+    module top;
+      logic clk = 0;
+      always #5 clk = ~clk;
+
+      my_if u_if1(.clk(clk));
+      my_if u_if2(.clk(clk));
+      my_if u_if3(.clk(clk));
+      my_if u_if4(.clk(clk));
+      byte_t td_in = 8'h3C;
+      byte_t td_out;
+
+      child_if_after u_c1(.clk(clk), .bus(u_if1));
+      child_mp_after u_c2(.clk(clk), .bus(u_if2.mp));
+      child_gen_after u_c3(.clk(clk), .bus(u_if3));
+      child_if_before u_c4(.bus(u_if4), .clk(clk));
+      child_typedef_input u_c5(.clk(clk), .din(td_in), .dout(td_out));
+
+      initial begin
+        u_if1.a = 1'b1;
+        u_if2.a = 1'b1;
+        u_if3.a = 1'b1;
+        u_if4.a = 1'b1;
+        repeat (3) @(posedge clk);
+        #1;
+        $display("IF=%0b%0b%0b%0b TD=0x%02h", u_if1.b, u_if2.b, u_if3.b, u_if4.b, td_out);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_NE(res->stdout_text.find("IF=1111 TD=0x3c"), std::string::npos);
+
+  // Explicit directional interface port (`input my_if bus`) is illegal per IEEE 1800-2023 §25.3.2.
+  constexpr const char* kIllegalDirIf = R"sv(
+    interface my_if; logic a; endinterface
+    module bad_child(input my_if bus); endmodule
+    module top;
+      my_if u_if();
+      bad_child u_c(.bus(u_if));
+    endmodule
+  )sv";
+  EXPECT_FALSE(CheckOnly(kIllegalDirIf).Ok());
+}
+
 }  // namespace

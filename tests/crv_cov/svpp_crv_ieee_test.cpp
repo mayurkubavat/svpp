@@ -467,4 +467,162 @@ endmodule
   EXPECT_EQ(d1, d2);
 }
 
+TEST(SvppCrvIeeeTest, NestedRandSubObjectsPolymorphicConcreteHooksNullRandModeAndCycles) {
+  const std::string sv = R"sv(
+package nested_crv_pkg;
+  virtual class addr_policy;
+    rand bit [7:0] addr;
+    int pre_cnt;
+    int post_cnt;
+    function new();
+      pre_cnt = 0;
+      post_cnt = 0;
+    endfunction
+    function void pre_randomize();
+      pre_cnt++;
+    endfunction
+    function void post_randomize();
+      post_cnt++;
+    endfunction
+  endclass
+
+  class aligned_low_policy extends addr_policy;
+    constraint c_low { addr < 8'h40; addr[1:0] == 2'b00; }
+  endclass
+
+  class high_region_policy extends addr_policy;
+    constraint c_high { addr >= 8'hC0; addr[0] == 1'b1; }
+  endclass
+
+  class concrete_cfg;
+    rand bit [7:0] val;
+    constraint c_range { val inside {[8'h10:8'h20]}; }
+  endclass
+
+  class bus_item;
+    rand addr_policy policy;
+    rand concrete_cfg cfg;
+    rand bit [7:0] addr;
+    rand bit [7:0] tag;
+    constraint c_bind {
+      addr == policy.addr;
+      tag == cfg.val + 8'd1;
+    }
+    function new(addr_policy p, concrete_cfg c);
+      policy = p;
+      cfg = c;
+    endfunction
+  endclass
+
+  class nullable_holder;
+    rand concrete_cfg opt;
+    rand bit [7:0] x;
+    constraint c_x { x inside {[8'd5:8'd15]}; }
+    function new();
+      opt = null;
+    endfunction
+  endclass
+
+  class cycle_node;
+    rand cycle_node peer;
+    rand bit [7:0] v;
+    constraint c_v { v inside {[8'd20:8'd30]}; }
+  endclass
+endpackage
+
+module top;
+  import nested_crv_pkg::*;
+  logic poly_low_ok = 0;
+  logic poly_hi_ok = 0;
+  logic concrete_ok = 0;
+  logic hooks_ok = 0;
+  logic handle_identity_ok = 0;
+  logic rand_mode_ok = 0;
+  logic null_handle_ok = 0;
+  logic cycle_guard_ok = 0;
+
+  initial begin
+    aligned_low_policy p_low = new();
+    high_region_policy p_hi = new();
+    concrete_cfg c = new();
+    bus_item it = new(p_low, c);
+
+    // 1. Polymorphic low policy + concrete sub-object cross-constraints & identity.
+    poly_low_ok = 1;
+    concrete_ok = 1;
+    handle_identity_ok = 1;
+    for (int i = 0; i < 6; i++) begin
+      if (!it.randomize()) poly_low_ok = 0;
+      if (!(it.addr < 8'h40 && it.addr[1:0] == 2'b00 && it.addr == p_low.addr)) poly_low_ok = 0;
+      if (!(c.val >= 8'h10 && c.val <= 8'h20 && it.tag == c.val + 8'd1)) concrete_ok = 0;
+      if (it.policy != p_low || it.cfg != c) handle_identity_ok = 0;
+    end
+
+    // 2. Swap polymorphic policy dynamically to high_region_policy.
+    it.policy = p_hi;
+    poly_hi_ok = 1;
+    for (int i = 0; i < 6; i++) begin
+      if (!it.randomize()) poly_hi_ok = 0;
+      if (!(it.addr >= 8'hC0 && it.addr[0] == 1'b1 && it.addr == p_hi.addr)) poly_hi_ok = 0;
+      if (it.policy != p_hi) handle_identity_ok = 0;
+    end
+
+    // 3. Nested pre_randomize / post_randomize hooks ran on both active sub-objects (§18.6.1).
+    if (p_low.pre_cnt == 6 && p_low.post_cnt == 6 && p_hi.pre_cnt == 6 && p_hi.post_cnt == 6) begin
+      hooks_ok = 1;
+    end
+
+    // 4. Disabling nested handle rand_mode(0) locks sub-object field as state variable.
+    p_hi.addr = 8'h33;
+    it.policy.rand_mode(0);
+    // Note: lock handle on `it` directly as well:
+    it.rand_mode(0);
+    it.addr.rand_mode(1);
+    it.tag.rand_mode(1);
+    c.val = 8'h15;
+    if (it.randomize()) begin
+      if (p_hi.addr == 8'h33 && it.addr == 8'h33 && c.val == 8'h15 && it.tag == 8'h16 &&
+          it.policy == p_hi) begin
+        rand_mode_ok = 1;
+      end
+    end
+
+    // 5. Null nested rand handle guard: outer field randomizes cleanly, handle stays null.
+    nullable_holder nh = new();
+    if (nh.randomize() && nh.opt == null && nh.x >= 8'd5 && nh.x <= 8'd15) begin
+      null_handle_ok = 1;
+    end
+
+    // 6. Cyclic rand handles: no infinite recursion, both nodes randomized, handles preserved.
+    cycle_node n1 = new();
+    cycle_node n2 = new();
+    n1.peer = n2;
+    n2.peer = n1;
+    if (n1.randomize() && n1.peer == n2 && n2.peer == n1 &&
+        n1.v >= 8'd20 && n1.v <= 8'd30 && n2.v >= 8'd20 && n2.v <= 8'd30) begin
+      cycle_guard_ok = 1;
+    end
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("crv_nested_rand.sv", sv, CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 1337});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+
+  EXPECT_EQ(ReadSig(*design, kernel, "poly_low_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "poly_hi_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "concrete_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "hooks_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "handle_identity_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "rand_mode_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "null_handle_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "cycle_guard_ok"), 1u);
+}
+
 }  // namespace

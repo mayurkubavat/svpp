@@ -255,7 +255,19 @@ Result<ir::SimDesign> Lowerer::Run() {
     RecordLowerError(st.error());
   }
 
-  // Pass 4: Lower port connections (input/output), initializers, continuous assigns,
+  // Pass 3c: Lower scope variable declaration initializers (IEEE 1800-2023 §6.8) BEFORE any
+  // module/interface `initial` or `always` processes start (so e.g. an interface's
+  // `concrete_bfm proxy = new();` executes before `top`'s `initial` block reads `u_if.proxy`).
+  for (size_t sidx = 0; sidx < scopes_.size(); ++sidx) {
+    if (auto st = LowerScopeVarInits(sidx); !st.has_value()) {
+      if (!Recovering()) {
+        return std::unexpected(std::move(st).error());
+      }
+      RecordLowerError(st.error());
+    }
+  }
+
+  // Pass 4: Lower port connections (input/output), continuous assigns,
   // gate primitives, clocking blocks, and procedural processes across all scopes.
   for (size_t sidx = 0; sidx < scopes_.size(); ++sidx) {
     if (auto st = LowerScopeBehavior(sidx); !st.has_value()) {
@@ -318,6 +330,10 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
 
   const size_t ctx_idx = scopes_.size();
   scopes_.push_back(ScopeContext{.scope_id = sid, .elab = &inst});
+  scope_by_elab_.emplace(&inst, ctx_idx);
+  if (const auto lcit = inst_local_classes_.find(&inst); lcit != inst_local_classes_.end()) {
+    scopes_[ctx_idx].local_classes = lcit->second;
+  }
   if (parent_ctx_idx.has_value()) {
     scopes_[*parent_ctx_idx].child_scopes.emplace(inst.inst_name, ctx_idx);
   }
@@ -347,6 +363,22 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
   {
     const ScopedGenCtx inst_gen_guard(active_gen_ctx_, inst.gen_ctx.get());
     for (const lang::ElaboratedSignal& port : inst.ports) {
+      if (port.port_dir != lang::PortDir::kNone && port.type.kind == lang::BaseTypeKind::kNamed) {
+        const size_t ppos = port.type.type_name.find("#(");
+        const std::string base_t =
+            (ppos == std::string::npos) ? port.type.type_name : port.type.type_name.substr(0, ppos);
+        const bool is_iface_type =
+            (base_t == "interface") ||
+            (elab_.module_decls.contains(base_t) && elab_.module_decls.at(base_t)->is_interface);
+        if (is_iface_type) {
+          return std::unexpected(
+              Error::Make(ErrorCode::kElaboration,
+                          fmt::format("interface port '{}' cannot have an explicit port direction "
+                                      "(IEEE 1800-2023 §25.3.2); use a modport instead",
+                                      port.name),
+                          port.loc));
+        }
+      }
       if (parent_ctx_idx.has_value()) {
         const auto cit = port_conn_map.find(port.name);
         if (cit != port_conn_map.end() &&
@@ -432,7 +464,7 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
                                     bool is_port) {
   ScopeContext& ctx = scopes_[ctx_idx];
   const std::string full_path = design_.scopes[ctx.scope_id.Index()].full_path + "." + esig.name;
-  const ir::HvlKind hvl_kind = ClassifyHvlKind(esig.type, esig.unpacked_dims);
+  const ir::HvlKind hvl_kind = ClassifyHvlKind(esig.type, esig.unpacked_dims, ctx_idx);
 
   if (!esig.unpacked_dims.empty() && hvl_kind == ir::HvlKind::kNone) {
     const ArrayId aid(static_cast<uint32_t>(design_.arrays.size()));
@@ -481,9 +513,8 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
       ((hvl_kind == ir::HvlKind::kQueue || hvl_kind == ir::HvlKind::kDynArray ||
         hvl_kind == ir::HvlKind::kAssocArray) &&
        esig.type.kind == lang::BaseTypeKind::kNamed)) {
-    if (const auto cit = design_.class_by_name.find(esig.type.type_name);
-        cit != design_.class_by_name.end()) {
-      cid = cit->second;
+    if (const auto cit = LookupClassByName(esig.type.type_name, ctx_idx); cit.has_value()) {
+      cid = *cit;
     }
   } else if (hvl_kind == ir::HvlKind::kCovergroup) {
     if (const auto git = design_.covergroup_by_name.find(esig.type.type_name);

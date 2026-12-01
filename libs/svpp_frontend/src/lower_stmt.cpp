@@ -35,7 +35,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
             for (const lang::VarDecl& lv : node.local_vars) {
               const lang::ResolvedType lrt = ResolveDataTypeFull(lv.type, sidx);
               const uint32_t slot =
-                  AddLocalSlot(*fb, lv.name, lrt, DefaultInitForType(lrt), lv.unpacked_dims);
+                  AddLocalSlot(*fb, lv.name, lrt, DefaultInitForType(lrt), lv.unpacked_dims, sidx);
               const ir::LocalSlotMeta& lmeta = (*fb->slots)[slot];
               if (lv.init != nullptr) {
                 ir::IrLvalue init_lhs{
@@ -370,7 +370,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
               }
               const lang::ResolvedType lrt = ResolveDataTypeFull(lv.type, sidx);
               const uint32_t slot =
-                  AddLocalSlot(*fb, lv.name, lrt, DefaultInitForType(lrt), lv.unpacked_dims);
+                  AddLocalSlot(*fb, lv.name, lrt, DefaultInitForType(lrt), lv.unpacked_dims, sidx);
               if (lv.init != nullptr) {
                 const ir::LocalSlotMeta& lmeta = (*fb->slots)[slot];
                 ir::IrLvalue lhs{

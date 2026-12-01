@@ -9,6 +9,71 @@
 
 namespace svpp::frontend::detail {
 
+namespace {
+
+struct NestedFieldChain {
+  std::string dotted_name;
+  const ir::ClassFieldMeta* leaf = nullptr;
+};
+
+/// Unwinds a member chain `[this.]f1.f2...fk` rooted at `target_cls` through nested
+/// class-object fields, returning its canonical dotted name and leaf metadata.
+std::optional<NestedFieldChain> ResolveNestedFieldChain(
+    const lang::Expr& expr, const ir::SimClassDef* target_cls,
+    const std::vector<ir::SimClassDef>& classes) {
+  if (target_cls == nullptr) {
+    return std::nullopt;
+  }
+  std::vector<std::string> segments;
+  const lang::Expr* cur = &expr;
+  bool rooted = false;
+  for (size_t depth = 0; depth < 32u && cur != nullptr; ++depth) {
+    if (const auto* mem = std::get_if<lang::MemberExpr>(&cur->node); mem != nullptr) {
+      segments.push_back(mem->member);
+      cur = mem->base.get();
+    } else if (std::holds_alternative<lang::ThisExpr>(cur->node)) {
+      rooted = true;
+      break;
+    } else if (const auto* id = std::get_if<lang::IdentExpr>(&cur->node);
+               id != nullptr && id->package_scope.empty() && id->scope_chain.empty()) {
+      segments.push_back(id->name);
+      rooted = true;
+      break;
+    } else {
+      return std::nullopt;
+    }
+  }
+  if (!rooted || segments.empty()) {
+    return std::nullopt;
+  }
+  std::ranges::reverse(segments);
+  const ir::SimClassDef* cls = target_cls;
+  std::string dotted;
+  for (size_t i = 0; i < segments.size(); ++i) {
+    const auto fit = cls->field_index.find(segments[i]);
+    if (fit == cls->field_index.end()) {
+      return std::nullopt;
+    }
+    const ir::ClassFieldMeta& fm = cls->fields[fit->second];
+    if (!dotted.empty()) {
+      dotted.push_back('.');
+    }
+    dotted.append(fm.name);
+    if (i + 1u < segments.size()) {
+      if (fm.hvl_kind != ir::HvlKind::kClassObject || !fm.class_id.IsValid() ||
+          fm.class_id.Index() >= classes.size()) {
+        return std::nullopt;
+      }
+      cls = &classes[fm.class_id.Index()];
+    } else {
+      return NestedFieldChain{.dotted_name = std::move(dotted), .leaf = &fm};
+    }
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
 void Lowerer::CollectOutOfBlockConstraints(const lang::ElaboratedInstance& inst,
                                            std::vector<const lang::ConstraintDecl*>& out) const {
   for (const lang::ConstraintDecl* c : inst.out_of_block_constraints) {
@@ -92,6 +157,11 @@ void Lowerer::BuildAllConstraintClassIrs() {
     ccir.class_id = def.id;
     ccir.name = def.name;
     for (const ir::ClassFieldMeta& fm : def.fields) {
+      if (fm.class_id.IsValid()) {
+        // IEEE 1800-2023 §18.4: randomization never modifies class handles; reachable non-null
+        // `rand` sub-objects are flattened dynamically by dynamic runtime class_id at solve time.
+        continue;
+      }
       ccir.fields.push_back(ir::RandFieldDecl{
           .name = fm.name,
           .field_index = fm.field_index,
@@ -227,18 +297,20 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
     return make_node(ir::CVarRefExpr{.name = id->name, .width = 32, .is_signed = true});
   }
   if (const auto* mem = std::get_if<lang::MemberExpr>(&expr.node); mem != nullptr) {
-    if (std::holds_alternative<lang::ThisExpr>(mem->base->node) && target_cls != nullptr) {
-      if (const auto fit = target_cls->field_index.find(mem->member);
-          fit != target_cls->field_index.end()) {
-        const ir::ClassFieldMeta& fm = target_cls->fields[fit->second];
-        return make_node(
-            ir::CVarRefExpr{.name = fm.name, .width = fm.width, .is_signed = fm.is_signed});
-      }
-    }
     if (mem->member == "size") {
       if (const auto* aid = std::get_if<lang::IdentExpr>(&mem->base->node); aid != nullptr) {
         return make_node(ir::CArraySizeExpr{.array_name = aid->name});
       }
+      if (const auto chain = ResolveNestedFieldChain(*mem->base, target_cls, design_.classes);
+          chain.has_value() && chain->leaf->is_array) {
+        return make_node(ir::CArraySizeExpr{.array_name = chain->dotted_name});
+      }
+    }
+    if (const auto chain = ResolveNestedFieldChain(expr, target_cls, design_.classes);
+        chain.has_value() && !chain->leaf->class_id.IsValid()) {
+      return make_node(ir::CVarRefExpr{.name = chain->dotted_name,
+                                       .width = chain->leaf->width,
+                                       .is_signed = chain->leaf->is_signed});
     }
     if (sidx.has_value() || fb != nullptr) {
       return capture_outer(expr, mem->member, 32, true);
@@ -268,6 +340,15 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
         return make_node(ir::CArrayIndexExpr{
             .array_name = aid->name, .index = std::move(ie), .elem_width = ew, .elem_signed = es});
       }
+    } else if (const auto chain = ResolveNestedFieldChain(*ix->base, target_cls, design_.classes);
+               chain.has_value() && chain->leaf->is_array) {
+      SVPP_ASSIGN_OR_RETURN(ir::ConstraintExprPtr ie,
+                            LowerConstraintExpr(*ix->index, target_cls, adhoc_fields, sidx, fb,
+                                                pkg_ctx, iter_vars, captures));
+      return make_node(ir::CArrayIndexExpr{.array_name = chain->dotted_name,
+                                           .index = std::move(ie),
+                                           .elem_width = chain->leaf->elem_width,
+                                           .elem_signed = chain->leaf->elem_signed});
     }
     // Single-bit select `x[k]`
     SVPP_ASSIGN_OR_RETURN(ir::ConstraintExprPtr base_e,
@@ -499,6 +580,10 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
         mem != nullptr && mem->member == "size") {
       if (const auto* aid = std::get_if<lang::IdentExpr>(&mem->base->node); aid != nullptr) {
         return make_node(ir::CArraySizeExpr{.array_name = aid->name});
+      }
+      if (const auto chain = ResolveNestedFieldChain(*mem->base, target_cls, design_.classes);
+          chain.has_value() && chain->leaf->is_array) {
+        return make_node(ir::CArraySizeExpr{.array_name = chain->dotted_name});
       }
     }
     if (const auto* cid = std::get_if<lang::IdentExpr>(&call->callee->node);

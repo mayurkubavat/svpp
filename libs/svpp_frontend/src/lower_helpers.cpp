@@ -318,9 +318,8 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
   if (dt.kind == lang::BaseTypeKind::kNamed) {
     // IEEE 1800-2023 §8.23: Class-scoped typedef (`uvm_resource_types::rsrc_q_t`, `C::my_t`).
     if (!dt.package_name.empty()) {
-      if (const auto cit = design_.class_by_name.find(dt.package_name);
-          cit != design_.class_by_name.end()) {
-        ClassId walk = cit->second;
+      if (const auto cit = LookupClassByName(dt.package_name, sidx); cit.has_value()) {
+        ClassId walk = *cit;
         for (uint32_t g = 0; g < 32u && walk.IsValid(); ++g) {
           if (walk.Index() < class_param_envs_.size()) {
             const auto& penv = class_param_envs_[walk.Index()];

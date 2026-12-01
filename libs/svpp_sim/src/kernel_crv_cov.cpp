@@ -17,6 +17,197 @@ namespace svpp::sim {
 
 using namespace detail;
 
+namespace {
+
+ir::ConstraintExprPtr CloneConstraintExprWithPrefix(
+    const ir::ConstraintExprPtr& expr, std::string_view prefix,
+    const std::unordered_set<std::string>& bound_iters) {
+  if (!expr) {
+    return nullptr;
+  }
+  auto prefix_name = [&](const std::string& name) -> std::string {
+    if (bound_iters.contains(name) || name.starts_with("__cap_")) {
+      return name;
+    }
+    return fmt::format("{}.{}", prefix, name);
+  };
+  ir::ConstraintExprVariant out_node = std::visit(
+      [&](const auto& node) -> ir::ConstraintExprVariant {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, ir::CConstExpr>) {
+          return node;
+        } else if constexpr (std::is_same_v<T, ir::CVarRefExpr>) {
+          return ir::CVarRefExpr{
+              .name = prefix_name(node.name),
+              .width = node.width,
+              .is_signed = node.is_signed,
+          };
+        } else if constexpr (std::is_same_v<T, ir::CArrayIndexExpr>) {
+          return ir::CArrayIndexExpr{
+              .array_name = prefix_name(node.array_name),
+              .index = CloneConstraintExprWithPrefix(node.index, prefix, bound_iters),
+              .elem_width = node.elem_width,
+              .elem_signed = node.elem_signed,
+          };
+        } else if constexpr (std::is_same_v<T, ir::CArraySizeExpr>) {
+          return ir::CArraySizeExpr{.array_name = prefix_name(node.array_name)};
+        } else if constexpr (std::is_same_v<T, ir::CUnaryExpr>) {
+          return ir::CUnaryExpr{
+              .op = node.op,
+              .operand = CloneConstraintExprWithPrefix(node.operand, prefix, bound_iters),
+          };
+        } else if constexpr (std::is_same_v<T, ir::CBinaryExpr>) {
+          return ir::CBinaryExpr{
+              .op = node.op,
+              .lhs = CloneConstraintExprWithPrefix(node.lhs, prefix, bound_iters),
+              .rhs = CloneConstraintExprWithPrefix(node.rhs, prefix, bound_iters),
+          };
+        } else if constexpr (std::is_same_v<T, ir::CTernaryExpr>) {
+          return ir::CTernaryExpr{
+              .cond = CloneConstraintExprWithPrefix(node.cond, prefix, bound_iters),
+              .then_expr = CloneConstraintExprWithPrefix(node.then_expr, prefix, bound_iters),
+              .else_expr = CloneConstraintExprWithPrefix(node.else_expr, prefix, bound_iters),
+          };
+        } else if constexpr (std::is_same_v<T, ir::CSliceExpr>) {
+          return ir::CSliceExpr{
+              .base = CloneConstraintExprWithPrefix(node.base, prefix, bound_iters),
+              .msb = node.msb,
+              .lsb = node.lsb,
+          };
+        } else if constexpr (std::is_same_v<T, ir::CCastExpr>) {
+          return ir::CCastExpr{
+              .target_width = node.target_width,
+              .target_signed = node.target_signed,
+              .operand = CloneConstraintExprWithPrefix(node.operand, prefix, bound_iters),
+          };
+        } else if constexpr (std::is_same_v<T, ir::CSysFuncExpr>) {
+          return ir::CSysFuncExpr{
+              .kind = node.kind,
+              .arg = CloneConstraintExprWithPrefix(node.arg, prefix, bound_iters),
+          };
+        } else if constexpr (std::is_same_v<T, ir::CInsideExpr>) {
+          ir::CInsideExpr out;
+          out.value = CloneConstraintExprWithPrefix(node.value, prefix, bound_iters);
+          out.ranges.reserve(node.ranges.size());
+          for (const ir::CInsideRange& r : node.ranges) {
+            out.ranges.push_back(ir::CInsideRange{
+                .low = CloneConstraintExprWithPrefix(r.low, prefix, bound_iters),
+                .high = CloneConstraintExprWithPrefix(r.high, prefix, bound_iters),
+                .is_tol_plus_minus = r.is_tol_plus_minus,
+                .is_tol_plus_pct = r.is_tol_plus_pct,
+            });
+          }
+          return out;
+        }
+      },
+      expr->node);
+  return std::make_shared<const ir::ConstraintExpr>(
+      ir::ConstraintExpr{.node = std::move(out_node), .loc = expr->loc});
+}
+
+ir::ConstraintItem CloneConstraintItemWithPrefix(
+    const ir::ConstraintItem& item, std::string_view prefix,
+    const std::unordered_set<std::string>& bound_iters) {
+  auto prefix_name = [&](const std::string& name) -> std::string {
+    if (bound_iters.contains(name) || name.starts_with("__cap_")) {
+      return name;
+    }
+    return fmt::format("{}.{}", prefix, name);
+  };
+  ir::ConstraintItemVariant out_node = std::visit(
+      [&](const auto& node) -> ir::ConstraintItemVariant {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, ir::ConstraintExprItem>) {
+          return ir::ConstraintExprItem{
+              .expr = CloneConstraintExprWithPrefix(node.expr, prefix, bound_iters),
+              .is_soft = node.is_soft,
+          };
+        } else if constexpr (std::is_same_v<T, ir::DistConstraintItem>) {
+          ir::DistConstraintItem dc;
+          dc.target = CloneConstraintExprWithPrefix(node.target, prefix, bound_iters);
+          dc.is_soft = node.is_soft;
+          dc.items.reserve(node.items.size());
+          for (const ir::DistItemIR& di : node.items) {
+            dc.items.push_back(ir::DistItemIR{
+                .low = CloneConstraintExprWithPrefix(di.low, prefix, bound_iters),
+                .high = CloneConstraintExprWithPrefix(di.high, prefix, bound_iters),
+                .weight = CloneConstraintExprWithPrefix(di.weight, prefix, bound_iters),
+                .kind = di.kind,
+            });
+          }
+          return dc;
+        } else if constexpr (std::is_same_v<T, ir::SolveOrderItem>) {
+          ir::SolveOrderItem so;
+          so.before.reserve(node.before.size());
+          for (const std::string& b : node.before) {
+            so.before.push_back(prefix_name(b));
+          }
+          so.after.reserve(node.after.size());
+          for (const std::string& a : node.after) {
+            so.after.push_back(prefix_name(a));
+          }
+          return so;
+        } else if constexpr (std::is_same_v<T, ir::ImplicationConstraintItem>) {
+          ir::ImplicationConstraintItem imp;
+          imp.cond = CloneConstraintExprWithPrefix(node.cond, prefix, bound_iters);
+          imp.body.reserve(node.body.size());
+          for (const ir::ConstraintItem& sub : node.body) {
+            imp.body.push_back(CloneConstraintItemWithPrefix(sub, prefix, bound_iters));
+          }
+          return imp;
+        } else if constexpr (std::is_same_v<T, ir::IfElseConstraintItem>) {
+          ir::IfElseConstraintItem ie;
+          ie.cond = CloneConstraintExprWithPrefix(node.cond, prefix, bound_iters);
+          ie.then_body.reserve(node.then_body.size());
+          for (const ir::ConstraintItem& sub : node.then_body) {
+            ie.then_body.push_back(CloneConstraintItemWithPrefix(sub, prefix, bound_iters));
+          }
+          ie.else_body.reserve(node.else_body.size());
+          for (const ir::ConstraintItem& sub : node.else_body) {
+            ie.else_body.push_back(CloneConstraintItemWithPrefix(sub, prefix, bound_iters));
+          }
+          return ie;
+        } else if constexpr (std::is_same_v<T, ir::UniqueConstraintItem>) {
+          ir::UniqueConstraintItem uq;
+          uq.targets.reserve(node.targets.size());
+          for (const ir::ConstraintExprPtr& t : node.targets) {
+            uq.targets.push_back(CloneConstraintExprWithPrefix(t, prefix, bound_iters));
+          }
+          return uq;
+        } else if constexpr (std::is_same_v<T, ir::ForeachConstraintItem>) {
+          ir::ForeachConstraintItem fe;
+          fe.array_name = prefix_name(node.array_name);
+          fe.iter_var = node.iter_var;
+          auto next_iters = bound_iters;
+          next_iters.insert(node.iter_var);
+          fe.body.reserve(node.body.size());
+          for (const ir::ConstraintItem& sub : node.body) {
+            fe.body.push_back(CloneConstraintItemWithPrefix(sub, prefix, next_iters));
+          }
+          return fe;
+        }
+      },
+      item.node);
+  return ir::ConstraintItem{.node = std::move(out_node), .loc = item.loc};
+}
+
+ir::ConstraintBlockIR CloneConstraintBlockWithPrefix(const ir::ConstraintBlockIR& blk,
+                                                     std::string_view prefix) {
+  ir::ConstraintBlockIR out;
+  out.name = fmt::format("{}.{}", prefix, blk.name);
+  out.is_soft = blk.is_soft;
+  out.enabled_by_default = blk.enabled_by_default;
+  out.loc = blk.loc;
+  const std::unordered_set<std::string> empty_iters;
+  out.items.reserve(blk.items.size());
+  for (const ir::ConstraintItem& item : blk.items) {
+    out.items.push_back(CloneConstraintItemWithPrefix(item, prefix, empty_iters));
+  }
+  return out;
+}
+
+}  // namespace
+
 void Kernel::Impl::SampleCovergroupInstance(const ir::SimDesign& design, const StateBuffer& state,
                                             uint32_t cg_handle,
                                             const std::vector<ir::IrExprPtr>& args,
@@ -264,8 +455,184 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
       req.field_rand_mode.insert_or_assign(fm.name, only_set.contains(fm.name));
     }
   }
+
+  // Fast path check: only walk nested class handles if at least one handle field is non-null.
+  struct NestedRandObj {
+    ObjectId oid = ObjectId::Invalid();
+    ClassId cid = ClassId::Invalid();
+    std::string prefix;
+    bool active_rand = false;
+  };
+  std::vector<NestedRandObj> nested_objs;
+  bool has_non_null_handle = false;
   for (size_t i = 0; i < cdef.fields.size() && i < obj->fields.size(); ++i) {
     const ir::ClassFieldMeta& fm = cdef.fields[i];
+    if (fm.hvl_kind == ir::HvlKind::kClassObject && fm.class_id.IsValid() &&
+        obj->fields[i].AsHandle() != 0u) {
+      has_non_null_handle = true;
+      break;
+    }
+  }
+
+  if (has_non_null_handle) {
+    std::unordered_set<uint32_t> visited;
+    visited.insert(oid.raw);
+    auto collect_nested = [&](auto& self, ObjectId parent_oid, const std::string& parent_prefix,
+                              bool parent_active_rand, bool is_root) -> void {
+      const auto* pobj = hvl_heap.GetObject(parent_oid);
+      if (pobj == nullptr || !pobj->class_id.IsValid() ||
+          pobj->class_id.Index() >= design.classes.size()) {
+        return;
+      }
+      const ir::SimClassDef& pcdef = design.classes[pobj->class_id.Index()];
+      struct ChildHandle {
+        ObjectId sub_oid = ObjectId::Invalid();
+        std::string sub_prefix;
+        bool active_rand = false;
+      };
+      std::vector<ChildHandle> children;
+      for (size_t i = 0; i < pcdef.fields.size() && i < pobj->fields.size(); ++i) {
+        const ir::ClassFieldMeta& fm = pcdef.fields[i];
+        if (fm.hvl_kind != ir::HvlKind::kClassObject || !fm.class_id.IsValid()) {
+          continue;
+        }
+        const uint32_t sub_raw = pobj->fields[i].AsHandle();
+        if (sub_raw == 0u) {
+          continue;
+        }
+        bool handle_active_rand = false;
+        if (is_root && !only_set.empty()) {
+          handle_active_rand = only_set.contains(fm.name);
+        } else if (parent_active_rand && fm.rand_qual != ir::RandQualifier::kNone) {
+          handle_active_rand = true;
+          if (const auto mit = pobj->field_rand_mode.find(fm.name);
+              mit != pobj->field_rand_mode.end() && !mit->second) {
+            handle_active_rand = false;
+          }
+        }
+        const std::string sub_prefix =
+            parent_prefix.empty() ? fm.name : fmt::format("{}.{}", parent_prefix, fm.name);
+        children.push_back(ChildHandle{
+            .sub_oid = ObjectId(sub_raw),
+            .sub_prefix = sub_prefix,
+            .active_rand = handle_active_rand,
+        });
+      }
+
+      for (const ChildHandle& ch : children) {
+        if (!visited.insert(ch.sub_oid.raw).second) {
+          continue;  // Cycle guard
+        }
+        auto* sobj = hvl_heap.GetObject(ch.sub_oid);
+        if (sobj == nullptr || !sobj->class_id.IsValid() ||
+            sobj->class_id.Index() >= design.classes.size()) {
+          continue;
+        }
+        const ClassId sub_cid = sobj->class_id;
+        const ir::SimClassDef& scdef = design.classes[sub_cid.Index()];
+
+        // IEEE 1800-2023 §18.6.1: invoke `pre_randomize()` on active nested rand sub-objects.
+        if (ch.active_rand) {
+          if (const auto mit = scdef.vtable.find("pre_randomize"); mit != scdef.vtable.end()) {
+            const ObjectId saved = current_this_;
+            current_this_ = ch.sub_oid;
+            ir::FuncCallIrExpr hook_call;
+            hook_call.subprogram_id = mit->second;
+            (void)EvalPureOrMutatingFunc(design, state, hook_call, locals, now, rec_depth + 1);
+            current_this_ = saved;
+            sobj = hvl_heap.GetObject(ch.sub_oid);
+            if (sobj == nullptr) {
+              continue;
+            }
+          }
+        }
+
+        nested_objs.push_back(NestedRandObj{
+            .oid = ch.sub_oid,
+            .cid = sub_cid,
+            .prefix = ch.sub_prefix,
+            .active_rand = ch.active_rand,
+        });
+
+        for (size_t i = 0; i < scdef.fields.size() && i < sobj->fields.size(); ++i) {
+          const ir::ClassFieldMeta& sfm = scdef.fields[i];
+          if (sfm.class_id.IsValid()) {
+            continue;
+          }
+          const std::string pfx_name = fmt::format("{}.{}", ch.sub_prefix, sfm.name);
+          bool sfm_rand = false;
+          if (ch.active_rand && !re.check_only && sfm.rand_qual != ir::RandQualifier::kNone) {
+            sfm_rand = true;
+            if (const auto mit = sobj->field_rand_mode.find(sfm.name);
+                mit != sobj->field_rand_mode.end() && !mit->second) {
+              sfm_rand = false;
+            }
+          }
+          req.field_rand_mode.insert_or_assign(pfx_name, sfm_rand);
+          req.adhoc_fields.push_back(ir::RandFieldDecl{
+              .name = pfx_name,
+              .field_index = sfm.field_index,
+              .width = sfm.is_array ? sfm.elem_width : sfm.width,
+              .is_signed = sfm.is_array ? sfm.elem_signed : sfm.is_signed,
+              .qual = (ch.active_rand && !re.check_only) ? sfm.rand_qual : ir::RandQualifier::kNone,
+              .is_array = sfm.is_array,
+              .is_dynamic_array = sfm.is_dynamic_array,
+              .fixed_array_size = sfm.fixed_array_size,
+              .elem_width = sfm.elem_width,
+              .elem_signed = sfm.elem_signed,
+              .loc = SourceLoc::Unknown(),
+          });
+          if (sfm.is_array) {
+            const uint32_t dh = sobj->fields[i].AsHandle();
+            std::vector<Logic4> elems;
+            if (const auto* da = hvl_heap.GetDynArray(dh); da != nullptr) {
+              elems.reserve(da->elems.size());
+              for (const HvlValue& ev : da->elems) {
+                elems.push_back(ev.bits.Resize(sfm.elem_width, sfm.elem_signed));
+              }
+            }
+            req.array_values.insert_or_assign(pfx_name, std::move(elems));
+          } else {
+            req.state_values.insert_or_assign(
+                pfx_name, sobj->fields[i].bits.Resize(sfm.width, sfm.is_signed));
+          }
+        }
+
+        if (ch.active_rand) {
+          for (const ir::ConstraintClassIR& cc : design.constraint_classes) {
+            if (cc.class_id != sub_cid) {
+              continue;
+            }
+            for (const ir::ConstraintBlockIR& blk : cc.constraints) {
+              bool enabled = blk.enabled_by_default;
+              if (const auto mit = sobj->constraint_mode.find(blk.name);
+                  mit != sobj->constraint_mode.end()) {
+                enabled = mit->second;
+              }
+              if (enabled) {
+                req.inline_constraints.push_back(
+                    CloneConstraintBlockWithPrefix(blk, ch.sub_prefix));
+              }
+            }
+            break;
+          }
+        }
+
+        self(self, ch.sub_oid, ch.sub_prefix, ch.active_rand, /*is_root=*/false);
+      }
+    };
+    collect_nested(collect_nested, oid, "", /*parent_active_rand=*/true, /*is_root=*/true);
+    obj = hvl_heap.GetObject(oid);
+    if (obj == nullptr) {
+      return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+    }
+  }
+
+  for (size_t i = 0; i < cdef.fields.size() && i < obj->fields.size(); ++i) {
+    const ir::ClassFieldMeta& fm = cdef.fields[i];
+    if (fm.class_id.IsValid()) {
+      continue;
+    }
     if (fm.is_array) {
       const uint32_t dh = obj->fields[i].AsHandle();
       std::vector<Logic4> elems;
@@ -298,6 +665,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
   if (obj != nullptr && !re.check_only) {
     for (size_t i = 0; i < cdef.fields.size() && i < obj->fields.size(); ++i) {
       const ir::ClassFieldMeta& fm = cdef.fields[i];
+      if (fm.class_id.IsValid()) {
+        // IEEE 1800-2023 §18.4: Randomization shall never overwrite an object handle.
+        continue;
+      }
       if (!only_set.empty()) {
         if (!only_set.contains(fm.name)) {
           continue;
@@ -340,9 +711,61 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
         obj->fields[i] = HvlValue::FromLogic(std::move(v));
       }
     }
+
+    // Write solved prefixed assignments back to each active nested sub-object.
+    for (const NestedRandObj& nested : nested_objs) {
+      if (!nested.active_rand) {
+        continue;
+      }
+      auto* sobj = hvl_heap.GetObject(nested.oid);
+      if (sobj == nullptr || !nested.cid.IsValid() || nested.cid.Index() >= design.classes.size()) {
+        continue;
+      }
+      const ir::SimClassDef& scdef = design.classes[nested.cid.Index()];
+      for (size_t i = 0; i < scdef.fields.size() && i < sobj->fields.size(); ++i) {
+        const ir::ClassFieldMeta& sfm = scdef.fields[i];
+        if (sfm.class_id.IsValid() || sfm.rand_qual == ir::RandQualifier::kNone) {
+          continue;
+        }
+        if (const auto mit = sobj->field_rand_mode.find(sfm.name);
+            mit != sobj->field_rand_mode.end() && !mit->second) {
+          continue;
+        }
+        const std::string pfx_name = fmt::format("{}.{}", nested.prefix, sfm.name);
+        if (sfm.is_array) {
+          if (const auto ait = res->array_assignments.find(pfx_name);
+              ait != res->array_assignments.end()) {
+            uint32_t dh = sobj->fields[i].AsHandle();
+            if (dh == 0u) {
+              dh = hvl_heap.AllocDynArray(sfm.elem_width, sfm.elem_signed, false);
+              sobj = hvl_heap.GetObject(nested.oid);
+              if (sobj == nullptr) {
+                break;
+              }
+              sobj->fields[i] = HvlValue::FromHandle(dh);
+            }
+            if (auto* da = hvl_heap.GetDynArray(dh); da != nullptr) {
+              da->elems.clear();
+              da->elems.reserve(ait->second.size());
+              for (const Logic4& ev : ait->second) {
+                da->elems.push_back(
+                    HvlValue::FromLogic(ev.Resize(sfm.elem_width, sfm.elem_signed).ToTwoState()));
+              }
+            }
+          }
+        } else if (const auto ait = res->assignments.find(pfx_name);
+                   ait != res->assignments.end()) {
+          Logic4 v = ait->second.Resize(sfm.width, sfm.is_signed);
+          if (!sfm.four_state) {
+            v = v.ToTwoState();
+          }
+          sobj->fields[i] = HvlValue::FromLogic(std::move(v));
+        }
+      }
+    }
   }
 
-  // 5. Invoke `post_randomize()` hook if defined (IEEE §18.6.1).
+  // 5. Invoke `post_randomize()` hook if defined on root and active nested sub-objects (§18.6.1).
   if (const auto mit = cdef.vtable.find("post_randomize"); mit != cdef.vtable.end()) {
     const ObjectId saved = current_this_;
     current_this_ = oid;
@@ -350,6 +773,21 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
     hook_call.subprogram_id = mit->second;
     (void)EvalPureOrMutatingFunc(design, state, hook_call, locals, now, rec_depth + 1);
     current_this_ = saved;
+  }
+  for (const NestedRandObj& nested : nested_objs) {
+    if (!nested.active_rand || !nested.cid.IsValid() ||
+        nested.cid.Index() >= design.classes.size()) {
+      continue;
+    }
+    const ir::SimClassDef& scdef = design.classes[nested.cid.Index()];
+    if (const auto mit = scdef.vtable.find("post_randomize"); mit != scdef.vtable.end()) {
+      const ObjectId saved = current_this_;
+      current_this_ = nested.oid;
+      ir::FuncCallIrExpr hook_call;
+      hook_call.subprogram_id = mit->second;
+      (void)EvalPureOrMutatingFunc(design, state, hook_call, locals, now, rec_depth + 1);
+      current_this_ = saved;
+    }
   }
 
   return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, 1u, true)};

@@ -155,6 +155,50 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               });
             }
           }
+          // IEEE 1800-2023 §8.14 / §23.9: Bare field, static field, or class value/string
+          // parameter read inside a class method MUST shadow enclosing interface/module/package
+          // declarations (while method locals/args above still shadow class properties).
+          if (current_class_.IsValid() && node.package_scope.empty() && node.scope_chain.empty()) {
+            // Walk current class and base chain for parameters, localparams, and class-scoped
+            // enum literals (IEEE 1800-2023 §8.13 / §8.23, e.g. `uvm_report_catcher::THROW`).
+            ClassId cur_cid = current_class_;
+            for (int depth = 0; cur_cid.IsValid() && depth < 64; ++depth) {
+              if (cur_cid.Index() < class_param_envs_.size()) {
+                const auto& penv = class_param_envs_[cur_cid.Index()];
+                if (const auto vpit = penv.val_params.find(node.name);
+                    vpit != penv.val_params.end()) {
+                  return std::make_unique<ir::IrExpr>(
+                      ir::IrExpr{.node = ir::ConstExpr{.value = vpit->second}, .loc = expr.loc});
+                }
+                if (const auto spit = penv.str_params.find(node.name);
+                    spit != penv.str_params.end()) {
+                  return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                      .node = ir::StringConstExpr{.value = spit->second}, .loc = expr.loc});
+                }
+              }
+              cur_cid = design_.classes[cur_cid.Index()].base_class;
+            }
+            const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
+            if (const auto sfit = cdef.static_fields.find(node.name);
+                sfit != cdef.static_fields.end()) {
+              SVPP_RETURN_IF_ERROR(CheckFieldAccess(cdef, node.name, expr.loc));
+              return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                  .node = ir::SignalReadExpr{.signal = sfit->second},
+                  .loc = expr.loc,
+              });
+            }
+            if (cdef.field_index.contains(node.name)) {
+              SVPP_RETURN_IF_ERROR(CheckFieldAccess(cdef, node.name, expr.loc));
+              return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                  .node =
+                      ir::ObjFieldReadIrExpr{.obj_expr = std::make_unique<ir::IrExpr>(ir::IrExpr{
+                                                 .node = ir::ThisIrExpr{}, .loc = expr.loc}),
+                                             .field_name = node.name,
+                                             .preponed_sample = false},
+                  .loc = expr.loc,
+              });
+            }
+          }
           if (sidx.has_value() && node.package_scope.empty()) {
             const ScopeContext& ctx = scopes_[*sidx];
             // `inout` aliased port -> read directly from parent physical net(s)!
@@ -196,49 +240,6 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                 eit != ctx.elab->enum_constants.end()) {
               return std::make_unique<ir::IrExpr>(
                   ir::IrExpr{.node = ir::ConstExpr{.value = eit->second}, .loc = expr.loc});
-            }
-          }
-          // IEEE 1800-2023 §23.9: Bare field, static field, or class value/string parameter read
-          // inside a class method MUST shadow enclosing package/imported declarations.
-          if (current_class_.IsValid() && node.package_scope.empty() && node.scope_chain.empty()) {
-            // Walk current class and base chain for parameters, localparams, and class-scoped
-            // enum literals (IEEE 1800-2023 §8.13 / §8.23, e.g. `uvm_report_catcher::THROW`).
-            ClassId cur_cid = current_class_;
-            for (int depth = 0; cur_cid.IsValid() && depth < 64; ++depth) {
-              if (cur_cid.Index() < class_param_envs_.size()) {
-                const auto& penv = class_param_envs_[cur_cid.Index()];
-                if (const auto vpit = penv.val_params.find(node.name);
-                    vpit != penv.val_params.end()) {
-                  return std::make_unique<ir::IrExpr>(
-                      ir::IrExpr{.node = ir::ConstExpr{.value = vpit->second}, .loc = expr.loc});
-                }
-                if (const auto spit = penv.str_params.find(node.name);
-                    spit != penv.str_params.end()) {
-                  return std::make_unique<ir::IrExpr>(ir::IrExpr{
-                      .node = ir::StringConstExpr{.value = spit->second}, .loc = expr.loc});
-                }
-              }
-              cur_cid = design_.classes[cur_cid.Index()].base_class;
-            }
-            const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
-            if (const auto sfit = cdef.static_fields.find(node.name);
-                sfit != cdef.static_fields.end()) {
-              SVPP_RETURN_IF_ERROR(CheckFieldAccess(cdef, node.name, expr.loc));
-              return std::make_unique<ir::IrExpr>(ir::IrExpr{
-                  .node = ir::SignalReadExpr{.signal = sfit->second},
-                  .loc = expr.loc,
-              });
-            }
-            if (cdef.field_index.contains(node.name)) {
-              SVPP_RETURN_IF_ERROR(CheckFieldAccess(cdef, node.name, expr.loc));
-              return std::make_unique<ir::IrExpr>(ir::IrExpr{
-                  .node =
-                      ir::ObjFieldReadIrExpr{.obj_expr = std::make_unique<ir::IrExpr>(ir::IrExpr{
-                                                 .node = ir::ThisIrExpr{}, .loc = expr.loc}),
-                                             .field_name = node.name,
-                                             .preponed_sample = false},
-                  .loc = expr.loc,
-              });
             }
           }
           // Package-scoped or imported parameter/enum lookup (e.g. `ibex_pkg::IbexMuBiOff`,
@@ -1142,6 +1143,13 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
           SVPP_RETURN_IF_ERROR(LowerOrderedCallArgs(sub_id, node.args, node.arg_names, sidx, fb,
                                                     pkg_ctx, expr.loc, fc.args, fc.arg_lvals));
           return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(fc), .loc = expr.loc});
+        } else if constexpr (std::is_same_v<T, lang::NewExpr>) {
+          return std::unexpected(Error::Make(
+              ErrorCode::kCompile,
+              "'new(...)' is only legal on the RHS of a variable declaration or blocking "
+              "assignment (IEEE 1800-2023 §8.7 / Annex A.2.4, A.6.2); assign to a typed local "
+              "variable first",
+              expr.loc));
         } else {
           return std::make_unique<ir::IrExpr>(ir::IrExpr{
               .node = ir::ConstExpr{.value = Logic4::Zero(32)},

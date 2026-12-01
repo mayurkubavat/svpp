@@ -9,13 +9,13 @@
 
 namespace svpp::frontend::detail {
 
-Status Lowerer::LowerScopeBehavior(size_t sidx) {
+Status Lowerer::LowerScopeVarInits(size_t sidx) {
   const ScopeContext& ctx = scopes_[sidx];
   const lang::ElaboratedInstance& elab = *ctx.elab;
 
   // 1. Evaluate constant signal initializers (`logic clk = 0;`), lower net declaration
   //    assignments (`wire [7:0] y = a + b;`, IEEE 1800-2023 §10.3.1) into continuous assigns,
-  //    and emit a t=0 initializer process for non-constant module-scope variable initializers
+  //    and emit a t=0 initializer process for non-constant module/interface variable initializers
   //    (`cg_t cg = new();`, `cls_t c = new();`, `string s = "hi";`, IEEE 1800-2023 §6.8 / §19.4).
   ir::BlockIrStmt var_init_blk;
   std::vector<ir::LocalSlotMeta> var_init_locals;
@@ -97,6 +97,12 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
         .loc = elab.loc,
     });
   }
+  return OkStatus();
+}
+
+Status Lowerer::LowerScopeBehavior(size_t sidx) {
+  const ScopeContext& ctx = scopes_[sidx];
+  const lang::ElaboratedInstance& elab = *ctx.elab;
 
   // 2. Lower child module `input` / `output` port connections into continuous assigns.
   for (const auto& [cname, child_sidx] : ctx.child_scopes) {

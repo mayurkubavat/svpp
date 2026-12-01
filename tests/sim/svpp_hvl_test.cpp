@@ -311,4 +311,239 @@ TEST(SvppHvlTest, RejectsRandConstraintAndCovergroupUnderSimOnlyTrack) {
   EXPECT_EQ(r_cov.error().code, svpp::ErrorCode::kUnsupportedConstruct);
 }
 
+TEST(SvppHvlTest, ParameterizedMixinTypedefChainsAcrossScopes) {
+  constexpr std::string_view kSv = R"sv(
+    package mix_pkg;
+      class base_txn;
+        int id;
+        function new(int i = 0);
+          id = i;
+        endfunction
+        virtual function string describe();
+          return $sformatf("id=%0d", id);
+        endfunction
+      endclass
+
+      class timestamp_mixin #(type BASE = base_txn) extends BASE;
+        int ts;
+        function new(int i = 0, int t = 0);
+          super.new(i);
+          ts = t;
+        endfunction
+        virtual function string describe();
+          return $sformatf("%s@%0d", super.describe(), ts);
+        endfunction
+      endclass
+
+      class tagged_mixin #(type BASE = base_txn) extends BASE;
+        string label;
+        function new(int i = 0, int t = 0, string l = "TAG");
+          super.new(i, t);
+          label = l;
+        endfunction
+        virtual function string describe();
+          return $sformatf("[%s]%s", label, super.describe());
+        endfunction
+      endclass
+
+      typedef timestamp_mixin#(base_txn) pkg_ts_t;
+      typedef tagged_mixin#(pkg_ts_t) pkg_full_t;
+    endpackage
+
+    module top;
+      import mix_pkg::*;
+      typedef timestamp_mixin#(base_txn) mod_ts_t;
+      typedef tagged_mixin#(mod_ts_t) mod_full_t;
+
+      function automatic string make_sub_local();
+        typedef timestamp_mixin#(base_txn) fn_ts_t;
+        typedef tagged_mixin#(fn_ts_t) fn_full_t;
+        fn_full_t obj = new(3, 99, "FN");
+        return obj.describe();
+      endfunction
+
+      initial begin
+        typedef timestamp_mixin#(base_txn) blk_ts_t;
+        typedef tagged_mixin#(blk_ts_t) blk_full_t;
+        pkg_full_t a = new(1, 10, "PKG");
+        mod_full_t b = new(2, 20, "MOD");
+        blk_full_t c = new(7, 42, "BLK");
+        $display("PKG=%s MOD=%s BLK=%s FN=%s", a.describe(), b.describe(), c.describe(),
+                 make_sub_local());
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto res = RunSv(kSv);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "PKG=[PKG]id=1@10 MOD=[MOD]id=2@20 BLK=[BLK]id=7@42 FN=[FN]id=3@99\n");
+}
+
+TEST(SvppHvlTest, InterfaceNestedConcreteClassSingleAndDualInstancePerIeee622) {
+  constexpr std::string_view kSv = R"sv(
+    package bfm_pkg;
+      virtual class bus_bfm_proxy;
+        pure virtual task drive(input bit [7:0] d);
+        pure virtual function bit [7:0] peek();
+        pure virtual function int shadow_check();
+      endclass
+
+      class di_driver;
+        protected bus_bfm_proxy bfm;
+        function new(bus_bfm_proxy b);
+          bfm = b;
+        endfunction
+        task send(bit [7:0] d);
+          bfm.drive(d);
+        endtask
+      endclass
+    endpackage
+
+    interface bus_if(input logic clk);
+      import bfm_pkg::*;
+      logic [7:0] data = 8'h00;
+      int shadowed = 999;
+
+      class concrete_bfm extends bus_bfm_proxy;
+        int shadowed;
+        function new();
+          shadowed = 77;
+        endfunction
+        virtual task drive(input bit [7:0] d);
+          @(posedge clk);
+          data <= d;
+        endtask
+        virtual function bit [7:0] peek();
+          return data;
+        endfunction
+        virtual function int shadow_check();
+          return shadowed;
+        endfunction
+      endclass
+
+      concrete_bfm proxy = new();
+    endinterface
+
+    module top;
+      import bfm_pkg::*;
+      logic clk = 0;
+      always #5 clk = ~clk;
+
+      bus_if u_if0(.clk(clk));
+      bus_if u_if1(.clk(clk));
+
+      initial begin
+        di_driver d0 = new(u_if0.proxy);
+        di_driver d1 = new(u_if1.proxy);
+        d0.send(8'h5A);
+        d1.send(8'hA5);
+        #1;
+        $display("IF0=0x%02h/%02h IF1=0x%02h/%02h SH=%0d", u_if0.proxy.peek(), u_if0.data,
+                 u_if1.proxy.peek(), u_if1.data, u_if0.proxy.shadow_check());
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto res = RunSv(kSv, 100);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "IF0=0x5a/5a IF1=0xa5/a5 SH=77\n");
+}
+
+TEST(SvppHvlTest, StrictIeeeNewExpressionRejectionAndTypedConstructorCalls) {
+  // Policy A (IEEE 1800-2023 §8.7): bare `return new(x);` must be rejected with compile error.
+  constexpr std::string_view kBadReturnNew = R"sv(
+    class box;
+      int v;
+      function new(int x); v = x; endfunction
+    endclass
+    class factory;
+      function box make(int x);
+        return new(x);
+      endfunction
+    endclass
+    module top;
+      initial begin
+        factory f = new();
+        box b = f.make(42);
+      end
+    endmodule
+  )sv";
+  auto bad_ret = svpp::frontend::CompileString("bad_ret_new.sv", std::string(kBadReturnNew));
+  ASSERT_FALSE(bad_ret.has_value());
+  EXPECT_EQ(bad_ret.error().code, svpp::ErrorCode::kElaboration);
+  EXPECT_NE(bad_ret.error().message.find("IEEE 1800-2023 §8.7"), std::string::npos);
+
+  // Policy A (IEEE 1800-2023 §8.7): `call(new(42))` must be rejected with compile error.
+  constexpr std::string_view kBadArgNew = R"sv(
+    class ev;
+      int id;
+      function new(int i); id = i; endfunction
+    endclass
+    module top;
+      function void take(ev e); endfunction
+      initial take(new(42));
+    endmodule
+  )sv";
+  auto bad_arg = svpp::frontend::CompileString("bad_arg_new.sv", std::string(kBadArgNew));
+  ASSERT_FALSE(bad_arg.has_value());
+  EXPECT_EQ(bad_arg.error().code, svpp::ErrorCode::kElaboration);
+  EXPECT_NE(bad_arg.error().message.find("IEEE 1800-2023 §8.7"), std::string::npos);
+
+  // Legal IEEE 1800-2023 §8.8 typed constructor calls on declaration & blocking assignment RHS:
+  // `Base b = Derived::new(7);`, `b = pkg::Derived::new(9);`, `Base g = G#(8)::new(3);`.
+  constexpr std::string_view kGoodTypedNew = R"sv(
+    package ctor_pkg;
+      virtual class Base;
+        pure virtual function int val();
+      endclass
+
+      class Derived extends Base;
+        int x;
+        function new(int a); x = a * 10; endfunction
+        virtual function int val(); return x; endfunction
+      endclass
+
+      class Gen #(int W = 4) extends Base;
+        int v;
+        function new(int a); v = a + W; endfunction
+        virtual function int val(); return v; endfunction
+      endclass
+    endpackage
+
+    module top;
+      import ctor_pkg::*;
+      initial begin
+        Base b1 = Derived::new(7);
+        Base b2;
+        Base b3 = Gen#(8)::new(3);
+        b2 = ctor_pkg::Derived::new(9);
+        $display("TYPED_NEW b1=%0d b2=%0d b3=%0d", b1.val(), b2.val(), b3.val());
+        $finish;
+      end
+    endmodule
+  )sv";
+  auto good = RunSv(kGoodTypedNew);
+  ASSERT_TRUE(good.has_value()) << good.error().Format();
+  EXPECT_EQ(good->stdout_text, "TYPED_NEW b1=70 b2=90 b3=11\n");
+
+  // Negative check: incompatible class in typed constructor call (`Other::new()` into `Base`).
+  constexpr std::string_view kBadCompatTypedNew = R"sv(
+    class Base; endclass
+    class Other; endclass
+    module top;
+      initial begin
+        Base b = Other::new();
+      end
+    endmodule
+  )sv";
+  auto bad_compat =
+      svpp::frontend::CompileString("bad_compat_new.sv", std::string(kBadCompatTypedNew));
+  ASSERT_FALSE(bad_compat.has_value());
+  EXPECT_EQ(bad_compat.error().code, svpp::ErrorCode::kElaboration);
+  EXPECT_NE(bad_compat.error().message.find("not assignment-compatible"), std::string::npos);
+}
+
 }  // namespace

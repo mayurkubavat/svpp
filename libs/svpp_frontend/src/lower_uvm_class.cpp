@@ -202,9 +202,8 @@ ClassId Lowerer::ResolveBaseClassId(ClassId cid, const lang::ClassDecl& cls) con
       return bit->second;
     }
   }
-  if (const auto bit = design_.class_by_name.find(resolved_base);
-      bit != design_.class_by_name.end()) {
-    return bit->second;
+  if (const auto bit = LookupClassByName(resolved_base, std::nullopt); bit.has_value()) {
+    return *bit;
   }
   // If `resolved_base` is a parameterized mangled name (`uvm_sequence#(...)`) not instantiated
   // verbatim, fall back to its template class (`uvm_sequence`) so inheritance stays intact.
@@ -416,14 +415,20 @@ Status Lowerer::EmitClassStaticInitProcess() {
 
 std::optional<ClassId> Lowerer::ResolveScopedClassTarget(const lang::IdentExpr& id,
                                                          std::optional<size_t> sidx) const {
+  return ResolveScopedClassChain(id.scope_chain, id.package_scope, sidx);
+}
+
+std::optional<ClassId> Lowerer::ResolveScopedClassChain(
+    const std::vector<lang::ScopeSegment>& scope_chain, std::string_view package_scope,
+    std::optional<size_t> sidx) const {
   std::vector<const lang::ScopeSegment*> segs;
-  segs.reserve(id.scope_chain.size() + 1u);
-  for (const lang::ScopeSegment& seg : id.scope_chain) {
+  segs.reserve(scope_chain.size() + 1u);
+  for (const lang::ScopeSegment& seg : scope_chain) {
     segs.push_back(&seg);
   }
   lang::ScopeSegment synth;
-  if (segs.empty() && !id.package_scope.empty()) {
-    synth.name = id.package_scope;
+  if (segs.empty() && !package_scope.empty()) {
+    synth.name = std::string(package_scope);
     segs.push_back(&synth);
   }
   if (segs.empty()) {
@@ -465,11 +470,35 @@ std::optional<ClassId> Lowerer::ResolveScopedClassTarget(const lang::IdentExpr& 
       probe = design_.classes[probe.Index()].base_class;
     }
   }
-  auto cit = design_.class_by_name.find(first_name);
-  if (cit == design_.class_by_name.end() && !fallback_base.empty()) {
-    cit = design_.class_by_name.find(fallback_base);
+  std::optional<ClassId> found_cid = LookupClassByName(first_name, sidx);
+  if (!found_cid.has_value() && !fallback_base.empty()) {
+    found_cid = LookupClassByName(fallback_base, sidx);
   }
-  if (cit == design_.class_by_name.end()) {
+  if (!found_cid.has_value()) {
+    // Resolve block-local and scope-local typedef aliases (e.g. `typedef D#(8) alias_t;
+    // alias_t::new()`).
+    auto try_resolved_type = [&](const lang::ResolvedType& rt) -> bool {
+      if (rt.kind != lang::BaseTypeKind::kNamed || rt.type_name.empty()) {
+        return false;
+      }
+      if (const auto cid_opt = LookupClassByName(rt.type_name, sidx); cid_opt.has_value()) {
+        found_cid = cid_opt;
+        return true;
+      }
+      return false;
+    };
+    if (const auto btit = block_typedefs_.find(first_name); btit != block_typedefs_.end()) {
+      (void)try_resolved_type(btit->second);
+    }
+    if (!found_cid.has_value() && sidx.has_value() && *sidx < scopes_.size() &&
+        scopes_[*sidx].elab != nullptr) {
+      if (const auto stit = scopes_[*sidx].elab->typedefs.find(first_name);
+          stit != scopes_[*sidx].elab->typedefs.end()) {
+        (void)try_resolved_type(stit->second);
+      }
+    }
+  }
+  if (!found_cid.has_value()) {
     // Resolve package-scope or unit-scope typedef aliases (e.g.
     // `typedef uvm_config_db#(uvm_object) m_uvm_config_obj_misc;`).
     auto try_typedef = [&](const lang::TypedefDecl& td) -> bool {
@@ -480,15 +509,13 @@ std::optional<ClassId> Lowerer::ResolveScopedClassTarget(const lang::IdentExpr& 
       if (!td.type.class_param_args.empty()) {
         const std::string mangled =
             ResolveClassSpecMangledName(td.type.type_name, td.type.class_param_args, sidx);
-        if (const auto mit = design_.class_by_name.find(mangled);
-            mit != design_.class_by_name.end()) {
-          cit = mit;
+        if (const auto mit = LookupClassByName(mangled, sidx); mit.has_value()) {
+          found_cid = mit;
           return true;
         }
       }
-      if (const auto bit = design_.class_by_name.find(td.type.type_name);
-          bit != design_.class_by_name.end()) {
-        cit = bit;
+      if (const auto bit = LookupClassByName(td.type.type_name, sidx); bit.has_value()) {
+        found_cid = bit;
         return true;
       }
       return false;
@@ -522,10 +549,10 @@ std::optional<ClassId> Lowerer::ResolveScopedClassTarget(const lang::IdentExpr& 
       }
     }
   }
-  if (cit == design_.class_by_name.end()) {
+  if (!found_cid.has_value()) {
     return std::nullopt;
   }
-  ClassId cur = cit->second;
+  ClassId cur = *found_cid;
   ++idx;
 
   // Walk nested typedef segments (`alu_tx::type_id::create`).

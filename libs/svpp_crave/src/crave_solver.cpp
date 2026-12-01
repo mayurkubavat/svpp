@@ -247,21 +247,27 @@ class SvppCraveSolver final : public sim::ConstraintSolver {
     std::vector<const ir::ConstraintBlockIR*> blocks;
     if (req.class_id.IsValid()) {
       const auto cit = classes_.find(req.class_id.raw);
-      if (cit == classes_.end()) {
+      if (cit == classes_.end() && req.adhoc_fields.empty() && req.inline_constraints.empty()) {
         // Class has no rand fields or constraints -> trivially SAT no-op.
         sim::SolveOutcome out;
         out.sat = true;
         return out;
       }
-      fields = cit->second.fields;
-      for (const ir::ConstraintBlockIR& blk : cit->second.constraints) {
-        bool enabled = blk.enabled_by_default;
-        if (const auto mit = req.constraint_mode.find(blk.name); mit != req.constraint_mode.end()) {
-          enabled = mit->second;
+      if (cit != classes_.end()) {
+        fields = cit->second.fields;
+        for (const ir::ConstraintBlockIR& blk : cit->second.constraints) {
+          bool enabled = blk.enabled_by_default;
+          if (const auto mit = req.constraint_mode.find(blk.name);
+              mit != req.constraint_mode.end()) {
+            enabled = mit->second;
+          }
+          if (enabled) {
+            blocks.push_back(&blk);
+          }
         }
-        if (enabled) {
-          blocks.push_back(&blk);
-        }
+      }
+      if (!req.adhoc_fields.empty()) {
+        fields.insert(fields.end(), req.adhoc_fields.begin(), req.adhoc_fields.end());
       }
     } else {
       fields = req.adhoc_fields;

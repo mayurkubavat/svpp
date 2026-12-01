@@ -578,31 +578,8 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
         };
       }
     }
-    if (sidx.has_value()) {
-      if (const auto sig = LookupScopeSignal(*sidx, id->name); sig.has_value()) {
-        const ir::SimSignal& s = design_.signals[sig->Index()];
-        return ir::IrLvalue{
-            .target = ir::SignalLval{.signal = *sig, .slice = std::nullopt},
-            .width = s.width,
-            .is_signed = s.is_signed,
-            .four_state = s.four_state,
-            .hvl_kind = s.hvl_kind,
-            .class_id = s.class_id,
-            .enum_id = s.enum_id,
-        };
-      }
-      // Whole unpacked array lvalue (e.g., whole-array assign or DPI-C open array actual).
-      if (const auto aid = LookupScopeArray(*sidx, id->name); aid.has_value()) {
-        const ir::SimArray& arr = design_.arrays[aid->Index()];
-        return ir::IrLvalue{
-            .target = ir::ArrayLval{.array = *aid, .indices = {}},
-            .width = arr.elem_width,
-            .is_signed = arr.elem_signed,
-            .four_state = arr.elem_four_state,
-        };
-      }
-    }
     // Bare static field or instance field inside a class method (`x = 5;` -> `this.x = 5;`).
+    // IEEE 1800-2023 §8.14 / §23.9: Class properties shadow enclosing module/interface signals.
     if (current_class_.IsValid()) {
       const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
       if (const auto sfit = cdef.static_fields.find(id->name); sfit != cdef.static_fields.end()) {
@@ -631,6 +608,30 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
             .four_state = fm.four_state,
             .hvl_kind = fm.hvl_kind,
             .class_id = fm.class_id,
+        };
+      }
+    }
+    if (sidx.has_value()) {
+      if (const auto sig = LookupScopeSignal(*sidx, id->name); sig.has_value()) {
+        const ir::SimSignal& s = design_.signals[sig->Index()];
+        return ir::IrLvalue{
+            .target = ir::SignalLval{.signal = *sig, .slice = std::nullopt},
+            .width = s.width,
+            .is_signed = s.is_signed,
+            .four_state = s.four_state,
+            .hvl_kind = s.hvl_kind,
+            .class_id = s.class_id,
+            .enum_id = s.enum_id,
+        };
+      }
+      // Whole unpacked array lvalue (e.g., whole-array assign or DPI-C open array actual).
+      if (const auto aid = LookupScopeArray(*sidx, id->name); aid.has_value()) {
+        const ir::SimArray& arr = design_.arrays[aid->Index()];
+        return ir::IrLvalue{
+            .target = ir::ArrayLval{.array = *aid, .indices = {}},
+            .width = arr.elem_width,
+            .is_signed = arr.elem_signed,
+            .four_state = arr.elem_four_state,
         };
       }
     }
@@ -724,6 +725,73 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
     hn.class_id = lhs.class_id;
   }
   (void)lhs_ast;
+  // IEEE 1800-2023 §8.8: Typed constructor call `Base b = Derived::new(args);` /
+  // `Base b = pkg::Derived#(T)::new(args);`.
+  if (ne.array_size == nullptr && (!ne.class_scope.empty() || !ne.scope_chain.empty())) {
+    const auto scoped_cid = ResolveScopedClassChain(ne.scope_chain, ne.class_scope, sidx);
+    if (!scoped_cid.has_value()) {
+      const std::string target_label =
+          !ne.class_scope.empty() ? ne.class_scope : ne.scope_chain.back().name;
+      return std::unexpected(
+          Error::Make(ErrorCode::kCompile,
+                      fmt::format("unknown class '{}' in typed constructor call '{}::new(...)' "
+                                  "(IEEE 1800-2023 §8.8)",
+                                  target_label, target_label),
+                      loc));
+    }
+    if (hn.class_id.IsValid() && hn.class_id.Index() < design_.classes.size() &&
+        !IsSubclassOrSame(*scoped_cid, hn.class_id)) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kCompile,
+                      fmt::format("typed constructor '{}::new(...)' is not assignment-compatible "
+                                  "with target handle class '{}' (IEEE 1800-2023 §8.8)",
+                                  design_.classes[scoped_cid->Index()].name,
+                                  design_.classes[hn.class_id.Index()].name),
+                      loc));
+    }
+    hn.kind = ir::HvlKind::kClassObject;
+    hn.class_id = *scoped_cid;
+  }
+
+  // Defense-in-depth (SVPP-BUG-02): fail loudly instead of silently allocating a null/empty
+  // handle if an unresolved class specialization reaches `new(...)`.
+  if (ne.array_size == nullptr &&
+      (hn.kind == ir::HvlKind::kNone ||
+       (hn.kind == ir::HvlKind::kClassObject && !hn.class_id.IsValid()))) {
+    std::string lhs_type_name;
+    if (const auto* ll = std::get_if<ir::LocalLval>(&lhs.target);
+        ll != nullptr && fb != nullptr && ll->slot < fb->slots->size()) {
+      const std::string& lname = (*fb->slots)[ll->slot].name;
+      if (const auto tit = fb->type_by_name.find(lname); tit != fb->type_by_name.end()) {
+        lhs_type_name = tit->second.type_name;
+      }
+    } else if (const auto* sl = std::get_if<ir::SignalLval>(&lhs.target);
+               sl != nullptr && sidx.has_value() && *sidx < scopes_.size()) {
+      const std::string& sname = design_.signals[sl->signal.Index()].name;
+      if (const auto tit = scopes_[*sidx].signal_types.find(sname);
+          tit != scopes_[*sidx].signal_types.end()) {
+        lhs_type_name = tit->second.type_name;
+      }
+    }
+    const bool is_unresolved_spec =
+        (hn.kind == ir::HvlKind::kClassObject) || (lhs_type_name.find("#(") != std::string::npos);
+    bool is_unspecialized_template = false;
+    if (current_class_.IsValid() && current_class_.Index() < class_ast_by_id_.size()) {
+      const lang::ClassDecl* cur_cls = class_ast_by_id_[current_class_.Index()];
+      if (cur_cls != nullptr && !cur_cls->params.empty() &&
+          design_.classes[current_class_.Index()].name == cur_cls->name) {
+        is_unspecialized_template = true;
+      }
+    }
+    if (is_unresolved_spec && !is_unspecialized_template) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kCompile,
+                      fmt::format("unresolved class specialization '{}' in 'new(...)'",
+                                  lhs_type_name.empty() ? hn.inst_name : lhs_type_name),
+                      loc));
+    }
+  }
+
   if (hn.kind == ir::HvlKind::kClassObject && hn.class_id.IsValid() &&
       hn.class_id.Index() < design_.classes.size()) {
     const ir::SimClassDef& cdef = design_.classes[hn.class_id.Index()];
