@@ -5,10 +5,16 @@
 #include <limits>
 
 #include "kernel_internal.hpp"
+#ifdef SVPP_HAS_TASKFLOW
+#include <taskflow/taskflow.hpp>
+#endif
 
 namespace svpp::sim {
 
 using namespace detail;
+
+Kernel::Impl::Impl() = default;
+Kernel::Impl::~Impl() = default;
 
 Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
     : design_(design), options_(std::move(options)), impl_(std::make_unique<Impl>()) {

@@ -16,7 +16,9 @@
 #include "svpp/sim/kernel.hpp"
 #include "svpp/sim/vcd.hpp"
 #ifdef SVPP_HAS_TASKFLOW
-#include <taskflow/taskflow.hpp>
+namespace tf {
+class Executor;
+}  // namespace tf
 #endif
 
 namespace svpp::sim {
@@ -98,6 +100,9 @@ using SvaPropRuntimePtr = std::unique_ptr<SvaPropRuntimeState, SvaPropStateDelet
 }  // namespace detail
 
 struct Kernel::Impl {
+  Impl();
+  ~Impl();
+
   // Multi-driver net state: `net_drivers[net_idx][drv_idx]` holds the driver's slice value.
   std::vector<std::vector<Logic4>> net_drivers;
 
