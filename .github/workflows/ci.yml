@@ -20,10 +20,12 @@ jobs:
             build-essential cmake ninja-build pkg-config \
             libfmt-dev zlib1g-dev clang-format python3
 
-      - name: Build & Install svlang/c++ Spine (`find_package(svlang 0.6 CONFIG)`)
+      - name: Build & Install svlang/sdk Spine (`find_package(svlang 0.6 CONFIG)`)
         run: |
           git clone --depth 1 https://github.com/mayurkubavat/svlang.git /tmp/svlang
-          cmake -S /tmp/svlang/c++ -B /tmp/svlang-build -G Ninja \
+          SVLANG_SRC="/tmp/svlang/sdk"
+          if [ ! -f "${SVLANG_SRC}/CMakeLists.txt" ]; then SVLANG_SRC="/tmp/svlang/c++"; fi
+          cmake -S "${SVLANG_SRC}" -B /tmp/svlang-build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DSVLANG_BUILD_TESTS=ON \
             -DSVLANG_INSTALL=ON \

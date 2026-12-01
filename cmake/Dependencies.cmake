@@ -6,27 +6,40 @@ if(APPLE AND EXISTS "/opt/homebrew")
   list(PREPEND CMAKE_PREFIX_PATH "/opt/homebrew")
 endif()
 
-# 0. svlang/c++ (`sv::base`, `sv::syntax`, `sv::sema`) — shared pure-C++23 SystemVerilog spine.
+# 0. svlang/sdk (`sv::base`, `sv::syntax`, `sv::sema`, ...) — shared pure-C++23 Hardware/EDA SDK.
 #    Release packages resolve via `find_package(svlang 0.6 CONFIG)`.
-#    Local multi-repo development and sanitizer builds fall back to `SVLANG_CPP_DIR`,
-#    sibling `../svlang/c++`, or `FetchContent(... SOURCE_SUBDIR c++)`.
-set(SVLANG_CPP_DIR "" CACHE PATH "Optional path to local svlang/c++ source directory")
+#    Local multi-repo development and sanitizer builds fall back to `SVLANG_SDK_DIR` /
+#    `SVLANG_CPP_DIR`, sibling `../svlang/sdk`, or `FetchContent(... SOURCE_SUBDIR sdk)`.
+set(SVLANG_SDK_DIR "" CACHE PATH "Optional path to local svlang/sdk source directory")
+set(SVLANG_CPP_DIR "" CACHE PATH "Legacy alias for SVLANG_SDK_DIR")
 if(SVPP_REQUIRE_INSTALLED_SVLANG)
   find_package(svlang 0.6 CONFIG REQUIRED)
   message(STATUS "svpp: Using installed svlang ${svlang_VERSION} from ${svlang_DIR}")
-elseif(SVLANG_CPP_DIR)
+elseif(SVLANG_SDK_DIR OR SVLANG_CPP_DIR)
+  set(_svlang_explicit_dir "${SVLANG_SDK_DIR}")
+  if(NOT _svlang_explicit_dir)
+    set(_svlang_explicit_dir "${SVLANG_CPP_DIR}")
+  endif()
   set(SVLANG_BUILD_TESTS OFF CACHE BOOL "" FORCE)
   set(SVLANG_BUILD_CLI OFF CACHE BOOL "" FORCE)
   set(SVLANG_INSTALL OFF CACHE BOOL "" FORCE)
   set(SVLANG_VERIFY_INTERFACE_HEADER_SETS OFF CACHE BOOL "" FORCE)
-  add_subdirectory("${SVLANG_CPP_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/_deps/svlang-build" EXCLUDE_FROM_ALL)
-  message(STATUS "svpp: Using svlang/c++ from SVLANG_CPP_DIR=${SVLANG_CPP_DIR}")
+  add_subdirectory("${_svlang_explicit_dir}" "${CMAKE_CURRENT_BINARY_DIR}/_deps/svlang-build" EXCLUDE_FROM_ALL)
+  message(STATUS "svpp: Using svlang/sdk from ${_svlang_explicit_dir}")
 else()
   if(NOT SVPP_ENABLE_ASAN_UBSAN AND NOT SVPP_ENABLE_TSAN AND NOT SVPP_ENABLE_FUZZERS)
     find_package(svlang 0.6 CONFIG QUIET)
   endif()
   if(svlang_FOUND)
     message(STATUS "svpp: Using installed svlang ${svlang_VERSION} from ${svlang_DIR}")
+  elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../svlang/sdk/CMakeLists.txt")
+    set(SVLANG_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(SVLANG_BUILD_CLI OFF CACHE BOOL "" FORCE)
+    set(SVLANG_INSTALL OFF CACHE BOOL "" FORCE)
+    set(SVLANG_VERIFY_INTERFACE_HEADER_SETS OFF CACHE BOOL "" FORCE)
+    add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../svlang/sdk"
+                     "${CMAKE_CURRENT_BINARY_DIR}/_deps/svlang-build" EXCLUDE_FROM_ALL)
+    message(STATUS "svpp: Using sibling svlang/sdk at ${CMAKE_CURRENT_SOURCE_DIR}/../svlang/sdk")
   elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../svlang/c++/CMakeLists.txt")
     set(SVLANG_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(SVLANG_BUILD_CLI OFF CACHE BOOL "" FORCE)
@@ -34,7 +47,7 @@ else()
     set(SVLANG_VERIFY_INTERFACE_HEADER_SETS OFF CACHE BOOL "" FORCE)
     add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../svlang/c++"
                      "${CMAKE_CURRENT_BINARY_DIR}/_deps/svlang-build" EXCLUDE_FROM_ALL)
-    message(STATUS "svpp: Using sibling svlang/c++ at ${CMAKE_CURRENT_SOURCE_DIR}/../svlang/c++")
+    message(STATUS "svpp: Using legacy sibling svlang/c++ at ${CMAKE_CURRENT_SOURCE_DIR}/../svlang/c++")
   else()
     set(SVLANG_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(SVLANG_BUILD_CLI OFF CACHE BOOL "" FORCE)
@@ -45,7 +58,7 @@ else()
       GIT_REPOSITORY https://github.com/mayurkubavat/svlang.git
       GIT_TAG main
       GIT_SHALLOW TRUE
-      SOURCE_SUBDIR c++
+      SOURCE_SUBDIR sdk
       FIND_PACKAGE_ARGS 0.6 CONFIG)
     FetchContent_MakeAvailable(svlang)
   endif()
