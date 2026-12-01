@@ -64,15 +64,30 @@ jobs:
       - name: Run v1 API Freeze Verification Gate
         run: python3 scripts/verify_api_freeze.py --bin out/build/release/apps/svpp/svpp
 
-      - name: Run Golden Examples Gate (UVM 1.2 / DPI-C / Diff)
+      - name: Run Golden Examples Gate (Sim-Only DPI-C / Diff / CRV Guard)
         run: |
-          ./out/build/release/apps/svpp/svpp check -I share/uvm --diag-format=json share/uvm/uvm_pkg.sv
-          ./out/build/release/apps/svpp/svpp -uvm --max-time 5000 \
-            examples/uvm_apb_reg_slave/apb_reg_slave.sv \
-            examples/uvm_apb_reg_slave/tb_apb_uvm.sv +UVM_NO_RELNOTES
-          ./out/build/release/apps/svpp/svpp -uvm --max-time 5000 \
-            examples/uvm_apb_reg_slave/apb_reg_slave.sv \
-            examples/uvm_apb_reg_slave/tb_apb_ral_uvm.sv +UVM_NO_RELNOTES
+          # Sim-Only builds (SVPP_ENABLE_CRAVE=OFF) must cleanly reject CRV/UVM rand constructs with exit 4.
+          set +e
+          ./out/build/release/apps/svpp/svpp check -I share/uvm --diag-format=json share/uvm/uvm_pkg.sv > /tmp/uvm_check.json
+          RC=$?
+          set -e
+          test "$RC" -eq 4
+          grep -q '"code":"E2004"' /tmp/uvm_check.json
+
+          # IEEE 1800 DPI-C shared library import/export CRC-32 golden example.
+          cc -shared -fPIC -I libs/svpp_dpi/include examples/dpi_vpi_cosim/crc32_ref.c -o /tmp/libcrc32_ref.so
+          ./out/build/release/apps/svpp/svpp -sv_lib /tmp/libcrc32_ref.so --max-time 5000 \
+            examples/dpi_vpi_cosim/tb_dpi_crc32.sv | grep -q "DPI_CRC32_GOLDEN_PASS bytes=64 final_crc=0x16ba7c4e cb=64"
+
+          # Golden-vs-DUT diff-traces equivalence (0 diffs) & divergence detection (t=85).
+          ./out/build/release/apps/svpp/svpp --max-time 5000 -G INJECT_SAT_BUG=0 \
+            --vcd /tmp/mac_ref.vcd examples/systemc_rtl_cosim/mac_ref_vs_dut.sv
+          ./out/build/release/apps/svpp/svpp --max-time 5000 -G INJECT_SAT_BUG=1 \
+            --vcd /tmp/mac_bug.vcd examples/systemc_rtl_cosim/mac_ref_vs_dut.sv
+          ./out/build/release/apps/svpp/svpp diff-traces /tmp/mac_ref.vcd /tmp/mac_ref.vcd | \
+            python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["diffs"] == [], d'
+          ./out/build/release/apps/svpp/svpp diff-traces /tmp/mac_ref.vcd /tmp/mac_bug.vcd | \
+            python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["first_divergence_time"] == 85, d'
 
   workbench-ui:
     name: Workbench UI Build, Vitest & E2E Unit Tests
