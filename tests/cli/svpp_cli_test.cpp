@@ -530,7 +530,8 @@ CmdOutput RunSvppWithStdin(const std::vector<std::string>& args, std::string_vie
   ::close(out_fds[1]);
   ::close(in_fds[0]);
   if (!stdin_data.empty()) {
-    (void)::write(in_fds[1], stdin_data.data(), stdin_data.size());
+    const ssize_t written = ::write(in_fds[1], stdin_data.data(), stdin_data.size());
+    (void)written;
   }
   ::close(in_fds[1]);
 
