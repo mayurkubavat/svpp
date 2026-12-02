@@ -92,6 +92,8 @@ install(FILES libs/svpp_vpi/include/svpp/vpi/vpi_user.h
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/svpp/vpi")
 install(DIRECTORY share/uvm
         DESTINATION "${CMAKE_INSTALL_DATADIR}/svpp")
+install(DIRECTORY share/cocotb
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/svpp")
 
 configure_package_config_file(
   "${CMAKE_CURRENT_SOURCE_DIR}/cmake/svppConfig.cmake.in"

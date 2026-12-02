@@ -142,6 +142,15 @@ class PhaseHook {
     (void)value;
     (void)driver;
   }
+  virtual void OnArrayValueChange(uint64_t time, uint32_t delta, ArrayId arr, uint32_t linear_idx,
+                                  const Logic4& value, ProcessId driver) {
+    (void)time;
+    (void)delta;
+    (void)arr;
+    (void)linear_idx;
+    (void)value;
+    (void)driver;
+  }
   virtual void OnBranchDecision(const BranchDecision& decision) { (void)decision; }
   virtual void OnAssertionEvent(const AssertionEvent& event) { (void)event; }
   virtual void OnIllegalBinHit(const IllegalBinHit& hit) { (void)hit; }
@@ -218,6 +227,7 @@ class Kernel {
   Kernel& operator=(const Kernel&) = delete;
 
   void SetPhaseHook(PhaseHook* hook) noexcept { hook_ = hook; }
+  [[nodiscard]] PhaseHook* GetPhaseHook() const noexcept { return hook_; }
   void SetDpiDispatcher(DpiDispatcher* dpi) noexcept { dpi_ = dpi; }
   void SetConstraintSolver(ConstraintSolver* solver) noexcept { solver_ = solver; }
   void SetCoverageCollector(CoverageCollector* coverage) noexcept { coverage_ = coverage; }
@@ -260,6 +270,9 @@ class Kernel {
   [[nodiscard]] Status ExternalDeposit(SignalId sig, const Logic4& val);
   [[nodiscard]] Status ExternalForce(SignalId sig, const Logic4& val);
   [[nodiscard]] Status ExternalRelease(SignalId sig);
+  [[nodiscard]] Status ExternalWriteArrayElem(ArrayId arr, uint32_t linear_idx, const Logic4& val);
+  [[nodiscard]] std::string ReadStringSignal(SignalId sig) const;
+  [[nodiscard]] Status ExternalWriteStringSignal(SignalId sig, std::string val);
 
   // Interactive debug signal control (IEEE 1800 §10.6.2) by hierarchical path.
   [[nodiscard]] Status ForceSignal(std::string_view path, const Logic4& val);

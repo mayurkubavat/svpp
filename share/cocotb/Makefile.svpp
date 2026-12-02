@@ -1,0 +1,48 @@
+# Drop-in Makefile adapter for running cocotb / pyuvm suites on `sv++` (`svpp`).
+#
+# Usage in a cocotb Makefile:
+#   SIM ?= svpp
+#   VERILOG_SOURCES = $(PWD)/dut.sv
+#   TOPLEVEL = dut
+#   MODULE = test_dut
+#   include /path/to/svpp/share/cocotb/Makefile.svpp
+
+SVPP_BIN ?= $(shell command -v svpp 2>/dev/null || command -v sv++ 2>/dev/null || echo svpp)
+PYTHON_BIN ?= python3
+SIM_BUILD ?= sim_build
+COCOTB_RESULTS_FILE ?= results.xml
+
+SVPP_VPI_LIB ?= $(shell $(PYTHON_BIN) -c "import importlib, os; c = importlib.import_module('cocotb_tools.config') if importlib.util.find_spec('cocotb_tools.config') else importlib.import_module('cocotb.config'); print(next((str(c.lib_name_path('vpi', s)) for s in ('dsim','modelsim','icarus') if os.path.exists(str(c.lib_name_path('vpi', s)))), ''))")
+SVPP_LIBPYTHON ?= $(shell $(PYTHON_BIN) -c "import find_libpython; print(find_libpython.find_libpython() or '')")
+SVPP_PYGPI_ENTRY ?= $(shell $(PYTHON_BIN) -c "import cocotb_tools.config as c; print(c.pygpi_entry_point())" 2>/dev/null || true)
+
+SVPP_FLAGS :=
+ifneq ($(TOPLEVEL),)
+  SVPP_FLAGS += --top $(TOPLEVEL)
+endif
+ifneq ($(WAVES),)
+  ifneq ($(WAVES),0)
+    SVPP_FLAGS += --fst $(SIM_BUILD)/$(TOPLEVEL).fst
+  endif
+endif
+
+.PHONY: sim clean
+
+sim: $(COCOTB_RESULTS_FILE)
+
+$(COCOTB_RESULTS_FILE): $(VERILOG_SOURCES)
+	@mkdir -p $(SIM_BUILD)
+	LIBPYTHON_LOC="$(SVPP_LIBPYTHON)" \
+	PYGPI_PYTHON_BIN="$(PYTHON_BIN)" \
+	PYGPI_ENTRY_POINT="$(SVPP_PYGPI_ENTRY)" \
+	GPI_USERS="$(SVPP_LIBPYTHON);$(SVPP_PYGPI_ENTRY)" \
+	COCOTB_TEST_MODULES="$(if $(COCOTB_TEST_MODULES),$(COCOTB_TEST_MODULES),$(MODULE))" \
+	MODULE="$(if $(MODULE),$(MODULE),$(COCOTB_TEST_MODULES))" \
+	COCOTB_TOPLEVEL="$(TOPLEVEL)" \
+	COCOTB_RESULTS_FILE="$(COCOTB_RESULTS_FILE)" \
+	PYTHONPATH="$(PWD)$(if $(PYTHONPATH),:$(PYTHONPATH),)" \
+	$(SVPP_BIN) --vpi "$(SVPP_VPI_LIB)" $(SVPP_FLAGS) $(COMPILE_ARGS) $(SIM_ARGS) $(EXTRA_ARGS) $(PLUSARGS) $(VERILOG_SOURCES)
+	@$(PYTHON_BIN) -c "import sys, xml.etree.ElementTree as ET; r = ET.parse('$(COCOTB_RESULTS_FILE)').getroot(); fails = list(r.iter('failure')) + list(r.iter('error')); sys.exit(1 if fails else 0)"
+
+clean::
+	rm -rf $(SIM_BUILD) $(COCOTB_RESULTS_FILE)

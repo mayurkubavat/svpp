@@ -163,4 +163,230 @@ TEST(SvppVpiTrack2Test, FourStateVectorAndHexFormatsRoundTrip) {
   EXPECT_STREQ(vh.value.str, "5zf");
 }
 
+TEST(SvppVpiTrack2Test, HandleAndCallbackSlotRecyclingNoLeak) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      logic [7:0] bus = 8'h00;
+      initial begin
+        #1000;
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("vpi_recycle.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::Kernel kernel(*design);
+  svpp::vpi::VpiSession vpi(*design, kernel);
+
+  vpiHandle bus = vpi_handle_by_name("top.bus", nullptr);
+  ASSERT_NE(bus, nullptr);
+
+  // Allocate & free 500 transient bit-select and iterator handles; verify zero leaked slots.
+  for (int i = 0; i < 500; ++i) {
+    vpiHandle bit = vpi_handle_by_index(bus, i % 8);
+    ASSERT_NE(bit, nullptr);
+    EXPECT_EQ(vpi_free_object(bit), 1);
+    vpiHandle it = vpi_iterate(vpiReg, vpi_handle_by_name("top", nullptr));
+    ASSERT_NE(it, nullptr);
+    while (vpi_scan(it) != nullptr) {
+    }
+  }
+  EXPECT_EQ(vpi.ActiveTransientHandleCount(), 0u);
+
+  // Register 400 one-shot cbAfterDelay callbacks; after run, all slots & handles must be recycled.
+  static int fired = 0;
+  fired = 0;
+  auto cb_fn = [](p_cb_data /*data*/) -> PLI_INT32 {
+    ++fired;
+    return 0;
+  };
+  for (int t = 1; t <= 400; ++t) {
+    s_vpi_time tm{};
+    tm.type = vpiSimTime;
+    tm.low = static_cast<PLI_UINT32>(t);
+    s_cb_data cb{};
+    cb.reason = cbAfterDelay;
+    cb.cb_rtn = cb_fn;
+    cb.time = &tm;
+    ASSERT_NE(vpi_register_cb(&cb), nullptr);
+  }
+  EXPECT_EQ(vpi.ActiveCallbackCount(), 400u);
+
+  auto res = vpi.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(fired, 400);
+  EXPECT_EQ(vpi.ActiveCallbackCount(), 0u);
+  EXPECT_EQ(vpi.ActiveTransientHandleCount(), 0u);
+}
+
+TEST(SvppVpiTrack2Test, SvObjectModelBitSlice2DArrayStructRealStringGenScopeAndVlogArgs) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      typedef struct packed {
+        logic [3:0] hi;
+        logic [3:0] lo;
+      } pair_t;
+
+      logic [7:0] bus = 8'h00;
+      pair_t      pkt = 8'hA5;
+      logic [7:0] arr2d [0:1][0:1];
+      real        r_sig;
+      string      str_sig;
+
+      genvar g;
+      generate
+        for (g = 0; g < 2; g = g + 1) begin : gen_lane
+          logic [7:0] lane_reg;
+          initial lane_reg = 8'h20 + g[7:0];
+        end
+      endgenerate
+
+      initial begin
+        #5 bus = 8'h02;  // flips bit 1 only (bit 0 stays 0)
+        #5 bus = 8'h03;  // flips bit 0 (0 -> 1)
+        #5 $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("vpi_sv_obj.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::Kernel kernel(*design);
+  svpp::vpi::VpiSession vpi(*design, kernel);
+  vpi.SetProductVersion("1.6.0");
+  vpi.SetVlogArgs({"svpp", "+UVM_TESTNAME=vpi_test", "+SEED=7"});
+
+  // 1. vpi_get_vlog_info forwards argc/argv and version.
+  s_vpi_vlog_info info{};
+  ASSERT_EQ(vpi_get_vlog_info(&info), 1);
+  EXPECT_EQ(info.argc, 3);
+  ASSERT_NE(info.argv, nullptr);
+  EXPECT_STREQ(info.argv[1], "+UVM_TESTNAME=vpi_test");
+  EXPECT_STREQ(info.version, "1.6.0");
+
+  // 2. Bit-select handle + bit-filtered cbValueChange.
+  vpiHandle bus = vpi_handle_by_name("top.bus", nullptr);
+  ASSERT_NE(bus, nullptr);
+  vpiHandle bit0 = vpi_handle_by_index(bus, 0);
+  ASSERT_NE(bit0, nullptr);
+  EXPECT_EQ(vpi_get(vpiType, bit0), vpiRegBit);
+  static int bit0_events = 0;
+  bit0_events = 0;
+  s_cb_data bit_cb{};
+  bit_cb.reason = cbValueChange;
+  bit_cb.obj = bit0;
+  bit_cb.cb_rtn = [](p_cb_data /*d*/) -> PLI_INT32 {
+    ++bit0_events;
+    return 0;
+  };
+  vpiHandle bit_cb_hdl = vpi_register_cb(&bit_cb);
+  ASSERT_NE(bit_cb_hdl, nullptr);
+
+  // 3. 2D unpacked array indexing + cbValueChange.
+  vpiHandle arr = vpi_handle_by_name("top.arr2d", nullptr);
+  ASSERT_NE(arr, nullptr);
+  vpiHandle row1 = vpi_handle_by_index(arr, 1);
+  ASSERT_NE(row1, nullptr);
+  EXPECT_EQ(vpi_get(vpiType, row1), vpiRegArray);
+  vpiHandle elem10 = vpi_handle_by_index(row1, 0);
+  ASSERT_NE(elem10, nullptr);
+  EXPECT_EQ(vpi_get(vpiType, elem10), vpiMemoryWord);
+  static int arr_events = 0;
+  arr_events = 0;
+  s_cb_data arr_cb{};
+  arr_cb.reason = cbValueChange;
+  arr_cb.obj = elem10;
+  arr_cb.cb_rtn = [](p_cb_data /*d*/) -> PLI_INT32 {
+    ++arr_events;
+    return 0;
+  };
+  vpiHandle arr_cb_hdl = vpi_register_cb(&arr_cb);
+  ASSERT_NE(arr_cb_hdl, nullptr);
+  s_vpi_value av{};
+  av.format = vpiIntVal;
+  av.value.integer = 0x7E;
+  ASSERT_NE(vpi_put_value(elem10, &av, nullptr, vpiNoDelay), nullptr);
+  EXPECT_EQ(arr_events, 1);
+  s_vpi_value av_rd{};
+  av_rd.format = vpiIntVal;
+  vpi_get_value(elem10, &av_rd);
+  EXPECT_EQ(av_rd.value.integer, 0x7E);
+
+  // 4. Packed struct member read/write.
+  vpiHandle pkt = vpi_handle_by_name("top.pkt", nullptr);
+  ASSERT_NE(pkt, nullptr);
+  EXPECT_EQ(vpi_get(vpiType, pkt), vpiStructVar);
+  EXPECT_EQ(vpi_get(vpiPacked, pkt), 1);
+  vpiHandle fld_hi = vpi_handle_by_name("hi", pkt);
+  ASSERT_NE(fld_hi, nullptr);
+  s_vpi_value fv{};
+  fv.format = vpiIntVal;
+  vpi_get_value(fld_hi, &fv);
+  EXPECT_EQ(fv.value.integer, 0xA);
+  fv.value.integer = 0x3;
+  ASSERT_NE(vpi_put_value(fld_hi, &fv, nullptr, vpiNoDelay), nullptr);
+  s_vpi_value pv{};
+  pv.format = vpiIntVal;
+  vpi_get_value(pkt, &pv);
+  EXPECT_EQ(pv.value.integer, 0x35);
+
+  // 5. Real and String signal read/write.
+  vpiHandle r_hdl = vpi_handle_by_name("top.r_sig", nullptr);
+  ASSERT_NE(r_hdl, nullptr);
+  EXPECT_EQ(vpi_get(vpiType, r_hdl), vpiRealVar);
+  s_vpi_value rv{};
+  rv.format = vpiRealVal;
+  rv.value.real = 3.14159;
+  ASSERT_NE(vpi_put_value(r_hdl, &rv, nullptr, vpiNoDelay), nullptr);
+  s_vpi_value rv_rd{};
+  rv_rd.format = vpiRealVal;
+  vpi_get_value(r_hdl, &rv_rd);
+  EXPECT_NEAR(rv_rd.value.real, 3.14159, 1e-9);
+
+  vpiHandle s_hdl = vpi_handle_by_name("top.str_sig", nullptr);
+  ASSERT_NE(s_hdl, nullptr);
+  EXPECT_EQ(vpi_get(vpiType, s_hdl), vpiStringVar);
+  char msg[] = "svpp_vpi";
+  s_vpi_value sv{};
+  sv.format = vpiStringVal;
+  sv.value.str = msg;
+  ASSERT_NE(vpi_put_value(s_hdl, &sv, nullptr, vpiNoDelay), nullptr);
+  s_vpi_value sv_rd{};
+  sv_rd.format = vpiStringVal;
+  vpi_get_value(s_hdl, &sv_rd);
+  EXPECT_STREQ(sv_rd.value.str, "svpp_vpi");
+
+  // 6. Generate scope hierarchy (`top.gen_lane[1].lane_reg`).
+  vpiHandle top = vpi_handle_by_name("top", nullptr);
+  vpiHandle gen_arr = vpi_handle_by_name("gen_lane", top);
+  ASSERT_NE(gen_arr, nullptr);
+  EXPECT_EQ(vpi_get(vpiType, gen_arr), vpiGenScopeArray);
+  vpiHandle gen1 = vpi_handle_by_index(gen_arr, 1);
+  ASSERT_NE(gen1, nullptr);
+  EXPECT_EQ(vpi_get(vpiType, gen1), vpiGenScope);
+  vpiHandle lane1 = vpi_handle_by_name("lane_reg", gen1);
+  ASSERT_NE(lane1, nullptr);
+
+  auto res = vpi.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  // `bus` changed twice (00->02, 02->03), but bit 0 only changed ONCE!
+  EXPECT_EQ(bit0_events, 1);
+  s_vpi_value lv{};
+  lv.format = vpiIntVal;
+  vpi_get_value(lane1, &lv);
+  EXPECT_EQ(lv.value.integer, 0x21);
+
+  EXPECT_EQ(vpi_remove_cb(bit_cb_hdl), 1);
+  EXPECT_EQ(vpi_remove_cb(arr_cb_hdl), 1);
+  EXPECT_EQ(vpi_free_object(bit0), 1);
+  EXPECT_EQ(vpi_free_object(row1), 1);
+  EXPECT_EQ(vpi_free_object(elem10), 1);
+  EXPECT_EQ(vpi_free_object(fld_hi), 1);
+  EXPECT_EQ(vpi.ActiveCallbackCount(), 0u);
+  EXPECT_EQ(vpi.ActiveTransientHandleCount(), 0u);
+}
+
 }  // namespace

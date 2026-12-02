@@ -229,9 +229,15 @@ void Kernel::Impl::CommitArrayWrite(StateBuffer& state, ArrayId arr, uint32_t li
     return;
   }
   const auto after_val = state.ReadArrayElem(arr, linear_idx);
-  if (after_val.has_value() && *after_val != *old_val && arr.Index() < array_fanout.size()) {
-    for (ProcessId pid : array_fanout[arr.Index()]) {
-      EnqueueActive(pid);
+  if (after_val.has_value() && *after_val != *old_val) {
+    if (owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr) {
+      owner_kernel_->hook_->OnArrayValueChange(owner_kernel_->now_, current_delta, arr, linear_idx,
+                                               *after_val, ProcessId::Invalid());
+    }
+    if (arr.Index() < array_fanout.size()) {
+      for (ProcessId pid : array_fanout[arr.Index()]) {
+        EnqueueActive(pid);
+      }
     }
   }
 }

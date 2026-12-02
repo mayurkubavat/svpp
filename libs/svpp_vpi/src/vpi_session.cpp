@@ -3,10 +3,13 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 
 #include "vpi_internal.hpp"
 
@@ -15,6 +18,15 @@ namespace svpp::vpi {
 namespace {
 
 thread_local VpiSession::Impl* g_active_vpi = nullptr;
+
+bool IsOneShotReason(PLI_INT32 reason) noexcept {
+  return reason == cbAfterDelay || reason == cbReadWriteSynch || reason == cbReadOnlySynch ||
+         reason == cbNextSimTime || reason == cbStartOfSimulation || reason == cbEndOfSimulation;
+}
+
+void EraseCbFromVec(std::vector<uint32_t>& vec, uint32_t cb_idx) {
+  std::erase(vec, cb_idx);
+}
 
 }  // namespace
 
@@ -29,21 +41,24 @@ uint64_t ReadVpiTime(const p_vpi_time tp) noexcept {
   return (static_cast<uint64_t>(tp->high) << 32u) | static_cast<uint64_t>(tp->low);
 }
 
-void FillVpiValue(const Logic4& lv, p_vpi_value value_p, std::deque<std::string>& str_pool,
-                  std::deque<std::vector<s_vpi_vecval_vpi>>& vec_pool) {
-  auto intern = [&](std::string s) -> char* {
-    str_pool.push_back(std::move(s));
-    return str_pool.back().data();
-  };
-
+void FillVpiValue(const Logic4& lv, p_vpi_value value_p, bool is_real, VpiSession::Impl& ctx) {
   if (value_p->format == vpiObjTypeVal) {
-    value_p->format = (lv.Width() == 1u) ? vpiScalarVal : vpiBinStrVal;
+    if (is_real) {
+      value_p->format = vpiRealVal;
+    } else {
+      value_p->format = (lv.Width() == 1u) ? vpiScalarVal : vpiBinStrVal;
+    }
   }
 
   switch (value_p->format) {
     case vpiIntVal:
-      value_p->value.integer =
-          static_cast<PLI_INT32>(lv.Resize(32, lv.IsSigned()).ToU64().value_or(0));
+      if (is_real) {
+        const auto d = std::bit_cast<double>(lv.ToU64().value_or(0u));
+        value_p->value.integer = static_cast<PLI_INT32>(d);
+      } else {
+        value_p->value.integer =
+            static_cast<PLI_INT32>(lv.Resize(32, lv.IsSigned()).ToU64().value_or(0));
+      }
       break;
     case vpiScalarVal: {
       const Bit4 b = lv.Bit(0);
@@ -64,7 +79,7 @@ void FillVpiValue(const Logic4& lv, p_vpi_value value_p, std::deque<std::string>
       for (uint32_t i = lv.Width(); i-- > 0;) {
         bits.push_back(Bit4ToChar(lv.Bit(i)));
       }
-      value_p->value.str = intern(std::move(bits));
+      value_p->value.str = ctx.InternStr(std::move(bits));
       break;
     }
     case vpiOctStrVal: {
@@ -114,7 +129,7 @@ void FillVpiValue(const Logic4& lv, p_vpi_value value_p, std::deque<std::string>
           oct.push_back(static_cast<char>('0' + val));
         }
       }
-      value_p->value.str = intern(std::move(oct));
+      value_p->value.str = ctx.InternStr(std::move(oct));
       break;
     }
     case vpiHexStrVal: {
@@ -165,14 +180,17 @@ void FillVpiValue(const Logic4& lv, p_vpi_value value_p, std::deque<std::string>
           hex.push_back(kHex[val & 0xFu]);
         }
       }
-      value_p->value.str = intern(std::move(hex));
+      value_p->value.str = ctx.InternStr(std::move(hex));
       break;
     }
     case vpiDecStrVal: {
-      if (lv.IsKnown()) {
-        value_p->value.str = intern(fmt::format("{}", lv.ToU64().value_or(0)));
+      if (is_real) {
+        const auto d = std::bit_cast<double>(lv.ToU64().value_or(0u));
+        value_p->value.str = ctx.InternStr(fmt::format("{}", d));
+      } else if (lv.IsKnown()) {
+        value_p->value.str = ctx.InternStr(fmt::format("{}", lv.ToU64().value_or(0)));
       } else {
-        value_p->value.str = intern("x");
+        value_p->value.str = ctx.InternStr("x");
       }
       break;
     }
@@ -184,13 +202,17 @@ void FillVpiValue(const Logic4& lv, p_vpi_value value_p, std::deque<std::string>
         vec[i].aval = vw[i] ^ xz[i];
         vec[i].bval = xz[i];
       }
-      vec_pool.push_back(std::move(vec));
-      value_p->value.vector = vec_pool.back().data();
+      value_p->value.vector = ctx.AllocVecBuf(std::move(vec));
       break;
     }
-    case vpiRealVal:
-      value_p->value.real = static_cast<double>(lv.ToU64().value_or(0));
+    case vpiRealVal: {
+      if (is_real) {
+        value_p->value.real = std::bit_cast<double>(lv.ToU64().value_or(0u));
+      } else {
+        value_p->value.real = static_cast<double>(lv.ToU64().value_or(0));
+      }
       break;
+    }
     case vpiStringVal: {
       std::string out;
       const uint32_t nbytes = (lv.Width() + 7u) / 8u;
@@ -206,7 +228,7 @@ void FillVpiValue(const Logic4& lv, p_vpi_value value_p, std::deque<std::string>
           out.push_back(static_cast<char>(ch));
         }
       }
-      value_p->value.str = intern(std::move(out));
+      value_p->value.str = ctx.InternStr(std::move(out));
       break;
     }
     default:
@@ -214,13 +236,23 @@ void FillVpiValue(const Logic4& lv, p_vpi_value value_p, std::deque<std::string>
   }
 }
 
-Logic4 DecodeVpiValue(const p_vpi_value value_p, uint32_t width, bool is_signed) {
+Logic4 DecodeVpiValue(const p_vpi_value value_p, uint32_t width, bool is_signed, bool is_real) {
   if (value_p == nullptr) {
     return Logic4::Zero(width, is_signed);
   }
   switch (value_p->format) {
     case vpiIntVal:
+      if (is_real) {
+        const auto bits = std::bit_cast<uint64_t>(static_cast<double>(value_p->value.integer));
+        return Logic4::FromU64(64u, bits, false);
+      }
       return Logic4::FromI64(width, value_p->value.integer, is_signed);
+    case vpiRealVal:
+      if (is_real) {
+        const auto bits = std::bit_cast<uint64_t>(value_p->value.real);
+        return Logic4::FromU64(64u, bits, false);
+      }
+      return Logic4::FromI64(width, static_cast<int64_t>(value_p->value.real), is_signed);
     case vpiScalarVal: {
       Bit4 b = Bit4::kZero;
       if (value_p->value.scalar == vpi1 || value_p->value.scalar == vpiH) {
@@ -289,38 +321,29 @@ Logic4 DecodeVpiValue(const p_vpi_value value_p, uint32_t width, bool is_signed)
 
 VpiSession::Impl::Impl(const ir::SimDesign& d, sim::Kernel& k) : design(d), kernel(k) {
   scope_param_handles.resize(design.scopes.size());
-  for (const ir::SimScope& sc : design.scopes) {
-    auto h = std::make_unique<HandleObj>();
-    h->kind = HandleKind::kScope;
-    h->index = static_cast<uint32_t>(sc.id.Index());
-    scope_handles[h->index] = h.get();
-    handles.push_back(std::move(h));
+  scope_gen_arrays.resize(design.scopes.size());
+  signal_in_gen_scope.assign(design.signals.size(), false);
+  array_in_gen_scope.assign(design.arrays.size(), false);
+  sig_vc_watchers.resize(design.signals.size());
 
+  for (const ir::SimScope& sc : design.scopes) {
+    const auto sc_idx = static_cast<uint32_t>(sc.id.Index());
+    scope_handles[sc_idx] = AllocStatic(HandleKind::kScope, sc_idx);
     for (uint32_t p = 0; p < static_cast<uint32_t>(sc.localparams.size()); ++p) {
-      auto ph = std::make_unique<HandleObj>();
-      ph->kind = HandleKind::kParameter;
-      ph->index = static_cast<uint32_t>(sc.id.Index());
-      ph->sub_index = p;
-      vpiHandle raw_p = ph.get();
-      scope_param_handles[sc.id.Index()].push_back(raw_p);
+      vpiHandle raw_p = AllocStatic(HandleKind::kParameter, sc_idx, p);
+      scope_param_handles[sc_idx].push_back(raw_p);
       param_by_path.emplace(sc.full_path + "." + sc.localparams[p].first, raw_p);
-      handles.push_back(std::move(ph));
     }
   }
   for (const ir::SimSignal& sig : design.signals) {
-    auto h = std::make_unique<HandleObj>();
-    h->kind = HandleKind::kSignal;
-    h->index = static_cast<uint32_t>(sig.id.Index());
-    signal_handles[h->index] = h.get();
-    handles.push_back(std::move(h));
+    const auto sig_idx = static_cast<uint32_t>(sig.id.Index());
+    signal_handles[sig_idx] = AllocStatic(HandleKind::kSignal, sig_idx);
   }
   for (const ir::SimArray& arr : design.arrays) {
-    auto h = std::make_unique<HandleObj>();
-    h->kind = HandleKind::kArray;
-    h->index = static_cast<uint32_t>(arr.id.Index());
-    array_handles[h->index] = h.get();
-    handles.push_back(std::move(h));
+    const auto arr_idx = static_cast<uint32_t>(arr.id.Index());
+    array_handles[arr_idx] = AllocStatic(HandleKind::kArray, arr_idx);
   }
+  BuildGenScopeHierarchy();
 }
 
 VpiSession::Impl::~Impl() {
@@ -333,18 +356,177 @@ VpiSession::Impl::~Impl() {
   }
 }
 
+vpiHandle VpiSession::Impl::AllocStatic(HandleKind kind, uint32_t index, uint32_t sub_index) {
+  HandleObj& obj = static_handles.emplace_back();
+  obj.kind = kind;
+  obj.index = index;
+  obj.sub_index = sub_index;
+  obj.is_static = true;
+  obj.in_use = true;
+  return &obj;
+}
+
+HandleObj* VpiSession::Impl::AllocTransient(HandleKind kind) {
+  uint32_t slot = 0;
+  if (!free_transient_slots.empty()) {
+    slot = free_transient_slots.back();
+    free_transient_slots.pop_back();
+    HandleObj& obj = transient_pool[slot];
+    const uint32_t next_gen = obj.generation + 1u;
+    obj = HandleObj{};
+    obj.kind = kind;
+    obj.pool_slot = slot;
+    obj.generation = next_gen;
+    obj.is_static = false;
+    obj.in_use = true;
+    ++active_transient_handles;
+    return &obj;
+  }
+  slot = static_cast<uint32_t>(transient_pool.size());
+  HandleObj& obj = transient_pool.emplace_back();
+  obj.kind = kind;
+  obj.pool_slot = slot;
+  obj.generation = 1u;
+  obj.is_static = false;
+  obj.in_use = true;
+  ++active_transient_handles;
+  return &obj;
+}
+
+void VpiSession::Impl::FreeTransient(vpiHandle raw) {
+  if (raw == nullptr) {
+    return;
+  }
+  auto* obj = static_cast<HandleObj*>(raw);
+  if (obj->is_static || !obj->in_use) {
+    return;
+  }
+  if (dispatch_depth > 0u) {
+    obj->in_use = false;
+    deferred_free_handles.push_back(obj->pool_slot);
+    if (active_transient_handles > 0u) {
+      --active_transient_handles;
+    }
+    return;
+  }
+  obj->in_use = false;
+  obj->iter_items.clear();
+  obj->iter_pos = 0;
+  free_transient_slots.push_back(obj->pool_slot);
+  if (active_transient_handles > 0u) {
+    --active_transient_handles;
+  }
+}
+
+void VpiSession::Impl::DrainDeferredFrees() {
+  if (dispatch_depth > 0u) {
+    return;
+  }
+  for (uint32_t cb_idx : deferred_free_cbs) {
+    if (cb_idx < callbacks.size() && !callbacks[cb_idx].active) {
+      free_cb_slots.push_back(cb_idx);
+    }
+  }
+  deferred_free_cbs.clear();
+  for (uint32_t slot : deferred_free_handles) {
+    if (slot < transient_pool.size() && !transient_pool[slot].in_use) {
+      transient_pool[slot].iter_items.clear();
+      transient_pool[slot].iter_pos = 0;
+      free_transient_slots.push_back(slot);
+    }
+  }
+  deferred_free_handles.clear();
+}
+
+uint32_t VpiSession::Impl::AllocCallbackSlot() {
+  if (!free_cb_slots.empty()) {
+    const uint32_t idx = free_cb_slots.back();
+    free_cb_slots.pop_back();
+    const uint32_t next_gen = callbacks[idx].generation + 1u;
+    callbacks[idx] = RegisteredCb{};
+    callbacks[idx].generation = next_gen;
+    callbacks[idx].active = true;
+    ++active_callbacks;
+    return idx;
+  }
+  const auto idx = static_cast<uint32_t>(callbacks.size());
+  RegisteredCb& cb = callbacks.emplace_back();
+  cb.generation = 1u;
+  cb.active = true;
+  ++active_callbacks;
+  return idx;
+}
+
+void VpiSession::Impl::UnregisterWatcher(uint32_t cb_idx) {
+  if (cb_idx >= callbacks.size()) {
+    return;
+  }
+  const RegisteredCb& cb = callbacks[cb_idx];
+  if (cb.reason == cbValueChange) {
+    if (cb.watch_kind == HandleKind::kSignal || cb.watch_kind == HandleKind::kBitSelect ||
+        cb.watch_kind == HandleKind::kStructMember) {
+      if (cb.watch_primary < sig_vc_watchers.size()) {
+        EraseCbFromVec(sig_vc_watchers[cb.watch_primary], cb_idx);
+        if (sig_vc_watchers[cb.watch_primary].empty()) {
+          last_watched_sig_val.erase(cb.watch_primary);
+        }
+      }
+    } else if (cb.watch_kind == HandleKind::kArrayWord) {
+      const uint64_t key = MakeArrayWatchKey(cb.watch_primary, cb.watch_secondary);
+      if (auto it = arr_vc_watchers.find(key); it != arr_vc_watchers.end()) {
+        EraseCbFromVec(it->second, cb_idx);
+        if (it->second.empty()) {
+          arr_vc_watchers.erase(it);
+        }
+      }
+    }
+  } else if (cb.reason == cbStartOfSimulation || cb.reason == cbEndOfSimulation) {
+    EraseCbFromVec(lifecycle_cbs, cb_idx);
+  } else if (cb.reason == cbForce || cb.reason == cbRelease) {
+    EraseCbFromVec(force_release_cbs, cb_idx);
+  }
+}
+
+void VpiSession::Impl::DeactivateCallback(uint32_t cb_idx, bool recycle_handle) {
+  if (cb_idx >= callbacks.size() || !callbacks[cb_idx].active) {
+    return;
+  }
+  UnregisterWatcher(cb_idx);
+  vpiHandle h = callbacks[cb_idx].handle;
+  callbacks[cb_idx].active = false;
+  callbacks[cb_idx].handle = nullptr;
+  callbacks[cb_idx].rtn = nullptr;
+  if (active_callbacks > 0u) {
+    --active_callbacks;
+  }
+  if (recycle_handle && h != nullptr) {
+    FreeTransient(h);
+  }
+  if (dispatch_depth > 0u) {
+    deferred_free_cbs.push_back(cb_idx);
+  } else {
+    free_cb_slots.push_back(cb_idx);
+  }
+}
+
 char* VpiSession::Impl::InternStr(std::string s) {
-  str_pool.push_back(std::move(s));
-  return str_pool.back().data();
+  std::string& slot = str_ring[str_ring_pos];
+  str_ring_pos = (str_ring_pos + 1u) % kStrRingSize;
+  slot = std::move(s);
+  return slot.data();
+}
+
+s_vpi_vecval_vpi* VpiSession::Impl::AllocVecBuf(std::vector<s_vpi_vecval_vpi> vec) {
+  auto& slot = vec_ring[vec_ring_pos];
+  vec_ring_pos = (vec_ring_pos + 1u) % kVecRingSize;
+  slot = std::move(vec);
+  return slot.data();
 }
 
 vpiHandle VpiSession::Impl::MakeConstIntHandle(int32_t val) {
-  auto h = std::make_unique<HandleObj>();
-  h->kind = HandleKind::kConstInt;
+  HandleObj* h = AllocTransient(HandleKind::kConstInt);
   h->const_int = val;
-  vpiHandle raw = h.get();
-  handles.push_back(std::move(h));
-  return raw;
+  return h;
 }
 
 void VpiSession::Impl::RecordError(PLI_INT32 level, std::string code, std::string msg) {
@@ -354,20 +536,39 @@ void VpiSession::Impl::RecordError(PLI_INT32 level, std::string code, std::strin
   error_msg = std::move(msg);
 }
 
-void VpiSession::Impl::FireOneCallback(size_t idx, const Logic4* val_override) {
-  if (idx >= callbacks.size() || !callbacks[idx].active || callbacks[idx].rtn == nullptr) {
+void VpiSession::Impl::RebuildVlogArgv() {
+  vlog_argv_ptrs.clear();
+  vlog_argv_ptrs.reserve(vlog_args.size());
+  for (std::string& s : vlog_args) {
+    vlog_argv_ptrs.push_back(s.data());
+  }
+}
+
+void VpiSession::Impl::FireOneCallback(uint32_t idx, uint32_t expected_gen,
+                                       const Logic4* val_override,
+                                       const std::string* str_override) {
+  if (idx >= callbacks.size()) {
     return;
   }
-  const PLI_INT32 reason = callbacks[idx].reason;
-  auto* rtn = callbacks[idx].rtn;
-  vpiHandle obj = callbacks[idx].obj;
-  PLI_BYTE8* udata = callbacks[idx].user_data;
-  const PLI_INT32 fmt_req = callbacks[idx].value_format;
+  const RegisteredCb& slot = callbacks[idx];
+  if (!slot.active || slot.rtn == nullptr ||
+      (expected_gen != 0u && slot.generation != expected_gen)) {
+    return;
+  }
+  const PLI_INT32 reason = slot.reason;
+  auto* rtn = slot.rtn;
+  vpiHandle obj = slot.obj;
+  PLI_BYTE8* udata = slot.user_data;
+  const PLI_INT32 fmt_req = slot.value_format;
+  const bool is_real_obj =
+      (slot.watch_kind == HandleKind::kSignal && slot.watch_primary < design.signals.size() &&
+       design.signals[slot.watch_primary].is_real);
 
-  // One-shot timed / synch callbacks auto-deactivate before invoking `cb_rtn` per IEEE 1800 §38.
-  if (reason == cbAfterDelay || reason == cbReadWriteSynch || reason == cbReadOnlySynch ||
-      reason == cbNextSimTime || reason == cbStartOfSimulation || reason == cbEndOfSimulation) {
-    callbacks[idx].active = false;
+  // One-shot timed / synch callbacks auto-deactivate & reclaim before invoking `cb_rtn`
+  // per IEEE 1800 §38.36.
+  ++dispatch_depth;
+  if (IsOneShotReason(reason)) {
+    DeactivateCallback(idx, /*recycle_handle=*/true);
   }
 
   s_vpi_time tm{};
@@ -379,8 +580,14 @@ void VpiSession::Impl::FireOneCallback(size_t idx, const Logic4* val_override) {
 
   s_vpi_value val{};
   val.format = fmt_req;
-  if (val_override != nullptr && fmt_req != vpiSuppressVal) {
-    FillVpiValue(*val_override, &val, str_pool, vec_pool);
+  bool has_val = false;
+  if (str_override != nullptr && fmt_req != vpiSuppressVal) {
+    val.format = vpiStringVal;
+    val.value.str = InternStr(*str_override);
+    has_val = true;
+  } else if (val_override != nullptr && fmt_req != vpiSuppressVal) {
+    FillVpiValue(*val_override, &val, is_real_obj, *this);
+    has_val = true;
   }
 
   s_cb_data cb{};
@@ -388,7 +595,7 @@ void VpiSession::Impl::FireOneCallback(size_t idx, const Logic4* val_override) {
   cb.cb_rtn = rtn;
   cb.obj = obj;
   cb.time = &tm;
-  cb.value = (val_override != nullptr && fmt_req != vpiSuppressVal) ? &val : nullptr;
+  cb.value = has_val ? &val : nullptr;
   cb.user_data = udata;
 
   const bool prev_ro = in_read_only_synch;
@@ -397,45 +604,126 @@ void VpiSession::Impl::FireOneCallback(size_t idx, const Logic4* val_override) {
   }
   (void)rtn(&cb);
   in_read_only_synch = prev_ro;
+
+  --dispatch_depth;
+  DrainDeferredFrees();
 }
 
 void VpiSession::Impl::FireReason(PLI_INT32 reason) {
-  const size_t n = callbacks.size();
-  for (size_t i = 0; i < n; ++i) {
-    if (callbacks[i].active && callbacks[i].reason == reason && callbacks[i].rtn != nullptr) {
-      FireOneCallback(i);
+  std::vector<std::pair<uint32_t, uint32_t>> snapshot;
+  snapshot.reserve(lifecycle_cbs.size());
+  for (uint32_t cb_idx : lifecycle_cbs) {
+    if (cb_idx < callbacks.size() && callbacks[cb_idx].active &&
+        callbacks[cb_idx].reason == reason && callbacks[cb_idx].rtn != nullptr) {
+      snapshot.emplace_back(cb_idx, callbacks[cb_idx].generation);
     }
+  }
+  for (const auto& [cb_idx, gen] : snapshot) {
+    FireOneCallback(cb_idx, gen);
   }
 }
 
 void VpiSession::Impl::FireSignalReason(PLI_INT32 reason, vpiHandle target,
                                         const Logic4* val_override) {
-  const size_t n = callbacks.size();
-  for (size_t i = 0; i < n; ++i) {
-    if (callbacks[i].active && callbacks[i].reason == reason &&
-        (callbacks[i].obj == nullptr || callbacks[i].obj == target) &&
-        callbacks[i].rtn != nullptr) {
-      FireOneCallback(i, val_override);
+  std::vector<std::pair<uint32_t, uint32_t>> snapshot;
+  snapshot.reserve(force_release_cbs.size());
+  for (uint32_t cb_idx : force_release_cbs) {
+    if (cb_idx < callbacks.size() && callbacks[cb_idx].active &&
+        callbacks[cb_idx].reason == reason &&
+        (callbacks[cb_idx].obj == nullptr || callbacks[cb_idx].obj == target) &&
+        callbacks[cb_idx].rtn != nullptr) {
+      snapshot.emplace_back(cb_idx, callbacks[cb_idx].generation);
     }
+  }
+  for (const auto& [cb_idx, gen] : snapshot) {
+    FireOneCallback(cb_idx, gen, val_override);
   }
 }
 
 void VpiSession::Impl::OnValueChange(uint64_t time, uint32_t delta, SignalId sig,
                                      const Logic4& value, ProcessId driver) {
-  (void)time;
-  (void)delta;
-  (void)driver;
-  const auto hit = signal_handles.find(static_cast<uint32_t>(sig.Index()));
-  if (hit == signal_handles.end()) {
+  if (prev_hook != nullptr) {
+    prev_hook->OnValueChange(time, delta, sig, value, driver);
+  }
+  const auto sig_idx = static_cast<uint32_t>(sig.Index());
+  if (sig_idx >= sig_vc_watchers.size() || sig_vc_watchers[sig_idx].empty()) {
     return;
   }
-  vpiHandle target = hit->second;
-  const size_t n = callbacks.size();
-  for (size_t i = 0; i < n; ++i) {
-    if (callbacks[i].active && callbacks[i].reason == cbValueChange && callbacks[i].obj == target &&
-        callbacks[i].rtn != nullptr) {
-      FireOneCallback(i, &value);
+  std::optional<Logic4> prev_val;
+  if (auto pit = last_watched_sig_val.find(sig_idx); pit != last_watched_sig_val.end()) {
+    prev_val = pit->second;
+    pit->second = value;
+  }
+
+  std::vector<std::pair<uint32_t, uint32_t>> snapshot;
+  snapshot.reserve(sig_vc_watchers[sig_idx].size());
+  for (uint32_t cb_idx : sig_vc_watchers[sig_idx]) {
+    if (cb_idx < callbacks.size() && callbacks[cb_idx].active && callbacks[cb_idx].rtn != nullptr) {
+      snapshot.emplace_back(cb_idx, callbacks[cb_idx].generation);
     }
+  }
+
+  const bool is_string_sig = (design.signals[sig_idx].hvl_kind == ir::HvlKind::kString);
+  std::string str_val;
+  if (is_string_sig) {
+    str_val = kernel.ReadStringSignal(sig);
+  }
+
+  for (const auto& [cb_idx, gen] : snapshot) {
+    if (cb_idx >= callbacks.size() || !callbacks[cb_idx].active ||
+        callbacks[cb_idx].generation != gen) {
+      continue;
+    }
+    const RegisteredCb& cb = callbacks[cb_idx];
+    if (cb.watch_kind == HandleKind::kBitSelect) {
+      const uint32_t bit_off = cb.watch_secondary;
+      const Bit4 new_b = value.Bit(bit_off);
+      if (prev_val.has_value() && prev_val->Bit(bit_off) == new_b) {
+        continue;
+      }
+      Logic4 bit_lv = Logic4::Zero(1u, false);
+      bit_lv.SetBit(0u, new_b);
+      FireOneCallback(cb_idx, gen, &bit_lv);
+    } else if (cb.watch_kind == HandleKind::kStructMember) {
+      const auto& fields = design.signals[sig_idx].struct_fields;
+      if (cb.watch_secondary >= fields.size()) {
+        continue;
+      }
+      const ir::StructFieldInfo& fld = fields[cb.watch_secondary];
+      const Logic4 new_f = ExtractBitSlice(value, fld.lsb_offset, fld.width, fld.is_signed);
+      if (prev_val.has_value() &&
+          ExtractBitSlice(*prev_val, fld.lsb_offset, fld.width, fld.is_signed) == new_f) {
+        continue;
+      }
+      FireOneCallback(cb_idx, gen, &new_f);
+    } else if (is_string_sig) {
+      FireOneCallback(cb_idx, gen, nullptr, &str_val);
+    } else {
+      FireOneCallback(cb_idx, gen, &value);
+    }
+  }
+}
+
+void VpiSession::Impl::OnArrayValueChange(uint64_t time, uint32_t delta, ArrayId arr,
+                                          uint32_t linear_idx, const Logic4& value,
+                                          ProcessId driver) {
+  if (prev_hook != nullptr) {
+    prev_hook->OnArrayValueChange(time, delta, arr, linear_idx, value, driver);
+  }
+  const uint64_t key = MakeArrayWatchKey(static_cast<uint32_t>(arr.Index()), linear_idx);
+  const auto hit = arr_vc_watchers.find(key);
+  if (hit == arr_vc_watchers.end() || hit->second.empty()) {
+    return;
+  }
+  std::vector<std::pair<uint32_t, uint32_t>> snapshot;
+  snapshot.reserve(hit->second.size());
+  for (uint32_t cb_idx : hit->second) {
+    if (cb_idx < callbacks.size() && callbacks[cb_idx].active && callbacks[cb_idx].rtn != nullptr) {
+      snapshot.emplace_back(cb_idx, callbacks[cb_idx].generation);
+    }
+  }
+  for (const auto& [cb_idx, gen] : snapshot) {
+    FireOneCallback(cb_idx, gen, &value);
   }
 }
 
@@ -443,31 +731,85 @@ VpiSession::VpiSession(const ir::SimDesign& design, sim::Kernel& kernel)
     : impl_(std::make_unique<Impl>(design, kernel)) {
   RetainVpiAbiSymbols();
   ActiveVpiImpl() = impl_.get();
+  impl_->prev_hook = kernel.GetPhaseHook();
   kernel.SetPhaseHook(impl_.get());
 }
 
 VpiSession::~VpiSession() {
-  impl_->kernel.SetPhaseHook(nullptr);
+  impl_->kernel.SetPhaseHook(impl_->prev_hook);
   if (ActiveVpiImpl() == impl_.get()) {
     ActiveVpiImpl() = nullptr;
   }
 }
 
+void VpiSession::SetVlogArgs(std::vector<std::string> args) {
+  impl_->vlog_args = std::move(args);
+  impl_->RebuildVlogArgv();
+}
+
+void VpiSession::SetProductVersion(std::string version) {
+  impl_->product_version = std::move(version);
+}
+
 Status VpiSession::LoadPlugin(const std::filesystem::path& plugin_path, bool global_symbols) {
   RetainVpiAbiSymbols();
+  // Support standard EDA `<lib_path>:<entry_symbol>` syntax (VCS/Xcelium convention).
+  std::string raw_spec = plugin_path.string();
+  std::string lib_str = raw_spec;
+  std::string entry_sym;
+  if (!std::filesystem::exists(plugin_path)) {
+    const size_t colon = raw_spec.rfind(':');
+    if (colon != std::string::npos && colon > 1u && colon + 1u < raw_spec.size()) {
+      const std::string candidate = raw_spec.substr(0, colon);
+      if (std::filesystem::exists(candidate)) {
+        lib_str = candidate;
+        entry_sym = raw_spec.substr(colon + 1u);
+      }
+    }
+  }
+
+  // When an external cocotb runner invokes `sv++ --vpi libcocotbvpi_*.so`, preload `LIBPYTHON_LOC`
+  // with `RTLD_GLOBAL` and keep CPython resident so Python extensions resolve cleanly.
+  const bool looks_like_cocotb =
+      (lib_str.find("cocotb") != std::string::npos || lib_str.find("libgpi") != std::string::npos);
+  if (looks_like_cocotb) {
+    global_symbols = true;
+    impl_->keep_libs_open = true;
+    if (const char* libpy = std::getenv("LIBPYTHON_LOC");
+        libpy != nullptr && libpy[0] != '\0' && std::filesystem::exists(libpy)) {
+      (void)::dlopen(libpy, RTLD_NOW | RTLD_GLOBAL);
+    }
+  }
+
   const int flags = RTLD_NOW | (global_symbols ? RTLD_GLOBAL : RTLD_LOCAL);
-  void* lib = ::dlopen(plugin_path.c_str(), flags);
+  void* lib = ::dlopen(lib_str.c_str(), flags);
   if (lib == nullptr) {
     const char* err = ::dlerror();
-    return std::unexpected(
-        Error::Make(ErrorCode::kIo, fmt::format("failed to dlopen VPI plugin '{}': {}",
-                                                plugin_path.string(), err != nullptr ? err : "")));
+    return std::unexpected(Error::Make(
+        ErrorCode::kIo,
+        fmt::format("failed to dlopen VPI plugin '{}': {}", lib_str, err != nullptr ? err : "")));
   }
   impl_->loaded_libs.push_back(lib);
 
   using StartupFn = void (*)();
+  if (!entry_sym.empty()) {
+    void* fn = ::dlsym(lib, entry_sym.c_str());
+    if (fn == nullptr) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kRuntime,
+          fmt::format("VPI plugin '{}' missing entry symbol '{}'", lib_str, entry_sym)));
+    }
+    reinterpret_cast<StartupFn>(fn)();
+    return OkStatus();
+  }
+
   void* sym = ::dlsym(lib, "vlog_startup_routines");
   if (sym == nullptr) {
+    void* boot = ::dlsym(lib, "vlog_startup_routines_bootstrap");
+    if (boot != nullptr) {
+      reinterpret_cast<StartupFn>(boot)();
+      return OkStatus();
+    }
     return std::unexpected(
         Error::Make(ErrorCode::kRuntime, "VPI plugin missing 'vlog_startup_routines' table"));
   }
@@ -480,16 +822,19 @@ Status VpiSession::LoadPlugin(const std::filesystem::path& plugin_path, bool glo
 
 Status VpiSession::LoadCocotb(const CocotbEnv& env, std::string_view test_module,
                               const std::optional<std::filesystem::path>& pythonpath) {
-  // Export cocotb 2.1.0 GPI/PyGPI runtime environment variables before loading `libcocotbvpi`.
+  // Export cocotb 2.x + 1.9.x GPI/PyGPI runtime environment variables before loading
+  // `libcocotbvpi`.
   const std::string mod_str(test_module);
   (void)::setenv("COCOTB_TEST_MODULES", mod_str.c_str(), 1);
   (void)::setenv("MODULE", mod_str.c_str(), 1);
   (void)::setenv("LIBPYTHON_LOC", env.libpython.c_str(), 1);
   (void)::setenv("PYGPI_PYTHON_BIN", env.python_bin.c_str(), 1);
-  (void)::setenv("PYGPI_ENTRY_POINT", env.pygpi_entry.c_str(), 1);
-  const std::string gpi_users =
-      !env.libpython.empty() ? (env.libpython.string() + ";" + env.pygpi_entry) : env.pygpi_entry;
-  (void)::setenv("GPI_USERS", gpi_users.c_str(), 1);
+  if (!env.pygpi_entry.empty()) {
+    (void)::setenv("PYGPI_ENTRY_POINT", env.pygpi_entry.c_str(), 1);
+    const std::string gpi_users =
+        !env.libpython.empty() ? (env.libpython.string() + ";" + env.pygpi_entry) : env.pygpi_entry;
+    (void)::setenv("GPI_USERS", gpi_users.c_str(), 1);
+  }
 
   if (pythonpath.has_value()) {
     std::string pp = pythonpath->string();
@@ -520,6 +865,14 @@ const std::string& VpiSession::VpiLog() const noexcept {
   return impl_->vpi_log;
 }
 
+size_t VpiSession::ActiveTransientHandleCount() const noexcept {
+  return impl_->active_transient_handles;
+}
+
+size_t VpiSession::ActiveCallbackCount() const noexcept {
+  return impl_->active_callbacks;
+}
+
 Result<CocotbEnv> DiscoverCocotbEnv(std::optional<std::filesystem::path> python_override) {
   std::vector<std::filesystem::path> candidates;
   if (python_override.has_value()) {
@@ -528,16 +881,39 @@ Result<CocotbEnv> DiscoverCocotbEnv(std::optional<std::filesystem::path> python_
     if (const char* env_py = std::getenv("PYGPI_PYTHON_BIN"); env_py != nullptr && env_py[0] != 0) {
       candidates.emplace_back(env_py);
     }
-    candidates.emplace_back("/opt/miniconda3/bin/python3");
     candidates.emplace_back("python3");
+    candidates.emplace_back("/opt/miniconda3/bin/python3");
   }
 
+  // Version-adaptive probe: supports cocotb 2.x (`cocotb_tools.config`) AND falls back to
+  // cocotb 1.9.x (`cocotb.config`) for legacy pyuvm 3.x environments.
   constexpr const char* kProbe =
-      "import cocotb_tools.config as c, find_libpython; "
-      "print('VPI=' + str(c.lib_name_path('vpi', 'icarus'))); "
-      "print('LIBS=' + str(c.libs_dir)); "
-      "print('LIBPYTHON=' + str(find_libpython.find_libpython() or '')); "
-      "print('PYGPI=' + str(c.pygpi_entry_point()))";
+      "import os, sys, cocotb, find_libpython\n"
+      "ver = getattr(cocotb, '__version__', '')\n"
+      "is_1x = 0\n"
+      "try:\n"
+      "    import cocotb_tools.config as c\n"
+      "    pygpi = str(c.pygpi_entry_point())\n"
+      "except ImportError:\n"
+      "    import cocotb.config as c\n"
+      "    is_1x = 1\n"
+      "    pygpi = ''\n"
+      "vpi = os.environ.get('SVPP_VPI_LIB', '')\n"
+      "if not vpi:\n"
+      "    for sim in ('dsim', 'modelsim', 'icarus'):\n"
+      "        try:\n"
+      "            p = str(c.lib_name_path('vpi', sim))\n"
+      "            if os.path.exists(p):\n"
+      "                vpi = p\n"
+      "                break\n"
+      "        except Exception:\n"
+      "            pass\n"
+      "print('VER=' + ver)\n"
+      "print('IS1X=' + str(is_1x))\n"
+      "print('VPI=' + vpi)\n"
+      "print('LIBS=' + str(getattr(c, 'libs_dir', '')))\n"
+      "print('LIBPYTHON=' + str(find_libpython.find_libpython() or ''))\n"
+      "print('PYGPI=' + pygpi)\n";
 
   for (const auto& py : candidates) {
     std::array<int, 2> fds{-1, -1};
@@ -588,7 +964,11 @@ Result<CocotbEnv> DiscoverCocotbEnv(std::optional<std::filesystem::path> python_
       }
       const std::string_view line(out.data() + pos, nl - pos);
       pos = nl + 1u;
-      if (line.starts_with("VPI=")) {
+      if (line.starts_with("VER=")) {
+        env.cocotb_version = std::string(line.substr(4));
+      } else if (line.starts_with("IS1X=")) {
+        env.is_cocotb_1x = (line.substr(5) == "1");
+      } else if (line.starts_with("VPI=")) {
         env.vpi_lib = std::string(line.substr(4));
       } else if (line.starts_with("LIBS=")) {
         env.libs_dir = std::string(line.substr(5));
@@ -603,7 +983,7 @@ Result<CocotbEnv> DiscoverCocotbEnv(std::optional<std::filesystem::path> python_
     }
   }
   return std::unexpected(
-      Error::Make(ErrorCode::kIo, "cocotb 2.1.0 Python environment not found on host"));
+      Error::Make(ErrorCode::kIo, "cocotb (2.x or 1.9.x) Python environment not found on host"));
 }
 
 void RetainVpiAbiSymbols() noexcept {

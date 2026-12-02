@@ -1,5 +1,6 @@
 add_library(svpp_vpi STATIC
   src/vpi_session.cpp
+  src/vpi_handles.cpp
   src/vpi_abi.cpp
 )
 add_library(svpp::vpi ALIAS svpp_vpi)

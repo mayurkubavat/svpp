@@ -561,6 +561,7 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
       .backing_net = NetId::Invalid(),
       .struct_fields = std::move(sfields),
       .loc = esig.loc,
+      .is_real = (esig.type.kind == lang::BaseTypeKind::kReal),
   });
   if (nk != NetKind::kVar) {
     (void)EnsureBackingNet(sid);

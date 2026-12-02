@@ -225,6 +225,68 @@ TEST(SvppCliTest, RealCocotbPythonEndToEnd) {
   EXPECT_NE(r.output.find("PASS=1 FAIL=0"), std::string::npos) << r.output;
 }
 
+TEST(SvppCliTest, RealCocotbSvFeaturesPlusargsFstAndFailExitCode) {
+  if (!svpp::vpi::DiscoverCocotbEnv().has_value()) {
+    GTEST_SKIP() << "cocotb not installed on host";
+  }
+  const auto cocotb_dir = std::filesystem::path(SVPP_SOURCE_DIR) / "tests/fixtures/cocotb";
+  const auto results_ok =
+      std::filesystem::temp_directory_path() / "svpp_cli_cocotb_sv_features.xml";
+  const auto fst_file = std::filesystem::temp_directory_path() / "svpp_cli_cocotb_sv_features.fst";
+  std::filesystem::remove(results_ok);
+  std::filesystem::remove(fst_file);
+  (void)::setenv("COCOTB_RESULTS_FILE", results_ok.c_str(), 1);
+
+  const auto r_ok =
+      RunSvpp({"cocotb", (cocotb_dir / "cocotb_sv_features.sv").string(), "--module",
+               "test_cocotb_sv_features", "--pythonpath", cocotb_dir.string(), "--fst",
+               fst_file.string(), "--max-time", "500000", "+UVM_TESTNAME=sv_feat_test"});
+  EXPECT_EQ(r_ok.exit_code, 0) << r_ok.output;
+  EXPECT_NE(r_ok.output.find("SVPP cocotb SV features PASSED"), std::string::npos) << r_ok.output;
+  EXPECT_TRUE(std::filesystem::exists(fst_file));
+  std::filesystem::remove(results_ok);
+  std::filesystem::remove(fst_file);
+
+  const auto results_fail = std::filesystem::temp_directory_path() / "svpp_cli_cocotb_fail.xml";
+  std::filesystem::remove(results_fail);
+  (void)::setenv("COCOTB_RESULTS_FILE", results_fail.c_str(), 1);
+  const auto r_fail =
+      RunSvpp({"cocotb", (cocotb_dir / "cocotb_sv_features.sv").string(), "--module",
+               "test_cocotb_fail", "--pythonpath", cocotb_dir.string(), "--max-time", "500000"});
+  std::filesystem::remove(results_fail);
+  EXPECT_NE(r_fail.exit_code, 0) << r_fail.output;
+  EXPECT_NE(r_fail.output.find("FAIL=1"), std::string::npos) << r_fail.output;
+}
+
+TEST(SvppCliTest, RealPyuvmEndToEndWithRalFactoryAndScoreboard) {
+  auto env = svpp::vpi::DiscoverCocotbEnv();
+  if (!env.has_value()) {
+    GTEST_SKIP() << "cocotb not installed on host";
+  }
+  const std::string py_check =
+      "\"" + env->python_bin.string() + "\" -c \"import pyuvm\" 2>/dev/null";
+  if (std::system(py_check.c_str()) != 0) {
+    GTEST_SKIP() << "pyuvm not installed in host Python environment";
+  }
+  const auto cocotb_dir = std::filesystem::path(SVPP_SOURCE_DIR) / "tests/fixtures/cocotb";
+  const auto results_xml = std::filesystem::temp_directory_path() / "svpp_cli_pyuvm_e2e.xml";
+  const auto fst_file = std::filesystem::temp_directory_path() / "svpp_cli_pyuvm_e2e.fst";
+  std::filesystem::remove(results_xml);
+  std::filesystem::remove(fst_file);
+  (void)::setenv("COCOTB_RESULTS_FILE", results_xml.c_str(), 1);
+
+  const auto r = RunSvpp({"cocotb", (cocotb_dir / "pyuvm_alu_reg.sv").string(), "--module",
+                          "test_pyuvm_e2e", "--pythonpath", cocotb_dir.string(), "--fst",
+                          fst_file.string(), "--max-time", "500000", "+PYUVM_OPS=20"});
+  EXPECT_EQ(r.exit_code, 0) << r.output;
+  EXPECT_NE(r.output.find("PYUVM_E2E_BASE_PASSED ops=20"), std::string::npos) << r.output;
+  EXPECT_NE(r.output.find("PYUVM_E2E_FACTORY_PASSED ops=8"), std::string::npos) << r.output;
+  EXPECT_NE(r.output.find("TESTS=2 PASS=2 FAIL=0"), std::string::npos) << r.output;
+  EXPECT_TRUE(std::filesystem::exists(fst_file));
+  std::filesystem::remove(results_xml);
+  std::filesystem::remove(fst_file);
+}
+
 TEST(SvppCliTest, SimOnlyModeRejectsCrvAndCoverageWithExitCode4) {
   const auto dir = std::filesystem::temp_directory_path() / "svpp_cli_v07_simonly";
   std::filesystem::create_directories(dir);

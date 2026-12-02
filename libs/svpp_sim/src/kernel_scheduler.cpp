@@ -1028,4 +1028,38 @@ Status Kernel::ExternalRelease(SignalId sig) {
   return impl_->ApplyRelease(design_, state_, sig, ProcessId::Invalid());
 }
 
+Status Kernel::ExternalWriteArrayElem(ArrayId arr, uint32_t linear_idx, const Logic4& val) {
+  if (!arr.IsValid() || arr.Index() >= design_.arrays.size()) {
+    return std::unexpected(Error::Make(ErrorCode::kSignalNotFound, "invalid ArrayId"));
+  }
+  if (linear_idx >= design_.arrays[arr.Index()].total_elems) {
+    return std::unexpected(Error::Make(ErrorCode::kRuntime, "array element index out of bounds"));
+  }
+  impl_->CommitArrayWrite(state_, arr, linear_idx, val, std::nullopt, 0u);
+  return OkStatus();
+}
+
+std::string Kernel::ReadStringSignal(SignalId sig) const {
+  if (!sig.IsValid() || sig.Index() >= impl_->string_signals.size()) {
+    return {};
+  }
+  return impl_->string_signals[sig.Index()];
+}
+
+Status Kernel::ExternalWriteStringSignal(SignalId sig, std::string val) {
+  if (!sig.IsValid() || sig.Index() >= design_.signals.size()) {
+    return std::unexpected(Error::Make(ErrorCode::kSignalNotFound, "invalid SignalId"));
+  }
+  if (sig.Index() >= impl_->string_signals.size()) {
+    impl_->string_signals.resize(design_.signals.size());
+  }
+  const bool changed = (impl_->string_signals[sig.Index()] != val);
+  impl_->string_signals[sig.Index()] = std::move(val);
+  if (changed && hook_ != nullptr) {
+    const Logic4 cur = state_.ReadEffective(sig).value_or(Logic4::Zero(64, false));
+    hook_->OnValueChange(now_, impl_->current_delta, sig, cur, ProcessId::Invalid());
+  }
+  return OkStatus();
+}
+
 }  // namespace svpp::sim

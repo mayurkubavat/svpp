@@ -221,6 +221,8 @@ int HandleCocotbSubcommand(int argc, char** argv) {
   std::optional<std::filesystem::path> py_bin;
   std::optional<std::filesystem::path> py_path;
   std::optional<std::filesystem::path> vcd_path;
+  std::optional<std::filesystem::path> fst_path;
+  svpp::wavedb::FstDumpFilter fst_filter;
 
   for (int i = 2; i < argc; ++i) {
     svpp::Status st = svpp::OkStatus();
@@ -240,6 +242,12 @@ int HandleCocotbSubcommand(int argc, char** argv) {
       py_path = argv[++i];
     } else if (arg == "--vcd" && i + 1 < argc) {
       vcd_path = argv[++i];
+    } else if (arg == "--fst" && i + 1 < argc) {
+      fst_path = argv[++i];
+    } else if (arg == "--fst-depth" && i + 1 < argc) {
+      fst_filter.depth = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+    } else if (arg == "--fst-scope" && i + 1 < argc) {
+      fst_filter.scope = argv[++i];
     } else if (!arg.empty() && arg[0] == '-') {
       fmt::print(stderr, "error: unknown option '{}' for 'sv++ cocotb'\n", arg);
       return static_cast<int>(svpp::ExitCode::kUsage);
@@ -262,14 +270,29 @@ int HandleCocotbSubcommand(int argc, char** argv) {
     fmt::print(stderr, "{}\n", design.error().Format());
     return static_cast<int>(design.error().CliExitCode());
   }
+  if (in.timescale_override.has_value()) {
+    design->timescale = *in.timescale_override;
+  }
 
   ScopedSignalStopGuard sig_guard;
   svpp::sim::RunOptions ropts;
   ropts.max_time = max_time;
   ropts.vcd_path = vcd_path;
+  ropts.plusargs = in.plusargs;
   ApplyRuntimeLimits(in.limits, ropts);
   ropts.stop_flag = sig_guard.StopFlag();
   svpp::sim::Kernel kernel(*design, ropts);
+
+  auto lp_engine_res = MakePowerEngineIfConfigured(in);
+  if (!lp_engine_res.has_value()) {
+    fmt::print(stderr, "{}\n", lp_engine_res.error().Format());
+    return static_cast<int>(lp_engine_res.error().CliExitCode());
+  }
+  std::unique_ptr<svpp::sim::PowerIntentEngine> lp_engine = std::move(*lp_engine_res);
+  if (lp_engine != nullptr) {
+    kernel.SetPowerIntentEngine(lp_engine.get());
+  }
+
   svpp::dpi::DpiRuntime dpi;
   if (!in.sv_libs.empty()) {
     for (const auto& lib : in.sv_libs) {
@@ -281,12 +304,51 @@ int HandleCocotbSubcommand(int argc, char** argv) {
     dpi.Attach(*design, kernel);
   }
 
+  svpp::wavedb::FstWriter fst_writer;
+  std::unique_ptr<svpp::wavedb::FstRecorder> fst_rec;
+  if (fst_path.has_value()) {
+    fst_filter.timescale_exp = static_cast<int8_t>(design->timescale.precision_exp);
+    if (auto st = fst_writer.Open(*fst_path, *design, fst_filter); !st.has_value()) {
+      fmt::print(stderr, "{}\n", st.error().Format());
+      return static_cast<int>(st.error().CliExitCode());
+    }
+    fst_rec = std::make_unique<svpp::wavedb::FstRecorder>(fst_writer, *design);
+    fst_rec->CaptureInitial(kernel.State());
+    kernel.SetPhaseHook(fst_rec.get());
+  }
+
+  std::vector<std::string> vlog_args;
+  vlog_args.reserve(static_cast<size_t>(argc));
+  for (int i = 0; i < argc; ++i) {
+    vlog_args.emplace_back(argv[i]);
+  }
+
+  const char* res_env = std::getenv("COCOTB_RESULTS_FILE");
+  const std::filesystem::path results_xml = (res_env != nullptr && res_env[0] != '\0')
+                                                ? std::filesystem::path(res_env)
+                                                : std::filesystem::path("results.xml");
+  std::error_code ec;
+  const auto pre_mtime = std::filesystem::exists(results_xml, ec)
+                             ? std::optional(std::filesystem::last_write_time(results_xml, ec))
+                             : std::nullopt;
+
   svpp::vpi::VpiSession vpi(*design, kernel);
+  vpi.SetProductVersion(std::string(kSvppVersion));
+  vpi.SetVlogArgs(std::move(vlog_args));
+  for (const auto& vlib : in.vpi_libs) {
+    if (auto st = vpi.LoadPlugin(vlib); !st.has_value()) {
+      fmt::print(stderr, "{}\n", st.error().Format());
+      return static_cast<int>(st.error().CliExitCode());
+    }
+  }
   if (auto st = vpi.LoadCocotb(*env, py_module, py_path); !st.has_value()) {
     fmt::print(stderr, "{}\n", st.error().Format());
     return static_cast<int>(st.error().CliExitCode());
   }
   auto res = vpi.Run();
+  if (fst_path.has_value()) {
+    (void)fst_writer.Close();
+  }
   if (!res.has_value()) {
     fmt::print(stderr, "{}\n", res.error().Format());
     return static_cast<int>(res.error().CliExitCode());
@@ -299,6 +361,18 @@ int HandleCocotbSubcommand(int argc, char** argv) {
   }
   if (const int sig = sig_guard.ReceivedSignal(); sig != 0) {
     return 128 + sig;
+  }
+  if (std::filesystem::exists(results_xml, ec)) {
+    const auto post_mtime = std::filesystem::last_write_time(results_xml, ec);
+    if (!pre_mtime.has_value() || post_mtime != *pre_mtime) {
+      std::ifstream xml_in(results_xml);
+      std::string xml_text((std::istreambuf_iterator<char>(xml_in)),
+                           std::istreambuf_iterator<char>());
+      if (xml_text.find("<failure") != std::string::npos ||
+          xml_text.find("<error") != std::string::npos) {
+        return static_cast<int>(svpp::ExitCode::kRuntime);
+      }
+    }
   }
   return 0;
 }
@@ -676,7 +750,14 @@ int main(int argc, char** argv) {
   svpp::Result<svpp::sim::RunResult> res = svpp::sim::RunResult{};
   std::string vpi_log;
   if (!in.vpi_libs.empty()) {
+    std::vector<std::string> vlog_args;
+    vlog_args.reserve(static_cast<size_t>(argc));
+    for (int i = 0; i < argc; ++i) {
+      vlog_args.emplace_back(argv[i]);
+    }
     svpp::vpi::VpiSession vpi(design, kernel);
+    vpi.SetProductVersion(std::string(kSvppVersion));
+    vpi.SetVlogArgs(std::move(vlog_args));
     for (const auto& vlib : in.vpi_libs) {
       if (auto st = vpi.LoadPlugin(vlib); !st.has_value()) {
         PrintCliError(st.error(), in.diag_opts, json_mode || stats_json);

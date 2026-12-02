@@ -4,7 +4,13 @@
 
 ## Current Milestone
 
-**`v1.6.0` + Stages 0–1 Shared `svlang/c++` Spine (`sv::base`, `sv::syntax`, `sv::sema` via `find_package(svlang 0.6 CONFIG)`) verified on `main`.**
+**`v1.6.0` + Production IEEE 1800 VPI / `cocotb 2.x` & `1.9.x` / `pyuvm 5.0` Runtime & Runner Adapters verified on `main`.**
+
+- **Production IEEE 1800-2023 §36–§38 VPI, `cocotb` & `pyuvm` Integration (`libs/svpp_{ir,frontend,sim,vpi}/`, `apps/svpp/main.cpp`, `share/cocotb/`, `tests/`):**
+  - Re-architected `libs/svpp_vpi` (`vpi_session.cpp`, `vpi_handles.cpp`, `vpi_abi.cpp`) with generational freelist slotmaps for transient handles/callbacks (`ActiveTransientHandleCount() == 0` / `ActiveCallbackCount() == 0` after stress runs), bounded ring scratch buffers (`kStrRingSize=512`, `kVecRingSize=128`), and per-`SignalId` / per-`(ArrayId, linear_idx)` indexed `cbValueChange` observers with bit-level & struct-member change filtering and reentrant-safe deferred reclamation.
+  - Added full SV Annex N object-model projections: `vpiRegBit`/`vpiNetBit` (`dut.bus[i]` R/W + edge triggers), N-D unpacked array slicing (`dut.arr2d[i][j]` R/W + `OnArrayValueChange`), `vpiStructVar`/`vpiMember` R/W, `vpiRealVar` (IEEE-754 `double` via `SimSignal::is_real`), `vpiStringVar` (`Kernel::ReadStringSignal`/`ExternalWriteStringSignal`), and structured `vpiGenScopeArray`/`vpiGenScope` (`dut.gen_lane[i].lane_reg`).
+  - Wired `vpi_get_vlog_info` (`argc`/`argv` for `cocotb.plusargs` / `+UVM_TESTNAME`, version `1.6.0`), `--fst`/`-timescale`/`--upf`/`--vpi` + `PhaseHook` chaining, JUnit `results.xml` non-zero CI exit codes in `sv++ cocotb`, `cocotb 2.x` + `1.9.x` discovery fallback, and drop-in `share/cocotb/{svpp_runner.py,Makefile.svpp}` adapters.
+  - Verified end-to-end with `dev` (`272/272` CTests), `asan-ubsan` VPI suites, `clang-tidy` (0 errors), `verify_api_freeze.py` (5/5), `golden_gate.py` (8/8), and live **`cocotb 2.1.0` + `pyuvm 5.0.0`** ALU+RAL+Factory+Scoreboard+TLM suites across `sv++ cocotb`, `Svpp(Runner)`, and `Makefile.svpp`.
 
 - **Stage 1 Shared `sv::syntax` & `sv::sema` Migration (`CMakeLists.txt`, `cmake/Dependencies.cmake`, `libs/svpp_frontend/`, `tests/`, `scripts/gate.sh`):**
   - Deleted `libs/svpp_lang/` (~16.3K LOC, 35 files) completely and linked `svpp_frontend`, `svpp_lang_test`, and fuzz targets directly against `sv::sema` + `sv::syntax` from `svlang/c++` (`find_package(svlang 0.6 CONFIG)`).

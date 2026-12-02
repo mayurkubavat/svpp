@@ -49,8 +49,22 @@ typedef void* vpiHandle;
 #define vpiVariables 100
 #define vpiCallback 107
 #define vpiNetArray 114
+#define vpiRange 115
 #define vpiRegArray 116
+#define vpiGenScopeArray 133
 #define vpiGenScope 134
+#define vpiInterface 601
+#define vpiStringVar 616
+#define vpiEnumVar 617
+#define vpiStructVar 618
+#define vpiArrayVar 622
+#define vpiPackedArrayVar 623
+#define vpiPacked 630
+#define vpiEnumNet 680
+#define vpiStructNet 683
+#define vpiArrayNet 692
+#define vpiPackedArrayNet 693
+#define vpiMember 742
 #define vpiInstance 745
 
 /* Properties */

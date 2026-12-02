@@ -112,6 +112,7 @@ struct SimSignal {
   NetId backing_net = NetId::Invalid();  ///< Non-invalid when driven via multi-driver `SimNet`.
   std::vector<StructFieldInfo> struct_fields;
   SourceLoc loc = SourceLoc::Unknown();
+  bool is_real = false;  ///< True for IEEE-754 `real`/`shortreal`/`realtime` variables.
 };
 
 struct ArrayDimInfo {
