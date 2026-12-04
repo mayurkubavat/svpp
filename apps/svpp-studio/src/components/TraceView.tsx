@@ -1458,6 +1458,15 @@ export function TraceView({
         c1={c1}
         c2={c2}
         selectedSignal={selectedSignal}
+        selectedSignalHasX={Boolean(
+          selectedSignal && rows.find((r) => r.path === selectedSignal)?.has_x_at_c1,
+        )}
+        onTraceDrivers={() => {
+          if (selectedSignal) onRunCone(selectedSignal);
+        }}
+        onTraceXOrigin={() => {
+          if (selectedSignal) onRunXOrigin(selectedSignal);
+        }}
         canZoomBack={zoomHistoryIndex > 0}
         canZoomFwd={zoomHistoryIndex >= 0 && zoomHistoryIndex < zoomHistory.length - 1}
         snapToEdge={snapToEdge}
@@ -1911,6 +1920,10 @@ export function TraceView({
                     }
                   }}
                   onClick={() => onSelectSignal(row.path)}
+                  onDoubleClick={() => {
+                    onSelectSignal(row.path);
+                    onRunCone(row.path);
+                  }}
                   onContextMenu={(e) => openContextMenuFor(e, row.path)}
                 >
                   {row.width > 1 ? (
@@ -1943,7 +1956,7 @@ export function TraceView({
 
                   <span
                     className="trace-sig-name mono ellipsis"
-                    title={`${row.path} — Right-click for Radix, Analog, Driver Cone, X-Origin, Force`}
+                    title={`${row.path} (double-click to trace drivers; right-click for menu)`}
                   >
                     {row.name}
                     {row.width > 1 && <span className="muted">[{row.width - 1}:0]</span>}
@@ -2120,7 +2133,7 @@ export function TraceView({
           {formatTimeWithUnit(endMax, timescale)}
         </span>
         <span className="trace-footer-hints">
-          Drag → zoom · Drag ← full · Click: C1 · Shift+Click: C2 · M: marker · Tab: edge · Right-click: trace menu
+          Drag → zoom · Drag ← full · Click: C1 · Shift+Click: C2 · Dbl-click: trace drivers · Tab: edge · Right-click: menu
         </span>
       </div>
     </div>

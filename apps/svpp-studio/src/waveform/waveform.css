@@ -1,13 +1,13 @@
 /* Track 4 VCS / Verdi Waveform Viewer Styles (isolated from styles.css) */
 
-/* ---- Waveform Toolbar ---- */
+/* ---- Waveform Toolbar (Vivado-quiet single-row bar) ---- */
 .wave-toolbar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 5px;
-  padding: 4px 8px;
-  background: var(--chrome);
+  gap: 4px;
+  padding: 3px 8px;
+  background: var(--surface);
   border-bottom: 1px solid var(--border);
   flex: none;
   min-width: 0;
@@ -17,20 +17,20 @@
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
-  border: 1px solid var(--border-strong);
-  border-radius: 5px;
-  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
   overflow: hidden;
   max-width: 100%;
   min-width: 0;
 }
 
 .wave-tb-btn {
-  height: 22px;
-  padding: 0 7px;
+  height: 21px;
+  padding: 0 5.5px;
   font-size: 11px;
   line-height: 1;
-  color: var(--text);
+  color: var(--text-2);
   background: transparent;
   border: none;
   border-right: 1px solid var(--border);
@@ -45,9 +45,10 @@
 }
 .wave-tb-btn:hover:not(:disabled) {
   background: var(--hover);
+  color: var(--text);
 }
 .wave-tb-btn:disabled {
-  opacity: 0.42;
+  opacity: 0.38;
   cursor: default;
 }
 .wave-tb-btn.active {
@@ -55,33 +56,45 @@
   color: var(--accent);
   font-weight: 600;
 }
+.wave-tb-btn.wave-tb-driver:not(:disabled) {
+  color: var(--text);
+  font-weight: 500;
+}
+.wave-tb-btn.wave-tb-xorigin {
+  color: var(--st-error);
+  background: color-mix(in srgb, var(--st-error) 10%, transparent);
+  font-weight: 600;
+}
+.wave-tb-btn.wave-tb-xorigin:hover {
+  background: color-mix(in srgb, var(--st-error) 18%, transparent);
+}
 
 /* ---- Value / Edge / X-Z Search Bar ---- */
 .wave-search-bar {
   display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
-  border: 1px solid var(--border-strong);
-  border-radius: 5px;
-  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
   overflow: hidden;
   max-width: 100%;
   min-width: 0;
 }
 .wave-search-select {
-  height: 22px;
+  height: 21px;
   padding: 0 4px;
   font-size: 11px;
   border: none;
   border-right: 1px solid var(--border);
   background: var(--surface-2);
-  color: var(--text);
+  color: var(--text-2);
   flex-shrink: 0;
 }
 .wave-search-input {
-  height: 22px;
-  width: 104px;
-  min-width: 64px;
+  height: 21px;
+  width: 78px;
+  min-width: 56px;
   padding: 0 6px;
   font-size: 11px;
   border: none;
@@ -132,37 +145,41 @@
   flex-shrink: 0;
 }
 
-/* ---- High-Contrast Annotations Row Polish ---- */
+/* ---- Quiet Semantic Annotations Strip ---- */
 .trace-wrap .trace-overlay-row {
-  background: var(--surface-2);
-  border-bottom: 1px solid var(--border-strong);
-  padding: 3px 8px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  padding: 2px 8px;
   gap: 6px;
 }
 .trace-wrap .trace-overlay-label {
-  color: var(--text);
-  font-weight: 600;
-  font-size: 11px;
+  color: var(--muted);
+  font-weight: 500;
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
   white-space: nowrap;
 }
 .trace-wrap .ann-chip {
-  height: 20px;
-  padding: 0 8px;
+  height: 19px;
+  padding: 0 7px;
   border-radius: 4px;
   font-size: 11px;
-  font-weight: 600;
-  color: #ffffff;
-  background: #4338ca;
-  border: 1px solid rgba(0, 0, 0, 0.18);
+  font-weight: 500;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
   white-space: nowrap;
 }
 .trace-wrap .ann-chip.ann-danger {
-  background: #be123c;
-  color: #ffffff;
+  color: var(--st-error);
+  background: color-mix(in srgb, var(--st-error) 10%, transparent);
+  border-color: color-mix(in srgb, var(--st-error) 34%, transparent);
 }
 .trace-wrap .ann-chip.ann-warn {
-  background: #b45309;
-  color: #ffffff;
+  color: var(--st-z);
+  background: color-mix(in srgb, var(--st-z) 12%, transparent);
+  border-color: color-mix(in srgb, var(--st-z) 34%, transparent);
 }
 [data-theme="high-contrast-light"] .trace-wrap .ann-chip {
   background: #1e1b4b;
@@ -180,7 +197,7 @@
   border: 1px solid #000000;
 }
 
-/* ---- Clean Signal Rows (Zero Noisy Inline Buttons) ---- */
+/* ---- Clean Signal Rows (Vivado Name | Value + Hover-Reveal Trace Drivers) ---- */
 .trace-wrap .trace-labels {
   width: 248px;
   min-width: 210px;
@@ -193,15 +210,61 @@
 .trace-wrap .trace-drag-grip {
   font-size: 10px;
   color: var(--muted);
-  opacity: 0.55;
+  opacity: 0;
   cursor: grab;
   flex: none;
   user-select: none;
   width: 10px;
   text-align: center;
+  transition: opacity 0.1s;
 }
 .trace-wrap .trace-label-row:hover .trace-drag-grip {
+  opacity: 0.7;
+}
+.trace-wrap .trace-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.1s;
+}
+.trace-wrap .trace-label-row:hover .trace-row-actions,
+.trace-wrap .trace-label-row.selected-sig .trace-row-actions,
+.trace-wrap .trace-label-row:focus-within .trace-row-actions {
   opacity: 1;
+  pointer-events: auto;
+}
+.trace-wrap .trace-quick-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 17px;
+  min-width: 18px;
+  padding: 0 4px;
+  border-radius: 3px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+}
+.trace-wrap .trace-quick-btn:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.trace-wrap .trace-quick-btn.trace-quick-x {
+  color: var(--st-error);
+  border-color: color-mix(in srgb, var(--st-error) 40%, transparent);
+  background: color-mix(in srgb, var(--st-error) 10%, var(--surface));
+  font-weight: 600;
+}
+.trace-wrap .trace-quick-btn.trace-quick-x:hover {
+  border-color: var(--st-error);
+  background: color-mix(in srgb, var(--st-error) 18%, var(--surface));
 }
 .trace-wrap .trace-sig-val {
   max-width: 96px;

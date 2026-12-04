@@ -17,6 +17,7 @@ export interface WaveformToolbarProps {
   c1: number | null;
   c2: number | null;
   selectedSignal: string | null;
+  selectedSignalHasX?: boolean;
   canZoomBack: boolean;
   canZoomFwd: boolean;
   snapToEdge: boolean;
@@ -53,6 +54,8 @@ export interface WaveformToolbarProps {
   onSearchModeChange: (mode: WaveSearchMode) => void;
   onSearchQueryChange: (q: string) => void;
   onSearchStep: (dir: "prev" | "next") => void;
+  onTraceDrivers?: () => void;
+  onTraceXOrigin?: () => void;
 }
 
 export function WaveformToolbar({
@@ -60,6 +63,7 @@ export function WaveformToolbar({
   c1,
   c2,
   selectedSignal,
+  selectedSignalHasX = false,
   canZoomBack,
   canZoomFwd,
   snapToEdge,
@@ -96,6 +100,8 @@ export function WaveformToolbar({
   onSearchModeChange,
   onSearchQueryChange,
   onSearchStep,
+  onTraceDrivers,
+  onTraceXOrigin,
 }: WaveformToolbarProps) {
   const deltaBtnRef = useRef<HTMLButtonElement>(null);
   const deltaPopRef = useRef<HTMLDivElement>(null);
@@ -273,7 +279,7 @@ export function WaveformToolbar({
           title="Toggle magnetic Snap-to-Edge within 8px of hovered signal transitions"
           onClick={onToggleSnapToEdge}
         >
-          Snap Edge
+          Snap
         </button>
         <button
           type="button"
@@ -282,7 +288,7 @@ export function WaveformToolbar({
           title="Drop named marker at C1 (M)"
           onClick={onAddMarker}
         >
-          + Marker
+          +Mark
         </button>
         <button
           type="button"
@@ -393,6 +399,45 @@ export function WaveformToolbar({
           </button>
         )}
       </div>
+
+      {/* One-Click Driver & X-Origin Trace for Selected Signal */}
+      {(onTraceDrivers || onTraceXOrigin) && (
+        <div className="wave-tb-group" role="group" aria-label="Signal driver tracing">
+          {onTraceDrivers && (
+            <button
+              type="button"
+              className="wave-tb-btn wave-tb-driver"
+              data-testid="wave-trace-drivers-btn"
+              disabled={!selectedSignal}
+              title={
+                selectedSignal
+                  ? `Trace drivers of ${selectedSignal} at C1 (or double-click signal/wave)`
+                  : "Select a signal to trace its RTL drivers"
+              }
+              onClick={onTraceDrivers}
+            >
+              <svg width="11" height="11" viewBox="0 0 12 12" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" style={{ marginRight: 3 }}>
+                <circle cx="2.5" cy="3" r="1.4" />
+                <circle cx="2.5" cy="9" r="1.4" />
+                <circle cx="9.5" cy="6" r="1.5" />
+                <path d="M3.9 3.4L8 5.6M3.9 8.6L8 6.4" />
+              </svg>
+              Drivers
+            </button>
+          )}
+          {onTraceXOrigin && selectedSignal && selectedSignalHasX && (
+            <button
+              type="button"
+              className="wave-tb-btn wave-tb-xorigin mono"
+              data-testid="wave-trace-xorigin-btn"
+              title={`Trace X-origin of ${selectedSignal} at C1`}
+              onClick={onTraceXOrigin}
+            >
+              X-Origin
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Value / Edge / X-Z Search Bar */}
       <div

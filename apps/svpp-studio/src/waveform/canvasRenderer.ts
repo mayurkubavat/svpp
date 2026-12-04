@@ -344,12 +344,15 @@ export function renderWaveformCanvas({
   ctx.textBaseline = "middle";
   for (let t = firstTick; t <= safeEnd; t += step) {
     const x = Math.round(timeToX(t)) + 0.5;
+    ctx.save();
+    ctx.globalAlpha = 0.55;
     ctx.strokeStyle = pal.grid;
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(x, RULER_H);
     ctx.lineTo(x, safeH);
     ctx.stroke();
+    ctx.restore();
 
     ctx.strokeStyle = pal.muted;
     ctx.beginPath();
@@ -573,9 +576,10 @@ export function renderWaveformCanvas({
           ctx.beginPath();
           ctx.rect(x1, top, x2 - x1, bot - top);
           ctx.clip();
+          ctx.globalAlpha = 0.35;
           ctx.strokeStyle = pal.x;
-          ctx.lineWidth = 1;
-          for (let hx = x1 - (bot - top); hx < x2 + (bot - top); hx += 6) {
+          ctx.lineWidth = 0.85;
+          for (let hx = x1 - (bot - top); hx < x2 + (bot - top); hx += 8) {
             ctx.beginPath();
             ctx.moveTo(hx, bot);
             ctx.lineTo(hx + (bot - top), top);
@@ -583,14 +587,14 @@ export function renderWaveformCanvas({
           }
           ctx.restore();
           ctx.strokeStyle = pal.x;
-          ctx.lineWidth = 1.4;
+          ctx.lineWidth = 1.25;
           ctx.strokeRect(x1, top, x2 - x1, bot - top);
           prevY = mid;
         } else if (seg.has_z || seg.bit4 === "Z") {
           ctx.fillStyle = pal.zFill;
-          ctx.fillRect(x1, mid - 3, x2 - x1, 6);
+          ctx.fillRect(x1, mid - 2.5, x2 - x1, 5);
           ctx.strokeStyle = pal.z;
-          ctx.lineWidth = 1.75;
+          ctx.lineWidth = 1.5;
           ctx.beginPath();
           if (prevY !== null && prevY !== mid) {
             ctx.moveTo(x1, prevY);
@@ -604,7 +608,7 @@ export function renderWaveformCanvas({
           const isOne = seg.bit4 === "1";
           const y = isOne ? top : bot;
           ctx.strokeStyle = customHex ?? (isOne ? pal.one : pal.zero);
-          ctx.lineWidth = 1.75;
+          ctx.lineWidth = 1.5;
           ctx.beginPath();
           if (prevY !== null && prevY !== y) {
             ctx.moveTo(x1, prevY);
@@ -628,19 +632,9 @@ export function renderWaveformCanvas({
         ctx.closePath();
 
         if (seg.has_x) {
+          // Vivado-clean X bus: crisp soft red fill + solid red border, no dense hatching obscuring hex text.
           ctx.fillStyle = pal.xFill;
           ctx.fill();
-          ctx.save();
-          ctx.clip();
-          ctx.strokeStyle = pal.x;
-          ctx.lineWidth = 0.85;
-          for (let hx = x1 - (bot - top); hx < x2 + (bot - top); hx += 7) {
-            ctx.beginPath();
-            ctx.moveTo(hx, bot);
-            ctx.lineTo(hx + (bot - top), top);
-            ctx.stroke();
-          }
-          ctx.restore();
           ctx.strokeStyle = pal.x;
         } else if (seg.has_z) {
           ctx.fillStyle = pal.zFill;
@@ -651,7 +645,7 @@ export function renderWaveformCanvas({
           ctx.fill();
           ctx.strokeStyle = customHex ?? pal.busStroke;
         }
-        ctx.lineWidth = 1.3;
+        ctx.lineWidth = 1.2;
         ctx.stroke();
 
         if (w > 26) {
@@ -739,6 +733,7 @@ export function renderWaveformCanvas({
 
   // Native SVA Assertion Timeline Glyphs (PASS / FAIL / VACUOUS / COVERED)
   if (showSvaOverlay && assertions.length > 0) {
+    let lastLabelRightX = -Infinity;
     for (const item of assertions) {
       const ts = item.status === "FAIL" ? item.first_fail_time : item.first_hit_time;
       if (ts === null || ts === undefined || !Number.isFinite(ts)) continue;
@@ -780,13 +775,14 @@ export function renderWaveformCanvas({
       ctx.closePath();
       ctx.fill();
 
-      const badge = isFail ? `✕ ${item.label}` : isVacuous ? `◇ ${item.label}` : `✓ ${item.label}`;
-      if (x + 8 < safeW - 24) {
+      const badge = (isFail ? `✕ ${item.label}` : isVacuous ? `◇ ${item.label}` : `✓ ${item.label}`).slice(0, 18);
+      if (x + 7 > lastLabelRightX + 6 && x + 8 < safeW - 24) {
         ctx.font = '600 9px "IBM Plex Mono", ui-monospace, monospace';
         ctx.textAlign = "left";
         ctx.textBaseline = "middle";
         ctx.fillStyle = col;
-        ctx.fillText(badge.slice(0, 18), x + 7, cy);
+        ctx.fillText(badge, x + 7, cy);
+        lastLabelRightX = x + 7 + badge.length * 5.6;
       }
       ctx.restore();
     }
