@@ -1,9 +1,9 @@
 // Interactive ELK.js Causal Cone & X-Origin Schematic Viewer:
 // Auto-lays out backward causality / X-origin DAGs from `svpp.evidence/1`
-// showing driving processes, evaluated branch predicates (`if`/`case`/`ternary`),
-// `file:line` labels, pan/zoom, and click-to-focus waveform + RTL source.
+// showing typed hardware badges (FF/COMB/PORT/NET), evaluated branch predicates,
+// clickable `file:line` jump chips, floating zoom/fit controls, and hover path highlighting.
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ELK, { type ElkNode } from "elkjs/lib/elk.bundled.js";
 import {
   normalizeConeGraph,
@@ -27,6 +27,35 @@ interface LaidEdge extends ConeGraphEdge {
 }
 
 const elk = new ELK();
+const NODE_W = 248;
+
+function nodeHeight(n: ConeGraphNode): number {
+  return 80 + Math.min(2, n.branches.length) * 19;
+}
+
+function inferHardwareBadge(n: ConeGraphNode): { label: string; cls: string } {
+  const proc = (n.process ?? "").toLowerCase();
+  if (proc.includes("always_ff") || proc.includes("_ff") || proc.includes("reg") || proc.includes("flop")) {
+    return { label: "FF", cls: "badge-ff" };
+  }
+  if (proc.includes("always_comb") || proc.includes("assign") || proc.includes("comb")) {
+    return { label: "COMB", cls: "badge-comb" };
+  }
+  if (proc.includes("port") || proc.includes("input") || proc.includes("output")) {
+    return { label: "PORT", cls: "badge-port" };
+  }
+  return { label: "NET", cls: "badge-net" };
+}
+
+function shortLoc(loc: string | null): string {
+  if (!loc) return "unattributed";
+  const slash = loc.lastIndexOf("/");
+  return slash >= 0 ? loc.slice(slash + 1) : loc;
+}
+
+function truncateText(s: string, maxChars: number): string {
+  return s.length > maxChars ? `${s.slice(0, maxChars - 1)}…` : s;
+}
 
 function buildConeGraph(evidence: EvidencePacket | null): {
   title: string;
@@ -58,13 +87,13 @@ function fallbackLayout(nodes: ConeGraphNode[], edges: ConeGraphEdge[]): {
     const col = byDepth.get(d) ?? [];
     let curY = 28;
     for (const n of col) {
-      const w = 228;
-      const h = 74 + Math.min(2, n.branches.length) * 18;
+      const w = NODE_W;
+      const h = nodeHeight(n);
       pos.set(n.id, { ...n, x: curX, y: curY, w, h });
       curY += h + 28;
     }
     maxH = Math.max(maxH, curY + 24);
-    curX += 290;
+    curX += NODE_W + 64;
   }
 
   const laidEdges: LaidEdge[] = edges
@@ -92,6 +121,36 @@ function fallbackLayout(nodes: ConeGraphNode[], edges: ConeGraphEdge[]): {
   return { width: Math.max(480, curX + 20), height: maxH, nodes: Array.from(pos.values()), edges: laidEdges };
 }
 
+function collectConnectedPath(focusId: string | null, edges: LaidEdge[]): { nodes: Set<string>; edges: Set<string> } {
+  const nodeSet = new Set<string>();
+  const edgeSet = new Set<string>();
+  if (!focusId) return { nodes: nodeSet, edges: edgeSet };
+  nodeSet.add(focusId);
+
+  // Traverse upstream (origin -> focus) and downstream (focus -> target)
+  const walk = (dir: "up" | "down") => {
+    const q = [focusId];
+    const visited = new Set<string>([focusId]);
+    while (q.length > 0) {
+      const cur = q.shift()!;
+      for (const e of edges) {
+        const match = dir === "up" ? e.to === cur : e.from === cur;
+        if (!match) continue;
+        edgeSet.add(e.id);
+        const nxt = dir === "up" ? e.from : e.to;
+        nodeSet.add(nxt);
+        if (!visited.has(nxt)) {
+          visited.add(nxt);
+          q.push(nxt);
+        }
+      }
+    }
+  };
+  walk("up");
+  walk("down");
+  return { nodes: nodeSet, edges: edgeSet };
+}
+
 export function ConeSchematic({
   evidence,
   onFocusNode,
@@ -102,7 +161,9 @@ export function ConeSchematic({
   const graph = useMemo(() => buildConeGraph(evidence), [evidence]);
   const [layout, setLayout] = useState(() => fallbackLayout(graph.nodes, graph.edges));
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
+  const wrapRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const initial = fallbackLayout(graph.nodes, graph.edges);
@@ -118,12 +179,12 @@ export function ConeSchematic({
         "elk.layered.spacing.nodeNodeBetweenLayers": "64",
         "elk.spacing.nodeNode": "28",
         "elk.edgeRouting": "ORTHOGONAL",
-        "elk.padding": "[top=24,left=24,bottom=24,right=24]",
+        "elk.padding": "[top=24,left=24,bottom=44,right=24]",
       },
       children: graph.nodes.map((n) => ({
         id: n.id,
-        width: 228,
-        height: 74 + Math.min(2, n.branches.length) * 18,
+        width: NODE_W,
+        height: nodeHeight(n),
       })),
       edges: graph.edges.map((e) => ({
         id: e.id,
@@ -145,8 +206,8 @@ export function ConeSchematic({
               ...orig,
               x: c.x ?? 0,
               y: c.y ?? 0,
-              w: c.width ?? 228,
-              h: c.height ?? 78,
+              w: c.width ?? NODE_W,
+              h: c.height ?? 84,
             };
           })
           .filter((x): x is LaidNode => x !== null);
@@ -191,23 +252,52 @@ export function ConeSchematic({
     };
   }, [graph]);
 
+  const fitToView = useCallback(() => {
+    const el = wrapRef.current;
+    if (!el || layout.width <= 0 || layout.height <= 0) return;
+    const vw = Math.max(240, el.clientWidth - 24);
+    const vh = Math.max(140, el.clientHeight - 24);
+    const next = Math.max(0.45, Math.min(1.4, Math.min(vw / layout.width, vh / layout.height)));
+    setZoom(Math.round(next * 100) / 100);
+  }, [layout.width, layout.height]);
+
   const selectedNode = layout.nodes.find((n) => n.id === selectedId) ?? layout.nodes[0] ?? null;
+
+  const { hasIn, hasOut } = useMemo(() => {
+    const inS = new Set<string>();
+    const outS = new Set<string>();
+    for (const e of layout.edges) {
+      outS.add(e.from);
+      inS.add(e.to);
+    }
+    return { hasIn: inS, hasOut: outS };
+  }, [layout.edges]);
+
+  const activePath = useMemo(
+    () => collectConnectedPath(hoveredId ?? selectedId, layout.edges),
+    [hoveredId, selectedId, layout.edges],
+  );
 
   const onConeKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     if (e.key === "+" || e.key === "=") {
       e.preventDefault();
-      setZoom((z) => Math.min(1.8, z + 0.15));
+      setZoom((z) => Math.min(1.8, Math.round((z + 0.15) * 100) / 100));
       return;
     }
     if (e.key === "-" || e.key === "_") {
       e.preventDefault();
-      setZoom((z) => Math.max(0.55, z - 0.15));
+      setZoom((z) => Math.max(0.45, Math.round((z - 0.15) * 100) / 100));
       return;
     }
     if (e.key === "0") {
       e.preventDefault();
       setZoom(1);
+      return;
+    }
+    if (e.key.toLowerCase() === "f") {
+      e.preventDefault();
+      fitToView();
       return;
     }
     if (layout.nodes.length === 0) return;
@@ -247,22 +337,18 @@ export function ConeSchematic({
       tabIndex={0}
       onKeyDown={onConeKeyDown}
     >
-      <div className="pane-bar">
-        <span className="mono small strong ellipsis">{graph.title}</span>
-        <span className="spacer" />
-        <span className="schematic-legend small">
-          <span className="leg-dot leg-origin" /> Origin
-          <span className="leg-dot leg-causal" /> Target
+      <div className="pane-bar cone-header-bar">
+        <span className="mono small strong ellipsis cone-title" title={graph.title}>
+          {graph.title}
         </span>
-        <button type="button" className="btn small" onClick={() => setZoom((z) => Math.min(1.8, z + 0.15))}>
-          +
-        </button>
-        <button type="button" className="btn small" onClick={() => setZoom((z) => Math.max(0.55, z - 0.15))}>
-          −
-        </button>
-        <button type="button" className="btn small" onClick={() => setZoom(1)}>
-          1:1
-        </button>
+        <span className="schematic-legend small">
+          <span className="leg-item">
+            <span className="leg-dot leg-origin" /> Origin
+          </span>
+          <span className="leg-item">
+            <span className="leg-dot leg-causal" /> Target
+          </span>
+        </span>
       </div>
 
       {layout.nodes.length === 0 ? (
@@ -271,110 +357,259 @@ export function ConeSchematic({
         </p>
       ) : (
         <>
-          <div className="schematic-svg-wrap">
-            <svg
-              width={layout.width * zoom}
-              height={layout.height * zoom}
-              viewBox={`0 0 ${layout.width} ${layout.height}`}
-              role="img"
-              aria-label="Causal driver cone schematic"
-            >
-              <defs>
-                <marker
-                  id="svpp-arrow"
-                  viewBox="0 0 10 10"
-                  refX="8"
-                  refY="5"
-                  markerWidth="6"
-                  markerHeight="6"
-                  orient="auto-start-reverse"
-                >
-                  <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent)" />
-                </marker>
-              </defs>
-
-              {layout.edges.map((e) => (
-                <polyline
-                  key={e.id}
-                  fill="none"
-                  stroke="var(--accent)"
-                  strokeWidth={1.75}
-                  markerEnd="url(#svpp-arrow)"
-                  points={e.points.map((p) => `${p.x},${p.y}`).join(" ")}
-                />
-              ))}
-
-              {layout.nodes.map((n) => {
-                const isSel = selectedNode?.id === n.id;
-                const stroke =
-                  n.role === "origin"
-                    ? "var(--st-error)"
-                    : n.role === "target"
-                      ? "var(--st-cex)"
-                      : "var(--border-strong)";
-                return (
-                  <g
-                    key={n.id}
-                    transform={`translate(${n.x},${n.y})`}
-                    data-testid={`cone-node-${n.id}`}
-                    data-selected={isSel ? "true" : undefined}
-                    className={`schem-node ${isSel ? "cone-node-kbd-focused" : ""}`}
-                    onClick={() => {
-                      setSelectedId(n.id);
-                      onFocusNode(n.signal, n.time, n.loc);
-                    }}
+          <div className="schematic-stage">
+            <div ref={wrapRef} className="schematic-svg-wrap">
+              <svg
+                width={Math.round(layout.width * zoom)}
+                height={Math.round(layout.height * zoom)}
+                viewBox={`0 0 ${layout.width} ${layout.height}`}
+                role="img"
+                aria-label="Causal driver cone schematic"
+              >
+                <defs>
+                  <marker
+                    id="svpp-arrow"
+                    viewBox="0 0 10 10"
+                    refX="8"
+                    refY="5"
+                    markerWidth="6"
+                    markerHeight="6"
+                    orient="auto-start-reverse"
                   >
-                    <rect
-                      width={n.w}
-                      height={n.h}
-                      rx={6}
-                      fill="var(--surface)"
-                      stroke={isSel ? "var(--accent)" : stroke}
-                      strokeWidth={isSel ? 2.2 : 1.4}
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--border-strong)" />
+                  </marker>
+                  <marker
+                    id="svpp-arrow-hi"
+                    viewBox="0 0 10 10"
+                    refX="8"
+                    refY="5"
+                    markerWidth="6"
+                    markerHeight="6"
+                    orient="auto-start-reverse"
+                  >
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent)" />
+                  </marker>
+                </defs>
+
+                {layout.edges.map((e) => {
+                  const isHi = activePath.edges.has(e.id);
+                  const isDim = hoveredId !== null && !isHi;
+                  return (
+                    <polyline
+                      key={e.id}
+                      fill="none"
+                      stroke={isHi ? "var(--accent)" : "var(--border-strong)"}
+                      strokeWidth={isHi ? 2.1 : 1.5}
+                      strokeOpacity={isDim ? 0.3 : 1}
+                      markerEnd={isHi ? "url(#svpp-arrow-hi)" : "url(#svpp-arrow)"}
+                      points={e.points.map((p) => `${p.x},${p.y}`).join(" ")}
                     />
-                    <rect
-                      width={6}
-                      height={n.h}
-                      rx={3}
-                      fill={stroke}
-                    />
-                    <text x={14} y={18} className="schem-sig mono">
-                      {n.signal.split(".").pop() ?? n.signal}
-                    </text>
-                    <text
-                      x={n.w - 10}
-                      y={18}
-                      textAnchor="end"
-                      className={`schem-val mono ${n.hasX ? "val-x" : n.hasZ ? "val-z" : ""}`}
+                  );
+                })}
+
+                {layout.nodes.map((n) => {
+                  const isSel = selectedNode?.id === n.id;
+                  const isHov = hoveredId === n.id;
+                  const isDim = hoveredId !== null && !activePath.nodes.has(n.id);
+                  const badge = inferHardwareBadge(n);
+                  const leafName = n.signal.split(".").pop() ?? n.signal;
+                  const badgeW = badge.label.length * 6.5 + 10;
+                  const valText = truncateText(n.value, 12);
+                  const valPillW = Math.max(36, valText.length * 6.4 + 12);
+                  const locLabel = truncateText(shortLoc(n.loc), 20);
+                  const locPillW = Math.min(138, Math.max(58, locLabel.length * 5.8 + 12));
+                  const roleStroke =
+                    n.role === "origin"
+                      ? "var(--st-error)"
+                      : n.role === "target"
+                        ? "var(--st-cex)"
+                        : "var(--border-strong)";
+
+                  return (
+                    <g
+                      key={n.id}
+                      transform={`translate(${n.x},${n.y})`}
+                      data-testid={`cone-node-${n.id}`}
+                      data-selected={isSel ? "true" : undefined}
+                      className={`schem-node ${isSel ? "cone-node-kbd-focused" : ""} ${isDim ? "schem-node-dim" : ""}`}
+                      onMouseEnter={() => setHoveredId(n.id)}
+                      onMouseLeave={() => setHoveredId((prev) => (prev === n.id ? null : prev))}
+                      onClick={() => {
+                        setSelectedId(n.id);
+                        onFocusNode(n.signal, n.time, n.loc);
+                      }}
                     >
-                      {n.value}
-                    </text>
-                    <text x={14} y={35} className="schem-meta mono">
-                      t={n.time} (δ{n.delta}) · {n.process ?? "net"}
-                    </text>
-                    <text x={14} y={51} className="schem-loc mono">
-                      {n.loc ?? "unattributed"}
-                    </text>
-                    {n.branches.slice(0, 2).map((br, bi) => (
-                      <text key={bi} x={14} y={67 + bi * 16} className="schem-branch mono">
-                        {br.kind} ({br.condition}) = {br.evaluated} [{br.taken ? "T" : "F"}]
+                      <title>{`${n.signal} = ${n.value} @ t=${n.time} (δ${n.delta})${n.loc ? ` · ${n.loc}` : ""}`}</title>
+                      <rect
+                        width={n.w}
+                        height={n.h}
+                        rx={7}
+                        className="schem-card-bg"
+                        stroke={isSel || isHov ? "var(--accent)" : roleStroke}
+                        strokeWidth={isSel ? 2 : isHov ? 1.7 : 1.3}
+                      />
+                      <rect
+                        x={0.5}
+                        y={0.5}
+                        width={4.5}
+                        height={n.h - 1}
+                        rx={2.5}
+                        fill={roleStroke}
+                      />
+
+                      {/* Port terminal dots */}
+                      {hasIn.has(n.id) && (
+                        <circle cx={0} cy={n.h / 2} r={3} className="schem-port-dot" />
+                      )}
+                      {hasOut.has(n.id) && (
+                        <circle cx={n.w} cy={n.h / 2} r={3} className="schem-port-dot" />
+                      )}
+
+                      {/* Typed hardware badge (FF / COMB / PORT / NET) */}
+                      <rect
+                        x={12}
+                        y={9}
+                        width={badgeW}
+                        height={16}
+                        rx={3}
+                        className={`schem-badge-rect ${badge.cls}`}
+                      />
+                      <text
+                        x={12 + badgeW / 2}
+                        y={20}
+                        textAnchor="middle"
+                        className={`schem-badge-text mono ${badge.cls}`}
+                      >
+                        {badge.label}
                       </text>
-                    ))}
-                  </g>
-                );
-              })}
-            </svg>
+
+                      {/* Leaf signal name */}
+                      <text x={18 + badgeW} y={21} className="schem-sig mono">
+                        {truncateText(leafName, 14)}
+                      </text>
+
+                      {/* Semantic value pill */}
+                      <rect
+                        x={n.w - valPillW - 10}
+                        y={8}
+                        width={valPillW}
+                        height={18}
+                        rx={4}
+                        className={`schem-val-pill ${n.hasX ? "val-x" : n.hasZ ? "val-z" : n.value.endsWith("'b1") || n.value === "1" ? "val-one" : ""}`}
+                      />
+                      <text
+                        x={n.w - 10 - valPillW / 2}
+                        y={20.5}
+                        textAnchor="middle"
+                        className={`schem-val mono ${n.hasX ? "val-x" : n.hasZ ? "val-z" : n.value.endsWith("'b1") || n.value === "1" ? "val-one" : ""}`}
+                      >
+                        {valText}
+                      </text>
+
+                      {/* Subtle divider */}
+                      <line x1={12} y1={32} x2={n.w - 10} y2={32} className="schem-divider" />
+
+                      {/* Timing + process metadata */}
+                      <text x={12} y={46} className="schem-meta mono">
+                        {truncateText(`t=${n.time} · δ${n.delta} · ${n.process ?? "net"}`, 32)}
+                      </text>
+
+                      {/* Clickable file:line jump chip */}
+                      <g
+                        className="schem-loc-chip"
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          setSelectedId(n.id);
+                          onFocusNode(n.signal, n.time, n.loc);
+                        }}
+                      >
+                        <rect x={12} y={53} width={locPillW} height={17} rx={3} className="schem-loc-bg" />
+                        <text x={18} y={64.5} className="schem-loc mono">
+                          {locLabel}
+                        </text>
+                      </g>
+
+                      {/* Evaluated branch predicates */}
+                      {n.branches.slice(0, 2).map((br, bi) => (
+                        <g key={bi} transform={`translate(12, ${84 + bi * 18})`}>
+                          <rect
+                            x={0}
+                            y={-9}
+                            width={15}
+                            height={13}
+                            rx={2.5}
+                            className={`schem-br-tag ${br.taken ? "taken" : "not-taken"}`}
+                          />
+                          <text
+                            x={7.5}
+                            y={0.5}
+                            textAnchor="middle"
+                            className={`schem-br-tag-txt mono ${br.taken ? "taken" : "not-taken"}`}
+                          >
+                            {br.taken ? "T" : "F"}
+                          </text>
+                          <text x={20} y={0.5} className="schem-branch mono">
+                            {truncateText(`${br.kind} (${br.condition}) = ${br.evaluated}`, 30)}
+                          </text>
+                        </g>
+                      ))}
+                    </g>
+                  );
+                })}
+              </svg>
+            </div>
+
+            {/* Floating bottom-right canvas zoom & fit bar */}
+            <div className="cone-floating-zoom" role="group" aria-label="Schematic zoom controls">
+              <button
+                type="button"
+                className="cone-zoom-btn mono"
+                aria-label="Zoom out schematic"
+                title="Zoom out (−)"
+                onClick={() => setZoom((z) => Math.max(0.45, Math.round((z - 0.15) * 100) / 100))}
+              >
+                −
+              </button>
+              <button
+                type="button"
+                className="cone-zoom-btn cone-zoom-pct mono"
+                title="Reset zoom to 100% (0)"
+                onClick={() => setZoom(1)}
+              >
+                {Math.round(zoom * 100)}%
+              </button>
+              <button
+                type="button"
+                className="cone-zoom-btn mono"
+                aria-label="Zoom in schematic"
+                title="Zoom in (+)"
+                onClick={() => setZoom((z) => Math.min(1.8, Math.round((z + 0.15) * 100) / 100))}
+              >
+                +
+              </button>
+              <span className="cone-zoom-sep" aria-hidden="true" />
+              <button
+                type="button"
+                className="cone-zoom-btn cone-zoom-fit"
+                title="Fit schematic to pane (F)"
+                onClick={fitToView}
+              >
+                Fit
+              </button>
+            </div>
           </div>
 
           {selectedNode && (
             <div className="schematic-inspector small mono">
-              <span className="strong">{selectedNode.signal}</span>
-              <span className={selectedNode.hasX ? "val-x" : ""}>{selectedNode.value}</span>
+              <span className="strong ellipsis">{selectedNode.signal}</span>
+              <span className={`inspector-val-pill ${selectedNode.hasX ? "val-x" : ""}`}>
+                {selectedNode.value}
+              </span>
               <span className="muted">t={selectedNode.time}</span>
               {selectedNode.loc && (
                 <button
                   type="button"
-                  className="link mono small"
+                  className="link mono small ellipsis"
                   onClick={() => onFocusNode(selectedNode.signal, selectedNode.time, selectedNode.loc)}
                 >
                   {selectedNode.loc}

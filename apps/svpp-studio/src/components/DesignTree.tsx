@@ -187,6 +187,13 @@ function formatKindWidth(sig: SignalSummary): string {
   return `${sig.signed ? "signed" : "logic"} [${sig.width - 1}:0]`;
 }
 
+function compactKindWidth(sig: SignalSummary): string {
+  if (sig.width <= 1) {
+    return sig.signed ? "s1b" : "1b";
+  }
+  return `${sig.signed ? "s" : ""}[${sig.width - 1}:0]`;
+}
+
 function compactTreeValue(sig: SignalSummary): string {
   const v = sig.value_at_c1.trim();
   if (sig.width <= 1) return v;
@@ -647,6 +654,17 @@ export function DesignTree({
         data-testid="design-signals-table"
         aria-label="Design signals table"
       >
+        <div className="explorer-scope-crumb" title={activeScopeNode ? activeScopeNode.fullPath : "All scopes"}>
+          <span className="explorer-crumb-path mono ellipsis">
+            {activeScopeNode ? activeScopeNode.fullPath.split(".").join(" › ") : "All scopes"}
+          </span>
+          <span className="explorer-sig-count mono" title="Visible / total signals">
+            {filteredSignals.length === allSignals.length
+              ? `${allSignals.length} sigs`
+              : `${filteredSignals.length}/${allSignals.length}`}
+          </span>
+        </div>
+
         <div className="pane-bar explorer-filter-bar">
           <input
             ref={filterInputRef}
@@ -669,17 +687,12 @@ export function DesignTree({
               }
             }}
           />
-          <span className="muted small mono explorer-sig-count" title="Visible / total signals">
-            {filteredSignals.length === allSignals.length
-              ? `${allSignals.length} sigs`
-              : `${filteredSignals.length}/${allSignals.length}`}
-          </span>
         </div>
 
         <div className="signals-table-head mono" role="row">
-          <span className="sig-col-name">Signal Name</span>
-          <span className="sig-col-kind">Kind / Width</span>
-          <span className="sig-col-val">Value @ C1</span>
+          <span className="sig-col-name">Signal</span>
+          <span className="sig-col-kind">Width</span>
+          <span className="sig-col-val">@ C1</span>
         </div>
 
         <div
@@ -732,8 +745,10 @@ export function DesignTree({
                     />
                     <span className="sig-leaf-name ellipsis">{sig.name}</span>
                   </span>
-                  <span className="sig-col-kind mono muted ellipsis">
-                    {formatKindWidth(sig)}
+                  <span className="sig-col-kind mono">
+                    <span className="sig-width-chip" title={formatKindWidth(sig)}>
+                      {compactKindWidth(sig)}
+                    </span>
                   </span>
                   <span className="sig-col-val">
                     <span
@@ -747,6 +762,9 @@ export function DesignTree({
               );
             })
           )}
+        </div>
+        <div className="explorer-shortcut-hint ellipsis" title="Double-click to add to waveform, Ctrl+D to trace driver cone, right-click for actions">
+          Dbl-click: +Wave · Ctrl+D: Cone · Right-click: Menu
         </div>
       </section>
 

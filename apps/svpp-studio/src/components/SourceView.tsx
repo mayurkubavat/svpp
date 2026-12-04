@@ -64,16 +64,25 @@ class BreakpointGutterMarker extends GutterMarker {
 }
 
 class InlineValueWidget extends WidgetType {
-  constructor(readonly summary: string, readonly hasX: boolean) {
+  constructor(
+    readonly compact: string,
+    readonly fullTooltip: string,
+    readonly hasX: boolean,
+  ) {
     super();
   }
   eq(other: InlineValueWidget): boolean {
-    return this.summary === other.summary && this.hasX === other.hasX;
+    return (
+      this.compact === other.compact &&
+      this.fullTooltip === other.fullTooltip &&
+      this.hasX === other.hasX
+    );
   }
   toDOM(): HTMLElement {
     const span = document.createElement("span");
     span.className = `cm-trace-inline mono ${this.hasX ? "cm-trace-inline-x" : ""}`;
-    span.textContent = `  /* ${this.summary} */`;
+    span.title = this.fullTooltip;
+    span.textContent = this.compact;
     return span;
   }
 }
@@ -225,11 +234,14 @@ export function SourceView({
             }
           }
           if (matched.length > 0) {
-            const summary = `${matched.slice(0, 3).join(", ")} @ t=${c1 ?? 0}`;
+            const fullTooltip = `${matched.join(", ")} @ t=${c1 ?? 0}`;
+            const visible = matched.slice(0, 2).join(" · ");
+            const extra = matched.length > 2 ? ` +${matched.length - 2}` : "";
+            const compact = `${visible}${extra} @t=${c1 ?? 0}`;
             builder.add(
               line.to,
               line.to,
-              Decoration.widget({ widget: new InlineValueWidget(summary, anyX), side: 1 }),
+              Decoration.widget({ widget: new InlineValueWidget(compact, fullTooltip, anyX), side: 1 }),
             );
           }
         }
@@ -452,6 +464,13 @@ export function SourceView({
     }
   };
 
+  const fileParts = useMemo(() => {
+    if (!file) return { dir: "", base: "No source file" };
+    const idx = file.lastIndexOf("/");
+    if (idx < 0) return { dir: "", base: file };
+    return { dir: file.slice(0, idx + 1), base: file.slice(idx + 1) };
+  }, [file]);
+
   return (
     <div
       className="source-wrap"
@@ -460,115 +479,127 @@ export function SourceView({
       onKeyDown={onSourceKeyDown}
     >
       <div className="source-bar" data-testid="source-bar">
-        {sourceFiles.length > 1 ? (
-          <div className="source-file-switcher">
-            {sourceFiles.map((f) => (
-              <button
-                key={f}
-                type="button"
-                className={`source-file-pill mono ${f === file ? "on" : ""}`}
-                title={f}
-                onClick={() => onSelectFile(f)}
-              >
-                {f.split("/").pop() ?? f}
-              </button>
-            ))}
-          </div>
-        ) : (
-          <span className="source-file-label mono small strong ellipsis" title={file ?? ""}>
-            {file ?? "No source file"}
-          </span>
-        )}
-        {branchOutcomes.length > 0 && (
-          <div className="source-branch-pills" data-testid="source-branch-pills">
-            {branchOutcomes.slice(0, 3).map((br, idx) => {
-              const loc = br.loc ?? "";
-              const colon = loc.lastIndexOf(":");
-              const bFile = colon > 0 ? loc.slice(0, colon) : (file ?? "");
-              const bLine = colon > 0 ? Number(loc.slice(colon + 1)) : 0;
-              return (
+        <div className="source-bar-main">
+          {sourceFiles.length > 1 ? (
+            <div className="source-file-switcher">
+              {sourceFiles.map((f) => (
                 <button
-                  key={`${loc}-${idx}`}
+                  key={f}
                   type="button"
-                  className={`source-file-pill source-branch-pill mono ${br.taken ? "on" : ""}`}
-                  title={`Jump to ${br.kind} (${br.condition}) = ${br.evaluated} [${br.taken ? "taken" : "not taken"}]`}
-                  onClick={() => {
-                    if (onJumpBranch && bFile && Number.isFinite(bLine) && bLine > 0) {
-                      onJumpBranch(bFile, bLine);
-                    }
-                  }}
+                  className={`source-file-pill mono ${f === file ? "on" : ""}`}
+                  title={f}
+                  onClick={() => onSelectFile(f)}
                 >
-                  {br.kind}({br.condition})={br.taken ? "T" : "F"}
-                  {bLine > 0 ? ` :${bLine}` : ""}
+                  {f.split("/").pop() ?? f}
                 </button>
-              );
-            })}
-          </div>
-        )}
-        <div className="source-meta-group">
-          {gotoOpen && (
-            <form
-              className="trace-group-inline-form"
-              data-testid="source-goto-form"
-              onSubmit={(e) => {
-                e.preventDefault();
-                commitGoToLine(gotoDraft);
-              }}
-            >
-              <input
-                ref={gotoInputRef}
-                type="text"
-                inputMode="numeric"
-                className="trace-group-input mono small"
-                data-testid="source-goto-input"
-                aria-label="Go to line number"
-                placeholder="Line #"
-                value={gotoDraft}
-                onChange={(e) => setGotoDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  e.stopPropagation();
-                  if (e.key === "Escape") {
-                    e.preventDefault();
-                    setGotoOpen(false);
-                    setGotoDraft("");
-                    viewRef.current?.focus();
-                  }
-                }}
-              />
-            </form>
-          )}
-          {onAddSignalToWave && focusedSignal && (
-            <button
-              type="button"
-              className="source-file-pill mono"
-              data-testid="source-add-wave-btn"
-              title={`Add ${focusedSignal.path} to waveform (Ctrl+W)`}
-              onClick={() => onAddSignalToWave(focusedSignal.path)}
-            >
-              + Wave ({focusedSignal.name})
-            </button>
-          )}
-          {focusLine > 0 && onToggleLineBreakpoint && file && (
-            <button
-              type="button"
-              className="source-file-pill mono"
-              data-testid="source-toggle-bp-btn"
-              title={`Toggle line breakpoint at ${file}:${focusLine}`}
-              onClick={() => onToggleLineBreakpoint(file, focusLine)}
-            >
-              {breakpoints.some(
-                (b) => b.kind === "line" && b.line === focusLine && (!b.file || b.file === file),
-              )
-                ? `● BP :${focusLine}`
-                : `○ BP :${focusLine}`}
-            </button>
-          )}
-          {focusLine > 0 && (
-            <span className="source-live-badge mono" data-testid="source-live-badge">
-              line {focusLine} · C1={c1 ?? "—"}
+              ))}
+            </div>
+          ) : (
+            <span className="source-file-label mono small ellipsis" title={file ?? ""}>
+              {fileParts.dir && <span className="source-file-dir">{fileParts.dir}</span>}
+              <span className="strong">{fileParts.base}</span>
             </span>
           )}
+          <div className="source-meta-group">
+            {gotoOpen && (
+              <form
+                className="trace-group-inline-form"
+                data-testid="source-goto-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  commitGoToLine(gotoDraft);
+                }}
+              >
+                <input
+                  ref={gotoInputRef}
+                  type="text"
+                  inputMode="numeric"
+                  className="trace-group-input mono small"
+                  data-testid="source-goto-input"
+                  aria-label="Go to line number"
+                  placeholder="Line #"
+                  value={gotoDraft}
+                  onChange={(e) => setGotoDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    e.stopPropagation();
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      setGotoOpen(false);
+                      setGotoDraft("");
+                      viewRef.current?.focus();
+                    }
+                  }}
+                />
+              </form>
+            )}
+            {onAddSignalToWave && focusedSignal && (
+              <button
+                type="button"
+                className="source-file-pill source-action-pill mono"
+                data-testid="source-add-wave-btn"
+                title={`Add ${focusedSignal.path} to waveform (Ctrl+W)`}
+                onClick={() => onAddSignalToWave(focusedSignal.path)}
+              >
+                + Wave ({focusedSignal.name})
+              </button>
+            )}
+            {focusLine > 0 && onToggleLineBreakpoint && file && (
+              <button
+                type="button"
+                className={`source-file-pill source-action-pill mono ${
+                  breakpoints.some(
+                    (b) => b.kind === "line" && b.line === focusLine && (!b.file || b.file === file),
+                  )
+                    ? "bp-active"
+                    : ""
+                }`}
+                data-testid="source-toggle-bp-btn"
+                title={`Toggle line breakpoint at ${file}:${focusLine}`}
+                onClick={() => onToggleLineBreakpoint(file, focusLine)}
+              >
+                {breakpoints.some(
+                  (b) => b.kind === "line" && b.line === focusLine && (!b.file || b.file === file),
+                )
+                  ? `● BP :${focusLine}`
+                  : `○ BP :${focusLine}`}
+              </button>
+            )}
+            {focusLine > 0 && (
+              <span className="source-live-badge mono" data-testid="source-live-badge">
+                line {focusLine} · C1={c1 ?? "—"}
+              </span>
+            )}
+          </div>
         </div>
+        {branchOutcomes.length > 0 && (
+          <div className="source-branch-strip">
+            <span className="source-branch-heading">Branches</span>
+            <div className="source-branch-pills" data-testid="source-branch-pills">
+              {branchOutcomes.slice(0, 3).map((br, idx) => {
+                const loc = br.loc ?? "";
+                const colon = loc.lastIndexOf(":");
+                const bFile = colon > 0 ? loc.slice(0, colon) : (file ?? "");
+                const bLine = colon > 0 ? Number(loc.slice(colon + 1)) : 0;
+                return (
+                  <button
+                    key={`${loc}-${idx}`}
+                    type="button"
+                    className={`source-file-pill source-branch-pill mono ${br.taken ? "on" : ""}`}
+                    title={`Jump to ${br.kind} (${br.condition}) = ${br.evaluated} [${br.taken ? "taken" : "not taken"}]`}
+                    onClick={() => {
+                      if (onJumpBranch && bFile && Number.isFinite(bLine) && bLine > 0) {
+                        onJumpBranch(bFile, bLine);
+                      }
+                    }}
+                  >
+                    {br.kind}({br.condition})={br.taken ? "T" : "F"}
+                    {bLine > 0 ? ` :${bLine}` : ""}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
       <div ref={hostRef} className="cm-source-host" />
     </div>
