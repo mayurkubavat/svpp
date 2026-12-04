@@ -164,7 +164,7 @@ struct VpiSession::Impl final : public sim::PhaseHook {
 
   // Persistent simulator info for `vpi_get_vlog_info` (never evicted by scratch rings).
   std::string product_name = "svpp";
-  std::string product_version = "1.6.0";
+  std::string product_version = "1.6.1";
   std::vector<std::string> vlog_args;
   std::vector<PLI_BYTE8*> vlog_argv_ptrs;
 
