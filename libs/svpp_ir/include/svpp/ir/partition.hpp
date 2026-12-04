@@ -34,11 +34,25 @@ struct PartitionPlan {
   uint32_t num_partitions = 1;
   /// `process_partition[pid.Index()]` gives the partition index `0..num_partitions-1`.
   std::vector<uint32_t> process_partition;
-  /// Processes grouped by partition bucket.
+  /// Processes grouped by partition bucket (each bucket sorted in ascending `ProcessId` order).
   std::vector<std::vector<ProcessId>> buckets;
-  /// True when a process is safe for read-only-snapshot parallel evaluation (pure comb/cont/gate).
+  /// True when a continuous-assign or gate primitive is safe for parallel wave evaluation.
   std::vector<bool> parallel_eligible;
+  /// True when a pure `always_comb` process is safe for read-only-snapshot parallel evaluation.
+  std::vector<bool> parallel_comb_eligible;
+  /// True when a pure `always_comb` or Verilog-2001 `always @(*)` block has independent assigns.
+  std::vector<bool> parallel_block_split;
+  /// True when a Verilog-2001 `always @(*)` (level EventWait) is pure blocking combinational.
+  std::vector<bool> parallel_level_comb;
+  /// True when a pure clock-edge `always_ff`/`always` process emits only NBA writes & is
+  /// parallel-safe.
+  std::vector<bool> parallel_ff_eligible;
+  /// Static estimated AST operation cost per process (used for load balancing & adaptive cutoff).
+  std::vector<uint32_t> process_cost;
 };
+
+/// Precomputes O(1) self-determined `(width, signed)` hints on immutable `IrExpr` nodes.
+void PrecomputeExprTypes(SimDesign& design);
 
 /// Builds a balanced, deterministic `PartitionPlan` for `design`.
 [[nodiscard]] PartitionPlan BuildPartitionPlan(const SimDesign& design, uint32_t num_partitions);

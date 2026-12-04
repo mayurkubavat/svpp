@@ -1,4 +1,4 @@
-add_library(svpp_ir STATIC src/partition.cpp)
+add_library(svpp_ir STATIC src/partition.cpp src/expr_types.cpp)
 
 add_library(svpp::ir ALIAS svpp_ir)
 

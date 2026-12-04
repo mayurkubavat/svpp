@@ -532,6 +532,8 @@ using IrExprVariant =
 struct IrExpr {
   IrExprVariant node;
   SourceLoc loc = SourceLoc::Unknown();
+  uint32_t cached_width = 0;   ///< Precomputed self-determined width (`0` = dynamic/uncached).
+  bool cached_signed = false;  ///< Precomputed self-determined signedness.
 };
 
 // =============================================================================

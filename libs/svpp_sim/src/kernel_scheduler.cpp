@@ -5,9 +5,6 @@
 #include <limits>
 
 #include "kernel_internal.hpp"
-#ifdef SVPP_HAS_TASKFLOW
-#include <taskflow/taskflow.hpp>
-#endif
 
 namespace svpp::sim {
 
@@ -93,12 +90,7 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
                              : 1u;
   impl_->plan = ir::BuildPartitionPlan(design_, parts);
   impl_->parallel_logs.resize(parts);
-
-#ifdef SVPP_HAS_TASKFLOW
-  if (options_.backend == BackendKind::kCpuParallel && parts > 1u) {
-    impl_->executor = std::make_unique<tf::Executor>(parts);
-  }
-#endif
+  impl_->parallel_per_part.resize(parts);
 
   for (size_t i = 0; i < design_.processes.size(); ++i) {
     const ir::SimProcess& proc = design_.processes[i];
@@ -385,133 +377,74 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
                   options.max_deltas_per_time, now)));
         }
 
-        // Drain current Active wave.
-        std::vector<ProcessId> parallel_wave;
+        // Drain current Active wave into:
+        //  - `comb_wave`: parallel-safe continuous assigns, gates & pure `always_comb`
+        //  - `fallback_comb_wave`: non-pure continuous assigns/gates (calls/HVL/sysfuncs)
+        //  - `serial_wave`: procedural processes (pure `always_ff` batches run in parallel below)
+        std::vector<ProcessId> comb_wave;
+        std::vector<ProcessId> fallback_comb_wave;
         std::vector<ProcessId> serial_wave;
-        bool all_comb_parallel_safe = true;
+        const bool has_bp = debugger.HasActiveBreakpoints();
         while (!active_queue.empty()) {
           const ProcessId pid = active_queue.front();
           active_queue.pop_front();
           procs[pid.Index()].queued_active = false;
-          const bool is_comb =
-              pid.Index() < design.processes.size() &&
-              (design.processes[pid.Index()].kind == ir::SimProcessKind::kContinuousAssign ||
-               design.processes[pid.Index()].kind == ir::SimProcessKind::kGatePrimitive);
-          if (is_comb) {
-            parallel_wave.push_back(pid);
-            if (pid.Index() >= plan.parallel_eligible.size() ||
-                !plan.parallel_eligible[pid.Index()]) {
-              all_comb_parallel_safe = false;
+          if (pid.Index() < design.processes.size()) {
+            const ir::SimProcessKind kind = design.processes[pid.Index()].kind;
+            if (kind == ir::SimProcessKind::kContinuousAssign ||
+                kind == ir::SimProcessKind::kGatePrimitive) {
+              if (pid.Index() < plan.parallel_eligible.size() &&
+                  plan.parallel_eligible[pid.Index()]) {
+                comb_wave.push_back(pid);
+              } else {
+                fallback_comb_wave.push_back(pid);
+              }
+              continue;
             }
-          } else {
-            serial_wave.push_back(pid);
+            if (!has_bp && (now > 0u || current_delta > 1u) &&
+                kind == ir::SimProcessKind::kAlwaysComb &&
+                pid.Index() < plan.parallel_comb_eligible.size() &&
+                plan.parallel_comb_eligible[pid.Index()] && procs[pid.Index()].frames.empty() &&
+                !procs[pid.Index()].suspended && !procs[pid.Index()].killed) {
+              comb_wave.push_back(pid);
+              continue;
+            }
+          }
+          serial_wave.push_back(pid);
+        }
+
+        // Evaluate pure combinational wave (adaptive scalar / persistent spin-barrier parallel).
+        if (!comb_wave.empty()) {
+          SVPP_RETURN_IF_ERROR(RunParallelCombWave(design, state, comb_wave, now));
+          if (runtime_error.has_value()) {
+            return std::unexpected(*runtime_error);
+          }
+          if (stop_requested || pending_stop.has_value()) {
+            for (ProcessId rem : fallback_comb_wave) {
+              EnqueueActive(rem);
+            }
+            for (ProcessId rem : serial_wave) {
+              EnqueueActive(rem);
+            }
+            break;
           }
         }
 
-        // Evaluate pure combinational continuous assigns & gates (parallel or scalar).
-        if (!parallel_wave.empty()) {
-#ifdef SVPP_HAS_TASKFLOW
-          if (options.backend == BackendKind::kCpuParallel && executor != nullptr &&
-              parallel_wave.size() >= 2u && all_comb_parallel_safe) {
-            const uint32_t nparts = plan.num_partitions;
-            std::vector<std::vector<ProcessId>> per_part(nparts);
-            for (ProcessId pid : parallel_wave) {
-              per_part[plan.process_partition[pid.Index()]].push_back(pid);
-            }
-            for (SimWriteLog& log : parallel_logs) {
-              log.Clear();
-            }
-
-            tf::Taskflow flow;
-            for (uint32_t p = 0; p < nparts; ++p) {
-              if (per_part[p].empty()) {
-                continue;
-              }
-              flow.emplace([this, &design, &state, now, p, &per_part]() {
-#ifdef __APPLE__
-                pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
-#endif
-                SimWriteLog& log = parallel_logs[p];
-                for (ProcessId pid : per_part[p]) {
-                  EvalCombinationalIntoLog(design, state, design.processes[pid.Index()], now, log);
-                }
-              });
-            }
-            executor->run(flow).wait();
-            if (runtime_error.has_value()) {
-              return std::unexpected(*runtime_error);
-            }
-
-            // Deterministic merge in strict ascending ProcessId order!
-            std::vector<SimWriteLog::DirectWrite> merged_direct;
-            std::vector<SimWriteLog::NetDriverWrite> merged_net;
-            std::vector<SimWriteLog::ArrayWrite> merged_array;
-            for (SimWriteLog& log : parallel_logs) {
-              for (auto& w : log.direct_writes)
-                merged_direct.push_back(std::move(w));
-              for (auto& w : log.net_writes)
-                merged_net.push_back(std::move(w));
-              for (auto& w : log.array_writes)
-                merged_array.push_back(std::move(w));
-            }
-            std::ranges::sort(merged_direct,
-                              [](const auto& a, const auto& b) { return a.proc.raw < b.proc.raw; });
-            std::ranges::sort(merged_net,
-                              [](const auto& a, const auto& b) { return a.proc.raw < b.proc.raw; });
-            std::ranges::sort(merged_array,
-                              [](const auto& a, const auto& b) { return a.proc.raw < b.proc.raw; });
-            for (const auto& w : merged_direct) {
-              if (!w.slice_lsb.has_value()) {
-                CommitSignalWrite(design, state, w.sig, w.value, w.proc);
-              } else {
-                const auto cur = state.ReadDriven(w.sig);
-                if (cur.has_value()) {
-                  const Logic4 updated =
-                      ApplySliceWrite(*cur, w.value, *w.slice_lsb, w.slice_width);
-                  CommitSignalWrite(design, state, w.sig, updated, w.proc);
-                }
-              }
-            }
-            for (const auto& w : merged_net) {
-              CommitNetDriverWrite(design, state, w.net, w.driver, w.value, w.proc);
-            }
-            for (const auto& w : merged_array) {
-              CommitArrayWrite(state, w.arr, w.linear_idx, w.value, w.slice_lsb, w.slice_width);
-            }
-          } else
-#endif
-          {
-            SimWriteLog& log = parallel_logs[0];
-            log.Clear();
-            for (ProcessId pid : parallel_wave) {
-              const ir::SimProcess& proc = design.processes[pid.Index()];
-              EvalCombinationalIntoLog(design, state, proc, now, log);
-              if (runtime_error.has_value() || stop_requested) {
-                break;
-              }
-            }
-            if (runtime_error.has_value()) {
-              return std::unexpected(*runtime_error);
-            }
-            for (const auto& w : log.direct_writes) {
-              if (!w.slice_lsb.has_value()) {
-                CommitSignalWrite(design, state, w.sig, w.value, w.proc);
-              } else {
-                const auto cur = state.ReadDriven(w.sig);
-                if (cur.has_value()) {
-                  const Logic4 updated =
-                      ApplySliceWrite(*cur, w.value, *w.slice_lsb, w.slice_width);
-                  CommitSignalWrite(design, state, w.sig, updated, w.proc);
-                }
-              }
-            }
-            for (const auto& w : log.net_writes) {
-              CommitNetDriverWrite(design, state, w.net, w.driver, w.value, w.proc);
-            }
-            for (const auto& w : log.array_writes) {
-              CommitArrayWrite(state, w.arr, w.linear_idx, w.value, w.slice_lsb, w.slice_width);
+        // Evaluate any non-pure continuous assigns/gates serially without demoting `comb_wave`.
+        if (!fallback_comb_wave.empty()) {
+          SimWriteLog& log = parallel_logs[0];
+          log.Clear();
+          for (ProcessId pid : fallback_comb_wave) {
+            const ir::SimProcess& proc = design.processes[pid.Index()];
+            EvalCombinationalIntoLog(design, state, proc, now, log);
+            if (runtime_error.has_value() || stop_requested) {
+              break;
             }
           }
+          if (runtime_error.has_value()) {
+            return std::unexpected(*runtime_error);
+          }
+          CommitMergedCombLogs(design, state, 1u);
           if (runtime_error.has_value()) {
             return std::unexpected(*runtime_error);
           }
@@ -523,12 +456,73 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
           }
         }
 
-        // Execute procedural processes in deterministic order.
+        // Execute procedural processes in deterministic order, batching consecutive pure
+        // clock-edge `always_ff` activations into parallel NBA waves when cost justifies it.
+        const bool try_par_ff =
+            (options.backend == BackendKind::kCpuParallel && plan.num_partitions > 1u && !has_bp);
+        auto is_ready_par_ff = [&](ProcessId pid) -> bool {
+          if (!try_par_ff || pid.Index() >= design.processes.size() ||
+              pid.Index() >= plan.parallel_ff_eligible.size() ||
+              !plan.parallel_ff_eligible[pid.Index()]) {
+            return false;
+          }
+          const ProcRuntime& pr = procs[pid.Index()];
+          if (pr.suspended || pr.killed || pr.finished || pr.frames.size() != 2u) {
+            return false;
+          }
+          if (pr.frames[0].kind != ExecFrame::Kind::kAlwaysLoop ||
+              pr.frames[1].kind != ExecFrame::Kind::kStmt) {
+            return false;
+          }
+          const ir::SimProcess& proc = design.processes[pid.Index()];
+          const auto* ew = std::get_if<ir::EventWaitIrStmt>(&proc.body->node);
+          return ew != nullptr && pr.frames[1].stmt == ew->body.get();
+        };
+
         for (size_t si = 0; si < serial_wave.size(); ++si) {
-          const ProcessId pid = serial_wave[si];
           if (CheckExternalStop()) {
             break;
           }
+          // Fast path for monolithic Verilog-2001 `always @(*)` independent blocks (e.g. CRC XOR).
+          if (try_par_ff && serial_wave[si].Index() < plan.parallel_level_comb.size() &&
+              plan.parallel_level_comb[serial_wave[si].Index()] &&
+              plan.parallel_block_split[serial_wave[si].Index()]) {
+            const ProcessId lpid = serial_wave[si];
+            ProcRuntime& lpr = procs[lpid.Index()];
+            const ir::SimProcess& lproc = design.processes[lpid.Index()];
+            const auto* ew = std::get_if<ir::EventWaitIrStmt>(&lproc.body->node);
+            if (ew != nullptr && !lpr.suspended && !lpr.killed && !lpr.finished &&
+                lpr.frames.size() == 2u && lpr.frames[0].kind == ExecFrame::Kind::kAlwaysLoop &&
+                lpr.frames[1].kind == ExecFrame::Kind::kStmt &&
+                lpr.frames[1].stmt == ew->body.get()) {
+              SVPP_RETURN_IF_ERROR(RunSplittableCombBlock(design, state, lpid, now));
+              lpr.waiting_event = true;
+              for (const ir::Sensitivity& ev : ew->events) {
+                if (ev.signal.IsValid() && ev.signal.Index() < dynamic_waiters.size()) {
+                  dynamic_waiters[ev.signal.Index()].push_back(
+                      DynamicWaiter{.proc = lpid, .edge = ev.edge});
+                }
+              }
+              continue;
+            }
+          }
+          if (is_ready_par_ff(serial_wave[si])) {
+            size_t run_end = si + 1u;
+            uint64_t ff_cost = plan.process_cost[serial_wave[si].Index()];
+            while (run_end < serial_wave.size() && is_ready_par_ff(serial_wave[run_end])) {
+              ff_cost += plan.process_cost[serial_wave[run_end].Index()];
+              ++run_end;
+            }
+            if ((run_end - si) >= 2u && ff_cost >= 1024u) {
+              std::vector<ProcessId> ff_batch(
+                  serial_wave.begin() + static_cast<ptrdiff_t>(si),
+                  serial_wave.begin() + static_cast<ptrdiff_t>(run_end));
+              SVPP_RETURN_IF_ERROR(RunParallelFfWave(design, state, ff_batch, now));
+              si = run_end - 1u;
+              continue;
+            }
+          }
+          const ProcessId pid = serial_wave[si];
           if (pid.Index() < design.processes.size()) {
             const ir::SimProcess& proc = design.processes[pid.Index()];
             if (proc.kind == ir::SimProcessKind::kAlwaysComb) {

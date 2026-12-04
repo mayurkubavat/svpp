@@ -2,6 +2,9 @@
 
 #include <fmt/format.h>
 
+#include <array>
+#include <utility>
+
 namespace svpp {
 
 SignalId StateBuffer::AddSignal(uint32_t width, bool is_signed, bool four_state,
@@ -70,6 +73,25 @@ Result<Logic4> StateBuffer::ReadEffective(SignalId id) const {
         Error::Make(ErrorCode::kSignalNotFound, fmt::format("invalid SignalId({})", id.raw)));
   }
   const SignalLayout& lay = signals_[id.Index()];
+  if (lay.word_count == 1u) {
+    const size_t idx = lay.word_offset;
+    const uint32_t fm = force_mask_[idx];
+    const uint32_t v = (val_words_[idx] & ~fm) | (force_val_[idx] & fm);
+    const uint32_t x = (xz_words_[idx] & ~fm) | (force_xz_[idx] & fm);
+    return Logic4::FromWordPair(lay.width, lay.is_signed, v, x);
+  }
+  if (lay.word_count <= Logic4::kInlineWords) {
+    std::array<uint32_t, Logic4::kInlineWords> v{};
+    std::array<uint32_t, Logic4::kInlineWords> x{};
+    for (uint32_t i = 0; i < lay.word_count; ++i) {
+      const size_t idx = static_cast<size_t>(lay.word_offset) + i;
+      const uint32_t fm = force_mask_[idx];
+      v[i] = (val_words_[idx] & ~fm) | (force_val_[idx] & fm);
+      x[i] = (xz_words_[idx] & ~fm) | (force_xz_[idx] & fm);
+    }
+    return Logic4::FromPlanesSpan(lay.width, lay.is_signed, {v.data(), lay.word_count},
+                                  {x.data(), lay.word_count});
+  }
   std::vector<uint32_t> v(lay.word_count);
   std::vector<uint32_t> x(lay.word_count);
   for (uint32_t i = 0; i < lay.word_count; ++i) {
@@ -78,7 +100,29 @@ Result<Logic4> StateBuffer::ReadEffective(SignalId id) const {
     v[i] = (val_words_[idx] & ~fm) | (force_val_[idx] & fm);
     x[i] = (xz_words_[idx] & ~fm) | (force_xz_[idx] & fm);
   }
-  return Logic4::FromPlanes(lay.width, lay.is_signed, std::move(v), std::move(x));
+  return Logic4::FromPlanesSpan(lay.width, lay.is_signed, v, x);
+}
+
+Bit4 StateBuffer::ReadEffectiveBit(SignalId id, int64_t bit_idx) const noexcept {
+  if (!id.IsValid() || id.Index() >= signals_.size()) {
+    return Bit4::kX;
+  }
+  const SignalLayout& lay = signals_[id.Index()];
+  if (bit_idx < 0 || std::cmp_greater_equal(bit_idx, lay.width)) {
+    return Bit4::kX;
+  }
+  const auto ub = static_cast<uint32_t>(bit_idx);
+  const size_t idx = static_cast<size_t>(lay.word_offset) + (ub / 32u);
+  const uint32_t bi = ub % 32u;
+  const uint32_t fm = force_mask_[idx];
+  const uint32_t eff_v = (val_words_[idx] & ~fm) | (force_val_[idx] & fm);
+  const uint32_t eff_x = (xz_words_[idx] & ~fm) | (force_xz_[idx] & fm);
+  const bool v = ((eff_v >> bi) & 1u) != 0u;
+  const bool x = ((eff_x >> bi) & 1u) != 0u;
+  if (!x) {
+    return v ? Bit4::kOne : Bit4::kZero;
+  }
+  return v ? Bit4::kZ : Bit4::kX;
 }
 
 Result<Logic4> StateBuffer::ReadDriven(SignalId id) const {
@@ -87,14 +131,13 @@ Result<Logic4> StateBuffer::ReadDriven(SignalId id) const {
         Error::Make(ErrorCode::kSignalNotFound, fmt::format("invalid SignalId({})", id.raw)));
   }
   const SignalLayout& lay = signals_[id.Index()];
-  std::vector<uint32_t> v(lay.word_count);
-  std::vector<uint32_t> x(lay.word_count);
-  for (uint32_t i = 0; i < lay.word_count; ++i) {
-    const size_t idx = static_cast<size_t>(lay.word_offset) + i;
-    v[i] = val_words_[idx];
-    x[i] = xz_words_[idx];
+  if (lay.word_count == 1u) {
+    const size_t idx = lay.word_offset;
+    return Logic4::FromWordPair(lay.width, lay.is_signed, val_words_[idx], xz_words_[idx]);
   }
-  return Logic4::FromPlanes(lay.width, lay.is_signed, std::move(v), std::move(x));
+  const size_t off = lay.word_offset;
+  return Logic4::FromPlanesSpan(lay.width, lay.is_signed, {val_words_.data() + off, lay.word_count},
+                                {xz_words_.data() + off, lay.word_count});
 }
 
 bool StateBuffer::HasUnknown(SignalId id) const noexcept {
@@ -142,13 +185,20 @@ Result<bool> StateBuffer::Deposit(SignalId id, const Logic4& value) {
         Error::Make(ErrorCode::kSignalNotFound, fmt::format("invalid SignalId({})", id.raw)));
   }
   const SignalLayout& lay = signals_[id.Index()];
-  Logic4 sized = value.Resize(lay.width, lay.is_signed);
-  if (!lay.four_state) {
-    sized = sized.ToTwoState();
+  const bool exact = (value.Width() == lay.width && value.IsSigned() == lay.is_signed &&
+                      (lay.four_state || value.IsKnown()));
+  Logic4 tmp;
+  const Logic4* src = &value;
+  if (!exact) {
+    tmp = value.Resize(lay.width, lay.is_signed);
+    if (!lay.four_state) {
+      tmp = tmp.ToTwoState();
+    }
+    src = &tmp;
   }
   bool changed = false;
-  const auto new_v = sized.ValWords();
-  const auto new_x = sized.XzWords();
+  const auto new_v = src->ValWords();
+  const auto new_x = src->XzWords();
   for (uint32_t i = 0; i < lay.word_count; ++i) {
     const size_t idx = static_cast<size_t>(lay.word_offset) + i;
     const uint32_t fm = force_mask_[idx];
@@ -163,6 +213,89 @@ Result<bool> StateBuffer::Deposit(SignalId id, const Logic4& value) {
     }
   }
   return changed;
+}
+
+Result<bool> StateBuffer::DepositWithChange(SignalId id, const Logic4& value, Logic4& prev_eff,
+                                            Logic4& new_eff) {
+  if (!id.IsValid() || id.Index() >= signals_.size()) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kSignalNotFound, fmt::format("invalid SignalId({})", id.raw)));
+  }
+  const SignalLayout& lay = signals_[id.Index()];
+  const bool exact = (value.Width() == lay.width && value.IsSigned() == lay.is_signed &&
+                      (lay.four_state || value.IsKnown()));
+  Logic4 tmp;
+  const Logic4* src = &value;
+  if (!exact) {
+    tmp = value.Resize(lay.width, lay.is_signed);
+    if (!lay.four_state) {
+      tmp = tmp.ToTwoState();
+    }
+    src = &tmp;
+  }
+  const auto new_v = src->ValWords();
+  const auto new_x = src->XzWords();
+  if (lay.word_count == 1u) {
+    const size_t idx = lay.word_offset;
+    const uint32_t fm = force_mask_[idx];
+    const uint32_t old_eff_v = (val_words_[idx] & ~fm) | (force_val_[idx] & fm);
+    const uint32_t old_eff_x = (xz_words_[idx] & ~fm) | (force_xz_[idx] & fm);
+    val_words_[idx] = new_v[0];
+    xz_words_[idx] = new_x[0];
+    const uint32_t cur_eff_v = (val_words_[idx] & ~fm) | (force_val_[idx] & fm);
+    const uint32_t cur_eff_x = (xz_words_[idx] & ~fm) | (force_xz_[idx] & fm);
+    if (old_eff_v == cur_eff_v && old_eff_x == cur_eff_x) {
+      return false;
+    }
+    prev_eff = Logic4::FromWordPair(lay.width, lay.is_signed, old_eff_v, old_eff_x);
+    new_eff = Logic4::FromWordPair(lay.width, lay.is_signed, cur_eff_v, cur_eff_x);
+    return true;
+  }
+
+  std::array<uint32_t, Logic4::kInlineWords> ov_buf{};
+  std::array<uint32_t, Logic4::kInlineWords> ox_buf{};
+  std::array<uint32_t, Logic4::kInlineWords> nv_buf{};
+  std::array<uint32_t, Logic4::kInlineWords> nx_buf{};
+  std::vector<uint32_t> ov_heap;
+  std::vector<uint32_t> ox_heap;
+  std::vector<uint32_t> nv_heap;
+  std::vector<uint32_t> nx_heap;
+  uint32_t* ov = ov_buf.data();
+  uint32_t* ox = ox_buf.data();
+  uint32_t* nv = nv_buf.data();
+  uint32_t* nx = nx_buf.data();
+  if (lay.word_count > Logic4::kInlineWords) {
+    ov_heap.resize(lay.word_count);
+    ox_heap.resize(lay.word_count);
+    nv_heap.resize(lay.word_count);
+    nx_heap.resize(lay.word_count);
+    ov = ov_heap.data();
+    ox = ox_heap.data();
+    nv = nv_heap.data();
+    nx = nx_heap.data();
+  }
+  bool changed = false;
+  for (uint32_t i = 0; i < lay.word_count; ++i) {
+    const size_t idx = static_cast<size_t>(lay.word_offset) + i;
+    const uint32_t fm = force_mask_[idx];
+    ov[i] = (val_words_[idx] & ~fm) | (force_val_[idx] & fm);
+    ox[i] = (xz_words_[idx] & ~fm) | (force_xz_[idx] & fm);
+    val_words_[idx] = new_v[i];
+    xz_words_[idx] = new_x[i];
+    nv[i] = (val_words_[idx] & ~fm) | (force_val_[idx] & fm);
+    nx[i] = (xz_words_[idx] & ~fm) | (force_xz_[idx] & fm);
+    if (ov[i] != nv[i] || ox[i] != nx[i]) {
+      changed = true;
+    }
+  }
+  if (!changed) {
+    return false;
+  }
+  prev_eff =
+      Logic4::FromPlanesSpan(lay.width, lay.is_signed, {ov, lay.word_count}, {ox, lay.word_count});
+  new_eff =
+      Logic4::FromPlanesSpan(lay.width, lay.is_signed, {nv, lay.word_count}, {nx, lay.word_count});
+  return true;
 }
 
 Result<bool> StateBuffer::Force(SignalId id, const Logic4& value) {
@@ -235,13 +368,13 @@ Result<Logic4> StateBuffer::ReadArrayElem(ArrayId id, uint32_t flat_index) const
   }
   const size_t base = static_cast<size_t>(lay.word_offset) +
                       static_cast<size_t>(flat_index) * static_cast<size_t>(lay.elem_word_count);
-  std::vector<uint32_t> v(lay.elem_word_count);
-  std::vector<uint32_t> x(lay.elem_word_count);
-  for (uint32_t i = 0; i < lay.elem_word_count; ++i) {
-    v[i] = array_val_words_[base + i];
-    x[i] = array_xz_words_[base + i];
+  if (lay.elem_word_count == 1u) {
+    return Logic4::FromWordPair(lay.elem_width, lay.is_signed, array_val_words_[base],
+                                array_xz_words_[base]);
   }
-  return Logic4::FromPlanes(lay.elem_width, lay.is_signed, std::move(v), std::move(x));
+  return Logic4::FromPlanesSpan(lay.elem_width, lay.is_signed,
+                                {array_val_words_.data() + base, lay.elem_word_count},
+                                {array_xz_words_.data() + base, lay.elem_word_count});
 }
 
 Result<bool> StateBuffer::WriteArrayElem(ArrayId id, uint32_t flat_index, const Logic4& value) {

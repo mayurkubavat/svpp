@@ -4,6 +4,8 @@ add_library(
   src/hvl_heap.cpp
   src/hvl_builtins.cpp
   src/kernel_ops.cpp
+  src/kernel_pure_eval.cpp
+  src/kernel_parallel.cpp
   src/kernel_scheduler.cpp
   src/kernel_regions.cpp
   src/kernel_state.cpp
@@ -36,10 +38,6 @@ target_include_directories(
 
 target_link_libraries(svpp_sim PUBLIC svpp::ir)
 if(SVPP_ENABLE_PARALLEL)
-  target_link_libraries(svpp_sim PRIVATE Taskflow::Taskflow)
-  target_compile_definitions(svpp_sim PRIVATE SVPP_HAS_TASKFLOW=1)
-  # Taskflow v3.9 uses try/catch inside tf::Executor::_spawn; isolate -fexceptions
-  # to the single scheduler translation unit that instantiates tf::Executor.
-  set_source_files_properties(src/kernel_scheduler.cpp PROPERTIES COMPILE_OPTIONS "-fexceptions")
+  target_compile_definitions(svpp_sim PRIVATE SVPP_HAS_PARALLEL=1)
 endif()
 svpp_apply_strict_cxx(svpp_sim)

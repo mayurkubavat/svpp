@@ -15,11 +15,6 @@
 
 #include "svpp/sim/kernel.hpp"
 #include "svpp/sim/vcd.hpp"
-#ifdef SVPP_HAS_TASKFLOW
-namespace tf {
-class Executor;
-}  // namespace tf
-#endif
 
 namespace svpp::sim {
 
@@ -69,16 +64,57 @@ struct alignas(128) SimWriteLog {
     uint32_t slice_width = 0;
     Logic4 value;
   };
+  struct NbaSigEntry {
+    ProcessId proc = ProcessId::Invalid();
+    SignalId sig = SignalId::Invalid();
+    std::optional<int64_t> slice_lsb;
+    uint32_t slice_width = 0;
+    Logic4 value;
+  };
+  struct NbaArrEntry {
+    ProcessId proc = ProcessId::Invalid();
+    ArrayId arr = ArrayId::Invalid();
+    uint32_t linear_idx = 0;
+    std::optional<int64_t> slice_lsb;
+    uint32_t slice_width = 0;
+    Logic4 value;
+  };
+  struct StagedBranch {
+    ProcessId proc = ProcessId::Invalid();
+    BranchDecision decision;
+  };
+  struct StagedCovBranch {
+    const void* ir_node = nullptr;
+    uint32_t arm_index = 0;
+  };
   std::vector<DirectWrite> direct_writes;
   std::vector<NetDriverWrite> net_writes;
   std::vector<ArrayWrite> array_writes;
+  std::vector<NbaSigEntry> nba_sig_writes;
+  std::vector<NbaArrEntry> nba_arr_writes;
+  std::vector<StagedBranch> branch_decisions;
+  std::vector<SourceLoc> cov_line_hits;
+  std::vector<StagedCovBranch> cov_branch_hits;
+  std::optional<std::pair<ProcessId, Error>> worker_error;
 
   void Clear() noexcept {
     direct_writes.clear();
     net_writes.clear();
     array_writes.clear();
+    nba_sig_writes.clear();
+    nba_arr_writes.clear();
+    branch_decisions.clear();
+    cov_line_hits.clear();
+    cov_branch_hits.clear();
+    worker_error.reset();
   }
 };
+
+class ParallelWavePool;
+struct ParallelWavePoolDeleter {
+  void operator()(ParallelWavePool* p) const noexcept;
+};
+using ParallelWavePoolPtr = std::unique_ptr<ParallelWavePool, ParallelWavePoolDeleter>;
 
 struct SvaSeqRuntimeState;
 struct SvaSeqStateDeleter {
@@ -250,9 +286,8 @@ struct Kernel::Impl {
 
   ir::PartitionPlan plan;
   std::vector<detail::SimWriteLog> parallel_logs;
-#ifdef SVPP_HAS_TASKFLOW
-  std::unique_ptr<tf::Executor> executor;
-#endif
+  std::vector<std::vector<ProcessId>> parallel_per_part;
+  detail::ParallelWavePoolPtr wave_pool;
 
   // IEEE 1800-2023 §16 Concurrent & Immediate SVA Runtime State
   struct SvaNfaState {
@@ -627,6 +662,15 @@ struct Kernel::Impl {
                         const ir::GateEvalSpec& spec, uint64_t now);
   void EvalCombinationalIntoLog(const ir::SimDesign& design, const StateBuffer& state,
                                 const ir::SimProcess& proc, uint64_t now, detail::SimWriteLog& log);
+  Status RunParallelCombWave(const ir::SimDesign& design, StateBuffer& state,
+                             std::vector<ProcessId>& comb_wave, uint64_t now);
+  Status RunSplittableCombBlock(const ir::SimDesign& design, StateBuffer& state, ProcessId pid,
+                                uint64_t now);
+  Status RunParallelFfWave(const ir::SimDesign& design, StateBuffer& state,
+                           const std::vector<ProcessId>& ff_wave, uint64_t now);
+  void FlushParallelCoverageAndBranches(uint32_t active_logs);
+  void CommitMergedCombLogs(const ir::SimDesign& design, StateBuffer& state, uint32_t active_logs);
+  void EnsureWavePoolInitialized();
   std::string FormatDisplayArgs(const ir::SimDesign& design, const StateBuffer& state,
                                 const std::vector<ir::IrExprPtr>& args,
                                 const std::vector<Logic4>& locals, uint64_t now);

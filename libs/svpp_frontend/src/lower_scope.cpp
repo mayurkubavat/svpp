@@ -4,6 +4,7 @@
 #include <cstdlib>
 
 #include "lower_internal.hpp"
+#include "svpp/ir/partition.hpp"
 
 namespace svpp::frontend {
 
@@ -295,6 +296,9 @@ Result<ir::SimDesign> Lowerer::Run() {
   // Pass 5: Compute complete read-signal sensitivity lists (including transitive
   // reads through functions called from continuous assigns & always_comb).
   FinalizeProcessSensitivities();
+
+  // Pass 6: Precompute O(1) self-determined expression types bottom-up on immutable IR.
+  ir::PrecomputeExprTypes(design_);
 
   return std::move(design_);
 }

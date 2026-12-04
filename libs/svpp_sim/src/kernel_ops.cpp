@@ -89,8 +89,12 @@ std::optional<int> CompareLogic4(const Logic4& a, const Logic4& b, bool as_signe
 Logic4 EvalLogicalEq(const Logic4& a, const Logic4& b, bool negate) {
   const uint32_t w = std::max(a.Width(), b.Width());
   const bool both_signed = a.IsSigned() && b.IsSigned();
-  const Logic4 sa = a.Resize(w, both_signed);
-  const Logic4 sb = b.Resize(w, both_signed);
+  const bool a_exact = (a.Width() == w && a.IsSigned() == both_signed);
+  const bool b_exact = (b.Width() == w && b.IsSigned() == both_signed);
+  Logic4 sa_buf;
+  Logic4 sb_buf;
+  const Logic4& sa = a_exact ? a : (sa_buf = a.Resize(w, both_signed));
+  const Logic4& sb = b_exact ? b : (sb_buf = b.Resize(w, both_signed));
   bool saw_unknown = false;
   for (uint32_t i = 0; i < w; ++i) {
     const Bit4 ba = sa.Bit(i);
@@ -114,8 +118,12 @@ Logic4 EvalLogicalEq(const Logic4& a, const Logic4& b, bool negate) {
 Logic4 EvalCaseEq(const Logic4& a, const Logic4& b, bool negate) {
   const uint32_t w = std::max(a.Width(), b.Width());
   const bool both_signed = a.IsSigned() && b.IsSigned();
-  const Logic4 sa = a.Resize(w, both_signed);
-  const Logic4 sb = b.Resize(w, both_signed);
+  const bool a_exact = (a.Width() == w && a.IsSigned() == both_signed);
+  const bool b_exact = (b.Width() == w && b.IsSigned() == both_signed);
+  Logic4 sa_buf;
+  Logic4 sb_buf;
+  const Logic4& sa = a_exact ? a : (sa_buf = a.Resize(w, both_signed));
+  const Logic4& sb = b_exact ? b : (sb_buf = b.Resize(w, both_signed));
   for (uint32_t i = 0; i < w; ++i) {
     if (sa.Bit(i) != sb.Bit(i)) {
       return Bool1(negate);
@@ -129,8 +137,12 @@ Logic4 EvalCaseZEq(const Logic4& a, const Logic4& b) {
   // X is NOT a don't-care (matches only X or Z).
   const uint32_t w = std::max(a.Width(), b.Width());
   const bool both_signed = a.IsSigned() && b.IsSigned();
-  const Logic4 sa = a.Resize(w, both_signed);
-  const Logic4 sb = b.Resize(w, both_signed);
+  const bool a_exact = (a.Width() == w && a.IsSigned() == both_signed);
+  const bool b_exact = (b.Width() == w && b.IsSigned() == both_signed);
+  Logic4 sa_buf;
+  Logic4 sb_buf;
+  const Logic4& sa = a_exact ? a : (sa_buf = a.Resize(w, both_signed));
+  const Logic4& sb = b_exact ? b : (sb_buf = b.Resize(w, both_signed));
   for (uint32_t i = 0; i < w; ++i) {
     const Bit4 ba = sa.Bit(i);
     const Bit4 bb = sb.Bit(i);
@@ -148,8 +160,12 @@ Logic4 EvalCaseXEq(const Logic4& a, const Logic4& b) {
   // IEEE 1800-2023 §12.5.1: `casex` treats BOTH X and Z/? as don't-care in EITHER operand.
   const uint32_t w = std::max(a.Width(), b.Width());
   const bool both_signed = a.IsSigned() && b.IsSigned();
-  const Logic4 sa = a.Resize(w, both_signed);
-  const Logic4 sb = b.Resize(w, both_signed);
+  const bool a_exact = (a.Width() == w && a.IsSigned() == both_signed);
+  const bool b_exact = (b.Width() == w && b.IsSigned() == both_signed);
+  Logic4 sa_buf;
+  Logic4 sb_buf;
+  const Logic4& sa = a_exact ? a : (sa_buf = a.Resize(w, both_signed));
+  const Logic4& sb = b_exact ? b : (sb_buf = b.Resize(w, both_signed));
   for (uint32_t i = 0; i < w; ++i) {
     const Bit4 ba = sa.Bit(i);
     const Bit4 bb = sb.Bit(i);
@@ -166,8 +182,12 @@ Logic4 EvalCaseXEq(const Logic4& a, const Logic4& b) {
 Logic4 EvalWildEq(const Logic4& a, const Logic4& b, bool negate) {
   const uint32_t w = std::max(a.Width(), b.Width());
   const bool both_signed = a.IsSigned() && b.IsSigned();
-  const Logic4 sa = a.Resize(w, both_signed);
-  const Logic4 sb = b.Resize(w, both_signed);
+  const bool a_exact = (a.Width() == w && a.IsSigned() == both_signed);
+  const bool b_exact = (b.Width() == w && b.IsSigned() == both_signed);
+  Logic4 sa_buf;
+  Logic4 sb_buf;
+  const Logic4& sa = a_exact ? a : (sa_buf = a.Resize(w, both_signed));
+  const Logic4& sb = b_exact ? b : (sb_buf = b.Resize(w, both_signed));
   bool saw_unknown = false;
   for (uint32_t i = 0; i < w; ++i) {
     const Bit4 bb = sb.Bit(i);
@@ -390,8 +410,12 @@ Logic4 EvalBinary(ir::IrBinaryOp op, const Logic4& a, const Logic4& b) {
 
   const uint32_t w = std::max(a.Width(), b.Width());
   const bool both_signed = a.IsSigned() && b.IsSigned();
-  const Logic4 sa = a.Resize(w, both_signed);
-  const Logic4 sb = b.Resize(w, both_signed);
+  const bool a_exact = (a.Width() == w && a.IsSigned() == both_signed);
+  const bool b_exact = (b.Width() == w && b.IsSigned() == both_signed);
+  Logic4 sa_buf;
+  Logic4 sb_buf;
+  const Logic4& sa = a_exact ? a : (sa_buf = a.Resize(w, both_signed));
+  const Logic4& sb = b_exact ? b : (sb_buf = b.Resize(w, both_signed));
 
   switch (op) {
     case ir::IrBinaryOp::kBitAnd:
@@ -455,6 +479,14 @@ Logic4 EvalBinary(ir::IrBinaryOp op, const Logic4& a, const Logic4& b) {
 }
 
 Logic4 ExtractSlice(const Logic4& base, int64_t lsb, uint32_t width, bool result_signed) {
+  if (width == 1u) {
+    const Bit4 bit = (lsb < 0 || std::cmp_greater_equal(lsb, base.Width()))
+                         ? Bit4::kX
+                         : base.Bit(static_cast<uint32_t>(lsb));
+    const uint32_t v = (bit == Bit4::kOne || bit == Bit4::kZ) ? 1u : 0u;
+    const uint32_t x = (bit == Bit4::kX || bit == Bit4::kZ) ? 1u : 0u;
+    return Logic4::FromWordPair(1u, result_signed, v, x);
+  }
   Logic4 out(width, result_signed);
   for (uint32_t i = 0; i < width; ++i) {
     const int64_t src_bit = lsb + static_cast<int64_t>(i);

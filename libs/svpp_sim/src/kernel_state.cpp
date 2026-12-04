@@ -41,24 +41,28 @@ void Kernel::Impl::RecordClockingHistory(uint64_t t, const StateBuffer& st) {
 
 void Kernel::Impl::CommitSignalWrite(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
                                      const Logic4& new_val, ProcessId driver) {
-  if (!in_proc_assign_commit_ && proc_assigns.contains(sig.raw)) {
+  if (!proc_assigns.empty() && !in_proc_assign_commit_ && proc_assigns.contains(sig.raw)) {
     return;
   }
   const ir::SimSignal& meta = design.signals[sig.Index()];
-  const auto prev = state.ReadEffective(sig);
-  Logic4 sized = ResizeForAssign(new_val, meta.width, meta.is_signed);
-  if (!meta.four_state) {
-    sized = sized.ToTwoState();
+  const bool exact = (new_val.Width() == meta.width && new_val.IsSigned() == meta.is_signed &&
+                      (meta.four_state || new_val.IsKnown()));
+  Logic4 sized_buf;
+  const Logic4* val_ptr = &new_val;
+  if (!exact) {
+    sized_buf = ResizeForAssign(new_val, meta.width, meta.is_signed);
+    if (!meta.four_state) {
+      sized_buf = sized_buf.ToTwoState();
+    }
+    val_ptr = &sized_buf;
   }
-  const auto changed = state.Deposit(sig, sized);
+  Logic4 prev;
+  Logic4 cur;
+  const auto changed = state.DepositWithChange(sig, *val_ptr, prev, cur);
   if (!changed.has_value() || !*changed) {
     return;
   }
-  const auto cur = state.ReadEffective(sig);
-  if (!cur.has_value() || !prev.has_value()) {
-    return;
-  }
-  OnSignalChanged(sig, *prev, *cur, driver);
+  OnSignalChanged(sig, prev, cur, driver);
 }
 
 void Kernel::Impl::CommitNetDriverWrite(const ir::SimDesign& design, StateBuffer& state,

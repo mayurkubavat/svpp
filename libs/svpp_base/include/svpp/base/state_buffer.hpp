@@ -50,6 +50,7 @@ struct SignalLayout {
   uint32_t width = 1;
   bool is_signed = false;
   bool four_state = true;
+  bool operator==(const SignalLayout&) const noexcept = default;
 };
 
 /// Contiguous slice descriptor for one unpacked array inside `StateBuffer`.
@@ -60,6 +61,7 @@ struct ArrayLayout {
   uint32_t elem_count = 0;
   bool is_signed = false;
   bool four_state = true;
+  bool operator==(const ArrayLayout&) const noexcept = default;
 };
 
 /// Branch construct kind preserved for deterministic `svpp.evidence/1` attribution.
@@ -134,6 +136,9 @@ class StateBuffer {
   /// Reads the effective (force-blended) value of `id`.
   [[nodiscard]] Result<Logic4> ReadEffective(SignalId id) const;
 
+  /// Zero-allocation single-bit effective read (OOB returns `Bit4::kX` per IEEE 1800 §11.5.1).
+  [[nodiscard]] Bit4 ReadEffectiveBit(SignalId id, int64_t bit_idx) const noexcept;
+
   /// Reads the underlying unforced driven value of `id`.
   [[nodiscard]] Result<Logic4> ReadDriven(SignalId id) const;
 
@@ -148,6 +153,11 @@ class StateBuffer {
 
   /// Deposits a driven value into `id`, returning `true` if the effective value changed.
   [[nodiscard]] Result<bool> Deposit(SignalId id, const Logic4& value);
+
+  /// Deposits a driven value into `id`; when the effective value changes, writes the prior and
+  /// updated effective values into `prev_eff` and `new_eff` without extra `ReadEffective` calls.
+  [[nodiscard]] Result<bool> DepositWithChange(SignalId id, const Logic4& value, Logic4& prev_eff,
+                                               Logic4& new_eff);
 
   /// Applies a procedural `force` override on `id`, returning `true` if effective value changed.
   [[nodiscard]] Result<bool> Force(SignalId id, const Logic4& value);

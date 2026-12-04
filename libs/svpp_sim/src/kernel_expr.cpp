@@ -378,7 +378,6 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
           }
           return EvalVal{.is_string = false, .logic = std::move(out)};
         } else if constexpr (std::is_same_v<T, ir::SliceIrExpr>) {
-          const EvalVal base = EvalExpr(design, state, *node.base, locals, now, rec_depth);
           const EvalVal idx = EvalExpr(design, state, *node.lsb_expr, locals, now, rec_depth);
           if (!idx.logic.IsKnown()) {
             return EvalVal{.is_string = false,
@@ -392,6 +391,20 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
                   ? adj_idx
                   : (node.base_descending ? (adj_idx - static_cast<int64_t>(node.base_lsb))
                                           : (static_cast<int64_t>(node.base_lsb) - adj_idx));
+          if (node.width == 1u) {
+            if (const auto* sr = std::get_if<ir::SignalReadExpr>(&node.base->node);
+                sr != nullptr &&
+                design.signals[sr->signal.Index()].hvl_kind != ir::HvlKind::kString) {
+              const Bit4 bit = state.ReadEffectiveBit(sr->signal, phys_lsb);
+              const uint32_t v = (bit == Bit4::kOne || bit == Bit4::kZ) ? 1u : 0u;
+              const uint32_t x = (bit == Bit4::kX || bit == Bit4::kZ) ? 1u : 0u;
+              return EvalVal{
+                  .is_string = false,
+                  .logic = Logic4::FromWordPair(1u, node.result_signed, v, x),
+              };
+            }
+          }
+          const EvalVal base = EvalExpr(design, state, *node.base, locals, now, rec_depth);
           return EvalVal{
               .is_string = false,
               .logic = ExtractSlice(base.logic, phys_lsb, node.width, node.result_signed),

@@ -75,6 +75,9 @@ Logic4 Kernel::Impl::ResizeForAssign(const Logic4& rhs, uint32_t target_w, bool 
 
 Kernel::Impl::ExprTypeInfo Kernel::Impl::InferExprTypeInfo(
     const ir::SimDesign& design, const ir::IrExpr& expr, const std::vector<Logic4>& locals) const {
+  if (expr.cached_width > 0u) {
+    return {.width = expr.cached_width, .is_signed = expr.cached_signed};
+  }
   return std::visit(
       [&](const auto& node) -> ExprTypeInfo {
         using T = std::decay_t<decltype(node)>;
