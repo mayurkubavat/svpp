@@ -108,6 +108,31 @@ if(TARGET yyjson)
   endif()
 endif()
 
+# 2.5. zlib — FST waveform compression (prefer system zlib, fall back to static FetchContent).
+find_package(ZLIB QUIET)
+if(NOT ZLIB_FOUND)
+  if(NOT DEFINED CMAKE_POLICY_VERSION_MINIMUM)
+    set(CMAKE_POLICY_VERSION_MINIMUM "3.5" CACHE STRING "" FORCE)
+  endif()
+  set(ZLIB_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+  set(SKIP_INSTALL_ALL ON CACHE BOOL "" FORCE)
+  FetchContent_Declare(
+    zlib
+    GIT_REPOSITORY https://github.com/madler/zlib.git
+    GIT_TAG v1.3.1
+    GIT_SHALLOW TRUE)
+  FetchContent_MakeAvailable(zlib)
+  if(TARGET zlibstatic AND NOT TARGET ZLIB::ZLIB)
+    target_include_directories(zlibstatic
+      PUBLIC
+        $<BUILD_INTERFACE:${zlib_SOURCE_DIR}>
+        $<BUILD_INTERFACE:${zlib_BINARY_DIR}>)
+    set_target_properties(zlibstatic PROPERTIES
+      INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${zlib_SOURCE_DIR};${zlib_BINARY_DIR}")
+    add_library(ZLIB::ZLIB ALIAS zlibstatic)
+  endif()
+endif()
+
 # 3. Taskflow — header-only C++20 DAG task-parallel scheduler.
 if(SVPP_ENABLE_PARALLEL)
   find_package(Taskflow CONFIG QUIET)

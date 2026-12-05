@@ -103,6 +103,7 @@ jobs:
         run: |
           cmake -B out/build/windows-release -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 `
             -DCMAKE_CXX_STANDARD=23 `
             -DCMAKE_CXX_EXTENSIONS=OFF `
             -DSVPP_BUILD_TESTS=OFF `

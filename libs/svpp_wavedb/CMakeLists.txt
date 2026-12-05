@@ -1,4 +1,6 @@
-find_package(ZLIB REQUIRED)
+if(NOT TARGET ZLIB::ZLIB)
+  find_package(ZLIB REQUIRED)
+endif()
 
 add_library(svpp_wavedb STATIC
   src/wavedb.cpp
