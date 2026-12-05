@@ -28,6 +28,12 @@ std::string FormatConstValueKey(const lang::ConstValue& cv) {
   if (const auto* sv = std::get_if<std::string>(&cv); sv != nullptr) {
     return fmt::format("S\"{}\"", *sv);
   }
+  if (const auto* rv = std::get_if<double>(&cv); rv != nullptr) {
+    return fmt::format("R{:.17g}", *rv);
+  }
+  if (std::holds_alternative<lang::UnboundedConst>(cv)) {
+    return "$";
+  }
   const auto& lv = std::get<Logic4>(cv);
   const auto v = static_cast<int64_t>(lv.Resize(64, true).ToU64().value_or(0));
   return std::to_string(v);

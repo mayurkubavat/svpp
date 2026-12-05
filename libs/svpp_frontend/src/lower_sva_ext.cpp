@@ -176,12 +176,25 @@ lang::ExprPtr CloneAndSubstExpr(const lang::Expr& expr,
               .node =
                   lang::CastExpr{
                       .target_type = node.target_type,
+                      .package_scope = node.package_scope,
                       .width_expr = node.width_expr != nullptr
                                         ? CloneAndSubstExpr(*node.width_expr, subst, depth + 1)
                                         : nullptr,
                       .operand = node.operand != nullptr
                                      ? CloneAndSubstExpr(*node.operand, subst, depth + 1)
                                      : nullptr,
+                  },
+              .loc = expr.loc,
+          });
+        } else if constexpr (std::is_same_v<T, lang::AssignExpr>) {
+          return std::make_unique<lang::Expr>(lang::Expr{
+              .node =
+                  lang::AssignExpr{
+                      .compound_op = node.compound_op,
+                      .lhs = node.lhs != nullptr ? CloneAndSubstExpr(*node.lhs, subst, depth + 1)
+                                                 : nullptr,
+                      .rhs = node.rhs != nullptr ? CloneAndSubstExpr(*node.rhs, subst, depth + 1)
+                                                 : nullptr,
                   },
               .loc = expr.loc,
           });
@@ -292,6 +305,24 @@ Result<ir::SvaSeqNodePtr> Lowerer::LowerSvaSeqNode(
     return n;
   };
 
+  auto eval_sva_bound = [&](const lang::ExprPtr& e, uint32_t fallback) -> uint32_t {
+    if (e == nullptr) {
+      return fallback;
+    }
+    const lang::Expr* target = e.get();
+    lang::ExprPtr owned;
+    if (!arg_subst.empty()) {
+      owned = CloneAndSubstExpr(*e, arg_subst);
+      if (owned != nullptr) {
+        target = owned.get();
+      }
+    }
+    if (auto v = EvalStaticI64(*target, sidx); v.has_value() && *v >= 0) {
+      return static_cast<uint32_t>(*v);
+    }
+    return fallback;
+  };
+
   switch (seq.kind) {
     case lang::SvaSeqExpr::Kind::kBool: {
       if (seq.expr == nullptr) {
@@ -378,8 +409,10 @@ Result<ir::SvaSeqNodePtr> Lowerer::LowerSvaSeqNode(
       }
       SVPP_ASSIGN_OR_RETURN(n->rhs, LowerSvaSeqNode(*seq.rhs, sidx, fb, named_decls, arg_subst,
                                                     inferred_clk, depth + 1));
-      n->min_val = seq.min_val;
-      n->max_val = (seq.max_val == lang::kSvaUnbounded) ? ir::kIrSvaUnbounded : seq.max_val;
+      n->min_val = eval_sva_bound(seq.min_expr, seq.min_val);
+      n->max_val = (seq.max_val == lang::kSvaUnbounded && seq.max_expr == nullptr)
+                       ? ir::kIrSvaUnbounded
+                       : eval_sva_bound(seq.max_expr, seq.max_val);
       return n;
     }
 
@@ -394,8 +427,10 @@ Result<ir::SvaSeqNodePtr> Lowerer::LowerSvaSeqNode(
       } else {
         n->repeat_kind = ir::IrSvaRepeatKind::kConsecutive;
       }
-      n->min_val = seq.min_val;
-      n->max_val = (seq.max_val == lang::kSvaUnbounded) ? ir::kIrSvaUnbounded : seq.max_val;
+      n->min_val = eval_sva_bound(seq.min_expr, seq.min_val);
+      n->max_val = (seq.max_val == lang::kSvaUnbounded && seq.max_expr == nullptr)
+                       ? ir::kIrSvaUnbounded
+                       : eval_sva_bound(seq.max_expr, seq.max_val);
       return n;
     }
 
@@ -470,6 +505,24 @@ Result<ir::SvaPropNodePtr> Lowerer::LowerSvaPropNode(
     auto n = std::make_unique<ir::SvaPropNode>();
     n->kind = k;
     return n;
+  };
+
+  auto eval_prop_bound = [&](const lang::ExprPtr& e, uint32_t fallback) -> uint32_t {
+    if (e == nullptr) {
+      return fallback;
+    }
+    const lang::Expr* target = e.get();
+    lang::ExprPtr owned;
+    if (!arg_subst.empty()) {
+      owned = CloneAndSubstExpr(*e, arg_subst);
+      if (owned != nullptr) {
+        target = owned.get();
+      }
+    }
+    if (auto v = EvalStaticI64(*target, sidx); v.has_value() && *v >= 0) {
+      return static_cast<uint32_t>(*v);
+    }
+    return fallback;
   };
 
   switch (prop.kind) {
@@ -645,7 +698,64 @@ Result<ir::SvaPropNodePtr> Lowerer::LowerSvaPropNode(
       return n;
     }
 
+    case lang::SvaPropExpr::Kind::kImplies: {
+      // IEEE 1800-2023 §16.12.7: `lhs implies rhs` === `(not lhs) or rhs`.
+      auto neg_lhs = make_prop(ir::SvaPropNode::Kind::kNot);
+      SVPP_ASSIGN_OR_RETURN(
+          neg_lhs->lhs, LowerSvaPropNode(*prop.lhs, sidx, fb, named_decls, arg_subst, inferred_clk,
+                                         inferred_disable, async_abort_signals, depth + 1));
+      auto n = make_prop(ir::SvaPropNode::Kind::kOr);
+      n->lhs = std::move(neg_lhs);
+      SVPP_ASSIGN_OR_RETURN(
+          n->rhs, LowerSvaPropNode(*prop.rhs, sidx, fb, named_decls, arg_subst, inferred_clk,
+                                   inferred_disable, async_abort_signals, depth + 1));
+      return n;
+    }
+
+    case lang::SvaPropExpr::Kind::kIff: {
+      // IEEE 1800-2023 §16.12.8: `lhs iff rhs` === `(lhs and rhs) or ((not lhs) and (not rhs))`.
+      auto both_t = make_prop(ir::SvaPropNode::Kind::kAnd);
+      SVPP_ASSIGN_OR_RETURN(
+          both_t->lhs, LowerSvaPropNode(*prop.lhs, sidx, fb, named_decls, arg_subst, inferred_clk,
+                                        inferred_disable, async_abort_signals, depth + 1));
+      SVPP_ASSIGN_OR_RETURN(
+          both_t->rhs, LowerSvaPropNode(*prop.rhs, sidx, fb, named_decls, arg_subst, inferred_clk,
+                                        inferred_disable, async_abort_signals, depth + 1));
+      auto nl = make_prop(ir::SvaPropNode::Kind::kNot);
+      SVPP_ASSIGN_OR_RETURN(
+          nl->lhs, LowerSvaPropNode(*prop.lhs, sidx, fb, named_decls, arg_subst, inferred_clk,
+                                    inferred_disable, async_abort_signals, depth + 1));
+      auto nr = make_prop(ir::SvaPropNode::Kind::kNot);
+      SVPP_ASSIGN_OR_RETURN(
+          nr->lhs, LowerSvaPropNode(*prop.rhs, sidx, fb, named_decls, arg_subst, inferred_clk,
+                                    inferred_disable, async_abort_signals, depth + 1));
+      auto both_f = make_prop(ir::SvaPropNode::Kind::kAnd);
+      both_f->lhs = std::move(nl);
+      both_f->rhs = std::move(nr);
+      auto n = make_prop(ir::SvaPropNode::Kind::kOr);
+      n->lhs = std::move(both_t);
+      n->rhs = std::move(both_f);
+      return n;
+    }
+
+    case lang::SvaPropExpr::Kind::kNexttime:
+    case lang::SvaPropExpr::Kind::kSNexttime: {
+      // IEEE 1800-2023 §16.12.10: `nexttime [n] lhs` / `s_nexttime [n] lhs` (default n = 1).
+      const uint32_t delay =
+          prop.has_range ? eval_prop_bound(prop.range_min_expr, prop.range_min) : 1u;
+      auto n = make_prop(ir::SvaPropNode::Kind::kAlways);
+      n->is_strong = (prop.kind == lang::SvaPropExpr::Kind::kSNexttime) || prop.is_strong;
+      n->has_range = true;
+      n->range_min = delay;
+      n->range_max = delay;
+      SVPP_ASSIGN_OR_RETURN(
+          n->lhs, LowerSvaPropNode(*prop.lhs, sidx, fb, named_decls, arg_subst, inferred_clk,
+                                   inferred_disable, async_abort_signals, depth + 1));
+      return n;
+    }
+
     case lang::SvaPropExpr::Kind::kAlways:
+    case lang::SvaPropExpr::Kind::kSAlways:
     case lang::SvaPropExpr::Kind::kSEventually:
     case lang::SvaPropExpr::Kind::kEventually: {
       ir::SvaPropNode::Kind k = ir::SvaPropNode::Kind::kAlways;
@@ -655,10 +765,12 @@ Result<ir::SvaPropNodePtr> Lowerer::LowerSvaPropNode(
         k = ir::SvaPropNode::Kind::kEventually;
       }
       auto n = make_prop(k);
-      n->is_strong = prop.is_strong;
+      n->is_strong = (prop.kind == lang::SvaPropExpr::Kind::kSAlways) || prop.is_strong;
       n->has_range = prop.has_range;
-      n->range_min = prop.range_min;
-      n->range_max = (prop.range_max == lang::kSvaUnbounded) ? ir::kIrSvaUnbounded : prop.range_max;
+      n->range_min = eval_prop_bound(prop.range_min_expr, prop.range_min);
+      n->range_max = (prop.range_max == lang::kSvaUnbounded && prop.range_max_expr == nullptr)
+                         ? ir::kIrSvaUnbounded
+                         : eval_prop_bound(prop.range_max_expr, prop.range_max);
       SVPP_ASSIGN_OR_RETURN(
           n->lhs, LowerSvaPropNode(*prop.lhs, sidx, fb, named_decls, arg_subst, inferred_clk,
                                    inferred_disable, async_abort_signals, depth + 1));
@@ -677,6 +789,10 @@ Status Lowerer::LowerScopeAssertionsFull(size_t sidx) {
 
   for (size_t cai = 0; cai < ctx.elab->concurrent_asserts.size(); ++cai) {
     const lang::ConcurrentAssertDecl* ca = ctx.elab->concurrent_asserts[cai];
+    if (ca->kind == lang::ConcurrentAssertDecl::Kind::kRestrict) {
+      // IEEE 1800-2023 §16.14.4: `restrict property` is formal-only and ignored in simulation.
+      continue;
+    }
     const lang::GenerateContext* gctx = cai < ctx.elab->concurrent_assert_gen_ctxs.size()
                                             ? ctx.elab->concurrent_assert_gen_ctxs[cai].get()
                                             : nullptr;

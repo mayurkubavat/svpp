@@ -142,7 +142,11 @@ NetKind ConvertNetKind(lang::NetKind nk) noexcept {
     case lang::NetKind::kNone:
       return NetKind::kVar;
     case lang::NetKind::kWire:
+    case lang::NetKind::kUwire:
     case lang::NetKind::kTri:
+    case lang::NetKind::kTriand:
+    case lang::NetKind::kTrior:
+    case lang::NetKind::kTrireg:
     case lang::NetKind::kWand:
     case lang::NetKind::kWor:
       return NetKind::kWire;

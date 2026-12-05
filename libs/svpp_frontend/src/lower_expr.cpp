@@ -235,6 +235,13 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                 return std::make_unique<ir::IrExpr>(
                     ir::IrExpr{.node = ir::StringConstExpr{.value = *sv}, .loc = expr.loc});
               }
+              if (const auto* rv = std::get_if<double>(pv)) {
+                return std::make_unique<ir::IrExpr>(
+                    ir::IrExpr{.node = ir::ConstExpr{.value = Logic4::FromU64(
+                                                         64, std::bit_cast<uint64_t>(*rv), false),
+                                                     .is_real = true},
+                               .loc = expr.loc});
+              }
             }
             if (const auto eit = ctx.elab->enum_constants.find(node.name);
                 eit != ctx.elab->enum_constants.end()) {
@@ -738,14 +745,28 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
         } else if constexpr (std::is_same_v<T, lang::SliceExpr>) {
           return LowerPackedSliceExpr(node, sidx, fb, pkg_ctx, expr.loc);
         } else if constexpr (std::is_same_v<T, lang::AssignPatternExpr>) {
-          // Lower `'{...}` packed struct assignment pattern to a bit-exact `ConcatIrExpr`!
-          if (struct_hint == nullptr || struct_hint->struct_fields.empty()) {
+          // Lower `'{...}` / `T'{...}` packed struct assignment pattern to a bit-exact
+          // `ConcatIrExpr`!
+          const lang::ResolvedType* target_rt = struct_hint;
+          lang::ResolvedType resolved_pat_rt;
+          if ((target_rt == nullptr || target_rt->struct_fields.empty()) &&
+              !node.target_type.empty()) {
+            lang::DataType pdt;
+            pdt.kind = lang::BaseTypeKind::kNamed;
+            pdt.type_name = node.target_type;
+            pdt.package_name = node.package_scope;
+            resolved_pat_rt = ResolveDataTypeFull(pdt, sidx);
+            if (!resolved_pat_rt.struct_fields.empty()) {
+              target_rt = &resolved_pat_rt;
+            }
+          }
+          if (target_rt == nullptr || target_rt->struct_fields.empty()) {
             return std::unexpected(Error::Make(
                 ErrorCode::kElaboration,
                 "assignment pattern `'{...}` requires a known packed struct target type",
                 expr.loc));
           }
-          return LowerStructAssignPattern(node, *struct_hint, sidx, fb, pkg_ctx, expr.loc);
+          return LowerStructAssignPattern(node, *target_rt, sidx, fb, pkg_ctx, expr.loc);
         } else if constexpr (std::is_same_v<T, lang::ConcatExpr>) {
           ir::ConcatIrExpr cat;
           for (const lang::ExprPtr& el : node.elements) {

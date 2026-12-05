@@ -564,6 +564,7 @@ bool IsPropNodeStrongUnresolved(const ir::SvaPropNode* n) noexcept {
   return n->kind == ir::SvaPropNode::Kind::kSEventually ||
          n->kind == ir::SvaPropNode::Kind::kSUntil ||
          n->kind == ir::SvaPropNode::Kind::kSUntilWith ||
+         (n->kind == ir::SvaPropNode::Kind::kAlways && n->is_strong) ||
          (n->kind == ir::SvaPropNode::Kind::kSequence && n->is_strong);
 }
 
@@ -598,6 +599,9 @@ PropEvalStatus FinalizePropEndOfSim(const SvaPropRuntimeState& p) noexcept {
     case ir::SvaPropNode::Kind::kIfElse:
       return p.sub_l != nullptr ? FinalizePropEndOfSim(*p.sub_l) : PropEvalStatus::kPending;
     case ir::SvaPropNode::Kind::kAlways: {
+      if (n->is_strong) {
+        return PropEvalStatus::kFail;
+      }
       for (const auto& sub : p.subs) {
         if (FinalizePropEndOfSim(*sub) == PropEvalStatus::kFail) {
           return PropEvalStatus::kFail;

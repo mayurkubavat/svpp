@@ -4,7 +4,12 @@
 
 ## Current Milestone
 
-**`v1.6.0` + Multithreading & Four-State Runtime Optimization (`sv::Logic4` 128-bit SBO, Persistent Spin-Barrier Pool, O(1) Expr Type Cache, Parallel `always_comb`/`always_ff`/Splittable-Block Waves) verified on `main`.**
+**`v1.6.1` + `svlang/sdk` (`ab5f4ffd`) IEEE 1800-2023 Conformance Integration & Full Gate Verification.**
+
+- **Shared `svlang/sdk` (`ab5f4ffd`) IEEE 1800-2023 Conformance Integration (`libs/svpp_frontend/src/`, `libs/svpp_sim/src/`, `docs/api/cli-v1.md`):**
+  - Integrated new `sv::syntax` / `sv::sema` enum & variant additions cleanly under `-Werror -fno-exceptions -fno-rtti`: `NetKind::{kUwire,kTriand,kTrior,kTrireg}` (`lower_scope.cpp`), `SvaPropExpr::Kind::{kIff,kImplies,kNexttime,kSNexttime,kSAlways}` + parameterized SVA bounds + `ConcurrentAssertDecl::Kind::kRestrict` (skipped per §16.14.4) + `AssignExpr` cloning (`lower_sva_ext.cpp`, strong `kAlways` end-of-sim handling in `kernel_sva_ext.cpp`), `ConstValue` `double`/`UnboundedConst` handling (`lower_modport_ifarray.cpp`, `lower_expr.cpp`, `lower_real_ip.cpp`, plus `SimSignal::is_real` readback in `kernel_expr.cpp`), and standalone typed assignment pattern `T'{...}` resolution (`lower_expr.cpp`).
+  - Refreshed generated `docs/api/cli-v1.md` (`1.6.0` -> `1.6.1`) via `scripts/gen_api_docs.py`.
+  - **Verified:** `./scripts/gate.sh` **ALL 6 STAGES PASSED** (`clang-format`, `dev` `275/275`, `clang-tidy`, DAG/purity/`<=1,200 LOC`, `asan-ubsan` `274/274`, `tsan` `274/274`, `release` `275/275`), `python3 scripts/golden_gate.py` (**8/8 PASS**), `python3 scripts/verify_api_freeze.py` (**5/5 PASS**), and end-to-end `sv++` simulation smoke tests covering `int'(W)` packed range, `wire pkg::type`, `uwire`, typed assignment patterns `T'{...}`, unpacked `typedef struct` default init, multidim `foreach` constraint, `real` package params, and SVA `implies`/`iff`/`nexttime`/`s_nexttime`/`s_always`/`restrict property`.
 
 - **Multithreading & Four-State Runtime Optimization (`libs/svpp_{base,ir,frontend,sim}/`, `svlang/sdk/core/base/`):**
   - Added 128-bit inline Small-Buffer Optimization (`kInlineWords = 4`), word-level `Resize`/`Shl`/`Shr`, same-width zero-copy ops, and `FromWordPair`/`FromPlanesSpan` to shared `sv::Logic4`, paired with zero-allocation `StateBuffer::{ReadEffective,ReadDriven,ReadEffectiveBit,DepositWithChange}` fast paths and zero-copy `kernel_ops.cpp`/`CommitSignalWrite` paths.

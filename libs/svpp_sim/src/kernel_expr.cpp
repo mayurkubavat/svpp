@@ -70,7 +70,13 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
             return EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = sv};
           }
           const auto r = state.ReadEffective(node.signal);
-          return EvalVal{.is_string = false, .logic = r.has_value() ? *r : Logic4::AllX(1)};
+          Logic4 lv = r.has_value() ? *r : Logic4::AllX(1);
+          if (meta.is_real) {
+            const auto rv = std::bit_cast<double>(lv.ToU64().value_or(0));
+            return EvalVal{
+                .is_string = false, .is_real = true, .real_val = rv, .logic = std::move(lv)};
+          }
+          return EvalVal{.is_string = false, .logic = std::move(lv)};
         } else if constexpr (std::is_same_v<T, ir::LocalReadExpr>) {
           if (active_ref_bindings_ != nullptr && node.slot < active_ref_bindings_->size() &&
               (*active_ref_bindings_)[node.slot].has_value()) {

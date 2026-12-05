@@ -102,6 +102,13 @@ ir::IrExprPtr Lowerer::TryLowerPackageConstIdent(const lang::IdentExpr& node,
           return std::make_unique<ir::IrExpr>(
               ir::IrExpr{.node = ir::StringConstExpr{.value = *sv}, .loc = loc});
         }
+        if (const auto* rv = std::get_if<double>(&it->second); rv != nullptr) {
+          return std::make_unique<ir::IrExpr>(ir::IrExpr{
+              .node =
+                  ir::ConstExpr{.value = Logic4::FromU64(64, std::bit_cast<uint64_t>(*rv), false),
+                                .is_real = true},
+              .loc = loc});
+        }
       }
     }
     if (const auto eit = elab_.package_enums.find(pname); eit != elab_.package_enums.end()) {
