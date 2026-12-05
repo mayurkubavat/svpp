@@ -1,5 +1,7 @@
 #include <fmt/format.h>
+#ifndef _WIN32
 #include <regex.h>
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -13,6 +15,9 @@
 #include <unordered_set>
 
 #include "kernel_internal.hpp"
+#ifdef _WIN32
+#include "win_regex_internal.hpp"
+#endif
 
 namespace svpp::sim {
 
@@ -868,11 +873,13 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalDpiCall(
   }
   if (sub.dpi_c_name == "uvm_dpi_regcomp") {
     const std::string pat = !dpi_args.empty() ? dpi_args[0].str : std::string{};
+#ifndef _WIN32
     regex_t rx{};
     if (regcomp(&rx, pat.c_str(), REG_EXTENDED | REG_NOSUB) != 0) {
       return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
     }
     regfree(&rx);
+#endif
     uvm_dpi_regex_patterns_.push_back(pat);
     return EvalVal{
         .is_string = false,
@@ -885,12 +892,16 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalDpiCall(
     if (h == 0u || h > uvm_dpi_regex_patterns_.size()) {
       return EvalVal{.is_string = false, .logic = Logic4::FromU64(32u, 1u, true)};
     }
+#ifdef _WIN32
+    const int rc = MatchWinRegex(uvm_dpi_regex_patterns_[h - 1u], target) ? 0 : 1;
+#else
     regex_t rx{};
     if (regcomp(&rx, uvm_dpi_regex_patterns_[h - 1u].c_str(), REG_EXTENDED | REG_NOSUB) != 0) {
       return EvalVal{.is_string = false, .logic = Logic4::FromU64(32u, 1u, true)};
     }
     const int rc = regexec(&rx, target.c_str(), 0, nullptr, 0);
     regfree(&rx);
+#endif
     return EvalVal{.is_string = false, .logic = Logic4::FromU64(32u, (rc == 0) ? 0u : 1u, true)};
   }
   if (sub.dpi_c_name == "uvm_dpi_regfree") {
@@ -928,12 +939,16 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalDpiCall(
     if (re.size() >= 2u && re.front() == '/' && re.back() == '/') {
       re = re.substr(1u, re.size() - 2u);
     }
+#ifdef _WIN32
+    const int rc = MatchWinRegex(re, target) ? 0 : 1;
+#else
     regex_t rx{};
     if (regcomp(&rx, re.c_str(), REG_EXTENDED | REG_NOSUB) != 0) {
       return EvalVal{.is_string = false, .logic = Logic4::FromU64(32u, 1u, true)};
     }
     const int rc = regexec(&rx, target.c_str(), 0, nullptr, 0);
     regfree(&rx);
+#endif
     return EvalVal{.is_string = false, .logic = Logic4::FromU64(32u, (rc == 0) ? 0u : 1u, true)};
   }
   if (sub.dpi_c_name == "uvm_dump_re_cache") {
