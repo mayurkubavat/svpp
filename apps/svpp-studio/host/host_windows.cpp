@@ -453,7 +453,7 @@ int RunNativeDesktopWindow(const std::string& url, const std::string& title,
   wc.style = CS_HREDRAW | CS_VREDRAW;
   wc.lpfnWndProc = &MainWindowProc;
   wc.hInstance = hinst;
-  wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
+  wc.hCursor = ::LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));  // IDC_ARROW (Unicode)
   wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
   wc.lpszClassName = kWindowClassName;
   wc.hIcon = ::LoadIconW(hinst, MAKEINTRESOURCEW(101));
