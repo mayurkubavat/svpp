@@ -55,9 +55,9 @@ void Lowerer::PreRegisterAllCovergroups() {
   }
   // Embedded covergroups inside classes create an implicit covergroup-typed field on the class!
   for (size_t ci = 0; ci < design_.classes.size(); ++ci) {
-    const lang::ClassDecl* cdecl = class_ast_by_id_[ci];
+    const lang::ClassDecl* cls_decl = class_ast_by_id_[ci];
     ir::SimClassDef& cdef = design_.classes[ci];
-    for (const lang::CovergroupDecl& cg : cdecl->covergroups) {
+    for (const lang::CovergroupDecl& cg : cls_decl->covergroups) {
       RegisterCovergroupEntry(&cg, nullptr, cdef.id);
       const uint32_t cgid = design_.covergroups.back().id;
       if (!cdef.field_index.contains(cg.name)) {

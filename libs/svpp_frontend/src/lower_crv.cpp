@@ -127,8 +127,8 @@ void Lowerer::BuildAllConstraintClassIrs() {
     std::vector<std::string> block_order;
     std::unordered_map<std::string, const lang::ConstraintDecl*> block_by_name;
     for (size_t ci : chain) {
-      const lang::ClassDecl* cdecl = class_ast_by_id_[ci];
-      for (const lang::ConstraintDecl& cd : cdecl->constraints) {
+      const lang::ClassDecl* cls_decl = class_ast_by_id_[ci];
+      for (const lang::ConstraintDecl& cd : cls_decl->constraints) {
         if (cd.is_extern && cd.items.empty()) {
           continue;
         }
@@ -139,7 +139,7 @@ void Lowerer::BuildAllConstraintClassIrs() {
         has_crv = true;
       }
       for (const lang::ConstraintDecl* oob : out_of_block) {
-        if (oob->class_scope == cdecl->name) {
+        if (oob->class_scope == cls_decl->name) {
           if (!block_by_name.contains(oob->name)) {
             block_order.push_back(oob->name);
           }

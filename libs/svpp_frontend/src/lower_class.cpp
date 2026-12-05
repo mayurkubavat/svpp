@@ -185,10 +185,10 @@ void Lowerer::RegisterAllClassDefinitions() {
     }
     std::ranges::reverse(chain);
     for (size_t ci : chain) {
-      const lang::ClassDecl* cdecl = class_ast_by_id_[ci];
+      const lang::ClassDecl* cls_decl = class_ast_by_id_[ci];
       // Resolve fields in the defining class's parameter environment (handles `uvm_driver#(T)`).
       current_class_ = design_.classes[ci].id;
-      for (const lang::VarDecl& f : cdecl->fields) {
+      for (const lang::VarDecl& f : cls_decl->fields) {
         if (f.is_static) {
           continue;
         }
