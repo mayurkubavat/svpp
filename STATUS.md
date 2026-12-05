@@ -4,6 +4,17 @@
 
 ## Current Milestone
 
+**`v1.6.1` Procedural/Class Fixed-Size Unpacked Arrays, Native `--junit` & `sv++ batch` Runner (`libs/svpp_{ir,frontend,sim}/`, `apps/svpp/`, `tests/sim/svpp_ieee_gotchas_test.cpp`).**
+
+- **Procedural Local & Class Fixed-Size Unpacked Arrays (`libs/svpp_ir/include/svpp/ir/design.hpp`, `libs/svpp_frontend/src/{lower_class,lower_lvalue}.cpp`, `libs/svpp_sim/{include/svpp/sim/hvl_heap.hpp,src/{hvl_heap,hvl_builtins,kernel_hvl,kernel_state}.cpp}`):**
+  - Preserved unpacked fixed-size array metadata (`fixed_array_size`, `fixed_array_lo`, `fixed_array_descending`, `hvl_elem_four_state`) on `LocalSlotMeta` and `ClassFieldMeta`, resolving parameterized ranges like `[0:N-1]` as well as non-zero `[4:7]` and descending `[7:4]` bounds.
+  - Pre-allocated fixed unpacked arrays in `HvlHeap::AllocDynArray` with IEEE-compliant initializers (`AllX` for 4-state `logic`, `Zero` for 2-state `int`), normalized indexing via `DynArraySlot::ResolveIndex(int64_t)` on read/write, and preserved bounds on deep-copy.
+  - Added regression test `SvppIeeeGotchasTest.ProceduralLocalAndClassFixedUnpackedArrays` covering `initial`, `task`, `function`, parameterized/non-zero/descending bounds, `++`/`+=`, 4-state `$isunknown`, and class fields.
+- **Native `--junit <path>` & `sv++ batch` Runner (`apps/svpp/{cli_batch_junit.cpp,cli_internal.hpp,cli_args.cpp,main.cpp,CMakeLists.txt}`, `docs/api/cli-v1.md`):**
+  - Added `--junit <path>` JUnit XML report emission for both single-run and batch invocations.
+  - Added `sv++ batch` supporting Mode A (compile/elaborate once + fresh `Kernel` per `--run <name>[:+ARG1,+ARG2]`, ~40 µs/run after first run) and Mode B (multi-suite `--suite <name>=<file.sv>` in-process runner) with `--json` and `--junit`.
+  - **Verified:** `./scripts/gate.sh` **ALL 6 STAGES PASSED** (`clang-format`, `dev` `276/276`, `clang-tidy` 0 warnings, DAG/purity/`<=1,200 LOC`, `asan-ubsan` `275/275`, `tsan` `275/275`, `release` `276/276` in `14.98 s`), `python3 scripts/golden_gate.py` (**8/8 PASS**), and `python3 scripts/verify_api_freeze.py` (**5/5 PASS**, `13` subcommands, `42` options).
+
 **`v1.6.1` Windows Native Port, Edge WebView2 Host & Microsoft Store MSIX Pipeline (`host_windows.cpp`, `packaging/windows/`, `.github/workflows/windows-store-release.yml`).**
 
 - **Windows Native Port & Microsoft Store MSIX Kit (`cmake/CompilerWarnings.cmake`, `CMakePresets.json`, `libs/`, `apps/`, `packaging/windows/`, `scripts/package_windows_msix.ps1`, `.github/workflows/windows-store-release.yml`):**
@@ -11,7 +22,11 @@
   - Ported all 9 POSIX-dependent translation units for Windows (`ui.cpp`, `kernel_parallel.cpp`, `dpi.cpp`, `vpi_session.cpp`, `ollama.cpp`/`ollama_chat.cpp`, `driver_server.cpp`/`main.cpp`, `cli_interactive.cpp`, `cli_studio.cpp`, `runtime_limits.{hpp,cpp}`) using Winsock2 (`ws2_32`), Win32 `LoadLibraryW`/`CreateProcessA`, `GetModuleFileNameW`, and `%LOCALAPPDATA%\SVpp\live-bridge`.
   - Implemented native Windows desktop host (`apps/svpp-studio/host/host_windows.cpp`) embedding Edge WebView2 (`ICoreWebView2`, static `WebView2LoaderStatic.lib`, per-monitor DPI v2, writable `%LOCALAPPDATA%\SVpp\WebView2` user-data dir for read-only MSIX `WindowsApps`) and STA-marshaled `IFileOpenDialog`/`IFileSaveDialog` pickers.
   - Added `packaging/windows/{AppxManifest.xml.in,svpp.rc,README.md,assets/*}` (`StoreLogo`, `Square44x44Logo`, `Square150x150Logo`, `Wide310x150Logo` + scale-200/unplated RGBA PNGs + multi-res `svpp.ico`), `scripts/package_windows_msix.ps1` (`MakeAppx.exe pack`, structural verification, optional `-SelfSign`), and `.github/workflows/windows-store-release.yml` (`windows-2025` x64 build, `svpp.exe` smoke sim, `.msix` pack, optional Partner Center `msstore-cli` upload).
-  - **Verified locally (macOS):** `./scripts/gate.sh` **ALL 6 STAGES PASSED** (`clang-format`, `dev` `275/275`, `clang-tidy` 0 warnings, DAG/purity/`<=1,200 LOC`, `asan-ubsan` `274/274`, `tsan` `274/274`, `release` `275/275`), XML/JSON/YAML manifest validation clean; **pending:** live Windows compilation & `.msix` pack on `windows-2025` GitHub Actions after push, and Partner Center `SVPP_MSIX_IDENTITY_NAME` / `SVPP_MSIX_PUBLISHER` once Windows developer enrollment completes.
+  - **Verified end-to-end (macOS + Windows `windows-2025`):**
+    - Local macOS: `./scripts/gate.sh` **ALL 6 STAGES PASSED** (`clang-format`, `dev` `275/275`, `clang-tidy` 0 warnings, DAG/purity/`<=1,200 LOC`, `asan-ubsan` `274/274`, `tsan` `274/274`, `release` `275/275`), frontend `npm test` (`13/13` files, `87/87` tests) + `npm run build` clean.
+    - Live Windows `windows-2025` CI (`Windows Store Release (MSIX)` run `47558962762` on `8de0e82`, `14m59s`): **ALL STEPS PASSED** — MSVC x64 C++23 `/W4 /WX` build (`svpp.exe` + `svpp-studio.exe` with `WebView2LoaderStatic.lib` + `svpp.rc`), live Windows simulation smoke test (`WIN_SMOKE_OK acc=42`), `MakeAppx.exe` pack (`SVpp-1.6.1.0-x64.msix`, `5,491,910` bytes), artifact uploaded (`svpp-windows-msix-1.6.1-x64`).
+    - Regular `svpp` `CI` (`8de0e82`) and `svlang` `Rust` CI (`a413774b`) both **PASSED**.
+    - **Pending:** Partner Center Windows developer enrollment + reserving `SV++` and setting repository variables `SVPP_MSIX_IDENTITY_NAME` / `SVPP_MSIX_PUBLISHER` / `SVPP_MSIX_PUBLISHER_DISPLAY_NAME`.
 
 - **Shared `svlang/sdk` (`ab5f4ffd`) IEEE 1800-2023 Conformance Integration (`libs/svpp_frontend/src/`, `libs/svpp_sim/src/`, `docs/api/cli-v1.md`):**
   - Integrated new `sv::syntax` / `sv::sema` enum & variant additions cleanly under `-Werror -fno-exceptions -fno-rtti`: `NetKind::{kUwire,kTriand,kTrior,kTrireg}` (`lower_scope.cpp`), `SvaPropExpr::Kind::{kIff,kImplies,kNexttime,kSNexttime,kSAlways}` + parameterized SVA bounds + `ConcurrentAssertDecl::Kind::kRestrict` (skipped per §16.14.4) + `AssignExpr` cloning (`lower_sva_ext.cpp`, strong `kAlways` end-of-sim handling in `kernel_sva_ext.cpp`), `ConstValue` `double`/`UnboundedConst` handling (`lower_modport_ifarray.cpp`, `lower_expr.cpp`, `lower_real_ip.cpp`, plus `SimSignal::is_real` readback in `kernel_expr.cpp`), and standalone typed assignment pattern `T'{...}` resolution (`lower_expr.cpp`).

@@ -445,7 +445,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
                                            .key_expr = std::move(ke)},
                 .width = lmeta.class_id.IsValid() ? 64u : lmeta.hvl_elem_width,
                 .is_signed = lmeta.class_id.IsValid() ? false : lmeta.hvl_elem_signed,
-                .four_state = false,
+                .four_state = lmeta.class_id.IsValid() ? false : lmeta.hvl_elem_four_state,
                 .hvl_kind = lmeta.hvl_elem_is_string
                                 ? ir::HvlKind::kString
                                 : (lmeta.class_id.IsValid() ? ir::HvlKind::kClassObject

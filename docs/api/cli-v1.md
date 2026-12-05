@@ -17,7 +17,7 @@ Lockfile: `schemas/cli_contract.v1.lock.json`.
 
 ## Frozen Subcommands
 
-`check`, `inspect`, `cone`, `x-origin`, `wave-window`, `diff-traces`, `diagnose`, `cosim`, `cocotb`, `cov-merge`, `cov-report`, `mcp`, `studio`
+`check`, `inspect`, `cone`, `x-origin`, `wave-window`, `diff-traces`, `diagnose`, `cosim`, `cocotb`, `batch`, `cov-merge`, `cov-report`, `mcp`, `studio`
 
 ## Full `sv++ --help` Output
 
@@ -35,6 +35,7 @@ Usage:
   sv++ diagnose    [options] <file.sv>
   sv++ cosim       [options] <dut.sv> [--ref <ref.sv|ref.vcd>]
   sv++ cocotb      [options] <file.sv>... --module <py_mod>
+  sv++ batch       [options] (<file.sv>... --run <spec>... | --suite <name>=<file.sv>...)
   sv++ cov-merge   <in1.xml> [in2.xml ...] -o <out.xml>
   sv++ cov-report  <db.xml> [--json]
   sv++ mcp         [--ui-bridge-dir <dir>] [--sim-only]
@@ -82,6 +83,7 @@ Simulation Options:
   -Wno-<id>               Suppress warning by code or slug (e.g. -Wno-W1501)
   --json                  Emit structured JSON result (`svpp.run/1`)
   --stats-json            Emit structured design/run stats (`svpp.stats/1`)
+  --junit <path>          Write JUnit XML test report to <path>
   -gui, --gui             Launch the SV++ desktop workbench
   -V, --version           Print version and exit
   -h, --help              Print this help and exit

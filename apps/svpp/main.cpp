@@ -442,6 +442,9 @@ int main(int argc, char** argv) {
     if (sub == "cocotb") {
       return HandleCocotbSubcommand(argc, argv);
     }
+    if (sub == "batch") {
+      return HandleBatchSubcommand(argc, argv);
+    }
     if (sub == "studio") {
       return HandleStudioSubcommand(argc, argv);
     }
@@ -467,6 +470,7 @@ int main(int argc, char** argv) {
   svpp::wavedb::FstDumpFilter fst_filter;
   std::optional<std::filesystem::path> save_ckpt_path;
   std::optional<std::filesystem::path> restart_ckpt_path;
+  std::optional<std::filesystem::path> junit_path;
   CovUvmCliOptions cov_uvm_opts;
   std::string backend_name = "scalar";
 
@@ -511,6 +515,10 @@ int main(int argc, char** argv) {
     }
     if (arg == "--stats-json") {
       stats_json = true;
+      continue;
+    }
+    if (arg == "--junit" && i + 1 < argc) {
+      junit_path = argv[++i];
       continue;
     }
     if (arg == "--strict-time-limit") {
@@ -826,8 +834,30 @@ int main(int argc, char** argv) {
     }
     return 128 + sig;
   }
-  if (res->assertions_failed > 0 || res->fatal_count > 0 || res->error_count > 0 ||
-      HasUvmReportErrors(res->stdout_text)) {
+  const bool run_failed = (res->assertions_failed > 0 || res->fatal_count > 0 ||
+                           res->error_count > 0 || HasUvmReportErrors(res->stdout_text));
+  if (junit_path.has_value()) {
+    const std::string tname =
+        in.files.empty() ? std::string("svpp") : in.files.front().stem().string();
+    std::string fail_msg;
+    if (run_failed) {
+      fail_msg = fmt::format("assertions_failed={} fatal={} error={}", res->assertions_failed,
+                             res->fatal_count, res->error_count);
+    }
+    const std::vector<JunitTestCase> cases = {JunitTestCase{
+        .classname = "svpp",
+        .name = tname,
+        .passed = !run_failed,
+        .wall_us = res->wall_us,
+        .failure_message = std::move(fail_msg),
+        .stdout_text = res->stdout_text,
+    }};
+    if (auto jst = WriteJunitReport(*junit_path, "svpp", cases); !jst.has_value()) {
+      PrintCliError(jst.error(), in.diag_opts, json_mode || stats_json);
+      return static_cast<int>(jst.error().CliExitCode());
+    }
+  }
+  if (run_failed) {
     return static_cast<int>(svpp::ExitCode::kRuntime);
   }
   return static_cast<int>(svpp::ExitCode::kOk);

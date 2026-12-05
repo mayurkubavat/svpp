@@ -86,7 +86,21 @@ struct DynArraySlot {
   uint32_t elem_width = 32;
   bool elem_signed = true;
   bool elem_string = false;
+  int64_t index_lo = 0;
+  bool index_descending = false;
   std::vector<HvlValue> elems;
+
+  [[nodiscard]] std::optional<size_t> ResolveIndex(int64_t raw_idx) const noexcept {
+    const auto n = static_cast<int64_t>(elems.size());
+    if (n <= 0) {
+      return std::nullopt;
+    }
+    const int64_t off = index_descending ? (index_lo + n - 1 - raw_idx) : (raw_idx - index_lo);
+    if (off < 0 || off >= n) {
+      return std::nullopt;
+    }
+    return static_cast<size_t>(off);
+  }
 };
 
 struct AssocArraySlot {
@@ -135,7 +149,9 @@ class HvlHeap {
   [[nodiscard]] QueueSlot* GetQueue(uint32_t handle) noexcept;
 
   [[nodiscard]] uint32_t AllocDynArray(uint32_t elem_width, bool elem_signed,
-                                       bool elem_string = false);
+                                       bool elem_string = false, uint32_t fixed_size = 0,
+                                       bool elem_four_state = false, int64_t index_lo = 0,
+                                       bool index_descending = false);
   [[nodiscard]] DynArraySlot* GetDynArray(uint32_t handle) noexcept;
 
   [[nodiscard]] uint32_t AllocAssocArray(uint32_t elem_width, bool elem_signed, bool key_is_string);

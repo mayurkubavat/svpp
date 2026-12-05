@@ -71,7 +71,10 @@ Logic4 Kernel::Impl::AllocInitialLocalValue(const ir::LocalSlotMeta& m) {
   }
   if (m.hvl_kind == ir::HvlKind::kDynArray) {
     return Logic4::FromU64(
-        64, hvl_heap.AllocDynArray(m.hvl_elem_width, m.hvl_elem_signed, m.hvl_elem_is_string),
+        64,
+        hvl_heap.AllocDynArray(m.hvl_elem_width, m.hvl_elem_signed, m.hvl_elem_is_string,
+                               m.fixed_array_size, m.hvl_elem_four_state, m.fixed_array_lo,
+                               m.fixed_array_descending),
         false);
   }
   if (m.hvl_kind == ir::HvlKind::kAssocArray) {

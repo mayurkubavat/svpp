@@ -78,6 +78,18 @@ void PrintCliError(const svpp::Error& err, const DiagCliOptions& opts, bool lega
 bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
                             std::optional<uint64_t>& max_time, svpp::Status& err_out);
 
+struct JunitTestCase {
+  std::string classname;
+  std::string name;
+  bool passed = true;
+  uint64_t wall_us = 0;
+  std::string failure_message;
+  std::string stdout_text;
+};
+
+svpp::Status WriteJunitReport(const std::filesystem::path& out_path, std::string_view suite_name,
+                              const std::vector<JunitTestCase>& cases);
+int HandleBatchSubcommand(int argc, char** argv);
 int HandleCheckSubcommand(int argc, char** argv);
 int HandleEvidenceSubcommand(std::string_view subcmd, int argc, char** argv);
 int HandleDiagnoseSubcommand(int argc, char** argv);

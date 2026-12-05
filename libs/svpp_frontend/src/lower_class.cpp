@@ -204,6 +204,8 @@ void Lowerer::RegisterAllClassDefinitions() {
         std::optional<uint32_t> key_eid;
         const bool elem_is_str = (frt.kind == lang::BaseTypeKind::kString);
         uint32_t fixed_arr_sz = 0;
+        int64_t fixed_arr_lo = 0;
+        bool fixed_arr_desc = false;
         if (!f.unpacked_dims.empty()) {
           const lang::RangeDim& ud = f.unpacked_dims[0];
           if (ud.kind == lang::RangeDim::Kind::kDynamic) {
@@ -236,6 +238,8 @@ void Lowerer::RegisterAllClassDefinitions() {
                                                        .ToU64()
                                                        .value_or(0));
               fixed_arr_sz = static_cast<uint32_t>(std::abs(hi - lo) + 1);
+              fixed_arr_lo = std::min(hi, lo);
+              fixed_arr_desc = (hi > lo);
             }
           }
         }
@@ -280,6 +284,8 @@ void Lowerer::RegisterAllClassDefinitions() {
             .is_array = is_array,
             .is_dynamic_array = is_dyn_array,
             .fixed_array_size = fixed_arr_sz,
+            .fixed_array_lo = fixed_arr_lo,
+            .fixed_array_descending = fixed_arr_desc,
             .elem_width = frt.width,
             .elem_signed = frt.is_signed,
             .hvl_key_is_string = key_is_str,
@@ -353,6 +359,9 @@ uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
   ClassId key_cid = ClassId::Invalid();
   std::optional<uint32_t> key_eid;
   const bool elem_is_str = (rt.kind == lang::BaseTypeKind::kString);
+  uint32_t fixed_arr_sz = 0;
+  int64_t fixed_arr_lo = 0;
+  bool fixed_arr_desc = false;
   if (!unpacked_dims.empty()) {
     const lang::RangeDim& ud = unpacked_dims[0];
     if (ud.kind == lang::RangeDim::Kind::kQueue) {
@@ -366,6 +375,17 @@ uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
       key_eid = aki->key_enum_id;
     } else {
       hk = ir::HvlKind::kDynArray;
+      const size_t eval_sc = sidx.value_or(0);
+      if (ud.kind == lang::RangeDim::Kind::kSize && ud.msb != nullptr) {
+        const auto sz = EvalStaticI64(*ud.msb, eval_sc).value_or(1);
+        fixed_arr_sz = static_cast<uint32_t>(std::max<int64_t>(0, sz));
+      } else if (ud.msb != nullptr && ud.lsb != nullptr) {
+        const int64_t hi = EvalStaticI64(*ud.msb, eval_sc).value_or(0);
+        const int64_t lo = EvalStaticI64(*ud.lsb, eval_sc).value_or(0);
+        fixed_arr_sz = static_cast<uint32_t>(std::abs(hi - lo) + 1);
+        fixed_arr_lo = std::min(hi, lo);
+        fixed_arr_desc = (hi > lo);
+      }
     }
   }
   ClassId cid = ClassId::Invalid();
@@ -388,10 +408,14 @@ uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
   ir::LocalSlotMeta& meta = (*fb.slots)[slot];
   meta.hvl_elem_width = rt.width;
   meta.hvl_elem_signed = rt.is_signed;
+  meta.hvl_elem_four_state = rt.four_state;
   meta.hvl_key_is_string = key_is_str;
   meta.hvl_key_class_id = key_cid;
   meta.hvl_key_enum_id = key_eid;
   meta.hvl_elem_is_string = elem_is_str;
+  meta.fixed_array_size = fixed_arr_sz;
+  meta.fixed_array_lo = fixed_arr_lo;
+  meta.fixed_array_descending = fixed_arr_desc;
   return slot;
 }
 

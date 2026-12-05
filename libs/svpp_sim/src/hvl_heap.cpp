@@ -109,17 +109,30 @@ QueueSlot* HvlHeap::GetQueue(uint32_t handle) noexcept {
   return (handle > 0u && handle < queues_.size()) ? &queues_[handle] : nullptr;
 }
 
-uint32_t HvlHeap::AllocDynArray(uint32_t elem_width, bool elem_signed, bool elem_string) {
-  if (!TryAccountBytes(sizeof(DynArraySlot))) {
+uint32_t HvlHeap::AllocDynArray(uint32_t elem_width, bool elem_signed, bool elem_string,
+                                uint32_t fixed_size, bool elem_four_state, int64_t index_lo,
+                                bool index_descending) {
+  const uint64_t cost = sizeof(DynArraySlot) + static_cast<uint64_t>(fixed_size) * sizeof(HvlValue);
+  if (!TryAccountBytes(cost)) {
     return 0u;
   }
   const auto id = static_cast<uint32_t>(dyn_arrays_.size());
-  dyn_arrays_.push_back(DynArraySlot{
+  DynArraySlot slot{
       .elem_width = elem_width,
       .elem_signed = elem_signed,
       .elem_string = elem_string,
+      .index_lo = index_lo,
+      .index_descending = index_descending,
       .elems = {},
-  });
+  };
+  if (fixed_size > 0u) {
+    const HvlValue fill =
+        elem_string ? HvlValue::FromString({})
+                    : HvlValue::FromLogic(elem_four_state ? Logic4::AllX(elem_width)
+                                                          : Logic4::Zero(elem_width, elem_signed));
+    slot.elems.assign(fixed_size, fill);
+  }
+  dyn_arrays_.push_back(std::move(slot));
   return id;
 }
 

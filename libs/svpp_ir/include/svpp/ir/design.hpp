@@ -105,6 +105,7 @@ struct SimSignal {
   bool hvl_elem_is_string = false;  ///< For `kQueue`/`kDynArray`: true if element type is `string`.
   uint32_t hvl_elem_width = 32;
   bool hvl_elem_signed = true;
+  bool hvl_elem_four_state = false;
   bool is_port = false;
   bool is_input_port = false;
   bool is_inout = false;
@@ -951,10 +952,14 @@ struct LocalSlotMeta {
   std::optional<uint32_t> enum_id;
   uint32_t hvl_elem_width = 32;
   bool hvl_elem_signed = true;
+  bool hvl_elem_four_state = false;
   bool hvl_key_is_string = false;
   ClassId hvl_key_class_id = ClassId::Invalid();
   std::optional<uint32_t> hvl_key_enum_id;
   bool hvl_elem_is_string = false;
+  uint32_t fixed_array_size = 0;
+  int64_t fixed_array_lo = 0;
+  bool fixed_array_descending = false;
   Logic4 init_val = Logic4::Zero(32, true);
   std::string init_str;
 };
@@ -978,6 +983,8 @@ struct ClassFieldMeta {
   bool is_array = false;
   bool is_dynamic_array = false;
   uint32_t fixed_array_size = 0;
+  int64_t fixed_array_lo = 0;
+  bool fixed_array_descending = false;
   uint32_t elem_width = 32;
   bool elem_signed = true;
   bool hvl_key_is_string = false;

@@ -631,4 +631,86 @@ endmodule
   EXPECT_EQ(ReadU64(*res.design, kernel, "top.struct_ok"), 1u);
 }
 
+// 8. IEEE 1800-2023 §6.8 / §7.4.2: Procedural-local & class-field fixed-size unpacked arrays
+//    in `initial`, `task`, and `function` — covering zero-based, parameterized `[0:N-1]`,
+//    non-zero `[4:7]`, descending `[7:4]`, compound ops (`++`, `+=`), and 4-state `X` init.
+TEST(SvppIeeeGotchasTest, ProceduralLocalAndClassFixedUnpackedArrays) {
+  constexpr const char* kSrc = R"sv(
+class arr_box;
+  int asc[4:7];
+  int desc[7:4];
+  function int sum_box();
+    asc[4] = 10;
+    asc[7] = 20;
+    desc[7] = 30;
+    desc[4] = 40;
+    return asc[4] + asc[7] + desc[7] + desc[4];
+  endfunction
+endclass
+
+module top #(parameter int N = 4);
+  int init_ok;
+  int task_ok;
+  int func_ok;
+  int bounds_ok;
+  int x_init_ok;
+  int class_ok;
+
+  task automatic run_task(output int ok_o);
+    int hits[0:N-1];
+    for (int i = 0; i < N; i++) hits[i] = 0;
+    hits[0] = 10;
+    hits[1]++;
+    hits[2] += 5;
+    hits[3] = hits[0] + hits[1] + hits[2];
+    ok_o = (hits[0] == 10 && hits[1] == 1 && hits[2] == 5 && hits[3] == 16) ? 1 : 0;
+  endtask
+
+  function automatic int run_func();
+    int a[4];
+    a[0] = 7;
+    a[1] = a[0] + 3;
+    a[2] = a[1] * 2;
+    return a[2];
+  endfunction
+
+  initial begin
+    logic [31:0] mem[0:3];
+    int shifted[4:7];
+    int rev[7:4];
+    arr_box box = new();
+
+    x_init_ok = ($isunknown(mem[0]) && $isunknown(mem[3])) ? 1 : 0;
+    mem[0] = 32'hDEAD_BEEF;
+    mem[1] = 32'h1234_5678;
+    init_ok = (mem[0] == 32'hDEAD_BEEF && mem[1] == 32'h1234_5678) ? 1 : 0;
+
+    run_task(task_ok);
+    func_ok = (run_func() == 20) ? 1 : 0;
+
+    shifted[4] = 11;
+    shifted[7] = 22;
+    rev[7] = 33;
+    rev[4] = 44;
+    bounds_ok = (shifted[4] == 11 && shifted[7] == 22 && rev[7] == 33 && rev[4] == 44) ? 1 : 0;
+
+    class_ok = (box.sum_box() == 100) ? 1 : 0;
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto res = CompileSv(kSrc, "gotchas_local_fixed_unpacked_arrays.sv");
+  ASSERT_TRUE(res.Ok()) << FormatErrors(res);
+  Kernel kernel(*res.design);
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.x_init_ok"), 1u);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.init_ok"), 1u);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.task_ok"), 1u);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.func_ok"), 1u);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.bounds_ok"), 1u);
+  EXPECT_EQ(ReadU64(*res.design, kernel, "top.class_ok"), 1u);
+}
+
 }  // namespace

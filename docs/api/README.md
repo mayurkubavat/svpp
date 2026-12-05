@@ -12,7 +12,7 @@ This directory contains the generated API documentation and **v1 stability contr
 | **IEEE 1800 DPI-C / VPI C Headers** | **Frozen v1.0** | Standard `svdpi.h` & `vpi_user.h` C ABI + `svpp_dpi_invoke_export*` | [cpp-sdk-v1.md](cpp-sdk-v1.md) |
 | **JSON Wire Contracts (`svpp.*/1`)** | **Frozen v1.0** | 7 versioned JSON Schemas in `schemas/`; additive-only fields | [schemas-v1.md](schemas-v1.md) |
 | **MCP Tool Surface (`sv++ mcp`)** | **Frozen v1.0** | 34 locked tools in `schemas/mcp_tools.v1.lock.json`; no removals or breaking required params | [mcp-tools-v1.md](mcp-tools-v1.md) |
-| **CLI Subcommands, Flags & Exit Codes** | **Frozen v1.0** | 13 subcommands & 42 flags locked in `schemas/cli_contract.v1.lock.json` | [cli-v1.md](cli-v1.md) |
+| **CLI Subcommands, Flags & Exit Codes** | **Frozen v1.0** | 14 subcommands & 43 flags locked in `schemas/cli_contract.v1.lock.json` | [cli-v1.md](cli-v1.md) |
 | **Internal C++ Libraries (`svpp_lang`, `svpp_ir`, `svpp_sim`, ...)** | **Internal** | Evolving implementation modules behind `svpp::v1`; documented for contributors | [cpp-sdk-v1.md](cpp-sdk-v1.md#internal-c23-library-headers) |
 
 ## Regenerating & Verifying

@@ -43,6 +43,7 @@ void PrintHelp() {
       "  sv++ diagnose    [options] <file.sv>\n"
       "  sv++ cosim       [options] <dut.sv> [--ref <ref.sv|ref.vcd>]\n"
       "  sv++ cocotb      [options] <file.sv>... --module <py_mod>\n"
+      "  sv++ batch       [options] (<file.sv>... --run <spec>... | --suite <name>=<file.sv>...)\n"
       "  sv++ cov-merge   <in1.xml> [in2.xml ...] -o <out.xml>\n"
       "  sv++ cov-report  <db.xml> [--json]\n"
       "  sv++ mcp         [--ui-bridge-dir <dir>] [--sim-only]\n"
@@ -86,6 +87,7 @@ void PrintHelp() {
       "  -Wno-<id>               Suppress warning by code or slug (e.g. -Wno-W1501)\n"
       "  --json                  Emit structured JSON result (`svpp.run/1`)\n"
       "  --stats-json            Emit structured design/run stats (`svpp.stats/1`)\n"
+      "  --junit <path>          Write JUnit XML test report to <path>\n"
       "  -gui, --gui             Launch the SV++ desktop workbench\n"
       "  -V, --version           Print version and exit\n"
       "  -h, --help              Print this help and exit\n",

@@ -172,24 +172,14 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
     if (auto* obj = hvl_heap.GetObject(oid); obj != nullptr) {
       for (size_t i = 0; i < cdef.fields.size(); ++i) {
         if (cdef.fields[i].is_array) {
-          const uint64_t fixed_bytes =
-              static_cast<uint64_t>(cdef.fields[i].fixed_array_size) * sizeof(HvlValue);
-          if (fixed_bytes > 0u && !CheckHeapBudget(fixed_bytes)) {
-            return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
-          }
-          const uint32_t dh =
-              hvl_heap.AllocDynArray(cdef.fields[i].elem_width, cdef.fields[i].elem_signed, false);
+          const uint32_t dh = hvl_heap.AllocDynArray(
+              cdef.fields[i].elem_width, cdef.fields[i].elem_signed,
+              cdef.fields[i].hvl_elem_is_string, cdef.fields[i].fixed_array_size,
+              cdef.fields[i].four_state, cdef.fields[i].fixed_array_lo,
+              cdef.fields[i].fixed_array_descending);
           if (dh == 0u) {
-            hvl_heap.ReleaseBytes(fixed_bytes);
             ReportHeapLimitIfExceeded();
             return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
-          }
-          if (cdef.fields[i].fixed_array_size > 0u) {
-            if (auto* da = hvl_heap.GetDynArray(dh); da != nullptr) {
-              da->elems.resize(cdef.fields[i].fixed_array_size,
-                               HvlValue::FromLogic(Logic4::Zero(cdef.fields[i].elem_width,
-                                                                cdef.fields[i].elem_signed)));
-            }
           }
           // Re-fetch obj after potential vector growth (AllocDynArray touches dyn_arrays_, not
           // objects_)
@@ -428,11 +418,15 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
   }
   if (rd.kind == ir::HvlKind::kDynArray) {
     if (const auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
-      const auto pos = static_cast<size_t>(kv.logic.ToU64().value_or(0));
-      if (pos < da->elems.size()) {
-        const HvlValue& e = da->elems[pos];
+      const auto raw_idx =
+          static_cast<int64_t>(kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
+      if (const auto pos = da->ResolveIndex(raw_idx); pos.has_value()) {
+        const HvlValue& e = da->elems[*pos];
         return EvalVal{.is_string = e.is_string, .logic = e.bits, .str = e.str};
       }
+      return EvalVal{.is_string = da->elem_string,
+                     .logic = Logic4::Zero(da->elem_width, da->elem_signed),
+                     .str = {}};
     }
     return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
   }

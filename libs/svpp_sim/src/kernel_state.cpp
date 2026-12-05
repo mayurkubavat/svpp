@@ -403,7 +403,8 @@ Logic4 Kernel::Impl::CloneContainerIfNeeded(ir::HvlKind dst_hk, ir::HvlKind src_
       }
     } else if (const auto* src = hvl_heap.GetDynArray(src_h); src != nullptr) {
       const uint32_t dst_h =
-          hvl_heap.AllocDynArray(src->elem_width, src->elem_signed, src->elem_string);
+          hvl_heap.AllocDynArray(src->elem_width, src->elem_signed, src->elem_string, 0u, false,
+                                 src->index_lo, src->index_descending);
       const auto* src2 = hvl_heap.GetDynArray(src_h);
       auto* dst = hvl_heap.GetDynArray(dst_h);
       if (src2 != nullptr && dst != nullptr) {
@@ -554,9 +555,10 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
             }
           } else if (target.kind == ir::HvlKind::kDynArray) {
             if (auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
-              const auto pos = static_cast<size_t>(kv.logic.ToU64().value_or(0));
-              if (pos < da->elems.size()) {
-                da->elems[pos] = hv;
+              const auto raw_idx = static_cast<int64_t>(
+                  kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
+              if (const auto pos = da->ResolveIndex(raw_idx); pos.has_value()) {
+                da->elems[*pos] = hv;
               }
             }
           } else if (target.kind == ir::HvlKind::kAssocArray) {
