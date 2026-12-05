@@ -159,7 +159,7 @@ jobs:
 
       - name: Publish MSIX to Microsoft Store (Partner Center API)
         if: steps.meta.outputs.should_publish == 'true'
-        uses: microsoft/setup-msstore-cli@v1.0
+        uses: microsoft/setup-msstore-cli@v1
         with:
           tenant-id: ${{ secrets.MSSTORE_TENANT_ID }}
           client-id: ${{ secrets.MSSTORE_CLIENT_ID }}
