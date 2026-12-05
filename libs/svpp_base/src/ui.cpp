@@ -1,7 +1,11 @@
 #include "svpp/base/ui.hpp"
 
 #include <fmt/format.h>
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 #include <yyjson.h>
 
 #include <algorithm>
@@ -14,6 +18,14 @@
 namespace svpp {
 
 namespace {
+
+long CurrentProcessId() noexcept {
+#ifdef _WIN32
+  return static_cast<long>(::_getpid());
+#else
+  return static_cast<long>(::getpid());
+#endif
+}
 
 struct MutDocDeleter {
   void operator()(yyjson_mut_doc* doc) const noexcept {
@@ -589,7 +601,7 @@ Status WriteAtomicFile(const std::filesystem::path& target, std::string_view con
           Error::Make(ErrorCode::kIo, fmt::format("create_directories failed: {}", ec.message())));
     }
   }
-  const auto pid = static_cast<long>(::getpid());
+  const auto pid = CurrentProcessId();
   const auto now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
   const std::filesystem::path tmp =
       target.parent_path() / fmt::format(".{}.tmp.{}.{}", target.filename().string(), pid, now_ns);
@@ -654,7 +666,7 @@ UiState FileMailboxUiBridge::Apply(const UiCommand& cmd) {
     return fallback_.Apply(cmd);
   }
   ++seq_;
-  const auto id = fmt::format("{}-{}", static_cast<long>(::getpid()), seq_);
+  const auto id = fmt::format("{}-{}", CurrentProcessId(), seq_);
   const std::filesystem::path cmd_path =
       bridge_dir_ / "inbox" / fmt::format("cmd-{:06}-{}.json", seq_, id);
   const std::filesystem::path ack_path = bridge_dir_ / "outbox" / fmt::format("ack-{}.json", id);

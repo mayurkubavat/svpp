@@ -1,6 +1,4 @@
 #include <fmt/format.h>
-#include <poll.h>
-#include <sys/socket.h>
 #include <yyjson.h>
 
 #include <algorithm>
@@ -183,7 +181,7 @@ Result<ChatResponse> OllamaClient::ChatStream(const ChatRequest& req,
   const uint32_t idle_timeout_ms = std::max<uint32_t>(250u, endpoint_.timeout_ms);
   const std::string req_body = BuildChatRequestJson(req);
 
-  SVPP_ASSIGN_OR_RETURN(int raw_fd,
+  SVPP_ASSIGN_OR_RETURN(detail::NativeSocket raw_fd,
                         detail::ConnectLoopback(endpoint_.port, idle_timeout_ms, cancel));
   detail::SocketGuard sock(raw_fd);
 
@@ -298,24 +296,21 @@ Result<ChatResponse> OllamaClient::ChatStream(const ChatRequest& req,
     }
     const int wait_ms =
         static_cast<int>(std::min<int64_t>(50, static_cast<int64_t>(idle_timeout_ms) - idle_ms));
-    pollfd pfd{};
-    pfd.fd = sock.fd;
-    pfd.events = POLLIN;
-    const int ready = ::poll(&pfd, 1, std::max(1, wait_ms));
-    if (ready < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
+    const int ready = detail::PollReadable(sock.fd, std::max(1, wait_ms));
+    if (ready == -1) {
+      continue;
+    }
+    if (ready < -1) {
       return std::unexpected(Error::Make(ErrorCode::kIo, "poll failed reading Ollama chat stream"));
     }
     if (ready == 0) {
       continue;
     }
-    const ssize_t n = ::recv(sock.fd, buf.data(), buf.size(), 0);
-    if (n < 0) {
-      if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-        continue;
-      }
+    const ptrdiff_t n = detail::RecvNonBlocking(sock.fd, buf.data(), buf.size());
+    if (n == -1) {
+      continue;
+    }
+    if (n < -1) {
       return std::unexpected(Error::Make(ErrorCode::kIo, "failed reading Ollama chat stream"));
     }
     if (n == 0) {

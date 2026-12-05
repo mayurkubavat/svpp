@@ -61,9 +61,17 @@ class DriverServer {
   void WorkerLoop();
   /// Handles a client connection. Returns true if ownership of `client_fd` was
   /// transferred to an SSE subscriber thread (caller must NOT close it).
-  bool HandleClient(int client_fd);
-  bool DispatchSseClient(int client_fd);
-  void ServeSseClient(int client_fd, const std::shared_ptr<SseSlot>& slot);
+#ifdef _WIN32
+  using SocketHandle = intptr_t;
+  static constexpr SocketHandle kInvalidSocketHandle = static_cast<SocketHandle>(-1);
+#else
+  using SocketHandle = int;
+  static constexpr SocketHandle kInvalidSocketHandle = -1;
+#endif
+
+  bool HandleClient(SocketHandle client_fd);
+  bool DispatchSseClient(SocketHandle client_fd);
+  void ServeSseClient(SocketHandle client_fd, const std::shared_ptr<SseSlot>& slot);
   void ReapFinishedSseSlotsLocked();
 
   StudioController& controller_;
@@ -72,7 +80,7 @@ class DriverServer {
   uint16_t bound_port_ = 0;
   uint32_t bound_addr_host_ = 0;
   bool used_ephemeral_fallback_ = false;
-  int listen_fd_ = -1;
+  SocketHandle listen_fd_ = kInvalidSocketHandle;
   std::atomic<bool> running_{false};
 
   std::thread accept_thread_;
@@ -80,7 +88,7 @@ class DriverServer {
 
   std::mutex queue_mu_;
   std::condition_variable queue_cv_;
-  std::deque<int> pending_fds_;
+  std::deque<SocketHandle> pending_fds_;
 
   std::mutex sse_mu_;
   std::vector<std::shared_ptr<SseSlot>> sse_slots_;

@@ -72,6 +72,19 @@
         "CMAKE_CXX_COMPILER": "clang++",
         "CMAKE_BUILD_TYPE": "Release"
       }
+    },
+    {
+      "name": "windows-release",
+      "displayName": "Windows MSVC Release (Sim-Only Store/Direct)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "SVPP_BUILD_TESTS": "OFF",
+        "SVPP_ENABLE_CRAVE": "OFF",
+        "SVPP_ENABLE_FC4SC": "OFF",
+        "SVPP_ENABLE_LP": "OFF",
+        "SVPP_USE_STATIC_FMT": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -80,7 +93,8 @@
     { "name": "asan-ubsan", "configurePreset": "asan-ubsan" },
     { "name": "tsan", "configurePreset": "tsan" },
     { "name": "linux-gcc", "configurePreset": "linux-gcc" },
-    { "name": "linux-clang", "configurePreset": "linux-clang" }
+    { "name": "linux-clang", "configurePreset": "linux-clang" },
+    { "name": "windows-release", "configurePreset": "windows-release" }
   ],
   "testPresets": [
     {

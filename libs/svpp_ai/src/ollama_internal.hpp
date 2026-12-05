@@ -18,6 +18,14 @@ namespace svpp::ai::detail {
 
 using Clock = std::chrono::steady_clock;
 
+#ifdef _WIN32
+using NativeSocket = intptr_t;
+inline constexpr NativeSocket kInvalidSocket = static_cast<NativeSocket>(-1);
+#else
+using NativeSocket = int;
+inline constexpr NativeSocket kInvalidSocket = -1;
+#endif
+
 inline constexpr int kSendFlags =
 #ifdef MSG_NOSIGNAL
     MSG_NOSIGNAL;
@@ -32,17 +40,22 @@ inline constexpr int kSendFlags =
 [[nodiscard]] Status ValidateStatusLine(std::string_view headers);
 [[nodiscard]] std::string BuildHttpRequest(std::string_view method, std::string_view path,
                                            uint16_t port, std::string_view body);
-[[nodiscard]] Result<int> ConnectLoopback(uint16_t port, uint32_t timeout_ms,
-                                          const std::atomic<bool>* cancel);
-[[nodiscard]] Status SendAll(int fd, std::string_view data, uint32_t timeout_ms,
+[[nodiscard]] Result<NativeSocket> ConnectLoopback(uint16_t port, uint32_t timeout_ms,
+                                                   const std::atomic<bool>* cancel);
+[[nodiscard]] Status SendAll(NativeSocket fd, std::string_view data, uint32_t timeout_ms,
                              const std::atomic<bool>* cancel);
+/// Polls a socket for readability (`wait_ms` > 0). Returns >0 if ready, 0 on timeout,
+/// -1 on transient EINTR, -2 on fatal error.
+[[nodiscard]] int PollReadable(NativeSocket fd, int wait_ms) noexcept;
+/// Non-blocking recv wrapper. Returns >0 bytes, 0 on EOF, -1 on would-block/EINTR, -2 on error.
+[[nodiscard]] ptrdiff_t RecvNonBlocking(NativeSocket fd, char* buf, size_t len) noexcept;
 
 struct SocketGuard {
-  int fd = -1;
+  NativeSocket fd = kInvalidSocket;
   ~SocketGuard();
   SocketGuard(const SocketGuard&) = delete;
   SocketGuard& operator=(const SocketGuard&) = delete;
-  explicit SocketGuard(int f) : fd(f) {}
+  explicit SocketGuard(NativeSocket f) : fd(f) {}
 };
 
 /// Incremental HTTP/1.1 `Transfer-Encoding: chunked` decoder.

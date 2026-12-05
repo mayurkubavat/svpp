@@ -6,12 +6,23 @@
 // client library.
 // =============================================================================
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <arpa/inet.h>
-#include <fmt/format.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+#endif
+#include <fmt/format.h>
 #include <yyjson.h>
 
 #include <algorithm>
@@ -78,6 +89,27 @@ struct HttpResponse {
 
 svpp::Result<HttpResponse> PostLoopbackJson(uint16_t port, std::string_view path,
                                             std::string_view body) {
+#ifdef _WIN32
+  static const bool wsa_ok = []() noexcept {
+    WSADATA wsa{};
+    return ::WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+  }();
+  if (!wsa_ok) {
+    return std::unexpected(
+        svpp::Error::Make(svpp::ErrorCode::kIo, "sv++ studio: WSAStartup failed"));
+  }
+  const SOCKET fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd == INVALID_SOCKET) {
+    return std::unexpected(svpp::Error::Make(
+        svpp::ErrorCode::kIo,
+        fmt::format("sv++ studio: socket() failed (err={})", ::WSAGetLastError())));
+  }
+  const DWORD timeout_ms = 10000;
+  (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms),
+                     sizeof(timeout_ms));
+  (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout_ms),
+                     sizeof(timeout_ms));
+#else
   const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0) {
     return std::unexpected(
@@ -90,6 +122,7 @@ svpp::Result<HttpResponse> PostLoopbackJson(uint16_t port, std::string_view path
   tv.tv_usec = 0;
   (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
   (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
 
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
@@ -97,11 +130,19 @@ svpp::Result<HttpResponse> PostLoopbackJson(uint16_t port, std::string_view path
   addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
   if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+#ifdef _WIN32
+    const int err = ::WSAGetLastError();
+    ::closesocket(fd);
+    return std::unexpected(svpp::Error::Make(
+        svpp::ErrorCode::kIo,
+        fmt::format("sv++ studio: cannot connect to 127.0.0.1:{} (err={})", port, err)));
+#else
     const int err = errno;
     ::close(fd);
     return std::unexpected(svpp::Error::Make(
         svpp::ErrorCode::kIo,
         fmt::format("sv++ studio: cannot connect to 127.0.0.1:{} ({})", port, std::strerror(err))));
+#endif
   }
 
   const std::string req = fmt::format(
@@ -116,18 +157,37 @@ svpp::Result<HttpResponse> PostLoopbackJson(uint16_t port, std::string_view path
 
   size_t total_sent = 0;
   while (total_sent < req.size()) {
+#ifdef _WIN32
+    const int chunk = static_cast<int>(std::min<size_t>(req.size() - total_sent, 65536u));
+    const int n = ::send(fd, req.data() + total_sent, chunk, 0);
+    if (n <= 0) {
+      ::closesocket(fd);
+      return std::unexpected(
+          svpp::Error::Make(svpp::ErrorCode::kIo, "sv++ studio: failed sending HTTP request"));
+    }
+#else
     const ssize_t n = ::send(fd, req.data() + total_sent, req.size() - total_sent, 0);
     if (n <= 0) {
       ::close(fd);
       return std::unexpected(
           svpp::Error::Make(svpp::ErrorCode::kIo, "sv++ studio: failed sending HTTP request"));
     }
+#endif
     total_sent += static_cast<size_t>(n);
   }
 
   std::string raw;
   std::array<char, 4096> buf{};
   while (true) {
+#ifdef _WIN32
+    const int n = ::recv(fd, buf.data(), static_cast<int>(buf.size()), 0);
+    if (n == SOCKET_ERROR) {
+      if (::WSAGetLastError() == WSAEINTR) {
+        continue;
+      }
+      break;
+    }
+#else
     const ssize_t n = ::recv(fd, buf.data(), buf.size(), 0);
     if (n < 0) {
       if (errno == EINTR) {
@@ -135,12 +195,17 @@ svpp::Result<HttpResponse> PostLoopbackJson(uint16_t port, std::string_view path
       }
       break;
     }
+#endif
     if (n == 0) {
       break;
     }
     raw.append(buf.data(), static_cast<size_t>(n));
   }
+#ifdef _WIN32
+  ::closesocket(fd);
+#else
   ::close(fd);
+#endif
 
   const size_t hdr_end = raw.find("\r\n\r\n");
   if (hdr_end == std::string::npos) {

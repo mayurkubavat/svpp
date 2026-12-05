@@ -20,4 +20,8 @@ target_link_libraries(svpp_ai
     fmt::fmt
 )
 
+if(WIN32)
+  target_link_libraries(svpp_ai PRIVATE ws2_32)
+endif()
+
 svpp_apply_strict_cxx(svpp_ai)

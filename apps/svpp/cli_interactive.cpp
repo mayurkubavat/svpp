@@ -1,5 +1,11 @@
 #include <fmt/format.h>
+#ifdef _WIN32
+#include <io.h>
+
+#include <cstdio>
+#else
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -115,7 +121,11 @@ void EmitRunDeltaStdout(std::ostream& out, const svpp::sim::RunResult& res, size
 
 int RunInteractiveConsole(svpp::ir::SimDesign& design, svpp::sim::Kernel& kernel,
                           svpp::wavedb::WaveDb& wavedb, std::istream& in, std::ostream& out) {
+#ifdef _WIN32
+  const bool interactive_tty = (::_isatty(::_fileno(stdin)) != 0);
+#else
   const bool interactive_tty = (::isatty(STDIN_FILENO) != 0);
+#endif
   size_t printed_stdout_len = 0;
 
   if (interactive_tty) {

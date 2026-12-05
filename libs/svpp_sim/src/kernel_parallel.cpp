@@ -14,7 +14,7 @@
 #ifdef __APPLE__
 #include <pthread/qos.h>
 #endif
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__x86_64__) || defined(_M_X64) || defined(_M_ARM64)
 #include <immintrin.h>
 #endif
 
@@ -32,6 +32,8 @@ constexpr uint32_t kSpinPauseIters = 12000u;
 inline void CpuRelax() noexcept {
 #if defined(__aarch64__) || defined(__arm64__)
   __builtin_arm_yield();
+#elif defined(_M_ARM64)
+  __yield();
 #elif defined(__x86_64__) || defined(_M_X64)
   _mm_pause();
 #else

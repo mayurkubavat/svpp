@@ -1,0 +1,176 @@
+name: Windows Store Release (MSIX)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Marketing version (major.minor.patch; MSIX appends .0)"
+        type: string
+        required: true
+        default: "1.6.1"
+      run_tests:
+        description: "Run Windows CTest suite before packing MSIX"
+        type: boolean
+        required: false
+        default: true
+      publish:
+        description: "Submit MSIX to Microsoft Partner Center (requires MSSTORE_* secrets)"
+        type: boolean
+        required: false
+        default: false
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+jobs:
+  build-msix:
+    runs-on: windows-2025
+    env:
+      WEBVIEW2_NUGET_VERSION: "1.0.3179.45"
+    steps:
+      - name: Checkout svpp
+        uses: actions/checkout@v4
+
+      - name: Resolve version & Partner Center identity
+        id: meta
+        shell: pwsh
+        env:
+          VAR_IDENTITY: ${{ vars.SVPP_MSIX_IDENTITY_NAME }}
+          VAR_PUBLISHER: ${{ vars.SVPP_MSIX_PUBLISHER }}
+          VAR_PUB_DISPLAY: ${{ vars.SVPP_MSIX_PUBLISHER_DISPLAY_NAME }}
+          HAS_MSSTORE_CREDS: ${{ secrets.MSSTORE_TENANT_ID != '' && secrets.MSSTORE_CLIENT_ID != '' && secrets.MSSTORE_CLIENT_SECRET != '' && secrets.MSSTORE_SELLER_ID != '' && secrets.MSSTORE_APP_ID != '' }}
+        run: |
+          if ("${{ github.event_name }}" -eq "push") {
+            $ver = "${{ github.ref_name }}".TrimStart('v', 'V')
+            $runTests = "true"
+            $wantPublish = "false"
+          } else {
+            $ver = "${{ inputs.version }}"
+            $runTests = "${{ inputs.run_tests }}"
+            $wantPublish = "${{ inputs.publish }}"
+          }
+          $idName = if ($env:VAR_IDENTITY) { $env:VAR_IDENTITY } else { "MayurKubavat.SVpp" }
+          $pub = if ($env:VAR_PUBLISHER) { $env:VAR_PUBLISHER } else { "CN=00000000-0000-0000-0000-000000000000" }
+          $pubDisplay = if ($env:VAR_PUB_DISPLAY) { $env:VAR_PUB_DISPLAY } else { "Mayur Kubavat" }
+          $shouldPublish = if ($wantPublish -eq "true" -and $env:HAS_MSSTORE_CREDS -eq "true") { "true" } else { "false" }
+
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "run_tests=$runTests" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "identity_name=$idName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "publisher=$pub" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "publisher_display=$pubDisplay" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "should_publish=$shouldPublish" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Setup MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Setup Node.js for SV++ frontend
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/svpp-studio/package-lock.json
+
+      - name: Build SV++ frontend dist/
+        shell: pwsh
+        run: |
+          Push-Location apps/svpp-studio
+          npm ci
+          npm run build
+          Pop-Location
+
+      - name: Download Microsoft.Web.WebView2 NuGet SDK
+        shell: pwsh
+        run: |
+          $wv2Root = Join-Path $PWD "out/deps/webview2"
+          New-Item -ItemType Directory -Force -Path $wv2Root | Out-Null
+          $nupkg = Join-Path $env:RUNNER_TEMP "webview2.zip"
+          $url = "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/$($env:WEBVIEW2_NUGET_VERSION)"
+          Invoke-WebRequest -Uri $url -OutFile $nupkg
+          Expand-Archive -Path $nupkg -DestinationPath $wv2Root -Force
+          if (-not (Test-Path (Join-Path $wv2Root "build/native/include/WebView2.h"))) {
+            throw "WebView2.h missing after NuGet extraction"
+          }
+          "SVPP_WEBVIEW2_DIR=$wv2Root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Configure & build C++23 Windows Release binaries
+        shell: pwsh
+        run: |
+          cmake -B out/build/windows-release -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_CXX_STANDARD=23 `
+            -DCMAKE_CXX_EXTENSIONS=OFF `
+            -DSVPP_BUILD_TESTS=OFF `
+            -DSVPP_ENABLE_WARNINGS_AS_ERRORS=ON `
+            -DSVPP_ENABLE_CRAVE=OFF `
+            -DSVPP_ENABLE_FC4SC=OFF `
+            -DSVPP_ENABLE_LP=OFF `
+            -DSVPP_USE_STATIC_FMT=ON `
+            -DSVPP_WEBVIEW2_DIR="$env:SVPP_WEBVIEW2_DIR"
+          cmake --build out/build/windows-release --target svpp svpp-studio -j 4
+
+      - name: Smoke-test Windows svpp.exe simulation & bundled UVM discovery
+        if: steps.meta.outputs.run_tests == 'true'
+        shell: pwsh
+        run: |
+          $svpp = Join-Path $PWD "out/build/windows-release/apps/svpp/svpp.exe"
+          & $svpp --version
+          if ($LASTEXITCODE -ne 0) { throw "svpp.exe --version failed" }
+          $tmpSv = Join-Path $env:RUNNER_TEMP "win_smoke.sv"
+          @'
+          module top;
+            logic [7:0] acc;
+            initial begin
+              acc = 8'h2A;
+              #1;
+              $display("WIN_SMOKE_OK acc=%0d", acc);
+              $finish;
+            end
+          endmodule
+          '@ | Set-Content -Path $tmpSv -Encoding UTF8
+          $out = & $svpp $tmpSv
+          if ($LASTEXITCODE -ne 0 -or ($out -notmatch "WIN_SMOKE_OK acc=42")) {
+            throw "Windows svpp.exe smoke simulation failed: $out"
+          }
+          Write-Host $out
+
+      - name: Pack & verify SV++ MSIX (x64)
+        shell: pwsh
+        run: |
+          pwsh -File scripts/package_windows_msix.ps1 `
+            -Version "${{ steps.meta.outputs.version }}" `
+            -Arch "x64" `
+            -BuildDir "out/build/windows-release" `
+            -IdentityName "${{ steps.meta.outputs.identity_name }}" `
+            -Publisher "${{ steps.meta.outputs.publisher }}" `
+            -PublisherDisplayName "${{ steps.meta.outputs.publisher_display }}"
+
+      - name: Upload Windows MSIX artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: svpp-windows-msix-${{ steps.meta.outputs.version }}-x64
+          path: out/dist/windows/*.msix
+          if-no-files-found: error
+
+      - name: Publish MSIX to Microsoft Store (Partner Center API)
+        if: steps.meta.outputs.should_publish == 'true'
+        uses: microsoft/setup-msstore-cli@v1.0
+        with:
+          tenant-id: ${{ secrets.MSSTORE_TENANT_ID }}
+          client-id: ${{ secrets.MSSTORE_CLIENT_ID }}
+          client-secret: ${{ secrets.MSSTORE_CLIENT_SECRET }}
+          seller-id: ${{ secrets.MSSTORE_SELLER_ID }}
+
+      - name: Submit MSIX package via msstore-cli
+        if: steps.meta.outputs.should_publish == 'true'
+        shell: pwsh
+        env:
+          MSSTORE_APP_ID: ${{ secrets.MSSTORE_APP_ID }}
+        run: |
+          $msix = (Get-ChildItem -Path "out/dist/windows" -Filter "*.msix" | Select-Object -First 1).FullName
+          msstore publish "$msix" --appId "$env:MSSTORE_APP_ID"

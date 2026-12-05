@@ -50,8 +50,13 @@ class ScopedSignalStopGuard {
   [[nodiscard]] int ReceivedSignal() const noexcept;
 
  private:
+#ifdef _WIN32
+  void (*prev_sigint_)(int) = SIG_DFL;
+  void (*prev_sigterm_)(int) = SIG_DFL;
+#else
   struct sigaction prev_sigint_{};
   struct sigaction prev_sigterm_{};
+#endif
   bool installed_sigint_ = false;
   bool installed_sigterm_ = false;
 };

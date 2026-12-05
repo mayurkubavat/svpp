@@ -1,12 +1,23 @@
 #include "svpp/ai/ollama.hpp"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <arpa/inet.h>
 #include <fcntl.h>
-#include <fmt/format.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
+#include <fmt/format.h>
 #include <yyjson.h>
 
 #include <algorithm>
@@ -20,6 +31,35 @@
 #include <utility>
 
 #include "ollama_internal.hpp"
+
+namespace {
+
+#ifdef _WIN32
+bool EnsureWinsock() noexcept {
+  static const bool ok = []() noexcept {
+    WSADATA wsa{};
+    return ::WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+  }();
+  return ok;
+}
+
+SOCKET ToWinSocket(svpp::ai::detail::NativeSocket s) noexcept {
+  return static_cast<SOCKET>(s);
+}
+#endif
+
+void CloseNativeSocket(svpp::ai::detail::NativeSocket s) noexcept {
+  if (s == svpp::ai::detail::kInvalidSocket) {
+    return;
+  }
+#ifdef _WIN32
+  ::closesocket(ToWinSocket(s));
+#else
+  ::close(s);
+#endif
+}
+
+}  // namespace
 
 namespace svpp::ai {
 
@@ -93,9 +133,7 @@ std::string BuildHttpRequest(std::string_view method, std::string_view path, uin
 }
 
 SocketGuard::~SocketGuard() {
-  if (fd >= 0) {
-    ::close(fd);
-  }
+  CloseNativeSocket(fd);
 }
 
 void ChunkedDecoder::Feed(std::string_view raw, std::string& out) {
@@ -138,10 +176,23 @@ void ChunkedDecoder::Feed(std::string_view raw, std::string& out) {
   }
 }
 
-Result<int> ConnectLoopback(uint16_t port, uint32_t timeout_ms, const std::atomic<bool>* cancel) {
+Result<NativeSocket> ConnectLoopback(uint16_t port, uint32_t timeout_ms,
+                                     const std::atomic<bool>* cancel) {
   if (IsCancelled(cancel)) {
     return std::unexpected(Error::Make(ErrorCode::kRuntime, "Ollama request cancelled"));
   }
+#ifdef _WIN32
+  if (!EnsureWinsock()) {
+    return std::unexpected(Error::Make(ErrorCode::kIo, "WSAStartup failed"));
+  }
+  const SOCKET raw_sock = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (raw_sock == INVALID_SOCKET) {
+    return std::unexpected(Error::Make(ErrorCode::kIo, "failed to create TCP socket"));
+  }
+  const auto fd = static_cast<NativeSocket>(raw_sock);
+  u_long nonblock = 1;
+  (void)::ioctlsocket(raw_sock, FIONBIO, &nonblock);
+#else
   const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0) {
     return std::unexpected(Error::Make(ErrorCode::kIo, "failed to create TCP socket"));
@@ -155,32 +206,46 @@ Result<int> ConnectLoopback(uint16_t port, uint32_t timeout_ms, const std::atomi
     const unsigned updated = static_cast<unsigned>(flags) | static_cast<unsigned>(O_NONBLOCK);
     (void)::fcntl(fd, F_SETFL, static_cast<int>(updated));
   }
+#endif
 
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
   addr.sin_port = htons(port);
-  addr.sin_addr.s_addr = ::inet_addr("127.0.0.1");
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
+#ifdef _WIN32
+  const int rc = ::connect(ToWinSocket(fd), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+  if (rc == 0) {
+    return fd;
+  }
+  const int werr = ::WSAGetLastError();
+  if (werr != WSAEWOULDBLOCK && werr != WSAEINPROGRESS) {
+    CloseNativeSocket(fd);
+    return std::unexpected(Error::Make(
+        ErrorCode::kIo, fmt::format("failed to connect to local Ollama at 127.0.0.1:{}", port)));
+  }
+#else
   const int rc = ::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
   if (rc == 0) {
     return fd;
   }
   if (errno != EINPROGRESS) {
-    ::close(fd);
+    CloseNativeSocket(fd);
     return std::unexpected(Error::Make(
         ErrorCode::kIo, fmt::format("failed to connect to local Ollama at 127.0.0.1:{}", port)));
   }
+#endif
 
   const auto deadline =
       Clock::now() + std::chrono::milliseconds(std::max<uint32_t>(100u, timeout_ms));
   while (true) {
     if (IsCancelled(cancel)) {
-      ::close(fd);
+      CloseNativeSocket(fd);
       return std::unexpected(Error::Make(ErrorCode::kRuntime, "Ollama request cancelled"));
     }
     const auto now = Clock::now();
     if (now >= deadline) {
-      ::close(fd);
+      CloseNativeSocket(fd);
       return std::unexpected(
           Error::Make(ErrorCode::kTimeLimit,
                       fmt::format("timed out connecting to Ollama at 127.0.0.1:{}", port)));
@@ -188,6 +253,19 @@ Result<int> ConnectLoopback(uint16_t port, uint32_t timeout_ms, const std::atomi
     const auto rem_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
     const int wait_ms = static_cast<int>(std::min<int64_t>(50, std::max<int64_t>(1, rem_ms)));
+#ifdef _WIN32
+    WSAPOLLFD pfd{};
+    pfd.fd = ToWinSocket(fd);
+    pfd.events = POLLWRNORM;
+    const int ready = ::WSAPoll(&pfd, 1, wait_ms);
+    if (ready < 0) {
+      if (::WSAGetLastError() == WSAEINTR) {
+        continue;
+      }
+      CloseNativeSocket(fd);
+      return std::unexpected(Error::Make(ErrorCode::kIo, "poll failed connecting to Ollama"));
+    }
+#else
     pollfd pfd{};
     pfd.fd = fd;
     pfd.events = POLLOUT;
@@ -196,16 +274,24 @@ Result<int> ConnectLoopback(uint16_t port, uint32_t timeout_ms, const std::atomi
       if (errno == EINTR) {
         continue;
       }
-      ::close(fd);
+      CloseNativeSocket(fd);
       return std::unexpected(Error::Make(ErrorCode::kIo, "poll failed connecting to Ollama"));
     }
+#endif
     if (ready == 0) {
       continue;
     }
     int so_err = 0;
+#ifdef _WIN32
+    int so_len = static_cast<int>(sizeof(so_err));
+    if (::getsockopt(ToWinSocket(fd), SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err),
+                     &so_len) != 0 ||
+        so_err != 0) {
+#else
     socklen_t so_len = sizeof(so_err);
     if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
-      ::close(fd);
+#endif
+      CloseNativeSocket(fd);
       return std::unexpected(Error::Make(
           ErrorCode::kIo, fmt::format("failed to connect to local Ollama at 127.0.0.1:{}", port)));
     }
@@ -213,7 +299,7 @@ Result<int> ConnectLoopback(uint16_t port, uint32_t timeout_ms, const std::atomi
   }
 }
 
-Status SendAll(int fd, std::string_view data, uint32_t timeout_ms,
+Status SendAll(NativeSocket fd, std::string_view data, uint32_t timeout_ms,
                const std::atomic<bool>* cancel) {
   const auto deadline =
       Clock::now() + std::chrono::milliseconds(std::max<uint32_t>(200u, timeout_ms));
@@ -229,20 +315,44 @@ Status SendAll(int fd, std::string_view data, uint32_t timeout_ms,
     }
     const auto rem_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    const int wait_ms = static_cast<int>(std::min<int64_t>(50, std::max<int64_t>(1, rem_ms)));
+#ifdef _WIN32
+    WSAPOLLFD pfd{};
+    pfd.fd = ToWinSocket(fd);
+    pfd.events = POLLWRNORM;
+    const int ready = ::WSAPoll(&pfd, 1, wait_ms);
+    if (ready < 0) {
+      if (::WSAGetLastError() == WSAEINTR) {
+        continue;
+      }
+      return std::unexpected(Error::Make(ErrorCode::kIo, "failed writing HTTP request to Ollama"));
+    }
+#else
     pollfd pfd{};
     pfd.fd = fd;
     pfd.events = POLLOUT;
-    const int ready =
-        ::poll(&pfd, 1, static_cast<int>(std::min<int64_t>(50, std::max<int64_t>(1, rem_ms))));
+    const int ready = ::poll(&pfd, 1, wait_ms);
     if (ready < 0) {
       if (errno == EINTR) {
         continue;
       }
       return std::unexpected(Error::Make(ErrorCode::kIo, "failed writing HTTP request to Ollama"));
     }
+#endif
     if (ready == 0) {
       continue;
     }
+#ifdef _WIN32
+    const int chunk = static_cast<int>(std::min<size_t>(data.size() - sent, 65536u));
+    const int n = ::send(ToWinSocket(fd), data.data() + sent, chunk, kSendFlags);
+    if (n == SOCKET_ERROR) {
+      const int err = ::WSAGetLastError();
+      if (err == WSAEWOULDBLOCK || err == WSAEINTR) {
+        continue;
+      }
+      return std::unexpected(Error::Make(ErrorCode::kIo, "failed writing HTTP request to Ollama"));
+    }
+#else
     const ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, kSendFlags);
     if (n < 0) {
       if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
@@ -250,12 +360,53 @@ Status SendAll(int fd, std::string_view data, uint32_t timeout_ms,
       }
       return std::unexpected(Error::Make(ErrorCode::kIo, "failed writing HTTP request to Ollama"));
     }
+#endif
     if (n == 0) {
       return std::unexpected(Error::Make(ErrorCode::kIo, "Ollama closed socket during send"));
     }
     sent += static_cast<size_t>(n);
   }
   return OkStatus();
+}
+
+int PollReadable(NativeSocket fd, int wait_ms) noexcept {
+#ifdef _WIN32
+  WSAPOLLFD pfd{};
+  pfd.fd = ToWinSocket(fd);
+  pfd.events = POLLRDNORM;
+  const int ready = ::WSAPoll(&pfd, 1, std::max(1, wait_ms));
+  if (ready < 0) {
+    return (::WSAGetLastError() == WSAEINTR) ? -1 : -2;
+  }
+  return ready;
+#else
+  pollfd pfd{};
+  pfd.fd = fd;
+  pfd.events = POLLIN;
+  const int ready = ::poll(&pfd, 1, std::max(1, wait_ms));
+  if (ready < 0) {
+    return (errno == EINTR) ? -1 : -2;
+  }
+  return ready;
+#endif
+}
+
+ptrdiff_t RecvNonBlocking(NativeSocket fd, char* buf, size_t len) noexcept {
+#ifdef _WIN32
+  const int chunk = static_cast<int>(std::min<size_t>(len, 65536u));
+  const int n = ::recv(ToWinSocket(fd), buf, chunk, 0);
+  if (n == SOCKET_ERROR) {
+    const int err = ::WSAGetLastError();
+    return (err == WSAEWOULDBLOCK || err == WSAEINTR) ? -1 : -2;
+  }
+  return static_cast<ptrdiff_t>(n);
+#else
+  const ssize_t n = ::recv(fd, buf, len, 0);
+  if (n < 0) {
+    return (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? -1 : -2;
+  }
+  return static_cast<ptrdiff_t>(n);
+#endif
 }
 
 }  // namespace detail
@@ -384,7 +535,8 @@ Result<std::string> OllamaClient::RawHttpRequest(std::string_view method, std::s
                                    ? timeout_override_ms
                                    : std::max<uint32_t>(200u, endpoint_.timeout_ms);
 
-  SVPP_ASSIGN_OR_RETURN(int raw_fd, detail::ConnectLoopback(endpoint_.port, eff_timeout, cancel));
+  SVPP_ASSIGN_OR_RETURN(detail::NativeSocket raw_fd,
+                        detail::ConnectLoopback(endpoint_.port, eff_timeout, cancel));
   detail::SocketGuard sock(raw_fd);
 
   const std::string req = detail::BuildHttpRequest(method, path, endpoint_.port, body);
@@ -404,25 +556,22 @@ Result<std::string> OllamaClient::RawHttpRequest(std::string_view method, std::s
     }
     const auto rem_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-    pollfd pfd{};
-    pfd.fd = sock.fd;
-    pfd.events = POLLIN;
-    const int ready =
-        ::poll(&pfd, 1, static_cast<int>(std::min<int64_t>(50, std::max<int64_t>(1, rem_ms))));
-    if (ready < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
+    const int ready = detail::PollReadable(
+        sock.fd, static_cast<int>(std::min<int64_t>(50, std::max<int64_t>(1, rem_ms))));
+    if (ready == -1) {
+      continue;
+    }
+    if (ready < -1) {
       return std::unexpected(Error::Make(ErrorCode::kIo, "poll failed reading Ollama response"));
     }
     if (ready == 0) {
       continue;
     }
-    const ssize_t n = ::recv(sock.fd, buf.data(), buf.size(), 0);
-    if (n < 0) {
-      if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-        continue;
-      }
+    const ptrdiff_t n = detail::RecvNonBlocking(sock.fd, buf.data(), buf.size());
+    if (n == -1) {
+      continue;
+    }
+    if (n < -1) {
       return std::unexpected(Error::Make(ErrorCode::kIo, "failed reading Ollama response"));
     }
     if (n == 0) {
@@ -638,7 +787,7 @@ Result<std::string> OllamaClient::GenerateStream(
   const std::string req_body =
       BuildGenerateBody(model, system_prompt, user_prompt, true, max_tokens);
 
-  SVPP_ASSIGN_OR_RETURN(int raw_fd,
+  SVPP_ASSIGN_OR_RETURN(detail::NativeSocket raw_fd,
                         detail::ConnectLoopback(endpoint_.port, idle_timeout_ms, cancel));
   detail::SocketGuard sock(raw_fd);
 
@@ -725,24 +874,21 @@ Result<std::string> OllamaClient::GenerateStream(
     }
     const int wait_ms =
         static_cast<int>(std::min<int64_t>(50, static_cast<int64_t>(idle_timeout_ms) - idle_ms));
-    pollfd pfd{};
-    pfd.fd = sock.fd;
-    pfd.events = POLLIN;
-    const int ready = ::poll(&pfd, 1, std::max(1, wait_ms));
-    if (ready < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
+    const int ready = detail::PollReadable(sock.fd, std::max(1, wait_ms));
+    if (ready == -1) {
+      continue;
+    }
+    if (ready < -1) {
       return std::unexpected(Error::Make(ErrorCode::kIo, "poll failed reading Ollama stream"));
     }
     if (ready == 0) {
       continue;
     }
-    const ssize_t n = ::recv(sock.fd, buf.data(), buf.size(), 0);
-    if (n < 0) {
-      if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-        continue;
-      }
+    const ptrdiff_t n = detail::RecvNonBlocking(sock.fd, buf.data(), buf.size());
+    if (n == -1) {
+      continue;
+    }
+    if (n < -1) {
       return std::unexpected(Error::Make(ErrorCode::kIo, "failed reading Ollama stream"));
     }
     if (n == 0) {

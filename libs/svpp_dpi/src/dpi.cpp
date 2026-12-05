@@ -1,6 +1,16 @@
 #include "svpp/dpi/dpi.hpp"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <fmt/format.h>
 
 #include <algorithm>
@@ -182,7 +192,11 @@ Logic4 SvBitVecToLogic4(const svBitVecVal* vec, uint32_t width, bool is_signed) 
 
 DpiLibrary::~DpiLibrary() {
   if (handle_ != nullptr) {
+#ifdef _WIN32
+    ::FreeLibrary(static_cast<HMODULE>(handle_));
+#else
     ::dlclose(handle_);
+#endif
     handle_ = nullptr;
   }
 }
@@ -194,7 +208,11 @@ DpiLibrary::DpiLibrary(DpiLibrary&& other) noexcept : handle_(other.handle_) {
 DpiLibrary& DpiLibrary::operator=(DpiLibrary&& other) noexcept {
   if (this != &other) {
     if (handle_ != nullptr) {
+#ifdef _WIN32
+      ::FreeLibrary(static_cast<HMODULE>(handle_));
+#else
       ::dlclose(handle_);
+#endif
     }
     handle_ = other.handle_;
     other.handle_ = nullptr;
@@ -204,6 +222,14 @@ DpiLibrary& DpiLibrary::operator=(DpiLibrary&& other) noexcept {
 
 Result<DpiLibrary> DpiLibrary::Open(const std::filesystem::path& path) {
   RetainDpiAbiSymbols();
+#ifdef _WIN32
+  void* h = static_cast<void*>(::LoadLibraryW(path.c_str()));
+  if (h == nullptr) {
+    return std::unexpected(Error::Make(
+        ErrorCode::kIo,
+        fmt::format("LoadLibraryW('{}') failed (err={})", path.string(), ::GetLastError())));
+  }
+#else
   void* h = ::dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
   if (h == nullptr) {
     const char* err = ::dlerror();
@@ -211,6 +237,7 @@ Result<DpiLibrary> DpiLibrary::Open(const std::filesystem::path& path) {
         Error::Make(ErrorCode::kIo, fmt::format("dlopen('{}') failed: {}", path.string(),
                                                 err != nullptr ? err : "unknown error")));
   }
+#endif
   DpiLibrary lib;
   lib.handle_ = h;
   return lib;
@@ -221,6 +248,14 @@ Result<void*> DpiLibrary::LookupRaw(std::string_view symbol) const {
     return std::unexpected(Error::Make(ErrorCode::kRuntime, "DPI library is not open"));
   }
   const std::string sym(symbol);
+#ifdef _WIN32
+  void* ptr = reinterpret_cast<void*>(::GetProcAddress(static_cast<HMODULE>(handle_), sym.c_str()));
+  if (ptr == nullptr) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kRuntime,
+                    fmt::format("GetProcAddress('{}') failed (err={})", sym, ::GetLastError())));
+  }
+#else
   void* ptr = ::dlsym(handle_, sym.c_str());
   if (ptr == nullptr) {
     const char* err = ::dlerror();
@@ -228,6 +263,7 @@ Result<void*> DpiLibrary::LookupRaw(std::string_view symbol) const {
         ErrorCode::kRuntime,
         fmt::format("dlsym('{}') failed: {}", sym, err != nullptr ? err : "not found")));
   }
+#endif
   return ptr;
 }
 

@@ -1,12 +1,23 @@
 #include "driver_server.hpp"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
 #include <arpa/inet.h>
-#include <fmt/format.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+#endif
+#include <fmt/format.h>
 #include <yyjson.h>
 
 #include <algorithm>
@@ -57,9 +68,50 @@ std::string_view GuessMimeType(const std::filesystem::path& p) {
   return "application/octet-stream";
 }
 
-bool SendAll(int fd, std::string_view data) {
+#ifdef _WIN32
+using SocketHandle = intptr_t;
+constexpr SocketHandle kInvalidSocketHandle = static_cast<SocketHandle>(-1);
+
+bool EnsureWinsock() noexcept {
+  static const bool ok = []() noexcept {
+    WSADATA wsa{};
+    return ::WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+  }();
+  return ok;
+}
+
+SOCKET ToWinSocket(SocketHandle s) noexcept {
+  return static_cast<SOCKET>(s);
+}
+#else
+using SocketHandle = int;
+constexpr SocketHandle kInvalidSocketHandle = -1;
+#endif
+
+void CloseSocketHandle(SocketHandle fd) noexcept {
+  if (fd == kInvalidSocketHandle) {
+    return;
+  }
+#ifdef _WIN32
+  ::closesocket(ToWinSocket(fd));
+#else
+  ::close(fd);
+#endif
+}
+
+bool SendAll(SocketHandle fd, std::string_view data) {
   size_t sent = 0;
   while (sent < data.size()) {
+#ifdef _WIN32
+    const int chunk = static_cast<int>(std::min<size_t>(data.size() - sent, 65536u));
+    const int n = ::send(ToWinSocket(fd), data.data() + sent, chunk, kSendFlags);
+    if (n == SOCKET_ERROR) {
+      if (::WSAGetLastError() == WSAEINTR) {
+        continue;
+      }
+      return false;
+    }
+#else
     const ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, kSendFlags);
     if (n < 0) {
       if (errno == EINTR) {
@@ -67,6 +119,7 @@ bool SendAll(int fd, std::string_view data) {
       }
       return false;
     }
+#endif
     if (n == 0) {
       return false;
     }
@@ -88,7 +141,7 @@ std::string MakeErrorJson(std::string_view msg) {
   return out;
 }
 
-void SendHttpResponse(int fd, std::string_view status, std::string_view content_type,
+void SendHttpResponse(SocketHandle fd, std::string_view status, std::string_view content_type,
                       std::string_view body) {
   const std::string header = fmt::format(
       "HTTP/1.1 {}\r\n"
@@ -105,7 +158,14 @@ void SendHttpResponse(int fd, std::string_view status, std::string_view content_
   }
 }
 
-void ConfigureClientSocket(int fd) {
+void ConfigureClientSocket(SocketHandle fd) {
+#ifdef _WIN32
+  const DWORD timeout_ms = 5000;
+  (void)::setsockopt(ToWinSocket(fd), SOL_SOCKET, SO_RCVTIMEO,
+                     reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+  (void)::setsockopt(ToWinSocket(fd), SOL_SOCKET, SO_SNDTIMEO,
+                     reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+#else
   timeval tv{};
   tv.tv_sec = 5;
   tv.tv_usec = 0;
@@ -114,6 +174,7 @@ void ConfigureClientSocket(int fd) {
 #ifdef SO_NOSIGPIPE
   int nosig = 1;
   (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
 #endif
 }
 
@@ -130,7 +191,29 @@ size_t ParseContentLength(std::string_view headers) {
   return static_cast<size_t>(std::strtoull(lower.c_str() + pos + 15u, nullptr, 10));
 }
 
-bool IsPeerClosed(int fd) {
+bool IsPeerClosed(SocketHandle fd) {
+#ifdef _WIN32
+  WSAPOLLFD pfd{};
+  pfd.fd = ToWinSocket(fd);
+  pfd.events = POLLRDNORM;
+  const int ready = ::WSAPoll(&pfd, 1, 0);
+  if (ready < 0) {
+    return true;
+  }
+  const auto revents = static_cast<unsigned>(pfd.revents);
+  constexpr unsigned kErrMask = static_cast<unsigned>(POLLERR) | static_cast<unsigned>(POLLHUP) |
+                                static_cast<unsigned>(POLLNVAL);
+  if ((revents & kErrMask) != 0u) {
+    return true;
+  }
+  if ((revents & static_cast<unsigned>(POLLRDNORM)) != 0u) {
+    u_long avail = 0;
+    if (::ioctlsocket(ToWinSocket(fd), FIONREAD, &avail) != 0 || avail == 0) {
+      return true;
+    }
+  }
+  return false;
+#else
   pollfd pfd{};
   pfd.fd = fd;
   pfd.events = POLLIN;
@@ -155,9 +238,11 @@ bool IsPeerClosed(int fd) {
     }
   }
   return false;
+#endif
 }
 
-bool SendSseEvent(int fd, uint64_t id, std::string_view event_name, std::string_view data_json) {
+bool SendSseEvent(SocketHandle fd, uint64_t id, std::string_view event_name,
+                  std::string_view data_json) {
   std::string frame;
   frame.reserve(event_name.size() + data_json.size() + 48u);
   if (id > 0u) {
@@ -176,26 +261,50 @@ bool SendSseEvent(int fd, uint64_t id, std::string_view event_name, std::string_
   return SendAll(fd, frame);
 }
 
-int TryBindLoopbackSocket(uint16_t port, int& out_errno) {
+SocketHandle TryBindLoopbackSocket(uint16_t port, int& out_errno) {
   out_errno = 0;
+#ifdef _WIN32
+  if (!EnsureWinsock()) {
+    out_errno = WSAENETDOWN;
+    return kInvalidSocketHandle;
+  }
+  const SOCKET raw_sock = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (raw_sock == INVALID_SOCKET) {
+    out_errno = ::WSAGetLastError();
+    return kInvalidSocketHandle;
+  }
+  const auto fd = static_cast<SocketHandle>(raw_sock);
+  BOOL reuse = TRUE;
+  (void)::setsockopt(raw_sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse),
+                     sizeof(reuse));
+#else
   const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0) {
     out_errno = errno;
-    return -1;
+    return kInvalidSocketHandle;
   }
   int reuse = 1;
   (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+#endif
 
   // Strictly bind IPv4 loopback 127.0.0.1 (NEVER INADDR_ANY / 0.0.0.0).
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
   addr.sin_port = htons(port);
   addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+#ifdef _WIN32
+  if (::bind(ToWinSocket(fd), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+    out_errno = ::WSAGetLastError();
+    CloseSocketHandle(fd);
+    return kInvalidSocketHandle;
+  }
+#else
   if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
     out_errno = errno;
-    ::close(fd);
-    return -1;
+    CloseSocketHandle(fd);
+    return kInvalidSocketHandle;
   }
+#endif
   return fd;
 }
 
@@ -232,39 +341,53 @@ Status DriverServer::Start() {
 
   int bind_err = 0;
   listen_fd_ = TryBindLoopbackSocket(requested_port_, bind_err);
-  if (listen_fd_ < 0 && requested_port_ != 0u && (bind_err == EADDRINUSE || bind_err == EACCES)) {
+#ifdef _WIN32
+  const bool retry_ephemeral = (bind_err == WSAEADDRINUSE || bind_err == WSAEACCES);
+#else
+  const bool retry_ephemeral = (bind_err == EADDRINUSE || bind_err == EACCES);
+#endif
+  if (listen_fd_ == kInvalidSocketHandle && requested_port_ != 0u && retry_ephemeral) {
     // Automatic ephemeral loopback fallback when default port (e.g. 7474) is already busy.
     int fallback_err = 0;
     listen_fd_ = TryBindLoopbackSocket(0u, fallback_err);
-    if (listen_fd_ >= 0) {
+    if (listen_fd_ != kInvalidSocketHandle) {
       used_ephemeral_fallback_ = true;
     } else {
       bind_err = fallback_err;
     }
   }
-  if (listen_fd_ < 0) {
+  if (listen_fd_ == kInvalidSocketHandle) {
     return std::unexpected(Error::Make(
         ErrorCode::kIo,
         fmt::format("failed to bind 127.0.0.1:{} (errno={})", requested_port_, bind_err)));
   }
+#ifdef _WIN32
+  if (::listen(ToWinSocket(listen_fd_), 32) != 0) {
+#else
   if (::listen(listen_fd_, 32) != 0) {
-    ::close(listen_fd_);
-    listen_fd_ = -1;
+#endif
+    CloseSocketHandle(listen_fd_);
+    listen_fd_ = kInvalidSocketHandle;
     return std::unexpected(Error::Make(ErrorCode::kIo, "failed to listen on Studio socket"));
   }
 
   sockaddr_in bound{};
+#ifdef _WIN32
+  int blen = static_cast<int>(sizeof(bound));
+  if (::getsockname(ToWinSocket(listen_fd_), reinterpret_cast<sockaddr*>(&bound), &blen) != 0) {
+#else
   socklen_t blen = sizeof(bound);
   if (::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&bound), &blen) != 0) {
-    ::close(listen_fd_);
-    listen_fd_ = -1;
+#endif
+    CloseSocketHandle(listen_fd_);
+    listen_fd_ = kInvalidSocketHandle;
     return std::unexpected(Error::Make(ErrorCode::kIo, "failed to inspect bound Studio socket"));
   }
   bound_port_ = ntohs(bound.sin_port);
   bound_addr_host_ = ntohl(bound.sin_addr.s_addr);
   if (bound_addr_host_ != INADDR_LOOPBACK) {
-    ::close(listen_fd_);
-    listen_fd_ = -1;
+    CloseSocketHandle(listen_fd_);
+    listen_fd_ = kInvalidSocketHandle;
     bound_port_ = 0;
     bound_addr_host_ = 0;
     return std::unexpected(
@@ -315,19 +438,34 @@ void DriverServer::Stop() {
   {
     const std::scoped_lock lk(queue_mu_);
     while (!pending_fds_.empty()) {
-      ::close(pending_fds_.front());
+      CloseSocketHandle(pending_fds_.front());
       pending_fds_.pop_front();
     }
   }
-  if (listen_fd_ >= 0) {
-    ::close(listen_fd_);
-    listen_fd_ = -1;
+  if (listen_fd_ != kInvalidSocketHandle) {
+    CloseSocketHandle(listen_fd_);
+    listen_fd_ = kInvalidSocketHandle;
   }
 }
 
 void DriverServer::AcceptLoop() {
   while (running_.load(std::memory_order_acquire)) {
     controller_.PollMailboxOnce();
+#ifdef _WIN32
+    WSAPOLLFD pfd{};
+    pfd.fd = ToWinSocket(listen_fd_);
+    pfd.events = POLLRDNORM;
+    const int ready = ::WSAPoll(&pfd, 1, 50);
+    if (ready <= 0 ||
+        (static_cast<unsigned>(pfd.revents) & static_cast<unsigned>(POLLRDNORM)) == 0u) {
+      continue;
+    }
+    const SOCKET raw_cfd = ::accept(ToWinSocket(listen_fd_), nullptr, nullptr);
+    if (raw_cfd == INVALID_SOCKET) {
+      continue;
+    }
+    const auto cfd = static_cast<SocketHandle>(raw_cfd);
+#else
     pollfd pfd{};
     pfd.fd = listen_fd_;
     pfd.events = POLLIN;
@@ -339,6 +477,7 @@ void DriverServer::AcceptLoop() {
     if (cfd < 0) {
       continue;
     }
+#endif
     ConfigureClientSocket(cfd);
 
     bool queued = false;
@@ -354,14 +493,14 @@ void DriverServer::AcceptLoop() {
     } else {
       SendHttpResponse(cfd, "503 Service Unavailable", "application/json; charset=utf-8",
                        R"({"error":"server overloaded"})");
-      ::close(cfd);
+      CloseSocketHandle(cfd);
     }
   }
 }
 
 void DriverServer::WorkerLoop() {
   while (true) {
-    int cfd = -1;
+    SocketHandle cfd = kInvalidSocketHandle;
     {
       std::unique_lock lk(queue_mu_);
       queue_cv_.wait(
@@ -377,7 +516,7 @@ void DriverServer::WorkerLoop() {
     }
     const bool handed_to_sse = HandleClient(cfd);
     if (!handed_to_sse) {
-      ::close(cfd);
+      CloseSocketHandle(cfd);
     }
   }
 }
@@ -396,7 +535,7 @@ void DriverServer::ReapFinishedSseSlotsLocked() {
   }
 }
 
-bool DriverServer::DispatchSseClient(int client_fd) {
+bool DriverServer::DispatchSseClient(SocketHandle client_fd) {
   const std::scoped_lock lk(sse_mu_);
   ReapFinishedSseSlotsLocked();
   if (!running_.load(std::memory_order_acquire) || sse_slots_.size() >= kMaxSseClients) {
@@ -410,7 +549,7 @@ bool DriverServer::DispatchSseClient(int client_fd) {
   return true;
 }
 
-void DriverServer::ServeSseClient(int client_fd, const std::shared_ptr<SseSlot>& slot) {
+void DriverServer::ServeSseClient(SocketHandle client_fd, const std::shared_ptr<SseSlot>& slot) {
   const std::string hdr =
       "HTTP/1.1 200 OK\r\n"
       "Content-Type: text/event-stream; charset=utf-8\r\n"
@@ -459,17 +598,26 @@ void DriverServer::ServeSseClient(int client_fd, const std::shared_ptr<SseSlot>&
     }
   }
 
-  ::close(client_fd);
+  CloseSocketHandle(client_fd);
   slot->done.store(true, std::memory_order_release);
 }
 
-bool DriverServer::HandleClient(int client_fd) {
+bool DriverServer::HandleClient(SocketHandle client_fd) {
   std::string raw;
   std::array<char, 4096> buf{};
   size_t content_length = 0;
   size_t header_end = std::string::npos;
 
   while (true) {
+#ifdef _WIN32
+    const int n = ::recv(ToWinSocket(client_fd), buf.data(), static_cast<int>(buf.size()), 0);
+    if (n == SOCKET_ERROR) {
+      if (::WSAGetLastError() == WSAEINTR) {
+        continue;
+      }
+      break;
+    }
+#else
     const ssize_t n = ::recv(client_fd, buf.data(), buf.size(), 0);
     if (n < 0) {
       if (errno == EINTR) {
@@ -477,6 +625,7 @@ bool DriverServer::HandleClient(int client_fd) {
       }
       break;
     }
+#endif
     if (n == 0) {
       break;
     }

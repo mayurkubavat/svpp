@@ -40,12 +40,17 @@ if(_svpp_rpath_dirs)
 endif()
 set_target_properties(svpp PROPERTIES ENABLE_EXPORTS ON)
 target_compile_definitions(svpp PRIVATE SVPP_SHARE_DIR="${CMAKE_SOURCE_DIR}/share")
+if(WIN32)
+  target_link_libraries(svpp PRIVATE ws2_32)
+endif()
 svpp_apply_strict_cxx(svpp)
 
-# Provide user-facing `sv++` command symlink right beside canonical `svpp` binary.
-add_custom_command(
-  TARGET svpp
-  POST_BUILD
-  COMMAND ${CMAKE_COMMAND} -E create_symlink svpp "$<TARGET_FILE_DIR:svpp>/sv++"
-  COMMENT "Creating sv++ -> svpp symlink"
-)
+# Provide user-facing `sv++` command symlink right beside canonical `svpp` binary (POSIX).
+if(NOT WIN32)
+  add_custom_command(
+    TARGET svpp
+    POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E create_symlink svpp "$<TARGET_FILE_DIR:svpp>/sv++"
+    COMMENT "Creating sv++ -> svpp symlink"
+  )
+endif()

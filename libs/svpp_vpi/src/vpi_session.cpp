@@ -1,7 +1,17 @@
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <dlfcn.h>
-#include <fmt/format.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
+#include <fmt/format.h>
 
 #include <algorithm>
 #include <array>
@@ -22,6 +32,48 @@ thread_local VpiSession::Impl* g_active_vpi = nullptr;
 bool IsOneShotReason(PLI_INT32 reason) noexcept {
   return reason == cbAfterDelay || reason == cbReadWriteSynch || reason == cbReadOnlySynch ||
          reason == cbNextSimTime || reason == cbStartOfSimulation || reason == cbEndOfSimulation;
+}
+
+void* DynOpen(const char* path, bool global) noexcept {
+#ifdef _WIN32
+  (void)global;
+  return static_cast<void*>(::LoadLibraryA(path));
+#else
+  return ::dlopen(path, RTLD_NOW | (global ? RTLD_GLOBAL : RTLD_LOCAL));
+#endif
+}
+
+void* DynSym(void* lib, const char* sym) noexcept {
+#ifdef _WIN32
+  return reinterpret_cast<void*>(::GetProcAddress(static_cast<HMODULE>(lib), sym));
+#else
+  return ::dlsym(lib, sym);
+#endif
+}
+
+void DynClose(void* lib) noexcept {
+#ifdef _WIN32
+  ::FreeLibrary(static_cast<HMODULE>(lib));
+#else
+  ::dlclose(lib);
+#endif
+}
+
+std::string DynError() {
+#ifdef _WIN32
+  return fmt::format("Win32 error {}", ::GetLastError());
+#else
+  const char* err = ::dlerror();
+  return err != nullptr ? std::string(err) : std::string();
+#endif
+}
+
+void SetEnvVar(const char* name, const char* value) noexcept {
+#ifdef _WIN32
+  (void)::_putenv_s(name, value);
+#else
+  (void)::setenv(name, value, 1);
+#endif
 }
 
 void EraseCbFromVec(std::vector<uint32_t>& vec, uint32_t cb_idx) {
@@ -350,7 +402,7 @@ VpiSession::Impl::~Impl() {
   if (!keep_libs_open) {
     for (void* lib : loaded_libs) {
       if (lib != nullptr) {
-        ::dlclose(lib);
+        DynClose(lib);
       }
     }
   }
@@ -777,23 +829,20 @@ Status VpiSession::LoadPlugin(const std::filesystem::path& plugin_path, bool glo
     impl_->keep_libs_open = true;
     if (const char* libpy = std::getenv("LIBPYTHON_LOC");
         libpy != nullptr && libpy[0] != '\0' && std::filesystem::exists(libpy)) {
-      (void)::dlopen(libpy, RTLD_NOW | RTLD_GLOBAL);
+      (void)DynOpen(libpy, /*global=*/true);
     }
   }
 
-  const int flags = RTLD_NOW | (global_symbols ? RTLD_GLOBAL : RTLD_LOCAL);
-  void* lib = ::dlopen(lib_str.c_str(), flags);
+  void* lib = DynOpen(lib_str.c_str(), global_symbols);
   if (lib == nullptr) {
-    const char* err = ::dlerror();
     return std::unexpected(Error::Make(
-        ErrorCode::kIo,
-        fmt::format("failed to dlopen VPI plugin '{}': {}", lib_str, err != nullptr ? err : "")));
+        ErrorCode::kIo, fmt::format("failed to load VPI plugin '{}': {}", lib_str, DynError())));
   }
   impl_->loaded_libs.push_back(lib);
 
   using StartupFn = void (*)();
   if (!entry_sym.empty()) {
-    void* fn = ::dlsym(lib, entry_sym.c_str());
+    void* fn = DynSym(lib, entry_sym.c_str());
     if (fn == nullptr) {
       return std::unexpected(Error::Make(
           ErrorCode::kRuntime,
@@ -803,9 +852,9 @@ Status VpiSession::LoadPlugin(const std::filesystem::path& plugin_path, bool glo
     return OkStatus();
   }
 
-  void* sym = ::dlsym(lib, "vlog_startup_routines");
+  void* sym = DynSym(lib, "vlog_startup_routines");
   if (sym == nullptr) {
-    void* boot = ::dlsym(lib, "vlog_startup_routines_bootstrap");
+    void* boot = DynSym(lib, "vlog_startup_routines_bootstrap");
     if (boot != nullptr) {
       reinterpret_cast<StartupFn>(boot)();
       return OkStatus();
@@ -825,30 +874,36 @@ Status VpiSession::LoadCocotb(const CocotbEnv& env, std::string_view test_module
   // Export cocotb 2.x + 1.9.x GPI/PyGPI runtime environment variables before loading
   // `libcocotbvpi`.
   const std::string mod_str(test_module);
-  (void)::setenv("COCOTB_TEST_MODULES", mod_str.c_str(), 1);
-  (void)::setenv("MODULE", mod_str.c_str(), 1);
-  (void)::setenv("LIBPYTHON_LOC", env.libpython.c_str(), 1);
-  (void)::setenv("PYGPI_PYTHON_BIN", env.python_bin.c_str(), 1);
+  SetEnvVar("COCOTB_TEST_MODULES", mod_str.c_str());
+  SetEnvVar("MODULE", mod_str.c_str());
+  const std::string libpy_str = env.libpython.string();
+  const std::string pybin_str = env.python_bin.string();
+  SetEnvVar("LIBPYTHON_LOC", libpy_str.c_str());
+  SetEnvVar("PYGPI_PYTHON_BIN", pybin_str.c_str());
   if (!env.pygpi_entry.empty()) {
-    (void)::setenv("PYGPI_ENTRY_POINT", env.pygpi_entry.c_str(), 1);
+    SetEnvVar("PYGPI_ENTRY_POINT", env.pygpi_entry.c_str());
     const std::string gpi_users =
-        !env.libpython.empty() ? (env.libpython.string() + ";" + env.pygpi_entry) : env.pygpi_entry;
-    (void)::setenv("GPI_USERS", gpi_users.c_str(), 1);
+        !env.libpython.empty() ? (libpy_str + ";" + env.pygpi_entry) : env.pygpi_entry;
+    SetEnvVar("GPI_USERS", gpi_users.c_str());
   }
 
   if (pythonpath.has_value()) {
     std::string pp = pythonpath->string();
     if (const char* cur = std::getenv("PYTHONPATH"); cur != nullptr && cur[0] != '\0') {
+#ifdef _WIN32
+      pp += ';';
+#else
       pp += ':';
+#endif
       pp += cur;
     }
-    (void)::setenv("PYTHONPATH", pp.c_str(), 1);
+    SetEnvVar("PYTHONPATH", pp.c_str());
   }
 
   // Keep CPython / libgpi resident for process lifetime (CPython cannot safely dlclose/reinit).
   impl_->keep_libs_open = true;
   if (!env.libpython.empty() && std::filesystem::exists(env.libpython)) {
-    (void)::dlopen(env.libpython.c_str(), RTLD_NOW | RTLD_GLOBAL);
+    (void)DynOpen(libpy_str.c_str(), /*global=*/true);
   }
   return LoadPlugin(env.vpi_lib, /*global_symbols=*/true);
 }
@@ -916,6 +971,48 @@ Result<CocotbEnv> DiscoverCocotbEnv(std::optional<std::filesystem::path> python_
       "print('PYGPI=' + pygpi)\n";
 
   for (const auto& py : candidates) {
+    std::string out;
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE rd = nullptr;
+    HANDLE wr = nullptr;
+    if (!::CreatePipe(&rd, &wr, &sa, 0)) {
+      continue;
+    }
+    (void)::SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = wr;
+    si.hStdError = ::GetStdHandle(STD_ERROR_HANDLE);
+    si.hStdInput = ::GetStdHandle(STD_INPUT_HANDLE);
+    PROCESS_INFORMATION pi{};
+    std::string cmdline = fmt::format("\"{}\" -c \"{}\"", py.string(), kProbe);
+    const BOOL ok = ::CreateProcessA(nullptr, cmdline.data(), nullptr, nullptr, TRUE,
+                                     CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    ::CloseHandle(wr);
+    if (!ok) {
+      ::CloseHandle(rd);
+      continue;
+    }
+    std::array<char, 512> buf{};
+    DWORD nread = 0;
+    while (::ReadFile(rd, buf.data(), static_cast<DWORD>(buf.size()), &nread, nullptr) &&
+           nread > 0) {
+      out.append(buf.data(), static_cast<size_t>(nread));
+    }
+    ::CloseHandle(rd);
+    (void)::WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = 1;
+    (void)::GetExitCodeProcess(pi.hProcess, &exit_code);
+    ::CloseHandle(pi.hProcess);
+    ::CloseHandle(pi.hThread);
+    if (exit_code != 0) {
+      continue;
+    }
+#else
     std::array<int, 2> fds{-1, -1};
     if (::pipe(fds.data()) != 0) {
       continue;
@@ -938,7 +1035,6 @@ Result<CocotbEnv> DiscoverCocotbEnv(std::optional<std::filesystem::path> python_
       ::_exit(127);
     }
     ::close(fds[1]);
-    std::string out;
     std::array<char, 512> buf{};
     while (true) {
       const ssize_t n = ::read(fds[0], buf.data(), buf.size());
@@ -953,6 +1049,7 @@ Result<CocotbEnv> DiscoverCocotbEnv(std::optional<std::filesystem::path> python_
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
       continue;
     }
+#endif
 
     CocotbEnv env;
     env.python_bin = py;

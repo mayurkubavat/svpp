@@ -193,6 +193,16 @@ ScopedSignalStopGuard::ScopedSignalStopGuard() noexcept {
   g_sig_received.store(0, std::memory_order_relaxed);
   g_sig_stop_requested.store(false, std::memory_order_release);
 
+#ifdef _WIN32
+  if (auto* prev = std::signal(SIGINT, &SvppSignalStopHandler); prev != SIG_ERR) {
+    prev_sigint_ = prev;
+    installed_sigint_ = true;
+  }
+  if (auto* prev = std::signal(SIGTERM, &SvppSignalStopHandler); prev != SIG_ERR) {
+    prev_sigterm_ = prev;
+    installed_sigterm_ = true;
+  }
+#else
   struct sigaction sa{};
   sa.sa_handler = &SvppSignalStopHandler;
   sigemptyset(&sa.sa_mask);
@@ -204,15 +214,25 @@ ScopedSignalStopGuard::ScopedSignalStopGuard() noexcept {
   if (sigaction(SIGTERM, &sa, &prev_sigterm_) == 0) {
     installed_sigterm_ = true;
   }
+#endif
 }
 
 ScopedSignalStopGuard::~ScopedSignalStopGuard() noexcept {
+#ifdef _WIN32
+  if (installed_sigint_) {
+    (void)std::signal(SIGINT, prev_sigint_);
+  }
+  if (installed_sigterm_) {
+    (void)std::signal(SIGTERM, prev_sigterm_);
+  }
+#else
   if (installed_sigint_) {
     (void)sigaction(SIGINT, &prev_sigint_, nullptr);
   }
   if (installed_sigterm_) {
     (void)sigaction(SIGTERM, &prev_sigterm_, nullptr);
   }
+#endif
 }
 
 const std::atomic<bool>* ScopedSignalStopGuard::StopFlag() const noexcept {

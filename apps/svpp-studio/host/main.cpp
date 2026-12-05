@@ -8,6 +8,14 @@
 #include <mach-o/dyld.h>
 #elif defined(__linux__)
 #include <unistd.h>
+#elif defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #endif
 
 #include <array>
@@ -62,6 +70,17 @@ std::filesystem::path ResolveExecutablePath(const char* argv0) {
     }
     return {buf.data()};
   }
+#elif defined(_WIN32)
+  std::array<wchar_t, 4096> wbuf{};
+  const DWORD n = ::GetModuleFileNameW(nullptr, wbuf.data(), static_cast<DWORD>(wbuf.size()));
+  if (n > 0 && n < wbuf.size()) {
+    std::filesystem::path raw_exe(std::wstring(wbuf.data(), static_cast<size_t>(n)));
+    auto canon = std::filesystem::weakly_canonical(raw_exe, ec);
+    if (!ec && !canon.empty()) {
+      return canon;
+    }
+    return raw_exe;
+  }
 #endif
   if (argv0 != nullptr && argv0[0] != '\0') {
     auto canon = std::filesystem::weakly_canonical(argv0, ec);
@@ -83,6 +102,11 @@ std::filesystem::path FindDistDir(const std::filesystem::path& exe_path) {
     }
   }
   if (!exe_path.empty()) {
+    // 0. Windows MSIX / portable flat layout: <pkg>/svpp-studio.exe -> <pkg>/dist
+    auto flat_dist = exe_path.parent_path() / "dist";
+    if (std::filesystem::exists(flat_dist / "index.html", ec)) {
+      return flat_dist;
+    }
     const auto prefix = exe_path.parent_path().parent_path();
     // 1. macOS bundle: SV++.app/Contents/MacOS/svpp-studio -> ../Resources/dist
     auto mac_dist = prefix / "Resources" / "dist";
@@ -122,6 +146,9 @@ int main(int argc, char** argv) {
   } else if (const char* xdg_state = std::getenv("XDG_STATE_HOME");
              xdg_state != nullptr && xdg_state[0] != '\0') {
     mailbox_dir = std::filesystem::path(xdg_state) / "svpp" / "live-bridge";
+  } else if (const char* local_app_data = std::getenv("LOCALAPPDATA");
+             local_app_data != nullptr && local_app_data[0] != '\0') {
+    mailbox_dir = std::filesystem::path(local_app_data) / "SVpp" / "live-bridge";
   } else if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
     mailbox_dir = std::filesystem::path(home) / ".svpp" / "live-bridge";
   }
