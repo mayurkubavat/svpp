@@ -264,6 +264,9 @@ void Lowerer::RegisterAllClassDefinitions() {
         if (f.init != nullptr) {
           if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&f.init->node); sl != nullptr) {
             f_init_str = sl->value;
+          } else if (const auto* rl = std::get_if<lang::RealLiteralExpr>(&f.init->node);
+                     rl != nullptr && frt.kind == lang::BaseTypeKind::kReal) {
+            f_init = Logic4::FromU64(64, std::bit_cast<uint64_t>(rl->value), false);
           } else if (hk == ir::HvlKind::kNone) {
             if (auto cv = EvalStaticLogic(*f.init, 0); cv.has_value()) {
               f_init = cv->Resize(frt.width, frt.is_signed);
@@ -278,6 +281,8 @@ void Lowerer::RegisterAllClassDefinitions() {
             .width = (is_array || hk != ir::HvlKind::kNone) ? 64u : frt.width,
             .is_signed = (is_array || hk != ir::HvlKind::kNone) ? false : frt.is_signed,
             .four_state = frt.four_state,
+            .is_real =
+                (frt.kind == lang::BaseTypeKind::kReal) && !is_array && hk == ir::HvlKind::kNone,
             .hvl_kind = hk,
             .class_id = fcid,
             .rand_qual = rqual,
@@ -413,6 +418,8 @@ uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
   meta.hvl_key_class_id = key_cid;
   meta.hvl_key_enum_id = key_eid;
   meta.hvl_elem_is_string = elem_is_str;
+  meta.hvl_elem_is_real = (rt.kind == lang::BaseTypeKind::kReal) && !unpacked_dims.empty();
+  meta.is_real = (rt.kind == lang::BaseTypeKind::kReal) && unpacked_dims.empty();
   meta.fixed_array_size = fixed_arr_sz;
   meta.fixed_array_lo = fixed_arr_lo;
   meta.fixed_array_descending = fixed_arr_desc;
@@ -951,7 +958,7 @@ Status Lowerer::LowerAllSubprogramBodies() {
       }();
       ir_sub.return_slot =
           AddLocalSlot(fb, ret_name, ret_rt, DefaultInitForType(ret_rt), {}, ps.scope_idx);
-      if (sub.return_type.kind == lang::BaseTypeKind::kReal) {
+      if (ret_rt.kind == lang::BaseTypeKind::kReal) {
         (*fb.slots)[ir_sub.return_slot].is_real = true;
       }
     }
@@ -989,7 +996,7 @@ Status Lowerer::LowerAllSubprogramBodies() {
       if (!arg_init_str.empty()) {
         (*fb.slots)[slot].init_str = std::move(arg_init_str);
       }
-      const bool is_real_arg = (arg.type.kind == lang::BaseTypeKind::kReal);
+      const bool is_real_arg = (art.kind == lang::BaseTypeKind::kReal) && arg.unpacked_dims.empty();
       if (is_real_arg) {
         (*fb.slots)[slot].is_real = true;
       }

@@ -239,6 +239,7 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
             } else {
               EvalVal rhs = EvalExpr(design, state, *node.rhs, procs[pid.Index()].locals, now, 0,
                                      node.lhs.width);
+              CoerceAssignRhs(design, node.lhs, rhs);
               const bool is_stream_rhs = std::holds_alternative<ir::StreamIrExpr>(node.rhs->node);
               if (is_stream_rhs && !rhs.is_string &&
                   TryAssignStreamToCollection(design, state, node.lhs, rhs.logic,
@@ -360,7 +361,10 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
           } else if constexpr (std::is_same_v<T, ir::DelayIrStmt>) {
             const EvalVal dv =
                 EvalExpr(design, state, *node.delay, procs[pid.Index()].locals, now, 0);
-            const uint64_t ticks = dv.logic.ToU64().value_or(0);
+            const uint64_t ticks =
+                dv.is_real
+                    ? ((dv.real_val > 0.0) ? static_cast<uint64_t>(std::llround(dv.real_val)) : 0u)
+                    : dv.logic.ToU64().value_or(0);
             if (node.body != nullptr) {
               procs[pid.Index()].frames.push_back(
                   ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = node.body.get()});

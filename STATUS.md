@@ -4,6 +4,21 @@
 
 ## Current Milestone
 
+**`feat/ams-rnm` IEEE 1800-2023 SV-RNM, User-Defined Nettypes, Native Real Waveforms, Accellera SystemC-AMS 2.3.4 & UVM-MS Integration (worktree `svpp-ams` + `svlang-ams`):**
+
+- **Shared `svlang/sdk` SV-RNM Frontend (`svlang-ams` `feat/ams-rnm`, `sdk/frontends/sv/{syntax,sema}/`):**
+  - Added `NetKind::{kInterconnect, kUserDefined}`, `DataType::is_shortreal`, `TypedefDecl::{is_nettype, nettype_resolve_fn, nettype_resolve_pkg}`, contextual `wreal` and `interconnect` port/net parsing, and full `nettype <T> <name> [with [pkg::]<resolve_fn>];` preservation across `$unit`, packages, and modules.
+  - Propagated `ResolvedStructField::{is_real, is_shortreal}` and `ResolvedType::{is_shortreal, is_user_nettype, nettype_resolve_fn, nettype_resolve_pkg}`, fixed compile-time `real ** real`, and added IEEE §20.5/§20.8 math folding (`$realtobits`, `$bitstoreal`, `$shortrealtobits`, `$bitstoshortreal`, `$sin`..`$hypot`).
+  - **Verified:** `svlang-ams/sdk/scripts/gate.sh` **ALL 7 CHECKS PASSED** (`clang-format`, DAG, `dev`/`asan-ubsan`/`tsan`/`release` `14/14` + header sets, `clang-tidy`, C ABI gate, install + consumer smoke).
+- **Phase 1 — IEEE 1800-2023 SV-RNM Runtime, UDN Resolution & Native Real WaveDb/VCD/FST/Studio (`libs/svpp_{ir,frontend,sim,wavedb}/`, `apps/svpp-studio/`):**
+  - Added `lower_rnm.cpp` and `kernel_rnm.cpp` supporting IEEE §20.3.1 `$realtime`, §20.5 bit/real conversions, §20.8 real math functions (`$sin`..`$hypot`), §20.15 stochastic distributions (`$dist_uniform`..`$dist_erlang` with `inout` seed mutation), `real ** real`, real-valued `#delay` rounding, `%f`/`%e`/`%g` width/precision formatting, `shortreal` rounding, `real` class properties and struct fields, and §6.6.7 user-defined `nettype ... with <resolve_fn>` multi-driver resolution (including `real_sum` and `EEnet` Thevenin divider).
+  - Upgraded WaveDb, VCD (`$var real 64`, `r%.16g`), FST (`kFstVtVcdReal = 3` / `kFstVtVcdRealtime = 6`), and `svpp-studio` (`studio_controller_json.cpp`, `types.ts`, `formatters.ts`) for native IEEE-754 `real` waveform round-trips and formatting.
+- **Phase 2 & 3 — Accellera SystemC-AMS 2.3.4 (`mayurkubavat/systemc-ams`, `src/sc-ams`) & UVM-MS 1.0 (`mayurkubavat/uvm-ms`) Integration (`libs/svpp_sc/`, `libs/svpp_ams/`, `share/{uvm-ms,vams}/`, `apps/svpp/`):**
+  - Seeded standalone `mayurkubavat/systemc-ams` (from official COSEDA/Accellera `systemc-ams-2.3.4.tar.gz`, SystemC 3.0 fix, modern `SystemCAMSConfig.cmake`, `src/scams` → `src/sc-ams`) installed at `~/.local/opt/accellera/systemc-ams`, and standalone `mayurkubavat/uvm-ms` (from official Accellera `uvm_ms_files.tar.gz`).
+  - Extended `svpp_sc` with `PortBinding::is_real` and `ScModelAdapter::{WriteRealPort, ReadRealPort}`, and added optional leaf adapter `libs/svpp_ams/` (`SVPP_ENABLE_AMS=AUTO|ON|OFF`, `SVPP_HAS_AMS`) providing `svpp::ams::ScaCosimAdapter` over `<systemc-ams>`.
+  - Bundled Accellera UVM-MS under `share/uvm-ms/` and lightweight IEEE-VAMS headers under `share/vams/{constants,disciplines}.vams`, wired via `-uvm-ms` / `--uvm-ms` in `apps/svpp/cli_cov_uvm.hpp`.
+  - **Verified:** `SVLANG_SDK_DIR=.../svlang-ams/sdk ./scripts/gate.sh` **ALL 6 STAGES PASSED** (`clang-format`, `dev` `282/282`, `clang-tidy` 0 errors, DAG/purity/`<=1,200 LOC`, `asan-ubsan` `280/280`, `tsan` `280/280`, `release` `282/282` including `RnmAmsTest.*` `5/5` and `SvppAmsAccelleraElnCosim` `V(10ns)=0.6307` vs `0.6321` / `V(25ns)=0.9177` vs `0.9179`), `svpp -uvm-ms` CLI smoke (`CLI_UVM_MS cli_rc 3.1416`), and `svpp-studio` (`13/13` test files, `88/88` Vitest tests, `tsc --noEmit && vite build`).
+
 **`v1.6.1` Procedural/Class Fixed-Size Unpacked Arrays, Native `--junit` & `sv++ batch` Runner (`libs/svpp_{ir,frontend,sim}/`, `apps/svpp/`, `tests/sim/svpp_ieee_gotchas_test.cpp`).**
 
 - **Procedural Local & Class Fixed-Size Unpacked Arrays (`libs/svpp_ir/include/svpp/ir/design.hpp`, `libs/svpp_frontend/src/{lower_class,lower_lvalue}.cpp`, `libs/svpp_sim/{include/svpp/sim/hvl_heap.hpp,src/{hvl_heap,hvl_builtins,kernel_hvl,kernel_state}.cpp}`):**

@@ -189,7 +189,13 @@ function formatNormalizedBus(
   }
 }
 
-export function formatSegValue(seg: WaveSegment, width: number, radix: Radix): string {
+export function formatSegValue(
+  seg: WaveSegment,
+  width: number,
+  radix: Radix,
+  isReal = false,
+): string {
+  if (isReal) return seg.dec ?? seg.value;
   if (width <= 1) return seg.bit4 ?? seg.value;
   return formatNormalizedBus(
     width,
@@ -205,6 +211,7 @@ export function formatSegValue(seg: WaveSegment, width: number, radix: Radix): s
 }
 
 export function formatC1Value(row: SignalTraceRow, radix: Radix): string {
+  if (row.is_real) return row.dec_at_c1 ?? row.value_at_c1;
   if (row.width <= 1) return row.value_at_c1;
   return formatNormalizedBus(
     row.width,
@@ -282,6 +289,10 @@ export function parseAnalogNumber(seg: WaveSegment, signed = false): number | nu
   }
   if (!signed && seg.dec !== null && seg.dec !== "") {
     const n = Number(seg.dec);
+    if (Number.isFinite(n)) return n;
+  }
+  if (seg.value !== "" && /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(seg.value.trim())) {
+    const n = Number(seg.value);
     if (Number.isFinite(n)) return n;
   }
   const cleanBin = stripBinPrefix(seg.bin);

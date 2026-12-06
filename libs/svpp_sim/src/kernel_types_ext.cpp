@@ -173,8 +173,15 @@ Kernel::Impl::ExprTypeInfo Kernel::Impl::InferExprTypeInfo(
             const ExprTypeInfo inner = InferExprTypeInfo(design, *node.args[0], locals);
             return {.width = inner.width, .is_signed = false};
           }
-          if (node.kind == ir::SysFuncKind::kTime) {
+          if (node.kind == ir::SysFuncKind::kTime || node.kind == ir::SysFuncKind::kRealtime ||
+              node.kind == ir::SysFuncKind::kItor || node.kind == ir::SysFuncKind::kRealToBits ||
+              node.kind == ir::SysFuncKind::kBitsToReal ||
+              node.kind == ir::SysFuncKind::kBitsToShortReal ||
+              (node.kind >= ir::SysFuncKind::kSin && node.kind <= ir::SysFuncKind::kHypot)) {
             return {.width = 64u, .is_signed = false};
+          }
+          if (node.kind == ir::SysFuncKind::kShortRealToBits) {
+            return {.width = 32u, .is_signed = false};
           }
           if (node.kind == ir::SysFuncKind::kOneHot || node.kind == ir::SysFuncKind::kOneHot0 ||
               node.kind == ir::SysFuncKind::kIsUnknown || node.kind == ir::SysFuncKind::kRose ||

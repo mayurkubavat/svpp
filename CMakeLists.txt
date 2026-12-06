@@ -36,6 +36,7 @@ option(SVPP_ENABLE_SYSTEMC "Enable optional IEEE 1666 SystemC 3.0 / TLM-2.0 libr
 set(SVPP_ENABLE_CRAVE "AUTO" CACHE STRING "Enable optional Accellera CRAVE CRV adapter (AUTO, ON, OFF)")
 set(SVPP_ENABLE_FC4SC "AUTO" CACHE STRING "Enable optional Accellera FC4SC coverage adapter (AUTO, ON, OFF)")
 set(SVPP_ENABLE_LP "AUTO" CACHE STRING "Enable optional Accellera systemc-lp UPF low-power adapter (AUTO, ON, OFF)")
+set(SVPP_ENABLE_AMS "AUTO" CACHE STRING "Enable optional Accellera SystemC-AMS (IEEE 1666.1) analog/mixed-signal adapter (AUTO, ON, OFF)")
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(CompilerWarnings)
@@ -67,6 +68,9 @@ endif()
 if(SVPP_HAS_LP)
   add_subdirectory(libs/svpp_lp)
 endif()
+if(SVPP_HAS_AMS)
+  add_subdirectory(libs/svpp_ams)
+endif()
 add_subdirectory(apps/svpp)
 add_subdirectory(apps/svpp-studio/host)
 
@@ -91,6 +95,10 @@ install(FILES libs/svpp_dpi/include/svpp/dpi/svdpi.h
 install(FILES libs/svpp_vpi/include/svpp/vpi/vpi_user.h
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/svpp/vpi")
 install(DIRECTORY share/uvm
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/svpp")
+install(DIRECTORY share/uvm-ms
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/svpp")
+install(DIRECTORY share/vams
         DESTINATION "${CMAKE_INSTALL_DATADIR}/svpp")
 install(DIRECTORY share/cocotb
         DESTINATION "${CMAKE_INSTALL_DATADIR}/svpp")

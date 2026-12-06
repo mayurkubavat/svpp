@@ -497,7 +497,9 @@ Result<WaveDb> WaveDb::LoadFst(const std::filesystem::path& path, uint64_t max_w
         }
         width = static_cast<uint32_t>(std::max<uint64_t>(1u, var_len));
       }
-      const SignalId sid = db.AddSignal(std::move(full_path), width, false);
+      const bool is_real_var = (tag == kFstVtVcdReal || tag == kFstVtVcdRealtime);
+      const SignalId sid =
+          db.AddSignal(std::move(full_path), is_real_var ? 64u : width, false, is_real_var);
       handle_to_sigs[static_cast<size_t>(h_idx)].push_back(sid);
     }
   }

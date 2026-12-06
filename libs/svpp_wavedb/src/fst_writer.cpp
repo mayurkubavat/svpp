@@ -84,13 +84,14 @@ struct HierNode {
     std::string leaf_name;
     uint32_t width = 1;
     bool is_wire = false;
+    bool is_real = false;
     uint32_t orig_index = 0;
   };
   std::vector<VarEntry> vars;
 };
 
 void InsertSignalIntoTree(HierNode& root, std::string_view full_path, uint32_t width, bool is_wire,
-                          uint32_t orig_index) {
+                          uint32_t orig_index, bool is_real = false) {
   HierNode* cur = &root;
   size_t pos = 0;
   while (true) {
@@ -98,8 +99,9 @@ void InsertSignalIntoTree(HierNode& root, std::string_view full_path, uint32_t w
     if (dot == std::string_view::npos) {
       cur->vars.push_back(HierNode::VarEntry{
           .leaf_name = std::string(full_path.substr(pos)),
-          .width = std::max<uint32_t>(1u, width),
+          .width = std::max<uint32_t>(1u, is_real ? 64u : width),
           .is_wire = is_wire,
+          .is_real = is_real,
           .orig_index = orig_index,
       });
       return;
@@ -136,7 +138,7 @@ void SerializeHierTree(const HierNode& node, bool is_root, std::vector<uint8_t>&
     hier_buf.push_back(0u);  // empty component name
   }
   for (const auto& v : node.vars) {
-    hier_buf.push_back(v.is_wire ? kFstVtVcdWire : kFstVtVcdReg);
+    hier_buf.push_back(v.is_real ? kFstVtVcdReal : (v.is_wire ? kFstVtVcdWire : kFstVtVcdReg));
     hier_buf.push_back(0u);  // FST_VD_IMPLICIT
     hier_buf.insert(hier_buf.end(), v.leaf_name.begin(), v.leaf_name.end());
     hier_buf.push_back(0u);
@@ -168,8 +170,9 @@ void EmitVcdHier(std::ofstream& out, const HierNode& node, bool is_root,
     out << "$scope module " << node.name << " $end\n";
   }
   for (const auto& v : node.vars) {
-    out << "$var " << (v.is_wire ? "wire " : "reg ") << v.width << ' ' << vcd_ids[v.orig_index]
-        << ' ' << v.leaf_name << " $end\n";
+    const char* vkind = v.is_real ? "real " : (v.is_wire ? "wire " : "reg ");
+    out << "$var " << vkind << (v.is_real ? 64u : v.width) << ' ' << vcd_ids[v.orig_index] << ' '
+        << v.leaf_name << " $end\n";
   }
   for (const auto& ch : node.children) {
     EmitVcdHier(out, *ch, false, vcd_ids);
@@ -437,6 +440,7 @@ Status FstWriter::Open(const std::filesystem::path& path, const ir::SimDesign& d
         .path = s.full_path,
         .width = s.width,
         .is_wire = (s.net_kind != NetKind::kVar),
+        .is_real = s.is_real,
     });
   }
   FstDumpFilter eff = filter;
@@ -466,7 +470,7 @@ Status FstWriter::OpenSignals(const std::filesystem::path& path,
       continue;
     }
     InsertSignalIntoTree(root, signals[i].path, signals[i].width, signals[i].is_wire,
-                         static_cast<uint32_t>(i));
+                         static_cast<uint32_t>(i), signals[i].is_real);
   }
 
   impl_->hier_uncompressed.clear();
@@ -663,6 +667,7 @@ Status WaveDb::WriteFst(const std::filesystem::path& path, const FstDumpFilter& 
         .path = rec.path,
         .width = rec.width,
         .is_wire = false,
+        .is_real = rec.is_real,
     });
   }
 
@@ -753,8 +758,8 @@ Status WaveDb::WriteVcd(const std::filesystem::path& path, const FstDumpFilter& 
       continue;
     }
     vcd_ids[i] = EncodeVcdId(next_id++);
-    InsertSignalIntoTree(root, signals_[i].path, signals_[i].width, false,
-                         static_cast<uint32_t>(i));
+    InsertSignalIntoTree(root, signals_[i].path, signals_[i].width, false, static_cast<uint32_t>(i),
+                         signals_[i].is_real);
   }
   EmitVcdHier(out, root, true, vcd_ids);
   out << "$enddefinitions $end\n";
@@ -800,7 +805,10 @@ Status WaveDb::WriteVcd(const std::filesystem::path& path, const FstDumpFilter& 
       out << '#' << tr.time << '\n';
       last_t = tr.time;
     }
-    if (s.width == 1u) {
+    if (s.is_real) {
+      const auto rv = std::bit_cast<double>(tr.value.Resize(64, false).ToU64().value_or(0));
+      out << 'r' << fmt::format("{:.16g}", rv) << ' ' << vcd_ids[ev.sig_idx] << '\n';
+    } else if (s.width == 1u) {
       out << Bit4ToChar(tr.value.Bit(0)) << vcd_ids[ev.sig_idx] << '\n';
     } else {
       out << 'b' << tr.value.ToVcdBits() << ' ' << vcd_ids[ev.sig_idx] << '\n';

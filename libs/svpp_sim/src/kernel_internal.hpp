@@ -732,6 +732,15 @@ struct Kernel::Impl {
                              uint64_t now, uint32_t rec_depth);
 
   // Runtime safety watchdogs, resource caps, and output flushing (`kernel_safety.cpp`).
+  // IEEE 1800-2023 §6.6.7 / §20.5 / §20.8 / §20.15 RNM runtime (`kernel_rnm.cpp`).
+  void CoerceAssignRhs(const ir::SimDesign& design, const ir::IrLvalue& lv, EvalVal& rhs) const;
+  EvalVal EvalRnmSysFunc(const ir::SimDesign& design, const StateBuffer& state,
+                         const ir::SysFuncIrExpr& node, const std::vector<Logic4>& locals,
+                         uint64_t now, uint32_t rec_depth);
+  Logic4 ResolveUserNettype(const ir::SimDesign& design, StateBuffer& state, const ir::SimNet& net,
+                            const std::vector<Logic4>& driver_vals, uint64_t now);
+  static std::string FormatRealDisplay(double val, char spec, bool has_width, uint32_t field_width,
+                                       bool has_prec, uint32_t prec);
   [[nodiscard]] bool CheckExternalStop() noexcept;
   [[nodiscard]] bool CheckLoopBudget(uint64_t& iter_count, SourceLoc loc = SourceLoc::Unknown());
   [[nodiscard]] uint32_t ActiveTaskCallDepth(ProcessId pid) const noexcept;

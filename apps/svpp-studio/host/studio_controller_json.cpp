@@ -2,6 +2,7 @@
 #include <yyjson.h>
 
 #include <algorithm>
+#include <bit>
 #include <string>
 #include <vector>
 
@@ -714,10 +715,15 @@ std::string StudioController::BuildWaveformWindowJsonUnlocked(
       continue;
     }
     const ir::SimSignal& s = design_.signals[sid->Index()];
+    const bool is_real = s.is_real || wavedb_.Signals()[sid->Index()].is_real;
     const auto& tx = wavedb_.Signals()[sid->Index()].transitions;
     const auto tv1 = wavedb_.ValueAt(*sid, c1);
     const Logic4 lv1 = tv1.has_value() ? tv1->value : Logic4::AllX(s.width, s.is_signed);
-    const std::string v1 = lv1.FormatCompactSv();
+    const auto format_real_str = [](const Logic4& lv) -> std::string {
+      const double rv = std::bit_cast<double>(lv.Resize(64, false).ToU64().value_or(0));
+      return fmt::format("{:.6g}", rv);
+    };
+    const std::string v1 = is_real ? format_real_str(lv1) : lv1.FormatCompactSv();
     const std::string b1 = lv1.ToVcdBits();
 
     yyjson_mut_val* row = yyjson_mut_obj(doc);
@@ -727,16 +733,22 @@ std::string StudioController::BuildWaveformWindowJsonUnlocked(
     yyjson_mut_obj_add_strncpy(doc, row, "name", s.name.data(), s.name.size());
     yyjson_mut_obj_add_uint(doc, row, "width", s.width);
     yyjson_mut_obj_add_bool(doc, row, "signed", s.is_signed);
+    yyjson_mut_obj_add_bool(doc, row, "is_real", is_real);
     yyjson_mut_obj_add_bool(
         doc, row, "in_cone",
         std::ranges::find(st.highlighted_cone, s.full_path) != st.highlighted_cone.end());
     yyjson_mut_obj_add_strncpy(doc, row, "value_at_c1", v1.data(), v1.size());
     yyjson_mut_obj_add_strncpy(doc, row, "hex_at_c1", v1.data(), v1.size());
     yyjson_mut_obj_add_strncpy(doc, row, "bin_at_c1", b1.data(), b1.size());
-    yyjson_mut_obj_add_null(doc, row, "dec_at_c1");
-    yyjson_mut_obj_add_null(doc, row, "signed_dec_at_c1");
-    yyjson_mut_obj_add_bool(doc, row, "has_x_at_c1", lv1.HasX());
-    yyjson_mut_obj_add_bool(doc, row, "has_z_at_c1", lv1.HasZ());
+    if (is_real) {
+      yyjson_mut_obj_add_strncpy(doc, row, "dec_at_c1", v1.data(), v1.size());
+      yyjson_mut_obj_add_strncpy(doc, row, "signed_dec_at_c1", v1.data(), v1.size());
+    } else {
+      yyjson_mut_obj_add_null(doc, row, "dec_at_c1");
+      yyjson_mut_obj_add_null(doc, row, "signed_dec_at_c1");
+    }
+    yyjson_mut_obj_add_bool(doc, row, "has_x_at_c1", !is_real && lv1.HasX());
+    yyjson_mut_obj_add_bool(doc, row, "has_z_at_c1", !is_real && lv1.HasZ());
     yyjson_mut_obj_add_uint(doc, row, "transitions", tx.size());
 
     yyjson_mut_val* segs = yyjson_mut_arr(doc);
@@ -745,7 +757,7 @@ std::string StudioController::BuildWaveformWindowJsonUnlocked(
       const uint64_t seg_end = (i + 1u < tx.size())
                                    ? tx[i + 1u].time
                                    : std::max<uint64_t>({te, last_run_.end_time, seg_start + 1u});
-      const std::string sv = tx[i].value.FormatCompactSv();
+      const std::string sv = is_real ? format_real_str(tx[i].value) : tx[i].value.FormatCompactSv();
       const std::string sb = tx[i].value.ToVcdBits();
       yyjson_mut_val* seg = yyjson_mut_obj(doc);
       yyjson_mut_obj_add_uint(doc, seg, "t_start", seg_start);
@@ -753,9 +765,14 @@ std::string StudioController::BuildWaveformWindowJsonUnlocked(
       yyjson_mut_obj_add_strncpy(doc, seg, "value", sv.data(), sv.size());
       yyjson_mut_obj_add_strncpy(doc, seg, "hex", sv.data(), sv.size());
       yyjson_mut_obj_add_strncpy(doc, seg, "bin", sb.data(), sb.size());
-      yyjson_mut_obj_add_null(doc, seg, "dec");
-      yyjson_mut_obj_add_null(doc, seg, "signed_dec");
-      if (s.width == 1u) {
+      if (is_real) {
+        yyjson_mut_obj_add_strncpy(doc, seg, "dec", sv.data(), sv.size());
+        yyjson_mut_obj_add_strncpy(doc, seg, "signed_dec", sv.data(), sv.size());
+      } else {
+        yyjson_mut_obj_add_null(doc, seg, "dec");
+        yyjson_mut_obj_add_null(doc, seg, "signed_dec");
+      }
+      if (!is_real && s.width == 1u) {
         const char ch = Bit4ToChar(tx[i].value.Bit(0));
         const char upper = (ch == 'x') ? 'X' : ((ch == 'z') ? 'Z' : ch);
         const std::string one(1, upper);
@@ -763,8 +780,8 @@ std::string StudioController::BuildWaveformWindowJsonUnlocked(
       } else {
         yyjson_mut_obj_add_null(doc, seg, "bit4");
       }
-      yyjson_mut_obj_add_bool(doc, seg, "has_x", tx[i].value.HasX());
-      yyjson_mut_obj_add_bool(doc, seg, "has_z", tx[i].value.HasZ());
+      yyjson_mut_obj_add_bool(doc, seg, "has_x", !is_real && tx[i].value.HasX());
+      yyjson_mut_obj_add_bool(doc, seg, "has_z", !is_real && tx[i].value.HasZ());
       yyjson_mut_obj_add_bool(doc, seg, "forced", tx[i].forced);
       yyjson_mut_arr_append(segs, seg);
     }

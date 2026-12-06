@@ -3,6 +3,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <bit>
 #include <unordered_set>
 
 namespace svpp::sc {
@@ -64,8 +65,14 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
           ErrorCode::kSignalNotFound,
           fmt::format("SystemC binding signal '{}' not found in SV design", b.sv_path)));
     }
-    const SignalId sc_wid = report.sc_wavedb.AddSignal(b.sv_path, b.width, false);
-    resolved.push_back(ResolvedBinding{.cfg = b, .sv_sig = *sid, .sc_wave_sig = sc_wid});
+    PortBinding cfg = b;
+    if (design_.signals[sid->Index()].is_real) {
+      cfg.is_real = true;
+      cfg.width = 64u;
+    }
+    const SignalId sc_wid = report.sc_wavedb.AddSignal(cfg.sv_path, cfg.width, false, cfg.is_real);
+    resolved.push_back(
+        ResolvedBinding{.cfg = std::move(cfg), .sv_sig = *sid, .sc_wave_sig = sc_wid});
   }
 
   class LockstepHook final : public sim::PhaseHook {
@@ -103,6 +110,13 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
         if (!sv_val.has_value()) {
           continue;
         }
+        if (rb.cfg.is_real) {
+          const auto rv = std::bit_cast<double>(sv_val->Resize(64, false).ToU64().value_or(0));
+          sc_.WriteRealPort(rb.cfg.sc_port, rv);
+          rep_.sc_wavedb.RecordTransition(rb.sc_wave_sig, time, 0,
+                                          Logic4::FromU64(64, std::bit_cast<uint64_t>(rv), false));
+          continue;
+        }
         Logic4 to_sc = *sv_val;
         if (rb.cfg.sc_is_2state && sv_val->HasUnknown()) {
           rep_.x_violations.push_back(XGuardViolation{
@@ -132,7 +146,14 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
         if (rb.cfg.sv_to_sc) {
           continue;
         }
-        const auto sc_val = sc_.ReadPort(rb.cfg.sc_port);
+        std::optional<Logic4> sc_val;
+        if (rb.cfg.is_real) {
+          if (const auto rv = sc_.ReadRealPort(rb.cfg.sc_port); rv.has_value()) {
+            sc_val = Logic4::FromU64(64, std::bit_cast<uint64_t>(*rv), false);
+          }
+        } else {
+          sc_val = sc_.ReadPort(rb.cfg.sc_port);
+        }
         if (rb.cfg.drive_sv && sc_val.has_value()) {
           const auto dep = kernel_.ExternalDeposit(rb.sv_sig, *sc_val);
           if (!dep.has_value()) {
@@ -195,8 +216,8 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
     if (rb.cfg.sv_to_sc) {
       continue;
     }
-    const SignalId sid_l = sv_outs.AddSignal(rb.cfg.sv_path, rb.cfg.width, false);
-    const SignalId sid_r = sc_outs.AddSignal(rb.cfg.sv_path, rb.cfg.width, false);
+    const SignalId sid_l = sv_outs.AddSignal(rb.cfg.sv_path, rb.cfg.width, false, rb.cfg.is_real);
+    const SignalId sid_r = sc_outs.AddSignal(rb.cfg.sv_path, rb.cfg.width, false, rb.cfg.is_real);
     for (const auto& w : report.sv_wavedb.Signals()[rb.sv_sig.Index()].transitions) {
       if (w.time >= compare_start_time_) {
         sv_outs.RecordTransition(sid_l, w.time, w.delta, w.value);

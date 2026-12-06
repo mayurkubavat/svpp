@@ -37,7 +37,9 @@ inline constexpr uint8_t kFstStVcdScope = 254;
 inline constexpr uint8_t kFstStVcdUpscope = 255;
 
 // Standard GTKWave FST variable type tags.
+inline constexpr uint8_t kFstVtVcdReal = 3;
 inline constexpr uint8_t kFstVtVcdReg = 5;
+inline constexpr uint8_t kFstVtVcdRealtime = 6;
 inline constexpr uint8_t kFstVtVcdWire = 16;
 
 inline constexpr uint64_t kFstHdrSectionLen = 329;

@@ -313,6 +313,7 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
           } else {
             EvalVal rhs =
                 EvalExpr(design, state, *node.rhs, locals, now, rec_depth, node.lhs.width);
+            CoerceAssignRhs(design, node.lhs, rhs);
             const bool is_stream = std::holds_alternative<ir::StreamIrExpr>(node.rhs->node);
             if (is_stream && !rhs.is_string && mut_state_for_calls_ != nullptr &&
                 TryAssignStreamToCollection(design, *mut_state_for_calls_, node.lhs, rhs.logic,
@@ -722,6 +723,11 @@ void Kernel::Impl::EvalCombinationalIntoLog(const ir::SimDesign& design, const S
     if (proc.cont_net_target.has_value() && proc.cont_rhs != nullptr) {
       EvalVal rv = EvalExpr(design, state, *proc.cont_rhs, empty_locals, now, 0,
                             proc.cont_net_target->width);
+      const ir::SimNet& target_net = design.nets[proc.cont_net_target->net.Index()];
+      if (target_net.is_real && !rv.is_real) {
+        const double dv = EvalValAsDouble(rv);
+        rv.logic = Logic4::FromU64(64, std::bit_cast<uint64_t>(dv), false);
+      }
       log.net_writes.push_back(SimWriteLog::NetDriverWrite{
           .proc = proc.id,
           .net = proc.cont_net_target->net,
@@ -731,6 +737,7 @@ void Kernel::Impl::EvalCombinationalIntoLog(const ir::SimDesign& design, const S
     } else if (proc.body != nullptr) {
       if (const auto* asgn = std::get_if<ir::AssignIrStmt>(&proc.body->node); asgn != nullptr) {
         EvalVal rv = EvalExpr(design, state, *asgn->rhs, empty_locals, now, 0, asgn->lhs.width);
+        CoerceAssignRhs(design, asgn->lhs, rv);
         if (const auto* sl = std::get_if<ir::SignalLval>(&asgn->lhs.target); sl != nullptr) {
           std::optional<int64_t> slice_lsb;
           uint32_t slice_w = 0;
@@ -819,6 +826,8 @@ std::string Kernel::Impl::FormatDisplayArgs(const ir::SimDesign& design, const S
       bool has_width = false;
       bool leading_zero = false;
       uint32_t field_width = 0;
+      bool has_prec = false;
+      uint32_t prec = 6u;
       if (p < fmt_str.size() && std::isdigit(static_cast<unsigned char>(fmt_str[p])) != 0) {
         has_width = true;
         leading_zero = (fmt_str[p] == '0');
@@ -826,6 +835,18 @@ std::string Kernel::Impl::FormatDisplayArgs(const ir::SimDesign& design, const S
           const auto d = static_cast<uint32_t>(fmt_str[p] - '0');
           if (field_width < 1024u) {
             field_width = field_width * 10u + d;
+          }
+          ++p;
+        }
+      }
+      if (p < fmt_str.size() && fmt_str[p] == '.') {
+        has_prec = true;
+        prec = 0u;
+        ++p;
+        while (p < fmt_str.size() && std::isdigit(static_cast<unsigned char>(fmt_str[p])) != 0) {
+          const auto d = static_cast<uint32_t>(fmt_str[p] - '0');
+          if (prec < 64u) {
+            prec = prec * 10u + d;
           }
           ++p;
         }
@@ -867,6 +888,12 @@ std::string Kernel::Impl::FormatDisplayArgs(const ir::SimDesign& design, const S
           out += fmt::format("{}", tv);
           break;
         }
+        case 'f':
+        case 'e':
+        case 'g':
+          out +=
+              FormatRealDisplay(EvalValAsDouble(arg), spec, has_width, field_width, has_prec, prec);
+          break;
         case 's':
           out += arg.is_string ? arg.str : FormatHex(arg.logic, true);
           break;

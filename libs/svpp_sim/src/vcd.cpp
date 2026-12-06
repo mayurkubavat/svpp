@@ -2,6 +2,8 @@
 
 #include <fmt/format.h>
 
+#include <bit>
+
 namespace svpp::sim {
 
 std::string VcdWriter::EncodeId(uint32_t index) {
@@ -23,9 +25,11 @@ Status VcdWriter::Open(const std::filesystem::path& path, const ir::SimDesign& d
 
   vcd_ids_.resize(design.signals.size());
   signal_widths_.resize(design.signals.size());
+  signal_is_real_.resize(design.signals.size(), false);
   for (size_t i = 0; i < design.signals.size(); ++i) {
     vcd_ids_[i] = EncodeId(static_cast<uint32_t>(i));
     signal_widths_[i] = design.signals[i].width;
+    signal_is_real_[i] = design.signals[i].is_real;
   }
 
   file_ << "$version sv++ C++23 simulator $end\n";
@@ -68,8 +72,9 @@ void VcdWriter::EmitScopeTree(const ir::SimDesign& design, ScopeId sid) {
   file_ << "$scope module " << sc.name << " $end\n";
   for (SignalId sig_id : sc.signals) {
     const ir::SimSignal& s = design.signals[sig_id.Index()];
-    const char* kind = (s.net_kind != NetKind::kVar) ? "wire" : "reg";
-    file_ << "$var " << kind << " " << s.width << " " << vcd_ids_[sig_id.Index()] << " " << s.name
+    const char* kind = s.is_real ? "real" : ((s.net_kind != NetKind::kVar) ? "wire" : "reg");
+    const uint32_t w = s.is_real ? 64u : s.width;
+    file_ << "$var " << kind << " " << w << " " << vcd_ids_[sig_id.Index()] << " " << s.name
           << " $end\n";
   }
   for (ScopeId child : sc.children) {
@@ -80,6 +85,11 @@ void VcdWriter::EmitScopeTree(const ir::SimDesign& design, ScopeId sid) {
 
 void VcdWriter::EmitValue(SignalId id, const Logic4& value) {
   if (id.Index() >= vcd_ids_.size()) {
+    return;
+  }
+  if (id.Index() < signal_is_real_.size() && signal_is_real_[id.Index()]) {
+    const auto rv = std::bit_cast<double>(value.Resize(64, false).ToU64().value_or(0));
+    file_ << 'r' << fmt::format("{:.16g}", rv) << ' ' << vcd_ids_[id.Index()] << '\n';
     return;
   }
   const uint32_t w = signal_widths_[id.Index()];

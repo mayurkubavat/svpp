@@ -313,6 +313,73 @@ describe("Track 4 — SV Timescale Quantization, Markers, Search & Analog Helper
     expect(scale.span).toBe(72);
   });
 
+  it("formats and auto-scales native IEEE-754 real analog traces", () => {
+    const realRow: SignalTraceRow = {
+      path: "top.vout",
+      scope: "top",
+      name: "vout",
+      width: 64,
+      signed: false,
+      is_real: true,
+      in_cone: false,
+      value_at_c1: "1.8",
+      hex_at_c1: "1.8",
+      bin_at_c1: "0",
+      dec_at_c1: "1.8",
+      signed_dec_at_c1: "1.8",
+      has_x_at_c1: false,
+      has_z_at_c1: false,
+      transitions: 3,
+      segments: [
+        {
+          t_start: 0,
+          t_end: 10,
+          value: "-1.25",
+          hex: "-1.25",
+          bin: "0",
+          dec: "-1.25",
+          signed_dec: "-1.25",
+          bit4: null,
+          has_x: false,
+          has_z: false,
+          forced: false,
+        },
+        {
+          t_start: 10,
+          t_end: 20,
+          value: "1.8",
+          hex: "1.8",
+          bin: "0",
+          dec: "1.8",
+          signed_dec: "1.8",
+          bit4: null,
+          has_x: false,
+          has_z: false,
+          forced: false,
+        },
+        {
+          t_start: 20,
+          t_end: 30,
+          value: "3.3",
+          hex: "3.3",
+          bin: "0",
+          dec: "3.3",
+          signed_dec: "3.3",
+          bit4: null,
+          has_x: false,
+          has_z: false,
+          forced: false,
+        },
+      ],
+    };
+    expect(formatC1Value(realRow, "hex")).toBe("1.8");
+    expect(formatSegValue(realRow.segments[2], 64, "hex", true)).toBe("3.3");
+    expect(parseAnalogNumber(realRow.segments[0])).toBeCloseTo(-1.25, 6);
+    const rScale = computeAnalogScale(realRow.segments);
+    expect(rScale.minVal).toBeCloseTo(-1.25, 6);
+    expect(rScale.maxVal).toBeCloseTo(3.3, 6);
+  });
+
   it("enforces strict DnD MIME hygiene (never hijacks Dockview pane drags)", () => {
     const dockviewDt = {
       types: ["dockview/panel", "text/plain"],

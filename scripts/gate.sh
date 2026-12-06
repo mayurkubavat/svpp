@@ -73,8 +73,8 @@ if grep -rnE '#include[[:space:]]*[<"](sv/(syntax|sema)/|svpp/(lang|frontend|wav
     echo "ERROR: libs/svpp_sim must never depend on sv::syntax/sv::sema or higher layers!"
     exit 1
 fi
-if grep -rnE '#include[[:space:]]*[<"]svpp/(crave|fc4sc|lp)/' libs/svpp_base/ libs/svpp_ir/ libs/svpp_frontend/ libs/svpp_sim/ libs/svpp_wavedb/ libs/svpp_query/ libs/svpp_mcp/ libs/svpp_sc/ libs/svpp_dpi/ libs/svpp_vpi/ libs/svpp_ai/ ; then
-    echo "ERROR: core/cosim libraries must NEVER depend on leaf adapters svpp_crave, svpp_fc4sc, or svpp_lp!"
+if grep -rnE '#include[[:space:]]*[<"]svpp/(crave|fc4sc|lp|ams)/' libs/svpp_base/ libs/svpp_ir/ libs/svpp_frontend/ libs/svpp_sim/ libs/svpp_wavedb/ libs/svpp_query/ libs/svpp_mcp/ libs/svpp_sc/ libs/svpp_dpi/ libs/svpp_vpi/ libs/svpp_ai/ ; then
+    echo "ERROR: core/cosim libraries must NEVER depend on leaf adapters svpp_crave, svpp_fc4sc, svpp_lp, or svpp_ams!"
     exit 1
 fi
 if grep -rnE '#include[[:space:]]*[<"](crave/|fc4sc|z3|cudd|boost/|systemc|sysc_lp/|systemc-lp|uvm|tcl\.h)' libs/svpp_base/ libs/svpp_ir/ libs/svpp_frontend/ libs/svpp_sim/ libs/svpp_wavedb/ libs/svpp_query/ libs/svpp_mcp/ libs/svpp_sc/ libs/svpp_dpi/ libs/svpp_vpi/ ; then
@@ -89,8 +89,8 @@ if grep -rnE '#include[[:space:]]*[<"]svpp/(lang|frontend|mcp|ai)/' libs/svpp_wa
     echo "ERROR: svpp_wavedb/svpp_query/svpp_sc/svpp_dpi/svpp_vpi violate acyclic include DAG!"
     exit 1
 fi
-# Optional leaf adapters svpp_crave, svpp_fc4sc & svpp_lp must never pull frontend/HTTP/MCP/AI headers.
-for adapter_dir in libs/svpp_crave libs/svpp_fc4sc libs/svpp_lp; do
+# Optional leaf adapters svpp_crave, svpp_fc4sc, svpp_lp & svpp_ams must never pull frontend/HTTP/MCP/AI headers.
+for adapter_dir in libs/svpp_crave libs/svpp_fc4sc libs/svpp_lp libs/svpp_ams; do
     if [[ -d "${adapter_dir}" ]]; then
         if grep -rnE '#include[[:space:]]*[<"]svpp/(lang|frontend|mcp|ai)/' "${adapter_dir}" ; then
             echo "ERROR: ${adapter_dir} violates leaf adapter DAG boundary!"

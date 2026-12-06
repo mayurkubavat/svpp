@@ -338,6 +338,7 @@ export interface SignalTraceRow {
   name: string;
   width: number;
   signed: boolean;
+  is_real?: boolean;
   in_cone: boolean;
   value_at_c1: string;
   hex_at_c1: string;

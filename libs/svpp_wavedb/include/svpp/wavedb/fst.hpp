@@ -58,6 +58,7 @@ class FstWriter {
     std::string path;
     uint32_t width = 1;
     bool is_wire = false;
+    bool is_real = false;
   };
   [[nodiscard]] Status OpenSignals(const std::filesystem::path& path,
                                    const std::vector<SignalSpec>& signals,

@@ -109,9 +109,13 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
           return std::make_unique<ir::IrExpr>(
               ir::IrExpr{.node = ir::DollarIrExpr{}, .loc = expr.loc});
         } else if constexpr (std::is_same_v<T, lang::IdentExpr>) {
-          if (node.name == "$time" || node.name == "$realtime") {
+          if (node.name == "$time") {
             return std::make_unique<ir::IrExpr>(ir::IrExpr{
                 .node = ir::SysFuncIrExpr{.kind = ir::SysFuncKind::kTime}, .loc = expr.loc});
+          }
+          if (node.name == "$realtime") {
+            return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                .node = ir::SysFuncIrExpr{.kind = ir::SysFuncKind::kRealtime}, .loc = expr.loc});
           }
           if (node.name == "$stime") {
             return std::make_unique<ir::IrExpr>(ir::IrExpr{
@@ -366,7 +370,9 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                                         .result_signed = chain->is_signed,
                                         .base_lsb = 0,
                                         .base_descending = true,
-                                        .raw_zero_based = true},
+                                        .raw_zero_based = true,
+                                        .is_real = (chain->leaf_field != nullptr &&
+                                                    chain->leaf_field->is_real)},
                 .loc = expr.loc,
             });
           }
@@ -667,6 +673,7 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                     .node = ir::HvlIndexReadIrExpr{.handle_sig = SignalId::Invalid(),
                                                    .local_slot = lit->second,
                                                    .kind = lmeta.hvl_kind,
+                                                   .elem_is_real = lmeta.hvl_elem_is_real,
                                                    .key_expr = std::move(ke)},
                     .loc = expr.loc,
                 });
@@ -688,6 +695,7 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                     .node = ir::HvlIndexReadIrExpr{.handle_sig = sit->second,
                                                    .local_slot = std::nullopt,
                                                    .kind = sig.hvl_kind,
+                                                   .elem_is_real = sig.hvl_elem_is_real,
                                                    .key_expr = std::move(ke)},
                     .loc = expr.loc,
                 });
@@ -957,6 +965,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               sf.kind = ir::SysFuncKind::kUrandom;
             else if (cid->name == "$urandom_range")
               sf.kind = ir::SysFuncKind::kUrandomRange;
+            else if (const auto rnm_k = TryClassifyRnmSysFunc(cid->name); rnm_k.has_value())
+              sf.kind = *rnm_k;
             else
               sf.kind = ir::SysFuncKind::kTime;
             if (sf.kind == ir::SysFuncKind::kPast || sf.kind == ir::SysFuncKind::kRose ||
@@ -976,15 +986,13 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                 }));
                 continue;
               }
-              if (a == nullptr) {
-                sf.args.push_back(MakeConstU32(0u, expr.loc));
-                continue;
-              }
               SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ia, LowerExpr(*a, sidx, fb, nullptr, pkg_ctx));
               sf.args.push_back(std::move(ia));
               if (sf.kind == ir::SysFuncKind::kCast || sf.kind == ir::SysFuncKind::kFgets ||
                   sf.kind == ir::SysFuncKind::kFscanf ||
-                  sf.kind == ir::SysFuncKind::kValuePlusargs) {
+                  sf.kind == ir::SysFuncKind::kValuePlusargs ||
+                  (sf.kind >= ir::SysFuncKind::kDistUniform &&
+                   sf.kind <= ir::SysFuncKind::kDistErlang)) {
                 if (auto lv = LowerLvalue(*a, sidx, fb); lv.has_value()) {
                   sf.arg_lvals.emplace_back(std::move(*lv));
                 } else {

@@ -301,6 +301,8 @@ class Lowerer {
   [[nodiscard]] std::string FormatVirtualInterfaceTypeQuick(const lang::DataType& dt,
                                                             std::optional<size_t> sidx) const;
   Status RegisterAllSubprogramSignatures();
+  void BindNettypeResolutionFunctions();
+  static std::optional<ir::SysFuncKind> TryClassifyRnmSysFunc(std::string_view name) noexcept;
   static ir::DpiTypeKind ClassifyDpiType(const lang::DataType& dt, const lang::ResolvedType& rt);
   uint32_t RegisterDpiImportStub(std::string full_path, std::optional<size_t> scope_idx,
                                  const lang::DpiImportDecl& dpi);

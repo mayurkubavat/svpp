@@ -56,6 +56,7 @@ struct StructFieldInfo {
   uint32_t width = 1;
   bool is_signed = false;
   bool four_state = true;
+  bool is_real = false;
 };
 
 /// Dynamic HVL handle category for simulation-only IEEE 1800-2023 types.
@@ -103,6 +104,7 @@ struct SimSignal {
       ClassId::Invalid();                   ///< For `kAssocArray`: class key type if class-keyed.
   std::optional<uint32_t> hvl_key_enum_id;  ///< For `kAssocArray`: enum key type if enum-keyed.
   bool hvl_elem_is_string = false;  ///< For `kQueue`/`kDynArray`: true if element type is `string`.
+  bool hvl_elem_is_real = false;    ///< For `kQueue`/`kDynArray`: true if element type is `real`.
   uint32_t hvl_elem_width = 32;
   bool hvl_elem_signed = true;
   bool hvl_elem_four_state = false;
@@ -113,7 +115,9 @@ struct SimSignal {
   NetId backing_net = NetId::Invalid();  ///< Non-invalid when driven via multi-driver `SimNet`.
   std::vector<StructFieldInfo> struct_fields;
   SourceLoc loc = SourceLoc::Unknown();
-  bool is_real = false;  ///< True for IEEE-754 `real`/`shortreal`/`realtime` variables.
+  bool is_real = false;          ///< True for IEEE-754 `real`/`shortreal`/`realtime` variables.
+  bool is_shortreal = false;     ///< True for 32-bit IEEE-754 `shortreal`.
+  bool is_user_nettype = false;  ///< True for IEEE 1800-2023 §6.6.7 user-defined `nettype`.
 };
 
 struct ArrayDimInfo {
@@ -162,12 +166,14 @@ struct NetDriverSlot {
   SourceLoc loc = SourceLoc::Unknown();
 };
 
-/// Multi-driver resolved net (IEEE 1800-2023 §6.6: `wire`/`tri`/`tri0`/`tri1`).
+/// Multi-driver resolved net (IEEE 1800-2023 §6.6: `wire`/`tri`/`tri0`/`tri1` & UDN `nettype`).
 struct SimNet {
   NetId id = NetId::Invalid();
   SignalId signal = SignalId::Invalid();
   NetKind kind = NetKind::kWire;
   uint32_t width = 1;
+  bool is_real = false;                   ///< True for `wreal` or `nettype real`.
+  std::optional<uint32_t> resolution_fn;  ///< IEEE §6.6.7 UDN `with <resolve_fn>` subprogram.
   std::vector<NetDriverSlot> drivers;
 };
 
@@ -306,7 +312,8 @@ struct SliceIrExpr {
   int32_t base_lsb = 0;         ///< Base vector's declared LSB.
   bool base_descending = true;  ///< True for `[msb:lsb]` with `msb >= lsb`.
   bool raw_zero_based =
-      false;  ///< True when `lsb_expr` is already 0-based (e.g. packed struct field).
+      false;             ///< True when `lsb_expr` is already 0-based (e.g. packed struct field).
+  bool is_real = false;  ///< True when slicing a `real` field from a struct (e.g. `EEnet.V`).
   int32_t index_offset = 0;  ///< Signed offset applied before LSB normalization (for `-:`/`+:`).
 };
 
@@ -367,6 +374,42 @@ enum class SysFuncKind : uint8_t {
   kRandom,
   kUrandom,
   kUrandomRange,
+  // IEEE 1800-2023 §20.3.1 / §20.5 / §20.8 / §20.15 Real-Number Modeling & Math functions.
+  kRealtime,
+  kItor,
+  kRtoi,
+  kRealToBits,
+  kBitsToReal,
+  kShortRealToBits,
+  kBitsToShortReal,
+  kSin,
+  kCos,
+  kTan,
+  kAsin,
+  kAcos,
+  kAtan,
+  kAtan2,
+  kSinh,
+  kCosh,
+  kTanh,
+  kAsinh,
+  kAcosh,
+  kAtanh,
+  kExp,
+  kLn,
+  kLog10,
+  kSqrt,
+  kPow,
+  kFloor,
+  kCeil,
+  kHypot,
+  kDistUniform,
+  kDistNormal,
+  kDistExponential,
+  kDistPoisson,
+  kDistChiSquare,
+  kDistT,
+  kDistErlang,
 };
 
 struct SysFuncIrExpr {
@@ -406,6 +449,7 @@ struct HvlIndexReadIrExpr {
   std::optional<uint32_t> local_slot;
   IrExprPtr handle_expr;  ///< Optional dynamic base expression (e.g. `obj.arr[i]`).
   HvlKind kind = HvlKind::kQueue;
+  bool elem_is_real = false;  ///< True when indexing a dynamic array/queue of `real`.
   IrExprPtr key_expr;
 };
 
@@ -580,6 +624,7 @@ struct HvlIndexLval {
   std::optional<uint32_t> local_slot;
   IrExprPtr handle_expr;  ///< Optional dynamic base expression (e.g. `obj.arr[i]`).
   HvlKind kind = HvlKind::kQueue;
+  bool elem_is_real = false;  ///< True when indexing a dynamic array/queue of `real`.
   IrExprPtr key_expr;
 };
 
@@ -620,6 +665,7 @@ struct IrLvalue {
   uint32_t width = 1;
   bool is_signed = false;
   bool four_state = true;
+  bool is_real = false;  ///< True when target is a `real` signal, local, or struct field.
   HvlKind hvl_kind = HvlKind::kNone;
   ClassId class_id = ClassId::Invalid();
   std::optional<uint32_t> covergroup_id;
@@ -957,6 +1003,7 @@ struct LocalSlotMeta {
   ClassId hvl_key_class_id = ClassId::Invalid();
   std::optional<uint32_t> hvl_key_enum_id;
   bool hvl_elem_is_string = false;
+  bool hvl_elem_is_real = false;
   uint32_t fixed_array_size = 0;
   int64_t fixed_array_lo = 0;
   bool fixed_array_descending = false;
@@ -976,6 +1023,7 @@ struct ClassFieldMeta {
   uint32_t width = 32;
   bool is_signed = true;
   bool four_state = false;
+  bool is_real = false;
   HvlKind hvl_kind = HvlKind::kNone;
   ClassId class_id = ClassId::Invalid();
   std::optional<uint32_t> covergroup_id;

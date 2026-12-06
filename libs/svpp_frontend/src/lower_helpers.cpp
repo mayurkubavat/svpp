@@ -404,6 +404,12 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
       rt.width = 1;
       rt.four_state = false;
       break;
+    case lang::BaseTypeKind::kReal:
+      rt.width = 64;
+      rt.is_signed = true;
+      rt.four_state = false;
+      rt.is_shortreal = dt.is_shortreal;
+      break;
     case lang::BaseTypeKind::kString:
     case lang::BaseTypeKind::kEvent:
     case lang::BaseTypeKind::kChandle:

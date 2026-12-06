@@ -33,6 +33,7 @@ struct CovUvmCliOptions {
   std::optional<std::filesystem::path> code_cov_json_path;
   std::optional<std::filesystem::path> ucis_path;
   bool enable_uvm = false;
+  bool enable_uvm_ms = false;
 
   [[nodiscard]] bool NeedsCodeCoverage() const noexcept {
     return code_cov || code_cov_json_path.has_value() || ucis_path.has_value();
@@ -109,6 +110,11 @@ inline bool TryConsumeCovUvmOption(int argc, char** argv, int& i, CovUvmCliOptio
     opts.enable_uvm = true;
     return true;
   }
+  if (arg == "-uvm-ms" || arg == "--uvm-ms") {
+    opts.enable_uvm = true;
+    opts.enable_uvm_ms = true;
+    return true;
+  }
   if (arg.starts_with("+UVM_") || arg.starts_with("+uvm_")) {
     run_opts.plusargs.emplace_back(arg.substr(1));
     return true;
@@ -169,6 +175,39 @@ inline svpp::Status PrepareUvmCompileInputs(const char* argv0, const CovUvmCliOp
   }
   if (!already_listed) {
     files.insert(files.begin(), pkg_file);
+  }
+  if (opts.enable_uvm_ms) {
+    const std::filesystem::path uvm_ms_dir = uvm_dir->parent_path() / "uvm-ms";
+    const std::filesystem::path vams_dir = uvm_dir->parent_path() / "vams";
+    std::error_code ec;
+    if (std::filesystem::exists(vams_dir, ec) && !ec) {
+      comp_opts.include_dirs.push_back(vams_dir);
+    }
+    if (!std::filesystem::exists(uvm_ms_dir / "uvm_ms_pkg.sv", ec) || ec) {
+      return std::unexpected(
+          svpp::Error::Make(svpp::ErrorCode::kIo,
+                            "unable to locate built-in UVM-MS package directory (share/uvm-ms)"));
+    }
+    comp_opts.include_dirs.push_back(uvm_ms_dir);
+    const std::filesystem::path ms_pkg = uvm_ms_dir / "uvm_ms_pkg.sv";
+    bool ms_listed = false;
+    for (const auto& f : files) {
+      if (f.filename() == "uvm_ms_pkg.sv") {
+        ms_listed = true;
+        break;
+      }
+    }
+    if (!ms_listed) {
+      // Insert immediately after `uvm_pkg.sv` so `uvm_ms_pkg` sees `uvm_pkg`.
+      auto it = files.begin();
+      for (; it != files.end(); ++it) {
+        if (it->filename() == "uvm_pkg.sv") {
+          ++it;
+          break;
+        }
+      }
+      files.insert(it, ms_pkg);
+    }
   }
   return svpp::OkStatus();
 }

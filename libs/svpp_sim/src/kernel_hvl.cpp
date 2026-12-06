@@ -411,6 +411,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
       const size_t pos = (idx == 0xFFFF'FFFFu) ? (q->elems.size() - 1u) : static_cast<size_t>(idx);
       if (pos < q->elems.size()) {
         const HvlValue& e = q->elems[pos];
+        if (rd.elem_is_real) {
+          const auto rv = std::bit_cast<double>(e.bits.Resize(64, false).ToU64().value_or(0));
+          return EvalVal{.is_string = false, .is_real = true, .real_val = rv, .logic = e.bits};
+        }
         return EvalVal{.is_string = e.is_string, .logic = e.bits, .str = e.str};
       }
     }
@@ -422,6 +426,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
           static_cast<int64_t>(kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
       if (const auto pos = da->ResolveIndex(raw_idx); pos.has_value()) {
         const HvlValue& e = da->elems[*pos];
+        if (rd.elem_is_real) {
+          const auto rv = std::bit_cast<double>(e.bits.Resize(64, false).ToU64().value_or(0));
+          return EvalVal{.is_string = false, .is_real = true, .real_val = rv, .logic = e.bits};
+        }
         return EvalVal{.is_string = e.is_string, .logic = e.bits, .str = e.str};
       }
       return EvalVal{.is_string = da->elem_string,
@@ -520,6 +528,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalObjFieldRead(const ir::SimDesign& design
     const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
     if (const auto fit = cdef.field_index.find(rd.field_name); fit != cdef.field_index.end()) {
       const HvlValue& fv = obj->fields[fit->second];
+      if (cdef.fields[fit->second].is_real) {
+        const auto rv = std::bit_cast<double>(fv.bits.Resize(64, false).ToU64().value_or(0));
+        return EvalVal{.is_string = false, .is_real = true, .real_val = rv, .logic = fv.bits};
+      }
       return EvalVal{.is_string = fv.is_string, .logic = fv.bits, .str = fv.str};
     }
     if (const auto sfit = cdef.static_fields.find(rd.field_name);
@@ -531,8 +543,12 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalObjFieldRead(const ir::SimDesign& design
                                     : std::string{};
         return EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = sv};
       }
-      return EvalVal{.is_string = false,
-                     .logic = state.ReadEffective(sfit->second).value_or(Logic4::Zero(s.width))};
+      const Logic4 v = state.ReadEffective(sfit->second).value_or(Logic4::Zero(s.width));
+      if (s.is_real) {
+        const auto rv = std::bit_cast<double>(v.Resize(64, false).ToU64().value_or(0));
+        return EvalVal{.is_string = false, .is_real = true, .real_val = rv, .logic = v};
+      }
+      return EvalVal{.is_string = false, .logic = v};
     }
   }
   return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};

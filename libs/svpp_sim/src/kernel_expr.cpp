@@ -195,6 +195,13 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
             const bool sg = ctx_signed.value_or(li.is_signed);
             const EvalVal l = EvalExpr(design, state, *node.lhs, locals, now, rec_depth, w, sg);
             const EvalVal r = EvalExpr(design, state, *node.rhs, locals, now, rec_depth);
+            if (node.op == ir::IrBinaryOp::kPow && (l.is_real || r.is_real)) {
+              const double res = std::pow(EvalValAsDouble(l), EvalValAsDouble(r));
+              return EvalVal{.is_string = false,
+                             .is_real = true,
+                             .real_val = res,
+                             .logic = Logic4::FromU64(64, std::bit_cast<uint64_t>(res), false)};
+            }
             const uint32_t eff_w = std::max(w, l.logic.Width());
             return EvalVal{.is_string = false,
                            .logic = EvalBinary(node.op, l.logic.Resize(eff_w, sg), r.logic)};
@@ -239,7 +246,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
               case ir::IrBinaryOp::kAdd:
               case ir::IrBinaryOp::kSub:
               case ir::IrBinaryOp::kMul:
-              case ir::IrBinaryOp::kDiv: {
+              case ir::IrBinaryOp::kDiv:
+              case ir::IrBinaryOp::kPow: {
                 double res = 0.0;
                 if (node.op == ir::IrBinaryOp::kAdd)
                   res = ld + rd;
@@ -247,6 +255,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
                   res = ld - rd;
                 else if (node.op == ir::IrBinaryOp::kMul)
                   res = ld * rd;
+                else if (node.op == ir::IrBinaryOp::kPow)
+                  res = std::pow(ld, rd);
                 else
                   res = (rd != 0.0) ? (ld / rd) : 0.0;
                 return EvalVal{.is_string = false,
@@ -411,9 +421,19 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
             }
           }
           const EvalVal base = EvalExpr(design, state, *node.base, locals, now, rec_depth);
+          Logic4 sl = ExtractSlice(base.logic, phys_lsb, node.width, node.result_signed);
+          if (node.is_real) {
+            const auto rv = std::bit_cast<double>(sl.Resize(64, false).ToU64().value_or(0));
+            return EvalVal{
+                .is_string = false,
+                .is_real = true,
+                .real_val = rv,
+                .logic = std::move(sl),
+            };
+          }
           return EvalVal{
               .is_string = false,
-              .logic = ExtractSlice(base.logic, phys_lsb, node.width, node.result_signed),
+              .logic = std::move(sl),
           };
         } else if constexpr (std::is_same_v<T, ir::CastIrExpr>) {
           const std::optional<uint32_t> hint =
@@ -725,6 +745,42 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
             case ir::SysFuncKind::kStable:
             case ir::SysFuncKind::kChanged:
               return EvalSampledValueFunc(design, state, node, locals, now, rec_depth);
+            case ir::SysFuncKind::kRealtime:
+            case ir::SysFuncKind::kItor:
+            case ir::SysFuncKind::kRtoi:
+            case ir::SysFuncKind::kRealToBits:
+            case ir::SysFuncKind::kBitsToReal:
+            case ir::SysFuncKind::kShortRealToBits:
+            case ir::SysFuncKind::kBitsToShortReal:
+            case ir::SysFuncKind::kSin:
+            case ir::SysFuncKind::kCos:
+            case ir::SysFuncKind::kTan:
+            case ir::SysFuncKind::kAsin:
+            case ir::SysFuncKind::kAcos:
+            case ir::SysFuncKind::kAtan:
+            case ir::SysFuncKind::kAtan2:
+            case ir::SysFuncKind::kSinh:
+            case ir::SysFuncKind::kCosh:
+            case ir::SysFuncKind::kTanh:
+            case ir::SysFuncKind::kAsinh:
+            case ir::SysFuncKind::kAcosh:
+            case ir::SysFuncKind::kAtanh:
+            case ir::SysFuncKind::kExp:
+            case ir::SysFuncKind::kLn:
+            case ir::SysFuncKind::kLog10:
+            case ir::SysFuncKind::kSqrt:
+            case ir::SysFuncKind::kPow:
+            case ir::SysFuncKind::kFloor:
+            case ir::SysFuncKind::kCeil:
+            case ir::SysFuncKind::kHypot:
+            case ir::SysFuncKind::kDistUniform:
+            case ir::SysFuncKind::kDistNormal:
+            case ir::SysFuncKind::kDistExponential:
+            case ir::SysFuncKind::kDistPoisson:
+            case ir::SysFuncKind::kDistChiSquare:
+            case ir::SysFuncKind::kDistT:
+            case ir::SysFuncKind::kDistErlang:
+              return EvalRnmSysFunc(design, state, node, locals, now, rec_depth);
           }
           return EvalVal{};
         } else if constexpr (std::is_same_v<T, ir::FuncCallIrExpr>) {

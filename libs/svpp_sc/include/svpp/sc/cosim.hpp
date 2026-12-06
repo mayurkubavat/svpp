@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include <bit>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -68,6 +69,7 @@ struct PortBinding {
   bool sv_to_sc = true;  ///< `true` = input to SC model; `false` = output checked/driven from SC.
   bool sc_is_2state = true;  ///< Enables SV->SC `XGuard` checks on 2-state SC ports.
   bool drive_sv = false;     ///< When `sv_to_sc == false`, deposits SC output back into SV kernel.
+  bool is_real = false;      ///< True for IEEE-754 `real` / AMS analog port bindings (`double`).
 };
 
 /// Pluggable in-process SystemC model adapter invoked on every SV Postponed boundary.
@@ -87,6 +89,20 @@ class ScModelAdapter {
 
   /// Reads a bound SC output port value at the current synchronized time.
   [[nodiscard]] virtual std::optional<Logic4> ReadPort(std::string_view sc_port) const = 0;
+
+  /// Pushes a bound SV->SC/AMS IEEE-754 `double` port value.
+  virtual void WriteRealPort(std::string_view sc_port, double value) {
+    WritePort(sc_port, Logic4::FromU64(64, std::bit_cast<uint64_t>(value), false));
+  }
+
+  /// Reads a bound SC/AMS IEEE-754 `double` output port value at the current synchronized time.
+  [[nodiscard]] virtual std::optional<double> ReadRealPort(std::string_view sc_port) const {
+    const auto lv = ReadPort(sc_port);
+    if (!lv.has_value()) {
+      return std::nullopt;
+    }
+    return std::bit_cast<double>(lv->Resize(64, false).ToU64().value_or(0));
+  }
 
   /// Optional: returns the next scheduled independent SystemC event timestamp (> `current_time`)
   /// so `CosimCoordinator` wakes the SV kernel in lockstep across asynchronous multi-clock domains.

@@ -75,6 +75,21 @@ void Kernel::Impl::CommitNetDriverWrite(const ir::SimDesign& design, StateBuffer
   const ir::NetDriverSlot& slot = net.drivers[drv_id.Index()];
   net_drivers[net_id.Index()][drv_id.Index()] = slice_val.Resize(slot.width, false);
 
+  if (net.resolution_fn.has_value()) {
+    const uint64_t cur_now = (owner_kernel_ != nullptr) ? owner_kernel_->now_ : 0u;
+    const Logic4 resolved =
+        ResolveUserNettype(design, state, net, net_drivers[net_id.Index()], cur_now);
+    CommitSignalWrite(design, state, net.signal, resolved, driver);
+    return;
+  }
+  if (net.is_real) {
+    // Unresolved real net (`wreal` / `nettype real` without custom resolution fn): single/last
+    // driver wins without 4-state bit tri-resolution corrupting IEEE-754 bits.
+    CommitSignalWrite(design, state, net.signal, net_drivers[net_id.Index()][drv_id.Index()],
+                      driver);
+    return;
+  }
+
   // Build full-width driver vectors padded with Z outside each driver's bit slice.
   std::vector<Logic4> full_drivers;
   full_drivers.reserve(net.drivers.size());

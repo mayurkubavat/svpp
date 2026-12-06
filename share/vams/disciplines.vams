@@ -1,0 +1,8 @@
+// Lightweight SV-RNM Compatibility Header (`disciplines.vams`)
+// Maps common discrete-real / AMS discipline identifiers cleanly for SV-RNM flows.
+`ifndef DISCIPLINES_VAMS
+`define DISCIPLINES_VAMS
+
+`define SVPP_VAMS_RNM_COMPAT 1
+
+`endif

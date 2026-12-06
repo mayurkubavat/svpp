@@ -89,6 +89,16 @@ const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
       base = inner->base.get();
     }
     if (const auto* aid = std::get_if<lang::IdentExpr>(&base->node); aid != nullptr) {
+      if (fb != nullptr) {
+        if (const auto tit = fb->type_by_name.find(aid->name);
+            tit != fb->type_by_name.end() && !tit->second.struct_fields.empty()) {
+          return &tit->second;
+        }
+        if (const auto stit = fb->static_types.find(aid->name);
+            stit != fb->static_types.end() && !stit->second.struct_fields.empty()) {
+          return &stit->second;
+        }
+      }
       if (sidx.has_value()) {
         if (const auto ait = scopes_[*sidx].array_elem_types.find(aid->name);
             ait != scopes_[*sidx].array_elem_types.end()) {
@@ -199,6 +209,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
     ComposeSliceOntoLval(root_lv, chain->lsb_offset, chain->width, nullptr);
     root_lv.is_signed = chain->is_signed;
     root_lv.four_state = chain->four_state;
+    root_lv.is_real = (chain->leaf_field != nullptr && chain->leaf_field->is_real);
     return root_lv;
   }
 
@@ -286,6 +297,12 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
         fcid = fm.class_id;
       }
     }
+    bool fis_real = false;
+    if (const ir::SimClassDef* cdef = InferClassDefOfExpr(*mem->base, sidx, fb); cdef != nullptr) {
+      if (const auto fit = cdef->field_index.find(mem->member); fit != cdef->field_index.end()) {
+        fis_real = cdef->fields[fit->second].is_real;
+      }
+    }
     return ir::IrLvalue{
         .target =
             ir::ObjFieldLval{
@@ -293,6 +310,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
         .width = fw,
         .is_signed = fsg,
         .four_state = f4,
+        .is_real = fis_real,
         .hvl_kind = fhk,
         .class_id = fcid,
     };
@@ -560,6 +578,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
             .width = meta.width,
             .is_signed = meta.is_signed,
             .four_state = meta.four_state,
+            .is_real = meta.is_real,
             .hvl_kind = meta.hvl_kind,
             .class_id = meta.class_id,
             .enum_id = meta.enum_id,
@@ -606,6 +625,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
             .width = fm.width,
             .is_signed = fm.is_signed,
             .four_state = fm.four_state,
+            .is_real = fm.is_real,
             .hvl_kind = fm.hvl_kind,
             .class_id = fm.class_id,
         };
@@ -909,13 +929,20 @@ Result<ir::IrExprPtr> Lowerer::LowerStructAssignPattern(const lang::AssignPatter
       SVPP_ASSIGN_OR_RETURN(
           lowered,
           LowerExpr(*fexpr, sidx, fb, f.sub_fields.empty() ? nullptr : &sub_hint, pkg_ctx));
-      // Explicitly resize every field to its exact packed bit width!
-      lowered = std::make_unique<ir::IrExpr>(ir::IrExpr{
-          .node = ir::CastIrExpr{.target_width = f.width,
-                                 .target_signed = f.is_signed,
-                                 .operand = std::move(lowered)},
-          .loc = loc,
-      });
+      // Explicitly convert real struct fields or resize integer fields to exact bit width!
+      if (f.is_real) {
+        lowered = std::make_unique<ir::IrExpr>(ir::IrExpr{
+            .node = ir::CastIrExpr{.to_real = true, .operand = std::move(lowered)},
+            .loc = loc,
+        });
+      } else {
+        lowered = std::make_unique<ir::IrExpr>(ir::IrExpr{
+            .node = ir::CastIrExpr{.target_width = f.width,
+                                   .target_signed = f.is_signed,
+                                   .operand = std::move(lowered)},
+            .loc = loc,
+        });
+      }
     }
     cat.parts.push_back(std::move(lowered));
   }

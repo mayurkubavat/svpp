@@ -149,6 +149,8 @@ NetKind ConvertNetKind(lang::NetKind nk) noexcept {
     case lang::NetKind::kTrireg:
     case lang::NetKind::kWand:
     case lang::NetKind::kWor:
+    case lang::NetKind::kInterconnect:
+    case lang::NetKind::kUserDefined:
       return NetKind::kWire;
     case lang::NetKind::kTri0:
     case lang::NetKind::kSupply0:
@@ -184,6 +186,9 @@ Logic4 DefaultInitForType(const lang::ResolvedType& rt) {
       v.SetBit(b, Bit4::kOne);
     }
     return v;
+  }
+  if (rt.kind == lang::BaseTypeKind::kReal) {
+    return Logic4::Zero(64, false);
   }
   if (rt.net_kind != lang::NetKind::kNone) {
     return Logic4::AllZ(rt.width, rt.is_signed);
@@ -243,6 +248,9 @@ Result<ir::SimDesign> Lowerer::Run() {
     }
     RecordLowerError(st.error());
   }
+
+  // Pass 2b: Bind IEEE 1800-2023 §6.6.7 user-defined `nettype ... with <resolve_fn>` handlers.
+  BindNettypeResolutionFunctions();
 
   // Pass 3: Lower all subprogram bodies.
   if (auto st = LowerAllSubprogramBodies(); !st.has_value()) {
@@ -512,6 +520,7 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
         .width = f.width,
         .is_signed = f.is_signed,
         .four_state = f.four_state,
+        .is_real = f.is_real,
     });
   }
   const NetKind nk = ConvertNetKind(esig.type.net_kind);
@@ -559,6 +568,8 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
       .hvl_key_is_string = key_is_str,
       .hvl_key_class_id = key_cid,
       .hvl_elem_is_string = (esig.type.kind == lang::BaseTypeKind::kString),
+      .hvl_elem_is_real =
+          (esig.type.kind == lang::BaseTypeKind::kReal && hvl_kind != ir::HvlKind::kNone),
       .hvl_elem_width = esig.type.width,
       .hvl_elem_signed = esig.type.is_signed,
       .is_port = is_port,
@@ -569,7 +580,9 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
       .backing_net = NetId::Invalid(),
       .struct_fields = std::move(sfields),
       .loc = esig.loc,
-      .is_real = (esig.type.kind == lang::BaseTypeKind::kReal),
+      .is_real = (esig.type.kind == lang::BaseTypeKind::kReal && hvl_kind == ir::HvlKind::kNone),
+      .is_shortreal = esig.type.is_shortreal,
+      .is_user_nettype = esig.type.is_user_nettype,
   });
   if (nk != NetKind::kVar) {
     (void)EnsureBackingNet(sid);
@@ -592,6 +605,8 @@ NetId Lowerer::EnsureBackingNet(SignalId sig_id) {
       .signal = sig_id,
       .kind = nk,
       .width = sig.width,
+      .is_real = sig.is_real,
+      .resolution_fn = std::nullopt,
       .drivers = {},
   });
   sig.backing_net = nid;

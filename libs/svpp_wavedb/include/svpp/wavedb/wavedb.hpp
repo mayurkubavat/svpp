@@ -79,6 +79,7 @@ struct WaveSignalRecord {
   std::string path;
   uint32_t width = 1;
   bool is_signed = false;
+  bool is_real = false;
   std::vector<WaveTransition> transitions;
 };
 
@@ -260,8 +261,9 @@ class WaveDb {
   [[nodiscard]] std::vector<BranchProvenance> BranchesForProcessAt(ProcessId proc,
                                                                    uint64_t time) const;
 
-  /// Adds an ad-hoc signal (used by VCD loader or unit tests) and returns its `SignalId`.
-  [[nodiscard]] SignalId AddSignal(std::string path, uint32_t width, bool is_signed = false);
+  /// Adds an ad-hoc signal (used by VCD/FST loaders or unit tests) and returns its `SignalId`.
+  [[nodiscard]] SignalId AddSignal(std::string path, uint32_t width, bool is_signed = false,
+                                   bool is_real = false);
 
   /// Loads an IEEE 1364 `.vcd` waveform file into a standalone `WaveDb`.
   [[nodiscard]] static Result<WaveDb> LoadVcd(const std::filesystem::path& path,

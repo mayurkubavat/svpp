@@ -46,6 +46,7 @@ class VcdWriter {
   std::ofstream file_;
   std::vector<std::string> vcd_ids_;
   std::vector<uint32_t> signal_widths_;
+  std::vector<bool> signal_is_real_;
   uint64_t last_time_ = UINT64_MAX;
 };
 

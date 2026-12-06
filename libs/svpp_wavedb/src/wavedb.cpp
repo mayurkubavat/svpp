@@ -2,6 +2,7 @@
 #include <yyjson.h>
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <charconv>
 #include <cstdlib>
@@ -377,6 +378,7 @@ void WaveDb::RegisterDesign(const ir::SimDesign& design) {
         .path = s.full_path,
         .width = s.width,
         .is_signed = s.is_signed,
+        .is_real = s.is_real,
         .transitions = {},
     });
     by_path_.emplace(s.full_path, s.id);
@@ -397,7 +399,7 @@ void WaveDb::RegisterDesign(const ir::SimDesign& design) {
   }
 }
 
-SignalId WaveDb::AddSignal(std::string path, uint32_t width, bool is_signed) {
+SignalId WaveDb::AddSignal(std::string path, uint32_t width, bool is_signed, bool is_real) {
   if (const auto it = by_path_.find(path); it != by_path_.end()) {
     return it->second;
   }
@@ -406,8 +408,9 @@ SignalId WaveDb::AddSignal(std::string path, uint32_t width, bool is_signed) {
   signals_.push_back(WaveSignalRecord{
       .id = id,
       .path = std::move(path),
-      .width = std::max<uint32_t>(1, width),
+      .width = std::max<uint32_t>(1, is_real ? 64u : width),
       .is_signed = is_signed,
+      .is_real = is_real,
       .transitions = {},
   });
   writers_of_signal_.resize(signals_.size());
@@ -701,7 +704,9 @@ Result<WaveDb> WaveDb::LoadVcd(const std::filesystem::path& path, uint64_t max_w
             full.push_back('.');
           }
           full += name;
-          const SignalId sid = db.AddSignal(std::move(full), width, false);
+          const bool is_real_var = (vtype == "real" || vtype == "realtime");
+          const SignalId sid =
+              db.AddSignal(std::move(full), is_real_var ? 64u : width, false, is_real_var);
           id_map[code].push_back(sid);
         }
       } else if (tok == "$enddefinitions") {
@@ -717,7 +722,19 @@ Result<WaveDb> WaveDb::LoadVcd(const std::filesystem::path& path, uint64_t max_w
     if (tok[0] == '$') {
       continue;
     }
-    if (tok[0] == 'b' || tok[0] == 'B') {
+    if (tok[0] == 'r' || tok[0] == 'R') {
+      std::string code;
+      if (iss >> code) {
+        if (const auto it = id_map.find(code); it != id_map.end()) {
+          char* endp = nullptr;
+          const double dv = std::strtod(tok.c_str() + 1, &endp);
+          const Logic4 lv = Logic4::FromU64(64, std::bit_cast<uint64_t>(dv), false);
+          for (SignalId sid : it->second) {
+            db.RecordTransition(sid, cur_time, 0, lv);
+          }
+        }
+      }
+    } else if (tok[0] == 'b' || tok[0] == 'B') {
       std::string code;
       if (iss >> code) {
         if (const auto it = id_map.find(code); it != id_map.end()) {
