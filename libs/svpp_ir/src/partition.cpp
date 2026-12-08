@@ -538,7 +538,9 @@ PartitionPlan BuildPartitionPlan(const SimDesign& design, uint32_t num_partition
 
   // Weight-balanced LPT bin packing (heaviest processes assigned first, ProcessId tie-breaker).
   std::vector<size_t> order(n);
-  std::ranges::iota(order, 0u);
+  for (size_t i = 0; i < n; ++i) {
+    order[i] = i;
+  }
   std::ranges::stable_sort(
       order, [&](size_t a, size_t b) { return plan.process_cost[a] > plan.process_cost[b]; });
   std::vector<uint64_t> bucket_load(kParts, 0u);

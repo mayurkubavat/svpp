@@ -74,20 +74,20 @@ jobs:
           test "$RC" -eq 4
           grep -q '"code":"E2004"' /tmp/uvm_check.json
 
-          # IEEE 1800 DPI-C shared library import/export CRC-32 golden example.
+          # IEEE 1800 DPI-C shared library import/export CRC-32 golden example (1ns/1ps -> 5000ns = 5000000 ticks).
           cc -shared -fPIC -I libs/svpp_dpi/include examples/dpi_vpi_cosim/crc32_ref.c -o /tmp/libcrc32_ref.so
-          ./out/build/release/apps/svpp/svpp -sv_lib /tmp/libcrc32_ref.so --max-time 5000 \
+          ./out/build/release/apps/svpp/svpp -sv_lib /tmp/libcrc32_ref.so --max-time 5000000 \
             examples/dpi_vpi_cosim/tb_dpi_crc32.sv | grep -q "DPI_CRC32_GOLDEN_PASS bytes=64 final_crc=0x16ba7c4e cb=64"
 
-          # Golden-vs-DUT diff-traces equivalence (0 diffs) & divergence detection (t=85).
-          ./out/build/release/apps/svpp/svpp --max-time 5000 -G INJECT_SAT_BUG=0 \
+          # Golden-vs-DUT diff-traces equivalence (0 diffs) & divergence detection (t=85ns = 85000ps).
+          ./out/build/release/apps/svpp/svpp --max-time 5000000 -G INJECT_SAT_BUG=0 \
             --vcd /tmp/mac_ref.vcd examples/systemc_rtl_cosim/mac_ref_vs_dut.sv
-          ./out/build/release/apps/svpp/svpp --max-time 5000 -G INJECT_SAT_BUG=1 \
+          ./out/build/release/apps/svpp/svpp --max-time 5000000 -G INJECT_SAT_BUG=1 \
             --vcd /tmp/mac_bug.vcd examples/systemc_rtl_cosim/mac_ref_vs_dut.sv
           ./out/build/release/apps/svpp/svpp diff-traces /tmp/mac_ref.vcd /tmp/mac_ref.vcd | \
             python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["diffs"] == [], d'
           ./out/build/release/apps/svpp/svpp diff-traces /tmp/mac_ref.vcd /tmp/mac_bug.vcd | \
-            python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["first_divergence_time"] == 85, d'
+            python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["first_divergence_time"] == 85000, d'
 
   workbench-ui:
     name: Workbench UI Build, Vitest & E2E Unit Tests
