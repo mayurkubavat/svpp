@@ -5,6 +5,7 @@
 #include <fmt/format.h>
 
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <optional>
 #include <string>
@@ -24,7 +25,7 @@ struct ParsedSkew {
   bool is_1step = false;
 };
 
-ParsedSkew ParseSkewDetail(std::string_view text) {
+ParsedSkew ParseSkewDetail(std::string_view text, const ir::TimescaleInfo& ts) {
   ParsedSkew out;
   while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) {
     text.remove_prefix(1);
@@ -37,16 +38,48 @@ ParsedSkew ParseSkewDetail(std::string_view text) {
     return out;
   }
   size_t digits = 0;
-  while (digits < text.size() && std::isdigit(static_cast<unsigned char>(text[digits]))) {
+  while (digits < text.size() &&
+         (std::isdigit(static_cast<unsigned char>(text[digits])) || text[digits] == '.')) {
     ++digits;
   }
   if (digits == 0u) {
     out.is_1step = true;
     return out;
   }
-  const uint64_t v = std::strtoull(std::string(text.substr(0, digits)).c_str(), nullptr, 10);
-  out.ticks = v;
-  out.is_zero_explicit = (v == 0u);
+  const double num = std::strtod(std::string(text.substr(0, digits)).c_str(), nullptr);
+  const std::string_view unit = text.substr(digits);
+  if (num <= 0.0) {
+    out.ticks = 0u;
+    out.is_zero_explicit = true;
+    return out;
+  }
+  int32_t lit_exp = ts.unit_exp;
+  if (unit == "s") {
+    lit_exp = 0;
+  } else if (unit == "ms") {
+    lit_exp = -3;
+  } else if (unit == "us") {
+    lit_exp = -6;
+  } else if (unit == "ns") {
+    lit_exp = -9;
+  } else if (unit == "ps") {
+    lit_exp = -12;
+  } else if (unit == "fs") {
+    lit_exp = -15;
+  }
+  const int32_t exp_diff = lit_exp - ts.precision_exp;
+  double ticks_d = num;
+  if (exp_diff > 0) {
+    for (int32_t i = 0; i < exp_diff; ++i) {
+      ticks_d *= 10.0;
+    }
+  } else if (exp_diff < 0) {
+    for (int32_t i = 0; i < -exp_diff; ++i) {
+      ticks_d *= 0.1;
+    }
+  }
+  out.ticks = static_cast<uint64_t>(std::llround(ticks_d));
+  out.is_zero_explicit = (out.ticks == 0u);
   return out;
 }
 
@@ -124,8 +157,8 @@ void Lowerer::RegisterAllClockingBlocksEnhanced() {
         ir_cb.clock_edge = ConvertEventEdge(term.edge);
         ir_cb.clock_sig = resolve_sig_in_scope(sidx, term.expr.get());
       }
-      const ParsedSkew def_in = ParseSkewDetail(cb->default_input_skew);
-      const ParsedSkew def_out = ParseSkewDetail(cb->default_output_skew);
+      const ParsedSkew def_in = ParseSkewDetail(cb->default_input_skew, design_.timescale);
+      const ParsedSkew def_out = ParseSkewDetail(cb->default_output_skew, design_.timescale);
       ir_cb.input_skew = def_in.ticks;
       ir_cb.default_input_is_zero = def_in.is_zero_explicit;
       ir_cb.output_skew = def_out.ticks;
@@ -144,7 +177,7 @@ void Lowerer::RegisterAllClockingBlocksEnhanced() {
         const bool has_in_skew = !csig.skew_text.empty();
         if (csig.dir == lang::PortDir::kInput || csig.dir == lang::PortDir::kInout) {
           if (has_in_skew) {
-            const ParsedSkew ps = ParseSkewDetail(csig.skew_text);
+            const ParsedSkew ps = ParseSkewDetail(csig.skew_text, design_.timescale);
             ir_cb.input_skews[csig.name] = ps.ticks;
             ir_cb.input_is_zero_skew[csig.name] = ps.is_zero_explicit;
           } else {
@@ -158,7 +191,7 @@ void Lowerer::RegisterAllClockingBlocksEnhanced() {
                   ? csig.out_skew_text
                   : ((csig.dir == lang::PortDir::kOutput) ? csig.skew_text : csig.out_skew_text);
           ir_cb.output_skews[csig.name] =
-              !otxt.empty() ? ParseSkewDetail(otxt).ticks : ir_cb.output_skew;
+              !otxt.empty() ? ParseSkewDetail(otxt, design_.timescale).ticks : ir_cb.output_skew;
         }
       }
       const auto cb_idx = static_cast<uint32_t>(design_.clockings.size());

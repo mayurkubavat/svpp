@@ -455,6 +455,13 @@ class Lowerer {
                                  const std::string& pkg_ctx) const;
   lang::ResolvedType ResolveAstTypeQuick(const lang::DataType& dt,
                                          std::optional<size_t> sidx) const;
+  struct ParsedTimeLiteral {
+    uint64_t int_units = 0;
+    double real_units = 0.0;
+    bool is_real = false;
+    bool is_step = false;
+  };
+  [[nodiscard]] ParsedTimeLiteral EvalTimeLiteral(std::string_view raw) const noexcept;
   [[nodiscard]] uint64_t EvalTimeLiteralTicks(std::string_view raw) const noexcept;
   Result<Logic4> EvalStaticLogic(const lang::Expr& e, size_t sidx) const;
   Result<Logic4> EvalStaticLogicRealIp(const lang::Expr& e, size_t sidx) const;

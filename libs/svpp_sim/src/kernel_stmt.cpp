@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <ranges>
 #include <sstream>
 #include <unordered_set>
@@ -361,10 +362,25 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
           } else if constexpr (std::is_same_v<T, ir::DelayIrStmt>) {
             const EvalVal dv =
                 EvalExpr(design, state, *node.delay, procs[pid.Index()].locals, now, 0);
-            const uint64_t ticks =
-                dv.is_real
-                    ? ((dv.real_val > 0.0) ? static_cast<uint64_t>(std::llround(dv.real_val)) : 0u)
-                    : dv.logic.ToU64().value_or(0);
+            uint64_t ticks = 0;
+            if (node.is_step) {
+              ticks = 1u;
+            } else {
+              const uint64_t scale = design.timescale.TicksPerUnit();
+              if (dv.is_real) {
+                const double scaled = dv.real_val * static_cast<double>(scale);
+                if (scaled > 0.0 && std::isfinite(scaled)) {
+                  ticks = static_cast<uint64_t>(std::llround(scaled));
+                }
+              } else {
+                const uint64_t raw = dv.logic.ToU64().value_or(0);
+                if (raw > 0u) {
+                  ticks = (raw <= std::numeric_limits<uint64_t>::max() / scale)
+                              ? (raw * scale)
+                              : std::numeric_limits<uint64_t>::max();
+                }
+              }
+            }
             if (node.body != nullptr) {
               procs[pid.Index()].frames.push_back(
                   ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = node.body.get()});

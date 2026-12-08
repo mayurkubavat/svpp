@@ -61,7 +61,7 @@ endmodule
   ASSERT_TRUE(session.HasDesign());
 
   svpp::v1::RunOptions ropts;
-  ropts.max_time = 200;
+  ropts.max_time = 200'000;
   ropts.record_waves = true;
   const auto run = session.Run(ropts);
   ASSERT_TRUE(run.ok) << run.error_message;

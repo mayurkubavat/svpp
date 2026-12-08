@@ -409,6 +409,7 @@ svpp::Status ParseFilelist(const std::filesystem::path& fl_path, bool relative_t
     } else if (arg == "-timescale" || arg == "--timescale") {
       SVPP_RETURN_IF_ERROR(need_val(arg));
       SVPP_ASSIGN_OR_RETURN(out.timescale_override, ParseTimescaleFlag(tokens[++t]));
+      out.comp_opts.timescale_override = out.timescale_override;
     } else if (arg.starts_with("+") && arg.size() > 1) {
       out.plusargs.emplace_back(arg.substr(1));
     } else if (!arg.empty() && arg[0] == '-') {
@@ -604,6 +605,7 @@ bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
         err_out = std::unexpected(ts.error());
       } else {
         in.timescale_override = *ts;
+        in.comp_opts.timescale_override = *ts;
       }
     }
     return true;
@@ -615,6 +617,7 @@ bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
       err_out = std::unexpected(ts.error());
     } else {
       in.timescale_override = *ts;
+      in.comp_opts.timescale_override = *ts;
     }
     return true;
   }

@@ -44,7 +44,7 @@ module top;
     srb = $shortrealtobits(sr);
     sr_back = $bitstoshortreal(srb);
     rtoi_v = $rtoi(3.9);
-    #1.6;
+    #1.5;
     rt = $realtime;
 
     seed = 42;
@@ -71,7 +71,7 @@ endmodule
 
   const std::string out = res->stdout_text;
   EXPECT_NE(out.find("MATH s=0.5000 c=1.00 ln=1.000 pow=11.314 sq=3.0 hyp=5.0 rb=1.50 srb=2.25 "
-                     "rt=2.00 rtoi=3"),
+                     "rt=1.50 rtoi=3"),
             std::string::npos)
       << "Stdout was:\n"
       << out;
@@ -192,6 +192,7 @@ endmodule
   wavedb::WaveDb db;
   wavedb::WaveDbRecorder rec(db, *design);
   sim::Kernel kernel(*design);
+  rec.CaptureInitial(kernel.State());
   kernel.SetPhaseHook(&rec);
   auto res = kernel.Run();
   ASSERT_TRUE(res.has_value()) << res.error().message;
@@ -346,6 +347,71 @@ endmodule
   EXPECT_NE(res->stdout_text.find("UVM_MS name=my_rc gain=3.1416"), std::string::npos)
       << "Stdout:\n"
       << res->stdout_text;
+}
+
+TEST(RnmAmsTest, SubUnitTimescalePrecisionDelayAndTimeFunctions) {
+  const std::string src = R"sv(
+`timescale 1ns/1ps
+module top;
+  real probe;
+  initial begin
+    probe = 0.0;
+    #1.5;
+    probe = 1.0;
+    $display("T1 rt=%.3f t=%0d st=%0d pct=%0t", $realtime, $time, $stime, $realtime);
+    #500ps;
+    probe = 2.0;
+    $display("T2 rt=%.3f t=%0d", $realtime, $time);
+    #0.25ns;
+    probe = 3.0;
+    $display("T3 rt=%.3f t=%0d", $realtime, $time);
+    #1step;
+    probe = 4.0;
+    $display("T4 rt=%.3f t=%0d", $realtime, $time);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto design = frontend::CompileString("sub_unit_ts.sv", src);
+  ASSERT_TRUE(design.has_value()) << design.error().message;
+  EXPECT_EQ(design->timescale.TicksPerUnit(), 1000u);
+
+  wavedb::WaveDb db;
+  wavedb::WaveDbRecorder rec(db, *design);
+  sim::Kernel kernel(*design);
+  rec.CaptureInitial(kernel.State());
+  kernel.SetPhaseHook(&rec);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+
+  EXPECT_EQ(res->end_time, 2251u);
+  EXPECT_NE(res->stdout_text.find("T1 rt=1.500 t=2 st=2 pct=1.5"), std::string::npos)
+      << "Stdout:\n"
+      << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("T2 rt=2.000 t=2"), std::string::npos) << "Stdout:\n"
+                                                                         << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("T3 rt=2.250 t=2"), std::string::npos) << "Stdout:\n"
+                                                                         << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("T4 rt=2.251 t=2"), std::string::npos) << "Stdout:\n"
+                                                                         << res->stdout_text;
+
+  const auto sig = db.FindSignal("top.probe");
+  ASSERT_TRUE(sig.has_value());
+  EXPECT_EQ(db.TimescaleExp(), -12);
+  EXPECT_EQ(db.TimeunitExp(), -9);
+  auto read_real_at = [&](uint64_t t_ps) -> double {
+    const auto tv = db.ValueAt(*sig, t_ps);
+    if (!tv.has_value()) {
+      return -1.0;
+    }
+    return std::bit_cast<double>(tv->value.Resize(64, false).ToU64().value_or(0));
+  };
+  EXPECT_NEAR(read_real_at(1499), 0.0, 1e-12);
+  EXPECT_NEAR(read_real_at(1500), 1.0, 1e-12);
+  EXPECT_NEAR(read_real_at(2000), 2.0, 1e-12);
+  EXPECT_NEAR(read_real_at(2250), 3.0, 1e-12);
+  EXPECT_NEAR(read_real_at(2251), 4.0, 1e-12);
 }
 
 }  // namespace

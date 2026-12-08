@@ -468,11 +468,17 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
           return EvalVal{.is_string = false, .logic = std::move(out)};
         } else if constexpr (std::is_same_v<T, ir::SysFuncIrExpr>) {
           switch (node.kind) {
-            case ir::SysFuncKind::kTime:
-              return EvalVal{.is_string = false, .logic = Logic4::FromU64(64, now, false)};
-            case ir::SysFuncKind::kStime:
+            case ir::SysFuncKind::kTime: {
+              const uint64_t scale = design.timescale.TicksPerUnit();
+              const uint64_t t = (scale <= 1u) ? now : ((now + (scale / 2u)) / scale);
+              return EvalVal{.is_string = false, .logic = Logic4::FromU64(64, t, false)};
+            }
+            case ir::SysFuncKind::kStime: {
+              const uint64_t scale = design.timescale.TicksPerUnit();
+              const uint64_t t = (scale <= 1u) ? now : ((now + (scale / 2u)) / scale);
               return EvalVal{.is_string = false,
-                             .logic = Logic4::FromU64(32, now & 0xFFFF'FFFFu, false)};
+                             .logic = Logic4::FromU64(32, t & 0xFFFF'FFFFu, false)};
+            }
             case ir::SysFuncKind::kSigned: {
               if (node.args.empty())
                 return EvalVal{};

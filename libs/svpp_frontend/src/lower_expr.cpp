@@ -95,8 +95,11 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
           return std::make_unique<ir::IrExpr>(
               ir::IrExpr{.node = ir::StringConstExpr{.value = std::move(val)}, .loc = expr.loc});
         } else if constexpr (std::is_same_v<T, lang::TimeLiteralExpr>) {
+          const ParsedTimeLiteral tl = EvalTimeLiteral(node.raw);
+          const uint64_t bits = tl.is_real ? std::bit_cast<uint64_t>(tl.real_units) : tl.int_units;
           return std::make_unique<ir::IrExpr>(ir::IrExpr{
-              .node = ir::ConstExpr{.value = Logic4::FromU64(64, EvalTimeLiteralTicks(node.raw))},
+              .node =
+                  ir::ConstExpr{.value = Logic4::FromU64(64, bits, false), .is_real = tl.is_real},
               .loc = expr.loc,
           });
         } else if constexpr (std::is_same_v<T, lang::ThisExpr>) {

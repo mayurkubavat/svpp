@@ -343,11 +343,18 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
           return std::make_unique<ir::IrStmt>(
               ir::IrStmt{.node = ir::ForeverIrStmt{.body = std::move(body)}, .loc = stmt.loc});
         } else if constexpr (std::is_same_v<T, lang::DelayStmt>) {
+          bool is_step = false;
+          if (const auto* tl = std::get_if<lang::TimeLiteralExpr>(&node.delay->node);
+              tl != nullptr && EvalTimeLiteral(tl->raw).is_step) {
+            is_step = true;
+          }
           SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr d,
                                 LowerExpr(*node.delay, sidx, fb, nullptr, pkg_ctx));
           SVPP_ASSIGN_OR_RETURN(ir::IrStmtPtr body, LowerStmt(*node.body, sidx, fb, pkg_ctx));
           return std::make_unique<ir::IrStmt>(ir::IrStmt{
-              .node = ir::DelayIrStmt{.delay = std::move(d), .body = std::move(body)},
+              .node =
+                  ir::DelayIrStmt{
+                      .delay = std::move(d), .body = std::move(body), .is_step = is_step},
               .loc = stmt.loc,
           });
         } else if constexpr (std::is_same_v<T, lang::ForkStmt>) {

@@ -55,6 +55,7 @@ struct CompileOptions {
   std::unordered_map<std::string, std::string> param_overrides;
   lang::FeatureFlags features{};
   DiagnosticFilter diag_filter{};
+  std::optional<ir::TimescaleInfo> timescale_override;
   bool allow_no_modules = false;
 };
 

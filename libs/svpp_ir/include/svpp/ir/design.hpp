@@ -43,6 +43,20 @@ namespace svpp::ir {
 struct TimescaleInfo {
   int32_t unit_exp = -9;
   int32_t precision_exp = -9;
+
+  /// Number of kernel simulation ticks (`10^{precision_exp}` s) per timeunit (`10^{unit_exp}` s).
+  [[nodiscard]] constexpr uint64_t TicksPerUnit() const noexcept {
+    const int32_t diff = unit_exp - precision_exp;
+    if (diff <= 0) {
+      return 1u;
+    }
+    uint64_t scale = 1u;
+    const int32_t clamped = diff > 15 ? 15 : diff;
+    for (int32_t i = 0; i < clamped; ++i) {
+      scale *= 10u;
+    }
+    return scale;
+  }
 };
 
 struct SourceFileInfo {
@@ -754,6 +768,7 @@ struct ForeverIrStmt {
 struct DelayIrStmt {
   IrExprPtr delay;
   IrStmtPtr body;
+  bool is_step = false;  ///< True for IEEE 1800 §5.8 `#1step` (exact 1 global precision tick).
 };
 
 struct DynamicSensitivity {

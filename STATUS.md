@@ -4,7 +4,14 @@
 
 ## Current Milestone
 
-**`feat/ams-rnm` IEEE 1800-2023 SV-RNM, User-Defined Nettypes, Native Real Waveforms, Accellera SystemC-AMS 2.3.4 & UVM-MS Integration (worktree `svpp-ams` + `svlang-ams`):**
+**`main` Design-Level `timeunit`/`timeprecision` Tick Separation (`libs/svpp_{ir,frontend,sim,ams}/`, `apps/svpp/`, `tests/`):**
+
+- Separated kernel simulation ticks (`10^{precision_exp}` s) from SV `timeunit` (`10^{unit_exp}` s) via `TimescaleInfo::TicksPerUnit()`, scaling integer/real `#delay`, `#1step`, IEEE §5.8 time literals (`500ps`, `1.5ns`, `10ns`), clocking skews, `$time`/`$stime`/`$realtime`, and `%t` cleanly to match WaveDb/VCD/FST, SV++ Studio, VPI, and SystemC-AMS (`ScaCosimAdapter::FromTimescaleExp`).
+- Propagated CLI `-timescale` into `CompileOptions::timescale_override` prior to lowering so time literals and clocking skews respect CLI timescale overrides.
+- Added `RnmAmsTest.SubUnitTimescalePrecisionDelayAndTimeFunctions` (`#1.5`, `#500ps`, `#0.25ns`, `#1step` under `1ns/1ps`) and upgraded `SvppAmsAccelleraElnCosim` to `ScaCosimAdapter::FromTimescaleExp` with 500 ps (`#0.5`) sub-ns SV steps.
+- **Verified:** `svlang/sdk/scripts/gate.sh` (`730874e0`) **ALL 7 CHECKS PASSED** (`14/14` across `dev`/`asan-ubsan`/`tsan`/`release`, `clang-tidy`, C ABI gate, install + consumer smoke); `svpp/scripts/gate.sh` **ALL 6 STAGES PASSED** (`clang-format`, `dev` `283/283`, `clang-tidy` 0 errors, DAG/purity/`<=1,200 LOC`, `asan-ubsan` `281/281`, `tsan` `281/281`, `release` `283/283` in `15.76 s`).
+
+**`feat/ams-rnm` IEEE 1800-2023 SV-RNM, User-Defined Nettypes, Native Real Waveforms, Accellera SystemC-AMS 2.3.4 & UVM-MS Integration (merged to `main`):**
 
 - **Shared `svlang/sdk` SV-RNM Frontend (`svlang-ams` `feat/ams-rnm`, `sdk/frontends/sv/{syntax,sema}/`):**
   - Added `NetKind::{kInterconnect, kUserDefined}`, `DataType::is_shortreal`, `TypedefDecl::{is_nettype, nettype_resolve_fn, nettype_resolve_pkg}`, contextual `wreal` and `interconnect` port/net parsing, and full `nettype <T> <name> [with [pkg::]<resolve_fn>];` preservation across `$unit`, packages, and modules.

@@ -122,8 +122,12 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRnmSysFunc(const ir::SimDesign& design,
   };
 
   switch (node.kind) {
-    case ir::SysFuncKind::kRealtime:
-      return make_real(static_cast<double>(now));
+    case ir::SysFuncKind::kRealtime: {
+      const uint64_t scale = design.timescale.TicksPerUnit();
+      const double rt = (scale <= 1u) ? static_cast<double>(now)
+                                      : (static_cast<double>(now) / static_cast<double>(scale));
+      return make_real(rt);
+    }
     case ir::SysFuncKind::kItor:
       return make_real(EvalValAsDouble(eval_arg(0)));
     case ir::SysFuncKind::kRtoi: {

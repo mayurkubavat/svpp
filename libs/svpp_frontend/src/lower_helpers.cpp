@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <unordered_set>
 
 #include "lower_internal.hpp"
@@ -462,15 +463,20 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
   return rt;
 }
 
-uint64_t Lowerer::EvalTimeLiteralTicks(std::string_view raw) const noexcept {
-  // IEEE 1800-2023 §5.8: Parse `<number><unit>` (`s`, `ms`, `us`, `ns`, `ps`, `fs`, `step`)
-  // and scale to `design_.timescale.unit_exp` (default `-9` = 1ns).
+Lowerer::ParsedTimeLiteral Lowerer::EvalTimeLiteral(std::string_view raw) const noexcept {
+  // IEEE 1800-2023 §5.8: Parse `<number><unit>` (`s`, `ms`, `us`, `ns`, `ps`, `fs`, `step`),
+  // scale to `design_.timescale.unit_exp`, and round to `design_.timescale.precision_exp`.
   std::string num_str;
   num_str.reserve(raw.size());
+  bool has_dot = false;
   size_t pos = 0;
   while (pos < raw.size()) {
     const char c = raw[pos];
-    if ((c >= '0' && c <= '9') || c == '.') {
+    if (c >= '0' && c <= '9') {
+      num_str.push_back(c);
+      ++pos;
+    } else if (c == '.') {
+      has_dot = true;
       num_str.push_back(c);
       ++pos;
     } else if (c == '_') {
@@ -480,12 +486,14 @@ uint64_t Lowerer::EvalTimeLiteralTicks(std::string_view raw) const noexcept {
     }
   }
   const std::string_view unit = raw.substr(pos);
-  double val = 0.0;
-  if (!num_str.empty()) {
-    val = std::strtod(num_str.c_str(), nullptr);
-  }
-  if (unit == "step" || unit.empty()) {
-    return (val > 0.0) ? static_cast<uint64_t>(std::llround(val)) : 0u;
+  const uint64_t ticks_per_unit = design_.timescale.TicksPerUnit();
+  if (unit == "step") {
+    return ParsedTimeLiteral{
+        .int_units = (ticks_per_unit <= 1u) ? 1u : 0u,
+        .real_units = 1.0 / static_cast<double>(ticks_per_unit),
+        .is_real = (ticks_per_unit > 1u),
+        .is_step = true,
+    };
   }
   int32_t lit_exp = design_.timescale.unit_exp;
   if (unit == "s") {
@@ -502,20 +510,68 @@ uint64_t Lowerer::EvalTimeLiteralTicks(std::string_view raw) const noexcept {
     lit_exp = -15;
   }
   const int32_t exp_diff = lit_exp - design_.timescale.unit_exp;
-  double scaled = val;
+  // Exact integer fast path when the literal has no decimal point and unit >= module timeunit.
+  if (!has_dot && exp_diff >= 0 && !num_str.empty()) {
+    uint64_t v = std::strtoull(num_str.c_str(), nullptr, 10);
+    bool overflow = false;
+    for (int32_t i = 0; i < exp_diff; ++i) {
+      if (v > std::numeric_limits<uint64_t>::max() / 10u) {
+        overflow = true;
+        break;
+      }
+      v *= 10u;
+    }
+    if (!overflow) {
+      return ParsedTimeLiteral{
+          .int_units = v,
+          .real_units = static_cast<double>(v),
+          .is_real = false,
+          .is_step = false,
+      };
+    }
+  }
+  double val = 0.0;
+  if (!num_str.empty()) {
+    val = std::strtod(num_str.c_str(), nullptr);
+  }
+  double scaled_units = val;
   if (exp_diff > 0) {
     for (int32_t i = 0; i < exp_diff; ++i) {
-      scaled *= 10.0;
+      scaled_units *= 10.0;
     }
   } else if (exp_diff < 0) {
     for (int32_t i = 0; i < -exp_diff; ++i) {
-      scaled *= 0.1;
+      scaled_units *= 0.1;
     }
   }
-  if (scaled <= 0.0) {
-    return 0u;
+  if (scaled_units <= 0.0 || !std::isfinite(scaled_units)) {
+    return ParsedTimeLiteral{};
   }
-  return static_cast<uint64_t>(std::llround(scaled));
+  // Round to design precision (`10^{precision_exp}` s).
+  const double raw_ticks = scaled_units * static_cast<double>(ticks_per_unit);
+  const auto rounded_ticks = static_cast<uint64_t>(std::llround(raw_ticks));
+  if (ticks_per_unit <= 1u || (rounded_ticks % ticks_per_unit) == 0u) {
+    const uint64_t int_u = rounded_ticks / ticks_per_unit;
+    return ParsedTimeLiteral{
+        .int_units = int_u,
+        .real_units = static_cast<double>(int_u),
+        .is_real = false,
+        .is_step = false,
+    };
+  }
+  const double quantized_units =
+      static_cast<double>(rounded_ticks) / static_cast<double>(ticks_per_unit);
+  return ParsedTimeLiteral{
+      .int_units = static_cast<uint64_t>(std::llround(quantized_units)),
+      .real_units = quantized_units,
+      .is_real = true,
+      .is_step = false,
+  };
+}
+
+uint64_t Lowerer::EvalTimeLiteralTicks(std::string_view raw) const noexcept {
+  const ParsedTimeLiteral tl = EvalTimeLiteral(raw);
+  return tl.int_units;
 }
 
 Result<Logic4> Lowerer::EvalStaticLogic(const lang::Expr& e, size_t sidx) const {

@@ -24,7 +24,12 @@ namespace svpp::ams {
 /// Lockstep `ScModelAdapter` bridging `svpp::sim::Kernel` to Accellera SystemC-AMS (IEEE 1666.1).
 class ScaCosimAdapter final : public svpp::sc::ScModelAdapter {
  public:
-  explicit ScaCosimAdapter(sc_core::sc_time_unit tick_unit = sc_core::SC_NS) noexcept;
+  explicit ScaCosimAdapter(sc_core::sc_time_unit tick_unit = sc_core::SC_NS,
+                           uint64_t tick_mult = 1u) noexcept;
+
+  /// Constructs an adapter whose tick duration matches `10^{precision_exp}` seconds
+  /// (e.g. `-12` -> `1 ps`, `-11` -> `10 ps`, `-10` -> `100 ps`, `-9` -> `1 ns`).
+  [[nodiscard]] static ScaCosimAdapter FromTimescaleExp(int32_t precision_exp) noexcept;
 
   /// Binds an SV->AMS `real` port name to a SystemC `sc_signal<double>` (typically feeding a
   /// `sca_tdf::sca_de::sca_in<double>`, `sca_eln::sca_de::sca_vsource`, or
@@ -52,6 +57,7 @@ class ScaCosimAdapter final : public svpp::sc::ScModelAdapter {
 
  private:
   sc_core::sc_time_unit tick_unit_ = sc_core::SC_NS;
+  uint64_t tick_mult_ = 1u;
   uint64_t last_time_ = 0;
   bool initialized_ = false;
   std::unordered_map<std::string, sc_core::sc_signal<double>*> real_inputs_;

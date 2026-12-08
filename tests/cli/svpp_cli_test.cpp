@@ -667,7 +667,7 @@ TEST(SvppCliTest, FstCheckpointTimescalePlusargsAndInteractiveConsole) {
   }
 
   // Verify `sv++ inspect` and `sv++ diff-traces` auto-load `.fst` with zero divergence vs `.vcd`.
-  const auto r_insp = RunSvpp({"inspect", fst_path.string(), "--time", "55"});
+  const auto r_insp = RunSvpp({"inspect", fst_path.string(), "--time", "55000"});
   EXPECT_EQ(r_insp.exit_code, 0) << r_insp.output;
   EXPECT_NE(r_insp.output.find("top.cnt"), std::string::npos) << r_insp.output;
 

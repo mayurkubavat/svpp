@@ -62,8 +62,8 @@ module top;
   int step;
   initial begin
     vin = 1.0;
-    for (step = 0; step < 30; step = step + 1) begin
-      #1;
+    for (step = 0; step < 60; step = step + 1) begin
+      #0.5;
     end
     $finish;
   end
@@ -77,7 +77,8 @@ endmodule
     return EXIT_FAILURE;
   }
 
-  svpp::ams::ScaCosimAdapter adapter(sc_core::SC_NS);
+  svpp::ams::ScaCosimAdapter adapter =
+      svpp::ams::ScaCosimAdapter::FromTimescaleExp(design->timescale.precision_exp);
   adapter.BindRealInput("vin", sig_vin);
   adapter.BindRealOutput("vout", sig_vout);
 
@@ -105,17 +106,17 @@ endmodule
     return EXIT_FAILURE;
   }
 
-  // At t = 10 ns (1 * tau): expected Vout ≈ 1 - e^-1 ≈ 0.6321 V.
-  // At t = 25 ns (2.5 * tau): expected Vout ≈ 1 - e^-2.5 ≈ 0.9179 V.
-  auto read_v = [&](uint64_t t_ns) -> double {
-    const auto tv = report->sc_wavedb.ValueAt(*vout_sig, t_ns);
+  // At t = 10 ns (10,000 ps = 1 * tau): expected Vout ≈ 1 - e^-1 ≈ 0.6321 V.
+  // At t = 25 ns (25,000 ps = 2.5 * tau): expected Vout ≈ 1 - e^-2.5 ≈ 0.9179 V.
+  auto read_v = [&](uint64_t t_ps) -> double {
+    const auto tv = report->sc_wavedb.ValueAt(*vout_sig, t_ps);
     if (!tv.has_value())
       return -1.0;
     return std::bit_cast<double>(tv->value.Resize(64, false).ToU64().value_or(0));
   };
 
-  const double v_10ns = read_v(10);
-  const double v_25ns = read_v(25);
+  const double v_10ns = read_v(10000);
+  const double v_25ns = read_v(25000);
   const double exp_10ns = 1.0 - std::exp(-1.0);
   const double exp_25ns = 1.0 - std::exp(-2.5);
   std::printf(

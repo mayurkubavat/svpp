@@ -883,9 +883,12 @@ std::string Kernel::Impl::FormatDisplayArgs(const ir::SimDesign& design, const S
           out += apply_pad(FormatBinary(arg.logic, has_width), false);
           break;
         case 't': {
-          const uint64_t tv = arg.is_real ? static_cast<uint64_t>(std::max(0.0, arg.real_val))
-                                          : arg.logic.ToU64().value_or(now);
-          out += fmt::format("{}", tv);
+          if (arg.is_real) {
+            out += FormatRealDisplay(arg.real_val, 'g', has_width, field_width, has_prec, prec);
+          } else {
+            const uint64_t tv = arg.logic.ToU64().value_or(now);
+            out += fmt::format("{}", tv);
+          }
           break;
         }
         case 'f':

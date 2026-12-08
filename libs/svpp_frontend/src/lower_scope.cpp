@@ -781,6 +781,12 @@ CompileResult RunCompilePipeline(std::shared_ptr<lang::SourceManager> sm,
     return res;
   }
 
+  if (options.timescale_override.has_value()) {
+    elab->timescale = lang::Timescale{
+        .unit_exp = options.timescale_override->unit_exp,
+        .precision_exp = options.timescale_override->precision_exp,
+    };
+  }
   auto design = LowerToIr(*res.sources, *elab, &res.diagnostics);
   if (!design.has_value() || res.diagnostics.HasErrors()) {
     if (!res.diagnostics.HasErrors() && !design.has_value()) {
