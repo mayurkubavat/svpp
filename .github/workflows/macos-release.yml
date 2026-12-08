@@ -194,7 +194,7 @@ jobs:
             --skip-build \
             --version "${{ steps.meta.outputs.version }}" \
             --build "${{ steps.meta.outputs.build }}" \
-            "${EXTRA_ARGS[@]}"
+            ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 
       - name: Upload macOS release artifacts
         uses: actions/upload-artifact@v4

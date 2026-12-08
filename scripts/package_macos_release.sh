@@ -406,9 +406,11 @@ while true; do
   dylibs=("${FRAMEWORKS_DIR}"/*.dylib)
   shopt -u nullglob
   curr_count="${#dylibs[@]}"
-  for dylib in "${dylibs[@]}"; do
-    vendor_deps_for_binary "${dylib}"
-  done
+  if [[ "${curr_count}" -gt 0 ]]; then
+    for dylib in "${dylibs[@]}"; do
+      vendor_deps_for_binary "${dylib}"
+    done
+  fi
   if [[ "${curr_count}" -eq "${prev_count}" ]]; then
     break
   fi
