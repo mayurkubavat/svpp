@@ -22,7 +22,7 @@
 
 namespace svpp::cli {
 
-inline constexpr std::string_view kSvppVersion = "1.6.1";
+inline constexpr std::string_view kSvppVersion = "1.7.0";
 
 struct DiagCliOptions {
   svpp::DiagnosticFormat format = svpp::DiagnosticFormat::kHuman;
@@ -42,6 +42,8 @@ struct ParsedInputs {
   std::optional<std::filesystem::path> lp_ucis_path;
   std::vector<std::string> plusargs;
   std::optional<svpp::ir::TimescaleInfo> timescale_override;
+  bool enable_uvm = false;
+  std::optional<std::filesystem::path> cli_cwd;
   RuntimeLimitOptions limits;
 };
 

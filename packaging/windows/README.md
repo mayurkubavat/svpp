@@ -89,13 +89,14 @@ cmake -B out\build\windows-release -G Ninja `
   -DSVPP_ENABLE_CRAVE=OFF `
   -DSVPP_ENABLE_FC4SC=OFF `
   -DSVPP_ENABLE_LP=OFF `
+  -DSVPP_ENABLE_AMS=OFF `
   -DSVPP_USE_STATIC_FMT=ON `
   -DSVPP_WEBVIEW2_DIR="$(Resolve-Path out\deps\webview2)"
 cmake --build out\build\windows-release --target svpp svpp-studio
 
 # 4. Pack & verify MSIX (add -SelfSign to test sideloading locally)
 pwsh -File scripts\package_windows_msix.ps1 `
-  -Version "1.6.1" `
+  -Version "1.7.0" `
   -Arch "x64" `
   -IdentityName "<PartnerCenterIdentityName>" `
   -Publisher "CN=<PartnerCenterPublisherGuid>" `

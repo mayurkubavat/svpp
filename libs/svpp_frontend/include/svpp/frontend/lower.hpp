@@ -56,6 +56,9 @@ struct CompileOptions {
   lang::FeatureFlags features{};
   DiagnosticFilter diag_filter{};
   std::optional<ir::TimescaleInfo> timescale_override;
+  uint64_t max_macro_expansions = lang::PreprocessOptions{}.max_macro_expansions;
+  size_t max_expanded_bytes = lang::PreprocessOptions{}.max_expanded_bytes;
+  bool vcs_compat_ops = false;
   bool allow_no_modules = false;
 };
 

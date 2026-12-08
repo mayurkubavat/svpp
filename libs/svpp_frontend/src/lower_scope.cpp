@@ -743,6 +743,9 @@ CompileResult RunCompilePipeline(std::shared_ptr<lang::SourceManager> sm,
 
   lang::PreprocessOptions pp_opts;
   pp_opts.initial_defines = options.defines;
+  pp_opts.max_macro_expansions = options.max_macro_expansions;
+  pp_opts.max_expanded_bytes = options.max_expanded_bytes;
+  pp_opts.vcs_compat_ops = options.vcs_compat_ops;
   pp_opts.diagnostics = &res.diagnostics;
   lang::Preprocessor pp(*res.sources, std::move(pp_opts));
   auto pp_out = pp.PreprocessFiles(fids);

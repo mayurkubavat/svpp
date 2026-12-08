@@ -35,10 +35,12 @@ std::string FormatSourceLoc(const ir::SimDesign& design, SourceLoc loc) {
   if (!loc.IsKnown()) {
     return {};
   }
-  if (loc.file >= 1u && (loc.file - 1u) < design.files.size()) {
-    return fmt::format("{}:{}", design.files[loc.file - 1u].path, loc.line);
+  const uint32_t eff_file = loc.HasExpansion() ? loc.expansion_file : loc.file;
+  const uint32_t eff_line = loc.HasExpansion() ? loc.expansion_line : loc.line;
+  if (eff_file >= 1u && (eff_file - 1u) < design.files.size()) {
+    return fmt::format("{}:{}", design.files[eff_file - 1u].path, eff_line);
   }
-  return fmt::format("file{}:{}", loc.file, loc.line);
+  return fmt::format("file{}:{}", eff_file, eff_line);
 }
 
 }  // namespace
@@ -161,15 +163,17 @@ bool DebugController::HasActiveBreakpoints() const noexcept {
 
 std::optional<StopEvent> DebugController::CheckLineHit(const ir::SimDesign& design, SourceLoc loc,
                                                        uint64_t time, uint32_t delta) {
-  if (!loc.IsKnown() || loc.file == 0u || (loc.file - 1u) >= design.files.size()) {
+  const uint32_t eff_file = loc.HasExpansion() ? loc.expansion_file : loc.file;
+  const uint32_t eff_line = loc.HasExpansion() ? loc.expansion_line : loc.line;
+  if (!loc.IsKnown() || eff_file == 0u || (eff_file - 1u) >= design.files.size()) {
     return std::nullopt;
   }
-  const std::string_view src_file = design.files[loc.file - 1u].path;
+  const std::string_view src_file = design.files[eff_file - 1u].path;
   for (BreakpointInfo& bp : breakpoints_) {
     if (!bp.enabled || bp.kind != BreakpointKind::kLine) {
       continue;
     }
-    if (bp.line == loc.line && FilePathMatches(bp.file, src_file)) {
+    if (bp.line == eff_line && FilePathMatches(bp.file, src_file)) {
       ++bp.hit_count;
       const std::string loc_str = FormatSourceLoc(design, loc);
       return StopEvent{

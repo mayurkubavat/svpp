@@ -7,113 +7,13 @@
 #include <unordered_set>
 
 #include "lower_internal.hpp"
+#include "sv/sema/type_format.hpp"
 
 namespace svpp::frontend::detail {
 
 std::string Lowerer::FormatAstExpr(const lang::Expr& expr, uint32_t depth) {
-  if (depth > 8u) {
-    return "...";
-  }
-  return std::visit(
-      [depth](const auto& node) -> std::string {
-        using T = std::decay_t<decltype(node)>;
-        if constexpr (std::is_same_v<T, lang::IdentExpr>) {
-          return node.package_scope.empty() ? node.name : (node.package_scope + "::" + node.name);
-        } else if constexpr (std::is_same_v<T, lang::IntLiteralExpr>) {
-          return node.raw;
-        } else if constexpr (std::is_same_v<T, lang::RealLiteralExpr>) {
-          return fmt::format("{}", node.value);
-        } else if constexpr (std::is_same_v<T, lang::StringLiteralExpr>) {
-          return "\"" + node.value + "\"";
-        } else if constexpr (std::is_same_v<T, lang::MemberExpr>) {
-          return FormatAstExpr(*node.base, depth + 1) + "." + node.member;
-        } else if constexpr (std::is_same_v<T, lang::IndexExpr>) {
-          return FormatAstExpr(*node.base, depth + 1) + "[" +
-                 FormatAstExpr(*node.index, depth + 1) + "]";
-        } else if constexpr (std::is_same_v<T, lang::UnaryExpr>) {
-          const char* op = "";
-          switch (node.op) {
-            case lang::UnaryOp::kLogNot:
-              op = "!";
-              break;
-            case lang::UnaryOp::kBitNot:
-              op = "~";
-              break;
-            case lang::UnaryOp::kMinus:
-              op = "-";
-              break;
-            case lang::UnaryOp::kRedAnd:
-              op = "&";
-              break;
-            case lang::UnaryOp::kRedOr:
-              op = "|";
-              break;
-            case lang::UnaryOp::kRedXor:
-              op = "^";
-              break;
-            default:
-              op = "";
-              break;
-          }
-          return std::string(op) + FormatAstExpr(*node.operand, depth + 1);
-        } else if constexpr (std::is_same_v<T, lang::BinaryExpr>) {
-          const char* op = " ? ";
-          switch (node.op) {
-            case lang::BinaryOp::kLogAnd:
-              op = " && ";
-              break;
-            case lang::BinaryOp::kLogOr:
-              op = " || ";
-              break;
-            case lang::BinaryOp::kEq:
-              op = " == ";
-              break;
-            case lang::BinaryOp::kNeq:
-              op = " != ";
-              break;
-            case lang::BinaryOp::kCaseEq:
-              op = " === ";
-              break;
-            case lang::BinaryOp::kCaseNeq:
-              op = " !== ";
-              break;
-            case lang::BinaryOp::kLt:
-              op = " < ";
-              break;
-            case lang::BinaryOp::kLe:
-              op = " <= ";
-              break;
-            case lang::BinaryOp::kGt:
-              op = " > ";
-              break;
-            case lang::BinaryOp::kGe:
-              op = " >= ";
-              break;
-            case lang::BinaryOp::kBitAnd:
-              op = " & ";
-              break;
-            case lang::BinaryOp::kBitOr:
-              op = " | ";
-              break;
-            case lang::BinaryOp::kBitXor:
-              op = " ^ ";
-              break;
-            case lang::BinaryOp::kAdd:
-              op = " + ";
-              break;
-            case lang::BinaryOp::kSub:
-              op = " - ";
-              break;
-            default:
-              op = " op ";
-              break;
-          }
-          return FormatAstExpr(*node.lhs, depth + 1) + op + FormatAstExpr(*node.rhs, depth + 1);
-        } else {
-          return "<expr>";
-        }
-      },
-      expr.node);
+  (void)depth;
+  return sv::sema::FormatExpr(expr);
 }
 
 ir::IrExprPtr Lowerer::MakeConstU32(uint32_t v, SourceLoc loc) {
@@ -139,6 +39,19 @@ std::optional<uint32_t> Lowerer::ResolveSubprogram(const std::string& pkg_scope,
     if (const auto pit = pkg_subprograms_.find(pkg_ctx); pit != pkg_subprograms_.end()) {
       if (const auto fit = pit->second.find(name); fit != pit->second.end()) {
         return fit->second;
+      }
+    }
+  }
+  if (current_class_.IsValid() && current_class_.Index() < class_ast_by_id_.size() &&
+      class_ast_by_id_[current_class_.Index()] != nullptr) {
+    for (const lang::ImportDecl& imp : class_ast_by_id_[current_class_.Index()]->imports) {
+      if (imp.symbol_name != "*" && imp.symbol_name != name) {
+        continue;
+      }
+      if (const auto pit = pkg_subprograms_.find(imp.package_name); pit != pkg_subprograms_.end()) {
+        if (const auto fit = pit->second.find(name); fit != pit->second.end()) {
+          return fit->second;
+        }
       }
     }
   }
@@ -346,6 +259,26 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
       }
       if (const auto tdit = penv.typedefs.find(dt.type_name); tdit != penv.typedefs.end()) {
         return tdit->second;
+      }
+    }
+    if (dt.package_name.empty() && current_class_.IsValid() &&
+        current_class_.Index() < class_ast_by_id_.size() &&
+        class_ast_by_id_[current_class_.Index()] != nullptr) {
+      for (const lang::ImportDecl& imp : class_ast_by_id_[current_class_.Index()]->imports) {
+        if (imp.symbol_name != "*" && imp.symbol_name != dt.type_name) {
+          continue;
+        }
+        if (const auto pit = elab_.packages.find(imp.package_name);
+            pit != elab_.packages.end() && pit->second != nullptr) {
+          for (const lang::ModuleItem& pitem : pit->second->items) {
+            if (const auto* td = std::get_if<lang::TypedefDecl>(&pitem.node);
+                td != nullptr && td->name == dt.type_name &&
+                (td->type.kind != lang::BaseTypeKind::kNamed ||
+                 td->type.type_name != dt.type_name)) {
+              return ResolveAstTypeQuick(td->type, sidx);
+            }
+          }
+        }
       }
     }
     if (sidx.has_value()) {
@@ -613,6 +546,18 @@ Result<Logic4> Lowerer::EvalStaticLogic(const lang::Expr& e, size_t sidx) const 
     }
     if (auto pv = lookup_pkg(current_pkg_ctx_); pv.has_value()) {
       return *pv;
+    }
+    if (id->package_scope.empty() && current_class_.IsValid() &&
+        current_class_.Index() < class_ast_by_id_.size() &&
+        class_ast_by_id_[current_class_.Index()] != nullptr) {
+      for (const lang::ImportDecl& imp : class_ast_by_id_[current_class_.Index()]->imports) {
+        if (imp.symbol_name != "*" && imp.symbol_name != id->name) {
+          continue;
+        }
+        if (auto pv = lookup_pkg(imp.package_name); pv.has_value()) {
+          return *pv;
+        }
+      }
     }
   }
   if (const auto* id = std::get_if<lang::IdentExpr>(&e.node);

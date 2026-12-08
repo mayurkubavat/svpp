@@ -49,10 +49,12 @@ std::string FormatLoc(const ir::SimDesign& design, SourceLoc loc) {
   if (!loc.IsKnown()) {
     return {};
   }
-  if (loc.file >= 1u && (loc.file - 1u) < design.files.size()) {
-    return fmt::format("{}:{}", design.files[loc.file - 1u].path, loc.line);
+  const uint32_t eff_file = loc.HasExpansion() ? loc.expansion_file : loc.file;
+  const uint32_t eff_line = loc.HasExpansion() ? loc.expansion_line : loc.line;
+  if (eff_file >= 1u && (eff_file - 1u) < design.files.size()) {
+    return fmt::format("{}:{}", design.files[eff_file - 1u].path, eff_line);
   }
-  return fmt::format("file{}:{}", loc.file, loc.line);
+  return fmt::format("file{}:{}", eff_file, eff_line);
 }
 
 }  // namespace detail

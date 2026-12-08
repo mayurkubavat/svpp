@@ -23,6 +23,9 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 #include <thread>
 #include <vector>
 
@@ -59,6 +62,9 @@ class DriverServer {
 
   void AcceptLoop();
   void WorkerLoop();
+#ifndef _WIN32
+  static void* WorkerThreadEntry(void* arg);
+#endif
   /// Handles a client connection. Returns true if ownership of `client_fd` was
   /// transferred to an SSE subscriber thread (caller must NOT close it).
 #ifdef _WIN32
@@ -84,7 +90,11 @@ class DriverServer {
   std::atomic<bool> running_{false};
 
   std::thread accept_thread_;
+#ifdef _WIN32
   std::vector<std::thread> workers_;
+#else
+  std::vector<pthread_t> posix_workers_;
+#endif
 
   std::mutex queue_mu_;
   std::condition_variable queue_cv_;

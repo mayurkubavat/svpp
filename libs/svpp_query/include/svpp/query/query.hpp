@@ -19,11 +19,15 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
+#include "sv/base/vfs.hpp"
+#include "svpp/base/diagnostic.hpp"
 #include "svpp/base/error.hpp"
 #include "svpp/base/ids.hpp"
 #include "svpp/base/logic4.hpp"
@@ -116,5 +120,56 @@ class ActionJournal {
 
 /// Projects an `EvidencePacket` (X-origin, driver cone, or diff) onto a live `UiBridge`.
 void SyncUiFromEvidence(UiBridge& bridge, const wavedb::EvidencePacket& pkt);
+
+/// Single AST outline/hierarchy node with exact byte/location `SourceSpan` and macro call site.
+struct SourceOutlineNode {
+  std::string kind;
+  std::string name;
+  std::string qualified_name;
+  std::string type_detail;
+  SourceSpan span{};
+  SourceLoc call_site_loc = SourceLoc::Unknown();
+  std::vector<SourceOutlineNode> children;
+};
+
+/// Inactive `` `ifdef `` / `` `ifndef `` / `` `elsif `` / `` `else `` source range.
+struct InactiveCodeRange {
+  uint32_t file_id = 0;
+  std::string file_path;
+  uint32_t start_line = 0;
+  uint32_t end_line = 0;
+  uint32_t start_offset = 0;
+  uint32_t end_offset = 0;
+};
+
+/// Options controlling `AnalyzeSourceOutline` (VFS overlay, budgets, VCS compat, HVL guards).
+struct SourceOutlineOptions {
+  std::vector<std::string> include_dirs;
+  std::unordered_map<std::string, std::string> defines;
+  uint64_t max_macro_expansions = 2'000'000;
+  size_t max_expanded_bytes = size_t{256} * size_t{1024} * size_t{1024};
+  bool vcs_compat_ops = false;
+  bool enable_crv = true;
+  bool enable_coverage = true;
+  std::shared_ptr<const sv::VfsSnapshot> vfs;
+};
+
+/// Best-effort partial AST outline, inactive preprocessor ranges, and diagnostics.
+struct SourceOutlineResult {
+  bool had_errors = false;
+  std::vector<SourceOutlineNode> nodes;
+  std::vector<InactiveCodeRange> inactive_ranges;
+  DiagnosticBag diagnostics;
+};
+
+/// Parses a SystemVerilog buffer (or VFS entry when `content` is empty and `options.vfs` is set)
+/// with `ParseTokensRecovering()` and `PreprocessOptions::record_metadata = true` so mid-edit
+/// syntax errors still yield partial AST outline/hierarchy with `SourceSpan` and macro call sites.
+[[nodiscard]] SourceOutlineResult AnalyzeSourceOutline(std::string_view virtual_path,
+                                                       std::string_view content,
+                                                       const SourceOutlineOptions& options = {});
+
+/// Serializes a `SourceOutlineResult` to deterministic JSON (`svpp.outline/1`).
+[[nodiscard]] std::string ExportSourceOutlineJson(const SourceOutlineResult& outline);
 
 }  // namespace svpp::query

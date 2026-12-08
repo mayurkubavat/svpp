@@ -478,4 +478,106 @@ TEST(WaveDbTimescaleDeltaTest, VcdTimescaleAndDeltaTransitionsAtTime) {
   std::filesystem::remove(vcd2_path);
 }
 
+TEST(SvppQueryTest, RecoveringOutlineVfsSnapshotSourceSpanAndCallSite) {
+  // 1. Stage virtual header + source with mid-edit syntax error, inactive `ifdef` branch,
+  //    and macro-expanded declaration in an immutable `sv::VfsSnapshot`.
+  sv::VfsOverlay vfs;
+  vfs.SetFile("inc/macros.svh",
+              "`define DECL_SIG(NAME) logic [7:0] NAME;\n"
+              "`define LOG_WRAP(MSG) $display(\"%s\", MSG);\n");
+  constexpr std::string_view kEditedSv =
+      "`include \"macros.svh\"\n"
+      "module broken_mid_edit;\n"
+      "  logic [3:0] bad_expr = ;\n"
+      "endmodule\n"
+      "module healthy_top;\n"
+      "`ifdef DISABLED_FEATURE\n"
+      "  logic [7:0] inactive_sig;\n"
+      "`endif\n"
+      "  `DECL_SIG(macro_bus)\n"
+      "  function automatic int add_one(input int v);\n"
+      "    return v + 1;\n"
+      "  endfunction\n"
+      "endmodule\n";
+  vfs.SetFile("src/top.sv", std::string(kEditedSv));
+  const auto snap = vfs.Freeze(1);
+
+  svpp::query::SourceOutlineOptions opts;
+  opts.include_dirs = {"inc"};
+  opts.vfs = snap;
+  const svpp::query::SourceOutlineResult outline =
+      svpp::query::AnalyzeSourceOutline("src/top.sv", "", opts);
+
+  // Mid-edit error is reported, yet `ParseTokensRecovering()` still yields `healthy_top`!
+  EXPECT_TRUE(outline.had_errors);
+  EXPECT_GE(outline.diagnostics.ErrorCount(), 1u);
+  ASSERT_GE(outline.inactive_ranges.size(), 1u);
+  EXPECT_EQ(outline.inactive_ranges[0].start_line, 7u);
+  EXPECT_EQ(outline.inactive_ranges[0].end_line, 7u);
+
+  const svpp::query::SourceOutlineNode* healthy = nullptr;
+  for (const auto& n : outline.nodes) {
+    if (n.kind == "module" && n.name == "healthy_top") {
+      healthy = &n;
+      break;
+    }
+  }
+  ASSERT_NE(healthy, nullptr);
+  EXPECT_TRUE(healthy->span.IsKnown());
+  EXPECT_EQ(healthy->span.start.line, 5u);
+  EXPECT_GE(healthy->span.end.line, 13u);
+  EXPECT_GT(healthy->span.end_offset, healthy->span.start_offset);
+
+  const svpp::query::SourceOutlineNode* macro_var = nullptr;
+  const svpp::query::SourceOutlineNode* add_fn = nullptr;
+  for (const auto& ch : healthy->children) {
+    if (ch.name == "macro_bus") {
+      macro_var = &ch;
+    } else if (ch.name == "add_one") {
+      add_fn = &ch;
+    }
+  }
+  ASSERT_NE(macro_var, nullptr);
+  // `ResolveCallSiteLoc` maps `DECL_SIG(macro_bus)` back to line 9 in `src/top.sv` (not
+  // macros.svh).
+  EXPECT_EQ(macro_var->call_site_loc.line, 9u);
+  ASSERT_NE(add_fn, nullptr);
+  EXPECT_EQ(add_fn->type_detail, "int");
+  EXPECT_TRUE(add_fn->span.IsKnown());
+
+  const std::string json = svpp::query::ExportSourceOutlineJson(outline);
+  EXPECT_NE(json.find("\"schema\":\"svpp.outline/1\""), std::string::npos) << json;
+  EXPECT_NE(json.find("\"healthy_top\""), std::string::npos) << json;
+  EXPECT_NE(json.find("\"inactive_ranges\":[{"), std::string::npos) << json;
+
+  // 2. Macro call-site attribution in `WaveDb` driver cone (`loc.HasExpansion()` -> user site).
+  constexpr std::string_view kMacroSimSv = R"sv(
+`define DRIVE_PIPE(OUT_SIG, IN_SIG) \
+  always_comb OUT_SIG = IN_SIG + 8'd1;
+module top;
+  logic [7:0] a;
+  logic [7:0] b;
+  `DRIVE_PIPE(b, a)
+  initial begin
+    a = 8'h10;
+    #5;
+    a = 8'hxx;
+    #5;
+    $finish;
+  end
+endmodule
+)sv";
+  auto design = svpp::frontend::CompileString("macro_site.sv", std::string(kMacroSimSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  svpp::wavedb::WaveDb db;
+  svpp::wavedb::WaveDbRecorder rec(db, *design);
+  svpp::sim::Kernel k(*design);
+  rec.CaptureInitial(k.State());
+  k.SetPhaseHook(&rec);
+  ASSERT_TRUE(k.Run().has_value());
+  const auto cone = db.ActiveDriverCone("top.b", 5, 4);
+  ASSERT_FALSE(cone.cone.empty());
+  EXPECT_EQ(cone.cone[0].source_loc, "macro_site.sv:7");
+}
+
 }  // namespace

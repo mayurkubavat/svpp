@@ -57,6 +57,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.7.0" date="2026-12-07">
+      <description>
+        <p>IEEE 1800-2023 SystemVerilog Real Number Modeling (SV-RNM) with user-defined nettypes, native real WaveDb/VCD/FST/Studio waveform support, Accellera SystemC-AMS (IEEE 1666.1) adapter, bundled UVM-MS and IEEE-VAMS headers, separated design-level timeunit/timeprecision simulation ticks, and Wave 4.1 svlang/sdk upgrades (FilelistParser, SourceOutline, SourceSpan, macro call-site provenance, and preprocessor scale budgets).</p>
+      </description>
+    </release>
     <release version="1.6.1" date="2026-12-03">
       <description>
         <p>Cleaner svWave waveform view with opt-in overlays, single-click Drivers and X-Origin tracing, de-noised single-row ContextBar toolbar, redesigned Launchpad and Command Palette with recent history, IEEE 1800 VPI / cocotb / pyuvm runtime support, and persistent spin-barrier parallel simulation speedups.</p>

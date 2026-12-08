@@ -29,6 +29,7 @@ using sv::MacroExpansionFrame;
 using sv::ParseDiagnosticFormat;
 using sv::RenderHuman;
 using sv::SourceLookup;
+using sv::SourceSpan;
 
 /// Renders diagnostics as structured JSON (`svpp.diagnostics/1` frozen schema).
 [[nodiscard]] inline std::string RenderJson(const DiagnosticBag& bag,

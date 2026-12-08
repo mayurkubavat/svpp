@@ -6,6 +6,7 @@
 #include <unordered_set>
 
 #include "lower_internal.hpp"
+#include "sv/sema/type_format.hpp"
 
 namespace svpp::frontend::detail {
 
@@ -751,7 +752,7 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
     const auto scoped_cid = ResolveScopedClassChain(ne.scope_chain, ne.class_scope, sidx);
     if (!scoped_cid.has_value()) {
       const std::string target_label =
-          !ne.class_scope.empty() ? ne.class_scope : ne.scope_chain.back().name;
+          !ne.class_scope.empty() ? ne.class_scope : sv::sema::FormatScopeChain(ne.scope_chain);
       return std::unexpected(
           Error::Make(ErrorCode::kCompile,
                       fmt::format("unknown class '{}' in typed constructor call '{}::new(...)' "

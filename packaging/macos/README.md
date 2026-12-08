@@ -31,12 +31,12 @@ No secrets live in this repository. Signing certificates and private keys stay i
 C++23 IEEE 1800-2023 SystemVerilog & UVM 1.2 simulator with svWave 4-state waveforms, svTree hierarchy, svCone X-origin schematics, and offline execution.
 ```
 
-### What's New in 1.6.1 (Release Notes for App Store Connect)
+### What's New in 1.7.0 (Release Notes for App Store Connect)
 
 ```text
-• Cleaner svWave Waveform Viewer: Opt-in causal, SVA, and UPF overlays keep waveforms uncluttered by default, with 1-click Drivers and X-Origin tracing on the toolbar and double-click driver tracing on signal rows.
-• De-Noised Workbench Chrome: Single-row flat toolbar groups, unified monospace cursor readout, redesigned Launchpad with recent sessions and shortcuts, and Command Palette with recent history.
-• Engine & VPI Updates: Persistent spin-barrier parallel simulation waves and IEEE 1800 VPI / cocotb / pyuvm runtime support.
+• IEEE 1800-2023 SV-RNM & Native Real Waveforms: Real/shortreal simulation, user-defined nettype (UDN) resolution, real math/distribution system functions, and native IEEE-754 real rendering in svWave, VCD, and FST.
+• Mixed-Signal & UVM-MS: Separated design-level timeunit/timeprecision simulation ticks, bundled UVM-MS and IEEE-VAMS headers, and optional SystemC-AMS adapter support.
+• Compiler & Workbench Upgrades: Wave 4.1 svlang/sdk integration with FilelistParser, SourceOutline, SourceSpan macro call-site provenance, and configurable preprocessor scale budgets.
 ```
 
 ### Keywords (`<= 100` chars, comma-separated, 96 chars)
@@ -125,30 +125,30 @@ APP SANDBOX ENTITLEMENT JUSTIFICATION:
 
 ### 1. Mac App Store (`.pkg`): Build & Verify Locally
 ```bash
-./scripts/package_macos_release.sh --mode mas --version 1.6.1 --build 3
+./scripts/package_macos_release.sh --mode mas --version 1.7.0 --build 4
 
 ./scripts/verify_macos_bundle.sh \
   --mode mas \
   --app out/dist/macos/mas/SV++.app \
-  --pkg out/dist/macos/mas/SV++-1.6.1-mas.pkg
+  --pkg out/dist/macos/mas/SV++-1.7.0-mas.pkg
 ```
 
 Upload to App Store Connect via Apple Transporter or:
 ```bash
-xcrun altool --upload-package out/dist/macos/mas/SV++-1.6.1-mas.pkg \
+xcrun altool --upload-package out/dist/macos/mas/SV++-1.7.0-mas.pkg \
   --type macos --apple-id 6840538592 --bundle-id com.mayurkubavat.svpp \
-  --bundle-version 3 --bundle-short-version-string 1.6.1 \
+  --bundle-version 4 --bundle-short-version-string 1.7.0 \
   --apiKey <KEY_ID> --apiIssuer <ISSUER_ID>
 ```
 
 ### 2. Direct Notarized (`.dmg` with CLI + DPI-C/VPI)
 ```bash
-./scripts/package_macos_release.sh --mode direct --version 1.6.1 --build 3
+./scripts/package_macos_release.sh --mode direct --version 1.7.0 --build 4
 
 ./scripts/verify_macos_bundle.sh \
   --mode direct \
   --app out/dist/macos/direct/SV++.app \
-  --dmg out/dist/macos/direct/SV++-1.6.1-arm64.dmg
+  --dmg out/dist/macos/direct/SV++-1.7.0-arm64.dmg
 ```
 
 Store notarization credentials once in Keychain, then build, sign, notarize, and staple:
@@ -157,7 +157,7 @@ xcrun notarytool store-credentials "svpp-notary" \
   --apple-id "mkubavat01@gmail.com" \
   --team-id "D5QC3DXKLB"
 
-./scripts/package_macos_release.sh --mode direct --version 1.6.1 --build 3 \
+./scripts/package_macos_release.sh --mode direct --version 1.7.0 --build 4 \
   --notarize --notary-profile svpp-notary
 ```
 

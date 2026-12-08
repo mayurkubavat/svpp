@@ -46,6 +46,13 @@ if [[ -d share/uvm ]]; then
     mkdir -p "${BUNDLE_DIR}/Contents/share/uvm"
     cp -R share/uvm/. "${BUNDLE_DIR}/Contents/share/uvm/"
 fi
+for extra_share in uvm-ms vams; do
+    if [[ -d "share/${extra_share}" ]]; then
+        rm -rf "${BUNDLE_DIR}/Contents/share/${extra_share}"
+        mkdir -p "${BUNDLE_DIR}/Contents/share/${extra_share}"
+        cp -R "share/${extra_share}/." "${BUNDLE_DIR}/Contents/share/${extra_share}/"
+    fi
+done
 chmod +x "${MACOS_DIR}/svpp-studio" "${MACOS_DIR}/svpp"
 
 if [[ -f "${ICON_TMP_DIR}/AppIcon.icns" ]]; then
@@ -64,9 +71,9 @@ cat > "${BUNDLE_DIR}/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key>
   <string>com.mayurkubavat.svpp</string>
   <key>CFBundleVersion</key>
-  <string>1.6.1</string>
+  <string>1.7.0</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.6.1</string>
+  <string>1.7.0</string>
   <key>CFBundleExecutable</key>
   <string>svpp-studio</string>
   <key>CFBundleIconFile</key>
@@ -89,5 +96,12 @@ if [[ -d share/uvm ]]; then
     mkdir -p "${HOME}/.local/share/uvm"
     cp -R share/uvm/. "${HOME}/.local/share/uvm/"
 fi
+for extra_share in uvm-ms vams; do
+    if [[ -d "share/${extra_share}" ]]; then
+        rm -rf "${HOME}/.local/share/${extra_share}"
+        mkdir -p "${HOME}/.local/share/${extra_share}"
+        cp -R "share/${extra_share}/." "${HOME}/.local/share/${extra_share}/"
+    fi
+done
 
 echo "Installed ${BUNDLE_DIR} and ${LOCAL_BIN_DIR}/sv++ cleanly."

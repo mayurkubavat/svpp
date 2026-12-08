@@ -3,8 +3,8 @@
 101 ICON "assets/svpp.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,6,1,0
- PRODUCTVERSION 1,6,1,0
+ FILEVERSION 1,7,0,0
+ PRODUCTVERSION 1,7,0,0
  FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -17,12 +17,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Mayur Kubavat"
       VALUE "FileDescription", "SV++ SystemVerilog & UVM Simulator"
-      VALUE "FileVersion", "1.6.1.0"
+      VALUE "FileVersion", "1.7.0.0"
       VALUE "InternalName", "svpp-studio"
       VALUE "LegalCopyright", "Copyright (c) 2026 Mayur Kubavat"
       VALUE "OriginalFilename", "svpp-studio.exe"
       VALUE "ProductName", "SV++"
-      VALUE "ProductVersion", "1.6.1.0"
+      VALUE "ProductVersion", "1.7.0.0"
     END
   END
   BLOCK "VarFileInfo"

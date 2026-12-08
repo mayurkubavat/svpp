@@ -713,4 +713,81 @@ endmodule
   EXPECT_EQ(ReadU64(*res.design, kernel, "top.class_ok"), 1u);
 }
 
+TEST(SvppIeeeGotchasTest, InterfaceClassImplementsExtraBasesAndClassImports) {
+  constexpr const char* kOkSrc = R"sv(
+package helper_pkg;
+  localparam int MAGIC_ADD = 7;
+  function automatic int pkg_inc(int v);
+    return v + MAGIC_ADD;
+  endfunction
+endpackage
+
+interface class IBaseA;
+  pure virtual function int get_a();
+endclass
+
+interface class IBaseB;
+  pure virtual function int get_b();
+endclass
+
+interface class ICombined extends IBaseA, IBaseB;
+  pure virtual function int get_sum();
+endclass
+
+class ImplClass implements ICombined;
+  import helper_pkg::*;
+  int val;
+  function new(int v = 10);
+    val = v;
+  endfunction
+  virtual function int get_a();
+    return val;
+  endfunction
+  virtual function int get_b();
+    return pkg_inc(val);
+  endfunction
+  virtual function int get_sum();
+    return get_a() + get_b();
+  endfunction
+endclass
+
+module top;
+  int cast_ok;
+  int sum_val;
+  initial begin
+    ImplClass obj = new(5);
+    ICombined ic;
+    IBaseA ia;
+    cast_ok = ($cast(ic, obj) && $cast(ia, obj)) ? 1 : 0;
+    sum_val = ic.get_sum();
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto ok_res = CompileSv(kOkSrc, "iface_class_ok.sv");
+  ASSERT_TRUE(ok_res.Ok()) << FormatErrors(ok_res);
+  Kernel k(*ok_res.design);
+  auto run = k.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(ReadU64(*ok_res.design, k, "top.cast_ok"), 1u);
+  EXPECT_EQ(ReadU64(*ok_res.design, k, "top.sum_val"), 17u);
+
+  // Concrete class missing a pure virtual method from an implemented `interface class` fails.
+  constexpr const char* kMissingImplSrc = R"sv(
+interface class IFoo;
+  pure virtual function int foo();
+endclass
+class BadImpl implements IFoo;
+  function new(); endfunction
+endclass
+module top;
+  BadImpl b;
+  initial begin b = new(); $finish; end
+endmodule
+)sv";
+  auto bad_res = CompileSv(kMissingImplSrc, "iface_class_missing.sv");
+  EXPECT_FALSE(bad_res.Ok());
+}
+
 }  // namespace

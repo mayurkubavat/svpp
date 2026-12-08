@@ -125,7 +125,9 @@ int HandleCosimSubcommand(int argc, char** argv) {
       fmt::print(stderr, "error: unknown option '{}' for 'sv++ cosim'\n", arg);
       return static_cast<int>(svpp::ExitCode::kUsage);
     } else {
-      in.files.emplace_back(arg);
+      in.files.emplace_back(in.cli_cwd.has_value() && std::filesystem::path(arg).is_relative()
+                                ? (*in.cli_cwd / arg)
+                                : std::filesystem::path(arg));
     }
   }
 
@@ -252,7 +254,9 @@ int HandleCocotbSubcommand(int argc, char** argv) {
       fmt::print(stderr, "error: unknown option '{}' for 'sv++ cocotb'\n", arg);
       return static_cast<int>(svpp::ExitCode::kUsage);
     } else {
-      in.files.emplace_back(arg);
+      in.files.emplace_back(in.cli_cwd.has_value() && std::filesystem::path(arg).is_relative()
+                                ? (*in.cli_cwd / arg)
+                                : std::filesystem::path(arg));
     }
   }
 
@@ -587,7 +591,9 @@ int main(int argc, char** argv) {
       PrintCliError(err, in.diag_opts, json_mode || stats_json);
       return static_cast<int>(svpp::ExitCode::kUsage);
     }
-    in.files.emplace_back(arg);
+    in.files.emplace_back(in.cli_cwd.has_value() && std::filesystem::path(arg).is_relative()
+                              ? (*in.cli_cwd / arg)
+                              : std::filesystem::path(arg));
   }
 
   if (launch_gui) {
@@ -617,6 +623,9 @@ int main(int argc, char** argv) {
   if (in.files.empty()) {
     PrintBriefUsage();
     return static_cast<int>(svpp::ExitCode::kUsage);
+  }
+  if (in.enable_uvm) {
+    cov_uvm_opts.enable_uvm = true;
   }
   if (auto ust = PrepareUvmCompileInputs(argv[0], cov_uvm_opts, in.comp_opts, in.files);
       !ust.has_value()) {

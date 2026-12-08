@@ -15,6 +15,8 @@ target_link_libraries(svpp_query
     svpp::sim
     svpp::wavedb
   PRIVATE
+    sv::syntax
+    sv::sema
     yyjson::yyjson
     fmt::fmt
 )

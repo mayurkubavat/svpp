@@ -15,17 +15,50 @@ bool Lowerer::IsSubclassOrSame(ClassId derived, ClassId base) const noexcept {
   if (!derived.IsValid() || !base.IsValid()) {
     return false;
   }
-  ClassId cur = derived;
-  for (uint32_t guard = 0; guard < 32u && cur.IsValid(); ++guard) {
-    if (cur == base) {
+  std::vector<size_t> stack;
+  std::unordered_set<size_t> visited;
+  stack.push_back(derived.Index());
+  while (!stack.empty() && visited.size() < 256u) {
+    const size_t idx = stack.back();
+    stack.pop_back();
+    if (idx >= design_.classes.size() || !visited.insert(idx).second) {
+      continue;
+    }
+    const ir::SimClassDef& cdef = design_.classes[idx];
+    if (cdef.id == base) {
       return true;
     }
-    if (cur.Index() >= design_.classes.size()) {
-      break;
+    if (cdef.base_class.IsValid()) {
+      stack.push_back(cdef.base_class.Index());
     }
-    cur = design_.classes[cur.Index()].base_class;
+    for (const ClassId iid : cdef.implemented_interfaces) {
+      if (iid.IsValid()) {
+        stack.push_back(iid.Index());
+      }
+    }
   }
   return false;
+}
+
+ClassId Lowerer::ResolveClassBaseRef(const lang::ClassBaseRef& ref,
+                                     std::optional<size_t> sidx) const {
+  if (ref.name.empty()) {
+    return ClassId::Invalid();
+  }
+  std::string lookup_name = ref.name;
+  if (const size_t sep = lookup_name.rfind("::"); sep != std::string::npos) {
+    lookup_name = lookup_name.substr(sep + 2u);
+  }
+  if (!ref.param_args.empty()) {
+    const std::string mangled = ResolveClassSpecMangledName(lookup_name, ref.param_args, sidx);
+    if (const auto bit = design_.class_by_name.find(mangled); bit != design_.class_by_name.end()) {
+      return bit->second;
+    }
+  }
+  if (const auto bit = LookupClassByName(lookup_name, sidx); bit.has_value()) {
+    return *bit;
+  }
+  return ClassId::Invalid();
 }
 
 const ir::SimClassDef* Lowerer::ResolveExprClassDef(const lang::Expr& e, std::optional<size_t> sidx,
@@ -189,8 +222,9 @@ Status Lowerer::ValidateClassHierarchy() {
     const lang::ClassDecl* cast = class_ast_by_id_[ci];
     ir::SimClassDef& cdef = design_.classes[ci];
 
-    // 1. IEEE 1800-2023 §8.21: pure virtual methods are only legal inside a `virtual class`.
-    if (!cast->is_virtual) {
+    // 1. IEEE 1800-2023 §8.21 / §8.26: pure virtual methods are only legal inside a `virtual class`
+    //    or an `interface class`.
+    if (!cast->is_virtual && !cast->is_interface_class) {
       for (const lang::SubprogramDecl& m : cast->methods) {
         if (m.is_pure) {
           const Error err = Error::Make(
@@ -211,7 +245,8 @@ Status Lowerer::ValidateClassHierarchy() {
       continue;
     }
 
-    // 2. Walk inheritance chain root -> derived to track unimplemented `pure virtual` methods.
+    // 2. Walk inheritance chain root -> derived plus implemented interface classes to track
+    //    unimplemented `pure virtual` methods.
     std::vector<size_t> chain;
     size_t cur = ci;
     for (size_t guard = 0; guard < 32u; ++guard) {
@@ -225,11 +260,46 @@ Status Lowerer::ValidateClassHierarchy() {
 
     std::vector<std::string> pending_order;
     std::unordered_set<std::string> pending_set;
+    std::unordered_set<size_t> visited_ifaces;
+    std::vector<size_t> iface_stack;
+    for (size_t anc : chain) {
+      for (const ClassId iid : design_.classes[anc].implemented_interfaces) {
+        if (iid.IsValid() && iid.Index() < design_.classes.size()) {
+          iface_stack.push_back(iid.Index());
+        }
+      }
+    }
+    while (!iface_stack.empty()) {
+      const size_t ii = iface_stack.back();
+      iface_stack.pop_back();
+      if (!visited_ifaces.insert(ii).second || ii >= class_ast_by_id_.size()) {
+        continue;
+      }
+      const lang::ClassDecl* idecl = class_ast_by_id_[ii];
+      if (idecl != nullptr) {
+        for (const lang::SubprogramDecl& m : idecl->methods) {
+          if ((m.is_pure || (idecl->is_interface_class && m.body.empty())) && m.name != "new") {
+            if (pending_set.insert(m.name).second) {
+              pending_order.push_back(m.name);
+            }
+          }
+        }
+      }
+      if (design_.classes[ii].base_class.IsValid()) {
+        iface_stack.push_back(design_.classes[ii].base_class.Index());
+      }
+      for (const ClassId sub_iid : design_.classes[ii].implemented_interfaces) {
+        if (sub_iid.IsValid() && sub_iid.Index() < design_.classes.size()) {
+          iface_stack.push_back(sub_iid.Index());
+        }
+      }
+    }
+
     for (size_t anc : chain) {
       const lang::ClassDecl* adecl = class_ast_by_id_[anc];
       for (const lang::SubprogramDecl& m : adecl->methods) {
-        if (m.is_pure) {
-          if (pending_set.insert(m.name).second) {
+        if (m.is_pure || (adecl->is_interface_class && m.body.empty())) {
+          if (m.name != "new" && pending_set.insert(m.name).second) {
             pending_order.push_back(m.name);
           }
         } else if (m.name != "new") {
@@ -245,7 +315,7 @@ Status Lowerer::ValidateClassHierarchy() {
       }
     }
 
-    if (!cdef.is_virtual && !cdef.unimplemented_pure_virtuals.empty()) {
+    if (!cdef.is_virtual && !cdef.is_interface_class && !cdef.unimplemented_pure_virtuals.empty()) {
       for (const std::string& missing : cdef.unimplemented_pure_virtuals) {
         const Error err = Error::Make(
             ErrorCode::kElaboration,

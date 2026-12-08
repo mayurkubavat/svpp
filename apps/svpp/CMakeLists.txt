@@ -4,6 +4,7 @@ target_link_libraries(svpp PRIVATE
   sv::ir_rtl
   sv::ir_power
   sv::kdb
+  sv::query
   svpp::frontend
   svpp::sim
   svpp::wavedb

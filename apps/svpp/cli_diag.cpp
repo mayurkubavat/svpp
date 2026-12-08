@@ -156,7 +156,9 @@ int HandleCheckSubcommand(int argc, char** argv) {
       PrintCliError(err, in.diag_opts, json_mode);
       return static_cast<int>(svpp::ExitCode::kUsage);
     }
-    in.files.emplace_back(arg);
+    in.files.emplace_back(in.cli_cwd.has_value() && std::filesystem::path(arg).is_relative()
+                              ? (*in.cli_cwd / arg)
+                              : std::filesystem::path(arg));
   }
 
   if (in.files.empty()) {

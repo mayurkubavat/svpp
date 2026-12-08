@@ -1065,7 +1065,9 @@ struct SimClassDef {
   ClassId id = ClassId::Invalid();
   std::string name;
   bool is_virtual = false;
+  bool is_interface_class = false;
   ClassId base_class = ClassId::Invalid();
+  std::vector<ClassId> implemented_interfaces;
   std::vector<ClassFieldMeta> fields;
   std::unordered_map<std::string, uint32_t> field_index;
   std::unordered_map<std::string, SignalId> static_fields;

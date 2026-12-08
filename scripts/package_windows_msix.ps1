@@ -4,14 +4,14 @@
 
 .EXAMPLE
   pwsh -File scripts/package_windows_msix.ps1 `
-    -Version 1.6.1 `
+    -Version 1.7.0 `
     -Arch x64 `
     -IdentityName "MayurKubavat.SVpp" `
     -Publisher "CN=00000000-0000-0000-0000-000000000000"
 #>
 [CmdletBinding()]
 param(
-  [string]$Version = "1.6.1",
+  [string]$Version = "1.7.0",
   [ValidateSet("x64", "arm64")]
   [string]$Arch = "x64",
   [string]$BuildDir = "out/build/windows-release",
@@ -96,6 +96,14 @@ Copy-Item -Force $StudioExe (Join-Path $StageDir "svpp-studio.exe")
 Copy-Item -Force $CliExe (Join-Path $StageDir "svpp.exe")
 Copy-Item -Recurse -Force (Join-Path $DistRoot "*") (Join-Path $StageDir "dist")
 Copy-Item -Recurse -Force (Join-Path $UvmDir "*") (Join-Path $StageDir "share/uvm")
+foreach ($extraShare in @("uvm-ms", "vams")) {
+  $extraSrc = Join-Path $RepoRoot "share/$extraShare"
+  if (Test-Path $extraSrc) {
+    $extraDst = Join-Path $StageDir "share/$extraShare"
+    New-Item -ItemType Directory -Force -Path $extraDst | Out-Null
+    Copy-Item -Recurse -Force (Join-Path $extraSrc "*") $extraDst
+  }
+}
 Copy-Item -Force (Join-Path $AssetsSrc "*.png") (Join-Path $StageDir "Assets")
 
 $manifestContent = Get-Content -Raw -Encoding UTF8 $ManifestTemplate

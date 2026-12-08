@@ -46,47 +46,59 @@ std::string ReadAllText(const std::filesystem::path& p, bool& ok) {
 }  // namespace
 
 int HandleKdbDumpSubcommand(int argc, char** argv) {
-  std::vector<std::filesystem::path> files;
+  ParsedInputs in;
+  std::optional<uint64_t> max_time;
   std::optional<std::filesystem::path> out_kdb;
-  std::optional<std::filesystem::path> upf_path;
   std::optional<std::filesystem::path> bundle_dir;
-  std::string top_module;
   bool json_mode = false;
 
   for (int i = 2; i < argc; ++i) {
     const std::string_view arg(argv[i]);
     if (arg == "-o" && i + 1 < argc) {
       out_kdb = argv[++i];
-    } else if (arg == "--top" && i + 1 < argc) {
-      top_module = argv[++i];
-    } else if (arg == "--upf" && i + 1 < argc) {
-      upf_path = argv[++i];
-    } else if (arg == "--bundle" && i + 1 < argc) {
+      continue;
+    }
+    if (arg == "--bundle" && i + 1 < argc) {
       bundle_dir = argv[++i];
-    } else if (arg == "--json") {
+      continue;
+    }
+    if (arg == "--json") {
       json_mode = true;
-    } else if (arg == "-h" || arg == "--help") {
+      continue;
+    }
+    if (arg == "-h" || arg == "--help") {
       fmt::print(
           "Usage: sv++ kdb-dump <file.sv>... [-o out.svkdb] [--top M] [--upf file.upf] "
           "[--bundle dir] [--json]\n");
       return 0;
-    } else if (!arg.empty() && arg[0] == '-') {
+    }
+    svpp::Status st = svpp::OkStatus();
+    if (TryConsumeCommonOption(argc, argv, i, in, max_time, st)) {
+      if (!st.has_value()) {
+        fmt::print(stderr, "sv++ kdb-dump: {}\n", st.error().Format());
+        return static_cast<int>(st.error().CliExitCode());
+      }
+      continue;
+    }
+    if (!arg.empty() && arg[0] == '-') {
       fmt::print(stderr, "sv++ kdb-dump: unknown option '{}'\n", arg);
       return static_cast<int>(svpp::ExitCode::kUsage);
-    } else {
-      files.emplace_back(argv[i]);
     }
+    in.files.emplace_back(argv[i]);
   }
 
-  if (files.empty()) {
+  if (in.files.empty()) {
     fmt::print(stderr, "sv++ kdb-dump: missing input SystemVerilog file(s)\n");
     return static_cast<int>(svpp::ExitCode::kUsage);
   }
 
   sv::syntax::SourceManager sources;
+  for (const auto& inc : in.comp_opts.include_dirs) {
+    sources.AddIncludeDir(inc);
+  }
   std::vector<uint32_t> fids;
-  fids.reserve(files.size());
-  for (const auto& f : files) {
+  fids.reserve(in.files.size());
+  for (const auto& f : in.files) {
     auto fid = sources.LoadFile(f);
     if (!fid.has_value()) {
       fmt::print(stderr, "sv++ kdb-dump: {}\n", fid.error().Format());
@@ -95,8 +107,13 @@ int HandleKdbDumpSubcommand(int argc, char** argv) {
     fids.push_back(*fid);
   }
 
-  sv::DiagnosticBag diags;
+  sv::DiagnosticBag diags(in.comp_opts.diag_filter);
   sv::syntax::PreprocessOptions pp_opts;
+  pp_opts.initial_defines = in.comp_opts.defines;
+  pp_opts.max_macro_expansions = in.comp_opts.max_macro_expansions;
+  pp_opts.max_expanded_bytes = in.comp_opts.max_expanded_bytes;
+  pp_opts.vcs_compat_ops = in.comp_opts.vcs_compat_ops;
+  pp_opts.record_metadata = true;
   pp_opts.diagnostics = &diags;
   sv::syntax::Preprocessor pp(sources, pp_opts);
   auto toks = pp.PreprocessFiles(fids);
@@ -112,9 +129,8 @@ int HandleKdbDumpSubcommand(int argc, char** argv) {
   }
 
   sv::sema::ElaborateOptions elab_opts;
-  if (!top_module.empty()) {
-    elab_opts.top_module = top_module;
-  }
+  elab_opts.top_module = in.comp_opts.top_module;
+  elab_opts.param_overrides = in.comp_opts.param_overrides;
   elab_opts.sources = &sources;
   elab_opts.diagnostics = &diags;
   auto design = sv::sema::Elaborate(*unit, elab_opts);
@@ -134,8 +150,8 @@ int HandleKdbDumpSubcommand(int argc, char** argv) {
   snap.netlist = std::move(*nl);
 
   std::vector<sv::ir_power::LpViolation> lp_violations;
-  if (upf_path.has_value()) {
-    auto upf = sv::ir_power::ParseUpfFile(*upf_path);
+  if (in.upf_path.has_value()) {
+    auto upf = sv::ir_power::ParseUpfFile(*in.upf_path);
     if (!upf.has_value()) {
       fmt::print(stderr, "sv++ kdb-dump: {}\n", upf.error().Format());
       return static_cast<int>(svpp::ExitCode::kCompile);
@@ -171,6 +187,7 @@ int HandleKdbDumpSubcommand(int argc, char** argv) {
     yyjson_mut_obj_add_uint(doc, root, "ports", snap.netlist.ports.size());
     yyjson_mut_obj_add_uint(doc, root, "checks", snap.netlist.checks.size());
     yyjson_mut_obj_add_uint(doc, root, "lp_violations", lp_violations.size());
+    yyjson_mut_obj_add_uint(doc, root, "inactive_ranges", toks->inactive_ranges.size());
     if (out_kdb.has_value()) {
       const std::string ks = out_kdb->string();
       yyjson_mut_obj_add_strcpy(doc, root, "kdb_path", ks.c_str());

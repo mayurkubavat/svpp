@@ -406,8 +406,10 @@ std::optional<Result<std::string>> StudioController::TryHandlePanelRpc(std::stri
         a.kind = (ca.kind == ir::AssertKind::kCover)
                      ? "cover"
                      : (ca.kind == ir::AssertKind::kAssume ? "assume" : "assert");
-        if (ca.loc.file > 0u && ca.loc.file <= design_.files.size() && ca.loc.line > 0u) {
-          a.loc = fmt::format("{}:{}", design_.files[ca.loc.file - 1u].path, ca.loc.line);
+        const uint32_t eff_file = ca.loc.HasExpansion() ? ca.loc.expansion_file : ca.loc.file;
+        const uint32_t eff_line = ca.loc.HasExpansion() ? ca.loc.expansion_line : ca.loc.line;
+        if (eff_file > 0u && eff_file <= design_.files.size() && eff_line > 0u) {
+          a.loc = fmt::format("{}:{}", design_.files[eff_file - 1u].path, eff_line);
         }
         aggs.push_back(std::move(a));
       }
@@ -430,9 +432,10 @@ std::optional<Result<std::string>> StudioController::TryHandlePanelRpc(std::stri
       if (!ev.message.empty()) {
         a.message = ev.message;
       }
-      if (a.loc.empty() && ev.loc.file > 0u && ev.loc.file <= design_.files.size() &&
-          ev.loc.line > 0u) {
-        a.loc = fmt::format("{}:{}", design_.files[ev.loc.file - 1u].path, ev.loc.line);
+      const uint32_t eff_file = ev.loc.HasExpansion() ? ev.loc.expansion_file : ev.loc.file;
+      const uint32_t eff_line = ev.loc.HasExpansion() ? ev.loc.expansion_line : ev.loc.line;
+      if (a.loc.empty() && eff_file > 0u && eff_file <= design_.files.size() && eff_line > 0u) {
+        a.loc = fmt::format("{}:{}", design_.files[eff_file - 1u].path, eff_line);
       }
       if (!a.first_hit_time.has_value()) {
         a.first_hit_time = ev.time;

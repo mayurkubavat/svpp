@@ -395,10 +395,37 @@ Status DriverServer::Start() {
   }
 
   running_.store(true, std::memory_order_release);
+#ifdef _WIN32
   workers_.reserve(kWorkerThreadCount);
   for (size_t i = 0; i < kWorkerThreadCount; ++i) {
     workers_.emplace_back([this]() { WorkerLoop(); });
   }
+#else
+  posix_workers_.reserve(kWorkerThreadCount);
+  pthread_attr_t attr{};
+  const bool have_attr = (::pthread_attr_init(&attr) == 0);
+  if (have_attr) {
+    // Give POSIX worker threads an 8 MiB stack so Debug/ASan SystemVerilog
+    // parsing inside RPC handlers cannot overflow macOS's 512 KiB default.
+    (void)::pthread_attr_setstacksize(&attr, size_t{8} * size_t{1024} * size_t{1024});
+  }
+  for (size_t i = 0; i < kWorkerThreadCount; ++i) {
+    pthread_t tid{};
+    if (::pthread_create(&tid, have_attr ? &attr : nullptr, &DriverServer::WorkerThreadEntry,
+                         this) == 0) {
+      posix_workers_.push_back(tid);
+    }
+  }
+  if (have_attr) {
+    (void)::pthread_attr_destroy(&attr);
+  }
+  if (posix_workers_.empty()) {
+    running_.store(false, std::memory_order_release);
+    CloseSocketHandle(listen_fd_);
+    listen_fd_ = kInvalidSocketHandle;
+    return std::unexpected(Error::Make(ErrorCode::kIo, "failed to spawn Studio worker threads"));
+  }
+#endif
   accept_thread_ = std::thread([this]() { AcceptLoop(); });
   return OkStatus();
 }
@@ -416,12 +443,19 @@ void DriverServer::Stop() {
   if (accept_thread_.joinable()) {
     accept_thread_.join();
   }
+#ifdef _WIN32
   for (std::thread& w : workers_) {
     if (w.joinable()) {
       w.join();
     }
   }
   workers_.clear();
+#else
+  for (pthread_t w : posix_workers_) {
+    (void)::pthread_join(w, nullptr);
+  }
+  posix_workers_.clear();
+#endif
 
   // Join all active SSE threads cleanly (zero detached threads -> TSan/ASan clean).
   std::vector<std::shared_ptr<SseSlot>> slots;
@@ -497,6 +531,13 @@ void DriverServer::AcceptLoop() {
     }
   }
 }
+
+#ifndef _WIN32
+void* DriverServer::WorkerThreadEntry(void* arg) {
+  static_cast<DriverServer*>(arg)->WorkerLoop();
+  return nullptr;
+}
+#endif
 
 void DriverServer::WorkerLoop() {
   while (true) {

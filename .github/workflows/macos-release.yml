@@ -16,7 +16,7 @@ on:
         description: "Marketing version (CFBundleShortVersionString)"
         type: string
         required: true
-        default: "1.5.0"
+        default: "1.7.0"
       notarize:
         description: "Notarize & staple Direct DMG via Apple notarytool"
         type: boolean
@@ -82,6 +82,7 @@ jobs:
             -DSVPP_ENABLE_CRAVE=OFF \
             -DSVPP_ENABLE_FC4SC=OFF \
             -DSVPP_ENABLE_LP=OFF \
+            -DSVPP_ENABLE_AMS=OFF \
             -DSVPP_MAS_SANDBOX=ON
           cmake --build out/build/release-mas --target svpp-studio -j 4
 
@@ -97,6 +98,7 @@ jobs:
             -DSVPP_ENABLE_CRAVE=OFF \
             -DSVPP_ENABLE_FC4SC=OFF \
             -DSVPP_ENABLE_LP=OFF \
+            -DSVPP_ENABLE_AMS=OFF \
             -DSVPP_MAS_SANDBOX=OFF
           cmake --build out/build/release --target svpp svpp-studio -j 4
 

@@ -3,11 +3,14 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <sstream>
 
 #include "cli_internal.hpp"
+#include "sv/query/filelist.hpp"
 #include "svpp/dpi/dpi.hpp"
 #ifdef SVPP_HAS_LP
 #include "svpp/lp/lp_engine.hpp"
@@ -73,6 +76,10 @@ void PrintHelp() {
       "  --max-time <T>          Stop simulation at time T\n"
       "  --strict-time-limit     Exit with code 5 if --max-time is reached\n"
       "{}"
+      "  --max-macro-expansions <N>  Preprocessor macro expansion budget (default: 2000000, "
+      "0=off)\n"
+      "  --max-expanded-mb <MB>  Preprocessor expanded byte budget in MiB (default: 256, 0=off)\n"
+      "  -vcs-compat             Enable legacy =?= / !?= case-equality operators\n"
       "  --vcd <path>            Write IEEE 1364 VCD waveform to <path>\n"
       "  --fst <path>            Write compressed FST waveform (zlib) to <path>\n"
       "  --fst-depth <N>         Selective $dumpvars depth for --fst (0 = all)\n"
@@ -223,6 +230,61 @@ svpp::Result<int32_t> ParseSingleTimescaleUnit(std::string_view raw) {
   return unit_exp + mag_exp;
 }
 
+svpp::Result<uint64_t> ParseBudgetU64(std::string_view flag, std::string_view raw) {
+  if (raw.empty()) {
+    return std::unexpected(svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                                             fmt::format("missing value for '{}'", flag)));
+  }
+  uint64_t val = 0;
+  const char* begin = raw.data();
+  const char* end = raw.data() + raw.size();
+  const auto [ptr, ec] = std::from_chars(begin, end, val, 10);
+  if (ec != std::errc{} || ptr != end) {
+    return std::unexpected(
+        svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                          fmt::format("invalid unsigned integer '{}' for '{}'", raw, flag)));
+  }
+  return val;
+}
+
+bool MatchBudgetFlag(int argc, char** argv, int& i, std::string_view f1, std::string_view f2,
+                     std::string_view& val_out, svpp::Status& err_out) {
+  const std::string_view arg(argv[i]);
+  for (const std::string_view flag : {f1, f2}) {
+    if (arg == flag) {
+      if (i + 1 >= argc) {
+        err_out = std::unexpected(
+            svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                              fmt::format("missing argument for option '{}'", flag)));
+        return true;
+      }
+      val_out = argv[++i];
+      return true;
+    }
+    if (arg.size() > flag.size() && arg.starts_with(flag) && arg[flag.size()] == '=') {
+      val_out = arg.substr(flag.size() + 1u);
+      return true;
+    }
+  }
+  return false;
+}
+
+void SplitPlusList(std::string_view rest, auto&& fn) {
+  size_t pos = 0;
+  while (pos <= rest.size()) {
+    const size_t plus = rest.find('+', pos);
+    const std::string_view part =
+        (plus == std::string_view::npos) ? rest.substr(pos) : rest.substr(pos, plus - pos);
+    if (!part.empty()) {
+      fn(part);
+    }
+    if (plus == std::string_view::npos) {
+      break;
+    }
+    pos = plus + 1u;
+  }
+}
+
 }  // namespace
 
 svpp::Result<svpp::ir::TimescaleInfo> ParseTimescaleFlag(std::string_view spec) {
@@ -283,142 +345,68 @@ svpp::Status ParseFilelist(const std::filesystem::path& fl_path, bool relative_t
     return std::unexpected(
         svpp::Error::Make(svpp::ErrorCode::kInvalidOption, "nested filelist depth limit exceeded"));
   }
-  std::ifstream in(fl_path);
-  if (!in.is_open()) {
-    return std::unexpected(svpp::Error::Make(
-        svpp::ErrorCode::kIo, fmt::format("failed to open filelist '{}'", fl_path.string())));
-  }
-  const std::filesystem::path base_dir =
-      relative_to_filelist ? fl_path.parent_path() : std::filesystem::current_path();
+  sv::query::FilelistParseOptions fl_opts;
+  fl_opts.base_dir =
+      out.cli_cwd.has_value() ? out.cli_cwd->string() : std::filesystem::current_path().string();
+  fl_opts.max_depth = 16u;
 
-  auto resolve_path = [&](std::string_view raw) -> std::filesystem::path {
-    std::filesystem::path p(raw);
-    if (p.is_relative() && !base_dir.empty()) {
-      return base_dir / p;
-    }
-    return p;
-  };
+  SVPP_ASSIGN_OR_RETURN(
+      const sv::query::FilelistResult fl_res,
+      sv::query::ParseFilelistFile(fl_path.string(), relative_to_filelist, std::move(fl_opts)));
 
-  std::ostringstream ss;
-  ss << in.rdbuf();
-  const std::string content = ss.str();
-
-  // Strip `//`, `#`, and `/* ... */` comments while tokenizing whitespace-separated entries.
-  std::vector<std::string> tokens;
-  size_t i = 0;
-  const size_t n = content.size();
-  while (i < n) {
-    while (i < n && std::isspace(static_cast<unsigned char>(content[i])) != 0) {
-      ++i;
+  for (const svpp::Diagnostic& diag : fl_res.diagnostics) {
+    if (diag.severity == svpp::DiagnosticSeverity::kError) {
+      return std::unexpected(
+          svpp::Error::Make(svpp::DiagnosticCodeToErrorCode(diag.code), diag.message));
     }
-    if (i >= n) {
-      break;
-    }
-    if (content[i] == '#' || (content[i] == '/' && i + 1 < n && content[i + 1] == '/')) {
-      while (i < n && content[i] != '\n') {
-        ++i;
-      }
-      continue;
-    }
-    if (content[i] == '/' && i + 1 < n && content[i + 1] == '*') {
-      i += 2;
-      while (i + 1 < n && (content[i] != '*' || content[i + 1] != '/')) {
-        ++i;
-      }
-      i = std::min(n, i + 2);
-      continue;
-    }
-    std::string tok;
-    if (content[i] == '"' || content[i] == '\'') {
-      const char q = content[i++];
-      while (i < n && content[i] != q) {
-        tok.push_back(content[i++]);
-      }
-      if (i < n) {
-        ++i;
-      }
-    } else {
-      while (i < n && std::isspace(static_cast<unsigned char>(content[i])) == 0) {
-        if (content[i] == '/' && i + 1 < n && (content[i + 1] == '/' || content[i + 1] == '*')) {
-          break;
+    constexpr std::string_view kUnrecPrefix = "unrecognized filelist option '";
+    if (diag.severity == svpp::DiagnosticSeverity::kWarning &&
+        diag.message.starts_with(kUnrecPrefix)) {
+      const size_t q1 = kUnrecPrefix.size();
+      const size_t q2 = diag.message.rfind('\'');
+      if (q2 != std::string::npos && q2 > q1) {
+        const std::string_view tok = std::string_view(diag.message).substr(q1, q2 - q1);
+        if (tok.starts_with("+") && tok.size() > 1u) {
+          out.plusargs.emplace_back(tok.substr(1u));
+        } else if (tok == "-Werror") {
+          out.comp_opts.diag_filter.warnings_as_errors = true;
+        } else if (tok.starts_with("-Wno-") && tok.size() > 5u) {
+          out.comp_opts.diag_filter.AddSuppress(std::string(tok.substr(5u)));
+        } else if (tok == "-vcs-compat" || tok == "--vcs-compat") {
+          out.comp_opts.vcs_compat_ops = true;
+        } else if (tok.starts_with("-")) {
+          return std::unexpected(svpp::Error::Make(
+              svpp::ErrorCode::kInvalidOption,
+              fmt::format("unknown option '{}' in filelist '{}'", tok, fl_path.string())));
         }
-        tok.push_back(content[i++]);
       }
-    }
-    if (!tok.empty()) {
-      tokens.push_back(std::move(tok));
     }
   }
 
-  for (size_t t = 0; t < tokens.size(); ++t) {
-    const std::string_view arg = tokens[t];
-    auto need_val = [&](std::string_view opt) -> svpp::Status {
-      if (t + 1 >= tokens.size()) {
-        return std::unexpected(svpp::Error::Make(
-            svpp::ErrorCode::kInvalidOption,
-            fmt::format("missing argument for '{}' in filelist '{}'", opt, fl_path.string())));
-      }
-      return svpp::OkStatus();
-    };
-    if (arg == "-f") {
-      SVPP_RETURN_IF_ERROR(need_val(arg));
-      SVPP_RETURN_IF_ERROR(ParseFilelist(resolve_path(tokens[++t]), false, out, depth + 1));
-    } else if (arg == "-F") {
-      SVPP_RETURN_IF_ERROR(need_val(arg));
-      SVPP_RETURN_IF_ERROR(ParseFilelist(resolve_path(tokens[++t]), true, out, depth + 1));
-    } else if (arg == "-I") {
-      SVPP_RETURN_IF_ERROR(need_val(arg));
-      out.comp_opts.include_dirs.push_back(resolve_path(tokens[++t]));
-    } else if (arg.starts_with("+incdir+")) {
-      std::string_view rest = arg.substr(8);
-      while (!rest.empty()) {
-        const size_t plus = rest.find('+');
-        const std::string_view part =
-            (plus == std::string_view::npos) ? rest : rest.substr(0, plus);
-        if (!part.empty()) {
-          out.comp_opts.include_dirs.push_back(resolve_path(part));
-        }
-        if (plus == std::string_view::npos) {
-          break;
-        }
-        rest = rest.substr(plus + 1);
-      }
-    } else if (arg == "-D") {
-      SVPP_RETURN_IF_ERROR(need_val(arg));
-      ParseKeyValue(tokens[++t], out.comp_opts.defines);
-    } else if (arg.starts_with("-D") && arg.size() > 2) {
-      ParseKeyValue(arg.substr(2), out.comp_opts.defines);
-    } else if (arg.starts_with("+define+")) {
-      ParseKeyValue(arg.substr(8), out.comp_opts.defines);
-    } else if (arg == "-G") {
-      SVPP_RETURN_IF_ERROR(need_val(arg));
-      ParseKeyValue(tokens[++t], out.comp_opts.param_overrides);
-    } else if (arg == "--top") {
-      SVPP_RETURN_IF_ERROR(need_val(arg));
-      out.comp_opts.top_module = tokens[++t];
-    } else if (arg == "-sv_lib") {
-      SVPP_RETURN_IF_ERROR(need_val(arg));
-      out.sv_libs.push_back(resolve_path(tokens[++t]));
-    } else if (arg == "--vpi") {
-      SVPP_RETURN_IF_ERROR(need_val(arg));
-      out.vpi_libs.push_back(resolve_path(tokens[++t]));
-    } else if (arg == "-Werror") {
-      out.comp_opts.diag_filter.warnings_as_errors = true;
-    } else if (arg.starts_with("-Wno-") && arg.size() > 5) {
-      out.comp_opts.diag_filter.AddSuppress(std::string(arg.substr(5)));
-    } else if (arg == "-timescale" || arg == "--timescale") {
-      SVPP_RETURN_IF_ERROR(need_val(arg));
-      SVPP_ASSIGN_OR_RETURN(out.timescale_override, ParseTimescaleFlag(tokens[++t]));
-      out.comp_opts.timescale_override = out.timescale_override;
-    } else if (arg.starts_with("+") && arg.size() > 1) {
-      out.plusargs.emplace_back(arg.substr(1));
-    } else if (!arg.empty() && arg[0] == '-') {
-      return std::unexpected(svpp::Error::Make(
-          svpp::ErrorCode::kInvalidOption,
-          fmt::format("unknown option '{}' in filelist '{}'", arg, fl_path.string())));
-    } else if (!arg.empty()) {
-      out.files.push_back(resolve_path(arg));
-    }
+  for (const std::string& inc : fl_res.include_dirs) {
+    out.comp_opts.include_dirs.emplace_back(inc);
+  }
+  for (const auto& [k, v] : fl_res.defines) {
+    out.comp_opts.defines.insert_or_assign(k, v);
+  }
+  for (const auto& [k, v] : fl_res.param_overrides) {
+    out.comp_opts.param_overrides.insert_or_assign(k, v);
+  }
+  if (!fl_res.top_modules.empty()) {
+    out.comp_opts.top_module = fl_res.top_modules.back();
+  }
+  if (fl_res.timescale.has_value()) {
+    SVPP_ASSIGN_OR_RETURN(out.timescale_override, ParseTimescaleFlag(*fl_res.timescale));
+    out.comp_opts.timescale_override = out.timescale_override;
+  }
+  if (fl_res.enable_uvm) {
+    out.enable_uvm = true;
+  }
+  for (const std::string& libf : fl_res.lib_files) {
+    out.files.emplace_back(libf);
+  }
+  for (const std::string& f : fl_res.files) {
+    out.files.emplace_back(f);
   }
   return svpp::OkStatus();
 }
@@ -492,32 +480,53 @@ bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
     }
     return true;
   };
-  if (arg == "--top") {
+  auto resolve_cli_path = [&](std::string_view raw) -> std::filesystem::path {
+    std::filesystem::path p(raw);
+    if (in.cli_cwd.has_value() && p.is_relative()) {
+      return *in.cli_cwd / p;
+    }
+    return p;
+  };
+  if (arg == "--top" || arg == "-top") {
     if (require_arg(arg)) {
       in.comp_opts.top_module = argv[++i];
     }
     return true;
   }
+  if (arg == "-C") {
+    if (require_arg(arg)) {
+      in.cli_cwd = resolve_cli_path(argv[++i]);
+    }
+    return true;
+  }
   if (arg == "-f") {
     if (require_arg(arg)) {
-      err_out = ParseFilelist(argv[++i], false, in);
+      err_out = ParseFilelist(resolve_cli_path(argv[++i]), false, in);
     }
     return true;
   }
   if (arg == "-F") {
     if (require_arg(arg)) {
-      err_out = ParseFilelist(argv[++i], true, in);
+      err_out = ParseFilelist(resolve_cli_path(argv[++i]), true, in);
+    }
+    return true;
+  }
+  if (arg == "-v") {
+    if (require_arg(arg)) {
+      in.files.push_back(resolve_cli_path(argv[++i]));
     }
     return true;
   }
   if (arg == "-I") {
     if (require_arg(arg)) {
-      in.comp_opts.include_dirs.emplace_back(argv[++i]);
+      in.comp_opts.include_dirs.push_back(resolve_cli_path(argv[++i]));
     }
     return true;
   }
   if (arg.starts_with("+incdir+")) {
-    in.comp_opts.include_dirs.emplace_back(arg.substr(8));
+    SplitPlusList(arg.substr(8), [&](std::string_view d) {
+      in.comp_opts.include_dirs.push_back(resolve_cli_path(d));
+    });
     return true;
   }
   if (arg == "-D") {
@@ -531,7 +540,8 @@ bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
     return true;
   }
   if (arg.starts_with("+define+")) {
-    ParseKeyValue(arg.substr(8), in.comp_opts.defines);
+    SplitPlusList(arg.substr(8),
+                  [&](std::string_view d) { ParseKeyValue(d, in.comp_opts.defines); });
     return true;
   }
   if (arg == "-G") {
@@ -625,10 +635,101 @@ bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
     in.plusargs.emplace_back(arg.substr(1));
     return true;
   }
+  std::string_view budget_val;
+  if (MatchBudgetFlag(argc, argv, i, "--max-macro-expansions", "-max-macro-expansions", budget_val,
+                      err_out)) {
+    if (err_out.has_value()) {
+      auto parsed = ParseBudgetU64("--max-macro-expansions", budget_val);
+      if (!parsed.has_value()) {
+        err_out = std::unexpected(std::move(parsed).error());
+      } else {
+        in.comp_opts.max_macro_expansions = *parsed;
+      }
+    }
+    return true;
+  }
+  if (MatchBudgetFlag(argc, argv, i, "--max-expanded-mb", "-max-expanded-mb", budget_val,
+                      err_out)) {
+    if (err_out.has_value()) {
+      auto parsed = ParseBudgetU64("--max-expanded-mb", budget_val);
+      if (!parsed.has_value()) {
+        err_out = std::unexpected(std::move(parsed).error());
+      } else {
+        constexpr uint64_t kMaxMiB = std::numeric_limits<size_t>::max() / (1024ULL * 1024ULL);
+        if (*parsed > kMaxMiB) {
+          err_out = std::unexpected(svpp::Error::Make(
+              svpp::ErrorCode::kInvalidOption,
+              fmt::format("value '{}' out of range for '--max-expanded-mb'", budget_val)));
+        } else {
+          in.comp_opts.max_expanded_bytes = static_cast<size_t>(*parsed) * 1024ULL * 1024ULL;
+        }
+      }
+    }
+    return true;
+  }
+  if (arg == "-vcs-compat" || arg == "--vcs-compat") {
+    in.comp_opts.vcs_compat_ops = true;
+    return true;
+  }
   if (TryConsumeRuntimeLimitOption(argc, argv, i, in.limits, err_out)) {
     return true;
   }
   return false;
+}
+
+svpp::Result<uint64_t> ParseBudgetU64(std::string_view flag, std::string_view raw) {
+  if (raw.empty()) {
+    return std::unexpected(svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                                             fmt::format("missing value for '{}'", flag)));
+  }
+  uint64_t val = 0;
+  const char* begin = raw.data();
+  const char* end = raw.data() + raw.size();
+  const auto [ptr, ec] = std::from_chars(begin, end, val, 10);
+  if (ec != std::errc{} || ptr != end) {
+    return std::unexpected(
+        svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                          fmt::format("invalid unsigned integer '{}' for '{}'", raw, flag)));
+  }
+  return val;
+}
+
+bool MatchBudgetFlag(int argc, char** argv, int& i, std::string_view f1, std::string_view f2,
+                     std::string_view& val_out, svpp::Status& err_out) {
+  const std::string_view arg(argv[i]);
+  for (const std::string_view flag : {f1, f2}) {
+    if (arg == flag) {
+      if (i + 1 >= argc) {
+        err_out = std::unexpected(
+            svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                              fmt::format("missing argument for option '{}'", flag)));
+        return true;
+      }
+      val_out = argv[++i];
+      return true;
+    }
+    if (arg.size() > flag.size() && arg.starts_with(flag) && arg[flag.size()] == '=') {
+      val_out = arg.substr(flag.size() + 1u);
+      return true;
+    }
+  }
+  return false;
+}
+
+void SplitPlusList(std::string_view rest, auto&& fn) {
+  size_t pos = 0;
+  while (pos <= rest.size()) {
+    const size_t plus = rest.find('+', pos);
+    const std::string_view part =
+        (plus == std::string_view::npos) ? rest.substr(pos) : rest.substr(pos, plus - pos);
+    if (!part.empty()) {
+      fn(part);
+    }
+    if (plus == std::string_view::npos) {
+      break;
+    }
+    pos = plus + 1u;
+  }
 }
 
 }  // namespace svpp::cli

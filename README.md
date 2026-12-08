@@ -2,7 +2,7 @@
 
 `sv++` is a C++23 simulator and desktop verification workbench for IEEE 1800-2023 SystemVerilog, UVM 1.2, IEEE 1666 SystemC 3.0 / TLM-2.0, and IEEE 1801 UPF 3.1. It runs locally on macOS and Linux with no license server, cloud dependency, or telemetry.
 
-> **Release: `v1.5.0`** (C++23, `-std=c++23 -fno-exceptions -fno-rtti`), macOS (`SV++.app`, Mac App Store) and Linux (`svpp` Snap on Ubuntu App Center, headless SSH `--web` mode).
+> **Release: `v1.7.0`** (C++23, `-std=c++23 -fno-exceptions -fno-rtti`), macOS (`SV++.app`, Mac App Store), Linux (`svpp` Snap on Ubuntu App Center, headless SSH `--web` mode), and Windows (MSIX / Edge WebView2).
 
 ## Desktop Workbench Windows
 

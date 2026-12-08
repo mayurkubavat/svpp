@@ -18,7 +18,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "${REPO_ROOT}"
 
 MODE=""
-VERSION="1.6.0"
+VERSION="1.7.0"
 BUILD_NUMBER="1"
 MIN_MACOS="14.0"
 OUT_DIR="${REPO_ROOT}/out/dist/macos"
@@ -38,7 +38,7 @@ Usage: scripts/package_macos_release.sh --mode <mas|direct> [options]
 
 Options:
   --mode <mas|direct>       Release channel (required)
-  --version <semver>        CFBundleShortVersionString (default: 1.6.0)
+  --version <semver>        CFBundleShortVersionString (default: 1.7.0)
   --build <int>             CFBundleVersion (default: 1)
   --min-macos <ver>         LSMinimumSystemVersion (default: 14.0)
   --out-dir <dir>           Output directory (default: out/dist/macos)
@@ -229,6 +229,13 @@ for uvm_req in uvm_pkg.sv uvm_macros.svh base/uvm_root.svh seq/uvm_sequence.svh 
   if [[ ! -s "${UVM_DEST_DIR}/${uvm_req}" ]]; then
     echo "ERROR: required UVM file missing or empty after copy: ${UVM_DEST_DIR}/${uvm_req}" >&2
     exit 1
+  fi
+done
+for extra_share in uvm-ms vams; do
+  if [[ -d "${REPO_ROOT}/share/${extra_share}" ]]; then
+    rm -rf "${APP_DIR}/Contents/share/${extra_share}"
+    mkdir -p "${APP_DIR}/Contents/share/${extra_share}"
+    cp -R "${REPO_ROOT}/share/${extra_share}/." "${APP_DIR}/Contents/share/${extra_share}/"
   fi
 done
 

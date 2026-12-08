@@ -76,6 +76,7 @@ void Lowerer::RegisterAllClassDefinitions() {
         .id = cid,
         .name = canonical,
         .is_virtual = cls->is_virtual,
+        .is_interface_class = cls->is_interface_class,
         .base_class = ClassId::Invalid(),
         .fields = {},
         .field_index = {},
@@ -111,6 +112,7 @@ void Lowerer::RegisterAllClassDefinitions() {
         .id = cid,
         .name = mangled,
         .is_virtual = cls->is_virtual,
+        .is_interface_class = cls->is_interface_class,
         .base_class = ClassId::Invalid(),
         .fields = {},
         .field_index = {},
@@ -141,6 +143,16 @@ void Lowerer::RegisterAllClassDefinitions() {
     const lang::ClassDecl* cls = class_ast_by_id_[i];
     current_class_ = design_.classes[i].id;
     design_.classes[i].base_class = ResolveBaseClassId(design_.classes[i].id, *cls);
+    for (const lang::ClassBaseRef& extra : cls->extra_bases) {
+      if (const ClassId eid = ResolveClassBaseRef(extra, std::nullopt); eid.IsValid()) {
+        design_.classes[i].implemented_interfaces.push_back(eid);
+      }
+    }
+    for (const lang::ClassBaseRef& iface : cls->implements_list) {
+      if (const ClassId iid = ResolveClassBaseRef(iface, std::nullopt); iid.IsValid()) {
+        design_.classes[i].implemented_interfaces.push_back(iid);
+      }
+    }
     current_class_ = ClassId::Invalid();
   }
   // 2a. Pre-register every class's own static fields first so base-class SignalIds are
@@ -576,8 +588,8 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
         }
       }
       std::string impl_pkg = (ci < class_pkg_by_id_.size()) ? class_pkg_by_id_[ci] : std::string{};
-      if (m.is_extern) {
-        if (m.is_pure) {
+      if (m.is_extern || (cast->is_interface_class && m.body.empty())) {
+        if (m.is_pure || (cast->is_interface_class && m.body.empty())) {
           const uint32_t stub_id = RegisterSubprogramStub(cdef.name + "::" + m.name, impl_scope, m);
           if (m.name != "new") {
             own_vtable[ci].insert_or_assign(m.name, stub_id);

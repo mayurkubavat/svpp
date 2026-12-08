@@ -22,7 +22,7 @@ Lockfile: `schemas/cli_contract.v1.lock.json`.
 ## Full `sv++ --help` Output
 
 ```text
-sv++ 1.6.1 (C++23 IEEE 1800-2023 SystemVerilog & IEEE 1666 SystemC simulator)
+sv++ 1.7.0 (C++23 IEEE 1800-2023 SystemVerilog & IEEE 1666 SystemC simulator)
 
 Usage:
   sv++ [options] <file.sv>...
@@ -69,6 +69,9 @@ Simulation Options:
   --max-deltas-per-time <N> Delta-cycle oscillation cap (default: 100000, 0=off)
   --max-mem-mb <N>        HvlHeap dynamic memory cap in MiB (default: 0=off)
   --max-wave-mb <N>       WaveDb memory cap in MiB with clean truncation (default: 0=off)
+  --max-macro-expansions <N>  Preprocessor macro expansion budget (default: 2000000, 0=off)
+  --max-expanded-mb <MB>  Preprocessor expanded byte budget in MiB (default: 256, 0=off)
+  -vcs-compat             Enable legacy =?= / !?= case-equality operators
   --vcd <path>            Write IEEE 1364 VCD waveform to <path>
   --fst <path>            Write compressed FST waveform (zlib) to <path>
   --fst-depth <N>         Selective $dumpvars depth for --fst (0 = all)

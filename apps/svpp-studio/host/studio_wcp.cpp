@@ -30,15 +30,17 @@ namespace svpp::studio {
 namespace {
 
 std::string FormatSourceLoc(const ir::SimDesign& design, const SourceLoc& loc) {
-  if (loc.line == 0) {
+  const uint32_t eff_file = loc.HasExpansion() ? loc.expansion_file : loc.file;
+  const uint32_t eff_line = loc.HasExpansion() ? loc.expansion_line : loc.line;
+  if (eff_line == 0) {
     return {};
   }
   for (const auto& f : design.files) {
-    if (f.id == loc.file && !f.path.empty()) {
-      return fmt::format("{}:{}", f.path, loc.line);
+    if (f.id == eff_file && !f.path.empty()) {
+      return fmt::format("{}:{}", f.path, eff_line);
     }
   }
-  return fmt::format("line:{}", loc.line);
+  return fmt::format("line:{}", eff_line);
 }
 
 std::string_view ProcessKindName(ir::SimProcessKind kind) noexcept {

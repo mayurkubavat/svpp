@@ -4,6 +4,13 @@
 #include <yyjson.h>
 
 #include <cstdlib>
+#include <filesystem>
+
+#include "sv/sema/design_index.hpp"
+#include "sv/sema/type_format.hpp"
+#include "sv/syntax/parser.hpp"
+#include "sv/syntax/preprocessor.hpp"
+#include "sv/syntax/source.hpp"
 
 namespace svpp::query {
 
@@ -223,6 +230,346 @@ void SyncUiFromEvidence(UiBridge& bridge, const wavedb::EvidencePacket& pkt) {
               ? AnnotationSeverity::kWarning
               : AnnotationSeverity::kInfo,
   });
+}
+
+namespace {
+
+SourceSpan EffectiveNodeSpan(const SourceSpan& span, SourceLoc loc) noexcept {
+  if (span.IsKnown()) {
+    return span;
+  }
+  return SourceSpan{.start = loc, .end = loc, .start_offset = 0, .end_offset = 0};
+}
+
+SourceOutlineNode BuildClassNode(const sv::sema::DesignIndex& idx, const sv::sema::ClassSymbol& cls,
+                                 const sv::syntax::SourceManager& sm) {
+  SourceOutlineNode node;
+  node.kind = cls.is_interface_class ? "interface class" : "class";
+  node.name = cls.name;
+  node.qualified_name = cls.qualified_name;
+  node.span = EffectiveNodeSpan(cls.span, cls.loc);
+  node.call_site_loc = sm.ResolveCallSiteLoc(cls.loc);
+
+  for (const uint32_t pid : cls.param_ids) {
+    if (const auto* p = idx.GetParam(pid); p != nullptr) {
+      node.children.push_back(SourceOutlineNode{
+          .kind = p->is_localparam ? "localparam" : "param",
+          .name = p->name,
+          .qualified_name = p->qualified_name,
+          .type_detail = (p->decl != nullptr && !p->is_type_param)
+                             ? sv::sema::FormatDataType(p->decl->type)
+                             : (p->is_type_param ? "type" : ""),
+          .span = EffectiveNodeSpan(p->span, p->loc),
+          .call_site_loc = sm.ResolveCallSiteLoc(p->loc),
+          .children = {},
+      });
+    }
+  }
+  for (const uint32_t tid : cls.typedef_ids) {
+    if (const auto* td = idx.GetTypedef(tid); td != nullptr) {
+      node.children.push_back(SourceOutlineNode{
+          .kind = "typedef",
+          .name = td->name,
+          .qualified_name = td->qualified_name,
+          .type_detail = td->decl != nullptr ? sv::sema::FormatDataType(td->decl->type) : "",
+          .span = EffectiveNodeSpan(td->span, td->loc),
+          .call_site_loc = sm.ResolveCallSiteLoc(td->loc),
+          .children = {},
+      });
+    }
+  }
+  for (const uint32_t vid : cls.field_ids) {
+    if (const auto* v = idx.GetVar(vid); v != nullptr) {
+      node.children.push_back(SourceOutlineNode{
+          .kind = "field",
+          .name = v->name,
+          .qualified_name = v->qualified_name,
+          .type_detail = v->canonical_type,
+          .span = EffectiveNodeSpan(v->span, v->loc),
+          .call_site_loc = sm.ResolveCallSiteLoc(v->loc),
+          .children = {},
+      });
+    }
+  }
+  for (const uint32_t mid : cls.method_ids) {
+    if (const auto* m = idx.GetSubprogram(mid); m != nullptr) {
+      node.children.push_back(SourceOutlineNode{
+          .kind = m->is_task ? "task" : "function",
+          .name = m->name,
+          .qualified_name = m->qualified_name,
+          .type_detail = (m->decl != nullptr && !m->is_task)
+                             ? sv::sema::FormatDataType(m->decl->return_type)
+                             : "",
+          .span = EffectiveNodeSpan(m->span, m->loc),
+          .call_site_loc = sm.ResolveCallSiteLoc(m->loc),
+          .children = {},
+      });
+    }
+  }
+  for (const uint32_t ncid : cls.nested_class_ids) {
+    if (const auto* nc = idx.GetClass(ncid); nc != nullptr) {
+      node.children.push_back(BuildClassNode(idx, *nc, sm));
+    }
+  }
+  return node;
+}
+
+void AppendMemberChildren(const sv::sema::DesignIndex& idx, const sv::syntax::SourceManager& sm,
+                          const std::vector<uint32_t>& param_ids,
+                          const std::vector<uint32_t>& typedef_ids,
+                          const std::vector<uint32_t>& var_ids,
+                          const std::vector<uint32_t>& sub_ids,
+                          const std::vector<uint32_t>& cls_ids,
+                          std::vector<SourceOutlineNode>& out) {
+  for (const uint32_t pid : param_ids) {
+    if (const auto* p = idx.GetParam(pid); p != nullptr) {
+      out.push_back(SourceOutlineNode{
+          .kind = p->is_localparam ? "localparam" : "param",
+          .name = p->name,
+          .qualified_name = p->qualified_name,
+          .type_detail = (p->decl != nullptr && !p->is_type_param)
+                             ? sv::sema::FormatDataType(p->decl->type)
+                             : (p->is_type_param ? "type" : ""),
+          .span = EffectiveNodeSpan(p->span, p->loc),
+          .call_site_loc = sm.ResolveCallSiteLoc(p->loc),
+          .children = {},
+      });
+    }
+  }
+  for (const uint32_t tid : typedef_ids) {
+    if (const auto* td = idx.GetTypedef(tid); td != nullptr) {
+      out.push_back(SourceOutlineNode{
+          .kind = "typedef",
+          .name = td->name,
+          .qualified_name = td->qualified_name,
+          .type_detail = td->decl != nullptr ? sv::sema::FormatDataType(td->decl->type) : "",
+          .span = EffectiveNodeSpan(td->span, td->loc),
+          .call_site_loc = sm.ResolveCallSiteLoc(td->loc),
+          .children = {},
+      });
+    }
+  }
+  for (const uint32_t vid : var_ids) {
+    if (const auto* v = idx.GetVar(vid); v != nullptr) {
+      out.push_back(SourceOutlineNode{
+          .kind = (v->port_decl != nullptr) ? "port" : "var",
+          .name = v->name,
+          .qualified_name = v->qualified_name,
+          .type_detail = v->canonical_type,
+          .span = EffectiveNodeSpan(v->span, v->loc),
+          .call_site_loc = sm.ResolveCallSiteLoc(v->loc),
+          .children = {},
+      });
+    }
+  }
+  for (const uint32_t sid : sub_ids) {
+    if (const auto* s = idx.GetSubprogram(sid); s != nullptr) {
+      out.push_back(SourceOutlineNode{
+          .kind = s->is_task ? "task" : "function",
+          .name = s->name,
+          .qualified_name = s->qualified_name,
+          .type_detail = (s->decl != nullptr && !s->is_task)
+                             ? sv::sema::FormatDataType(s->decl->return_type)
+                             : "",
+          .span = EffectiveNodeSpan(s->span, s->loc),
+          .call_site_loc = sm.ResolveCallSiteLoc(s->loc),
+          .children = {},
+      });
+    }
+  }
+  for (const uint32_t cid : cls_ids) {
+    if (const auto* c = idx.GetClass(cid); c != nullptr) {
+      out.push_back(BuildClassNode(idx, *c, sm));
+    }
+  }
+}
+
+yyjson_mut_val* SerializeOutlineNode(yyjson_mut_doc* doc, const SourceOutlineNode& node) {
+  yyjson_mut_val* obj = yyjson_mut_obj(doc);
+  yyjson_mut_obj_add_strncpy(doc, obj, "kind", node.kind.data(), node.kind.size());
+  yyjson_mut_obj_add_strncpy(doc, obj, "name", node.name.data(), node.name.size());
+  yyjson_mut_obj_add_strncpy(doc, obj, "qualified_name", node.qualified_name.data(),
+                             node.qualified_name.size());
+  if (!node.type_detail.empty()) {
+    yyjson_mut_obj_add_strncpy(doc, obj, "type_detail", node.type_detail.data(),
+                               node.type_detail.size());
+  }
+  yyjson_mut_obj_add_uint(doc, obj, "start_line", node.span.start.line);
+  yyjson_mut_obj_add_uint(doc, obj, "start_col", node.span.start.column);
+  yyjson_mut_obj_add_uint(doc, obj, "end_line", node.span.end.line);
+  yyjson_mut_obj_add_uint(doc, obj, "end_col", node.span.end.column);
+  yyjson_mut_obj_add_uint(doc, obj, "start_offset", node.span.start_offset);
+  yyjson_mut_obj_add_uint(doc, obj, "end_offset", node.span.end_offset);
+  if (node.call_site_loc.IsKnown()) {
+    yyjson_mut_obj_add_uint(doc, obj, "call_site_file", node.call_site_loc.file);
+    yyjson_mut_obj_add_uint(doc, obj, "call_site_line", node.call_site_loc.line);
+    yyjson_mut_obj_add_uint(doc, obj, "call_site_col", node.call_site_loc.column);
+  }
+  yyjson_mut_val* children = yyjson_mut_arr(doc);
+  for (const SourceOutlineNode& ch : node.children) {
+    yyjson_mut_arr_append(children, SerializeOutlineNode(doc, ch));
+  }
+  yyjson_mut_obj_add_val(doc, obj, "children", children);
+  return obj;
+}
+
+}  // namespace
+
+SourceOutlineResult AnalyzeSourceOutline(std::string_view virtual_path, std::string_view content,
+                                         const SourceOutlineOptions& options) {
+  SourceOutlineResult res;
+  sv::syntax::SourceManager sm;
+  for (const std::string& inc : options.include_dirs) {
+    sm.AddIncludeDir(inc);
+  }
+  if (options.vfs != nullptr) {
+    sm.SetVfsSnapshot(options.vfs);
+  }
+
+  uint32_t fid = 0;
+  if (!content.empty()) {
+    fid = sm.AddBuffer(std::string(virtual_path), std::string(content));
+  } else if (options.vfs != nullptr) {
+    auto loaded = sm.LoadFile(std::filesystem::path(virtual_path));
+    if (!loaded.has_value()) {
+      Diagnostic d = Diagnostic::FromError(loaded.error());
+      res.diagnostics.Emit(std::move(d));
+      res.had_errors = true;
+      return res;
+    }
+    fid = *loaded;
+  } else {
+    fid = sm.AddBuffer(std::string(virtual_path), "");
+  }
+
+  sv::syntax::PreprocessOptions pp_opts;
+  pp_opts.initial_defines = options.defines;
+  pp_opts.max_macro_expansions = options.max_macro_expansions;
+  pp_opts.max_expanded_bytes = options.max_expanded_bytes;
+  pp_opts.vcs_compat_ops = options.vcs_compat_ops;
+  pp_opts.record_metadata = true;
+  pp_opts.vfs = options.vfs;
+  pp_opts.diagnostics = &res.diagnostics;
+
+  sv::syntax::Preprocessor pp(sm, std::move(pp_opts));
+  auto pp_out = pp.PreprocessFiles({fid});
+  if (!pp_out.has_value()) {
+    if (!res.diagnostics.HasErrors()) {
+      Diagnostic d = Diagnostic::FromError(pp_out.error());
+      sm.EnrichDiagnostic(d, pp_out.error().loc);
+      res.diagnostics.Emit(std::move(d));
+    }
+    res.had_errors = true;
+    return res;
+  }
+
+  for (const sv::syntax::InactiveRange& irng : pp_out->inactive_ranges) {
+    const sv::syntax::SourceFile* sf = sm.GetFile(irng.file_id);
+    res.inactive_ranges.push_back(InactiveCodeRange{
+        .file_id = irng.file_id,
+        .file_path = (sf != nullptr) ? sf->path : std::string{},
+        .start_line = irng.start_line,
+        .end_line = irng.end_line,
+        .start_offset = irng.start_offset,
+        .end_offset = irng.end_offset,
+    });
+  }
+
+  const sv::syntax::FeatureFlags features{
+      .enable_crv = options.enable_crv,
+      .enable_coverage = options.enable_coverage,
+  };
+  sv::syntax::RecoveringParseResult parsed =
+      sv::syntax::ParseTokensRecovering(*pp_out, features, &sm, res.diagnostics);
+  res.had_errors = parsed.had_errors || res.diagnostics.HasErrors();
+
+  const sv::sema::DesignIndex idx = sv::sema::DesignIndex::Build(parsed.unit);
+  for (const sv::sema::PackageSymbol& pkg : idx.Packages()) {
+    SourceOutlineNode pnode;
+    pnode.kind = "package";
+    pnode.name = pkg.name;
+    pnode.qualified_name = pkg.name;
+    pnode.span = EffectiveNodeSpan(pkg.span, pkg.loc);
+    pnode.call_site_loc = sm.ResolveCallSiteLoc(pkg.loc);
+    AppendMemberChildren(idx, sm, pkg.param_ids, pkg.typedef_ids, pkg.var_ids, pkg.subprogram_ids,
+                         pkg.class_ids, pnode.children);
+    res.nodes.push_back(std::move(pnode));
+  }
+  for (const sv::sema::ModuleSymbol& mod : idx.Modules()) {
+    SourceOutlineNode mnode;
+    if (mod.is_interface) {
+      mnode.kind = "interface";
+    } else if (mod.is_program) {
+      mnode.kind = "program";
+    } else if (mod.is_checker) {
+      mnode.kind = "checker";
+    } else {
+      mnode.kind = "module";
+    }
+    mnode.name = mod.name;
+    mnode.qualified_name = mod.name;
+    mnode.span = EffectiveNodeSpan(mod.span, mod.loc);
+    mnode.call_site_loc = sm.ResolveCallSiteLoc(mod.loc);
+    AppendMemberChildren(idx, sm, mod.param_ids, mod.typedef_ids, mod.var_ids, mod.subprogram_ids,
+                         mod.class_ids, mnode.children);
+    res.nodes.push_back(std::move(mnode));
+  }
+  for (const sv::sema::ClassSymbol& cls : idx.Classes()) {
+    if (cls.enclosing_kind == sv::sema::ScopeKind::kUnit) {
+      res.nodes.push_back(BuildClassNode(idx, cls, sm));
+    }
+  }
+  for (const sv::sema::SubprogramSymbol& sub : idx.Subprograms()) {
+    if (sub.owner_kind == sv::sema::ScopeKind::kUnit) {
+      res.nodes.push_back(SourceOutlineNode{
+          .kind = sub.is_task ? "task" : "function",
+          .name = sub.name,
+          .qualified_name = sub.qualified_name,
+          .type_detail = (sub.decl != nullptr && !sub.is_task)
+                             ? sv::sema::FormatDataType(sub.decl->return_type)
+                             : "",
+          .span = EffectiveNodeSpan(sub.span, sub.loc),
+          .call_site_loc = sm.ResolveCallSiteLoc(sub.loc),
+          .children = {},
+      });
+    }
+  }
+  return res;
+}
+
+std::string ExportSourceOutlineJson(const SourceOutlineResult& outline) {
+  yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+  yyjson_mut_val* root = yyjson_mut_obj(doc);
+  yyjson_mut_doc_set_root(doc, root);
+  yyjson_mut_obj_add_str(doc, root, "schema", "svpp.outline/1");
+  yyjson_mut_obj_add_bool(doc, root, "had_errors", outline.had_errors);
+  yyjson_mut_obj_add_uint(doc, root, "error_count", outline.diagnostics.ErrorCount());
+
+  yyjson_mut_val* narr = yyjson_mut_arr(doc);
+  for (const SourceOutlineNode& n : outline.nodes) {
+    yyjson_mut_arr_append(narr, SerializeOutlineNode(doc, n));
+  }
+  yyjson_mut_obj_add_val(doc, root, "nodes", narr);
+
+  yyjson_mut_val* iarr = yyjson_mut_arr(doc);
+  for (const InactiveCodeRange& irng : outline.inactive_ranges) {
+    yyjson_mut_val* o = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_uint(doc, o, "file_id", irng.file_id);
+    yyjson_mut_obj_add_strncpy(doc, o, "file_path", irng.file_path.data(), irng.file_path.size());
+    yyjson_mut_obj_add_uint(doc, o, "start_line", irng.start_line);
+    yyjson_mut_obj_add_uint(doc, o, "end_line", irng.end_line);
+    yyjson_mut_obj_add_uint(doc, o, "start_offset", irng.start_offset);
+    yyjson_mut_obj_add_uint(doc, o, "end_offset", irng.end_offset);
+    yyjson_mut_arr_append(iarr, o);
+  }
+  yyjson_mut_obj_add_val(doc, root, "inactive_ranges", iarr);
+
+  size_t len = 0;
+  char* raw = yyjson_mut_write(doc, YYJSON_WRITE_NOFLAG, &len);
+  std::string out(raw != nullptr ? raw : "{}", raw != nullptr ? len : 2);
+  std::free(raw);
+  yyjson_mut_doc_free(doc);
+  return out;
 }
 
 }  // namespace svpp::query

@@ -57,7 +57,7 @@ SV++ is a native IEEE 1800-2023 SystemVerilog, UVM 1.2, SVA, and UPF 3.1 simulat
 - **Local Verification on Ubuntu 24.04:**
   ```bash
   snapcraft pack
-  sudo snap install --dangerous ./svpp_1.6.1_*.snap
+  sudo snap install --dangerous ./svpp_1.7.0_*.snap
   svpp          # launches SV++ desktop window
   svpp.cli --help
   ```

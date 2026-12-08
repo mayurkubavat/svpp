@@ -207,6 +207,7 @@ class Lowerer {
                                const lang::ClassSpecialization& spec);
   void PopulateClassLocalParamsAndTypedefs(ClassId cid, const lang::ClassDecl& cls);
   ClassId ResolveBaseClassId(ClassId cid, const lang::ClassDecl& cls) const;
+  ClassId ResolveClassBaseRef(const lang::ClassBaseRef& ref, std::optional<size_t> sidx) const;
   void RegisterClassStaticField(ir::SimClassDef& def, const lang::VarDecl& f);
   Status EmitClassStaticInitProcess();
   std::optional<ClassId> ResolveScopedClassChain(const std::vector<lang::ScopeSegment>& scope_chain,

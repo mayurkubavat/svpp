@@ -55,13 +55,27 @@ bool Kernel::Impl::PerformCheckedCast(const ir::SimDesign& design, StateBuffer& 
     if (obj == nullptr) {
       return false;
     }
-    ClassId cur = obj->class_id;
-    for (uint32_t guard = 0; guard < 64u && cur.IsValid(); ++guard) {
-      if (cur == dest_lv.class_id) {
+    std::vector<size_t> stack;
+    stack.push_back(obj->class_id.Index());
+    for (uint32_t guard = 0; guard < 128u && !stack.empty(); ++guard) {
+      const size_t cur_idx = stack.back();
+      stack.pop_back();
+      if (cur_idx >= design.classes.size()) {
+        continue;
+      }
+      const ir::SimClassDef& cdef = design.classes[cur_idx];
+      if (cdef.id == dest_lv.class_id) {
         CommitBlockingLvalue(design, state, dest_lv, src_bits, target_locs, now, driver);
         return true;
       }
-      cur = design.classes[cur.Index()].base_class;
+      if (cdef.base_class.IsValid()) {
+        stack.push_back(cdef.base_class.Index());
+      }
+      for (const ClassId iid : cdef.implemented_interfaces) {
+        if (iid.IsValid()) {
+          stack.push_back(iid.Index());
+        }
+      }
     }
     return false;
   }
@@ -879,7 +893,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalDpiCall(
     return EvalVal{.is_string = true, .logic = Logic4::Zero(64, false), .str = "SV++"};
   }
   if (sub.dpi_c_name == "uvm_dpi_get_tool_version_c") {
-    return EvalVal{.is_string = true, .logic = Logic4::Zero(64, false), .str = "1.6.1"};
+    return EvalVal{.is_string = true, .logic = Logic4::Zero(64, false), .str = "1.7.0"};
   }
   if (sub.dpi_c_name == "uvm_dpi_regcomp") {
     const std::string pat = !dpi_args.empty() ? dpi_args[0].str : std::string{};

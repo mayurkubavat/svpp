@@ -755,6 +755,116 @@ TEST(SvppCliTest, BareInvocationIsConciseAndHelpIsClean) {
   EXPECT_EQ(help.output.find("pure"), std::string::npos) << help.output;
   EXPECT_EQ(help.output.find("Studio"), std::string::npos) << help.output;
   EXPECT_EQ(help.output.find("GTKWave"), std::string::npos) << help.output;
+  EXPECT_NE(help.output.find("--max-macro-expansions"), std::string::npos) << help.output;
+  EXPECT_NE(help.output.find("--max-expanded-mb"), std::string::npos) << help.output;
+  EXPECT_NE(help.output.find("-vcs-compat"), std::string::npos) << help.output;
+}
+
+TEST(SvppCliTest, Wave41BudgetsVcsCompatAndFilelistDirFlag) {
+  const auto dir = std::filesystem::temp_directory_path() / "svpp_cli_wave41";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir / "sub" / "inc");
+
+  // 1. `-max-macro-expansions` & `--max-expanded-mb`: tight budget rejects, raised budget passes.
+  const auto macro_sv = dir / "macro_budget.sv";
+  {
+    std::ofstream out(macro_sv);
+    out << "`define STEP(x) ((x) + 1)\n"
+           "module top;\n"
+           "  int v;\n"
+           "  initial begin\n"
+           "    v = `STEP(`STEP(`STEP(`STEP(`STEP(`STEP(0))))));\n"
+           "    $display(\"MB_OK=%0d\", v);\n"
+           "    $finish;\n"
+           "  end\n"
+           "endmodule\n";
+  }
+  const auto r_tight = RunSvpp({"-max-macro-expansions", "3", macro_sv.string()});
+  EXPECT_EQ(r_tight.exit_code, 1) << r_tight.output;
+
+  const auto r_ok_budget =
+      RunSvpp({"--max-macro-expansions", "64", "--max-expanded-mb", "16", macro_sv.string()});
+  EXPECT_EQ(r_ok_budget.exit_code, 0) << r_ok_budget.output;
+  EXPECT_NE(r_ok_budget.output.find("MB_OK=6"), std::string::npos) << r_ok_budget.output;
+
+  // 2. `-vcs-compat` enables legacy `=?=` and `!?=` operators.
+  const auto vcs_sv = dir / "vcs_ops.sv";
+  {
+    std::ofstream out(vcs_sv);
+    out << "module top;\n"
+           "  logic [3:0] a = 4'b10x1;\n"
+           "  logic [3:0] b = 4'b10z1;\n"
+           "  initial begin\n"
+           "    if ((a =?= b) && !(a !?= b)) $display(\"VCS_COMPAT_OK\");\n"
+           "    $finish;\n"
+           "  end\n"
+           "endmodule\n";
+  }
+  const auto r_no_vcs = RunSvpp({vcs_sv.string()});
+  EXPECT_NE(r_no_vcs.exit_code, 0) << r_no_vcs.output;
+
+  const auto r_vcs = RunSvpp({"-vcs-compat", vcs_sv.string()});
+  EXPECT_EQ(r_vcs.exit_code, 0) << r_vcs.output;
+  EXPECT_NE(r_vcs.output.find("VCS_COMPAT_OK"), std::string::npos) << r_vcs.output;
+
+  // 3. `-C <dir>`, `$VAR` env expansion, `-top`, and `-v` inside `-f` filelist.
+  {
+    std::ofstream hdr(dir / "sub" / "inc" / "fl_defs.svh");
+    hdr << "`define FL_MAGIC 8'h55\n";
+  }
+  {
+    std::ofstream lib(dir / "sub" / "helper_lib.sv");
+    lib << "module helper_m(output logic [7:0] q);\n"
+           "  assign q = 8'h11;\n"
+           "endmodule\n";
+  }
+  {
+    std::ofstream top(dir / "sub" / "fl_top.sv");
+    top << "`include \"fl_defs.svh\"\n"
+           "module fl_top;\n"
+           "  logic [7:0] q;\n"
+           "  helper_m u_h(.q(q));\n"
+           "  initial begin\n"
+           "`ifdef DEAD_BRANCH\n"
+           "    $display(\"DEAD\");\n"
+           "`endif\n"
+           "    #1;\n"
+           "    $display(\"FL_C_OK=%0h\", q + `FL_MAGIC);\n"
+           "    $finish;\n"
+           "  end\n"
+           "endmodule\n";
+  }
+  const auto fl_path = dir / "design.f";
+  {
+    std::ofstream fl(fl_path);
+    fl << "-C $SVPP_WAVE41_SUB\n"
+       << "+incdir+inc\n"
+       << "-v helper_lib.sv\n"
+       << "-top fl_top\n"
+       << "fl_top.sv\n";
+  }
+  (void)::setenv("SVPP_WAVE41_SUB", (dir / "sub").string().c_str(), 1);
+  const auto r_fl = RunSvpp({"-f", fl_path.string()});
+  (void)::unsetenv("SVPP_WAVE41_SUB");
+  EXPECT_EQ(r_fl.exit_code, 0) << r_fl.output;
+  EXPECT_NE(r_fl.output.find("FL_C_OK=66"), std::string::npos) << r_fl.output;
+
+  // 4. `kdb-dump --json` captures inactive preprocessor ranges count.
+  const auto kdb_sv = dir / "kdb_inactive.sv";
+  {
+    std::ofstream out(kdb_sv);
+    out << "module kdb_m(input logic clk, input logic d, output logic q);\n"
+           "`ifdef NEVER_DEFINED\n"
+           "  logic unused;\n"
+           "`endif\n"
+           "  always_ff @(posedge clk) q <= d;\n"
+           "endmodule\n";
+  }
+  const auto r_kdb = RunSvpp({"kdb-dump", "--json", kdb_sv.string()});
+  EXPECT_EQ(r_kdb.exit_code, 0) << r_kdb.output;
+  EXPECT_NE(r_kdb.output.find("\"inactive_ranges\":1"), std::string::npos) << r_kdb.output;
+
+  std::filesystem::remove_all(dir);
 }
 
 }  // namespace
