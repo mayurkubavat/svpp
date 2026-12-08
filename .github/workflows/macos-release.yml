@@ -57,7 +57,7 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          brew install cmake ninja fmt nlohmann-json
+          brew install cmake ninja fmt nlohmann-json librsvg
 
       - name: Setup Node.js for SV++ Studio UI
         uses: actions/setup-node@v4
