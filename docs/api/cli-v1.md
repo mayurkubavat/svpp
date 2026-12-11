@@ -22,7 +22,7 @@ Lockfile: `schemas/cli_contract.v1.lock.json`.
 ## Full `sv++ --help` Output
 
 ```text
-sv++ 1.7.0 (C++23 IEEE 1800-2023 SystemVerilog & IEEE 1666 SystemC simulator)
+sv++ 1.8.0 (C++23 IEEE 1800-2023 SystemVerilog & IEEE 1666 SystemC simulator)
 
 Usage:
   sv++ [options] <file.sv>...
