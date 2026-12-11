@@ -57,6 +57,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.8.1" date="2026-12-11">
+      <description>
+        <p>Unified 1.8.1 release across macOS, Windows, and Linux Snap ensuring consistent CLI --version reporting (sv++ 1.8.1) and refreshed frozen API documentation (docs/api/cli-v1.md).</p>
+      </description>
+    </release>
     <release version="1.8.0" date="2026-12-11">
       <description>
         <p>100% EDA-Lean multi-standard conformance closure: IEEE 1800-2023 §23.8 / Verilog-AMS §6.8 upward OOMR subprogram resolution, native real class fields/arguments/returns and $rtoi/%f formatting, unpacked struct member default initializers, §20.7/§20.9 $countbits and array query system functions, persistent static block locals, critical Accellera UVM 1.2 uvm_component::get_depth() and uvm_config_db precedence fix, native uvm_callbacks/visitors, strict negative semantic diagnostics (§6.7.1, §6.21, §7.2.2, §9.2.2.4, §12.7.3, §14.12), and multi-oracle UVM differential parity gate.</p>
