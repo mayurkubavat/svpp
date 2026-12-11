@@ -12,18 +12,36 @@ namespace svpp::frontend::detail {
 
 std::optional<Lowerer::StructFieldChain> Lowerer::TryResolveStructMemberChain(
     const lang::Expr& expr, std::optional<size_t> sidx, const LocalFrameBuilder* fb) const {
+  std::vector<const lang::Expr*> nodes;
   std::vector<std::string_view> chain;
   const lang::Expr* cur = &expr;
   while (const auto* mem = std::get_if<lang::MemberExpr>(&cur->node)) {
+    nodes.push_back(cur);
     chain.push_back(mem->member);
     cur = mem->base.get();
   }
   if (chain.empty()) {
     return std::nullopt;
   }
+  std::ranges::reverse(nodes);
   std::ranges::reverse(chain);
 
+  const lang::Expr* root_expr = cur;
+  size_t chain_start = 0u;
   const lang::ResolvedType* root_rt = InferBaseStructType(*cur, sidx, fb);
+  if (root_rt == nullptr || root_rt->struct_fields.empty()) {
+    // Also support struct fields inside class objects (`obj.cfg.a` or `this.cfg.a`).
+    if (const ir::SimClassDef* cdef = ResolveExprClassDef(*cur, sidx, fb);
+        cdef != nullptr && cdef->id.Index() < class_field_types_.size() && chain.size() >= 2u) {
+      if (const auto cfit = class_field_types_[cdef->id.Index()].find(std::string(chain[0]));
+          cfit != class_field_types_[cdef->id.Index()].end() &&
+          !cfit->second.struct_fields.empty()) {
+        root_expr = nodes[0];
+        root_rt = &cfit->second;
+        chain_start = 1u;
+      }
+    }
+  }
   if (root_rt == nullptr || root_rt->struct_fields.empty()) {
     return std::nullopt;
   }
@@ -31,7 +49,8 @@ std::optional<Lowerer::StructFieldChain> Lowerer::TryResolveStructMemberChain(
   const std::vector<lang::ResolvedStructField>* fields = &root_rt->struct_fields;
   uint32_t acc_lsb = 0;
   const lang::ResolvedStructField* found = nullptr;
-  for (std::string_view fname : chain) {
+  for (size_t ci = chain_start; ci < chain.size(); ++ci) {
+    const std::string_view fname = chain[ci];
     found = nullptr;
     for (const lang::ResolvedStructField& f : *fields) {
       if (f.name == fname) {
@@ -49,7 +68,7 @@ std::optional<Lowerer::StructFieldChain> Lowerer::TryResolveStructMemberChain(
     return std::nullopt;
   }
   return StructFieldChain{
-      .root_expr = cur,
+      .root_expr = root_expr,
       .lsb_offset = acc_lsb,
       .width = found->width,
       .is_signed = found->is_signed,
@@ -68,6 +87,12 @@ const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
       }
       if (const auto stit = fb->static_types.find(id->name); stit != fb->static_types.end()) {
         return &stit->second;
+      }
+    }
+    if (current_class_.IsValid() && current_class_.Index() < class_field_types_.size()) {
+      if (const auto cfit = class_field_types_[current_class_.Index()].find(id->name);
+          cfit != class_field_types_[current_class_.Index()].end()) {
+        return &cfit->second;
       }
     }
     if (sidx.has_value()) {
@@ -258,6 +283,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
                 .width = s.width,
                 .is_signed = s.is_signed,
                 .four_state = s.four_state,
+                .is_real = s.is_real,
                 .hvl_kind = s.hvl_kind,
                 .class_id = s.class_id,
                 .enum_id = s.enum_id,
@@ -271,6 +297,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
     uint32_t fw = 64u;
     bool fsg = true;
     bool f4 = false;
+    bool fis_real = false;
     ir::HvlKind fhk = ir::HvlKind::kNone;
     ClassId fcid = ClassId::Invalid();
     if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb); cdef != nullptr) {
@@ -284,6 +311,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
             .width = s.width,
             .is_signed = s.is_signed,
             .four_state = s.four_state,
+            .is_real = s.is_real,
             .hvl_kind = s.hvl_kind,
             .class_id = s.class_id,
             .enum_id = s.enum_id,
@@ -294,14 +322,17 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
         fw = fm.width;
         fsg = fm.is_signed;
         f4 = fm.four_state;
+        fis_real = fm.is_real;
         fhk = fm.hvl_kind;
         fcid = fm.class_id;
       }
     }
-    bool fis_real = false;
-    if (const ir::SimClassDef* cdef = InferClassDefOfExpr(*mem->base, sidx, fb); cdef != nullptr) {
-      if (const auto fit = cdef->field_index.find(mem->member); fit != cdef->field_index.end()) {
-        fis_real = cdef->fields[fit->second].is_real;
+    if (!fis_real) {
+      if (const ir::SimClassDef* cdef = InferClassDefOfExpr(*mem->base, sidx, fb);
+          cdef != nullptr) {
+        if (const auto fit = cdef->field_index.find(mem->member); fit != cdef->field_index.end()) {
+          fis_real = cdef->fields[fit->second].is_real;
+        }
       }
     }
     return ir::IrLvalue{
@@ -592,6 +623,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
             .width = s.width,
             .is_signed = s.is_signed,
             .four_state = s.four_state,
+            .is_real = s.is_real,
             .hvl_kind = s.hvl_kind,
             .class_id = s.class_id,
             .enum_id = s.enum_id,
@@ -610,6 +642,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
             .width = s.width,
             .is_signed = s.is_signed,
             .four_state = s.four_state,
+            .is_real = s.is_real,
             .hvl_kind = s.hvl_kind,
             .class_id = s.class_id,
             .enum_id = s.enum_id,
@@ -640,6 +673,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
             .width = s.width,
             .is_signed = s.is_signed,
             .four_state = s.four_state,
+            .is_real = s.is_real,
             .hvl_kind = s.hvl_kind,
             .class_id = s.class_id,
             .enum_id = s.enum_id,

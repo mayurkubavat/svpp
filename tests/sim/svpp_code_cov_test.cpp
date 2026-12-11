@@ -281,7 +281,7 @@ module lp_fsm;
 
   always #5 clk = ~clk;
 
-  always_ff @(posedge clk) begin
+  always @(posedge clk) begin
     case (st)
       S_INIT: st <= S_WORK;
       S_WORK: st <= S_INIT;

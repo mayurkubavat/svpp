@@ -1,6 +1,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cctype>
 #include <cmath>
@@ -546,6 +547,24 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
               }
               const bool ok = (node.kind == ir::SysFuncKind::kOneHot) ? (ones == 1u) : (ones <= 1u);
               return EvalVal{.is_string = false, .logic = Bool1(ok)};
+            }
+            case ir::SysFuncKind::kCountBits: {
+              if (node.args.size() < 2u) {
+                return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+              }
+              const EvalVal val = EvalExpr(design, state, *node.args[0], locals, now, rec_depth);
+              std::array<bool, 4> match{false, false, false, false};
+              for (size_t ci = 1u; ci < node.args.size(); ++ci) {
+                const EvalVal cb = EvalExpr(design, state, *node.args[ci], locals, now, rec_depth);
+                match[static_cast<size_t>(cb.logic.Bit(0))] = true;
+              }
+              uint32_t cnt = 0;
+              for (uint32_t b = 0; b < val.logic.Width(); ++b) {
+                if (match[static_cast<size_t>(val.logic.Bit(b))]) {
+                  ++cnt;
+                }
+              }
+              return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, cnt, true)};
             }
             case ir::SysFuncKind::kIsUnknown: {
               if (node.args.empty())

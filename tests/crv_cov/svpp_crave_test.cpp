@@ -73,7 +73,7 @@ module top;
   logic [31:0] unsat_preserved;
 
   initial begin
-    packet p = new();
+    automatic packet p = new();
     int a, b;
     int target_min;
     int r;

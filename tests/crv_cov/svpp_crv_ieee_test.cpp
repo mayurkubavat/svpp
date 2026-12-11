@@ -69,8 +69,8 @@ module top;
   logic [31:0] combined_ok = 0;
 
   initial begin
-    Tx t = new();
-    Gen g = new();
+    automatic Tx t = new();
+    automatic Gen g = new();
     bit [7:0] addr;
     bit [7:0] min_data;
     addr = 8'h7A;
@@ -130,8 +130,8 @@ module top;
   logic [31:0] derived_override_ok = 0;
 
   initial begin
-    BaseItem b = new();
-    HardOverrideItem d = new();
+    automatic BaseItem b = new();
+    automatic HardOverrideItem d = new();
 
     for (int i = 0; i < 6; i++) begin
       if (b.randomize() && b.x == 8'd0 && b.y == 8'd42) begin
@@ -208,14 +208,14 @@ module top;
   logic [31:0] inline_sz_ok = 0;
 
   initial begin
-    Burst b = new();
-    NarrowUnique nu = new();
-    SoftSizeArr sa = new();
+    automatic Burst b = new();
+    automatic NarrowUnique nu = new();
+    automatic SoftSizeArr sa = new();
 
     for (int k = 0; k < 6; k++) begin
       if (b.randomize()) begin
-        int sz = b.payload.size();
-        int all_good = (sz >= 4 && sz <= 8 && sz == b.len) ? 1 : 0;
+        automatic int sz = b.payload.size();
+        automatic int all_good = (sz >= 4 && sz <= 8 && sz == b.len) ? 1 : 0;
         for (int i = 0; i < sz; i++) begin
           if (b.payload[i] < 10 || b.payload[i] > 50) begin
             all_good = 0;
@@ -229,8 +229,8 @@ module top;
 
     for (int k = 0; k < 4; k++) begin
       if (nu.randomize()) begin
-        int sz = nu.elems.size();
-        int uok = (sz >= 2 && sz <= 4) ? 1 : 0;
+        automatic int sz = nu.elems.size();
+        automatic int uok = (sz >= 2 && sz <= 4) ? 1 : 0;
         for (int i = 0; i < sz; i++) begin
           for (int j = i + 1; j < sz; j++) begin
             if (nu.elems[i] == nu.elems[j]) uok = 0;
@@ -337,8 +337,8 @@ module top;
   logic [31:0] std_unsat_ok = 0;
 
   initial begin
-    DerivedPkt dp = new();
-    BasePkt bp = dp;
+    automatic DerivedPkt dp = new();
+    automatic BasePkt bp = dp;
     bit [7:0] saved_a, saved_b, saved_c;
     int sx, sy, sz;
 
@@ -435,8 +435,8 @@ endclass
 module top;
   logic [31:0] digest = 0;
   initial begin
-    Packet p = new();
-    int acc = 0;
+    automatic Packet p = new();
+    automatic int acc = 0;
     for (int k = 0; k < 5; k++) begin
       void'(p.randomize());
       acc = acc * 31 + p.hdr + p.body.size();
@@ -542,10 +542,10 @@ module top;
   logic cycle_guard_ok = 0;
 
   initial begin
-    aligned_low_policy p_low = new();
-    high_region_policy p_hi = new();
-    concrete_cfg c = new();
-    bus_item it = new(p_low, c);
+    automatic aligned_low_policy p_low = new();
+    automatic high_region_policy p_hi = new();
+    automatic concrete_cfg c = new();
+    automatic bus_item it = new(p_low, c);
 
     // 1. Polymorphic low policy + concrete sub-object cross-constraints & identity.
     poly_low_ok = 1;
@@ -588,14 +588,14 @@ module top;
     end
 
     // 5. Null nested rand handle guard: outer field randomizes cleanly, handle stays null.
-    nullable_holder nh = new();
+    automatic nullable_holder nh = new();
     if (nh.randomize() && nh.opt == null && nh.x >= 8'd5 && nh.x <= 8'd15) begin
       null_handle_ok = 1;
     end
 
     // 6. Cyclic rand handles: no infinite recursion, both nodes randomized, handles preserved.
-    cycle_node n1 = new();
-    cycle_node n2 = new();
+    automatic cycle_node n1 = new();
+    automatic cycle_node n2 = new();
     n1.peer = n2;
     n2.peer = n1;
     if (n1.randomize() && n1.peer == n2 && n2.peer == n1 &&

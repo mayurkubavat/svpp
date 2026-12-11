@@ -212,7 +212,7 @@ module snap_soak;
 
   always #5 clk = ~clk;
 
-  always_ff @(posedge clk) begin
+  always @(posedge clk) begin
     acc <= acc + 32'd7;
     mem[acc[1:0]] <= acc[7:0];
   end
@@ -308,7 +308,7 @@ endclass
 module crv_soak_top;
   int ok_cnt = 0;
   initial begin
-    SoakTxn t = new();
+    automatic SoakTxn t = new();
     for (int i = 0; i < 64; i = i + 1) begin
       if (t.randomize() == 1 && t.addr >= 16'h0100 && t.addr <= 16'h0FFF &&
           t.len >= 8'd1 && t.len <= 8'd64) begin

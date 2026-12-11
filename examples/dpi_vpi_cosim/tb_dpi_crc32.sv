@@ -61,15 +61,15 @@ module tb_dpi_crc32;
   );
 
   initial begin
-    int unsigned ref_crc = 32'hFFFF_FFFF;
-    int mismatches = 0;
+    automatic int unsigned ref_crc = 32'hFFFF_FFFF;
+    automatic int mismatches = 0;
 
     rst_n = 1'b0;
     repeat (2) @(posedge clk);
     rst_n = 1'b1;
 
     for (int i = 0; i < 64; i++) begin
-      byte b = byte'((i * 37 + 13) & 8'hFF);
+      automatic byte b = byte'((i * 37 + 13) & 8'hFF);
       @(negedge clk);
       valid_i = 1'b1;
       data_i  = b;

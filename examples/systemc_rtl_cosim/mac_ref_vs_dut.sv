@@ -29,7 +29,7 @@ module mac_pipe #(
       s1_prod <= {8'h0, a_i} * {8'h0, b_i};
       valid_o <= s1_v;
       if (s1_v) begin
-        logic [16:0] sum = {1'b0, acc_o} + {1'b0, s1_prod};
+        automatic logic [16:0] sum = {1'b0, acc_o} + {1'b0, s1_prod};
         if (!INJECT_SAT_BUG && sum[16])
           acc_o <= 16'hFFFF; // saturating clamp
         else

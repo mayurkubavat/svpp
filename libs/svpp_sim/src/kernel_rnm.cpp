@@ -82,6 +82,30 @@ void Kernel::Impl::CoerceAssignRhs(const ir::SimDesign& design, const ir::IrLval
                ll != nullptr && !ll->slice.has_value() && current_local_metas_ != nullptr &&
                ll->slot < current_local_metas_->size()) {
       dst_is_real = (*current_local_metas_)[ll->slot].is_real;
+    } else if (const auto* of = std::get_if<ir::ObjFieldLval>(&lv.target);
+               of != nullptr && of->obj_expr != nullptr) {
+      ObjectId oid = ObjectId::Invalid();
+      if (std::holds_alternative<ir::ThisIrExpr>(of->obj_expr->node)) {
+        oid = current_this_;
+      } else if (const auto* olr = std::get_if<ir::LocalReadExpr>(&of->obj_expr->node);
+                 olr != nullptr && caller_locals_for_calls_ != nullptr &&
+                 olr->slot < caller_locals_for_calls_->size()) {
+        oid = ObjectId(
+            static_cast<uint32_t>((*caller_locals_for_calls_)[olr->slot].ToU64().value_or(0)));
+      }
+      if (oid.IsValid()) {
+        if (const auto* obj = hvl_heap.GetObject(oid);
+            obj != nullptr && obj->class_id.Index() < design.classes.size()) {
+          const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
+          if (const auto fit = cdef.field_index.find(of->field_name);
+              fit != cdef.field_index.end()) {
+            dst_is_real = cdef.fields[fit->second].is_real;
+          } else if (const auto sfit = cdef.static_fields.find(of->field_name);
+                     sfit != cdef.static_fields.end()) {
+            dst_is_real = design.signals[sfit->second.Index()].is_real;
+          }
+        }
+      }
     }
   }
   if (dst_is_real) {

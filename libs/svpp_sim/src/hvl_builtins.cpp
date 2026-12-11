@@ -89,7 +89,7 @@ std::optional<Kernel::Impl::EvalVal> Kernel::Impl::EvalStringBuiltinMethod(
     const ir::SimDesign& design, const StateBuffer& state, const EvalVal& recv,
     const ir::HvlMethodCallIrExpr& mc, const std::vector<Logic4>& locals, uint64_t now,
     uint32_t rec_depth) {
-  if (mc.method == "len") {
+  if (mc.method == "len" || mc.method == "__foreach_size") {
     return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, recv.str.size(), true)};
   }
   if (mc.method == "toupper") {
@@ -201,7 +201,7 @@ std::optional<Kernel::Impl::EvalVal> Kernel::Impl::EvalQueueBuiltinMethod(
   if (q == nullptr) {
     return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
   }
-  if (mc.method == "size") {
+  if (mc.method == "size" || mc.method == "__foreach_size") {
     return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, q->elems.size(), true)};
   }
   if (mc.method == "pop_front") {

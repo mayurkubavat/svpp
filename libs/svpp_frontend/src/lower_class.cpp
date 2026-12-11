@@ -207,7 +207,14 @@ void Lowerer::RegisterAllClassDefinitions() {
         if (def.field_index.contains(f.name)) {
           continue;
         }
-        const lang::ResolvedType frt = ResolveAstTypeQuick(f.type, std::nullopt);
+        lang::ResolvedType frt = ResolveAstTypeQuick(f.type, std::nullopt);
+        if (frt.struct_fields.empty() && f.type.kind == lang::BaseTypeKind::kNamed &&
+            ci < class_owner_inst_by_id_.size() && class_owner_inst_by_id_[ci] != nullptr) {
+          if (const auto tit = class_owner_inst_by_id_[ci]->typedefs.find(f.type.type_name);
+              tit != class_owner_inst_by_id_[ci]->typedefs.end()) {
+            frt = tit->second;
+          }
+        }
         ir::HvlKind hk = ClassifyHvlKind(frt, {});
         bool is_array = false;
         bool is_dyn_array = false;
@@ -270,8 +277,9 @@ void Lowerer::RegisterAllClassDefinitions() {
         } else if (f.rand_qual == lang::AstRandQual::kRandc) {
           rqual = ir::RandQualifier::kRandc;
         }
-        Logic4 f_init = (is_array || hk != ir::HvlKind::kNone) ? Logic4::Zero(64, false)
-                                                               : DefaultInitForType(frt);
+        Logic4 f_init = (is_array || hk != ir::HvlKind::kNone)
+                            ? Logic4::Zero(64, false)
+                            : ComputeStructDefaultInit(&f.type, frt, std::nullopt, f.name);
         std::string f_init_str;
         if (f.init != nullptr) {
           if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&f.init->node); sl != nullptr) {
@@ -287,6 +295,12 @@ void Lowerer::RegisterAllClassDefinitions() {
         }
         const auto fidx = static_cast<uint32_t>(def.fields.size());
         def.field_index.emplace(f.name, fidx);
+        if (!frt.struct_fields.empty() && !is_array && hk == ir::HvlKind::kNone) {
+          if (def.id.Index() >= class_field_types_.size()) {
+            class_field_types_.resize(design_.classes.size());
+          }
+          class_field_types_[def.id.Index()].insert_or_assign(f.name, frt);
+        }
         def.fields.push_back(ir::ClassFieldMeta{
             .name = f.name,
             .field_index = fidx,
@@ -992,8 +1006,12 @@ Status Lowerer::LowerAllSubprogramBodies() {
           arg_init = cv->Resize(art.width, art.is_signed);
         }
       }
+      const std::vector<lang::RangeDim>* td_udims =
+          arg.unpacked_dims.empty() ? LookupTypedefUnpackedDims(arg.type, ps.scope_idx) : nullptr;
+      const std::vector<lang::RangeDim>& eff_udims =
+          (td_udims != nullptr) ? *td_udims : arg.unpacked_dims;
       const uint32_t slot =
-          AddLocalSlot(fb, arg.name, art, std::move(arg_init), arg.unpacked_dims, ps.scope_idx);
+          AddLocalSlot(fb, arg.name, art, std::move(arg_init), eff_udims, ps.scope_idx);
       if (arg.dir == lang::PortDir::kRef && arg.is_const) {
         fb.const_ref_names.insert(arg.name);
       }
@@ -1045,9 +1063,15 @@ Status Lowerer::LowerAllSubprogramBodies() {
           is_static_task_scalar) {
         // Persistent static variable backed by a hidden `SimSignal` in `StateBuffer`!
         const SignalId ssid(static_cast<uint32_t>(design_.signals.size()));
-        Logic4 init_val = DefaultInitForType(lrt);
+        Logic4 init_val = ComputeStructDefaultInit(&lv.type, lrt, ps.scope_idx, lv.name);
         if (lv.init != nullptr) {
-          if (auto cv = EvalStaticLogic(*lv.init, ps.scope_idx.value_or(0)); cv.has_value()) {
+          if (lrt.kind == lang::BaseTypeKind::kReal) {
+            if (const auto* rl = std::get_if<lang::RealLiteralExpr>(&lv.init->node);
+                rl != nullptr) {
+              init_val = Logic4::FromU64(64, std::bit_cast<uint64_t>(rl->value), false);
+            }
+          } else if (auto cv = EvalStaticLogic(*lv.init, ps.scope_idx.value_or(0));
+                     cv.has_value()) {
             init_val = cv->Resize(lrt.width, lrt.is_signed);
           }
         }
@@ -1071,6 +1095,7 @@ Status Lowerer::LowerAllSubprogramBodies() {
             .init_val = std::move(init_val),
             .backing_net = NetId::Invalid(),
             .loc = lv.loc,
+            .is_real = (lrt.kind == lang::BaseTypeKind::kReal),
         });
         fb.static_signals.emplace(lv.name, ssid);
         fb.static_types.emplace(lv.name, lrt);
@@ -1079,8 +1104,9 @@ Status Lowerer::LowerAllSubprogramBodies() {
                                                                         ssid);
         }
       } else {
-        const uint32_t slot =
-            AddLocalSlot(fb, lv.name, lrt, DefaultInitForType(lrt), lv.unpacked_dims, ps.scope_idx);
+        const uint32_t slot = AddLocalSlot(
+            fb, lv.name, lrt, ComputeStructDefaultInit(&lv.type, lrt, ps.scope_idx, lv.name),
+            lv.unpacked_dims, ps.scope_idx);
         const ir::LocalSlotMeta& lmeta = (*fb.slots)[slot];
         if (lv.init != nullptr) {
           ir::IrLvalue init_lhs{
@@ -1092,6 +1118,7 @@ Status Lowerer::LowerAllSubprogramBodies() {
               .width = lmeta.width,
               .is_signed = lmeta.is_signed,
               .four_state = lmeta.four_state,
+              .is_real = lmeta.is_real,
               .hvl_kind = lmeta.hvl_kind,
               .class_id = lmeta.class_id,
               .enum_id = lmeta.enum_id,

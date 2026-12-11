@@ -115,7 +115,7 @@ std::optional<size_t> NormalizeArrayOffset(int32_t left, int32_t right, int64_t 
 
 }  // namespace
 
-void Lowerer::RegisterAllClockingBlocksEnhanced() {
+Status Lowerer::RegisterAllClockingBlocksEnhanced() {
   auto resolve_sig_in_scope = [&](size_t sidx, const lang::Expr* e) -> SignalId {
     if (e == nullptr) {
       return SignalId::Invalid();
@@ -197,7 +197,18 @@ void Lowerer::RegisterAllClockingBlocksEnhanced() {
       const auto cb_idx = static_cast<uint32_t>(design_.clockings.size());
       design_.clockings.push_back(std::move(ir_cb));
       if (cb->is_default) {
-        scopes_[sidx].default_clocking_idx = cb_idx;
+        if (scopes_[sidx].default_clocking_idx.has_value()) {
+          const Error err = Error::Make(
+              ErrorCode::kElaboration,
+              "duplicate 'default clocking' declaration in the same scope (IEEE 1800-2023 §14.12)",
+              cb->loc);
+          if (!Recovering()) {
+            return std::unexpected(err);
+          }
+          RecordLowerError(err);
+        } else {
+          scopes_[sidx].default_clocking_idx = cb_idx;
+        }
       }
     }
   }
@@ -219,8 +230,19 @@ void Lowerer::RegisterAllClockingBlocksEnhanced() {
       for (uint32_t i = 0; i < design_.clockings.size(); ++i) {
         if (design_.clockings[i].owner_scope == target_scope &&
             design_.clockings[i].name == cb->name) {
-          scope.default_clocking_idx = i;
-          design_.clockings[i].is_default = true;
+          if (scope.default_clocking_idx.has_value()) {
+            const Error err = Error::Make(ErrorCode::kElaboration,
+                                          "duplicate 'default clocking' declaration in the same "
+                                          "scope (IEEE 1800-2023 §14.12)",
+                                          cb->loc);
+            if (!Recovering()) {
+              return std::unexpected(err);
+            }
+            RecordLowerError(err);
+          } else {
+            scope.default_clocking_idx = i;
+            design_.clockings[i].is_default = true;
+          }
           break;
         }
       }
@@ -255,6 +277,7 @@ void Lowerer::RegisterAllClockingBlocksEnhanced() {
       }
     }
   }
+  return OkStatus();
 }
 
 std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerClockingOrArrayExpr(

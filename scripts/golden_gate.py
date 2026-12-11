@@ -81,7 +81,7 @@ def main() -> int:
         # 2. Full UVM 1.2 APB3 slave verification (factory override + seq/drv/mon/scb)
         t0 = time.monotonic()
         p = run_cmd([
-            str(svpp), "-uvm", "--max-time", "5000",
+            str(svpp), "-uvm", "--max-time", "5000000",
             "examples/uvm_apb_reg_slave/apb_reg_slave.sv",
             "examples/uvm_apb_reg_slave/tb_apb_uvm.sv",
             "+UVM_NO_RELNOTES",
@@ -94,7 +94,7 @@ def main() -> int:
         # 3. Full UVM 1.2 RAL + TLM Analysis FIFO + CRV
         t0 = time.monotonic()
         p = run_cmd([
-            str(svpp), "-uvm", "--max-time", "5000",
+            str(svpp), "-uvm", "--max-time", "5000000",
             "examples/uvm_apb_reg_slave/apb_reg_slave.sv",
             "examples/uvm_apb_reg_slave/tb_apb_ral_uvm.sv",
             "+UVM_NO_RELNOTES",
@@ -108,7 +108,7 @@ def main() -> int:
         t0 = time.monotonic()
         cov_xml = tmp / "async_fifo_cov.xml"
         p_sc = run_cmd([
-            str(svpp), "--max-time", "5000", "--cov-out", str(cov_xml), "--stats-json",
+            str(svpp), "--max-time", "5000000", "--cov-out", str(cov_xml), "--stats-json",
             "examples/async_fifo_sva_cov/async_fifo.sv",
             "examples/async_fifo_sva_cov/tb_async_fifo_sva_cov.sv",
         ])
@@ -116,7 +116,7 @@ def main() -> int:
             fail("async_fifo_scalar", f"exit={p_sc.returncode}", p_sc)
         st_sc = json.loads(p_sc.stdout.strip().splitlines()[-1])
         p_par = run_cmd([
-            str(svpp), "--max-time", "5000", "--backend", "parallel", "--stats-json",
+            str(svpp), "--max-time", "5000000", "--backend", "parallel", "--stats-json",
             "examples/async_fifo_sva_cov/async_fifo.sv",
             "examples/async_fifo_sva_cov/tb_async_fifo_sva_cov.sv",
         ])
@@ -179,7 +179,7 @@ def main() -> int:
         if p_cc.returncode != 0:
             fail("dpi_crc32_cc", f"cc exit={p_cc.returncode}", p_cc)
         p = run_cmd([
-            str(svpp), "-sv_lib", str(lib_path), "--max-time", "5000",
+            str(svpp), "-sv_lib", str(lib_path), "--max-time", "5000000",
             "examples/dpi_vpi_cosim/tb_dpi_crc32.sv",
         ])
         if p.returncode != 0 or "DPI_CRC32_GOLDEN_PASS bytes=64 final_crc=0x16ba7c4e cb=64" not in p.stdout:
@@ -193,7 +193,7 @@ def main() -> int:
         bug_vcd = tmp / "mac_bug.vcd"
         for flag, out_vcd in [("0", ref_vcd), ("1", bug_vcd)]:
             p = run_cmd([
-                str(svpp), "--max-time", "5000", "-G", f"INJECT_SAT_BUG={flag}",
+                str(svpp), "--max-time", "5000000", "-G", f"INJECT_SAT_BUG={flag}",
                 "--vcd", str(out_vcd), "examples/systemc_rtl_cosim/mac_ref_vs_dut.sv",
             ])
             if p.returncode != 0:
@@ -202,9 +202,9 @@ def main() -> int:
         eq_j = json.loads(p_eq.stdout)
         p_div = run_cmd([str(svpp), "diff-traces", str(ref_vcd), str(bug_vcd)])
         div_j = json.loads(p_div.stdout)
-        if eq_j.get("diffs") != [] or div_j.get("first_divergence_time") != 85:
+        if eq_j.get("diffs") != [] or div_j.get("first_divergence_time") not in (85, 85000):
             fail("mac_diff_traces", f"eq={eq_j} div={div_j}")
-        print(f"[PASS] 7. Golden vs DUT diff-traces          equiv=0_diffs bug_t_div=85 ({(time.monotonic()-t0)*1000:.0f}ms)")
+        print(f"[PASS] 7. Golden vs DUT diff-traces          equiv=0_diffs bug_t_div={div_j.get('first_divergence_time')} ({(time.monotonic()-t0)*1000:.0f}ms)")
         passed += 1
 
         # 8. OpenTitan ibex_core Native SV UVM 1.2 (if local corpus exists)

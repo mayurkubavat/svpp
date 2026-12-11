@@ -1,6 +1,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <unordered_set>
@@ -25,6 +26,11 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
           auto saved_types = (fb != nullptr)
                                  ? fb->type_by_name
                                  : std::unordered_map<std::string, lang::ResolvedType>{};
+          auto saved_statics =
+              (fb != nullptr) ? fb->static_signals : std::unordered_map<std::string, SignalId>{};
+          auto saved_static_types = (fb != nullptr)
+                                        ? fb->static_types
+                                        : std::unordered_map<std::string, lang::ResolvedType>{};
           auto saved_typedefs = block_typedefs_;
           for (const auto& td : node.local_typedefs) {
             if (td != nullptr && !td->name.empty()) {
@@ -34,8 +40,54 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
           if (fb != nullptr) {
             for (const lang::VarDecl& lv : node.local_vars) {
               const lang::ResolvedType lrt = ResolveDataTypeFull(lv.type, sidx);
-              const uint32_t slot =
-                  AddLocalSlot(*fb, lv.name, lrt, DefaultInitForType(lrt), lv.unpacked_dims, sidx);
+              if (lv.is_static && lv.unpacked_dims.empty() &&
+                  ClassifyHvlKind(lrt, {}, sidx) == ir::HvlKind::kNone) {
+                const SignalId ssid(static_cast<uint32_t>(design_.signals.size()));
+                Logic4 init_val = ComputeStructDefaultInit(&lv.type, lrt, sidx, lv.name);
+                if (lv.init != nullptr) {
+                  if (lrt.kind == lang::BaseTypeKind::kReal) {
+                    if (const auto* rl = std::get_if<lang::RealLiteralExpr>(&lv.init->node);
+                        rl != nullptr) {
+                      init_val = Logic4::FromU64(64, std::bit_cast<uint64_t>(rl->value), false);
+                    }
+                  } else if (auto cv = EvalStaticLogic(*lv.init, sidx.value_or(0));
+                             cv.has_value()) {
+                    init_val = cv->Resize(lrt.width, lrt.is_signed);
+                    if (!lrt.four_state) {
+                      init_val = init_val.ToTwoState();
+                    }
+                  }
+                }
+                const ScopeId owner_scope = sidx.has_value() ? scopes_[*sidx].scope_id : ScopeId(0);
+                const std::string spath =
+                    fmt::format("__blk_static_{}_{}", design_.signals.size(), lv.name);
+                design_.signals.push_back(ir::SimSignal{
+                    .id = ssid,
+                    .scope = owner_scope,
+                    .name = spath,
+                    .full_path = spath,
+                    .width = lrt.width,
+                    .msb = lrt.msb,
+                    .lsb = lrt.lsb,
+                    .is_signed = lrt.is_signed,
+                    .four_state = lrt.four_state,
+                    .net_kind = NetKind::kVar,
+                    .is_port = false,
+                    .is_inout = false,
+                    .init_val = std::move(init_val),
+                    .backing_net = NetId::Invalid(),
+                    .loc = lv.loc,
+                    .is_real = (lrt.kind == lang::BaseTypeKind::kReal),
+                });
+                fb->slot_by_name.erase(lv.name);
+                fb->type_by_name.erase(lv.name);
+                fb->static_signals.insert_or_assign(lv.name, ssid);
+                fb->static_types.insert_or_assign(lv.name, lrt);
+                continue;
+              }
+              const uint32_t slot = AddLocalSlot(
+                  *fb, lv.name, lrt, ComputeStructDefaultInit(&lv.type, lrt, sidx, lv.name),
+                  lv.unpacked_dims, sidx);
               const ir::LocalSlotMeta& lmeta = (*fb->slots)[slot];
               if (lv.init != nullptr) {
                 ir::IrLvalue init_lhs{
@@ -47,6 +99,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                     .width = lmeta.width,
                     .is_signed = lmeta.is_signed,
                     .four_state = lmeta.four_state,
+                    .is_real = lmeta.is_real,
                     .hvl_kind = lmeta.hvl_kind,
                     .class_id = lmeta.class_id,
                     .enum_id = lmeta.enum_id,
@@ -87,6 +140,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
           if (fb != nullptr) {
             fb->slot_by_name = std::move(saved_slots);
             fb->type_by_name = std::move(saved_types);
+            fb->static_signals = std::move(saved_statics);
+            fb->static_types = std::move(saved_static_types);
           }
           block_typedefs_ = std::move(saved_typedefs);
           return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(blk), .loc = stmt.loc});
@@ -376,8 +431,9 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                 saved_types.emplace_back(lv.name, std::nullopt);
               }
               const lang::ResolvedType lrt = ResolveDataTypeFull(lv.type, sidx);
-              const uint32_t slot =
-                  AddLocalSlot(*fb, lv.name, lrt, DefaultInitForType(lrt), lv.unpacked_dims, sidx);
+              const uint32_t slot = AddLocalSlot(
+                  *fb, lv.name, lrt, ComputeStructDefaultInit(&lv.type, lrt, sidx, lv.name),
+                  lv.unpacked_dims, sidx);
               if (lv.init != nullptr) {
                 const ir::LocalSlotMeta& lmeta = (*fb->slots)[slot];
                 ir::IrLvalue lhs{
@@ -389,6 +445,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                     .width = lmeta.width,
                     .is_signed = lmeta.is_signed,
                     .four_state = lmeta.four_state,
+                    .is_real = lmeta.is_real,
                     .hvl_kind = lmeta.hvl_kind,
                     .class_id = lmeta.class_id,
                     .enum_id = lmeta.enum_id,
@@ -941,15 +998,11 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
         return std::make_unique<ir::IrStmt>(
             ir::IrStmt{.node = ir::RandomizeIrStmt{.expr = std::move(re)}, .loc = expr.loc});
       }
-      // Distinguish hierarchical module task call (`u_b0.do_write(...)`) from HVL method call!
-      const bool is_child_module_call = [&]() {
-        if (const auto* bid = std::get_if<lang::IdentExpr>(&mem->base->node);
-            bid != nullptr && sidx.has_value()) {
-          return scopes_[*sidx].child_scopes.contains(bid->name);
-        }
-        return false;
-      }();
-      if (!is_child_module_call) {
+      // Distinguish hierarchical module task call (`u_b0.do_write(...)`,
+      // `parent_mod.uvm_ms_info(...)`) from HVL method call!
+      const bool is_hier_scope_call =
+          ResolveHierarchicalScopeTarget(*mem->base, sidx, fb).has_value();
+      if (!is_hier_scope_call) {
         if (mem->member == "push_back" || mem->member == "push_front" ||
             mem->member == "pop_back" || mem->member == "pop_front" || mem->member == "insert" ||
             mem->member == "delete" || mem->member == "itoa" || mem->member == "putc") {

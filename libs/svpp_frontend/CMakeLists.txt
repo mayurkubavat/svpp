@@ -22,6 +22,7 @@ add_library(
   src/lower_sva.cpp
   src/lower_sva_ext.cpp
   src/lower_real_ip.cpp
+  src/lower_conformance.cpp
   src/lower_helpers.cpp)
 
 add_library(svpp::frontend ALIAS svpp_frontend)

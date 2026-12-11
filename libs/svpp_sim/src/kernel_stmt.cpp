@@ -495,6 +495,9 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
                     if (slot < sub.locals.size() &&
                         sub.locals[slot].hvl_kind == ir::HvlKind::kString) {
                       callee_locals[slot] = Logic4::FromU64(64, InternLocalString(av.str), false);
+                    } else if (sub.args[i].is_real) {
+                      const double rv = EvalValAsDouble(av);
+                      callee_locals[slot] = Logic4::FromU64(64, std::bit_cast<uint64_t>(rv), false);
                     } else if (slot < sub.locals.size() && sub.args[i].dir != ir::ArgDir::kRef &&
                                (sub.locals[slot].hvl_kind == ir::HvlKind::kAssocArray ||
                                 sub.locals[slot].hvl_kind == ir::HvlKind::kQueue ||
@@ -534,8 +537,14 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
                   sub.return_slot < procs[pid.Index()].locals.size()) {
                 const EvalVal rv = EvalExpr(design, state, *node.value, procs[pid.Index()].locals,
                                             now, 0, sub.return_width);
-                procs[pid.Index()].locals[sub.return_slot] =
-                    rv.logic.Resize(sub.return_width, sub.return_signed);
+                if (sub.return_is_real) {
+                  const double dv = EvalValAsDouble(rv);
+                  procs[pid.Index()].locals[sub.return_slot] =
+                      Logic4::FromU64(64, std::bit_cast<uint64_t>(dv), false);
+                } else {
+                  procs[pid.Index()].locals[sub.return_slot] =
+                      rv.logic.Resize(sub.return_width, sub.return_signed);
+                }
               }
               FinishTaskCallFrame(design, state, procs[pid.Index()], now, pid);
             }

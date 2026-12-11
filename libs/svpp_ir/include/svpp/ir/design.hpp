@@ -369,6 +369,7 @@ enum class SysFuncKind : uint8_t {
   kOneHot,
   kOneHot0,
   kCountOnes,
+  kCountBits,
   kIsUnknown,
   kSformatf,
   kCast,

@@ -874,6 +874,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
   if (node.array_expr == nullptr || node.loop_vars.empty() || fb == nullptr) {
     return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = ir::NopStmt{}, .loc = loc});
   }
+  SVPP_RETURN_IF_ERROR(ValidateForeachTargetDims(node, sidx, fb, pkg_ctx, loc));
   const std::string& iter_name = node.loop_vars[0];
   auto saved_slots = fb->slot_by_name;
   auto saved_types = fb->type_by_name;
@@ -994,11 +995,11 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
               .loc = loc,
           }));
 
-  // cond: i < arr.size()
+  // cond: i < arr.__foreach_size() (works for queues, dynamic arrays, and strings!)
   SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr arr_e,
                         LowerExpr(*node.array_expr, sidx, fb, nullptr, pkg_ctx));
   auto size_call = std::make_unique<ir::IrExpr>(ir::IrExpr{
-      .node = ir::HvlMethodCallIrExpr{.receiver = std::move(arr_e), .method = "size"},
+      .node = ir::HvlMethodCallIrExpr{.receiver = std::move(arr_e), .method = "__foreach_size"},
       .loc = loc,
   });
   auto idx_read = std::make_unique<ir::IrExpr>(ir::IrExpr{

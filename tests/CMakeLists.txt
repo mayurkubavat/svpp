@@ -484,6 +484,20 @@ target_compile_definitions(svpp_rnm_test PRIVATE SVPP_SOURCE_DIR="${CMAKE_SOURCE
 svpp_apply_test_cxx(svpp_rnm_test)
 gtest_discover_tests(svpp_rnm_test)
 
+# Wave 3A IEEE 1800-2023 / UVM 1.2 / UVM-MS conformance closure suite
+add_executable(svpp_wave3a_conformance_test sim/svpp_wave3a_conformance_test.cpp)
+target_link_libraries(svpp_wave3a_conformance_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+target_compile_definitions(svpp_wave3a_conformance_test PRIVATE SVPP_SHARE_DIR="${CMAKE_SOURCE_DIR}/share")
+svpp_apply_test_cxx(svpp_wave3a_conformance_test)
+gtest_discover_tests(svpp_wave3a_conformance_test)
+
+# M4_IEEE1800_2_Uvm differential oracle suite (mode=3: phases, config_db, TLM, sequences)
+add_executable(svpp_uvm_diff_test sim/svpp_uvm_diff_test.cpp)
+target_link_libraries(svpp_uvm_diff_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+target_compile_definitions(svpp_uvm_diff_test PRIVATE SVPP_SHARE_DIR="${CMAKE_SOURCE_DIR}/share")
+svpp_apply_test_cxx(svpp_uvm_diff_test)
+gtest_discover_tests(svpp_uvm_diff_test)
+
 # Optional Accellera SystemC-AMS (IEEE 1666.1 ELN/TDF) lockstep co-simulation test
 if(SVPP_HAS_AMS AND NOT SVPP_ENABLE_ASAN_UBSAN AND NOT SVPP_ENABLE_TSAN)
   add_executable(svpp_ams_accellera_test cosim/svpp_ams_accellera_test.cpp)

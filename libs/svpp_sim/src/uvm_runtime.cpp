@@ -126,7 +126,8 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
         const EvalVal av = EvalExpr(design, state, *a, locals, now, rec_depth + 1);
         call.args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
             .node = av.is_string ? ir::IrExprVariant(ir::StringConstExpr{.value = av.str})
-                                 : ir::IrExprVariant(ir::ConstExpr{.value = av.logic}),
+                                 : ir::IrExprVariant(
+                                       ir::ConstExpr{.value = av.logic, .is_real = av.is_real}),
             .loc = a->loc,
         }));
       }

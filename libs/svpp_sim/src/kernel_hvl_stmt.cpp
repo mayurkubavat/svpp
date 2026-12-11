@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 
 #include "kernel_internal.hpp"
@@ -192,6 +193,9 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
           const uint32_t slot = sub.args[i].local_slot;
           if (slot < sub.locals.size() && sub.locals[slot].hvl_kind == ir::HvlKind::kString) {
             callee_locals[slot] = Logic4::FromU64(64, InternLocalString(av.str), false);
+          } else if (sub.args[i].is_real) {
+            const double rv = EvalValAsDouble(av);
+            callee_locals[slot] = Logic4::FromU64(64, std::bit_cast<uint64_t>(rv), false);
           } else {
             callee_locals[slot] = av.logic.Resize(sub.args[i].width, sub.args[i].is_signed);
           }

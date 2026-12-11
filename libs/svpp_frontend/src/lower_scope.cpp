@@ -133,6 +133,10 @@ ir::SimGateKind ConvertGateKind(lang::GateKind k) noexcept {
       return ir::SimGateKind::kNotif0;
     case lang::GateKind::kNotif1:
       return ir::SimGateKind::kNotif1;
+    case lang::GateKind::kSwitchBidi:
+    case lang::GateKind::kSwitchUni:
+    case lang::GateKind::kPull:
+      return ir::SimGateKind::kBuf;
   }
   return ir::SimGateKind::kBufif1;
 }
@@ -230,7 +234,12 @@ Result<ir::SimDesign> Lowerer::Run() {
 
   // Pass 1b: Pre-register all `clocking` blocks across all scopes so parent modules,
   // subprograms, and `##N` cycle delays see child interface clocking blocks.
-  RegisterAllClockingBlocksEnhanced();
+  if (auto st = RegisterAllClockingBlocksEnhanced(); !st.has_value()) {
+    if (!Recovering()) {
+      return std::unexpected(std::move(st).error());
+    }
+    RecordLowerError(st.error());
+  }
 
   // Pass 1c: Lower all `covergroup` bodies (now that scopes & signals are allocated).
   if (auto st = LowerAllCovergroupBodies(); !st.has_value()) {
@@ -301,6 +310,14 @@ Result<ir::SimDesign> Lowerer::Run() {
     }
   }
 
+  // Pass 4c: IEEE 1800-2023 §9.2.2.4 `always_ff` single-driver validation.
+  if (auto st = ValidateAlwaysFfMultiDrivers(); !st.has_value()) {
+    if (!Recovering()) {
+      return std::unexpected(std::move(st).error());
+    }
+    RecordLowerError(st.error());
+  }
+
   if (diags_ != nullptr && diags_->ErrorCount() > errs_before) {
     return std::unexpected(diags_->FirstError());
   }
@@ -345,7 +362,7 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
   }
 
   const size_t ctx_idx = scopes_.size();
-  scopes_.push_back(ScopeContext{.scope_id = sid, .elab = &inst});
+  scopes_.push_back(ScopeContext{.scope_id = sid, .parent_ctx_idx = parent_ctx_idx, .elab = &inst});
   scope_by_elab_.emplace(&inst, ctx_idx);
   if (const auto lcit = inst_local_classes_.find(&inst); lcit != inst_local_classes_.end()) {
     scopes_[ctx_idx].local_classes = lcit->second;
@@ -500,7 +517,7 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
         .elem_four_state = esig.type.four_state,
         .dims = std::move(dims),
         .total_elems = total,
-        .elem_init = DefaultInitForType(esig.type),
+        .elem_init = ComputeStructDefaultInit(nullptr, esig.type, ctx_idx, esig.name),
         .loc = esig.loc,
     });
     design_.scopes[ctx.scope_id.Index()].arrays.push_back(aid);
@@ -575,8 +592,9 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
       .is_port = is_port,
       .is_input_port = (is_port && esig.port_dir == lang::PortDir::kInput),
       .is_inout = (esig.port_dir == lang::PortDir::kInout),
-      .init_val = (hvl_kind != ir::HvlKind::kNone) ? Logic4::Zero(64, false)
-                                                   : DefaultInitForType(esig.type),
+      .init_val = (hvl_kind != ir::HvlKind::kNone)
+                      ? Logic4::Zero(64, false)
+                      : ComputeStructDefaultInit(nullptr, esig.type, ctx_idx, esig.name),
       .backing_net = NetId::Invalid(),
       .struct_fields = std::move(sfields),
       .loc = esig.loc,

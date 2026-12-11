@@ -57,6 +57,7 @@ Status Lowerer::LowerScopeVarInits(size_t sidx) {
           .width = sig_ref.width,
           .is_signed = sig_ref.is_signed,
           .four_state = sig_ref.four_state,
+          .is_real = sig_ref.is_real,
           .hvl_kind = sig_ref.hvl_kind,
           .class_id = sig_ref.class_id,
           .covergroup_id = sig_ref.covergroup_id,
@@ -87,6 +88,7 @@ Status Lowerer::LowerScopeVarInits(size_t sidx) {
   }
   if (!var_init_blk.stmts.empty()) {
     const ProcessId pid(static_cast<uint32_t>(design_.processes.size()));
+    var_init_proc_ids_.insert(static_cast<uint32_t>(pid.Index()));
     design_.processes.push_back(ir::SimProcess{
         .id = pid,
         .scope = ctx.scope_id,

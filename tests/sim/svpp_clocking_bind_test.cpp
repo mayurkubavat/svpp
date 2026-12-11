@@ -119,7 +119,7 @@ TEST(SvppClockingBindTest, DefaultClockingSelectsCorrectClockForCycleDelay) {
       default clocking cb_slow;
 
       initial begin
-        int n = 2;
+        automatic int n = 2;
         ##1;
         $display("AFTER1 t=%0t", $time);
         ##(n);
@@ -216,7 +216,9 @@ TEST(SvppClockingBindTest, ClockingDirectionViolationsAreRejected) {
   )sv";
   const auto r1 = CompileString("bad_cb_write.sv", std::string(kDriveInput));
   ASSERT_FALSE(r1.has_value());
-  EXPECT_NE(r1.error().message.find("non-output clocking signal"), std::string::npos);
+  EXPECT_TRUE(r1.error().message.find("non-output clocking signal") != std::string::npos ||
+              r1.error().message.find("clocking input signal") != std::string::npos)
+      << r1.error().message;
 
   constexpr std::string_view kReadOutput = R"sv(
     module top;

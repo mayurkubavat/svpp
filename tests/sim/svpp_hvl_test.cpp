@@ -365,9 +365,9 @@ TEST(SvppHvlTest, ParameterizedMixinTypedefChainsAcrossScopes) {
       initial begin
         typedef timestamp_mixin#(base_txn) blk_ts_t;
         typedef tagged_mixin#(blk_ts_t) blk_full_t;
-        pkg_full_t a = new(1, 10, "PKG");
-        mod_full_t b = new(2, 20, "MOD");
-        blk_full_t c = new(7, 42, "BLK");
+        automatic pkg_full_t a = new(1, 10, "PKG");
+        automatic mod_full_t b = new(2, 20, "MOD");
+        automatic blk_full_t c = new(7, 42, "BLK");
         $display("PKG=%s MOD=%s BLK=%s FN=%s", a.describe(), b.describe(), c.describe(),
                  make_sub_local());
         $finish;
@@ -435,8 +435,8 @@ TEST(SvppHvlTest, InterfaceNestedConcreteClassSingleAndDualInstancePerIeee622) {
       bus_if u_if1(.clk(clk));
 
       initial begin
-        di_driver d0 = new(u_if0.proxy);
-        di_driver d1 = new(u_if1.proxy);
+        automatic di_driver d0 = new(u_if0.proxy);
+        automatic di_driver d1 = new(u_if1.proxy);
         d0.send(8'h5A);
         d1.send(8'hA5);
         #1;
@@ -516,9 +516,9 @@ TEST(SvppHvlTest, StrictIeeeNewExpressionRejectionAndTypedConstructorCalls) {
     module top;
       import ctor_pkg::*;
       initial begin
-        Base b1 = Derived::new(7);
+        automatic Base b1 = Derived::new(7);
         Base b2;
-        Base b3 = Gen#(8)::new(3);
+        automatic Base b3 = Gen#(8)::new(3);
         b2 = ctor_pkg::Derived::new(9);
         $display("TYPED_NEW b1=%0d b2=%0d b3=%0d", b1.val(), b2.val(), b3.val());
         $finish;
@@ -535,7 +535,7 @@ TEST(SvppHvlTest, StrictIeeeNewExpressionRejectionAndTypedConstructorCalls) {
     class Other; endclass
     module top;
       initial begin
-        Base b = Other::new();
+        automatic Base b = Other::new();
       end
     endmodule
   )sv";

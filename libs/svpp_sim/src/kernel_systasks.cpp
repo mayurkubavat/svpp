@@ -448,6 +448,9 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
             if (sub.return_slot < sub.locals.size() &&
                 sub.locals[sub.return_slot].hvl_kind == ir::HvlKind::kString) {
               locals[sub.return_slot] = Logic4::FromU64(64, InternLocalString(rv.str), false);
+            } else if (sub.return_is_real) {
+              const double dv = EvalValAsDouble(rv);
+              locals[sub.return_slot] = Logic4::FromU64(64, std::bit_cast<uint64_t>(dv), false);
             } else {
               locals[sub.return_slot] = rv.logic.Resize(sub.return_width, sub.return_signed);
             }
@@ -489,6 +492,9 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
                 if (slot < nested.locals.size() &&
                     nested.locals[slot].hvl_kind == ir::HvlKind::kString) {
                   nlocs[slot] = Logic4::FromU64(64, InternLocalString(av.str), false);
+                } else if (nested.args[i].is_real) {
+                  const double dv = EvalValAsDouble(av);
+                  nlocs[slot] = Logic4::FromU64(64, std::bit_cast<uint64_t>(dv), false);
                 } else {
                   nlocs[slot] = av.logic.Resize(nested.args[i].width, nested.args[i].is_signed);
                 }

@@ -250,7 +250,7 @@ TEST(SvppHvlTest, DisableNamedBlockAndLoops) {
   constexpr const char* kSrc = R"sv(
     module top;
       initial begin
-        int sum = 0;
+        automatic int sum = 0;
         begin : outer_search
           for (int i = 1; i <= 10; i++) begin
             sum = sum + i;

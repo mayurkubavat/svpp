@@ -64,6 +64,17 @@ std::optional<uint32_t> Lowerer::ResolveSubprogram(const std::string& pkg_scope,
   if (const auto uit = unit_subprograms_.find(name); uit != unit_subprograms_.end()) {
     return uit->second;
   }
+  // IEEE 1800-2023 §23.8 / Verilog-AMS §6.8: Upward lexical/instance name referencing.
+  if (sidx.has_value() && *sidx < scopes_.size()) {
+    std::optional<size_t> walk = scopes_[*sidx].parent_ctx_idx;
+    for (uint32_t guard = 0; guard < 128u && walk.has_value(); ++guard) {
+      if (const auto sit = scopes_[*walk].subprograms.find(name);
+          sit != scopes_[*walk].subprograms.end()) {
+        return sit->second;
+      }
+      walk = scopes_[*walk].parent_ctx_idx;
+    }
+  }
   return std::nullopt;
 }
 
@@ -152,8 +163,12 @@ std::vector<std::string> Lowerer::SuggestSubprogram(std::string_view needle,
     }
   }
   if (sidx.has_value() && *sidx < scopes_.size()) {
-    for (const auto& [k, _] : scopes_[*sidx].subprograms) {
-      cands.push_back(k);
+    std::optional<size_t> walk = sidx;
+    for (uint32_t guard = 0; guard < 128u && walk.has_value(); ++guard) {
+      for (const auto& [k, _] : scopes_[*walk].subprograms) {
+        cands.push_back(k);
+      }
+      walk = scopes_[*walk].parent_ctx_idx;
     }
   }
   for (const auto& [k, _] : unit_subprograms_) {
@@ -198,18 +213,18 @@ Result<uint32_t> Lowerer::ResolveCallee(const lang::Expr& callee, std::optional<
                                        callee.loc)
                                .WithSuggestions(SuggestSubprogram(id->name, sidx, pkg_ctx)));
   }
-  // Hierarchical task/function call: `s1.latch_write()`, `u_b0.do_write(...)`!
+  // Hierarchical task/function call: downward (`u_b0.do_write(...)`), upward (§23.8
+  // `parent_mod.uvm_ms_info(...)`), or rooted (`top.bridge.fn(...)`).
   if (const auto* mem = std::get_if<lang::MemberExpr>(&callee.node); mem != nullptr) {
-    if (const auto* bid = std::get_if<lang::IdentExpr>(&mem->base->node);
-        bid != nullptr && sidx.has_value()) {
-      if (const auto cit = scopes_[*sidx].child_scopes.find(bid->name);
-          cit != scopes_[*sidx].child_scopes.end()) {
-        if (const auto fit = scopes_[cit->second].subprograms.find(mem->member);
-            fit != scopes_[cit->second].subprograms.end()) {
+    if (mem->base != nullptr) {
+      if (const auto target_sidx = ResolveHierarchicalScopeTarget(*mem->base, sidx, nullptr);
+          target_sidx.has_value()) {
+        if (const auto fit = scopes_[*target_sidx].subprograms.find(mem->member);
+            fit != scopes_[*target_sidx].subprograms.end()) {
           return fit->second;
         }
         std::vector<std::string_view> cands;
-        for (const auto& [k, _] : scopes_[cit->second].subprograms) {
+        for (const auto& [k, _] : scopes_[*target_sidx].subprograms) {
           cands.push_back(k);
         }
         return std::unexpected(

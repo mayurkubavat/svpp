@@ -320,7 +320,7 @@ TEST(SvppIeeeClausesTest, UnitFunctionRandcaseAndRandsequenceFullSemantics) {
       return a;
     endfunction
 
-    function int run_randseq_all();
+    function automatic int run_randseq_all();
       int x = 0;
       int sw = 1;
       randsequence(main)

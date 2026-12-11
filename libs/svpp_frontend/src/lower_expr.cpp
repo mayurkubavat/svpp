@@ -890,13 +890,17 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
             return std::make_unique<ir::IrExpr>(ir::IrExpr{
                 .node = ir::StringConstExpr{.value = std::move(tname)}, .loc = expr.loc});
           }
-          // `$bits(type)` / `$bits(typedef)` / `$bits(fixed_array)` compile-time resolution.
+          // `$bits(type)` / `$bits(typedef)` / `$bits(fixed_array)` & §20.7 array query functions.
           if (const auto* cid = std::get_if<lang::IdentExpr>(&node.callee->node);
               cid != nullptr && cid->name == "$bits") {
             if (auto bits_e = TryLowerBitsCall(node, sidx, fb, pkg_ctx, expr.loc);
                 bits_e.has_value()) {
               return std::move(*bits_e);
             }
+          }
+          if (auto aq_e = TryLowerArrayQueryCall(node, sidx, fb, pkg_ctx, expr.loc);
+              aq_e.has_value()) {
+            return std::move(*aq_e);
           }
           // §7.12 array locator / reduction method call (`arr.find(...) with (...)`, `arr.sum()`).
           if (auto am_e = TryLowerArrayMethodExpr(node, sidx, fb, pkg_ctx, expr.loc);
@@ -930,6 +934,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               sf.kind = ir::SysFuncKind::kOneHot0;
             else if (cid->name == "$countones")
               sf.kind = ir::SysFuncKind::kCountOnes;
+            else if (cid->name == "$countbits")
+              sf.kind = ir::SysFuncKind::kCountBits;
             else if (cid->name == "$isunknown")
               sf.kind = ir::SysFuncKind::kIsUnknown;
             else if (cid->name == "$stime")
@@ -1083,14 +1089,9 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               return std::make_unique<ir::IrExpr>(
                   ir::IrExpr{.node = std::move(re), .loc = expr.loc});
             }
-            const bool is_child_mod = [&]() {
-              if (const auto* bid = std::get_if<lang::IdentExpr>(&mem->base->node);
-                  bid != nullptr && sidx.has_value()) {
-                return scopes_[*sidx].child_scopes.contains(bid->name);
-              }
-              return false;
-            }();
-            if (!is_child_mod) {
+            const bool is_hier_scope_call =
+                ResolveHierarchicalScopeTarget(*mem->base, sidx, fb).has_value();
+            if (!is_hier_scope_call) {
               if (mem->member == "pop_front" || mem->member == "pop_back") {
                 SVPP_RETURN_IF_ERROR(CheckNotConstRefWrite(*mem->base, fb, expr.loc));
               }

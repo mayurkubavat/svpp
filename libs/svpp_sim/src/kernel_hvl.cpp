@@ -224,7 +224,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
         const EvalVal av = EvalExpr(design, state, *a, locals, now, rec_depth + 1);
         ctor.args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
             .node = av.is_string ? ir::IrExprVariant(ir::StringConstExpr{.value = av.str})
-                                 : ir::IrExprVariant(ir::ConstExpr{.value = av.logic}),
+                                 : ir::IrExprVariant(
+                                       ir::ConstExpr{.value = av.logic, .is_real = av.is_real}),
             .loc = a->loc,
         }));
       }
@@ -796,7 +797,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
   }
 
   // Dynamic array `.size()`
-  if (rkind == ir::HvlKind::kDynArray && mc.method == "size") {
+  if (rkind == ir::HvlKind::kDynArray && (mc.method == "size" || mc.method == "__foreach_size")) {
     const auto* da = hvl_heap.GetDynArray(h);
     const size_t sz = (da != nullptr) ? da->elems.size() : 0u;
     return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, sz, true)};
@@ -820,7 +821,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
         const EvalVal av = EvalExpr(design, state, *a, locals, now, rec_depth + 1);
         call.args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
             .node = av.is_string ? ir::IrExprVariant(ir::StringConstExpr{.value = av.str})
-                                 : ir::IrExprVariant(ir::ConstExpr{.value = av.logic}),
+                                 : ir::IrExprVariant(
+                                       ir::ConstExpr{.value = av.logic, .is_real = av.is_real}),
             .loc = a->loc,
         }));
       }

@@ -559,7 +559,7 @@ module top;
 
     p = my_pkt::type_id::create("pkt0");
     begin
-      my_pkt p2 = my_pkt::type_id::create("pkt1");
+      automatic my_pkt p2 = my_pkt::type_id::create("pkt1");
       p2.addr = 0;
       p2.tag = "other";
       p2.copy(p);

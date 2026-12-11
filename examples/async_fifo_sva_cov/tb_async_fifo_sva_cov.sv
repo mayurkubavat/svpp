@@ -105,7 +105,7 @@ module tb_async_fifo_sva_cov;
     while (wr_count < TOTAL_ITEMS) begin
       @(negedge wr_clk);
       if (!full) begin
-        logic [DATA_W-1:0] v = {8'(wr_count ^ 8'hA5), 8'((wr_count * 5) & 8'hFF)};
+        automatic logic [DATA_W-1:0] v = {8'(wr_count ^ 8'hA5), 8'((wr_count * 5) & 8'hFF)};
         wr_en   = 1'b1;
         wr_data = v;
         @(posedge wr_clk);
@@ -127,7 +127,7 @@ module tb_async_fifo_sva_cov;
     while (rd_count < TOTAL_ITEMS) begin
       @(negedge rd_clk);
       if (!empty) begin
-        logic [DATA_W-1:0] got = rd_data;
+        automatic logic [DATA_W-1:0] got = rd_data;
         logic [DATA_W-1:0] exp;
         rd_en = 1'b1;
         @(posedge rd_clk);

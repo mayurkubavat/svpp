@@ -430,7 +430,7 @@ TEST(SvppRealIpUvmGateTest, PackageClassMethodsSeePackageParamsAndEnums) {
     module tb_pkg_class;
       import mini_uvm_pkg::*;
       initial begin
-        uvm_policy_like p = new("p0");
+        automatic uvm_policy_like p = new("p0");
         $display("FN=%s,%s,%s VERB=%0d SCOPED=%0d",
                  p.get_fn_type(mini_uvm_pkg::UVM_COPY),
                  p.get_fn_type(UVM_COMPARE),
@@ -462,7 +462,7 @@ TEST(SvppRealIpUvmGateTest, PackageGlobalVarsAndOmittedCallArgsAsanSafe) {
     module tb_pkg_glob;
       import glob_pkg::*;
       initial begin
-        worker_c w = new();
+        automatic worker_c w = new();
         int r1, r2;
         r1 = w.add3(1, , 3);
         r2 = w.add3(5, 6, 7);
@@ -612,9 +612,9 @@ TEST(SvppRealIpUvmGateTest, UpstreamUvm12ParameterizedClassAndPureVirtualPattern
     module tb_uvm_pat;
       import uvm_pat_pkg::*;
       initial begin
-        concrete_obj c = concrete_obj::type_id::make_one();
-        int t = cfg_obj_misc::get_tag(5);
-        int ov = res_types::TYPE_OVERRIDE | res_types::NAME_OVERRIDE;
+        automatic concrete_obj c = concrete_obj::type_id::make_one();
+        automatic int t = cfg_obj_misc::get_tag(5);
+        automatic int ov = res_types::TYPE_OVERRIDE | res_types::NAME_OVERRIDE;
         $display("UVM_PAT score=%0d tag=%0d ov=%0d", c.doubled_score(), t, ov);
         $finish;
       end

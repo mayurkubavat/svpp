@@ -126,7 +126,7 @@ module top;
     t_big = 5s;
 
     begin
-      string s = "+UVM_TESTNAME=foo";
+      automatic string s = "+UVM_TESTNAME=foo";
       str_eq_ok = (s[0] == "+" && s.getc(0) == 8'h2b && s.substr(1, 3) == "UVM") ? 1 : 0;
     end
 
@@ -199,9 +199,9 @@ module top;
   endfunction
 
   initial begin
-    logic [3:0] a = 4'hF;
-    logic [3:0] b = 4'h1;
-    int x = 5;
+    automatic logic [3:0] a = 4'hF;
+    automatic logic [3:0] b = 4'h1;
+    automatic int x = 5;
     int r1, r2, r3, r4;
     box bx;
 
@@ -269,8 +269,8 @@ module top;
   int         str_case_hit;
 
   initial begin
-    logic [3:0] v = 4'b10x1;
-    string      mode = "W1C";
+    automatic logic [3:0] v = 4'b10x1;
+    automatic string      mode = "W1C";
 
     eq_x  = (v == 4'b10x1);
     ceq_x = (v === 4'b10x1);
@@ -678,7 +678,7 @@ module top #(parameter int N = 4);
     logic [31:0] mem[0:3];
     int shifted[4:7];
     int rev[7:4];
-    arr_box box = new();
+    automatic arr_box box = new();
 
     x_init_ok = ($isunknown(mem[0]) && $isunknown(mem[3])) ? 1 : 0;
     mem[0] = 32'hDEAD_BEEF;
@@ -755,7 +755,7 @@ module top;
   int cast_ok;
   int sum_val;
   initial begin
-    ImplClass obj = new(5);
+    automatic ImplClass obj = new(5);
     ICombined ic;
     IBaseA ia;
     cast_ok = ($cast(ic, obj) && $cast(ia, obj)) ? 1 : 0;

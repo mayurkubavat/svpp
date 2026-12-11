@@ -39,6 +39,7 @@ struct InstanceArrayCtx {
 
 struct ScopeContext {
   ScopeId scope_id = ScopeId::Invalid();
+  std::optional<size_t> parent_ctx_idx;
   const lang::ElaboratedInstance* elab = nullptr;
   std::unordered_map<std::string, SignalId> signals;
   std::unordered_map<std::string, ArrayId> arrays;
@@ -268,7 +269,7 @@ class Lowerer {
                                 uint32_t expected_width, std::vector<InoutSlice>& out);
   static uint64_t ParseClockingSkewText(std::string_view text);
   void RegisterAllClockingBlocks();
-  void RegisterAllClockingBlocksEnhanced();
+  Status RegisterAllClockingBlocksEnhanced();
   void PopulateInstanceArrays(size_t ctx_idx, const lang::ElaboratedInstance& inst);
   bool TryBindInterfacePort(size_t ctx_idx, size_t parent_ctx_idx,
                             const lang::ElaboratedSignal& port, const lang::Expr* conn_expr);
@@ -454,6 +455,27 @@ class Lowerer {
                                             const std::string& pkg_ctx) const;
   Result<uint32_t> ResolveCallee(const lang::Expr& callee, std::optional<size_t> sidx,
                                  const std::string& pkg_ctx) const;
+  [[nodiscard]] std::optional<size_t> ResolveHierarchicalScopeTarget(
+      const lang::Expr& expr, std::optional<size_t> sidx, const LocalFrameBuilder* fb) const;
+  [[nodiscard]] const lang::DataType* FindStructAstDataType(const lang::DataType* ast_dt,
+                                                            const lang::ResolvedType& rt,
+                                                            std::optional<size_t> sidx,
+                                                            std::string_view var_name) const;
+  [[nodiscard]] const std::vector<lang::RangeDim>* LookupTypedefUnpackedDims(
+      const lang::DataType& dt, std::optional<size_t> sidx) const;
+  [[nodiscard]] Logic4 ComputeStructDefaultInit(const lang::DataType* ast_dt,
+                                                const lang::ResolvedType& rt,
+                                                std::optional<size_t> sidx,
+                                                std::string_view var_name = {}) const;
+  Status ValidateAlwaysFfMultiDrivers() const;
+  Status ValidateForeachTargetDims(const lang::ForeachStmt& node, std::optional<size_t> sidx,
+                                   const LocalFrameBuilder* fb, const std::string& pkg_ctx,
+                                   SourceLoc loc) const;
+  std::optional<Result<ir::IrExprPtr>> TryLowerArrayQueryCall(const lang::CallExpr& call,
+                                                              std::optional<size_t> sidx,
+                                                              LocalFrameBuilder* fb,
+                                                              const std::string& pkg_ctx,
+                                                              SourceLoc loc);
   lang::ResolvedType ResolveAstTypeQuick(const lang::DataType& dt,
                                          std::optional<size_t> sidx) const;
   struct ParsedTimeLiteral {
@@ -533,6 +555,8 @@ class Lowerer {
   std::vector<PendingSubprogram> pending_subprograms_;
   std::unordered_map<std::string, lang::ResolvedType> block_typedefs_;
   std::optional<lang::ResolvedType> current_return_type_;
+  std::unordered_set<uint32_t> var_init_proc_ids_;
+  std::vector<std::unordered_map<std::string, lang::ResolvedType>> class_field_types_;
 };
 
 }  // namespace svpp::frontend::detail

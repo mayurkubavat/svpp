@@ -140,7 +140,7 @@ endclass
 
 module top;
   initial begin
-    packet p = new();
+    automatic packet p = new();
     int a, b;
     p.addr.rand_mode(0);
     p.c_addr.constraint_mode(1);
