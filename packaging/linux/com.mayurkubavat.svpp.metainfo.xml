@@ -57,6 +57,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.8.2" date="2026-12-11">
+      <description>
+        <p>IEEE 1800-2023 HVL conformance fixes: interface and virtual-interface packed struct member chains and >64-bit wide VIF transfers (§7.2.1/§25.9), $bits(typedef) in class-local constant ranges (§20.6.2), class-property dynamic/constant bit-select, part-select, and packed/unpacked struct field writes (§7.2/§7.4.6/§11.5.1), and class-embedded covergroup sampling and UCIS export (§19.3/§19.8).</p>
+      </description>
+    </release>
     <release version="1.8.1" date="2026-12-11">
       <description>
         <p>Unified 1.8.1 release across macOS, Windows, and Linux Snap ensuring consistent CLI --version reporting (sv++ 1.8.1) and refreshed frozen API documentation (docs/api/cli-v1.md).</p>

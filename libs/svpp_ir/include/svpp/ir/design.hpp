@@ -648,6 +648,8 @@ struct ObjFieldLval {
   std::string field_name;
   uint64_t clocking_skew = 0;  ///< Non-zero when driving through a `clocking` block.
   std::string clocking_name;   ///< Non-empty when driving through a named `clocking` block.
+  std::optional<BitSliceTarget>
+      slice;  ///< Optional bit/part/struct-field slice on class/VIF field.
 };
 
 /// Whole fixed-size unpacked array passed as a `ref` argument (`ref int arr[4]`).

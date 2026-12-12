@@ -281,6 +281,9 @@ class Lowerer {
                                                  std::string_view member_name, bool is_write,
                                                  std::optional<size_t> sidx,
                                                  const LocalFrameBuilder* fb, SourceLoc loc) const;
+  [[nodiscard]] std::optional<size_t> FindInterfaceScopeForExpr(const lang::Expr& base_expr,
+                                                                std::optional<size_t> sidx,
+                                                                const LocalFrameBuilder* fb) const;
   [[nodiscard]] Status ValidateVifAssignment(const lang::Expr& lhs_expr, const lang::Expr& rhs_expr,
                                              std::optional<size_t> sidx,
                                              const LocalFrameBuilder* fb, SourceLoc loc) const;

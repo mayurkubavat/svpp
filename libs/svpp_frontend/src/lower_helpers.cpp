@@ -244,9 +244,23 @@ Result<uint32_t> Lowerer::ResolveCallee(const lang::Expr& callee, std::optional<
 
 lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
                                                 std::optional<size_t> sidx) const {
+  if (dt.kind == lang::BaseTypeKind::kStructPacked || dt.kind == lang::BaseTypeKind::kUnionPacked ||
+      dt.kind == lang::BaseTypeKind::kUnionTagged) {
+    return ResolveDataTypeFull(dt, sidx);
+  }
   if (dt.kind == lang::BaseTypeKind::kNamed) {
     // IEEE 1800-2023 §8.23: Class-scoped typedef (`uvm_resource_types::rsrc_q_t`, `C::my_t`).
     if (!dt.package_name.empty()) {
+      if (const auto pit = elab_.packages.find(dt.package_name);
+          pit != elab_.packages.end() && pit->second != nullptr) {
+        for (const lang::ModuleItem& pitem : pit->second->items) {
+          if (const auto* td = std::get_if<lang::TypedefDecl>(&pitem.node);
+              td != nullptr && td->name == dt.type_name &&
+              (td->type.kind != lang::BaseTypeKind::kNamed || td->type.type_name != dt.type_name)) {
+            return ResolveDataTypeFull(td->type, sidx);
+          }
+        }
+      }
       if (const auto cit = LookupClassByName(dt.package_name, sidx); cit.has_value()) {
         ClassId walk = *cit;
         for (uint32_t g = 0; g < 32u && walk.IsValid(); ++g) {
@@ -290,7 +304,7 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
                 td != nullptr && td->name == dt.type_name &&
                 (td->type.kind != lang::BaseTypeKind::kNamed ||
                  td->type.type_name != dt.type_name)) {
-              return ResolveAstTypeQuick(td->type, sidx);
+              return ResolveDataTypeFull(td->type, sidx);
             }
           }
         }

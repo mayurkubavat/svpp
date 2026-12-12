@@ -491,6 +491,15 @@ target_compile_definitions(svpp_wave3a_conformance_test PRIVATE SVPP_SHARE_DIR="
 svpp_apply_test_cxx(svpp_wave3a_conformance_test)
 gtest_discover_tests(svpp_wave3a_conformance_test)
 
+add_executable(svpp_hvl_struct_cov_test sim/svpp_hvl_struct_cov_test.cpp)
+target_link_libraries(svpp_hvl_struct_cov_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+if(SVPP_HAS_FC4SC)
+  target_link_libraries(svpp_hvl_struct_cov_test PRIVATE svpp::fc4sc)
+  target_compile_definitions(svpp_hvl_struct_cov_test PRIVATE SVPP_HAS_FC4SC=1)
+endif()
+svpp_apply_test_cxx(svpp_hvl_struct_cov_test)
+gtest_discover_tests(svpp_hvl_struct_cov_test)
+
 # M4_IEEE1800_2_Uvm differential oracle suite (mode=3: phases, config_db, TLM, sequences)
 add_executable(svpp_uvm_diff_test sim/svpp_uvm_diff_test.cpp)
 target_link_libraries(svpp_uvm_diff_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)

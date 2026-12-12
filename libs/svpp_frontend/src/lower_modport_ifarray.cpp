@@ -477,4 +477,79 @@ std::string Lowerer::FormatVirtualInterfaceTypeQuick(const lang::DataType& dt,
   return out;
 }
 
+std::optional<size_t> Lowerer::FindInterfaceScopeForExpr(const lang::Expr& base_expr,
+                                                         std::optional<size_t> sidx,
+                                                         const LocalFrameBuilder* fb) const {
+  auto find_scope_by_iface_name = [&](std::string_view raw_name) -> std::optional<size_t> {
+    if (raw_name.empty()) {
+      return std::nullopt;
+    }
+    const std::string base_name = StripIfaceParams(raw_name);
+    for (size_t i = 0; i < scopes_.size(); ++i) {
+      if (scopes_[i].elab != nullptr && scopes_[i].elab->is_interface &&
+          scopes_[i].elab->module_name == base_name) {
+        return i;
+      }
+    }
+    return std::nullopt;
+  };
+
+  if (const auto* id = std::get_if<lang::IdentExpr>(&base_expr.node); id != nullptr) {
+    if (sidx.has_value()) {
+      const ScopeContext& ctx = scopes_[*sidx];
+      if (const auto cit = ctx.child_scopes.find(id->name);
+          cit != ctx.child_scopes.end() && scopes_[cit->second].elab != nullptr &&
+          scopes_[cit->second].elab->is_interface) {
+        return cit->second;
+      }
+    }
+    if (fb != nullptr) {
+      if (const auto tit = fb->type_by_name.find(id->name);
+          tit != fb->type_by_name.end() &&
+          tit->second.kind == lang::BaseTypeKind::kVirtualInterface) {
+        return find_scope_by_iface_name(tit->second.type_name);
+      }
+    }
+    if (current_class_.IsValid()) {
+      ClassId walk = current_class_;
+      for (uint32_t g = 0; g < 32u && walk.IsValid(); ++g) {
+        if (walk.Index() < class_ast_by_id_.size() && class_ast_by_id_[walk.Index()] != nullptr) {
+          for (const lang::VarDecl& f : class_ast_by_id_[walk.Index()]->fields) {
+            if (f.name == id->name && f.type.kind == lang::BaseTypeKind::kVirtualInterface) {
+              return find_scope_by_iface_name(f.type.type_name);
+            }
+          }
+        }
+        walk = design_.classes[walk.Index()].base_class;
+      }
+    }
+    if (sidx.has_value()) {
+      const ScopeContext& ctx = scopes_[*sidx];
+      if (const auto stit = ctx.signal_types.find(id->name);
+          stit != ctx.signal_types.end() &&
+          stit->second.kind == lang::BaseTypeKind::kVirtualInterface) {
+        return find_scope_by_iface_name(stit->second.type_name);
+      }
+    }
+    return std::nullopt;
+  }
+
+  if (const auto* mem = std::get_if<lang::MemberExpr>(&base_expr.node); mem != nullptr) {
+    if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb); cdef != nullptr) {
+      ClassId walk = cdef->id;
+      for (uint32_t g = 0; g < 32u && walk.IsValid(); ++g) {
+        if (walk.Index() < class_ast_by_id_.size() && class_ast_by_id_[walk.Index()] != nullptr) {
+          for (const lang::VarDecl& f : class_ast_by_id_[walk.Index()]->fields) {
+            if (f.name == mem->member && f.type.kind == lang::BaseTypeKind::kVirtualInterface) {
+              return find_scope_by_iface_name(f.type.type_name);
+            }
+          }
+        }
+        walk = design_.classes[walk.Index()].base_class;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
 }  // namespace svpp::frontend::detail

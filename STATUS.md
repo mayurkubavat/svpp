@@ -4,6 +4,15 @@
 
 ## Current Milestone
 
+**Wave 3B — IEEE 1800-2023 HVL Packed-Struct/VIF, `$bits(typedef)`, Class Slice/Struct-Field, & Class-Embedded Covergroup Fixes (`libs/svpp_{ir,frontend,sim}/`, `tests/sim/svpp_hvl_struct_cov_test.cpp`):**
+
+- **Fixed 5 real IEEE 1800-2023 HVL bugs uncovered by the `pcie7` UVM 1.2 RC Agent (`EDA-Lean` `svpp` `54/54`, `0` known gaps):**
+  - **Interface & Virtual-Interface Packed Structs (`SV-25.9-VIF-PACKED-STRUCT`):** Added `Lowerer::FindInterfaceScopeForExpr` (`lower_modport_ifarray.cpp`), wired child-interface (`u_if.bus.hi`) and virtual-interface (`vif.rx_pkt.data0`) member chains into `TryResolveStructMemberChain`, and replaced hardcoded `64u` width in `LowerLvalue` with the actual interface signal width so >64-bit packed structs transfer cleanly over virtual interfaces.
+  - **`$bits(typedef)` in Constant Ranges (`SV-20.6.2-CLASS-BITS-WIDTH`):** Extended `EvalStaticLogicRealIp` (`lower_real_ip.cpp`) to resolve `IdentExpr` typedef names via `ResolveDataTypeFull` before falling back to `InferAstExprWidth`.
+  - **Class-Property Bit/Part-Selects & Struct Fields (`SV-7.4.6-CLASS-DYN-BITSEL`, `SV-7.2-CLASS-STRUCT-PARTSEL`):** Added `std::optional<BitSliceTarget> slice` to `ir::ObjFieldLval` (`design.hpp`), handled `ObjFieldLval` in `ComposeSliceOntoLval` (`lower_lvalue.cpp`), implemented slice RMW and width/2-state preservation in `CommitBlockingLvalue`/`ScheduleNbaLvalue` (`kernel_state.cpp`), and delegated `kStructPacked`/`kUnion*` & package-imported typedefs in `ResolveAstTypeQuick` (`lower_helpers.cpp`) to `ResolveDataTypeFull`.
+  - **Class-Embedded Covergroup Sampling & UCIS Export (`SV-19.3-CLASS-CG-UCIS`):** Propagated `fm.covergroup_id` onto `ObjFieldLval` (`lower_lvalue.cpp`) so `cg = new()` inside class constructors allocates the FC4SC collector handle (`get_inst_coverage()`/`get_coverage()` = `100.00%` and `--cov-out` UCIS export populated).
+- **Verified:** `ctest --preset release` `309/309` PASS (including `SvppHvlStructCovTest` `5/5`), all 6 `pcie7/repro/svpp_bug_*.sv` PASS, `pcie7` `make all` PASS (with live UCIS export from `uvm_subscriber`), and `EDA-Lean` T1–T5 (`0` known gaps).
+
 **Wave 3A — IEEE 1800-2023 Conformance Gap Closure (`49/49`), UVM-MS Bug Fixes & `M4_IEEE1800_2_Uvm` Differential Oracles (`libs/svpp_{ir,frontend,sim}/`, `tests/sim/`, `scripts/uvm_diff_gate.py`):**
 
 - **Part A — Fixed 2 real `svpp` bugs uncovered by `uvm-ms` Wave 2:**

@@ -307,10 +307,24 @@ Result<Logic4> Lowerer::EvalStaticLogicRealIp(const lang::Expr& e, size_t sidx) 
         return Logic4::FromU64(32, res, true);
       }
       if (id->name == "$bits" && call->args.size() == 1 && call->args[0] != nullptr) {
+        const std::optional<size_t> opt_sidx =
+            (sidx < scopes_.size()) ? std::optional<size_t>{sidx} : std::nullopt;
         if (const auto* ta = std::get_if<lang::TypeArgExpr>(&call->args[0]->node);
             ta != nullptr && ta->type != nullptr) {
-          const lang::ResolvedType rt = ResolveAstTypeQuick(*ta->type, sidx);
+          const lang::ResolvedType rt = ResolveDataTypeFull(*ta->type, opt_sidx);
           return Logic4::FromU64(32, rt.width, true);
+        }
+        if (const auto* aid = std::get_if<lang::IdentExpr>(&call->args[0]->node); aid != nullptr) {
+          // IEEE 1800-2023 §20.6.2: `$bits(typedef_name)` parsed as IdentExpr in constant ranges.
+          lang::DataType named_dt;
+          named_dt.kind = lang::BaseTypeKind::kNamed;
+          named_dt.type_name = aid->name;
+          named_dt.package_name = aid->package_scope;
+          const lang::ResolvedType rt = ResolveDataTypeFull(named_dt, opt_sidx);
+          if (rt.kind != lang::BaseTypeKind::kNamed || !rt.struct_fields.empty() ||
+              !rt.enum_members.empty()) {
+            return Logic4::FromU64(32, rt.width, true);
+          }
         }
         return Logic4::FromU64(32, InferAstExprWidth(*call->args[0], sidx, nullptr), true);
       }

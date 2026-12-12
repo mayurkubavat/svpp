@@ -609,7 +609,24 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
               const ir::SimScope& sc = design.scopes[raw_h - 1u];
               for (SignalId sid : sc.signals) {
                 if (design.signals[sid.Index()].name == target.field_name) {
-                  if (target.clocking_skew > 0) {
+                  if (target.slice.has_value()) {
+                    const auto cur = state.ReadDriven(sid);
+                    if (!cur.has_value()) {
+                      break;
+                    }
+                    int64_t lsb = target.slice->const_lsb;
+                    if (target.slice->lsb_expr != nullptr) {
+                      const EvalVal iv =
+                          EvalExpr(design, state, *target.slice->lsb_expr, locals, now, 0);
+                      if (!iv.logic.IsKnown()) {
+                        break;
+                      }
+                      lsb = static_cast<int64_t>(
+                          iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
+                    }
+                    const Logic4 updated = ApplySliceWrite(*cur, rhs, lsb, target.slice->width);
+                    CommitSignalWrite(design, state, sid, updated, driver);
+                  } else if (target.clocking_skew > 0) {
                     ScheduleClockingSkewWrite(design, state, sid, rhs, target.clocking_skew, now,
                                               driver);
                   } else {
@@ -623,14 +640,41 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
             const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
             if (const auto fit = cdef.field_index.find(target.field_name);
                 fit != cdef.field_index.end()) {
-              const ir::HvlKind fhk = cdef.fields[fit->second].hvl_kind;
-              const Logic4 fval =
-                  rhs_str.has_value() ? rhs : CloneContainerIfNeeded(fhk, rhs_hvl_kind, rhs);
-              // Re-fetch obj after CloneContainerIfNeeded (safe: only touches container arenas).
-              if (auto* obj2 = hvl_heap.GetObject(ObjectId(raw_h)); obj2 != nullptr) {
-                obj2->fields[fit->second] = rhs_str.has_value()
-                                                ? HvlValue::FromString(std::string(*rhs_str))
-                                                : HvlValue::FromLogic(fval);
+              const ir::ClassFieldMeta& fm = cdef.fields[fit->second];
+              const ir::HvlKind fhk = fm.hvl_kind;
+              if (target.slice.has_value() && !rhs_str.has_value()) {
+                int64_t lsb = target.slice->const_lsb;
+                if (target.slice->lsb_expr != nullptr) {
+                  const EvalVal iv =
+                      EvalExpr(design, state, *target.slice->lsb_expr, locals, now, 0);
+                  if (!iv.logic.IsKnown()) {
+                    return;
+                  }
+                  lsb = static_cast<int64_t>(
+                      iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
+                }
+                if (auto* obj2 = hvl_heap.GetObject(ObjectId(raw_h)); obj2 != nullptr) {
+                  const Logic4 cur = obj2->fields[fit->second].bits.Resize(fm.width, fm.is_signed);
+                  Logic4 updated = ApplySliceWrite(cur, rhs, lsb, target.slice->width);
+                  if (!fm.four_state) {
+                    updated = updated.ToTwoState();
+                  }
+                  obj2->fields[fit->second] = HvlValue::FromLogic(updated);
+                }
+              } else {
+                const Logic4 fval =
+                    rhs_str.has_value()
+                        ? rhs
+                        : (fhk == ir::HvlKind::kNone
+                               ? (fm.four_state ? rhs.Resize(fm.width, fm.is_signed)
+                                                : rhs.Resize(fm.width, fm.is_signed).ToTwoState())
+                               : CloneContainerIfNeeded(fhk, rhs_hvl_kind, rhs));
+                // Re-fetch obj after CloneContainerIfNeeded (safe: only touches container arenas).
+                if (auto* obj2 = hvl_heap.GetObject(ObjectId(raw_h)); obj2 != nullptr) {
+                  obj2->fields[fit->second] = rhs_str.has_value()
+                                                  ? HvlValue::FromString(std::string(*rhs_str))
+                                                  : HvlValue::FromLogic(fval);
+                }
               }
             } else if (const auto sfit = cdef.static_fields.find(target.field_name);
                        sfit != cdef.static_fields.end()) {
@@ -714,10 +758,26 @@ void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuf
                     ScheduleClockingSkewWrite(design, *mut_state_for_calls_, sid, rhs,
                                               target.clocking_skew, now, driver);
                   } else {
+                    std::optional<int64_t> slice_lsb;
+                    uint32_t slice_w = 0;
+                    if (target.slice.has_value()) {
+                      int64_t lsb = target.slice->const_lsb;
+                      if (target.slice->lsb_expr != nullptr) {
+                        const EvalVal iv =
+                            EvalExpr(design, state, *target.slice->lsb_expr, locals, now, 0);
+                        if (!iv.logic.IsKnown()) {
+                          break;
+                        }
+                        lsb = static_cast<int64_t>(
+                            iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
+                      }
+                      slice_lsb = lsb;
+                      slice_w = target.slice->width;
+                    }
                     sig_q.push_back(NbaSignalWrite{
                         .sig = sid,
-                        .slice_lsb = std::nullopt,
-                        .slice_width = 0,
+                        .slice_lsb = slice_lsb,
+                        .slice_width = slice_w,
                         .value = rhs,
                         .driver = driver,
                     });

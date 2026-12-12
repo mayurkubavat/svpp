@@ -42,6 +42,19 @@ std::optional<Lowerer::StructFieldChain> Lowerer::TryResolveStructMemberChain(
       }
     }
   }
+  if ((root_rt == nullptr || root_rt->struct_fields.empty()) && chain.size() >= 2u) {
+    // IEEE 1800-2023 §7.2.1/§25.9: Struct signal inside child interface (`u_if.bus.hi`) or
+    // virtual interface (`vif.rx_pkt.data0`, `obj.vif.bus.hi`).
+    if (const auto if_sidx = FindInterfaceScopeForExpr(*cur, sidx, fb); if_sidx.has_value()) {
+      const auto& stypes = scopes_[*if_sidx].signal_types;
+      if (const auto sit = stypes.find(std::string(chain[0]));
+          sit != stypes.end() && !sit->second.struct_fields.empty()) {
+        root_expr = nodes[0];
+        root_rt = &sit->second;
+        chain_start = 1u;
+      }
+    }
+  }
   if (root_rt == nullptr || root_rt->struct_fields.empty()) {
     return std::nullopt;
   }
@@ -300,6 +313,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
     bool fis_real = false;
     ir::HvlKind fhk = ir::HvlKind::kNone;
     ClassId fcid = ClassId::Invalid();
+    std::optional<uint32_t> fcgid;
     if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb); cdef != nullptr) {
       SVPP_RETURN_IF_ERROR(CheckFieldAccess(*cdef, mem->member, expr.loc));
       // IEEE 1800-2023 §8.9: Static property written via an object handle (`obj.static_prop = v`).
@@ -325,6 +339,20 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
         fis_real = fm.is_real;
         fhk = fm.hvl_kind;
         fcid = fm.class_id;
+        fcgid = fm.covergroup_id;
+      }
+    } else if (const auto if_sidx = FindInterfaceScopeForExpr(*mem->base, sidx, fb);
+               if_sidx.has_value()) {
+      // Preserve full signal width (including >64-bit packed structs) on virtual-interface writes.
+      if (const auto sit = scopes_[*if_sidx].signals.find(mem->member);
+          sit != scopes_[*if_sidx].signals.end()) {
+        const ir::SimSignal& s = design_.signals[sit->second.Index()];
+        fw = s.width;
+        fsg = s.is_signed;
+        f4 = s.four_state;
+        fis_real = s.is_real;
+        fhk = s.hvl_kind;
+        fcid = s.class_id;
       }
     }
     if (!fis_real) {
@@ -345,6 +373,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
         .is_real = fis_real,
         .hvl_kind = fhk,
         .class_id = fcid,
+        .covergroup_id = fcgid,
     };
   }
 
@@ -662,6 +691,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
             .is_real = fm.is_real,
             .hvl_kind = fm.hvl_kind,
             .class_id = fm.class_id,
+            .covergroup_id = fm.covergroup_id,
         };
       }
     }
@@ -732,6 +762,8 @@ void Lowerer::ComposeSliceOntoLval(ir::IrLvalue& lv, uint32_t add_lsb, uint32_t 
     apply(a->slice, 0, true);
   } else if (auto* l = std::get_if<ir::LocalLval>(&lv.target)) {
     apply(l->slice, 0, true);
+  } else if (auto* o = std::get_if<ir::ObjFieldLval>(&lv.target)) {
+    apply(o->slice, 0, true);
   }
   lv.width = new_width;
   lv.is_signed = false;
