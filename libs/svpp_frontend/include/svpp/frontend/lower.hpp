@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "sv/sema/elab.hpp"
+#include "sv/syntax/edition.hpp"
 #include "sv/syntax/parser.hpp"
 #include "sv/syntax/preprocessor.hpp"
 #include "sv/syntax/source.hpp"
@@ -54,6 +55,8 @@ struct CompileOptions {
   std::optional<std::string> top_module;
   std::unordered_map<std::string, std::string> param_overrides;
   lang::FeatureFlags features{};
+  lang::LrmEdition lrm_edition = lang::LrmEdition::kSv2023;
+  lang::EditionPolicy edition_policy = lang::EditionPolicy::All();
   DiagnosticFilter diag_filter{};
   std::optional<ir::TimescaleInfo> timescale_override;
   uint64_t max_macro_expansions = lang::PreprocessOptions{}.max_macro_expansions;

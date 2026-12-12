@@ -300,13 +300,28 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               }
               return nullptr;
             };
-            const std::string& target_pkg =
-                !node.package_scope.empty() ? node.package_scope : pkg_ctx;
-            if (!target_pkg.empty()) {
-              if (auto found = search_pkg_enums(target_pkg); found != nullptr) {
+            if (!node.package_scope.empty()) {
+              if (auto found = search_pkg_enums(node.package_scope); found != nullptr) {
                 return found;
               }
             } else {
+              if (!pkg_ctx.empty()) {
+                if (auto found = search_pkg_enums(pkg_ctx); found != nullptr) {
+                  return found;
+                }
+                if (const auto pit = elab_.packages.find(pkg_ctx);
+                    pit != elab_.packages.end() && pit->second != nullptr) {
+                  for (const lang::ModuleItem& pitem : pit->second->items) {
+                    if (const auto* imp = std::get_if<lang::ImportDecl>(&pitem.node);
+                        imp != nullptr &&
+                        (imp->symbol_name == "*" || imp->symbol_name == node.name)) {
+                      if (auto found = search_pkg_enums(imp->package_name); found != nullptr) {
+                        return found;
+                      }
+                    }
+                  }
+                }
+              }
               for (const lang::ImportDecl& imp : elab_.unit_imports) {
                 if (imp.symbol_name == "*" || imp.symbol_name == node.name) {
                   if (auto found = search_pkg_enums(imp.package_name); found != nullptr) {

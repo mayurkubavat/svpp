@@ -57,6 +57,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.9.0" date="2026-12-12">
+      <description>
+        <p>Table-driven IEEE 1800-2005 through 1800-2023 EditionPolicy and compile-time retirement support (inherited from svlang/sdk v0.10.0), IEEE 1800-2023 new(default) constructor forwarding, strict §26.6 package export encapsulation, and full IEEE 1800-2005..2023 conformance suite.</p>
+      </description>
+    </release>
     <release version="1.8.2" date="2026-12-11">
       <description>
         <p>IEEE 1800-2023 HVL conformance fixes: interface and virtual-interface packed struct member chains and >64-bit wide VIF transfers (§7.2.1/§25.9), $bits(typedef) in class-local constant ranges (§20.6.2), class-property dynamic/constant bit-select, part-select, and packed/unpacked struct field writes (§7.2/§7.4.6/§11.5.1), and class-embedded covergroup sampling and UCIS export (§19.3/§19.8).</p>

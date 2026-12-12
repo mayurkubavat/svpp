@@ -331,7 +331,7 @@ Result<ir::SvaSeqNodePtr> Lowerer::LowerSvaSeqNode(
       }
       // Check for named `sequence` reference or invocation.
       const lang::SvaNamedDecl* sdecl = nullptr;
-      const std::vector<lang::ExprPtr>* call_args = nullptr;
+      const decltype(lang::CallExpr::args)* call_args = nullptr;
       if (const auto* id = std::get_if<lang::IdentExpr>(&seq.expr->node);
           id != nullptr && id->package_scope.empty() && !arg_subst.contains(id->name)) {
         if (const auto it = named_decls.find(id->name);
@@ -531,7 +531,7 @@ Result<ir::SvaPropNodePtr> Lowerer::LowerSvaPropNode(
       if (prop.seq != nullptr && prop.seq->kind == lang::SvaSeqExpr::Kind::kBool &&
           prop.seq->expr != nullptr) {
         const lang::SvaNamedDecl* pdecl = nullptr;
-        const std::vector<lang::ExprPtr>* call_args = nullptr;
+        const decltype(lang::CallExpr::args)* call_args = nullptr;
         if (const auto* id = std::get_if<lang::IdentExpr>(&prop.seq->expr->node);
             id != nullptr && id->package_scope.empty() && !arg_subst.contains(id->name)) {
           if (const auto it = named_decls.find(id->name);

@@ -464,7 +464,7 @@ class Lowerer {
                                                             const lang::ResolvedType& rt,
                                                             std::optional<size_t> sidx,
                                                             std::string_view var_name) const;
-  [[nodiscard]] const std::vector<lang::RangeDim>* LookupTypedefUnpackedDims(
+  [[nodiscard]] const lang::CompactVector<lang::RangeDim>* LookupTypedefUnpackedDims(
       const lang::DataType& dt, std::optional<size_t> sidx) const;
   [[nodiscard]] Logic4 ComputeStructDefaultInit(const lang::DataType* ast_dt,
                                                 const lang::ResolvedType& rt,

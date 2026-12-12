@@ -759,11 +759,24 @@ CompileResult RunCompilePipeline(std::shared_ptr<lang::SourceManager> sm,
     return res;
   }
 
+  lang::LrmEdition effective_edition = options.lrm_edition;
+  if (effective_edition == lang::LrmEdition::kSv2023 &&
+      options.features.edition != lang::LrmEdition::kSv2023) {
+    effective_edition = options.features.edition;
+  }
+  lang::EditionPolicy effective_policy = options.edition_policy;
+  if (effective_policy == lang::EditionPolicy::All() &&
+      options.features.edition_policy != lang::EditionPolicy::All()) {
+    effective_policy = options.features.edition_policy;
+  }
+  effective_policy.default_edition = effective_edition;
+
   lang::PreprocessOptions pp_opts;
   pp_opts.initial_defines = options.defines;
   pp_opts.max_macro_expansions = options.max_macro_expansions;
   pp_opts.max_expanded_bytes = options.max_expanded_bytes;
   pp_opts.vcs_compat_ops = options.vcs_compat_ops;
+  pp_opts.edition_policy = effective_policy;
   pp_opts.diagnostics = &res.diagnostics;
   lang::Preprocessor pp(*res.sources, std::move(pp_opts));
   auto pp_out = pp.PreprocessFiles(fids);
@@ -776,7 +789,10 @@ CompileResult RunCompilePipeline(std::shared_ptr<lang::SourceManager> sm,
     return res;
   }
 
-  auto cu = lang::ParseTokens(*pp_out, options.features, res.sources.get(), &res.diagnostics);
+  lang::FeatureFlags parse_features = options.features;
+  parse_features.edition = effective_edition;
+  parse_features.edition_policy = effective_policy;
+  auto cu = lang::ParseTokens(*pp_out, parse_features, res.sources.get(), &res.diagnostics);
   if (!cu.has_value() || res.diagnostics.HasErrors()) {
     if (!res.diagnostics.HasErrors() && !cu.has_value()) {
       Diagnostic d = Diagnostic::FromError(cu.error());

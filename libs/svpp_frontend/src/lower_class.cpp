@@ -632,6 +632,9 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
           impl_pkg = oit->second.pkg_name;
         }
       }
+      if (m.name == "new" && m.has_default_ctor_arg && m.body.empty()) {
+        continue;
+      }
       const uint32_t id = RegisterSubprogramStub(cdef.name + "::" + m.name, impl_scope, *impl_decl);
       if (m.name == "new") {
         cdef.constructor_id = id;
@@ -675,6 +678,18 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
       }
       for (const auto& [mname, macc] : own_static_acc[ancestor]) {
         cdef.static_method_access.insert_or_assign(mname, macc);
+      }
+    }
+    if (!cdef.constructor_id.has_value() && class_ast_by_id_[ci] != nullptr) {
+      for (const lang::SubprogramDecl& m : class_ast_by_id_[ci]->methods) {
+        if (m.name == "new" && m.has_default_ctor_arg && m.body.empty()) {
+          for (size_t ancestor : chain) {
+            if (ancestor != ci && design_.classes[ancestor].constructor_id.has_value()) {
+              cdef.constructor_id = design_.classes[ancestor].constructor_id;
+            }
+          }
+          break;
+        }
       }
     }
   }
@@ -1006,9 +1021,9 @@ Status Lowerer::LowerAllSubprogramBodies() {
           arg_init = cv->Resize(art.width, art.is_signed);
         }
       }
-      const std::vector<lang::RangeDim>* td_udims =
+      const lang::CompactVector<lang::RangeDim>* td_udims =
           arg.unpacked_dims.empty() ? LookupTypedefUnpackedDims(arg.type, ps.scope_idx) : nullptr;
-      const std::vector<lang::RangeDim>& eff_udims =
+      const lang::CompactVector<lang::RangeDim>& eff_udims =
           (td_udims != nullptr) ? *td_udims : arg.unpacked_dims;
       const uint32_t slot =
           AddLocalSlot(fb, arg.name, art, std::move(arg_init), eff_udims, ps.scope_idx);

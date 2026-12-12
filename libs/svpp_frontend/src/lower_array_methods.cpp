@@ -224,7 +224,8 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerArrayMethodExpr(const lang
   }
 
   if (call.has_array_with && call.array_with_expr != nullptr && fb != nullptr) {
-    const std::string iter = call.array_with_iter.empty() ? "item" : call.array_with_iter;
+    const std::string iter =
+        call.array_with_iter.empty() ? std::string("item") : std::string(call.array_with_iter);
     auto saved_slots = fb->slot_by_name;
     auto saved_types = fb->type_by_name;
     auto saved_idx_slots = fb->array_with_index_slots;

@@ -125,15 +125,16 @@ ir::IrExprPtr Lowerer::TryLowerPackageConstIdent(const lang::IdentExpr& node,
     }
     return nullptr;
   };
-  const std::string& target_pkg = !node.package_scope.empty() ? node.package_scope : pkg_ctx;
-  if (!target_pkg.empty()) {
-    if (auto found = lookup_in_pkg(target_pkg); found != nullptr) {
+  if (!node.package_scope.empty()) {
+    return lookup_in_pkg(node.package_scope);
+  }
+  if (!pkg_ctx.empty()) {
+    if (auto found = lookup_in_pkg(pkg_ctx); found != nullptr) {
       return found;
     }
-  } else {
-    if (sidx.has_value() && *sidx < scopes_.size() && scopes_[*sidx].elab != nullptr &&
-        scopes_[*sidx].elab->decl != nullptr) {
-      for (const lang::ModuleItem& item : scopes_[*sidx].elab->decl->items) {
+    if (const auto pit = elab_.packages.find(pkg_ctx);
+        pit != elab_.packages.end() && pit->second != nullptr) {
+      for (const lang::ModuleItem& item : pit->second->items) {
         if (const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
             imp != nullptr && (imp->symbol_name == "*" || imp->symbol_name == node.name)) {
           if (auto found = lookup_in_pkg(imp->package_name); found != nullptr) {
@@ -142,11 +143,22 @@ ir::IrExprPtr Lowerer::TryLowerPackageConstIdent(const lang::IdentExpr& node,
         }
       }
     }
-    for (const lang::ImportDecl& imp : elab_.unit_imports) {
-      if (imp.symbol_name == "*" || imp.symbol_name == node.name) {
-        if (auto found = lookup_in_pkg(imp.package_name); found != nullptr) {
+  }
+  if (sidx.has_value() && *sidx < scopes_.size() && scopes_[*sidx].elab != nullptr &&
+      scopes_[*sidx].elab->decl != nullptr) {
+    for (const lang::ModuleItem& item : scopes_[*sidx].elab->decl->items) {
+      if (const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
+          imp != nullptr && (imp->symbol_name == "*" || imp->symbol_name == node.name)) {
+        if (auto found = lookup_in_pkg(imp->package_name); found != nullptr) {
           return found;
         }
+      }
+    }
+  }
+  for (const lang::ImportDecl& imp : elab_.unit_imports) {
+    if (imp.symbol_name == "*" || imp.symbol_name == node.name) {
+      if (auto found = lookup_in_pkg(imp.package_name); found != nullptr) {
+        return found;
       }
     }
   }
@@ -257,6 +269,22 @@ std::optional<ir::IrLvalue> Lowerer::TryLowerPackageVarLval(const lang::IdentExp
     if (const auto pit = pkg_signals_.find(target_pkg); pit != pkg_signals_.end()) {
       if (const auto it = pit->second.find(id.name); it != pit->second.end()) {
         return make_lval(it->second);
+      }
+    }
+    if (id.package_scope.empty()) {
+      if (const auto pit = elab_.packages.find(target_pkg);
+          pit != elab_.packages.end() && pit->second != nullptr) {
+        for (const lang::ModuleItem& item : pit->second->items) {
+          if (const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
+              imp != nullptr && (imp->symbol_name == "*" || imp->symbol_name == id.name)) {
+            if (const auto ipit = pkg_signals_.find(imp->package_name);
+                ipit != pkg_signals_.end()) {
+              if (const auto it = ipit->second.find(id.name); it != ipit->second.end()) {
+                return make_lval(it->second);
+              }
+            }
+          }
+        }
       }
     }
   }

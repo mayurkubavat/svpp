@@ -1,0 +1,1112 @@
+// =============================================================================
+// tests/sim/svpp_ieee_editions_test.cpp — IEEE 1800-2005 through IEEE 1800-2023
+//                                         EditionPolicy, Frontend & Sim Suite
+// =============================================================================
+
+#include <gtest/gtest.h>
+
+#include <sstream>
+#include <string>
+#include <string_view>
+
+#include "sv/sema/design_index.hpp"
+#include "sv/sema/type_resolver.hpp"
+#include "svpp/frontend/lower.hpp"
+#include "svpp/sim/kernel.hpp"
+
+namespace {
+
+using sv::DiagnosticCode;
+using sv::DiagnosticSeverity;
+using sv::sema::CallBinding;
+using sv::sema::DesignIndex;
+using sv::sema::Elaborate;
+using sv::sema::ElaborateOptions;
+using sv::sema::ScopeContext;
+using sv::sema::TypeResolver;
+using sv::syntax::EditionPolicy;
+using sv::syntax::FeatureFlags;
+using sv::syntax::IsKeywordInEdition;
+using sv::syntax::LrmEdition;
+using sv::syntax::LrmFeature;
+using sv::syntax::ParseSourceString;
+using sv::syntax::PreprocessOptions;
+using sv::syntax::SourceManager;
+using svpp::frontend::CompileOptions;
+using svpp::frontend::CompileResult;
+using svpp::sim::Kernel;
+
+CompileResult CompileSv(std::string_view src, std::string_view filename,
+                        LrmEdition edition = LrmEdition::kSv2023,
+                        EditionPolicy policy = EditionPolicy::All(), bool enable_crv = false,
+                        bool enable_coverage = false) {
+  CompileOptions opts;
+  opts.lrm_edition = edition;
+  opts.edition_policy = policy;
+  opts.features.enable_crv = enable_crv;
+  opts.features.enable_coverage = enable_coverage;
+  return svpp::frontend::CompileStringWithDiagnostics(std::string(filename), std::string(src),
+                                                      opts);
+}
+
+std::string FormatDiags(const CompileResult& res) {
+  std::ostringstream oss;
+  for (const auto& d : res.diagnostics.Diagnostics()) {
+    oss << "[" << svpp::DiagnosticCodeId(d.code) << "] " << d.message << " (L" << d.span.line
+        << ")\n";
+  }
+  return oss.str();
+}
+
+bool HasDiagCode(const CompileResult& res, DiagnosticCode code) {
+  for (const auto& d : res.diagnostics.Diagnostics()) {
+    if (d.code == code) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool HasDiagCodeWithSeverity(const CompileResult& res, DiagnosticCode code,
+                             DiagnosticSeverity sev) {
+  for (const auto& d : res.diagnostics.Diagnostics()) {
+    if (d.code == code && d.severity == sev) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// =============================================================================
+// 1. EditionPolicy: Disabling Older Standards, `begin_keywords`, & Feature Gates
+// =============================================================================
+
+TEST(SvppIeeeEditionsTest, EditionPolicyDisablesOlderEditionsAndBeginKeywords) {
+  // Policy factory methods and surgical retirement controls.
+  const EditionPolicy min2012 = EditionPolicy::MinEdition(LrmEdition::kSv2012);
+  EXPECT_FALSE(min2012.IsEditionEnabled(LrmEdition::kSv2005));
+  EXPECT_FALSE(min2012.IsEditionEnabled(LrmEdition::kSv2009));
+  EXPECT_TRUE(min2012.IsEditionEnabled(LrmEdition::kSv2012));
+  EXPECT_TRUE(min2012.IsEditionEnabled(LrmEdition::kSv2017));
+  EXPECT_TRUE(min2012.IsEditionEnabled(LrmEdition::kSv2023));
+
+  const EditionPolicy only2023 = EditionPolicy::Sv2023Only();
+  EXPECT_FALSE(only2023.IsEditionEnabled(LrmEdition::kSv2005));
+  EXPECT_FALSE(only2023.IsEditionEnabled(LrmEdition::kSv2009));
+  EXPECT_FALSE(only2023.IsEditionEnabled(LrmEdition::kSv2012));
+  EXPECT_FALSE(only2023.IsEditionEnabled(LrmEdition::kSv2017));
+  EXPECT_TRUE(only2023.IsEditionEnabled(LrmEdition::kSv2023));
+
+  EditionPolicy no2005 = EditionPolicy::All();
+  no2005.Disable(LrmEdition::kSv2005);
+  EXPECT_FALSE(no2005.IsEditionEnabled(LrmEdition::kSv2005));
+  EXPECT_TRUE(no2005.IsEditionEnabled(LrmEdition::kSv2009));
+
+  // Direct compile under disabled edition fails with E3017 (kElabDisabledEdition).
+  {
+    auto res =
+        CompileSv("module m; endmodule\n", "ed_disabled_direct.sv", LrmEdition::kSv2005, min2012);
+    ASSERT_FALSE(res.Ok());
+    EXPECT_TRUE(HasDiagCode(res, DiagnosticCode::kElabDisabledEdition)) << FormatDiags(res);
+  }
+
+  // `begin_keywords "1800-2005"` rejected under MinEdition(kSv2012) and Disable(kSv2005).
+  constexpr const char* kBegin2005Src = R"sv(
+`begin_keywords "1800-2005"
+module legacy_m;
+  wire a;
+endmodule
+`end_keywords
+)sv";
+  {
+    auto res = CompileSv(kBegin2005Src, "ed_begin_2005_min2012.sv", LrmEdition::kSv2023, min2012);
+    ASSERT_FALSE(res.Ok());
+    EXPECT_TRUE(HasDiagCode(res, DiagnosticCode::kElabDisabledEdition)) << FormatDiags(res);
+  }
+  {
+    auto res = CompileSv(kBegin2005Src, "ed_begin_2005_no2005.sv", LrmEdition::kSv2023, no2005);
+    ASSERT_FALSE(res.Ok());
+    EXPECT_TRUE(HasDiagCode(res, DiagnosticCode::kElabDisabledEdition)) << FormatDiags(res);
+  }
+
+  // `begin_keywords "1800-2012"` rejected under Sv2023Only(), while pure 2023 compiles & runs.
+  {
+    constexpr const char* kBegin2012Src = R"sv(
+`begin_keywords "1800-2012"
+module m12; endmodule
+`end_keywords
+)sv";
+    auto res = CompileSv(kBegin2012Src, "ed_begin_2012_only23.sv", LrmEdition::kSv2023, only2023);
+    ASSERT_FALSE(res.Ok());
+    EXPECT_TRUE(HasDiagCode(res, DiagnosticCode::kElabDisabledEdition)) << FormatDiags(res);
+  }
+  {
+    constexpr const char* kOk2023 = R"sv(
+module top;
+  initial begin
+    $display("SV2023_ONLY_OK");
+    $finish;
+  end
+endmodule
+)sv";
+    auto res = CompileSv(kOk2023, "ed_sv2023_only_ok.sv", LrmEdition::kSv2023, only2023);
+    ASSERT_TRUE(res.Ok()) << FormatDiags(res);
+    Kernel k(*res.design);
+    auto run = k.Run();
+    ASSERT_TRUE(run.has_value()) << run.error().Format();
+    EXPECT_EQ(run->stdout_text, "SV2023_ONLY_OK\n");
+  }
+
+  // DisableFeature(kSv2005Defparam) surgically rejects `defparam` even in IEEE 1800-2023.
+  {
+    constexpr const char* kDefparamSrc = R"sv(
+module sub #(parameter int W = 4) ();
+  initial $display("W=%0d", W);
+endmodule
+module top;
+  sub u0();
+  defparam u0.W = 8;
+endmodule
+)sv";
+    auto ok =
+        CompileSv(kDefparamSrc, "ed_defparam_ok.sv", LrmEdition::kSv2023, EditionPolicy::All());
+    ASSERT_TRUE(ok.Ok()) << FormatDiags(ok);
+
+    EditionPolicy no_defparam = EditionPolicy::All();
+    no_defparam.DisableFeature(LrmFeature::kSv2005Defparam);
+    auto rej = CompileSv(kDefparamSrc, "ed_defparam_rej.sv", LrmEdition::kSv2023, no_defparam);
+    ASSERT_FALSE(rej.Ok()) << "expected DisableFeature(kSv2005Defparam) to reject defparam";
+  }
+}
+
+// =============================================================================
+// 2. IEEE 1800-2005: Keyword Isolation, `alias`, `extern module`,
+//    `default_nettype none`, & `local`/`protected` Access Control
+// =============================================================================
+
+TEST(SvppIeeeEditionsTest, Sv2005KeywordIsolationAliasExternAndDefaultNettype) {
+  // Keyword table verification for IEEE 1800-2005.
+  EXPECT_FALSE(IsKeywordInEdition(LrmEdition::kSv2005, "checker"));
+  EXPECT_FALSE(IsKeywordInEdition(LrmEdition::kSv2005, "let"));
+  EXPECT_FALSE(IsKeywordInEdition(LrmEdition::kSv2005, "unique0"));
+  EXPECT_FALSE(IsKeywordInEdition(LrmEdition::kSv2005, "nettype"));
+  EXPECT_FALSE(IsKeywordInEdition(LrmEdition::kSv2005, "soft"));
+
+  // Under 1800-2005, `checker`, `let`, `unique0`, `nettype`, `soft` are legal identifiers.
+  {
+    constexpr const char* kKw2005Src = R"sv(
+`begin_keywords "1800-2005"
+module top;
+  int checker;
+  int let;
+  int unique0;
+  int nettype;
+  int soft;
+  initial begin
+    checker = 1;
+    let = 2;
+    unique0 = 3;
+    nettype = 4;
+    soft = 5;
+    $display("KW2005=%0d", checker + let + unique0 + nettype + soft);
+    $finish;
+  end
+endmodule
+`end_keywords
+)sv";
+    auto res = CompileSv(kKw2005Src, "sv2005_kw_iso.sv", LrmEdition::kSv2005);
+    ASSERT_TRUE(res.Ok()) << FormatDiags(res);
+    Kernel k(*res.design);
+    auto run = k.Run();
+    ASSERT_TRUE(run.has_value()) << run.error().Format();
+    EXPECT_EQ(run->stdout_text, "KW2005=15\n");
+  }
+
+  // `extern module` + net `alias` under IEEE 1800-2005 (compile/elab + simulation).
+  {
+    constexpr const char* kAliasExternSrc = R"sv(
+extern module sub_elem #(parameter int W = 8) (
+  input  logic [W-1:0] a,
+  output logic [W-1:0] y
+);
+extern interface bus_proto;
+extern program tb_proto;
+
+module sub_elem #(parameter int W = 8) (
+  input  logic [W-1:0] a,
+  output logic [W-1:0] y
+);
+  assign y = a + 8'd1;
+endmodule
+
+module top;
+  wire [7:0] w0, w1, w2;
+  wire [7:0] out_y;
+  alias w0 = w1 = w2;
+  assign w0 = 8'd41;
+  sub_elem #(.W(8)) u_sub (.a(w0), .y(out_y));
+  initial begin
+    #1;
+    $display("EXTERN_SUB=%0d", out_y);
+    $finish;
+  end
+endmodule
+)sv";
+    auto res = CompileSv(kAliasExternSrc, "sv2005_alias_extern.sv", LrmEdition::kSv2005);
+    ASSERT_TRUE(res.Ok()) << FormatDiags(res);
+    Kernel k(*res.design);
+    auto run = k.Run();
+    ASSERT_TRUE(run.has_value()) << run.error().Format();
+    EXPECT_EQ(run->stdout_text, "EXTERN_SUB=42\n");
+  }
+
+  // `default_nettype none`: explicit wires succeed; undeclared net fails with E3018.
+  {
+    constexpr const char* kDntOk = R"sv(
+`default_nettype none
+module leaf(input wire a, output wire y);
+  assign y = a;
+endmodule
+module top;
+  wire in_w;
+  wire out_w;
+  assign in_w = 1'b1;
+  leaf u0(.a(in_w), .y(out_w));
+  initial begin
+    #1;
+    $display("DNT=%0b", out_w);
+    $finish;
+  end
+endmodule
+)sv";
+    auto ok = CompileSv(kDntOk, "sv2005_dnt_ok.sv", LrmEdition::kSv2005);
+    ASSERT_TRUE(ok.Ok()) << FormatDiags(ok);
+    Kernel k(*ok.design);
+    auto run = k.Run();
+    ASSERT_TRUE(run.has_value()) << run.error().Format();
+    EXPECT_EQ(run->stdout_text, "DNT=1\n");
+
+    constexpr const char* kDntBad = R"sv(
+`default_nettype none
+module top(input wire a);
+  assign undeclared_net = a;
+endmodule
+)sv";
+    auto bad = CompileSv(kDntBad, "sv2005_dnt_bad.sv", LrmEdition::kSv2005);
+    ASSERT_FALSE(bad.Ok());
+    EXPECT_TRUE(HasDiagCode(bad, DiagnosticCode::kElabDefaultNettypeNone)) << FormatDiags(bad);
+  }
+
+  // `local` / `protected` class member access control (IEEE 1800 §8.18, E3020).
+  {
+    constexpr const char* kAccOk = R"sv(
+package acc_ok_pkg;
+  class Base;
+    local int priv_val;
+    protected int prot_val;
+    int pub_val;
+    function new();
+      priv_val = 10;
+      prot_val = 20;
+      pub_val = 30;
+    endfunction
+    local function int priv_fn();
+      return priv_val;
+    endfunction
+    protected function int prot_fn();
+      return prot_val;
+    endfunction
+    function int read_priv();
+      return this.priv_val + priv_fn();
+    endfunction
+  endclass
+
+  class Derived extends Base;
+    function new();
+      super.new();
+    endfunction
+    function int read_prot();
+      return this.prot_val + this.prot_fn() + pub_val;
+    endfunction
+  endclass
+endpackage
+
+module top;
+  import acc_ok_pkg::*;
+  initial begin
+    automatic Derived d = new();
+    $display("ACC=%0d,%0d", d.read_priv(), d.read_prot());
+    $finish;
+  end
+endmodule
+)sv";
+    auto ok = CompileSv(kAccOk, "sv2005_acc_ok.sv", LrmEdition::kSv2005);
+    ASSERT_TRUE(ok.Ok()) << FormatDiags(ok);
+    Kernel k(*ok.design);
+    auto run = k.Run();
+    ASSERT_TRUE(run.has_value()) << run.error().Format();
+    EXPECT_EQ(run->stdout_text, "ACC=20,70\n");
+
+    constexpr const char* kAccBadLocal = R"sv(
+package acc_bad_local_pkg;
+  class Vault;
+    local int secret;
+  endclass
+endpackage
+module top;
+  import acc_bad_local_pkg::*;
+  initial begin
+    automatic Vault v = new();
+    $display("%0d", v.secret);
+  end
+endmodule
+)sv";
+    auto bad_l = CompileSv(kAccBadLocal, "sv2005_acc_bad_local.sv", LrmEdition::kSv2005);
+    ASSERT_FALSE(bad_l.Ok());
+    EXPECT_TRUE(HasDiagCode(bad_l, DiagnosticCode::kElabAccessViolation)) << FormatDiags(bad_l);
+
+    constexpr const char* kAccBadProt = R"sv(
+package acc_bad_prot_pkg;
+  class Owner;
+    protected int guard_val;
+  endclass
+  class Outsider;
+    function int steal(Owner o);
+      return o.guard_val;
+    endfunction
+  endclass
+endpackage
+module top; endmodule
+)sv";
+    auto bad_p = CompileSv(kAccBadProt, "sv2005_acc_bad_prot.sv", LrmEdition::kSv2005);
+    ASSERT_FALSE(bad_p.Ok());
+    EXPECT_TRUE(HasDiagCode(bad_p, DiagnosticCode::kElabAccessViolation)) << FormatDiags(bad_p);
+  }
+}
+
+// =============================================================================
+// 3. IEEE 1800-2009: Keyword Isolation, `package export`, `unique0`, `let`,
+//    `checker`, `default disable iff`, & SVA Formal Arguments
+// =============================================================================
+
+TEST(SvppIeeeEditionsTest, Sv2009CheckerLetUnique0PackageExportAndSvaFormals) {
+  // Keyword isolation: 2009 keywords active; 2012 keywords (`nettype`, `implements`, `soft`)
+  // remain legal identifiers under IEEE 1800-2009.
+  EXPECT_TRUE(IsKeywordInEdition(LrmEdition::kSv2009, "checker"));
+  EXPECT_TRUE(IsKeywordInEdition(LrmEdition::kSv2009, "let"));
+  EXPECT_TRUE(IsKeywordInEdition(LrmEdition::kSv2009, "unique0"));
+  EXPECT_FALSE(IsKeywordInEdition(LrmEdition::kSv2009, "nettype"));
+  EXPECT_FALSE(IsKeywordInEdition(LrmEdition::kSv2009, "implements"));
+  EXPECT_FALSE(IsKeywordInEdition(LrmEdition::kSv2009, "soft"));
+
+  {
+    constexpr const char* kKw2009Iso = R"sv(
+module top;
+  int nettype;
+  int implements;
+  int soft;
+  initial begin
+    nettype = 7;
+    implements = 8;
+    soft = 9;
+    $display("KW2009=%0d", nettype + implements + soft);
+    $finish;
+  end
+endmodule
+)sv";
+    auto res = CompileSv(kKw2009Iso, "sv2009_kw_iso.sv", LrmEdition::kSv2009);
+    ASSERT_TRUE(res.Ok()) << FormatDiags(res);
+    Kernel k(*res.design);
+    auto run = k.Run();
+    ASSERT_TRUE(run.has_value()) << run.error().Format();
+    EXPECT_EQ(run->stdout_text, "KW2009=24\n");
+  }
+
+  // `package export`, `unique0`, `let`, `checker`, `default disable iff`, and SVA formals.
+  {
+    constexpr const char* kSv2009Src = R"sv(
+package p_base;
+  localparam int BASE_W = 12;
+  typedef logic [BASE_W-1:0] word_t;
+  function automatic int twice(int v);
+    return v * 2;
+  endfunction
+endpackage
+
+package p_reexp;
+  import p_base::*;
+  export p_base::BASE_W;
+  export p_base::word_t;
+  export p_base::twice;
+endpackage
+
+package p_star;
+  import p_base::*;
+  export *::*;
+endpackage
+
+checker chk_basic(input logic clk_i, input logic sig_i);
+  assert property (@(posedge clk_i) sig_i == sig_i);
+endchecker
+
+module top;
+  import p_reexp::*;
+  localparam int W_CHECK = BASE_W;
+  localparam int TW_CHECK = twice(5);
+  word_t bus_data;
+
+  logic clk = 1'b0;
+  logic rst = 1'b0;
+  logic req = 1'b1;
+  logic ack = 1'b0;
+  logic y;
+
+  let add1(x) = x + 1;
+  default disable iff (rst);
+
+  chk_basic u_chk(.clk_i(clk), .sig_i(req));
+
+  sequence s_handshake(local input logic a, event ev = posedge clk, untyped b = ack);
+    @(ev) a ##1 b;
+  endsequence
+
+  property p_check(sequence s_in, property p_in = req, logic clk_arg = $inferred_clock,
+                   logic dis_arg = $inferred_disable);
+    @(posedge clk_arg) disable iff (dis_arg) s_in |-> p_in;
+  endproperty
+
+  always_comb begin
+    unique0 if (req) y = 1'b1;
+    else if (ack) y = 1'b0;
+    else y = 1'b0;
+  end
+
+  initial begin
+    #1;
+    $display("SV2009=%0d,%0d,%0b", W_CHECK, TW_CHECK, y);
+    $finish;
+  end
+endmodule
+)sv";
+    auto res = CompileSv(kSv2009Src, "sv2009_features.sv", LrmEdition::kSv2009);
+    ASSERT_TRUE(res.Ok()) << FormatDiags(res);
+    Kernel k(*res.design);
+    auto run = k.Run();
+    ASSERT_TRUE(run.has_value()) << run.error().Format();
+    EXPECT_EQ(run->stdout_text, "SV2009=12,10,1\n");
+  }
+
+  // Negative: 2009 constructs rejected under IEEE 1800-2005 edition.
+  {
+    auto r1 = CompileSv(
+        "package p1; endpackage package p2; export p1::*; endpackage\n"
+        "module top; endmodule\n",
+        "sv2009_rej_export.sv", LrmEdition::kSv2005);
+    EXPECT_FALSE(r1.Ok());
+
+    auto r2 = CompileSv("module top; let f(x) = x + 1; endmodule\n", "sv2009_rej_let.sv",
+                        LrmEdition::kSv2005);
+    EXPECT_FALSE(r2.Ok());
+
+    auto r3 = CompileSv("module top(input logic rst); default disable iff (rst); endmodule\n",
+                        "sv2009_rej_defdis.sv", LrmEdition::kSv2005);
+    EXPECT_FALSE(r3.Ok());
+
+    auto r4 = CompileSv("module top; logic c; initial c = $inferred_clock; endmodule\n",
+                        "sv2009_rej_infclk.sv", LrmEdition::kSv2005);
+    EXPECT_FALSE(r4.Ok());
+  }
+}
+
+// =============================================================================
+// 4. IEEE 1800-2012: `interface class` Conformance (E3019), `nettype`,
+//    & `interconnect`
+// =============================================================================
+
+TEST(SvppIeeeEditionsTest, Sv2012InterfaceClassConformanceNettypeAndInterconnect) {
+  // Positive: `interface class` hierarchy + concrete `implements` + `nettype` + `interconnect`.
+  {
+    constexpr const char* kOk2012 = R"sv(
+package ic_ok_pkg;
+  interface class IRoot;
+    typedef int tag_t;
+    pure virtual function void reset_it();
+  endclass
+
+  interface class IExt extends IRoot;
+    pure virtual function tag_t get_tag();
+  endclass
+
+  class Concrete implements IExt;
+    int val = 7;
+    virtual function void reset_it();
+      val = 0;
+    endfunction
+    virtual function int get_tag();
+      return val;
+    endfunction
+  endclass
+
+  nettype int int_nt;
+endpackage
+
+module top;
+  import ic_ok_pkg::*;
+  int_nt bus;
+  interconnect ic_wire;
+  assign bus = 55;
+  initial begin
+    automatic Concrete c = new();
+    #1;
+    $display("SV2012 tag=%0d bus=%0d", c.get_tag(), bus);
+    $finish;
+  end
+endmodule
+)sv";
+    auto ok = CompileSv(kOk2012, "sv2012_ok.sv", LrmEdition::kSv2012);
+    ASSERT_TRUE(ok.Ok()) << FormatDiags(ok);
+    Kernel k(*ok.design);
+    auto run = k.Run();
+    ASSERT_TRUE(run.has_value()) << run.error().Format();
+    EXPECT_EQ(run->stdout_text, "SV2012 tag=7 bus=55\n");
+  }
+
+  // Negative (a1): `interface class` with data property -> E3019.
+  {
+    constexpr const char* kBadProp = R"sv(
+interface class IBadProp;
+  int illegal_data;
+  pure virtual function void f();
+endclass
+module top; endmodule
+)sv";
+    auto res = CompileSv(kBadProp, "sv2012_ic_bad_prop.sv", LrmEdition::kSv2012);
+    ASSERT_FALSE(res.Ok());
+    EXPECT_TRUE(HasDiagCode(res, DiagnosticCode::kElabInterfaceClassConformance))
+        << FormatDiags(res);
+  }
+
+  // Negative (a2): `interface class` with non-pure method -> E3019.
+  {
+    constexpr const char* kBadMethod = R"sv(
+interface class IBadMethod;
+  virtual function void not_pure();
+  endfunction
+endclass
+module top; endmodule
+)sv";
+    auto res = CompileSv(kBadMethod, "sv2012_ic_bad_method.sv", LrmEdition::kSv2012);
+    ASSERT_FALSE(res.Ok());
+    EXPECT_TRUE(HasDiagCode(res, DiagnosticCode::kElabInterfaceClassConformance))
+        << FormatDiags(res);
+  }
+
+  // Negative (b): concrete class missing transitive pure virtual method -> E3019.
+  {
+    constexpr const char* kMissingImpl = R"sv(
+interface class IA;
+  pure virtual function void must_impl_a();
+endclass
+interface class IB extends IA;
+  pure virtual function void must_impl_b();
+endclass
+class Incomplete implements IB;
+  virtual function void must_impl_b();
+  endfunction
+endclass
+module top; endmodule
+)sv";
+    auto res = CompileSv(kMissingImpl, "sv2012_ic_missing_impl.sv", LrmEdition::kSv2012);
+    ASSERT_FALSE(res.Ok());
+    EXPECT_TRUE(HasDiagCode(res, DiagnosticCode::kElabInterfaceClassConformance))
+        << FormatDiags(res);
+  }
+
+  // Negative (c1): concrete class `extends` an `interface class` -> E3019.
+  {
+    constexpr const char* kBadExt = R"sv(
+interface class IIface;
+  pure virtual function void f();
+endclass
+class BadExt extends IIface;
+  virtual function void f();
+  endfunction
+endclass
+module top; endmodule
+)sv";
+    auto res = CompileSv(kBadExt, "sv2012_ic_bad_ext.sv", LrmEdition::kSv2012);
+    ASSERT_FALSE(res.Ok());
+    EXPECT_TRUE(HasDiagCode(res, DiagnosticCode::kElabInterfaceClassConformance))
+        << FormatDiags(res);
+  }
+
+  // Negative (c2): `interface class` `implements` another `interface class` -> E3019.
+  {
+    constexpr const char* kBadImpl = R"sv(
+interface class IBase;
+  pure virtual function void f();
+endclass
+interface class IBad implements IBase;
+  pure virtual function void g();
+endclass
+module top; endmodule
+)sv";
+    auto res = CompileSv(kBadImpl, "sv2012_ic_bad_impl.sv", LrmEdition::kSv2012);
+    ASSERT_FALSE(res.Ok());
+    EXPECT_TRUE(HasDiagCode(res, DiagnosticCode::kElabInterfaceClassConformance))
+        << FormatDiags(res);
+  }
+
+  // Edition gating: 2012 constructs rejected under IEEE 1800-2009.
+  {
+    auto r1 = CompileSv(
+        "interface class I; pure virtual function void f(); endclass\nmodule top; endmodule\n",
+        "sv2012_rej_ic.sv", LrmEdition::kSv2009);
+    EXPECT_FALSE(r1.Ok());
+
+    auto r2 = CompileSv("module top; nettype real rn; endmodule\n", "sv2012_rej_nettype.sv",
+                        LrmEdition::kSv2009);
+    EXPECT_FALSE(r2.Ok());
+
+    auto r3 = CompileSv("module top; interconnect w; endmodule\n", "sv2012_rej_interconnect.sv",
+                        LrmEdition::kSv2009);
+    EXPECT_FALSE(r3.Ok());
+  }
+}
+
+// =============================================================================
+// 5. IEEE 1800-2017: Deferred Assertions (`assert #0`, `assert final`) & Casts
+// =============================================================================
+
+TEST(SvppIeeeEditionsTest, Sv2017DeferredAssertionsAndCasts) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  logic [7:0] a = 8'hAB;
+  logic [7:0] y;
+
+  localparam int C1 = int'(8'hFF);
+  localparam logic [3:0] C2 = 4'(8'hAB);
+  localparam int C3 = signed'(4'b1111);
+
+  assert final (a == a);
+  assume #0 (a == a);
+  cover final (a != 8'h00);
+
+  always_comb begin
+    y = logic [7:0]'(a);
+    assert #0 (y == a);
+    assert final (y == a);
+  end
+
+  initial begin
+    #1;
+    $display("SV2017 C1=%0d C2=%0h C3=%0d Y=%0h", C1, C2, C3, y);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto res = CompileSv(kSrc, "sv2017_deferred_casts.sv", LrmEdition::kSv2017);
+  ASSERT_TRUE(res.Ok()) << FormatDiags(res);
+  Kernel k(*res.design);
+  auto run = k.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(run->stdout_text, "SV2017 C1=255 C2=b C3=-1 Y=ab\n");
+
+  // `assert final` requires IEEE 1800-2012+ (rejected in IEEE 1800-2009).
+  {
+    auto rej = CompileSv("module m(input logic a); assert final (a); endmodule\n",
+                         "sv2017_rej_assert_final.sv", LrmEdition::kSv2009);
+    EXPECT_FALSE(rej.Ok());
+  }
+}
+
+// =============================================================================
+// 6. IEEE 1800-2023: Triple-Quoted Strings, Override Specifiers, `new(default)`,
+//    `weak_reference`, `array::map`, `type()` Ops, Restricted Type Params,
+//    `union soft packed`, Elab `$error`, & `` `ifdef `` Boolean Expressions
+// =============================================================================
+
+TEST(SvppIeeeEditionsTest, Sv2023TripleQuoteOverridesWeakRefArrayMapAndTypeOps) {
+  // (a) Triple-quoted multiline strings (full compile + simulation) + 2017 rejection.
+  {
+    constexpr const char* kTqSrc = R"sv(
+module top;
+  string s;
+  initial begin
+    s = """alpha
+beta""";
+    $display("TQ=%0d", s.len());
+    $finish;
+  end
+endmodule
+)sv";
+    auto ok = CompileSv(kTqSrc, "sv2023_tq_ok.sv", LrmEdition::kSv2023);
+    ASSERT_TRUE(ok.Ok()) << FormatDiags(ok);
+    Kernel k(*ok.design);
+    auto run = k.Run();
+    ASSERT_TRUE(run.has_value()) << run.error().Format();
+    EXPECT_EQ(run->stdout_text, "TQ=10\n");
+
+    auto rej = CompileSv(kTqSrc, "sv2023_tq_rej17.sv", LrmEdition::kSv2017);
+    EXPECT_FALSE(rej.Ok());
+  }
+
+  // (b) Override specifiers (`:initial`, `:extends`, `:final`) + `new(default)` forwarding
+  //     (compile/elab + simulation) + 2017 rejection.
+  {
+    constexpr const char* kOverrideCtorSrc = R"sv(
+class Base;
+  int v;
+  function new(int init_v = 9);
+    v = init_v;
+  endfunction
+  virtual function :initial int step();
+    return v;
+  endfunction
+endclass
+
+class Mid extends Base;
+  function new(default);
+  endfunction
+  virtual function :extends :final int step();
+    return v + 1;
+  endfunction
+endclass
+
+module top;
+  initial begin
+    automatic Mid m = new(41);
+    $display("OV=%0d", m.step());
+    $finish;
+  end
+endmodule
+)sv";
+    auto ok = CompileSv(kOverrideCtorSrc, "sv2023_override_ctor.sv", LrmEdition::kSv2023);
+    ASSERT_TRUE(ok.Ok()) << FormatDiags(ok);
+    Kernel k(*ok.design);
+    auto run = k.Run();
+    ASSERT_TRUE(run.has_value()) << run.error().Format();
+    EXPECT_EQ(run->stdout_text, "OV=42\n");
+
+    auto rej_ov = CompileSv(R"sv(
+class B;
+  virtual function :initial void f(); endfunction
+endclass
+module top; endmodule
+)sv",
+                            "sv2023_override_rej17.sv", LrmEdition::kSv2017);
+    EXPECT_FALSE(rej_ov.Ok());
+
+    auto rej_ctor = CompileSv(R"sv(
+class B;
+  function new(int a = 0); endfunction
+endclass
+class D extends B;
+  function new(default); endfunction
+endclass
+module top; endmodule
+)sv",
+                              "sv2023_new_default_rej17.sv", LrmEdition::kSv2017);
+    EXPECT_FALSE(rej_ctor.Ok());
+  }
+
+  // (c) `weak_reference#(T)` & `array::map`: frontend parse, elaboration, and semantic call
+  //     binding (`sv::sema::TypeResolver`) verified in IEEE 1800-2023; 2017 edition rejected.
+  //     (Runtime IR lowering for `weak_reference` and `array::map` is not yet implemented in
+  //     `svpp_sim`, so this block explicitly verifies frontend parse + sema + edition gating.)
+  {
+    constexpr const char* kWrMapSrc = R"sv(
+package wr_pkg;
+  class MyItem;
+    int id;
+  endclass
+endpackage
+
+module top;
+  import wr_pkg::*;
+  initial begin
+    automatic MyItem it;
+    automatic weak_reference #(MyItem) wr1;
+    automatic std::weak_reference #(MyItem) wr2;
+    automatic longint wid;
+    automatic int arr[4];
+    automatic int mapped[$];
+
+    it = wr1.get();
+    wr1.clear();
+    wid = wr2.get_id();
+    mapped = arr.map(x) with (x * 2);
+  end
+endmodule
+)sv";
+    SourceManager sm;
+    PreprocessOptions pp_opts;
+    pp_opts.edition_policy = EditionPolicy::All(LrmEdition::kSv2023);
+    FeatureFlags flags;
+    flags.edition = LrmEdition::kSv2023;
+    flags.edition_policy = pp_opts.edition_policy;
+    auto cu = ParseSourceString(sm, "sv2023_wr_map.sv", kWrMapSrc, pp_opts, flags);
+    ASSERT_TRUE(cu.has_value()) << cu.error().Format();
+    auto elab = Elaborate(*cu, ElaborateOptions{.sources = &sm});
+    ASSERT_TRUE(elab.has_value()) << elab.error().Format();
+
+    const DesignIndex idx = DesignIndex::Build(*cu);
+    const TypeResolver resolver(idx);
+    const auto* top_mod = idx.FindModule("top");
+    ASSERT_NE(top_mod, nullptr);
+    ScopeContext ctx = resolver.MakeModuleScope(top_mod->id);
+
+    bool bound_get = false;
+    bool bound_clear = false;
+    bool bound_get_id = false;
+    bool bound_map = false;
+    for (const auto& item : cu->modules[0].items) {
+      if (const auto* proc = std::get_if<sv::syntax::ProcessDecl>(&item.node);
+          proc != nullptr && proc->body != nullptr) {
+        if (const auto* blk = std::get_if<sv::syntax::BlockStmt>(&proc->body->node);
+            blk != nullptr) {
+          for (const auto& lv : blk->local_vars) {
+            ctx.local_vars.insert_or_assign(lv.name, &lv);
+          }
+          auto check_call = [&](const sv::syntax::CallExpr& call) {
+            const CallBinding cb = resolver.BindCall(call, ctx);
+            if (cb.formatted_callee == "weak_reference::get") {
+              bound_get = cb.is_bound && (cb.return_type_name == "MyItem");
+            } else if (cb.formatted_callee == "weak_reference::clear") {
+              bound_clear = cb.is_bound && (cb.return_type_name == "void");
+            } else if (cb.formatted_callee == "weak_reference::get_id") {
+              bound_get_id = cb.is_bound && (cb.return_type_name == "longint");
+            } else if (cb.formatted_callee.ends_with(".map")) {
+              bound_map = cb.is_bound && (cb.return_type.width == 32u);
+            }
+          };
+          for (const auto& st : blk->stmts) {
+            if (const auto* as = std::get_if<sv::syntax::AssignStmt>(&st->node);
+                as != nullptr && as->rhs != nullptr) {
+              if (const auto* call = std::get_if<sv::syntax::CallExpr>(&as->rhs->node);
+                  call != nullptr) {
+                check_call(*call);
+              }
+            } else if (const auto* es = std::get_if<sv::syntax::ExprStmt>(&st->node);
+                       es != nullptr && es->expr != nullptr) {
+              if (const auto* call = std::get_if<sv::syntax::CallExpr>(&es->expr->node);
+                  call != nullptr) {
+                check_call(*call);
+              }
+            }
+          }
+        }
+      }
+    }
+    EXPECT_TRUE(bound_get);
+    EXPECT_TRUE(bound_clear);
+    EXPECT_TRUE(bound_get_id);
+    EXPECT_TRUE(bound_map);
+
+    auto rej_wr =
+        CompileSv("class C; endclass\nmodule top; std::weak_reference #(C) w; endmodule\n",
+                  "sv2023_wr_rej17.sv", LrmEdition::kSv2017);
+    EXPECT_FALSE(rej_wr.Ok());
+
+    auto rej_map =
+        CompileSv("module top; int a[2], b[$]; initial b = a.map(x) with (x + 1); endmodule\n",
+                  "sv2023_map_rej17.sv", LrmEdition::kSv2017);
+    EXPECT_FALSE(rej_map.Ok());
+  }
+
+  // (d) `type(a) == type(b)`, `type(a + b)`, & restricted type parameters (pos + neg + 2017 rej).
+  {
+    constexpr const char* kTypeOpsOk = R"sv(
+package rtp_pkg;
+  typedef enum logic [1:0] { S_IDLE = 0, S_RUN = 1 } state_e;
+  typedef struct packed { logic [7:0] a; logic [7:0] b; } pair_s;
+  interface class IRunner;
+    pure virtual function void run();
+  endclass
+  class MyRunner implements IRunner;
+    virtual function void run();
+    endfunction
+  endclass
+endpackage
+
+module worker #(
+  parameter type enum E_T = rtp_pkg::state_e,
+  parameter type struct S_T = rtp_pkg::pair_s,
+  parameter type class C_T = rtp_pkg::MyRunner,
+  parameter type interface class IC_T = rtp_pkg::IRunner
+) ();
+  E_T st;
+  S_T pr;
+endmodule
+
+module top;
+  import rtp_pkg::*;
+  typedef logic [7:0] byte_t;
+  localparam bit SAME_ALIAS = (type(byte_t) == type(logic [7:0]));
+  localparam bit DIFF_WIDTH = (type(byte_t) == type(logic [15:0]));
+  localparam bit DIFF_STATE = (type(byte_t) != type(bit [7:0]));
+  localparam bit SAME_INT   = (type(int) == type(bit signed [31:0]));
+
+  logic [7:0] a;
+  logic [15:0] b;
+  type(a + b) sum_w;
+
+  worker #(.E_T(state_e), .S_T(pair_s), .C_T(MyRunner), .IC_T(IRunner)) u_ok();
+
+  initial begin
+    $display("TYPEOPS=%0b,%0b,%0b,%0b W=%0d",
+             SAME_ALIAS, DIFF_WIDTH, DIFF_STATE, SAME_INT, $bits(sum_w));
+    $finish;
+  end
+endmodule
+)sv";
+    auto ok = CompileSv(kTypeOpsOk, "sv2023_typeops_ok.sv", LrmEdition::kSv2023);
+    ASSERT_TRUE(ok.Ok()) << FormatDiags(ok);
+    Kernel k(*ok.design);
+    auto run = k.Run();
+    ASSERT_TRUE(run.has_value()) << run.error().Format();
+    EXPECT_EQ(run->stdout_text, "TYPEOPS=1,0,1,1 W=16\n");
+
+    // Negative: `parameter type enum` overridden with `int` -> E3021.
+    constexpr const char* kBadRtp = R"sv(
+module sub #(parameter type enum E_T = enum { A, B }) ();
+endmodule
+module top;
+  sub #(.E_T(int)) u_bad();
+endmodule
+)sv";
+    auto bad = CompileSv(kBadRtp, "sv2023_rtp_bad.sv", LrmEdition::kSv2023);
+    ASSERT_FALSE(bad.Ok());
+    EXPECT_TRUE(HasDiagCode(bad, DiagnosticCode::kElabRestrictedTypeParam)) << FormatDiags(bad);
+
+    auto rej17 = CompileSv("module m #(parameter type enum T = int) (); endmodule\n",
+                           "sv2023_rtp_rej17.sv", LrmEdition::kSv2017);
+    EXPECT_FALSE(rej17.Ok());
+  }
+
+  // (e) `union soft packed` (positive compile + sim, 2017 rejection).
+  {
+    constexpr const char* kSoftUnion = R"sv(
+module top;
+  typedef union soft packed {
+    logic [7:0] a;
+    logic [3:0] b;
+  } u_soft_t;
+  u_soft_t u;
+  initial begin
+    u.a = 8'h5A;
+    $display("SOFTU=%0h", u.a);
+    $finish;
+  end
+endmodule
+)sv";
+    auto ok = CompileSv(kSoftUnion, "sv2023_soft_union_ok.sv", LrmEdition::kSv2023);
+    ASSERT_TRUE(ok.Ok()) << FormatDiags(ok);
+    Kernel k(*ok.design);
+    auto run = k.Run();
+    ASSERT_TRUE(run.has_value()) << run.error().Format();
+    EXPECT_EQ(run->stdout_text, "SOFTU=5a\n");
+
+    auto rej17 = CompileSv(kSoftUnion, "sv2023_soft_union_rej17.sv", LrmEdition::kSv2017);
+    EXPECT_FALSE(rej17.Ok());
+  }
+
+  // (f) Elaboration severity tasks (`$error` in active vs inactive generate branch).
+  {
+    constexpr const char* kElabSevOk = R"sv(
+module top #(parameter int W = 8) ();
+  generate
+    if (W == 0) begin : g_dead
+      $error("dead branch must not fire");
+    end else begin : g_live
+      $warning("elab width %0d", W);
+      $info("elab note %0d", W);
+    end
+  endgenerate
+  initial begin
+    $display("ELAB_SEV_OK=%0d", W);
+    $finish;
+  end
+endmodule
+)sv";
+    auto ok = CompileSv(kElabSevOk, "sv2023_elab_sev_ok.sv", LrmEdition::kSv2023);
+    ASSERT_TRUE(ok.Ok()) << FormatDiags(ok);
+    EXPECT_TRUE(HasDiagCodeWithSeverity(ok, DiagnosticCode::kElabSeverityTask,
+                                        DiagnosticSeverity::kWarning))
+        << FormatDiags(ok);
+    Kernel k(*ok.design);
+    auto run = k.Run();
+    ASSERT_TRUE(run.has_value()) << run.error().Format();
+    EXPECT_EQ(run->stdout_text, "ELAB_SEV_OK=8\n");
+
+    constexpr const char* kElabSevErr = R"sv(
+module top #(parameter int W = 16) ();
+  generate
+    if (W > 8) begin : g_bad
+      $error("unsupported width %0d", W);
+    end
+  endgenerate
+endmodule
+)sv";
+    auto err = CompileSv(kElabSevErr, "sv2023_elab_sev_err.sv", LrmEdition::kSv2023);
+    ASSERT_FALSE(err.Ok());
+    EXPECT_TRUE(
+        HasDiagCodeWithSeverity(err, DiagnosticCode::kElabSeverityTask, DiagnosticSeverity::kError))
+        << FormatDiags(err);
+    EXPECT_NE(FormatDiags(err).find("unsupported width 16"), std::string::npos) << FormatDiags(err);
+  }
+
+  // (g) IEEE 1800-2023 §22.6 `` `ifdef `` boolean operators (`!`, `&&`, `||`, `->`, `<->`, `()`).
+  {
+    constexpr const char* kIfdefBoolSrc = R"sv(
+`define FEAT_A
+`define FEAT_B
+module top;
+  localparam int MASK =
+`ifdef (FEAT_A && FEAT_B)
+    1
+`else
+    0
+`endif
+  +
+`ifdef (!FEAT_C && (FEAT_A || FEAT_D))
+    2
+`else
+    0
+`endif
+  +
+`ifdef (FEAT_C -> FEAT_D)
+    4
+`else
+    0
+`endif
+  +
+`ifdef (FEAT_A <-> FEAT_B)
+    8
+`else
+    0
+`endif
+  +
+`ifdef (FEAT_A <-> FEAT_C)
+    16
+`else
+    0
+`endif
+  ;
+  initial begin
+    $display("IFDEF_BOOL=%0d", MASK);
+    $finish;
+  end
+endmodule
+)sv";
+    auto ok = CompileSv(kIfdefBoolSrc, "sv2023_ifdef_bool.sv", LrmEdition::kSv2023);
+    ASSERT_TRUE(ok.Ok()) << FormatDiags(ok);
+    Kernel k(*ok.design);
+    auto run = k.Run();
+    ASSERT_TRUE(run.has_value()) << run.error().Format();
+    EXPECT_EQ(run->stdout_text, "IFDEF_BOOL=15\n");
+  }
+}
+
+}  // namespace

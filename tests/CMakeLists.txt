@@ -491,6 +491,12 @@ target_compile_definitions(svpp_wave3a_conformance_test PRIVATE SVPP_SHARE_DIR="
 svpp_apply_test_cxx(svpp_wave3a_conformance_test)
 gtest_discover_tests(svpp_wave3a_conformance_test)
 
+# IEEE 1800-2005 through 1800-2023 EditionPolicy, frontend & simulation conformance suite
+add_executable(svpp_ieee_editions_test sim/svpp_ieee_editions_test.cpp)
+target_link_libraries(svpp_ieee_editions_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_ieee_editions_test)
+gtest_discover_tests(svpp_ieee_editions_test)
+
 add_executable(svpp_hvl_struct_cov_test sim/svpp_hvl_struct_cov_test.cpp)
 target_link_libraries(svpp_hvl_struct_cov_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
 if(SVPP_HAS_FC4SC)

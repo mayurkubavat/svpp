@@ -330,9 +330,9 @@ Result<ir::IrExprPtr> Lowerer::LowerMatchesExpr(const lang::MatchesExpr& me,
     }
   }
   if (member == nullptr) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kElaboration,
-                    fmt::format("tagged union has no member named '{}'", me.member), loc));
+    return std::unexpected(Error::Make(
+        ErrorCode::kElaboration,
+        fmt::format("tagged union has no member named '{}'", std::string_view(me.member)), loc));
   }
 
   SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr base_e, LowerExpr(*me.expr, sidx, fb, nullptr, pkg_ctx));
@@ -433,9 +433,9 @@ Result<ir::IrStmtPtr> Lowerer::LowerMatchesIfStmt(const lang::IfStmt& node,
     }
   }
   if (member == nullptr) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kElaboration,
-                    fmt::format("tagged union has no member named '{}'", me->member), loc));
+    return std::unexpected(Error::Make(
+        ErrorCode::kElaboration,
+        fmt::format("tagged union has no member named '{}'", std::string_view(me->member)), loc));
   }
   const lang::ResolvedStructField member_copy = *member;
 
@@ -561,9 +561,10 @@ Result<ir::IrStmtPtr> Lowerer::LowerMatchesCaseStmt(const lang::CaseStmt& node,
       }
     }
     if (member == nullptr) {
-      return std::unexpected(
-          Error::Make(ErrorCode::kElaboration,
-                      fmt::format("tagged union has no member named '{}'", pat->member), loc));
+      return std::unexpected(Error::Make(
+          ErrorCode::kElaboration,
+          fmt::format("tagged union has no member named '{}'", std::string_view(pat->member)),
+          loc));
     }
 
     // Build condition comparing tag (and optional literal pattern).

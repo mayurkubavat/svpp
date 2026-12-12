@@ -29,7 +29,7 @@ Status Lowerer::LowerSvaStepList(
 
   for (const lang::SvaSeqStep& st : steps) {
     const lang::SvaNamedDecl* seq_decl = nullptr;
-    const std::vector<lang::ExprPtr>* call_args = nullptr;
+    const decltype(lang::CallExpr::args)* call_args = nullptr;
     if (st.expr != nullptr) {
       if (const auto* id = std::get_if<lang::IdentExpr>(&st.expr->node);
           id != nullptr && id->package_scope.empty()) {

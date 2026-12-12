@@ -113,6 +113,8 @@ int HandleKdbDumpSubcommand(int argc, char** argv) {
   pp_opts.max_macro_expansions = in.comp_opts.max_macro_expansions;
   pp_opts.max_expanded_bytes = in.comp_opts.max_expanded_bytes;
   pp_opts.vcs_compat_ops = in.comp_opts.vcs_compat_ops;
+  pp_opts.edition_policy = in.comp_opts.edition_policy;
+  pp_opts.edition_policy.default_edition = in.comp_opts.lrm_edition;
   pp_opts.record_metadata = true;
   pp_opts.diagnostics = &diags;
   sv::syntax::Preprocessor pp(sources, pp_opts);
@@ -122,7 +124,10 @@ int HandleKdbDumpSubcommand(int argc, char** argv) {
     return static_cast<int>(svpp::ExitCode::kCompile);
   }
 
-  auto unit = sv::syntax::ParseTokens(*toks, {}, &sources, &diags);
+  sv::syntax::FeatureFlags parse_features = in.comp_opts.features;
+  parse_features.edition = in.comp_opts.lrm_edition;
+  parse_features.edition_policy = pp_opts.edition_policy;
+  auto unit = sv::syntax::ParseTokens(*toks, parse_features, &sources, &diags);
   if (!unit.has_value()) {
     fmt::print(stderr, "sv++ kdb-dump: {}\n", unit.error().Format());
     return static_cast<int>(svpp::ExitCode::kCompile);
