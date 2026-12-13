@@ -1,12 +1,12 @@
 /* Track 4 VCS / Verdi Waveform Viewer Styles (isolated from styles.css) */
 
-/* ---- Waveform Toolbar (Vivado-quiet single-row bar) ---- */
+/* ---- Waveform Toolbar (compact single-row bar) ---- */
 .wave-toolbar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
-  padding: 3px 8px;
+  gap: 3px;
+  padding: 2px 6px;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
   flex: none;
@@ -18,7 +18,7 @@
   flex-wrap: wrap;
   align-items: center;
   border: 1px solid var(--border);
-  border-radius: 4px;
+  border-radius: 3px;
   background: var(--bg);
   overflow: hidden;
   max-width: 100%;
@@ -26,9 +26,9 @@
 }
 
 .wave-tb-btn {
-  height: 21px;
-  padding: 0 5.5px;
-  font-size: 11px;
+  height: 20px;
+  padding: 0 5px;
+  font-size: 10.5px;
   line-height: 1;
   color: var(--text-2);
   background: transparent;
@@ -149,27 +149,38 @@
 .trace-wrap .trace-overlay-row {
   background: var(--bg);
   border-bottom: 1px solid var(--border);
-  padding: 2px 8px;
-  gap: 6px;
+  padding: 2px 6px;
+  gap: 5px;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.trace-wrap .trace-overlay-row::-webkit-scrollbar {
+  display: none;
 }
 .trace-wrap .trace-overlay-label {
   color: var(--muted);
   font-weight: 500;
-  font-size: 10.5px;
+  font-size: 10px;
   text-transform: uppercase;
   letter-spacing: 0.04em;
   white-space: nowrap;
+  flex: none;
 }
 .trace-wrap .ann-chip {
-  height: 19px;
-  padding: 0 7px;
-  border-radius: 4px;
-  font-size: 11px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 3px;
+  font-size: 10.5px;
   font-weight: 500;
   color: var(--accent);
   background: var(--accent-soft);
   border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
   white-space: nowrap;
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 0 1 auto;
 }
 .trace-wrap .ann-chip.ann-danger {
   color: var(--st-error);
@@ -294,8 +305,10 @@
 /* ---- Canvas Host, Sticky Virtual Viewport, Rubber-Band Zoom Box & Marker Ruler Flags ---- */
 .trace-canvas-host {
   position: relative;
+  min-height: 100%;
   overflow: visible;
   user-select: none;
+  background: var(--wave-bg);
 }
 .trace-canvas-sticky {
   position: sticky;
@@ -565,13 +578,23 @@
   font-weight: 600;
 }
 
+.trace-wrap .trace-head-c2 {
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 9.5px;
+  font-weight: 700;
+}
+
 /* ---- Compact Single-Line Footer (Zero 3-line Wrapping!) ---- */
 .trace-wrap .trace-footer {
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 24px;
+  height: 19px;
   padding: 0 8px;
+  font-size: 10.5px;
   white-space: nowrap;
   overflow: hidden;
   flex-wrap: nowrap;

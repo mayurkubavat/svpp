@@ -608,6 +608,15 @@ export function createWaveLayoutSlice(
     async goToSignalSource(path) {
       const s = get();
       set({ selectedSignal: path });
+      if ((s.workspace?.source_files.length ?? 0) > 0) {
+        const res = await get().traceCodeSymbol("declaration", path);
+        const decl = res?.declaration ?? res?.hits[0];
+        if (decl && decl.file && decl.line > 0) {
+          set({ activeDockPanel: "source" });
+          await get().focusSource(decl.file, decl.line);
+          return;
+        }
+      }
       const shortName = path.split(".").pop() ?? path;
       const srcText = s.sourceText;
       const srcFile = s.sourcePath ?? s.workspace?.source_files[0] ?? null;

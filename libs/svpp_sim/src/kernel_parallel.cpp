@@ -19,6 +19,7 @@
 #endif
 
 #include "kernel_parallel_internal.hpp"
+#include "svpp/sim/parallel_wave_pool.hpp"
 
 namespace svpp::sim {
 
@@ -45,106 +46,91 @@ inline void CpuRelax() noexcept {
 
 namespace detail {
 
-class ParallelWavePool {
- public:
-  explicit ParallelWavePool(uint32_t num_threads)
-      : num_threads_(std::max<uint32_t>(1u, num_threads)) {
-    workers_.reserve(num_threads_ > 1u ? num_threads_ - 1u : 0u);
-    for (uint32_t w = 1u; w < num_threads_; ++w) {
-      workers_.emplace_back([this, w]() { WorkerLoop(w); });
+ParallelWavePool::ParallelWavePool(uint32_t num_threads)
+    : num_threads_(std::max<uint32_t>(1u, num_threads)) {
+  for (uint32_t i = 0u; i < num_threads_; ++i) {
+    worker_slots_.emplace_back();
+  }
+  workers_.reserve(num_threads_ > 1u ? num_threads_ - 1u : 0u);
+  for (uint32_t w = 1u; w < num_threads_; ++w) {
+    workers_.emplace_back([this, w]() { WorkerLoop(w); });
+  }
+}
+
+ParallelWavePool::~ParallelWavePool() {
+  shutdown_.store(true, std::memory_order_release);
+  for (uint32_t w = 1u; w < num_threads_; ++w) {
+    worker_slots_[w].epoch.fetch_add(1u, std::memory_order_release);
+    worker_slots_[w].epoch.notify_one();
+  }
+  for (std::thread& t : workers_) {
+    if (t.joinable()) {
+      t.join();
     }
   }
+}
 
-  ~ParallelWavePool() {
-    shutdown_.store(true, std::memory_order_release);
-    epoch_.fetch_add(1u, std::memory_order_release);
-    epoch_.notify_all();
-    for (std::thread& t : workers_) {
-      if (t.joinable()) {
-        t.join();
-      }
-    }
+void ParallelWavePool::Dispatch(WorkFn fn, void* ctx, uint32_t active_workers) noexcept {
+  const uint32_t n = std::min(active_workers, num_threads_);
+  if (n <= 1u) {
+    fn(ctx, 0u);
+    return;
+  }
+  fn_ = fn;
+  ctx_ = ctx;
+  remaining_.store(n - 1u, std::memory_order_release);
+  for (uint32_t w = 1u; w < n; ++w) {
+    worker_slots_[w].epoch.fetch_add(1u, std::memory_order_release);
+    worker_slots_[w].epoch.notify_one();
   }
 
-  ParallelWavePool(const ParallelWavePool&) = delete;
-  ParallelWavePool& operator=(const ParallelWavePool&) = delete;
+  // Coordinator participates directly as worker 0.
+  fn(ctx, 0u);
 
-  using WorkFn = void (*)(void*, uint32_t);
-
-  void Dispatch(WorkFn fn, void* ctx, uint32_t active_workers) noexcept {
-    const uint32_t n = std::min(active_workers, num_threads_);
-    if (n <= 1u) {
-      fn(ctx, 0u);
+  for (uint32_t spin = 0; spin < kSpinPauseIters; ++spin) {
+    if (remaining_.load(std::memory_order_acquire) == 0u) {
       return;
     }
-    fn_ = fn;
-    ctx_ = ctx;
-    active_count_.store(n, std::memory_order_release);
-    remaining_.store(n - 1u, std::memory_order_release);
-    epoch_.fetch_add(1u, std::memory_order_release);
-    epoch_.notify_all();
-
-    // Coordinator participates directly as worker 0.
-    fn(ctx, 0u);
-
-    for (uint32_t spin = 0; spin < kSpinPauseIters; ++spin) {
-      if (remaining_.load(std::memory_order_acquire) == 0u) {
-        return;
-      }
-      CpuRelax();
-    }
-    uint32_t rem = remaining_.load(std::memory_order_acquire);
-    while (rem != 0u) {
-      remaining_.wait(rem, std::memory_order_acquire);
-      rem = remaining_.load(std::memory_order_acquire);
-    }
+    CpuRelax();
   }
+  uint32_t rem = remaining_.load(std::memory_order_acquire);
+  while (rem != 0u) {
+    remaining_.wait(rem, std::memory_order_acquire);
+    rem = remaining_.load(std::memory_order_acquire);
+  }
+}
 
-  [[nodiscard]] uint32_t ThreadCount() const noexcept { return num_threads_; }
-
- private:
-  void WorkerLoop(uint32_t worker_idx) noexcept {
+void ParallelWavePool::WorkerLoop(uint32_t worker_idx) noexcept {
 #ifdef __APPLE__
-    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+  pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 #endif
-    uint64_t seen_epoch = 0u;
-    while (true) {
-      uint64_t cur = epoch_.load(std::memory_order_acquire);
-      if (cur == seen_epoch) {
-        for (uint32_t spin = 0; spin < kSpinPauseIters; ++spin) {
-          cur = epoch_.load(std::memory_order_acquire);
-          if (cur != seen_epoch) {
-            break;
-          }
-          CpuRelax();
+  std::atomic<uint64_t>& my_epoch = worker_slots_[worker_idx].epoch;
+  uint64_t seen_epoch = 0u;
+  while (true) {
+    uint64_t cur = my_epoch.load(std::memory_order_acquire);
+    if (cur == seen_epoch) {
+      for (uint32_t spin = 0; spin < kSpinPauseIters; ++spin) {
+        cur = my_epoch.load(std::memory_order_acquire);
+        if (cur != seen_epoch) {
+          break;
         }
-        while (cur == seen_epoch) {
-          epoch_.wait(seen_epoch, std::memory_order_acquire);
-          cur = epoch_.load(std::memory_order_acquire);
-        }
+        CpuRelax();
       }
-      seen_epoch = cur;
-      if (shutdown_.load(std::memory_order_acquire)) {
-        return;
-      }
-      if (worker_idx < active_count_.load(std::memory_order_acquire)) {
-        fn_(ctx_, worker_idx);
-        if (remaining_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
-          remaining_.notify_one();
-        }
+      while (cur == seen_epoch) {
+        my_epoch.wait(seen_epoch, std::memory_order_acquire);
+        cur = my_epoch.load(std::memory_order_acquire);
       }
     }
+    seen_epoch = cur;
+    if (shutdown_.load(std::memory_order_acquire)) {
+      return;
+    }
+    fn_(ctx_, worker_idx);
+    if (remaining_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+      remaining_.notify_one();
+    }
   }
-
-  uint32_t num_threads_ = 1u;
-  WorkFn fn_ = nullptr;
-  void* ctx_ = nullptr;
-  alignas(128) std::atomic<uint64_t> epoch_{0u};
-  alignas(128) std::atomic<uint32_t> remaining_{0u};
-  std::atomic<uint32_t> active_count_{0u};
-  std::atomic<bool> shutdown_{false};
-  std::vector<std::thread> workers_;
-};
+}
 
 void ParallelWavePoolDeleter::operator()(ParallelWavePool* p) const noexcept {
   delete p;

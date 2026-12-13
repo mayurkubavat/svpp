@@ -8,6 +8,8 @@ import type {
   BreakpointEntry,
   BreakpointKind,
   ChatMetricsPayload,
+  CodeTraceAction,
+  CodeTraceResult,
   CopilotErrorEvent,
   CopilotMessage,
   CopilotMode,
@@ -29,6 +31,7 @@ import type {
   RefClockConfig,
   RewindResponse,
   SimControlAction,
+  SourceOutlinePayload,
   SseTransportMode,
   SvppSessionFile,
   SvppwLayout,
@@ -56,6 +59,8 @@ export interface StudioStore {
   sourcePath: string | null;
   sourceText: string;
   sourceLine: number;
+  sourceOutline: SourceOutlinePayload | null;
+  lastCodeTrace: CodeTraceResult | null;
   selectedSignal: string | null;
   radix: Radix;
   layoutPreset: LayoutPreset;
@@ -147,6 +152,16 @@ export interface StudioStore {
   loadDemo: (demo: DemoKey) => Promise<void>;
   loadFile: (path: string, maxTime?: number) => Promise<void>;
   pickAndLoadFile: (maxTime?: number) => Promise<void>;
+  attachSources: (path?: string, kind?: "folder" | "file") => Promise<void>;
+  refreshSourceOutline: () => Promise<void>;
+  traceCodeSymbol: (
+    action: CodeTraceAction,
+    symbol: string,
+    file?: string | null,
+    line?: number,
+    time?: number,
+  ) => Promise<CodeTraceResult | null>;
+  clearCodeTrace: () => void;
 
   focusSource: (file: string, line: number) => Promise<void>;
   selectSignal: (path: string | null) => void;

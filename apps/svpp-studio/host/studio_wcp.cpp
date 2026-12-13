@@ -493,6 +493,35 @@ Result<std::string> StudioController::TraceActiveLoadsJson(std::string_view sign
     }
   }
 
+  if (yyjson_mut_arr_size(loads_arr) == 0u && !source_index_.Empty()) {
+    const CodeTraceResult static_loads =
+        source_index_.TraceSymbol("loads", signal_path, "", 0u, wavedb_, query_time);
+    for (const CodeTraceHit& h : static_loads.hits) {
+      const std::string target = h.target_signal.empty() ? h.signal : h.target_signal;
+      const std::string loc = fmt::format("{}:{}", h.file, h.line);
+      const std::string dedup = fmt::format("{}@{}", target, loc);
+      if (!emitted_keys.insert(dedup).second) {
+        continue;
+      }
+      yyjson_mut_val* entry = yyjson_mut_obj(doc);
+      AddStr(doc, entry, "signal", target);
+      uint32_t width = 1u;
+      if (const auto wsig_id = design_.FindSignal(target);
+          wsig_id.has_value() && wsig_id->raw < design_.signals.size()) {
+        width = design_.signals[wsig_id->raw].width;
+      }
+      yyjson_mut_obj_add_uint(doc, entry, "width", width);
+      AddStr(doc, entry, "process_kind", h.process_kind);
+      AddStr(doc, entry, "source_loc", loc);
+      yyjson_mut_obj_add_bool(doc, entry, "self_feedback", target == signal_path);
+      AddStr(doc, entry, "value", h.value.empty() ? "1'bx" : h.value);
+      yyjson_mut_obj_add_bool(doc, entry, "has_x", h.has_x);
+      yyjson_mut_obj_add_bool(doc, entry, "has_z", h.has_z);
+      yyjson_mut_obj_add_uint(doc, entry, "last_change_time", h.last_change_time);
+      yyjson_mut_arr_add_val(loads_arr, entry);
+    }
+  }
+
   yyjson_mut_obj_add_val(doc, root, "loads", loads_arr);
   yyjson_mut_obj_add_uint(doc, root, "count", yyjson_mut_arr_size(loads_arr));
   return detail::WriteMut(doc);

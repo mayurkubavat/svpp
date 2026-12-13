@@ -57,6 +57,6 @@ Summary of the acyclic library DAG under `libs/` (contributor reference; not ABI
 | `svpp_mcp` | 1 | `SessionFactories`, `McpServer`, `Session` |
 | `svpp_query` | 1 | `EdgeQueryKind`, `EdgeHit`, `FirstXHit`, `TraceIndex`, `WhatIfMutation`, `SignalDiff`, `WhatIfReport`, `JournalEntry` ... |
 | `svpp_sc` | 2 | `ScLvWords`, `XGuardMode`, `XGuardViolation`, `PortBinding`, `ScModelAdapter`, `CosimReport`, `CosimCoordinator`, `TlmCommand` ... |
-| `svpp_sim` | 10 | `CheckpointMetadata`, `CodeCovMetricSummary`, `LineCovItem`, `BranchArmCov`, `BranchCovItem`, `ToggleBitCov`, `ToggleSignalCov`, `FsmStateCov` ... |
+| `svpp_sim` | 11 | `CheckpointMetadata`, `CodeCovMetricSummary`, `LineCovItem`, `BranchArmCov`, `BranchCovItem`, `ToggleBitCov`, `ToggleSignalCov`, `FsmStateCov` ... |
 | `svpp_vpi` | 1 | `CocotbEnv`, `VpiSession` |
 | `svpp_wavedb` | 2 | `FstWriter`, `SignalSpec`, `FstRecorder`, `EvidenceKind`, `WaveTransition`, `DeltaTransitionEntry`, `WaveSignalRecord`, `InspectSignalEntry` ... |

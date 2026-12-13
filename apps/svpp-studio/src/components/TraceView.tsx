@@ -1681,6 +1681,11 @@ export function TraceView({
               </button>
             )}
             <span>@ C1</span>
+            {c2 !== null && (
+              <span className="trace-head-c2 mono" title={`Secondary cursor C2=${formatTimeWithUnit(c2, timescale)}`}>
+                Δ
+              </span>
+            )}
           </div>
 
           {displayRows.length === 0 ? (
@@ -1700,7 +1705,7 @@ export function TraceView({
                     style={{
                       height: drow.height,
                       paddingLeft: `${6 + depth * 14}px`,
-                      ...(grpHex ? { borderLeft: `3px solid ${grpHex}` } : {}),
+                      borderLeft: `3px solid ${grpHex ?? "var(--wave-group-accent, var(--st-z))"}`,
                     }}
                     data-testid={`trace-group-${group.id}`}
                     data-group-depth={String(depth)}

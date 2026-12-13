@@ -1069,9 +1069,9 @@ std::optional<std::string> PickNativeDesktopFile() {
       [panel setCanChooseDirectories:NO];
       [panel setAllowsMultipleSelection:NO];
       [panel setAllowsOtherFileTypes:YES];
-      [panel setTitle:@"Open SystemVerilog, Waveform, or Layout File"];
-      NSArray<UTType*>* allowed =
-          BuildAllowedContentTypes({"sv", "svh", "v", "vh", "vcd", "fst", "svppw"});
+      [panel setTitle:@"Open SystemVerilog, Filelist, Waveform, or Layout File"];
+      NSArray<UTType*>* allowed = BuildAllowedContentTypes(
+          {"sv", "svh", "v", "vh", "f", "flist", "vc", "vcd", "fst", "svppw"});
       if ([allowed count] > 0) {
         [panel setAllowedContentTypes:allowed];
       }

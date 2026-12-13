@@ -125,6 +125,56 @@ function applyPresetLayout(api: DockviewApi, preset: LayoutPreset, showRight = f
     }
     pTree.group.api.setSize({ width: 255 });
     pTrace.api.setActive();
+  } else if (preset === "wide-wave") {
+    // Wide-Wave EDA preset: top band (svTree | svSource | svCone [+ optional svAgent]),
+    // bottom full-width band (svWave spanning 100% viewport width + svConsole).
+    const pTree = api.addPanel({
+      id: "panel-tree",
+      component: "slot",
+      title: "svTree",
+      params: { slot: "tree" },
+    });
+    const pSource = api.addPanel({
+      id: "panel-source",
+      component: "slot",
+      title: "svSource",
+      params: { slot: "source" },
+      position: { referencePanel: pTree, direction: "right" },
+    });
+    api.addPanel({
+      id: "panel-schematic",
+      component: "slot",
+      title: "svCone",
+      params: { slot: "schematic" },
+      position: { referencePanel: pSource, direction: "right" },
+    });
+    if (showRight) {
+      const pProp = api.addPanel({
+        id: "panel-proposals",
+        component: "slot",
+        title: "svAgent",
+        params: { slot: "proposals" },
+        position: { referencePanel: "panel-schematic", direction: "right" },
+      });
+      pProp.group.api.setSize({ width: 320 });
+    }
+    const pTrace = api.addPanel({
+      id: "panel-trace",
+      component: "slot",
+      title: "svWave",
+      params: { slot: "trace" },
+      position: { direction: "below" },
+    });
+    api.addPanel({
+      id: "panel-evidence",
+      component: "slot",
+      title: "svConsole",
+      params: { slot: "evidence" },
+      position: { referencePanel: pSource, direction: "within" },
+    });
+    pTree.group.api.setSize({ width: 245 });
+    pSource.api.setActive();
+    pTrace.api.setActive();
   } else {
     // Default "debug" preset: svTree | svWave over (svSource / svCone / svConsole); svAgent right pane OFF unless toggled
     const pTree = api.addPanel({
@@ -555,8 +605,8 @@ export function WorkbenchDock({
       const meta = DYNAMIC_PANEL_META[panelId];
       if (meta) {
         const refPanel =
-          apiRef.current.getPanel("panel-source") ??
           apiRef.current.getPanel("panel-evidence") ??
+          apiRef.current.getPanel("panel-source") ??
           apiRef.current.getPanel("panel-trace");
         target = apiRef.current.addPanel({
           id: panelId,

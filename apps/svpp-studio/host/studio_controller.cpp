@@ -615,7 +615,9 @@ Status StudioController::LoadWaveformFileUnlocked(const std::filesystem::path& p
   title_ = fmt::format("Waveform: {}", path.filename().string());
   demo_key_.reset();
   source_path_ = path.string();
+  attached_source_root_.clear();
   source_texts_.clear();
+  source_index_.Clear();
   design_ = std::move(synth);
   wavedb_ = std::move(db);
   last_run_ = sim::RunResult{};
@@ -659,8 +661,103 @@ Status StudioController::LoadWaveformFileUnlocked(const std::filesystem::path& p
     }
   }
 
+  // Auto-attach companion SystemVerilog sources in the waveform directory if any declare a
+  // top-level scope present in the waveform (preserves all FST/VCD transitions).
+  {
+    std::vector<std::string> top_scopes;
+    for (const ir::SimScope& sc : design_.scopes) {
+      if (sc.full_path.empty()) {
+        continue;
+      }
+      const size_t dot = sc.full_path.find('.');
+      const std::string head =
+          (dot == std::string::npos) ? sc.full_path : sc.full_path.substr(0, dot);
+      if (std::ranges::find(top_scopes, head) == top_scopes.end()) {
+        top_scopes.push_back(head);
+      }
+      if (dot != std::string::npos) {
+        const size_t dot2 = sc.full_path.find('.', dot + 1u);
+        const std::string second = sc.full_path.substr(
+            dot + 1u, (dot2 == std::string::npos) ? std::string::npos : (dot2 - dot - 1u));
+        if (!second.empty() && std::ranges::find(top_scopes, second) == top_scopes.end()) {
+          top_scopes.push_back(second);
+        }
+      }
+    }
+    if (const auto comp_dir = SourceCodeIndex::DetectCompanionSourceDir(path, top_scopes);
+        comp_dir.has_value()) {
+      (void)AttachSourcesUnlocked(*comp_dir, /*is_auto_companion=*/true);
+    }
+  }
+
   PublishMailboxStateUnlocked();
   PublishEvent("ui_state", ui_.Snapshot().ToJson());
+  return OkStatus();
+}
+
+Status StudioController::AttachSourcesToWaveform(const std::filesystem::path& path) {
+  std::string ui_json;
+  {
+    const std::scoped_lock lk(mu_);
+    SVPP_RETURN_IF_ERROR(AttachSourcesUnlocked(path, /*is_auto_companion=*/false));
+    PublishMailboxStateUnlocked();
+    ui_json = ui_.Snapshot().ToJson();
+  }
+  PublishEvent("ui_state", std::move(ui_json));
+  return OkStatus();
+}
+
+Status StudioController::AttachSourcesUnlocked(const std::filesystem::path& path,
+                                               bool is_auto_companion) {
+  SVPP_ASSIGN_OR_RETURN(std::vector<std::filesystem::path> files,
+                        SourceCodeIndex::CollectFiles(path));
+  std::unordered_map<std::string, std::string> loaded;
+  loaded.reserve(files.size());
+  for (const auto& f : files) {
+    std::ifstream in(f, std::ios::binary);
+    if (!in.is_open()) {
+      continue;
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    loaded.emplace(f.string(), ss.str());
+  }
+  if (loaded.empty()) {
+    return std::unexpected(Error::Make(
+        ErrorCode::kIo, fmt::format("could not read source files from '{}'", path.string())));
+  }
+
+  source_texts_ = std::move(loaded);
+  attached_source_root_ = path.string();
+  source_index_.Build(source_texts_, wavedb_);
+  wavedb_.ClearProcessMetadata();
+  const size_t bound_procs = source_index_.BindToWaveDb(wavedb_);
+
+  if (!focused_source_.has_value()) {
+    if (const auto top_unit = source_index_.PrimaryTopUnit(); top_unit.has_value()) {
+      focused_source_ = SourceFocus{.file = top_unit->file, .line = top_unit->line};
+    }
+    if (!focused_source_.has_value()) {
+      const auto watched = ui_.Snapshot().watched_signals;
+      for (const std::string& sig : watched) {
+        if (const auto decl = source_index_.FindDeclaration(sig); decl.has_value()) {
+          focused_source_ = SourceFocus{.file = decl->file, .line = decl->line};
+          break;
+        }
+      }
+    }
+    if (!focused_source_.has_value() && !files.empty()) {
+      focused_source_ = SourceFocus{.file = files.front().string(), .line = 1u};
+    }
+  }
+
+  console_.push_back(ConsoleLine{
+      .source = "source",
+      .headline = fmt::format("{} {} SystemVerilog files from {}",
+                              is_auto_companion ? "Auto-attached" : "Attached",
+                              source_texts_.size(), path.filename().string()),
+      .detail = fmt::format("{} static driver/port links bound to waveform", bound_procs),
+  });
   return OkStatus();
 }
 
@@ -752,6 +849,8 @@ Status StudioController::LoadFromFilesUnlocked(
       .detail = fmt::format("end_time={} deltas={} wall_us={}", last_run_.end_time,
                             last_run_.delta_count, last_run_.wall_us),
   });
+  attached_source_root_.clear();
+  source_index_.Build(source_texts_, wavedb_);
   PublishMailboxStateUnlocked();
   PublishEvent("ui_state", ui_.Snapshot().ToJson());
   return OkStatus();
@@ -836,6 +935,8 @@ Status StudioController::LoadFromSourceUnlocked(std::string title,
       .detail = fmt::format("end_time={} deltas={} wall_us={}", last_run_.end_time,
                             last_run_.delta_count, last_run_.wall_us),
   });
+  attached_source_root_.clear();
+  source_index_.Build(source_texts_, wavedb_);
   PublishMailboxStateUnlocked();
   PublishEvent("ui_state", ui_.Snapshot().ToJson());
   return OkStatus();

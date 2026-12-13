@@ -32,6 +32,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "studio_source_index.hpp"
 #include "svpp/ai/chat_session.hpp"
 #include "svpp/ai/ollama.hpp"
 #include "svpp/base/error.hpp"
@@ -158,6 +159,10 @@ class StudioController {
   /// `` support across subdirectories and bundle-relative `share/uvm` discovery).
   [[nodiscard]] Status LoadFolder(const std::filesystem::path& folder_path,
                                   std::optional<uint64_t> max_time = std::nullopt);
+
+  /// Attaches SystemVerilog sources (folder, `.f` filelist, or `.sv`/`.v` file) onto the
+  /// currently loaded waveform without clearing or re-simulating recorded transitions.
+  [[nodiscard]] Status AttachSourcesToWaveform(const std::filesystem::path& path);
 
   /// Writes a `.svppw` waveform layout JSON payload to `path` (building a default layout from
   /// current `UiState` when `content_override` is not provided).
@@ -293,6 +298,7 @@ class StudioController {
                                std::optional<uint64_t> max_time, bool allow_no_modules = false,
                                bool run_initial = true);
   Status LoadWaveformFileUnlocked(const std::filesystem::path& path);
+  Status AttachSourcesUnlocked(const std::filesystem::path& path, bool is_auto_companion = false);
   Status LoadLayoutFileUnlocked(const std::filesystem::path& path);
   [[nodiscard]] std::string BuildDefaultLayoutJsonUnlocked() const;
   void SyncBreakpointsToKernelUnlocked();
@@ -331,7 +337,9 @@ class StudioController {
   std::string title_ = "SV++";
   std::optional<std::string> demo_key_;
   std::string source_path_;
+  std::string attached_source_root_;
   std::unordered_map<std::string, std::string> source_texts_;
+  SourceCodeIndex source_index_;
   ir::SimDesign design_;
   wavedb::WaveDb wavedb_;
   std::unique_ptr<sim::CodeCoverageCollector> code_cov_;

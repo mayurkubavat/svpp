@@ -17,8 +17,22 @@ import {
   type ViewUpdate,
   WidgetType,
 } from "@codemirror/view";
-import type { BreakpointEntry, PacketBranchOutcome, SignalSummary, ThemeMode } from "../types";
+import type {
+  BreakpointEntry,
+  CodeTraceAction,
+  CodeTraceResult,
+  PacketBranchOutcome,
+  SignalSummary,
+  SourceOutlinePayload,
+  ThemeMode,
+} from "../types";
 import { getThemeById } from "../themes";
+import {
+  SourceBrowserSidebar,
+  SourceContextMenu,
+  SourceTraceResultsStrip,
+  type SourceContextMenuState,
+} from "./SourceCodeBrowser";
 
 const SV_KEYWORDS = new Set([
   "module", "endmodule", "input", "output", "inout", "logic", "wire", "reg", "tri", "bit",
@@ -131,6 +145,8 @@ export function SourceView({
   text,
   focusLine,
   sourceFiles,
+  sourceOutline = null,
+  codeTrace = null,
   causalSignals,
   branchOutcomes = [],
   liveSignals,
@@ -141,11 +157,17 @@ export function SourceView({
   onJumpBranch,
   onToggleLineBreakpoint,
   onAddSignalToWave,
+  onAttachSources,
+  onTraceCodeSymbol,
+  onTraceXOrigin,
+  onClearCodeTrace,
 }: {
   file: string | null;
   text: string;
   focusLine: number;
   sourceFiles: string[];
+  sourceOutline?: SourceOutlinePayload | null;
+  codeTrace?: CodeTraceResult | null;
   causalSignals: string[];
   branchOutcomes?: PacketBranchOutcome[];
   liveSignals: SignalSummary[];
@@ -156,17 +178,37 @@ export function SourceView({
   onJumpBranch?: (file: string, line: number) => void;
   onToggleLineBreakpoint?: (file: string, line: number) => void;
   onAddSignalToWave?: (path: string) => void;
+  onAttachSources?: (kind: "folder" | "file") => void;
+  onTraceCodeSymbol?: (
+    action: CodeTraceAction,
+    symbol: string,
+    file: string | null,
+    line: number,
+  ) => void;
+  onTraceXOrigin?: (signal: string) => void;
+  onClearCodeTrace?: () => void;
 }) {
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const gotoInputRef = useRef<HTMLInputElement>(null);
   const [gotoOpen, setGotoOpen] = useState(false);
   const [gotoDraft, setGotoDraft] = useState("");
+  const [browserOpen, setBrowserOpen] = useState(() => sourceFiles.length > 1);
+  const [activeToken, setActiveToken] = useState<{ token: string; line: number } | null>(null);
+  const [contextMenu, setContextMenu] = useState<SourceContextMenuState | null>(null);
   const overlayComp = useRef(new Compartment());
   const themeComp = useRef(new Compartment());
   const lastScrolledFocusRef = useRef<{ file: string | null; line: number; docText: string } | null>(
     null,
   );
+  const prevFileCountRef = useRef(sourceFiles.length);
+
+  useEffect(() => {
+    if (prevFileCountRef.current <= 1 && sourceFiles.length > 1) {
+      setBrowserOpen(true);
+    }
+    prevFileCountRef.current = sourceFiles.length;
+  }, [sourceFiles.length]);
 
   const cmThemeExtension = useMemo(() => {
     const isDark = getThemeById(theme).colorScheme === "dark";
@@ -284,9 +326,108 @@ export function SourceView({
     return [decos, bpGutter, driverGutter];
   }, [focusLine, causalLeafRe, liveByLeaf, c1, breakpoints, file, onToggleLineBreakpoint]);
 
+  const extractTokenAtPos = (view: EditorView, pos: number): { token: string; line: number } => {
+    const doc = view.state.doc;
+    const clamped = Math.max(0, Math.min(doc.length, pos));
+    const ln = doc.lineAt(clamped);
+    const col = clamped - ln.from;
+    const lineText = ln.text;
+    let s = col;
+    let e = col;
+    while (s > 0 && /[A-Za-z0-9_$.]/.test(lineText[s - 1])) s--;
+    while (e < lineText.length && /[A-Za-z0-9_$.]/.test(lineText[e])) e++;
+    const raw = lineText.slice(s, e).replace(/^\.+|\.+$/g, "");
+    if (!raw || /^\d/.test(raw) || SV_KEYWORDS.has(raw)) {
+      return { token: "", line: ln.number };
+    }
+    return { token: raw, line: ln.number };
+  };
+
+  const resolveSignalForToken = (token: string): SignalSummary | null => {
+    if (!token) return null;
+    const exact = liveSignals.find((s) => s.path === token || s.path.endsWith(`.${token}`));
+    if (exact) return exact;
+    const leaf = token.split(".").pop() ?? token;
+    return liveSignals.find((s) => s.name === leaf || s.path.endsWith(`.${leaf}`)) ?? null;
+  };
+
+  const tokenHandlersRef = useRef<{
+    onTraceCodeSymbol?: typeof onTraceCodeSymbol;
+    file: string | null;
+    resolveSignalForToken: typeof resolveSignalForToken;
+  }>({ onTraceCodeSymbol, file, resolveSignalForToken });
+  tokenHandlersRef.current = { onTraceCodeSymbol, file, resolveSignalForToken };
+
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
+    const interactionExt = [
+      EditorView.updateListener.of((update) => {
+        if (!update.selectionSet) return;
+        const sel = update.state.selection.main;
+        const doc = update.state.doc;
+        if (sel.from !== sel.to) {
+          const slice = doc.sliceString(sel.from, sel.to).trim();
+          const ln = doc.lineAt(sel.from).number;
+          if (/^[A-Za-z_$][A-Za-z0-9_$.]*$/.test(slice) && !SV_KEYWORDS.has(slice)) {
+            setActiveToken({ token: slice, line: ln });
+            return;
+          }
+        }
+        const extracted = extractTokenAtPos(update.view, sel.head);
+        setActiveToken(extracted.token ? extracted : null);
+      }),
+      EditorView.domEventHandlers({
+        mousedown(e, view) {
+          if (e.button === 0 && (e.metaKey || e.ctrlKey)) {
+            const pos = view.posAtCoords({ x: e.clientX, y: e.clientY });
+            if (pos !== null) {
+              const { token, line } = extractTokenAtPos(view, pos);
+              if (token && tokenHandlersRef.current.onTraceCodeSymbol) {
+                e.preventDefault();
+                tokenHandlersRef.current.onTraceCodeSymbol(
+                  "declaration",
+                  token,
+                  tokenHandlersRef.current.file,
+                  line,
+                );
+                return true;
+              }
+            }
+          }
+          return false;
+        },
+        contextmenu(e, view) {
+          e.preventDefault();
+          const pos = view.posAtCoords({ x: e.clientX, y: e.clientY });
+          const sel = view.state.selection.main;
+          let token = "";
+          let line = focusLine > 0 ? focusLine : 1;
+          if (pos !== null) {
+            const extracted = extractTokenAtPos(view, pos);
+            token = extracted.token;
+            line = extracted.line;
+          } else if (sel.from !== sel.to) {
+            token = view.state.doc.sliceString(sel.from, sel.to).trim();
+            line = view.state.doc.lineAt(sel.from).number;
+          }
+          if (token) {
+            setActiveToken({ token, line });
+          }
+          const matched = tokenHandlersRef.current.resolveSignalForToken(token);
+          setContextMenu({
+            x: e.clientX,
+            y: e.clientY,
+            token,
+            line,
+            resolvedPath: matched?.path ?? null,
+            valueAtC1: matched?.value_at_c1 ?? null,
+          });
+          return true;
+        },
+      }),
+    ];
+
     const state = EditorState.create({
       doc: text || "// No SystemVerilog source attached to this waveform.\n",
       extensions: [
@@ -296,6 +437,7 @@ export function SourceView({
         buildSvSyntaxPlugin(),
         themeComp.current.of(cmThemeExtension),
         overlayComp.current.of(overlayExtension),
+        ...interactionExt,
       ],
     });
     const view = new EditorView({ state, parent: host });
@@ -461,8 +603,40 @@ export function SourceView({
         e.stopPropagation();
         onAddSignalToWave(sig.path);
       }
+      return;
+    }
+
+    // F12 -> Go to Declaration; Alt+D -> Trace Drivers; Alt+L -> Trace Loads
+    if (onTraceCodeSymbol) {
+      const tok = activeToken?.token || resolveSignalAtSelection()?.name || "";
+      const ln = activeToken?.line ?? resolveCurrentLine();
+      if (e.key === "F12" && tok) {
+        e.preventDefault();
+        e.stopPropagation();
+        onTraceCodeSymbol("declaration", tok, file, ln);
+        return;
+      }
+      if (e.altKey && !mod && lower === "d" && tok) {
+        e.preventDefault();
+        e.stopPropagation();
+        onTraceCodeSymbol("drivers", tok, file, ln);
+        return;
+      }
+      if (e.altKey && !mod && lower === "l" && tok) {
+        e.preventDefault();
+        e.stopPropagation();
+        onTraceCodeSymbol("loads", tok, file, ln);
+      }
     }
   };
+
+  const activeTokenSignal = useMemo(
+    () => (activeToken?.token ? resolveSignalForToken(activeToken.token) : null),
+    [activeToken, liveSignals],
+  );
+  const symbolForToolbar = activeToken?.token || focusedSignal?.name || null;
+  const signalForToolbar = activeTokenSignal ?? focusedSignal;
+  const hasAttachedSource = Boolean(text) || sourceFiles.length > 0;
 
   const fileParts = useMemo(() => {
     if (!file) return { dir: "", base: "No source file" };
@@ -480,7 +654,18 @@ export function SourceView({
     >
       <div className="source-bar" data-testid="source-bar">
         <div className="source-bar-main">
-          {sourceFiles.length > 1 ? (
+          {sourceFiles.length > 0 && (
+            <button
+              type="button"
+              className={`source-file-pill source-browser-toggle mono ${browserOpen ? "on" : ""}`}
+              data-testid="source-browser-toggle"
+              title={browserOpen ? "Hide Code Browser sidebar" : "Show Code Browser sidebar"}
+              onClick={() => setBrowserOpen((o) => !o)}
+            >
+              Files ({sourceFiles.length})
+            </button>
+          )}
+          {sourceFiles.length > 1 && sourceFiles.length <= 4 && !browserOpen ? (
             <div className="source-file-switcher">
               {sourceFiles.map((f) => (
                 <button
@@ -532,15 +717,84 @@ export function SourceView({
                 />
               </form>
             )}
-            {onAddSignalToWave && focusedSignal && (
+            {onTraceCodeSymbol && symbolForToolbar && (
+              <div className="source-trace-actions" data-testid="source-symbol-actions">
+                {activeToken?.token && (
+                  <span className="source-token-chip mono" title={signalForToolbar?.path ?? activeToken.token}>
+                    {activeToken.token}
+                    {signalForToolbar ? `=${signalForToolbar.value_at_c1}` : ""}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className="source-file-pill source-action-pill mono"
+                  data-testid="source-trace-drivers-btn"
+                  title={`Trace Drivers for ${symbolForToolbar} @ C1 (Alt+D)`}
+                  onClick={() =>
+                    onTraceCodeSymbol(
+                      "drivers",
+                      symbolForToolbar,
+                      file,
+                      activeToken?.line ?? (focusLine || 1),
+                    )
+                  }
+                >
+                  Drivers
+                </button>
+                <button
+                  type="button"
+                  className="source-file-pill source-action-pill mono"
+                  data-testid="source-trace-loads-btn"
+                  title={`Trace Loads (Fan-Out) for ${symbolForToolbar} @ C1 (Alt+L)`}
+                  onClick={() =>
+                    onTraceCodeSymbol(
+                      "loads",
+                      symbolForToolbar,
+                      file,
+                      activeToken?.line ?? (focusLine || 1),
+                    )
+                  }
+                >
+                  Loads
+                </button>
+                <button
+                  type="button"
+                  className="source-file-pill source-action-pill mono"
+                  data-testid="source-go-decl-btn"
+                  title={`Go to Declaration of ${symbolForToolbar} (F12)`}
+                  onClick={() =>
+                    onTraceCodeSymbol(
+                      "declaration",
+                      symbolForToolbar,
+                      file,
+                      activeToken?.line ?? (focusLine || 1),
+                    )
+                  }
+                >
+                  Decl
+                </button>
+              </div>
+            )}
+            {onAddSignalToWave && signalForToolbar && (
               <button
                 type="button"
                 className="source-file-pill source-action-pill mono"
                 data-testid="source-add-wave-btn"
-                title={`Add ${focusedSignal.path} to waveform (Ctrl+W)`}
-                onClick={() => onAddSignalToWave(focusedSignal.path)}
+                title={`Add ${signalForToolbar.path} to waveform (Ctrl+W)`}
+                onClick={() => onAddSignalToWave(signalForToolbar.path)}
               >
-                + Wave ({focusedSignal.name})
+                + Wave ({signalForToolbar.name})
+              </button>
+            )}
+            {onAttachSources && (
+              <button
+                type="button"
+                className="source-file-pill source-action-pill mono"
+                data-testid="source-attach-rtl-btn"
+                title="Attach RTL folder onto the loaded waveform"
+                onClick={() => onAttachSources("folder")}
+              >
+                Attach RTL…
               </button>
             )}
             {focusLine > 0 && onToggleLineBreakpoint && file && (
@@ -601,7 +855,72 @@ export function SourceView({
           </div>
         )}
       </div>
-      <div ref={hostRef} className="cm-source-host" />
+      <div className="source-workspace-body">
+        {browserOpen && sourceFiles.length > 0 && (
+          <SourceBrowserSidebar
+            outline={sourceOutline}
+            sourceFiles={sourceFiles}
+            activeFile={file}
+            onSelectLocation={(f, ln) => {
+              if (onJumpBranch) onJumpBranch(f, ln);
+              else onSelectFile(f);
+            }}
+            onAttachSources={onAttachSources}
+          />
+        )}
+        <div className="source-editor-col">
+          {!hasAttachedSource && onAttachSources && (
+            <div className="source-empty-attach" data-testid="source-empty-attach">
+              <div className="source-empty-title">No SystemVerilog source attached</div>
+              <div className="source-empty-sub">
+                Attach an RTL folder or .f filelist to browse code and trace drivers &amp; loads on
+                this waveform.
+              </div>
+              <div className="source-empty-actions">
+                <button
+                  type="button"
+                  className="btn-primary small"
+                  onClick={() => onAttachSources("folder")}
+                >
+                  Attach RTL Folder…
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost small"
+                  onClick={() => onAttachSources("file")}
+                >
+                  Attach Filelist (.f) / File…
+                </button>
+              </div>
+            </div>
+          )}
+          <div ref={hostRef} className="cm-source-host" />
+          {codeTrace && (
+            <SourceTraceResultsStrip
+              trace={codeTrace}
+              activeFile={file}
+              activeLine={focusLine}
+              onJumpHit={(hit) => {
+                if (hit.file && hit.line > 0) {
+                  if (onJumpBranch) onJumpBranch(hit.file, hit.line);
+                  else onSelectFile(hit.file);
+                }
+              }}
+              onClose={onClearCodeTrace}
+            />
+          )}
+        </div>
+      </div>
+      <SourceContextMenu
+        menu={contextMenu}
+        file={file}
+        c1={c1}
+        onClose={() => setContextMenu(null)}
+        onTraceCodeSymbol={onTraceCodeSymbol}
+        onTraceXOrigin={onTraceXOrigin}
+        onAddSignalToWave={onAddSignalToWave}
+        onToggleLineBreakpoint={onToggleLineBreakpoint}
+      />
     </div>
   );
 }

@@ -43,6 +43,7 @@ type NativeEventListener = (eventName: string, rawData: string) => void;
 interface SvppNativeWindow extends Window {
   __SVPP_NATIVE_MACOS__?: boolean;
   __SVPP_IN_PROCESS_BRIDGE__?: boolean;
+  __SVPP_AUTH_TOKEN__?: string;
   __svppPendingEvents?: Array<[string, string]>;
   __svppDispatchEvent?: (eventName: string, rawData: string) => void;
   __svppEventListeners?: Set<NativeEventListener>;
@@ -53,6 +54,24 @@ interface SvppNativeWindow extends Window {
     };
   };
 }
+
+const getAuthToken = (): string | null => {
+  if (typeof window === "undefined") return null;
+  const tok = (window as unknown as SvppNativeWindow).__SVPP_AUTH_TOKEN__;
+  return typeof tok === "string" && tok.length > 0 ? tok : null;
+};
+
+const buildJsonHeaders = (includeJsonContentType: boolean): Record<string, string> | undefined => {
+  const tok = getAuthToken();
+  const headers: Record<string, string> = {};
+  if (includeJsonContentType) {
+    headers["Content-Type"] = "application/json";
+  }
+  if (tok) {
+    headers["X-SVPP-Token"] = tok;
+  }
+  return Object.keys(headers).length > 0 ? headers : undefined;
+};
 
 const getNativeRpcHandler = (): NativeRpcMessageHandler | null => {
   if (typeof window === "undefined") return null;
@@ -106,7 +125,7 @@ export async function invoke<T>(method: string, args: Record<string, unknown> = 
   }
   const resp = await fetch("/api/rpc", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: buildJsonHeaders(true),
     body: JSON.stringify({ method, args }),
   });
   if (!resp.ok) {
@@ -133,7 +152,7 @@ export async function invokeEndpoint<T>(
   }
   const resp = await fetch(endpoint, {
     method: body ? "POST" : "GET",
-    headers: body ? { "Content-Type": "application/json" } : undefined,
+    headers: buildJsonHeaders(Boolean(body)),
     body: body ? JSON.stringify(body) : undefined,
   });
   if (!resp.ok) {
@@ -178,7 +197,8 @@ export function connectLiveEventStream(
   const pollOnce = async () => {
     if (closed) return;
     try {
-      const resp = await fetchFn(stateUrl);
+      const authHeaders = buildJsonHeaders(false);
+      const resp = authHeaders ? await fetchFn(stateUrl, { headers: authHeaders }) : await fetchFn(stateUrl);
       if (!resp.ok || closed) return;
       const st = (await resp.json()) as UiState;
       emitUiState(st);
@@ -323,7 +343,11 @@ export function connectLiveEventStream(
 
   if (ESCtor) {
     try {
-      es = new ESCtor(eventsUrl);
+      const tok = getAuthToken();
+      const sseTarget = tok
+        ? `${eventsUrl}${eventsUrl.includes("?") ? "&" : "?"}token=${encodeURIComponent(tok)}`
+        : eventsUrl;
+      es = new ESCtor(sseTarget);
       es.onopen = () => {
         if (closed) return;
         stopPolling();

@@ -469,7 +469,7 @@ export function WaveformToolbar({
             needsValueInput
               ? selectedShort
                 ? `${selectedShort} val…`
-                : "value (e.g. 48, 8'hxx)"
+                : "val (8'hxx)"
               : selectedShort
                 ? `${selectedShort} (${searchMode})`
                 : searchMode

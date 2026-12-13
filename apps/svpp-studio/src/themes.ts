@@ -1,12 +1,13 @@
-// Swappable SV++ Studio Theme Engine:
+// Swappable SV++ Theme Engine:
 // All visual surfaces (App shell, Dockview, CodeMirror 6, WaveformCanvas,
 // ConeSchematic, and Evidence badges) bind to semantic CSS custom properties
 // driven by `document.documentElement.dataset.theme` and persisted in
 // `localStorage` under `svpp.theme`.
 //
 // Default: `graphite-mono-light` (IDE-Grade Chrome, Color System & Motion),
-// paired with `graphite-mono-dark`, plus Apple Calendar Light/Dark,
-// Silicon Dark, and High Contrast Light.
+// paired with `graphite-mono-dark`, Apple Calendar Light/Dark,
+// Silicon Dark, High Contrast Light, plus hardware EDA presets
+// (`obsidian-eda-dark` and `slate-eda-hybrid`).
 
 export type ThemeId =
   | "graphite-mono-light"
@@ -14,7 +15,9 @@ export type ThemeId =
   | "apple-calendar-light"
   | "apple-calendar-dark"
   | "silicon-dark"
-  | "high-contrast";
+  | "high-contrast"
+  | "obsidian-eda-dark"
+  | "slate-eda-hybrid";
 
 export interface StudioTheme {
   id: ThemeId;
@@ -46,6 +49,8 @@ export interface WaveformPalette {
   annErr: string;
   annWarn: string;
   annInfo: string;
+  groupBg?: string;
+  groupAccent?: string;
 }
 
 export const DEFAULT_THEME_ID: ThemeId = "graphite-mono-light";
@@ -382,6 +387,136 @@ export const STUDIO_THEMES: readonly StudioTheme[] = [
       "--wave-ann-info": "#0044cc",
     },
   },
+  {
+    id: "obsidian-eda-dark",
+    label: "Obsidian EDA Dark",
+    shortLabel: "Obsidian",
+    colorScheme: "dark",
+    tokens: {
+      "--bg": "#14181e",
+      "--chrome": "#1a1f27",
+      "--sidebar": "#161a21",
+      "--surface": "#14181e",
+      "--surface-2": "#1d222b",
+      "--elevated": "#222833",
+      "--cmd-bg": "rgba(255, 255, 255, 0.07)",
+      "--border": "#2a313e",
+      "--border-strong": "#3b4454",
+      "--text": "#e6edf3",
+      "--text-2": "#b8c2cc",
+      "--muted": "#7d8795",
+      "--accent": "#38bdf8",
+      "--accent-soft": "rgba(56, 189, 248, 0.14)",
+      "--accent-ink": "#081018",
+      "--copilot-accent": "#818cf8",
+      "--copilot-accent-soft": "rgba(129, 140, 248, 0.16)",
+      "--copilot-accent-border": "rgba(129, 140, 248, 0.44)",
+      "--hl-line": "rgba(244, 63, 94, 0.15)",
+      "--hover": "rgba(255, 255, 255, 0.065)",
+      "--st-one": "#22e559",
+      "--st-zero": "#38bdf8",
+      "--st-cex": "#f43f5e",
+      "--st-z": "#f59e0b",
+      "--st-error": "#f43f5e",
+      "--st-covered": "#22d3ee",
+      "--wave-bg": "#080a0d",
+      "--wave-row-alt": "#0d1117",
+      "--wave-row-cone": "rgba(244, 63, 94, 0.14)",
+      "--wave-ruler-bg": "#11151b",
+      "--wave-grid": "rgba(148, 163, 184, 0.18)",
+      "--wave-border": "#333c4a",
+      "--wave-text": "#f1f5f9",
+      "--wave-muted": "#8b95a5",
+      "--wave-one": "#22e559",
+      "--wave-zero": "#38bdf8",
+      "--wave-x": "#f43f5e",
+      "--wave-x-fill": "rgba(244, 63, 94, 0.22)",
+      "--wave-z": "#f59e0b",
+      "--wave-z-fill": "rgba(245, 158, 11, 0.18)",
+      "--wave-bus-fill": "rgba(34, 211, 238, 0.14)",
+      "--wave-bus-stroke": "#22d3ee",
+      "--wave-c1": "#facc15",
+      "--wave-c2": "#ec4899",
+      "--wave-ann-err": "#f43f5e",
+      "--wave-ann-warn": "#facc15",
+      "--wave-ann-info": "#818cf8",
+      "--wave-group-bg": "#151a22",
+      "--wave-group-accent": "#facc15",
+      "--schem-bg": "#080a0d",
+      "--schem-grid": "rgba(148, 163, 184, 0.24)",
+      "--schem-card-bg": "#14181e",
+      "--schem-card-surface-2": "#1d222b",
+      "--schem-text": "#f1f5f9",
+      "--schem-text-2": "#cbd5e1",
+      "--schem-muted": "#8b95a5",
+      "--schem-divider": "#2a313e",
+    },
+  },
+  {
+    id: "slate-eda-hybrid",
+    label: "Slate EDA Hybrid",
+    shortLabel: "Slate Hybrid",
+    colorScheme: "light",
+    tokens: {
+      "--bg": "#f1f5f9",
+      "--chrome": "#e2e8f0",
+      "--sidebar": "#e9eef4",
+      "--surface": "#f8fafc",
+      "--surface-2": "#edf2f7",
+      "--elevated": "#ffffff",
+      "--cmd-bg": "rgba(15, 23, 42, 0.055)",
+      "--border": "#cbd5e1",
+      "--border-strong": "#94a3b8",
+      "--text": "#0f172a",
+      "--text-2": "#334155",
+      "--muted": "#64748b",
+      "--accent": "#0284c7",
+      "--accent-soft": "rgba(2, 132, 199, 0.12)",
+      "--accent-ink": "#ffffff",
+      "--copilot-accent": "#4f46e5",
+      "--copilot-accent-soft": "rgba(79, 70, 229, 0.12)",
+      "--copilot-accent-border": "rgba(79, 70, 229, 0.34)",
+      "--hl-line": "rgba(220, 38, 38, 0.09)",
+      "--hover": "rgba(15, 23, 42, 0.055)",
+      "--st-one": "#15803d",
+      "--st-zero": "#0284c7",
+      "--st-cex": "#dc2626",
+      "--st-z": "#d97706",
+      "--st-error": "#dc2626",
+      "--st-covered": "#0284c7",
+      "--wave-bg": "#080a0d",
+      "--wave-row-alt": "#0d1117",
+      "--wave-row-cone": "rgba(244, 63, 94, 0.14)",
+      "--wave-ruler-bg": "#141920",
+      "--wave-grid": "rgba(148, 163, 184, 0.18)",
+      "--wave-border": "#334155",
+      "--wave-text": "#f1f5f9",
+      "--wave-muted": "#94a3b8",
+      "--wave-one": "#22e559",
+      "--wave-zero": "#38bdf8",
+      "--wave-x": "#f43f5e",
+      "--wave-x-fill": "rgba(244, 63, 94, 0.22)",
+      "--wave-z": "#f59e0b",
+      "--wave-z-fill": "rgba(245, 158, 11, 0.18)",
+      "--wave-bus-fill": "rgba(34, 211, 238, 0.14)",
+      "--wave-bus-stroke": "#22d3ee",
+      "--wave-c1": "#facc15",
+      "--wave-c2": "#ef4444",
+      "--wave-ann-err": "#f43f5e",
+      "--wave-ann-warn": "#facc15",
+      "--wave-ann-info": "#38bdf8",
+      "--wave-group-bg": "#151a22",
+      "--wave-group-accent": "#facc15",
+      "--schem-bg": "#080a0d",
+      "--schem-grid": "rgba(148, 163, 184, 0.24)",
+      "--schem-card-bg": "#141920",
+      "--schem-card-surface-2": "#1c222c",
+      "--schem-text": "#f1f5f9",
+      "--schem-text-2": "#cbd5e1",
+      "--schem-muted": "#94a3b8",
+      "--schem-divider": "#2d3748",
+    },
+  },
 ];
 
 const THEME_MAP: Record<ThemeId, StudioTheme> = {
@@ -391,6 +526,8 @@ const THEME_MAP: Record<ThemeId, StudioTheme> = {
   "apple-calendar-dark": STUDIO_THEMES[3],
   "silicon-dark": STUDIO_THEMES[4],
   "high-contrast": STUDIO_THEMES[5],
+  "obsidian-eda-dark": STUDIO_THEMES[6],
+  "slate-eda-hybrid": STUDIO_THEMES[7],
 };
 
 export function isThemeId(value: unknown): value is ThemeId {
@@ -412,14 +549,23 @@ export function loadSavedTheme(): ThemeId {
   return DEFAULT_THEME_ID;
 }
 
+const ALL_THEME_TOKEN_KEYS: readonly string[] = Array.from(
+  new Set(STUDIO_THEMES.flatMap((t) => Object.keys(t.tokens))),
+);
+
 export function applyTheme(id: ThemeId, persist = true): StudioTheme {
   const theme = getThemeById(id);
   if (typeof document !== "undefined") {
     const root = document.documentElement;
     root.dataset.theme = theme.id;
     root.style.colorScheme = theme.colorScheme;
-    for (const [prop, val] of Object.entries(theme.tokens)) {
-      root.style.setProperty(prop, val);
+    for (const prop of ALL_THEME_TOKEN_KEYS) {
+      const val = theme.tokens[prop];
+      if (val !== undefined) {
+        root.style.setProperty(prop, val);
+      } else {
+        root.style.removeProperty(prop);
+      }
     }
   }
   if (persist && typeof window !== "undefined") {
@@ -466,5 +612,7 @@ export function readWaveformPalette(themeId: ThemeId): WaveformPalette {
     annErr: pick("--wave-ann-err"),
     annWarn: pick("--wave-ann-warn"),
     annInfo: pick("--wave-ann-info"),
+    groupBg: computed?.getPropertyValue("--wave-group-bg").trim() || fallback["--wave-group-bg"] || pick("--wave-ruler-bg"),
+    groupAccent: computed?.getPropertyValue("--wave-group-accent").trim() || fallback["--wave-group-accent"] || pick("--wave-ann-warn"),
   };
 }

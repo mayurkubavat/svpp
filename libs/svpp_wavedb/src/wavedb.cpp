@@ -401,6 +401,58 @@ void WaveDb::RegisterDesign(const ir::SimDesign& design) {
   }
 }
 
+void WaveDb::ClearProcessMetadata() noexcept {
+  process_meta_.clear();
+  for (auto& writers : writers_of_signal_) {
+    writers.clear();
+  }
+  writers_of_signal_.resize(signals_.size());
+}
+
+bool WaveDb::AddStaticProcessMeta(std::string source_loc,
+                                  const std::vector<std::string>& read_paths,
+                                  const std::vector<std::string>& write_paths) {
+  if (writers_of_signal_.size() < signals_.size()) {
+    writers_of_signal_.resize(signals_.size());
+  }
+  std::vector<SignalId> writes;
+  writes.reserve(write_paths.size());
+  for (const std::string& wp : write_paths) {
+    if (const auto sid = FindSignal(wp); sid.has_value()) {
+      if (std::ranges::find(writes, *sid) == writes.end()) {
+        writes.push_back(*sid);
+      }
+    }
+  }
+  if (writes.empty()) {
+    return false;
+  }
+  std::vector<SignalId> reads;
+  reads.reserve(read_paths.size());
+  for (const std::string& rp : read_paths) {
+    if (const auto sid = FindSignal(rp); sid.has_value()) {
+      if (std::ranges::find(reads, *sid) == reads.end()) {
+        reads.push_back(*sid);
+      }
+    }
+  }
+  const ProcessId pid(static_cast<uint32_t>(process_meta_.size()));
+  process_meta_.push_back(ProcessMeta{
+      .source_loc = std::move(source_loc),
+      .read_signals = std::move(reads),
+      .write_signals = writes,
+  });
+  for (SignalId w : writes) {
+    if (w.Index() < writers_of_signal_.size()) {
+      auto& vec = writers_of_signal_[w.Index()];
+      if (std::ranges::find(vec, pid) == vec.end()) {
+        vec.push_back(pid);
+      }
+    }
+  }
+  return true;
+}
+
 SignalId WaveDb::AddSignal(std::string path, uint32_t width, bool is_signed, bool is_real) {
   if (const auto it = by_path_.find(path); it != by_path_.end()) {
     return it->second;

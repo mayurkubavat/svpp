@@ -40,7 +40,7 @@ constexpr int kSendFlags =
 #endif
 
 std::string HttpRequest(uint16_t port, std::string_view method, std::string_view path,
-                        std::string_view body = "") {
+                        std::string_view body = "", std::string_view token = "") {
   const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0) {
     return {};
@@ -65,6 +65,9 @@ std::string HttpRequest(uint16_t port, std::string_view method, std::string_view
   std::string req;
   req += std::string(method) + " " + std::string(path) + " HTTP/1.1\r\n";
   req += "Host: 127.0.0.1:" + std::to_string(port) + "\r\n";
+  if (!token.empty()) {
+    req += "X-SVPP-Token: " + std::string(token) + "\r\n";
+  }
   req += "Content-Type: application/json\r\n";
   req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
   req += "Connection: close\r\n\r\n";
@@ -387,10 +390,11 @@ TEST(SvppStudioReliabilityTest, ConcurrentUiStateResponsiveWhileOllamaSlow) {
   ASSERT_TRUE(server.Start().has_value());
 
   std::string ollama_resp;
+  const std::string tok = server.AuthToken();
   std::thread slow_client([&]() {
     ollama_resp =
         HttpRequest(server.Port(), "POST", "/api/rpc",
-                    R"({"method":"ask_ollama","args":{"question":"Why is data_out X?"}})");
+                    R"({"method":"ask_ollama","args":{"question":"Why is data_out X?"}})", tok);
   });
 
   // Wait briefly so `ask_ollama` is actively blocked on mock Ollama HTTP I/O.
@@ -398,18 +402,18 @@ TEST(SvppStudioReliabilityTest, ConcurrentUiStateResponsiveWhileOllamaSlow) {
 
   const auto t0 = Clock::now();
   for (int i = 0; i < 6; ++i) {
-    const std::string st = HttpRequest(server.Port(), "GET", "/ui/state");
+    const std::string st = HttpRequest(server.Port(), "GET", "/ui/state", "", tok);
     EXPECT_NE(st.find("200 OK"), std::string::npos);
     EXPECT_NE(st.find("svpp.ui_state/1"), std::string::npos);
   }
   const std::string cmd_resp =
       HttpRequest(server.Port(), "POST", "/ui/command",
-                  R"({"action":"focus_time","t_start":0,"t_end":60,"cursor_primary":30})");
+                  R"({"action":"focus_time","t_start":0,"t_end":60,"cursor_primary":30})", tok);
   EXPECT_NE(cmd_resp.find("200 OK"), std::string::npos);
   EXPECT_NE(cmd_resp.find("\"cursor_primary\":30"), std::string::npos);
 
   const std::string wave_resp = HttpRequest(server.Port(), "POST", "/api/rpc",
-                                            R"({"method":"get_waveform_window","args":{}})");
+                                            R"({"method":"get_waveform_window","args":{}})", tok);
   EXPECT_NE(wave_resp.find("200 OK"), std::string::npos);
   EXPECT_NE(wave_resp.find("x_origin_pipe.data_out"), std::string::npos);
 
@@ -449,9 +453,10 @@ TEST(SvppStudioReliabilityTest, SseEventsStreamingChunksAndCancellation) {
   addr.sin_port = htons(server.Port());
   addr.sin_addr.s_addr = ::inet_addr("127.0.0.1");
   ASSERT_EQ(::connect(sse_fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
-  const std::string sse_req =
-      "GET /ui/events HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: "
-      "text/event-stream\r\n\r\n";
+  const std::string tok = server.AuthToken();
+  const std::string sse_req = "GET /ui/events?token=" + tok +
+                              " HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: "
+                              "text/event-stream\r\n\r\n";
   ASSERT_GT(::send(sse_fd, sse_req.data(), sse_req.size(), kSendFlags), 0);
 
   std::string sse_stream;
@@ -464,14 +469,15 @@ TEST(SvppStudioReliabilityTest, SseEventsStreamingChunksAndCancellation) {
   // 2. Mutate UI state and verify live SSE push.
   const std::string cmd_resp =
       HttpRequest(server.Port(), "POST", "/ui/command",
-                  R"({"action":"focus_time","t_start":10,"t_end":50,"cursor_primary":35})");
+                  R"({"action":"focus_time","t_start":10,"t_end":50,"cursor_primary":35})", tok);
   EXPECT_NE(cmd_resp.find("200 OK"), std::string::npos);
   ASSERT_TRUE(ReadSseUntil(sse_fd, sse_stream, "\"cursor_primary\":35", 1500)) << sse_stream;
 
   // 3. Start async streaming Ollama job -> verify incremental `ollama_chunk` + `ollama_job`.
   const std::string start_resp = HttpRequest(
       server.Port(), "POST", "/api/rpc",
-      R"({"method":"start_ollama_job","args":{"mode":"ask","question":"Why is data_out X?"}})");
+      R"({"method":"start_ollama_job","args":{"mode":"ask","question":"Why is data_out X?"}})",
+      tok);
   EXPECT_NE(start_resp.find("200 OK"), std::string::npos);
   EXPECT_NE(start_resp.find("\"status\":\"running\""), std::string::npos);
 
@@ -486,12 +492,12 @@ TEST(SvppStudioReliabilityTest, SseEventsStreamingChunksAndCancellation) {
   const auto cancel_t0 = Clock::now();
   const std::string start2 =
       HttpRequest(server.Port(), "POST", "/api/rpc",
-                  R"({"method":"start_ollama_job","args":{"mode":"ask","question":"Hi"}})");
+                  R"({"method":"start_ollama_job","args":{"mode":"ask","question":"Hi"}})", tok);
   EXPECT_NE(start2.find("200 OK"), std::string::npos);
   ASSERT_TRUE(ReadSseUntil(sse_fd, sse_stream, "Starting...", 1500)) << sse_stream;
 
-  const std::string cancel_resp =
-      HttpRequest(server.Port(), "POST", "/api/rpc", R"({"method":"cancel_ollama_job","args":{}})");
+  const std::string cancel_resp = HttpRequest(server.Port(), "POST", "/api/rpc",
+                                              R"({"method":"cancel_ollama_job","args":{}})", tok);
   EXPECT_NE(cancel_resp.find("200 OK"), std::string::npos);
   EXPECT_NE(cancel_resp.find("\"cancelled\":true"), std::string::npos);
   ASSERT_TRUE(ReadSseUntil(sse_fd, sse_stream, "\"status\":\"cancelled\"", 1500)) << sse_stream;
@@ -518,17 +524,19 @@ TEST(SvppStudioReliabilityTest, HealthCheckAndConversationalPromptSkipsXOriginDu
   ASSERT_TRUE(server.Start().has_value());
 
   // 1. Health check against live mock `/api/tags`.
+  const std::string tok = server.AuthToken();
   const std::string health_ok =
       HttpRequest(server.Port(), "POST", "/api/rpc",
-                  R"({"method":"check_ollama_status","args":{"refresh":true}})");
+                  R"({"method":"check_ollama_status","args":{"refresh":true}})", tok);
   EXPECT_NE(health_ok.find("200 OK"), std::string::npos);
   EXPECT_NE(health_ok.find("\"reachable\":true"), std::string::npos);
   EXPECT_NE(health_ok.find("gemma3:12b"), std::string::npos);
   EXPECT_NE(health_ok.find("qwen2.5-coder:7b"), std::string::npos);
 
   // 2. Greeting `"Hi"` must NOT run FindXOrigin or attach `svpp.evidence/1`!
-  const std::string hi_resp = HttpRequest(server.Port(), "POST", "/api/rpc",
-                                          R"({"method":"ask_ollama","args":{"question":"Hi"}})");
+  const std::string hi_resp =
+      HttpRequest(server.Port(), "POST", "/api/rpc",
+                  R"({"method":"ask_ollama","args":{"question":"Hi"}})", tok);
   EXPECT_NE(hi_resp.find("200 OK"), std::string::npos);
   EXPECT_NE(hi_resp.find("\"intent\":\"conversational\""), std::string::npos);
   EXPECT_NE(hi_resp.find("\"used_evidence\":false"), std::string::npos);
@@ -541,7 +549,7 @@ TEST(SvppStudioReliabilityTest, HealthCheckAndConversationalPromptSkipsXOriginDu
       svpp::ai::OllamaEndpoint{.host = "127.0.0.1", .port = 1, .timeout_ms = 250});
   const std::string health_off =
       HttpRequest(server.Port(), "POST", "/api/rpc",
-                  R"({"method":"check_ollama_status","args":{"refresh":true}})");
+                  R"({"method":"check_ollama_status","args":{"refresh":true}})", tok);
   EXPECT_NE(health_off.find("200 OK"), std::string::npos);
   EXPECT_NE(health_off.find("\"reachable\":false"), std::string::npos);
 

@@ -15,12 +15,24 @@ import { DesignTree } from "./components/DesignTree";
 import { DiagnosticsPanel } from "./components/DiagnosticsPanel";
 import { EvidenceConsole } from "./components/EvidenceConsole";
 import {
+  AssertionsIcon,
+  BreakpointIcon,
   CommandIcon,
+  ConeIcon,
+  ConsoleRailIcon,
+  CoverageIcon,
+  DiagnosticsIcon,
   HelpIcon,
   PaneBottomIcon,
   PaneLeftIcon,
   PaneRightIcon,
+  PowerIcon,
+  SourceRailIcon,
   ThemeIcon,
+  TreeRailIcon,
+  UvmRailIcon,
+  WaveRailIcon,
+  WideWaveLayoutIcon,
 } from "./components/Icons";
 import { MenuBar, type MenuDef } from "./components/MenuBar";
 import { PowerPanel } from "./components/PowerPanel";
@@ -70,6 +82,8 @@ export function App() {
     sourcePath,
     sourceText,
     sourceLine,
+    sourceOutline,
+    lastCodeTrace,
     selectedSignal,
     radix,
     layoutPreset,
@@ -348,6 +362,8 @@ export function App() {
         label: "File",
         items: [
           { label: "Open File (.sv / .vcd / .fst)…", keys: "⌘O", onClick: () => void store.pickAndLoadFile() },
+          { label: "Attach RTL Folder to Waveform…", onClick: () => void store.attachSources(undefined, "folder") },
+          { label: "Attach Filelist (.f) / Source File…", onClick: () => void store.attachSources(undefined, "file") },
           { label: "Hot Reload Design (Preserve Signals)", keys: "⇧⌘R", onClick: () => void store.reloadWorkspace() },
           { sep: true },
           { label: "Save svWave Layout (.svppw)…", keys: "⌘S", onClick: () => store.saveSvppwLayout() },
@@ -378,6 +394,7 @@ export function App() {
         label: "View",
         items: [
           { label: "Layout: Debug", checked: layoutPreset === "debug", onClick: () => store.setLayoutPreset("debug") },
+          { label: "Layout: Wide svWave", checked: layoutPreset === "wide-wave", onClick: () => store.setLayoutPreset("wide-wave") },
           { label: "Layout: Wave + Source", checked: layoutPreset === "wave-source", onClick: () => store.setLayoutPreset("wave-source") },
           { label: "Layout: Full (6 Panes)", checked: layoutPreset === "full", onClick: () => store.setLayoutPreset("full") },
           { sep: true },
@@ -516,6 +533,8 @@ export function App() {
       { id: "demo-c", group: "Demo", label: "Load 4-bit Sync Counter", detail: "demo/sync_counter.sv", run: () => void store.loadDemo("counter") },
       { id: "demo-t", group: "Demo", label: "Load Tri-State Bus", detail: "demo/tristate_bus.sv", run: () => void store.loadDemo("tristate") },
       { id: "file-open", group: "File", label: "Open .sv / .vcd / .fst File…", shortcut: "⌘O", run: () => void store.pickAndLoadFile() },
+      { id: "file-attach-rtl", group: "File", label: "Attach RTL Folder to Loaded Waveform…", run: () => void store.attachSources(undefined, "folder") },
+      { id: "file-attach-flist", group: "File", label: "Attach Filelist (.f) / Source File to Waveform…", run: () => void store.attachSources(undefined, "file") },
       { id: "file-reload", group: "File", label: "Hot Reload Design (Preserve Signals & Cursors)", shortcut: "⇧⌘R", run: () => void store.reloadWorkspace() },
       { id: "layout-save", group: "svWave", label: "Save svWave Layout (.svppw)", shortcut: "⌘S", run: () => store.saveSvppwLayout() },
       { id: "gtkw-export", group: "svWave", label: "Export Trace Layout (.gtkw)", run: () => store.exportGtkw() },
@@ -558,6 +577,7 @@ export function App() {
       { id: "inspect-all", group: "Evidence", label: "Inspect Full Scope @ C1", detail: "Seam 1 inspect_state", run: () => void store.runInspectAll() },
       { id: "ollama-diag", group: "Copilot", label: "Diagnose @ C1 with Ollama", detail: workspace?.ollama_url, run: () => void store.diagnoseOllama() },
       { id: "layout-debug", group: "Layout", label: "Preset: Debug", run: () => store.setLayoutPreset("debug") },
+      { id: "layout-wide-wave", group: "Layout", label: "Preset: Wide svWave", run: () => store.setLayoutPreset("wide-wave") },
       { id: "layout-ws", group: "Layout", label: "Preset: Wave + Source", run: () => store.setLayoutPreset("wave-source") },
       { id: "layout-full", group: "Layout", label: "Preset: Full (6 Panes)", run: () => store.setLayoutPreset("full") },
       {
@@ -697,6 +717,8 @@ export function App() {
           text={sourceText}
           focusLine={sourceLine}
           sourceFiles={workspace?.source_files ?? []}
+          sourceOutline={sourceOutline}
+          codeTrace={lastCodeTrace}
           causalSignals={workspace?.ui_state.highlighted_cone ?? []}
           branchOutcomes={extractBranchOutcomes(workspace?.last_evidence ?? null)}
           liveSignals={allSignals}
@@ -707,6 +729,12 @@ export function App() {
           onJumpBranch={(f, ln) => void store.focusSource(f, ln)}
           onToggleLineBreakpoint={(f, ln) => void store.toggleLineBreakpoint(f, ln)}
           onAddSignalToWave={(p) => void store.addSignalsToWaveform([p])}
+          onAttachSources={(kind) => void store.attachSources(undefined, kind)}
+          onTraceCodeSymbol={(action, symbol, f, ln) =>
+            void store.traceCodeSymbol(action, symbol, f, ln)
+          }
+          onTraceXOrigin={(sig) => void store.runXOrigin(sig)}
+          onClearCodeTrace={() => store.clearCodeTrace()}
         />
       ),
       schematic: (
@@ -957,40 +985,8 @@ export function App() {
           onOpenPanel={(panel) => store.openDockPanel(panel)}
         />
 
-        {/* Compact Status Dots + Theme + Command Palette + Shortcuts */}
+        {/* Pane Visibility + Theme + Command Palette + Shortcuts */}
         <div className="toolbar-right-cluster">
-          {(!inProcessMas || paneVisibility.right || ollamaStatus?.reachable) && (
-            <button
-              type="button"
-              className="driver-pill ollama-pill mono small"
-              data-testid="ollama-status-pill"
-              onClick={() => void store.checkOllamaStatus(true)}
-              title={
-                ollamaStatus?.reachable
-                  ? `Local Ollama (${ollamaStatus.url}) · models: ${ollamaStatus.models.join(", ") || "none"}. Click to refresh.`
-                  : `Local Ollama (${workspace?.ollama_url ?? "http://127.0.0.1:11434"})${ollamaStatus?.error ? ` · ${ollamaStatus.error}` : ""}. Click to re-check.`
-              }
-            >
-              <span className={`driver-dot ${ollamaDotClass}`} />
-              <span className="pill-compact-label">{ollamaPillLabel}</span>
-            </button>
-          )}
-
-          {(!inProcessMas || mcpMailbox?.enabled) && (
-            <span
-              className="driver-pill mcp-pill mono small"
-              data-testid="mcp-bridge-pill"
-              title={
-                mcpMailbox?.enabled
-                  ? `Live atomic MCP mailbox bridge: ${mcpMailbox.dir ?? "~/.svpp/live-bridge"}${mcpMailbox.last_command ? ` · last: ${mcpMailbox.last_command}` : ""}`
-                  : "MCP mailbox bridge disabled (--no-bridge)"
-              }
-            >
-              <span className={`driver-dot ${mcpMailbox?.enabled ? "online" : ""}`} />
-              <span className="pill-compact-label">{mcpLabel}</span>
-            </span>
-          )}
-
           <div className="seg-group" role="group" aria-label="Pane visibility" data-testid="pane-layout-toggles">
             <button
               type="button"
@@ -1058,7 +1054,11 @@ export function App() {
                           ? "Cal Dark"
                           : t.id === "silicon-dark"
                             ? "Silicon"
-                            : "Hi-Con";
+                            : t.id === "obsidian-eda-dark"
+                              ? "Obsidian"
+                              : t.id === "slate-eda-hybrid"
+                                ? "Slate Hyb"
+                                : "Hi-Con";
                 return (
                   <option key={t.id} value={t.id}>
                     {compactLabel}
@@ -1119,13 +1119,161 @@ export function App() {
             onOpenPalette={() => store.setPaletteOpen(true)}
           />
         ) : (
-          <WorkbenchDock
-            preset={layoutPreset}
-            slots={slots}
-            dark={getThemeById(theme).colorScheme === "dark"}
-            activePanel={activeDockPanel}
-            paneVisibility={paneVisibility}
-          />
+          <>
+            <nav className="activity-rail" data-testid="activity-rail" aria-label="Workbench views">
+              <button
+                type="button"
+                className={`rail-btn ${paneVisibility.left ? "active" : ""}`}
+                data-testid="rail-tree"
+                aria-label="Focus svTree"
+                title="svTree Design Explorer (⌘B)"
+                onClick={() => {
+                  if (!paneVisibility.left) setPaneVisibility((v) => ({ ...v, left: true }));
+                  store.openDockPanel("tree");
+                }}
+              >
+                <TreeRailIcon size={15} />
+              </button>
+              <button
+                type="button"
+                className={`rail-btn ${activeDockPanel === "waveform" ? "active" : ""}`}
+                data-testid="rail-wave"
+                aria-label="Focus svWave"
+                title="svWave Waveform Viewer"
+                onClick={() => store.openDockPanel("waveform")}
+              >
+                <WaveRailIcon size={15} />
+              </button>
+              <button
+                type="button"
+                className={`rail-btn ${activeDockPanel === "source" ? "active" : ""}`}
+                data-testid="rail-source"
+                aria-label="Focus svSource"
+                title="svSource RTL Viewer"
+                onClick={() => {
+                  if (!paneVisibility.bottom) setPaneVisibility((v) => ({ ...v, bottom: true }));
+                  store.openDockPanel("source");
+                }}
+              >
+                <SourceRailIcon size={15} />
+              </button>
+              <button
+                type="button"
+                className={`rail-btn ${activeDockPanel === "cone" ? "active" : ""}`}
+                data-testid="rail-cone"
+                aria-label="Focus svCone"
+                title="svCone Causal Schematic"
+                onClick={() => {
+                  if (!paneVisibility.bottom) setPaneVisibility((v) => ({ ...v, bottom: true }));
+                  store.openDockPanel("cone");
+                }}
+              >
+                <ConeIcon size={15} />
+              </button>
+              <button
+                type="button"
+                className={`rail-btn ${activeDockPanel === "console" ? "active" : ""}`}
+                data-testid="rail-console"
+                aria-label="Focus svConsole"
+                title="svConsole Evidence & Simulation Log"
+                onClick={() => {
+                  if (!paneVisibility.bottom) setPaneVisibility((v) => ({ ...v, bottom: true }));
+                  store.openDockPanel("console");
+                }}
+              >
+                <ConsoleRailIcon size={15} />
+              </button>
+
+              <span className="rail-sep" aria-hidden="true" />
+
+              <button
+                type="button"
+                className={`rail-btn ${activeDockPanel === "uvm" ? "active" : ""}`}
+                data-testid="rail-uvm"
+                aria-label="Focus svUVM"
+                title="svUVM Hierarchy & RAL Register Map"
+                onClick={() => store.openDockPanel("uvm")}
+              >
+                <UvmRailIcon size={15} />
+              </button>
+              <button
+                type="button"
+                className={`rail-btn ${activeDockPanel === "coverage" ? "active" : ""}`}
+                data-testid="rail-cov"
+                aria-label="Focus svCov"
+                title="svCov Coverage & UCIS"
+                onClick={() => store.openDockPanel("coverage")}
+              >
+                <CoverageIcon size={15} />
+              </button>
+              <button
+                type="button"
+                className={`rail-btn ${activeDockPanel === "assertions" ? "active" : ""}`}
+                data-testid="rail-assert"
+                aria-label="Focus svAssert"
+                title="svAssert SVA Assertions"
+                onClick={() => store.openDockPanel("assertions")}
+              >
+                <AssertionsIcon size={15} />
+                {(assertionsReport?.failed ?? 0) > 0 && <span className="rail-dot err" />}
+              </button>
+              <button
+                type="button"
+                className={`rail-btn ${activeDockPanel === "power" ? "active" : ""}`}
+                data-testid="rail-power"
+                aria-label="Focus svPower"
+                title="svPower UPF 3.1 Power Domains"
+                onClick={() => store.openDockPanel("power")}
+              >
+                <PowerIcon size={15} />
+              </button>
+              <button
+                type="button"
+                className={`rail-btn ${activeDockPanel === "diagnostics" ? "active" : ""}`}
+                data-testid="rail-diag"
+                aria-label="Focus svDiag"
+                title="svDiag Compiler Diagnostics"
+                onClick={() => store.openDockPanel("diagnostics")}
+              >
+                <DiagnosticsIcon size={15} />
+                {(diagnosticsReport?.error_count ?? 0) > 0 && <span className="rail-dot err" />}
+              </button>
+              <button
+                type="button"
+                className={`rail-btn ${activeDockPanel === "breakpoints" ? "active" : ""}`}
+                data-testid="rail-debug"
+                aria-label="Focus svDebug"
+                title="svDebug Breakpoints & Forces (B)"
+                onClick={() => store.openDockPanel("breakpoints")}
+              >
+                <BreakpointIcon size={15} />
+                {breakpoints.some((b) => b.enabled) && <span className="rail-dot warn" />}
+              </button>
+
+              <span className="spacer" />
+
+              <button
+                type="button"
+                className={`rail-btn ${layoutPreset === "wide-wave" ? "active" : ""}`}
+                data-testid="rail-wide-wave"
+                aria-label="Toggle Wide svWave layout"
+                title="Switch between Debug and Wide svWave layout"
+                onClick={() =>
+                  store.setLayoutPreset(layoutPreset === "wide-wave" ? "debug" : "wide-wave")
+                }
+              >
+                <WideWaveLayoutIcon size={15} />
+              </button>
+            </nav>
+
+            <WorkbenchDock
+              preset={layoutPreset}
+              slots={slots}
+              dark={getThemeById(theme).colorScheme === "dark"}
+              activePanel={activeDockPanel}
+              paneVisibility={paneVisibility}
+            />
+          </>
         )}
       </main>
 
@@ -1135,8 +1283,40 @@ export function App() {
           {workspace ? `${workspace.signal_count} signals · end_time=${workspace.end_time} ticks` : "Initializing…"}
         </span>
         <span className="spacer" />
+        {(!inProcessMas || paneVisibility.right || ollamaStatus?.reachable) && (
+          <button
+            type="button"
+            className="driver-pill status-pill-compact ollama-pill mono small"
+            data-testid="ollama-status-pill"
+            onClick={() => void store.checkOllamaStatus(true)}
+            title={
+              ollamaStatus?.reachable
+                ? `Local Ollama (${ollamaStatus.url}) · models: ${ollamaStatus.models.join(", ") || "none"}. Click to refresh.`
+                : `Local Ollama (${workspace?.ollama_url ?? "http://127.0.0.1:11434"})${ollamaStatus?.error ? ` · ${ollamaStatus.error}` : ""}. Click to re-check.`
+            }
+          >
+            <span className={`driver-dot ${ollamaDotClass}`} />
+            <span>{ollamaPillLabel}</span>
+          </button>
+        )}
+
+        {(!inProcessMas || mcpMailbox?.enabled) && (
+          <span
+            className="driver-pill status-pill-compact mcp-pill mono small"
+            data-testid="mcp-bridge-pill"
+            title={
+              mcpMailbox?.enabled
+                ? `Live atomic MCP mailbox bridge: ${mcpMailbox.dir ?? "~/.svpp/live-bridge"}${mcpMailbox.last_command ? ` · last: ${mcpMailbox.last_command}` : ""}`
+                : "MCP mailbox bridge disabled (--no-bridge)"
+            }
+          >
+            <span className={`driver-dot ${mcpMailbox?.enabled ? "online" : ""}`} />
+            <span>{mcpLabel}</span>
+          </span>
+        )}
+
         <span
-          className="driver-pill mono small"
+          className="driver-pill status-pill-compact mono small"
           data-testid="driver-status-pill"
           title={
             inProcessMas

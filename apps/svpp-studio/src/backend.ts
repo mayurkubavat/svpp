@@ -48,6 +48,9 @@ import type {
   BreakpointKind,
   BreakpointsResponse,
   CancelOllamaJobResponse,
+  CodeTraceAction,
+  CodeTraceHit,
+  CodeTraceResult,
   CopilotCompactResult,
   CopilotMode,
   CopilotSettings,
@@ -68,6 +71,7 @@ import type {
   RewindResponse,
   SimControlAction,
   SourceFilePayload,
+  SourceOutlinePayload,
   StartOllamaJobRequest,
   UiState,
   UvmReportPayload,
@@ -1552,5 +1556,161 @@ export const backend = {
       });
     }
     return buildMockVerifyPatchReceipt(mockState, path, source);
+  },
+
+  async attachSources(
+    path?: string,
+    kind: "folder" | "file" = "folder",
+  ): Promise<WorkspaceSummary> {
+    if (isTauriRuntime()) {
+      return invoke<WorkspaceSummary>("attach_sources", {
+        ...(path ? { path } : {}),
+        kind,
+      });
+    }
+    return structuredClone(mockState);
+  },
+
+  async getSourceOutline(): Promise<SourceOutlinePayload> {
+    if (isTauriRuntime()) {
+      return invoke<SourceOutlinePayload>("get_source_outline", {});
+    }
+    const files = mockState.source_files.map((fp) => {
+      const demo = mockState.demo_key ?? "x-origin";
+      const text = DEMO_SOURCES[demo] ?? "";
+      const lines = text.split(/\r?\n/);
+      const modLine = lines.findIndex((l) => /^\s*(module|interface|package)\s+(\w+)/.test(l));
+      const modMatch = modLine >= 0 ? lines[modLine].match(/^\s*(module|interface|package)\s+(\w+)/) : null;
+      const sigs = mockState.scopes
+        .flatMap((sc) => sc.signals)
+        .map((s) => {
+          const short = s.path.split(".").pop() ?? s.path;
+          const idx = lines.findIndex((ln) => new RegExp(`\\b${short}\\b`).test(ln));
+          return { name: short, direction: "internal", line: idx >= 0 ? idx + 1 : 1 };
+        });
+      const baseName = fp.split(/[\\/]/).pop() ?? fp;
+      return {
+        path: fp,
+        name: baseName,
+        dir: fp.includes("/") ? fp.split("/").slice(-2, -1)[0] ?? "" : "",
+        line_count: lines.length,
+        units: modMatch
+          ? [
+              {
+                kind: modMatch[1],
+                name: modMatch[2],
+                line: modLine + 1,
+                end_line: lines.length,
+                instance_scopes: mockState.scopes.map((sc) => sc.scope),
+                signals: sigs,
+              },
+            ]
+          : [],
+      };
+    });
+    return {
+      schema: "svpp.source_outline/1",
+      attached_root: null,
+      files,
+      scope_bindings: {},
+    };
+  },
+
+  async traceCodeSymbol(params: {
+    action: CodeTraceAction;
+    symbol: string;
+    file?: string | null;
+    line?: number;
+    time?: number;
+  }): Promise<CodeTraceResult> {
+    if (isTauriRuntime()) {
+      return invoke<CodeTraceResult>("trace_code_symbol", {
+        action: params.action,
+        symbol: params.symbol,
+        ...(params.file ? { file: params.file } : {}),
+        ...(params.line !== undefined ? { line: params.line } : {}),
+        ...(params.time !== undefined ? { time: params.time } : {}),
+      });
+    }
+    const qTime = params.time ?? mockState.ui_state.viewport.cursor_primary ?? mockState.end_time;
+    const allSigs = mockState.scopes.flatMap((sc) => sc.signals);
+    const short = params.symbol.split(".").pop() ?? params.symbol;
+    const matched =
+      allSigs.find((s) => s.path === params.symbol) ??
+      allSigs.find((s) => s.path.endsWith(`.${short}`)) ??
+      null;
+    const file = params.file ?? mockState.source_files[0] ?? "demo/x_origin_pipe.sv";
+    const demo = mockState.demo_key ?? "x-origin";
+    const lines = (DEMO_SOURCES[demo] ?? "").split(/\r?\n/);
+    const declIdx = lines.findIndex((ln) => new RegExp(`\\b${short}\\b`).test(ln));
+    const declaration: CodeTraceHit | null =
+      declIdx >= 0
+        ? {
+            kind: "declaration",
+            signal: matched?.path ?? params.symbol,
+            target_signal: matched?.path ?? params.symbol,
+            process_kind: "internal",
+            file,
+            line: declIdx + 1,
+            snippet: lines[declIdx].trim(),
+            value: matched?.value_at_c1 ?? "",
+            last_change_time: qTime,
+            has_x: matched?.has_x ?? false,
+            has_z: matched?.has_z ?? false,
+          }
+        : null;
+    const hits: CodeTraceHit[] = [];
+    if (params.action === "declaration") {
+      if (declaration) hits.push(declaration);
+    } else if (params.action === "loads") {
+      const loads = buildMockActiveLoads(mockState, matched?.path ?? params.symbol, qTime);
+      for (const l of loads.loads) {
+        const colon = l.source_loc.lastIndexOf(":");
+        const lf = colon > 0 ? l.source_loc.slice(0, colon) : file;
+        const ln = colon > 0 ? Number.parseInt(l.source_loc.slice(colon + 1), 10) || 1 : 1;
+        hits.push({
+          kind: "load",
+          signal: matched?.path ?? params.symbol,
+          target_signal: l.signal,
+          process_kind: l.process_kind,
+          file: lf,
+          line: ln,
+          snippet: lines[ln - 1]?.trim() ?? l.signal,
+          value: l.value,
+          last_change_time: l.last_change_time,
+          has_x: l.has_x,
+          has_z: l.has_z,
+        });
+      }
+    } else {
+      lines.forEach((ln, idx) => {
+        if (new RegExp(`\\b${short}\\b\\s*(<=|=)`).test(ln) && !/==/.test(ln)) {
+          hits.push({
+            kind: "driver",
+            signal: matched?.path ?? params.symbol,
+            target_signal: matched?.path ?? params.symbol,
+            process_kind: "always",
+            file,
+            line: idx + 1,
+            snippet: ln.trim(),
+            value: matched?.value_at_c1 ?? "",
+            last_change_time: qTime,
+            has_x: matched?.has_x ?? false,
+            has_z: matched?.has_z ?? false,
+          });
+        }
+      });
+    }
+    return {
+      schema: "svpp.code_trace/1",
+      action: params.action,
+      symbol: params.symbol,
+      resolved_signal: matched?.path ?? null,
+      value_at_time: matched?.value_at_c1 ?? "",
+      query_time: qTime,
+      count: hits.length,
+      declaration,
+      hits,
+    };
   },
 };

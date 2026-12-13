@@ -418,3 +418,65 @@ export function PaneRightIcon({ size = 14, active = true, ...rest }: IconProps &
     </Svg>
   );
 }
+
+export function TreeRailIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M5 4v14h4" />
+      <path d="M5 10h4" />
+      <rect x="9" y="3" width="10" height="4" rx="1" />
+      <rect x="9" y="8.5" width="10" height="4" rx="1" />
+      <rect x="9" y="16" width="10" height="4" rx="1" />
+    </Svg>
+  );
+}
+
+export function WaveRailIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <polyline points="2 15 6 15 6 7 11 7 11 16 16 16 16 9 22 9" />
+    </Svg>
+  );
+}
+
+export function SourceRailIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <polyline points="8 7 3 12 8 17" />
+      <polyline points="16 7 21 12 16 17" />
+      <line x1="14" y1="5" x2="10" y2="19" />
+    </Svg>
+  );
+}
+
+export function ConsoleRailIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <polyline points="7 10 10 13 7 16" />
+      <line x1="12" y1="16" x2="17" y2="16" />
+    </Svg>
+  );
+}
+
+export function UvmRailIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="8" y="3" width="8" height="5" rx="1" />
+      <rect x="3" y="15" width="7" height="5" rx="1" />
+      <rect x="14" y="15" width="7" height="5" rx="1" />
+      <path d="M12 8v3M6.5 15v-4h11v4" />
+    </Svg>
+  );
+}
+
+export function WideWaveLayoutIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <line x1="3" y1="12.5" x2="21" y2="12.5" />
+      <line x1="9" y1="4" x2="9" y2="12.5" />
+      <line x1="15" y1="4" x2="15" y2="12.5" />
+    </Svg>
+  );
+}

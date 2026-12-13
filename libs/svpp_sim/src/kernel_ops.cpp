@@ -207,11 +207,114 @@ Logic4 EvalWildEq(const Logic4& a, const Logic4& b, bool negate) {
   return Bool1(!negate);
 }
 
+namespace {
+
+bool IsKnownZero(const Logic4& v) noexcept {
+  for (const uint32_t w : v.ValWords()) {
+    if (w != 0u) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool IsKnownOne(const Logic4& v) noexcept {
+  const auto words = v.ValWords();
+  if (words.empty() || words[0] != 1u) {
+    return false;
+  }
+  for (size_t i = 1u; i < words.size(); ++i) {
+    if (words[i] != 0u) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool IsKnownAllOnes(const Logic4& v) noexcept {
+  for (uint32_t i = 0u; i < v.Width(); ++i) {
+    if (v.Bit(i) != Bit4::kOne) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::optional<uint64_t> TrySmallU64(const Logic4& v) noexcept {
+  if (!v.IsKnown()) {
+    return std::nullopt;
+  }
+  const auto words = v.ValWords();
+  for (size_t i = 2u; i < words.size(); ++i) {
+    if (words[i] != 0u) {
+      return std::nullopt;
+    }
+  }
+  uint64_t out = words.empty() ? 0u : static_cast<uint64_t>(words[0]);
+  if (words.size() >= 2u) {
+    out |= (static_cast<uint64_t>(words[1]) << 32u);
+  }
+  return out;
+}
+
+bool UnsignedGte(const Logic4& a, const Logic4& b) noexcept {
+  const uint32_t w = std::max(a.Width(), b.Width());
+  for (uint32_t i = w; i-- > 0u;) {
+    const Bit4 ba = (i < a.Width()) ? a.Bit(i) : Bit4::kZero;
+    const Bit4 bb = (i < b.Width()) ? b.Bit(i) : Bit4::kZero;
+    if (ba != bb) {
+      return ba == Bit4::kOne;
+    }
+  }
+  return true;
+}
+
+Logic4 NegateTwosComp(const Logic4& v) {
+  return Logic4::Zero(v.Width(), v.IsSigned()).Sub(v);
+}
+
+Logic4 WideMulMod2W(const Logic4& a, const Logic4& b, uint32_t w, bool result_signed) {
+  if (w <= 64u) {
+    const uint64_t ua = a.ToU64().value_or(0u);
+    const uint64_t ub = b.ToU64().value_or(0u);
+    return Logic4::FromU64(w, ua * ub, result_signed);
+  }
+  const Logic4 sa =
+      (a.Width() == w && a.IsSigned() == result_signed) ? a : a.Resize(w, result_signed);
+  Logic4 acc = Logic4::Zero(w, result_signed);
+  for (uint32_t i = 0u; i < w; ++i) {
+    if (i < b.Width() && b.Bit(i) == Bit4::kOne) {
+      acc = acc.Add(sa.Shl(i));
+    }
+  }
+  return acc;
+}
+
+std::pair<Logic4, Logic4> WideUnsignedDivMod(const Logic4& dividend, const Logic4& divisor,
+                                             uint32_t w) {
+  Logic4 q = Logic4::Zero(w, false);
+  // Use w+1 bits for remainder/divisor so `(r << 1) | bit` never overflows even when
+  // `divisor` has its MSB set (`>= 2^(w-1)`).
+  Logic4 r = Logic4::Zero(w + 1u, false);
+  const Logic4 div_ext = divisor.Resize(w + 1u, false);
+  for (uint32_t i = w; i-- > 0u;) {
+    r = r.Shl(1u);
+    r.SetBit(0u, dividend.Bit(i));
+    if (UnsignedGte(r, div_ext)) {
+      r = r.Sub(div_ext);
+      q.SetBit(i, Bit4::kOne);
+    }
+  }
+  return {std::move(q), r.Resize(w, false)};
+}
+
+}  // namespace
+
 Logic4 EvalShift(const Logic4& lhs, const Logic4& rhs, ir::IrBinaryOp op) {
   if (!rhs.IsKnown()) {
     return Logic4::AllX(lhs.Width(), lhs.IsSigned());
   }
-  const auto sh_opt = rhs.ToU64();
+  const auto sh_opt = TrySmallU64(rhs);
   const uint32_t w = lhs.Width();
   if (!sh_opt.has_value() || *sh_opt >= w) {
     if (op == ir::IrBinaryOp::kAShr && lhs.IsSigned()) {
@@ -371,38 +474,38 @@ Logic4 EvalBinary(ir::IrBinaryOp op, const Logic4& a, const Logic4& b) {
     case ir::IrBinaryOp::kAShr:
       return EvalShift(a, b, op);
     case ir::IrBinaryOp::kPow: {
-      // IEEE 1800-2023 Table 11-21: result width is L(a) ONLY (RHS is self-determined).
+      // IEEE 1800-2023 §11.4.3 / §11.8.1 / Table 11-4 & Table 11-21:
+      // Result width and signedness follow LHS only (RHS is self-determined).
       const uint32_t w = a.Width();
-      const bool sg = a.IsSigned() && b.IsSigned();
+      const bool sg = a.IsSigned();
       if (!a.IsKnown() || !b.IsKnown())
         return Logic4::AllX(w, sg);
-      if (b.IsSigned() && b.Bit(b.Width() - 1) == Bit4::kOne) {
+      if (b.IsSigned() && b.Bit(b.Width() - 1u) == Bit4::kOne) {
         // IEEE 1800-2023 Table 11-4: negative exponent rules (distinguish signed vs unsigned base).
-        const auto ua = a.ToU64();
-        if (ua.has_value() && *ua == 0u)
+        if (IsKnownZero(a))
           return Logic4::AllX(w, sg);
-        if (ua.has_value() && *ua == 1u)
+        if (IsKnownOne(a))
           return Logic4::FromU64(w, 1u, sg);
-        if (a.IsSigned()) {
-          bool all_ones = true;
-          for (uint32_t i = 0; i < a.Width(); ++i) {
-            if (a.Bit(i) != Bit4::kOne) {
-              all_ones = false;
-              break;
-            }
-          }
-          if (all_ones)
-            return Logic4::FromI64(w, (b.Bit(0) == Bit4::kOne) ? -1 : 1, sg);
-        }
+        if (a.IsSigned() && IsKnownAllOnes(a))
+          return Logic4::FromI64(w, (b.Bit(0u) == Bit4::kOne) ? -1 : 1, sg);
         return Logic4::Zero(w, sg);
       }
-      const uint64_t base = a.ToU64().value_or(0);
-      const uint64_t exp = b.ToU64().value_or(0);
-      uint64_t res = 1;
-      for (uint64_t k = 0; k < exp && k < 64u; ++k) {
-        res *= base;
+      // Arbitrary-width binary exponentiation-by-squaring mod 2^w.
+      Logic4 res = Logic4::FromU64(w, 1u, sg);
+      Logic4 base = a.Resize(w, sg);
+      uint32_t exp_bits = b.Width();
+      while (exp_bits > 0u && b.Bit(exp_bits - 1u) == Bit4::kZero) {
+        --exp_bits;
       }
-      return Logic4::FromU64(w, res, sg);
+      for (uint32_t bit = 0u; bit < exp_bits; ++bit) {
+        if (b.Bit(bit) == Bit4::kOne) {
+          res = WideMulMod2W(res, base, w, sg);
+        }
+        if (bit + 1u < exp_bits) {
+          base = WideMulMod2W(base, base, w, sg);
+        }
+      }
+      return res;
     }
     default:
       break;
@@ -433,19 +536,7 @@ Logic4 EvalBinary(ir::IrBinaryOp op, const Logic4& a, const Logic4& b) {
     case ir::IrBinaryOp::kMul: {
       if (!sa.IsKnown() || !sb.IsKnown())
         return Logic4::AllX(w, both_signed);
-      if (w <= 64u) {
-        const uint64_t ua = sa.ToU64().value_or(0);
-        const uint64_t ub = sb.ToU64().value_or(0);
-        return Logic4::FromU64(w, ua * ub, both_signed);
-      }
-      // Wide schoolbook shift-and-add multiplication.
-      Logic4 acc = Logic4::Zero(w, both_signed);
-      for (uint32_t i = 0; i < w; ++i) {
-        if (sb.Bit(i) == Bit4::kOne) {
-          acc = acc.Add(sa.Shl(i));
-        }
-      }
-      return acc;
+      return WideMulMod2W(sa, sb, w, both_signed);
     }
     case ir::IrBinaryOp::kDiv:
     case ir::IrBinaryOp::kMod: {
@@ -471,7 +562,20 @@ Logic4 EvalBinary(ir::IrBinaryOp op, const Logic4& a, const Logic4& b) {
         const uint64_t res = (op == ir::IrBinaryOp::kDiv) ? (ua / ub) : (ua % ub);
         return Logic4::FromU64(w, res, false);
       }
-      return Logic4::Zero(w, both_signed);
+      if (IsKnownZero(sb))
+        return Logic4::AllX(w, both_signed);
+      if (both_signed) {
+        const bool neg_a = (sa.Bit(w - 1u) == Bit4::kOne);
+        const bool neg_b = (sb.Bit(w - 1u) == Bit4::kOne);
+        const Logic4 abs_a = (neg_a ? NegateTwosComp(sa) : sa).Resize(w, false);
+        const Logic4 abs_b = (neg_b ? NegateTwosComp(sb) : sb).Resize(w, false);
+        auto [q_u, r_u] = WideUnsignedDivMod(abs_a, abs_b, w);
+        const Logic4 q = (neg_a != neg_b) ? NegateTwosComp(q_u) : std::move(q_u);
+        const Logic4 r = neg_a ? NegateTwosComp(r_u) : std::move(r_u);
+        return (op == ir::IrBinaryOp::kDiv ? q : r).Resize(w, true);
+      }
+      auto [q_u, r_u] = WideUnsignedDivMod(sa, sb, w);
+      return (op == ir::IrBinaryOp::kDiv) ? std::move(q_u) : std::move(r_u);
     }
     default:
       return Logic4::AllX(w, both_signed);

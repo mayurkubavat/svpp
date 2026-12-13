@@ -795,7 +795,15 @@ void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuf
           std::optional<int64_t> slice_lsb;
           uint32_t slice_w = 0;
           if (target.slice.has_value()) {
-            slice_lsb = target.slice->const_lsb;
+            int64_t lsb = target.slice->const_lsb;
+            if (target.slice->lsb_expr != nullptr) {
+              const EvalVal iv = EvalExpr(design, state, *target.slice->lsb_expr, locals, now, 0);
+              if (!iv.logic.IsKnown())
+                return;
+              lsb = static_cast<int64_t>(
+                  iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
+            }
+            slice_lsb = lsb;
             slice_w = target.slice->width;
           }
           arr_q.push_back(NbaArrayWrite{

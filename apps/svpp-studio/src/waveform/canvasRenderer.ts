@@ -202,6 +202,15 @@ function buildPowerSpans(
   return spans;
 }
 
+function formatAxisVal(v: number): string {
+  if (!Number.isFinite(v)) return "0";
+  const abs = Math.abs(v);
+  if (abs >= 1e4 || (abs > 0 && abs < 1e-3)) {
+    return v.toExponential(2);
+  }
+  return Number.isInteger(v) ? String(v) : String(Number(v.toFixed(3)));
+}
+
 function paintPowerBandForRow(
   ctx: CanvasRenderingContext2D,
   domain: PowerDomainSummary,
@@ -345,8 +354,9 @@ export function renderWaveformCanvas({
   for (let t = firstTick; t <= safeEnd; t += step) {
     const x = Math.round(timeToX(t)) + 0.5;
     ctx.save();
-    ctx.globalAlpha = 0.55;
+    ctx.globalAlpha = 0.65;
     ctx.strokeStyle = pal.grid;
+    ctx.setLineDash([2, 3]);
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(x, RULER_H);
@@ -383,8 +393,10 @@ export function renderWaveformCanvas({
     const mid = (top + bot) / 2;
 
     if (drow.kind === "group") {
-      ctx.fillStyle = pal.rulerBg;
+      ctx.fillStyle = pal.groupBg ?? pal.rulerBg;
       ctx.fillRect(0, y0, canvasW, rowH);
+      ctx.fillStyle = pal.groupAccent ?? pal.annWarn;
+      ctx.fillRect(0, y0, 3, rowH);
       ctx.strokeStyle = pal.border;
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -554,8 +566,8 @@ export function renderWaveformCanvas({
         ctx.font = '9px "IBM Plex Mono", ui-monospace, monospace';
         ctx.fillStyle = pal.muted;
         ctx.textAlign = "right";
-        ctx.fillText(String(maxVal), canvasW - 4, top + 4);
-        ctx.fillText(String(minVal), canvasW - 4, bot - 3);
+        ctx.fillText(formatAxisVal(maxVal), canvasW - 4, top + 4);
+        ctx.fillText(formatAxisVal(minVal), canvasW - 4, bot - 3);
         ctx.restore();
       }
       return;
@@ -607,14 +619,16 @@ export function renderWaveformCanvas({
         } else {
           const isOne = seg.bit4 === "1";
           const y = isOne ? top : bot;
+          const slant = prevY !== null && prevY !== y && x2 - x1 > 4 ? 1.5 : 0;
           ctx.strokeStyle = customHex ?? (isOne ? pal.one : pal.zero);
           ctx.lineWidth = 1.5;
           ctx.beginPath();
           if (prevY !== null && prevY !== y) {
             ctx.moveTo(x1, prevY);
-            ctx.lineTo(x1, y);
+            ctx.lineTo(x1 + slant, y);
+          } else {
+            ctx.moveTo(x1, y);
           }
-          ctx.moveTo(x1, y);
           ctx.lineTo(x2, y);
           ctx.stroke();
           prevY = y;

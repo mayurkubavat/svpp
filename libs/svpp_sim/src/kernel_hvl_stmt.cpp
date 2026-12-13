@@ -75,16 +75,15 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
           sem->keys -= n;
         } else {
           sem->waiters.push_back(SemaphoreSlot::Waiter{.proc = pid, .requested = n});
-          procs[pid.Index()].frames.push_back(
-              ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = cur_stmt});
           suspended = true;
         }
       } else if (node.method == "put") {
         sem->keys += n;
         while (!sem->waiters.empty() && sem->keys >= sem->waiters.front().requested) {
-          const ProcessId w = sem->waiters.front().proc;
+          const SemaphoreSlot::Waiter w = sem->waiters.front();
           sem->waiters.pop_front();
-          EnqueueActive(w);
+          sem->keys -= w.requested;
+          EnqueueActive(w.proc);
         }
       }
     }
@@ -172,48 +171,66 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
     return OkStatus();
   }
 
-  if (const auto* obj = hvl_heap.GetObject(ObjectId(h)); obj != nullptr) {
+  std::optional<uint32_t> target_sub_id;
+  ObjectId target_this = ObjectId::Invalid();
+
+  // IEEE 1800-2023 §25.9 / §13.3: Virtual interface task / void-function call (`vif.task(...)`).
+  // Check before `hvl_heap.GetObject` so scope handles cannot collide with HVL object IDs.
+  if (std::holds_alternative<ir::ScopeHandleIrExpr>(node.receiver->node) ||
+      rkind == ir::HvlKind::kVirtualInterface) {
+    if (h > 0u && (h - 1u) < design.scopes.size()) {
+      const ir::SimScope& sc = design.scopes[h - 1u];
+      if (const auto mit = sc.subprograms.find(node.method); mit != sc.subprograms.end()) {
+        target_sub_id = mit->second;
+      }
+    }
+  } else if (const auto* obj = hvl_heap.GetObject(ObjectId(h)); obj != nullptr) {
     // OOP class virtual task / void-method call!
     const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
     if (const auto mit = cdef.vtable.find(node.method); mit != cdef.vtable.end()) {
-      const ir::SimSubprogram& sub = design.subprograms[mit->second];
-      if (!CheckRecursionDepth(sub.full_path, cur_stmt->loc)) {
-        return std::unexpected(
-            runtime_error.value_or(Error::Make(ErrorCode::kResourceLimit, "recursion limit")));
-      }
-      std::vector<Logic4> callee_locals;
-      callee_locals.reserve(sub.locals.size());
-      for (const ir::LocalSlotMeta& m : sub.locals) {
-        callee_locals.push_back(AllocInitialLocalValue(m));
-      }
-      for (size_t i = 0; i < sub.args.size() && i < node.args.size(); ++i) {
-        if (sub.args[i].dir != ir::ArgDir::kOutput) {
-          const EvalVal av = EvalExpr(design, state, *node.args[i], procs[pid.Index()].locals, now,
-                                      0, sub.args[i].width);
-          const uint32_t slot = sub.args[i].local_slot;
-          if (slot < sub.locals.size() && sub.locals[slot].hvl_kind == ir::HvlKind::kString) {
-            callee_locals[slot] = Logic4::FromU64(64, InternLocalString(av.str), false);
-          } else if (sub.args[i].is_real) {
-            const double rv = EvalValAsDouble(av);
-            callee_locals[slot] = Logic4::FromU64(64, std::bit_cast<uint64_t>(rv), false);
-          } else {
-            callee_locals[slot] = av.logic.Resize(sub.args[i].width, sub.args[i].is_signed);
-          }
+      target_sub_id = mit->second;
+      target_this = ObjectId(h);
+    }
+  }
+
+  if (target_sub_id.has_value() && *target_sub_id < design.subprograms.size()) {
+    const ir::SimSubprogram& sub = design.subprograms[*target_sub_id];
+    if (!CheckRecursionDepth(sub.full_path, cur_stmt->loc)) {
+      return std::unexpected(
+          runtime_error.value_or(Error::Make(ErrorCode::kResourceLimit, "recursion limit")));
+    }
+    std::vector<Logic4> callee_locals;
+    callee_locals.reserve(sub.locals.size());
+    for (const ir::LocalSlotMeta& m : sub.locals) {
+      callee_locals.push_back(AllocInitialLocalValue(m));
+    }
+    for (size_t i = 0; i < sub.args.size() && i < node.args.size(); ++i) {
+      if (sub.args[i].dir != ir::ArgDir::kOutput) {
+        const EvalVal av = EvalExpr(design, state, *node.args[i], procs[pid.Index()].locals, now, 0,
+                                    sub.args[i].width);
+        const uint32_t slot = sub.args[i].local_slot;
+        if (slot < sub.locals.size() && sub.locals[slot].hvl_kind == ir::HvlKind::kString) {
+          callee_locals[slot] = Logic4::FromU64(64, InternLocalString(av.str), false);
+        } else if (sub.args[i].is_real) {
+          const double rv = EvalValAsDouble(av);
+          callee_locals[slot] = Logic4::FromU64(64, std::bit_cast<uint64_t>(rv), false);
+        } else {
+          callee_locals[slot] = av.logic.Resize(sub.args[i].width, sub.args[i].is_signed);
         }
       }
-      ExecFrame tf;
-      tf.kind = ExecFrame::Kind::kTaskCall;
-      tf.subprogram_id = mit->second;
-      tf.index = 0;
-      tf.out_lvals = &node.arg_lvals;
-      tf.ref_bindings =
-          BuildRefBindings(sub, node.arg_lvals, nullptr, procs[pid.Index()].frames.size());
-      tf.saved_locals = std::move(procs[pid.Index()].locals);
-      tf.saved_this = procs[pid.Index()].current_this;
-      procs[pid.Index()].locals = std::move(callee_locals);
-      procs[pid.Index()].current_this = ObjectId(h);
-      procs[pid.Index()].frames.push_back(std::move(tf));
     }
+    ExecFrame tf;
+    tf.kind = ExecFrame::Kind::kTaskCall;
+    tf.subprogram_id = *target_sub_id;
+    tf.index = 0;
+    tf.out_lvals = &node.arg_lvals;
+    tf.ref_bindings =
+        BuildRefBindings(sub, node.arg_lvals, nullptr, procs[pid.Index()].frames.size());
+    tf.saved_locals = std::move(procs[pid.Index()].locals);
+    tf.saved_this = procs[pid.Index()].current_this;
+    procs[pid.Index()].locals = std::move(callee_locals);
+    procs[pid.Index()].current_this = target_this;
+    procs[pid.Index()].frames.push_back(std::move(tf));
   }
   return OkStatus();
 }

@@ -608,7 +608,13 @@ std::string StudioController::BuildWorkspaceSummaryJsonUnlocked() const {
   }
 
   yyjson_mut_val* sfiles = yyjson_mut_arr(doc);
+  std::vector<std::string> sorted_sfiles;
+  sorted_sfiles.reserve(source_texts_.size());
   for (const auto& [fp, _] : source_texts_) {
+    sorted_sfiles.push_back(fp);
+  }
+  std::ranges::sort(sorted_sfiles);
+  for (const std::string& fp : sorted_sfiles) {
     yyjson_mut_arr_add_strncpy(doc, sfiles, fp.data(), fp.size());
   }
   yyjson_mut_obj_add_val(doc, root, "source_files", sfiles);

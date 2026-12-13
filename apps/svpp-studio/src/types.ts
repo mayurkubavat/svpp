@@ -4,7 +4,7 @@
 import type { ThemeId } from "./themes";
 
 export type Radix = "hex" | "bin" | "dec" | "signed" | "oct" | "ascii";
-export type LayoutPreset = "debug" | "wave-source" | "full";
+export type LayoutPreset = "debug" | "wave-source" | "full" | "wide-wave";
 export type ThemeMode = ThemeId;
 export type DemoKey = "x-origin" | "counter" | "tristate";
 export type SseTransportMode = "sse" | "polling" | "mock";
@@ -1036,4 +1036,69 @@ export interface BreakpointEntry {
 
 export interface BreakpointsResponse {
   breakpoints: BreakpointEntry[];
+}
+
+export interface SourceOutlineSignal {
+  name: string;
+  direction: string;
+  line: number;
+}
+
+export interface SourceOutlineUnit {
+  kind: string;
+  name: string;
+  line: number;
+  end_line: number;
+  instance_scopes: string[];
+  signals: SourceOutlineSignal[];
+}
+
+export interface SourceOutlineFile {
+  path: string;
+  name: string;
+  dir: string;
+  line_count: number;
+  units: SourceOutlineUnit[];
+}
+
+export interface SourceOutlineScopeBinding {
+  unit_name: string;
+  unit_kind: string;
+  file: string;
+  line: number;
+}
+
+export interface SourceOutlinePayload {
+  schema: "svpp.source_outline/1";
+  attached_root: string | null;
+  files: SourceOutlineFile[];
+  scope_bindings: Record<string, SourceOutlineScopeBinding>;
+}
+
+export type CodeTraceAction = "drivers" | "loads" | "declaration";
+
+export interface CodeTraceHit {
+  kind: string;
+  signal: string;
+  target_signal: string;
+  process_kind: string;
+  file: string;
+  line: number;
+  snippet: string;
+  value: string;
+  last_change_time: number;
+  has_x: boolean;
+  has_z: boolean;
+}
+
+export interface CodeTraceResult {
+  schema: "svpp.code_trace/1";
+  action: CodeTraceAction | string;
+  symbol: string;
+  resolved_signal: string | null;
+  value_at_time: string;
+  query_time: number;
+  count: number;
+  declaration: CodeTraceHit | null;
+  hits: CodeTraceHit[];
 }

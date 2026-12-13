@@ -7,6 +7,8 @@
 //   - SV-7.4.6-CLASS-DYN-BITSEL   (§7.4.6 / §11.5.1)
 //   - SV-7.2-CLASS-STRUCT-PARTSEL (§7.2 / §11.5.1)
 //   - SV-19.3-CLASS-CG-UCIS       (§19.3 / §19.8)
+//   - SV-26.3-PKG-IMPORT-CLASS-FN (§26.3)
+//   - SV-25.9-VIF-TASK-TIMING     (§25.9 / §13.3)
 
 #include <gtest/gtest.h>
 
@@ -279,5 +281,107 @@ endmodule
   EXPECT_GE(total_cov, 99.0);
 }
 #endif
+
+TEST(SvppHvlStructCovTest, PackageImportSubprogramInClassMethod) {
+  constexpr std::string_view kSrc = R"sv(
+package base_sub_pkg;
+  typedef enum logic [2:0] { K_A = 3'd1, K_B = 3'd2 } k_e;
+  function automatic logic [31:0] pack_w(input logic [2:0] k, input logic [7:0] tag);
+    return {21'h0, tag, k};
+  endfunction
+  function automatic logic [2:0] unpack_k(input logic [31:0] w);
+    return w[2:0];
+  endfunction
+endpackage
+
+package consumer_cls_pkg;
+  import base_sub_pkg::*;
+
+  class worker_c;
+    function logic [31:0] make_it(input logic [7:0] tag);
+      return pack_w(K_B, tag);
+    endfunction
+    function logic [2:0] read_k(input logic [31:0] w);
+      return unpack_k(w);
+    endfunction
+  endclass
+endpackage
+
+module top;
+  import consumer_cls_pkg::*;
+  initial begin
+    automatic worker_c w = new();
+    automatic logic [31:0] word = w.make_it(8'h5A);
+    automatic logic [2:0]  k    = w.read_k(word);
+    if (word === 32'h0000_02D2 && k === 3'd2)
+      $display("PKG_IMPORT_CLASS_FN_OK");
+    $finish;
+  end
+endmodule
+)sv";
+
+  const std::string out = RunAndCapture(kSrc, "pkg_import_class_fn.sv");
+  EXPECT_NE(out.find("PKG_IMPORT_CLASS_FN_OK"), std::string::npos) << out;
+}
+
+TEST(SvppHvlStructCovTest, VirtualInterfaceTaskTimingAndFunction) {
+  constexpr std::string_view kSrc = R"sv(
+interface bfm_tick_if (input logic clk);
+  int unsigned ticks = 0;
+
+  task automatic wait_cycles(input int unsigned n, output int unsigned total_out);
+    repeat (n) begin
+      @(posedge clk);
+      ticks++;
+    end
+    total_out = ticks;
+  endtask
+
+  function automatic int unsigned get_ticks();
+    return ticks;
+  endfunction
+endinterface
+
+class bfm_driver_c;
+  virtual bfm_tick_if vif;
+
+  function new(virtual bfm_tick_if v);
+    vif = v;
+  endfunction
+
+  task step_and_check(input int unsigned n);
+    int unsigned out_t = 0;
+    time t0 = $time;
+    vif.wait_cycles(n, out_t);
+    if (($time - t0) == (n * 10) && out_t == n && vif.get_ticks() == n)
+      $display("VIF_TASK_TIMING_OK n=%0d", n);
+  endtask
+endclass
+
+module top;
+  logic clk = 1'b0;
+  always #5 clk = ~clk;
+
+  bfm_tick_if u_if0 (.clk(clk));
+  bfm_tick_if u_if1 (.clk(clk));
+
+  initial begin
+    automatic bfm_driver_c d0 = new(u_if0);
+    automatic bfm_driver_c d1 = new(u_if1);
+    @(posedge clk);
+    d0.step_and_check(4);
+    d1.step_and_check(6);
+    if (u_if0.ticks == 4 && u_if1.ticks == 6)
+      $display("VIF_MULTI_INST_OK");
+    $finish;
+  end
+endmodule
+)sv";
+
+  const std::string out = RunAndCapture(kSrc, "vif_task_timing.sv");
+  EXPECT_NE(out.find("VIF_TASK_TIMING_OK n=4"), std::string::npos) << out;
+  EXPECT_NE(out.find("VIF_TASK_TIMING_OK n=6"), std::string::npos) << out;
+  EXPECT_NE(out.find("VIF_MULTI_INST_OK"), std::string::npos) << out;
+}
 
 }  // namespace

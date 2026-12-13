@@ -27,7 +27,7 @@ describe("SV++ Studio swappable theme engine", () => {
     expect(isThemeId("graphite-mono-dark")).toBe(true);
   });
 
-  it("applies dataset.theme, CSS custom properties, and persists svpp.theme across all 6 presets", () => {
+  it("applies dataset.theme, CSS custom properties, and persists svpp.theme across all 8 presets", () => {
     expect(STUDIO_THEMES.map((t) => t.id)).toEqual([
       "graphite-mono-light",
       "graphite-mono-dark",
@@ -35,6 +35,8 @@ describe("SV++ Studio swappable theme engine", () => {
       "apple-calendar-dark",
       "silicon-dark",
       "high-contrast",
+      "obsidian-eda-dark",
+      "slate-eda-hybrid",
     ]);
 
     for (const preset of STUDIO_THEMES) {
@@ -70,5 +72,24 @@ describe("SV++ Studio swappable theme engine", () => {
     expect(darkPal.c2).toBe("#818cf8");
     expect(darkPal.one).toBe("#4ade80");
     expect(getThemeById("graphite-mono-dark").colorScheme).toBe("dark");
+
+    applyTheme("obsidian-eda-dark");
+    const edaDarkPal = readWaveformPalette("obsidian-eda-dark");
+    expect(edaDarkPal.bg).toBe("#080a0d");
+    expect(edaDarkPal.one).toBe("#22e559");
+    expect(edaDarkPal.c1).toBe("#facc15");
+    expect(edaDarkPal.groupAccent).toBe("#facc15");
+    expect(getThemeById("obsidian-eda-dark").colorScheme).toBe("dark");
+
+    applyTheme("slate-eda-hybrid");
+    const edaHybridPal = readWaveformPalette("slate-eda-hybrid");
+    expect(edaHybridPal.bg).toBe("#080a0d");
+    expect(edaHybridPal.one).toBe("#22e559");
+    expect(edaHybridPal.busStroke).toBe("#22d3ee");
+    expect(getThemeById("slate-eda-hybrid").colorScheme).toBe("light");
+
+    // Switching back to default light removes EDA-only custom plot overrides
+    applyTheme("graphite-mono-light");
+    expect(document.documentElement.style.getPropertyValue("--schem-bg")).toBe("");
   });
 });

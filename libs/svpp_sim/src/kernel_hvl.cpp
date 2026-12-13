@@ -811,28 +811,45 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
     }
   }
 
-  // OOP Class virtual method call (`obj.compute(...)`)!
-  if (const auto* obj = hvl_heap.GetObject(ObjectId(h)); obj != nullptr) {
+  std::optional<uint32_t> target_sub_id;
+  ObjectId target_this = ObjectId::Invalid();
+
+  // IEEE 1800-2023 §25.9: Virtual interface function call (`vif.get_count(...)`).
+  if (std::holds_alternative<ir::ScopeHandleIrExpr>(mc.receiver->node) ||
+      rkind == ir::HvlKind::kVirtualInterface) {
+    if (h > 0u && (h - 1u) < design.scopes.size()) {
+      const ir::SimScope& sc = design.scopes[h - 1u];
+      if (const auto mit = sc.subprograms.find(mc.method); mit != sc.subprograms.end()) {
+        target_sub_id = mit->second;
+      }
+    }
+  } else if (const auto* obj = hvl_heap.GetObject(ObjectId(h)); obj != nullptr) {
+    // OOP Class virtual method call (`obj.compute(...)`)!
     const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
     if (const auto mit = cdef.vtable.find(mc.method); mit != cdef.vtable.end()) {
-      ir::FuncCallIrExpr call;
-      call.subprogram_id = mit->second;
-      for (const ir::IrExprPtr& a : mc.args) {
-        const EvalVal av = EvalExpr(design, state, *a, locals, now, rec_depth + 1);
-        call.args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
-            .node = av.is_string ? ir::IrExprVariant(ir::StringConstExpr{.value = av.str})
-                                 : ir::IrExprVariant(
-                                       ir::ConstExpr{.value = av.logic, .is_real = av.is_real}),
-            .loc = a->loc,
-        }));
-      }
-      const ObjectId saved = current_this_;
-      current_this_ = ObjectId(h);
-      const EvalVal res =
-          EvalPureOrMutatingFunc(design, state, call, locals, now, rec_depth + 1, &mc.arg_lvals);
-      current_this_ = saved;
-      return res;
+      target_sub_id = mit->second;
+      target_this = ObjectId(h);
     }
+  }
+
+  if (target_sub_id.has_value() && *target_sub_id < design.subprograms.size()) {
+    ir::FuncCallIrExpr call;
+    call.subprogram_id = *target_sub_id;
+    for (const ir::IrExprPtr& a : mc.args) {
+      const EvalVal av = EvalExpr(design, state, *a, locals, now, rec_depth + 1);
+      call.args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node = av.is_string
+                      ? ir::IrExprVariant(ir::StringConstExpr{.value = av.str})
+                      : ir::IrExprVariant(ir::ConstExpr{.value = av.logic, .is_real = av.is_real}),
+          .loc = a->loc,
+      }));
+    }
+    const ObjectId saved = current_this_;
+    current_this_ = target_this;
+    const EvalVal res =
+        EvalPureOrMutatingFunc(design, state, call, locals, now, rec_depth + 1, &mc.arg_lvals);
+    current_this_ = saved;
+    return res;
   }
 
   return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};

@@ -55,45 +55,7 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               .loc = expr.loc,
           });
         } else if constexpr (std::is_same_v<T, lang::StringLiteralExpr>) {
-          std::string val = node.value;
-          if (val.starts_with("__svpp_type__:")) {
-            const std::string tname = val.substr(14u);
-            if (sidx.has_value()) {
-              if (const auto tit = scopes_[*sidx].elab->typedefs.find(tname);
-                  tit != scopes_[*sidx].elab->typedefs.end()) {
-                const lang::ResolvedType& rt = tit->second;
-                std::string canon;
-                switch (rt.kind) {
-                  case lang::BaseTypeKind::kLogic:
-                    canon = "logic";
-                    break;
-                  case lang::BaseTypeKind::kBit:
-                    canon = "bit";
-                    break;
-                  case lang::BaseTypeKind::kInt:
-                    canon = "int";
-                    break;
-                  case lang::BaseTypeKind::kReal:
-                    canon = "real";
-                    break;
-                  case lang::BaseTypeKind::kString:
-                    canon = "string";
-                    break;
-                  default:
-                    canon = rt.type_name.empty() ? tname : rt.type_name;
-                    break;
-                }
-                if (rt.kind == lang::BaseTypeKind::kLogic || rt.kind == lang::BaseTypeKind::kBit) {
-                  if (rt.width > 1u || rt.msb != 0 || rt.lsb != 0) {
-                    canon += fmt::format("[{}:{}]", rt.msb, rt.lsb);
-                  }
-                }
-                val = "__svpp_type__:" + canon;
-              }
-            }
-          }
-          return std::make_unique<ir::IrExpr>(
-              ir::IrExpr{.node = ir::StringConstExpr{.value = std::move(val)}, .loc = expr.loc});
+          return LowerStringLiteralExpr(node, sidx, expr.loc);
         } else if constexpr (std::is_same_v<T, lang::TimeLiteralExpr>) {
           const ParsedTimeLiteral tl = EvalTimeLiteral(node.raw);
           const uint64_t bits = tl.is_real ? std::bit_cast<uint64_t>(tl.real_units) : tl.int_units;

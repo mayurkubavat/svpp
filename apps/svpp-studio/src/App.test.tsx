@@ -94,6 +94,19 @@ describe("SV++ Studio workbench", () => {
     fireEvent.change(switcher, { target: { value: "high-contrast" } });
     expect(document.documentElement.dataset.theme).toBe("high-contrast");
     expect(window.localStorage.getItem("svpp.theme")).toBe("high-contrast");
+
+    fireEvent.change(switcher, { target: { value: "obsidian-eda-dark" } });
+    expect(document.documentElement.dataset.theme).toBe("obsidian-eda-dark");
+    expect(window.localStorage.getItem("svpp.theme")).toBe("obsidian-eda-dark");
+
+    fireEvent.change(switcher, { target: { value: "slate-eda-hybrid" } });
+    expect(document.documentElement.dataset.theme).toBe("slate-eda-hybrid");
+    expect(window.localStorage.getItem("svpp.theme")).toBe("slate-eda-hybrid");
+
+    // Activity rail renders workbench controls and toggles wide-wave layout cleanly
+    expect(screen.getByTestId("activity-rail")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("rail-wide-wave"));
+    expect(screen.getByTestId("dockview-workspace")).toHaveAttribute("data-preset", "wide-wave");
   });
 
   it("resolves a HITL decision card and asks local Ollama with clickable citations", async () => {

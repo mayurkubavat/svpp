@@ -443,7 +443,7 @@ export function ConeSchematic({
                       <rect
                         width={n.w}
                         height={n.h}
-                        rx={7}
+                        rx={4}
                         className="schem-card-bg"
                         stroke={isSel || isHov ? "var(--accent)" : roleStroke}
                         strokeWidth={isSel ? 2 : isHov ? 1.7 : 1.3}
@@ -451,9 +451,9 @@ export function ConeSchematic({
                       <rect
                         x={0.5}
                         y={0.5}
-                        width={4.5}
+                        width={4}
                         height={n.h - 1}
-                        rx={2.5}
+                        rx={1.5}
                         fill={roleStroke}
                       />
 

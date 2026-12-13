@@ -546,4 +546,67 @@ TEST(SvppHvlTest, StrictIeeeNewExpressionRejectionAndTypedConstructorCalls) {
   EXPECT_NE(bad_compat.error().message.find("not assignment-compatible"), std::string::npos);
 }
 
+TEST(SvppHvlTest, SemaphoreFifoPutGetNoDeadlock) {
+  // Part 1: sem = new(0); P1 get(2), P2 get(3), P3 put(2) -> P1 wakes immediately while P2 waits,
+  // then P3 put(3) wakes P2 without deadlock.
+  // Part 2: Strict FIFO ordering when front waiter wants 2 keys and second waiter wants 1 key:
+  // put(1) must NOT let second waiter jump ahead of first waiter; a second put(1) wakes P1 first,
+  // and only put(1) after that wakes P2.
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      semaphore sem1, sem2;
+      initial begin
+        sem1 = new(0);
+        fork
+          begin
+            sem1.get(2);
+            $display("S1_P1 t=%0t", $time);
+          end
+          begin
+            #1;
+            sem1.get(3);
+            $display("S1_P2 t=%0t", $time);
+          end
+          begin
+            #5;
+            sem1.put(2);
+            #5;
+            sem1.put(3);
+          end
+        join
+
+        sem2 = new(0);
+        fork
+          begin
+            sem2.get(2);
+            $display("S2_P1 t=%0t", $time);
+          end
+          begin
+            #1;
+            sem2.get(1);
+            $display("S2_P2 t=%0t", $time);
+          end
+          begin
+            #5;
+            sem2.put(1);
+            #5;
+            sem2.put(1);
+            #5;
+            sem2.put(1);
+          end
+        join
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto res = RunSv(kSv);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "S1_P1 t=5\n"
+            "S1_P2 t=10\n"
+            "S2_P1 t=20\n"
+            "S2_P2 t=25\n");
+}
+
 }  // namespace

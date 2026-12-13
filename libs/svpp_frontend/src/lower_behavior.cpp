@@ -22,7 +22,88 @@ Status Lowerer::LowerScopeVarInits(size_t sidx) {
   LocalFrameBuilder var_init_fb;
   var_init_fb.slots = &var_init_locals;
   for (const lang::ElaboratedSignal& esig : elab.signals) {
-    if (esig.init_expr == nullptr || !esig.unpacked_dims.empty()) {
+    if (esig.init_expr == nullptr) {
+      continue;
+    }
+    if (!esig.unpacked_dims.empty()) {
+      const auto aid = LookupScopeArray(sidx, esig.name);
+      const auto* pat = std::get_if<lang::AssignPatternExpr>(&esig.init_expr->node);
+      if (!aid.has_value() || pat == nullptr) {
+        continue;
+      }
+      const ScopedGenCtx gen_guard(active_gen_ctx_, esig.gen_ctx.get());
+      const ir::SimArray& arr = design_.arrays[aid->Index()];
+      if (arr.dims.size() != 1u) {
+        continue;
+      }
+      const auto atit = ctx.array_elem_types.find(esig.name);
+      const lang::ResolvedType* elem_hint =
+          (atit != ctx.array_elem_types.end()) ? &atit->second : nullptr;
+      const bool elem_is_struct = (elem_hint != nullptr && !elem_hint->struct_fields.empty());
+      const int32_t left = arr.dims.empty() ? 0 : arr.dims[0].left;
+      const int32_t step = (!arr.dims.empty() && arr.dims[0].left > arr.dims[0].right) ? -1 : 1;
+      const lang::Expr* default_expr = nullptr;
+      std::vector<const lang::Expr*> elem_exprs(arr.total_elems, nullptr);
+      size_t pos_idx = 0u;
+      for (const lang::PatternItem& item : pat->items) {
+        if (item.value == nullptr) {
+          continue;
+        }
+        if (!item.key.has_value()) {
+          if (pos_idx < arr.total_elems) {
+            elem_exprs[pos_idx++] = item.value.get();
+          }
+        } else if (*item.key == "default") {
+          default_expr = item.value.get();
+        } else {
+          char* endp = nullptr;
+          const long long key_i = std::strtoll(item.key->c_str(), &endp, 10);
+          if (endp != item.key->c_str() && *endp == '\0') {
+            if (const auto norm = arr.NormalizeIndex(0u, static_cast<int64_t>(key_i));
+                norm.has_value() && *norm < arr.total_elems) {
+              elem_exprs[*norm] = item.value.get();
+            }
+          }
+        }
+      }
+      for (size_t i = 0; i < arr.total_elems; ++i) {
+        const lang::Expr* src_e = elem_exprs[i] != nullptr ? elem_exprs[i] : default_expr;
+        if (src_e == nullptr ||
+            (!elem_is_struct && std::holds_alternative<lang::AssignPatternExpr>(src_e->node))) {
+          continue;
+        }
+        auto ev = LowerExpr(*src_e, sidx, &var_init_fb, elem_hint, "");
+        if (!ev.has_value()) {
+          if (!Recovering()) {
+            return std::unexpected(std::move(ev).error());
+          }
+          RecordLowerError(ev.error());
+          continue;
+        }
+        std::vector<ir::IrExprPtr> idxs;
+        idxs.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
+            .node = ir::ConstExpr{.value = Logic4::FromI64(
+                                      32, left + static_cast<int32_t>(i) * step, true)},
+            .loc = esig.loc,
+        }));
+        var_init_blk.stmts.push_back(
+            std::make_unique<ir::IrStmt>(
+                ir::IrStmt{
+                    .node =
+                        ir::AssignIrStmt{
+                            .non_blocking = false,
+                            .lhs = ir::IrLvalue{.target = ir::ArrayLval{.array = *aid,
+                                                                        .indices = std::move(idxs),
+                                                                        .slice = std::nullopt},
+                                                .width = arr.elem_width,
+                                                .is_signed = arr.elem_signed,
+                                                .four_state = arr.elem_four_state},
+                            .rhs = std::move(*ev),
+                            .intra_delay = nullptr,
+                        },
+                    .loc = esig.loc,
+                }));
+      }
       continue;
     }
     const auto sit = ctx.signals.find(esig.name);

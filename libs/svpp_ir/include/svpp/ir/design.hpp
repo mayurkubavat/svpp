@@ -203,6 +203,7 @@ struct SimScope {
   std::vector<SignalId> signals;
   std::vector<ArrayId> arrays;
   std::vector<std::pair<std::string, Logic4>> localparams;
+  std::unordered_map<std::string, uint32_t> subprograms;
 };
 
 // =============================================================================

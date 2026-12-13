@@ -790,4 +790,215 @@ endmodule
   EXPECT_FALSE(bad_res.Ok());
 }
 
+TEST(SvppIeeeGotchasTest, UnpackedArrayDynamicBitPartSelectNba) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  logic clk = 0;
+  logic rst = 1;
+  logic [31:0] mem [0:3];
+  logic [1:0] addr = 2'd0;
+  logic [1:0] byte_idx = 2'd0;
+  logic [4:0] bit_idx = 5'd0;
+  logic [7:0] wdata = 8'h00;
+  logic do_byte = 1'b0;
+  logic do_bit = 1'b0;
+  logic [31:0] out0, out1;
+
+  always #5 clk = ~clk;
+
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      mem[0] <= 32'h0000_0000;
+      mem[1] <= 32'h0000_0000;
+      mem[2] <= 32'h0000_0000;
+      mem[3] <= 32'h0000_0000;
+    end else begin
+      if (do_byte) begin
+        mem[addr][byte_idx * 8 +: 8] <= wdata;
+      end
+      if (do_bit) begin
+        mem[addr][bit_idx] <= 1'b1;
+      end
+    end
+  end
+
+  initial begin
+    @(negedge clk);
+    rst = 1'b0;
+
+    // Write bytes 1 and 3 of mem[2] using dynamic indexed part-select NBA.
+    @(negedge clk);
+    addr = 2'd2; byte_idx = 2'd1; wdata = 8'hAB; do_byte = 1'b1; do_bit = 1'b0;
+    @(negedge clk);
+    addr = 2'd2; byte_idx = 2'd3; wdata = 8'hCD; do_byte = 1'b1; do_bit = 1'b0;
+
+    // Set bit 20 of mem[2] using dynamic bit-select NBA.
+    @(negedge clk);
+    addr = 2'd2; bit_idx = 5'd20; do_byte = 1'b0; do_bit = 1'b1;
+
+    // X-index on part-select and bit-select must be a no-op (IEEE 1800 §7.4.6).
+    @(negedge clk);
+    addr = 2'd2; byte_idx = 2'bxx; bit_idx = 5'bxxxxx; wdata = 8'hFF; do_byte = 1'b1; do_bit = 1'b1;
+
+    // X-index on array index must also be a no-op.
+    @(negedge clk);
+    addr = 2'bxx; byte_idx = 2'd0; wdata = 8'h55; do_byte = 1'b1; do_bit = 1'b0;
+
+    @(negedge clk);
+    do_byte = 1'b0; do_bit = 1'b0;
+    out0 = mem[2];
+    out1 = mem[0];
+    $display("MEM2=%08h MEM0=%08h", out0, out1);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto res = CompileSv(kSrc, "array_dyn_nba.sv");
+  ASSERT_TRUE(res.Ok()) << FormatErrors(res);
+
+  Kernel scalar_k(*res.design,
+                  svpp::sim::RunOptions{.backend = svpp::sim::BackendKind::kCpuScalar});
+  auto srun = scalar_k.Run();
+  ASSERT_TRUE(srun.has_value()) << srun.error().Format();
+  EXPECT_EQ(srun->stdout_text, "MEM2=cd10ab00 MEM0=00000000\n");
+
+  Kernel par_k(*res.design, svpp::sim::RunOptions{.backend = svpp::sim::BackendKind::kCpuParallel,
+                                                  .threads = 4});
+  auto prun = par_k.Run();
+  ASSERT_TRUE(prun.has_value()) << prun.error().Format();
+  EXPECT_EQ(prun->stdout_text, srun->stdout_text);
+}
+
+TEST(SvppIeeeGotchasTest, WideDivModAndArbitraryWidthPow) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  logic [127:0] a128, b128, c128, q128, r128, div0, xdiv, p128, exp128;
+  logic signed [127:0] sa128, sb128, sq128, sr128;
+  logic [7:0] p8;
+  logic signed [7:0] sp8;
+  logic [127:0] big_num, big_den, big_q, big_r;
+
+  initial begin
+    a128 = 128'd100;
+    b128 = 128'd10;
+    c128 = 128'd7;
+    q128 = a128 / b128;
+    r128 = a128 % c128;
+    div0 = a128 / 128'd0;
+    xdiv = (128'd100 | 128'hx) / 128'd10;
+
+    // Signed 128-bit division and remainder (truncation toward zero, remainder takes dividend sign).
+    sa128 = -128'sd100;
+    sb128 = 128'sd7;
+    sq128 = sa128 / sb128;
+    sr128 = sa128 % sb128;
+
+    // Unsigned 128-bit division with MSB-set divisor (>= 2^127).
+    big_num = (128'd1 << 127) + 128'd42;
+    big_den = (128'd1 << 127);
+    big_q = big_num / big_den;
+    big_r = big_num % big_den;
+
+    // Arbitrary-width modular exponentiation-by-squaring (no 64-iter cap or 64-bit truncation).
+    p8 = 8'd3 ** 8'd65;
+    sp8 = (-8'sd1) ** 8'd65;
+    p128 = 128'd2 ** 128'd64;
+    exp128 = 128'd1 << 64;
+
+    $display("Q=%0d R=%0d DIV0_X=%0d XDIV_X=%0d", q128, r128, $isunknown(div0), $isunknown(xdiv));
+    $display("SQ=%0d SR=%0d BIGQ=%0d BIGR=%0d", sq128, sr128, big_q, big_r);
+    $display("P8=%0d SP8=%0d P128_EQ=%0d POW0=%0d", p8, sp8, (p128 === exp128), (128'd0 ** 128'd0));
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto res = CompileSv(kSrc, "wide_div_mod_pow.sv");
+  ASSERT_TRUE(res.Ok()) << FormatErrors(res);
+  Kernel k(*res.design);
+  auto run = k.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(run->stdout_text,
+            "Q=10 R=2 DIV0_X=1 XDIV_X=1\n"
+            "SQ=-14 SR=-2 BIGQ=1 BIGR=42\n"
+            "P8=3 SP8=-1 P128_EQ=1 POW0=1\n");
+}
+
+TEST(SvppIeeeGotchasTest, Ieee1800BitwiseShiftWildcardProcLhsAndCaseDefault) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  typedef struct packed {
+    logic [7:0] hi;
+    logic [7:0] lo;
+  } pair_t;
+
+  logic [7:0] bw_and, bw_or;
+  logic signed [7:0] s_in, s_ashr;
+  logic [3:0] u_sh;
+  logic w_eq1, w_eq0, w_neq1, in_hit, in_miss;
+  logic [7:0] desc_arr [3:0] = '{8'hAA, 8'hBB, 8'hCC, 8'hDD};
+  logic cout;
+  logic [7:0] sum;
+  pair_t p;
+  logic [15:0] sl_vec;
+  logic [7:0] case_out;
+  logic [1:0] sel;
+
+  initial begin
+    // 1. Mixed signed/unsigned bitwise extension (IEEE 1800 §11.8.2): unsigned context zero-extends!
+    bw_and = 4'sb1111 & 8'hff;
+    bw_or  = 4'sb1111 | 8'h00;
+
+    // 2. Signed arithmetic right shift by unsigned shift amount (RHS is self-determined).
+    s_in = -8'sd16;
+    u_sh = 4'd2;
+    s_ashr = s_in >>> u_sh;
+
+    // 3. Wildcard equality `==?`, `!=?`, and `inside`.
+    w_eq1  = (4'b1010 ==? 4'b1?1x);
+    w_eq0  = (4'b1000 ==? 4'b1?1?);
+    w_neq1 = (4'b1000 !=? 4'b1?1?);
+    in_hit = (8'h35 inside {8'h10, [8'h30:8'h3f], 8'b1???_0000});
+    in_miss = (8'h25 inside {8'h10, [8'h30:8'h3f]});
+
+    // 4. Procedural LHS: concatenation `{cout, sum}`, struct member, and bit/part-select slice.
+    {cout, sum} = 8'hF0 + 8'h25;
+    p = '0;
+    p.hi = 8'h5A;
+    p.lo = 8'hC3;
+    sl_vec = 16'h0000;
+    sl_vec[11:4] = 8'h7E;
+
+    // 5. `case` `default:` with local variable declaration.
+    sel = 2'd3;
+    case (sel)
+      2'd0: case_out = 8'h11;
+      2'd1: case_out = 8'h22;
+      default: begin
+        automatic logic [7:0] tmp_def = 8'h96;
+        case_out = tmp_def;
+      end
+    endcase
+
+    $display("BW=%02h,%02h ASHR=%0d WILD=%0d,%0d,%0d,%0d,%0d",
+             bw_and, bw_or, s_ashr, w_eq1, w_eq0, w_neq1, in_hit, in_miss);
+    $display("DESC=%02h,%02h,%02h,%02h", desc_arr[3], desc_arr[2], desc_arr[1], desc_arr[0]);
+    $display("LHS=%0d,%02h,%04h,%04h DEF=%02h", cout, sum, p, sl_vec, case_out);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto res = CompileSv(kSrc, "ieee1800_parity.sv");
+  ASSERT_TRUE(res.Ok()) << FormatErrors(res);
+  Kernel k(*res.design);
+  auto run = k.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(run->stdout_text,
+            "BW=0f,0f ASHR=-4 WILD=1,0,1,1,0\n"
+            "DESC=aa,bb,cc,dd\n"
+            "LHS=1,15,5ac3,07e0 DEF=96\n");
+}
+
 }  // namespace

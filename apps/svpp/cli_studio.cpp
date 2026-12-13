@@ -87,6 +87,38 @@ struct HttpResponse {
   std::string body;
 };
 
+std::string ResolveStudioAuthToken(uint16_t port) {
+  if (const char* env_tok = std::getenv("SVPP_STUDIO_TOKEN");
+      env_tok != nullptr && env_tok[0] != '\0') {
+    return env_tok;
+  }
+  std::error_code ec;
+#ifdef _WIN32
+  const char* base = std::getenv("LOCALAPPDATA");
+  const std::filesystem::path dir = (base != nullptr && base[0] != '\0')
+                                        ? (std::filesystem::path(base) / "SVpp")
+                                        : std::filesystem::temp_directory_path(ec);
+  const std::filesystem::path tok_path = dir / fmt::format("svpp-studio-{}.token", port);
+#else
+  const char* base = std::getenv("XDG_RUNTIME_DIR");
+  const std::filesystem::path dir = (base != nullptr && base[0] != '\0')
+                                        ? std::filesystem::path(base)
+                                        : std::filesystem::temp_directory_path(ec);
+  const std::filesystem::path tok_path =
+      dir / fmt::format("svpp-studio-{}-{}.token", static_cast<uint64_t>(::getuid()), port);
+#endif
+  std::ifstream in(tok_path, std::ios::binary);
+  if (!in.is_open()) {
+    return {};
+  }
+  std::string tok;
+  std::getline(in, tok);
+  while (!tok.empty() && (tok.back() == '\r' || tok.back() == '\n' || tok.back() == ' ')) {
+    tok.pop_back();
+  }
+  return tok;
+}
+
 svpp::Result<HttpResponse> PostLoopbackJson(uint16_t port, std::string_view path,
                                             std::string_view body) {
 #ifdef _WIN32
@@ -145,15 +177,19 @@ svpp::Result<HttpResponse> PostLoopbackJson(uint16_t port, std::string_view path
 #endif
   }
 
+  const std::string token = ResolveStudioAuthToken(port);
+  const std::string auth_hdr =
+      token.empty() ? std::string{} : fmt::format("X-SVPP-Token: {}\r\n", token);
   const std::string req = fmt::format(
       "POST {} HTTP/1.1\r\n"
       "Host: 127.0.0.1:{}\r\n"
+      "{}"
       "Content-Type: application/json\r\n"
       "Content-Length: {}\r\n"
       "Connection: close\r\n"
       "\r\n"
       "{}",
-      path, port, body.size(), body);
+      path, port, auth_hdr, body.size(), body);
 
   size_t total_sent = 0;
   while (total_sent < req.size()) {

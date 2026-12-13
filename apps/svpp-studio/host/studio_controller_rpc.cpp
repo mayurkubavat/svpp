@@ -82,6 +82,121 @@ Result<std::string> StudioController::DispatchRpc(std::string_view method,
       const std::scoped_lock lk(mu_);
       return BuildWorkspaceSummaryJsonUnlocked();
     }
+    if (method == "attach_sources") {
+      auto p = detail::OptStr(args, "path");
+      const std::string kind = detail::OptStr(args, "kind").value_or("folder");
+      if (!p.has_value() || p->empty()) {
+        if (kind == "file") {
+          NativeFilePicker picker;
+          {
+            const std::scoped_lock lk(mu_);
+            picker = native_file_picker_;
+          }
+          if (picker) {
+            p = picker();
+          }
+        } else {
+          NativeFolderPicker picker;
+          {
+            const std::scoped_lock lk(mu_);
+            picker = native_folder_picker_;
+          }
+          if (picker) {
+            p = picker();
+          }
+        }
+      }
+      if (!p.has_value() || p->empty()) {
+        const std::scoped_lock lk(mu_);
+        return BuildWorkspaceSummaryJsonUnlocked();
+      }
+      SVPP_RETURN_IF_ERROR(AttachSourcesToWaveform(*p));
+      const std::scoped_lock lk(mu_);
+      return BuildWorkspaceSummaryJsonUnlocked();
+    }
+    if (method == "get_source_outline") {
+      const std::scoped_lock lk(mu_);
+      return source_index_.BuildOutlineJson(attached_source_root_);
+    }
+    if (method == "trace_code_symbol") {
+      const std::string action = detail::OptStr(args, "action").value_or("drivers");
+      const std::string symbol =
+          detail::OptStr(args, "symbol").value_or(detail::OptStr(args, "signal").value_or(""));
+      if (symbol.empty()) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kInvalidOption, "trace_code_symbol: missing 'symbol'"));
+      }
+      const std::string file_hint = detail::OptStr(args, "file").value_or("");
+      const uint32_t line_hint = static_cast<uint32_t>(detail::OptU64(args, "line").value_or(0u));
+      std::string out_json;
+      std::string ui_json;
+      bool publish_ui = false;
+      {
+        const std::scoped_lock lk(mu_);
+        const uint64_t q_time =
+            detail::OptU64(args, "time")
+                .value_or(ui_.Snapshot().viewport.cursor_primary.value_or(last_run_.end_time));
+        CodeTraceResult trace =
+            source_index_.TraceSymbol(action, symbol, file_hint, line_hint, wavedb_, q_time);
+
+        // When tracing drivers for a waveform signal, also update `svCone` (`ActiveDriverCone`)
+        // and prepend any dynamic cone nodes that carry a `file:line` source location.
+        if (action == "drivers" && !trace.resolved_signal.empty()) {
+          const auto pkt = wavedb_.ActiveDriverCone(trace.resolved_signal, q_time, 6u);
+          query::SyncUiFromEvidence(ui_, pkt);
+          last_evidence_json_ = pkt.ToJson();
+          publish_ui = true;
+          for (const auto& node : pkt.cone) {
+            if (!node.source_loc.empty()) {
+              const size_t colon = node.source_loc.rfind(':');
+              if (colon != std::string::npos) {
+                const std::string f = node.source_loc.substr(0, colon);
+                const uint32_t ln = static_cast<uint32_t>(
+                    std::strtoul(node.source_loc.c_str() + colon + 1, nullptr, 10));
+                const bool already = std::ranges::any_of(trace.hits, [&](const CodeTraceHit& h) {
+                  return h.file == f && h.line == ln && h.target_signal == node.signal;
+                });
+                if (!already && ln > 0u) {
+                  trace.hits.push_back(CodeTraceHit{
+                      .kind = "driver",
+                      .signal = trace.resolved_signal,
+                      .target_signal = node.signal,
+                      .process_kind = "cone",
+                      .file = f,
+                      .line = ln,
+                      .snippet = fmt::format("{} = {} @ t={}", node.signal, node.value,
+                                             node.last_change_time),
+                      .value = node.value,
+                      .last_change_time = node.last_change_time,
+                  });
+                }
+              }
+            }
+          }
+        }
+
+        // Focus the first hit (or declaration) in `svSource`
+        if (!trace.hits.empty() && !trace.hits.front().file.empty() &&
+            trace.hits.front().line > 0u) {
+          focused_source_ =
+              SourceFocus{.file = trace.hits.front().file, .line = trace.hits.front().line};
+        } else if (trace.declaration.has_value() && !trace.declaration->file.empty() &&
+                   trace.declaration->line > 0u) {
+          focused_source_ =
+              SourceFocus{.file = trace.declaration->file, .line = trace.declaration->line};
+        }
+
+        if (publish_ui) {
+          PublishMailboxStateUnlocked();
+          ui_json = ui_.Snapshot().ToJson();
+        }
+        out_json = SourceCodeIndex::SerializeTraceResultJson(trace);
+      }
+      if (publish_ui) {
+        PublishEvent("ui_state", std::move(ui_json));
+      }
+      return out_json;
+    }
     if (method == "wcp_command") {
       return DispatchWcpCommand(args_json);
     }
@@ -198,6 +313,7 @@ Result<std::string> StudioController::DispatchRpc(std::string_view method,
             detail::OptU64(args, "time").value_or(last_run_.end_time),
             static_cast<uint32_t>(detail::OptU64(args, "maxDepth").value_or(6)));
         query::SyncUiFromEvidence(ui_, pkt);
+        bool found_loc = false;
         for (const auto& node : pkt.cone) {
           if (!node.source_loc.empty()) {
             const size_t colon = node.source_loc.rfind(':');
@@ -207,8 +323,16 @@ Result<std::string> StudioController::DispatchRpc(std::string_view method,
                   .line = static_cast<uint32_t>(
                       std::strtoul(node.source_loc.c_str() + colon + 1, nullptr, 10)),
               };
+              found_loc = true;
               break;
             }
+          }
+        }
+        if (!found_loc && !source_index_.Empty()) {
+          const std::string sig = detail::OptStr(args, "signal").value_or("");
+          if (const auto decl = source_index_.FindDeclaration(sig);
+              decl.has_value() && !decl->file.empty() && decl->line > 0u) {
+            focused_source_ = SourceFocus{.file = decl->file, .line = decl->line};
           }
         }
         out_json = pkt.ToJson();
@@ -417,8 +541,19 @@ Result<std::string> StudioController::DispatchRpc(std::string_view method,
       if (!target_path.has_value() || target_path->empty()) {
         return std::string(R"({"saved":false,"cancelled":true,"path":null})");
       }
+      if (target_path->find('\0') != std::string::npos) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kInvalidOption, "save_text_file: invalid NUL byte in path"));
+      }
+      const std::filesystem::path save_fs_path(*target_path);
+      for (const auto& part : save_fs_path) {
+        if (part == "..") {
+          return std::unexpected(Error::Make(
+              ErrorCode::kInvalidOption, "save_text_file: path traversal ('..') is not allowed"));
+        }
+      }
       const std::string content = detail::OptStr(args, "content").value_or(std::string{});
-      std::ofstream out(*target_path, std::ios::binary | std::ios::trunc);
+      std::ofstream out(save_fs_path, std::ios::binary | std::ios::trunc);
       if (!out.is_open()) {
         return std::unexpected(Error::Make(
             ErrorCode::kIo, fmt::format("failed to open '{}' for writing", *target_path)));

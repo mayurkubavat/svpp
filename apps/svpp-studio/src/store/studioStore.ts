@@ -34,6 +34,8 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   sourcePath: null,
   sourceText: "",
   sourceLine: 1,
+  sourceOutline: null,
+  lastCodeTrace: null,
   selectedSignal: null,
   radix: "hex",
   layoutPreset: "debug",
@@ -145,6 +147,7 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
         ollamaStatus: ws.ollama_status?.checked ? ws.ollama_status : s.ollamaStatus,
         errorMessage: null,
       }));
+      void get().refreshSourceOutline();
 
       const focus: SourceFocus | null =
         ws.focused_source ??
@@ -403,11 +406,13 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
         showWelcome: false,
         sourcePath: null,
         sourceText: "",
+        lastCodeTrace: null,
         zoomHistory: [],
         zoomHistoryIndex: -1,
         statusMessage: `Loaded ${ws.title}`,
         errorMessage: null,
       });
+      void get().refreshSourceOutline();
       const focus =
         ws.focused_source ??
         (ws.source_files[0] ? { file: ws.source_files[0], line: 1 } : null);
@@ -427,11 +432,13 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
         showWelcome: false,
         sourcePath: null,
         sourceText: "",
+        lastCodeTrace: null,
         zoomHistory: [],
         zoomHistoryIndex: -1,
         statusMessage: `Loaded ${ws.title}`,
         errorMessage: null,
       });
+      void get().refreshSourceOutline();
       const focus =
         ws.focused_source ??
         (ws.source_files[0] ? { file: ws.source_files[0], line: 1 } : null);
@@ -450,6 +457,78 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
     } catch (e) {
       set({ errorMessage: String(e) });
     }
+  },
+
+  async attachSources(path, kind = "folder") {
+    try {
+      const ws = await backend.attachSources(path, kind);
+      set({
+        workspace: ws,
+        activeDockPanel: "source",
+        statusMessage:
+          ws.source_files.length > 0
+            ? `Attached ${ws.source_files.length} SystemVerilog source files`
+            : "No source files attached",
+        errorMessage: null,
+      });
+      await get().refreshSourceOutline();
+      const focus =
+        ws.focused_source ??
+        (ws.source_files[0] ? { file: ws.source_files[0], line: 1 } : null);
+      if (focus) {
+        await get().focusSource(focus.file, focus.line);
+      }
+    } catch (e) {
+      set({ errorMessage: String(e) });
+    }
+  },
+
+  async refreshSourceOutline() {
+    try {
+      const outline = await backend.getSourceOutline();
+      set({ sourceOutline: outline });
+    } catch {
+      // Keep previous outline in mock/legacy modes.
+    }
+  },
+
+  async traceCodeSymbol(action, symbol, file, line, time) {
+    const ws = get().workspace;
+    const t = time ?? ws?.ui_state.viewport.cursor_primary ?? ws?.end_time ?? 0;
+    try {
+      const res = await backend.traceCodeSymbol({
+        action,
+        symbol,
+        file: file ?? get().sourcePath,
+        line: line ?? get().sourceLine,
+        time: t,
+      });
+      set({
+        lastCodeTrace: res,
+        selectedSignal: res.resolved_signal ?? get().selectedSignal,
+        activeDockPanel: "source",
+        statusMessage:
+          res.count > 0
+            ? `${action === "loads" ? "Loads" : action === "declaration" ? "Declaration" : "Drivers"} for ${res.resolved_signal ?? symbol}: ${res.count} hit${res.count === 1 ? "" : "s"} @ t=${t}`
+            : `No ${action} hits found for ${symbol} @ t=${t}`,
+        errorMessage: null,
+      });
+      if (action === "drivers") {
+        await get().refreshAll();
+      }
+      const firstHit = res.hits[0] ?? res.declaration;
+      if (firstHit && firstHit.file && firstHit.line > 0) {
+        await get().focusSource(firstHit.file, firstHit.line);
+      }
+      return res;
+    } catch (e) {
+      set({ errorMessage: String(e) });
+      return null;
+    }
+  },
+
+  clearCodeTrace() {
+    set({ lastCodeTrace: null });
   },
 
   async focusSource(file, line) {
@@ -746,6 +825,22 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
       await backend.runActiveDriverCone(signal, t, 6, true);
       set({ selectedSignal: signal, statusMessage: `Causal cone computed for ${signal} @ t=${t}` });
       await get().refreshAll();
+      if ((get().workspace?.source_files.length ?? 0) > 0) {
+        try {
+          const trace = await backend.traceCodeSymbol({
+            action: "drivers",
+            symbol: signal,
+            time: t,
+          });
+          set({ lastCodeTrace: trace });
+          const firstHit = trace.hits[0] ?? trace.declaration;
+          if (firstHit && firstHit.file && firstHit.line > 0) {
+            await get().focusSource(firstHit.file, firstHit.line);
+          }
+        } catch {
+          // Non-fatal fallback when source trace is unavailable.
+        }
+      }
     } catch (e) {
       set({ errorMessage: String(e) });
     }

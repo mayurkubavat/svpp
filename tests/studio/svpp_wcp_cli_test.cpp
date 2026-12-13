@@ -25,7 +25,7 @@
 namespace {
 
 std::string HttpRequest(uint16_t port, std::string_view method, std::string_view path,
-                        std::string_view body = "") {
+                        std::string_view body = "", std::string_view token = "") {
   const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0) {
     return {};
@@ -41,6 +41,9 @@ std::string HttpRequest(uint16_t port, std::string_view method, std::string_view
   std::string req;
   req += std::string(method) + " " + std::string(path) + " HTTP/1.1\r\n";
   req += "Host: 127.0.0.1:" + std::to_string(port) + "\r\n";
+  if (!token.empty()) {
+    req += "X-SVPP-Token: " + std::string(token) + "\r\n";
+  }
   req += "Content-Type: application/json\r\n";
   req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
   req += "Connection: close\r\n\r\n";
@@ -99,8 +102,9 @@ TEST(SvppStudioPhase3Test, WcpProtocolAndHotReloadPreservesState) {
   ASSERT_GT(server.Port(), 0u);
 
   // 1. WCP greeting advertises supported v0 command set.
+  const std::string tok = server.AuthToken();
   const std::string r_greet =
-      HttpRequest(server.Port(), "POST", "/api/wcp", R"({"type":"greeting","version":"0"})");
+      HttpRequest(server.Port(), "POST", "/api/wcp", R"({"type":"greeting","version":"0"})", tok);
   EXPECT_NE(r_greet.find("200 OK"), std::string::npos);
   EXPECT_NE(r_greet.find("\"server\":\"svpp-studio\""), std::string::npos);
   EXPECT_NE(r_greet.find("set_item_color"), std::string::npos);
@@ -108,48 +112,50 @@ TEST(SvppStudioPhase3Test, WcpProtocolAndHotReloadPreservesState) {
   // 2. WCP remove_items + recursive add_items on scope `x_origin_pipe`.
   const std::string r_rm = HttpRequest(
       server.Port(), "POST", "/api/wcp",
-      R"({"type":"command","command":"remove_items","ids":["x_origin_pipe.data_out"]})");
+      R"({"type":"command","command":"remove_items","ids":["x_origin_pipe.data_out"]})", tok);
   EXPECT_NE(r_rm.find("200 OK"), std::string::npos);
 
   const std::string r_add = HttpRequest(
       server.Port(), "POST", "/api/wcp",
-      R"({"type":"command","command":"add_items","items":["x_origin_pipe"],"recursive":true})");
+      R"({"type":"command","command":"add_items","items":["x_origin_pipe"],"recursive":true})",
+      tok);
   EXPECT_NE(r_add.find("200 OK"), std::string::npos);
   EXPECT_NE(r_add.find("x_origin_pipe.data_out"), std::string::npos);
 
   // 3. WCP get_item_info returns width + formatted SV value.
   const std::string r_info = HttpRequest(
       server.Port(), "POST", "/api/wcp",
-      R"({"type":"command","command":"get_item_info","ids":["x_origin_pipe.stage1_q"]})");
+      R"({"type":"command","command":"get_item_info","ids":["x_origin_pipe.stage1_q"]})", tok);
   EXPECT_NE(r_info.find("200 OK"), std::string::npos);
   EXPECT_NE(r_info.find("\"name\":\"stage1_q\""), std::string::npos);
 
   // 4. WCP cursor_set + focus_range + set_item_color.
-  const std::string r_cur =
-      HttpRequest(server.Port(), "POST", "/api/wcp",
-                  R"({"type":"command","command":"cursor_set","timestamp":30,"secondary":50})");
+  const std::string r_cur = HttpRequest(
+      server.Port(), "POST", "/api/wcp",
+      R"({"type":"command","command":"cursor_set","timestamp":30,"secondary":50})", tok);
   EXPECT_NE(r_cur.find("200 OK"), std::string::npos);
   EXPECT_NE(r_cur.find("\"timestamp\":30"), std::string::npos);
 
   const std::string r_rng =
       HttpRequest(server.Port(), "POST", "/api/wcp",
-                  R"({"type":"command","command":"focus_range","start":10,"end":55})");
+                  R"({"type":"command","command":"focus_range","start":10,"end":55})", tok);
   EXPECT_NE(r_rng.find("200 OK"), std::string::npos);
   EXPECT_NE(r_rng.find("\"start\":10"), std::string::npos);
 
   const std::string r_col = HttpRequest(
       server.Port(), "POST", "/api/wcp",
-      R"({"type":"command","command":"set_item_color","id":"x_origin_pipe.data_out","color":"emerald"})");
+      R"({"type":"command","command":"set_item_color","id":"x_origin_pipe.data_out","color":"emerald"})",
+      tok);
   EXPECT_NE(r_col.find("200 OK"), std::string::npos);
   EXPECT_NE(r_col.find("\"color\":\"emerald\""), std::string::npos);
 
   // 5. Hot-reload preserves watched signals and C1/C2 cursors!
-  const std::string r_reload =
-      HttpRequest(server.Port(), "POST", "/api/wcp", R"({"type":"command","command":"reload"})");
+  const std::string r_reload = HttpRequest(server.Port(), "POST", "/api/wcp",
+                                           R"({"type":"command","command":"reload"})", tok);
   EXPECT_NE(r_reload.find("200 OK"), std::string::npos);
   EXPECT_NE(r_reload.find("\"event\":\"waveforms_loaded\""), std::string::npos);
 
-  const std::string ui_body = HttpBody(HttpRequest(server.Port(), "GET", "/ui/state"));
+  const std::string ui_body = HttpBody(HttpRequest(server.Port(), "GET", "/ui/state", "", tok));
   EXPECT_NE(ui_body.find("\"cursor_primary\":30"), std::string::npos);
   EXPECT_NE(ui_body.find("\"cursor_secondary\":50"), std::string::npos);
   EXPECT_NE(ui_body.find("x_origin_pipe.data_out"), std::string::npos);
@@ -168,9 +174,11 @@ TEST(SvppStudioPhase3Test, TraceActiveLoadsAndRemoteStudioCli) {
   ASSERT_GT(server.Port(), 0u);
 
   // 1. Direct RPC `trace_active_loads` finds downstream fan-out of `stage1_q` -> `stage2_q`.
+  const std::string tok = server.AuthToken();
   const std::string r_loads = HttpRequest(
       server.Port(), "POST", "/api/rpc",
-      R"({"method":"trace_active_loads","args":{"signal":"x_origin_pipe.stage1_q","time":50}})");
+      R"({"method":"trace_active_loads","args":{"signal":"x_origin_pipe.stage1_q","time":50}})",
+      tok);
   EXPECT_NE(r_loads.find("200 OK"), std::string::npos);
   EXPECT_NE(r_loads.find("\"schema\":\"svpp.loads/1\""), std::string::npos);
   EXPECT_NE(r_loads.find("x_origin_pipe.stage2_q"), std::string::npos);
@@ -185,7 +193,7 @@ TEST(SvppStudioPhase3Test, TraceActiveLoadsAndRemoteStudioCli) {
   // 3. `sv++ studio cursor 25 --c2 45 --zoom 10:55` mutates live UI state.
   const CmdOutput cur_out = RunStudioCli(server.Port(), "cursor 25 --c2 45 --zoom 10:55");
   EXPECT_EQ(cur_out.exit_code, 0) << cur_out.stdout_text;
-  const std::string ui_after = HttpBody(HttpRequest(server.Port(), "GET", "/ui/state"));
+  const std::string ui_after = HttpBody(HttpRequest(server.Port(), "GET", "/ui/state", "", tok));
   EXPECT_NE(ui_after.find("\"cursor_primary\":25"), std::string::npos);
   EXPECT_NE(ui_after.find("\"cursor_secondary\":45"), std::string::npos);
   EXPECT_NE(ui_after.find("\"t_start\":10"), std::string::npos);
@@ -249,9 +257,11 @@ TEST(SvppStudioPhase3Test, Phase3CRewindSimCompareUvmAndVerifyPatch) {
   EXPECT_NE(uvm_out.stdout_text.find("\"mismatch\":true"), std::string::npos);
 
   // 3. Closed-loop `verify_rtl_patch`: broken syntax -> FAIL receipt.
+  const std::string tok = server.AuthToken();
   const std::string fail_patch = HttpRequest(
       server.Port(), "POST", "/api/rpc",
-      R"({"method":"verify_rtl_patch","args":{"path":"demo/x_origin_pipe.sv","source":"module broken(;; endmodule"}})");
+      R"({"method":"verify_rtl_patch","args":{"path":"demo/x_origin_pipe.sv","source":"module broken(;; endmodule"}})",
+      tok);
   EXPECT_NE(fail_patch.find("200 OK"), std::string::npos);
   EXPECT_NE(fail_patch.find("\"verdict\":\"FAIL\""), std::string::npos);
   EXPECT_NE(fail_patch.find("\"compile_ok\":false"), std::string::npos);
@@ -270,7 +280,8 @@ TEST(SvppStudioPhase3Test, Phase3CRewindSimCompareUvmAndVerifyPatch) {
       server.Port(), "POST", "/api/rpc",
       std::string(
           R"({"method":"verify_rtl_patch","args":{"path":"demo/x_origin_pipe.sv","source":")") +
-          good_sv + R"("}})");
+          good_sv + R"("}})",
+      tok);
   EXPECT_NE(pass_patch.find("200 OK"), std::string::npos);
   EXPECT_NE(pass_patch.find("\"verdict\":\"PASS\""), std::string::npos);
   EXPECT_NE(pass_patch.find("\"compile_ok\":true"), std::string::npos);
@@ -287,17 +298,18 @@ TEST(SvppStudioPhase3Test, Phase3CRewindSimCompareUvmAndVerifyPatch) {
   const std::string diff_res =
       HttpRequest(server.Port(), "POST", "/api/rpc",
                   std::string(R"({"method":"run_diff_traces","args":{"refPath":")") +
-                      golden_path.string() + R"("}})");
+                      golden_path.string() + R"("}})",
+                  tok);
   EXPECT_NE(diff_res.find("200 OK"), std::string::npos);
 
-  const std::string ov_res =
-      HttpRequest(server.Port(), "POST", "/api/rpc", R"({"method":"get_diff_overlay","args":{}})");
+  const std::string ov_res = HttpRequest(server.Port(), "POST", "/api/rpc",
+                                         R"({"method":"get_diff_overlay","args":{}})", tok);
   EXPECT_NE(ov_res.find("200 OK"), std::string::npos);
   EXPECT_NE(ov_res.find("\"schema\":\"svpp.diff_overlay/1\""), std::string::npos);
   EXPECT_NE(ov_res.find("\"spans\":["), std::string::npos);
 
   const std::string clr_res = HttpRequest(server.Port(), "POST", "/api/rpc",
-                                          R"({"method":"clear_diff_overlay","args":{}})");
+                                          R"({"method":"clear_diff_overlay","args":{}})", tok);
   EXPECT_NE(clr_res.find("\"mismatch_count\":0"), std::string::npos);
 
   server.Stop();

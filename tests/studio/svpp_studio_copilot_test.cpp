@@ -43,7 +43,7 @@ constexpr int kSendFlags =
 #endif
 
 std::string HttpRequest(uint16_t port, std::string_view method, std::string_view path,
-                        std::string_view body = "") {
+                        std::string_view body = "", std::string_view token = "") {
   const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0) {
     return {};
@@ -67,6 +67,9 @@ std::string HttpRequest(uint16_t port, std::string_view method, std::string_view
   std::string req;
   req += std::string(method) + " " + std::string(path) + " HTTP/1.1\r\n";
   req += "Host: 127.0.0.1:" + std::to_string(port) + "\r\n";
+  if (!token.empty()) {
+    req += "X-SVPP-Token: " + std::string(token) + "\r\n";
+  }
   req += "Content-Type: application/json\r\n";
   req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
   req += "Connection: close\r\n\r\n";
@@ -445,8 +448,9 @@ TEST(SvppStudioCopilotTest, ToolCallLoopSseEventsAndAskModeHitlGating) {
   addr.sin_port = htons(server.Port());
   addr.sin_addr.s_addr = ::inet_addr("127.0.0.1");
   ASSERT_EQ(::connect(sse_fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
-  const std::string sse_req =
-      "GET /ui/events HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n\r\n";
+  const std::string tok = server.AuthToken();
+  const std::string sse_req = "GET /ui/events?token=" + tok +
+                              " HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n\r\n";
   ASSERT_GT(::send(sse_fd, sse_req.data(), sse_req.size(), kSendFlags), 0);
 
   std::string sse;
@@ -456,7 +460,8 @@ TEST(SvppStudioCopilotTest, ToolCallLoopSseEventsAndAskModeHitlGating) {
   // copilot_done over SSE!
   const std::string start = HttpRequest(
       server.Port(), "POST", "/api/rpc",
-      R"({"method":"start_ollama_job","args":{"mode":"ask","question":"Why is data_out X?"}})");
+      R"({"method":"start_ollama_job","args":{"mode":"ask","question":"Why is data_out X?"}})",
+      tok);
   EXPECT_NE(start.find("200 OK"), std::string::npos);
 
   ASSERT_TRUE(ReadSseUntil(sse_fd, sse, "event: copilot_tool_start", 2500)) << sse;

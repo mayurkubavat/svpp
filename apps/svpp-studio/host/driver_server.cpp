@@ -11,6 +11,7 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -27,6 +28,8 @@
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
+#include <optional>
+#include <random>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -141,18 +144,248 @@ std::string MakeErrorJson(std::string_view msg) {
   return out;
 }
 
+std::string GenerateAuthTokenHex() {
+  std::array<uint8_t, 32> raw{};
+#ifdef __APPLE__
+  ::arc4random_buf(raw.data(), raw.size());
+#elif defined(_WIN32)
+  std::random_device rd;
+  for (size_t i = 0; i < raw.size(); i += 4u) {
+    const uint32_t v = rd();
+    raw[i] = static_cast<uint8_t>(v & 0xFFu);
+    raw[i + 1u] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+    raw[i + 2u] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+    raw[i + 3u] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+  }
+#else
+  bool got_os_rand = false;
+  const int rfd = ::open("/dev/urandom", O_RDONLY);
+  if (rfd >= 0) {
+    size_t got = 0u;
+    while (got < raw.size()) {
+      const ssize_t n = ::read(rfd, raw.data() + got, raw.size() - got);
+      if (n <= 0) {
+        break;
+      }
+      got += static_cast<size_t>(n);
+    }
+    ::close(rfd);
+    got_os_rand = (got == raw.size());
+  }
+  if (!got_os_rand) {
+    std::random_device rd;
+    for (size_t i = 0; i < raw.size(); i += 4u) {
+      const uint32_t v = rd();
+      raw[i] = static_cast<uint8_t>(v & 0xFFu);
+      raw[i + 1u] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+      raw[i + 2u] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+      raw[i + 3u] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+    }
+  }
+#endif
+  static constexpr std::string_view kHex = "0123456789abcdef";
+  std::string out;
+  out.reserve(raw.size() * 2u);
+  for (uint8_t b : raw) {
+    out.push_back(kHex[b >> 4u]);
+    out.push_back(kHex[b & 0x0Fu]);
+  }
+  return out;
+}
+
+std::filesystem::path TokenFilePathForPort(uint16_t port) {
+  std::error_code ec;
+#ifdef _WIN32
+  const char* base = std::getenv("LOCALAPPDATA");
+  std::filesystem::path dir = (base != nullptr && base[0] != '\0')
+                                  ? (std::filesystem::path(base) / "SVpp")
+                                  : std::filesystem::temp_directory_path(ec);
+  std::filesystem::create_directories(dir, ec);
+  return dir / fmt::format("svpp-studio-{}.token", port);
+#else
+  const char* base = std::getenv("XDG_RUNTIME_DIR");
+  std::filesystem::path dir = (base != nullptr && base[0] != '\0')
+                                  ? std::filesystem::path(base)
+                                  : std::filesystem::temp_directory_path(ec);
+  return dir / fmt::format("svpp-studio-{}-{}.token", static_cast<uint64_t>(::getuid()), port);
+#endif
+}
+
+void WritePrivateTokenFile(const std::filesystem::path& path, std::string_view token) {
+  if (path.empty()) {
+    return;
+  }
+#ifdef _WIN32
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  if (out.is_open()) {
+    out.write(token.data(), static_cast<std::streamsize>(token.size()));
+  }
+#else
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+  int flags = O_WRONLY | O_CREAT | O_EXCL | O_TRUNC;
+#ifdef O_NOFOLLOW
+  flags |= O_NOFOLLOW;
+#endif
+  const int fd = ::open(path.c_str(), flags, 0600);
+  if (fd >= 0) {
+    size_t written = 0u;
+    while (written < token.size()) {
+      const ssize_t n = ::write(fd, token.data() + written, token.size() - written);
+      if (n <= 0) {
+        break;
+      }
+      written += static_cast<size_t>(n);
+    }
+    ::close(fd);
+  }
+#endif
+}
+
+bool ConstantTimeEquals(std::string_view a, std::string_view b) noexcept {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  unsigned char diff = 0u;
+  for (size_t i = 0; i < a.size(); ++i) {
+    diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
+  }
+  return diff == 0u;
+}
+
+std::string ToLowerAscii(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (char c : s) {
+    out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  }
+  return out;
+}
+
+std::string_view TrimAsciiWs(std::string_view s) {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) {
+    s.remove_prefix(1u);
+  }
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) {
+    s.remove_suffix(1u);
+  }
+  return s;
+}
+
+std::optional<std::string_view> FindHeaderValue(std::string_view headers,
+                                                std::string_view name_lower) {
+  size_t pos = headers.find("\r\n");
+  if (pos == std::string_view::npos) {
+    return std::nullopt;
+  }
+  pos += 2u;
+  while (pos < headers.size()) {
+    const size_t eol = headers.find("\r\n", pos);
+    const std::string_view line =
+        (eol == std::string_view::npos) ? headers.substr(pos) : headers.substr(pos, eol - pos);
+    if (const size_t colon = line.find(':'); colon != std::string_view::npos) {
+      if (ToLowerAscii(line.substr(0, colon)) == name_lower) {
+        return TrimAsciiWs(line.substr(colon + 1u));
+      }
+    }
+    if (eol == std::string_view::npos) {
+      break;
+    }
+    pos = eol + 2u;
+  }
+  return std::nullopt;
+}
+
+bool IsLoopbackHostHeader(std::string_view host, uint16_t bound_port) {
+  const std::string h = ToLowerAscii(TrimAsciiWs(host));
+  const std::string p = std::to_string(bound_port);
+  return h == "127.0.0.1" || h == "localhost" || h == "[::1]" || h == ("127.0.0.1:" + p) ||
+         h == ("localhost:" + p) || h == ("[::1]:" + p);
+}
+
+bool IsAllowedOrigin(std::string_view origin, uint16_t bound_port) {
+  const std::string o = ToLowerAscii(TrimAsciiWs(origin));
+  const std::string p = std::to_string(bound_port);
+  return o == ("http://127.0.0.1:" + p) || o == ("http://localhost:" + p) ||
+         o == ("http://[::1]:" + p);
+}
+
+bool IsJsonContentType(std::string_view ct) {
+  const size_t semi = ct.find(';');
+  const std::string_view media = (semi == std::string_view::npos) ? ct : ct.substr(0, semi);
+  return ToLowerAscii(TrimAsciiWs(media)) == "application/json";
+}
+
+std::optional<std::string_view> ExtractAuthTokenFromHeaders(std::string_view headers) {
+  if (const auto tok = FindHeaderValue(headers, "x-svpp-token"); tok.has_value() && !tok->empty()) {
+    return tok;
+  }
+  if (const auto auth = FindHeaderValue(headers, "authorization");
+      auth.has_value() && auth->size() > 7u) {
+    if (ToLowerAscii(auth->substr(0, 7u)) == "bearer ") {
+      const std::string_view tok = TrimAsciiWs(auth->substr(7u));
+      if (!tok.empty()) {
+        return tok;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string_view> ExtractQueryParam(std::string_view query, std::string_view key) {
+  size_t pos = 0u;
+  while (pos < query.size()) {
+    const size_t amp = query.find('&', pos);
+    const std::string_view pair =
+        (amp == std::string_view::npos) ? query.substr(pos) : query.substr(pos, amp - pos);
+    if (const size_t eq = pair.find('='); eq != std::string_view::npos) {
+      if (pair.substr(0, eq) == key) {
+        return pair.substr(eq + 1u);
+      }
+    }
+    if (amp == std::string_view::npos) {
+      break;
+    }
+    pos = amp + 1u;
+  }
+  return std::nullopt;
+}
+
+std::string InjectAuthTokenIntoHtml(std::string html, std::string_view token) {
+  const std::string script =
+      fmt::format("<script>window.__SVPP_AUTH_TOKEN__=\"{}\";</script>", token);
+  if (const size_t pos = html.find("</head>"); pos != std::string::npos) {
+    html.insert(pos, script);
+    return html;
+  }
+  if (const size_t pos = html.find("<body"); pos != std::string::npos) {
+    html.insert(pos, script);
+    return html;
+  }
+  return script + html;
+}
+
 void SendHttpResponse(SocketHandle fd, std::string_view status, std::string_view content_type,
-                      std::string_view body) {
+                      std::string_view body, std::string_view allowed_origin = "",
+                      std::string_view extra_headers = "") {
+  std::string cors_headers;
+  if (!allowed_origin.empty()) {
+    cors_headers = fmt::format(
+        "Access-Control-Allow-Origin: {}\r\n"
+        "Access-Control-Allow-Headers: Content-Type, Authorization, X-SVPP-Token\r\n"
+        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+        "Vary: Origin\r\n",
+        allowed_origin);
+  }
   const std::string header = fmt::format(
       "HTTP/1.1 {}\r\n"
       "Content-Type: {}\r\n"
       "Content-Length: {}\r\n"
-      "Access-Control-Allow-Origin: *\r\n"
-      "Access-Control-Allow-Headers: Content-Type\r\n"
-      "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+      "{}"
+      "{}"
       "Connection: close\r\n"
       "\r\n",
-      status, content_type, body.size());
+      status, content_type, body.size(), cors_headers, extra_headers);
   if (SendAll(fd, header) && !body.empty()) {
     (void)SendAll(fd, body);
   }
@@ -394,6 +627,10 @@ Status DriverServer::Start() {
         Error::Make(ErrorCode::kIo, "refusing non-loopback Studio socket binding"));
   }
 
+  auth_token_ = GenerateAuthTokenHex();
+  token_file_path_ = TokenFilePathForPort(bound_port_);
+  WritePrivateTokenFile(token_file_path_, auth_token_);
+
   running_.store(true, std::memory_order_release);
 #ifdef _WIN32
   workers_.reserve(kWorkerThreadCount);
@@ -479,6 +716,11 @@ void DriverServer::Stop() {
   if (listen_fd_ != kInvalidSocketHandle) {
     CloseSocketHandle(listen_fd_);
     listen_fd_ = kInvalidSocketHandle;
+  }
+  if (!token_file_path_.empty()) {
+    std::error_code ec;
+    std::filesystem::remove(token_file_path_, ec);
+    token_file_path_.clear();
   }
 }
 
@@ -576,29 +818,37 @@ void DriverServer::ReapFinishedSseSlotsLocked() {
   }
 }
 
-bool DriverServer::DispatchSseClient(SocketHandle client_fd) {
+bool DriverServer::DispatchSseClient(SocketHandle client_fd, std::string allowed_origin) {
   const std::scoped_lock lk(sse_mu_);
   ReapFinishedSseSlotsLocked();
   if (!running_.load(std::memory_order_acquire) || sse_slots_.size() >= kMaxSseClients) {
     SendHttpResponse(client_fd, "503 Service Unavailable", "application/json; charset=utf-8",
-                     R"({"error":"too many SSE subscribers"})");
+                     R"({"error":"too many SSE subscribers"})", allowed_origin);
     return false;
   }
   auto slot = std::make_shared<SseSlot>();
-  slot->thread = std::thread([this, client_fd, slot]() { ServeSseClient(client_fd, slot); });
+  slot->thread = std::thread([this, client_fd, slot, origin = std::move(allowed_origin)]() {
+    ServeSseClient(client_fd, slot, origin);
+  });
   sse_slots_.push_back(std::move(slot));
   return true;
 }
 
-void DriverServer::ServeSseClient(SocketHandle client_fd, const std::shared_ptr<SseSlot>& slot) {
-  const std::string hdr =
+void DriverServer::ServeSseClient(SocketHandle client_fd, const std::shared_ptr<SseSlot>& slot,
+                                  const std::string& allowed_origin) {
+  std::string cors_hdr;
+  if (!allowed_origin.empty()) {
+    cors_hdr = fmt::format("Access-Control-Allow-Origin: {}\r\nVary: Origin\r\n", allowed_origin);
+  }
+  const std::string hdr = fmt::format(
       "HTTP/1.1 200 OK\r\n"
       "Content-Type: text/event-stream; charset=utf-8\r\n"
       "Cache-Control: no-cache, no-transform\r\n"
       "Connection: keep-alive\r\n"
       "X-Accel-Buffering: no\r\n"
-      "Access-Control-Allow-Origin: *\r\n"
-      "\r\n";
+      "{}"
+      "\r\n",
+      cors_hdr);
 
   uint64_t last_id = controller_.LatestEventId();
   bool ok = SendAll(client_fd, hdr);
@@ -694,6 +944,7 @@ bool DriverServer::HandleClient(SocketHandle client_fd) {
   if (header_end == std::string::npos) {
     return false;
   }
+  const std::string_view headers_block(raw.data(), header_end);
   const std::string_view req_line(raw.data(), raw.find("\r\n"));
   const size_t sp1 = req_line.find(' ');
   const size_t sp2 = (sp1 != std::string_view::npos) ? req_line.find(' ', sp1 + 1u) : sp1;
@@ -703,34 +954,79 @@ bool DriverServer::HandleClient(SocketHandle client_fd) {
   }
   const std::string_view method = req_line.substr(0, sp1);
   std::string_view path = req_line.substr(sp1 + 1u, sp2 - sp1 - 1u);
+  std::string_view query;
   if (const size_t q = path.find('?'); q != std::string_view::npos) {
+    query = path.substr(q + 1u);
     path = path.substr(0, q);
   }
   const std::string_view body(raw.data() + header_end + 4u,
                               std::min(content_length, raw.size() - (header_end + 4u)));
 
-  if (method == "OPTIONS") {
-    SendHttpResponse(client_fd, "204 No Content", "text/plain", "");
+  // Reject DNS-rebinding / non-loopback Host headers on every request.
+  const auto host_hdr = FindHeaderValue(headers_block, "host");
+  if (!host_hdr.has_value() || !IsLoopbackHostHeader(*host_hdr, bound_port_)) {
+    SendHttpResponse(client_fd, "403 Forbidden", "application/json; charset=utf-8",
+                     R"({"error":"forbidden host"})");
     return false;
   }
 
+  // Enforce strict same-origin loopback CORS (never wildcard `*`).
+  std::string allowed_origin;
+  if (const auto origin_hdr = FindHeaderValue(headers_block, "origin"); origin_hdr.has_value()) {
+    if (!IsAllowedOrigin(*origin_hdr, bound_port_)) {
+      SendHttpResponse(client_fd, "403 Forbidden", "application/json; charset=utf-8",
+                       R"({"error":"forbidden origin"})");
+      return false;
+    }
+    allowed_origin = std::string(*origin_hdr);
+  }
+
+  if (method == "OPTIONS") {
+    SendHttpResponse(client_fd, "204 No Content", "text/plain", "", allowed_origin);
+    return false;
+  }
+
+  const bool is_protected_api =
+      (path == "/ui/events" || path == "/ui/state" || path == "/ui/command" || path == "/api/wcp" ||
+       path == "/api/rpc" || path.starts_with("/rpc/"));
+  if (is_protected_api) {
+    auto tok = ExtractAuthTokenFromHeaders(headers_block);
+    if (!tok.has_value() && method == "GET" && path == "/ui/events") {
+      tok = ExtractQueryParam(query, "token");
+    }
+    if (!tok.has_value() || !ConstantTimeEquals(*tok, auth_token_)) {
+      SendHttpResponse(client_fd, "403 Forbidden", "application/json; charset=utf-8",
+                       R"({"error":"unauthorized"})", allowed_origin);
+      return false;
+    }
+    if (method == "POST") {
+      const auto ct = FindHeaderValue(headers_block, "content-type");
+      if (!ct.has_value() || !IsJsonContentType(*ct)) {
+        SendHttpResponse(client_fd, "415 Unsupported Media Type", "application/json; charset=utf-8",
+                         R"({"error":"Content-Type must be application/json"})", allowed_origin);
+        return false;
+      }
+    }
+  }
+
   if (method == "GET" && path == "/ui/events") {
-    return DispatchSseClient(client_fd);
+    return DispatchSseClient(client_fd, std::move(allowed_origin));
   }
 
   if (method == "GET" && path == "/ui/state") {
     const std::string st = controller_.GetUiStateJson();
-    SendHttpResponse(client_fd, "200 OK", "application/json; charset=utf-8", st);
+    SendHttpResponse(client_fd, "200 OK", "application/json; charset=utf-8", st, allowed_origin);
     return false;
   }
 
   if (method == "POST" && path == "/ui/command") {
     auto res = controller_.ApplyUiCommandJson(body);
     if (res.has_value()) {
-      SendHttpResponse(client_fd, "200 OK", "application/json; charset=utf-8", *res);
+      SendHttpResponse(client_fd, "200 OK", "application/json; charset=utf-8", *res,
+                       allowed_origin);
     } else {
       SendHttpResponse(client_fd, "400 Bad Request", "application/json; charset=utf-8",
-                       MakeErrorJson(res.error().message));
+                       MakeErrorJson(res.error().message), allowed_origin);
     }
     return false;
   }
@@ -738,10 +1034,11 @@ bool DriverServer::HandleClient(SocketHandle client_fd) {
   if (method == "POST" && path == "/api/wcp") {
     auto res = controller_.DispatchWcpCommand(body);
     if (res.has_value()) {
-      SendHttpResponse(client_fd, "200 OK", "application/json; charset=utf-8", *res);
+      SendHttpResponse(client_fd, "200 OK", "application/json; charset=utf-8", *res,
+                       allowed_origin);
     } else {
       SendHttpResponse(client_fd, "400 Bad Request", "application/json; charset=utf-8",
-                       MakeErrorJson(res.error().message));
+                       MakeErrorJson(res.error().message), allowed_origin);
     }
     return false;
   }
@@ -750,7 +1047,7 @@ bool DriverServer::HandleClient(SocketHandle client_fd) {
     yyjson_doc* doc = yyjson_read(body.data(), body.size(), 0);
     if (doc == nullptr) {
       SendHttpResponse(client_fd, "400 Bad Request", "application/json; charset=utf-8",
-                       R"({"error":"invalid JSON"})");
+                       R"({"error":"invalid JSON"})", allowed_origin);
       return false;
     }
     yyjson_val* root = yyjson_doc_get_root(doc);
@@ -759,7 +1056,7 @@ bool DriverServer::HandleClient(SocketHandle client_fd) {
     if (mval == nullptr || !yyjson_is_str(mval)) {
       yyjson_doc_free(doc);
       SendHttpResponse(client_fd, "400 Bad Request", "application/json; charset=utf-8",
-                       R"({"error":"missing method"})");
+                       R"({"error":"missing method"})", allowed_origin);
       return false;
     }
     const std::string rpc_method(yyjson_get_str(mval), yyjson_get_len(mval));
@@ -776,10 +1073,11 @@ bool DriverServer::HandleClient(SocketHandle client_fd) {
 
     auto res = controller_.DispatchRpc(rpc_method, args_str);
     if (res.has_value()) {
-      SendHttpResponse(client_fd, "200 OK", "application/json; charset=utf-8", *res);
+      SendHttpResponse(client_fd, "200 OK", "application/json; charset=utf-8", *res,
+                       allowed_origin);
     } else {
       SendHttpResponse(client_fd, "400 Bad Request", "application/json; charset=utf-8",
-                       MakeErrorJson(res.error().message));
+                       MakeErrorJson(res.error().message), allowed_origin);
     }
     return false;
   }
@@ -791,10 +1089,11 @@ bool DriverServer::HandleClient(SocketHandle client_fd) {
     const std::string_view args_str = (method == "POST" && !body.empty()) ? body : "{}";
     auto res = controller_.DispatchRpc(rpc_name, args_str);
     if (res.has_value()) {
-      SendHttpResponse(client_fd, "200 OK", "application/json; charset=utf-8", *res);
+      SendHttpResponse(client_fd, "200 OK", "application/json; charset=utf-8", *res,
+                       allowed_origin);
     } else {
       SendHttpResponse(client_fd, "400 Bad Request", "application/json; charset=utf-8",
-                       MakeErrorJson(res.error().message));
+                       MakeErrorJson(res.error().message), allowed_origin);
     }
     return false;
   }
@@ -804,22 +1103,29 @@ bool DriverServer::HandleClient(SocketHandle client_fd) {
     std::string rel = (path == "/" || path.empty()) ? "index.html" : std::string(path.substr(1));
     if (rel.empty() || rel.front() == '/' || rel.find("..") != std::string::npos ||
         rel.find('\\') != std::string::npos || !std::filesystem::path(rel).is_relative()) {
-      SendHttpResponse(client_fd, "403 Forbidden", "text/plain", "forbidden");
+      SendHttpResponse(client_fd, "403 Forbidden", "text/plain", "forbidden", allowed_origin);
       return false;
     }
     const std::filesystem::path fpath = dist_dir_ / rel;
     std::ifstream in(fpath, std::ios::binary);
     if (!in.is_open()) {
-      SendHttpResponse(client_fd, "404 Not Found", "text/plain", "not found");
+      SendHttpResponse(client_fd, "404 Not Found", "text/plain", "not found", allowed_origin);
       return false;
     }
     std::ostringstream ss;
     ss << in.rdbuf();
-    SendHttpResponse(client_fd, "200 OK", GuessMimeType(fpath), ss.str());
+    std::string payload = ss.str();
+    std::string_view extra_hdrs;
+    if (rel == "index.html") {
+      payload = InjectAuthTokenIntoHtml(std::move(payload), auth_token_);
+      extra_hdrs = "Cache-Control: no-store\r\n";
+    }
+    SendHttpResponse(client_fd, "200 OK", GuessMimeType(fpath), payload, allowed_origin,
+                     extra_hdrs);
     return false;
   }
 
-  SendHttpResponse(client_fd, "404 Not Found", "text/plain", "not found");
+  SendHttpResponse(client_fd, "404 Not Found", "text/plain", "not found", allowed_origin);
   return false;
 }
 

@@ -10,6 +10,8 @@ set(SVPP_STUDIO_HOST_SOURCES
   studio_controller_rpc.cpp
   studio_controller_panels.cpp
   studio_controller_ai.cpp
+  studio_source_index.cpp
+  studio_source_trace.cpp
   studio_wcp.cpp
   studio_phase3c.cpp
   copilot_tools.cpp

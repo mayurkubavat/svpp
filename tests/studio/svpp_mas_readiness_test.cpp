@@ -27,7 +27,7 @@
 namespace {
 
 std::string HttpRequest(uint16_t port, std::string_view method, std::string_view path,
-                        std::string_view body = "") {
+                        std::string_view body = "", std::string_view token = "") {
   const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0) {
     return {};
@@ -43,6 +43,9 @@ std::string HttpRequest(uint16_t port, std::string_view method, std::string_view
   std::string req;
   req += std::string(method) + " " + std::string(path) + " HTTP/1.1\r\n";
   req += "Host: 127.0.0.1:" + std::to_string(port) + "\r\n";
+  if (!token.empty()) {
+    req += "X-SVPP-Token: " + std::string(token) + "\r\n";
+  }
   req += "Content-Type: application/json\r\n";
   req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
   req += "Connection: close\r\n\r\n";
@@ -185,8 +188,9 @@ TEST(SvppMasReadinessTest, DriverServerStrictLoopbackAndEphemeralFallback) {
 
   // Propagate actual bound port into controller and verify summary matches.
   ctrl.SetDriverPort(server.Port());
-  const std::string ws_resp = HttpRequest(server.Port(), "POST", "/api/rpc",
-                                          R"({"method":"get_workspace_summary","args":{}})");
+  const std::string ws_resp =
+      HttpRequest(server.Port(), "POST", "/api/rpc",
+                  R"({"method":"get_workspace_summary","args":{}})", server.AuthToken());
   EXPECT_NE(ws_resp.find("200 OK"), std::string::npos);
   EXPECT_NE(ws_resp.find("\"driver_port\":" + std::to_string(server.Port())), std::string::npos);
 

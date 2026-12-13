@@ -53,6 +53,7 @@ class DriverServer {
   [[nodiscard]] uint32_t BoundAddrHostOrder() const noexcept { return bound_addr_host_; }
   [[nodiscard]] std::string BoundAddress() const;
   [[nodiscard]] bool UsedEphemeralFallback() const noexcept { return used_ephemeral_fallback_; }
+  [[nodiscard]] const std::string& AuthToken() const noexcept { return auth_token_; }
 
  private:
   struct SseSlot {
@@ -76,8 +77,9 @@ class DriverServer {
 #endif
 
   bool HandleClient(SocketHandle client_fd);
-  bool DispatchSseClient(SocketHandle client_fd);
-  void ServeSseClient(SocketHandle client_fd, const std::shared_ptr<SseSlot>& slot);
+  bool DispatchSseClient(SocketHandle client_fd, std::string allowed_origin);
+  void ServeSseClient(SocketHandle client_fd, const std::shared_ptr<SseSlot>& slot,
+                      const std::string& allowed_origin);
   void ReapFinishedSseSlotsLocked();
 
   StudioController& controller_;
@@ -86,6 +88,8 @@ class DriverServer {
   uint16_t bound_port_ = 0;
   uint32_t bound_addr_host_ = 0;
   bool used_ephemeral_fallback_ = false;
+  std::string auth_token_;
+  std::filesystem::path token_file_path_;
   SocketHandle listen_fd_ = kInvalidSocketHandle;
   std::atomic<bool> running_{false};
 

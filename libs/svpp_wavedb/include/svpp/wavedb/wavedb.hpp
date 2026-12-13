@@ -222,6 +222,16 @@ class WaveDb {
   /// Registers all signals from `design` (preserving `SignalId` indices and `SourceLoc`).
   void RegisterDesign(const ir::SimDesign& design);
 
+  /// Clears static/attached process driver metadata without disturbing recorded waveform signals
+  /// or transitions.
+  void ClearProcessMetadata() noexcept;
+
+  /// Attaches a static process provenance entry (source location + read/write signal paths) onto
+  /// an existing waveform database (e.g. loaded from `.fst`/`.vcd`) without modifying transitions.
+  /// Returns `true` if at least one write signal matched an existing waveform signal.
+  bool AddStaticProcessMeta(std::string source_loc, const std::vector<std::string>& read_paths,
+                            const std::vector<std::string>& write_paths);
+
   /// Records a single signal value transition (appends in non-decreasing time order).
   void RecordTransition(SignalId sig, uint64_t time, uint32_t delta, const Logic4& value,
                         ProcessId driver = ProcessId::Invalid(), bool forced = false);

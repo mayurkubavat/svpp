@@ -212,9 +212,39 @@ export function createPanelsAndSessionSlice(
       const t = time ?? ws?.ui_state.viewport.cursor_primary ?? ws?.end_time ?? 0;
       try {
         const res = await backend.traceActiveLoads(signal, t);
+        const mappedHits = res.loads.map((l) => {
+          const colon = l.source_loc.lastIndexOf(":");
+          const lf = colon > 0 ? l.source_loc.slice(0, colon) : "";
+          const ln = colon > 0 ? Number.parseInt(l.source_loc.slice(colon + 1), 10) || 1 : 1;
+          return {
+            kind: "load",
+            signal,
+            target_signal: l.signal,
+            process_kind: l.process_kind,
+            file: lf,
+            line: ln,
+            snippet: `${l.signal} (${l.process_kind})`,
+            value: l.value,
+            last_change_time: l.last_change_time,
+            has_x: l.has_x,
+            has_z: l.has_z,
+          };
+        });
         set({
           selectedSignal: signal,
           lastActiveLoads: res,
+          lastCodeTrace: {
+            schema: "svpp.code_trace/1",
+            action: "loads",
+            symbol: signal,
+            resolved_signal: signal,
+            value_at_time: res.source_value,
+            query_time: res.query_time,
+            count: mappedHits.length,
+            declaration: null,
+            hits: mappedHits,
+          },
+          activeDockPanel: "source",
           statusMessage:
             res.count > 0
               ? `Active loads of ${signal} @ t=${t}: ${res.count} (${res.loads.map((l) => l.signal.split(".").pop()).join(", ")})`

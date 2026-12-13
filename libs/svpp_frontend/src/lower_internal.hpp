@@ -339,6 +339,8 @@ class Lowerer {
   Result<ir::IrExprPtr> LowerExpr(const lang::Expr& expr, std::optional<size_t> sidx,
                                   LocalFrameBuilder* fb, const lang::ResolvedType* struct_hint,
                                   const std::string& pkg_ctx);
+  Result<ir::IrExprPtr> LowerStringLiteralExpr(const lang::StringLiteralExpr& node,
+                                               std::optional<size_t> sidx, SourceLoc loc) const;
   Result<ir::IrExprPtr> LowerNewExpr(const lang::NewExpr& ne, const ir::IrLvalue& lhs,
                                      const lang::Expr& lhs_ast, std::optional<size_t> sidx,
                                      LocalFrameBuilder* fb, const std::string& pkg_ctx,

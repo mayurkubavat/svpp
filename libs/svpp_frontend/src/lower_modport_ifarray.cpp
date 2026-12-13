@@ -414,7 +414,7 @@ Status Lowerer::ValidateVifAssignment(const lang::Expr& lhs_expr, const lang::Ex
 std::string Lowerer::FormatVirtualInterfaceTypeQuick(const lang::DataType& dt,
                                                      std::optional<size_t> sidx) const {
   if (dt.class_param_args.empty()) {
-    return dt.type_name;
+    return {dt.type_name.data(), dt.type_name.size()};
   }
   const lang::ModuleDecl* iface_decl = nullptr;
   if (const auto mit = elab_.module_decls.find(dt.type_name); mit != elab_.module_decls.end()) {

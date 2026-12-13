@@ -1,3 +1,5 @@
+#include <fmt/format.h>
+
 #include <algorithm>
 #include <cstdlib>
 #include <utility>
@@ -223,6 +225,50 @@ Result<ir::IrExprPtr> Lowerer::LowerInsideExpr(const lang::InsideExpr& node,
     ie.ranges.push_back(ir::InsideIrRange{.low = std::move(lo), .high = std::move(hi)});
   }
   return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(ie), .loc = loc});
+}
+
+Result<ir::IrExprPtr> Lowerer::LowerStringLiteralExpr(const lang::StringLiteralExpr& node,
+                                                      std::optional<size_t> sidx,
+                                                      SourceLoc loc) const {
+  std::string val = node.value;
+  if (val.starts_with("__svpp_type__:")) {
+    const std::string tname = val.substr(14u);
+    if (sidx.has_value()) {
+      if (const auto tit = scopes_[*sidx].elab->typedefs.find(tname);
+          tit != scopes_[*sidx].elab->typedefs.end()) {
+        const lang::ResolvedType& rt = tit->second;
+        std::string canon;
+        switch (rt.kind) {
+          case lang::BaseTypeKind::kLogic:
+            canon = "logic";
+            break;
+          case lang::BaseTypeKind::kBit:
+            canon = "bit";
+            break;
+          case lang::BaseTypeKind::kInt:
+            canon = "int";
+            break;
+          case lang::BaseTypeKind::kReal:
+            canon = "real";
+            break;
+          case lang::BaseTypeKind::kString:
+            canon = "string";
+            break;
+          default:
+            canon = rt.type_name.empty() ? tname : rt.type_name;
+            break;
+        }
+        if (rt.kind == lang::BaseTypeKind::kLogic || rt.kind == lang::BaseTypeKind::kBit) {
+          if (rt.width > 1u || rt.msb != 0 || rt.lsb != 0) {
+            canon += fmt::format("[{}:{}]", rt.msb, rt.lsb);
+          }
+        }
+        val = "__svpp_type__:" + canon;
+      }
+    }
+  }
+  return std::make_unique<ir::IrExpr>(
+      ir::IrExpr{.node = ir::StringConstExpr{.value = std::move(val)}, .loc = loc});
 }
 
 }  // namespace svpp::frontend::detail

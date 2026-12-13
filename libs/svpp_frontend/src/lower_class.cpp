@@ -763,6 +763,7 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
       const std::string fpath = ctx.elab->full_path + "." + sub->name;
       const uint32_t id = RegisterSubprogramStub(fpath, sidx, *sub);
       ctx.subprograms.insert_or_assign(sub->name, id);
+      design_.scopes[ctx.scope_id.Index()].subprograms.insert_or_assign(sub->name, id);
       pending_subprograms_.push_back(
           PendingSubprogram{.id = id, .scope_idx = sidx, .pkg_name = {}, .decl = sub});
     }

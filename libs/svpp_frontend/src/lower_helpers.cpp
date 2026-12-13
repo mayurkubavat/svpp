@@ -35,10 +35,28 @@ std::optional<uint32_t> Lowerer::ResolveSubprogram(const std::string& pkg_scope,
     }
     return std::nullopt;
   }
-  if (!pkg_ctx.empty()) {
-    if (const auto pit = pkg_subprograms_.find(pkg_ctx); pit != pkg_subprograms_.end()) {
+  const std::string& active_pkg = !pkg_ctx.empty() ? pkg_ctx : current_pkg_ctx_;
+  if (!active_pkg.empty()) {
+    if (const auto pit = pkg_subprograms_.find(active_pkg); pit != pkg_subprograms_.end()) {
       if (const auto fit = pit->second.find(name); fit != pit->second.end()) {
         return fit->second;
+      }
+    }
+    // IEEE 1800-2023 §26.3: Package-level `import other_pkg::*;` / `import other_pkg::fn;`
+    // makes imported functions/tasks visible unqualified in package functions and classes.
+    if (const auto pdit = elab_.packages.find(active_pkg);
+        pdit != elab_.packages.end() && pdit->second != nullptr) {
+      for (const lang::ModuleItem& item : pdit->second->items) {
+        const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
+        if (imp == nullptr || (imp->symbol_name != "*" && imp->symbol_name != name)) {
+          continue;
+        }
+        if (const auto ipit = pkg_subprograms_.find(imp->package_name);
+            ipit != pkg_subprograms_.end()) {
+          if (const auto fit = ipit->second.find(name); fit != ipit->second.end()) {
+            return fit->second;
+          }
+        }
       }
     }
   }
@@ -155,10 +173,28 @@ std::vector<std::string> Lowerer::SuggestSubprogram(std::string_view needle,
                                                     std::optional<size_t> sidx,
                                                     const std::string& pkg_ctx) const {
   std::vector<std::string_view> cands;
-  if (!pkg_ctx.empty()) {
-    if (const auto pit = pkg_subprograms_.find(pkg_ctx); pit != pkg_subprograms_.end()) {
+  const std::string& active_pkg = !pkg_ctx.empty() ? pkg_ctx : current_pkg_ctx_;
+  if (!active_pkg.empty()) {
+    if (const auto pit = pkg_subprograms_.find(active_pkg); pit != pkg_subprograms_.end()) {
       for (const auto& [k, _] : pit->second) {
         cands.push_back(k);
+      }
+    }
+    if (const auto pdit = elab_.packages.find(active_pkg);
+        pdit != elab_.packages.end() && pdit->second != nullptr) {
+      for (const lang::ModuleItem& item : pdit->second->items) {
+        const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
+        if (imp == nullptr) {
+          continue;
+        }
+        if (const auto ipit = pkg_subprograms_.find(imp->package_name);
+            ipit != pkg_subprograms_.end()) {
+          for (const auto& [k, _] : ipit->second) {
+            if (imp->symbol_name == "*" || imp->symbol_name == k) {
+              cands.push_back(k);
+            }
+          }
+        }
       }
     }
   }

@@ -1,11 +1,14 @@
 #include <gtest/gtest.h>
 
+#include <array>
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <string>
 
 #include "svpp/frontend/lower.hpp"
 #include "svpp/sim/kernel.hpp"
+#include "svpp/sim/parallel_wave_pool.hpp"
 
 namespace svpp::sim {
 namespace {
@@ -299,6 +302,41 @@ TEST(SimKernelTest, Logic4SboInlineToHeapAndStateBufferFastPaths) {
   const auto ch2 = sb.DepositWithChange(s_wide, val, prev, cur);
   ASSERT_TRUE(ch2.has_value());
   EXPECT_FALSE(*ch2);
+}
+
+TEST(SimKernelTest, ParallelWavePoolVaryingActiveWorkersStress) {
+  detail::ParallelWavePool pool(4u);
+  ASSERT_EQ(pool.ThreadCount(), 4u);
+
+  constexpr std::array<uint32_t, 6> kPattern = {2u, 4u, 1u, 3u, 4u, 2u};
+  constexpr uint32_t kIters = 3000u;
+
+  for (uint32_t iter = 0u; iter < kIters; ++iter) {
+    const uint32_t active = kPattern[iter % kPattern.size()];
+    struct StackCtx {
+      uint32_t expected_active = 0u;
+      uint32_t magic = 0u;
+      std::array<std::atomic<uint32_t>, 4> hits{};
+    };
+    StackCtx ctx;
+    ctx.expected_active = active;
+    ctx.magic = 0xA5A5'0000u ^ iter;
+
+    auto work = [](void* raw, uint32_t worker_idx) {
+      auto* c = static_cast<StackCtx*>(raw);
+      EXPECT_LT(worker_idx, c->expected_active);
+      EXPECT_EQ(c->magic & 0xFFFF'0000u, 0xA5A5'0000u);
+      c->hits[worker_idx].fetch_add(1u, std::memory_order_relaxed);
+    };
+
+    pool.Dispatch(work, &ctx, active);
+
+    for (uint32_t w = 0u; w < 4u; ++w) {
+      const uint32_t expected_hits = (w < active) ? 1u : 0u;
+      EXPECT_EQ(ctx.hits[w].load(std::memory_order_relaxed), expected_hits)
+          << "iter=" << iter << " active=" << active << " worker=" << w;
+    }
+  }
 }
 
 }  // namespace
