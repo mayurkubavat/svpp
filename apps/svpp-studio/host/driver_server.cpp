@@ -246,9 +246,10 @@ bool ConstantTimeEquals(std::string_view a, std::string_view b) noexcept {
   if (a.size() != b.size()) {
     return false;
   }
-  unsigned char diff = 0u;
+  unsigned int diff = 0u;
   for (size_t i = 0; i < a.size(); ++i) {
-    diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
+    diff |= static_cast<unsigned int>(static_cast<unsigned char>(a[i])) ^
+            static_cast<unsigned int>(static_cast<unsigned char>(b[i]));
   }
   return diff == 0u;
 }
