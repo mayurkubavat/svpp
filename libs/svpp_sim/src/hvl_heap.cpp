@@ -11,7 +11,7 @@ std::shared_ptr<const uint8_t> QueueSlot::Bind(size_t index) {
       return ref.token.lock();
     }
   }
-  auto token = std::make_shared<const uint8_t>(0);
+  auto token = std::make_shared<const uint8_t>(uint8_t{0});
   references.push_back(Reference{.token = token, .index = index});
   return token;
 }
