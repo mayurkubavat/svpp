@@ -117,7 +117,8 @@ std::optional<Logic4> ReadDecimal(std::istream& input, size_t limit, uint32_t wi
   if (negative) {
     uint64_t carry = 1;
     for (auto& word : words) {
-      carry += ~word;
+      const uint32_t inv = ~word;
+      carry += inv;
       word = static_cast<uint32_t>(carry);
       carry >>= 32u;
     }
