@@ -32,7 +32,10 @@ export function PowerPanel({
     if (Number.isFinite(ln) && ln > 0) onJumpSource(f, ln);
   };
 
-  const lintItems = report?.lint_findings ?? [];
+  const available = report?.available ?? !!(report?.domains.length || report?.transitions.length ||
+    report?.lint_findings.length);
+  const lintAvailable = report?.lint_available ?? !!report?.lint_findings.length;
+  const lintItems = available && lintAvailable && report ? report.lint_findings : [];
   const { activeIdx, setActiveIdx, onKeyDown } = useListKeyboardNav({
     items: lintItems,
     onActivate: (f) => jumpLoc(f.loc),
@@ -43,11 +46,11 @@ export function PowerPanel({
       className="pane-column feature-panel"
       data-testid="power-panel"
       tabIndex={0}
-      onKeyDown={onKeyDown}
+      onKeyDown={(e) => { if (e.target === e.currentTarget) onKeyDown(e); }}
     >
       <div className="pane-bar">
         <span className="strong small">UPF 3.1 Power</span>
-        {report && (
+        {available && report?.active_pst_state && (
           <span className="status-pill mono small" data-testid="power-pst-pill">
             PST: {report.active_pst_state}
           </span>
@@ -67,7 +70,12 @@ export function PowerPanel({
 
       <div className="pane-body feature-panel-body">
         {!report ? (
-          <p className="empty small">No UPF power intent telemetry loaded.</p>
+          <p className="empty small">No UPF report loaded.</p>
+        ) : !available ? (
+          <div className="evidence-note small" role="status">
+            <strong>Power data unavailable</strong>
+            <span>This run contains no recorded UPF activity. Domain states, supplies and lint results are unavailable.</span>
+          </div>
         ) : (
           <>
             <section className="panel-section" aria-label="Power domains">
@@ -95,7 +103,7 @@ export function PowerPanel({
                         </span>
                       </td>
                       <td>
-                        {dom.supply_net} · {dom.voltage}
+                        {[dom.supply_net, dom.voltage].filter(Boolean).join(" · ") || "—"}
                       </td>
                       <td>{dom.isolation_strategy ?? "—"}</td>
                       <td>{dom.retention_strategy ?? "—"}</td>
@@ -110,9 +118,9 @@ export function PowerPanel({
 
             <section className="panel-section" aria-label="Power lint findings">
               <div className="panel-section-title small strong">
-                Power-Lint Findings ({report.lint_findings.length})
+                {lintAvailable ? `Power-Lint Findings (${report.lint_findings.length})` : "Power lint unavailable"}
               </div>
-              {report.lint_findings.length === 0 ? (
+              {!lintAvailable ? null : report.lint_findings.length === 0 ? (
                 <p className="empty small">Zero UPF power-lint issues detected.</p>
               ) : (
                 <table className="apps-table small" aria-label="UPF power lint findings">

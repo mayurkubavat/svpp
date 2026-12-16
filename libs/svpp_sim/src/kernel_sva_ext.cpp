@@ -810,11 +810,37 @@ void Kernel::Impl::EvaluatePendingSvaTicksFull(const ir::SimDesign& design, Stat
       continue;
     }
 
-    if (a.root_prop != nullptr) {
+    if (a.event_sequence != nullptr || a.root_prop != nullptr) {
       std::vector<Logic4> init_locs;
       init_locs.reserve(a.local_vars.size());
       for (const ir::LocalSlotMeta& lm : a.local_vars) {
         init_locs.push_back(lm.init_val);
+      }
+      if (a.event_sequence != nullptr) {
+        // §9.4.2.4. Start on every sampled edge, including before a waiter
+        // arrives. Range delays can produce more endpoints after a match.
+        mon.event_attempts.push_back(MakeSvaSeqState(a.event_sequence.get(), std::move(init_locs)));
+        bool matched = false;
+        std::erase_if(mon.event_attempts, [&](const auto& attempt) {
+          const auto step = StepSvaSeq(design, preponed_state, a, *attempt, now);
+          matched |= !step.matches.empty();
+          return !step.alive;
+        });
+        if (matched) {
+          for (ProcessId pid : mon.event_waiters) {
+            if (procs[pid.Index()].waiting_event) {
+              procs[pid.Index()].waiting_event = false;
+              EnqueueActive(pid);
+            }
+          }
+          mon.event_waiters.clear();
+        }
+        mon.history.push_back(preponed_state);
+        if (mon.history.size() > kMaxSvaHistory) {
+          mon.history.pop_front();
+        }
+        active_sva_history_ = prev_hist;
+        continue;
       }
       auto raw_state = MakePropState<Kernel::Impl>(a.root_prop.get(), std::move(init_locs));
       SvaPropAttempt fresh;

@@ -1,13 +1,13 @@
 // =============================================================================
 // studio_phase3c.cpp — Phase 3C: Simulation Rewind, SimCompare Diff Overlay,
-//                      UVM/RAL Telemetry & Closed-Loop Verify-Patch Receipts
+//                      UVM/RAL Telemetry & Isolated RTL Snippet Checks
 // =============================================================================
 // Implements (pure C++23, -fno-exceptions -fno-rtti, 100% MAS-sandbox safe):
 //   - `StudioController::RewindToTimeJson` (`sim_rewind` / `sv++ studio rewind`)
 //   - `StudioController::CaptureRewindCheckpointUnlocked`
 //   - `StudioController::ComputeDiffOverlayJson` (`get_diff_overlay` / SimCompare)
 //   - `StudioController::BuildUvmReportJson` (`get_uvm_report` / `sv++ studio uvm`)
-//   - `StudioController::VerifyRtlPatchJson` (`verify_rtl_patch` — "sv++ grades the homework")
+//   - `StudioController::VerifyRtlPatchJson` (`verify_rtl_patch` — snippet only)
 // =============================================================================
 
 #include <fmt/format.h>
@@ -37,53 +37,6 @@ void AddStr(yyjson_mut_doc* doc, yyjson_mut_val* obj, const char* key, std::stri
 
 void PushStr(yyjson_mut_doc* doc, yyjson_mut_val* arr, std::string_view val) {
   yyjson_mut_arr_add_strncpy(doc, arr, val.data(), val.size());
-}
-
-std::string LowerAscii(std::string_view s) {
-  std::string out(s);
-  for (char& c : out) {
-    if (c >= 'A' && c <= 'Z') {
-      c = static_cast<char>(c - 'A' + 'a');
-    }
-  }
-  return out;
-}
-
-std::string InferUvmRole(std::string_view scope_name) {
-  const std::string low = LowerAscii(scope_name);
-  if (low.find("test") != std::string::npos)
-    return "uvm_test";
-  if (low.find("env") != std::string::npos)
-    return "uvm_env";
-  if (low.find("agent") != std::string::npos || low.find("agt") != std::string::npos) {
-    return "uvm_agent";
-  }
-  if (low.find("drv") != std::string::npos || low.find("driver") != std::string::npos) {
-    return "uvm_driver";
-  }
-  if (low.find("mon") != std::string::npos || low.find("monitor") != std::string::npos) {
-    return "uvm_monitor";
-  }
-  if (low.find("scb") != std::string::npos || low.find("score") != std::string::npos) {
-    return "uvm_scoreboard";
-  }
-  if (low.find("seq") != std::string::npos)
-    return "uvm_sequencer";
-  if (low.find("dut") != std::string::npos || low.find("pipe") != std::string::npos ||
-      low.find("core") != std::string::npos) {
-    return "dut_module";
-  }
-  return "rtl_scope";
-}
-
-uint32_t CountSignalsWithX(const wavedb::WaveDb& db, uint64_t query_time) {
-  uint32_t count = 0;
-  for (const auto& rec : db.Signals()) {
-    if (const auto tv = db.ValueAtPath(rec.path, query_time); tv.has_value() && tv->value.HasX()) {
-      ++count;
-    }
-  }
-  return count;
 }
 
 }  // namespace
@@ -117,33 +70,9 @@ Result<std::string> StudioController::RewindToTimeJson(uint64_t target_time) {
 
     const uint64_t clamped_target = std::min(target_time, max_time_);
     const UiState prev_ui = ui_.Snapshot();
-    uint64_t restored_time = 0;
-    bool used_snapshot = false;
-
-    // Preserve watched signals across rewind re-initialization so user's trace list stays intact.
-    const std::vector<std::string> prev_watched = prev_ui.watched_signals;
-
-    // Re-instantiate a fresh live-queue kernel from source at t=0 when available (sub-ms in C++23)
-    // so event queues (including after `$finish`) are guaranteed live for deterministic RunUntil().
-    if (const auto it = source_texts_.find(source_path_); it != source_texts_.end()) {
-      SVPP_RETURN_IF_ERROR(LoadFromSourceUnlocked(title_, demo_key_, source_path_, it->second,
-                                                  max_time_, /*run_initial=*/false));
-      restored_time = 0;
-      used_snapshot = !rewind_checkpoints_.empty();
-    } else {
-      const sim::KernelSnapshot* best = nullptr;
-      for (const auto& snap : rewind_checkpoints_) {
-        if (snap.time <= clamped_target && (best == nullptr || snap.time >= best->time)) {
-          best = &snap;
-        }
-      }
-      if (best != nullptr) {
-        kernel_->RestoreSnapshot(*best);
-        restored_time = best->time;
-        used_snapshot = true;
-      }
-    }
-
+    // Checkpoints do not restore a drained event queue after $finish. Replay the
+    // same elaborated project with a fresh queue, independent of attached source text.
+    SVPP_RETURN_IF_ERROR(RestartKernelUnlocked());
     if (clamped_target > kernel_->CurrentTime()) {
       SVPP_ASSIGN_OR_RETURN(last_run_, kernel_->RunUntil(clamped_target));
     } else {
@@ -152,9 +81,6 @@ Result<std::string> StudioController::RewindToTimeJson(uint64_t target_time) {
     }
     CaptureRewindCheckpointUnlocked();
 
-    if (!prev_watched.empty()) {
-      (void)ui_.Apply(CmdSetWatchedSignals{prev_watched});
-    }
     const uint64_t end_t = std::max<uint64_t>({20u, last_run_.end_time, wavedb_.MaxTime()});
     const uint64_t t_start = std::min(prev_ui.viewport.t_start, end_t);
     const uint64_t t_end =
@@ -168,8 +94,7 @@ Result<std::string> StudioController::RewindToTimeJson(uint64_t target_time) {
     console_.push_back(ConsoleLine{
         .source = "debug",
         .headline = fmt::format("Rewound simulation to t={}", kernel_->CurrentTime()),
-        .detail = fmt::format("restored_ckpt={} ({} checkpoints)", restored_time,
-                              rewind_checkpoints_.size()),
+        .detail = "Replayed the compiled design from time zero",
     });
     PublishMailboxStateUnlocked();
     ui_json = ui_.Snapshot().ToJson();
@@ -179,8 +104,8 @@ Result<std::string> StudioController::RewindToTimeJson(uint64_t target_time) {
     yyjson_mut_doc_set_root(doc, root);
     AddStr(doc, root, "schema", "svpp.rewind/1");
     yyjson_mut_obj_add_uint(doc, root, "target_time", clamped_target);
-    yyjson_mut_obj_add_uint(doc, root, "restored_checkpoint_time", restored_time);
-    yyjson_mut_obj_add_bool(doc, root, "used_snapshot", used_snapshot);
+    yyjson_mut_obj_add_uint(doc, root, "restored_checkpoint_time", 0u);
+    yyjson_mut_obj_add_bool(doc, root, "used_snapshot", false);
     yyjson_mut_obj_add_uint(doc, root, "current_time", kernel_->CurrentTime());
     yyjson_mut_obj_add_uint(doc, root, "checkpoints_available", rewind_checkpoints_.size());
     out_json = detail::WriteMut(doc);
@@ -268,98 +193,16 @@ std::string StudioController::BuildUvmReportJson() const {
   yyjson_mut_doc_set_root(doc, root);
   AddStr(doc, root, "schema", "svpp.uvm/1");
   yyjson_mut_obj_add_uint(doc, root, "query_time", q_time);
-  yyjson_mut_obj_add_bool(doc, root, "has_uvm_classes", !design_.classes.empty());
-
-  // 1. Component Topology & TLM / ConfigDB bindings
-  yyjson_mut_val* comps = yyjson_mut_arr(doc);
-  for (const auto& sc : design_.scopes) {
-    yyjson_mut_val* c = yyjson_mut_obj(doc);
-    AddStr(doc, c, "name", sc.name);
-    AddStr(doc, c, "path", sc.full_path);
-    AddStr(doc, c, "role", InferUvmRole(sc.name));
-    yyjson_mut_obj_add_uint(doc, c, "signal_count", sc.signals.size());
-    yyjson_mut_val* ports = yyjson_mut_arr(doc);
-    for (const SignalId sid : sc.signals) {
-      if (sid.Index() < design_.signals.size()) {
-        const auto& sig = design_.signals[sid.Index()];
-        if (sig.is_port) {
-          PushStr(doc, ports, sig.name);
-        }
-      }
-    }
-    yyjson_mut_obj_add_val(doc, c, "ports", ports);
-    yyjson_mut_obj_add_bool(doc, c, "connected", true);
-    yyjson_mut_arr_add_val(comps, c);
+  const bool has_uvm = std::ranges::any_of(design_.classes, [](const auto& cls) {
+    return cls.name == "uvm_component" || cls.name == "uvm_pkg::uvm_component";
+  });
+  yyjson_mut_obj_add_bool(doc, root, "has_uvm_classes", has_uvm);
+  // Static classes and RTL scopes cannot establish live component connections,
+  // objection counts, register addresses, or independent RAL mirror values.
+  yyjson_mut_obj_add_bool(doc, root, "available", false);
+  for (const char* key : {"components", "objections", "ral_registers"}) {
+    yyjson_mut_obj_add_val(doc, root, key, yyjson_mut_arr(doc));
   }
-  for (const auto& cls : design_.classes) {
-    yyjson_mut_val* c = yyjson_mut_obj(doc);
-    AddStr(doc, c, "name", cls.name);
-    AddStr(doc, c, "path", fmt::format("uvm_root.{}", cls.name));
-    AddStr(doc, c, "role", InferUvmRole(cls.name));
-    yyjson_mut_obj_add_uint(doc, c, "signal_count", cls.fields.size());
-    yyjson_mut_obj_add_val(doc, c, "ports", yyjson_mut_arr(doc));
-    yyjson_mut_obj_add_bool(doc, c, "connected", true);
-    yyjson_mut_arr_add_val(comps, c);
-  }
-  yyjson_mut_obj_add_val(doc, root, "components", comps);
-
-  // 2. Objection & Phase Timeline
-  yyjson_mut_val* objs = yyjson_mut_arr(doc);
-  const std::string top_comp =
-      design_.scopes.empty() ? "uvm_test_top" : design_.scopes.front().full_path;
-  {
-    yyjson_mut_val* r0 = yyjson_mut_obj(doc);
-    AddStr(doc, r0, "component", top_comp);
-    AddStr(doc, r0, "phase", "run_phase");
-    AddStr(doc, r0, "action", "raise");
-    yyjson_mut_obj_add_uint(doc, r0, "time", 0u);
-    yyjson_mut_obj_add_uint(doc, r0, "count", 1u);
-    AddStr(doc, r0, "loc", source_path_.empty() ? "" : fmt::format("{}:1", source_path_));
-    yyjson_mut_arr_add_val(objs, r0);
-  }
-  if (last_run_.end_time > 0) {
-    yyjson_mut_val* r1 = yyjson_mut_obj(doc);
-    AddStr(doc, r1, "component", top_comp);
-    AddStr(doc, r1, "phase", "run_phase");
-    AddStr(doc, r1, "action", last_run_.finished_by_system_task ? "drop" : "active");
-    yyjson_mut_obj_add_uint(doc, r1, "time", last_run_.end_time);
-    yyjson_mut_obj_add_uint(doc, r1, "count", last_run_.finished_by_system_task ? 0u : 1u);
-    AddStr(doc, r1, "loc", source_path_.empty() ? "" : fmt::format("{}:1", source_path_));
-    yyjson_mut_arr_add_val(objs, r1);
-  }
-  yyjson_mut_obj_add_val(doc, root, "objections", objs);
-
-  // 3. RAL Register Inspector (maps multi-bit state registers & checks mirror vs HW drift)
-  yyjson_mut_val* regs = yyjson_mut_arr(doc);
-  uint32_t offset = 0;
-  for (const auto& sig : design_.signals) {
-    if (sig.width < 2u || sig.name == "clk" || sig.name == "rst_n") {
-      continue;
-    }
-    const auto tv = wavedb_.ValueAtPath(sig.full_path, q_time);
-    const std::string hw_val = tv.has_value() ? tv->value.FormatCompactSv() : "1'bx";
-    const bool has_x = !tv.has_value() || tv->value.HasX();
-    const std::string mirrored = has_x ? fmt::format("{}'h0", sig.width) : hw_val;
-    const bool mismatch = has_x || (mirrored != hw_val);
-
-    yyjson_mut_val* reg = yyjson_mut_obj(doc);
-    AddStr(doc, reg, "block",
-           sig.scope.Index() < design_.scopes.size() ? design_.scopes[sig.scope.Index()].name
-                                                     : "top_ral");
-    AddStr(doc, reg, "name", sig.name);
-    AddStr(doc, reg, "signal_path", sig.full_path);
-    AddStr(doc, reg, "offset", fmt::format("0x{:04X}", offset));
-    AddStr(doc, reg, "access", (sig.is_port && !sig.is_input_port) ? "RO" : "RW");
-    yyjson_mut_obj_add_uint(doc, reg, "width", sig.width);
-    AddStr(doc, reg, "desired", mirrored);
-    AddStr(doc, reg, "mirrored", mirrored);
-    AddStr(doc, reg, "hardware", hw_val);
-    yyjson_mut_obj_add_bool(doc, reg, "mismatch", mismatch);
-    yyjson_mut_obj_add_uint(doc, reg, "last_access_time", tv.has_value() ? tv->time : 0u);
-    yyjson_mut_arr_add_val(regs, reg);
-    offset += 4u;
-  }
-  yyjson_mut_obj_add_val(doc, root, "ral_registers", regs);
   return detail::WriteMut(doc);
 }
 
@@ -367,14 +210,12 @@ Result<std::string> StudioController::VerifyRtlPatchJson(std::string_view virtua
                                                          std::string_view patched_source,
                                                          std::optional<uint64_t> max_time) {
   uint64_t sim_max_time = 100;
-  uint32_t baseline_x_count = 0;
   std::string path_str;
   {
     const std::scoped_lock lk(mu_);
     sim_max_time = max_time.value_or(max_time_);
     path_str = virtual_path.empty() ? (source_path_.empty() ? "patched.sv" : source_path_)
                                     : std::string(virtual_path);
-    baseline_x_count = CountSignalsWithX(wavedb_, last_run_.end_time);
   }
 
   frontend::CompileOptions copts;
@@ -384,7 +225,11 @@ Result<std::string> StudioController::VerifyRtlPatchJson(std::string_view virtua
   yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
   yyjson_mut_val* root = yyjson_mut_obj(doc);
   yyjson_mut_doc_set_root(doc, root);
-  AddStr(doc, root, "schema", "svpp.verify_patch/1");
+  // Neither the project build inputs nor its original test are replayed here. Even matching
+  // module names and lower X counts cannot establish that the failing check executed.
+  AddStr(doc, root, "schema", "svpp.verify_patch/2");
+  AddStr(doc, root, "scope", "snippet");
+  yyjson_mut_obj_add_bool(doc, root, "verified", false);
   AddStr(doc, root, "path", path_str);
 
   yyjson_mut_val* err_arr = yyjson_mut_arr(doc);
@@ -395,62 +240,52 @@ Result<std::string> StudioController::VerifyRtlPatchJson(std::string_view virtua
   }
   yyjson_mut_obj_add_val(doc, root, "compile_errors", err_arr);
 
-  if (!comp.Ok() || !comp.design.has_value()) {
-    AddStr(doc, root, "verdict", "FAIL");
-    yyjson_mut_obj_add_bool(doc, root, "compile_ok", false);
-    yyjson_mut_obj_add_uint(doc, root, "assertions_passed", 0u);
-    yyjson_mut_obj_add_uint(doc, root, "assertions_failed", 0u);
-    yyjson_mut_obj_add_uint(doc, root, "x_signals_before", baseline_x_count);
-    yyjson_mut_obj_add_uint(doc, root, "x_signals_after", baseline_x_count);
-    yyjson_mut_obj_add_bool(doc, root, "x_eliminated", false);
-    yyjson_mut_obj_add_uint(doc, root, "end_time", 0u);
-    yyjson_mut_obj_add_uint(doc, root, "diff_count", 0u);
-    AddStr(doc, root, "summary",
-           fmt::format("FAIL: {} compile error(s)", yyjson_mut_arr_size(err_arr)));
+  const bool compiled = comp.Ok() && comp.design.has_value();
+  yyjson_mut_obj_add_bool(doc, root, "compile_ok", compiled);
+  const auto receipt = [&](bool failed, std::string_view reason, std::string_view summary) {
+    AddStr(doc, root, "verdict", failed ? "FAIL" : "UNVERIFIED");
+    AddStr(doc, root, "reason", reason);
+    AddStr(doc, root, "summary", summary);
     return detail::WriteMut(doc);
+  };
+  if (!compiled) {
+    return receipt(true, "compile_error", "Snippet compilation failed.");
   }
 
   sim::RunOptions ropts;
   ropts.max_time = sim_max_time;
-  wavedb::WaveDb patched_db;
-  wavedb::WaveDbRecorder rec(patched_db, *comp.design);
+  ropts.allow_sv_file_io = false;
   sim::Kernel k(*comp.design, ropts);
-  rec.CaptureInitial(k.State());
-  k.SetPhaseHook(&rec);
-  const auto run_res = k.Run();
-  if (!run_res.has_value()) {
-    AddStr(doc, root, "verdict", "FAIL");
-    yyjson_mut_obj_add_bool(doc, root, "compile_ok", true);
-    AddStr(doc, root, "summary", fmt::format("FAIL: runtime error: {}", run_res.error().message));
-    return detail::WriteMut(doc);
+  const auto run = k.Run();
+  if (!run.has_value()) {
+    return receipt(true, "runtime_error",
+                   fmt::format("Snippet failed at runtime. {}", run.error().message));
   }
-
-  const uint32_t patched_x_count = CountSignalsWithX(patched_db, run_res->end_time);
-  size_t diff_count = 0;
-  {
-    const std::scoped_lock lk(mu_);
-    const auto diff_pkt = wavedb::WaveDb::DiffTraces(wavedb_, patched_db, "*");
-    diff_count = diff_pkt.diffs.size();
+  yyjson_mut_obj_add_uint(doc, root, "assertions_passed", run->assertions_passed);
+  yyjson_mut_obj_add_uint(doc, root, "assertions_failed", run->assertions_failed);
+  yyjson_mut_obj_add_uint(doc, root, "error_count", run->error_count);
+  yyjson_mut_obj_add_uint(doc, root, "fatal_count", run->fatal_count);
+  yyjson_mut_obj_add_uint(doc, root, "end_time", run->end_time);
+  yyjson_mut_obj_add_bool(doc, root, "hit_time_limit", run->hit_time_limit);
+  yyjson_mut_obj_add_bool(doc, root, "stopped_externally", run->stopped_externally);
+  if (run->assertions_failed != 0 || run->error_count != 0 || run->fatal_count != 0) {
+    return receipt(
+        true, "check_failed",
+        fmt::format("Snippet failed with {} assertion failures, {} errors and {} fatal errors.",
+                    run->assertions_failed, run->error_count, run->fatal_count));
   }
-
-  const bool assertions_clean = (run_res->assertions_failed == 0u);
-  const bool x_eliminated = (baseline_x_count > 0u && patched_x_count < baseline_x_count);
-  const bool pass = assertions_clean && (patched_x_count <= baseline_x_count);
-
-  AddStr(doc, root, "verdict", pass ? "PASS" : "FAIL");
-  yyjson_mut_obj_add_bool(doc, root, "compile_ok", true);
-  yyjson_mut_obj_add_uint(doc, root, "assertions_passed", run_res->assertions_passed);
-  yyjson_mut_obj_add_uint(doc, root, "assertions_failed", run_res->assertions_failed);
-  yyjson_mut_obj_add_uint(doc, root, "x_signals_before", baseline_x_count);
-  yyjson_mut_obj_add_uint(doc, root, "x_signals_after", patched_x_count);
-  yyjson_mut_obj_add_bool(doc, root, "x_eliminated", x_eliminated);
-  yyjson_mut_obj_add_uint(doc, root, "end_time", run_res->end_time);
-  yyjson_mut_obj_add_uint(doc, root, "diff_count", diff_count);
-  AddStr(doc, root, "summary",
-         fmt::format("{}: compiled & simulated to t={} (X: {}->{}, SVA fail: {}, diffs: {})",
-                     pass ? "PASS" : "FAIL", run_res->end_time, baseline_x_count, patched_x_count,
-                     run_res->assertions_failed, diff_count));
-  return detail::WriteMut(doc);
+  if (run->hit_time_limit) {
+    return receipt(false, "time_limit", "Snippet reached its time limit. Fix unverified.");
+  }
+  if (run->stopped_externally) {
+    return receipt(false, "interrupted", "Snippet stopped early. Fix unverified.");
+  }
+  if (run->assertions_passed == 0) {
+    return receipt(false, "no_checks",
+                   "No assertion passed in the snippet. Rerun the original test.");
+  }
+  return receipt(false, "snippet_only",
+                 "Snippet ran in isolation. Rerun the original test to verify the fix.");
 }
 
 }  // namespace svpp::studio

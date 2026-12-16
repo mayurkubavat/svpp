@@ -6,48 +6,144 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cstdlib>
 
 #include "lower_internal.hpp"
 
 namespace svpp::frontend::detail {
 
+// IEEE 1800-2023 §11.4.14.2. The same constant-size rules apply to both directions.
+Result<uint32_t> Lowerer::StreamSliceSize(const lang::StreamExpr& stream,
+                                          std::optional<size_t> sidx) {
+  if (stream.slice_type) {
+    return ResolveDataTypeFull(*stream.slice_type, sidx).width;
+  }
+  if (!stream.slice_expr) {
+    return 1u;
+  }
+  const auto& size = *stream.slice_expr;
+  if (const auto* name = std::get_if<lang::IdentExpr>(&size.node)) {
+    if (const auto it = block_typedefs_.find(name->name); it != block_typedefs_.end()) {
+      return it->second.width;
+    }
+    if (sidx && scopes_[*sidx].elab->typedefs.contains(name->name)) {
+      return scopes_[*sidx].elab->typedefs.at(name->name).width;
+    }
+  }
+  const auto value = EvalStaticI64(size, sidx.value_or(0));
+  if (!value || *value <= 0 || !std::in_range<uint32_t>(*value)) {
+    return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                       "stream slice size must be a positive integral constant or "
+                                       "a simple type (IEEE 1800 §11.4.14.2)",
+                                       size.loc));
+  }
+  return static_cast<uint32_t>(*value);
+}
+
+namespace {
+// Only infer sizes that are fixed before simulation. Never count a dynamic container handle
+// as the bit width of the payload it references.
+std::optional<uint64_t> FixedStreamBits(const ir::SimDesign& design, const ir::IrExpr& expr) {
+  if (const auto* signal = std::get_if<ir::SignalReadExpr>(&expr.node)) {
+    const auto& sig = design.signals[signal->signal.Index()];
+    if (sig.hvl_kind == ir::HvlKind::kNone)
+      return sig.width;
+  } else if (const auto* value = std::get_if<ir::ConstExpr>(&expr.node)) {
+    return value->value.Width();
+  } else if (const auto* slice = std::get_if<ir::SliceIrExpr>(&expr.node)) {
+    return slice->width;
+  } else if (const auto* stream = std::get_if<ir::StreamIrExpr>(&expr.node)) {
+    uint64_t width = 0;
+    for (const auto& item : stream->items) {
+      if (item.fixed_array.IsValid()) {
+        width += static_cast<uint64_t>(design.arrays[item.fixed_array.Index()].total_elems) *
+                 item.elem_width;
+      } else if (item.hvl_kind != ir::HvlKind::kNone || !item.expr) {
+        return std::nullopt;
+      } else if (const auto* local = std::get_if<ir::LocalReadExpr>(&item.expr->node)) {
+        width += local->width;
+      } else if (auto bits = FixedStreamBits(design, *item.expr)) {
+        width += *bits;
+      } else {
+        return std::nullopt;
+      }
+    }
+    return width;
+  }
+  return std::nullopt;
+}
+}  // namespace
+
+Status Lowerer::CheckStreamAssignment(const ir::IrLvalue& lhs, const ir::IrExpr& rhs) const {
+  // §11.4.14.3 permits padding a packed result and discarding surplus source
+  // bits on unpack. The converse cases lose data or leave destinations unfilled.
+  const bool unpack = std::holds_alternative<ir::StreamLval>(lhs.target);
+  if (!unpack &&
+      (!std::holds_alternative<ir::StreamIrExpr>(rhs.node) || lhs.hvl_kind != ir::HvlKind::kNone))
+    return OkStatus();
+  // Object fields can carry a handle-sized placeholder until the receiver
+  // is resolved. Only compare statically known packed destination widths.
+  if (const auto* targets = std::get_if<ir::StreamLval>(&lhs.target)) {
+    for (const auto& item : targets->items) {
+      if (item.hvl_kind != ir::HvlKind::kNone ||
+          (item.lval && std::holds_alternative<ir::ObjFieldLval>(item.lval->target))) {
+        return OkStatus();
+      }
+    }
+  } else if (std::holds_alternative<ir::ObjFieldLval>(lhs.target)) {
+    return OkStatus();
+  }
+  const auto bits = FixedStreamBits(design_, rhs);
+  if (bits && (unpack ? *bits < lhs.width : *bits > lhs.width)) {
+    return std::unexpected(Error::Make(
+        ErrorCode::kElaboration,
+        fmt::format(
+            "stream size mismatch: {} source bits for {} target bits (IEEE 1800 §11.4.14.3)", *bits,
+            lhs.width),
+        rhs.loc));
+  }
+  return OkStatus();
+}
+
+// Static streams can depend on module variables. Use the ordinary stream assignment path
+// (including left alignment and right padding), once at startup, outside the enclosing process.
+Status Lowerer::LowerStaticStreamInit(const lang::VarDecl& lv, const lang::ResolvedType& rt,
+                                      SignalId target, std::optional<size_t> sidx,
+                                      const LocalFrameBuilder& fb, const std::string& pkg_ctx) {
+  ir::SimProcess init{.scope = design_.signals[target.Index()].scope,
+                      .kind = ir::SimProcessKind::kInitial,
+                      .loc = lv.loc};
+  LocalFrameBuilder frame{.assignment_forbidden = true,
+                          .slots = &init.locals,
+                          .static_signals = fb.static_signals,
+                          .static_arrays = fb.static_arrays,
+                          .static_types = fb.static_types};
+  SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr rhs, LowerExpr(*lv.init, sidx, &frame, &rt, pkg_ctx));
+  ir::IrLvalue lhs{.target = ir::SignalLval{.signal = target},
+                   .width = rt.width,
+                   .is_signed = rt.is_signed,
+                   .four_state = rt.four_state};
+  SVPP_RETURN_IF_ERROR(CheckStreamAssignment(lhs, *rhs));
+  init.body = std::make_unique<ir::IrStmt>(ir::IrStmt{
+      .node = ir::AssignIrStmt{.lhs = std::move(lhs), .rhs = std::move(rhs)}, .loc = lv.loc});
+  static_stream_inits_.push_back(std::move(init));
+  return OkStatus();
+}
+
 Result<ir::IrExprPtr> Lowerer::LowerStreamExpr(const lang::StreamExpr& se,
                                                std::optional<size_t> sidx, LocalFrameBuilder* fb,
                                                const std::string& pkg_ctx, SourceLoc loc) {
   ir::StreamIrExpr ir_se;
   ir_se.is_left = se.is_left;
-  ir_se.slice_size = 1u;
-  if (se.slice_type != nullptr) {
-    const lang::ResolvedType srt = ResolveDataTypeFull(*se.slice_type, sidx);
-    ir_se.slice_size = std::max<uint32_t>(1u, srt.width);
-  } else if (se.slice_expr != nullptr) {
-    if (const auto* tid = std::get_if<lang::IdentExpr>(&se.slice_expr->node); tid != nullptr) {
-      if (const auto bit = block_typedefs_.find(tid->name); bit != block_typedefs_.end()) {
-        ir_se.slice_size = std::max<uint32_t>(1u, bit->second.width);
-      } else if (sidx.has_value() && scopes_[*sidx].elab->typedefs.contains(tid->name)) {
-        ir_se.slice_size =
-            std::max<uint32_t>(1u, scopes_[*sidx].elab->typedefs.at(tid->name).width);
-      } else if (auto sv = EvalStaticI64(*se.slice_expr, sidx.value_or(0)); sv.has_value()) {
-        ir_se.slice_size = static_cast<uint32_t>(std::max<int64_t>(1, *sv));
-      } else {
-        SVPP_ASSIGN_OR_RETURN(ir_se.slice_size_expr,
-                              LowerExpr(*se.slice_expr, sidx, fb, nullptr, pkg_ctx));
-      }
-    } else if (auto sv = EvalStaticI64(*se.slice_expr, sidx.value_or(0)); sv.has_value()) {
-      ir_se.slice_size = static_cast<uint32_t>(std::max<int64_t>(1, *sv));
-    } else {
-      SVPP_ASSIGN_OR_RETURN(ir_se.slice_size_expr,
-                            LowerExpr(*se.slice_expr, sidx, fb, nullptr, pkg_ctx));
-    }
-  }
+  SVPP_ASSIGN_OR_RETURN(ir_se.slice_size, StreamSliceSize(se, sidx));
 
   for (const lang::ExprPtr& el : se.elements) {
     ir::StreamIrItem item;
     if (const auto* id = std::get_if<lang::IdentExpr>(&el->node);
         id != nullptr && id->package_scope.empty() && id->scope_chain.empty()) {
       if (sidx.has_value()) {
-        if (const auto aid = LookupScopeArray(*sidx, id->name); aid.has_value()) {
+        if (const auto aid = LookupFrameArray(*sidx, id->name, fb); aid.has_value()) {
           item.fixed_array = *aid;
           item.elem_width = design_.arrays[aid->Index()].elem_width;
           ir_se.items.push_back(std::move(item));
@@ -88,16 +184,7 @@ Result<ir::IrLvalue> Lowerer::LowerStreamLvalue(const lang::StreamExpr& se,
                                                 SourceLoc loc) {
   ir::StreamLval slv;
   slv.is_left = se.is_left;
-  slv.slice_size = 1u;
-  if (se.slice_type != nullptr) {
-    slv.slice_size = std::max<uint32_t>(1u, ResolveDataTypeFull(*se.slice_type, sidx).width);
-  } else if (se.slice_expr != nullptr) {
-    if (auto sv = EvalStaticI64(*se.slice_expr, sidx.value_or(0)); sv.has_value()) {
-      slv.slice_size = static_cast<uint32_t>(std::max<int64_t>(1, *sv));
-    } else {
-      SVPP_ASSIGN_OR_RETURN(slv.slice_size_expr, LowerExpr(*se.slice_expr, sidx, fb, nullptr, ""));
-    }
-  }
+  SVPP_ASSIGN_OR_RETURN(slv.slice_size, StreamSliceSize(se, sidx));
 
   uint32_t total_w = 0;
   for (const lang::ExprPtr& el : se.elements) {
@@ -106,7 +193,7 @@ Result<ir::IrLvalue> Lowerer::LowerStreamLvalue(const lang::StreamExpr& se,
     if (const auto* id = std::get_if<lang::IdentExpr>(&el->node);
         id != nullptr && id->package_scope.empty() && id->scope_chain.empty()) {
       if (sidx.has_value()) {
-        if (const auto aid = LookupScopeArray(*sidx, id->name); aid.has_value()) {
+        if (const auto aid = LookupFrameArray(*sidx, id->name, fb); aid.has_value()) {
           const ir::SimArray& arr = design_.arrays[aid->Index()];
           item.fixed_array = *aid;
           item.elem_width = arr.elem_width;
@@ -222,7 +309,7 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerBitsCall(const lang::CallE
             .loc = loc,
         });
       }
-      if (const auto aid = LookupScopeArray(*sidx, id->name); aid.has_value()) {
+      if (const auto aid = LookupFrameArray(*sidx, id->name, fb); aid.has_value()) {
         const ir::SimArray& arr = design_.arrays[aid->Index()];
         return std::make_unique<ir::IrExpr>(ir::IrExpr{
             .node = ir::ConstExpr{.value = Logic4::FromU64(
@@ -232,12 +319,20 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerBitsCall(const lang::CallE
         });
       }
     }
-    (void)fb;
   }
   return std::nullopt;
 }
 
-Result<ir::IrExprPtr> Lowerer::LowerCollectionLiteral(const lang::AssignPatternExpr& pat,
+bool Lowerer::IsCollectionLiteral(const lang::Expr& expr, ir::HvlKind kind) {
+  if (kind == ir::HvlKind::kAssocArray) {
+    return std::holds_alternative<lang::AssignPatternExpr>(expr.node);
+  }
+  return (kind == ir::HvlKind::kQueue || kind == ir::HvlKind::kDynArray) &&
+         (std::holds_alternative<lang::AssignPatternExpr>(expr.node) ||
+          std::holds_alternative<lang::ConcatExpr>(expr.node));
+}
+
+Result<ir::IrExprPtr> Lowerer::LowerCollectionLiteral(const lang::Expr& expr,
                                                       const ir::IrLvalue& lhs,
                                                       std::optional<size_t> sidx,
                                                       LocalFrameBuilder* fb,
@@ -251,17 +346,78 @@ Result<ir::IrExprPtr> Lowerer::LowerCollectionLiteral(const lang::AssignPatternE
     clit.elem_width = s.hvl_elem_width;
     clit.elem_signed = s.hvl_elem_signed;
     clit.elem_is_string = s.hvl_elem_is_string;
+    clit.key_is_string = s.hvl_key_is_string;
   } else if (const auto* ll = std::get_if<ir::LocalLval>(&lhs.target);
              ll != nullptr && fb != nullptr && ll->slot < fb->slots->size()) {
     const ir::LocalSlotMeta& lm = (*fb->slots)[ll->slot];
     clit.elem_width = lm.hvl_elem_width;
     clit.elem_signed = lm.hvl_elem_signed;
     clit.elem_is_string = lm.hvl_elem_is_string;
+    clit.key_is_string = lm.hvl_key_is_string;
+  } else if (const auto* field = std::get_if<ir::ObjFieldLval>(&lhs.target)) {
+    // Field handles are always 64 bits. Use the declaring class's element
+    // type, including when a method assigns a bare field through this.
+    ClassId owner = ClassId::Invalid();
+    const auto& object = field->obj_expr->node;
+    if (std::holds_alternative<ir::ThisIrExpr>(object)) {
+      owner = current_class_;
+    } else if (const auto* sig = std::get_if<ir::SignalReadExpr>(&object)) {
+      owner = design_.signals[sig->signal.Index()].class_id;
+    } else if (const auto* local = std::get_if<ir::LocalReadExpr>(&object);
+               local != nullptr && fb != nullptr && local->slot < fb->slots->size()) {
+      owner = (*fb->slots)[local->slot].class_id;
+    }
+    const ir::ClassFieldMeta* meta = nullptr;
+    if (owner.IsValid() && owner.Index() < design_.classes.size()) {
+      const auto& cls = design_.classes[owner.Index()];
+      if (const auto it = cls.field_index.find(field->field_name); it != cls.field_index.end()) {
+        meta = &cls.fields[it->second];
+      }
+    }
+    if (meta != nullptr) {
+      clit.elem_width = meta->elem_width;
+      clit.elem_signed = meta->elem_signed;
+      clit.elem_is_string = meta->hvl_elem_is_string;
+      clit.key_is_string = meta->hvl_key_is_string;
+    } else if (lhs.hvl_kind == ir::HvlKind::kQueue &&
+               std::holds_alternative<lang::ConcatExpr>(expr.node)) {
+      // Keep the runtime queue-concatenation path for late-bound receivers.
+      return LowerExpr(expr, sidx, fb, nullptr, pkg_ctx);
+    }
   }
-  for (const lang::PatternItem& it : pat.items) {
-    if (it.value != nullptr) {
-      SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ev, LowerExpr(*it.value, sidx, fb, nullptr, pkg_ctx));
-      clit.elems.push_back(std::move(ev));
+  auto append = [&](const lang::Expr& element) -> Status {
+    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ev, LowerExpr(element, sidx, fb, nullptr, pkg_ctx));
+    clit.elems.push_back(std::move(ev));
+    return OkStatus();
+  };
+  if (const auto* pat = std::get_if<lang::AssignPatternExpr>(&expr.node)) {
+    for (const lang::PatternItem& it : pat->items) {
+      if (it.value != nullptr) {
+        if (clit.kind == ir::HvlKind::kAssocArray) {
+          if (!it.key) {
+            return std::unexpected(
+                Error::Make(ErrorCode::kElaboration, "expected associative array key", loc));
+          }
+          if (*it.key == "default") {
+            clit.assoc_keys.emplace_back();
+          } else {
+            int64_t key = 0;
+            const char* end = it.key->data() + it.key->size();
+            const auto result = std::from_chars(it.key->data(), end, key);
+            if (clit.key_is_string || result.ec != std::errc{} || result.ptr != end) {
+              return std::unexpected(
+                  Error::Make(ErrorCode::kElaboration, "unsupported associative array key", loc));
+            }
+            clit.assoc_keys.emplace_back(key);
+          }
+        }
+        SVPP_RETURN_IF_ERROR(append(*it.value));
+      }
+    }
+  } else {
+    clit.is_concat = true;
+    for (const auto& element : std::get<lang::ConcatExpr>(expr.node).elements) {
+      SVPP_RETURN_IF_ERROR(append(*element));
     }
   }
   return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(clit), .loc = loc});

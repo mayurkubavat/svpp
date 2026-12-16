@@ -68,10 +68,21 @@ TEST(SvppVpiTrack2Test, HierarchyWalkRegionCallbacksForceReleaseAndInertialDelay
   const std::string& vlog = vpi.VpiLog();
   const std::string& svout = res->stdout_text;
 
-  // 1. Hierarchy walk verified: 1 top, 1 sub, >=1 wire net, >=1 reg, 1 input port, 1 output port,
-  //    >=1 parameter with W=8.
-  EXPECT_NE(vlog.find("WALK top=1 sub=1 nets=1"), std::string::npos) << vlog;
-  EXPECT_NE(vlog.find("pin=1 pout=1 params=1 W=8"), std::string::npos) << vlog;
+  // §23.2.2.3. The input defaults to a net alongside w_tmp. The explicitly
+  // typed output defaults to a variable alongside r_dbg.
+  EXPECT_NE(vlog.find("WALK top=1 sub=1 nets=2 regs=2 pin=1 pout=1 params=1 W=8"),
+            std::string::npos)
+      << vlog;
+  for (const auto* name : {"top.u_sub.a", "top.u_sub.w_tmp"}) {
+    const auto handle = vpi_handle_by_name(name, nullptr);
+    ASSERT_NE(handle, nullptr) << name;
+    EXPECT_EQ(vpi_get(vpiType, handle), vpiNet) << name;
+  }
+  for (const auto* name : {"top.u_sub.y", "top.u_sub.r_dbg"}) {
+    const auto handle = vpi_handle_by_name(name, nullptr);
+    ASSERT_NE(handle, nullptr) << name;
+    EXPECT_EQ(vpi_get(vpiType, handle), vpiReg) << name;
+  }
 
   // 2. Region ordering at t=10: ReadWriteSynch ran BEFORE ReadOnlySynch, wrote a=0x2a,
   //    ReadOnlySynch saw settled combinational output y=0x2b and rejected illegal vpi_put_value!

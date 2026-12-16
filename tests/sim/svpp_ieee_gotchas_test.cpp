@@ -94,6 +94,333 @@ CliRunResult RunSvppCli(const std::string& args) {
   return CliRunResult{.exit_code = code, .output = std::move(out)};
 }
 
+void ExpectOutputOnBothBackends(std::string_view source, std::string_view filename,
+                                std::string_view expected) {
+  auto res = CompileSv(source, filename);
+  ASSERT_FALSE(res.diagnostics.HasErrors()) << FormatErrors(res);
+  ASSERT_TRUE(res.design.has_value());
+  for (auto backend : {svpp::sim::BackendKind::kCpuScalar, svpp::sim::BackendKind::kCpuParallel}) {
+    svpp::sim::RunOptions opts;
+    opts.backend = backend;
+    opts.threads = 4;
+    Kernel kernel(*res.design, opts);
+    auto run = kernel.Run();
+    ASSERT_TRUE(run.has_value()) << run.error().Format();
+    EXPECT_EQ(run->stdout_text, expected);
+  }
+}
+
+TEST(SvppIeeeGotchasTest, StaticStreamInitializesOnceBeforeInitialBlocks) {
+  ExpectOutputOnBothBackends(
+      R"sv(
+module top;
+  int a = 1;
+  int b = 2;
+  int c = 3;
+  initial begin
+    a = 9;
+    repeat (2) begin
+      static bit [95:0] exact = {<<32{a, b, c}};
+      static bit [127:0] padded = {<<32{a, b, c}};
+      $display("%d %h", exact, padded);
+      a = 11;
+    end
+  end
+endmodule
+)sv",
+      "static_stream.sv",
+      "55340232229718589441 00000003000000020000000100000000\n"
+      "55340232229718589441 00000003000000020000000100000000\n");
+}
+
+TEST(SvppIeeeGotchasTest, WideDecimalPreservesSignAndFourState) {
+  ExpectOutputOnBothBackends(
+      R"sv(
+module top;
+  bit signed [64:0] smallest;
+  bit [127:0] largest;
+  initial begin
+    smallest = 65'h1_00000000_00000000;
+    largest = '1;
+    $display("%0d %d %0d %0d %0d", smallest, largest, 72'd0, 72'bx, 72'bz);
+  end
+endmodule
+)sv",
+      "wide_display.sv", "-18446744073709551616 340282366920938463463374607431768211455 0 x z\n");
+}
+
+TEST(SvppIeeeGotchasTest, TaggedUnionPrintsOnlyActiveMember) {
+  ExpectOutputOnBothBackends(
+      R"sv(
+module top;
+  typedef union tagged {
+    void Empty;
+    bit [3:0] valid;
+    int Data;
+  } value_t;
+  value_t value;
+  initial begin
+    value_t local_value;
+    value = tagged valid (10);
+    $display("%p", value);
+    local_value = tagged Data (-17);
+    $display("%s", $sformatf("%p", local_value));
+    value = tagged Empty;
+    $display("%p", value);
+  end
+endmodule
+)sv",
+      "tagged_print.sv", "'{valid:10}\n'{Data:-17}\n'{Empty}\n");
+}
+
+TEST(SvppIeeeGotchasTest, TaggedUnionChecksOnlyEvaluatedMemberReads) {
+  ExpectOutputOnBothBackends(
+      R"sv(
+module top;
+  typedef union tagged {
+    void Empty;
+    bit Flag;
+    int Data;
+  } value_t;
+  value_t value;
+  initial begin
+    value = tagged Empty;
+    if (value matches tagged Data)
+      $display("unexpected %0d", value.Data);
+    $display("skipped=%0d", 1 ? 4 : value.Data);
+    value = tagged Flag (1);
+    $display("flag=%0d", value.Flag);
+    value = tagged Data (17);
+    $display("data=%0d", value.Data);
+  end
+endmodule
+)sv",
+      "active_member.sv", "skipped=4\nflag=1\ndata=17\n");
+}
+
+TEST(SvppIeeeGotchasTest, InactiveTaggedUnionReadsFailAtRuntime) {
+  // Cover ordinary, single-bit, nested and indexed reads, plus a continuous driver.
+  auto check = [](const char* source, const char* member) {
+    SCOPED_TRACE(source);
+    auto res = CompileSv(source, "inactive_member.sv");
+    ASSERT_FALSE(res.diagnostics.HasErrors()) << FormatErrors(res);
+    ASSERT_TRUE(res.design.has_value());
+    for (auto backend :
+         {svpp::sim::BackendKind::kCpuScalar, svpp::sim::BackendKind::kCpuParallel}) {
+      svpp::sim::RunOptions opts;
+      opts.backend = backend;
+      opts.threads = 4;
+      Kernel kernel(*res.design, opts);
+      auto run = kernel.Run();
+      ASSERT_FALSE(run.has_value());
+      EXPECT_EQ(run.error().code, svpp::ErrorCode::kRuntime);
+      EXPECT_GT(run.error().loc.line, 0u);
+      EXPECT_NE(
+          run.error().message.find(std::string("inactive tagged union member '") + member + "'"),
+          std::string::npos)
+          << run.error().Format();
+    }
+  };
+  check(R"sv(
+module top;
+  typedef union tagged { void Empty; int Data; } value_t;
+  value_t value;
+  int result;
+  initial begin
+    value = tagged Empty;
+    result = value.Data;
+  end
+endmodule
+)sv",
+        "Data");
+  check(R"sv(
+module top;
+  typedef union tagged { void Empty; bit Flag; int Data; } value_t;
+  value_t value;
+  initial begin
+    value = tagged Flag (1);
+    value = tagged Data (2);
+    $display("%0d", value.Flag);
+  end
+endmodule
+)sv",
+        "Flag");
+  check(R"sv(
+module top;
+  typedef union tagged { void Empty; struct packed { int data; } Defined; } value_t;
+  value_t value;
+  initial begin
+    value = tagged Empty;
+    $display("%0d", value.Defined.data);
+  end
+endmodule
+)sv",
+        "Defined");
+  check(R"sv(
+module top;
+  typedef union tagged { void Empty; logic [1:0][7:0] Data; } value_t;
+  value_t value;
+  initial begin
+    value = tagged Empty;
+    $display("%0d", value.Data[1]);
+  end
+endmodule
+)sv",
+        "Data");
+  check(R"sv(
+module top;
+  typedef union tagged { void Empty; bit Flag; int Data; } value_t;
+  value_t value;
+  bit enable;
+  wire flag;
+  assign flag = enable && value.Flag;
+  initial begin
+    value = tagged Empty;
+    #1 enable = 1;
+    #1;
+  end
+endmodule
+)sv",
+        "Flag");
+}
+
+TEST(SvppIeeeGotchasTest, PackedLiteralConcatenationFeedsStreamingAndStringConsumers) {
+  auto res = CompileSv(R"sv(
+module top;
+  int a = {"A", "B", "C", "D"};
+  int reversed;
+  bit [79:0] wide;
+  bit [31:0] mixed, repeat_pair;
+  string text;
+  initial begin
+    reversed = {<< byte {a}};
+    $display("bytes=%h,%h,%h", a, reversed, {<<8{32'h41424344}});
+    wide = {"123456789", "0"};
+    mixed = {"A",8'h42,"CD"};
+    repeat_pair = {2{"XY"}};
+    text = {"AB","CD"};
+    $display("mixed=%0s,%0s,%0d,%0d", {"A",8'h42,"C"}, {2{"A",8'h42}},
+             {"A",8'h42} == "AB", {"A",8'h42} == "A66");
+    $display("packed=%h,%h,%h text=%s", wide, mixed, repeat_pair, text);
+  end
+endmodule
+)sv",
+                       "packed_literal_stream.sv");
+  ASSERT_FALSE(res.diagnostics.HasErrors()) << FormatErrors(res);
+  ASSERT_TRUE(res.design.has_value());
+  for (auto backend : {svpp::sim::BackendKind::kCpuScalar, svpp::sim::BackendKind::kCpuParallel}) {
+    svpp::sim::RunOptions opts;
+    opts.backend = backend;
+    opts.threads = 4;
+    Kernel kernel(*res.design, opts);
+    auto run = kernel.Run();
+    ASSERT_TRUE(run.has_value()) << run.error().Format();
+    EXPECT_EQ(run->stdout_text,
+              "bytes=41424344,44434241,44434241\n"
+              "mixed=ABC,ABAB,1,0\n"
+              "packed=31323334353637383930,41424344,58595859 text=ABCD\n");
+  }
+}
+
+TEST(SvppIeeeGotchasTest, AssignmentExpressionStoresAndReturnsConvertedValue) {
+  auto res = CompileSv(R"sv(
+module top;
+  int a, b, c;
+  logic [7:0] stream;
+  bit [3:0] nib;
+  logic signed [3:0] sn;
+  function automatic int bump(input int x);
+    int y;
+    y = (x += 2);
+    return x + y;
+  endfunction
+  function automatic int split(input int y);
+    bit [3:0] m,n;
+    int z;
+    z = ({m,n} = y + 3);
+    return z + m + n;
+  endfunction
+  wire [7:0] from_bump, from_split;
+  assign from_bump = bump(c);
+  assign from_split = split(c);
+  initial begin
+    a = (b = (c = 5));
+    $display("chain %0d %0d %0d", a,b,c);
+    a = (b += (c -= 3) + 1);
+    $display("compound %0d %0d %0d", a,b,c);
+    a = (nib = 8'hf3);
+    b = (sn = 4'hf);
+    $display("width %0d %0d %0d %0d", a,nib,b,sn);
+    a = (nib = 4'bx1z0);
+    $display("two-state %0d %0d", a,nib);
+    a = 0 && (b = 10);
+    c = 1 ? (nib += 1) : (b = 11);
+    $display("lazy %0d %0d %0d %0d", a,b,c,nib);
+    $display("automatic %0d", bump(4));
+    a = (stream = {>>{4'hf}});
+    $display("stream %0d %0d", a,stream);
+    c = 14;
+    #1;
+    $display("driver %0d %0d",from_bump,from_split);
+  end
+endmodule
+)sv",
+                       "assignment_expr.sv");
+  ASSERT_FALSE(res.diagnostics.HasErrors()) << FormatErrors(res);
+  ASSERT_TRUE(res.design.has_value());
+  for (auto backend : {svpp::sim::BackendKind::kCpuScalar, svpp::sim::BackendKind::kCpuParallel}) {
+    svpp::sim::RunOptions opts;
+    opts.backend = backend;
+    opts.threads = 4;
+    Kernel kernel(*res.design, opts);
+    auto run = kernel.Run();
+    ASSERT_TRUE(run.has_value()) << run.error().Format();
+    EXPECT_EQ(run->stdout_text,
+              "chain 5 5 5\ncompound 8 8 2\nwidth 3 3 -1 -1\n"
+              "two-state 4 4\nlazy 0 -1 5 5\nautomatic 12\nstream 240 240\ndriver 32 19\n");
+  }
+}
+
+TEST(SvppIeeeGotchasTest, AssignmentExpressionUsesDeclaredPackedBounds) {
+  auto res = CompileSv(R"sv(
+module top;
+  logic [9:2] down;
+  logic [0:7] up;
+  int x,y;
+  initial begin
+    down = 0;
+    up = 0;
+    x = (down[2] = 1);
+    y = (up[0] = 1);
+    $display("index %0d %0d %0d %0d", x,y,down,up);
+    x = (down[9:6] = 4'ha);
+    y = (up[4:7] = 4'h3);
+    $display("slice %0d %0d %0d %0d", x,y,down,up);
+    x = (down[2 +: 4] = 4'hf);
+    y = (up[3 -: 4] = 4'hf);
+    $display("part %0d %0d %0d %0d", x,y,down,up);
+  end
+endmodule
+)sv",
+                       "assignment_bounds.sv");
+  ASSERT_FALSE(res.diagnostics.HasErrors()) << FormatErrors(res);
+  ASSERT_TRUE(res.design.has_value());
+  Kernel kernel(*res.design);
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(run->stdout_text, "index 1 1 1 128\nslice 10 3 161 131\npart 15 15 175 243\n");
+}
+
+TEST(SvppIeeeGotchasTest, AssignmentExpressionRequiresProceduralContext) {
+  for (const auto* source : {"module top; int a,b; assign a = (b = 2); endmodule",
+                             "module top; int a,b; initial force a = (b = 2); endmodule",
+                             "module top; int a,b; initial force a[(b = 2)] = 1; endmodule",
+                             "module top; int a,b; initial @(posedge (b = 2)) a = 3; endmodule"}) {
+    auto res = CompileSv(source, "invalid_assignment_expr.sv");
+    EXPECT_FALSE(res.Ok()) << source;
+  }
+}
+
 // 1. IEEE 1800-2023 §5.7.1, §5.8, §5.9, §22.5.1: Literals, fill vs based, macro splice, time scale.
 TEST(SvppIeeeGotchasTest, LiteralsPreprocessorAndTimeScaling) {
   constexpr const char* kSrc = R"sv(

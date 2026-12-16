@@ -314,6 +314,7 @@ void Lowerer::RegisterAllClassDefinitions() {
             .rand_qual = rqual,
             .is_array = is_array,
             .is_dynamic_array = is_dyn_array,
+            .queue_capacity = QueueCapacity(f.unpacked_dims, 0),
             .fixed_array_size = fixed_arr_sz,
             .fixed_array_lo = fixed_arr_lo,
             .fixed_array_descending = fixed_arr_desc,
@@ -446,6 +447,7 @@ uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
   meta.hvl_elem_is_string = elem_is_str;
   meta.hvl_elem_is_real = (rt.kind == lang::BaseTypeKind::kReal) && !unpacked_dims.empty();
   meta.is_real = (rt.kind == lang::BaseTypeKind::kReal) && unpacked_dims.empty();
+  meta.queue_capacity = QueueCapacity(unpacked_dims, sidx.value_or(0));
   meta.fixed_array_size = fixed_arr_sz;
   meta.fixed_array_lo = fixed_arr_lo;
   meta.fixed_array_descending = fixed_arr_desc;
@@ -931,7 +933,7 @@ uint32_t Lowerer::RegisterSubprogramStub(std::string full_path, std::optional<si
     ir_sub.return_width = rt.width;
     ir_sub.return_signed = rt.is_signed;
     ir_sub.return_four_state = rt.four_state;
-    ir_sub.return_is_real = (sub.return_type.kind == lang::BaseTypeKind::kReal);
+    ir_sub.return_is_real = (rt.kind == lang::BaseTypeKind::kReal);
   } else {
     ir_sub.returns_void = true;
   }
@@ -972,6 +974,7 @@ Status Lowerer::LowerAllSubprogramBodies() {
 
     LocalFrameBuilder fb;
     fb.slots = &ir_sub.locals;
+    fb.subprogram = &sub;
     current_class_ = ps.owner_class;
     struct ScopedPkgGuard {
       std::string& dst;
@@ -1139,11 +1142,16 @@ Status Lowerer::LowerAllSubprogramBodies() {
               .class_id = lmeta.class_id,
               .enum_id = lmeta.enum_id,
           };
-          Result<ir::IrExprPtr> init_res =
-              (std::holds_alternative<lang::NewExpr>(lv.init->node))
-                  ? LowerNewExpr(std::get<lang::NewExpr>(lv.init->node), init_lhs, *lv.init,
-                                 ps.scope_idx, &fb, ps.pkg_name, lv.loc)
-                  : LowerExpr(*lv.init, ps.scope_idx, &fb, &lrt, ps.pkg_name);
+          Result<ir::IrExprPtr> init_res;
+          if (const auto* ne = std::get_if<lang::NewExpr>(&lv.init->node)) {
+            init_res =
+                LowerNewExpr(*ne, init_lhs, *lv.init, ps.scope_idx, &fb, ps.pkg_name, lv.loc);
+          } else if (IsCollectionLiteral(*lv.init, init_lhs.hvl_kind)) {
+            init_res =
+                LowerCollectionLiteral(*lv.init, init_lhs, ps.scope_idx, &fb, ps.pkg_name, lv.loc);
+          } else {
+            init_res = LowerExpr(*lv.init, ps.scope_idx, &fb, &lrt, ps.pkg_name);
+          }
           if (!init_res.has_value()) {
             if (!Recovering()) {
               return std::unexpected(std::move(init_res).error());

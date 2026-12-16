@@ -1,5 +1,8 @@
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <string>
 
 #include "svpp/frontend/lower.hpp"
@@ -15,6 +18,284 @@ svpp::Result<svpp::sim::RunResult> CompileAndRun(const std::string& src,
   }
   svpp::sim::Kernel kernel(*design, std::move(opts));
   return kernel.Run();
+}
+
+TEST(SvppTypesExprIeeeTest, SystemTypeAndUnboundedQueries) {
+  const auto result = CompileAndRun(R"sv(
+module top;
+  parameter int limit = $;
+  parameter int bounded = 45;
+  bit [7:0] data;
+  initial begin
+    logic val;
+    int i;
+    $display("%s,%s,%s,%s", $typename(val), $typename(logic), $typename(i), $typename(data));
+    $display("%0d,%0d,%0d", $isunbounded(limit), $isunbounded(bounded), $isunbounded(1));
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(result) << result.error().Format();
+  EXPECT_EQ(result->stdout_text, "logic,logic,int,bit [7:0]\n1,0,0\n");
+}
+
+TEST(SvppTypesExprIeeeTest, CoverageScopeQueriesValidateHierarchy) {
+  const auto result = CompileAndRun(R"sv(
+module child; endmodule
+module top;
+  child u();
+  initial begin
+    $display("%0d,%0d,%0d", $coverage_control(3,23,11,$root), $coverage_get_max(23,11,$root.top.u), $coverage_get(99,11,"top"));
+    $display("%0d,%0d", $coverage_merge(20,"missing"), $coverage_save(21,"unavailable"));
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(result) << result.error().Format();
+  EXPECT_EQ(result->stdout_text, "0,0,-1\n-1,-1\n");
+  EXPECT_FALSE(svpp::frontend::CompileString(
+      "coverage_bad.sv",
+      "module top; int n; initial n=$coverage_get(22,11,$root.top.absent); endmodule"));
+}
+
+TEST(SvppTypesExprIeeeTest, CoverageQueriesReadSelectedCodeMetrics) {
+  const auto design = svpp::frontend::CompileString("metric.sv", R"sv(
+module child; bit [1:0] value; endmodule
+module top;
+  child u();
+  child v();
+  initial begin
+    $display("%0d,%0d,%0d", $coverage_control(3,23,11,$root), $coverage_get_max(23,11,$root.top.u), $coverage_get_max(23,10,"child"));
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(design) << design.error().Format();
+  svpp::sim::CodeCoverageCollector collector(*design);
+  svpp::sim::Kernel kernel(*design);
+  kernel.SetCodeCoverageCollector(&collector);
+  const auto result = kernel.Run();
+  ASSERT_TRUE(result) << result.error().Format();
+  EXPECT_EQ(result->stdout_text, "1,4,8\n");
+}
+
+TEST(SvppTypesExprIeeeTest, SscanfCountsAndCommitsSuccessfulConversionsOnly) {
+  const auto result = CompileAndRun(R"sv(
+module top;
+  string source = "1234";
+  int global;
+  initial begin
+    int count, a, b;
+    $sscanf(source, "%d", global);
+    count = $sscanf("42,ff", "%d,%h", a, b);
+    $display("%0d,%0d,%0d,%0d", global, count, a, b);
+    count = $sscanf("17,q", "%d,%d", a, b);
+    $display("%0d,%0d,%0d", count, a, b);
+    count = $sscanf("invalid", "%d", a);
+    $display("%0d,%0d", count, a);
+    count = $sscanf("", "%d", a);
+    $display("%0d,%0d", count, a);
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(result) << result.error().Format();
+  EXPECT_EQ(result->stdout_text, "1234,2,42,255\n1,17,255\n0,17\n-1,17\n");
+}
+
+TEST(SvppTypesExprIeeeTest, ScanPackedAndNativeStrings) {
+  const auto result = CompileAndRun(R"sv(
+module top;
+  string global;
+  initial begin
+    int n;
+    string local_text;
+    reg [23:0] dst;
+    logic [47:0] packed_input;
+    logic [15:0] packed_fmt;
+    n = $sscanf("abc foo bar", "%s %s %s", dst, local_text, global);
+    $display("%0d,%h,%s,%s", n, dst, local_text, global);
+    packed_input = "12345";
+    packed_fmt = "%s";
+    n = $sscanf(packed_input, packed_fmt, dst);
+    $display("%0d,%h", n, dst);
+    n = $sscanf("abcdef", "%3s%2s", local_text, dst);
+    $display("%0d,%s,%h", n, local_text, dst);
+    n = $sscanf(16'hxxxx, "%s", dst);
+    $display("%0d,%h", n, dst);
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(result) << result.error().Format();
+  EXPECT_EQ(result->stdout_text, "3,616263,foo,bar\n1,333435\n2,abc,006465\n-1,006465\n");
+}
+
+TEST(SvppTypesExprIeeeTest, ScanFourStateAndWideIntegers) {
+  const auto result = CompileAndRun(R"sv(
+module top;
+  initial begin
+    int n;
+    logic [7:0] d, b, o, h;
+    logic [79:0] wide;
+    n = $sscanf("X 1x0? 7z fx", "%d %b %o %h", d, b, o, h);
+    $display("%0d,%0d,%0d,%0d,%0d", n, d===8'hxx, b===8'b00001x0z, o===8'b00111zzz, h===8'hfx);
+    n = $sscanf("? Z 1234_5678_9abc_def0_1234", "%d %d %h", d, b, wide);
+    $display("%0d,%0d,%0d,%0d", n, d===8'hzz, b===8'hzz, wide===80'h123456789abcdef01234);
+    n = $sscanf("1208925819614629174706175", "%d", wide);
+    $display("%0d,%0d", n, wide === '1);
+    n = $sscanf("1234", "%u", d);
+    $display("%0d,%0d", n, d===8'hzz);
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(result) << result.error().Format();
+  EXPECT_EQ(result->stdout_text, "4,1,1,1,1\n3,1,1,1\n1,1\n0,1\n");
+}
+
+TEST(SvppTypesExprIeeeTest, FscanfBoundsStorageAndKeepsPackedSuffix) {
+  const auto dir =
+      std::filesystem::temp_directory_path() /
+      ("svpp_scan_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  ASSERT_TRUE(std::filesystem::create_directory(dir));
+  {
+    std::ofstream data(dir / "long.txt");
+    data << std::string(1'048'576u, 'a') << "xyz";
+  }
+  svpp::sim::RunOptions opts;
+  opts.work_dir = dir;
+  const auto result = CompileAndRun(R"sv(
+module top;
+  initial begin
+    int fd, rc;
+    string word;
+    logic [23:0] suffix;
+    word="unchanged";
+    fd=$fopen("long.txt", "r");
+    rc=$fscanf(fd,"%99999999999999999999s",word);
+    $display("%0d,%s", rc, word);
+    $rewind(fd);
+    rc=$fscanf(fd,"%s",suffix);
+    $display("%0d,%h",rc,suffix);
+    $fclose(fd);
+  end
+endmodule
+)sv",
+                                    opts);
+  std::filesystem::remove(dir / "long.txt");
+  std::filesystem::remove(dir);
+  ASSERT_TRUE(result) << result.error().Format();
+  EXPECT_EQ(result->stdout_text, "0,unchanged\n1,78797a\n");
+}
+
+TEST(SvppTypesExprIeeeTest, FilePositionPushbackAndInvalidDescriptors) {
+  const auto dir =
+      std::filesystem::temp_directory_path() /
+      ("svpp_io_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  ASSERT_TRUE(std::filesystem::create_directory(dir));
+  svpp::sim::RunOptions opts;
+  opts.work_dir = dir;
+  constexpr auto source = R"sv(
+module top;
+  initial begin
+    int fd, c, rc;
+    fd = $fopen("positions.dat","w");
+    $fseek(fd,12,0);
+    $display("%0d,%0d,%0d", $ftell(fd), $ungetc(42,fd), $fgetc(fd));
+    $rewind(fd);
+    $display("%0d,%0d", $ftell(fd), $fseek(fd,0,3));
+    $fwrite(fd,"AB");
+    $fclose(fd);
+    fd = $fopen("positions.dat","r");
+    c = $fgetc(fd);
+    rc = $ungetc(123,fd);
+    $display("%0d,%0d,%0d", c,rc,$ftell(fd));
+    c = $fgetc(fd);
+    $display("%0d,%0d", c,$fgetc(fd));
+    rc = $fseek(fd,-1,2);
+    $display("%0d,%0d",rc,$fgetc(fd));
+    $rewind(fd);
+    c = $fgetc(fd);
+    $ungetc(55,fd);
+    rc = $fscanf(fd,"%d",c);
+    $display("%0d,%0d,%0d",rc,c,$ftell(fd));
+    c = $fgetc(fd);
+    $ungetc(67,fd);
+    rc = $fscanf(fd,"%d",c);
+    $display("%0d,%0d,%0d",rc,c,$fgetc(fd));
+    $fclose(fd);
+    $display("%0d,%0d,%0d",$ftell(fd),$fseek(fd,0,0),$ungetc(3,fd));
+  end
+endmodule
+)sv";
+  const auto result = CompileAndRun(source, opts);
+  std::filesystem::remove(dir / "positions.dat");
+  opts.allow_sv_file_io = false;
+  EXPECT_FALSE(CompileAndRun(source, opts));
+  EXPECT_FALSE(std::filesystem::exists(dir / "positions.dat"));
+  std::filesystem::remove(dir);
+  ASSERT_TRUE(result) << result.error().Format();
+  EXPECT_EQ(result->stdout_text,
+            "12,-1,-1\n0,-1\n65,0,0\n123,66\n0,66\n1,7,1\n0,66,67\n-1,-1,-1\n");
+}
+
+TEST(SvppTypesExprIeeeTest, EnumLiteralSizeAndUnknownMembers) {
+  for (const auto* source : {
+           "module top; enum logic [2:0] {a=4'h2} x; endmodule",
+           "module top; typedef enum logic [2:0] {a=2'h2} e; endmodule",
+           "module top; enum bit [1:0] {a=0, b=2'bxx} x; endmodule",
+           "module top; initial begin enum bit [1:0] {a=0,b=2'bxx} x; end endmodule",
+           "module top; initial begin typedef enum logic [2:0] {a=4'h1} e; end endmodule",
+           "module top; typedef enum {a,b} e; initial begin static e x = 1; end endmodule",
+           "module top; typedef enum {a,b} e; e x = 1; endmodule",
+           "module top; enum {a='z} x; endmodule",
+           "module top; enum integer {a=0, b={32{1'bx}}, c} x; endmodule",
+           "module top; typedef enum logic [2:0] {a=3'bz01, b} e; endmodule",
+       }) {
+    SCOPED_TRACE(source);
+    const auto design = svpp::frontend::CompileString("enum_member.sv", source);
+    ASSERT_FALSE(design.has_value());
+    EXPECT_NE(design.error().Format().find("§6.19"), std::string::npos);
+  }
+}
+
+TEST(SvppTypesExprIeeeTest, EnumRejectsImplicitNumericAssignments) {
+  for (const auto* statement :
+       {"x = 1;", "x <= 1;", "x += 1;", "x = a + 1;", "x = n;", "x = x.num();", "x = n[1];",
+        "x = other;", "x = int'(1);", "x = f'(1);", "x = 1 ? a : 1;", "x++;", "n = ++x;",
+        "n = (x = 1);"}) {
+    SCOPED_TRACE(statement);
+    const std::string prefix =
+        "module top; typedef enum {a,b} e; typedef enum {c,d} f; "
+        "initial begin e x; f other; int n; x = a; ";
+    const auto design =
+        svpp::frontend::CompileString("enum_write.sv", prefix + statement + " end endmodule");
+    ASSERT_FALSE(design.has_value());
+    EXPECT_NE(design.error().Format().find("assignment to an enum"), std::string::npos);
+  }
+}
+
+TEST(SvppTypesExprIeeeTest, EnumKeepsLegalCastsValuesAndFourStateMembers) {
+  const auto result = CompileAndRun(R"sv(
+module top;
+  localparam int N = 3;
+  typedef enum logic [N-1:0] {a=0, b=3'h2, c='x, d=3'd4} color;
+  enum integer {idle, unknown={32{1'bx}}, running=1} state;
+  enum bit [2:0] {lo='0, mid='h2, hi='1} other;
+  color x;
+  color colors[2];
+  bit shadow;
+  initial begin
+    static color shadow;
+    color y;
+    shadow = a;
+    x = shadow;
+    colors[0] = a;
+    x = colors[0];
+    y = x;
+    x = (y == a) ? b : d;
+    y = color'(x+2);
+    $display("enum=%0d,%0d", x, y);
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(result.has_value()) << result.error().Format();
+  EXPECT_EQ(result->stdout_text, "enum=2,4\n");
 }
 
 // =============================================================================
@@ -193,6 +474,161 @@ TEST(SvppTypesExprIeeeTest, StreamingOperatorsPackUnpackSliceAndCollections) {
 // =============================================================================
 // 3. IEEE 1800-2023 §7.12 Array Locator, Ordering & Reduction Methods
 // =============================================================================
+
+TEST(SvppTypesExprIeeeTest, UnpackedCollectionInitializersRunBeforeInitialBlocks) {
+  constexpr const char* kSrc = R"sv(
+    module top;
+      int a[] = {3, 1, 2};
+      string words[] = {"red", "blue", "red"};
+      int q[$] = '{7, 8};
+      int hits[$];
+      initial begin
+        a.sort();
+        hits = words.find_index with (item == "red");
+        $display("a=%0d:%0d,%0d,%0d sum=%0d", a.size(), a[0], a[1], a[2], a.sum());
+        $display("hits=%0d:%0d,%0d q=%0d:%0d,%0d", hits.size(), hits[0], hits[1],
+                 q.size(), q[0], q[1]);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "a=3:1,2,3 sum=6\n"
+            "hits=2:0,2 q=2:7,8\n");
+}
+
+TEST(SvppTypesExprIeeeTest, LocalCollectionConcatenationSpreadsAndPreservesPackedValues) {
+  constexpr const char* kSrc = R"sv(
+    module top;
+      initial begin
+        automatic int a[] = {1, 2};
+        automatic int q[$] = {3, 4};
+        bit [7:0] packed_value;
+        packed_value = {4'ha, 4'h5};
+        q = {0, a, q, 5};
+        a = {q[1], q[3]};
+        $display("q=%0d:%0d,%0d,%0d,%0d,%0d,%0d", q.size(), q[0], q[1], q[2], q[3], q[4], q[5]);
+        $display("a=%0d:%0d,%0d packed=%0d", a.size(), a[0], a[1], packed_value);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "q=6:0,1,2,3,4,5\n"
+            "a=2:1,3 packed=165\n");
+}
+
+TEST(SvppTypesExprIeeeTest, AutomaticFunctionInitializesCollectionsOnEachCall) {
+  constexpr const char* kSrc = R"sv(
+    module top;
+      function automatic int pick(int x);
+        int a[] = {x, x + 1};
+        int q[$] = '{2, 3};
+        return a.size() + a[1] + q[0];
+      endfunction
+      initial begin
+        $display("%0d %0d", pick(11), pick(21));
+        $finish;
+      end
+    endmodule
+  )sv";
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "16 26\n");
+}
+
+TEST(SvppTypesExprIeeeTest, CollectionFieldConcatenationUsesDeclaredElementWidth) {
+  constexpr const char* kSrc = R"sv(
+    module top;
+      class C;
+        logic [63:0] q[$];
+      endclass
+      C o;
+      initial begin
+        o = new;
+        o.q = {64'h123456789abcd, 64'habc};
+        $display("%0d %h %h", o.q.size(), o.q[0], o.q[1]);
+        $finish;
+      end
+    endmodule
+  )sv";
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "2 000123456789abcd 0000000000000abc\n");
+}
+
+TEST(SvppTypesExprIeeeTest, BareCollectionCallsReturnAndMutateExactlyOnce) {
+  constexpr const char* kSrc = R"sv(
+    module top;
+      int q[$];
+      int a[];
+      int aa[int];
+      int first, last;
+      initial begin
+        q = '{11, 22, 33, 44, 55};
+        a = '{1, 2};
+        aa[1] = 7;
+        first = q.pop_front;
+        last = q.pop_back;
+        q.pop_front;
+        q.pop_back;
+        $display("first=%0d last=%0d remaining=%0d:%0d", first, last, q.size(), q[0]);
+        q.delete;
+        a.delete;
+        aa.delete;
+        $display("sizes=%0d,%0d,%0d", q.size(), a.size(), aa.num());
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "first=11 last=55 remaining=1:33\n"
+            "sizes=0,0,0\n");
+}
+
+TEST(SvppTypesExprIeeeTest, BareQueueMethodNamesRemainReadableStructFields) {
+  constexpr const char* kSrc = R"sv(
+    module top;
+      typedef struct packed { logic pop_front; logic pop_back; } pair_t;
+      function automatic bit peek(const ref pair_t p);
+        return p.pop_front && !p.pop_back;
+      endfunction
+      pair_t p;
+      initial begin
+        p = 2'b10;
+        $display("peek=%0d", peek(p));
+        $finish;
+      end
+    endmodule
+  )sv";
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "peek=1\n");
+}
+
+TEST(SvppTypesExprIeeeTest, BareQueuePopRejectsConstRef) {
+  constexpr const char* kSrc = R"sv(
+    module top;
+      function automatic int take(const ref int q[$]);
+        return q.pop_front;
+      endfunction
+      int q[$];
+      initial $display("%0d", take(q));
+    endmodule
+  )sv";
+  const auto res = svpp::frontend::CompileString("const_ref_bare_pop.sv", kSrc);
+  ASSERT_FALSE(res.has_value());
+  EXPECT_NE(res.error().Format().find("const ref"), std::string::npos);
+}
 
 TEST(SvppTypesExprIeeeTest, ArrayLocatorsReductionsAndOrderingAllContainers) {
   constexpr const char* kSrc = R"sv(

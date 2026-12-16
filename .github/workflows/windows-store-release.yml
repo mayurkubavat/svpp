@@ -7,7 +7,7 @@ on:
         description: "Marketing version (major.minor.patch; MSIX appends .0)"
         type: string
         required: true
-        default: "1.7.0"
+        default: "1.10.0"
       run_tests:
         description: "Run Windows CTest suite before packing MSIX"
         type: boolean

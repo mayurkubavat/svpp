@@ -2189,6 +2189,34 @@ select {
   color: var(--text);
   font-weight: 500;
 }
+.sim-limit {
+  color: var(--st-z);
+  margin-right: 6px;
+}
+
+.inspect-failure {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 6px;
+  border: 1px solid var(--st-error);
+  border-radius: 4px;
+  color: var(--st-error);
+  background: var(--surface);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+.inspect-failure:hover:not(:disabled) {
+  background: var(--wave-ann-err);
+  color: var(--text);
+}
+.inspect-failure:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 .whatif-backdrop {
   position: fixed;
   inset: 0;
@@ -3491,6 +3519,22 @@ select {
   gap: 4px;
   cursor: pointer;
 }
+.evidence-note {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  border-left: 2px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text-2);
+  line-height: 1.45;
+}
+.evidence-note strong {
+  color: var(--text);
+}
+.evidence-note span {
+  max-width: 64ch;
+}
+
 .cov-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));

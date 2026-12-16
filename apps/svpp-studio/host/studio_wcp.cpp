@@ -81,12 +81,16 @@ void PushStr(yyjson_mut_doc* doc, yyjson_mut_val* arr, std::string_view val) {
 
 Status StudioController::ReloadWorkspace() {
   std::optional<std::string> prev_demo;
+  std::optional<uint64_t> prev_run_limit;
+  std::optional<std::filesystem::path> prev_folder;
   std::string prev_source_path;
   std::vector<std::string> prev_watched;
   UiViewport prev_vp;
   {
     const std::scoped_lock lk(mu_);
     prev_demo = demo_key_;
+    prev_run_limit = run_limit_;
+    prev_folder = project_folder_;
     prev_source_path = source_path_;
     const UiState snap = ui_.Snapshot();
     prev_watched = snap.watched_signals;
@@ -96,8 +100,10 @@ Status StudioController::ReloadWorkspace() {
   Status st = OkStatus();
   if (prev_demo.has_value() && !prev_demo->empty()) {
     st = LoadDemo(*prev_demo);
+  } else if (prev_folder) {
+    st = LoadFolder(*prev_folder, prev_run_limit);
   } else if (!prev_source_path.empty()) {
-    st = LoadFile(std::filesystem::path(prev_source_path));
+    st = LoadFile(std::filesystem::path(prev_source_path), prev_run_limit);
   } else {
     st = LoadDemo("x-origin");
   }

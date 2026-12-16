@@ -524,4 +524,210 @@ TEST(SvppIeeeClausesTest, InterfacePortAfterDirectionalPortAndTypedefInheritance
   EXPECT_FALSE(CheckOnly(kIllegalDirIf).Ok());
 }
 
+// IEEE 1800-2023 §§6.12, 9.3, 13.4.1 and 13.4.4.
+TEST(SvppIeeeClausesTest, RealSelectorsAndEdgeEventsAreRejected) {
+  const auto reject = [](const char* body, const char* diagnostic) {
+    const auto src =
+        std::string("module top; real r; logic [7:0] v; wire w; ") + body + " endmodule";
+    const auto result = CheckOnly(src);
+    ASSERT_FALSE(result.Ok()) << src;
+    EXPECT_TRUE(result.diagnostics.FirstError().message.contains(diagnostic))
+        << result.diagnostics.FirstError().Format();
+  };
+  reject("assign w = r[1];", "select on a real");
+  reject("assign w = v[r];", "real index");
+  reject("assign w = v[r + 1];", "real index");
+  reject("assign w = v[1.25];", "real index");
+  reject("assign w = v[$itor(1)];", "real index");
+  reject("assign w = v[w ? r : 0];", "real index");
+  reject("assign w = v[r:0];", "real index");
+  reject("assign w = r[2:1];", "select on a real");
+  reject("real samples[2]; assign w = samples[0][1];", "select on a real");
+  reject("real samples[2]; initial samples[0][1] = 0;", "select on a real");
+  reject("real samples[2]; assign w = v[samples[0]];", "real index");
+  reject("real samples[2]; always @(posedge samples[0]) $display(1);", "edge event");
+  reject("logic [3:0] a[2]; assign w = a[0][r];", "real index");
+  reject("logic [3:0] a[2]; initial a[0][r] = 0;", "real index");
+  reject("initial r[0] = 0;", "select on a real");
+  reject("initial v[r] = 0;", "real index");
+  reject("initial v[r +: 2] = 0;", "real index");
+  reject("initial begin real local_r; v = local_r[0]; end", "select on a real");
+  reject("always @(posedge r) $display(1);", "edge event");
+  reject("always @(negedge r) $display(1);", "edge event");
+  reject("always @(edge r) $display(1);", "edge event");
+  reject(
+      "typedef real sample_t; function sample_t sample(); return r; endfunction "
+      "always @(posedge sample()) $display(1);",
+      "edge event");
+}
+
+TEST(SvppIeeeClausesTest, RealLevelEventsAndIntegralSelectorsAreLegal) {
+  const auto result = CheckOnly(R"sv(
+    module top;
+      real r;
+      real samples[2];
+      logic [63:0] bits;
+      wire a, b;
+      assign a = bits[int'(r)];
+      assign b = bits[2];
+      always @(r) $display(r);
+      always @(posedge (r > 0.0)) $display(1);
+      initial begin
+        samples[0] = 1.5;
+        bits[$rtoi(samples[0])] = 1;
+      end
+    endmodule
+  )sv");
+  EXPECT_TRUE(result.Ok()) << result.diagnostics.FirstError().Format();
+}
+
+TEST(SvppIeeeClausesTest, InvalidSubprogramReturnsAndBlockingFunctionForksAreRejected) {
+  const auto reject = [](const char* body, const char* diagnostic) {
+    const auto src = std::string("module top; ") + body + " endmodule";
+    const auto result = CheckOnly(src);
+    ASSERT_FALSE(result.Ok()) << src;
+    EXPECT_TRUE(result.diagnostics.FirstError().message.contains(diagnostic))
+        << result.diagnostics.FirstError().Format();
+  };
+  reject("function void f(); return 1; endfunction", "return a value");
+  reject("task t; return 1; endtask", "return a value");
+  reject("task t; fork begin if (1) return; end join_none endtask", "return from a fork");
+  reject("function int f(); fork ; join return 1; endfunction", "join_none");
+  reject("function void f(); fork ; join_any endfunction", "join_none");
+}
+
+TEST(SvppIeeeClausesTest, ForkAndReturnScopesFollowProcessBoundaries) {
+  const auto result = CheckOnly(R"sv(
+    module top;
+      task t; fork #1; #2; join_any return; endtask
+      function void launch();
+        fork
+          begin fork #1; #2; join end
+        join_none
+        return;
+      endfunction
+      function int value(); fork #1; join_none return 1; endfunction
+    endmodule
+  )sv");
+  EXPECT_TRUE(result.Ok()) << result.diagnostics.FirstError().Format();
+}
+
+// IEEE 1800-2023 §§6.5, 10.3 and 23.2.2.
+TEST(SvppIeeeClausesTest, RedeclarationsAreRejectedWithinOneScope) {
+  for (const auto* src :
+       {"module top; reg v; wire v; endmodule", "module top; wire v; logic v; endmodule",
+        "module top; int v[2]; int v[2]; endmodule", "module top(output v); reg v; endmodule",
+        "module top(output logic v); reg v; endmodule",
+        "module top(v); output wire v; reg v; endmodule"}) {
+    const auto result = CheckOnly(src);
+    ASSERT_FALSE(result.Ok()) << src;
+    EXPECT_TRUE(result.diagnostics.FirstError().message.contains("redeclaration"))
+        << result.diagnostics.FirstError().Format();
+  }
+}
+
+TEST(SvppIeeeClausesTest, ProceduralNetWritesRejectSelectedAndCompositeTargets) {
+  for (const auto* src :
+       {"module top(input a,b); wire w; initial w = #10 a & b; endmodule",
+        "module top; tri [3:0] w; initial w[2] = 1; endmodule",
+        "module top; wire w; logic v; initial {v,w} = 1; endmodule",
+        "module top; wire w; logic v; initial {>>{v,w}} = 1; endmodule",
+        "module top; wire w[2]; initial w[0] = 1; endmodule",
+        "module top; wire w[2]; initial w = '{0,1}; endmodule",
+        "module top; wire w; initial assign w = 1; endmodule",
+        "module top; wire w; initial w++; endmodule", "module top; wire w; initial --w; endmodule",
+        "module top; wire w; int a; initial a = w++; endmodule",
+        "module top; wire w; int a; initial a = --w; endmodule",
+        "module top; wire w; initial deassign w; endmodule"}) {
+    const auto result = CheckOnly(src);
+    ASSERT_FALSE(result.Ok()) << src;
+    EXPECT_TRUE(result.diagnostics.FirstError().message.contains("procedural assignment to net"))
+        << result.diagnostics.FirstError().Format();
+  }
+}
+
+TEST(SvppIeeeClausesTest, OmittedPortKindsRespectDirectionAndExplicitDataType) {
+  for (const auto* src :
+       {"module top(input clk, a, output b,c); always_ff @(posedge clk) c <= a; endmodule",
+        "module top(output signed [3:0] b); initial b = 1; endmodule",
+        "module top(output unsigned [3:0] b); initial b = 1; endmodule",
+        "module top(output [3:0] b); initial b = 1; endmodule",
+        "module top(output wire logic b); initial b = 1; endmodule",
+        "module top(input logic b); initial b = 1; endmodule"}) {
+    const auto result = CheckOnly(src);
+    ASSERT_FALSE(result.Ok()) << src;
+    EXPECT_TRUE(result.diagnostics.FirstError().message.contains("procedural assignment to net"))
+        << result.diagnostics.FirstError().Format();
+  }
+}
+
+TEST(SvppIeeeClausesTest, StreamingUsesLocalArraysAndValidatesFixedWidths) {
+  auto run = CompileAndRun(R"sv(
+    module top;
+      typedef struct packed { bit [3:0] x; bit [3:0] y; } pair_t;
+      byte arr[2] = '{8'hff, 8'hff};
+      initial begin
+        static pair_t arr[2] = '{'{1,2},'{3,4}};
+        logic [15:0] data;
+        data = {>>{arr}};
+        {>>{arr}} = 16'habcd;
+        $display("%h %0d %h %h", data, $bits(arr), arr[0].x, arr[1].y);
+      end
+    endmodule
+  )sv");
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(run->stdout_text, "1234 16 a d\n");
+  for (auto statement : {"a = {<<0{b}}", "a = {<<-2{b}}", "{<<n{b}} = a", "a = {<<n{b}}",
+                         "a = {>>{a,b}}", "{>>{a,b}} = a"}) {
+    auto result =
+        CheckOnly(std::string("module top; int a,b,n; initial ") + statement + "; endmodule");
+    ASSERT_FALSE(result.Ok()) << statement;
+    EXPECT_TRUE(result.diagnostics.FirstError().message.contains("stream"))
+        << result.diagnostics.FirstError().Format();
+  }
+}
+
+TEST(SvppIeeeClausesTest, RejectNonpositiveIndexedPartSelectWidths) {
+  for (const auto* expr : {"b[4+:N] = a", "b = a[4-:N]", "b[4-: -1] = a", "b = a[3+:0]"}) {
+    auto result = CheckOnly(std::string("module top; parameter int N=0; bit [7:0] a,b; initial ") +
+                            expr + "; endmodule");
+    ASSERT_FALSE(result.Ok()) << expr;
+    EXPECT_TRUE(result.diagnostics.FirstError().message.contains("part-select width"))
+        << result.diagnostics.FirstError().Format();
+  }
+  auto legal = CheckOnly("module top; bit [7:0] a,b; initial b[4+:1] = a[3-:1]; endmodule");
+  EXPECT_TRUE(legal.Ok()) << legal.diagnostics.FirstError().Format();
+}
+
+TEST(SvppIeeeClausesTest, LocalQueuePatternShadowsModuleNetArray) {
+  const auto run = CompileAndRun(R"sv(
+    module top;
+      wire [7:0] values[2];
+      initial begin
+        int values[$];
+        values = '{1, 2};
+        $display("size=%0d", values.size());
+      end
+    endmodule
+  )sv");
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(run->stdout_text, "size=2\n");
+}
+
+TEST(SvppIeeeClausesTest, VariablePortsNestedScopesAndNetDriversRemainLegal) {
+  for (const auto* src :
+       {"module top(input clk, a, output logic b,c); always_ff @(posedge clk) c <= a; endmodule",
+        "module top(output logic signed [3:0] b); initial b = 1; endmodule",
+        "module top(output var logic b); initial b = 1; endmodule",
+        "module top(b); output b; reg b; initial b = 1; endmodule",
+        "module top(input a,b, output w); assign #10 w = a & b; endmodule",
+        "module top; logic [3:0] w; int a; initial begin ++w; a = w--; end endmodule",
+        "module top; wire w; initial begin force w = 1; release w; end endmodule",
+        "module top; wire w; initial begin : inner logic w; w = 1; end endmodule",
+        "module top; for (genvar i=0; i<2; i++) begin : g wire w; end endmodule"}) {
+    const auto result = CheckOnly(src);
+    EXPECT_TRUE(result.Ok()) << result.diagnostics.FirstError().Format();
+  }
+}
+
 }  // namespace

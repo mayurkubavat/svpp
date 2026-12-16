@@ -8,12 +8,12 @@ import { backend, isNativeInProcessBridge, isTauriRuntime } from "../backend";
 import { DEFAULT_THEME_ID, STUDIO_THEMES, type ThemeId } from "../themes";
 import { resolveTimescale, snapToTimescale } from "../waveform/timescale";
 import { createPanelsAndSessionSlice } from "./panelsAndSessionSlice";
-import { applyThemeAttr, initialTheme, type StudioStore } from "./storeTypes";
+import { applyThemeAttr, initialTheme, type StoreGet, type StoreSet, type StudioStore } from "./storeTypes";
 import { createWaveLayoutSlice } from "./waveLayoutSlice";
 import type {
   CopilotMessage,
   CopilotToolCallRecord,
-  SourceFocus,
+  WorkspaceSummary,
   UiState,
 } from "../types";
 
@@ -25,6 +25,58 @@ function stopAiFallbackPoller() {
   if (aiFallbackPollTimer !== null) {
     clearInterval(aiFallbackPollTimer);
     aiFallbackPollTimer = null;
+  }
+}
+
+// Older hosts only return the force count. Keep the last receipt for the
+// same session if the count agrees. A new project must never inherit it.
+function currentForces(ws: WorkspaceSummary, previous: StudioStore["activeForces"] = []) {
+  const sim = ws.sim_control;
+  if (!sim.available) return [];
+  return sim.active_forces ?? (sim.forced_count === previous.length ? previous : []);
+}
+
+function projectFocus(ws: WorkspaceSummary) {
+  if (ws.focused_source && ws.source_files.includes(ws.focused_source.file)) return ws.focused_source;
+  return ws.source_files[0] ? { file: ws.source_files[0], line: 1 } : null;
+}
+
+const clearedSource = {
+  sourcePath: null, sourceLine: 1, sourceText: "", sourceOutline: null,
+  lastCodeTrace: null, lastActiveLoads: null,
+};
+
+async function loadProject(
+  set: StoreSet, get: StoreGet, load: () => Promise<WorkspaceSummary>, reload = false,
+) {
+  get().beginRun();
+  const { runGeneration, sourcePath, sourceLine } = get();
+  set({ simBusy: true, statusMessage: null, errorMessage: null });
+  try {
+    const ws = await load();
+    if (runGeneration !== get().runGeneration) return;
+    // Hot reload can change the text of a file without changing its path.
+    const focus = reload && sourcePath && ws.source_files.includes(sourcePath)
+      ? { file: sourcePath, line: sourceLine } : projectFocus(ws);
+    set({
+      ...clearedSource, workspace: ws, waveform: null, activeForces: currentForces(ws),
+      showWelcome: false, zoomHistory: [], zoomHistoryIndex: -1, diffOverlay: null, whatIfResult: null,
+      ...(reload ? {} : { selectedSignal: null }),
+    });
+    const wave = await backend.getWaveformWindow();
+    if (runGeneration !== get().runGeneration) return;
+    set({
+      waveform: wave, simBusy: false,
+      statusMessage: reload
+        ? `Hot-reloaded ${ws.title} (${ws.ui_state.watched_signals.length} watched signals)`
+        : `Loaded ${ws.title}`,
+    });
+    await Promise.all([
+      get().refreshPanels(), get().refreshSourceOutline(),
+      focus && get().focusSource(focus.file, focus.line),
+    ]);
+  } catch (e) {
+    if (runGeneration === get().runGeneration) set({ simBusy: false, statusMessage: null, errorMessage: String(e) });
   }
 }
 
@@ -71,6 +123,7 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   coverageReport: null,
   powerReport: null,
   assertionsReport: null,
+  runGeneration: 0,
   diagnosticsReport: null,
   activeForces: [],
   breakpoints: [],
@@ -137,45 +190,79 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
     }
   },
 
+  beginRun() {
+    ++viewportReqSeq;
+    set((s) => ({
+      runGeneration: s.runGeneration + 1,
+      assertionsReport: null, coverageReport: null, powerReport: null, uvmReport: null,
+    }));
+  },
+
   async refreshAll() {
+    if (get().simBusy) return;
+    const generation = get().runGeneration;
     try {
       const ws = await backend.getWorkspaceSummary();
       const wave = await backend.getWaveformWindow();
+      if (generation !== get().runGeneration) return;
+      const prev = get().workspace;
+      // Also catch project changes initiated by a native menu, MCP or a live update.
+      const sameProject = prev && ws.source_path === prev.source_path &&
+        ws.demo_key === prev.demo_key && ws.ui_state.session_id === prev.ui_state.session_id;
+      const projectChanged = !!prev && (!sameProject || ws.source_revision !== prev.source_revision);
+      const { sourcePath, sourceLine } = get();
+      const reloadFocus = projectChanged && sameProject && sourcePath && ws.source_files.includes(sourcePath)
+        ? { file: sourcePath, line: sourceLine } : null;
+      const runChanged = projectChanged || (!!prev && (
+        ws.sim_control.time !== prev.sim_control.time ||
+        ws.sim_control.delta_count !== prev.sim_control.delta_count ||
+        ws.assertions_failed !== prev.assertions_failed));
+      if (runChanged) get().beginRun();
       set((s) => ({
+        ...(projectChanged && clearedSource),
+        activeForces: currentForces(ws, projectChanged ? [] : s.activeForces),
         workspace: ws,
         waveform: wave,
         ollamaStatus: ws.ollama_status?.checked ? ws.ollama_status : s.ollamaStatus,
         errorMessage: null,
       }));
       void get().refreshSourceOutline();
+      if (runChanged) void get().refreshPanels();
 
-      const focus: SourceFocus | null =
-        ws.focused_source ??
-        (ws.source_files[0] ? { file: ws.source_files[0], line: 1 } : null);
+      // A C1 move may echo over the live bridge. Do not reapply unchanged host
+      // focus over a local source selection (for example, an assertion jump).
+      if (!runChanged && prev && get().sourcePath &&
+          ws.focused_source?.file === prev.focused_source?.file &&
+          ws.focused_source?.line === prev.focused_source?.line) return;
+
+      const focus = reloadFocus ?? projectFocus(ws);
       if (focus && (focus.file !== get().sourcePath || !get().sourceText)) {
         await get().focusSource(focus.file, focus.line);
       } else if (focus) {
         set({ sourceLine: focus.line });
       }
     } catch (e) {
-      set({ errorMessage: String(e) });
+      if (generation === get().runGeneration) set({ errorMessage: String(e) });
     }
   },
 
   async refreshWaveform() {
+    const generation = get().runGeneration;
     try {
       const wave = await backend.getWaveformWindow();
-      set({ waveform: wave });
+      if (generation === get().runGeneration) set({ waveform: wave });
     } catch (e) {
-      set({ errorMessage: String(e) });
+      if (generation === get().runGeneration) set({ errorMessage: String(e) });
     }
   },
 
   async handleLiveUiState(state: UiState) {
     const cur = get().workspace;
-    if (cur && cur.ui_state.revision === state.revision) return;
+    // The current command already fetches its post-operation summary. An
+    // earlier echo could otherwise invalidate the request before it commits.
+    if (get().simBusy || (cur && cur.ui_state.revision === state.revision)) return;
     await get().refreshAll();
-    if (state.active_panel) {
+    if (state.active_panel && state.active_panel !== cur?.ui_state.active_panel) {
       set({ activeDockPanel: state.active_panel });
     }
   },
@@ -396,104 +483,69 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
     set({ sseMode });
   },
 
-  async loadDemo(demo) {
-    try {
-      const ws = await backend.loadDemo(demo);
-      const wave = await backend.getWaveformWindow();
-      set({
-        workspace: ws,
-        waveform: wave,
-        showWelcome: false,
-        sourcePath: null,
-        sourceText: "",
-        lastCodeTrace: null,
-        zoomHistory: [],
-        zoomHistoryIndex: -1,
-        statusMessage: `Loaded ${ws.title}`,
-        errorMessage: null,
-      });
-      void get().refreshSourceOutline();
-      const focus =
-        ws.focused_source ??
-        (ws.source_files[0] ? { file: ws.source_files[0], line: 1 } : null);
-      if (focus) await get().focusSource(focus.file, focus.line);
-    } catch (e) {
-      set({ errorMessage: String(e) });
-    }
-  },
-
-  async loadFile(path, maxTime) {
-    try {
-      const ws = await backend.loadFile(path, maxTime);
-      const wave = await backend.getWaveformWindow();
-      set({
-        workspace: ws,
-        waveform: wave,
-        showWelcome: false,
-        sourcePath: null,
-        sourceText: "",
-        lastCodeTrace: null,
-        zoomHistory: [],
-        zoomHistoryIndex: -1,
-        statusMessage: `Loaded ${ws.title}`,
-        errorMessage: null,
-      });
-      void get().refreshSourceOutline();
-      const focus =
-        ws.focused_source ??
-        (ws.source_files[0] ? { file: ws.source_files[0], line: 1 } : null);
-      if (focus) await get().focusSource(focus.file, focus.line);
-    } catch (e) {
-      set({ errorMessage: String(e) });
-    }
-  },
+  loadDemo: (demo) => loadProject(set, get, () => backend.loadDemo(demo)),
+  loadFile: (path, maxTime) => loadProject(set, get, () => backend.loadFile(path, maxTime)),
+  reloadWorkspace: () => loadProject(set, get, () => backend.reloadWorkspace(), true),
 
   async pickAndLoadFile(maxTime) {
     try {
       const picked = await backend.pickNativeFile();
-      if (picked) {
-        await get().loadFile(picked, maxTime);
-      }
+      if (picked) await get().loadFile(picked, maxTime);
     } catch (e) {
-      set({ errorMessage: String(e) });
+      set({ statusMessage: null, errorMessage: String(e) });
+    }
+  },
+
+  async pickAndLoadFolder(maxTime) {
+    try {
+      const folder = await backend.pickNativeFolder();
+      if (folder) await loadProject(set, get, () => backend.openFolder(folder, maxTime));
+    } catch (e) {
+      set({ statusMessage: null, errorMessage: String(e) });
     }
   },
 
   async attachSources(path, kind = "folder") {
+    if (get().simBusy) return;
+    const run = get().runGeneration;
     try {
-      const ws = await backend.attachSources(path, kind);
+      // The combined picker RPC also returns the current summary on cancel.
+      const picked = path || await (kind === "file" ? backend.pickNativeFile() : backend.pickNativeFolder());
+      if (run !== get().runGeneration) return;
+      if (!picked) {
+        set({ statusMessage: "Source attachment canceled.", errorMessage: null });
+        return;
+      }
+      const ws = await backend.attachSources(picked, kind);
+      if (run !== get().runGeneration) return;
+      const focus = projectFocus(ws);
+      if (!focus) throw new Error("No source files attached.");
+      get().beginRun();
       set({
-        workspace: ws,
-        activeDockPanel: "source",
-        statusMessage:
-          ws.source_files.length > 0
-            ? `Attached ${ws.source_files.length} SystemVerilog source files`
-            : "No source files attached",
+        ...clearedSource, workspace: ws, activeDockPanel: "source", activeForces: currentForces(ws, get().activeForces),
+        statusMessage: `Attached ${ws.source_files.length} SystemVerilog source files`,
         errorMessage: null,
       });
-      await get().refreshSourceOutline();
-      const focus =
-        ws.focused_source ??
-        (ws.source_files[0] ? { file: ws.source_files[0], line: 1 } : null);
-      if (focus) {
-        await get().focusSource(focus.file, focus.line);
-      }
+      await Promise.all([
+        get().refreshSourceOutline(), get().focusSource(focus.file, focus.line), get().refreshPanels(),
+      ]);
     } catch (e) {
-      set({ errorMessage: String(e) });
+      if (run === get().runGeneration) set({ statusMessage: null, errorMessage: String(e) });
     }
   },
 
   async refreshSourceOutline() {
+    const run = get().runGeneration;
     try {
       const outline = await backend.getSourceOutline();
-      set({ sourceOutline: outline });
+      if (run === get().runGeneration) set({ sourceOutline: outline });
     } catch {
-      // Keep previous outline in mock/legacy modes.
+      if (run === get().runGeneration) set({ sourceOutline: null });
     }
   },
 
   async traceCodeSymbol(action, symbol, file, line, time) {
-    const ws = get().workspace;
+    const { workspace: ws, runGeneration } = get();
     const t = time ?? ws?.ui_state.viewport.cursor_primary ?? ws?.end_time ?? 0;
     try {
       const res = await backend.traceCodeSymbol({
@@ -503,6 +555,7 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
         line: line ?? get().sourceLine,
         time: t,
       });
+      if (runGeneration !== get().runGeneration) return null;
       set({
         lastCodeTrace: res,
         selectedSignal: res.resolved_signal ?? get().selectedSignal,
@@ -516,13 +569,14 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
       if (action === "drivers") {
         await get().refreshAll();
       }
+      if (runGeneration !== get().runGeneration) return null;
       const firstHit = res.hits[0] ?? res.declaration;
       if (firstHit && firstHit.file && firstHit.line > 0) {
         await get().focusSource(firstHit.file, firstHit.line);
       }
       return res;
     } catch (e) {
-      set({ errorMessage: String(e) });
+      if (runGeneration === get().runGeneration) set({ errorMessage: String(e) });
       return null;
     }
   },
@@ -532,10 +586,13 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   },
 
   async focusSource(file, line) {
+    const generation = get().runGeneration;
     try {
       const res = await backend.getSourceFile(file);
+      if (generation !== get().runGeneration) return;
       set({ sourcePath: res.path, sourceText: res.text, sourceLine: Math.max(1, line) });
     } catch (e) {
+      if (generation !== get().runGeneration) return;
       set({
         sourcePath: file,
         sourceText: `// Could not read ${file}: ${String(e)}\n`,
@@ -613,18 +670,30 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   },
 
   async simControl(action, ticks) {
-    set({ simBusy: true, errorMessage: null });
+    get().beginRun();
+    const run = get().runGeneration;
+    set({ simBusy: true, errorMessage: null, statusMessage: null });
     try {
       const ws = await backend.simControl(action, ticks);
       const wave = await backend.getWaveformWindow();
+      if (run !== get().runGeneration) return;
       set({
         simBusy: false,
+        activeForces: currentForces(ws, action === "reset" ? [] : get().activeForces),
+        ...(action === "reset" && {
+          lastCodeTrace: null, lastActiveLoads: null, diffOverlay: null, whatIfResult: null,
+        }),
         workspace: ws,
         waveform: wave,
         statusMessage: `Sim ${action} → t=${ws.sim_control.time} (Δ=${ws.sim_control.delta_count}, ${ws.sim_control.stop_reason})`,
       });
+      void get().refreshAssertions();
+      const { activeDockPanel, showUpfOverlay } = get();
+      if (activeDockPanel === "coverage") void get().refreshCoverage();
+      if (activeDockPanel === "power" || showUpfOverlay) void get().refreshPower();
+      if (activeDockPanel === "uvm" || activeDockPanel === "ral") void get().refreshUvm();
     } catch (e) {
-      set({ simBusy: false, errorMessage: String(e) });
+      if (run === get().runGeneration) set({ simBusy: false, errorMessage: String(e) });
     }
   },
 
@@ -819,12 +888,14 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   },
 
   async runCone(signal, time) {
-    const ws = get().workspace;
+    const { workspace: ws, runGeneration } = get();
     const t = time ?? ws?.ui_state.viewport.cursor_primary ?? ws?.end_time ?? 0;
     try {
       await backend.runActiveDriverCone(signal, t, 6, true);
+      if (runGeneration !== get().runGeneration) return;
       set({ selectedSignal: signal, statusMessage: `Causal cone computed for ${signal} @ t=${t}` });
       await get().refreshAll();
+      if (runGeneration !== get().runGeneration) return;
       if ((get().workspace?.source_files.length ?? 0) > 0) {
         try {
           const trace = await backend.traceCodeSymbol({
@@ -832,6 +903,7 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
             symbol: signal,
             time: t,
           });
+          if (runGeneration !== get().runGeneration) return;
           set({ lastCodeTrace: trace });
           const firstHit = trace.hits[0] ?? trace.declaration;
           if (firstHit && firstHit.file && firstHit.line > 0) {
@@ -842,7 +914,7 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
         }
       }
     } catch (e) {
-      set({ errorMessage: String(e) });
+      if (runGeneration === get().runGeneration) set({ errorMessage: String(e) });
     }
   },
 

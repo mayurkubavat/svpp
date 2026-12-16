@@ -402,6 +402,9 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
                   ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = node.body.get()});
             }
             procs[pid.Index()].waiting_event = true;
+            if (node.sequence_monitor.has_value()) {
+              sva_monitors[*node.sequence_monitor].event_waiters.push_back(pid);
+            }
             for (const ir::Sensitivity& ev : node.events) {
               if (ev.edge == ir::IrEdge::kPosedge || ev.edge == ir::IrEdge::kNegedge ||
                   ev.edge == ir::IrEdge::kEdge) {
@@ -487,7 +490,7 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
                   callee_locals.push_back(AllocInitialLocalValue(m));
                 }
                 for (size_t i = 0; i < sub.args.size() && i < node.args.size(); ++i) {
-                  if (sub.args[i].dir != ir::ArgDir::kOutput) {
+                  if (NeedsArgumentValue(sub.args[i].dir, *node.args[i])) {
                     const EvalVal av =
                         EvalExpr(design, state, *node.args[i], procs[pid.Index()].locals, now, 0,
                                  sub.args[i].width);
@@ -504,7 +507,7 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
                                 sub.locals[slot].hvl_kind == ir::HvlKind::kDynArray)) {
                       callee_locals[slot] = CloneContainerIfNeeded(
                           sub.locals[slot].hvl_kind, InferReceiverHvlKind(design, *node.args[i]),
-                          av.logic);
+                          av.logic, sub.locals[slot].queue_capacity);
                     } else {
                       callee_locals[slot] =
                           av.logic.Resize(sub.args[i].width, sub.args[i].is_signed);
@@ -516,8 +519,9 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
                 tf.subprogram_id = node.subprogram_id;
                 tf.index = 0;
                 tf.out_lvals = &node.arg_lvals;
-                tf.ref_bindings = BuildRefBindings(sub, node.arg_lvals, nullptr,
-                                                   procs[pid.Index()].frames.size());
+                tf.ref_bindings =
+                    BuildRefBindings(sub, node.arg_lvals, nullptr, procs[pid.Index()].frames.size(),
+                                     design, state, now);
                 tf.saved_locals = std::move(procs[pid.Index()].locals);
                 tf.saved_this = procs[pid.Index()].current_this;
                 procs[pid.Index()].locals = std::move(callee_locals);

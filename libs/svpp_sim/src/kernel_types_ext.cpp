@@ -84,6 +84,9 @@ Kernel::Impl::ExprTypeInfo Kernel::Impl::InferExprTypeInfo(
         if constexpr (std::is_same_v<T, ir::ConstExpr>) {
           return {.width = node.is_unsized_fill ? 1u : node.value.Width(),
                   .is_signed = node.is_unsized_fill ? false : node.value.IsSigned()};
+        } else if constexpr (std::is_same_v<T, ir::StringConstExpr>) {
+          return {.width = static_cast<uint32_t>(std::max<size_t>(1u, node.value.size()) * 8u),
+                  .is_signed = false};
         } else if constexpr (std::is_same_v<T, ir::SignalReadExpr>) {
           const ir::SimSignal& s = design.signals[node.signal.Index()];
           return {.width = s.width, .is_signed = s.is_signed};
@@ -118,6 +121,8 @@ Kernel::Impl::ExprTypeInfo Kernel::Impl::InferExprTypeInfo(
           return {.width = std::max<uint32_t>(1u, sum * node.count), .is_signed = false};
         } else if constexpr (std::is_same_v<T, ir::InsideIrExpr>) {
           return {.width = 1u, .is_signed = false};
+        } else if constexpr (std::is_same_v<T, ir::AssignmentIrExpr>) {
+          return {.width = node.lhs->width, .is_signed = node.lhs->is_signed};
         } else if constexpr (std::is_same_v<T, ir::UnaryIrExpr>) {
           if (node.op == ir::IrUnaryOp::kPlus || node.op == ir::IrUnaryOp::kMinus ||
               node.op == ir::IrUnaryOp::kBitNot || node.op == ir::IrUnaryOp::kPostInc ||
@@ -492,17 +497,64 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalCollectionLit(const ir::SimDesign& desig
                                                       uint64_t now, uint32_t rec_depth) {
   std::vector<HvlValue> vals;
   vals.reserve(clit.elems.size());
+  const auto append_logic = [&](const Logic4& bits) {
+    vals.push_back(HvlValue::FromLogic(ResizeForAssign(bits, clit.elem_width, clit.elem_signed)));
+  };
+  const auto append_values = [&](const auto& elems) {
+    for (const HvlValue& value : elems) {
+      if (value.is_string) {
+        vals.push_back(value);
+      } else {
+        append_logic(value.bits);
+      }
+    }
+  };
   for (const ir::IrExprPtr& e : clit.elems) {
+    // §10.10: splice unpacked operands in declaration order. Evaluate each operand
+    // once and finish reading the old destination before replacing it (q = {q, x}).
+    if (clit.is_concat) {
+      if (const auto* ar = std::get_if<ir::ArrayReadExpr>(&e->node);
+          ar != nullptr && ar->indices.empty()) {
+        const auto& arr = design.arrays[ar->array.Index()];
+        for (uint32_t i = 0; i < arr.total_elems; ++i) {
+          append_logic(state.ReadArrayElem(ar->array, i).value_or(arr.elem_init));
+        }
+        continue;
+      }
+      const auto kind = InferReceiverHvlKind(design, *e);
+      if (kind == ir::HvlKind::kQueue || kind == ir::HvlKind::kDynArray) {
+        const EvalVal ev = EvalExpr(design, state, *e, locals, now, rec_depth + 1);
+        const auto handle = static_cast<uint32_t>(ev.logic.ToU64().value_or(0));
+        if (kind == ir::HvlKind::kQueue) {
+          if (const auto* q = hvl_heap.GetQueue(handle)) {
+            append_values(q->elems);
+          }
+        } else if (const auto* da = hvl_heap.GetDynArray(handle)) {
+          append_values(da->elems);
+        }
+        continue;
+      }
+    }
     const EvalVal ev = EvalExpr(design, state, *e, locals, now, rec_depth + 1, clit.elem_width);
     if (clit.elem_is_string || ev.is_string) {
       vals.push_back(HvlValue::FromString(ev.str));
     } else {
-      vals.push_back(
-          HvlValue::FromLogic(ResizeForAssign(ev.logic, clit.elem_width, clit.elem_signed)));
+      append_logic(ev.logic);
     }
   }
   uint32_t h = 0u;
-  if (clit.kind == ir::HvlKind::kDynArray) {
+  if (clit.kind == ir::HvlKind::kAssocArray) {
+    h = hvl_heap.AllocAssocArray(clit.elem_width, clit.elem_signed, clit.key_is_string);
+    if (auto* aa = hvl_heap.GetAssocArray(h)) {
+      for (size_t i = 0; i < vals.size() && i < clit.assoc_keys.size(); ++i) {
+        if (const auto key = clit.assoc_keys[i]; key.has_value()) {
+          aa->int_map.insert_or_assign(*key, std::move(vals[i]));
+        } else {
+          aa->default_value = std::move(vals[i]);
+        }
+      }
+    }
+  } else if (clit.kind == ir::HvlKind::kDynArray) {
     h = hvl_heap.AllocDynArray(clit.elem_width, clit.elem_signed, clit.elem_is_string);
     if (auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
       da->elems = std::move(vals);
@@ -552,7 +604,8 @@ std::vector<Logic4>* Kernel::Impl::ResolveRefLocals(const RefBinding& rb) {
 
 std::vector<std::optional<Kernel::Impl::RefBinding>> Kernel::Impl::BuildRefBindings(
     const ir::SimSubprogram& sub, const std::vector<std::optional<ir::IrLvalue>>& arg_lvals,
-    std::vector<Logic4>* sync_caller_locals, std::optional<size_t> proc_frame_owner) const {
+    std::vector<Logic4>* sync_caller_locals, std::optional<size_t> proc_frame_owner,
+    const ir::SimDesign& design, const StateBuffer& state, uint64_t now) {
   std::vector<std::optional<RefBinding>> bindings;
   bool any_ref = false;
   for (size_t i = 0; i < sub.args.size() && i < arg_lvals.size(); ++i) {
@@ -586,6 +639,32 @@ std::vector<std::optional<Kernel::Impl::RefBinding>> Kernel::Impl::BuildRefBindi
       bindings[slot] = RefBinding{.fixed_array = ar->array};
       continue;
     }
+    if (const auto* idx = std::get_if<ir::HvlIndexLval>(&lv.target);
+        idx && idx->kind == ir::HvlKind::kQueue) {
+      const auto* caller = sync_caller_locals ? sync_caller_locals : caller_locals_for_calls_;
+      static const std::vector<Logic4> empty;
+      const auto& locs = caller ? *caller : empty;
+      Logic4 handle = Logic4::Zero(64);
+      if (idx->handle_expr) {
+        handle = EvalExpr(design, state, *idx->handle_expr, locs, now, 0).logic;
+      } else if (idx->handle_sig.IsValid()) {
+        handle = state.ReadEffective(idx->handle_sig).value_or(Logic4::Zero(64));
+      } else if (idx->local_slot && *idx->local_slot < locs.size()) {
+        const auto local = *idx->local_slot;
+        if (active_ref_bindings_ && local < active_ref_bindings_->size() &&
+            (*active_ref_bindings_)[local]) {
+          handle = ReadRefBinding(design, state, *(*active_ref_bindings_)[local], now, 0).logic;
+        } else {
+          handle = locs[local];
+        }
+      }
+      const auto h = static_cast<uint32_t>(handle.ToU64().value_or(0));
+      const auto pos = EvalQueueIndex(design, state, h, *idx->key_expr, locs, now, 0).logic.ToU64();
+      if (auto* q = hvl_heap.GetQueue(h); q && pos && *pos < q->elems.size()) {
+        bindings[slot] = RefBinding{.lval = &lv, .queue_handle = h, .queue_token = q->Bind(*pos)};
+      }
+      continue;
+    }
     bindings[slot] = RefBinding{
         .lval = &lv,
         .sync_locals = sync_caller_locals,
@@ -598,6 +677,13 @@ std::vector<std::optional<Kernel::Impl::RefBinding>> Kernel::Impl::BuildRefBindi
 Kernel::Impl::EvalVal Kernel::Impl::ReadRefBinding(const ir::SimDesign& design,
                                                    const StateBuffer& state, const RefBinding& rb,
                                                    uint64_t now, uint32_t rec_depth) {
+  if (rb.queue_token) {
+    if (auto* q = hvl_heap.GetQueue(rb.queue_handle)) {
+      if (const auto* value = q->Resolve(rb.queue_token)) {
+        return EvalVal{.is_string = value->is_string, .logic = value->bits, .str = value->str};
+      }
+    }
+  }
   if (rb.fixed_array.IsValid()) {
     return EvalVal{.is_string = false, .logic = Logic4::FromU64(64u, rb.fixed_array.raw, false)};
   }
@@ -710,6 +796,17 @@ void Kernel::Impl::WriteRefBinding(const ir::SimDesign& design, StateBuffer& sta
       lsb = static_cast<int64_t>(iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
     }
     final_val = ApplySliceWrite(cur.logic, rhs, lsb, slice->width);
+  }
+  if (rb.queue_token) {
+    if (auto* q = hvl_heap.GetQueue(rb.queue_handle)) {
+      if (auto* value = q->Resolve(rb.queue_token)) {
+        *value =
+            rhs_str
+                ? HvlValue::FromString(std::string(*rhs_str))
+                : HvlValue::FromLogic(ResizeForAssign(final_val, q->elem_width, q->elem_signed));
+      }
+    }
+    return;
   }
   std::vector<Logic4> dummy_locs;
   std::vector<Logic4>* ref_locs = ResolveRefLocals(rb);

@@ -477,6 +477,12 @@ Status SaveUnifiedUcis(const sim::CoverageCollector* func_cov,
     if (code_cov == nullptr) {
       return func_cov->SaveUcis(path);
     }
+    // A live report has a measured timestamp and design identity. Use the same
+    // writer regardless of the local FC4SC XML namespace spelling.
+    if (code_cov->run) {
+      const sim::CoverageReport functional = func_cov->BuildReport();
+      return sim::WriteCodeCoverageUcisXml(*code_cov, path, &functional);
+    }
     // Save FC4SC functional UCIS XML first, then splice RTL code-coverage sections cleanly
     // inside `<ucis:UCIS>` so both FC4SC `ReadUcisCoverageReport` and unified UCIS consumers
     // see complete functional + RTL code coverage in one valid XML document.
@@ -495,8 +501,7 @@ Status SaveUnifiedUcis(const sim::CoverageCollector* func_cov,
     std::string xml = buf.str();
 
     std::ostringstream block;
-    block << "  <instanceCoverages name=\"svpp_rtl_code_coverage\" moduleName=\"top\" "
-             "instanceId=\"999999\">\n";
+    block << "  <instanceCoverages name=\"svpp_rtl_code_coverage\" instanceId=\"999999\">\n";
     block << sim::FormatCodeCoverageUcisFragment(*code_cov);
     block << "  </instanceCoverages>\n";
 

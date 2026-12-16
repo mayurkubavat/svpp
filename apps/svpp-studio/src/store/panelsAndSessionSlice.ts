@@ -2,6 +2,7 @@
 // rewind, UVM/RAL, patch verification, and `.gtkw` / `.svpp-session` import-export slice.
 
 import { backend, isTauriRuntime } from "../backend";
+import type { ForceActionResponse } from "../types";
 import {
   normalizeWcpColor,
   parseGtkw,
@@ -17,6 +18,7 @@ type PanelsAndSessionKeys =
   | "refreshCoverage"
   | "refreshPower"
   | "refreshAssertions"
+  | "inspectFailure"
   | "refreshDiagnostics"
   | "refreshBreakpoints"
   | "refreshPanels"
@@ -28,7 +30,6 @@ type PanelsAndSessionKeys =
   | "deleteBreakpoint"
   | "toggleLineBreakpoint"
   | "handleWcpSignalColor"
-  | "reloadWorkspace"
   | "runTraceLoads"
   | "setShowSvaOverlay"
   | "setShowUpfOverlay"
@@ -49,31 +50,140 @@ export function createPanelsAndSessionSlice(
   set: StoreSet,
   get: StoreGet,
 ): Pick<StudioStore, PanelsAndSessionKeys> {
+  let assertionRequest = 0;
+  let inspectionRequest = 0;
+  async function applySignalAction(kind: ForceActionResponse["kind"], path: string, value?: string) {
+    const { workspace, runGeneration, simBusy } = get();
+    if (simBusy) {
+      set({ statusMessage: null, errorMessage: "Wait for the current simulation command to finish." });
+      return;
+    }
+    if (!workspace?.sim_control.available) {
+      set({ statusMessage: null, errorMessage: "Signal changes require a live simulator." });
+      return;
+    }
+    try {
+      const res = kind === "release" ? await backend.releaseSignal(path)
+        : kind === "force" ? await backend.forceSignal(path, value ?? "")
+        : await backend.depositSignal(path, value ?? "");
+      if (get().runGeneration !== runGeneration) return;
+      if (res?.ok !== true || res.kind !== kind || res.path !== path ||
+          !Array.isArray(res.active_forces) || !Number.isFinite(res.sim_time)) {
+        throw new Error(`The simulator did not confirm ${kind} for ${path}.`);
+      }
+      const verb = kind === "force" ? "Forced" : kind === "deposit" ? "Deposited" : "Released";
+      set({
+        activeForces: res.active_forces,
+        statusMessage: `${verb} ${path}${value == null ? "" : " = " + value} @ t=${res.sim_time}`,
+        errorMessage: null,
+      });
+      await get().refreshAll();
+    } catch (e) {
+      if (get().runGeneration === runGeneration) set({ statusMessage: null, errorMessage: String(e) });
+    }
+  }
+
   return {
     async refreshCoverage() {
+      const run = get().runGeneration;
       try {
         const coverageReport = await backend.getCoverage();
+        if (run !== get().runGeneration) return;
+        if (isTauriRuntime() && !coverageReport.source) {
+          set({ coverageReport: null, errorMessage: "Coverage source unavailable. Update the SV++ host." });
+          return;
+        }
         set({ coverageReport });
       } catch (e) {
-        set({ errorMessage: String(e) });
+        if (run === get().runGeneration) set({ coverageReport: null, errorMessage: String(e) });
       }
     },
 
     async refreshPower() {
+      const run = get().runGeneration;
       try {
         const powerReport = await backend.getPower();
+        if (run !== get().runGeneration) return;
+        // Legacy hosts synthesized telemetry without an availability flag.
+        if (isTauriRuntime() && powerReport.available == null) {
+          set({ powerReport: { ...powerReport, available: false } });
+          return;
+        }
         set({ powerReport });
       } catch (e) {
-        set({ errorMessage: String(e) });
+        if (run === get().runGeneration) set({ powerReport: null, errorMessage: String(e) });
       }
     },
 
     async refreshAssertions() {
+      const request = ++assertionRequest;
+      const run = get().runGeneration;
+      const current = () => request === assertionRequest && run === get().runGeneration;
       try {
         const assertionsReport = await backend.getAssertions();
-        set({ assertionsReport });
+        if (current()) set({ assertionsReport });
       } catch (e) {
-        set({ errorMessage: String(e) });
+        if (current()) set({ assertionsReport: null, errorMessage: String(e) });
+      }
+    },
+
+    async inspectFailure(selected) {
+      const run = get().runGeneration;
+      const request = ++inspectionRequest;
+      const current = () => request === inspectionRequest && run === get().runGeneration;
+      if (!get().assertionsReport) await get().refreshAssertions();
+      const { workspace, assertionsReport } = get();
+      if (!current() || !workspace || !assertionsReport) return;
+      // A selected row is tied to its report. Labels alone are not stable across runs.
+      if (selected && !assertionsReport.items.includes(selected)) return;
+      const failures = selected ? [selected] : assertionsReport.items;
+      let first: { tick: number; item: (typeof failures)[number] } | undefined;
+      for (const item of failures) {
+        const tick = item.first_fail_time;
+        if (item.fail_count <= 0 || tick == null || !Number.isSafeInteger(tick) ||
+            tick < 0 || tick > workspace.end_time) continue;
+        if (!first || tick < first.tick) first = { tick, item };
+      }
+      if (!first) {
+        set({ statusMessage: assertionsReport.failed
+          ? "No failure time recorded for this run."
+          : "No assertion failures recorded for this run." });
+        return;
+      }
+      const { tick, item } = first;
+      const vp = workspace.ui_state.viewport;
+      const end = Math.max(20, workspace.end_time);
+      const span = Math.min(end, Math.max(20, vp.t_end - vp.t_start));
+      const start = Math.min(end - span, Math.max(0, tick - Math.floor(span / 4)));
+      get().openDockPanel("waveform");
+      await get().focusTime(start, start + span, tick, vp.cursor_secondary);
+      const ws = get().workspace;
+      if (!current() || !ws || get().errorMessage ||
+          ws.ui_state.viewport.cursor_primary !== tick) return;
+      const detail = `${item.label} · C1 = ${tick} ${ws.time_unit_label ?? "ticks"}`;
+      const message = item.message ? ` · ${item.message}` : "";
+      // The host may return the first cached file for unknown paths. Only request
+      // the exact source key from this workspace. Preserve colons in Windows paths.
+      const loc = item.loc?.match(/^(.+):([1-9]\d*)$/);
+      const file = loc?.[1];
+      const line = Number(loc?.[2]);
+      if (!file || !ws.source_files.includes(file) || !Number.isSafeInteger(line)) {
+        set({ statusMessage: `${detail} · Source unavailable${message}` });
+        return;
+      }
+      try {
+        const source = await backend.getSourceFile(file);
+        if (!current() || get().workspace?.ui_state.viewport.cursor_primary !== tick) return;
+        if (source.path !== file || !source.text || line > source.text.split("\n").length) {
+          set({ statusMessage: `${detail} · Source unavailable${message}` });
+          return;
+        }
+        set({
+          sourcePath: file, sourceLine: line, sourceText: source.text, lastCodeTrace: null,
+          activeDockPanel: "source", statusMessage: `${detail} · ${item.loc}${message}`,
+        });
+      } catch (e) {
+        if (current()) set({ errorMessage: `${detail} · Source unavailable (${String(e)})` });
       }
     },
 
@@ -100,52 +210,15 @@ export function createPanelsAndSessionSlice(
         get().refreshCoverage(),
         get().refreshPower(),
         get().refreshAssertions(),
+        ...(get().activeDockPanel === "uvm" ? [get().refreshUvm()] : []),
         get().refreshDiagnostics(),
         get().refreshBreakpoints(),
       ]);
     },
 
-    async forceSignal(path, value) {
-      try {
-        const res = await backend.forceSignal(path, value);
-        set({
-          activeForces: res.active_forces,
-          statusMessage: `Forced ${path} = ${value} @ t=${res.sim_time}`,
-          errorMessage: null,
-        });
-        await get().refreshAll();
-      } catch (e) {
-        set({ errorMessage: String(e) });
-      }
-    },
-
-    async depositSignal(path, value) {
-      try {
-        const res = await backend.depositSignal(path, value);
-        set({
-          activeForces: res.active_forces,
-          statusMessage: `Deposited ${path} = ${value} @ t=${res.sim_time}`,
-          errorMessage: null,
-        });
-        await get().refreshAll();
-      } catch (e) {
-        set({ errorMessage: String(e) });
-      }
-    },
-
-    async releaseSignal(path) {
-      try {
-        const res = await backend.releaseSignal(path);
-        set({
-          activeForces: res.active_forces,
-          statusMessage: `Released ${path} @ t=${res.sim_time}`,
-          errorMessage: null,
-        });
-        await get().refreshAll();
-      } catch (e) {
-        set({ errorMessage: String(e) });
-      }
-    },
+    forceSignal: (path, value) => applySignalAction("force", path, value),
+    depositSignal: (path, value) => applySignalAction("deposit", path, value),
+    releaseSignal: (path) => applySignalAction("release", path),
 
     async addBreakpoint(bp) {
       try {
@@ -191,27 +264,12 @@ export function createPanelsAndSessionSlice(
       set({ statusMessage: `WCP colored ${ev.signal} → ${color}` });
     },
 
-    async reloadWorkspace() {
-      try {
-        const ws = await backend.reloadWorkspace();
-        const wave = await backend.getWaveformWindow();
-        set({
-          workspace: ws,
-          waveform: wave,
-          statusMessage: `Hot-reloaded ${ws.title} (preserved ${ws.ui_state.watched_signals.length} signals & cursors)`,
-          errorMessage: null,
-        });
-        await get().refreshPanels();
-      } catch (e) {
-        set({ errorMessage: String(e) });
-      }
-    },
-
     async runTraceLoads(signal, time) {
-      const ws = get().workspace;
+      const { workspace: ws, runGeneration } = get();
       const t = time ?? ws?.ui_state.viewport.cursor_primary ?? ws?.end_time ?? 0;
       try {
         const res = await backend.traceActiveLoads(signal, t);
+        if (get().runGeneration !== runGeneration) return null;
         const mappedHits = res.loads.map((l) => {
           const colon = l.source_loc.lastIndexOf(":");
           const lf = colon > 0 ? l.source_loc.slice(0, colon) : "";
@@ -262,7 +320,7 @@ export function createPanelsAndSessionSlice(
         }
         return res;
       } catch (e) {
-        set({ errorMessage: String(e) });
+        if (get().runGeneration === runGeneration) set({ errorMessage: String(e) });
         return null;
       }
     },
@@ -307,26 +365,45 @@ export function createPanelsAndSessionSlice(
     },
 
     async rewindToTime(time) {
+      get().beginRun();
+      const run = get().runGeneration;
+      set({ simBusy: true, statusMessage: null, errorMessage: null });
       try {
         const res = await backend.simRewind(time);
+        if (run !== get().runGeneration) return null;
+        const [workspace, waveform] = await Promise.all([
+          backend.getWorkspaceSummary(), backend.getWaveformWindow(),
+        ]);
+        if (run !== get().runGeneration) return null;
         set({
-          statusMessage: `Rewound simulation to t=${res.current_time} (ckpt=${res.restored_checkpoint_time})`,
-          errorMessage: null,
+          simBusy: false, workspace, waveform, activeForces: workspace.sim_control.active_forces ?? [],
+          lastCodeTrace: null, lastActiveLoads: null,
+          diffOverlay: null, whatIfResult: null,
+          statusMessage: res.used_snapshot
+            ? `Rewound to t=${res.current_time} from checkpoint ${res.restored_checkpoint_time}`
+            : `Replayed from time zero to t=${res.current_time}`,
         });
-        await get().refreshAll();
+        await get().refreshPanels();
         return res;
       } catch (e) {
-        set({ errorMessage: String(e) });
+        if (run === get().runGeneration) set({ simBusy: false, errorMessage: String(e) });
         return null;
       }
     },
 
     async refreshUvm() {
+      const run = get().runGeneration;
       try {
-        const rep = await backend.getUvmReport();
-        set({ uvmReport: rep });
-      } catch {
-        // keep previous UVM report
+        const uvmReport = await backend.getUvmReport();
+        if (run !== get().runGeneration) return;
+        // Legacy hosts synthesized telemetry without an availability flag.
+        if (isTauriRuntime() && uvmReport.available == null) {
+          set({ uvmReport: { ...uvmReport, available: false } });
+          return;
+        }
+        set({ uvmReport });
+      } catch (e) {
+        if (run === get().runGeneration) set({ uvmReport: null, errorMessage: String(e) });
       }
     },
 
@@ -335,7 +412,9 @@ export function createPanelsAndSessionSlice(
         const receipt = await backend.verifyRtlPatch(path, source);
         set((s) => ({
           lastVerifyReceipt: receipt,
-          statusMessage: `sv++ Verify Patch: ${receipt.summary}`,
+          statusMessage: receipt.schema === "svpp.verify_patch/2"
+            ? receipt.summary
+            : "Legacy snippet result. Rerun the original test.",
           errorMessage: null,
           copilotMessages: messageId
             ? s.copilotMessages.map((m) =>

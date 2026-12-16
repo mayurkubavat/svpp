@@ -57,6 +57,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.10.0" date="2026-12-16">
+      <description>
+        <p>Major IEEE 1800-2023 conformance release (790/831 unmodified corpus, 831/831 reviewed fixtures, 74/74 expected rejections, 23/23 operator precedence checks): replicated structure patterns, unpacked array copies/slices/subarrays, bounded queues and associative defaults, implicit nets, specialized class parameters and interface-class inheritance checks, sequence events, $isunbounded/$typename/file seek-tell-scan system functions, --preprocess-only, CLI verdict/JUnit controls, validated live forces, whole-project replay, compilation-unit indexing, and macOS asset catalog packaging.</p>
+      </description>
+    </release>
     <release version="1.9.1" date="2026-12-12">
       <description>
         <p>Per-worker epoch barrier for ParallelWavePool, per-launch CSPRNG bearer-token authentication and same-origin hardening for the local desktop RPC server, IEEE 1800-2023 semaphore FIFO handoff, dynamic unpacked-array bit/part-select NBA, arbitrary-width division/modulo/exponentiation, mixed signed/unsigned bitwise extension (via svlang/sdk v0.10.1), and svSource Code Browser / nested class-in-package tracing.</p>

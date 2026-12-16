@@ -61,7 +61,8 @@ export function WhatIfDrawer({
   ]);
   const [ticks, setTicks] = useState("20");
   const [atTimeInput, setAtTimeInput] = useState("");
-  const [livePath, setLivePath] = useState(fallbackSig);
+  const [selectedPath, setLivePath] = useState(fallbackSig);
+  const livePath = signals.some(s => s.path === selectedPath) ? selectedPath : "";
   const [liveVal, setLiveVal] = useState("8'h00");
 
   useEffect(() => {
@@ -157,6 +158,7 @@ export function WhatIfDrawer({
 
         {tab === "force" ? (
           <div className="whatif-form" data-testid="whatif-force-tab-body">
+            {!simAvailable && <p className="empty small">Open a design in the live simulator to change signal values.</p>}
             <div className="whatif-force-row">
               <select
                 className="mono small whatif-sig-select"
@@ -165,7 +167,7 @@ export function WhatIfDrawer({
                 value={livePath}
                 onChange={(e) => setLivePath(e.target.value)}
               >
-                {signals.length === 0 && <option value="">No signals</option>}
+                {!livePath && <option value="">{signals.length ? "Choose a signal" : "No signals"}</option>}
                 {signals.map((sig) => (
                   <option key={sig.path} value={sig.path}>
                     {sig.path} ({sig.width}b · {sig.value_at_c1})
@@ -201,7 +203,7 @@ export function WhatIfDrawer({
                 type="button"
                 className="btn welcome-primary-btn"
                 data-testid="drawer-apply-force"
-                disabled={!livePath || !liveVal.trim()}
+                disabled={!simAvailable || !livePath || !liveVal.trim()}
                 onClick={() => onForceSignal?.(livePath, liveVal.trim())}
               >
                 Apply Force
@@ -210,7 +212,7 @@ export function WhatIfDrawer({
                 type="button"
                 className="btn"
                 data-testid="drawer-apply-deposit"
-                disabled={!livePath || !liveVal.trim()}
+                disabled={!simAvailable || !livePath || !liveVal.trim()}
                 onClick={() => onDepositSignal?.(livePath, liveVal.trim())}
               >
                 Deposit (One-Shot)
@@ -219,7 +221,7 @@ export function WhatIfDrawer({
                 type="button"
                 className="btn"
                 data-testid="drawer-apply-release"
-                disabled={!livePath}
+                disabled={!simAvailable || !livePath}
                 onClick={() => onReleaseSignal?.(livePath)}
               >
                 Release Signal
@@ -247,11 +249,12 @@ export function WhatIfDrawer({
                       <tr key={af.path} data-testid={`drawer-active-force-${af.path}`}>
                         <td>{af.path}</td>
                         <td className="val-one strong">{af.value}</td>
-                        <td>{af.applied_at_time}</td>
+                        <td>{af.applied_at_time ?? "Unavailable"}</td>
                         <td>
                           <button
                             type="button"
                             className="mini-btn"
+                            disabled={!simAvailable}
                             onClick={() => onReleaseSignal?.(af.path)}
                           >
                             Release

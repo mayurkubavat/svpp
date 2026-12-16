@@ -71,6 +71,30 @@ bool IsOrderingMethod(ir::ArrayMethodKind k) noexcept {
          k == ir::ArrayMethodKind::kReverse || k == ir::ArrayMethodKind::kShuffle;
 }
 
+// A field named pop_front or pop_back is a valid read even through a const ref.
+// LowerLvalue checks writability before returning metadata, so consult the argument
+// slot to distinguish that case from an attempted mutation of a const collection.
+bool IsCollectionMutation(const lang::MemberExpr& mem, const Result<ir::IrLvalue>& lv,
+                          const LocalFrameBuilder* fb) {
+  ir::HvlKind kind;
+  if (lv.has_value()) {
+    kind = lv->hvl_kind;
+  } else {
+    const auto* id = std::get_if<lang::IdentExpr>(&mem.base->node);
+    if (id == nullptr || fb == nullptr || !fb->const_ref_names.contains(id->name)) {
+      return false;
+    }
+    const auto slot = fb->slot_by_name.find(id->name);
+    if (slot == fb->slot_by_name.end()) {
+      return false;
+    }
+    kind = (*fb->slots)[slot->second].hvl_kind;
+  }
+  return kind == ir::HvlKind::kQueue ||
+         (mem.member == "delete" &&
+          (kind == ir::HvlKind::kDynArray || kind == ir::HvlKind::kAssocArray));
+}
+
 struct ResolvedArrayReceiver {
   ArrayId fixed_array = ArrayId::Invalid();
   ir::HvlKind collection_kind = ir::HvlKind::kNone;
@@ -270,6 +294,19 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerArrayMethodExpr(const lang
 std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerBareArrayMethodExpr(
     const lang::MemberExpr& mem, std::optional<size_t> sidx, LocalFrameBuilder* fb,
     const std::string& pkg_ctx, SourceLoc loc) {
+  if (mem.member == "pop_front" || mem.member == "pop_back") {
+    auto lv = LowerLvalue(*mem.base, sidx, fb);
+    if (!IsCollectionMutation(mem, lv, fb)) {
+      return std::nullopt;
+    }
+    if (!lv.has_value()) {
+      return std::unexpected(std::move(lv).error());
+    }
+    ir::HvlMethodCallIrExpr mc;
+    SVPP_ASSIGN_OR_RETURN(mc.receiver, LowerExpr(*mem.base, sidx, fb, nullptr, pkg_ctx));
+    mc.method = mem.member;
+    return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(mc), .loc = loc});
+  }
   const auto kind_opt = ClassifyArrayMethod(mem.member);
   if (!kind_opt.has_value() || IsOrderingMethod(*kind_opt)) {
     return std::nullopt;
@@ -356,6 +393,20 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerArrayMethodStmt(const lang
     with_expr = call->array_with_expr.get();
   } else if (const auto* m = std::get_if<lang::MemberExpr>(&expr.node); m != nullptr) {
     mem = m;
+    if (m->member == "pop_front" || m->member == "pop_back" || m->member == "delete") {
+      auto lv = LowerLvalue(*m->base, sidx, fb);
+      if (!IsCollectionMutation(*m, lv, fb)) {
+        return std::nullopt;
+      }
+      if (!lv.has_value()) {
+        return std::unexpected(std::move(lv).error());
+      }
+      ir::HvlMethodCallIrStmt mc;
+      SVPP_ASSIGN_OR_RETURN(mc.receiver, LowerExpr(*m->base, sidx, fb, nullptr, pkg_ctx));
+      mc.receiver_lval = std::move(*lv);
+      mc.method = m->member;
+      return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(mc), .loc = loc});
+    }
   }
   if (mem == nullptr) {
     return std::nullopt;

@@ -513,6 +513,31 @@ std::string BuildDiffTracesEvidenceJson(const wavedb::EvidencePacket& pkt, size_
 
 }  // namespace detail
 
+yyjson_mut_val* StudioController::BuildActiveForcesJsonUnlocked(yyjson_mut_doc* doc) const {
+  auto* list = yyjson_mut_arr(doc);
+  if (kernel_ == nullptr) {
+    return list;
+  }
+  // Kernel state includes SV procedural force/release, which can supersede RPC actions.
+  for (const auto& force : kernel_->ActiveForces()) {
+    auto* item = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_strncpy(doc, item, "path", force.path.data(), force.path.size());
+    yyjson_mut_obj_add_strncpy(doc, item, "value", force.value.data(), force.value.size());
+    yyjson_mut_obj_add_str(doc, item, "kind", "force");
+    const auto it = std::ranges::find_if(active_forces_, [&](const ActiveForceState& entry) {
+      return entry.path == force.path && entry.value == force.value &&
+             entry.applied_at_time == kernel_->CurrentTime();
+    });
+    if (it != active_forces_.end()) {
+      yyjson_mut_obj_add_uint(doc, item, "applied_at_time", it->applied_at_time);
+    } else {
+      yyjson_mut_obj_add_null(doc, item, "applied_at_time");
+    }
+    yyjson_mut_arr_append(list, item);
+  }
+  return list;
+}
+
 std::string StudioController::BuildWorkspaceSummaryJsonUnlocked() const {
   const UiState st = ui_.Snapshot();
   const uint64_t c1 = st.viewport.cursor_primary.value_or(last_run_.end_time);
@@ -536,6 +561,7 @@ std::string StudioController::BuildWorkspaceSummaryJsonUnlocked() const {
     yyjson_mut_obj_add_null(doc, root, "demo_key");
   }
   yyjson_mut_obj_add_strncpy(doc, root, "source_path", source_path_.data(), source_path_.size());
+  yyjson_mut_obj_add_uint(doc, root, "source_revision", source_revision_);
   yyjson_mut_obj_add_uint(doc, root, "end_time", last_run_.end_time);
   detail::AddTimescaleFields(doc, root, design_.timescale.unit_exp,
                              design_.timescale.precision_exp);
@@ -578,10 +604,9 @@ std::string StudioController::BuildWorkspaceSummaryJsonUnlocked() const {
   yyjson_mut_obj_add_uint(doc, sc, "max_time", max_time_);
   yyjson_mut_obj_add_str(doc, sc, "backend", "cpp23-scalar");
   yyjson_mut_obj_add_bool(doc, sc, "under_ai", false);
-  const uint64_t forced_cnt = (kernel_ != nullptr)
-                                  ? static_cast<uint64_t>(kernel_->ActiveForces().size())
-                                  : static_cast<uint64_t>(active_forces_.size());
-  yyjson_mut_obj_add_uint(doc, sc, "forced_count", forced_cnt);
+  auto* active = BuildActiveForcesJsonUnlocked(doc);
+  yyjson_mut_obj_add_uint(doc, sc, "forced_count", yyjson_mut_arr_size(active));
+  yyjson_mut_obj_add_val(doc, sc, "active_forces", active);
   yyjson_mut_obj_add_val(doc, root, "sim_control", sc);
 
   yyjson_mut_obj_add_val(doc, root, "mcp_decision_ids", yyjson_mut_arr(doc));

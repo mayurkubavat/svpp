@@ -28,6 +28,28 @@ namespace {
   return ss.str();
 }
 
+TEST(SvppCodeCovTest, UcisPreservesScaledTicksAndOmitsAmbiguousRoot) {
+  svpp::ir::SimDesign design;
+  design.timescale.precision_exp = -11;
+  design.scopes.emplace_back().module_name = "a&b";
+  svpp::sim::CodeCoverageReport report;
+  const auto file = std::filesystem::temp_directory_path() / "svpp_scaled_ticks.xml";
+  report.SetRunContext(design, UINT64_MAX);
+  ASSERT_TRUE(svpp::sim::WriteCodeCoverageUcisXml(report, file.string()).has_value());
+  const auto xml = ReadFileText(file);
+  EXPECT_TRUE(xml.contains(R"(simtime="184467440737095516150" timeunit="ps")"));
+  EXPECT_TRUE(xml.contains(R"(moduleName="a&amp;b")"));
+
+  design.scopes.emplace_back().module_name = "second";
+  design.timescale.precision_exp = -10;
+  report.SetRunContext(design, 0);
+  ASSERT_TRUE(svpp::sim::WriteCodeCoverageUcisXml(report, file.string()).has_value());
+  const auto zero = ReadFileText(file);
+  EXPECT_TRUE(zero.contains(R"(simtime="0" timeunit="ps")"));
+  EXPECT_FALSE(zero.contains("moduleName="));
+  std::filesystem::remove(file);
+}
+
 TEST(SvppCodeCovTest, DeterministicLineBranchToggleAndEnumFsmCoverage) {
   constexpr const char* kSrc = R"sv(
 module fsm_alu_dut (
@@ -380,12 +402,14 @@ endmodule
   auto res = kernel.Run();
   ASSERT_TRUE(res.has_value()) << res.error().Format();
 
-  const svpp::sim::CodeCoverageReport crep = code_cov.BuildReport();
+  auto crep = code_cov.BuildReport();
+  crep.SetRunContext(*design, kernel.CurrentTime());
   const auto ucis_path = std::filesystem::temp_directory_path() / "svpp_unified_ucis_test.xml";
   auto st = svpp::fc4sc_adapter::SaveUnifiedUcis(fc4sc_cov.get(), &crep, ucis_path.string());
   ASSERT_TRUE(st.has_value()) << st.error().Format();
 
   const std::string xml = ReadFileText(ucis_path);
+  EXPECT_TRUE(xml.contains(R"(simtime="20" timeunit="ns")"));
   EXPECT_NE(xml.find("<covergroupCoverage>"), std::string::npos);
   EXPECT_NE(xml.find("<statementCoverage>"), std::string::npos);
   EXPECT_NE(xml.find("<branchCoverage>"), std::string::npos);
@@ -410,7 +434,7 @@ TEST(SvppCodeCovTest, CliCodeCovFlagsProduceSummaryJsonAndUcis) {
   const auto out_file = tmp_dir / "stdout.txt";
   {
     std::ofstream f(sv_file);
-    f << "module top;\n"
+    f << "`timescale 1ns/100ps\nmodule measured_dut;\n"
       << "  logic [1:0] x = 2'd0;\n"
       << "  logic y;\n"
       << "  assign y = (x == 2'd1) ? 1'b1 : 1'b0;\n"
@@ -442,6 +466,8 @@ TEST(SvppCodeCovTest, CliCodeCovFlagsProduceSummaryJsonAndUcis) {
   const std::string ucis_txt = ReadFileText(ucis_file);
   EXPECT_NE(ucis_txt.find("<ucis:UCIS"), std::string::npos);
   EXPECT_NE(ucis_txt.find("<toggleCoverage>"), std::string::npos);
+  EXPECT_TRUE(ucis_txt.contains(R"(simtime="15000" timeunit="ps")"));
+  EXPECT_TRUE(ucis_txt.contains(R"(moduleName="measured_dut")"));
 
   std::filesystem::remove_all(tmp_dir);
 }

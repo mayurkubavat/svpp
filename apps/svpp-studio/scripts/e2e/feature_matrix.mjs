@@ -151,7 +151,7 @@ export const FEATURE_COVERAGE_MATRIX = [
   { id: "F-79", suite: "phase3", layer: "L3", feature: "Simulation Rewind & Marching Mode: `sv++ studio rewind <t>` deterministic checkpoint reverse-debug" },
   { id: "F-80", suite: "phase3", layer: "L2", feature: "UVM & RAL Inspector: live Topology, Objections & RAL mirror-drift table (`svpp.uvm/1`)" },
   { id: "F-81", suite: "phase3", layer: "L2", feature: "Coverage-Hole-to-Waveform: hole-effect priority & one-click `+ Wave` witness loading" },
-  { id: "F-82", suite: "phase3", layer: "L3", feature: "Verifiable AI Playbooks: closed-loop in-memory C++23 `verify_rtl_patch` PASS/FAIL receipts" },
+  { id: "F-82", suite: "phase3", layer: "L3", feature: "Isolated snippet checks report failure or unverified status without claiming an original test rerun" },
 ];
 
 // -----------------------------------------------------------------------------

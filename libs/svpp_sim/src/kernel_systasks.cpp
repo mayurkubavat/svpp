@@ -18,6 +18,14 @@ namespace svpp::sim {
 using namespace detail;
 
 int32_t Kernel::Impl::ExecFopen(std::string_view path_str, std::string_view mode_str) {
+  if (!owner_kernel_->options_.allow_sv_file_io) {
+    // Expression evaluation returns a descriptor. Propagate the error through the scheduler.
+    if (!runtime_error) {
+      runtime_error = Error::Make(ErrorCode::kIo, "Simulator file I/O disabled for $fopen");
+    }
+    stop_requested = true;
+    return 0;
+  }
   std::filesystem::path p(path_str);
   if (p.is_relative() && !active_work_dir.empty()) {
     p = active_work_dir / p;
@@ -35,12 +43,15 @@ int32_t Kernel::Impl::ExecFopen(std::string_view path_str, std::string_view mode
     om = std::ios::out | std::ios::app;
   } else if (mode_str == "a+" || mode_str == "a+b" || mode_str == "ab+") {
     om = std::ios::in | std::ios::out | std::ios::app;
+  } else {
+    return 0;
   }
   if (mode_str.find('b') != std::string_view::npos) {
     om |= std::ios::binary;
   }
   auto of = std::make_unique<OpenFile>();
   of->mode = std::string(mode_str);
+  of->readable = (om & std::ios::in) != std::ios::openmode{};
   of->stream.open(p, om);
   if (!of->stream.is_open()) {
     return 0;
@@ -50,106 +61,51 @@ int32_t Kernel::Impl::ExecFopen(std::string_view path_str, std::string_view mode
   return fd;
 }
 
-int32_t Kernel::Impl::ExecFscanfImpl(const ir::SimDesign& design, int32_t fd,
-                                     std::string_view fmt_str,
-                                     const std::vector<std::optional<ir::IrLvalue>>& out_lvals,
-                                     size_t lval_offset, std::vector<Logic4>& target_locs,
-                                     uint64_t now) {
-  const auto fit = open_files.find(fd);
-  if (fit == open_files.end() || !fit->second->stream.is_open()) {
+int32_t Kernel::Impl::ExecFilePosition(ir::SysFuncKind kind, int32_t fd, int32_t arg,
+                                       int32_t origin) {
+  using K = ir::SysFuncKind;
+  const auto it = open_files.find(fd);
+  if (it == open_files.end())
     return -1;
+  auto& file = *it->second;
+  auto& stream = file.stream;
+  if (kind == K::kUngetc) {
+    if (!file.readable || arg == -1 || file.pushed)
+      return -1;
+    file.pushed = static_cast<unsigned char>(arg);
+    stream.clear();
+    return 0;  // IEEE 1800 §21.3.4.1 returns status, independent of the pushed byte.
   }
-  std::fstream& fs = fit->second->stream;
-  if (fs.peek() == std::char_traits<char>::eof()) {
+  if (kind == K::kFgetc) {
+    if (!file.readable)
+      return -1;
+    if (file.pushed) {
+      const auto byte = *file.pushed;
+      file.pushed.reset();
+      return byte;
+    }
+    return stream.get();
+  }
+  // Filebuf has one joint read/write position. Access it directly so
+  // ftell after EOF and positioning on a write-only descriptor both work.
+  auto* buf = stream.rdbuf();
+  if (kind == K::kFtell) {
+    const std::streamoff at = buf->pubseekoff(0, std::ios::cur);
+    if (at < 0 || at > INT32_MAX)
+      return -1;
+    return static_cast<int32_t>(at) - static_cast<int32_t>(file.pushed.has_value());
+  }
+  if (origin < 0 || origin > 2)
     return -1;
-  }
-  int32_t matched = 0;
-  size_t arg_idx = lval_offset;
-  for (size_t i = 0; i < fmt_str.size(); ++i) {
-    const char ch = fmt_str[i];
-    if (std::isspace(static_cast<unsigned char>(ch)) != 0) {
-      fs >> std::ws;
-      continue;
-    }
-    if (ch != '%' || i + 1 >= fmt_str.size()) {
-      fs >> std::ws;
-      if (fs.peek() == static_cast<unsigned char>(ch)) {
-        (void)fs.get();
-      }
-      continue;
-    }
-    ++i;
-    while (i < fmt_str.size() && std::isdigit(static_cast<unsigned char>(fmt_str[i])) != 0) {
-      ++i;
-    }
-    if (i >= fmt_str.size()) {
-      break;
-    }
-    const char spec = static_cast<char>(std::tolower(static_cast<unsigned char>(fmt_str[i])));
-    if (spec == '%') {
-      if (fs.peek() == '%') {
-        (void)fs.get();
-      }
-      continue;
-    }
-    if (arg_idx >= out_lvals.size()) {
-      break;
-    }
-    const std::optional<ir::IrLvalue>& dst = out_lvals[arg_idx++];
-    if (spec == 's') {
-      std::string tok;
-      if (!(fs >> tok)) {
-        break;
-      }
-      if (dst.has_value() && mut_state_for_calls_ != nullptr) {
-        CommitBlockingLvalue(design, *mut_state_for_calls_, *dst, Logic4::Zero(dst->width),
-                             target_locs, now, current_proc_, std::string_view(tok));
-      }
-      ++matched;
-    } else if (spec == 'c') {
-      int cval = fs.get();
-      if (cval == std::char_traits<char>::eof()) {
-        break;
-      }
-      if (dst.has_value() && mut_state_for_calls_ != nullptr) {
-        CommitBlockingLvalue(design, *mut_state_for_calls_, *dst,
-                             Logic4::FromU64(dst->width, static_cast<uint64_t>(cval), false),
-                             target_locs, now, current_proc_);
-      }
-      ++matched;
-    } else if (spec == 'd' || spec == 'u' || spec == 'h' || spec == 'x' || spec == 'o' ||
-               spec == 'b') {
-      std::string tok;
-      if (!(fs >> tok)) {
-        break;
-      }
-      uint32_t w = dst.has_value() ? dst->width : 32u;
-      bool sg = dst.has_value() ? dst->is_signed : (spec == 'd');
-      Logic4 parsed = Logic4::Zero(w, sg);
-      if (spec == 'd') {
-        const int64_t v = std::strtoll(tok.c_str(), nullptr, 10);
-        parsed = Logic4::FromI64(w, v, sg);
-      } else if (spec == 'u') {
-        const uint64_t v = std::strtoull(tok.c_str(), nullptr, 10);
-        parsed = Logic4::FromU64(w, v, sg);
-      } else if (spec == 'h' || spec == 'x') {
-        const uint64_t v = std::strtoull(tok.c_str(), nullptr, 16);
-        parsed = Logic4::FromU64(w, v, sg);
-      } else if (spec == 'o') {
-        const uint64_t v = std::strtoull(tok.c_str(), nullptr, 8);
-        parsed = Logic4::FromU64(w, v, sg);
-      } else if (spec == 'b') {
-        const uint64_t v = std::strtoull(tok.c_str(), nullptr, 2);
-        parsed = Logic4::FromU64(w, v, sg);
-      }
-      if (dst.has_value() && mut_state_for_calls_ != nullptr) {
-        CommitBlockingLvalue(design, *mut_state_for_calls_, *dst, parsed, target_locs, now,
-                             current_proc_);
-      }
-      ++matched;
-    }
-  }
-  return matched;
+  const auto dir = origin == 0 ? std::ios::beg : origin == 1 ? std::ios::cur : std::ios::end;
+  std::streamoff offset = arg;
+  if (origin == 1 && file.pushed)
+    --offset;
+  if (buf->pubseekoff(offset, dir) == std::streampos(-1))
+    return -1;
+  stream.clear();
+  file.pushed.reset();
+  return 0;
 }
 
 Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(
@@ -185,7 +141,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(
 
   // Bind input & inout/ref argument values.
   for (size_t i = 0; i < sub.args.size() && i < call.args.size(); ++i) {
-    if (sub.args[i].dir != ir::ArgDir::kOutput) {
+    if (NeedsArgumentValue(sub.args[i].dir, *call.args[i])) {
       const EvalVal av = EvalExpr(design, state, *call.args[i], caller_locals, now, rec_depth + 1,
                                   sub.args[i].width);
       if (runtime_error.has_value() || stop_requested) {
@@ -202,7 +158,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(
                   sub.locals[slot].hvl_kind == ir::HvlKind::kQueue ||
                   sub.locals[slot].hvl_kind == ir::HvlKind::kDynArray)) {
         flocs[slot] = CloneContainerIfNeeded(sub.locals[slot].hvl_kind,
-                                             InferReceiverHvlKind(design, *call.args[i]), av.logic);
+                                             InferReceiverHvlKind(design, *call.args[i]), av.logic,
+                                             sub.locals[slot].queue_capacity);
       } else {
         flocs[slot] = ResizeForAssign(av.logic, sub.args[i].width, sub.args[i].is_signed);
       }
@@ -211,8 +168,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(
 
   const auto& effective_lvals =
       (override_arg_lvals != nullptr) ? *override_arg_lvals : call.arg_lvals;
-  const auto ref_bindings =
-      BuildRefBindings(sub, effective_lvals, caller_locals_for_calls_, std::nullopt);
+  const auto ref_bindings = BuildRefBindings(sub, effective_lvals, caller_locals_for_calls_,
+                                             std::nullopt, design, state, now);
 
   bool returned = false;
   bool broke = false;
@@ -305,7 +262,12 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
                                       lv->slot < active_ref_bindings_->size() &&
                                       (*active_ref_bindings_)[lv->slot].has_value());
             if (lv != nullptr && !is_ref_slot) {
-              WriteLocalLval(*lv, qh, locals, design, state, now, rec_depth);
+              const auto capacity =
+                  lv->slot < sub.locals.size() ? sub.locals[lv->slot].queue_capacity : 0u;
+              WriteLocalLval(
+                  *lv,
+                  CloneContainerIfNeeded(ir::HvlKind::kQueue, ir::HvlKind::kQueue, qh, capacity),
+                  locals, design, state, now, rec_depth);
             } else if (mut_state_for_calls_ != nullptr) {
               CommitBlockingLvalue(design, *mut_state_for_calls_, node.lhs, qh, locals, now,
                                    current_proc_, std::nullopt, ir::HvlKind::kQueue);
@@ -335,8 +297,10 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
                                design, state, now, rec_depth);
               } else {
                 const ir::HvlKind lhk = ResolveLvalHvlKind(design, node.lhs);
-                WriteLocalLval(*lv, CloneContainerIfNeeded(lhk, rhs_hk, rhs.logic), locals, design,
-                               state, now, rec_depth);
+                const auto capacity =
+                    lv->slot < sub.locals.size() ? sub.locals[lv->slot].queue_capacity : 0u;
+                WriteLocalLval(*lv, CloneContainerIfNeeded(lhk, rhs_hk, rhs.logic, capacity),
+                               locals, design, state, now, rec_depth);
               }
             } else if (mut_state_for_calls_ != nullptr) {
               CommitBlockingLvalue(
@@ -482,7 +446,7 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
               }
             }
             for (size_t i = 0; i < nested.args.size() && i < node.args.size(); ++i) {
-              if (nested.args[i].dir != ir::ArgDir::kOutput) {
+              if (NeedsArgumentValue(nested.args[i].dir, *node.args[i])) {
                 const EvalVal av = EvalExpr(design, state, *node.args[i], locals, now,
                                             rec_depth + 1, nested.args[i].width);
                 if (runtime_error.has_value() || stop_requested) {
@@ -492,6 +456,11 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
                 if (slot < nested.locals.size() &&
                     nested.locals[slot].hvl_kind == ir::HvlKind::kString) {
                   nlocs[slot] = Logic4::FromU64(64, InternLocalString(av.str), false);
+                } else if (slot < nested.locals.size() && nested.args[i].dir != ir::ArgDir::kRef &&
+                           nested.locals[slot].hvl_kind == ir::HvlKind::kQueue) {
+                  nlocs[slot] = CloneContainerIfNeeded(
+                      ir::HvlKind::kQueue, InferReceiverHvlKind(design, *node.args[i]), av.logic,
+                      nested.locals[slot].queue_capacity);
                 } else if (nested.args[i].is_real) {
                   const double dv = EvalValAsDouble(av);
                   nlocs[slot] = Logic4::FromU64(64, std::bit_cast<uint64_t>(dv), false);
@@ -500,7 +469,8 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
                 }
               }
             }
-            const auto nrefs = BuildRefBindings(nested, node.arg_lvals, &locals, std::nullopt);
+            const auto nrefs =
+                BuildRefBindings(nested, node.arg_lvals, &locals, std::nullopt, design, state, now);
             bool nr = false;
             bool nb = false;
             bool nc = false;
@@ -804,6 +774,31 @@ void Kernel::Impl::EvalCombinationalIntoLog(const ir::SimDesign& design, const S
   }
 }
 
+namespace {
+
+// IEEE 1800-2023 §21.2.1.7. The low byte is the last character. A null byte
+// occupies a space, except that an explicit field width strips leading nulls.
+std::string FormatPackedString(const Logic4& value, bool trim) {
+  const auto words = value.ValWords();
+  const auto unknown = value.XzWords();
+  const size_t bytes = (static_cast<size_t>(value.Width()) + 7u) / 8u;
+  std::string text;
+  text.reserve(bytes);
+  for (size_t i = bytes; i != 0; --i) {
+    const size_t byte = i - 1u;
+    const size_t word = byte / 4u;
+    const uint32_t known_bits = words[word] & ~unknown[word];
+    const auto ch = static_cast<char>((known_bits >> (8u * (byte % 4u))) & 0xffu);
+    if (ch == 0 && trim && text.empty()) {
+      continue;
+    }
+    text.push_back(ch == 0 ? ' ' : ch);
+  }
+  return text;
+}
+
+}  // namespace
+
 std::string Kernel::Impl::FormatDisplayArgs(const ir::SimDesign& design, const StateBuffer& state,
                                             const std::vector<ir::IrExprPtr>& args,
                                             const std::vector<Logic4>& locals, uint64_t now) {
@@ -876,10 +871,18 @@ std::string Kernel::Impl::FormatDisplayArgs(const ir::SimDesign& design, const S
       if (i >= args.size()) {
         break;
       }
-      const EvalVal arg = EvalExpr(design, state, *args[i++], locals, now, 0);
+      const auto& source = *args[i++];
+      const EvalVal arg = EvalExpr(design, state, source, locals, now, 0);
       switch (spec) {
         case 'd':
-          out += apply_pad(FormatDecimal(arg.logic, zero_width), true);
+          if (arg.is_real) {
+            // §6.12.1 rounds ties away from zero. Integer zero has no sign.
+            // Format directly to avoid narrowing a large real to a host integer.
+            const double rounded = std::round(arg.real_val);
+            out += apply_pad(rounded == 0.0 ? "0" : fmt::format("{:.0f}", rounded), true);
+          } else {
+            out += apply_pad(FormatDecimal(arg.logic, zero_width), true);
+          }
           break;
         case 'h':
         case 'x':
@@ -903,9 +906,37 @@ std::string Kernel::Impl::FormatDisplayArgs(const ir::SimDesign& design, const S
           out +=
               FormatRealDisplay(EvalValAsDouble(arg), spec, has_width, field_width, has_prec, prec);
           break;
-        case 's':
-          out += arg.is_string ? arg.str : FormatHex(arg.logic, true);
+        case 's': {
+          const auto text = arg.is_string ? arg.str : FormatPackedString(arg.logic, has_width);
+          if (field_width > text.size()) {
+            out.append(field_width - text.size(), ' ');
+          }
+          out += text;
           break;
+        }
+        case 'p': {
+          const auto& layout = source.tagged_print;
+          if (!layout) {
+            out += FormatDecimal(arg.logic, zero_width);
+            break;
+          }
+          const auto tag =
+              ExtractSlice(arg.logic, layout->tag_lsb, layout->tag_width, false).ToU64();
+          if (!tag || *tag >= layout->members.size()) {
+            out.push_back('x');
+            break;
+          }
+          const auto& field = layout->members[*tag];
+          out += "'{" + field.name;
+          if (field.width != 0u) {
+            const auto payload =
+                ExtractSlice(arg.logic, field.lsb_offset, field.width, field.is_signed);
+            out.push_back(':');
+            out += FormatDecimal(payload, true);
+          }
+          out.push_back('}');
+          break;
+        }
         case 'c':
           out.push_back(static_cast<char>(arg.logic.ToU64().value_or(0) & 0xFFu));
           break;
@@ -931,6 +962,11 @@ std::string Kernel::Impl::FormatDisplay(const ir::SimDesign& design, const State
 Status Kernel::Impl::ExecReadMem(const ir::SimDesign& design, StateBuffer& state,
                                  const ir::ReadMemIrStmt& rm, const std::vector<Logic4>& locals,
                                  uint64_t now, const std::filesystem::path& work_dir) {
+  if (!owner_kernel_->options_.allow_sv_file_io) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kIo, rm.is_hex ? "Simulator file I/O disabled for $readmemh"
+                                              : "Simulator file I/O disabled for $readmemb"));
+  }
   const EvalVal fn = EvalExpr(design, state, *rm.filename_expr, locals, now, 0);
   std::filesystem::path fpath(fn.str);
   if (fpath.is_relative()) {

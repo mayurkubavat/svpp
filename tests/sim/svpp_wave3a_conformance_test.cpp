@@ -173,6 +173,235 @@ endmodule
             "DERIVED r=2.000 r2=3.500\n");
 }
 
+TEST(SvppWave3aTest, FixedPatternsRejectIncorrectLengthsAtEachLevel) {
+  for (const char* body :
+       {"pair_t p[1:0] = '{0,0,1,1};", "pair_t p[1:0] = '{0,1};", "pair_t p[1:0] = '{0:0,1:1};",
+        "pair_t p[1:0]; initial p = '{0,0,1,1};", "pair_t p[1:0] = '{'{1,2}};",
+        "pair_t p[1:0] = '{'{1},'{2,3}};", "pair_t p[1:0] = '{'{1,2},'{3,4,5}};",
+        "int words[2][2] = '{'{1,2},'{3}};", "int words[2][2]; initial words = '{1,2,3,4};",
+        "int words[3] = '{2{6,7}};", "int words[1]; initial words = '{'{1,2}};",
+        "int words[2] = '{0:1,0:2,default:0};", "int words[2] = '{2:1,default:0};",
+        "int words[2] = '{0:1};"}) {
+    SCOPED_TRACE(body);
+    const std::string src = std::string("module top; typedef struct { int a; int b; } pair_t;\n") +
+                            body + "\nendmodule";
+    const auto result = CompileSv(src, "wrong_shape.sv");
+    ASSERT_FALSE(result.Ok());
+    EXPECT_NE(FormatDiags(result).find("assignment pattern"), std::string::npos)
+        << FormatDiags(result);
+    EXPECT_NE(FormatDiags(result).find("(L2)"), std::string::npos) << FormatDiags(result);
+  }
+}
+
+TEST(SvppWave3aTest, FixedPatternsPreserveNestedShapeAndIndexDirection) {
+  constexpr const char* kSrc = R"sv(
+    module top;
+      typedef struct { int a; int b; } pair_t;
+      localparam int N = 2;
+      pair_t p[2:1] = '{'{10,11},'{20,21}};
+      pair_t q[3:4] = '{3:'{a:4,b:5},default:'{6,7}};
+      int arr[2:1][3:4] = '{N{'{3,4}}};
+      int matrix[2][2] = '{0:'{1,2},default:3};
+      logic [7:0] packed_byte[1] = '{{2{4'ha}}};
+      initial begin
+        $display("decl=%0d %0d %0d %0d",p[2].a,p[2].b,p[1].a,p[1].b);
+        $display("key=%0d %0d %0d %0d",q[3].a,q[3].b,q[4].a,q[4].b);
+        p = '{N{'{1,2}}};
+        $display("repeat=%0d %0d %0d %0d",p[2].a,p[2].b,p[1].a,p[1].b);
+        q = '{4:'{2{8}},default:'{7,9}};
+        $display("stmt=%0d %0d %0d %0d",q[3].a,q[3].b,q[4].a,q[4].b);
+        $display("matrix=%0d %0d %0d %0d",matrix[0][0],matrix[0][1],matrix[1][0],matrix[1][1]);
+        $display("dims=%0d %0d %0d %0d byte=%h",
+                 arr[2][3],arr[2][4],arr[1][3],arr[1][4],packed_byte[0]);
+      end
+    endmodule
+  )sv";
+  auto result = CompileSv(kSrc, "fixed_patterns.sv");
+  ASSERT_FALSE(result.diagnostics.HasErrors()) << FormatDiags(result);
+  ASSERT_TRUE(result.design.has_value());
+  for (auto backend : {svpp::sim::BackendKind::kCpuScalar, svpp::sim::BackendKind::kCpuParallel}) {
+    RunOptions opts;
+    opts.backend = backend;
+    opts.threads = 4;
+    Kernel kernel(*result.design, opts);
+    auto run = kernel.Run();
+    ASSERT_TRUE(run.has_value()) << run.error().Format();
+    EXPECT_EQ(run->stdout_text,
+              "decl=10 11 20 21\nkey=4 5 6 7\nrepeat=1 2 1 2\n"
+              "stmt=7 9 8 8\nmatrix=1 2 3 3\ndims=3 4 3 4 byte=aa\n");
+  }
+}
+
+TEST(SvppWave3aTest, FixedArrayCopiesAndEqualityFollowDeclarationOrder) {
+  constexpr const char* kSrc = R"sv(
+    module top;
+     int src[3:0], dst[0:3];
+     int a[2][3][4], b[2][3][4];
+     int pos;
+     logic x[2], y[2];
+     byte signed_bytes[2];
+     bit signed [7:0] signed_bits[2];
+     initial begin
+       signed_bits = '{42,120};
+       signed_bytes = signed_bits;
+       $display("equiv %0d %0d",signed_bytes[0],signed_bytes[1]);
+       src = '{11,22,33,44};
+       begin
+         bit [7:0] src;
+         src = 8'ha5;
+         src[1] = 1;
+         $display("shadow %h %b",src,src[1]);
+       end
+       dst = src;
+       $display("copy %0d %0d %0d %0d", dst[0],dst[1],dst[2],dst[3]);
+       pos = 3;
+       dst[1+:3] = src[pos -: 3];
+       $display("indexed %0d %0d %0d %0d",dst[0],dst[1],dst[2],dst[3]);
+       dst = src;
+       dst[1:3] = dst[0:2];
+       $display("overlap %0d %0d %0d %0d",dst[0],dst[1],dst[2],dst[3]);
+       $display("eq %b %b %b",dst[1:3]==src[3:1],dst[1:3]!=src[3:1],dst==src);
+       a[0][2][0]=5; a[0][2][1]=6; a[0][2][2]=7; a[0][2][3]=8;
+       b[1][1]=a[0][2];
+       $display("sub %0d %0d %0d %0d",b[1][1][0],b[1][1][1],b[1][1][2],b[1][1][3]);
+       dst[1:3] <= src[2:0]; #1;
+       $display("nba %b",src==dst);
+       pos = 0;
+       dst[0:1] = src[pos++ +: 2];
+       $display("once %0d %0d %0d",pos,dst[0],dst[1]);
+       x = '{1'bx,1'b1};
+       y = x;
+       $display("unknown %b %b",x==y,x===y);
+     end
+    endmodule
+  )sv";
+  auto result = CompileSv(kSrc, "arr_views.sv");
+  ASSERT_FALSE(result.diagnostics.HasErrors()) << FormatDiags(result);
+  ASSERT_TRUE(result.design.has_value());
+  for (auto backend : {svpp::sim::BackendKind::kCpuScalar, svpp::sim::BackendKind::kCpuParallel}) {
+    RunOptions opts;
+    opts.backend = backend;
+    opts.threads = 4;
+    Kernel kernel(*result.design, opts);
+    auto run = kernel.Run();
+    ASSERT_TRUE(run.has_value()) << run.error().Format();
+    EXPECT_EQ(
+        run->stdout_text,
+        "equiv 42 120\nshadow a7 1\ncopy 11 22 33 44\nindexed 11 11 22 33\noverlap 11 11 22 33\n"
+        "eq 1 0 0\nsub 5 6 7 8\nnba 1\nonce 1 33 44\nunknown x 1\n");
+  }
+}
+
+TEST(SvppWave3aTest, FixedArrayStructureReplicationPreservesMemberElements) {
+  constexpr const char* kSrc = R"sv(
+    module top;
+      struct {int X,Y,Z;} XYZ = '{3{1}};
+      typedef struct {int value;} word_t;
+      typedef struct {int a,b[4];} ab_t;
+      typedef struct {int a,b[5:2];} desc_t;
+      int a,b,c;
+      initial begin
+        ab_t v1[1:0] [2:0];
+        desc_t reverse_order[1];
+        repeat (2) begin
+          static word_t retained[1] = '{'{3}};
+          $display("retained %0d",retained[0].value);
+          retained[0].value = 8;
+        end
+        a = 11; b = 22; c = 33;
+        v1 = '{2{'{3{'{a,'{2{b,c}}}}}}};
+        reverse_order = '{'{a,'{2{b,c}}}};
+        reverse_order[0].b[3] = 44;
+        $display("reverse %0d %0d %0d",reverse_order[0].b[5],reverse_order[0].b[3],reverse_order[0].b[2]);
+        $display("struct %0d %0d %0d",XYZ.X,XYZ.Y,XYZ.Z);
+        $display("nested %0d %0d %0d %0d %0d",v1[1][2].a,v1[0][0].b[0],v1[1][1].b[1],v1[1][0].b[2],v1[0][2].b[3]);
+      end
+    endmodule
+  )sv";
+  auto result = CompileSv(kSrc, "arr_repl.sv");
+  ASSERT_FALSE(result.diagnostics.HasErrors()) << FormatDiags(result);
+  ASSERT_TRUE(result.design.has_value());
+  for (auto backend : {svpp::sim::BackendKind::kCpuScalar, svpp::sim::BackendKind::kCpuParallel}) {
+    RunOptions opts;
+    opts.backend = backend;
+    opts.threads = 4;
+    Kernel kernel(*result.design, opts);
+    auto run = kernel.Run();
+    ASSERT_TRUE(run.has_value()) << run.error().Format();
+    EXPECT_EQ(run->stdout_text,
+              "retained 3\nretained 8\nreverse 22 44 33\nstruct 1 1 1\nnested 11 22 33 22 33\n");
+  }
+}
+
+TEST(SvppWave3aTest, FixedArrayCopiesRejectIncompatibleTypesShapesAndDirections) {
+  for (const char* body :
+       {"int a[2]; int unsigned b[2]; initial a = b;", "bit a[2]; logic b[2]; initial a = b;",
+        "real a[2]; longint b[2]; initial a = b;", "int a[2], b[3]; initial a = b;",
+        "int a[2][2], b[4]; initial a = b;", "int a[3:0], b[2]; initial b = a[1:2];",
+        "int a[3:0], b[2]; initial b = a[1+:0];"}) {
+    SCOPED_TRACE(body);
+    const auto result = CompileSv(std::string("module top; ") + body + " endmodule", "shape.sv");
+    EXPECT_FALSE(result.Ok());
+    EXPECT_NE(FormatDiags(result).find("unpacked array"), std::string::npos) << FormatDiags(result);
+  }
+}
+
+TEST(SvppWave3aTest, PackedStringDisplayHonorsWidthAndByteOrder) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  bit [111:0] a;
+  bit [111:0] b;
+  initial begin
+    a = "Test";
+    b = "TEST";
+    $display("<%s>|<%0s>|<%6s>|<%2s>", a, a, a, a);
+    $display("<%0s>|<%0s>|<%0s>|<%0s>", {a,b}, 24'b0, 24'h410042, 16'h4100);
+    $display("<%0s>|<%0s>|<%s>|<%0s>", 12'h041, 16'b0100000x_0100001z, "ok", 16'h2041);
+    $display("mask=%b",16'b0100000x_0100001z);
+  end
+endmodule
+)sv";
+
+  auto res = CompileSv(kSrc, "wave3a_display_packed.sv");
+  ASSERT_FALSE(res.diagnostics.HasErrors()) << FormatDiags(res);
+  ASSERT_TRUE(res.design.has_value());
+  Kernel k(*res.design);
+  auto run = k.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(run->stdout_text,
+            "<          Test>|<Test>|<  Test>|<Test>\n"
+            "<Test          TEST>|<>|<A B>|<A >\n"
+            "<A>|<@B>|<ok>|< A>\n"
+            "mask=0100000x0100001z\n");
+}
+
+TEST(SvppWave3aTest, DecimalDisplayRoundsRealValuesInsteadOfPrintingTheirBits) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  real neg;
+  initial begin
+    neg = -2.5;
+    $display("math=%d,%d", $sqrt(9), $log10(100));
+    $display("rounded=%0d,%0d,%0d,%0d,%05d", 2.5, neg, 0.5, -0.5, neg);
+    $display("zero=%0d,%05d", -0.25, -0.25);
+    $display("unchanged=%0.1f,%0d,%0d", neg, $rtoi(neg), -7);
+  end
+endmodule
+)sv";
+
+  auto res = CompileSv(kSrc, "wave3a_display_decimal.sv");
+  ASSERT_FALSE(res.diagnostics.HasErrors()) << FormatDiags(res);
+  ASSERT_TRUE(res.design.has_value());
+  Kernel k(*res.design);
+  auto run = k.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(run->stdout_text,
+            "math=3,2\n"
+            "rounded=3,-3,1,-1,-0003\n"
+            "zero=0,00000\n"
+            "unchanged=-2.5,-2,-7\n");
+}
+
 // -----------------------------------------------------------------------------
 // SV-5.9-TRIPLE-QUOTE: IEEE 1800-2023 §5.9 triple-quoted multiline strings
 // -----------------------------------------------------------------------------

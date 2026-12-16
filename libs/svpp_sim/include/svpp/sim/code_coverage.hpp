@@ -29,6 +29,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -140,6 +141,15 @@ struct CodeCoverageReport {
   std::vector<BranchCovItem> branches;
   std::vector<ToggleSignalCov> toggles;
   std::vector<FsmCovItem> fsms;
+
+  // A waveform or standalone collector cannot establish the originating run's end time.
+  struct RunContext {
+    uint64_t ticks;
+    int32_t precision_exp;
+    std::string root_module;
+  };
+  std::optional<RunContext> run;
+  void SetRunContext(const ir::SimDesign& design, uint64_t ticks);
 };
 
 /// Thread-safe RTL code coverage collector attached to `sim::Kernel`.

@@ -18,6 +18,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -332,6 +333,96 @@ class MockChatOllamaServer {
   std::atomic<bool> running_{false};
   std::thread thread_;
 };
+
+TEST(SvppStudioCopilotTest, StandalonePatchNeverCertifiesOriginalTest) {
+  svpp::studio::StudioController ctrl(std::nullopt, 0);
+  ASSERT_TRUE(ctrl.LoadDemo("x-origin").has_value());
+  const auto before = ctrl.DispatchRpc("get_workspace_summary", "{}");
+  ASSERT_TRUE(before.has_value());
+  struct Case {
+    const char* source;
+    const char* verdict;
+    const char* reason;
+  };
+  // Using the same virtual filename (or even the same module name) does not establish
+  // that the original test or failing assertion executed.
+  constexpr Case cases[] = {
+      {"module other; initial $finish; endmodule", "UNVERIFIED", "no_checks"},
+      {"module x_origin_pipe; initial #1 $finish; endmodule", "UNVERIFIED", "no_checks"},
+      {"module other; initial begin assert (1); #1 $finish; end endmodule", "UNVERIFIED",
+       "snippet_only"},
+      {"module other; initial begin assert (1); #10 $finish; end endmodule", "UNVERIFIED",
+       "time_limit"},
+      {"module other; initial begin assert (0); #10 $finish; end endmodule", "FAIL",
+       "check_failed"},
+      {R"(module other; initial $error(\"bad\"); endmodule)", "FAIL", "check_failed"},
+      {R"(module other; initial $fatal(1, \"bad\"); endmodule)", "FAIL", "check_failed"},
+      {"module broken(;; endmodule", "FAIL", "compile_error"},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.source);
+    const auto res =
+        ctrl.DispatchRpc("verify_rtl_patch",
+                         std::string(R"({"path":"demo/x_origin_pipe.sv","maxTime":5,"source":")") +
+                             c.source + R"("})");
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    auto* doc = yyjson_read(res->data(), res->size(), 0);
+    ASSERT_NE(doc, nullptr);
+    auto* receipt = yyjson_doc_get_root(doc);
+    EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(receipt, "schema")), "svpp.verify_patch/2");
+    EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(receipt, "scope")), "snippet");
+    EXPECT_TRUE(yyjson_is_false(yyjson_obj_get(receipt, "verified")));
+    EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(receipt, "verdict")), c.verdict);
+    EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(receipt, "reason")), c.reason);
+    EXPECT_EQ(yyjson_obj_get(receipt, "x_eliminated"), nullptr);
+    EXPECT_EQ(yyjson_obj_get(receipt, "diff_count"), nullptr);
+    EXPECT_EQ(res->find("PASS"), std::string::npos);
+    yyjson_doc_free(doc);
+  }
+  const auto after = ctrl.DispatchRpc("get_workspace_summary", "{}");
+  ASSERT_TRUE(after.has_value());
+  EXPECT_EQ(*before, *after);
+}
+
+TEST(SvppStudioCopilotTest, SnippetRejectsSimulatorFileAccess) {
+  svpp::studio::StudioController ctrl(std::nullopt, 0);
+  auto path = (std::filesystem::temp_directory_path() / "svpp-snippet-XXXXXX").string();
+  const int fd = ::mkstemp(path.data());
+  ASSERT_GE(fd, 0);
+  EXPECT_EQ(::write(fd, "1\n", 2), 2);
+  const std::string quoted = "\"" + path + "\"";
+  const std::string operations[] = {
+      "fd = $fopen(" + quoted + ", \"r\");",
+      "$readmemh(" + quoted + ", mem);",
+      "$readmemb(" + quoted + ", mem);",
+      "fd = $fopen(" + quoted + ", \"w\");",
+  };
+  for (const auto& op : operations) {
+    SCOPED_TRACE(op);
+    const auto result = ctrl.VerifyRtlPatchJson(
+        "snippet.sv", "module tb; logic [7:0] mem [0:1]; initial begin int fd; " + op +
+                          " $finish; end endmodule");
+    EXPECT_TRUE(result.has_value()) << result.error().Format();
+    if (!result) {
+      continue;
+    }
+    auto* doc = yyjson_read(result->data(), result->size(), 0);
+    EXPECT_NE(doc, nullptr);
+    if (doc != nullptr) {
+      auto* receipt = yyjson_doc_get_root(doc);
+      EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(receipt, "verdict")), "FAIL");
+      EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(receipt, "reason")), "runtime_error");
+      EXPECT_TRUE(yyjson_is_false(yyjson_obj_get(receipt, "verified")));
+      EXPECT_NE(result->find("file I/O disabled"), std::string::npos) << *result;
+      yyjson_doc_free(doc);
+    }
+  }
+  char contents[4]{};
+  EXPECT_EQ(::pread(fd, contents, sizeof(contents) - 1, 0), 2);
+  EXPECT_STREQ(contents, "1\n");
+  EXPECT_EQ(::close(fd), 0);
+  EXPECT_EQ(::unlink(path.c_str()), 0);
+}
 
 TEST(SvppStudioCopilotTest, MultiTurnKvCachePrefixAndKeepAlivePreserved) {
   MockChatOllamaServer mock(MockChatOllamaServer::Config{

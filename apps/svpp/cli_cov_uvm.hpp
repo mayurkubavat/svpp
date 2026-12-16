@@ -215,11 +215,12 @@ inline svpp::Status PrepareUvmCompileInputs(const char* argv0, const CovUvmCliOp
 inline svpp::Status EmitCodeCovAndUcisOutputs(const CovUvmCliOptions& opts,
                                               const svpp::sim::CodeCoverageCollector* code_cov,
                                               const svpp::sim::CoverageCollector* func_cov,
+                                              const svpp::sim::Kernel& kernel,
                                               bool suppress_stdout) {
   if (!opts.NeedsCodeCoverage() || code_cov == nullptr) {
     return svpp::OkStatus();
   }
-  const svpp::sim::CodeCoverageReport rep = code_cov->BuildReport();
+  auto rep = code_cov->BuildReport();
 
   if (opts.code_cov_json_path.has_value()) {
     std::ofstream jf(*opts.code_cov_json_path, std::ios::out | std::ios::trunc);
@@ -238,6 +239,7 @@ inline svpp::Status EmitCodeCovAndUcisOutputs(const CovUvmCliOptions& opts,
   }
 
   if (opts.ucis_path.has_value()) {
+    rep.SetRunContext(kernel.Design(), kernel.CurrentTime());
 #ifdef SVPP_HAS_FC4SC
     SVPP_RETURN_IF_ERROR(
         svpp::fc4sc_adapter::SaveUnifiedUcis(func_cov, &rep, opts.ucis_path->string()));

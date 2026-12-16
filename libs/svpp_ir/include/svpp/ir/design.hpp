@@ -122,6 +122,7 @@ struct SimSignal {
   uint32_t hvl_elem_width = 32;
   bool hvl_elem_signed = true;
   bool hvl_elem_four_state = false;
+  uint32_t queue_capacity = 0;  ///< Declared upper bound plus one, zero if unbounded.
   bool is_port = false;
   bool is_input_port = false;
   bool is_inout = false;
@@ -290,6 +291,12 @@ struct LocalReadExpr {
   bool four_state = false;
 };
 
+/// A procedural assignment that yields the value stored in the target (§11.3.6).
+struct AssignmentIrExpr {
+  std::unique_ptr<struct IrLvalue> lhs;
+  IrExprPtr rhs;
+};
+
 struct UnaryIrExpr {
   IrUnaryOp op = IrUnaryOp::kPlus;
   IrExprPtr operand;
@@ -318,6 +325,14 @@ struct ReplicateIrExpr {
   std::vector<IrExprPtr> parts;
 };
 
+/// IEEE 1800-2023 §11.9. A member read requires the corresponding active tag.
+struct TaggedMemberCheck {
+  uint32_t tag_lsb = 0;
+  uint32_t tag_width = 0;
+  uint32_t expected = 0;
+  std::string member;
+};
+
 /// Bit-select or part-select on any expression (with optional dynamic LSB/index).
 struct SliceIrExpr {
   IrExprPtr base;
@@ -330,6 +345,7 @@ struct SliceIrExpr {
       false;             ///< True when `lsb_expr` is already 0-based (e.g. packed struct field).
   bool is_real = false;  ///< True when slicing a `real` field from a struct (e.g. `EEnet.V`).
   int32_t index_offset = 0;  ///< Signed offset applied before LSB normalization (for `-:`/`+:`).
+  std::unique_ptr<TaggedMemberCheck> tag_check;  ///< Absent on ordinary slices and pattern tests.
 };
 
 struct CastIrExpr {
@@ -426,6 +442,17 @@ enum class SysFuncKind : uint8_t {
   kDistChiSquare,
   kDistT,
   kDistErlang,
+  kSscanf,
+  kFseek,
+  kFtell,
+  kRewind,
+  kFgetc,
+  kUngetc,
+  kCoverageControl,
+  kCoverageGet,
+  kCoverageGetMax,
+  kCoverageMerge,
+  kCoverageSave,
 };
 
 struct SysFuncIrExpr {
@@ -572,12 +599,15 @@ struct ArrayMethodIrExpr {
   IrExprPtr with_expr;
 };
 
-/// Unpacked queue / dynamic-array literal (`'{1, 2, 3}`).
+/// Queue / dynamic-array assignment pattern or unpacked array concatenation.
 struct CollectionLitIrExpr {
   HvlKind kind = HvlKind::kQueue;
   uint32_t elem_width = 32;
   bool elem_signed = true;
   bool elem_is_string = false;
+  bool key_is_string = false;
+  std::vector<std::optional<int64_t>> assoc_keys;  ///< nullopt denotes default.
+  bool is_concat = false;  ///< Only concatenations splice collection operands into the result.
   std::vector<IrExprPtr> elems;
 };
 
@@ -588,13 +618,21 @@ using IrExprVariant =
                  HvlMethodCallIrExpr, HvlIndexReadIrExpr, ObjFieldReadIrExpr, ThisIrExpr,
                  NullIrExpr, DollarIrExpr, ScopeHandleIrExpr, ScopeArrayIndexIrExpr,
                  RandomizeIrExpr, CrvModeIrExpr, CovTypeQueryIrExpr, StreamIrExpr,
-                 ArrayMethodIrExpr, CollectionLitIrExpr, InsideIrExpr>;
+                 ArrayMethodIrExpr, CollectionLitIrExpr, InsideIrExpr, AssignmentIrExpr>;
+
+/// Layout retained for §21.2.1.6 formatting, indexed by a tagged union's discriminant.
+struct TaggedPrintInfo {
+  uint32_t tag_lsb = 0;
+  uint32_t tag_width = 0;
+  std::vector<StructFieldInfo> members;
+};
 
 struct IrExpr {
   IrExprVariant node;
   SourceLoc loc = SourceLoc::Unknown();
   uint32_t cached_width = 0;   ///< Precomputed self-determined width (`0` = dynamic/uncached).
   bool cached_signed = false;  ///< Precomputed self-determined signedness.
+  std::unique_ptr<TaggedPrintInfo> tagged_print;  ///< Only on tagged format arguments.
 };
 
 // =============================================================================
@@ -784,6 +822,7 @@ struct DynamicSensitivity {
 struct EventWaitIrStmt {
   std::vector<Sensitivity> events;
   std::vector<DynamicSensitivity> dynamic_events;
+  std::optional<uint32_t> sequence_monitor;  ///< IEEE §9.4.2.4 named sequence endpoint.
   IrStmtPtr body;
 };
 
@@ -1023,6 +1062,7 @@ struct LocalSlotMeta {
   std::optional<uint32_t> hvl_key_enum_id;
   bool hvl_elem_is_string = false;
   bool hvl_elem_is_real = false;
+  uint32_t queue_capacity = 0;
   uint32_t fixed_array_size = 0;
   int64_t fixed_array_lo = 0;
   bool fixed_array_descending = false;
@@ -1049,6 +1089,7 @@ struct ClassFieldMeta {
   RandQualifier rand_qual = RandQualifier::kNone;
   bool is_array = false;
   bool is_dynamic_array = false;
+  uint32_t queue_capacity = 0;
   uint32_t fixed_array_size = 0;
   int64_t fixed_array_lo = 0;
   bool fixed_array_descending = false;
@@ -1290,6 +1331,7 @@ struct SimConcurrentAssert {
   std::vector<SimSvaSeqStep> antecedent;
   std::vector<SimSvaSeqStep> consequent;
   SvaPropNodePtr root_prop;
+  SvaSeqNodePtr event_sequence;  ///< §9.4.2.4 endpoint monitor, no assertion outcomes.
   std::vector<LocalSlotMeta> local_vars;
   IrStmtPtr pass_stmt;
   IrStmtPtr fail_stmt;

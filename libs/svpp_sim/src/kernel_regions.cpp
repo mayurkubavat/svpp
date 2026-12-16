@@ -49,6 +49,8 @@ void ScanExprSampleClocks(const ir::IrExpr* expr, std::vector<std::vector<ir::Ir
           for (const ir::IrExprPtr& a : node.args) {
             ScanExprSampleClocks(a.get(), table);
           }
+        } else if constexpr (std::is_same_v<T, ir::AssignmentIrExpr>) {
+          ScanExprSampleClocks(node.rhs.get(), table);
         } else if constexpr (std::is_same_v<T, ir::UnaryIrExpr>) {
           ScanExprSampleClocks(node.operand.get(), table);
         } else if constexpr (std::is_same_v<T, ir::BinaryIrExpr>) {
@@ -227,6 +229,14 @@ void Kernel::Impl::ExecImmediateOrDeferredAssert(const ir::SimDesign& design, St
         .evaluated_text = c.logic.FormatCompactSv(),
         .locals_snapshot = procs[pid.Index()].locals,
     };
+    // §16.4. Evaluate by-value arguments along with the assertion expression.
+    // The actual output and severity effects remain deferred until reporting.
+    const ir::IrStmt* action = ok ? node.pass_stmt.get() : node.fail_stmt.get();
+    if (action != nullptr) {
+      if (const auto* display = std::get_if<ir::DisplayIrStmt>(&action->node)) {
+        entry.sampled_display = FormatDisplay(design, state, *display, entry.locals_snapshot, now);
+      }
+    }
     procs[pid.Index()].last_deferred_assert_time = now;
     if (node.defer_kind == ir::AssertDeferKind::kObserved) {
       observed_deferred_asserts.push_back(std::move(entry));
@@ -326,7 +336,7 @@ void Kernel::Impl::FlushObservedDeferredAsserts(const ir::SimDesign& design, Sta
                                           e.evaluated_text),
     });
     const ir::IrStmt* act = e.passed ? as->pass_stmt.get() : as->fail_stmt.get();
-    ExecSvaActionStmt(design, state, act, now, &e.locals_snapshot);
+    ExecSvaActionStmt(design, state, act, now, &e.locals_snapshot, &e.sampled_display);
   }
 }
 
@@ -378,7 +388,7 @@ void Kernel::Impl::FlushFinalDeferredAsserts(const ir::SimDesign& design, StateB
                                           as->cond_text, e.evaluated_text),
     });
     const ir::IrStmt* act = e.passed ? as->pass_stmt.get() : as->fail_stmt.get();
-    ExecSvaActionStmt(design, state, act, now, &e.locals_snapshot);
+    ExecSvaActionStmt(design, state, act, now, &e.locals_snapshot, &e.sampled_display);
   }
 }
 

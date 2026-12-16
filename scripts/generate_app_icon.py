@@ -11,6 +11,7 @@ Generates:
       * `informal`     (`in⊢`,  Silicon Emerald `#248A3D`)
       * `svlang`       (`sv//`, Silicon Blue `#007AFF`)
       * `siliconpaper` (`sp◇`,  Silicon Copper `#EA580C`)
+  - Optional macOS asset catalog PNGs and manifest (`--appiconset <dir>`)
   - Optional macOS `.icns` via `rsvg-convert` + `iconutil` (`--icns <path>`)
 """
 
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import json
 import shutil
 import subprocess
 import sys
@@ -192,6 +194,24 @@ def render_png(svg_path: Path, png_path: Path, size: int) -> None:
     raise RuntimeError("rsvg-convert not found; install librsvg or pass --svg-only")
 
 
+def build_appiconset(master_svg: Path, out_dir: Path) -> None:
+    """Render the macOS slots and their manifest directly for actool."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    images = []
+    for name, pixels in ICONSET_SPECS:
+        render_png(master_svg, out_dir / name, pixels)
+        scale = 2 if name.endswith("@2x.png") else 1
+        points = pixels // scale
+        images.append({
+            "filename": name,
+            "idiom": "mac",
+            "scale": f"{scale}x",
+            "size": f"{points}x{points}",
+        })
+    catalog = {"images": images, "info": {"author": "xcode", "version": 1}}
+    (out_dir / "Contents.json").write_text(json.dumps(catalog, indent=2) + "\n", encoding="utf-8")
+
+
 def build_icns(master_svg: Path, icns_out: Path) -> None:
     iconutil = shutil.which("iconutil")
     if not iconutil:
@@ -229,6 +249,11 @@ def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(
         description="Generate unified D3 Suite & sv++ Apple Calendar–style SVG / PNG / .icns assets"
+    )
+    parser.add_argument(
+        "--appiconset",
+        type=Path,
+        help="Write macOS icon PNGs and Contents.json to this .appiconset directory",
     )
     parser.add_argument(
         "--icns",
@@ -289,6 +314,9 @@ def main() -> int:
         rel_list = [str(p.relative_to(repo_root)) if p.is_relative_to(repo_root) else str(p) for p in written]
         print(f"Wrote D3 Suite assets ({len(rel_list)} files): {', '.join(rel_list)}")
 
+    if args.appiconset is not None and not args.svg_only:
+        build_appiconset(master_svg, args.appiconset)
+        print(f"Built {args.appiconset}")
     if args.icns is not None and not args.svg_only:
         build_icns(master_svg, args.icns)
         print(f"Built {args.icns}")

@@ -109,26 +109,17 @@ export function buildMockUvmReport(state: WorkspaceSummary): UvmReportPayload {
 export function buildMockVerifyPatchReceipt(
   state: WorkspaceSummary,
   path: string,
-  source: string,
+  _source: string,
 ): VerifyPatchReceipt {
-  const hasSyntaxError = /\bsyntax_error\b|;;/.test(source) || !/\bmodule\b/.test(source);
   return {
-    schema: "svpp.verify_patch/1",
+    schema: "svpp.verify_patch/2",
     path: path || state.source_path || "patched.sv",
-    verdict: hasSyntaxError ? "FAIL" : "PASS",
-    compile_ok: !hasSyntaxError,
-    compile_errors: hasSyntaxError
-      ? [`${path || "patched.sv"}:1: syntax error in candidate patch`]
-      : [],
-    assertions_passed: hasSyntaxError ? 0 : 1,
-    assertions_failed: 0,
-    x_signals_before: 2,
-    x_signals_after: hasSyntaxError ? 2 : 0,
-    x_eliminated: !hasSyntaxError,
-    end_time: hasSyntaxError ? 0 : state.end_time,
-    diff_count: hasSyntaxError ? 0 : 1,
-    summary: hasSyntaxError
-      ? "FAIL: 1 compile error(s)"
-      : `PASS: compiled & simulated to t=${state.end_time} (X: 2->0, SVA fail: 0, diffs: 1)`,
+    scope: "snippet",
+    verified: false,
+    verdict: "UNVERIFIED",
+    reason: "preview",
+    compile_ok: null,
+    compile_errors: [],
+    summary: "Preview only. Open the desktop workbench to run the snippet.",
   };
 }

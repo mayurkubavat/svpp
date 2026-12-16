@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -74,6 +75,171 @@ CmdOutput RunSvpp(const std::vector<std::string>& args) {
   (void)::waitpid(pid, &status, 0);
   res.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
   return res;
+}
+
+TEST(SvppCliTest, RunVerdictsAgreeWithExitAndJunit) {
+  const auto dir =
+      std::filesystem::temp_directory_path() / ("svpp_cli_verdict_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(dir);
+  const auto source = dir / "tb.sv";
+  const auto report = dir / "result.xml";
+  auto check = [&](const char* body, std::vector<std::string> args, const char* verdict, int code,
+                   const char* stop_reason) {
+    SCOPED_TRACE(body);
+    std::ofstream(source) << "module tb;\ninitial begin\n" << body << "\nend\nendmodule\n";
+    std::filesystem::remove(report);
+    args.insert(args.end(), {"--json", "--junit", report.string(), source.string()});
+    const auto run = RunSvpp(args);
+    EXPECT_EQ(run.exit_code, code) << run.output;
+    yyjson_doc* doc = yyjson_read(run.output.data(), run.output.size(), 0);
+    ASSERT_NE(doc, nullptr) << run.output;
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    if (code == 5) {
+      EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(root, "schema")), "svpp.error/1");
+      EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(root, "code")), "E_TIME_LIMIT");
+    } else {
+      EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(root, "schema")), "svpp.run/1");
+      EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(root, "status")), "ok");
+    }
+    EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(root, "verdict")), verdict);
+    EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(root, "stop_reason")), stop_reason);
+    if (std::string_view(body).starts_with("assert (0)")) {
+      EXPECT_EQ(yyjson_get_uint(yyjson_obj_get(root, "assertions_failed")), 1u);
+      auto* first = yyjson_obj_get(root, "first_assertion_failure");
+      EXPECT_TRUE(yyjson_is_uint(yyjson_obj_get(first, "time")));
+      EXPECT_EQ(yyjson_get_uint(yyjson_obj_get(first, "time")), 0u);
+      EXPECT_EQ(yyjson_get_uint(yyjson_obj_get(first, "line")), 3u);
+      EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(first, "file")), source.c_str());
+    }
+    yyjson_doc_free(doc);
+    std::ifstream input(report);
+    ASSERT_TRUE(input);
+    const std::string xml{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    EXPECT_EQ(xml.find("<failure ") != std::string::npos, std::string_view(verdict) == "fail");
+    EXPECT_EQ(xml.find("<skipped ") != std::string::npos,
+              std::string_view(verdict) == "incomplete");
+  };
+  check("assert (1); $finish;", {}, "pass", 0, "finished");
+  check("assert (1);", {}, "pass", 0, "event_exhausted");
+  check("assert (0); $finish;", {}, "fail", 2, "finished");
+  const auto plain = RunSvpp({source.string()});
+  EXPECT_EQ(plain.exit_code, 2);
+  EXPECT_NE(plain.output.find("tb.sv:3"), std::string::npos) << plain.output;
+  EXPECT_NE(plain.output.find("assertion failed at t=0"), std::string::npos) << plain.output;
+  check("$error(\"error\"); $finish;", {}, "fail", 2, "finished");
+  check("$fatal(1, \"fatal\");", {}, "fail", 2, "finished");
+  check(R"($display("--- UVM Report Summary ---"); $display("UVM_ERROR : 1"); $finish;)", {},
+        "fail", 2, "finished");
+  check("#10; $finish;", {"--max-time", "5"}, "incomplete", 0, "time_limit");
+  check("#10; $finish;", {"--max-time", "5", "--strict-time-limit"}, "incomplete", 5, "time_limit");
+  check("assert (0); #10; $finish;", {"--max-time", "5"}, "fail", 2, "time_limit");
+  check("assert (0); #10; $finish;", {"--max-time", "5", "--strict-time-limit"}, "fail", 5,
+        "time_limit");
+  std::filesystem::remove_all(dir);
+}
+
+TEST(SvppCliTest, PackedStringBytesPreserveStdoutAndStructuredVerdicts) {
+  const auto dir =
+      std::filesystem::temp_directory_path() / ("svpp_cli_bytes_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(dir);
+  const auto source = dir / "tb.sv";
+  const auto report = dir / "result.xml";
+  // Invalid lead FF and broken sequence E2 Z surround valid UTF-8 and XML punctuation.
+  // U+FFFF is valid in JSON but forbidden by XML 1.0.
+  std::ofstream(source) << R"(module tb;
+    initial begin
+      $display("%s", 64'h41ff263cc3a9e25a);
+      $display("%s", 64'hf09f908defbfbf21);
+      $error("bad");
+      $finish;
+    end
+  endmodule
+  )";
+  const auto plain = RunSvpp({source.string()});
+  EXPECT_EQ(plain.exit_code, 2);
+  EXPECT_EQ(plain.output, "A\xff&<\u00e9\xe2Z\n\U0001f40d\xef\xbf\xbf!\nbad\n");
+
+  const auto run = RunSvpp({"--json", "--junit", report.string(), source.string()});
+  EXPECT_EQ(run.exit_code, 2);
+  yyjson_doc* doc = yyjson_read(run.output.data(), run.output.size(), 0);
+  ASSERT_NE(doc, nullptr) << run.output;
+  yyjson_val* root = yyjson_doc_get_root(doc);
+  EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(root, "schema")), "svpp.run/1");
+  EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(root, "verdict")), "fail");
+  EXPECT_EQ(yyjson_get_uint(yyjson_obj_get(root, "error_count")), 1u);
+  EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(root, "stdout")),
+               "A\ufffd&<\u00e9\ufffdZ\n\U0001f40d\xef\xbf\xbf!\nbad\n");
+  yyjson_doc_free(doc);
+
+  std::ifstream input(report);
+  ASSERT_TRUE(input);
+  const std::string xml{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+  EXPECT_NE(xml.find("<failure "), std::string::npos);
+  EXPECT_NE(
+      xml.find("<system-out>A\ufffd&amp;&lt;\u00e9\ufffdZ\n\U0001f40d\ufffd!\nbad\n</system-out>"),
+      std::string::npos);
+  std::filesystem::remove_all(dir);
+}
+
+TEST(SvppCliTest, BatchNamesEscapeTruncatedUtf8AndXmlAttributes) {
+  const auto dir =
+      std::filesystem::temp_directory_path() / ("svpp_cli_names_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(dir);
+  const auto source = dir / "tb.sv";
+  const auto report = dir / "result.xml";
+  std::ofstream(source) << "module tb; initial $finish; endmodule\n";
+  const auto run = RunSvpp(
+      {"batch", "--json", "--junit", report.string(), source.string(), "--run", "\u20ac\"&'\xe2"});
+  EXPECT_EQ(run.exit_code, 0);
+  yyjson_doc* doc = yyjson_read(run.output.data(), run.output.size(), 0);
+  ASSERT_NE(doc, nullptr) << run.output;
+  yyjson_val* root = yyjson_doc_get_root(doc);
+  auto* item = yyjson_arr_get_first(yyjson_obj_get(root, "cases"));
+  EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(item, "name")), "\u20ac\"&'\ufffd");
+  EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(item, "verdict")), "pass");
+  yyjson_doc_free(doc);
+
+  std::ifstream input(report);
+  ASSERT_TRUE(input);
+  const std::string xml{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+  EXPECT_NE(xml.find("name=\"\u20ac&quot;&amp;&apos;\ufffd\""), std::string::npos);
+  std::filesystem::remove_all(dir);
+}
+
+TEST(SvppCliTest, FirstAssertionInStatsAndIncompleteBatch) {
+  const auto dir =
+      std::filesystem::temp_directory_path() / ("svpp_cli_stats_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(dir);
+  const auto source = dir / "tb.sv";
+  std::ofstream(source) << "module tb; initial begin\n"
+                        << "#2; assert (0);\n"
+                        << "#1; assert (0);\n"
+                        << "$finish; end endmodule\n";
+  const auto stats = RunSvpp({"--stats-json", source.string()});
+  EXPECT_EQ(stats.exit_code, 2);
+  yyjson_doc* doc = yyjson_read(stats.output.data(), stats.output.size(), 0);
+  ASSERT_NE(doc, nullptr) << stats.output;
+  yyjson_val* root = yyjson_doc_get_root(doc);
+  EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(root, "verdict")), "fail");
+  EXPECT_EQ(yyjson_get_uint(yyjson_obj_get(root, "assertions_failed")), 2u);
+  auto* first = yyjson_obj_get(root, "first_assertion_failure");
+  EXPECT_EQ(yyjson_get_uint(yyjson_obj_get(first, "time")), 2u);
+  EXPECT_EQ(yyjson_get_uint(yyjson_obj_get(first, "line")), 2u);
+  yyjson_doc_free(doc);
+
+  const auto batch =
+      RunSvpp({"batch", "--json", "--max-time", "1", source.string(), "--run", "capped"});
+  EXPECT_EQ(batch.exit_code, 0);
+  doc = yyjson_read(batch.output.data(), batch.output.size(), 0);
+  ASSERT_NE(doc, nullptr) << batch.output;
+  root = yyjson_doc_get_root(doc);
+  EXPECT_EQ(yyjson_get_uint(yyjson_obj_get(root, "passed")), 0u);
+  EXPECT_EQ(yyjson_get_uint(yyjson_obj_get(root, "failed")), 0u);
+  EXPECT_EQ(yyjson_get_uint(yyjson_obj_get(root, "incomplete")), 1u);
+  auto* item = yyjson_arr_get_first(yyjson_obj_get(root, "cases"));
+  EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(item, "verdict")), "incomplete");
+  yyjson_doc_free(doc);
+  std::filesystem::remove_all(dir);
 }
 
 TEST(SvppCliTest, FilelistStatsJsonDpiAndVpiFlags) {
@@ -375,6 +541,27 @@ endmodule
   std::filesystem::remove_all(dir);
 }
 #endif
+
+TEST(SvppCliTest, PreprocessOnlyChecksMacrosWithoutResolvingNames) {
+  const auto dir =
+      std::filesystem::temp_directory_path() / ("svpp_cli_pp_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(dir);
+  const auto file = dir / "input.sv";
+  std::ofstream(dir / "defs.svh") << "`define CAT(a,b) a``b\n";
+  std::ofstream(file) << "`include \"defs.svh\"\n"
+                         "`ifndef ENABLE\n`missing_macro\n`endif\n"
+                         "module top; initial $display(`CAT(missing,_signal)); endmodule\n";
+  const auto pp = RunSvpp({"check", "--preprocess-only", "-I", dir.string(), "-D", "ENABLE",
+                           "--diag-format=json", file.string()});
+  EXPECT_EQ(pp.exit_code, 0) << pp.output;
+  const auto compile = RunSvpp({"check", "-D", "ENABLE", file.string()});
+  EXPECT_EQ(compile.exit_code, 1) << compile.output;
+  EXPECT_NE(compile.output.find("missing_signal"), std::string::npos) << compile.output;
+  const auto invalid = RunSvpp({"check", "--preprocess-only", file.string()});
+  EXPECT_EQ(invalid.exit_code, 1) << invalid.output;
+  EXPECT_NE(invalid.output.find("missing_macro"), std::string::npos) << invalid.output;
+  std::filesystem::remove_all(dir);
+}
 
 TEST(SvppCliTest, NegativeMatrixExitCodesDiagFormatsAndWarningFlags) {
   const auto dir = std::filesystem::temp_directory_path() / "svpp_cli_v09_diag_matrix";

@@ -24,6 +24,60 @@ ir::IrExprPtr MakeConstI32(int64_t val, SourceLoc loc) {
 
 }  // namespace
 
+// IEEE 1800-2023 §6.12. Width alone cannot distinguish a real from a packed 64-bit value.
+bool Lowerer::IsRealOperand(const ir::IrExpr& expr, const LocalFrameBuilder* fb) const {
+  if (const auto* c = std::get_if<ir::ConstExpr>(&expr.node)) {
+    return c->is_real;
+  }
+  if (const auto* sig = std::get_if<ir::SignalReadExpr>(&expr.node)) {
+    return sig->signal.IsValid() && design_.signals[sig->signal.Index()].is_real;
+  }
+  if (const auto* read = std::get_if<ir::ArrayReadExpr>(&expr.node);
+      read != nullptr && !read->indices.empty()) {
+    const auto& arr = design_.arrays[read->array.Index()];
+    const auto& types = scopes_[arr.scope.Index()].array_elem_types;
+    const auto elem = types.find(arr.name);
+    return elem != types.end() && elem->second.kind == lang::BaseTypeKind::kReal;
+  }
+  if (const auto* local = std::get_if<ir::LocalReadExpr>(&expr.node)) {
+    return fb != nullptr && fb->slots != nullptr && local->slot < fb->slots->size() &&
+           (*fb->slots)[local->slot].is_real;
+  }
+  if (const auto* slice = std::get_if<ir::SliceIrExpr>(&expr.node)) {
+    return slice->is_real;
+  }
+  if (const auto* elem = std::get_if<ir::HvlIndexReadIrExpr>(&expr.node)) {
+    return elem->elem_is_real;
+  }
+  if (const auto* cast = std::get_if<ir::CastIrExpr>(&expr.node)) {
+    return cast->to_real;
+  }
+  if (const auto* call = std::get_if<ir::FuncCallIrExpr>(&expr.node)) {
+    return call->subprogram_id < design_.subprograms.size() &&
+           design_.subprograms[call->subprogram_id].return_is_real;
+  }
+  if (const auto* sys = std::get_if<ir::SysFuncIrExpr>(&expr.node)) {
+    using Kind = ir::SysFuncKind;
+    return sys->kind == Kind::kRealtime || sys->kind == Kind::kItor ||
+           sys->kind == Kind::kBitsToReal || sys->kind == Kind::kBitsToShortReal ||
+           (sys->kind >= Kind::kSin && sys->kind <= Kind::kHypot);
+  }
+  if (const auto* op = std::get_if<ir::UnaryIrExpr>(&expr.node)) {
+    return (op->op == ir::IrUnaryOp::kPlus || op->op == ir::IrUnaryOp::kMinus) &&
+           IsRealOperand(*op->operand, fb);
+  }
+  if (const auto* op = std::get_if<ir::BinaryIrExpr>(&expr.node)) {
+    using Op = ir::IrBinaryOp;
+    const bool arithmetic = op->op == Op::kAdd || op->op == Op::kSub || op->op == Op::kMul ||
+                            op->op == Op::kDiv || op->op == Op::kPow;
+    return arithmetic && (IsRealOperand(*op->lhs, fb) || IsRealOperand(*op->rhs, fb));
+  }
+  if (const auto* op = std::get_if<ir::TernaryIrExpr>(&expr.node)) {
+    return IsRealOperand(*op->then_expr, fb) || IsRealOperand(*op->else_expr, fb);
+  }
+  return false;
+}
+
 Result<ir::IrExprPtr> Lowerer::LowerPackedBitSelect(const lang::IndexExpr& node,
                                                     std::optional<size_t> sidx,
                                                     LocalFrameBuilder* fb,
@@ -62,6 +116,14 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedBitSelect(const lang::IndexExpr& node,
 
   SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr b_e, LowerExpr(*node.base, sidx, fb, nullptr, pkg_ctx));
   SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr i_e, LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
+  if (IsRealOperand(*b_e, fb)) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kElaboration, "packed select on a real is illegal", loc));
+  }
+  if (IsRealOperand(*i_e, fb)) {
+    return std::unexpected(Error::Make(
+        ErrorCode::kElaboration, "real index is illegal in a packed select", node.index->loc));
+  }
   return std::make_unique<ir::IrExpr>(ir::IrExpr{
       .node = ir::SliceIrExpr{.base = std::move(b_e),
                               .lsb_expr = std::move(i_e),
@@ -73,6 +135,18 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedBitSelect(const lang::IndexExpr& node,
                               .index_offset = 0},
       .loc = loc,
   });
+}
+
+// IEEE 1800-2023 §7.4.3. Read and write selects require a positive constant
+// width. The IR uses a signed offset to account for part-select direction.
+Result<uint32_t> Lowerer::IndexedPartWidth(const lang::Expr& width, size_t sidx) const {
+  SVPP_ASSIGN_OR_RETURN(const int64_t value, EvalStaticI64(width, sidx));
+  if (value <= 0 || !std::in_range<int32_t>(value)) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kElaboration,
+                    "indexed part-select width must be positive and fit in 31 bits", width.loc));
+  }
+  return static_cast<uint32_t>(value);
 }
 
 Result<ir::IrExprPtr> Lowerer::LowerPackedSliceExpr(const lang::SliceExpr& node,
@@ -112,6 +186,10 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedSliceExpr(const lang::SliceExpr& node,
   }
 
   SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr b_e, LowerExpr(*node.base, sidx, fb, nullptr, pkg_ctx));
+  if (IsRealOperand(*b_e, fb)) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kElaboration, "packed select on a real is illegal", loc));
+  }
   if (node.kind == lang::SliceKind::kConstRange) {
     bool base_is_queue = false;
     if (const auto* id = std::get_if<lang::IdentExpr>(&node.base->node);
@@ -150,6 +228,10 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedSliceExpr(const lang::SliceExpr& node,
       // IEEE 1800-2023 §7.10.1: Queue/dynarray slice `q[lo:hi]` (constant or dynamic bounds).
       SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr lo_e, LowerExpr(*node.lhs, sidx, fb, nullptr, pkg_ctx));
       SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr hi_e, LowerExpr(*node.rhs, sidx, fb, nullptr, pkg_ctx));
+      if (!base_is_queue && (IsRealOperand(*lo_e, fb) || IsRealOperand(*hi_e, fb))) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kElaboration, "real index is illegal in a packed select", loc));
+      }
       std::vector<ir::IrExprPtr> slice_args;
       slice_args.push_back(std::move(lo_e));
       slice_args.push_back(std::move(hi_e));
@@ -182,9 +264,12 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedSliceExpr(const lang::SliceExpr& node,
     });
   }
 
-  SVPP_ASSIGN_OR_RETURN(const int64_t w_i64, EvalStaticI64(*node.rhs, sidx.value_or(0)));
-  const auto w = static_cast<uint32_t>(std::max<int64_t>(1, w_i64));
+  SVPP_ASSIGN_OR_RETURN(const uint32_t w, IndexedPartWidth(*node.rhs, sidx.value_or(0)));
   SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr base_idx, LowerExpr(*node.lhs, sidx, fb, nullptr, pkg_ctx));
+  if (IsRealOperand(*base_idx, fb)) {
+    return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                       "real index is illegal in a packed select", node.lhs->loc));
+  }
   // Compute signed `index_offset` so `v[1 -: 4]` never wraps through unsigned subtraction:
   // - descending `+:` -> phys = raw - base_lsb             (offset = 0)
   // - descending `-:` -> phys = (raw - (w - 1)) - base_lsb (offset = -(w - 1))

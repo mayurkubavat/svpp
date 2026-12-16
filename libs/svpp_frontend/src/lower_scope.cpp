@@ -2,7 +2,11 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <iterator>
+#include <map>
+#include <utility>
 
+#include "directive_check.hpp"
 #include "lower_internal.hpp"
 #include "svpp/ir/partition.hpp"
 
@@ -203,7 +207,51 @@ Logic4 DefaultInitForType(const lang::ResolvedType& rt) {
   return Logic4::AllX(rt.width, rt.is_signed);
 }
 
-Result<ir::SimDesign> Lowerer::Run() {
+// The AST preserves the type location but normalizes both `signed` and
+// `logic signed` to the same data type. Keep just the relevant qualifiers
+// from the preprocessed tokens for port kind and split declarations (§23.2.2).
+struct Lowerer::PortSyntax {
+  PortSyntax(std::span<const lang::Token> tokens,
+             const std::unordered_map<std::string, lang::NetKind>& defaults)
+      : net_types(defaults) {
+    using enum lang::TokenKind;
+    for (const auto& t : tokens) {
+      if (t.kind == kKwVar || t.kind == kKwSigned || t.kind == kKwUnsigned || t.kind == kKwInput ||
+          t.kind == kKwOutput || t.kind == kKwInout || t.kind == kKwRef) {
+        kinds[{t.loc.file, t.loc.line, t.loc.column}] = t.kind;
+      }
+    }
+  }
+
+  std::optional<lang::TokenKind> Kind(SourceLoc loc) const {
+    const auto it = kinds.find({loc.file, loc.line, loc.column});
+    if (it == kinds.end()) {
+      return std::nullopt;
+    }
+    return it->second;
+  }
+
+  bool ImplicitType(const lang::PortDecl& port) const {
+    const auto kind = Kind(port.type.loc);
+    return !port.type.loc.IsKnown() || kind == lang::TokenKind::kKwSigned ||
+           kind == lang::TokenKind::kKwUnsigned;
+  }
+
+  bool IsNet(const lang::PortDecl& port) const {
+    if (Kind(port.type.loc) == lang::TokenKind::kKwVar) {
+      return false;
+    }
+    return port.dir == lang::PortDir::kInout || port.dir == lang::PortDir::kInput ||
+           (port.dir == lang::PortDir::kOutput && ImplicitType(port));
+  }
+
+  const std::unordered_map<std::string, lang::NetKind>& net_types;
+  std::map<std::array<uint32_t, 3>, lang::TokenKind> kinds;
+};
+
+Result<ir::SimDesign> Lowerer::Run(
+    std::span<const lang::ModuleItem> unit_items, std::span<const lang::Token> tokens,
+    const std::unordered_map<std::string, lang::NetKind>& net_types) {
   const size_t errs_before = (diags_ != nullptr) ? diags_->ErrorCount() : 0u;
   design_.timescale = ir::TimescaleInfo{
       .unit_exp = elab_.timescale.unit_exp,
@@ -215,13 +263,16 @@ Result<ir::SimDesign> Lowerer::Run() {
 
   // Pass 0: Pre-register all OOP `class` definitions & `covergroup` types so handles resolve in
   // Pass 1.
+  IndexClassSyntax(tokens, unit_items);
   RegisterAllClassDefinitions();
   PreRegisterAllCovergroups();
 
   // Pass 1: Allocate all scopes, signals, arrays, and backing nets top-down
   // so parent signals exist before child `inout` aliases resolve to them.
+  const PortSyntax port_syntax(tokens, net_types);
   for (const lang::ElaboratedInstance& root : elab_.roots) {
-    if (auto st = AllocateScopeTree(root, ScopeId::Invalid(), std::nullopt); !st.has_value()) {
+    if (auto st = AllocateScopeTree(root, ScopeId::Invalid(), std::nullopt, port_syntax);
+        !st.has_value()) {
       if (!Recovering()) {
         return std::unexpected(std::move(st).error());
       }
@@ -229,8 +280,15 @@ Result<ir::SimDesign> Lowerer::Run() {
     }
   }
 
-  // Pass 1a: Allocate package-level global variables (IEEE 1800 §26.2, e.g., `uvm_pkg` globals).
-  RegisterPackageGlobalVars();
+  if (auto st = CheckEnumDeclarations(unit_items); !st.has_value()) {
+    if (!Recovering()) {
+      return std::unexpected(std::move(st).error());
+    }
+    RecordLowerError(st.error());
+  }
+
+  // Pass 1a: Allocate package and compilation-unit variables before lowering any method.
+  RegisterGlobalVars(unit_items, tokens);
 
   // Pass 1b: Pre-register all `clocking` blocks across all scopes so parent modules,
   // subprograms, and `##N` cycle delays see child interface clocking blocks.
@@ -289,6 +347,7 @@ Result<ir::SimDesign> Lowerer::Run() {
     }
   }
 
+  const size_t first_behavior = design_.processes.size();
   // Pass 4: Lower port connections (input/output), continuous assigns,
   // gate primitives, clocking blocks, and procedural processes across all scopes.
   for (size_t sidx = 0; sidx < scopes_.size(); ++sidx) {
@@ -297,6 +356,21 @@ Result<ir::SimDesign> Lowerer::Run() {
         return std::unexpected(std::move(st).error());
       }
       RecordLowerError(st.error());
+    }
+  }
+
+  // §6.21 static locals are discovered while lowering procedure bodies. Schedule them
+  // with the other startup initializers, before user processes receive their final IDs.
+  if (!static_stream_inits_.empty()) {
+    auto& procs = design_.processes;
+    procs.insert(procs.begin() + static_cast<std::ptrdiff_t>(first_behavior),
+                 std::make_move_iterator(static_stream_inits_.begin()),
+                 std::make_move_iterator(static_stream_inits_.end()));
+    for (size_t i = first_behavior; i < procs.size(); ++i) {
+      procs[i].id = ProcessId(static_cast<uint32_t>(i));
+      if (i - first_behavior < static_stream_inits_.size()) {
+        var_init_proc_ids_.insert(static_cast<uint32_t>(i));
+      }
     }
   }
 
@@ -332,9 +406,27 @@ Result<ir::SimDesign> Lowerer::Run() {
   return std::move(design_);
 }
 
+uint32_t Lowerer::QueueCapacity(std::span<const lang::RangeDim> dims, size_t sidx) const {
+  if (dims.empty() || dims[0].kind != lang::RangeDim::Kind::kQueue || !dims[0].msb) {
+    return 0u;
+  }
+  const auto& bound = *dims[0].msb;
+  const auto last = EvalStaticI64(bound, sidx);
+  if (!last) {
+    RecordLowerError(last.error());
+    return 0u;
+  }
+  if (*last < 0 || std::cmp_greater_equal(*last, UINT32_MAX)) {
+    RecordLowerError(Error::Make(ErrorCode::kElaboration, "invalid queue upper bound", bound.loc));
+    return 0u;
+  }
+  return static_cast<uint32_t>(*last + 1);
+}
+
 Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
                                           ScopeId parent_scope,
-                                          std::optional<size_t> parent_ctx_idx) {
+                                          std::optional<size_t> parent_ctx_idx,
+                                          const PortSyntax& port_syntax) {
   const ScopeId sid(static_cast<uint32_t>(design_.scopes.size()));
   std::vector<std::pair<std::string, Logic4>> scope_lparams;
   scope_lparams.reserve(inst.params.size());
@@ -388,6 +480,31 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
         port_conn_map.insert_or_assign(nc.port_name, nc.expr.get());
       } else if (i < inst.ports.size()) {
         port_conn_map.insert_or_assign(inst.ports[i].name, nc.expr.get());
+      }
+    }
+  }
+
+  // Generated signal names already include their enclosing scope. A second
+  // declaration with the same elaborated name cannot be silently dropped.
+  std::unordered_map<std::string_view, const lang::ElaboratedSignal*> body_signals;
+  for (const auto& sig : inst.signals) {
+    if (!body_signals.emplace(sig.name, &sig).second) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kElaboration,
+          fmt::format("redeclaration of '{}' in the same scope (IEEE 1800-2023 §6.5)", sig.name),
+          sig.loc));
+    }
+  }
+  std::unordered_map<std::string_view, const lang::PortDecl*> declarations;
+  bool ansi = false;
+  if (inst.decl && !inst.decl->ports.empty()) {
+    const auto& first = inst.decl->ports.front();
+    ansi = !first.has_explicit_dir || port_syntax.Kind(first.loc).has_value();
+    for (const auto& port : inst.decl->ports) {
+      if (!declarations.emplace(port.name, &port).second) {
+        return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                           fmt::format("redeclaration of port '{}'", port.name),
+                                           port.loc));
       }
     }
   }
@@ -460,6 +577,29 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
         const lang::ElaboratedSignal resolved_port =
             ResolveCheckerUntypedPort(port, *parent_ctx_idx, conn_e);
         AllocateSignalOrArray(ctx_idx, resolved_port, /*is_port=*/true);
+      } else if (const auto d = declarations.find(port.name);
+                 d != declarations.end() && !inst.is_checker) {
+        const auto& decl = *d->second;
+        if (const auto body = body_signals.find(port.name); body != body_signals.end()) {
+          // Only an incomplete non-ANSI declaration may be completed in the body.
+          if (ansi || !port_syntax.ImplicitType(decl) ||
+              port.type.net_kind != lang::NetKind::kNone) {
+            return std::unexpected(Error::Make(
+                ErrorCode::kElaboration,
+                fmt::format("redeclaration of port '{}' (IEEE 1800-2023 §23.2.2)", port.name),
+                body->second->loc));
+          }
+          auto resolved = *body->second;
+          resolved.port_dir = port.port_dir;
+          resolved.type.is_signed |= port.type.is_signed;
+          AllocateSignalOrArray(ctx_idx, resolved, /*is_port=*/true);
+        } else if (port.type.net_kind == lang::NetKind::kNone && port_syntax.IsNet(decl)) {
+          auto resolved = port;
+          resolved.type.net_kind = lang::NetKind::kWire;
+          AllocateSignalOrArray(ctx_idx, resolved, /*is_port=*/true);
+        } else {
+          AllocateSignalOrArray(ctx_idx, port, /*is_port=*/true);
+        }
       } else {
         AllocateSignalOrArray(ctx_idx, port, /*is_port=*/true);
       }
@@ -468,24 +608,49 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
 
   // Allocate internal signals & unpacked arrays.
   for (const lang::ElaboratedSignal& sig : inst.signals) {
-    if (scopes_[ctx_idx].signals.contains(sig.name) ||
+    if (scopes_[ctx_idx].signals.contains(sig.name) || scopes_[ctx_idx].arrays.contains(sig.name) ||
         scopes_[ctx_idx].inout_aliases.contains(sig.name)) {
       continue;
     }
     AllocateSignalOrArray(ctx_idx, sig, /*is_port=*/false);
   }
 
+  // The SDK flattens queue dimensions without retaining the upper bound.
+  // Evaluate it in this instance so parameter overrides affect the capacity.
+  if (inst.decl) {
+    for (const auto& item : inst.decl->items) {
+      const auto* decl = std::get_if<lang::VarDecl>(&item.node);
+      if (!decl || decl->unpacked_dims.empty()) {
+        continue;
+      }
+      const auto& dim = decl->unpacked_dims.front();
+      if (dim.kind != lang::RangeDim::Kind::kQueue || !dim.msb) {
+        continue;
+      }
+      const auto sid_it = scopes_[ctx_idx].signals.find(decl->name);
+      if (sid_it != scopes_[ctx_idx].signals.end()) {
+        design_.signals[sid_it->second.Index()].queue_capacity =
+            QueueCapacity(decl->unpacked_dims, ctx_idx);
+      }
+    }
+  }
+
+  // An implicit parent net must exist before binding any child inout.
+  const auto type = port_syntax.net_types.find(inst.module_name);
+  AllocateImplicitNets(ctx_idx, inst,
+                       type == port_syntax.net_types.end() ? lang::NetKind::kWire : type->second);
+
   // Recursively allocate interface children first so interface ports & arrays resolve regardless
   // of declaration order, then allocate module children and finalize instance arrays.
   for (const lang::ElaboratedInstance& child : inst.children) {
     if (child.is_interface) {
-      SVPP_RETURN_IF_ERROR(AllocateScopeTree(child, sid, ctx_idx));
+      SVPP_RETURN_IF_ERROR(AllocateScopeTree(child, sid, ctx_idx, port_syntax));
     }
   }
   PopulateInstanceArrays(ctx_idx, inst);
   for (const lang::ElaboratedInstance& child : inst.children) {
     if (!child.is_interface) {
-      SVPP_RETURN_IF_ERROR(AllocateScopeTree(child, sid, ctx_idx));
+      SVPP_RETURN_IF_ERROR(AllocateScopeTree(child, sid, ctx_idx, port_syntax));
     }
   }
   PopulateInstanceArrays(ctx_idx, inst);
@@ -609,6 +774,52 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
   design_.signal_by_path.emplace(full_path, sid);
   ctx.signals.emplace(esig.name, sid);
   ctx.signal_types.emplace(esig.name, esig.type);
+}
+
+namespace {
+
+Status ProceduralNetError(const std::string& name, SourceLoc loc) {
+  return std::unexpected(Error::Make(
+      ErrorCode::kElaboration,
+      fmt::format("procedural assignment to net '{}' is illegal (IEEE 1800-2023 §6.5)", name),
+      loc));
+}
+
+}  // namespace
+
+Status Lowerer::CheckProceduralArrayTarget(ArrayId array, SourceLoc loc) const {
+  const auto& arr = design_.arrays[array.Index()];
+  const auto& types = scopes_[arr.scope.Index()].array_elem_types;
+  if (const auto it = types.find(arr.name);
+      it != types.end() && it->second.net_kind != lang::NetKind::kNone) {
+    return ProceduralNetError(arr.full_path, loc);
+  }
+  return OkStatus();
+}
+
+Status Lowerer::CheckProceduralTarget(const ir::IrLvalue& target, SourceLoc loc) const {
+  if (const auto* sl = std::get_if<ir::SignalLval>(&target.target)) {
+    const auto& sig = design_.signals[sl->signal.Index()];
+    // A drive through a clocking output uses its own driver (§14.16).
+    if (!sl->clocking_block_id && sig.net_kind != NetKind::kVar) {
+      return ProceduralNetError(sig.full_path, loc);
+    }
+  } else if (const auto* arr = std::get_if<ir::ArrayLval>(&target.target)) {
+    return CheckProceduralArrayTarget(arr->array, loc);
+  } else if (const auto* cat = std::get_if<ir::ConcatLval>(&target.target)) {
+    for (const auto& part : cat->parts) {
+      SVPP_RETURN_IF_ERROR(CheckProceduralTarget(part, loc));
+    }
+  } else if (const auto* stream = std::get_if<ir::StreamLval>(&target.target)) {
+    for (const auto& item : stream->items) {
+      if (item.lval) {
+        SVPP_RETURN_IF_ERROR(CheckProceduralTarget(*item.lval, loc));
+      } else if (item.fixed_array.IsValid()) {
+        SVPP_RETURN_IF_ERROR(CheckProceduralArrayTarget(item.fixed_array, loc));
+      }
+    }
+  }
+  return OkStatus();
 }
 
 NetId Lowerer::EnsureBackingNet(SignalId sig_id) {
@@ -751,7 +962,7 @@ namespace {
 
 CompileResult RunCompilePipeline(std::shared_ptr<lang::SourceManager> sm,
                                  const std::vector<uint32_t>& fids, const CompileOptions& options,
-                                 DiagnosticBag diags) {
+                                 DiagnosticBag diags, bool preprocess_only = false) {
   CompileResult res;
   res.sources = std::move(sm);
   res.diagnostics = std::move(diags);
@@ -778,7 +989,7 @@ CompileResult RunCompilePipeline(std::shared_ptr<lang::SourceManager> sm,
   pp_opts.vcs_compat_ops = options.vcs_compat_ops;
   pp_opts.edition_policy = effective_policy;
   pp_opts.diagnostics = &res.diagnostics;
-  lang::Preprocessor pp(*res.sources, std::move(pp_opts));
+  lang::Preprocessor pp(*res.sources, pp_opts);
   auto pp_out = pp.PreprocessFiles(fids);
   if (!pp_out.has_value()) {
     if (!res.diagnostics.HasErrors()) {
@@ -786,6 +997,12 @@ CompileResult RunCompilePipeline(std::shared_ptr<lang::SourceManager> sm,
       res.sources->EnrichDiagnostic(d, pp_out.error().loc);
       res.diagnostics.Emit(std::move(d));
     }
+    return res;
+  }
+
+  std::unordered_map<std::string, lang::NetKind> net_types;
+  detail::CheckResetallPlacement(res, fids, options, pp_opts, *pp_out, net_types);
+  if (res.diagnostics.HasErrors() || preprocess_only) {
     return res;
   }
 
@@ -802,6 +1019,19 @@ CompileResult RunCompilePipeline(std::shared_ptr<lang::SourceManager> sm,
     return res;
   }
 
+  if (auto resolved = detail::ResolveClassConstants(*cu, pp_out->tokens); !resolved) {
+    Diagnostic d = Diagnostic::FromError(resolved.error());
+    res.sources->EnrichDiagnostic(d, resolved.error().loc);
+    res.diagnostics.Emit(std::move(d));
+    return res;
+  }
+  // The SDK only retains the last directive. Mixed compilation units are
+  // checked per design element when implicit nets are allocated.
+  if (std::ranges::any_of(net_types,
+                          [](const auto& entry) { return entry.second != lang::NetKind::kNone; })) {
+    cu->default_nettype = "wire";
+  }
+  detail::NormalizeSequenceEvents(*cu);
   lang::ElaborateOptions elab_opts;
   elab_opts.top_module = options.top_module;
   elab_opts.param_overrides = options.param_overrides;
@@ -824,7 +1054,10 @@ CompileResult RunCompilePipeline(std::shared_ptr<lang::SourceManager> sm,
         .precision_exp = options.timescale_override->precision_exp,
     };
   }
-  auto design = LowerToIr(*res.sources, *elab, &res.diagnostics);
+  // ElaboratedDesign retains $unit classes and subprograms but omits variable declarations.
+  // Borrow the parsed items for lowering while the compilation unit is still alive.
+  detail::Lowerer lowerer(*res.sources, *elab, &res.diagnostics);
+  auto design = lowerer.Run(cu->unit_items, pp_out->tokens, net_types);
   if (!design.has_value() || res.diagnostics.HasErrors()) {
     if (!res.diagnostics.HasErrors() && !design.has_value()) {
       Diagnostic d = Diagnostic::FromError(design.error());
@@ -838,10 +1071,8 @@ CompileResult RunCompilePipeline(std::shared_ptr<lang::SourceManager> sm,
   return res;
 }
 
-}  // namespace
-
-CompileResult CompileFilesWithDiagnostics(const std::vector<std::filesystem::path>& files,
-                                          const CompileOptions& options) {
+CompileResult RunFilePipeline(const std::vector<std::filesystem::path>& files,
+                              const CompileOptions& options, bool preprocess_only) {
   auto sm = std::make_shared<lang::SourceManager>();
   for (const auto& dir : options.include_dirs) {
     sm->AddIncludeDir(dir);
@@ -858,7 +1089,20 @@ CompileResult CompileFilesWithDiagnostics(const std::vector<std::filesystem::pat
     }
     fids.push_back(*fid);
   }
-  return RunCompilePipeline(std::move(sm), fids, options, std::move(diags));
+  return RunCompilePipeline(std::move(sm), fids, options, std::move(diags), preprocess_only);
+}
+
+}  // namespace
+
+PreprocessResult PreprocessFilesWithDiagnostics(const std::vector<std::filesystem::path>& files,
+                                                const CompileOptions& options) {
+  auto result = RunFilePipeline(files, options, true);
+  return {.diagnostics = std::move(result.diagnostics), .sources = std::move(result.sources)};
+}
+
+CompileResult CompileFilesWithDiagnostics(const std::vector<std::filesystem::path>& files,
+                                          const CompileOptions& options) {
+  return RunFilePipeline(files, options, false);
 }
 
 CompileResult CompileStringWithDiagnostics(std::string virtual_path, std::string content,

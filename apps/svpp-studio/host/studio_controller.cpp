@@ -64,7 +64,7 @@ bool ReadTextFile(const std::filesystem::path& p, std::string& out) {
   std::ostringstream ss;
   ss << in.rdbuf();
   out = ss.str();
-  return true;
+  return !in.bad() && !ss.bad();
 }
 
 void AppendUniqueDir(std::vector<std::filesystem::path>& dirs, const std::filesystem::path& d) {
@@ -259,8 +259,12 @@ Status StudioController::LoadFile(const std::filesystem::path& path,
   if (path.has_parent_path()) {
     AppendUniqueDir(include_dirs, path.parent_path());
   }
-  if (ws_dir.has_value()) {
-    AppendUniqueDir(include_dirs, *ws_dir);
+  if (ws_dir) {
+    // Keep folder-relative includes for files in that folder only.
+    const auto relative = std::filesystem::relative(path, *ws_dir, ec);
+    if (!ec && !relative.empty() && *relative.begin() != "..") {
+      AppendUniqueDir(include_dirs, *ws_dir);
+    }
   }
 
   std::vector<std::filesystem::path> files;
@@ -278,8 +282,7 @@ Status StudioController::LoadFile(const std::filesystem::path& path,
   const bool allow_no_modules = (ext == ".svh" || ext == ".vh");
   const std::scoped_lock lk(mu_);
   return LoadFromFilesUnlocked(fmt::format("File: {}", path.filename().string()), files,
-                               include_dirs, std::move(source_texts), max_time, allow_no_modules,
-                               /*run_initial=*/true);
+                               include_dirs, std::move(source_texts), max_time, allow_no_modules);
 }
 
 Status StudioController::LoadFolder(const std::filesystem::path& folder_path,
@@ -296,16 +299,19 @@ Status StudioController::LoadFolder(const std::filesystem::path& folder_path,
   std::vector<std::filesystem::path> include_dirs;
   AppendUniqueDir(include_dirs, folder_path);
 
-  std::filesystem::recursive_directory_iterator it(
-      folder_path, std::filesystem::directory_options::skip_permission_denied, ec);
+  std::filesystem::recursive_directory_iterator it(folder_path, ec);
   const std::filesystem::recursive_directory_iterator end;
   for (; !ec && it != end; it.increment(ec)) {
     const auto& entry_path = it->path();
-    if (it.depth() > 6 || ShouldSkipFolderEntry(entry_path)) {
+    if (ShouldSkipFolderEntry(entry_path)) {
       if (it->is_directory(ec)) {
         it.disable_recursion_pending();
       }
       continue;
+    }
+    if (it.depth() > 6) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kIo, fmt::format("folder scan depth exceeded at '{}'", entry_path.string())));
     }
     if (it->is_directory(ec)) {
       AppendUniqueDir(include_dirs, entry_path);
@@ -322,9 +328,15 @@ Status StudioController::LoadFolder(const std::filesystem::path& folder_path,
       header_files.push_back(entry_path);
       AppendUniqueDir(include_dirs, entry_path.parent_path());
     }
-    if (sv_files.size() + header_files.size() >= kMaxFolderScanFiles) {
-      break;
+    if (sv_files.size() + header_files.size() > kMaxFolderScanFiles) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kIo, fmt::format("folder exceeds {} source files, first omitted '{}'",
+                                      kMaxFolderScanFiles, entry_path.string())));
     }
+  }
+  if (ec) {
+    return std::unexpected(Error::Make(
+        ErrorCode::kIo, fmt::format("cannot scan '{}': {}", folder_path.string(), ec.message())));
   }
 
   if (sv_files.empty()) {
@@ -345,18 +357,15 @@ Status StudioController::LoadFolder(const std::filesystem::path& folder_path,
 
   std::unordered_map<std::string, std::string> source_texts;
   bool needs_uvm = false;
-  for (const auto& f : sv_files) {
-    std::string text;
-    if (ReadTextFile(f, text)) {
+  for (const auto* group : {&sv_files, &header_files}) {
+    for (const auto& file : *group) {
+      std::string text;
+      if (!ReadTextFile(file, text)) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kIo, fmt::format("cannot read project source '{}'", file.string())));
+      }
       needs_uvm = needs_uvm || NeedsUvmPackage(text);
-      source_texts.emplace(f.string(), std::move(text));
-    }
-  }
-  for (const auto& h : header_files) {
-    std::string text;
-    if (ReadTextFile(h, text)) {
-      needs_uvm = needs_uvm || NeedsUvmPackage(text);
-      source_texts.emplace(h.string(), std::move(text));
+      source_texts.emplace(file.string(), std::move(text));
     }
   }
 
@@ -379,10 +388,9 @@ Status StudioController::LoadFolder(const std::filesystem::path& folder_path,
   const std::string folder_name =
       folder_path.filename().empty() ? folder_path.string() : folder_path.filename().string();
   const std::scoped_lock lk(mu_);
-  workspace_dir_ = folder_path;
   return LoadFromFilesUnlocked(fmt::format("Folder: {}", folder_name), sv_files, include_dirs,
                                std::move(source_texts), max_time, /*allow_no_modules=*/false,
-                               /*run_initial=*/true);
+                               folder_path);
 }
 
 Status StudioController::LoadLayoutFileUnlocked(const std::filesystem::path& path) {
@@ -504,43 +512,6 @@ Result<size_t> StudioController::SaveLayoutToPath(
   return payload.size();
 }
 
-Status StudioController::ExportUcisToPath(const std::filesystem::path& path) {
-  sim::CodeCoverageReport rep;
-  {
-    const std::scoped_lock lk(mu_);
-    if (code_cov_ != nullptr) {
-      rep = code_cov_->BuildReport();
-    } else {
-      uint64_t total_bins = 0;
-      uint64_t cov_bins = 0;
-      for (const auto& sig : design_.signals) {
-        total_bins += static_cast<uint64_t>(sig.width) * 2u;
-        const auto hist = wavedb_.QueryWaveWindow(sig.full_path, 0, last_run_.end_time);
-        if (!hist.series.empty() && hist.series.front().total_transitions > 1u) {
-          cov_bins += static_cast<uint64_t>(sig.width) * 2u;
-        }
-      }
-      rep.toggle_summary.covered = cov_bins;
-      rep.toggle_summary.total = total_bins;
-      rep.toggle_summary.pct =
-          (total_bins == 0u)
-              ? 100.0
-              : (100.0 * static_cast<double>(cov_bins) / static_cast<double>(total_bins));
-      rep.overall_pct = rep.toggle_summary.pct;
-    }
-  }
-  SVPP_RETURN_IF_ERROR(sim::WriteCodeCoverageUcisXml(rep, path.string(), nullptr));
-  {
-    const std::scoped_lock lk(mu_);
-    console_.push_back(ConsoleLine{
-        .source = "coverage",
-        .headline = fmt::format("Exported UCIS XML {}", path.filename().string()),
-        .detail = path.string(),
-    });
-  }
-  return OkStatus();
-}
-
 Status StudioController::ExportWaveformToPath(const std::filesystem::path& path,
                                               std::string_view format_hint) {
   const std::string ext = LowerExt(path);
@@ -567,10 +538,8 @@ Status StudioController::ExportWaveformToPath(const std::filesystem::path& path,
 Status StudioController::LoadWaveformFileUnlocked(const std::filesystem::path& path) {
   SVPP_ASSIGN_OR_RETURN(wavedb::WaveDb db, wavedb::WaveDb::LoadAuto(path));
 
-  kernel_.reset();
-  recorder_.reset();
-  code_cov_.reset();
-  active_forces_.clear();
+  ClearRunUnlocked();
+  project_folder_.reset();
   diagnostics_.clear();
 
   ir::SimDesign synth;
@@ -615,30 +584,18 @@ Status StudioController::LoadWaveformFileUnlocked(const std::filesystem::path& p
   title_ = fmt::format("Waveform: {}", path.filename().string());
   demo_key_.reset();
   source_path_ = path.string();
+  ++source_revision_;
   attached_source_root_.clear();
   source_texts_.clear();
   source_index_.Clear();
   design_ = std::move(synth);
   wavedb_ = std::move(db);
-  last_run_ = sim::RunResult{};
   last_run_.end_time = wavedb_.MaxTime();
+  run_limit_.reset();
   max_time_ = std::max<uint64_t>(20, wavedb_.MaxTime());
-  last_evidence_json_.reset();
-  focused_source_.reset();
   loaded_layout_json_.reset();
 
-  std::vector<std::string> watch;
-  watch.reserve(std::min<size_t>(design_.signals.size(), 12u));
-  for (size_t i = 0; i < std::min<size_t>(design_.signals.size(), 12u); ++i) {
-    watch.push_back(design_.signals[i].full_path);
-  }
-  (void)ui_.Apply(CmdSetWatchedSignals{.signals = watch});
-  (void)ui_.Apply(CmdFocusTime{
-      .t_start = 0,
-      .t_end = std::max<uint64_t>(20, wavedb_.MaxTime()),
-      .cursor_primary = wavedb_.MaxTime(),
-      .cursor_secondary = std::nullopt,
-  });
+  SetInitialViewUnlocked();
   console_.push_back(ConsoleLine{
       .source = "wave",
       .headline =
@@ -686,7 +643,11 @@ Status StudioController::LoadWaveformFileUnlocked(const std::filesystem::path& p
     }
     if (const auto comp_dir = SourceCodeIndex::DetectCompanionSourceDir(path, top_scopes);
         comp_dir.has_value()) {
-      (void)AttachSourcesUnlocked(*comp_dir, /*is_auto_companion=*/true);
+      if (auto st = AttachSourcesUnlocked(*comp_dir, /*is_auto_companion=*/true); !st) {
+        console_.push_back(ConsoleLine{.source = "source",
+                                       .headline = "Could not attach sources",
+                                       .detail = st.error().message});
+      }
     }
   }
 
@@ -700,6 +661,10 @@ Status StudioController::AttachSourcesToWaveform(const std::filesystem::path& pa
   {
     const std::scoped_lock lk(mu_);
     SVPP_RETURN_IF_ERROR(AttachSourcesUnlocked(path, /*is_auto_companion=*/false));
+    ++source_revision_;
+    auto state = ui_.Snapshot();
+    ++state.revision;  // Notify live clients even when the viewport is unchanged.
+    ui_.SyncFrom(std::move(state));
     PublishMailboxStateUnlocked();
     ui_json = ui_.Snapshot().ToJson();
   }
@@ -714,13 +679,12 @@ Status StudioController::AttachSourcesUnlocked(const std::filesystem::path& path
   std::unordered_map<std::string, std::string> loaded;
   loaded.reserve(files.size());
   for (const auto& f : files) {
-    std::ifstream in(f, std::ios::binary);
-    if (!in.is_open()) {
-      continue;
+    std::string text;
+    if (!ReadTextFile(f, text)) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kIo, fmt::format("cannot read attached source '{}'", f.string())));
     }
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    loaded.emplace(f.string(), ss.str());
+    loaded.emplace(f.string(), std::move(text));
   }
   if (loaded.empty()) {
     return std::unexpected(Error::Make(
@@ -733,6 +697,9 @@ Status StudioController::AttachSourcesUnlocked(const std::filesystem::path& path
   wavedb_.ClearProcessMetadata();
   const size_t bound_procs = source_index_.BindToWaveDb(wavedb_);
 
+  if (focused_source_ && !source_texts_.contains(focused_source_->file)) {
+    focused_source_.reset();
+  }
   if (!focused_source_.has_value()) {
     if (const auto top_unit = source_index_.PrimaryTopUnit(); top_unit.has_value()) {
       focused_source_ = SourceFocus{.file = top_unit->file, .line = top_unit->line};
@@ -761,11 +728,76 @@ Status StudioController::AttachSourcesUnlocked(const std::filesystem::path& path
   return OkStatus();
 }
 
+void StudioController::SetInitialViewUnlocked() {
+  std::vector<std::string> watch;
+  watch.reserve(std::min<size_t>(design_.signals.size(), 12u));
+  for (size_t i = 0; i < std::min<size_t>(design_.signals.size(), 12u); ++i) {
+    watch.push_back(design_.signals[i].full_path);
+  }
+  (void)ui_.Apply(CmdSetWatchedSignals{.signals = std::move(watch)});
+  (void)ui_.Apply(CmdFocusTime{
+      .t_start = 0,
+      .t_end = std::max<uint64_t>(20, last_run_.end_time),
+      .cursor_primary = last_run_.end_time,
+      .cursor_secondary = std::nullopt,
+  });
+}
+
+// Owners of references to the design and wave database must be destroyed first.
+void StudioController::ClearRunUnlocked() {
+  kernel_.reset();
+  recorder_.reset();
+  code_cov_.reset();
+  active_forces_.clear();
+  rewind_checkpoints_.clear();
+  diff_ref_label_.clear();
+  diff_spans_.clear();
+  last_evidence_json_.reset();
+  focused_source_.reset();
+  last_run_ = {};
+}
+
+Status StudioController::RestartKernelUnlocked() {
+  if (!kernel_) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kInvalidOption, "no live simulation kernel loaded"));
+  }
+  // The immutable design retains the ordered inputs, includes, defines and elaboration
+  // from the last successful load. Only an explicit reload should read changed disk files.
+  ClearRunUnlocked();
+  SVPP_RETURN_IF_ERROR(StartKernelUnlocked(/*run_initial=*/false));
+  if (!attached_source_root_.empty()) {
+    wavedb_.ClearProcessMetadata();
+    (void)source_index_.BindToWaveDb(wavedb_);
+  }
+  return OkStatus();
+}
+
+Status StudioController::StartKernelUnlocked(bool run_initial) {
+  wavedb_ = wavedb::WaveDb{};
+  sim::RunOptions ropts;
+  ropts.max_time = run_limit_;
+  code_cov_ = std::make_unique<sim::CodeCoverageCollector>(design_);
+  recorder_ = std::make_unique<wavedb::WaveDbRecorder>(wavedb_, design_);
+  kernel_ = std::make_unique<sim::Kernel>(design_, ropts);
+  kernel_->SetCodeCoverageCollector(code_cov_.get());
+  recorder_->CaptureInitial(kernel_->State());
+  kernel_->SetPhaseHook(recorder_.get());
+
+  if (run_initial) {
+    // A preview limit is a pause. Run() would finalize assertions and final blocks here.
+    SVPP_ASSIGN_OR_RETURN(last_run_, kernel_->RunUntil(max_time_));
+  } else {
+    SyncBreakpointsToKernelUnlocked();
+  }
+  return OkStatus();
+}
+
 Status StudioController::LoadFromFilesUnlocked(
     std::string title, const std::vector<std::filesystem::path>& files,
     const std::vector<std::filesystem::path>& include_dirs,
     std::unordered_map<std::string, std::string> source_texts, std::optional<uint64_t> max_time,
-    bool allow_no_modules, bool run_initial) {
+    bool allow_no_modules, std::optional<std::filesystem::path> folder) {
   frontend::CompileOptions copts;
   copts.include_dirs = include_dirs;
   copts.allow_no_modules = allow_no_modules;
@@ -776,9 +808,56 @@ Status StudioController::LoadFromFilesUnlocked(
     copts.defines.emplace("UVM_HDL_NO_DPI", "1");
     copts.defines.emplace("UVM_REGEX_NO_DPI", "1");
   }
-  frontend::CompileResult comp = frontend::CompileFilesWithDiagnostics(files, copts);
+  return InstallDesignUnlocked(frontend::CompileFilesWithDiagnostics(files, copts),
+                               std::move(title), std::nullopt, files.back().string(),
+                               std::move(source_texts), max_time, std::move(folder));
+}
 
-  const std::string primary_path = files.empty() ? std::string{} : files.back().string();
+Status StudioController::LoadFromSourceUnlocked(std::string title,
+                                                std::optional<std::string> demo_key,
+                                                std::string virtual_path, std::string source_text,
+                                                std::optional<uint64_t> max_time) {
+  auto comp = frontend::CompileStringWithDiagnostics(virtual_path, source_text);
+  std::unordered_map<std::string, std::string> texts;
+  texts.emplace(virtual_path, std::move(source_text));
+  return InstallDesignUnlocked(std::move(comp), std::move(title), std::move(demo_key),
+                               std::move(virtual_path), std::move(texts), max_time, std::nullopt);
+}
+
+Status StudioController::InstallDesignUnlocked(
+    frontend::CompileResult comp, std::string title, std::optional<std::string> demo_key,
+    std::string primary_path, std::unordered_map<std::string, std::string> source_texts,
+    std::optional<uint64_t> max_time, std::optional<std::filesystem::path> folder) {
+  if (!comp.Ok() || !comp.design.has_value()) {
+    return std::unexpected(comp.diagnostics.FirstError());
+  }
+
+  // The kernel and recorder refer to design_ and wavedb_ by address. Under mu_,
+  // exchange their contents for the preview, then restore the previous run before
+  // deciding which set of owners to discard. Only a successful preview replaces the UI.
+  wavedb::WaveDb waves;
+  std::unique_ptr<sim::CodeCoverageCollector> coverage;
+  std::unique_ptr<wavedb::WaveDbRecorder> recorder;
+  std::unique_ptr<sim::Kernel> kernel;
+  sim::RunResult run;
+  constexpr uint64_t kPreviewTicks = 200;
+  uint64_t horizon = max_time.value_or(kPreviewTicks);
+  auto exchange_run = [&] {
+    std::swap(design_, *comp.design);
+    std::swap(wavedb_, waves);
+    std::swap(code_cov_, coverage);
+    std::swap(recorder_, recorder);
+    std::swap(kernel_, kernel);
+    std::swap(last_run_, run);
+    std::swap(run_limit_, max_time);
+    std::swap(max_time_, horizon);
+  };
+  exchange_run();
+  auto preview = StartKernelUnlocked(/*run_initial=*/true);
+  exchange_run();
+  SVPP_RETURN_IF_ERROR(preview);
+  ClearRunUnlocked();
+  exchange_run();
   diagnostics_.clear();
   for (size_t i = 0; i < comp.diagnostics.Diagnostics().size(); ++i) {
     const Diagnostic& diag = comp.diagnostics.Diagnostics()[i];
@@ -795,143 +874,20 @@ Status StudioController::LoadFromFilesUnlocked(
         .caret_len = std::max<uint32_t>(1u, diag.span.length),
     });
   }
-  if (!comp.Ok() || !comp.design.has_value()) {
-    return std::unexpected(comp.diagnostics.FirstError());
-  }
-
-  kernel_.reset();
-  recorder_.reset();
-  code_cov_.reset();
-  active_forces_.clear();
-
-  title_ = std::move(title);
-  demo_key_.reset();
-  source_path_ = primary_path;
-  source_texts_ = std::move(source_texts);
-  design_ = std::move(*comp.design);
-  wavedb_ = wavedb::WaveDb{};
-
-  sim::RunOptions ropts;
-  ropts.max_time = max_time.value_or(200);
-  code_cov_ = std::make_unique<sim::CodeCoverageCollector>(design_);
-  recorder_ = std::make_unique<wavedb::WaveDbRecorder>(wavedb_, design_);
-  kernel_ = std::make_unique<sim::Kernel>(design_, ropts);
-  kernel_->SetCodeCoverageCollector(code_cov_.get());
-  recorder_->CaptureInitial(kernel_->State());
-  kernel_->SetPhaseHook(recorder_.get());
-
-  sim::RunResult rr;
-  if (run_initial) {
-    SVPP_ASSIGN_OR_RETURN(rr, kernel_->Run());
-  } else {
-    SyncBreakpointsToKernelUnlocked();
-  }
-  last_run_ = std::move(rr);
-  max_time_ = ropts.max_time.value_or(200);
-  last_evidence_json_.reset();
-  focused_source_.reset();
-
-  std::vector<std::string> watch;
-  watch.reserve(std::min<size_t>(design_.signals.size(), 12u));
-  for (size_t i = 0; i < std::min<size_t>(design_.signals.size(), 12u); ++i) {
-    watch.push_back(design_.signals[i].full_path);
-  }
-  (void)ui_.Apply(CmdSetWatchedSignals{.signals = watch});
-  (void)ui_.Apply(CmdFocusTime{
-      .t_start = 0,
-      .t_end = std::max<uint64_t>(20, last_run_.end_time),
-      .cursor_primary = last_run_.end_time,
-      .cursor_secondary = std::nullopt,
-  });
-  console_.push_back(ConsoleLine{
-      .source = "sim",
-      .headline = fmt::format("Compiled & simulated {} ({} files)", title_, files.size()),
-      .detail = fmt::format("end_time={} deltas={} wall_us={}", last_run_.end_time,
-                            last_run_.delta_count, last_run_.wall_us),
-  });
-  attached_source_root_.clear();
-  source_index_.Build(source_texts_, wavedb_);
-  PublishMailboxStateUnlocked();
-  PublishEvent("ui_state", ui_.Snapshot().ToJson());
-  return OkStatus();
-}
-
-Status StudioController::LoadFromSourceUnlocked(std::string title,
-                                                std::optional<std::string> demo_key,
-                                                std::string virtual_path, std::string source_text,
-                                                std::optional<uint64_t> max_time,
-                                                bool run_initial) {
-  frontend::CompileResult comp = frontend::CompileStringWithDiagnostics(virtual_path, source_text);
-
-  diagnostics_.clear();
-  for (size_t i = 0; i < comp.diagnostics.Diagnostics().size(); ++i) {
-    const Diagnostic& diag = comp.diagnostics.Diagnostics()[i];
-    std::string fpath = diag.span.file_path.empty() ? virtual_path : diag.span.file_path;
-    diagnostics_.push_back(DiagnosticRecord{
-        .id = fmt::format("diag-{}", i + 1u),
-        .code = std::string(DiagnosticCodeId(diag.code)),
-        .severity = std::string(DiagnosticSeverityName(diag.severity)),
-        .message = diag.message,
-        .file = std::move(fpath),
-        .line = diag.span.line > 0u ? diag.span.line : 1u,
-        .col = diag.span.column > 0u ? diag.span.column : 1u,
-        .snippet = {},
-        .caret_len = std::max<uint32_t>(1u, diag.span.length),
-    });
-  }
-  if (!comp.Ok() || !comp.design.has_value()) {
-    return std::unexpected(comp.diagnostics.FirstError());
-  }
-
-  // Tear down previous kernel before replacing `design_`, `wavedb_`, `code_cov_`, `recorder_`.
-  kernel_.reset();
-  recorder_.reset();
-  code_cov_.reset();
-  active_forces_.clear();
-
+  ++source_revision_;
   title_ = std::move(title);
   demo_key_ = std::move(demo_key);
-  source_path_ = virtual_path;
-  source_texts_.clear();
-  source_texts_.emplace(virtual_path, std::move(source_text));
-  design_ = std::move(*comp.design);
-  wavedb_ = wavedb::WaveDb{};
-
-  sim::RunOptions ropts;
-  ropts.max_time = max_time.value_or(200);
-  code_cov_ = std::make_unique<sim::CodeCoverageCollector>(design_);
-  recorder_ = std::make_unique<wavedb::WaveDbRecorder>(wavedb_, design_);
-  kernel_ = std::make_unique<sim::Kernel>(design_, ropts);
-  kernel_->SetCodeCoverageCollector(code_cov_.get());
-  recorder_->CaptureInitial(kernel_->State());
-  kernel_->SetPhaseHook(recorder_.get());
-
-  sim::RunResult rr;
-  if (run_initial) {
-    SVPP_ASSIGN_OR_RETURN(rr, kernel_->Run());
-  } else {
-    SyncBreakpointsToKernelUnlocked();
+  project_folder_ = std::move(folder);
+  if (project_folder_) {
+    workspace_dir_ = project_folder_;
   }
-  last_run_ = std::move(rr);
-  max_time_ = ropts.max_time.value_or(200);
-  last_evidence_json_.reset();
-  focused_source_.reset();
-
-  std::vector<std::string> watch;
-  watch.reserve(std::min<size_t>(design_.signals.size(), 12u));
-  for (size_t i = 0; i < std::min<size_t>(design_.signals.size(), 12u); ++i) {
-    watch.push_back(design_.signals[i].full_path);
-  }
-  (void)ui_.Apply(CmdSetWatchedSignals{.signals = watch});
-  (void)ui_.Apply(CmdFocusTime{
-      .t_start = 0,
-      .t_end = std::max<uint64_t>(20, last_run_.end_time),
-      .cursor_primary = last_run_.end_time,
-      .cursor_secondary = std::nullopt,
-  });
+  source_path_ = std::move(primary_path);
+  source_texts_ = std::move(source_texts);
+  SyncBreakpointsToKernelUnlocked();
+  SetInitialViewUnlocked();
   console_.push_back(ConsoleLine{
       .source = "sim",
-      .headline = fmt::format("Compiled & simulated {}", title_),
+      .headline = fmt::format("Compiled & simulated {} ({} files)", title_, source_texts_.size()),
       .detail = fmt::format("end_time={} deltas={} wall_us={}", last_run_.end_time,
                             last_run_.delta_count, last_run_.wall_us),
   });

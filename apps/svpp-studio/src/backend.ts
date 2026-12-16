@@ -107,6 +107,19 @@ let mockThreadSeq = 1;
 let mockThreads: CopilotThreadDetailPayload[] = createDefaultMockThreads();
 let mockActiveThreadId = "thread-1";
 
+// Preview accepts common literal shapes only. Live requests always go to the
+// simulator for four-state parsing and signedness and width checks.
+function checkPreviewSignal(path: string, value?: string) {
+  if (!mockState.sim_control.available) throw new Error("Signal changes require a live simulator.");
+  if (!mockState.scopes.some(scope => scope.signals.some(signal => signal.path === path))) {
+    throw new Error(`Unknown signal '${path}'.`);
+  }
+  if (value === undefined) return;
+  const simple = /^(?:[+-]?\d+|0x[0-9a-f]+|[xz]|'[01xz?])$/i;
+  const based = /^(?:[1-9]\d*)?'s?(?:b[01xz?][01xz?_]*|o[0-7xz?][0-7xz?_]*|d\d[\d_]*|h[0-9a-fxz?][0-9a-fxz?_]*)$/i;
+  if (!simple.test(value) && !based.test(value)) throw new Error("Invalid signal literal for preview.");
+}
+
 function notifyMock() {
   for (const cb of mockListeners) cb(mockState.ui_state);
   for (const h of mockEventListeners) h.onUiState?.(mockState.ui_state);
@@ -272,6 +285,7 @@ export const backend = {
     if (isTauriRuntime()) {
       return invoke<WorkspaceSummary>("load_demo", { demo });
     }
+    mockActiveForces = [];
     mockState = createMockWorkspace(demo);
     notifyMock();
     return structuredClone(mockState);
@@ -281,8 +295,10 @@ export const backend = {
     if (isTauriRuntime()) {
       return invoke<WorkspaceSummary>("load_file", { path, maxTime });
     }
+    mockActiveForces = [];
     mockState = {
       ...mockState,
+      sim_control: { ...mockState.sim_control, forced_count: 0, available: !/\.(vcd|fst)$/i.test(path) },
       title: `File: ${path.split("/").pop() ?? path}`,
       source_path: path,
       console: [
@@ -312,8 +328,10 @@ export const backend = {
     if (isTauriRuntime()) {
       return invoke<WorkspaceSummary>("open_folder", { path, maxTime });
     }
+    mockActiveForces = [];
     mockState = {
       ...mockState,
+      sim_control: { ...mockState.sim_control, forced_count: 0, available: true },
       title: `Folder: ${path.split("/").pop() ?? path}`,
       source_path: path,
       console: [
@@ -764,6 +782,8 @@ export const backend = {
     let label = "";
     switch (action) {
       case "reset":
+        mockActiveForces = [];
+        sc.forced_count = 0;
         sc.time = 0;
         sc.delta_count = 0;
         sc.stop_reason = "ready";
@@ -1333,6 +1353,7 @@ export const backend = {
     if (isTauriRuntime()) {
       return invokeEndpoint<ForceActionResponse>("/rpc/force", { path, value });
     }
+    checkPreviewSignal(path, value);
     const simTime = mockState.sim_control.time;
     const existing = mockActiveForces.find((f) => f.path === path);
     if (existing) {
@@ -1365,6 +1386,8 @@ export const backend = {
     if (isTauriRuntime()) {
       return invokeEndpoint<ForceActionResponse>("/rpc/release", { path });
     }
+    checkPreviewSignal(path);
+    if (!mockActiveForces.some(f => f.path === path)) throw new Error(`'${path}' has no active force.`);
     const simTime = mockState.sim_control.time;
     mockActiveForces = mockActiveForces.filter((f) => f.path !== path);
     mockState = {
@@ -1388,6 +1411,10 @@ export const backend = {
   async depositSignal(path: string, value: string): Promise<ForceActionResponse> {
     if (isTauriRuntime()) {
       return invokeEndpoint<ForceActionResponse>("/rpc/deposit", { path, value });
+    }
+    checkPreviewSignal(path, value);
+    if (mockActiveForces.some(f => f.path === path)) {
+      throw new Error(`Release '${path}' before depositing a value.`);
     }
     const simTime = mockState.sim_control.time;
     mockState = {
@@ -1467,6 +1494,7 @@ export const backend = {
     if (isTauriRuntime()) {
       return invoke<WorkspaceSummary>("reload_workspace", {});
     }
+    mockActiveForces = [];
     // Preserve watched signals and cursors in mock mode
     const prevWatched = [...mockState.ui_state.watched_signals];
     const prevVp = { ...mockState.ui_state.viewport };
@@ -1501,10 +1529,11 @@ export const backend = {
     if (isTauriRuntime()) {
       return invoke<RewindResponse>("sim_rewind", { time });
     }
+    mockActiveForces = [];
     const clamped = Math.max(0, Math.min(Math.round(time), mockState.end_time));
     mockState = {
       ...mockState,
-      sim_control: { ...mockState.sim_control, time: clamped },
+      sim_control: { ...mockState.sim_control, time: clamped, forced_count: 0 },
       ui_state: {
         ...mockState.ui_state,
         revision: mockState.ui_state.revision + 1,
@@ -1516,7 +1545,7 @@ export const backend = {
       schema: "svpp.rewind/1",
       target_time: clamped,
       restored_checkpoint_time: 0,
-      used_snapshot: true,
+      used_snapshot: false,
       current_time: clamped,
       checkpoints_available: 2,
     };
@@ -1568,7 +1597,7 @@ export const backend = {
         kind,
       });
     }
-    return structuredClone(mockState);
+    throw new Error("Attaching local sources requires the SV++ host.");
   },
 
   async getSourceOutline(): Promise<SourceOutlinePayload> {

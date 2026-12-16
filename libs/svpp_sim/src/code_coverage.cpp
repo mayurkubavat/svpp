@@ -267,6 +267,8 @@ void CodeCoverageCollector::RegisterExprBranches(const ir::IrExpr& expr,
           if (node.else_expr != nullptr) {
             RegisterExprBranches(*node.else_expr, scope_path);
           }
+        } else if constexpr (std::is_same_v<T, ir::AssignmentIrExpr>) {
+          RegisterExprBranches(*node.rhs, scope_path);
         } else if constexpr (std::is_same_v<T, ir::UnaryIrExpr>) {
           if (node.operand != nullptr) {
             RegisterExprBranches(*node.operand, scope_path);

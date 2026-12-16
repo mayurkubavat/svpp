@@ -10,6 +10,7 @@ set(SVPP_STUDIO_HOST_SOURCES
   studio_controller_rpc.cpp
   studio_controller_panels.cpp
   studio_controller_ai.cpp
+  studio_source_files.cpp
   studio_source_index.cpp
   studio_source_trace.cpp
   studio_wcp.cpp
@@ -41,6 +42,7 @@ target_link_libraries(svpp_studio_core
     svpp::query
     svpp::ai
   PRIVATE
+    sv::query
     yyjson::yyjson
     fmt::fmt
 )

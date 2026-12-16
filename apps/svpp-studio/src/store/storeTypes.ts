@@ -5,6 +5,7 @@ import type {
   ActiveForceEntry,
   ActiveLoadsPayload,
   AssertionsReportPayload,
+  AssertionSummary,
   BreakpointEntry,
   BreakpointKind,
   ChatMetricsPayload,
@@ -88,6 +89,7 @@ export interface StudioStore {
   coverageReport: CoverageReportPayload | null;
   powerReport: PowerReportPayload | null;
   assertionsReport: AssertionsReportPayload | null;
+  runGeneration: number;
   diagnosticsReport: DiagnosticsReportPayload | null;
   activeForces: ActiveForceEntry[];
   breakpoints: BreakpointEntry[];
@@ -152,6 +154,7 @@ export interface StudioStore {
   loadDemo: (demo: DemoKey) => Promise<void>;
   loadFile: (path: string, maxTime?: number) => Promise<void>;
   pickAndLoadFile: (maxTime?: number) => Promise<void>;
+  pickAndLoadFolder: (maxTime?: number) => Promise<void>;
   attachSources: (path?: string, kind?: "folder" | "file") => Promise<void>;
   refreshSourceOutline: () => Promise<void>;
   traceCodeSymbol: (
@@ -212,7 +215,9 @@ export interface StudioStore {
 
   refreshCoverage: () => Promise<void>;
   refreshPower: () => Promise<void>;
+  beginRun: () => void;
   refreshAssertions: () => Promise<void>;
+  inspectFailure: (selected?: AssertionSummary) => Promise<void>;
   refreshDiagnostics: () => Promise<void>;
   refreshBreakpoints: () => Promise<void>;
   refreshPanels: () => Promise<void>;

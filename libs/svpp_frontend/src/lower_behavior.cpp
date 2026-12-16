@@ -1,13 +1,151 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
-#include <cstdlib>
 #include <unordered_set>
 
 #include "lower_internal.hpp"
+#include "lower_pattern.hpp"
 
 namespace svpp::frontend::detail {
+
+namespace {
+
+Result<std::vector<const lang::Expr*>> BindArrayKeys(const ir::SimArray& arr, size_t dim,
+                                                     const lang::AssignPatternExpr& pat,
+                                                     SourceLoc loc, const lang::Expr*& fallback) {
+  std::vector<const lang::Expr*> values(arr.dims[dim].count, nullptr);
+  bool has_other_key = false;
+  for (const auto& item : pat.items) {
+    if (!item.key) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kElaboration, "assignment pattern mixes positional and keyed items", loc));
+    }
+    if (*item.key == "default") {
+      if (fallback) {
+        return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                           "duplicate default in array assignment pattern", loc));
+      }
+      fallback = item.value.get();
+      continue;
+    }
+    int64_t key = 0;
+    const char* end = item.key->data() + item.key->size();
+    const auto parsed = std::from_chars(item.key->data(), end, key);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) {
+      // The SDK also represents type keys and non-literal indices as strings.
+      // Don't diagnose missing numeric keys when they could cover more elements.
+      has_other_key = true;
+      continue;
+    }
+    const auto index = arr.NormalizeIndex(dim, key);
+    if (!index || values[*index]) {
+      return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                         fmt::format("array assignment pattern index {} is {}", key,
+                                                     !index ? "out of bounds" : "duplicated"),
+                                         loc));
+    }
+    values[*index] = item.value.get();
+  }
+  for (auto& value : values) {
+    if (!value) {
+      if (!fallback && !has_other_key) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kElaboration, "array assignment pattern does not cover every index", loc));
+      }
+      value = fallback;
+    }
+  }
+  return values;
+}
+
+}  // namespace
+
+Result<ir::BlockIrStmt> Lowerer::LowerFixedArrayPattern(ArrayId aid,
+                                                        const lang::AssignPatternExpr& pat,
+                                                        size_t sidx, LocalFrameBuilder* fb,
+                                                        const std::string& pkg_ctx,
+                                                        bool non_blocking, SourceLoc loc) {
+  const ir::SimArray& arr = design_.arrays[aid.Index()];
+  const auto& types = scopes_[arr.scope.Index()].array_elem_types;
+  const auto type = types.find(arr.name);
+  const auto* hint = type != types.end() ? &type->second : nullptr;
+  ir::BlockIrStmt block;
+  std::vector<int64_t> path(arr.dims.size());
+  const auto walk = [&](auto&& self, const lang::AssignPatternExpr& pattern, size_t dim,
+                        SourceLoc site, const lang::Expr* fallback) -> Status {
+    const auto& bounds = arr.dims[dim];
+    std::vector<const lang::Expr*> values;
+    if (fallback) {
+      // Recursively apply a default to an unmatched subarray. Explicit
+      // index keys on the parent dimension must not be repeated here.
+      values.assign(bounds.count, fallback);
+    } else if (!pattern.items.empty() && pattern.items[0].key.has_value()) {
+      SVPP_ASSIGN_OR_RETURN(values, BindArrayKeys(arr, dim, pattern, site, fallback));
+    } else {
+      SVPP_ASSIGN_OR_RETURN(values, BindPositionalPattern(pattern, bounds.count, "array dimension",
+                                                          site, [&](const lang::Expr& e) {
+                                                            return EvalStaticI64(e, sidx);
+                                                          }));
+    }
+    const int64_t step = bounds.left > bounds.right ? -1 : 1;
+    for (size_t i = 0; i < values.size(); ++i) {
+      const auto* value = values[i];
+      if (!value) {
+        continue;
+      }
+      path[dim] = bounds.left + static_cast<int64_t>(i) * step;
+      const auto* nested = std::get_if<lang::AssignPatternExpr>(&value->node);
+      const bool scalar_literal = std::holds_alternative<lang::IntLiteralExpr>(value->node) ||
+                                  std::holds_alternative<lang::RealLiteralExpr>(value->node) ||
+                                  std::holds_alternative<lang::TimeLiteralExpr>(value->node) ||
+                                  std::holds_alternative<lang::StringLiteralExpr>(value->node);
+      if (dim + 1u < path.size()) {
+        if (nested) {
+          SVPP_RETURN_IF_ERROR(self(self, *nested, dim + 1u, value->loc, nullptr));
+        } else if (value == fallback) {
+          SVPP_RETURN_IF_ERROR(self(self, pattern, dim + 1u, value->loc, fallback));
+        } else if (scalar_literal) {
+          return std::unexpected(Error::Make(
+              ErrorCode::kElaboration,
+              "array assignment pattern requires a subarray for this dimension", value->loc));
+        }
+        continue;
+      }
+      if (scalar_literal && value != fallback && hint && !hint->is_packed && !hint->is_union &&
+          !hint->struct_fields.empty()) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kElaboration,
+            "array assignment pattern requires an unpacked structure value for each element",
+            value->loc));
+      }
+      SVPP_ASSIGN_OR_RETURN(auto rhs, LowerExpr(*value, sidx, fb, hint, pkg_ctx));
+      std::vector<ir::IrExprPtr> indices;
+      indices.reserve(path.size());
+      for (const int64_t index : path) {
+        indices.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
+            .node = ir::ConstExpr{.value = Logic4::FromI64(32, index, true)}, .loc = site}));
+      }
+      block.stmts.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
+          .node =
+              ir::AssignIrStmt{.non_blocking = non_blocking,
+                               .lhs = ir::IrLvalue{.target =
+                                                       ir::ArrayLval{.array = aid,
+                                                                     .indices = std::move(indices),
+                                                                     .slice = std::nullopt},
+                                                   .width = arr.elem_width,
+                                                   .is_signed = arr.elem_signed,
+                                                   .four_state = arr.elem_four_state},
+                               .rhs = std::move(rhs),
+                               .intra_delay = nullptr},
+          .loc = site}));
+    }
+    return OkStatus();
+  };
+  SVPP_RETURN_IF_ERROR(walk(walk, pat, 0u, loc, nullptr));
+  return block;
+}
 
 Status Lowerer::LowerScopeVarInits(size_t sidx) {
   const ScopeContext& ctx = scopes_[sidx];
@@ -20,93 +158,38 @@ Status Lowerer::LowerScopeVarInits(size_t sidx) {
   ir::BlockIrStmt var_init_blk;
   std::vector<ir::LocalSlotMeta> var_init_locals;
   LocalFrameBuilder var_init_fb;
+  var_init_fb.assignment_forbidden = true;
   var_init_fb.slots = &var_init_locals;
   for (const lang::ElaboratedSignal& esig : elab.signals) {
     if (esig.init_expr == nullptr) {
       continue;
     }
-    if (!esig.unpacked_dims.empty()) {
+    // Dynamic arrays and queues have unpacked dimensions but use signal-backed handles.
+    const auto sit = ctx.signals.find(esig.name);
+    const auto hk = sit == ctx.signals.end() ? ir::HvlKind::kNone
+                                             : design_.signals[sit->second.Index()].hvl_kind;
+    if (!esig.unpacked_dims.empty() && hk != ir::HvlKind::kDynArray && hk != ir::HvlKind::kQueue &&
+        hk != ir::HvlKind::kAssocArray) {
       const auto aid = LookupScopeArray(sidx, esig.name);
       const auto* pat = std::get_if<lang::AssignPatternExpr>(&esig.init_expr->node);
       if (!aid.has_value() || pat == nullptr) {
         continue;
       }
       const ScopedGenCtx gen_guard(active_gen_ctx_, esig.gen_ctx.get());
-      const ir::SimArray& arr = design_.arrays[aid->Index()];
-      if (arr.dims.size() != 1u) {
+      auto block =
+          LowerFixedArrayPattern(*aid, *pat, sidx, &var_init_fb, "", false, esig.init_expr->loc);
+      if (!block.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(block).error());
+        }
+        RecordLowerError(block.error());
         continue;
       }
-      const auto atit = ctx.array_elem_types.find(esig.name);
-      const lang::ResolvedType* elem_hint =
-          (atit != ctx.array_elem_types.end()) ? &atit->second : nullptr;
-      const bool elem_is_struct = (elem_hint != nullptr && !elem_hint->struct_fields.empty());
-      const int32_t left = arr.dims.empty() ? 0 : arr.dims[0].left;
-      const int32_t step = (!arr.dims.empty() && arr.dims[0].left > arr.dims[0].right) ? -1 : 1;
-      const lang::Expr* default_expr = nullptr;
-      std::vector<const lang::Expr*> elem_exprs(arr.total_elems, nullptr);
-      size_t pos_idx = 0u;
-      for (const lang::PatternItem& item : pat->items) {
-        if (item.value == nullptr) {
-          continue;
-        }
-        if (!item.key.has_value()) {
-          if (pos_idx < arr.total_elems) {
-            elem_exprs[pos_idx++] = item.value.get();
-          }
-        } else if (*item.key == "default") {
-          default_expr = item.value.get();
-        } else {
-          char* endp = nullptr;
-          const long long key_i = std::strtoll(item.key->c_str(), &endp, 10);
-          if (endp != item.key->c_str() && *endp == '\0') {
-            if (const auto norm = arr.NormalizeIndex(0u, static_cast<int64_t>(key_i));
-                norm.has_value() && *norm < arr.total_elems) {
-              elem_exprs[*norm] = item.value.get();
-            }
-          }
-        }
-      }
-      for (size_t i = 0; i < arr.total_elems; ++i) {
-        const lang::Expr* src_e = elem_exprs[i] != nullptr ? elem_exprs[i] : default_expr;
-        if (src_e == nullptr ||
-            (!elem_is_struct && std::holds_alternative<lang::AssignPatternExpr>(src_e->node))) {
-          continue;
-        }
-        auto ev = LowerExpr(*src_e, sidx, &var_init_fb, elem_hint, "");
-        if (!ev.has_value()) {
-          if (!Recovering()) {
-            return std::unexpected(std::move(ev).error());
-          }
-          RecordLowerError(ev.error());
-          continue;
-        }
-        std::vector<ir::IrExprPtr> idxs;
-        idxs.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
-            .node = ir::ConstExpr{.value = Logic4::FromI64(
-                                      32, left + static_cast<int32_t>(i) * step, true)},
-            .loc = esig.loc,
-        }));
-        var_init_blk.stmts.push_back(
-            std::make_unique<ir::IrStmt>(
-                ir::IrStmt{
-                    .node =
-                        ir::AssignIrStmt{
-                            .non_blocking = false,
-                            .lhs = ir::IrLvalue{.target = ir::ArrayLval{.array = *aid,
-                                                                        .indices = std::move(idxs),
-                                                                        .slice = std::nullopt},
-                                                .width = arr.elem_width,
-                                                .is_signed = arr.elem_signed,
-                                                .four_state = arr.elem_four_state},
-                            .rhs = std::move(*ev),
-                            .intra_delay = nullptr,
-                        },
-                    .loc = esig.loc,
-                }));
+      for (auto& stmt : block->stmts) {
+        var_init_blk.stmts.push_back(std::move(stmt));
       }
       continue;
     }
-    const auto sit = ctx.signals.find(esig.name);
     if (sit == ctx.signals.end()) {
       continue;
     }
@@ -148,6 +231,8 @@ Status Lowerer::LowerScopeVarInits(size_t sidx) {
           std::unexpected(Error::Make(ErrorCode::kInternal, "unreachable", esig.loc));
       if (const auto* ne = std::get_if<lang::NewExpr>(&esig.init_expr->node); ne != nullptr) {
         rhs = LowerNewExpr(*ne, lhs, *esig.init_expr, sidx, &var_init_fb, "", esig.loc);
+      } else if (IsCollectionLiteral(*esig.init_expr, lhs.hvl_kind)) {
+        rhs = LowerCollectionLiteral(*esig.init_expr, lhs, sidx, &var_init_fb, "", esig.loc);
       } else {
         rhs = LowerExpr(*esig.init_expr, sidx, &var_init_fb, &esig.type, "");
       }
@@ -158,6 +243,7 @@ Status Lowerer::LowerScopeVarInits(size_t sidx) {
         RecordLowerError(rhs.error());
         continue;
       }
+      SVPP_RETURN_IF_ERROR(CheckStreamAssignment(lhs, **rhs));
       var_init_blk.stmts.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
           .node = ir::AssignIrStmt{.non_blocking = false,
                                    .lhs = std::move(lhs),
@@ -685,6 +771,8 @@ void Lowerer::CollectExprReads(const ir::IrExpr& e, std::vector<SignalId>& out,
           for (const ir::IrExprPtr& idx : node.indices) {
             CollectExprReads(*idx, out, sub_reads, out_arrays, sub_array_reads);
           }
+        } else if constexpr (std::is_same_v<T, ir::AssignmentIrExpr>) {
+          CollectExprReads(*node.rhs, out, sub_reads, out_arrays, sub_array_reads);
         } else if constexpr (std::is_same_v<T, ir::UnaryIrExpr>) {
           CollectExprReads(*node.operand, out, sub_reads, out_arrays, sub_array_reads);
         } else if constexpr (std::is_same_v<T, ir::BinaryIrExpr>) {

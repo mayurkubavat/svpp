@@ -2,12 +2,13 @@
 """IEEE 1800-2023 Clause-by-Clause Conformance Harness & Scoreboard for sv++.
 
 Runs the read-only local `sv-tests` chapter suite (IEEE 1800 chapters 5–26)
-against `sv++` (`sv++ check` for preprocessing/parsing/elaboration tests and
+against `sv++` (`sv++ check --preprocess-only` for preprocessing-only tests,
+`sv++ check` for parsing/elaboration tests and
 `sv++ --max-time ...` for simulation tests) using a parallel worker pool.
 
 Classifies every test honestly:
   - PASS    : expected pass -> exit 0 (and all `:assert:` log lines pass for simulation),
-              or `:should_fail:` / `:should_fail_because:` -> clean diagnostic exit (not crash/timeout)
+              or `:should_fail:` / `:should_fail_because:` -> compilation or simulation failure (not usage, unsupported, or timeout)
   - FAIL    : unexpected diagnostic/runtime failure on valid test, failed `:assert:`,
               or false accept (exit 0) on a `:should_fail:` test
   - CRASH   : signal termination (rc < 0 or rc >= 126) — MUST be 0
@@ -26,6 +27,7 @@ import concurrent.futures
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -81,8 +83,9 @@ class TestSpec:
     incdirs: list[Path]
     defines: list[str]
     top_module: str
-    mode: str  # "simulation" or "check"
+    mode: str  # "simulation", "preprocessing" or "check"
     uses_uvm: bool = False
+    sim_input: Path | None = None
 
 
 @dataclass
@@ -295,7 +298,12 @@ def parse_test_file(
         if uvm_pkg not in files:
             files = [uvm_pkg] + files
 
-    mode = "simulation" if "simulation" in test_types else "check"
+    if "simulation" in test_types:
+        mode = "simulation"
+    elif test_types == ["preprocessing"]:
+        mode = "preprocessing"
+    else:
+        mode = "check"
     try:
         rel_path = str(sv_file.relative_to(tests_root))
     except ValueError:
@@ -388,17 +396,19 @@ def discover_tests(
 
 def first_diag_line(stdout: str, stderr: str) -> str:
     combined = (stderr or "") + "\n" + (stdout or "")
+    fallback = ""
     for line in combined.splitlines():
         s = line.strip()
-        if not s:
+        if not s or re.fullmatch(r"UVM_(?:ERROR|FATAL)\s*:\s*0", s):
             continue
-        if "error" in s.lower() or "fatal" in s.lower() or "expected" in s.lower() or "unsupported" in s.lower():
+        if not fallback:
+            fallback = s[:220]
+        lower = s.lower()
+        if lower.startswith("sv++: fail:") or any(
+            keyword in lower for keyword in ("error", "fatal", "expected", "unsupported")
+        ):
             return s[:220]
-    for line in combined.splitlines():
-        s = line.strip()
-        if s:
-            return s[:220]
-    return ""
+    return fallback
 
 
 def normalize_error_bucket(diag: str, reason: str) -> str:
@@ -422,8 +432,10 @@ def run_one_test(
     sim_max_time: int,
 ) -> TestResult:
     cmd: list[str] = [str(svpp_bin)]
-    if spec.mode == "check":
+    if spec.mode != "simulation":
         cmd.append("check")
+        if spec.mode == "preprocessing":
+            cmd.append("--preprocess-only")
     else:
         cmd.extend(["--max-time", str(sim_max_time)])
 
@@ -440,6 +452,8 @@ def run_one_test(
     try:
         if spec.mode == "simulation":
             with tempfile.TemporaryDirectory(prefix="svpp_ieee_sim_") as sim_cwd:
+                if spec.sim_input is not None:
+                    shutil.copyfile(spec.sim_input, Path(sim_cwd) / spec.sim_input.name)
                 proc = subprocess.run(
                     cmd,
                     capture_output=True,
@@ -493,7 +507,9 @@ def run_one_test(
         )
 
     if spec.should_fail:
-        if rc != 0:
+        # A failed log expression can mean an incorrect result from an accepted
+        # program. Require the compiler or simulator itself to reject the input.
+        if rc == 1 or (spec.mode == "simulation" and rc == 2):
             return TestResult(
                 chapter=spec.chapter,
                 rel_path=spec.rel_path,
@@ -507,23 +523,6 @@ def run_one_test(
                 reason="expected failure rejected cleanly",
                 diagnostic=diag,
             )
-        # If simulation mode and `:assert:` failed, it still failed as expected
-        if spec.mode == "simulation":
-            sim_ok, sim_reason = check_svtests_sim_log(proc.stdout)
-            if not sim_ok:
-                return TestResult(
-                    chapter=spec.chapter,
-                    rel_path=spec.rel_path,
-                    name=spec.name,
-                    mode=spec.mode,
-                    should_fail=True,
-                    uses_uvm=spec.uses_uvm,
-                    status="PASS",
-                    returncode=rc,
-                    elapsed_ms=elapsed_ms,
-                    reason=f"expected failure via {sim_reason}",
-                    diagnostic=diag,
-                )
         return TestResult(
             chapter=spec.chapter,
             rel_path=spec.rel_path,
@@ -534,7 +533,10 @@ def run_one_test(
             status="FAIL",
             returncode=rc,
             elapsed_ms=elapsed_ms,
-            reason=f"false accept on should_fail test ({spec.should_fail_because or 'should_fail=1'})",
+            reason=(
+                f"false accept on should_fail test ({spec.should_fail_because or 'should_fail=1'})"
+                if rc == 0 else f"unexpected exit on should_fail test (rc={rc})"
+            ),
             diagnostic=diag,
         )
 
@@ -708,6 +710,9 @@ def render_markdown_scoreboard(
         "[SymbiFlow `sv-tests`](https://github.com/chipsalliance/sv-tests) IEEE 1800 chapter suite",
         "(chapters 5–26) via `scripts/ieee_conformance.py`.",
         "",
+        ("**Control suite with reviewed fixture changes**"
+         if "reviewed_fixtures" in report else "**Original fixtures**"),
+        "",
         "## Summary",
         "",
         f"- **Generated (UTC):** `{report['generated_utc']}`",
@@ -805,8 +810,8 @@ def render_markdown_scoreboard(
             "## Methodology & Honesty Rules",
             "",
             "1. **Zero skipped hard cases:** Every `.sv` test across `chapter-5` through `chapter-26` in the local `sv-tests` corpus is executed and counted.",
-            "2. **Execution modes:** Tests whose `:type:` includes `simulation` execute with `sv++ --max-time 100000` and verify all `:assert:` lines printed to stdout. All other tests (`preprocessing`, `parsing`, `elaboration`) execute with `sv++ check`.",
-            "3. **Negative tests:** Tests tagged `:should_fail: 1` or `:should_fail_because:` pass **only** when `sv++` rejects them with a clean diagnostic exit (non-zero, non-crash) or failed `:assert:`. False accepts (exit `0`) are recorded as `FAIL`.",
+            "2. **Execution modes:** Tests whose `:type:` includes `simulation` execute with `sv++ --max-time 100000` and verify all `:assert:` lines printed to stdout. Preprocessing-only tests use `sv++ check --preprocess-only`. Parsing and elaboration tests use `sv++ check`.",
+            "3. **Negative tests:** Tests tagged `:should_fail: 1` or `:should_fail_because:` pass **only** on a compiler rejection (exit 1) or simulation failure (exit 2). A log comparison alone cannot establish rejection.",
             "4. **UVM-tagged tests:** Chapter 16 and Chapter 18 include 92 tests tagged `:tags: ... uvm`; these are run against `sv++`'s built-in `share/uvm/uvm_pkg.sv` (`-I share/uvm`). Both overall and non-UVM pass rates are reported above.",
             "5. **Zero-crash / zero-hang invariant:** Any signal termination (`rc < 0` or `rc >= 126`) is counted as `CRASH`; any wall-clock expiration is counted as `TIMEOUT` and fails the harness exit status.",
             "",
@@ -914,6 +919,11 @@ def main() -> int:
         default=0,
         help="Print up to N individual failing tests to stderr",
     )
+    parser.add_argument(
+        "--reviewed-fixtures",
+        action="store_true",
+        help="Run an explicitly labeled control suite with reviewed temporary fixture corrections",
+    )
     args = parser.parse_args()
     args.svpp = args.svpp.resolve()
 
@@ -926,6 +936,8 @@ def main() -> int:
     if not uvm_dir.is_dir():
         uvm_dir = None
 
+    if args.reviewed_fixtures and tests_root is None:
+        parser.error("--reviewed-fixtures requires an external corpus")
     has_in_repo = args.in_repo_dir.is_dir() and any(args.in_repo_dir.rglob("*.sv"))
     if tests_root is None and not has_in_repo:
         skipped_payload = {
@@ -956,13 +968,24 @@ def main() -> int:
 
     t0 = time.monotonic()
     results: list[TestResult] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-        futs = [
-            pool.submit(run_one_test, spec, args.svpp, args.timeout, args.max_time)
-            for spec in specs
-        ]
-        for fut in concurrent.futures.as_completed(futs):
-            results.append(fut.result())
+    corrections = {}
+    with tempfile.TemporaryDirectory(prefix="svpp_ieee_review_") as work:
+        if args.reviewed_fixtures:
+            if __package__:
+                from .ieee_review import prepare
+            else:
+                from ieee_review import prepare
+            try:
+                corrections = prepare(specs, Path(work), args.svpp, args.timeout)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                parser.error(str(exc))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+            futs = [
+                pool.submit(run_one_test, spec, args.svpp, args.timeout, args.max_time)
+                for spec in specs
+            ]
+            for fut in concurrent.futures.as_completed(futs):
+                results.append(fut.result())
 
     results.sort(key=lambda r: (chapter_sort_key(r.chapter), r.rel_path))
     wall_s = time.monotonic() - t0
@@ -974,6 +997,9 @@ def main() -> int:
         wall_s=wall_s,
         smoke=args.smoke,
     )
+
+    if args.reviewed_fixtures:
+        report["reviewed_fixtures"] = corrections
 
     baseline: dict[str, Any] | None = None
     if args.baseline_json is not None and args.baseline_json.is_file():
@@ -991,6 +1017,8 @@ def main() -> int:
         args.write_scoreboard.write_text(md, encoding="utf-8")
 
     tot = report["totals"]
+    if args.reviewed_fixtures:
+        print(f"CONTROL SUITE with {len(corrections)} reviewed fixtures")
     print(
         f"IEEE 1800 Conformance ({'smoke' if args.smoke else 'full'}): "
         f"{tot['pass']}/{tot['total']} PASS ({tot['pass_rate_pct']}%) | "

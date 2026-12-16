@@ -255,9 +255,12 @@ void Lowerer::RegisterClassStaticField(ir::SimClassDef& def, const lang::VarDecl
   }
 
   Logic4 init_val = (hk != ir::HvlKind::kNone) ? Logic4::Zero(64, false) : DefaultInitForType(frt);
-  if (f.init != nullptr && hk == ir::HvlKind::kNone) {
-    if (auto cv = EvalStaticLogic(*f.init, 0); cv.has_value()) {
+  const bool is_real = frt.kind == lang::BaseTypeKind::kReal;
+  bool needs_init = f.init != nullptr;
+  if (needs_init && hk == ir::HvlKind::kNone && !is_real) {
+    if (auto cv = EvalStaticLogic(*f.init, scopes_.size()); cv.has_value()) {
       init_val = cv->Resize(frt.width, frt.is_signed);
+      needs_init = false;
     }
   }
 
@@ -283,7 +286,16 @@ void Lowerer::RegisterClassStaticField(ir::SimClassDef& def, const lang::VarDecl
       .hvl_elem_signed = elem_sg,
       .init_val = std::move(init_val),
       .loc = f.loc,
+      .is_real = is_real && hk == ir::HvlKind::kNone,
+      .is_shortreal = frt.is_shortreal,
   });
+  const auto* cls = class_ast_by_id_[def.id.Index()];
+  if (needs_init && (cls->params.empty() || def.name != cls->name)) {
+    global_inits_.push_back({.decl = &f,
+                             .signal = ssid,
+                             .pkg_name = class_pkg_by_id_[def.id.Index()],
+                             .owner_class = def.id});
+  }
   def.static_fields.emplace(f.name, ssid);
   def.static_field_access.emplace(f.name, ir::ClassMemberAccess{
                                               .is_local = f.is_local,
@@ -298,105 +310,47 @@ Status Lowerer::EmitClassStaticInitProcess() {
   std::vector<ir::LocalSlotMeta> init_locals;
   fb.slots = &init_locals;
 
-  for (size_t ci = 0; ci < design_.classes.size(); ++ci) {
-    const lang::ClassDecl* cls = class_ast_by_id_[ci];
-    const ir::SimClassDef& cdef = design_.classes[ci];
-    // Skip unspecialized parameterized class templates (only run static inits on concrete classes
-    // and concrete specializations).
-    if (!cls->params.empty() && cdef.name == cls->name) {
-      continue;
-    }
-    current_class_ = cdef.id;
-    for (const lang::VarDecl& f : cls->fields) {
-      if (!f.is_static || f.init == nullptr) {
-        continue;
-      }
-      const auto sfit = cdef.static_fields.find(f.name);
-      if (sfit == cdef.static_fields.end()) {
-        continue;
-      }
-      const ir::SimSignal& s = design_.signals[sfit->second.Index()];
-      // Simple scalar constant initializers were already baked into `s.init_val`.
-      if (s.hvl_kind == ir::HvlKind::kNone && EvalStaticLogic(*f.init, 0).has_value()) {
-        continue;
-      }
-      ir::IrLvalue lhs{
-          .target = ir::SignalLval{.signal = sfit->second, .slice = std::nullopt},
-          .width = s.width,
-          .is_signed = s.is_signed,
-          .four_state = s.four_state,
-          .hvl_kind = s.hvl_kind,
-          .class_id = s.class_id,
-          .enum_id = s.enum_id,
-      };
-      ir::IrExprPtr rhs;
-      if (const auto* ne = std::get_if<lang::NewExpr>(&f.init->node); ne != nullptr) {
-        SVPP_ASSIGN_OR_RETURN(rhs, LowerNewExpr(*ne, lhs, *f.init, std::nullopt, &fb, "", f.loc));
-      } else {
-        SVPP_ASSIGN_OR_RETURN(rhs, LowerExpr(*f.init, std::nullopt, &fb, nullptr, ""));
-      }
-      init_blk.stmts.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
-          .node = ir::AssignIrStmt{.non_blocking = false,
-                                   .lhs = std::move(lhs),
-                                   .rhs = std::move(rhs),
-                                   .intra_delay = nullptr},
-          .loc = f.loc,
-      }));
-    }
-    current_class_ = ClassId::Invalid();
+  // IEEE 1800-2023 §6.21. Only pending initializers need execution. Re-evaluating
+  // constants here would incorrectly consult parameters from the first module.
+  // Package classes precede package globals. Initialize compilation-unit variables
+  // before class properties that may read them.
+  if (!pkg_signals_.at("$unit").empty()) {
+    std::ranges::stable_partition(global_inits_, [&](const auto& init) {
+      return !init.owner_class.IsValid() || !class_pkg_by_id_[init.owner_class.Index()].empty();
+    });
   }
-
-  // IEEE 1800-2023 §6.21: Package-scope variable initializers (e.g. `uvm_top = uvm_root::get()`,
-  // `uvm_default_table_printer = new()`, `uvm_default_printer = uvm_default_table_printer`).
-  for (const auto& [pname, pdecl] : elab_.packages) {
-    if (pdecl == nullptr) {
-      continue;
-    }
-    const auto pmit = pkg_signals_.find(pname);
-    if (pmit == pkg_signals_.end()) {
-      continue;
-    }
-    const std::string prev_pkg = current_pkg_ctx_;
+  const std::string prev_pkg = current_pkg_ctx_;
+  for (const auto& [vd, sid, pname, owner] : global_inits_) {
+    current_class_ = owner;
     current_pkg_ctx_ = pname;
-    for (const lang::ModuleItem& item : pdecl->items) {
-      const auto* vd = std::get_if<lang::VarDecl>(&item.node);
-      if (vd == nullptr || vd->init == nullptr) {
-        continue;
-      }
-      const auto sit = pmit->second.find(vd->name);
-      if (sit == pmit->second.end()) {
-        continue;
-      }
-      const ir::SimSignal& s = design_.signals[sit->second.Index()];
-      if (s.hvl_kind == ir::HvlKind::kNone && EvalStaticLogic(*vd->init, 0).has_value()) {
-        continue;
-      }
-      ir::IrLvalue lhs{
-          .target = ir::SignalLval{.signal = sit->second, .slice = std::nullopt},
-          .width = s.width,
-          .is_signed = s.is_signed,
-          .four_state = s.four_state,
-          .hvl_kind = s.hvl_kind,
-          .class_id = s.class_id,
-          .enum_id = s.enum_id,
-      };
-      ir::IrExprPtr rhs;
-      if (const auto* ne = std::get_if<lang::NewExpr>(&vd->init->node); ne != nullptr) {
-        SVPP_ASSIGN_OR_RETURN(rhs,
-                              LowerNewExpr(*ne, lhs, *vd->init, std::nullopt, &fb, pname, vd->loc));
-      } else {
-        SVPP_ASSIGN_OR_RETURN(rhs, LowerExpr(*vd->init, std::nullopt, &fb, nullptr, pname));
-      }
-      init_blk.stmts.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
-          .node = ir::AssignIrStmt{.non_blocking = false,
-                                   .lhs = std::move(lhs),
-                                   .rhs = std::move(rhs),
-                                   .intra_delay = nullptr},
-          .loc = vd->loc,
-      }));
+    const ir::SimSignal& s = design_.signals[sid.Index()];
+    ir::IrLvalue lhs{
+        .target = ir::SignalLval{.signal = sid, .slice = std::nullopt},
+        .width = s.width,
+        .is_signed = s.is_signed,
+        .four_state = s.four_state,
+        .is_real = s.is_real,
+        .hvl_kind = s.hvl_kind,
+        .class_id = s.class_id,
+        .enum_id = s.enum_id,
+    };
+    ir::IrExprPtr rhs;
+    if (const auto* ne = std::get_if<lang::NewExpr>(&vd->init->node); ne != nullptr) {
+      SVPP_ASSIGN_OR_RETURN(rhs,
+                            LowerNewExpr(*ne, lhs, *vd->init, std::nullopt, &fb, pname, vd->loc));
+    } else {
+      SVPP_ASSIGN_OR_RETURN(rhs, LowerExpr(*vd->init, std::nullopt, &fb, nullptr, pname));
     }
-    current_pkg_ctx_ = prev_pkg;
+    init_blk.stmts.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
+        .node = ir::AssignIrStmt{.non_blocking = false,
+                                 .lhs = std::move(lhs),
+                                 .rhs = std::move(rhs),
+                                 .intra_delay = nullptr},
+        .loc = vd->loc,
+    }));
   }
+  current_class_ = ClassId::Invalid();
+  current_pkg_ctx_ = prev_pkg;
 
   if (!init_blk.stmts.empty()) {
     const ProcessId pid(static_cast<uint32_t>(design_.processes.size()));

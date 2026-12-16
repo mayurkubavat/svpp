@@ -18,6 +18,77 @@
 
 namespace {
 
+TEST(SvppSvaTest, SeverityInAssertionActionsStopsAtFatal) {
+  using svpp::sim::BackendKind;
+  // A successful condition must not hide severity tasks in its action block.
+  for (const std::string_view source : {
+           R"sv(module tb;
+             initial begin
+               assert #0 (1) begin
+                 $error;
+                 $display("continued");
+                 $fatal;
+                 $display("unreachable");
+               end
+               assert #0 (1) $display("unreachable queued action");
+               #1 $finish;
+             end
+           endmodule)sv",
+           R"sv(module tb;
+             bit clk;
+             initial begin #1 clk = 1; #2 $finish; end
+             assert property (@(posedge clk) 1) begin
+               $error("problem");
+               $display("continued");
+               $fatal(1, "stop");
+               $display("unreachable");
+             end
+           endmodule)sv",
+       }) {
+    SCOPED_TRACE(source);
+    auto design = svpp::frontend::CompileString("action.sv", std::string(source));
+    ASSERT_TRUE(design.has_value()) << design.error().Format();
+    for (const auto backend : {BackendKind::kCpuScalar, BackendKind::kCpuParallel}) {
+      SCOPED_TRACE(static_cast<int>(backend));
+      svpp::sim::Kernel kernel(*design, svpp::sim::RunOptions{.backend = backend, .threads = 4});
+      const auto result = kernel.Run();
+      ASSERT_TRUE(result.has_value()) << result.error().Format();
+      EXPECT_EQ(result->assertions_failed, 0u);
+      EXPECT_EQ(result->error_count, 1u);
+      EXPECT_EQ(result->fatal_count, 1u);
+      EXPECT_NE(result->stdout_text.find("continued"), std::string::npos);
+      EXPECT_EQ(result->stdout_text.find("unreachable"), std::string::npos);
+    }
+  }
+}
+
+TEST(SvppSvaTest, ImmediateAndDeferredActionsIdentifyRepeatedInstances) {
+  const auto design = svpp::frontend::CompileString("instances.sv", R"sv(
+    module child(input logic ok);
+      initial begin
+        #1;
+        check_now: assert (ok);
+        assert #0 (ok);
+      end
+    endmodule
+    module top;
+      child good(1'b1);
+      child bad(1'b0);
+    endmodule
+  )sv");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  svpp::sim::Kernel kernel(*design);
+  const auto result = kernel.Run();
+  ASSERT_TRUE(result.has_value()) << result.error().Format();
+  ASSERT_EQ(result->assertion_events.size(), 4u);
+  EXPECT_EQ(result->assertions_passed, 2u);
+  EXPECT_EQ(result->assertions_failed, 2u);
+  for (const auto& ev : result->assertion_events) {
+    const bool pass = ev.outcome == svpp::sim::AssertionOutcome::kPass;
+    EXPECT_TRUE(ev.label.starts_with(pass ? "top.good." : "top.bad.")) << ev.label;
+  }
+}
+
 TEST(SvppSvaTest, ImmediateAssertAssumeCoverAndActionBlocks) {
   constexpr std::string_view kSv = R"sv(
     module top;

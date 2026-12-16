@@ -1,8 +1,11 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -13,6 +16,9 @@
 #include "svpp/frontend/lower.hpp"
 
 namespace svpp::frontend::detail {
+
+Status ResolveClassConstants(lang::CompilationUnit& unit, std::span<const lang::Token> tokens);
+void NormalizeSequenceEvents(lang::CompilationUnit& unit);
 
 ir::IrUnaryOp ConvertUnaryOp(lang::UnaryOp op) noexcept;
 ir::IrBinaryOp ConvertBinaryOp(lang::BinaryOp op) noexcept;
@@ -62,11 +68,15 @@ struct ScopeContext {
 };
 
 struct LocalFrameBuilder {
+  const lang::SubprogramDecl* subprogram = nullptr;
+  bool assignment_forbidden = false;
+  bool inside_fork = false;
   std::vector<ir::LocalSlotMeta>* slots = nullptr;
   std::unordered_map<std::string, uint32_t> slot_by_name;
   std::unordered_map<std::string, lang::ResolvedType> type_by_name;
   /// Static locals inside a non-automatic/static subprogram map to real `SignalId`s.
   std::unordered_map<std::string, SignalId> static_signals;
+  std::unordered_map<std::string, ArrayId> static_arrays;
   std::unordered_map<std::string, lang::ResolvedType> static_types;
   /// `const ref` formal argument names rejected as write targets (IEEE 1800 §13.5.2).
   std::unordered_set<std::string> const_ref_names;
@@ -101,7 +111,9 @@ class Lowerer {
           DiagnosticBag* diags = nullptr)
       : sources_(sources), elab_(elab), diags_(diags) {}
 
-  Result<ir::SimDesign> Run();
+  Result<ir::SimDesign> Run(std::span<const lang::ModuleItem> unit_items = {},
+                            std::span<const lang::Token> tokens = {},
+                            const std::unordered_map<std::string, lang::NetKind>& net_types = {});
 
  private:
   [[nodiscard]] bool Recovering() const noexcept { return diags_ != nullptr; }
@@ -137,6 +149,7 @@ class Lowerer {
     bool is_signed = false;
     bool four_state = true;
     const lang::ResolvedStructField* leaf_field = nullptr;
+    std::unique_ptr<ir::TaggedMemberCheck> tag_check;
   };
 
   struct ClassParamEnv {
@@ -152,6 +165,8 @@ class Lowerer {
     std::string pkg_name;
   };
 
+  [[nodiscard]] ir::IrExprPtr ClassParameter(ClassId cid, const std::string& name,
+                                             SourceLoc loc) const;
   void CollectClassesFromInstance(const lang::ElaboratedInstance& inst);
   void RegisterAllClassDefinitions();
   [[nodiscard]] std::optional<ClassId> LookupClassByName(std::string_view name,
@@ -182,6 +197,11 @@ class Lowerer {
                           SourceLoc loc) const;
   Status CheckMethodAccess(const ir::SimClassDef& cdef, std::string_view method_name,
                            SourceLoc loc) const;
+  void IndexClassSyntax(std::span<const lang::Token> tokens,
+                        std::span<const lang::ModuleItem> unit_items);
+  Status CheckClassScope(const lang::IdentExpr& id, std::optional<size_t> sidx,
+                         SourceLoc loc) const;
+  Status ValidateInterfaceContracts(ClassId cid) const;
   Status ValidateClassHierarchy();
   Result<ir::RandomizeIrExpr> LowerRandomizeCall(const lang::CallExpr& call,
                                                  std::optional<size_t> sidx, LocalFrameBuilder* fb,
@@ -236,6 +256,12 @@ class Lowerer {
                                          LocalFrameBuilder* fb, const std::string& pkg_ctx,
                                          SourceLoc loc);
   std::optional<uint32_t> RegisterEnumType(const lang::ResolvedType& rt);
+  Status CheckEnumDeclarations(std::span<const lang::ModuleItem> unit_items) const;
+  Status CheckLocalEnum(const lang::DataType& type, const lang::ResolvedType& resolved,
+                        const lang::Expr* init, std::optional<size_t> sidx,
+                        const LocalFrameBuilder* fb);
+  Status CheckEnumAssignment(const ir::IrLvalue& lhs, const lang::Expr& rhs, bool compound,
+                             std::optional<size_t> sidx, const LocalFrameBuilder* fb) const;
   uint32_t AddLocalSlot(LocalFrameBuilder& fb, std::string name, const lang::ResolvedType& rt,
                         Logic4 init, const std::vector<lang::RangeDim>& unpacked_dims = {},
                         std::optional<size_t> sidx = std::nullopt);
@@ -257,8 +283,13 @@ class Lowerer {
   void FilterBinRangesWithExpr(const lang::Expr& with_expr, uint32_t cp_w, bool cp_signed,
                                std::optional<size_t> sidx, std::vector<ir::BinRangeIR>& ranges);
   Status LowerAllCovergroupBodies();
+  struct PortSyntax;
   Result<size_t> AllocateScopeTree(const lang::ElaboratedInstance& inst, ScopeId parent_scope,
-                                   std::optional<size_t> parent_ctx_idx);
+                                   std::optional<size_t> parent_ctx_idx,
+                                   const PortSyntax& port_syntax);
+  Status CheckProceduralTarget(const ir::IrLvalue& target, SourceLoc loc) const;
+  Status CheckProceduralArrayTarget(ArrayId array, SourceLoc loc) const;
+  void AllocateImplicitNets(size_t index, const lang::ElaboratedInstance& inst, lang::NetKind kind);
   void AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal& esig, bool is_port);
   NetId EnsureBackingNet(SignalId sig_id);
   ir::NetDriverTarget AllocNetDriver(SignalId phys_sig, uint32_t slice_lsb, uint32_t width,
@@ -314,6 +345,28 @@ class Lowerer {
   uint32_t RegisterSubprogramStub(std::string full_path, std::optional<size_t> scope_idx,
                                   const lang::SubprogramDecl& sub);
   Status LowerAllSubprogramBodies();
+  struct FixedArrayPair {
+    ir::IrLvalue target;
+    ir::IrExprPtr left;
+    ir::IrExprPtr right;
+  };
+  std::optional<Result<FixedArrayPair>> TryLowerArrayPair(const lang::Expr& lhs,
+                                                          const lang::Expr& rhs, bool writing,
+                                                          std::optional<size_t> sidx,
+                                                          LocalFrameBuilder* fb,
+                                                          const std::string& pkg_ctx);
+  std::optional<ArrayId> LookupFrameArray(size_t sidx, const std::string& name,
+                                          const LocalFrameBuilder* fb) const;
+  Result<bool> BindBlockArray(const lang::VarDecl& var, lang::ResolvedType type, size_t sidx,
+                              LocalFrameBuilder& fb, ir::BlockIrStmt& block);
+  Result<ir::IrExprPtr> LowerArrayField(const lang::AssignPatternExpr& pattern,
+                                        const lang::ResolvedStructField& field,
+                                        std::optional<size_t> sidx, LocalFrameBuilder* fb,
+                                        const std::string& pkg_ctx, SourceLoc loc);
+  Result<ir::BlockIrStmt> LowerFixedArrayPattern(ArrayId aid, const lang::AssignPatternExpr& pat,
+                                                 size_t sidx, LocalFrameBuilder* fb,
+                                                 const std::string& pkg_ctx, bool non_blocking,
+                                                 SourceLoc loc);
   Status LowerScopeVarInits(size_t sidx);
   Status LowerScopeBehavior(size_t sidx);
   void AddDirectContAssign(ScopeId scope, SignalId target_sig, ir::IrExprPtr rhs, SourceLoc loc);
@@ -329,6 +382,11 @@ class Lowerer {
                                                               const LocalFrameBuilder* fb) const;
   const lang::ResolvedType* InferBaseStructType(const lang::Expr& expr, std::optional<size_t> sidx,
                                                 const LocalFrameBuilder* fb) const;
+  void AttachTaggedPrint(ir::IrExpr& arg, const lang::Expr& source, std::optional<size_t> sidx,
+                         const LocalFrameBuilder* fb) const;
+  Status LowerStaticStreamInit(const lang::VarDecl& lv, const lang::ResolvedType& rt,
+                               SignalId target, std::optional<size_t> sidx,
+                               const LocalFrameBuilder& fb, const std::string& pkg_ctx);
   const lang::ResolvedType* InferLhsStructType(const lang::Expr& lhs, std::optional<size_t> sidx,
                                                const LocalFrameBuilder* fb) const;
   const lang::ResolvedType* LookupSubprogramArgType(uint32_t sub_id, size_t arg_idx) const;
@@ -336,6 +394,9 @@ class Lowerer {
                                    LocalFrameBuilder* fb);
   void ComposeSliceOntoLval(ir::IrLvalue& lv, uint32_t add_lsb, uint32_t new_width,
                             ir::IrExprPtr dyn_lsb) const;
+  Result<ir::IrExprPtr> LowerAssignmentExpr(const lang::AssignExpr& node,
+                                            std::optional<size_t> sidx, LocalFrameBuilder* fb,
+                                            const std::string& pkg_ctx, SourceLoc loc);
   Result<ir::IrExprPtr> LowerExpr(const lang::Expr& expr, std::optional<size_t> sidx,
                                   LocalFrameBuilder* fb, const lang::ResolvedType* struct_hint,
                                   const std::string& pkg_ctx);
@@ -366,6 +427,8 @@ class Lowerer {
   Result<ir::IrStmtPtr> LowerMatchesCaseStmt(const lang::CaseStmt& node, std::optional<size_t> sidx,
                                              LocalFrameBuilder* fb, const std::string& pkg_ctx,
                                              SourceLoc loc);
+  Result<uint32_t> StreamSliceSize(const lang::StreamExpr& stream, std::optional<size_t> sidx);
+  Status CheckStreamAssignment(const ir::IrLvalue& lhs, const ir::IrExpr& rhs) const;
   Result<ir::IrExprPtr> LowerStreamExpr(const lang::StreamExpr& se, std::optional<size_t> sidx,
                                         LocalFrameBuilder* fb, const std::string& pkg_ctx,
                                         SourceLoc loc);
@@ -375,13 +438,14 @@ class Lowerer {
                                                         std::optional<size_t> sidx,
                                                         LocalFrameBuilder* fb,
                                                         const std::string& pkg_ctx, SourceLoc loc);
-  Result<ir::IrExprPtr> LowerCollectionLiteral(const lang::AssignPatternExpr& pat,
-                                               const ir::IrLvalue& lhs, std::optional<size_t> sidx,
-                                               LocalFrameBuilder* fb, const std::string& pkg_ctx,
-                                               SourceLoc loc);
+  static bool IsCollectionLiteral(const lang::Expr& expr, ir::HvlKind kind);
+  Result<ir::IrExprPtr> LowerCollectionLiteral(const lang::Expr& expr, const ir::IrLvalue& lhs,
+                                               std::optional<size_t> sidx, LocalFrameBuilder* fb,
+                                               const std::string& pkg_ctx, SourceLoc loc);
   Result<ir::IrExprPtr> LowerCastExprExt(const lang::CastExpr& node, std::optional<size_t> sidx,
                                          LocalFrameBuilder* fb, const std::string& pkg_ctx,
                                          SourceLoc loc);
+  [[nodiscard]] bool IsRealOperand(const ir::IrExpr& expr, const LocalFrameBuilder* fb) const;
   Result<ir::IrExprPtr> LowerPackedBitSelect(const lang::IndexExpr& node,
                                              std::optional<size_t> sidx, LocalFrameBuilder* fb,
                                              const std::string& pkg_ctx, SourceLoc loc);
@@ -419,6 +483,8 @@ class Lowerer {
                                                    const lang::Expr* conn_expr) const;
   std::optional<std::pair<SignalId, ir::IrEdge>> ResolveSampledFuncClock(
       const lang::EventControl* explicit_ev, std::optional<size_t> sidx) const;
+  Result<std::optional<uint32_t>> LowerSequenceEvent(const lang::Expr& expr, size_t sidx,
+                                                     const LocalFrameBuilder* caller);
   Result<ir::IrExprPtr> LowerSvaExprWithSubst(
       const lang::Expr& expr, size_t sidx, LocalFrameBuilder* fb,
       const std::unordered_map<std::string, const lang::Expr*>& arg_subst);
@@ -476,6 +542,11 @@ class Lowerer {
   Status ValidateForeachTargetDims(const lang::ForeachStmt& node, std::optional<size_t> sidx,
                                    const LocalFrameBuilder* fb, const std::string& pkg_ctx,
                                    SourceLoc loc) const;
+  std::optional<Result<ir::IrExprPtr>> TryLowerSystemQuery(const lang::CallExpr& call,
+                                                           std::optional<size_t> sidx,
+                                                           LocalFrameBuilder* fb,
+                                                           const std::string& pkg_ctx,
+                                                           SourceLoc loc);
   std::optional<Result<ir::IrExprPtr>> TryLowerArrayQueryCall(const lang::CallExpr& call,
                                                               std::optional<size_t> sidx,
                                                               LocalFrameBuilder* fb,
@@ -493,7 +564,9 @@ class Lowerer {
   [[nodiscard]] uint64_t EvalTimeLiteralTicks(std::string_view raw) const noexcept;
   Result<Logic4> EvalStaticLogic(const lang::Expr& e, size_t sidx) const;
   Result<Logic4> EvalStaticLogicRealIp(const lang::Expr& e, size_t sidx) const;
+  Result<uint32_t> IndexedPartWidth(const lang::Expr& width, size_t sidx) const;
   Result<int64_t> EvalStaticI64(const lang::Expr& e, size_t sidx) const;
+  uint32_t QueueCapacity(std::span<const lang::RangeDim> dims, size_t sidx) const;
   uint32_t InferAstExprWidth(const lang::Expr& e, size_t sidx, const LocalFrameBuilder* fb) const;
   [[nodiscard]] uint32_t LookupPackedElemWidth(const lang::Expr& base, std::optional<size_t> sidx,
                                                const LocalFrameBuilder* fb) const;
@@ -508,9 +581,13 @@ class Lowerer {
                                                         std::optional<size_t> sidx,
                                                         const std::string& pkg_ctx,
                                                         SourceLoc loc) const;
-  void RegisterPackageGlobalVars();
-  [[nodiscard]] std::optional<ir::IrLvalue> TryLowerPackageVarLval(
-      const lang::IdentExpr& id, std::optional<size_t> sidx) const;
+  void RegisterGlobalVars(std::span<const lang::ModuleItem> unit_items,
+                          std::span<const lang::Token> tokens);
+  [[nodiscard]] std::optional<SignalId> LookupUnitVariable(const lang::IdentExpr& id,
+                                                           SourceLoc use) const;
+  [[nodiscard]] std::optional<ir::IrLvalue> TryLowerPackageVarLval(const lang::IdentExpr& id,
+                                                                   std::optional<size_t> sidx,
+                                                                   SourceLoc loc) const;
   Status LowerHvlCallArgs(const std::vector<lang::ExprPtr>& ast_args, std::optional<size_t> sidx,
                           LocalFrameBuilder* fb, const std::string& pkg_ctx,
                           const lang::ResolvedType* elem_hint, bool insert_shift, SourceLoc loc,
@@ -541,6 +618,9 @@ class Lowerer {
   ir::SimDesign design_;
   std::vector<ScopeContext> scopes_;
   std::unordered_map<const lang::ElaboratedInstance*, size_t> scope_by_elab_;
+  std::set<std::array<uint32_t, 3>> bare_class_scopes_;
+  std::vector<SourceLoc> class_decl_order_;
+  std::unordered_set<std::string> unit_type_names_;
   std::vector<CollectedClass> class_decls_;
   std::vector<const lang::ClassDecl*> class_ast_by_id_;
   std::vector<std::string> class_pkg_by_id_;
@@ -556,11 +636,20 @@ class Lowerer {
   std::optional<std::pair<SignalId, ir::IrEdge>> current_proc_clock_;
   std::unordered_map<std::string, std::unordered_map<std::string, uint32_t>> pkg_subprograms_;
   std::unordered_map<std::string, std::unordered_map<std::string, SignalId>> pkg_signals_;
+  struct PendingGlobalInit {
+    const lang::VarDecl* decl;
+    SignalId signal;
+    std::string pkg_name;
+    ClassId owner_class = ClassId::Invalid();
+  };
+  std::vector<PendingGlobalInit> global_inits_;
+  std::set<std::array<uint32_t, 5>> early_unit_uses_;
   std::unordered_map<std::string, uint32_t> unit_subprograms_;
   std::vector<PendingSubprogram> pending_subprograms_;
   std::unordered_map<std::string, lang::ResolvedType> block_typedefs_;
   std::optional<lang::ResolvedType> current_return_type_;
   std::unordered_set<uint32_t> var_init_proc_ids_;
+  std::vector<ir::SimProcess> static_stream_inits_;
   std::vector<std::unordered_map<std::string, lang::ResolvedType>> class_field_types_;
 };
 

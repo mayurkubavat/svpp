@@ -82,6 +82,15 @@ struct CompileResult {
                                               const lang::ElaboratedDesign& elaborated,
                                               DiagnosticBag* diags = nullptr);
 
+/// Preprocessing has no simulation design. Retain sources for diagnostic rendering.
+struct PreprocessResult {
+  DiagnosticBag diagnostics;
+  std::shared_ptr<lang::SourceManager> sources;
+};
+
+[[nodiscard]] PreprocessResult PreprocessFilesWithDiagnostics(
+    const std::vector<std::filesystem::path>& files, const CompileOptions& options = {});
+
 /// Compiles one or more SystemVerilog source files on disk collecting multi-error diagnostics.
 [[nodiscard]] CompileResult CompileFilesWithDiagnostics(
     const std::vector<std::filesystem::path>& files, const CompileOptions& options = {});

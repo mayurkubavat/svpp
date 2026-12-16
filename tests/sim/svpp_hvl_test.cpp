@@ -14,8 +14,12 @@
 ///      value-semantic `KernelSnapshot` rollback, and explicit rejection of `rand`/`constraint`/
 ///      `covergroup` under the Simulation-Only Track.
 
+#include <fmt/format.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <string_view>
 
@@ -153,6 +157,124 @@ TEST(SvppHvlTest, NamedEventSemaphoreAndBoundedMailbox) {
             "MB_RX=11,22 num=1\n");
 }
 
+TEST(SvppHvlTest, CollectionCardinalityWithoutParentheses) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      int q[$];
+      int aa[int];
+      int da[];
+      class packet;
+        int size;
+        int num;
+      endclass
+      packet p;
+      initial begin
+        p = new();
+        p.size = 88;
+        p.num = 99;
+        $display("fields %0d %0d", p.size, p.num);
+        $display("empty %0d %0d %0d %0d %0d %0d", q.size, q.size(), aa.size, aa.size(),
+                 aa.num, aa.num());
+        q.push_back(42);
+        aa[17] = 7;
+        $display("one %0d %0d %0d %0d %0d %0d", q.size, q.size(), aa.size, aa.size(),
+                 aa.num, aa.num());
+        q.push_back(43);
+        aa[27] = 8;
+        aa[17] = 9;
+        $display("many %0d %0d %0d %0d %0d %0d", q.size, q.size(), aa.size, aa.size(),
+                 aa.num, aa.num());
+        da = new[3];
+        $display("dynamic %0d %0d", da.size, da.size());
+        q.delete();
+        aa.delete();
+        da.delete();
+        $display("cleared %0d %0d %0d %0d", q.size, aa.size, aa.num, da.size);
+        $finish;
+      end
+    endmodule
+  )sv";
+  auto design = svpp::frontend::CompileString("cardinality.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  using svpp::sim::BackendKind;
+  for (const auto backend : {BackendKind::kCpuScalar, BackendKind::kCpuParallel}) {
+    SCOPED_TRACE(static_cast<int>(backend));
+    svpp::sim::Kernel kernel(*design, svpp::sim::RunOptions{.backend = backend, .threads = 4});
+    const auto result = kernel.Run();
+    ASSERT_TRUE(result.has_value()) << result.error().Format();
+    EXPECT_EQ(result->fatal_count, 0u);
+    EXPECT_EQ(result->stdout_text,
+              "fields 88 99\n"
+              "empty 0 0 0 0 0 0\n"
+              "one 1 1 1 1 1 1\n"
+              "many 2 2 2 2 2 2\n"
+              "dynamic 3 3\n"
+              "cleared 0 0 0 0\n");
+  }
+}
+
+TEST(SvppHvlTest, BareQueueSizeRejectsUnmatchedTransaction) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      int expected[$];
+      initial begin
+        if (expected.size != 0) $fatal(1, "queue initially nonempty");
+        expected.push_back(42);
+        if (expected.size != 0) $fatal(1, "unmatched transaction");
+        $display("PASS");
+        $finish;
+      end
+    endmodule
+  )sv";
+  auto design = svpp::frontend::CompileString("scoreboard.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  using svpp::sim::BackendKind;
+  for (const auto backend : {BackendKind::kCpuScalar, BackendKind::kCpuParallel}) {
+    SCOPED_TRACE(static_cast<int>(backend));
+    svpp::sim::Kernel kernel(*design, svpp::sim::RunOptions{.backend = backend, .threads = 4});
+    const auto result = kernel.Run();
+    ASSERT_TRUE(result.has_value()) << result.error().Format();
+    EXPECT_EQ(result->fatal_count, 1u);
+    EXPECT_NE(result->stdout_text.find("unmatched transaction"), std::string::npos);
+    EXPECT_EQ(result->stdout_text.find("PASS"), std::string::npos);
+  }
+}
+
+TEST(SvppHvlTest, SeverityTasksWithoutArguments) {
+  using svpp::sim::BackendKind;
+  for (const std::string_view suffix : {";", "();"}) {
+    SCOPED_TRACE(suffix);
+    const std::string source = fmt::format(R"sv(module top; initial begin
+  $info{0}
+  $warning{0}
+  $error{0}
+  $display("continued");
+  $fatal{0}
+  $display("unreachable");
+end endmodule
+)sv",
+                                           suffix);
+    auto design = svpp::frontend::CompileString("severity%test.sv", source);
+    ASSERT_TRUE(design.has_value()) << design.error().Format();
+    for (const auto backend : {BackendKind::kCpuScalar, BackendKind::kCpuParallel}) {
+      SCOPED_TRACE(static_cast<int>(backend));
+      svpp::sim::Kernel kernel(*design, svpp::sim::RunOptions{.backend = backend, .threads = 4});
+      const auto result = kernel.Run();
+      ASSERT_TRUE(result.has_value()) << result.error().Format();
+      EXPECT_EQ(result->error_count, 1u);
+      EXPECT_EQ(result->fatal_count, 1u);
+      EXPECT_NE(result->stdout_text.find("$info"), std::string::npos);
+      EXPECT_NE(result->stdout_text.find("$warning"), std::string::npos);
+      EXPECT_NE(result->stdout_text.find("severity%test.sv:4:"), std::string::npos);
+      EXPECT_NE(result->stdout_text.find("$error"), std::string::npos);
+      EXPECT_NE(result->stdout_text.find("continued"), std::string::npos);
+      EXPECT_NE(result->stdout_text.find("severity%test.sv:6:"), std::string::npos);
+      EXPECT_NE(result->stdout_text.find("$fatal"), std::string::npos);
+      EXPECT_EQ(result->stdout_text.find("unreachable"), std::string::npos);
+    }
+  }
+}
+
 TEST(SvppHvlTest, QueuesDynamicAssocArraysAndStrings) {
   constexpr std::string_view kSv = R"sv(
     module top;
@@ -244,6 +366,172 @@ TEST(SvppHvlTest, InterfaceVirtualInterfaceAndClockingBlock) {
   EXPECT_EQ(res->stdout_text,
             "CYC1 t=5 pre=1 vpre=1 cur=11\n"
             "CYC3 t=25 pre=21 vpre=21 cur=31\n");
+}
+
+TEST(SvppHvlTest, ClassMethodsShareCompilationUnitVariables) {
+  constexpr std::string_view kSv = R"sv(
+    string label = "ENV";
+    int visits = 7;
+    class scoreboard;
+      function void show();
+        $display("label=%s visits=%0d", label, visits);
+        label = "UPDATED";
+        visits = visits + 1;
+      endfunction
+    endclass
+    module bench;
+      scoreboard a, b;
+      initial begin
+        a = new();
+        b = new();
+        a.show();
+        b.show();
+        $display("bench=%s visits=%0d", label, visits);
+      end
+    endmodule
+  )sv";
+  const auto res = RunSv(kSv);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "label=ENV visits=7\nlabel=UPDATED visits=8\nbench=UPDATED visits=9\n");
+}
+
+TEST(SvppHvlTest, CompilationUnitVariableShadowing) {
+  constexpr std::string_view kSv = R"sv(
+    package defaults;
+      int tag = 12;
+      class packaged;
+        static int copy = tag;
+        function int read(); return copy; endfunction
+      endclass
+    endpackage
+    import defaults::*;
+    int tag = 42;
+    int next_tag = tag + 1;
+    class reader;
+      function int read(); return tag; endfunction
+      function int next(); return next_tag; endfunction
+      function int arg(input int tag); return tag; endfunction
+    endclass
+    class writer;
+      int tag;
+      function int set(); tag = 11; return tag; endfunction
+    endclass
+    module top;
+      parameter int tag = 99;
+      reader r;
+      writer w;
+      packaged p;
+      initial begin
+        r = new();
+        w = new();
+        p = new();
+        $display("field=%0d arg=%0d unit=%0d module=%0d", w.set(), r.arg(3), r.read(), tag);
+        $display("next=%0d package=%0d", r.next(), p.read());
+      end
+    endmodule
+  )sv";
+  const auto res = RunSv(kSv);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "field=11 arg=3 unit=42 module=99\nnext=43 package=12\n");
+}
+
+TEST(SvppHvlTest, ClassMethodsRejectInvisibleCompilationUnitVariables) {
+  // A module-local declaration is not visible to a class outside it. Packages cannot
+  // implicitly capture a variable declared at compilation-unit scope either.
+  for (const auto* source : {
+           R"sv(class reader;
+                  function int read(); return tag; endfunction
+                endclass
+                module top; int tag = 42; endmodule)sv",
+           R"sv(class reader;
+                  function int read(); return tag; endfunction
+                endclass
+                int tag = 42;
+                module top; endmodule)sv",
+           R"sv(int tag = 42;
+                package isolated;
+                  class reader;
+                    function int read(); return tag; endfunction
+                  endclass
+                endpackage
+                module top; endmodule)sv",
+       }) {
+    auto res = svpp::frontend::CompileString("invisible.sv", source);
+    ASSERT_FALSE(res.has_value()) << source;
+    EXPECT_EQ(res.error().code, svpp::ErrorCode::kElaboration);
+    EXPECT_NE(res.error().message.find("unknown identifier 'tag'"), std::string::npos);
+  }
+}
+
+TEST(SvppHvlTest, CompilationUnitVariablesObservePreprocessedOrder) {
+  const auto dir =
+      std::filesystem::temp_directory_path() /
+      fmt::format("svpp_unit_{}", std::chrono::steady_clock::now().time_since_epoch().count());
+  ASSERT_TRUE(std::filesystem::create_directory(dir));
+  const auto use = dir / "use.sv";
+  const auto decl = dir / "decl.sv";
+  std::ofstream(use) << R"sv(
+    `define TAG_VALUE tag
+    class reader;
+      function int read(); return `TAG_VALUE; endfunction
+    endclass
+    module top;
+      reader r;
+      initial begin r = new(); $display("%0d", r.read()); end
+    endmodule
+  )sv";
+  std::ofstream(decl) << "int tag = 17;\n";
+  auto bad = svpp::frontend::CompileFiles({use, decl});
+  auto good = svpp::frontend::CompileFiles({decl, use});
+  std::filesystem::remove_all(dir);
+  ASSERT_FALSE(bad.has_value());
+  EXPECT_NE(bad.error().message.find("unknown identifier 'tag'"), std::string::npos);
+  ASSERT_TRUE(good.has_value()) << good.error().Format();
+  svpp::sim::Kernel kernel(*good, {});
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "17\n");
+}
+
+TEST(SvppHvlTest, CompilationUnitInitializersAndRealValues) {
+  const auto res = RunSv(R"sv(
+    int tag = 42;
+    string name = "ENV";
+    real ratio = 1.25;
+    class reader;
+      static int copy = tag;
+      static string title = name;
+      function void show();
+        $display("%0d %s %0.2f", copy, title, ratio);
+        ratio = ratio + 0.25;
+      endfunction
+    endclass
+    module top;
+      parameter int tag = 99;
+      reader r;
+      initial begin r = new(); r.show(); $display("%0.2f", ratio); end
+    endmodule
+  )sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "42 ENV 1.25\n1.50\n");
+}
+
+TEST(SvppHvlTest, RejectUnsupportedCompilationUnitArrays) {
+  for (const auto* dims : {"[0:1]", "[2]", "[][0:1]"}) {
+    const auto res = RunSv(fmt::format("int items{}; module top; endmodule", dims));
+    ASSERT_FALSE(res.has_value()) << dims;
+    EXPECT_EQ(res.error().code, svpp::ErrorCode::kUnsupportedConstruct);
+    EXPECT_NE(res.error().message.find("compilation-unit array 'items'"), std::string::npos);
+  }
+}
+
+TEST(SvppHvlTest, DuplicateCompilationUnitVariableIsRejected) {
+  const auto res = RunSv("int tag = 1; int tag = 2; module top; endmodule");
+  ASSERT_FALSE(res.has_value());
+  EXPECT_EQ(res.error().code, svpp::ErrorCode::kElaboration);
+  EXPECT_NE(res.error().message.find("duplicate compilation-unit variable 'tag'"),
+            std::string::npos);
 }
 
 TEST(SvppHvlTest, OopClassInheritanceVirtualDispatchAndSnapshotRollback) {

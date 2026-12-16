@@ -11,12 +11,15 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 #include "driver_server.hpp"
 #include "studio_controller.hpp"
@@ -323,6 +326,110 @@ TEST(SvppStudioHostTest, DriverServerRejectsMissingAuthAndWildcardCors) {
 
   server.Stop();
   std::filesystem::remove_all(tmp_dir);
+}
+
+class SourceAttachmentTest : public ::testing::Test {
+ protected:
+  std::filesystem::path dir;
+
+  void SetUp() override {
+    auto pattern = (std::filesystem::temp_directory_path() / "svpp_sources_XXXXXX").string();
+    ASSERT_NE(::mkdtemp(pattern.data()), nullptr);
+    dir = std::filesystem::canonical(pattern);
+  }
+  void TearDown() override {
+    if (!dir.empty()) {
+      std::filesystem::remove_all(dir);
+    }
+  }
+};
+
+TEST_F(SourceAttachmentTest, FilelistIncludesQuotedNestedAndLibraryInputs) {
+  std::filesystem::create_directory(dir / "sub dir");
+  std::ofstream(dir / "top.sv") << "module top; endmodule\n";
+  std::ofstream(dir / "a lib.v") << "module lib; endmodule\n";
+  std::ofstream(dir / "sub dir" / "child one.sv") << "module child; endmodule\n";
+  std::ofstream(dir / "sub dir" / "sources.f") << R"("child one.sv" ../top.sv)";
+  std::ofstream(dir / "root.f") << R"(-Werror +SEED=1 top.sv -F "sub dir/sources.f" -v "a lib.v")";
+  const auto files = svpp::studio::SourceCodeIndex::CollectFiles(dir / "root.f");
+  ASSERT_TRUE(files.has_value()) << files.error().message;
+  const std::vector<std::filesystem::path> expected = {
+      dir / "a lib.v", dir / "sub dir/child one.sv", dir / "top.sv"};
+  EXPECT_EQ(*files, expected);
+}
+
+TEST_F(SourceAttachmentTest, ExplicitFilelistIndexesAll401UniqueFiles) {
+  const auto sub = dir / "source dir";
+  std::filesystem::create_directory(sub);
+  std::ofstream(dir / "large.f") << R"(-v "a lib.v" -F "source dir/nested.f" top.sv)";
+  std::ofstream(dir / "a lib.v") << "module lib; endmodule\n";
+  std::ofstream(dir / "top.sv") << "module top; endmodule\n";
+  std::ofstream list(sub / "nested.f");
+  std::vector<std::filesystem::path> expected = {dir / "top.sv", dir / "a lib.v"};
+  for (unsigned i = 0; i < 399u; ++i) {
+    const auto name = "block " + std::to_string(i) + ".sv";
+    std::ofstream(sub / name) << "module block_" << i << "; endmodule\n";
+    list << '"' << name << "\"\n";
+    expected.push_back(sub / name);
+  }
+  list.close();
+  const auto files = svpp::studio::SourceCodeIndex::CollectFiles(dir / "large.f");
+  ASSERT_TRUE(files.has_value()) << files.error().message;
+  std::ranges::sort(expected);
+  ASSERT_EQ(files->size(), expected.size());
+  EXPECT_EQ(*files, expected);
+
+  svpp::studio::StudioController ctrl(dir / "mailbox", 0);
+  ASSERT_TRUE(ctrl.AttachSourcesToWaveform(dir / "large.f").has_value());
+  const auto outline = ctrl.DispatchRpc("get_source_outline", "{}");
+  ASSERT_TRUE(outline.has_value());
+  for (const auto& file : expected) {
+    ASSERT_NE(outline->find(file.filename().string()), std::string::npos) << file;
+  }
+
+  // Automatic discovery must report its bound instead of attaching a partial directory.
+  const auto scan = svpp::studio::SourceCodeIndex::CollectFiles(dir);
+  ASSERT_FALSE(scan.has_value());
+  EXPECT_NE(scan.error().message.find("400"), std::string::npos);
+  EXPECT_TRUE(std::ranges::any_of(expected, [&](const auto& path) {
+    return scan.error().message.find(path.string()) != std::string::npos;
+  })) << scan.error().message;
+}
+
+TEST_F(SourceAttachmentTest, InvalidFilelistsNameOmissionAndKeepPriorOutline) {
+  std::ofstream(dir / "original.sv") << "module original; endmodule\n";
+  std::ofstream(dir / "partial.sv") << "module partial; endmodule\n";
+  svpp::studio::StudioController ctrl(dir / "mailbox", 0);
+  ASSERT_TRUE(ctrl.AttachSourcesToWaveform(dir / "original.sv").has_value());
+  const auto before = ctrl.DispatchRpc("get_source_outline", "{}");
+  ASSERT_TRUE(before.has_value());
+  const auto check = [&](const char* entry, const char* expected) {
+    std::ofstream(dir / "broken.f") << "partial.sv\n" << entry << '\n';
+    const auto args = std::string(R"({"path":")") + (dir / "broken.f").string() + R"("})";
+    const auto result = ctrl.DispatchRpc("attach_sources", args);
+    ASSERT_FALSE(result.has_value()) << entry;
+    EXPECT_NE(result.error().message.find(expected), std::string::npos) << result.error().message;
+    const auto after = ctrl.DispatchRpc("get_source_outline", "{}");
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(*after, *before);
+  };
+  check("missing.sv", "missing.sv");
+  check("-F absent.f", "absent.f");
+  check("-F broken.f", "cycle");
+  check("\"unterminated.sv", "unterminated");
+  check("-v absent.v", "absent.v");
+  check("-missing-flag", "-missing-flag");
+  check("${SVPP_MISSING_SOURCE_ENV_TEST}", "SVPP_MISSING_SOURCE_ENV_TEST");
+}
+
+TEST_F(SourceAttachmentTest, DirectoryDepthBoundNamesSkippedSubdirectory) {
+  std::ofstream(dir / "top.sv") << "module top; endmodule\n";
+  const auto deep = dir / "a/b/c/d/e/omitted";
+  std::filesystem::create_directories(deep);
+  std::ofstream(deep / "nested.sv") << "module nested; endmodule\n";
+  const auto scan = svpp::studio::SourceCodeIndex::CollectFiles(dir);
+  ASSERT_FALSE(scan.has_value());
+  EXPECT_NE(scan.error().message.find("omitted"), std::string::npos);
 }
 
 TEST(SvppStudioHostTest, SourceIndexNestedClassInPackageVifResolution) {

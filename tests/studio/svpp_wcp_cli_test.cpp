@@ -16,8 +16,10 @@
 #include <array>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include "driver_server.hpp"
 #include "studio_controller.hpp"
@@ -90,6 +92,216 @@ CmdOutput RunStudioCli(uint16_t port, std::string_view args) {
     out.exit_code = WEXITSTATUS(status);
   }
   return out;
+}
+
+class SvppStudioForceTest : public testing::Test {
+ protected:
+  svpp::studio::StudioController ctrl{std::nullopt, 0};
+  static constexpr std::string_view kForce = R"({"path":"counter_top.count","value":"8'h5a"})";
+
+  void SetUp() override {
+    ASSERT_TRUE(ctrl.LoadDemo("counter").has_value());
+    ASSERT_TRUE(ctrl.DispatchRpc("sim_control", R"({"action":"reset"})").has_value());
+    ASSERT_TRUE(
+        ctrl.DispatchRpc("sim_control", R"({"action":"run_ticks","ticks":10})").has_value());
+  }
+
+  void CheckCounter(uint64_t forced, const char* expected) {
+    const auto summary = ctrl.DispatchRpc("get_workspace_summary", "{}");
+    ASSERT_TRUE(summary.has_value());
+    auto* doc = yyjson_read(summary->data(), summary->size(), 0);
+    ASSERT_NE(doc, nullptr);
+    auto* sc = yyjson_obj_get(yyjson_doc_get_root(doc), "sim_control");
+    auto* count = yyjson_obj_get(sc, "forced_count");
+    EXPECT_TRUE(yyjson_is_uint(count));
+    EXPECT_EQ(yyjson_get_uint(count), forced);
+    yyjson_doc_free(doc);
+
+    // Read the actual transition captured by the kernel, independently of the RPC receipt.
+    const auto info = ctrl.DispatchWcpCommand(
+        R"({"type":"command","command":"get_item_info","ids":["counter_top.count"]})");
+    ASSERT_TRUE(info.has_value());
+    auto* wave = yyjson_read(info->data(), info->size(), 0);
+    ASSERT_NE(wave, nullptr);
+    auto* item = yyjson_arr_get_first(yyjson_obj_get(yyjson_doc_get_root(wave), "results"));
+    EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(item, "value")), expected);
+    yyjson_doc_free(wave);
+  }
+};
+
+TEST_F(SvppStudioForceTest, WaveformIsReadOnlyEvenWithKnownPath) {
+  const auto path = std::filesystem::temp_directory_path() /
+                    ("svpp_force_" + std::to_string(::getpid()) + ".vcd");
+  ASSERT_TRUE(ctrl.ExportWaveformToPath(path).has_value());
+  const auto loaded = ctrl.LoadFile(path);
+  std::filesystem::remove(path);
+  ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+  CheckCounter(0, "8'h00");
+  for (const char* method : {"force", "deposit", "release"}) {
+    const auto result = ctrl.DispatchRpc(method, kForce);
+    EXPECT_FALSE(result.has_value()) << method;
+    CheckCounter(0, "8'h00");
+  }
+}
+
+TEST_F(SvppStudioForceTest, BadRequestsPreserveValueAndExistingForce) {
+  const auto force = ctrl.DispatchRpc("force_signal", kForce);
+  ASSERT_TRUE(force.has_value());
+  CheckCounter(1, "8'h5a");
+  for (const char* method : {"force", "deposit", "release"}) {
+    const auto result = ctrl.DispatchRpc(method, R"({"path":"counter_top.missing","value":"1"})");
+    EXPECT_FALSE(result.has_value()) << method;
+    if (!result) {
+      EXPECT_EQ(result.error().code, svpp::ErrorCode::kSignalNotFound);
+    }
+  }
+  for (const char* args :
+       {R"({"path":"counter_top.count"})", R"({"path":"counter_top.count","value":1})",
+        R"({"path":"counter_top.count","value":""})",
+        R"({"path":"counter_top.count","value":"banana"})",
+        R"({"path":"counter_top.count","value":"1\u0000junk"})",
+        R"({"path":"counter_top.count","value":"999999999999999999999999"})",
+        R"({"path":"counter_top.count","value":"256"})",
+        R"({"path":"counter_top.count","value":"-129"})",
+        R"({"path":"counter_top.count","value":"8'h100"})",
+        R"({"path":"counter_top.count","value":"8'_h04"})",
+        R"({"path":"counter_top.count","value":"16'sh01ff"})",
+        R"({"path":"counter_top.count","value":"8'sh1ff"})",
+        R"({"path":"counter_top.count","value":"8'hQ00"})",
+        R"({"path":"counter_top.count","value":"8'b102"})",
+        R"({"path":"counter_top.count","value":"8'h1 0"})",
+        R"({"path":"counter_top.count","value":"8'h"})"}) {
+    SCOPED_TRACE(args);
+    EXPECT_FALSE(ctrl.DispatchRpc("force", args).has_value());
+    CheckCounter(1, "8'h5a");
+  }
+  const auto release = ctrl.DispatchRpc("release_signal", R"({"signal":"counter_top.count"})");
+  ASSERT_TRUE(release.has_value());
+  EXPECT_TRUE(release->contains(R"("active_forces":[])")) << *release;
+  CheckCounter(0, "8'h00");
+}
+
+TEST_F(SvppStudioForceTest, DepositAndReleaseReflectEffectiveKernelValues) {
+  ASSERT_TRUE(ctrl.DispatchRpc("deposit_signal", R"({"signal":"counter_top.count","value":"17"})")
+                  .has_value());
+  EXPECT_FALSE(
+      ctrl.DispatchRpc("deposit", R"({"path":"counter_top.count","value":"bad"})").has_value());
+  EXPECT_FALSE(ctrl.DispatchRpc("release", R"({"path":"counter_top.count"})").has_value());
+  CheckCounter(0, "8'h11");
+  ASSERT_TRUE(ctrl.DispatchRpc("force", kForce).has_value());
+  EXPECT_FALSE(
+      ctrl.DispatchRpc("deposit", R"({"path":"counter_top.count","value":"42"})").has_value());
+  CheckCounter(1, "8'h5a");
+  ASSERT_TRUE(
+      ctrl.DispatchRpc("force", R"({"path":"counter_top.count","value":"'1"})").has_value());
+  CheckCounter(1, "8'hff");
+  ASSERT_TRUE(ctrl.DispatchRpc("release", kForce).has_value());
+  CheckCounter(0, "8'h11");
+}
+
+TEST_F(SvppStudioForceTest, ValidFourStateAndSignedValues) {
+  for (const auto& [literal, expected] :
+       std::array<std::pair<const char*, const char*>, 7>{{{"'x", "8'bxxxxxxxx"},
+                                                           {"Z", "8'bzzzzzzzz"},
+                                                           {"8'b1001_xz10", "8'b1001xz10"},
+                                                           {"0xa5", "8'ha5"},
+                                                           {"-2", "8'hfe"},
+                                                           {"4'shf", "8'hff"},
+                                                           {"16'shffff", "8'hff"}}}) {
+    SCOPED_TRACE(literal);
+    const auto args = std::string(R"({"path":"counter_top.count","value":")") + literal + R"("})";
+    const auto result = ctrl.DispatchRpc("force", args);
+    ASSERT_TRUE(result.has_value()) << result.error().message;
+    CheckCounter(1, expected);
+  }
+}
+
+TEST(SvppStudioSignalTypeTest, RejectsUnsupportedWrites) {
+  svpp::studio::StudioController ctrl(std::nullopt, 0);
+  const auto path =
+      std::filesystem::temp_directory_path() / ("svpp_force_" + std::to_string(::getpid()) + ".sv");
+  {
+    std::ofstream out(path);
+    out << R"(module top;
+  bit flag;
+  real level;
+  logic held;
+  initial begin
+    flag=1;
+    level=1.5;
+    assign held = flag;
+    #10;
+    $finish;
+  end
+endmodule
+)";
+  }
+  const auto loaded = ctrl.LoadFile(path, 5u);
+  std::filesystem::remove(path);
+  ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+  for (const char* method : {"force", "deposit"}) {
+    for (const char* args :
+         {R"({"path":"top.flag","value":"x"})", R"({"path":"top.level","value":"1"})"}) {
+      const auto result = ctrl.DispatchRpc(method, args);
+      ASSERT_FALSE(result.has_value()) << method << " " << args;
+      EXPECT_EQ(result.error().code, svpp::ErrorCode::kInvalidOption);
+    }
+  }
+  // A procedural continuous assignment masks deposits even without a force.
+  EXPECT_FALSE(ctrl.DispatchRpc("deposit", R"({"path":"top.held","value":"0"})").has_value());
+  EXPECT_TRUE(ctrl.DispatchRpc("force", R"({"path":"top.flag","value":"0"})").has_value());
+}
+
+TEST(SvppStudioSignalTypeTest, ProceduralReleaseAndForceUpdateReceiptsAndSummary) {
+  svpp::studio::StudioController ctrl(std::nullopt, 0);
+  const auto path = std::filesystem::temp_directory_path() /
+                    ("svpp_release_" + std::to_string(::getpid()) + ".sv");
+  {
+    std::ofstream out(path);
+    out << R"(module top;
+  logic a, b, c;
+  initial begin
+    #3;
+    release a;
+    force c = 1;
+    #4;
+    $finish;
+  end
+endmodule
+)";
+  }
+  const auto loaded = ctrl.LoadFile(path);
+  std::filesystem::remove(path);
+  ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+  ASSERT_TRUE(ctrl.DispatchRpc("sim_control", R"({"action":"reset"})").has_value());
+  ASSERT_TRUE(ctrl.DispatchRpc("force", R"({"path":"top.a","value":"1"})").has_value());
+  const auto step = ctrl.DispatchRpc("sim_control", R"({"action":"run_ticks","ticks":4})");
+  ASSERT_TRUE(step.has_value()) << step.error().message;
+  auto* doc = yyjson_read(step->data(), step->size(), 0);
+  ASSERT_NE(doc, nullptr);
+  auto* sc = yyjson_obj_get(yyjson_doc_get_root(doc), "sim_control");
+  EXPECT_EQ(yyjson_get_uint(yyjson_obj_get(sc, "forced_count")), 1u);
+  auto* active = yyjson_obj_get(sc, "active_forces");
+  EXPECT_EQ(yyjson_arr_size(active), 1u);
+  auto* item = yyjson_arr_get_first(active);
+  EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(item, "path")), "top.c");
+  EXPECT_TRUE(yyjson_is_null(yyjson_obj_get(item, "applied_at_time")));
+  yyjson_doc_free(doc);
+
+  const auto receipt = ctrl.DispatchRpc("force", R"({"path":"top.b","value":"1"})");
+  ASSERT_TRUE(receipt.has_value());
+  EXPECT_FALSE(receipt->contains("top.a")) << *receipt;
+  EXPECT_TRUE(receipt->contains("top.b")) << *receipt;
+  EXPECT_TRUE(receipt->contains("top.c")) << *receipt;
+  auto* response = yyjson_read(receipt->data(), receipt->size(), 0);
+  ASSERT_NE(response, nullptr);
+  auto* root = yyjson_doc_get_root(response);
+  auto* forces = yyjson_obj_get(root, "active_forces");
+  EXPECT_EQ(yyjson_arr_size(forces), 2u);
+  auto* first = yyjson_arr_get_first(forces);
+  EXPECT_EQ(yyjson_get_uint(yyjson_obj_get(first, "applied_at_time")),
+            yyjson_get_uint(yyjson_obj_get(root, "sim_time")));
+  yyjson_doc_free(response);
 }
 
 TEST(SvppStudioPhase3Test, WcpProtocolAndHotReloadPreservesState) {
@@ -249,14 +461,15 @@ TEST(SvppStudioPhase3Test, Phase3CRewindSimCompareUvmAndVerifyPatch) {
   // Restore full run before checking UVM & Verify Patch.
   EXPECT_EQ(RunStudioCli(server.Port(), "sim run-end").exit_code, 0);
 
-  // 2. Live `sv++ studio uvm` returns topology, objections & RAL mirror-drift report.
+  // 2. The plain RTL demo has no UVM events or register model.
   const CmdOutput uvm_out = RunStudioCli(server.Port(), "uvm");
   EXPECT_EQ(uvm_out.exit_code, 0) << uvm_out.stdout_text;
   EXPECT_NE(uvm_out.stdout_text.find("\"schema\":\"svpp.uvm/1\""), std::string::npos);
-  EXPECT_NE(uvm_out.stdout_text.find("\"ral_registers\""), std::string::npos);
-  EXPECT_NE(uvm_out.stdout_text.find("\"mismatch\":true"), std::string::npos);
+  EXPECT_NE(uvm_out.stdout_text.find("\"available\":false"), std::string::npos);
+  EXPECT_NE(uvm_out.stdout_text.find("\"objections\":[]"), std::string::npos);
+  EXPECT_NE(uvm_out.stdout_text.find("\"ral_registers\":[]"), std::string::npos);
 
-  // 3. Closed-loop `verify_rtl_patch`: broken syntax -> FAIL receipt.
+  // 3. Standalone `verify_rtl_patch`: broken syntax -> FAIL receipt.
   const std::string tok = server.AuthToken();
   const std::string fail_patch = HttpRequest(
       server.Port(), "POST", "/api/rpc",
@@ -266,8 +479,7 @@ TEST(SvppStudioPhase3Test, Phase3CRewindSimCompareUvmAndVerifyPatch) {
   EXPECT_NE(fail_patch.find("\"verdict\":\"FAIL\""), std::string::npos);
   EXPECT_NE(fail_patch.find("\"compile_ok\":false"), std::string::npos);
 
-  // 4. Closed-loop `verify_rtl_patch`: clean X-free fixed SV -> PASS receipt with
-  // x_eliminated=true.
+  // 4. Standalone `verify_rtl_patch`: a clean run alone cannot verify a repair.
   const std::string good_sv =
       "module x_origin_pipe; logic clk = 0; logic rst_n = 0; logic [7:0] data_in = 8'h12; "
       "logic [7:0] stage1_q = 8'h0; logic [7:0] stage2_q = 8'h0; logic [7:0] data_out = 8'h0; "
@@ -276,16 +488,16 @@ TEST(SvppStudioPhase3Test, Phase3CRewindSimCompareUvmAndVerifyPatch) {
       "data_out <= 8'h0; end else begin stage1_q <= data_in; stage2_q <= stage1_q; "
       "data_out <= stage2_q; end end "
       "initial begin #12 rst_n = 1; #60 $finish; end endmodule";
-  const std::string pass_patch = HttpRequest(
+  const std::string snippet_patch = HttpRequest(
       server.Port(), "POST", "/api/rpc",
       std::string(
           R"({"method":"verify_rtl_patch","args":{"path":"demo/x_origin_pipe.sv","source":")") +
           good_sv + R"("}})",
       tok);
-  EXPECT_NE(pass_patch.find("200 OK"), std::string::npos);
-  EXPECT_NE(pass_patch.find("\"verdict\":\"PASS\""), std::string::npos);
-  EXPECT_NE(pass_patch.find("\"compile_ok\":true"), std::string::npos);
-  EXPECT_NE(pass_patch.find("\"x_eliminated\":true"), std::string::npos);
+  EXPECT_NE(snippet_patch.find("200 OK"), std::string::npos);
+  EXPECT_NE(snippet_patch.find("\"verdict\":\"UNVERIFIED\""), std::string::npos);
+  EXPECT_NE(snippet_patch.find("\"compile_ok\":true"), std::string::npos);
+  EXPECT_NE(snippet_patch.find("\"verified\":false"), std::string::npos);
 
   // 5. SimCompare Diff Overlay: compare golden clean SV against active X-bugged demo.
   const auto golden_path = tmp_dir / "golden_clean.sv";

@@ -1,5 +1,6 @@
 #include <fmt/format.h>
 
+#include <array>
 #include <fstream>
 #include <iomanip>
 #include <map>
@@ -351,6 +352,24 @@ std::string FormatCodeCoverageUcisFragment(const CodeCoverageReport& report) {
   return oss.str();
 }
 
+void CodeCoverageReport::SetRunContext(const ir::SimDesign& design, uint64_t ticks) {
+  run = RunContext{
+      .ticks = ticks, .precision_exp = design.timescale.precision_exp, .root_module = {}};
+  const ir::SimScope* root = nullptr;
+  for (const auto& scope : design.scopes) {
+    if (scope.parent.IsValid()) {
+      continue;
+    }
+    if (root != nullptr) {
+      return;  // Aggregated coverage has no single root module.
+    }
+    root = &scope;
+  }
+  if (root != nullptr) {
+    run->root_module = root->module_name;
+  }
+}
+
 Status WriteCodeCoverageUcisXml(const CodeCoverageReport& code_report, std::string_view path,
                                 const CoverageReport* func_report) {
   if (path.empty()) {
@@ -376,16 +395,32 @@ Status WriteCodeCoverageUcisXml(const CodeCoverageReport& code_report, std::stri
   }
 
   out << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
-  out << "<ucis:UCIS xmlns:ucis=\"UCIS\" ucisVersion=\"1.0\" writtenBy=\"sv++\" "
-         "writtenTime=\"1970-01-01T00:00:00Z\">\n";
+  out << "<ucis:UCIS xmlns:ucis=\"UCIS\" ucisVersion=\"1.0\" writtenBy=\"sv++\">\n";
   out << "  <sourceFiles>\n";
   for (const auto& [fid, fpath] : files) {
     out << "    <sourceFile fileName=\"" << EscapeXml(fpath) << "\" id=\"" << fid << "\"/>\n";
   }
   out << "  </sourceFiles>\n";
-  out << "  <historyNodes historyNodeId=\"1\" logicalName=\"svpp_unified\" testStatus=\"true\" "
-         "simtime=\"0\" timeunit=\"ns\"/>\n";
-  out << "  <instanceCoverages name=\"svpp_design\" moduleName=\"top\" instanceId=\"1\">\n";
+  // A coverage report alone carries no pass/fail verdict.
+  out << R"(  <historyNodes historyNodeId="1" logicalName="svpp_unified")";
+  const auto& run = code_report.run;
+  if (run && run->precision_exp >= -15 && run->precision_exp <= 0) {
+    // Append decimal zeros for 10/100-unit ticks without overflowing a 64-bit time.
+    constexpr std::array units{"s", "ms", "us", "ns", "ps", "fs"};
+    const auto index = static_cast<size_t>((2 - run->precision_exp) / 3);
+    const int zeros = 3 * static_cast<int>(index) + run->precision_exp;
+    out << " simtime=\"" << run->ticks;
+    if (run->ticks != 0) {
+      out << std::string(static_cast<size_t>(zeros), '0');
+    }
+    out << "\" timeunit=\"" << units[index] << "\"";
+  }
+  out << "/>\n";
+  out << "  <instanceCoverages name=\"svpp_design\"";
+  if (run && !run->root_module.empty()) {
+    out << " moduleName=\"" << EscapeXml(run->root_module) << "\"";
+  }
+  out << " instanceId=\"1\">\n";
   out << FormatCodeCoverageUcisFragment(code_report);
 
   if (func_report != nullptr && !func_report->covergroups.empty()) {

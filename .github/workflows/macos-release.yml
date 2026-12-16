@@ -16,7 +16,7 @@ on:
         description: "Marketing version (CFBundleShortVersionString)"
         type: string
         required: true
-        default: "1.7.0"
+        default: "1.10.0"
       notarize:
         description: "Notarize & staple Direct DMG via Apple notarytool"
         type: boolean

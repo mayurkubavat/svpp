@@ -222,6 +222,57 @@ TEST(SvppExpr4StateOracleTest, Fixture13WideAndFunc4State) {
                                "lslice=11111000\n");
 }
 
+TEST(SvppExpr4StateOracleTest, Fixture14OperatorPrecedence) {
+  // Each row checks the implicit parse, its IEEE grouping and a different explicit grouping.
+  // Fixed expected values catch shared parser or evaluation bugs even when both backends agree.
+  ExpectScalarAndParallelMatch("14_operator_precedence.sv",
+                               ReadFixtureFile("14_operator_precedence.sv"),
+                               "unary-power=4,4,-4\n"
+                               "power-chain=64,64,512\n"
+                               "mul-power=18,18,36\n"
+                               "div-mul=12,12,3\n"
+                               "add-mul=8,8,10\n"
+                               "sub-chain=5,5,11\n"
+                               "shift-add=8,8,4\n"
+                               "shift-lt=0,0,2\n"
+                               "eq-lt=0,0,1\n"
+                               "and-eq=0,0,1\n"
+                               "and-wild=0,0,1\n"
+                               "xor-and=3,3,2\n"
+                               "or-xor=1,1,0\n"
+                               "bit-or-log-and=0,0,1\n"
+                               "log-or-and=1,1,0\n"
+                               "or-choice=4,4,1\n"
+                               "choice-chain=0,0,3\n"
+                               "implies-choice=1,1,0\n"
+                               "implies-chain=1,1,0\n"
+                               "implies-iff=1,1,0\n"
+                               "folded=64,4,8,0,0,1,1,0\n");
+}
+
+TEST(SvppExpr4StateOracleTest, InsidePrecedenceAndConditionalBeforeImplication) {
+  // IEEE 1800-2023 Table 11-2. Icarus 13 lacks inside, and insim 0.1.0 binds the
+  // trailing implication to the false arm. Check these directly against the standard.
+  constexpr const char* kSrc = R"sv(
+    module top;
+      initial begin
+        // Addition binds first. A relational operator and inside have equal precedence.
+        $display("add-inside=%0d,%0d,%0d", 2 + 2 inside {4},
+                 (2 + 2) inside {4}, 2 + (2 inside {4}));
+        $display("lt-inside=%0d,%0d,%0d", 1 < 2 inside {1},
+                 (1 < 2) inside {1}, 1 < (2 inside {1}));
+        $display("choice-implies=%0d,%0d,%0d", 1 ? 1 : 0 -> 0,
+                 (1 ? 1 : 0) -> 0, 1 ? 1 : (0 -> 0));
+        $finish;
+      end
+    endmodule
+  )sv";
+  ExpectScalarAndParallelMatch("inside_and_implication.sv", kSrc,
+                               "add-inside=1,1,2\n"
+                               "lt-inside=1,1,0\n"
+                               "choice-implies=0,0,1\n");
+}
+
 TEST(SvppExpr4StateOracleTest, QuestionMarkLiteralIsHighZAndUbsanSafeEdgeCases) {
   // IEEE 1800-2023 §5.7.1: `?` in SV literals is synonymous with `z` (NOT `x`).
   const auto parsed = svpp::Logic4::ParseSvLiteral("4'b1?0?");

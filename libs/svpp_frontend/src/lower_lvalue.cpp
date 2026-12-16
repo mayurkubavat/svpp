@@ -6,6 +6,7 @@
 #include <unordered_set>
 
 #include "lower_internal.hpp"
+#include "lower_pattern.hpp"
 #include "sv/sema/type_format.hpp"
 
 namespace svpp::frontend::detail {
@@ -62,6 +63,7 @@ std::optional<Lowerer::StructFieldChain> Lowerer::TryResolveStructMemberChain(
   const std::vector<lang::ResolvedStructField>* fields = &root_rt->struct_fields;
   uint32_t acc_lsb = 0;
   const lang::ResolvedStructField* found = nullptr;
+  std::unique_ptr<ir::TaggedMemberCheck> tag_check;
   for (size_t ci = chain_start; ci < chain.size(); ++ci) {
     const std::string_view fname = chain[ci];
     found = nullptr;
@@ -73,6 +75,16 @@ std::optional<Lowerer::StructFieldChain> Lowerer::TryResolveStructMemberChain(
     }
     if (found == nullptr) {
       return std::nullopt;
+    }
+    // Preserve the selected union member even when the final field is
+    // deeper in its payload (e.g. instruction.Add.reg1).
+    if (ci == chain_start && root_rt->is_tagged_union) {
+      tag_check = std::make_unique<ir::TaggedMemberCheck>(ir::TaggedMemberCheck{
+          .tag_lsb = root_rt->tag_lsb,
+          .tag_width = root_rt->tag_width,
+          .expected = found->tag_index,
+          .member = found->name,
+      });
     }
     acc_lsb += found->lsb_offset;
     fields = &found->sub_fields;
@@ -87,7 +99,32 @@ std::optional<Lowerer::StructFieldChain> Lowerer::TryResolveStructMemberChain(
       .is_signed = found->is_signed,
       .four_state = found->four_state,
       .leaf_field = found,
+      .tag_check = std::move(tag_check),
   };
+}
+
+void Lowerer::AttachTaggedPrint(ir::IrExpr& arg, const lang::Expr& source,
+                                std::optional<size_t> sidx, const LocalFrameBuilder* fb) const {
+  const auto* rt = InferBaseStructType(source, sidx, fb);
+  if (rt == nullptr || !rt->is_tagged_union) {
+    return;
+  }
+  auto info = std::make_unique<ir::TaggedPrintInfo>();
+  info->tag_lsb = rt->tag_lsb;
+  info->tag_width = rt->tag_width;
+  info->members.resize(rt->struct_fields.size());
+  for (const auto& f : rt->struct_fields) {
+    if (f.tag_index >= info->members.size()) {
+      return;
+    }
+    info->members[f.tag_index] = ir::StructFieldInfo{.name = f.name,
+                                                     .lsb_offset = f.lsb_offset,
+                                                     .width = f.is_void ? 0u : f.width,
+                                                     .is_signed = f.is_signed,
+                                                     .four_state = f.four_state,
+                                                     .is_real = f.is_real};
+  }
+  arg.tagged_print = std::move(info);
 }
 
 const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
@@ -209,27 +246,52 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
         .target = std::move(cl), .width = total_w, .is_signed = false, .four_state = true};
   }
 
+  // Like LowerPackedSlice, map the declared indices to the stored bit
+  // offset. An existing slice (e.g. a struct member) is already normalized.
+  const auto select_constant = [&](ir::IrLvalue& base, int64_t low, uint32_t width) {
+    int64_t offset = low;
+    if (const auto* sig = std::get_if<ir::SignalLval>(&base.target); sig && !sig->slice) {
+      const auto& meta = design_.signals[sig->signal.Index()];
+      offset = meta.msb >= meta.lsb ? low - meta.lsb
+                                    : meta.lsb - low - (static_cast<int64_t>(width) - 1);
+    }
+    if (offset < 0) {
+      // Keep a signed offset for partial out-of-range writes.
+      auto lsb = std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node = ir::ConstExpr{.value = Logic4::FromI64(64, offset, true)}, .loc = expr.loc});
+      ComposeSliceOntoLval(base, 0, width, std::move(lsb));
+    } else {
+      ComposeSliceOntoLval(base, static_cast<uint32_t>(std::min<int64_t>(offset, base.width)),
+                           width, nullptr);
+    }
+  };
+
   // 2. Slice or bit-select on packed struct field or signal/local/array!
   if (const auto* sl = std::get_if<lang::SliceExpr>(&expr.node); sl != nullptr) {
     SVPP_ASSIGN_OR_RETURN(ir::IrLvalue base_lv, LowerLvalue(*sl->base, sidx, fb));
-    SVPP_ASSIGN_OR_RETURN(const int64_t b, EvalStaticI64(*sl->rhs, sidx.value_or(0)));
+    if (base_lv.is_real) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kElaboration, "packed select on a real is illegal", expr.loc));
+    }
     if (sl->kind == lang::SliceKind::kConstRange) {
+      SVPP_ASSIGN_OR_RETURN(const int64_t b, EvalStaticI64(*sl->rhs, sidx.value_or(0)));
       SVPP_ASSIGN_OR_RETURN(const int64_t a, EvalStaticI64(*sl->lhs, sidx.value_or(0)));
       const auto w = static_cast<uint32_t>(std::abs(a - b) + 1);
-      const auto rel_lsb = static_cast<uint32_t>(std::min(a, b));
-      ComposeSliceOntoLval(base_lv, rel_lsb, w, nullptr);
+      select_constant(base_lv, std::min(a, b), w);
       return base_lv;
     }
-    const auto w = static_cast<uint32_t>(std::max<int64_t>(1, b));
+    SVPP_ASSIGN_OR_RETURN(const uint32_t w, IndexedPartWidth(*sl->rhs, sidx.value_or(0)));
     if (auto a = EvalStaticI64(*sl->lhs, sidx.value_or(0)); a.has_value()) {
-      const auto rel_lsb =
-          (sl->kind == lang::SliceKind::kIndexedPlus)
-              ? static_cast<uint32_t>(std::max<int64_t>(0, *a))
-              : static_cast<uint32_t>(std::max<int64_t>(0, *a - static_cast<int64_t>(w) + 1));
-      ComposeSliceOntoLval(base_lv, rel_lsb, w, nullptr);
+      const int64_t low =
+          sl->kind == lang::SliceKind::kIndexedPlus ? *a : *a - static_cast<int64_t>(w) + 1;
+      select_constant(base_lv, low, w);
       return base_lv;
     }
     SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr base_idx, LowerExpr(*sl->lhs, sidx, fb, nullptr, ""));
+    if (IsRealOperand(*base_idx, fb)) {
+      return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                         "real index is illegal in a packed select", sl->lhs->loc));
+    }
     if (sl->kind == lang::SliceKind::kIndexedMinus && w > 1u) {
       base_idx = std::make_unique<ir::IrExpr>(ir::IrExpr{
           .node = ir::BinaryIrExpr{.op = ir::IrBinaryOp::kSub,
@@ -391,11 +453,18 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
       const uint32_t ew = chain->leaf_field->packed_elem_width;
       SVPP_ASSIGN_OR_RETURN(ir::IrLvalue root_lv, LowerLvalue(*chain->root_expr, sidx, fb));
       if (auto cidx = EvalStaticI64(*ix->index, sidx.value_or(0)); cidx.has_value()) {
+        const int64_t base = FieldIndexBase(*chain->leaf_field);
+        if (!chain->leaf_field->unpacked_dims.empty() &&
+            (*cidx < base || *cidx >= base + chain->leaf_field->unpacked_dims.front().count)) {
+          return std::unexpected(
+              Error::Make(ErrorCode::kElaboration, "array member index out of range", expr.loc));
+        }
         const uint32_t off =
-            chain->lsb_offset + static_cast<uint32_t>(std::max<int64_t>(0, *cidx)) * ew;
+            chain->lsb_offset + static_cast<uint32_t>(std::max<int64_t>(0, *cidx - base)) * ew;
         ComposeSliceOntoLval(root_lv, off, ew, nullptr);
       } else {
         SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr idx_e, LowerExpr(*ix->index, sidx, fb, nullptr, ""));
+        idx_e = NormalizeFieldIndex(*chain->leaf_field, std::move(idx_e), expr.loc);
         ir::IrExprPtr scaled = std::make_unique<ir::IrExpr>(ir::IrExpr{
             .node = ir::BinaryIrExpr{.op = ir::IrBinaryOp::kMul,
                                      .lhs = std::move(idx_e),
@@ -445,6 +514,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
     // Check for HVL collection index lvalue (`q[i] = v`, `dyn[i] = v`, `map[k] = v`, static/field).
     if (const auto* hid = std::get_if<lang::IdentExpr>(&ix->base->node); hid != nullptr) {
       if (!hid->scope_chain.empty() || !hid->package_scope.empty()) {
+        SVPP_RETURN_IF_ERROR(CheckClassScope(*hid, sidx, ix->base->loc));
         if (auto slv = TryLowerScopedStaticLval(*hid, sidx); slv.has_value()) {
           if (const auto* sl = std::get_if<ir::SignalLval>(&slv->target);
               sl != nullptr && is_hvl_coll(design_.signals[sl->signal.Index()].hvl_kind)) {
@@ -571,7 +641,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
     // Check if `base` is an unpacked array!
     if (const auto* bid = std::get_if<lang::IdentExpr>(&base->node);
         bid != nullptr && sidx.has_value()) {
-      if (const auto arr_id = LookupScopeArray(*sidx, bid->name); arr_id.has_value()) {
+      if (const auto arr_id = LookupFrameArray(*sidx, bid->name, fb); arr_id.has_value()) {
         const ir::SimArray& arr = design_.arrays[arr_id->Index()];
         const size_t ndims = arr.dims.size();
         if (idx_exprs.size() >= ndims) {
@@ -581,6 +651,8 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
                                   LowerExpr(*idx_exprs[d], sidx, fb, nullptr, ""));
             ir_indices.push_back(std::move(ie));
           }
+          const auto& types = scopes_[arr.scope.Index()].array_elem_types;
+          const auto elem = types.find(arr.name);
           ir::IrLvalue lv{
               .target =
                   ir::ArrayLval{
@@ -588,11 +660,21 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
               .width = arr.elem_width,
               .is_signed = arr.elem_signed,
               .four_state = arr.elem_four_state,
+              .is_real = elem != types.end() && elem->second.kind == lang::BaseTypeKind::kReal,
           };
           if (idx_exprs.size() > ndims) {
+            if (lv.is_real) {
+              return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                                 "packed select on a real is illegal", expr.loc));
+            }
             // Extra trailing bit-select on array element `arr[i][bit]`.
             SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr bit_e,
                                   LowerExpr(*idx_exprs[ndims], sidx, fb, nullptr, ""));
+            if (IsRealOperand(*bit_e, fb)) {
+              return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                                 "real index is illegal in a packed select",
+                                                 idx_exprs[ndims]->loc));
+            }
             ComposeSliceOntoLval(lv, 0, 1, std::move(bit_e));
           }
           return lv;
@@ -607,10 +689,18 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
 
     // Otherwise it is a single-bit select on a vector/struct field (`p1.u8[7]`, `out_v[2]`).
     SVPP_ASSIGN_OR_RETURN(ir::IrLvalue base_lv, LowerLvalue(*ix->base, sidx, fb));
+    if (base_lv.is_real) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kElaboration, "packed select on a real is illegal", expr.loc));
+    }
     if (auto cidx = EvalStaticI64(*ix->index, sidx.value_or(0)); cidx.has_value()) {
-      ComposeSliceOntoLval(base_lv, static_cast<uint32_t>(std::max<int64_t>(0, *cidx)), 1, nullptr);
+      select_constant(base_lv, *cidx, 1);
     } else {
       SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr dyn_idx, LowerExpr(*ix->index, sidx, fb, nullptr, ""));
+      if (IsRealOperand(*dyn_idx, fb)) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kElaboration, "real index is illegal in a packed select", ix->index->loc));
+      }
       ComposeSliceOntoLval(base_lv, 0, 1, std::move(dyn_idx));
     }
     return base_lv;
@@ -620,6 +710,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
   // field).
   if (const auto* id = std::get_if<lang::IdentExpr>(&expr.node); id != nullptr) {
     if (!id->scope_chain.empty() || !id->package_scope.empty()) {
+      SVPP_RETURN_IF_ERROR(CheckClassScope(*id, sidx, expr.loc));
       if (auto slv = TryLowerScopedStaticLval(*id, sidx); slv.has_value()) {
         if (const auto cid = ResolveScopedClassTarget(*id, sidx); cid.has_value()) {
           SVPP_RETURN_IF_ERROR(CheckFieldAccess(design_.classes[cid->Index()], id->name, expr.loc));
@@ -696,7 +787,8 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
       }
     }
     if (sidx.has_value()) {
-      if (const auto sig = LookupScopeSignal(*sidx, id->name); sig.has_value()) {
+      if (const auto sig = LookupScopeSignal(*sidx, id->name);
+          sig.has_value() && (!fb || !fb->static_arrays.contains(id->name))) {
         const ir::SimSignal& s = design_.signals[sig->Index()];
         return ir::IrLvalue{
             .target = ir::SignalLval{.signal = *sig, .slice = std::nullopt},
@@ -710,7 +802,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
         };
       }
       // Whole unpacked array lvalue (e.g., whole-array assign or DPI-C open array actual).
-      if (const auto aid = LookupScopeArray(*sidx, id->name); aid.has_value()) {
+      if (const auto aid = LookupFrameArray(*sidx, id->name, fb); aid.has_value()) {
         const ir::SimArray& arr = design_.arrays[aid->Index()];
         return ir::IrLvalue{
             .target = ir::ArrayLval{.array = *aid, .indices = {}},
@@ -720,7 +812,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
         };
       }
     }
-    if (auto plv = TryLowerPackageVarLval(*id, sidx); plv.has_value()) {
+    if (auto plv = TryLowerPackageVarLval(*id, sidx, expr.loc); plv.has_value()) {
       return std::move(*plv);
     }
     return std::unexpected(Error::Make(ErrorCode::kElaboration,
@@ -956,13 +1048,18 @@ Result<ir::IrExprPtr> Lowerer::LowerStructAssignPattern(const lang::AssignPatter
   std::vector<const lang::Expr*> assigned(fields.size(), nullptr);
   const lang::Expr* default_expr = nullptr;
 
-  size_t pos_idx = 0;
-  for (const lang::PatternItem& item : pat.items) {
-    if (!item.key.has_value()) {
-      if (pos_idx < fields.size()) {
-        assigned[pos_idx++] = item.value.get();
+  if (pat.items.empty() || !pat.items[0].key.has_value()) {
+    SVPP_ASSIGN_OR_RETURN(
+        assigned,
+        BindPositionalPattern(pat, fields.size(), "structure", loc, [&](const lang::Expr& e) {
+          return EvalStaticI64(e, sidx.value_or(0));
+        }));
+  } else {
+    for (const lang::PatternItem& item : pat.items) {
+      if (!item.key) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kElaboration, "assignment pattern mixes positional and keyed items", loc));
       }
-    } else {
       const std::string& key = *item.key;
       if (key == "default") {
         default_expr = item.value.get();
@@ -988,6 +1085,13 @@ Result<ir::IrExprPtr> Lowerer::LowerStructAssignPattern(const lang::AssignPatter
           .loc = loc,
       });
     } else {
+      if (!f.unpacked_dims.empty() && f.packed_elem_width != 0) {
+        if (const auto* pattern = std::get_if<lang::AssignPatternExpr>(&fexpr->node)) {
+          SVPP_ASSIGN_OR_RETURN(auto element, LowerArrayField(*pattern, f, sidx, fb, pkg_ctx, loc));
+          cat.parts.push_back(std::move(element));
+          continue;
+        }
+      }
       lang::ResolvedType sub_hint;
       sub_hint.width = f.width;
       sub_hint.is_signed = f.is_signed;

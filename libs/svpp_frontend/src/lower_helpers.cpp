@@ -232,6 +232,7 @@ Result<uint32_t> Lowerer::ResolveCallee(const lang::Expr& callee, std::optional<
                                         const std::string& pkg_ctx) const {
   if (const auto* id = std::get_if<lang::IdentExpr>(&callee.node); id != nullptr) {
     if (!id->scope_chain.empty() || !id->package_scope.empty()) {
+      SVPP_RETURN_IF_ERROR(CheckClassScope(*id, sidx, callee.loc));
       if (const auto csub = TryResolveScopedClassMethod(*id, sidx); csub.has_value()) {
         if (const auto cid = ResolveScopedClassTarget(*id, sidx); cid.has_value()) {
           SVPP_RETURN_IF_ERROR(
@@ -777,6 +778,95 @@ const lang::ConstValue* Lowerer::LookupScopeParam(size_t sidx, const std::string
     }
   }
   return nullptr;
+}
+
+// §6.10. Collect declarations before lowering drivers and binding inout ports.
+// Do not infer declarations from ordinary expressions, hierarchical references,
+// procedural assignments or abbreviated port connections (§23.3.2.3).
+void Lowerer::AllocateImplicitNets(size_t index, const lang::ElaboratedInstance& inst,
+                                   lang::NetKind kind) {
+  const auto& scope = scopes_[index];
+  std::unordered_set<std::string> child_names;
+  for (const auto& child : inst.children) {
+    child_names.insert(child.inst_name.substr(0, child.inst_name.find_first_of(".[")));
+  }
+  const auto collect = [&](auto& self, const lang::Expr* expr) -> void {
+    if (expr == nullptr)
+      return;
+    if (const auto* cat = std::get_if<lang::ConcatExpr>(&expr->node)) {
+      for (const auto& part : cat->elements)
+        self(self, part.get());
+      return;
+    }
+    if (const auto* op = std::get_if<lang::BinaryExpr>(&expr->node)) {
+      self(self, op->lhs.get());
+      self(self, op->rhs.get());
+      return;
+    }
+    if (const auto* op = std::get_if<lang::UnaryExpr>(&expr->node)) {
+      self(self, op->operand.get());
+      return;
+    }
+    if (const auto* op = std::get_if<lang::TernaryExpr>(&expr->node)) {
+      self(self, op->cond.get());
+      self(self, op->then_expr.get());
+      self(self, op->else_expr.get());
+      return;
+    }
+    const auto* id = std::get_if<lang::IdentExpr>(&expr->node);
+    if (!id || !id->scope_chain.empty() || !id->package_scope.empty())
+      return;
+    const auto& name = id->name;
+    if (name.empty() || name.front() == '$' || LookupScopeSignal(index, name) ||
+        LookupScopeArray(index, name) || LookupScopeParam(index, name) ||
+        scope.inout_aliases.contains(name) || inst.array_params.contains(name) ||
+        inst.aggregate_params.contains(name) || inst.enum_constants.contains(name) ||
+        elab_.unit_enums.contains(name) || child_names.contains(name) ||
+        TryLowerPackageConstIdent(*id, index, {}, expr->loc))
+      return;
+    if (kind == lang::NetKind::kNone) {
+      RecordLowerError(Error::Make(ErrorCode::kElaboration,
+                                   fmt::format("implicit net '{}' is not allowed when "
+                                               "`default_nettype is 'none' (IEEE 1800-2023 §22.8)",
+                                               name),
+                                   expr->loc),
+                       DiagnosticCode::kElabDefaultNettypeNone);
+      // Keep a recovery symbol to avoid cascading unknown identifier errors.
+    }
+    std::string qualified = name;
+    if (active_gen_ctx_ && !active_gen_ctx_->prefix.empty()) {
+      qualified = active_gen_ctx_->prefix + "." + name;
+    }
+    lang::ElaboratedSignal net;
+    net.name = std::move(qualified);
+    net.type.net_kind = kind == lang::NetKind::kNone ? lang::NetKind::kWire : kind;
+    net.loc = expr->loc;
+    AllocateSignalOrArray(index, net, false);
+  };
+  for (size_t i = 0; i < inst.assigns.size(); ++i) {
+    const ScopedGenCtx guard(
+        active_gen_ctx_, i < inst.assign_gen_ctxs.size() ? inst.assign_gen_ctxs[i].get() : nullptr);
+    collect(collect, inst.assigns[i]->lhs.get());
+  }
+  for (const auto& child : inst.children) {
+    if (child.inst_ast == nullptr)
+      continue;
+    const ScopedGenCtx guard(active_gen_ctx_, child.gen_ctx.get());
+    for (const auto& conn : child.inst_ast->port_conns) {
+      if (!conn.is_wildcard && !conn.is_unconnected)
+        collect(collect, conn.expr.get());
+    }
+  }
+  for (size_t i = 0; i < inst.gates.size(); ++i) {
+    const ScopedGenCtx guard(active_gen_ctx_,
+                             i < inst.gate_gen_ctxs.size() ? inst.gate_gen_ctxs[i].get() : nullptr);
+    for (const auto& term : inst.gates[i]->terminals)
+      collect(collect, term.get());
+  }
+  for (const auto* alias : inst.aliases) {
+    for (const auto& net : alias->nets)
+      collect(collect, net.get());
+  }
 }
 
 }  // namespace svpp::frontend::detail

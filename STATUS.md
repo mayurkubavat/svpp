@@ -1,8 +1,20 @@
 # STATUS — sv++ (`svpp`)
 
-> Private GitHub repository `mayurkubavat/svpp` (local clone `~/Silicon/git/svpp`). Update before ending a session.
+> Public GitHub repository `mayurkubavat/svpp` (local clone `~/Silicon/git/svpp`). Update before ending a session.
 
 ## Current Milestone
+
+**`v1.10.0` Release — IEEE 1800-2023 Conformance, Rejection Hardening, Workbench Reliability & Packaging (`libs/svpp_{ir,frontend,sim,fc4sc,sdk,vpi}/`, `apps/{svpp,svpp-studio}/`, `schemas/`, `scripts/`, `tests/`):**
+
+- **IEEE 1800-2023 Language & Runtime Conformance (`790/831` unmodified corpus, `831/831` with audited `--reviewed-fixtures` controls, `74/74` expected rejections, `23/23` operator precedence checks):**
+  - Fixed arrays, structures, and aggregate assignment patterns: replicated structure patterns, positional copies across ascending/descending dimensions, whole subarrays, slice equality, snapshot-protected overlapping slices, single-evaluation indexed slices, and nonpositive indexed part-select width rejection (`lower_array.cpp`, `lower_assignment_expr.cpp`, `lower_pattern.hpp`, `lower_lvalue.cpp`, `kernel_expr.cpp`).
+  - Queues and associative arrays: inclusive bounded-queue capacity and retained-prefix heap accounting, deleted-element `ref` persistence, slice evaluation before replacement, signed/type narrowing on queue writes, associative array missing-key defaults, and non-blocking mailbox string transfers (`lower_array_methods.cpp`, `hvl_builtins.cpp`, `hvl_heap.{hpp,cpp}`, `kernel_hvl.cpp`).
+  - Declarations, enums, classes, interfaces, and directives: legal implicit net creation respecting active default net type, enum bounds/2-state X-Z/implicit-cast checks, redeclaration and net procedural-assignment rejection, specialized class parameter/constant resolution (`C#()::P`), interface-class `implements`/diamond/forward-def/prototype validation, and `` `resetall `` inside design elements (`directive_check.{hpp,cpp}`, `lower_enum_check.cpp`, `lower_class_check.cpp`, `lower_class_constants.cpp`, `lower_scope.cpp`).
+  - Events, system queries, I/O, and preprocessing: sequence `.triggered` event waiters, `$isunbounded`/`$typename`/type-arg queries, `$fseek`/`$ftell`/`$rewind`/`$sscanf`/`$fscanf` (packed strings, >64-bit fields, X/Z digits, pushback), and `sv++ check --preprocess-only` (`lower_system_queries.cpp`, `lower_sva{,_ext}.cpp`, `kernel_scan.cpp`, `kernel_systasks.cpp`, `kernel_sva{,_ext}.cpp`).
+- **Workbench, CLI & Packaging Reliability:**
+  - Added validated live forces, whole-project reload/replay, compilation-unit lookup, explicit filelist indexing, failure navigation, run limits, patch receipts, measured telemetry guards, CLI verdict/JUnit controls, macOS asset catalog generation (`--appiconset` + `AppIcon.icns`/`Assets.car`), and isolated reviewed-fixture harness (`scripts/ieee_review.py`, `scripts/ieee_fixtures.json`).
+  - Unified release version to `1.10.0` across CMake, CLI, SDK, VPI, HVL DPI, Studio UI, Windows `.rc`, Linux AppStream metainfo, Snapcraft (updated `license: Apache-2.0`), packaging scripts, and regenerated frozen API docs (`docs/api/*.md`); added `research/` to `.gitignore`.
+- **Verified (`svpp` `main`):** `clang-format` clean, `dev` `448/448`, `clang-tidy` 0 warnings across `libs/**/*.cpp`, DAG/purity/`<= 1,200 LOC` clean, `asan-ubsan` `446/446`, `tsan` `446/446`, `release` `448/448`, Sim-Only (`CRAVE=OFF FC4SC=OFF LP=OFF AMS=OFF -Werror`) `396/396`, `verify_api_freeze.py` `5/5`, `apps/svpp-studio` (`130/130` Vitest, `17/17` Node E2E unit, clean `tsc --noEmit && vite build`), and `scripts/test_*.py` `12/12`.
 
 **Phase 1 Core Kernel, Arithmetic, Indexer & Localhost Security Hardening (`libs/svpp_{sim,frontend}/`, `apps/svpp-studio/`, `apps/svpp/`, `tests/`):**
 

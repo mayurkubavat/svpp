@@ -24,6 +24,204 @@ uint32_t CountOutcomes(const svpp::sim::RunResult& res, std::string_view label_s
   return count;
 }
 
+TEST(SvppSchedSvaIeeeTest, ResetallOnlyBetweenDesignElements) {
+  for (const auto* code :
+       {"module top; `resetall\nendmodule",
+        "module top; module child; endmodule\n`resetall\nendmodule",
+        "module top; logic \\endmodule ;\n`resetall\nendmodule",
+        "checker c; logic \\endchecker ;\n`resetall\nendchecker module top; endmodule",
+        "package pkg; `resetall\nendpackage module top; endmodule",
+        "interface bus; `resetall\nendinterface module top; endmodule",
+        "`define RESET `resetall\nmodule top; `RESET\nendmodule",
+        "`define ON\nmodule top;\n`ifdef ON\n`resetall\n`endif\nendmodule"}) {
+    auto result = svpp::frontend::CompileString("illegal_reset.sv", code);
+    ASSERT_FALSE(result.has_value()) << code;
+    EXPECT_NE(result.error().Format().find("`resetall"), std::string::npos) << code;
+  }
+}
+
+TEST(SvppSchedSvaIeeeTest, ResetallIgnoresInactiveTextAndMacroDefinitions) {
+  auto result = svpp::frontend::CompileString("legal_reset.sv", R"sv(
+`begin_keywords "1800-2005"
+class C; int checker; endclass
+`end_keywords
+`resetall
+`define SYS(a) $s``a
+module first;
+  initial `SYS(0000000);
+  logic \macromodule ;
+  // `resetall
+  /* `resetall */
+  `define LATER `resetall
+  `ifdef OMITTED
+    `resetall
+  `endif
+  initial $display("`resetall");
+endmodule
+`LATER
+module top; first f(); endmodule
+`resetall
+)sv");
+  ASSERT_TRUE(result.has_value()) << result.error().Format();
+}
+
+TEST(SvppSchedSvaIeeeTest, HierarchicalCoverageUsesAllInstancesOfNamedModule) {
+  const auto design = svpp::frontend::CompileString("coverage_hierarchy.sv", R"sv(
+    module leaf; bit flag; endmodule
+    module child; bit [1:0] value; leaf sub(); endmodule
+    module top;
+      child u();
+      child v();
+      leaf sibling();
+      initial begin
+        $display("%0d,%0d,%0d,%0d", $coverage_get_max(23,11,"child"),
+                 $coverage_get_max(23,11,$root.top.u), $coverage_get_max(23,10,"child"),
+                 $coverage_control(3,23,11,"child"));
+      end
+    endmodule
+  )sv");
+  ASSERT_TRUE(design) << design.error().Format();
+  svpp::sim::CodeCoverageCollector collector(*design);
+  svpp::sim::Kernel kernel(*design);
+  kernel.SetCodeCoverageCollector(&collector);
+  const auto result = kernel.Run();
+  ASSERT_TRUE(result) << result.error().Format();
+  // Two toggle bins per bit. Hierarchical selection includes each child’s leaf.
+  EXPECT_EQ(result->stdout_text, "12,6,8,1\n");
+}
+
+TEST(SvppSchedSvaIeeeTest, SequenceEventWakesAtEndpointAfterSampling) {
+  auto design = svpp::frontend::CompileString("sequence_event.sv", R"sv(
+    module top;
+      bit clk, a, b, c, ready;
+      sequence seq;
+        @(posedge clk) a ##1 b ##1 c;
+      endsequence
+      initial @seq $display("direct=%0d", $time);
+      initial begin
+        fork
+          begin @seq $display("early=%0d ready=%0d", $time, ready); end
+          begin #3; @(seq) $display("late=%0d", $time); end
+          begin
+            a = 1;
+            #2 clk = 1;
+            #2 clk = 0; a = 0; b = 1;
+            #2 clk = 1;
+            #2 clk = 0; b = 0; c = 1;
+            #2 clk = 1; ready <= 1; c <= 0;
+            #2 clk = 0;
+          end
+        join
+        $display("joined=%0d", $time);
+      end
+    endmodule
+  )sv");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  for (auto backend : {svpp::sim::BackendKind::kCpuScalar, svpp::sim::BackendKind::kCpuParallel}) {
+    svpp::sim::Kernel kernel(*design, {.backend = backend});
+    auto result = kernel.Run();
+    ASSERT_TRUE(result.has_value()) << result.error().Format();
+    EXPECT_NE(result->stdout_text.find("early=10 ready=1"), std::string::npos);
+    EXPECT_NE(result->stdout_text.find("direct=10"), std::string::npos);
+    EXPECT_NE(result->stdout_text.find("late=10"), std::string::npos);
+    EXPECT_NE(result->stdout_text.find("joined=12"), std::string::npos);
+    EXPECT_TRUE(result->assertion_events.empty());
+  }
+}
+
+TEST(SvppSchedSvaIeeeTest, SequenceEventKeepsLaterEndpointsAndRearms) {
+  auto design = svpp::frontend::CompileString("range_event.sv", R"sv(
+    module top;
+      bit clk, a, b;
+      sequence seq(clock_in, x);
+        @(posedge clock_in) a ##[1:3] x;
+      endsequence
+      initial begin
+        a = 1;
+        #1 clk = 1;
+        #1 clk = 0; a = 0; b = 1;
+        #1 clk = 1;
+        #1 clk = 0; b = 0;
+        #1 clk = 1;
+        #1 clk = 0; b = 1;
+        #1 clk = 1;
+        #1 clk = 0;
+      end
+      always @(seq(clk, b)) $display("endpoint=%0d", $time);
+      initial begin
+        static bit enabled = 1;
+        @(seq(clk, enabled)) $display("static=%0d", $time);
+      end
+    endmodule
+  )sv");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  svpp::sim::Kernel kernel(*design);
+  auto result = kernel.Run();
+  ASSERT_TRUE(result.has_value()) << result.error().Format();
+  EXPECT_NE(result->stdout_text.find("static=3"), std::string::npos);
+  EXPECT_NE(result->stdout_text.find("endpoint=3"), std::string::npos);
+  EXPECT_NE(result->stdout_text.find("endpoint=7"), std::string::npos);
+  EXPECT_EQ(result->stdout_text.find("endpoint=5"), std::string::npos);
+  EXPECT_TRUE(result->assertion_events.empty());
+}
+
+TEST(SvppSchedSvaIeeeTest, SequenceEventRejectsMissingClockAndAutomaticArgument) {
+  for (const auto* code :
+       {"module top; bit a; sequence seq; a; endsequence initial @seq; endmodule",
+        "module top; bit clk; sequence seq(x); @(posedge clk) x; endsequence "
+        "initial begin automatic int x = 1; @(seq(x)); end endmodule",
+        "module top; bit clk, a; sequence seq(x); @(posedge clk) x; endsequence "
+        "initial begin automatic int a = 1; @(seq(a + 1)); end endmodule"}) {
+    auto result = svpp::frontend::CompileString("bad_sequence_event.sv", code);
+    ASSERT_FALSE(result.has_value()) << code;
+    EXPECT_NE(result.error().Format().find("sequence event"), std::string::npos)
+        << result.error().Format();
+  }
+}
+
+TEST(SvppSchedSvaIeeeTest, NamedEventsOnlyWakeArmedWaiters) {
+  auto design = svpp::frontend::CompileString("named_event.sv", R"sv(
+    module top;
+      event e;
+      initial begin
+        ->e;
+        fork
+          begin @e $display("woke=%0d", $time); end
+          begin #5 ->e; end
+        join
+      end
+    endmodule
+  )sv");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  svpp::sim::Kernel kernel(*design);
+  auto result = kernel.Run();
+  ASSERT_TRUE(result.has_value()) << result.error().Format();
+  EXPECT_EQ(result->stdout_text, "woke=5\n");
+}
+
+TEST(SvppSchedSvaIeeeTest, FinalAssertionSamplesBeforeNbaAndReportsAfter) {
+  auto design = svpp::frontend::CompileString("assert_final_sample.sv", R"sv(
+    module top;
+      bit value;
+      initial begin
+        value <= 1;
+        early: assert final (value) else $display("reported=%0d", value);
+        $display("active");
+        #1;
+        settled: assert final (value);
+        #1;
+      end
+    endmodule
+  )sv");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  svpp::sim::Kernel kernel(*design);
+  auto result = kernel.Run();
+  ASSERT_TRUE(result.has_value()) << result.error().Format();
+  EXPECT_EQ(CountOutcomes(*result, "early", svpp::sim::AssertionOutcome::kFail), 1u);
+  EXPECT_EQ(CountOutcomes(*result, "settled", svpp::sim::AssertionOutcome::kPass), 1u);
+  EXPECT_EQ(result->stdout_text, "active\nreported=0\n");
+}
+
 // 1. IEEE 1800-2023 §4.4 Full Stratified Event Region Ordering
 //    Preponed -> Active -> Inactive -> NBA -> Observed -> Reactive -> Re-Inactive
 //             -> Re-NBA -> Postponed (`$strobe` / `$monitor` / `assert final`)

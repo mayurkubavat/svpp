@@ -175,16 +175,26 @@ void Kernel::Impl::RecordAssertionEvent(AssertionEvent ev) {
 
 void Kernel::Impl::ExecSvaActionStmt(const ir::SimDesign& design, StateBuffer& state,
                                      const ir::IrStmt* stmt, uint64_t now,
-                                     const std::vector<Logic4>* locals_override) {
-  if (stmt == nullptr) {
+                                     const std::vector<Logic4>* locals_override,
+                                     const std::string* sampled_display) {
+  // A normal $finish can still finalize pending assertions. Only a fatal
+  // severity task aborts the remaining action statements (including queued ones).
+  if (stmt == nullptr || fatal_count != 0) {
     return;
   }
   const std::vector<Logic4> empty_locs;
   const std::vector<Logic4>& locs_ref =
       (locals_override != nullptr) ? *locals_override : empty_locs;
   if (const auto* disp = std::get_if<ir::DisplayIrStmt>(&stmt->node); disp != nullptr) {
-    stdout_buf += FormatDisplay(design, state, *disp, locs_ref, now);
-    if (disp->kind == ir::DisplayKind::kFatal) {
+    if (sampled_display != nullptr) {
+      stdout_buf += *sampled_display;
+    } else {
+      stdout_buf += FormatDisplay(design, state, *disp, locs_ref, now);
+    }
+    if (disp->kind == ir::DisplayKind::kError) {
+      ++error_count;
+    } else if (disp->kind == ir::DisplayKind::kFatal) {
+      ++fatal_count;
       stop_requested = true;
     }
   } else if (const auto* blk = std::get_if<ir::BlockIrStmt>(&stmt->node); blk != nullptr) {

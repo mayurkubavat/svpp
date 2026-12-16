@@ -399,15 +399,19 @@ ai::ToolExecutionResult StudioController::ExecuteCopilotTool(const ai::ChatToolC
       }
 
       const std::scoped_lock lk(mu_);
-      const uint64_t next_max = (action == "reset") ? 0u : (max_time_ + amount);
-      if (const auto it = source_texts_.find(source_path_); it != source_texts_.end()) {
-        if (auto st = LoadFromSourceUnlocked(title_, demo_key_, source_path_, it->second, next_max);
-            !st.has_value()) {
-          out.ok = false;
-          out.summary = fmt::format("sim error: {}", st.error().message);
-          out.output_json = fmt::format(R"({{"error":"{}"}})", st.error().message);
-          return;
-        }
+      if (action != "reset" && action != "step_delta" && action != "step_time" &&
+          action != "run_for") {
+        out.ok = false;
+        out.summary = "Unsupported control_sim action";
+        out.output_json = R"({"error":"Unsupported control_sim action"})";
+        return;
+      }
+      if (auto st = ControlSimulationUnlocked(action == "run_for" ? "run_ticks" : action, amount);
+          !st) {
+        out.ok = false;
+        out.summary = fmt::format("sim error: {}", st.error().message);
+        out.output_json = R"({"error":"Simulation control failed"})";
+        return;
       }
       ui_state_to_publish = ui_.Snapshot().ToJson();
       out.ok = true;

@@ -18,9 +18,33 @@ import type {
   OllamaModelInfo,
   OllamaStatusPayload,
   UiDecision,
+  VerifyPatchReceipt,
 } from "../types";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { PortalMenu } from "./PortalMenu";
+
+function SnippetResult({ receipt }: { receipt: VerifyPatchReceipt }) {
+  const current = receipt.schema === "svpp.verify_patch/2";
+  const failed = current && receipt.verdict === "FAIL";
+  let label = "Fix unverified · Rerun original test";
+  if (failed) label = "Snippet failed";
+  else if (current && receipt.reason === "preview") label = "Preview only · Not run";
+  else if (current && receipt.reason === "time_limit") label = "Time limit · Fix unverified";
+  else if (current && receipt.reason === "interrupted") label = "Stopped · Fix unverified";
+
+  return (
+    <span
+      className={`cov-bin-chip mono small ${failed ? "bin-hole" : ""}`}
+      data-testid="copilot-verify-receipt"
+      role="status"
+      title={current
+        ? receipt.compile_errors[0] ?? receipt.summary
+        : "Legacy snippet result. Rerun the original test."}
+    >
+      {label}
+    </span>
+  );
+}
 
 function parseLoc(citation: string): { file: string; line: number } | null {
   const idx = citation.lastIndexOf(":");
@@ -804,21 +828,13 @@ export function ProposalsCopilot({
                           type="button"
                           className="dv-action-chip small strong"
                           data-testid="copilot-verify-patch-btn"
-                          title="Compile & simulate candidate patch in-memory with sv++ (zero disk edits)"
+                          title="Run only this snippet with simulator file I/O disabled. The project test will not run."
                           onClick={() => onVerifyPatch(sourceFiles[0] ?? "patched.sv", candidatePatch, m.id)}
                         >
-                          Verify Patch (sv++)
+                          Run snippet
                         </button>
                       )}
-                      {m.verifyReceipt && (
-                        <span
-                          className={`cov-bin-chip mono small ${m.verifyReceipt.verdict === "PASS" ? "bin-hit" : "bin-illegal"}`}
-                          data-testid="copilot-verify-receipt"
-                          title={m.verifyReceipt.summary}
-                        >
-                          sv++ {m.verifyReceipt.verdict} · X:{m.verifyReceipt.x_signals_before}→{m.verifyReceipt.x_signals_after}
-                        </span>
-                      )}
+                      {m.verifyReceipt && <SnippetResult receipt={m.verifyReceipt} />}
                     </div>
                   );
                 })()}

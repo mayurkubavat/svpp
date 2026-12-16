@@ -523,6 +523,220 @@ endmodule
 //    & `interconnect`
 // =============================================================================
 
+void CheckClassExample(std::string_view declarations, std::string_view reason = {}) {
+  const std::string src = "module top;\n" + std::string(declarations) + "\nendmodule\n";
+  const auto result = CompileSv(src, "class_contract.sv");
+  SCOPED_TRACE(src);
+  if (reason.empty()) {
+    EXPECT_TRUE(result.Ok()) << FormatDiags(result);
+  } else {
+    EXPECT_FALSE(result.Ok());
+    EXPECT_NE(FormatDiags(result).find(reason), std::string::npos) << FormatDiags(result);
+  }
+}
+
+TEST(SvppIeeeEditionsTest, ClassParametersThroughHandlesAndConstantExpressions) {
+  auto result = CompileSv(R"sv(
+    module top;
+      class Box #(parameter N=7);
+        localparam int M = N+1;
+      endclass
+      Box #(34) obj;
+      Box other;
+      typedef Box #(17) Alias;
+      localparam int via_alias = Alias::N;
+      localparam int a = Box#()::N;
+      localparam int b = Box#(.N(10))::M + 2;
+      localparam int WIDTH = 5;
+      wire [Box#(WIDTH)::N-1:0] bus;
+      initial begin
+        obj = new;
+        $display("%0d %0d %0d %0d %0d %0d", obj.N, other.N, a, b, $bits(bus), via_alias);
+      end
+    endmodule
+  )sv",
+                          "class_values.sv");
+  ASSERT_TRUE(result.Ok()) << FormatDiags(result);
+  ASSERT_TRUE(result.design.has_value());
+  Kernel kernel(*result.design);
+  const auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(run->stdout_text, "34 7 7 13 5 17\n");
+  CheckClassExample("class Box #(int N=7); endclass localparam int v=Box::N;",
+                    "explicit specialization");
+}
+
+TEST(SvppIeeeEditionsTest, ImplicitNetDeclarationsAndScope) {
+  auto result = CompileSv(R"sv(
+    module leaf(input a, output b); assign b = a; endmodule
+    module top;
+      assign reduced = |4'b0110;
+      leaf u0(reduced, out);
+      leaf u1(.a(out), .b(named_out));
+      for (genvar i=0; i<2; i++) begin : g
+        assign local_net = i;
+      end
+      initial begin
+        #1;
+        $display("%b %b %b", reduced, out, named_out);
+      end
+    endmodule
+  )sv",
+                          "implicit_nets.sv");
+  ASSERT_TRUE(result.Ok()) << FormatDiags(result);
+  ASSERT_TRUE(result.design.has_value());
+  Kernel kernel(*result.design);
+  const auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(run->stdout_text, "1 1 1\n");
+  EXPECT_TRUE(result.design->signal_by_path.contains("top.g[0].local_net"));
+  EXPECT_TRUE(result.design->signal_by_path.contains("top.g[1].local_net"));
+  EXPECT_FALSE(result.design->signal_by_path.contains("top.local_net"));
+  for (auto src :
+       {"module top; wire a; assign a=typo; endmodule", "module top; initial typo=1; endmodule",
+        "module leaf(input a); endmodule module top; leaf u(.a); endmodule",
+        "module leaf(input a); endmodule module top; leaf u(.*); endmodule",
+        "module top; wire a; assign a=typo.x; endmodule"}) {
+    auto bad = CompileSv(src, "implicit_bad.sv");
+    EXPECT_FALSE(bad.Ok()) << src;
+  }
+}
+
+TEST(SvppIeeeEditionsTest, DefaultNetTypeFollowsActiveDirectives) {
+  auto bad = CompileSv(R"sv(
+    `default_nettype none
+    module strict; assign x = 1; endmodule
+    `default_nettype wire
+    module other; assign y = 1; endmodule
+  )sv",
+                       "mixed_bad.sv");
+  ASSERT_FALSE(bad.Ok());
+  EXPECT_TRUE(HasDiagCode(bad, DiagnosticCode::kElabDefaultNettypeNone)) << FormatDiags(bad);
+  auto good = CompileSv(R"sv(
+    `default_nettype none
+    module strict; wire x; assign x = 1; endmodule
+    `resetall
+    `ifdef NEVER_DEFINED
+      `default_nettype none
+    `endif
+    module other; assign y = 1; endmodule
+    `default_nettype none
+  )sv",
+                        "mixed_good.sv");
+  EXPECT_TRUE(good.Ok()) << FormatDiags(good);
+}
+
+TEST(SvppIeeeEditionsTest, ParameterizedClassScopeResolution) {
+  const std::string cls = R"sv(
+    class Box #(int N=7);
+      static int data;
+      static function int size(); return Box::N; endfunction
+    endclass
+  )sv";
+  CheckClassExample(cls + "initial $display(Box::N);", "explicit specialization");
+  CheckClassExample(cls + "initial Box /* #() */ ::data = 2;", "explicit specialization");
+  CheckClassExample(cls + "initial $display(Box::size());", "explicit specialization");
+  CheckClassExample(cls + R"sv(
+    typedef Box Alias;
+    initial begin
+      Box /* default */ #()::data = 2;
+      $display(Box#(2)::N, Alias::N, Box#()::size());
+    end
+  )sv");
+}
+
+TEST(SvppIeeeEditionsTest, InterfaceClassTypeScopeAndOrder) {
+  const std::string iface = R"sv(
+    interface class I;
+      typedef int data_t;
+      pure virtual function void put(data_t value);
+    endclass
+  )sv";
+  const std::string impl = R"sv(
+    class C implements I;
+      virtual function void put(I::data_t value); $display(value); endfunction
+    endclass
+  )sv";
+  CheckClassExample(iface + impl);
+  CheckClassExample(iface + R"sv(
+    class C implements I;
+      virtual function void put(data_t value); $display(value); endfunction
+    endclass
+  )sv",
+                    "not inherited through implements");
+  CheckClassExample(iface + R"sv(
+    class C implements I;
+      typedef int data_t;
+      virtual function void put(data_t value); $display(value); endfunction
+    endclass
+  )sv");
+  CheckClassExample(iface + R"sv(
+    class Base; typedef int data_t; endclass
+    class C extends Base implements I;
+      virtual function void put(data_t value); $display(value); endfunction
+    endclass
+  )sv");
+  CheckClassExample("typedef interface class I;" + impl + iface, "declared before use");
+  CheckClassExample("typedef interface class I;" + iface + impl);
+  CheckClassExample(iface + "virtual class C #(type T=I) implements T; endclass", "type parameter");
+  CheckClassExample(iface + "interface class J #(type T=I) extends T; endclass", "type parameter");
+  CheckClassExample("class B; endclass class C #(type T=B) extends T; endclass");
+}
+
+TEST(SvppIeeeEditionsTest, InterfacePrototypeCompatibility) {
+  const std::string left = "interface class L; pure virtual function int f(int v); endclass ";
+  const std::string impl =
+      " class C implements L,R; virtual function int f(int v); return v; endfunction endclass";
+  CheckClassExample(left + "interface class R; pure virtual function int f(int v); endclass" +
+                    impl);
+  CheckClassExample(left +
+                    "interface class R; pure virtual function bit signed [31:0] f(bit signed "
+                    "[31:0] v); endclass" +
+                    impl);
+  for (const auto* prototype : {"int f(bit signed [0:31] v)", "void f(int v)", "int f(string v)",
+                                "int f(output int v)", "int f(int unsigned v)", "int f(int w)"}) {
+    std::string declarations = left;
+    declarations += "interface class R; pure virtual function ";
+    declarations += prototype;
+    declarations += "; endclass";
+    declarations += impl;
+    CheckClassExample(declarations, "conflicting interface class prototypes");
+  }
+}
+
+TEST(SvppIeeeEditionsTest, InterfaceClassSpecializationIdentity) {
+  const std::string parents = R"sv(
+    interface class L #(type T=logic); endclass
+    interface class R #(type T=logic); endclass
+  )sv";
+  CheckClassExample(parents + "interface class Both extends L,R; endclass",
+                    "inherited interface class declaration");
+  CheckClassExample(parents + "interface class Both extends L,R; typedef logic T; endclass");
+  CheckClassExample(parents + "class Both implements L,R; endclass");
+  const std::string ints = R"sv(
+    interface class Root #(type T=int); endclass
+    interface class L extends Root#(int); endclass
+  )sv";
+  CheckClassExample(ints +
+                    "interface class R extends Root#(bit signed [31:0]); endclass interface class "
+                    "Both extends L,R; endclass");
+  CheckClassExample(ints +
+                        "interface class R extends Root#(bit signed [0:31]); endclass interface "
+                        "class Both extends L,R; endclass",
+                    "inherited interface class declaration");
+  const std::string diamond = R"sv(
+    interface class Root #(type T=bit);
+      pure virtual function T get();
+    endclass
+    interface class L extends Root#(bit); endclass
+    interface class R #(type U=bit) extends Root#(U); endclass
+  )sv";
+  CheckClassExample(diamond + "interface class Both extends L,R#(); endclass");
+  CheckClassExample(diamond + "interface class Both extends L,R#(.U(bit)); endclass");
+  CheckClassExample(diamond + "interface class Both extends L,R#(string); endclass",
+                    "conflicting interface class prototypes");
+}
+
 TEST(SvppIeeeEditionsTest, Sv2012InterfaceClassConformanceNettypeAndInterconnect) {
   // Positive: `interface class` hierarchy + concrete `implements` + `nettype` + `interconnect`.
   {

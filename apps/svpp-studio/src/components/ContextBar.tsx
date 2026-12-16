@@ -38,6 +38,7 @@ export function ContextBar({
   breakpointCount = 0,
   diagnosticErrorCount = 0,
   assertionFailCount = 0,
+  onInspectFailure,
   onLoadDemo,
   onPickFile,
   onSimControl,
@@ -58,6 +59,7 @@ export function ContextBar({
   breakpointCount?: number;
   diagnosticErrorCount?: number;
   assertionFailCount?: number;
+  onInspectFailure?: () => void;
   onLoadDemo: (demo: DemoKey) => void;
   onPickFile: () => void;
   onSimControl: (action: SimControlAction, ticks?: number) => void;
@@ -78,6 +80,8 @@ export function ContextBar({
   const delta = c1 !== null && c2 !== null ? Math.abs(c1 - c2) : null;
   const sim = workspace?.sim_control;
   const simAvailable = !!sim?.available;
+  const limited = sim?.stop_reason === "time_limit" && !sim.finished;
+  const paused = sim?.stop_reason === "step_complete" && !sim.finished;
 
   return (
     <>
@@ -186,9 +190,14 @@ export function ContextBar({
       {simAvailable && sim && (
         <span
           className="sim-clock-pill mono small"
-          title={`Live Simulator (${sim.backend}) · status: ${sim.stop_reason}`}
+          title={limited
+            ? "Incomplete run. Run to End continues a preview. Explicit simulation limits still apply."
+            : paused ? "Simulation paused. Choose Run to End to continue."
+            : `Live Simulator (${sim.backend}) · status: ${sim.stop_reason}`}
           data-testid="sim-clock-pill"
         >
+          {limited && <strong className="sim-limit">Incomplete · Time limit</strong>}
+          {paused && <strong className="sim-limit">Paused</strong>}
           t={sim.time} · Δ{sim.delta_count}
         </span>
       )}
@@ -348,8 +357,23 @@ export function ContextBar({
           title={`SVA Assertions & Cover Monitor${assertionFailCount > 0 ? ` (${assertionFailCount} failing)` : ""}`}
         >
           <AssertionsIcon />
-          {assertionFailCount > 0 && <span className="ico-badge ico-badge-err">{assertionFailCount}</span>}
+          {assertionFailCount > 0 && !onInspectFailure && (
+            <span className="ico-badge ico-badge-err">{assertionFailCount}</span>
+          )}
         </button>
+        {assertionFailCount > 0 && onInspectFailure && (
+          <button
+            type="button"
+            className="inspect-failure small"
+            data-testid="tb-inspect-failure"
+            disabled={simBusy}
+            aria-label={`Inspect first failure (${assertionFailCount} failed)`}
+            title="Inspect first failure in svWave and svSource"
+            onClick={() => onInspectFailure()}
+          >
+            {assertionFailCount} failed <span aria-hidden="true">↗</span>
+          </button>
+        )}
         <button
           type="button"
           className={`ico-btn ${diagnosticErrorCount > 0 ? "ico-danger" : ""} ${activeDockPanel === "diagnostics" ? "ico-active" : ""}`}

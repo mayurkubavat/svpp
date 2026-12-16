@@ -14,6 +14,10 @@ namespace svpp::frontend::detail {
 
 namespace {
 
+std::array<uint32_t, 5> LocationKey(SourceLoc loc) {
+  return {loc.file, loc.line, loc.column, loc.expansion_file, loc.expansion_line};
+}
+
 uint32_t Clog2U64(uint64_t v) noexcept {
   if (v <= 1u) {
     return 0u;
@@ -155,6 +159,13 @@ ir::IrExprPtr Lowerer::TryLowerPackageConstIdent(const lang::IdentExpr& node,
       }
     }
   }
+  // A declaration in $unit precedes wildcard imports from the same scope.
+  if (pkg_ctx.empty()) {
+    if (const auto sid = LookupUnitVariable(node, loc); sid.has_value()) {
+      return std::make_unique<ir::IrExpr>(
+          ir::IrExpr{.node = ir::SignalReadExpr{.signal = *sid}, .loc = loc});
+    }
+  }
   for (const lang::ImportDecl& imp : elab_.unit_imports) {
     if (imp.symbol_name == "*" || imp.symbol_name == node.name) {
       if (auto found = lookup_in_pkg(imp.package_name); found != nullptr) {
@@ -165,16 +176,46 @@ ir::IrExprPtr Lowerer::TryLowerPackageConstIdent(const lang::IdentExpr& node,
   return nullptr;
 }
 
-void Lowerer::RegisterPackageGlobalVars() {
-  const ScopeId root_scope = design_.scopes.empty() ? ScopeId(0) : ScopeId(0);
-  for (const auto& [pname, pdecl] : elab_.packages) {
-    if (pdecl == nullptr) {
-      continue;
-    }
+// IEEE 1800-2023 §3.12.1, §26.2. Only an unqualified name outside a package may
+// fall back to $unit, after locals, class members and enclosing scopes.
+std::optional<SignalId> Lowerer::LookupUnitVariable(const lang::IdentExpr& id,
+                                                    SourceLoc use) const {
+  if (!id.package_scope.empty() || !id.scope_chain.empty() || !current_pkg_ctx_.empty() ||
+      (current_class_.IsValid() && current_class_.Index() < class_pkg_by_id_.size() &&
+       !class_pkg_by_id_[current_class_.Index()].empty())) {
+    return std::nullopt;
+  }
+  const auto unit = pkg_signals_.find("$unit");
+  if (unit == pkg_signals_.end()) {
+    return std::nullopt;
+  }
+  const auto it = unit->second.find(id.name);
+  if (it == unit->second.end()) {
+    return std::nullopt;
+  }
+  if (early_unit_uses_.contains(LocationKey(use))) {
+    return std::nullopt;
+  }
+  return it->second;
+}
+
+void Lowerer::RegisterGlobalVars(std::span<const lang::ModuleItem> unit_items,
+                                 std::span<const lang::Token> tokens) {
+  const ScopeId root_scope = design_.scopes.empty() ? ScopeId::Invalid() : design_.scopes[0].id;
+  auto register_vars = [&](const std::string& pname, std::span<const lang::ModuleItem> items) {
+    const bool is_unit = pname == "$unit";
     auto& pmap = pkg_signals_[pname];
-    for (const lang::ModuleItem& item : pdecl->items) {
+    for (const lang::ModuleItem& item : items) {
       const auto* vd = std::get_if<lang::VarDecl>(&item.node);
-      if (vd == nullptr || pmap.contains(vd->name)) {
+      if (vd == nullptr) {
+        continue;
+      }
+      if (pmap.contains(vd->name)) {
+        if (is_unit) {
+          RecordLowerError(Error::Make(
+              ErrorCode::kElaboration,
+              fmt::format("duplicate compilation-unit variable '{}'", vd->name), vd->loc));
+        }
         continue;
       }
       const lang::ResolvedType rt = ResolveAstTypeQuick(vd->type, std::nullopt);
@@ -204,12 +245,30 @@ void Lowerer::RegisterPackageGlobalVars() {
           key_cid = aki->key_class_id;
           key_eid = aki->key_enum_id;
         }
+        if (is_unit && (vd->unpacked_dims.size() != 1 ||
+                        (hk != ir::HvlKind::kQueue && hk != ir::HvlKind::kDynArray &&
+                         hk != ir::HvlKind::kAssocArray))) {
+          RecordLowerError(
+              Error::Make(
+                  ErrorCode::kUnsupportedConstruct,
+                  fmt::format(
+                      "fixed or multidimensional compilation-unit array '{}' is unsupported",
+                      vd->name),
+                  vd->loc),
+              DiagnosticCode::kParseUnsupportedConstruct);
+          continue;
+        }
       }
+      const bool is_real = rt.kind == lang::BaseTypeKind::kReal;
       Logic4 init_val =
           (hk != ir::HvlKind::kNone) ? Logic4::Zero(64, false) : DefaultInitForType(rt);
-      if (vd->init != nullptr && hk == ir::HvlKind::kNone) {
-        if (auto cv = EvalStaticLogic(*vd->init, 0); cv.has_value()) {
+      bool needs_init = vd->init != nullptr;
+      if (needs_init && hk == ir::HvlKind::kNone && !is_real) {
+        // Never fold a $unit initializer against the first module's parameters.
+        const size_t eval_scope = is_unit ? scopes_.size() : 0;
+        if (auto cv = EvalStaticLogic(*vd->init, eval_scope); cv.has_value()) {
           init_val = cv->Resize(rt.width, rt.is_signed);
+          needs_init = false;
         }
       }
       const SignalId sid(static_cast<uint32_t>(design_.signals.size()));
@@ -230,6 +289,7 @@ void Lowerer::RegisterPackageGlobalVars() {
           .hvl_key_class_id = key_cid,
           .hvl_key_enum_id = key_eid,
           .hvl_elem_is_string = (rt.kind == lang::BaseTypeKind::kString),
+          .hvl_elem_is_real = is_real && hk != ir::HvlKind::kNone,
           .hvl_elem_width = rt.width,
           .hvl_elem_signed = rt.is_signed,
           .is_port = false,
@@ -237,14 +297,48 @@ void Lowerer::RegisterPackageGlobalVars() {
           .init_val = std::move(init_val),
           .backing_net = NetId::Invalid(),
           .loc = vd->loc,
+          .is_real = is_real && hk == ir::HvlKind::kNone,
+          .is_shortreal = rt.is_shortreal,
       });
       pmap.emplace(vd->name, sid);
+      if (needs_init) {
+        global_inits_.push_back({.decl = vd, .signal = sid, .pkg_name = is_unit ? "" : pname});
+      }
+    }
+  };
+  for (const auto& [pname, pdecl] : elab_.packages) {
+    if (pdecl != nullptr) {
+      register_vars(pname, pdecl->items);
+    }
+  }
+  register_vars("$unit", unit_items);
+
+  // The preprocessor has already flattened files, includes and macro expansions.
+  // Record only uses preceding their declaration. Physical file IDs and macro
+  // definition lines alone cannot establish compilation-unit order.
+  auto pending = pkg_signals_.at("$unit");
+  for (const auto& token : tokens) {
+    if (pending.empty()) {
+      break;
+    }
+    if (token.kind != lang::TokenKind::kIdent) {
+      continue;
+    }
+    const auto it = pending.find(token.text);
+    if (it == pending.end()) {
+      continue;
+    }
+    if (token.loc == design_.signals[it->second.Index()].loc) {
+      pending.erase(it);
+    } else {
+      early_unit_uses_.insert(LocationKey(token.loc));
     }
   }
 }
 
 std::optional<ir::IrLvalue> Lowerer::TryLowerPackageVarLval(const lang::IdentExpr& id,
-                                                            std::optional<size_t> sidx) const {
+                                                            std::optional<size_t> sidx,
+                                                            SourceLoc loc) const {
   auto make_lval = [&](SignalId sid) -> ir::IrLvalue {
     const ir::SimSignal& s = design_.signals[sid.Index()];
     return ir::IrLvalue{
@@ -252,6 +346,7 @@ std::optional<ir::IrLvalue> Lowerer::TryLowerPackageVarLval(const lang::IdentExp
         .width = s.width,
         .is_signed = s.is_signed,
         .four_state = s.four_state,
+        .is_real = s.is_real,
         .hvl_kind = s.hvl_kind,
         .class_id = s.class_id,
         .enum_id = s.enum_id,
@@ -300,6 +395,9 @@ std::optional<ir::IrLvalue> Lowerer::TryLowerPackageVarLval(const lang::IdentExp
         }
       }
     }
+  }
+  if (const auto sid = LookupUnitVariable(id, loc); sid.has_value()) {
+    return make_lval(*sid);
   }
   return std::nullopt;
 }

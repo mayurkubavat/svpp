@@ -122,7 +122,8 @@ struct CodeTraceResult {
 class SourceCodeIndex {
  public:
   /// Collects `.sv`/`.svh`/`.v`/`.vh` files from a directory, `.f`/`.flist`/`.vc` filelist,
-  /// or single source file. Safe under `-fno-exceptions` and sandboxed directories.
+  /// or single source file. Explicit filelists use CLI -F semantics. Directory discovery
+  /// excludes generated trees and reports the first skipped path if a scan bound is reached.
   [[nodiscard]] static Result<std::vector<std::filesystem::path>> CollectFiles(
       const std::filesystem::path& path);
 

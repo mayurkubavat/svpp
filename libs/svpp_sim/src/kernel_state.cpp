@@ -357,7 +357,7 @@ Logic4 Kernel::Impl::EvalQueueConcatToHandle(const ir::SimDesign& design, const 
 }
 
 Logic4 Kernel::Impl::CloneContainerIfNeeded(ir::HvlKind dst_hk, ir::HvlKind src_hk,
-                                            const Logic4& rhs) {
+                                            const Logic4& rhs, uint32_t capacity) {
   if (dst_hk != ir::HvlKind::kAssocArray && dst_hk != ir::HvlKind::kQueue &&
       dst_hk != ir::HvlKind::kDynArray) {
     return rhs;
@@ -379,30 +379,42 @@ Logic4 Kernel::Impl::CloneContainerIfNeeded(ir::HvlKind dst_hk, ir::HvlKind src_
       if (src2 != nullptr && dst != nullptr) {
         dst->int_map = src2->int_map;
         dst->str_map = src2->str_map;
+        dst->default_value = src2->default_value;
       }
       return Logic4::FromU64(64u, dst_h, false);
     }
   } else if (dst_hk == ir::HvlKind::kQueue) {
-    if (eff_src == ir::HvlKind::kDynArray) {
-      if (const auto* src = hvl_heap.GetDynArray(src_h); src != nullptr) {
-        const uint32_t dst_h =
-            hvl_heap.AllocQueue(src->elem_width, src->elem_signed, src->elem_string, 0u);
-        const auto* src2 = hvl_heap.GetDynArray(src_h);
-        auto* dst = hvl_heap.GetQueue(dst_h);
-        if (src2 != nullptr && dst != nullptr) {
-          dst->elems.assign(src2->elems.begin(), src2->elems.end());
-        }
-        return Logic4::FromU64(64u, dst_h, false);
-      }
-    } else if (const auto* src = hvl_heap.GetQueue(src_h); src != nullptr) {
+    // Allocate only the retained prefix. Charging or releasing discarded
+    // elements would change the memory available to unrelated heap objects.
+    const auto clone = [&](const auto* src, auto get_source) {
       const uint32_t dst_h =
-          hvl_heap.AllocQueue(src->elem_width, src->elem_signed, src->elem_string, src->max_bound);
-      const auto* src2 = hvl_heap.GetQueue(src_h);
+          hvl_heap.AllocQueue(src->elem_width, src->elem_signed, src->elem_string, capacity);
       auto* dst = hvl_heap.GetQueue(dst_h);
-      if (src2 != nullptr && dst != nullptr) {
-        dst->elems = src2->elems;
+      if (!dst) {
+        ReportHeapLimitIfExceeded();
+        return Logic4::Zero(64, false);
+      }
+      // AllocQueue may have moved the source queue.
+      const auto& elems = get_source()->elems;
+      const size_t count = capacity ? std::min<size_t>(capacity, elems.size()) : elems.size();
+      for (size_t i = 0; i < count; ++i) {
+        if (!CheckHeapBudget(HvlHeap::EstimateValueBytes(elems[i]))) {
+          return Logic4::Zero(64, false);
+        }
+        dst->elems.push_back(elems[i]);
+      }
+      if (count != elems.size()) {
+        stdout_buf +=
+            "Warning: bounded queue overflow, excess elements discarded (IEEE 1800 §7.10.5)\n";
       }
       return Logic4::FromU64(64u, dst_h, false);
+    };
+    if (eff_src == ir::HvlKind::kDynArray) {
+      if (const auto* src = hvl_heap.GetDynArray(src_h)) {
+        return clone(src, [&] { return hvl_heap.GetDynArray(src_h); });
+      }
+    } else if (const auto* src = hvl_heap.GetQueue(src_h)) {
+      return clone(src, [&] { return hvl_heap.GetQueue(src_h); });
     }
   } else if (dst_hk == ir::HvlKind::kDynArray) {
     if (eff_src == ir::HvlKind::kQueue) {
@@ -452,7 +464,10 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
             const ir::HvlKind shk = (target.signal.Index() < design.signals.size())
                                         ? design.signals[target.signal.Index()].hvl_kind
                                         : ir::HvlKind::kNone;
-            const Logic4 val_to_write = CloneContainerIfNeeded(shk, rhs_hvl_kind, rhs);
+            const Logic4 val_to_write = CloneContainerIfNeeded(
+                shk, rhs_hvl_kind, rhs,
+                shk == ir::HvlKind::kQueue ? design.signals[target.signal.Index()].queue_capacity
+                                           : 0u);
             if (target.clocking_skew > 0) {
               ScheduleClockingSkewWrite(design, state, target.signal, val_to_write,
                                         target.clocking_skew, now, driver);
@@ -509,8 +524,11 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                 target.slot < current_local_metas_->size()) {
               lhk = (*current_local_metas_)[target.slot].hvl_kind;
             }
-            WriteLocalLval(target, CloneContainerIfNeeded(lhk, rhs_hvl_kind, rhs), locals, design,
-                           state, now, 0);
+            const auto capacity = current_local_metas_ && target.slot < current_local_metas_->size()
+                                      ? (*current_local_metas_)[target.slot].queue_capacity
+                                      : 0u;
+            WriteLocalLval(target, CloneContainerIfNeeded(lhk, rhs_hvl_kind, rhs, capacity), locals,
+                           design, state, now, 0);
           }
         } else if constexpr (std::is_same_v<T, ir::ConcatLval>) {
           const Logic4 sized = rhs.Resize(lv.width, false);
@@ -556,16 +574,36 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
           } else if (target.local_slot.has_value() && *target.local_slot < locals.size()) {
             h = static_cast<uint32_t>(locals[*target.local_slot].ToU64().value_or(0));
           }
-          const EvalVal kv = EvalExpr(design, state, *target.key_expr, locals, now, 0);
-          const HvlValue hv = rhs_str.has_value() ? HvlValue::FromString(std::string(*rhs_str))
-                                                  : HvlValue::FromLogic(rhs);
+          const EvalVal kv =
+              target.kind == ir::HvlKind::kQueue
+                  ? EvalQueueIndex(design, state, h, *target.key_expr, locals, now, 0)
+                  : EvalExpr(design, state, *target.key_expr, locals, now, 0);
+          HvlValue hv = rhs_str.has_value() ? HvlValue::FromString(std::string(*rhs_str))
+                                            : HvlValue::FromLogic(rhs);
           if (target.kind == ir::HvlKind::kQueue) {
-            if (auto* q = hvl_heap.GetQueue(h); q != nullptr && !q->elems.empty()) {
-              const uint64_t idx = kv.logic.ToU64().value_or(0);
-              const size_t pos =
-                  (idx == 0xFFFF'FFFFu) ? (q->elems.size() - 1u) : static_cast<size_t>(idx);
-              if (pos < q->elems.size()) {
-                q->elems[pos] = hv;
+            if (auto* q = hvl_heap.GetQueue(h)) {
+              if (!hv.is_string) {
+                hv.bits = ResizeForAssign(rhs, q->elem_width, q->elem_signed);
+              }
+              const auto pos = kv.logic.ToU64();
+              if (!pos || *pos > q->elems.size()) {
+                stdout_buf += "Warning: invalid queue write index\n";
+              } else if (*pos < q->elems.size()) {
+                const auto old_size = HvlHeap::EstimateValueBytes(q->elems[*pos]);
+                const auto new_size = HvlHeap::EstimateValueBytes(hv);
+                if (new_size > old_size && !CheckHeapBudget(new_size - old_size)) {
+                  return;
+                }
+                if (old_size > new_size) {
+                  hvl_heap.ReleaseBytes(old_size - new_size);
+                }
+                q->elems[*pos] = std::move(hv);
+              } else if (q->max_bound && *pos >= q->max_bound) {
+                stdout_buf +=
+                    "Warning: bounded queue overflow, excess elements discarded (IEEE 1800 "
+                    "§7.10.5)\n";
+              } else if (CheckHeapBudget(HvlHeap::EstimateValueBytes(hv))) {
+                q->elems.push_back(std::move(hv));
               }
             }
           } else if (target.kind == ir::HvlKind::kDynArray) {
@@ -668,7 +706,7 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                         : (fhk == ir::HvlKind::kNone
                                ? (fm.four_state ? rhs.Resize(fm.width, fm.is_signed)
                                                 : rhs.Resize(fm.width, fm.is_signed).ToTwoState())
-                               : CloneContainerIfNeeded(fhk, rhs_hvl_kind, rhs));
+                               : CloneContainerIfNeeded(fhk, rhs_hvl_kind, rhs, fm.queue_capacity));
                 // Re-fetch obj after CloneContainerIfNeeded (safe: only touches container arenas).
                 if (auto* obj2 = hvl_heap.GetObject(ObjectId(raw_h)); obj2 != nullptr) {
                   obj2->fields[fit->second] = rhs_str.has_value()
@@ -687,8 +725,11 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                 string_signals[ssid.Index()] = std::string(*rhs_str);
               } else {
                 const ir::HvlKind shk = design.signals[ssid.Index()].hvl_kind;
-                CommitSignalWrite(design, state, ssid,
-                                  CloneContainerIfNeeded(shk, rhs_hvl_kind, rhs), driver);
+                CommitSignalWrite(
+                    design, state, ssid,
+                    CloneContainerIfNeeded(shk, rhs_hvl_kind, rhs,
+                                           design.signals[ssid.Index()].queue_capacity),
+                    driver);
               }
             }
           }

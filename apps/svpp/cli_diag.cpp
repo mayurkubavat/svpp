@@ -121,6 +121,7 @@ int HandleCheckSubcommand(int argc, char** argv) {
   ParsedInputs in;
   std::optional<uint64_t> max_time;
   bool sim_only = false;
+  bool preprocess_only = false;
   bool json_mode = false;
 
   for (int i = 2; i < argc; ++i) {
@@ -129,9 +130,14 @@ int HandleCheckSubcommand(int argc, char** argv) {
       fmt::print(
           "usage: sv++ check [options] <file.sv>...\n"
           "  Compile, elaborate, and lower SystemVerilog files without simulating.\n"
+          "  --preprocess-only checks directives and macro expansion, stopping before parsing.\n"
           "  Supports --diag-format=human|json|sarif, -Werror, -Wno-<id>, --sim-only,\n"
           "  --top, -f, -F, -I, -D, -G.\n");
       return static_cast<int>(svpp::ExitCode::kOk);
+    }
+    if (arg == "--preprocess-only") {
+      preprocess_only = true;
+      continue;
     }
     if (arg == "--sim-only") {
       sim_only = true;
@@ -177,13 +183,20 @@ int HandleCheckSubcommand(int argc, char** argv) {
 #endif
   }
 
-  in.comp_opts.allow_no_modules = true;
-  const svpp::frontend::CompileResult comp =
-      svpp::frontend::CompileFilesWithDiagnostics(in.files, in.comp_opts);
-  const bool structured = (in.diag_opts.format != svpp::DiagnosticFormat::kHuman);
-  if (structured || !comp.diagnostics.Empty()) {
-    PrintDiagnostics(comp.diagnostics, comp.sources.get(), in.diag_opts, json_mode, true);
+  const auto report = [&](const auto& result) {
+    if (in.diag_opts.format != svpp::DiagnosticFormat::kHuman || !result.diagnostics.Empty()) {
+      PrintDiagnostics(result.diagnostics, result.sources.get(), in.diag_opts, json_mode, true);
+    }
+  };
+  if (preprocess_only) {
+    const auto pp = svpp::frontend::PreprocessFilesWithDiagnostics(in.files, in.comp_opts);
+    report(pp);
+    return static_cast<int>(pp.diagnostics.HasErrors() ? pp.diagnostics.DetermineExitCode()
+                                                       : svpp::ExitCode::kOk);
   }
+  in.comp_opts.allow_no_modules = true;
+  const auto comp = svpp::frontend::CompileFilesWithDiagnostics(in.files, in.comp_opts);
+  report(comp);
   return static_cast<int>(comp.CliExitCode());
 }
 

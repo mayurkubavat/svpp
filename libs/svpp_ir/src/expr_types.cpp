@@ -32,6 +32,9 @@ StaticTypeRes CacheExprType(const SimDesign& design, IrExpr& expr) {
           }
           return {.width = node.is_unsized_fill ? 1u : node.value.Width(),
                   .is_signed = node.is_unsized_fill ? false : node.value.IsSigned()};
+        } else if constexpr (std::is_same_v<T, StringConstExpr>) {
+          return {.width = static_cast<uint32_t>(std::max<size_t>(1u, node.value.size()) * 8u),
+                  .is_signed = false};
         } else if constexpr (std::is_same_v<T, SignalReadExpr>) {
           if (!node.signal.IsValid() || node.signal.Index() >= design.signals.size()) {
             return {};
@@ -120,6 +123,9 @@ StaticTypeRes CacheExprType(const SimDesign& design, IrExpr& expr) {
             }
           }
           return {.width = 1u, .is_signed = false};
+        } else if constexpr (std::is_same_v<T, AssignmentIrExpr>) {
+          (void)CacheExprType(design, *node.rhs);
+          return {.width = node.lhs->width, .is_signed = node.lhs->is_signed};
         } else if constexpr (std::is_same_v<T, UnaryIrExpr>) {
           const StaticTypeRes ot =
               node.operand != nullptr ? CacheExprType(design, *node.operand) : StaticTypeRes{};

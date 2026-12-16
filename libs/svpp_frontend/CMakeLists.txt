@@ -1,10 +1,13 @@
 add_library(
   svpp_frontend STATIC
   src/lower_scope.cpp
+  src/lower_array.cpp
+  src/lower_system_queries.cpp
   src/lower_clocking_bind.cpp
   src/lower_modport_ifarray.cpp
   src/lower_behavior.cpp
   src/lower_class.cpp
+  src/lower_class_constants.cpp
   src/lower_class_check.cpp
   src/lower_uvm_class.cpp
   src/lower_crv.cpp
@@ -13,6 +16,9 @@ add_library(
   src/lower_cov_ext.cpp
   src/lower_stmt.cpp
   src/lower_lvalue.cpp
+  src/directive_check.cpp
+  src/lower_enum_check.cpp
+  src/lower_assignment_expr.cpp
   src/lower_expr.cpp
   src/lower_expr_width.cpp
   src/lower_rnm.cpp

@@ -5,7 +5,12 @@
 import { useMemo, useState } from "react";
 import { useListKeyboardNav } from "../hooks/useListKeyboardNav";
 import { RefreshIcon } from "./Icons";
-import type { AssertionsReportPayload, AssertionStatusKind } from "../types";
+import type { AssertionsReportPayload, AssertionStatusKind, AssertionSummary } from "../types";
+
+// Older hosts initialized unexecuted declarations to PASS.
+function checkStatus(item: AssertionSummary): AssertionStatusKind {
+  return item.status === "PASS" && !item.pass_count ? "UNEVALUATED" : item.status;
+}
 
 function badgeClass(status: AssertionStatusKind): string {
   switch (status) {
@@ -15,6 +20,9 @@ function badgeClass(status: AssertionStatusKind): string {
       return "pill-pass";
     case "COVERED":
       return "pill-info";
+    case "UNEVALUATED":
+    case "DISABLED":
+      return "muted";
     case "VACUOUS":
     default:
       return "pill-warn";
@@ -24,11 +32,13 @@ function badgeClass(status: AssertionStatusKind): string {
 export function AssertionsPanel({
   report,
   onRefresh,
+  onInspect,
   onJumpTime,
   onJumpSource,
 }: {
   report: AssertionsReportPayload | null;
   onRefresh: () => void;
+  onInspect?: (selected?: AssertionSummary) => void;
   onJumpTime: (time: number, label: string) => void;
   onJumpSource?: (file: string, line: number) => void;
 }) {
@@ -37,8 +47,11 @@ export function AssertionsPanel({
   const items = useMemo(() => {
     if (!report) return [];
     if (filter === "ALL") return report.items;
-    return report.items.filter((a) => a.status === filter);
+    return report.items.filter((a) => checkStatus(a) === filter);
   }, [report, filter]);
+
+  const unevaluated = report?.unevaluated ??
+    report?.items.filter((a) => checkStatus(a) === "UNEVALUATED").length ?? 0;
 
   const jumpLoc = (loc?: string | null) => {
     if (!loc || !onJumpSource) return;
@@ -46,13 +59,17 @@ export function AssertionsPanel({
     if (idx <= 0) return;
     const f = loc.slice(0, idx);
     const ln = Number(loc.slice(idx + 1));
-    if (Number.isFinite(ln) && ln > 0) onJumpSource(f, ln);
+    if (Number.isSafeInteger(ln) && ln > 0) onJumpSource(f, ln);
   };
 
   const { activeIdx, setActiveIdx, onKeyDown } = useListKeyboardNav({
     items,
     onActivate: (a) => {
-      const targetTime = a.first_fail_time ?? a.first_hit_time;
+      if (a.fail_count > 0 && onInspect) {
+        onInspect(a);
+        return;
+      }
+      const targetTime = a.fail_count > 0 ? a.first_fail_time : a.first_hit_time;
       if (targetTime !== null) {
         onJumpTime(targetTime, a.label);
       } else {
@@ -66,17 +83,34 @@ export function AssertionsPanel({
       className="pane-column feature-panel"
       data-testid="assertions-panel"
       tabIndex={0}
-      onKeyDown={onKeyDown}
+      onKeyDown={(event) => {
+        if (event.target === event.currentTarget) onKeyDown(event);
+      }}
     >
       <div className="pane-bar">
         <span className="strong small">SVA Assertions</span>
         {report && (
           <div className="panel-pills mono small">
-            <span className="status-pill pill-pass">PASS {report.passed}</span>
+            {report.passed > 0 && <span className="status-pill pill-pass">PASS {report.passed}</span>}
+            {unevaluated > 0 && (
+              <span className="status-pill muted" title="Checks with no recorded evaluation">
+                Unevaluated {unevaluated}
+              </span>
+            )}
             <span className="status-pill pill-fail">FAIL {report.failed}</span>
             <span className="status-pill pill-warn">VAC {report.vacuous}</span>
             <span className="status-pill pill-info">COV {report.covered}</span>
           </div>
+        )}
+        {report && report.failed > 0 && onInspect && (
+          <button
+            type="button"
+            className="inspect-failure small"
+            title="Move C1 to the first failure and open its source line"
+            onClick={() => onInspect()}
+          >
+            Inspect first failure
+          </button>
         )}
         <span className="spacer" />
         <select
@@ -91,6 +125,8 @@ export function AssertionsPanel({
           <option value="PASS">PASS</option>
           <option value="VACUOUS">VACUOUS</option>
           <option value="COVERED">COVERED</option>
+          <option value="UNEVALUATED">UNEVALUATED</option>
+          <option value="DISABLED">DISABLED</option>
         </select>
         <button
           type="button"
@@ -105,7 +141,10 @@ export function AssertionsPanel({
 
       <div className="pane-body feature-panel-body">
         {items.length === 0 ? (
-          <p className="empty small">No SVA assertions matching current filter.</p>
+          <p className="empty small">
+            {!report ? "Assertion report unavailable." : report.items.length === 0
+              ? "No assertions recorded for this run." : "No assertions match the selected filter."}
+          </p>
         ) : (
           <table className="apps-table small" aria-label="SVA assertions">
             <thead>
@@ -120,7 +159,8 @@ export function AssertionsPanel({
             </thead>
             <tbody>
               {items.map((a, idx) => {
-                const targetTime = a.first_fail_time ?? a.first_hit_time;
+                const status = checkStatus(a);
+                const targetTime = a.fail_count > 0 ? a.first_fail_time : a.first_hit_time;
                 return (
                   <tr
                     key={a.id}
@@ -130,10 +170,20 @@ export function AssertionsPanel({
                     onClick={() => setActiveIdx(idx)}
                   >
                     <td>
-                      <span className={`status-pill mono ${badgeClass(a.status)}`}>{a.status}</span>
+                      <span className={`status-pill mono ${badgeClass(status)}`}>{status}</span>
                     </td>
                     <td>
-                      <div className="mono strong">{a.label}</div>
+                      {a.fail_count > 0 && onInspect ? (
+                        <button
+                          type="button"
+                          className="link mono strong"
+                          title="Inspect this failure in svWave and svSource"
+                          aria-label={`Inspect failure for ${a.label}${a.loc ? ` at ${a.loc}` : ""}`}
+                          onClick={() => onInspect(a)}
+                        >
+                          {a.label}
+                        </button>
+                      ) : <div className="mono strong">{a.label}</div>}
                       {a.message && <div className="muted small">{a.message}</div>}
                     </td>
                     <td className="mono muted">{a.kind}</td>

@@ -205,12 +205,17 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
       callee_locals.push_back(AllocInitialLocalValue(m));
     }
     for (size_t i = 0; i < sub.args.size() && i < node.args.size(); ++i) {
-      if (sub.args[i].dir != ir::ArgDir::kOutput) {
+      if (NeedsArgumentValue(sub.args[i].dir, *node.args[i])) {
         const EvalVal av = EvalExpr(design, state, *node.args[i], procs[pid.Index()].locals, now, 0,
                                     sub.args[i].width);
         const uint32_t slot = sub.args[i].local_slot;
         if (slot < sub.locals.size() && sub.locals[slot].hvl_kind == ir::HvlKind::kString) {
           callee_locals[slot] = Logic4::FromU64(64, InternLocalString(av.str), false);
+        } else if (slot < sub.locals.size() && sub.args[i].dir != ir::ArgDir::kRef &&
+                   sub.locals[slot].hvl_kind == ir::HvlKind::kQueue) {
+          callee_locals[slot] = CloneContainerIfNeeded(ir::HvlKind::kQueue,
+                                                       InferReceiverHvlKind(design, *node.args[i]),
+                                                       av.logic, sub.locals[slot].queue_capacity);
         } else if (sub.args[i].is_real) {
           const double rv = EvalValAsDouble(av);
           callee_locals[slot] = Logic4::FromU64(64, std::bit_cast<uint64_t>(rv), false);
@@ -224,8 +229,8 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
     tf.subprogram_id = *target_sub_id;
     tf.index = 0;
     tf.out_lvals = &node.arg_lvals;
-    tf.ref_bindings =
-        BuildRefBindings(sub, node.arg_lvals, nullptr, procs[pid.Index()].frames.size());
+    tf.ref_bindings = BuildRefBindings(sub, node.arg_lvals, nullptr,
+                                       procs[pid.Index()].frames.size(), design, state, now);
     tf.saved_locals = std::move(procs[pid.Index()].locals);
     tf.saved_this = procs[pid.Index()].current_this;
     procs[pid.Index()].locals = std::move(callee_locals);

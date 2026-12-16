@@ -1,0 +1,247 @@
+#include <fmt/format.h>
+
+#include <algorithm>
+
+#include "lower_internal.hpp"
+
+namespace svpp::frontend::detail {
+namespace {
+
+// §6.19 needs both the written literal (sizing before conversion) and the
+// elaborated constant (parameters, concatenations and replications included).
+Status CheckEnumType(const lang::DataType& type, const lang::ResolvedType& resolved) {
+  bool previous_unknown = false;
+  size_t index = 0;
+  for (const auto& member : type.enum_members) {
+    if (member.value) {
+      if (const auto* lit = std::get_if<lang::IntLiteralExpr>(&member.value->node)) {
+        // IntLiteralExpr preserves the token. Neither 'hA nor '0 has an explicit size.
+        const auto tick = lit->raw.find('\'');
+        if (tick != std::string::npos && tick != 0) {
+          if (const auto value = Logic4::ParseSvLiteral(lit->raw);
+              value && value->Width() != resolved.width) {
+            return std::unexpected(Error::Make(
+                ErrorCode::kElaboration,
+                fmt::format("enum member '{}' has a {}-bit literal but its base type is {} bits "
+                            "(IEEE 1800 §6.19)",
+                            member.name, value->Width(), resolved.width),
+                member.value->loc));
+          }
+        }
+      }
+    } else if (previous_unknown) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kElaboration,
+          fmt::format("enum member '{}' requires an explicit value after X/Z (IEEE 1800 §6.19)",
+                      member.name),
+          member.loc));
+    }
+
+    // Expanded ranges occupy multiple entries. Resynchronize at the next
+    // named declaration instead of treating all later values as shifted.
+    if (!member.range_start) {
+      while (index < resolved.enum_members.size() &&
+             resolved.enum_members[index].first != member.name)
+        ++index;
+    }
+    if (index == resolved.enum_members.size()) {
+      break;
+    }
+    previous_unknown = !resolved.enum_members[index++].second.IsKnown();
+    if (previous_unknown && !resolved.four_state) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kElaboration,
+                      fmt::format("two-state enum member '{}' cannot contain X/Z (IEEE 1800 §6.19)",
+                                  member.name),
+                      member.loc));
+    }
+  }
+  return OkStatus();
+}
+
+Status CheckTypedefs(std::span<const lang::ModuleItem> items,
+                     const std::unordered_map<std::string, lang::ResolvedType>& types) {
+  for (const auto& item : items) {
+    const auto* td = std::get_if<lang::TypedefDecl>(&item.node);
+    if (!td || td->type.kind != lang::BaseTypeKind::kEnum) {
+      continue;
+    }
+    if (const auto it = types.find(td->name); it != types.end()) {
+      SVPP_RETURN_IF_ERROR(CheckEnumType(td->type, it->second));
+    }
+  }
+  return OkStatus();
+}
+
+}  // namespace
+
+Status Lowerer::CheckEnumDeclarations(std::span<const lang::ModuleItem> unit_items) const {
+  if (!elab_.roots.empty()) {
+    SVPP_RETURN_IF_ERROR(CheckTypedefs(unit_items, elab_.roots.front().typedefs));
+  }
+  for (const auto& [name, pkg] : elab_.packages) {
+    if (const auto types = elab_.package_typedefs.find(name);
+        pkg && types != elab_.package_typedefs.end()) {
+      SVPP_RETURN_IF_ERROR(CheckTypedefs(pkg->items, types->second));
+    }
+  }
+  for (size_t sidx = 0; sidx < scopes_.size(); ++sidx) {
+    const auto& scope = *scopes_[sidx].elab;
+    if (!scope.decl) {
+      continue;
+    }
+    SVPP_RETURN_IF_ERROR(CheckTypedefs(scope.decl->items, scope.typedefs));
+    for (const auto& item : scope.decl->items) {
+      const auto* decl = std::get_if<lang::VarDecl>(&item.node);
+      if (!decl || decl->type.kind != lang::BaseTypeKind::kEnum) {
+        continue;
+      }
+      if (const auto it =
+              std::ranges::find(scope.signals, decl->name, &lang::ElaboratedSignal::name);
+          it != scope.signals.end()) {
+        SVPP_RETURN_IF_ERROR(CheckEnumType(decl->type, it->type));
+      }
+    }
+    for (const auto& sig : scope.signals) {
+      if (!sig.init_expr || sig.type.enum_members.empty() || !sig.unpacked_dims.empty()) {
+        continue;
+      }
+      if (const auto id = LookupScopeSignal(sidx, sig.name)) {
+        ir::IrLvalue target{.target = ir::SignalLval{.signal = *id},
+                            .enum_id = design_.signals[id->Index()].enum_id};
+        SVPP_RETURN_IF_ERROR(CheckEnumAssignment(target, *sig.init_expr, false, sidx, nullptr));
+      }
+    }
+  }
+  return OkStatus();
+}
+
+Status Lowerer::CheckLocalEnum(const lang::DataType& type, const lang::ResolvedType& resolved,
+                               const lang::Expr* init, std::optional<size_t> sidx,
+                               const LocalFrameBuilder* fb) {
+  if (resolved.enum_members.empty()) {
+    return OkStatus();
+  }
+  SVPP_RETURN_IF_ERROR(CheckEnumType(type, resolved));
+  if (init) {
+    const ir::IrLvalue target{.target = ir::LocalLval{}, .enum_id = RegisterEnumType(resolved)};
+    return CheckEnumAssignment(target, *init, false, sidx, fb);
+  }
+  return OkStatus();
+}
+
+Status Lowerer::CheckEnumAssignment(const ir::IrLvalue& lhs, const lang::Expr& rhs, bool compound,
+                                    std::optional<size_t> sidx, const LocalFrameBuilder* fb) const {
+  if (!lhs.enum_id || lhs.hvl_kind != ir::HvlKind::kNone) {
+    return OkStatus();
+  }
+  // A part-select of an enum is an integral value, not the enum itself.
+  const auto* sig = std::get_if<ir::SignalLval>(&lhs.target);
+  const auto* local = std::get_if<ir::LocalLval>(&lhs.target);
+  if ((sig && sig->slice) || (local && local->slice)) {
+    return OkStatus();
+  }
+  const auto invalid = [&]() -> Status {
+    return std::unexpected(Error::Make(
+        ErrorCode::kElaboration,
+        "assignment to an enum requires a value of the same enum type or an explicit cast "
+        "(IEEE 1800 §6.19.3–4)",
+        rhs.loc));
+  };
+  if (compound) {
+    return invalid();
+  }
+  if (const auto* cond = std::get_if<lang::TernaryExpr>(&rhs.node)) {
+    SVPP_RETURN_IF_ERROR(CheckEnumAssignment(lhs, *cond->then_expr, false, sidx, fb));
+    return CheckEnumAssignment(lhs, *cond->else_expr, false, sidx, fb);
+  }
+  struct Operand {
+    std::optional<uint32_t> enum_id;
+    bool scalar;
+  };
+  const auto operand = [&](const lang::Expr& expr) -> std::optional<Operand> {
+    const auto* id = std::get_if<lang::IdentExpr>(&expr.node);
+    if (!id || !id->package_scope.empty() || !id->scope_chain.empty()) {
+      return std::nullopt;
+    }
+    std::optional<SignalId> signal;
+    if (fb) {
+      if (const auto it = fb->slot_by_name.find(id->name);
+          fb->slots && it != fb->slot_by_name.end()) {
+        const auto& slot = (*fb->slots)[it->second];
+        return Operand{.enum_id = slot.enum_id,
+                       .scalar = slot.hvl_kind == ir::HvlKind::kNone && !slot.fixed_array_size};
+      }
+      if (const auto it = fb->static_signals.find(id->name); it != fb->static_signals.end()) {
+        signal = it->second;
+      }
+    }
+    if (!signal && sidx) {
+      signal = LookupScopeSignal(*sidx, id->name);
+    }
+    if (signal) {
+      const auto& meta = design_.signals[signal->Index()];
+      return Operand{.enum_id = meta.enum_id, .scalar = meta.hvl_kind == ir::HvlKind::kNone};
+    }
+    return std::nullopt;
+  };
+  if (const auto src = operand(rhs)) {
+    return src->enum_id == lhs.enum_id ? OkStatus() : invalid();
+  }
+  if (const auto* id = std::get_if<lang::IdentExpr>(&rhs.node);
+      sidx && id && id->package_scope.empty() && id->scope_chain.empty() &&
+      scopes_[*sidx].elab->enum_constants.contains(id->name)) {
+    const auto& members = design_.enums[*lhs.enum_id].members;
+    return std::ranges::any_of(members, [&](const auto& m) { return m.first == id->name; })
+               ? OkStatus()
+               : invalid();
+  }
+  if (const auto* index = std::get_if<lang::IndexExpr>(&rhs.node)) {
+    // An integral bit-select yields a bit. An indexed array can still yield an enum.
+    if (const auto src = operand(*index->base); src && src->scalar && !src->enum_id) {
+      return invalid();
+    }
+  }
+  if (const auto* call = std::get_if<lang::CallExpr>(&rhs.node); call && call->callee) {
+    if (const auto* method = std::get_if<lang::MemberExpr>(&call->callee->node);
+        method && (method->member == "num" || method->member == "name")) {
+      if (const auto src = operand(*method->base); src && src->scalar && src->enum_id) {
+        return invalid();
+      }
+    }
+  }
+  if (const auto* cast = std::get_if<lang::CastExpr>(&rhs.node)) {
+    // A size or integral cast does not convert to the destination enum.
+    if (cast->width_expr || (cast->target_data_type && !cast->target_data_type->is_type_op &&
+                             cast->target_data_type->kind != lang::BaseTypeKind::kNamed)) {
+      return invalid();
+    }
+    if (sidx && cast->package_scope.empty() && cast->scope_chain.empty() &&
+        !block_typedefs_.contains(cast->target_type)) {
+      const auto& types = scopes_[*sidx].elab->typedefs;
+      if (const auto it = types.find(cast->target_type); it != types.end()) {
+        const auto& expected = design_.enums[*lhs.enum_id];
+        if (!std::ranges::equal(it->second.enum_members, expected.members,
+                                [](const auto& a, const auto& b) { return a.first == b.first; })) {
+          return invalid();
+        }
+      }
+    }
+  }
+  // Reject expressions with a known non-enum result.
+  if (std::holds_alternative<lang::IntLiteralExpr>(rhs.node) ||
+      std::holds_alternative<lang::RealLiteralExpr>(rhs.node) ||
+      std::holds_alternative<lang::StringLiteralExpr>(rhs.node) ||
+      std::holds_alternative<lang::TimeLiteralExpr>(rhs.node) ||
+      std::holds_alternative<lang::UnaryExpr>(rhs.node) ||
+      std::holds_alternative<lang::BinaryExpr>(rhs.node) ||
+      std::holds_alternative<lang::InsideExpr>(rhs.node) ||
+      std::holds_alternative<lang::ConcatExpr>(rhs.node) ||
+      std::holds_alternative<lang::ReplicateExpr>(rhs.node) ||
+      std::holds_alternative<lang::SliceExpr>(rhs.node)) {
+    return invalid();
+  }
+  return OkStatus();
+}
+
+}  // namespace svpp::frontend::detail

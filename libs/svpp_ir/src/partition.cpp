@@ -53,6 +53,8 @@ bool IsParallelSafeExpr(const SimDesign& design, const IrExpr& expr, bool allow_
             }
           }
           return true;
+        } else if constexpr (std::is_same_v<T, AssignmentIrExpr>) {
+          return false;  // Requires ordered writes to simulation state.
         } else if constexpr (std::is_same_v<T, UnaryIrExpr>) {
           // Reject inc/dec expressions because they mutate state inside `EvalExpr`.
           if (node.op == IrUnaryOp::kPostInc || node.op == IrUnaryOp::kPreInc ||
@@ -91,6 +93,10 @@ bool IsParallelSafeExpr(const SimDesign& design, const IrExpr& expr, bool allow_
           }
           return true;
         } else if constexpr (std::is_same_v<T, SliceIrExpr>) {
+          // The pure worker evaluator cannot report a failing active-tag check.
+          if (node.tag_check) {
+            return false;
+          }
           return (node.base == nullptr ||
                   IsParallelSafeExpr(design, *node.base, allow_locals, cost)) &&
                  (node.lsb_expr == nullptr ||
@@ -299,6 +305,8 @@ void CollectExprReadSignals(const IrExpr& expr, std::unordered_set<uint32_t>& si
               CollectExprReadSignals(*idx, sigs, arrs);
             }
           }
+        } else if constexpr (std::is_same_v<T, AssignmentIrExpr>) {
+          CollectExprReadSignals(*node.rhs, sigs, arrs);
         } else if constexpr (std::is_same_v<T, UnaryIrExpr>) {
           if (node.operand != nullptr) {
             CollectExprReadSignals(*node.operand, sigs, arrs);

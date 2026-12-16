@@ -66,8 +66,10 @@ Logic4 Kernel::Impl::AllocInitialLocalValue(const ir::LocalSlotMeta& m) {
     return Logic4::FromU64(64, hvl_heap.AllocEvent(), false);
   }
   if (m.hvl_kind == ir::HvlKind::kQueue) {
-    return Logic4::FromU64(
-        64, hvl_heap.AllocQueue(m.hvl_elem_width, m.hvl_elem_signed, m.hvl_elem_is_string), false);
+    return Logic4::FromU64(64,
+                           hvl_heap.AllocQueue(m.hvl_elem_width, m.hvl_elem_signed,
+                                               m.hvl_elem_is_string, m.queue_capacity),
+                           false);
   }
   if (m.hvl_kind == ir::HvlKind::kDynArray) {
     return Logic4::FromU64(
@@ -201,15 +203,13 @@ std::optional<Kernel::Impl::EvalVal> Kernel::Impl::EvalQueueBuiltinMethod(
   if (q == nullptr) {
     return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
   }
-  if (mc.method == "size" || mc.method == "__foreach_size") {
-    return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, q->elems.size(), true)};
-  }
   if (mc.method == "pop_front") {
     if (q->elems.empty()) {
       return q->elem_string ? EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = {}}
                             : EvalVal{.is_string = false,
                                       .logic = Logic4::Zero(q->elem_width, q->elem_signed)};
     }
+    q->BeforeErase(0);
     HvlValue v = std::move(q->elems.front());
     hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(v));
     q->elems.pop_front();
@@ -221,12 +221,38 @@ std::optional<Kernel::Impl::EvalVal> Kernel::Impl::EvalQueueBuiltinMethod(
                             : EvalVal{.is_string = false,
                                       .logic = Logic4::Zero(q->elem_width, q->elem_signed)};
     }
+    q->BeforeErase(q->elems.size() - 1u);
     HvlValue v = std::move(q->elems.back());
     hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(v));
     q->elems.pop_back();
     return EvalVal{.is_string = v.is_string, .logic = std::move(v.bits), .str = std::move(v.str)};
   }
   return std::nullopt;
+}
+
+Kernel::Impl::EvalVal Kernel::Impl::EvalQueueIndex(const ir::SimDesign& design,
+                                                   const StateBuffer& state, uint32_t handle,
+                                                   const ir::IrExpr& expr,
+                                                   const std::vector<Logic4>& locals, uint64_t now,
+                                                   uint32_t rec_depth) {
+  const auto* q = hvl_heap.GetQueue(handle);
+  const auto previous = queue_last_index;
+  queue_last_index = q ? static_cast<int64_t>(q->elems.size()) - 1 : -1;
+  auto result = EvalExpr(design, state, expr, locals, now, rec_depth);
+  queue_last_index = previous;
+  return result;
+}
+
+void Kernel::Impl::EnforceQueueBound(QueueSlot& q) {
+  if (!q.max_bound || q.elems.size() <= q.max_bound) {
+    return;
+  }
+  stdout_buf += "Warning: bounded queue overflow, excess elements discarded (IEEE 1800 §7.10.5)\n";
+  q.BeforeErase(q.max_bound, q.elems.size() - q.max_bound);
+  while (q.elems.size() > q.max_bound) {
+    hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(q.elems.back()));
+    q.elems.pop_back();
+  }
 }
 
 Status Kernel::Impl::ExecQueueBuiltinStmt(const ir::SimDesign& design, const StateBuffer& state,
@@ -237,52 +263,61 @@ Status Kernel::Impl::ExecQueueBuiltinStmt(const ir::SimDesign& design, const Sta
   if (q == nullptr) {
     return OkStatus();
   }
-  if (node.method == "push_back" && !node.args.empty()) {
-    const EvalVal v = EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
-    HvlValue hv = v.is_string ? HvlValue::FromString(v.str) : HvlValue::FromLogic(v.logic);
+  const bool insert = node.method == "insert";
+  if ((insert && node.args.size() >= 2u) ||
+      ((node.method == "push_back" || node.method == "push_front") && !node.args.empty())) {
+    std::optional<uint64_t> index;
+    if (insert) {
+      const auto arg =
+          EvalQueueIndex(design, state, handle, *node.args[0], locals, now, rec_depth + 1);
+      index = arg.logic.ToU64();
+    }
+    const auto& actual = *node.args[insert ? 1u : 0u];
+    const EvalVal v = EvalExpr(design, state, actual, locals, now, rec_depth + 1);
+    // Evaluating an argument may have allocated another queue.
+    q = hvl_heap.GetQueue(handle);
+    if (insert && (!index || *index > q->elems.size())) {
+      stdout_buf += "Warning: invalid queue insertion index\n";
+      return OkStatus();
+    }
+    const size_t pos = index.value_or(node.method == "push_front" ? 0u : q->elems.size());
+    if (q->max_bound && pos >= q->max_bound) {
+      stdout_buf +=
+          "Warning: bounded queue overflow, excess elements discarded (IEEE 1800 §7.10.5)\n";
+      return OkStatus();
+    }
+    HvlValue hv =
+        v.is_string ? HvlValue::FromString(v.str)
+                    : HvlValue::FromLogic(ResizeForAssign(v.logic, q->elem_width, q->elem_signed));
     if (!CheckHeapBudget(HvlHeap::EstimateValueBytes(hv), loc)) {
       return std::unexpected(
           runtime_error.value_or(Error::Make(ErrorCode::kResourceLimit, "heap limit")));
     }
-    q->elems.push_back(std::move(hv));
-  } else if (node.method == "push_front" && !node.args.empty()) {
-    const EvalVal v = EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
-    HvlValue hv = v.is_string ? HvlValue::FromString(v.str) : HvlValue::FromLogic(v.logic);
-    if (!CheckHeapBudget(HvlHeap::EstimateValueBytes(hv), loc)) {
-      return std::unexpected(
-          runtime_error.value_or(Error::Make(ErrorCode::kResourceLimit, "heap limit")));
-    }
-    q->elems.push_front(std::move(hv));
+    q->BeforeInsert(pos);
+    q->elems.insert(q->elems.begin() + static_cast<std::ptrdiff_t>(pos), std::move(hv));
+    EnforceQueueBound(*q);
   } else if (node.method == "pop_back" && !q->elems.empty()) {
+    q->BeforeErase(q->elems.size() - 1u);
     hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(q->elems.back()));
     q->elems.pop_back();
   } else if (node.method == "pop_front" && !q->elems.empty()) {
+    q->BeforeErase(0);
     hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(q->elems.front()));
     q->elems.pop_front();
-  } else if (node.method == "insert" && node.args.size() >= 2u) {
-    const int64_t idx =
-        EvalAsSignedI64(EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1).logic);
-    if (idx < 0) {
-      return OkStatus();
-    }
-    const EvalVal v = EvalExpr(design, state, *node.args[1], locals, now, rec_depth + 1);
-    HvlValue hv = v.is_string ? HvlValue::FromString(v.str) : HvlValue::FromLogic(v.logic);
-    if (!CheckHeapBudget(HvlHeap::EstimateValueBytes(hv), loc)) {
-      return std::unexpected(
-          runtime_error.value_or(Error::Make(ErrorCode::kResourceLimit, "heap limit")));
-    }
-    const size_t pos = std::min(static_cast<size_t>(idx), q->elems.size());
-    q->elems.insert(q->elems.begin() + static_cast<std::ptrdiff_t>(pos), std::move(hv));
   } else if (node.method == "delete") {
     if (node.args.empty()) {
+      q->BeforeErase(0, q->elems.size());
       for (const HvlValue& e : q->elems) {
         hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(e));
       }
       q->elems.clear();
     } else {
-      const int64_t idx =
-          EvalAsSignedI64(EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1).logic);
-      if (idx >= 0 && static_cast<size_t>(idx) < q->elems.size()) {
+      const auto index =
+          EvalQueueIndex(design, state, handle, *node.args[0], locals, now, rec_depth + 1);
+      const int64_t idx = EvalAsSignedI64(index.logic);
+      q = hvl_heap.GetQueue(handle);
+      if (index.logic.IsKnown() && idx >= 0 && static_cast<size_t>(idx) < q->elems.size()) {
+        q->BeforeErase(static_cast<size_t>(idx));
         hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(q->elems[static_cast<size_t>(idx)]));
         q->elems.erase(q->elems.begin() + static_cast<std::ptrdiff_t>(idx));
       }
@@ -367,10 +402,6 @@ std::optional<Kernel::Impl::EvalVal> Kernel::Impl::EvalAssocArrayBuiltinMethod(
   const auto* aa = hvl_heap.GetAssocArray(handle);
   if (aa == nullptr) {
     return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
-  }
-  if (mc.method == "num" || mc.method == "size") {
-    const size_t n = aa->key_is_string ? aa->str_map.size() : aa->int_map.size();
-    return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, n, true)};
   }
   if (mc.method == "exists" && !mc.args.empty()) {
     const EvalVal kv = EvalExpr(design, state, *mc.args[0], locals, now, rec_depth + 1);

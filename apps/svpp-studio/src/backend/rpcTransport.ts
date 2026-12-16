@@ -110,6 +110,25 @@ export const isNativeMacOsRuntime = (): boolean => {
   );
 };
 
+// The loopback host returns {error} for rejected requests. Keep the offending
+// signal or file visible, but never display a proxy's HTML error page.
+async function hostError(response: Response, operation: string): Promise<Error> {
+  const failure = `SV++ host ${operation} failed (${response.status})`;
+  let detail = "";
+  try {
+    const text = (await response.text()).trim();
+    if (text.startsWith("{")) {
+      const payload = JSON.parse(text);
+      if (typeof payload.error === "string") detail = payload.error.trim();
+    } else if (response.headers.get("content-type")?.startsWith("text/plain") && !text.startsWith("<")) {
+      detail = text;
+    }
+  } catch {
+    // A malformed or empty body still carries an HTTP status.
+  }
+  return new Error(detail ? `${failure} · ${detail.slice(0, 1024)}` : failure);
+}
+
 export async function invoke<T>(method: string, args: Record<string, unknown> = {}): Promise<T> {
   const nativeRpc = getNativeRpcHandler();
   if (nativeRpc) {
@@ -129,7 +148,7 @@ export async function invoke<T>(method: string, args: Record<string, unknown> = 
     body: JSON.stringify({ method, args }),
   });
   if (!resp.ok) {
-    throw new Error(`SV++ host RPC '${method}' failed (${resp.status})`);
+    throw await hostError(resp, `RPC '${method}'`);
   }
   return (await resp.json()) as T;
 }
@@ -156,7 +175,7 @@ export async function invokeEndpoint<T>(
     body: body ? JSON.stringify(body) : undefined,
   });
   if (!resp.ok) {
-    throw new Error(`SV++ host endpoint '${endpoint}' failed (${resp.status})`);
+    throw await hostError(resp, `endpoint '${endpoint}'`);
   }
   return (await resp.json()) as T;
 }

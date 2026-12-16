@@ -9,6 +9,45 @@
 
 namespace svpp::frontend::detail {
 
+// §9.4.2.4. The SDK checks bare names in process sensitivity lists as nets
+// before lowering. Express a declared sequence reference as its equivalent
+// zero-argument call, leaving unknown names for the normal net diagnostics.
+void NormalizeSequenceEvents(lang::CompilationUnit& unit) {
+  for (auto& module : unit.modules) {
+    std::unordered_set<std::string_view> sequences;
+    for (const auto& item : module.items) {
+      const auto* seq = std::get_if<lang::SvaNamedDecl>(&item.node);
+      if (seq != nullptr && seq->is_sequence) {
+        sequences.insert(seq->name);
+      }
+    }
+    if (sequences.empty()) {
+      continue;
+    }
+    for (auto& item : module.items) {
+      auto* proc = std::get_if<lang::ProcessDecl>(&item.node);
+      if (proc == nullptr || proc->body == nullptr) {
+        continue;
+      }
+      auto* ctrl = std::get_if<lang::EventCtrlStmt>(&proc->body->node);
+      if (ctrl == nullptr || ctrl->control.terms.size() != 1u) {
+        continue;
+      }
+      auto& term = ctrl->control.terms[0];
+      if (term.edge != lang::EdgeKind::kLevel || term.expr == nullptr) {
+        continue;
+      }
+      const auto* id = std::get_if<lang::IdentExpr>(&term.expr->node);
+      if (id != nullptr && id->package_scope.empty() && sequences.contains(id->name)) {
+        const auto loc = term.expr->loc;
+        lang::CallExpr call;
+        call.callee = std::move(term.expr);
+        term.expr = std::make_unique<lang::Expr>(lang::Expr{.node = std::move(call), .loc = loc});
+      }
+    }
+  }
+}
+
 Status Lowerer::LowerSvaStepList(
     const std::vector<lang::SvaSeqStep>& steps, size_t sidx,
     const std::unordered_map<std::string, const lang::SvaNamedDecl*>& named_decls,

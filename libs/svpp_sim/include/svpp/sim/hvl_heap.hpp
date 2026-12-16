@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -80,6 +81,20 @@ struct QueueSlot {
   bool elem_string = false;
   uint32_t max_bound = 0;  ///< `0` means unbounded.
   std::deque<HvlValue> elems;
+
+  // A ref argument follows its element as other entries shift (§7.10.3).
+  // The identity token is immutable. Mutable values remain in each heap
+  // snapshot, including the last value of an element removed during a call.
+  struct Reference {
+    std::weak_ptr<const uint8_t> token;
+    std::optional<size_t> index;
+    HvlValue detached;
+  };
+  std::vector<Reference> references;
+  std::shared_ptr<const uint8_t> Bind(size_t index);
+  HvlValue* Resolve(const std::shared_ptr<const uint8_t>& token);
+  void BeforeErase(size_t index, size_t count = 1);
+  void BeforeInsert(size_t index);
 };
 
 struct DynArraySlot {
@@ -109,6 +124,7 @@ struct AssocArraySlot {
   bool key_is_string = false;
   std::map<std::string, HvlValue> str_map;
   std::map<int64_t, HvlValue> int_map;
+  std::optional<HvlValue> default_value;
 };
 
 struct ClassObjectSlot {

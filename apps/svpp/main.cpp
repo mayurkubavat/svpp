@@ -665,6 +665,11 @@ int main(int argc, char** argv) {
   run_opts.prng_seed = crv_seed;
   run_opts.stop_flag = sig_guard.StopFlag();
 
+  // Preserve the kernel result for JSON and JUnit even when the CLI requires exit 5.
+  const bool strict_limit = run_opts.strict_time_limit && !interactive_mode;
+  if (strict_limit) {
+    run_opts.strict_time_limit = false;
+  }
   svpp::sim::Kernel kernel(design, run_opts);
   std::unique_ptr<svpp::sim::CodeCoverageCollector> code_cov;
   if (cov_uvm_opts.NeedsCodeCoverage()) {
@@ -799,41 +804,81 @@ int main(int argc, char** argv) {
     return static_cast<int>(res.error().CliExitCode());
   }
 
-  if (save_ckpt_path.has_value()) {
-    if (auto st = kernel.SaveCheckpoint(*save_ckpt_path); !st.has_value()) {
-      PrintCliError(st.error(), in.diag_opts, json_mode || stats_json);
-      return static_cast<int>(st.error().CliExitCode());
+  const bool capped = strict_limit && res->hit_time_limit;
+  // A strict timeout never produced a checkpoint or coverage export. Keep that behavior.
+  if (!capped) {
+    if (save_ckpt_path.has_value()) {
+      if (auto st = kernel.SaveCheckpoint(*save_ckpt_path); !st.has_value()) {
+        PrintCliError(st.error(), in.diag_opts, json_mode || stats_json);
+        return static_cast<int>(st.error().CliExitCode());
+      }
+    }
+
+    if (cov_out_path.has_value()) {
+      if (cov_collector == nullptr) {
+        fmt::print(
+            stderr,
+            "error: --cov-out requires FC4SC coverage support (disabled in --sim-only mode)\n");
+        return static_cast<int>(svpp::ExitCode::kUnsupported);
+      }
+      if (auto st = cov_collector->SaveUcis(cov_out_path->string()); !st.has_value()) {
+        PrintCliError(st.error(), in.diag_opts, json_mode || stats_json);
+        return static_cast<int>(st.error().CliExitCode());
+      }
+    }
+
+    if (auto cst = EmitCodeCovAndUcisOutputs(cov_uvm_opts, code_cov.get(), cov_collector.get(),
+                                             kernel, json_mode || stats_json);
+        !cst.has_value()) {
+      PrintCliError(cst.error(), in.diag_opts, json_mode || stats_json);
+      return static_cast<int>(cst.error().CliExitCode());
     }
   }
 
-  if (cov_out_path.has_value()) {
-    if (cov_collector == nullptr) {
-      fmt::print(
-          stderr,
-          "error: --cov-out requires FC4SC coverage support (disabled in --sim-only mode)\n");
-      return static_cast<int>(svpp::ExitCode::kUnsupported);
-    }
-    if (auto st = cov_collector->SaveUcis(cov_out_path->string()); !st.has_value()) {
-      PrintCliError(st.error(), in.diag_opts, json_mode || stats_json);
-      return static_cast<int>(st.error().CliExitCode());
+  const auto outcome = ClassifyRun(design, *res);
+  if (junit_path.has_value()) {
+    const std::string tname =
+        in.files.empty() ? std::string("svpp") : in.files.front().stem().string();
+    const std::vector<JunitTestCase> cases = {JunitTestCase{
+        .classname = "svpp",
+        .name = tname,
+        .verdict = outcome.verdict,
+        .wall_us = res->wall_us,
+        .failure_message = outcome.detail,
+        .stdout_text = res->stdout_text,
+    }};
+    if (auto jst = WriteJunitReport(*junit_path, "svpp", cases); !jst.has_value()) {
+      PrintCliError(jst.error(), in.diag_opts, json_mode || stats_json);
+      return static_cast<int>(jst.error().CliExitCode());
     }
   }
-
-  if (auto cst = EmitCodeCovAndUcisOutputs(cov_uvm_opts, code_cov.get(), cov_collector.get(),
-                                           json_mode || stats_json);
-      !cst.has_value()) {
-    PrintCliError(cst.error(), in.diag_opts, json_mode || stats_json);
-    return static_cast<int>(cst.error().CliExitCode());
+  if (capped) {
+    const auto err =
+        svpp::Error::Make(svpp::ErrorCode::kTimeLimit,
+                          fmt::format("simulation reached --max-time {}", res->end_time));
+    if ((json_mode || stats_json) && in.diag_opts.format == svpp::DiagnosticFormat::kHuman) {
+      fmt::print("{}\n", FormatRunJson(*res, backend_name, outcome, &err));
+    } else {
+      if (res->assertions_failed > 0 && in.diag_opts.format == svpp::DiagnosticFormat::kHuman) {
+        fmt::print(stderr, "sv++: fail: {}\n", outcome.detail);
+      }
+      PrintCliError(err, in.diag_opts, json_mode || stats_json);
+    }
+    return static_cast<int>(err.CliExitCode());
   }
 
   if (stats_json) {
-    fmt::print("{}\n", FormatStatsJson(design, *res, backend_name));
+    fmt::print("{}\n", FormatStatsJson(design, *res, backend_name, outcome));
   } else if (json_mode) {
-    fmt::print("{}\n", FormatRunJson(*res, backend_name));
+    fmt::print("{}\n", FormatRunJson(*res, backend_name, outcome, nullptr));
   } else {
     fmt::print("{}", res->stdout_text);
     if (!vpi_log.empty()) {
       fmt::print("{}", vpi_log);
+    }
+    // A checkpointed time slice must concatenate cleanly with its continuation.
+    if (res->assertions_failed > 0 || (res->hit_time_limit && !save_ckpt_path)) {
+      fmt::print(stderr, "sv++: {}: {}\n", VerdictName(outcome.verdict), outcome.detail);
     }
   }
   if (const int sig = sig_guard.ReceivedSignal(); sig != 0) {
@@ -843,31 +888,6 @@ int main(int argc, char** argv) {
     }
     return 128 + sig;
   }
-  const bool run_failed = (res->assertions_failed > 0 || res->fatal_count > 0 ||
-                           res->error_count > 0 || HasUvmReportErrors(res->stdout_text));
-  if (junit_path.has_value()) {
-    const std::string tname =
-        in.files.empty() ? std::string("svpp") : in.files.front().stem().string();
-    std::string fail_msg;
-    if (run_failed) {
-      fail_msg = fmt::format("assertions_failed={} fatal={} error={}", res->assertions_failed,
-                             res->fatal_count, res->error_count);
-    }
-    const std::vector<JunitTestCase> cases = {JunitTestCase{
-        .classname = "svpp",
-        .name = tname,
-        .passed = !run_failed,
-        .wall_us = res->wall_us,
-        .failure_message = std::move(fail_msg),
-        .stdout_text = res->stdout_text,
-    }};
-    if (auto jst = WriteJunitReport(*junit_path, "svpp", cases); !jst.has_value()) {
-      PrintCliError(jst.error(), in.diag_opts, json_mode || stats_json);
-      return static_cast<int>(jst.error().CliExitCode());
-    }
-  }
-  if (run_failed) {
-    return static_cast<int>(svpp::ExitCode::kRuntime);
-  }
-  return static_cast<int>(svpp::ExitCode::kOk);
+  return static_cast<int>(outcome.verdict == RunVerdict::kFail ? svpp::ExitCode::kRuntime
+                                                               : svpp::ExitCode::kOk);
 }

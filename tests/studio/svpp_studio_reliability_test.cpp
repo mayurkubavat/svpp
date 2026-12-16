@@ -15,6 +15,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -680,6 +681,651 @@ TEST(SvppStudioReliabilityTest, HostJsonContractMatchesFrontendFixtureSchema) {
 
   std::filesystem::remove_all(tmp_dir);
   yyjson_doc_free(fdoc);
+}
+
+class SvppStudioReplayTest : public ::testing::Test {
+ protected:
+  std::filesystem::path folder_;
+  svpp::studio::StudioController ctrl_{std::nullopt, 0};
+
+  void SetUp() override {
+    auto dir = (std::filesystem::temp_directory_path() / "svpp_replay_XXXXXX").string();
+    ASSERT_NE(mkdtemp(dir.data()), nullptr);
+    folder_ = dir;
+    WritePackage(7);
+    std::ofstream(folder_ / "top.sv") << R"(module top;
+  import constants::*;
+  initial begin $display("value=%0d", VALUE); #10; $finish; end
+endmodule
+)";
+  }
+
+  void TearDown() override {
+    if (!folder_.empty()) {
+      std::filesystem::remove_all(folder_);
+    }
+  }
+
+  void WritePackage(int value) {
+    std::ofstream(folder_ / "a.sv")
+        << "package constants; parameter int VALUE = " << value << "; endpackage\n";
+  }
+
+  void CheckProject(std::string_view expected, uint64_t time) {
+    const auto summary = ctrl_.DispatchRpc("get_workspace_summary", "{}");
+    ASSERT_TRUE(summary.has_value()) << summary.error().message;
+    auto* doc = yyjson_read(summary->data(), summary->size(), 0);
+    ASSERT_NE(doc, nullptr);
+    auto* root = yyjson_doc_get_root(doc);
+    auto* files = yyjson_obj_get(root, "source_files");
+    EXPECT_EQ(yyjson_arr_size(files), 2u);
+    EXPECT_STREQ(yyjson_get_str(yyjson_arr_get(files, 0)), (folder_ / "a.sv").c_str());
+    EXPECT_STREQ(yyjson_get_str(yyjson_arr_get(files, 1)), (folder_ / "top.sv").c_str());
+    EXPECT_EQ(yyjson_get_uint(yyjson_obj_get(root, "end_time")), time);
+    EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(root, "sim_stdout")), std::string(expected).c_str());
+    yyjson_doc_free(doc);
+  }
+};
+
+TEST_F(SvppStudioReplayTest, ReloadReadsTheWholeFolderAndUpdatedPackage) {
+  ASSERT_TRUE(ctrl_.LoadFolder(folder_).has_value());
+  CheckProject("value=7\n", 10);
+  WritePackage(8);
+  const auto reload = ctrl_.ReloadWorkspace();
+  ASSERT_TRUE(reload.has_value()) << reload.error().message;
+  CheckProject("value=8\n", 10);
+  const auto source =
+      ctrl_.DispatchRpc("get_source_file", "{\"path\":\"" + (folder_ / "a.sv").string() + "\"}");
+  ASSERT_TRUE(source.has_value());
+  EXPECT_TRUE(source->contains("VALUE = 8"));
+}
+
+TEST_F(SvppStudioReplayTest, ReloadPublishesOnlySuccessfulSourceRevisions) {
+  const auto revision = [this]() -> uint64_t {
+    const auto summary = ctrl_.DispatchRpc("get_workspace_summary", "{}");
+    if (!summary) {
+      ADD_FAILURE() << summary.error().message;
+      return 0;
+    }
+    auto* doc = yyjson_read(summary->data(), summary->size(), 0);
+    auto* value = yyjson_obj_get(yyjson_doc_get_root(doc), "source_revision");
+    EXPECT_TRUE(yyjson_is_uint(value));
+    const auto result = yyjson_get_uint(value);
+    yyjson_doc_free(doc);
+    return result;
+  };
+  ASSERT_TRUE(ctrl_.LoadFolder(folder_).has_value());
+  const auto first = revision();
+  const auto diagnostics = ctrl_.DispatchRpc("get_diagnostics", "{}");
+  ASSERT_TRUE(diagnostics.has_value());
+  std::ofstream(folder_ / "a.sv") << "package constants; parameter int VALUE = ; endpackage\n";
+  EXPECT_FALSE(ctrl_.ReloadWorkspace().has_value());
+  EXPECT_EQ(revision(), first);
+  EXPECT_EQ(ctrl_.DispatchRpc("get_diagnostics", "{}").value_or(""), *diagnostics);
+  WritePackage(8);
+  ASSERT_TRUE(ctrl_.ReloadWorkspace().has_value());
+  EXPECT_GT(revision(), first);
+  const auto second = revision();
+  ASSERT_TRUE(ctrl_.AttachSourcesToWaveform(folder_).has_value());
+  EXPECT_GT(revision(), second);
+}
+
+TEST_F(SvppStudioReplayTest, ExplicitMissingSourceNeverReturnsAnotherFile) {
+  ASSERT_TRUE(ctrl_.LoadFolder(folder_).has_value());
+  const auto missing = ctrl_.DispatchRpc("get_source_file", R"({"path":"missing.sv"})");
+  ASSERT_FALSE(missing.has_value());
+  EXPECT_TRUE(missing.error().message.contains("missing.sv"));
+  const auto primary = ctrl_.DispatchRpc("get_source_file", "{}");
+  ASSERT_TRUE(primary.has_value());
+  EXPECT_TRUE(primary->contains("module top"));
+}
+
+TEST_F(SvppStudioReplayTest, ResetKeepsCompiledPackageAndExplicitLimit) {
+  ASSERT_TRUE(ctrl_.LoadFolder(folder_, 6u).has_value());
+  CheckProject("value=7\n", 6);
+  WritePackage(8);
+  const auto reset = ctrl_.DispatchRpc("sim_control", R"({"action":"reset"})");
+  ASSERT_TRUE(reset.has_value()) << reset.error().message;
+  CheckProject("", 0);
+  ASSERT_TRUE(ctrl_.DispatchRpc("sim_control", R"({"action":"run_to_end"})").has_value());
+  CheckProject("value=7\n", 6);
+  ASSERT_TRUE(ctrl_.ReloadWorkspace().has_value());
+  CheckProject("value=8\n", 6);
+}
+
+TEST_F(SvppStudioReplayTest, RewindKeepsCompiledPackageAfterFinish) {
+  ASSERT_TRUE(ctrl_.LoadFolder(folder_).has_value());
+  WritePackage(8);
+  const auto rewind = ctrl_.RewindToTimeJson(3);
+  ASSERT_TRUE(rewind.has_value()) << rewind.error().message;
+  CheckProject("value=7\n", 3);
+  ASSERT_TRUE(ctrl_.DispatchRpc("sim_control", R"({"action":"run_to_end"})").has_value());
+  CheckProject("value=7\n", 10);
+}
+
+TEST_F(SvppStudioReplayTest, FailedReloadKeepsLastCompiledDesignAndFolder) {
+  ASSERT_TRUE(ctrl_.LoadFolder(folder_).has_value());
+  ASSERT_TRUE(std::filesystem::remove(folder_ / "a.sv"));
+  EXPECT_FALSE(ctrl_.ReloadWorkspace().has_value());
+  ASSERT_TRUE(ctrl_.RewindToTimeJson(3).has_value());
+  CheckProject("value=7\n", 3);
+  WritePackage(8);
+  ASSERT_TRUE(ctrl_.ReloadWorkspace().has_value());
+  CheckProject("value=8\n", 10);
+}
+
+TEST_F(SvppStudioReplayTest, SingleFileReloadDoesNotReopenPreviousFolder) {
+  ASSERT_TRUE(ctrl_.LoadFolder(folder_).has_value());
+  const auto file = folder_ / "standalone.sv";
+  std::ofstream(file) << R"(module standalone; initial $display("first"); endmodule)";
+  ASSERT_TRUE(ctrl_.LoadFile(file).has_value());
+  ASSERT_TRUE(std::filesystem::remove(folder_ / "a.sv"));
+  std::ofstream(file) << R"(module standalone; initial $display("second"); endmodule)";
+  const auto reload = ctrl_.DispatchRpc("reload_workspace", "{}");
+  ASSERT_TRUE(reload.has_value()) << reload.error().message;
+  auto* doc = yyjson_read(reload->data(), reload->size(), 0);
+  ASSERT_NE(doc, nullptr);
+  auto* root = yyjson_doc_get_root(doc);
+  auto* files = yyjson_obj_get(root, "source_files");
+  EXPECT_EQ(yyjson_arr_size(files), 1u);
+  EXPECT_STREQ(yyjson_get_str(yyjson_arr_get_first(files)), file.c_str());
+  EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(root, "sim_stdout")), "second\n");
+  yyjson_doc_free(doc);
+}
+
+TEST_F(SvppStudioReplayTest, RuntimePreviewErrorRetainsPreviousProjectAndLiveQueue) {
+  ASSERT_TRUE(ctrl_.LoadFolder(folder_, 6u).has_value());
+  ASSERT_TRUE(ctrl_.RewindToTimeJson(3).has_value());
+  const auto before = ctrl_.DispatchRpc("get_source_outline", "{}");
+  ASSERT_TRUE(before.has_value());
+  const auto broken = folder_ / "broken.sv";
+  std::ofstream(broken) << R"(class Base; int a; endclass
+class Sub extends Base; int b; endclass
+module broken;
+  initial begin
+    Base b;
+    Sub s;
+    b = new();
+    $cast(s, b);
+  end
+endmodule
+)";
+  const auto loaded = ctrl_.LoadFile(broken);
+  ASSERT_FALSE(loaded.has_value());
+  ASSERT_EQ(loaded.error().code, svpp::ErrorCode::kRuntime);
+  const auto after = ctrl_.DispatchRpc("get_source_outline", "{}");
+  ASSERT_TRUE(after.has_value());
+  EXPECT_EQ(*before, *after);
+  CheckProject("value=7\n", 3);
+  ASSERT_TRUE(ctrl_.DispatchRpc("sim_control", R"({"action":"run_to_end"})").has_value());
+  CheckProject("value=7\n", 6);
+  ASSERT_TRUE(std::filesystem::remove(broken));
+  WritePackage(8);
+  ASSERT_TRUE(ctrl_.ReloadWorkspace().has_value());
+  CheckProject("value=8\n", 6);
+}
+
+TEST_F(SvppStudioReplayTest, StandaloneFileCannotIncludeUnrelatedProjectHeader) {
+  const auto root = folder_ / "project";
+  ASSERT_TRUE(std::filesystem::create_directory(root));
+  std::ofstream(root / "value.svh") << "parameter int VALUE = 42;\n";
+  std::ofstream(root / "base.sv") << "module base; endmodule\n";
+  ASSERT_TRUE(ctrl_.LoadFolder(root).has_value());
+  const auto file = folder_ / "other.sv";
+  std::ofstream(file) << R"(module other;
+`include "value.svh"
+  initial $display("foreign=%0d", VALUE);
+endmodule
+)";
+  EXPECT_FALSE(ctrl_.LoadFile(file).has_value());
+}
+
+TEST_F(SvppStudioReplayTest, DefaultAttachedSourceUsesMatchingFileAndText) {
+  ASSERT_TRUE(ctrl_.LoadDemo("counter").has_value());
+  ASSERT_TRUE(ctrl_.AttachSourcesToWaveform(folder_ / "a.sv").has_value());
+  const auto source = ctrl_.DispatchRpc("get_source_file", "{}");
+  ASSERT_TRUE(source.has_value());
+  auto* doc = yyjson_read(source->data(), source->size(), 0);
+  ASSERT_NE(doc, nullptr);
+  auto* root = yyjson_doc_get_root(doc);
+  EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(root, "path")),
+               std::filesystem::canonical(folder_ / "a.sv").c_str());
+  EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(root, "text")),
+               "package constants; parameter int VALUE = 7; endpackage\n");
+  yyjson_doc_free(doc);
+}
+
+TEST_F(SvppStudioReplayTest, ContinuePassesTimeBreakpointAfterOneHit) {
+  ASSERT_TRUE(ctrl_.LoadFolder(folder_).has_value());
+  ASSERT_TRUE(ctrl_.DispatchRpc("sim_control", R"({"action":"reset"})").has_value());
+  ASSERT_TRUE(ctrl_.DispatchRpc("add_breakpoint", R"({"kind":"time","time":3})").has_value());
+  const auto paused = ctrl_.DispatchRpc("sim_control", R"({"action":"run_to_end"})");
+  ASSERT_TRUE(paused.has_value());
+  EXPECT_TRUE(paused->contains(R"("stop_reason":"breakpoint_time")"));
+  CheckProject("value=7\n", 3);
+  ASSERT_TRUE(ctrl_.DispatchRpc("sim_control", R"({"action":"run_to_end"})").has_value());
+  CheckProject("value=7\n", 10);
+  const auto bps = ctrl_.DispatchRpc("list_breakpoints", "{}");
+  ASSERT_TRUE(bps.has_value());
+  EXPECT_TRUE(bps->contains(R"("hit_count":1)"));
+}
+
+TEST_F(SvppStudioReplayTest, OversizedProjectReportsFirstOmissionInsteadOfPartialRun) {
+  for (int i = 0; i < 254; ++i) {
+    std::ofstream(folder_ / (std::to_string(i) + ".svh")) << "// Header\n";
+  }
+  ASSERT_TRUE(ctrl_.LoadFolder(folder_).has_value());
+  std::ofstream(folder_ / "extra.svh") << "// One too many\n";
+  const auto load = ctrl_.LoadFolder(folder_);
+  ASSERT_FALSE(load.has_value());
+  EXPECT_TRUE(load.error().message.contains("256"));
+  EXPECT_TRUE(load.error().message.contains(".sv"));
+}
+
+class SvppStudioRunLimitTest : public ::testing::Test {
+ protected:
+  const std::filesystem::path path_ = std::filesystem::temp_directory_path() /
+                                      ("svpp_run_limit_" + std::to_string(getpid()) + ".sv");
+  svpp::studio::StudioController ctrl_{std::nullopt, 0};
+
+  void TearDown() override { std::filesystem::remove(path_); }
+
+  void WriteCounter() {
+    std::ofstream out(path_);
+    out << R"(`timescale 1ns/1ps
+module counter;
+  logic clk, reset;
+  logic [3:0] count;
+  always #5 clk = ~clk;
+  always_ff @(posedge clk) if (reset) count <= 0; else count <= count + 2;
+  initial begin
+    clk = 0;
+    reset = 1; #10 reset = 0;
+    #21;
+    assert (count == 2) else $error("expected 2");
+    #1 $finish;
+  end
+  final $display("final count=%0d", count);
+endmodule
+)";
+  }
+
+  void CheckRun(std::string_view method, std::string_view args, uint64_t time, const char* reason,
+                bool finished) {
+    const auto result = ctrl_.DispatchRpc(method, args);
+    ASSERT_TRUE(result.has_value()) << result.error().message;
+    auto* doc = yyjson_read(result->data(), result->size(), 0);
+    ASSERT_NE(doc, nullptr);
+    auto* root = yyjson_doc_get_root(doc);
+    auto* sc = yyjson_obj_get(root, "sim_control");
+    EXPECT_EQ(yyjson_get_uint(yyjson_obj_get(sc, "time")), time);
+    EXPECT_GE(yyjson_get_uint(yyjson_obj_get(sc, "max_time")), time);
+    EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(sc, "stop_reason")), reason);
+    EXPECT_EQ(yyjson_get_bool(yyjson_obj_get(sc, "finished")), finished);
+    EXPECT_EQ(yyjson_get_uint(yyjson_obj_get(root, "assertions_failed")), finished ? 1u : 0u);
+    const auto* output = yyjson_get_str(yyjson_obj_get(root, "sim_stdout"));
+    EXPECT_NE(output, nullptr);
+    if (output != nullptr) {
+      EXPECT_EQ(std::string_view(output).contains("final count="), finished);
+      if (finished) {
+        EXPECT_TRUE(std::string_view(output).contains("final count=4"));
+      }
+    }
+    yyjson_doc_free(doc);
+  }
+};
+
+TEST_F(SvppStudioRunLimitTest, RunToEndContinuesPreviewThroughFirstFailure) {
+  WriteCounter();
+  const auto loaded = ctrl_.LoadFile(path_);
+  ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+  CheckRun("get_workspace_summary", "{}", 200, "time_limit", false);
+  CheckRun("sim_control", R"({"action":"run_to_end"})", 32000, "finished", true);
+  const auto assertions = ctrl_.DispatchRpc("get_assertions", "{}");
+  ASSERT_TRUE(assertions.has_value());
+  auto* doc = yyjson_read(assertions->data(), assertions->size(), 0);
+  ASSERT_NE(doc, nullptr);
+  auto* items = yyjson_obj_get(yyjson_doc_get_root(doc), "items");
+  EXPECT_EQ(yyjson_arr_size(items), 1u);
+  EXPECT_EQ(yyjson_get_uint(yyjson_obj_get(yyjson_arr_get_first(items), "first_fail_time")),
+            31000u);
+  yyjson_doc_free(doc);
+  ASSERT_TRUE(ctrl_.DispatchRpc("sim_control", R"({"action":"reset"})").has_value());
+  CheckRun("sim_control", R"({"action":"run_to_end"})", 32000, "finished", true);
+}
+
+TEST_F(SvppStudioRunLimitTest, UcisTracksLiveRunTimeAndRoot) {
+  WriteCounter();
+  ASSERT_TRUE(ctrl_.LoadFile(path_).has_value());
+  const auto xml = path_.string() + ".xml";
+  const auto check_export = [&](const char* timing) {
+    ASSERT_TRUE(ctrl_.ExportUcisToPath(xml).has_value());
+    std::ifstream in(xml);
+    std::ostringstream content;
+    content << in.rdbuf();
+    std::filesystem::remove(xml);
+    const auto report = content.str();
+    EXPECT_TRUE(report.contains(timing));
+    EXPECT_TRUE(report.contains(R"(moduleName="counter")"));
+    EXPECT_FALSE(report.contains("1970-01-01"));
+    EXPECT_FALSE(report.contains("testStatus="));
+  };
+  check_export(R"(simtime="200" timeunit="ps")");
+  CheckRun("sim_control", R"({"action":"run_to_end"})", 32000, "finished", true);
+  check_export(R"(simtime="32000" timeunit="ps")");
+}
+
+TEST_F(SvppStudioRunLimitTest, SteppingAndRewindKeepTheExtendedHorizon) {
+  WriteCounter();
+  ASSERT_TRUE(ctrl_.LoadFile(path_).has_value());
+  CheckRun("sim_control", R"({"action":"step_time"})", 5000, "step_complete", false);
+  CheckRun("sim_control", R"({"action":"run_ticks","ticks":10000})", 15000, "time_limit", false);
+  ASSERT_TRUE(ctrl_.DispatchRpc("sim_rewind", R"({"time":12000})").has_value());
+  CheckRun("get_workspace_summary", "{}", 12000, "time_limit", false);
+  CheckRun("sim_control", R"({"action":"run_to_end"})", 32000, "finished", true);
+}
+
+TEST_F(SvppStudioRunLimitTest, ExplicitLimitSurvivesContinueReloadAndReset) {
+  WriteCounter();
+  // An explicit cap equal to the default preview duration is still a hard limit.
+  ASSERT_TRUE(ctrl_.LoadFile(path_, 200u).has_value());
+  CheckRun("sim_control", R"({"action":"run_to_end"})", 200, "time_limit", false);
+  CheckRun("sim_control", R"({"action":"run_ticks","ticks":50000})", 200, "time_limit", false);
+  ASSERT_TRUE(ctrl_.ReloadWorkspace().has_value());
+  CheckRun("sim_control", R"({"action":"run_to_end"})", 200, "time_limit", false);
+  ASSERT_TRUE(ctrl_.DispatchRpc("sim_control", R"({"action":"reset"})").has_value());
+  CheckRun("sim_control", R"({"action":"run_to_end"})", 200, "time_limit", false);
+}
+
+TEST_F(SvppStudioRunLimitTest, RunToEndPausesAndResumesOnFreeRunningClock) {
+  {
+    std::ofstream out(path_);
+    out << "module forever_clk; bit clk; always #1 clk = ~clk; initial #50000 $finish; endmodule\n";
+  }
+  ASSERT_TRUE(ctrl_.LoadFile(path_).has_value());
+  uint64_t previous = 200;
+  for (int i = 0; i < 2; ++i) {
+    const auto result = ctrl_.DispatchRpc("sim_control", R"({"action":"run_to_end"})");
+    ASSERT_TRUE(result.has_value());
+    auto* doc = yyjson_read(result->data(), result->size(), 0);
+    ASSERT_NE(doc, nullptr);
+    auto* sc = yyjson_obj_get(yyjson_doc_get_root(doc), "sim_control");
+    const auto now = yyjson_get_uint(yyjson_obj_get(sc, "time"));
+    EXPECT_GT(now, previous);
+    EXPECT_FALSE(yyjson_get_bool(yyjson_obj_get(sc, "finished")));
+    EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(sc, "stop_reason")), "step_complete");
+    yyjson_doc_free(doc);
+    previous = now;
+  }
+}
+
+TEST_F(SvppStudioRunLimitTest, IdleAssertionIsUnevaluatedUntilClockRuns) {
+  {
+    std::ofstream out(path_);
+    out << R"(module delayed;
+  bit clk;
+  p_check: assert property (@(posedge clk) clk == clk);
+  initial begin #300 clk = 1; #1 $finish; end
+endmodule
+)";
+  }
+  ASSERT_TRUE(ctrl_.LoadFile(path_).has_value());
+  for (bool resumed : {false, true}) {
+    if (resumed) {
+      ASSERT_TRUE(ctrl_.DispatchRpc("sim_control", R"({"action":"run_to_end"})").has_value());
+    }
+    const auto report = ctrl_.DispatchRpc("get_assertions", "{}");
+    ASSERT_TRUE(report.has_value());
+    auto* doc = yyjson_read(report->data(), report->size(), 0);
+    ASSERT_NE(doc, nullptr);
+    auto* root = yyjson_doc_get_root(doc);
+    const char* expected = resumed ? "PASS" : "UNEVALUATED";
+    EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(root, "status")), expected) << *report;
+    EXPECT_EQ(yyjson_get_uint(yyjson_obj_get(root, "unevaluated")), resumed ? 0u : 1u);
+    auto* items = yyjson_obj_get(root, "items");
+    EXPECT_EQ(yyjson_arr_size(items), 1u);
+    auto* item = yyjson_arr_get_first(items);
+    EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(item, "status")), expected);
+    EXPECT_EQ(yyjson_is_null(yyjson_obj_get(item, "first_hit_time")), !resumed);
+    yyjson_doc_free(doc);
+  }
+}
+
+TEST_F(SvppStudioRunLimitTest, AssertionRetainsEarliestFailureAcrossSitesAndPasses) {
+  {
+    std::ofstream out(path_);
+    out << R"(module first(input bit clk, ok);
+  check_ok: assert property (@(posedge clk) ok);
+endmodule
+module second(input bit clk);
+  check_ok: assert property (@(posedge clk) clk == clk);
+endmodule
+module top;
+  bit clk, ok;
+  first a(clk, ok);
+  second b(clk);
+  initial begin
+    #1 clk = 1; #1 clk = 0;
+    #1 clk = 1; #1 clk = 0; ok = 1;
+    #1 clk = 1; #1 $finish;
+  end
+endmodule
+)";
+  }
+  const auto load = ctrl_.LoadFile(path_);
+  ASSERT_TRUE(load.has_value()) << load.error().message;
+  const auto report = ctrl_.DispatchRpc("get_assertions", "{}");
+  ASSERT_TRUE(report.has_value());
+  auto* doc = yyjson_read(report->data(), report->size(), 0);
+  ASSERT_NE(doc, nullptr);
+  auto* root = yyjson_doc_get_root(doc);
+  EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(root, "status")), "FAIL") << *report;
+  auto* items = yyjson_obj_get(root, "items");
+  EXPECT_EQ(yyjson_arr_size(items), 2u) << *report;
+  for (size_t i = 0; i < yyjson_arr_size(items); ++i) {
+    auto* item = yyjson_arr_get(items, i);
+    const bool failed = yyjson_get_uint(yyjson_obj_get(item, "fail_count")) != 0;
+    EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(item, "status")), failed ? "FAIL" : "PASS");
+    const auto loc = path_.string() + (failed ? ":2" : ":5");
+    EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(item, "loc")), loc.c_str());
+    EXPECT_EQ(yyjson_get_uint(yyjson_obj_get(item, "pass_count")), failed ? 1u : 3u);
+    if (failed) {
+      EXPECT_EQ(yyjson_get_uint(yyjson_obj_get(item, "fail_count")), 2u);
+      EXPECT_EQ(yyjson_get_uint(yyjson_obj_get(item, "first_fail_time")), 1u);
+      const auto* message = yyjson_get_str(yyjson_obj_get(item, "message"));
+      EXPECT_TRUE(message && std::string_view(message).contains("failed at t=1 ")) << *report;
+    }
+  }
+  yyjson_doc_free(doc);
+}
+
+TEST_F(SvppStudioRunLimitTest, ImmediateFailureAtTimeZeroSurvivesLaterPass) {
+  {
+    std::ofstream out(path_);
+    out << R"(module immediate;
+  bit ok;
+  initial begin
+    repeat (2) begin
+      assert (ok);
+      #1 ok = 1;
+    end
+  end
+endmodule
+)";
+  }
+  ASSERT_TRUE(ctrl_.LoadFile(path_).has_value());
+  const auto report = ctrl_.DispatchRpc("get_assertions", "{}");
+  ASSERT_TRUE(report.has_value());
+  auto* doc = yyjson_read(report->data(), report->size(), 0);
+  ASSERT_NE(doc, nullptr);
+  auto* items = yyjson_obj_get(yyjson_doc_get_root(doc), "items");
+  EXPECT_EQ(yyjson_arr_size(items), 1u);
+  auto* item = yyjson_arr_get_first(items);
+  auto* time = yyjson_obj_get(item, "first_fail_time");
+  EXPECT_TRUE(yyjson_is_uint(time));
+  EXPECT_EQ(yyjson_get_uint(time), 0u);
+  const auto* message = yyjson_get_str(yyjson_obj_get(item, "message"));
+  EXPECT_TRUE(message && std::string_view(message).contains("failed")) << *report;
+  yyjson_doc_free(doc);
+}
+
+TEST_F(SvppStudioRunLimitTest, AssertionSitesOnOneLineRemainDistinct) {
+  {
+    std::ofstream out(path_);
+    out << R"(module two_checks;
+  initial begin assert (0); assert (1); end
+endmodule
+)";
+  }
+  ASSERT_TRUE(ctrl_.LoadFile(path_).has_value());
+  const auto report = ctrl_.DispatchRpc("get_assertions", "{}");
+  ASSERT_TRUE(report.has_value());
+  auto* doc = yyjson_read(report->data(), report->size(), 0);
+  ASSERT_NE(doc, nullptr);
+  auto* items = yyjson_obj_get(yyjson_doc_get_root(doc), "items");
+  EXPECT_EQ(yyjson_arr_size(items), 2u) << *report;
+  EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(yyjson_arr_get_first(items), "status")), "FAIL");
+  EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(yyjson_arr_get_last(items), "status")), "PASS");
+  yyjson_doc_free(doc);
+}
+
+TEST(SvppStudioReliabilityTest, PlainRtlDoesNotInventUvmOrPowerTelemetry) {
+  svpp::studio::StudioController ctrl(std::nullopt, 0);
+  ASSERT_TRUE(ctrl.LoadDemo("x-origin").has_value());
+  const auto uvm = ctrl.DispatchRpc("get_uvm_report", "{}");
+  ASSERT_TRUE(uvm.has_value());
+  auto* udoc = yyjson_read(uvm->data(), uvm->size(), 0);
+  ASSERT_NE(udoc, nullptr);
+  auto* uroot = yyjson_doc_get_root(udoc);
+  EXPECT_TRUE(yyjson_is_false(yyjson_obj_get(uroot, "available")));
+  EXPECT_TRUE(yyjson_is_false(yyjson_obj_get(uroot, "has_uvm_classes")));
+  for (const char* key : {"components", "objections", "ral_registers"}) {
+    auto* list = yyjson_obj_get(uroot, key);
+    EXPECT_TRUE(yyjson_is_arr(list)) << key;
+    EXPECT_EQ(yyjson_arr_size(list), 0u) << key;
+  }
+  yyjson_doc_free(udoc);
+
+  const auto power = ctrl.DispatchRpc("get_power", "{}");
+  ASSERT_TRUE(power.has_value());
+  auto* pdoc = yyjson_read(power->data(), power->size(), 0);
+  ASSERT_NE(pdoc, nullptr);
+  auto* proot = yyjson_doc_get_root(pdoc);
+  EXPECT_TRUE(yyjson_is_false(yyjson_obj_get(proot, "available")));
+  EXPECT_TRUE(yyjson_is_false(yyjson_obj_get(proot, "lint_available")));
+  EXPECT_TRUE(yyjson_is_null(yyjson_obj_get(proot, "active_pst_state")));
+  EXPECT_EQ(yyjson_arr_size(yyjson_obj_get(proot, "domains")), 0u);
+  yyjson_doc_free(pdoc);
+
+  // Live RTL still has real line/toggle data, but no functional collector.
+  const auto cov = ctrl.DispatchRpc("get_coverage", "{}");
+  ASSERT_TRUE(cov.has_value());
+  auto* cdoc = yyjson_read(cov->data(), cov->size(), 0);
+  ASSERT_NE(cdoc, nullptr);
+  auto* root = yyjson_doc_get_root(cdoc);
+  EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(root, "source")), "simulation");
+  EXPECT_TRUE(yyjson_is_num(yyjson_obj_get(root, "overall_pct")));
+  EXPECT_TRUE(yyjson_is_null(yyjson_obj_get(root, "functional_pct")));
+  yyjson_doc_free(cdoc);
+}
+
+TEST_F(SvppStudioRunLimitTest, EmptyDesignCannotExportMeasuredCoverage) {
+  {
+    std::ofstream out(path_);
+    out << "module empty_design; endmodule\n";
+  }
+  ASSERT_TRUE(ctrl_.LoadFile(path_).has_value());
+  const auto result = ctrl_.DispatchRpc("get_coverage", "{}");
+  ASSERT_TRUE(result.has_value());
+  auto* doc = yyjson_read(result->data(), result->size(), 0);
+  ASSERT_NE(doc, nullptr);
+  auto* root = yyjson_doc_get_root(doc);
+  EXPECT_TRUE(yyjson_is_null(yyjson_obj_get(root, "overall_pct")));
+  EXPECT_TRUE(yyjson_is_false(yyjson_obj_get(root, "ucis_available")));
+  EXPECT_EQ(yyjson_obj_get(root, "ucis_xml_preview"), nullptr);
+  yyjson_doc_free(doc);
+  const auto xml = path_.string() + ".xml";
+  EXPECT_FALSE(ctrl_.ExportUcisToPath(xml).has_value());
+  EXPECT_FALSE(std::filesystem::exists(xml));
+}
+
+TEST(SvppStudioReliabilityTest, OfflineCoverageCountsOnlyObservedBitDirections) {
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("svpp_offline_coverage_" + std::to_string(getpid()));
+  ASSERT_TRUE(std::filesystem::create_directory(dir));
+  const auto vcd = dir / "counter.vcd";
+  const auto ucis = dir / "counter.xml";
+  {
+    std::ofstream out(vcd);
+    out << R"($timescale 1ps $end
+$scope module counter $end
+$var reg 4 ! count $end
+$upscope $end
+$enddefinitions $end
+#0
+$dumpvars
+bxxxx !
+$end
+#1
+b0000 !
+#2
+b0010 !
+#3
+b0100 !
+#4
+b01xz !
+#5
+b0111 !
+)";
+  }
+  svpp::studio::StudioController ctrl(std::nullopt, 0);
+  ASSERT_TRUE(ctrl.LoadFile(vcd).has_value());
+  const auto result = ctrl.DispatchRpc("get_coverage", "{}");
+  ASSERT_TRUE(result.has_value());
+  auto* doc = yyjson_read(result->data(), result->size(), 0);
+  ASSERT_NE(doc, nullptr);
+  auto* root = yyjson_doc_get_root(doc);
+  EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(root, "source")), "waveform");
+  EXPECT_TRUE(yyjson_is_null(yyjson_obj_get(root, "overall_pct")));
+  EXPECT_TRUE(yyjson_is_null(yyjson_obj_get(root, "functional_pct")));
+  EXPECT_TRUE(yyjson_is_true(yyjson_obj_get(root, "ucis_available")));
+  auto* code = yyjson_obj_get(root, "code_coverage");
+  for (const char* key : {"line", "branch", "fsm"}) {
+    EXPECT_TRUE(yyjson_is_null(yyjson_obj_get(yyjson_obj_get(code, key), "pct"))) << key;
+  }
+  auto* toggle = yyjson_obj_get(code, "toggle");
+  EXPECT_EQ(yyjson_get_uint(yyjson_obj_get(toggle, "covered")), 3u);
+  EXPECT_EQ(yyjson_get_uint(yyjson_obj_get(toggle, "total")), 8u);
+  EXPECT_DOUBLE_EQ(yyjson_get_real(yyjson_obj_get(toggle, "pct")), 37.5);
+  const auto* preview = yyjson_get_str(yyjson_obj_get(root, "ucis_xml_preview"));
+  EXPECT_NE(preview, nullptr);
+  const std::string xml_preview = preview == nullptr ? "" : preview;
+  yyjson_doc_free(doc);
+
+  ASSERT_TRUE(ctrl.ExportUcisToPath(ucis).has_value());
+  std::ifstream in(ucis);
+  std::ostringstream content;
+  content << in.rdbuf();
+  const std::string xml = content.str();
+  EXPECT_EQ(xml.find("testStatus=\"true\""), std::string::npos);
+  for (const auto* report : {&xml_preview, &xml}) {
+    EXPECT_FALSE(report->contains("simtime="));
+    EXPECT_FALSE(report->contains("timeunit="));
+    EXPECT_FALSE(report->contains("moduleName="));
+    EXPECT_FALSE(report->contains("writtenTime="));
+    EXPECT_NE(report->find("<toggleObject name=\"counter.count\""), std::string::npos);
+    for (unsigned b = 0; b < 4; ++b) {
+      const auto start = report->find("<toggleBit bit=\"" + std::to_string(b) + "\"");
+      ASSERT_NE(start, std::string::npos);
+      const auto bit = report->substr(start, report->find("</toggleBit>", start) - start);
+      EXPECT_NE(
+          bit.find("name=\"0->1\" coverageCount=\"" + std::to_string(b == 1 || b == 2) + "\""),
+          std::string::npos);
+      EXPECT_NE(bit.find("name=\"1->0\" coverageCount=\"" + std::to_string(b == 1) + "\""),
+                std::string::npos);
+    }
+  }
+  std::filesystem::remove_all(dir);
 }
 
 TEST(SvppStudioReliabilityTest, WaveformWindowHonorsZoomedViewportEndTime) {

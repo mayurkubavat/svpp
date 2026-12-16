@@ -186,6 +186,28 @@ Status Lowerer::CheckMemberVisibility(std::string_view member_name,
   return OkStatus();
 }
 
+// §8.25. A value parameter denotes the same constant whether referenced by
+// a method or through a handle of that specialization, including null handles.
+ir::IrExprPtr Lowerer::ClassParameter(ClassId cid, const std::string& name, SourceLoc loc) const {
+  for (size_t depth = 0; cid.IsValid() && depth < class_param_envs_.size(); ++depth) {
+    const auto& env = class_param_envs_[cid.Index()];
+    if (const auto it = env.val_params.find(name); it != env.val_params.end()) {
+      return std::make_unique<ir::IrExpr>(
+          ir::IrExpr{.node = ir::ConstExpr{.value = it->second}, .loc = loc});
+    }
+    if (const auto it = env.str_params.find(name); it != env.str_params.end()) {
+      return std::make_unique<ir::IrExpr>(
+          ir::IrExpr{.node = ir::StringConstExpr{.value = it->second}, .loc = loc});
+    }
+    const auto& cls = design_.classes[cid.Index()];
+    if (cls.field_index.contains(name) || cls.static_fields.contains(name)) {
+      break;
+    }
+    cid = cls.base_class;
+  }
+  return nullptr;
+}
+
 Status Lowerer::CheckFieldAccess(const ir::SimClassDef& cdef, std::string_view field_name,
                                  SourceLoc loc) const {
   if (const auto fit = cdef.field_index.find(std::string(field_name));
@@ -217,6 +239,381 @@ Status Lowerer::CheckMethodAccess(const ir::SimClassDef& cdef, std::string_view 
   return OkStatus();
 }
 
+void Lowerer::IndexClassSyntax(std::span<const lang::Token> tokens,
+                               std::span<const lang::ModuleItem> unit_items) {
+  for (const auto& item : unit_items) {
+    if (const auto* td = std::get_if<lang::TypedefDecl>(&item.node)) {
+      unit_type_names_.insert(td->name);
+    }
+  }
+  // The SDK stores empty parameter lists and omitted parameter lists identically.
+  // Record bare prefixes in the preprocessed token stream. Resolve the meaning
+  // of each prefix later, in its actual lexical context.
+  using K = lang::TokenKind;
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    const auto& token = tokens[i];
+    if (token.Is(K::kKwClass) || token.Is(K::kKwInterface) || token.Is(K::kKwVirtual)) {
+      class_decl_order_.push_back(token.loc);
+    }
+    if (token.Is(K::kIdent) && i + 1u < tokens.size() && tokens[i + 1u].Is(K::kDoubleColon)) {
+      if (elab_.packages.contains(token.text) &&
+          (i + 3u >= tokens.size() || !tokens[i + 3u].Is(K::kDoubleColon))) {
+        continue;
+      }
+      bare_class_scopes_.insert({token.loc.file, token.loc.line, token.loc.column});
+    }
+  }
+}
+
+Status Lowerer::CheckClassScope(const lang::IdentExpr& id, std::optional<size_t> sidx,
+                                SourceLoc loc) const {
+  if (!bare_class_scopes_.contains({loc.file, loc.line, loc.column}) || id.scope_chain.empty()) {
+    return OkStatus();
+  }
+  const size_t index = elab_.packages.contains(id.scope_chain[0].name) ? 1u : 0u;
+  if (index >= id.scope_chain.size() || !id.scope_chain[index].param_args.empty()) {
+    return OkStatus();
+  }
+  const auto& name = id.scope_chain[index].name;
+  const auto target = LookupClassByName(name, sidx);
+  if (!target || class_ast_by_id_[target->Index()]->params.empty()) {
+    return OkStatus();
+  }
+  if (current_class_.IsValid() &&
+      class_ast_by_id_[current_class_.Index()] == class_ast_by_id_[target->Index()]) {
+    return OkStatus();
+  }
+  return std::unexpected(
+      Error::Make(ErrorCode::kElaboration,
+                  fmt::format("parameterized class '{}' requires explicit specialization before "
+                              "'::' outside its scope (IEEE 1800 §8.25.1)",
+                              name),
+                  loc));
+}
+
+namespace {
+using Bindings = std::unordered_map<std::string, lang::ClassSpecArg>;
+
+struct InterfaceMethod {
+  const lang::SubprogramDecl* decl;
+  lang::ResolvedType result;
+  std::vector<lang::ResolvedType> args;
+};
+
+// §6.22.1(e). A predefined integer matches a simple vector of the same
+// width, sign and state space only with canonical [width-1:0] bounds.
+void NormalizeInterfaceType(lang::ResolvedType& t) {
+  using K = lang::BaseTypeKind;
+  if (t.kind == K::kByte || t.kind == K::kShortint || t.kind == K::kInt || t.kind == K::kLongint ||
+      t.kind == K::kInteger || t.kind == K::kTime) {
+    t.kind = t.four_state ? K::kLogic : K::kBit;
+    t.msb = static_cast<int32_t>(t.width) - 1;
+    t.lsb = 0;
+  }
+}
+
+bool SameInterfaceType(const lang::ResolvedType& a, const lang::ResolvedType& b) {
+  if (a.kind != b.kind || a.width != b.width || a.is_signed != b.is_signed ||
+      a.four_state != b.four_state || a.is_shortreal != b.is_shortreal) {
+    return false;
+  }
+  if (a.kind == lang::BaseTypeKind::kBit || a.kind == lang::BaseTypeKind::kLogic) {
+    return a.msb == b.msb && a.lsb == b.lsb;
+  }
+  return a.type_name == b.type_name;
+}
+
+// §8.20. Default argument expressions may differ but their presence must agree.
+bool SameInterfaceFormals(const InterfaceMethod& a, const InterfaceMethod& b) {
+  if (a.decl->is_task != b.decl->is_task || a.args.size() != b.args.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.args.size(); ++i) {
+    const auto& lhs = a.decl->args[i];
+    const auto& rhs = b.decl->args[i];
+    if (lhs.name != rhs.name || lhs.dir != rhs.dir || lhs.is_const != rhs.is_const ||
+        (lhs.default_value == nullptr) != (rhs.default_value == nullptr) ||
+        lhs.unpacked_dims.size() != rhs.unpacked_dims.size() ||
+        !SameInterfaceType(a.args[i], b.args[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+}  // namespace
+
+Status Lowerer::ValidateInterfaceContracts(ClassId cid) const {
+  const auto& root = *class_ast_by_id_[cid.Index()];
+  if (root.implements_list.empty() && (!root.is_interface_class || root.base_name.empty())) {
+    return OkStatus();
+  }
+  const auto* owner = class_owner_inst_by_id_[cid.Index()];
+  std::optional<size_t> scope;
+  if (owner) {
+    for (size_t i = 0; i < scopes_.size(); ++i) {
+      if (scopes_[i].elab == owner) {
+        scope = i;
+        break;
+      }
+    }
+  }
+  auto resolve_type = [&](const lang::DataType& type, const Bindings& env, ClassId context) {
+    if (type.kind == lang::BaseTypeKind::kNamed && type.package_name.empty()) {
+      const auto it = env.find(type.type_name);
+      if (it != env.end() && it->second.is_type) {
+        return it->second.type_val;
+      }
+      for (size_t depth = 0; context.IsValid() && depth < design_.classes.size(); ++depth) {
+        const auto& aliases = class_param_envs_[context.Index()].typedefs;
+        if (const auto td = aliases.find(type.type_name); td != aliases.end()) {
+          return td->second;
+        }
+        context = design_.classes[context.Index()].base_class;
+      }
+    }
+    return ResolveAstTypeQuick(type, scope);
+  };
+
+  // Normalize named, positional and omitted arguments in declaration order.
+  // Forwarding a parameter through an intermediate interface must preserve
+  // the actual type of the original specialization on that inheritance path.
+  auto specialize = [&](ClassId parent, const auto& args, const Bindings& env, ClassId context,
+                        Bindings& bindings) {
+    const auto& params = class_ast_by_id_[parent.Index()]->params;
+    std::vector<lang::ClassSpecArg> actuals;
+    std::string bounds;
+    for (size_t n = 0; n < params.size(); ++n) {
+      const auto& formal = params[n];
+      const lang::ClassParamArg* actual = nullptr;
+      for (size_t j = 0; j < args.size(); ++j) {
+        if (args[j].param_name.empty() ? j == n : args[j].param_name == formal.name) {
+          actual = &args[j];
+          break;
+        }
+      }
+      const lang::Expr* expr = actual ? actual->expr_val.get() : formal.default_value.get();
+      const auto& from = actual ? env : bindings;
+      lang::ClassSpecArg arg;
+      arg.is_type = formal.is_type_param;
+      if (expr) {
+        const auto* id = std::get_if<lang::IdentExpr>(&expr->node);
+        if (id && from.contains(id->name)) {
+          arg = from.at(id->name);
+        } else if (id && formal.is_type_param) {
+          lang::DataType t;
+          t.kind = lang::BaseTypeKind::kNamed;
+          t.type_name = id->name;
+          t.package_name = id->package_scope;
+          arg.type_val = resolve_type(t, from, context);
+        } else if (const auto* str = std::get_if<lang::StringLiteralExpr>(&expr->node)) {
+          arg.is_string = true;
+          arg.string_val = str->value;
+        } else if (auto value = EvalStaticLogic(*expr, scope.value_or(0)); value.has_value()) {
+          arg.value_val = *value;
+        }
+      } else if (formal.is_type_param) {
+        arg.type_val = actual && actual->type_val ? resolve_type(*actual->type_val, from, context)
+                                                  : resolve_type(formal.type, from, parent);
+      }
+      bindings.emplace(formal.name, arg);
+      if (arg.is_type) {
+        NormalizeInterfaceType(arg.type_val);
+        // The SDK name records width but omits index direction and bounds.
+        if (arg.type_val.kind == lang::BaseTypeKind::kBit ||
+            arg.type_val.kind == lang::BaseTypeKind::kLogic) {
+          bounds += fmt::format("[{}:{}]", arg.type_val.msb, arg.type_val.lsb);
+        }
+      }
+      actuals.push_back(std::move(arg));
+    }
+    return lang::FormatClassSpecMangledName(design_.classes[parent.Index()].name, actuals) + bounds;
+  };
+  auto signature = [&](const lang::SubprogramDecl& m, const Bindings& env, ClassId context) {
+    InterfaceMethod sig{
+        .decl = &m, .result = resolve_type(m.return_type, env, context), .args = {}};
+    NormalizeInterfaceType(sig.result);
+    for (const auto& a : m.args) {
+      sig.args.push_back(resolve_type(a.type, env, context));
+      NormalizeInterfaceType(sig.args.back());
+    }
+    return sig;
+  };
+  auto compatible = [&](const InterfaceMethod& impl, const InterfaceMethod& base) {
+    if (!SameInterfaceFormals(impl, base)) {
+      return false;
+    }
+    if (impl.decl->is_task || SameInterfaceType(impl.result, base.result)) {
+      return true;
+    }
+    const auto derived = LookupClassByName(impl.result.type_name, scope);
+    const auto ancestor = LookupClassByName(base.result.type_name, scope);
+    return derived && ancestor && IsSubclassOrSame(*derived, *ancestor);
+  };
+  using Names = std::unordered_map<std::string, std::string>;
+  std::unordered_map<std::string, InterfaceMethod> methods;
+  std::unordered_set<size_t> active;
+  std::unordered_map<std::string, Names> cache;
+  auto collect = [&](auto&& self, ClassId current, const Bindings& env,
+                     const std::string& key) -> Result<Names> {
+    if (const auto hit = cache.find(key); hit != cache.end()) {
+      return hit->second;
+    }
+    const auto& cls = *class_ast_by_id_[current.Index()];
+    if (!active.insert(current.Index()).second) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kElaboration, "circular interface class inheritance", cls.loc));
+    }
+    Names names;
+    for (const auto& param : cls.params)
+      names.emplace(param.name, key);
+    for (const auto& param : cls.local_params)
+      names.emplace(param.name, key);
+    for (const auto& td : cls.typedefs)
+      names.emplace(td.name, key);
+    auto inherit = [&](const std::string& name, const auto& args, SourceLoc where) -> Status {
+      if (std::ranges::any_of(cls.params,
+                              [&](const auto& p) { return p.is_type_param && p.name == name; })) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kElaboration,
+            fmt::format(
+                "type parameter '{}' cannot serve as an interface class base (IEEE 1800 §8.26.4)",
+                name),
+            where));
+      }
+      const size_t sep = name.rfind("::");
+      const auto parent =
+          LookupClassByName(sep == std::string::npos ? name : name.substr(sep + 2u), scope);
+      if (!parent || !design_.classes[parent->Index()].is_interface_class) {
+        return OkStatus();
+      }
+      const auto base_loc = class_ast_by_id_[parent->Index()]->loc;
+      const auto before = std::ranges::find(class_decl_order_, cls.loc);
+      const auto after = std::ranges::find(class_decl_order_, base_loc);
+      if (after != class_decl_order_.end() && after > before) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kElaboration,
+            fmt::format(
+                "interface class '{}' must be declared before use as a base (IEEE 1800 §8.26.4)",
+                name),
+            where));
+      }
+      Bindings next;
+      const auto identity = specialize(*parent, args, env, current, next);
+      SVPP_ASSIGN_OR_RETURN(Names inherited, self(self, *parent, next, identity));
+      for (const auto& [symbol, origin] : inherited) {
+        const auto [it, inserted] = names.emplace(symbol, origin);
+        // §8.26.6.2–3. A locally redeclared member resolves a collision.
+        // A common ancestor contributes its declaration just once.
+        if (!inserted && cls.is_interface_class && it->second != origin && it->second != key) {
+          return std::unexpected(
+              Error::Make(ErrorCode::kElaboration,
+                          fmt::format("inherited interface class declaration '{}' conflicts in "
+                                      "'{}' (IEEE 1800 §8.26.6.2)",
+                                      symbol, cls.name),
+                          where));
+        }
+      }
+      return OkStatus();
+    };
+    if (cls.is_interface_class && !cls.base_name.empty()) {
+      SVPP_RETURN_IF_ERROR(inherit(cls.base_name, cls.base_param_args, cls.loc));
+      for (const auto& ref : cls.extra_bases) {
+        SVPP_RETURN_IF_ERROR(inherit(ref.name, ref.param_args, ref.loc));
+      }
+    }
+    for (const auto& ref : cls.implements_list) {
+      SVPP_RETURN_IF_ERROR(inherit(ref.name, ref.param_args, ref.loc));
+    }
+    if (cls.is_interface_class) {
+      for (const auto& m : cls.methods) {
+        auto sig = signature(m, env, current);
+        auto [it, inserted] = methods.try_emplace(m.name, sig);
+        if (!inserted && !compatible(sig, it->second)) {
+          if (!compatible(it->second, sig)) {
+            return std::unexpected(Error::Make(
+                ErrorCode::kElaboration,
+                fmt::format(
+                    "conflicting interface class prototypes for '{}' in '{}' (IEEE 1800 §8.26.6.1)",
+                    m.name, root.name),
+                root.loc));
+          }
+        } else if (!inserted) {
+          it->second = std::move(sig);
+        }
+      }
+    }
+    active.erase(current.Index());
+    cache.emplace(key, names);
+    return names;
+  };
+  Bindings root_args;
+  for (const auto& [name, type] : class_param_envs_[cid.Index()].type_params) {
+    root_args[name].is_type = true;
+    root_args[name].type_val = type;
+  }
+  SVPP_ASSIGN_OR_RETURN(Names members,
+                        collect(collect, cid, root_args, design_.classes[cid.Index()].name));
+  if (root.is_interface_class) {
+    return OkStatus();
+  }
+
+  // Implementing an interface class does not bring its typedefs into scope.
+  // Accept lexical declarations, imported types and ordinary class inheritance.
+  auto check_type = [&](const lang::DataType& type) -> Status {
+    const std::string name = type.type_name;
+    if (type.kind != lang::BaseTypeKind::kNamed || !type.package_name.empty() ||
+        !members.contains(name) || unit_type_names_.contains(name) ||
+        (owner && owner->typedefs.contains(name))) {
+      return OkStatus();
+    }
+    auto visible = [&](const std::string& pkg) {
+      auto it = elab_.package_typedefs.find(pkg);
+      return it != elab_.package_typedefs.end() && it->second.contains(name);
+    };
+    auto imports = [&](const auto& list) {
+      return std::ranges::any_of(list, [&](const auto& imp) {
+        return (imp.symbol_name == "*" || imp.symbol_name == name) && visible(imp.package_name);
+      });
+    };
+    if (visible(class_pkg_by_id_[cid.Index()]) || imports(elab_.unit_imports) ||
+        imports(root.imports) || LookupClassByName(name, scope)) {
+      return OkStatus();
+    }
+    ClassId base = cid;
+    for (size_t guard = 0; guard < design_.classes.size() && base.IsValid(); ++guard) {
+      const auto& context = class_param_envs_[base.Index()];
+      if (context.typedefs.contains(name) || context.type_params.contains(name)) {
+        return OkStatus();
+      }
+      base = design_.classes[base.Index()].base_class;
+    }
+    return std::unexpected(Error::Make(
+        ErrorCode::kElaboration,
+        fmt::format("type '{}' is not inherited through implements in '{}' (IEEE 1800 §8.26.3)",
+                    name, root.name),
+        type.loc));
+  };
+  for (const auto& f : root.fields) {
+    SVPP_RETURN_IF_ERROR(check_type(f.type));
+  }
+  for (const auto& m : root.methods) {
+    SVPP_RETURN_IF_ERROR(check_type(m.return_type));
+    for (const auto& a : m.args) {
+      SVPP_RETURN_IF_ERROR(check_type(a.type));
+    }
+    if (auto it = methods.find(m.name);
+        it != methods.end() && !compatible(signature(m, root_args, cid), it->second)) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kElaboration,
+                      fmt::format("implementation of '{}' does not match interface class prototype "
+                                  "(IEEE 1800 §8.26.6.1)",
+                                  m.name),
+                      m.loc));
+    }
+  }
+  return OkStatus();
+}
+
 Status Lowerer::ValidateClassHierarchy() {
   for (size_t ci = 0; ci < design_.classes.size(); ++ci) {
     const lang::ClassDecl* cast = class_ast_by_id_[ci];
@@ -238,6 +635,13 @@ Status Lowerer::ValidateClassHierarchy() {
           RecordLowerError(err);
         }
       }
+    }
+
+    if (auto status = ValidateInterfaceContracts(cdef.id); !status.has_value()) {
+      if (!Recovering()) {
+        return status;
+      }
+      RecordLowerError(status.error(), DiagnosticCode::kElabInterfaceClassConformance);
     }
 
     // Skip unspecialized parameterized class templates for subclass completeness checks.

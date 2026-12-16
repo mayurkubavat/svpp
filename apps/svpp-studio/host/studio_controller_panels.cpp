@@ -16,9 +16,10 @@
 #include <yyjson.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -49,13 +50,15 @@ void AddOptStr(yyjson_mut_doc* d, yyjson_mut_val* obj, const char* key, std::str
 
 yyjson_mut_val* BuildMetricObj(yyjson_mut_doc* d, uint64_t covered, uint64_t total) {
   yyjson_mut_val* o = yyjson_mut_obj(d);
-  const double pct =
-      (total == 0u)
-          ? 100.0
-          : std::round((static_cast<double>(covered) * 1000.0) / static_cast<double>(total)) / 10.0;
   yyjson_mut_obj_add_uint(d, o, "covered", covered);
   yyjson_mut_obj_add_uint(d, o, "total", total);
-  yyjson_mut_obj_add_real(d, o, "pct", pct);
+  if (total == 0u) {
+    yyjson_mut_obj_add_null(d, o, "pct");
+  } else {
+    const double pct =
+        std::round(static_cast<double>(covered) * 1000.0 / static_cast<double>(total)) / 10.0;
+    yyjson_mut_obj_add_real(d, o, "pct", pct);
+  }
   return o;
 }
 
@@ -96,28 +99,166 @@ std::string_view AssertionStatusStr(sim::AssertionOutcome o) {
   return "PASS";
 }
 
-Logic4 ParseStudioLogicLiteral(std::string_view raw, uint32_t width, bool is_signed) {
-  if (raw.find('\'') != std::string_view::npos) {
-    if (auto lv = Logic4::ParseSvLiteral(raw); lv.has_value()) {
-      return lv->Resize(width, is_signed);
-    }
+// Validate the entire token before resizing it. The SDK masks high digits to the
+// literal width and accepts whitespace within numbers, both unsafe for interactive edits.
+std::optional<Logic4> ParseStudioLogicLiteral(std::string_view raw, uint32_t width,
+                                              bool is_signed) {
+  if (width == 0u || raw.empty() || raw.find_first_of(" \t\n\r\v\f") != std::string_view::npos) {
+    return std::nullopt;
   }
-  if (raw == "x" || raw == "X") {
+  if (raw == "x" || raw == "X" || raw == "'x" || raw == "'X") {
     return Logic4::AllX(width, is_signed);
   }
-  if (raw == "z" || raw == "Z") {
+  if (raw == "z" || raw == "Z" || raw == "'z" || raw == "'Z" || raw == "'?") {
     return Logic4::AllZ(width, is_signed);
   }
-  const std::string s(raw);
-  char* end = nullptr;
-  const long long v = std::strtoll(s.c_str(), &end, 0);
-  if (end != s.c_str() && *end == '\0') {
-    return Logic4::FromI64(width, static_cast<int64_t>(v), is_signed);
+  if (raw == "'0" || raw == "'1") {
+    return Logic4::FromI64(width, raw == "'0" ? 0 : -1, is_signed);
   }
-  return Logic4::Zero(width, is_signed);
+
+  const size_t tick = raw.find('\'');
+  if (tick == std::string_view::npos) {
+    if (raw.front() == '-') {
+      int64_t value = 0;
+      const auto [end, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), value);
+      if (ec != std::errc{} || end != raw.data() + raw.size() ||
+          (width < 64u && value < -static_cast<int64_t>(uint64_t{1} << (width - 1u)))) {
+        return std::nullopt;
+      }
+      return Logic4::FromI64(width, value, is_signed);
+    }
+    if (raw.starts_with('+')) {
+      raw.remove_prefix(1);
+    }
+    const bool hex = raw.starts_with("0x") || raw.starts_with("0X");
+    if (hex) {
+      raw.remove_prefix(2);
+    }
+    uint64_t value = 0;
+    const auto [end, ec] =
+        std::from_chars(raw.data(), raw.data() + raw.size(), value, hex ? 16 : 10);
+    if (ec != std::errc{} || end != raw.data() + raw.size() ||
+        (width < 64u && (value >> width) != 0u)) {
+      return std::nullopt;
+    }
+    return Logic4::FromU64(width, value, is_signed);
+  }
+
+  uint32_t literal_width = width;
+  if (tick != 0u) {
+    const auto size = raw.substr(0, tick);
+    const auto [end, ec] = std::from_chars(size.data(), size.data() + size.size(), literal_width);
+    if (ec != std::errc{} || end != size.data() + size.size() || literal_width == 0u) {
+      return std::nullopt;
+    }
+  }
+  auto body = raw.substr(tick + 1);
+  if (body.starts_with('s') || body.starts_with('S')) {
+    body.remove_prefix(1);
+  }
+  if (body.size() < 2u || !std::string_view("bBoOdDhH").contains(body.front()) || body[1] == '_' ||
+      body.size() > std::numeric_limits<uint32_t>::max() / 4u) {
+    return std::nullopt;
+  }
+  // Bound allocation by input length and the destination, never the supplied width.
+  // Four bits per digit cover all radices except decimal, which parses as uint64_t.
+  const uint32_t kept = std::min(width, literal_width);
+  const uint32_t check_width = std::max({kept, 64u, static_cast<uint32_t>(body.size()) * 4u});
+  const auto parsed = Logic4::ParseSvLiteral(fmt::format("{}{}", check_width, raw.substr(tick)));
+  if (!parsed) {
+    return std::nullopt;
+  }
+  // Only discard zero padding or a uniform sign/X/Z extension. A signed literal
+  // still cannot contain significant digits beyond its own declared width.
+  if (kept < check_width) {
+    const Bit4 pad = parsed->Bit(kept);
+    if (pad != Bit4::kZero && pad != parsed->Bit(kept - 1u)) {
+      return std::nullopt;
+    }
+    if (pad == Bit4::kOne && !parsed->IsSigned()) {
+      return std::nullopt;
+    }
+    for (uint32_t i = kept; i < check_width; ++i) {
+      const Bit4 expected = (i >= literal_width && pad == Bit4::kOne) ? Bit4::kZero : pad;
+      if (parsed->Bit(i) != expected) {
+        return std::nullopt;
+      }
+    }
+  }
+  return parsed->Resize(kept, parsed->IsSigned())
+      .Resize(width, parsed->IsSigned())
+      .Resize(width, is_signed);
 }
 
 }  // namespace
+
+std::optional<sim::CodeCoverageReport> StudioController::BuildCodeCoverageReportUnlocked() const {
+  if (code_cov_ != nullptr) {
+    auto rep = code_cov_->BuildReport();
+    if (rep.line_summary.total || rep.branch_summary.total || rep.toggle_summary.total ||
+        rep.fsm_state_summary.total || rep.fsm_transition_summary.total) {
+      return rep;
+    }
+    return std::nullopt;
+  }
+  // Adjacent retained samples in a compacted trace need not be adjacent in the run.
+  if (wavedb_.IsTruncated() || wavedb_.DroppedTransitions() != 0u) {
+    return std::nullopt;
+  }
+  // Use the live collector's per-bit 0->1 and 1->0 rules. Never turn an X/Z
+  // boundary, an analog sample, or a missing signal history into a binary edge.
+  const auto& records = wavedb_.Signals();
+  sim::CodeCoverageCollector collector(design_);
+  for (const auto& rec : records) {
+    if (rec.is_real) {
+      continue;
+    }
+    for (size_t i = 1; i < rec.transitions.size(); ++i) {
+      collector.RecordSignalChange(rec.id, rec.transitions[i - 1u].value, rec.transitions[i].value);
+    }
+  }
+  auto rep = collector.BuildReport();
+  std::erase_if(rep.toggles, [&](const sim::ToggleSignalCov& item) {
+    const auto& rec = records[item.signal.Index()];
+    return rec.is_real || rec.transitions.empty();
+  });
+  rep.toggle_summary = {};
+  for (const auto& item : rep.toggles) {
+    rep.toggle_summary.covered += item.covered_bins;
+    rep.toggle_summary.total += item.total_bins;
+  }
+  if (rep.toggle_summary.total == 0u) {
+    return std::nullopt;
+  }
+  rep.toggle_summary.pct = 100.0 * static_cast<double>(rep.toggle_summary.covered) /
+                           static_cast<double>(rep.toggle_summary.total);
+  return rep;
+}
+
+Status StudioController::ExportUcisToPath(const std::filesystem::path& path) {
+  std::optional<sim::CodeCoverageReport> rep;
+  {
+    const std::scoped_lock lk(mu_);
+    rep = BuildCodeCoverageReportUnlocked();
+    if (rep && kernel_ && code_cov_) {
+      rep->SetRunContext(design_, kernel_->CurrentTime());
+    }
+  }
+  if (!rep) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kInvalidOption, "no measured coverage available for export"));
+  }
+  SVPP_RETURN_IF_ERROR(sim::WriteCodeCoverageUcisXml(*rep, path.string(), nullptr));
+  {
+    const std::scoped_lock lk(mu_);
+    console_.push_back(ConsoleLine{
+        .source = "coverage",
+        .headline = fmt::format("Exported UCIS XML {}", path.filename().string()),
+        .detail = path.string(),
+    });
+  }
+  return OkStatus();
+}
 
 void StudioController::SyncBreakpointsToKernelUnlocked() {
   if (kernel_ == nullptr) {
@@ -134,7 +275,8 @@ void StudioController::SyncBreakpointsToKernelUnlocked() {
       if (!bp.condition_value.empty()) {
         if (const auto sid = design_.FindSignal(bp.signal); sid.has_value()) {
           const auto& meta = design_.signals[sid->Index()];
-          match_v = ParseStudioLogicLiteral(bp.condition_value, meta.width, meta.is_signed);
+          match_v = ParseStudioLogicLiteral(bp.condition_value, meta.width, meta.is_signed)
+                        .value_or(Logic4::Zero(meta.width, meta.is_signed));
         }
       }
       if (auto wid = dbg.AddWatchpoint(design_, bp.signal, std::move(match_v)); wid.has_value()) {
@@ -176,30 +318,10 @@ std::optional<Result<std::string>> StudioController::TryHandlePanelRpc(std::stri
     yyjson_mut_val* root = yyjson_mut_obj(d);
     yyjson_mut_doc_set_root(d, root);
 
-    // Real RTL code coverage (Line / Branch / Toggle / FSM) from `CodeCoverageCollector`.
-    sim::CodeCoverageReport code_rep;
-    if (code_cov_ != nullptr) {
-      code_rep = code_cov_->BuildReport();
-    } else {
-      // Waveform-only (.vcd/.fst) fallback: compute toggle stats from WaveDb.
-      uint64_t total_bins = 0;
-      uint64_t cov_bins = 0;
-      for (const auto& sig : design_.signals) {
-        total_bins += static_cast<uint64_t>(sig.width) * 2u;
-        const auto hist = wavedb_.QueryWaveWindow(sig.full_path, 0, last_run_.end_time);
-        if (!hist.series.empty() && hist.series.front().total_transitions > 1u) {
-          cov_bins += static_cast<uint64_t>(sig.width) * 2u;
-        }
-      }
-      code_rep.toggle_summary.covered = cov_bins;
-      code_rep.toggle_summary.total = total_bins;
-      code_rep.toggle_summary.pct =
-          (total_bins == 0u)
-              ? 100.0
-              : (100.0 * static_cast<double>(cov_bins) / static_cast<double>(total_bins));
-      code_rep.overall_pct = code_rep.toggle_summary.pct;
-    }
-
+    const auto measured = BuildCodeCoverageReportUnlocked();
+    const sim::CodeCoverageReport empty;
+    const auto& code_rep = measured ? *measured : empty;
+    AddStr(d, root, "source", code_cov_ ? "simulation" : "waveform");
     const uint64_t fsm_cov =
         code_rep.fsm_state_summary.covered + code_rep.fsm_transition_summary.covered;
     const uint64_t fsm_tot =
@@ -218,75 +340,27 @@ std::optional<Result<std::string>> StudioController::TryHandlePanelRpc(std::stri
     yyjson_mut_obj_add_val(d, code_cov, "fsm", BuildMetricObj(d, fsm_cov, fsm_tot));
     yyjson_mut_obj_add_val(d, root, "code_coverage", code_cov);
 
-    yyjson_mut_val* cgs = yyjson_mut_arr(d);
-    double cg_pct_sum = 0.0;
-    for (const auto& cg : design_.covergroups) {
-      yyjson_mut_val* cgo = yyjson_mut_obj(d);
-      AddStr(d, cgo, "name", cg.name);
-      yyjson_mut_obj_add_uint(d, cgo, "samples", last_run_.delta_count > 0u ? 1u : 0u);
-      yyjson_mut_val* cps = yyjson_mut_arr(d);
-      uint64_t hit_bins = 0;
-      uint64_t all_bins = 0;
-      for (const auto& cp : cg.spec.coverpoints) {
-        yyjson_mut_val* cpo = yyjson_mut_obj(d);
-        AddStr(d, cpo, "name", cp.name);
-        yyjson_mut_val* bins = yyjson_mut_arr(d);
-        uint64_t cp_hit = 0;
-        for (const auto& b : cp.bins) {
-          yyjson_mut_val* bo = yyjson_mut_obj(d);
-          AddStr(d, bo, "name", b.name);
-          const uint64_t hits = (last_run_.delta_count > 0u) ? 1u : 0u;
-          const uint64_t goal = cp.options.at_least.value_or(1u);
-          const double bpct = (hits >= goal) ? 100.0 : 0.0;
-          if (hits >= goal) {
-            ++cp_hit;
-            ++hit_bins;
-          }
-          ++all_bins;
-          yyjson_mut_obj_add_uint(d, bo, "hits", hits);
-          yyjson_mut_obj_add_uint(d, bo, "goal", goal);
-          yyjson_mut_obj_add_real(d, bo, "pct", bpct);
-          yyjson_mut_obj_add_bool(d, bo, "illegal", b.kind == ir::BinKind::kIllegal);
-          yyjson_mut_arr_append(bins, bo);
-        }
-        const double cp_pct =
-            cp.bins.empty()
-                ? 100.0
-                : (static_cast<double>(cp_hit) * 100.0 / static_cast<double>(cp.bins.size()));
-        yyjson_mut_obj_add_real(d, cpo, "pct", cp_pct);
-        yyjson_mut_obj_add_val(d, cpo, "bins", bins);
-        yyjson_mut_arr_append(cps, cpo);
-      }
-      const double cg_pct =
-          all_bins == 0u ? 100.0
-                         : (static_cast<double>(hit_bins) * 100.0 / static_cast<double>(all_bins));
-      cg_pct_sum += cg_pct;
-      yyjson_mut_obj_add_real(d, cgo, "pct", cg_pct);
-      yyjson_mut_obj_add_val(d, cgo, "coverpoints", cps);
-      yyjson_mut_obj_add_val(d, cgo, "crosses", yyjson_mut_arr(d));
-      yyjson_mut_arr_append(cgs, cgo);
+    // Desktop kernels have no functional coverage collector. A declaration or
+    // an elapsed delta cycle provides no evidence of a sampled bin.
+    yyjson_mut_obj_add_val(d, root, "covergroups", yyjson_mut_arr(d));
+    yyjson_mut_obj_add_null(d, root, "functional_pct");
+    if (measured && code_cov_) {
+      yyjson_mut_obj_add_real(d, root, "overall_pct",
+                              std::round(code_rep.overall_pct * 10.0) / 10.0);
+    } else {
+      yyjson_mut_obj_add_null(d, root, "overall_pct");
     }
-    yyjson_mut_obj_add_val(d, root, "covergroups", cgs);
-
-    const double func_pct = design_.covergroups.empty()
-                                ? 0.0
-                                : (cg_pct_sum / static_cast<double>(design_.covergroups.size()));
-    const double overall_pct =
-        std::round((design_.covergroups.empty() ? code_rep.overall_pct
-                                                : ((code_rep.overall_pct + func_pct) / 2.0)) *
-                   10.0) /
-        10.0;
-    yyjson_mut_obj_add_real(d, root, "functional_pct", std::round(func_pct * 10.0) / 10.0);
-    yyjson_mut_obj_add_real(d, root, "overall_pct", overall_pct);
-    yyjson_mut_obj_add_bool(d, root, "ucis_available", true);
-    const std::string ucis_xml = fmt::format(
-        "<ucis:UCIS xmlns:ucis=\"UCIS\" ucisVersion=\"1.0\" writtenBy=\"sv++\">\n"
-        "  <instanceCoverages name=\"{}\" overall_pct=\"{:.1f}\">\n"
-        "{}"
-        "  </instanceCoverages>\n"
-        "</ucis:UCIS>",
-        title_, overall_pct, sim::FormatCodeCoverageUcisFragment(code_rep));
-    AddStr(d, root, "ucis_xml_preview", ucis_xml);
+    yyjson_mut_obj_add_bool(d, root, "ucis_available", measured.has_value());
+    if (measured) {
+      const std::string ucis_xml = fmt::format(
+          "<ucis:UCIS xmlns:ucis=\"UCIS\" ucisVersion=\"1.0\" writtenBy=\"sv++\">\n"
+          "  <instanceCoverages name=\"svpp_design\">\n"
+          "{}"
+          "  </instanceCoverages>\n"
+          "</ucis:UCIS>",
+          sim::FormatCodeCoverageUcisFragment(code_rep));
+      AddStr(d, root, "ucis_xml_preview", ucis_xml);
+    }
     return detail::WriteMut(d);
   }
 
@@ -297,9 +371,14 @@ std::optional<Result<std::string>> StudioController::TryHandlePanelRpc(std::stri
     yyjson_mut_doc_set_root(d, root);
     AddStr(d, root, "upf_version", "IEEE 1801-2018 (UPF 3.1)");
 
-    std::string active_pst =
-        last_run_.pst_transitions.empty() ? "NORMAL_ON" : last_run_.pst_transitions.back().to_state;
-    AddStr(d, root, "active_pst_state", active_pst);
+    yyjson_mut_obj_add_bool(d, root, "available",
+                            !last_run_.power_events.empty() || !last_run_.pst_transitions.empty());
+    yyjson_mut_obj_add_bool(d, root, "lint_available", false);
+    if (last_run_.pst_transitions.empty()) {
+      yyjson_mut_obj_add_null(d, root, "active_pst_state");
+    } else {
+      AddStr(d, root, "active_pst_state", last_run_.pst_transitions.back().to_state);
+    }
 
     std::unordered_map<std::string, uint64_t> corrupt_by_domain;
     std::unordered_map<std::string, std::string> state_by_domain;
@@ -315,31 +394,17 @@ std::optional<Result<std::string>> StudioController::TryHandlePanelRpc(std::stri
     }
 
     yyjson_mut_val* domains = yyjson_mut_arr(d);
-    if (state_by_domain.empty()) {
+    for (const auto& [dom_name, dom_state] : state_by_domain) {
       yyjson_mut_val* dom = yyjson_mut_obj(d);
-      AddStr(d, dom, "name", "PD_TOP");
-      const std::string scope = design_.scopes.empty() ? "top" : design_.scopes.front().full_path;
-      AddStr(d, dom, "scope", scope);
-      AddStr(d, dom, "state", "ON");
-      AddStr(d, dom, "supply_net", "VDD_TOP");
-      AddStr(d, dom, "voltage", "0.85V");
+      AddStr(d, dom, "name", dom_name);
+      AddStr(d, dom, "state", dom_state);
+      yyjson_mut_obj_add_null(d, dom, "scope");
+      yyjson_mut_obj_add_null(d, dom, "supply_net");
+      yyjson_mut_obj_add_null(d, dom, "voltage");
       yyjson_mut_obj_add_null(d, dom, "isolation_strategy");
       yyjson_mut_obj_add_null(d, dom, "retention_strategy");
-      yyjson_mut_obj_add_uint(d, dom, "corrupted_signals", 0u);
+      yyjson_mut_obj_add_uint(d, dom, "corrupted_signals", corrupt_by_domain[dom_name]);
       yyjson_mut_arr_append(domains, dom);
-    } else {
-      for (const auto& [dom_name, dom_state] : state_by_domain) {
-        yyjson_mut_val* dom = yyjson_mut_obj(d);
-        AddStr(d, dom, "name", dom_name);
-        AddStr(d, dom, "scope", dom_name);
-        AddStr(d, dom, "state", dom_state);
-        AddStr(d, dom, "supply_net", fmt::format("VDD_{}", dom_name));
-        AddStr(d, dom, "voltage", dom_state == "OFF" ? "0.00V" : "0.85V");
-        AddStr(d, dom, "isolation_strategy", "iso_clamp0");
-        AddStr(d, dom, "retention_strategy", "ret_ff");
-        yyjson_mut_obj_add_uint(d, dom, "corrupted_signals", corrupt_by_domain[dom_name]);
-        yyjson_mut_arr_append(domains, dom);
-      }
     }
     yyjson_mut_obj_add_val(d, root, "domains", domains);
 
@@ -383,8 +448,8 @@ std::optional<Result<std::string>> StudioController::TryHandlePanelRpc(std::stri
 
     struct Agg {
       std::string label;
-      std::string kind = "assert";
-      std::string status = "PASS";
+      std::string kind;
+      std::string_view status = "UNEVALUATED";
       uint64_t pass_count = 0;
       uint64_t fail_count = 0;
       uint64_t vacuous_count = 0;
@@ -395,82 +460,93 @@ std::optional<Result<std::string>> StudioController::TryHandlePanelRpc(std::stri
       std::string message;
     };
     std::vector<Agg> aggs;
-    std::unordered_map<std::string, size_t> by_label;
+    std::unordered_map<std::string, size_t> by_site;
+    // Concurrent labels can include instance names. Immediate labels can be
+    // identical even for different columns on the same source line.
+    auto find_site = [&](std::string_view label, std::string_view kind, bool concurrent,
+                         SourceLoc loc) -> Agg& {
+      const auto key = fmt::format("{}:{}:{}:{}:{}:{}:{}:{}", loc.file, loc.line, loc.column,
+                                   loc.expansion_file, loc.expansion_line, concurrent, kind, label);
+      const auto [it, inserted] = by_site.try_emplace(key, aggs.size());
+      if (inserted) {
+        auto& site = aggs.emplace_back();
+        site.label = label.empty() ? "unnamed_assert" : label;
+        site.kind = kind;
+        const auto file = loc.HasExpansion() ? loc.expansion_file : loc.file;
+        const auto line = loc.HasExpansion() ? loc.expansion_line : loc.line;
+        if (file > 0u && file <= design_.files.size() && line > 0u) {
+          site.loc = fmt::format("{}:{}", design_.files[file - 1u].path, line);
+        }
+      }
+      return aggs[it->second];
+    };
 
     for (const auto& ca : design_.assertions) {
-      const std::string lbl = ca.label.empty() ? fmt::format("sva_{}", ca.id) : ca.label;
-      if (!by_label.contains(lbl)) {
-        by_label[lbl] = aggs.size();
-        Agg a;
-        a.label = lbl;
-        a.kind = (ca.kind == ir::AssertKind::kCover)
-                     ? "cover"
-                     : (ca.kind == ir::AssertKind::kAssume ? "assume" : "assert");
-        const uint32_t eff_file = ca.loc.HasExpansion() ? ca.loc.expansion_file : ca.loc.file;
-        const uint32_t eff_line = ca.loc.HasExpansion() ? ca.loc.expansion_line : ca.loc.line;
-        if (eff_file > 0u && eff_file <= design_.files.size() && eff_line > 0u) {
-          a.loc = fmt::format("{}:{}", design_.files[eff_file - 1u].path, eff_line);
-        }
-        aggs.push_back(std::move(a));
-      }
+      const auto kind = ca.kind == ir::AssertKind::kCover    ? "cover"
+                        : ca.kind == ir::AssertKind::kAssume ? "assume"
+                                                             : "assert";
+      find_site(ca.label, kind, true, ca.loc);
     }
 
     for (const auto& ev : last_run_.assertion_events) {
-      const std::string lbl = ev.label.empty() ? "unnamed_assert" : ev.label;
-      size_t idx = 0;
-      if (const auto it = by_label.find(lbl); it != by_label.end()) {
-        idx = it->second;
-      } else {
-        idx = aggs.size();
-        by_label[lbl] = idx;
-        Agg a;
-        a.label = lbl;
-        a.kind = ev.kind.empty() ? "assert" : ev.kind;
-        aggs.push_back(std::move(a));
-      }
-      Agg& a = aggs[idx];
-      if (!ev.message.empty()) {
-        a.message = ev.message;
-      }
-      const uint32_t eff_file = ev.loc.HasExpansion() ? ev.loc.expansion_file : ev.loc.file;
-      const uint32_t eff_line = ev.loc.HasExpansion() ? ev.loc.expansion_line : ev.loc.line;
-      if (a.loc.empty() && eff_file > 0u && eff_file <= design_.files.size() && eff_line > 0u) {
-        a.loc = fmt::format("{}:{}", design_.files[eff_file - 1u].path, eff_line);
-      }
-      if (!a.first_hit_time.has_value()) {
+      auto& a = find_site(ev.label, ev.kind.empty() ? "assert" : ev.kind, ev.is_concurrent, ev.loc);
+      if (!a.first_hit_time || ev.time < *a.first_hit_time) {
         a.first_hit_time = ev.time;
       }
+      bool select_event = false;
       switch (ev.outcome) {
         case sim::AssertionOutcome::kFail:
           ++a.fail_count;
-          a.status = "FAIL";
-          if (!a.first_fail_time.has_value()) {
+          if (!a.first_fail_time || ev.time < *a.first_fail_time) {
             a.first_fail_time = ev.time;
+            select_event = true;
           }
           break;
         case sim::AssertionOutcome::kPass:
           ++a.pass_count;
-          if (a.fail_count == 0u) {
-            a.status = "PASS";
-          }
+          select_event = a.fail_count == 0u;
           break;
         case sim::AssertionOutcome::kVacuous:
           ++a.vacuous_count;
-          if (a.fail_count == 0u && a.pass_count == 0u) {
-            a.status = "VACUOUS";
-          }
+          select_event = a.fail_count == 0u && a.pass_count == 0u && a.cover_count == 0u;
           break;
         case sim::AssertionOutcome::kCover:
           ++a.cover_count;
-          a.status = "COVERED";
+          select_event = a.fail_count == 0u;
           break;
         case sim::AssertionOutcome::kDisabled:
-          if (a.fail_count == 0u && a.pass_count == 0u) {
-            a.status = std::string(AssertionStatusStr(ev.outcome));
-          }
+          select_event = a.status == "UNEVALUATED";
           break;
       }
+      if (select_event) {
+        a.status = AssertionStatusStr(ev.outcome);
+        a.message = ev.message;
+      }
     }
+
+    // Keep empty or partially evaluated reports distinct from a clean pass.
+    uint64_t unevaluated = 0;
+    std::string_view report_status = "UNEVALUATED";
+    for (const auto& a : aggs) {
+      if (a.status == "UNEVALUATED") {
+        ++unevaluated;
+      }
+    }
+    if (last_run_.assertions_failed > 0u) {
+      report_status = "FAIL";
+    } else if (unevaluated == 0u) {
+      if (std::ranges::any_of(aggs, [](const auto& a) { return a.status == "DISABLED"; })) {
+        report_status = "DISABLED";
+      } else if (std::ranges::any_of(aggs, [](const auto& a) { return a.status == "VACUOUS"; })) {
+        report_status = "VACUOUS";
+      } else if (last_run_.assertions_passed > 0u) {
+        report_status = "PASS";
+      } else if (last_run_.assertions_covered > 0u) {
+        report_status = "COVERED";
+      }
+    }
+    AddStr(d, root, "status", report_status);
+    yyjson_mut_obj_add_uint(d, root, "unevaluated", unevaluated);
 
     yyjson_mut_val* arr = yyjson_mut_arr(d);
     for (size_t i = 0; i < aggs.size(); ++i) {
@@ -550,41 +626,71 @@ std::optional<Result<std::string>> StudioController::TryHandlePanelRpc(std::stri
     }
     const bool is_release = (method == "release_signal" || method == "release");
     const bool is_deposit = (method == "deposit_signal" || method == "deposit");
-    const std::string val_lit = detail::OptStr(args, "value").value_or("1'b0");
+    const std::string val_lit = detail::OptStr(args, "value").value_or("");
 
     const std::scoped_lock lk(mu_);
-    const uint64_t sim_t = (kernel_ != nullptr) ? kernel_->CurrentTime() : last_run_.end_time;
-    if (const auto sid = design_.FindSignal(path); sid.has_value() && kernel_ != nullptr) {
-      if (is_release) {
-        SVPP_RETURN_IF_ERROR(kernel_->ReleaseSignal(path));
-      } else {
-        const auto& meta = design_.signals[sid->Index()];
-        const Logic4 val = ParseStudioLogicLiteral(val_lit, meta.width, meta.is_signed);
-        if (is_deposit) {
-          SVPP_RETURN_IF_ERROR(kernel_->DepositSignal(path, val));
-        } else {
-          SVPP_RETURN_IF_ERROR(kernel_->ForceSignal(path, val));
+    if (kernel_ == nullptr) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kInvalidOption, "no live simulation kernel loaded"));
+    }
+    const auto sid = design_.FindSignal(path);
+    if (!sid) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kSignalNotFound, fmt::format("unknown signal '{}'", path)));
+    }
+    const auto& meta = design_.signals[sid->Index()];
+    if (meta.is_real || meta.hvl_kind != ir::HvlKind::kNone || meta.width == 0u) {
+      return std::unexpected(Error::Make(ErrorCode::kInvalidOption,
+                                         fmt::format("'{}' is not a packed logic signal", path)));
+    }
+    const bool forced = kernel_->State().IsForced(*sid);
+    std::string forced_value;
+    if (is_release) {
+      if (!forced) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kInvalidOption, fmt::format("'{}' has no active force", path)));
+      }
+      SVPP_RETURN_IF_ERROR(kernel_->ReleaseSignal(path));
+    } else {
+      const auto val = ParseStudioLogicLiteral(val_lit, meta.width, meta.is_signed);
+      if (!val || (!meta.four_state && !val->IsKnown())) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kInvalidOption,
+                        fmt::format("invalid value for {}-bit signal '{}'", meta.width, path)));
+      }
+      if (is_deposit) {
+        if (forced) {
+          return std::unexpected(
+              Error::Make(ErrorCode::kInvalidOption,
+                          fmt::format("release '{}' before depositing a value", path)));
         }
+        SVPP_RETURN_IF_ERROR(kernel_->DepositSignal(path, *val));
+        // A procedural continuous assignment can mask a deposit without setting IsForced.
+        SVPP_ASSIGN_OR_RETURN(const auto effective, kernel_->State().ReadEffective(*sid));
+        if (effective != *val) {
+          return std::unexpected(
+              Error::Make(ErrorCode::kInvalidOption,
+                          fmt::format("an active driver prevented the deposit on '{}'", path)));
+        }
+      } else {
+        SVPP_RETURN_IF_ERROR(kernel_->ForceSignal(path, *val));
+        forced_value = val->FormatCompactSv();
       }
     }
 
-    if (is_release) {
-      std::erase_if(active_forces_, [&](const ActiveForceState& f) { return f.path == path; });
-    } else if (!is_deposit) {
-      auto it = std::ranges::find_if(active_forces_,
-                                     [&](const ActiveForceState& f) { return f.path == path; });
-      if (it != active_forces_.end()) {
-        it->value = val_lit;
-        it->kind = "force";
-        it->applied_at_time = sim_t;
-      } else {
-        active_forces_.push_back(ActiveForceState{
-            .path = path,
-            .value = val_lit,
-            .kind = "force",
-            .applied_at_time = sim_t,
-        });
-      }
+    const uint64_t sim_t = kernel_->CurrentTime();
+    // Only retain timestamp metadata for the current simulation time. The design
+    // can release and reapply a force on its own when execution resumes.
+    std::erase_if(active_forces_, [&](const ActiveForceState& f) {
+      return f.applied_at_time != sim_t || f.path == path;
+    });
+    if (!is_release && !is_deposit) {
+      active_forces_.push_back(ActiveForceState{
+          .path = path,
+          .value = std::move(forced_value),
+          .kind = "force",
+          .applied_at_time = sim_t,
+      });
     }
 
     yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
@@ -597,16 +703,7 @@ std::optional<Result<std::string>> StudioController::TryHandlePanelRpc(std::stri
     }
     AddStr(d, root, "kind", is_release ? "release" : (is_deposit ? "deposit" : "force"));
     yyjson_mut_obj_add_uint(d, root, "sim_time", sim_t);
-    yyjson_mut_val* flist = yyjson_mut_arr(d);
-    for (const auto& f : active_forces_) {
-      yyjson_mut_val* o = yyjson_mut_obj(d);
-      AddStr(d, o, "path", f.path);
-      AddStr(d, o, "value", f.value);
-      AddStr(d, o, "kind", f.kind);
-      yyjson_mut_obj_add_uint(d, o, "applied_at_time", f.applied_at_time);
-      yyjson_mut_arr_append(flist, o);
-    }
-    yyjson_mut_obj_add_val(d, root, "active_forces", flist);
+    yyjson_mut_obj_add_val(d, root, "active_forces", BuildActiveForcesJsonUnlocked(d));
     return detail::WriteMut(d);
   }
 

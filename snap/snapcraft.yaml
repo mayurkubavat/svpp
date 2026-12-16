@@ -1,6 +1,6 @@
 name: svpp
 title: SV++
-version: "1.9.1"
+version: "1.10.0"
 summary: C++23 SystemVerilog & UVM 1.2 simulator and waveform workbench
 description: |
   SV++ is a native IEEE 1800-2023 SystemVerilog, UVM 1.2, SVA, and UPF 3.1
@@ -25,7 +25,7 @@ description: |
 base: core24
 grade: stable
 confinement: strict
-license: Proprietary
+license: Apache-2.0
 website: https://github.com/mayurkubavat/svpp
 source-code: https://github.com/mayurkubavat/svpp
 issues: https://github.com/mayurkubavat/svpp/issues

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <vector>
 
 #include "kernel_internal.hpp"
 
@@ -683,6 +684,32 @@ std::string FormatDecimal(const Logic4& v, bool zero_width) {
       }
     }
     return all_z ? "z" : "x";
+  }
+  if (v.Width() > 64u) {
+    // Divide the unsigned magnitude in base 2^32, preserving all bits (including
+    // the most negative signed value, whose magnitude needs the sign bit).
+    const bool negative = v.IsSigned() && v.Bit(v.Width() - 1u) == Bit4::kOne;
+    const Logic4 magnitude = negative ? NegateTwosComp(v) : v;
+    const auto words = magnitude.ValWords();
+    std::vector<uint32_t> quotient(words.begin(), words.end());
+    std::string digits;
+    do {
+      uint64_t rem = 0;
+      for (size_t i = quotient.size(); i > 0; --i) {
+        const uint64_t dividend = (rem << 32u) | quotient[i - 1];
+        quotient[i - 1] = static_cast<uint32_t>(dividend / 10u);
+        rem = dividend % 10u;
+      }
+      digits.push_back(static_cast<char>('0' + rem));
+      while (!quotient.empty() && quotient.back() == 0u) {
+        quotient.pop_back();
+      }
+    } while (!quotient.empty());
+    if (negative) {
+      digits.push_back('-');
+    }
+    std::ranges::reverse(digits);
+    return digits;
   }
   std::string s;
   if (v.IsSigned()) {

@@ -18,7 +18,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "${REPO_ROOT}"
 
 MODE=""
-VERSION="1.7.0"
+VERSION="1.10.0"
 BUILD_NUMBER="1"
 MIN_MACOS="14.0"
 OUT_DIR="${REPO_ROOT}/out/dist/macos"
@@ -38,7 +38,7 @@ Usage: scripts/package_macos_release.sh --mode <mas|direct> [options]
 
 Options:
   --mode <mas|direct>       Release channel (required)
-  --version <semver>        CFBundleShortVersionString (default: 1.7.0)
+  --version <semver>        CFBundleShortVersionString (default: 1.10.0)
   --build <int>             CFBundleVersion (default: 1)
   --min-macos <ver>         LSMinimumSystemVersion (default: 14.0)
   --out-dir <dir>           Output directory (default: out/dist/macos)
@@ -165,33 +165,12 @@ rm -rf "${STAGE_DIR}"
 mkdir -p "${MACOS_DIR}" "${FRAMEWORKS_DIR}" "${RESOURCES_DIR}/dist" "${UVM_DEST_DIR}"
 
 echo "==> Generating SV++ AppIcon.icns & compiled Assets.car (App Store Connect logo)"
-python3 scripts/generate_app_icon.py --icns "${RESOURCES_DIR}/AppIcon.icns"
 ASSET_TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${ASSET_TMP_DIR}"' EXIT
-ICONSET_DIR="${ASSET_TMP_DIR}/AppIcon.iconset"
 APPICONSET_DIR="${ASSET_TMP_DIR}/Assets.xcassets/AppIcon.appiconset"
-mkdir -p "${APPICONSET_DIR}"
-iconutil -c iconset -o "${ICONSET_DIR}" "${RESOURCES_DIR}/AppIcon.icns"
-cp "${ICONSET_DIR}"/*.png "${APPICONSET_DIR}/"
+python3 scripts/generate_app_icon.py --appiconset "${APPICONSET_DIR}"
 cat > "${ASSET_TMP_DIR}/Assets.xcassets/Contents.json" <<'JSON'
 { "info": { "author": "xcode", "version": 1 } }
-JSON
-cat > "${APPICONSET_DIR}/Contents.json" <<'JSON'
-{
-  "images": [
-    { "filename": "icon_16x16.png",      "idiom": "mac", "scale": "1x", "size": "16x16" },
-    { "filename": "icon_16x16@2x.png",   "idiom": "mac", "scale": "2x", "size": "16x16" },
-    { "filename": "icon_32x32.png",      "idiom": "mac", "scale": "1x", "size": "32x32" },
-    { "filename": "icon_32x32@2x.png",   "idiom": "mac", "scale": "2x", "size": "32x32" },
-    { "filename": "icon_128x128.png",    "idiom": "mac", "scale": "1x", "size": "128x128" },
-    { "filename": "icon_128x128@2x.png", "idiom": "mac", "scale": "2x", "size": "128x128" },
-    { "filename": "icon_256x256.png",    "idiom": "mac", "scale": "1x", "size": "256x256" },
-    { "filename": "icon_256x256@2x.png", "idiom": "mac", "scale": "2x", "size": "256x256" },
-    { "filename": "icon_512x512.png",    "idiom": "mac", "scale": "1x", "size": "512x512" },
-    { "filename": "icon_512x512@2x.png", "idiom": "mac", "scale": "2x", "size": "512x512" }
-  ],
-  "info": { "author": "xcode", "version": 1 }
-}
 JSON
 xcrun actool \
   --compile "${RESOURCES_DIR}" \
@@ -200,10 +179,12 @@ xcrun actool \
   --app-icon AppIcon \
   --output-partial-info-plist "${ASSET_TMP_DIR}/assetcatalog_generated_info.plist" \
   "${ASSET_TMP_DIR}/Assets.xcassets" >/dev/null
-if [[ ! -s "${RESOURCES_DIR}/Assets.car" ]]; then
-  echo "ERROR: actool failed to generate ${RESOURCES_DIR}/Assets.car" >&2
-  exit 1
-fi
+for asset in AppIcon.icns Assets.car; do
+  if [[ ! -s "${RESOURCES_DIR}/${asset}" ]]; then
+    echo "ERROR: actool failed to generate ${RESOURCES_DIR}/${asset}" >&2
+    exit 1
+  fi
+done
 
 echo "==> Assembling ${APP_DIR} (mode=${MODE}, version=${VERSION} (${BUILD_NUMBER}))"
 cp "${STUDIO_BIN}" "${MACOS_DIR}/svpp-studio"

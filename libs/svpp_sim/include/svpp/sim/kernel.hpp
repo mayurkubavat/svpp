@@ -91,6 +91,8 @@ struct RunOptions {
   std::filesystem::path work_dir = std::filesystem::current_path();
   std::vector<std::string> plusargs;  ///< CLI `+ARG` values (without leading `+`).
   uint64_t prng_seed = 1;             ///< Deterministic kernel PRNG seed.
+  /// Allow simulated $fopen and $readmemh/b. Does not restrict compiler includes or host I/O.
+  bool allow_sv_file_io = true;
 };
 
 using KernelConfig = RunOptions;

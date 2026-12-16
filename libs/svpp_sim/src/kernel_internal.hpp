@@ -160,6 +160,8 @@ struct Kernel::Impl {
     std::vector<Logic4>* sync_locals = nullptr;
     std::optional<size_t> proc_frame_owner;
     ArrayId fixed_array = ArrayId::Invalid();
+    uint32_t queue_handle = 0;
+    std::shared_ptr<const uint8_t> queue_token;
   };
 
   // Procedural execution stack frame (supports arbitrary suspension inside tasks & loops).
@@ -253,6 +255,7 @@ struct Kernel::Impl {
     const ir::IrStmt* stmt = nullptr;
     bool passed = false;
     std::string evaluated_text;
+    std::string sampled_display;
     std::vector<Logic4> locals_snapshot;
   };
 
@@ -322,6 +325,8 @@ struct Kernel::Impl {
         history;  ///< Preponed state snapshots at prior clock ticks (back=prev).
     std::vector<SvaAttempt> attempts;
     std::vector<SvaPropAttempt> prop_attempts;
+    std::vector<detail::SvaSeqRuntimePtr> event_attempts;
+    std::vector<ProcessId> event_waiters;
   };
 
   std::vector<SvaMonitorState> sva_monitors;
@@ -385,6 +390,8 @@ struct Kernel::Impl {
   struct OpenFile {
     std::fstream stream;
     std::string mode;
+    bool readable = false;
+    std::optional<unsigned char> pushed;
   };
   std::unordered_map<int32_t, std::unique_ptr<OpenFile>> open_files;
   int32_t next_fd = 1;
@@ -462,6 +469,10 @@ struct Kernel::Impl {
   uint64_t InternLocalString(std::string_view sv);
   std::string LookupLocalString(uint64_t id) const;
   int32_t ExecFopen(std::string_view path_str, std::string_view mode_str);
+  int32_t ExecFilePosition(ir::SysFuncKind kind, int32_t fd, int32_t arg, int32_t origin);
+  int32_t ExecScan(const ir::SimDesign& design, std::istream& input, std::string_view fmt_str,
+                   const std::vector<std::optional<ir::IrLvalue>>& out_lvals, size_t lval_offset,
+                   std::vector<Logic4>& target_locs, uint64_t now);
   int32_t ExecFscanfImpl(const ir::SimDesign& design, int32_t fd, std::string_view fmt_str,
                          const std::vector<std::optional<ir::IrLvalue>>& out_lvals,
                          size_t lval_offset, std::vector<Logic4>& target_locs, uint64_t now);
@@ -526,9 +537,16 @@ struct Kernel::Impl {
                        const std::optional<ir::BitSliceTarget>& slice, const Logic4& rhs,
                        std::optional<std::string_view> rhs_str, const std::vector<Logic4>& locals,
                        uint64_t now, ProcessId driver);
+  // Queue ref indices are evaluated once, by BuildRefBindings at call entry.
+  static bool NeedsArgumentValue(ir::ArgDir dir, const ir::IrExpr& actual) {
+    const auto* read = std::get_if<ir::HvlIndexReadIrExpr>(&actual.node);
+    return dir != ir::ArgDir::kOutput &&
+           (dir != ir::ArgDir::kRef || !read || read->kind != ir::HvlKind::kQueue);
+  }
   std::vector<std::optional<RefBinding>> BuildRefBindings(
       const ir::SimSubprogram& sub, const std::vector<std::optional<ir::IrLvalue>>& arg_lvals,
-      std::vector<Logic4>* sync_caller_locals, std::optional<size_t> proc_frame_owner) const;
+      std::vector<Logic4>* sync_caller_locals, std::optional<size_t> proc_frame_owner,
+      const ir::SimDesign& design, const StateBuffer& state, uint64_t now);
   void ApplyProcAssign(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
                        const ir::IrExpr* rhs, const std::vector<SignalId>& rhs_reads,
                        const std::vector<Logic4>& locals, uint64_t now, ProcessId driver);
@@ -548,6 +566,11 @@ struct Kernel::Impl {
   ir::HvlKind InferReceiverHvlKind(const ir::SimDesign& design, const ir::IrExpr& recv) const;
   std::optional<uint32_t> InferReceiverEnumId(const ir::SimDesign& design,
                                               const ir::IrExpr& recv) const;
+  int64_t queue_last_index = -1;
+  EvalVal EvalQueueIndex(const ir::SimDesign& design, const StateBuffer& state, uint32_t handle,
+                         const ir::IrExpr& expr, const std::vector<Logic4>& locals, uint64_t now,
+                         uint32_t rec_depth);
+  void EnforceQueueBound(QueueSlot& q);
   EvalVal EvalHvlIndexRead(const ir::SimDesign& design, const StateBuffer& state,
                            const ir::HvlIndexReadIrExpr& rd, const std::vector<Logic4>& locals,
                            uint64_t now, uint32_t rec_depth);
@@ -642,7 +665,7 @@ struct Kernel::Impl {
   void ScheduleClockingSkewWrite(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
                                  Logic4 val, uint64_t delay, uint64_t now, ProcessId driver);
   [[nodiscard]] Logic4 CloneContainerIfNeeded(ir::HvlKind dst_hk, ir::HvlKind src_hk,
-                                              const Logic4& rhs);
+                                              const Logic4& rhs, uint32_t capacity = 0);
   [[nodiscard]] Logic4 EvalQueueConcatToHandle(const ir::SimDesign& design,
                                                const StateBuffer& state,
                                                const ir::ConcatIrExpr& cat,
@@ -691,7 +714,8 @@ struct Kernel::Impl {
                               uint64_t now, const std::filesystem::path& work_dir);
   void RecordAssertionEvent(AssertionEvent ev);
   void ExecSvaActionStmt(const ir::SimDesign& design, StateBuffer& state, const ir::IrStmt* stmt,
-                         uint64_t now, const std::vector<Logic4>* locals_override = nullptr);
+                         uint64_t now, const std::vector<Logic4>* locals_override = nullptr,
+                         const std::string* sampled_display = nullptr);
   static detail::SvaSeqRuntimePtr MakeSvaSeqState(const ir::SvaSeqNode* node,
                                                   std::vector<Logic4> locals);
   detail::SvaSeqStepResult StepSvaSeq(const ir::SimDesign& design, const StateBuffer& st,

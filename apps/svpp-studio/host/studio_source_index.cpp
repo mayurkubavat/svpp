@@ -9,7 +9,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <queue>
@@ -22,23 +21,6 @@
 namespace svpp::studio {
 
 namespace {
-
-bool IsSvSourceExt(const std::filesystem::path& p) {
-  const std::string ext = p.extension().string();
-  return ext == ".sv" || ext == ".svh" || ext == ".v" || ext == ".vh";
-}
-
-bool IsFilelistExt(const std::filesystem::path& p) {
-  const std::string ext = p.extension().string();
-  return ext == ".f" || ext == ".flist" || ext == ".vc";
-}
-
-bool IsSkippedDirName(std::string_view name) {
-  return name.empty() || name[0] == '.' || name == "build" || name == "node_modules" ||
-         name == "obj_dir" || name == "repro" || name == "csrc" || name == "simv.daidir" ||
-         name == "xcelium.d" || name == "work" || name == "dist" || name == "target" ||
-         name == "third_party" || name == "__pycache__";
-}
 
 bool IsIdentStart(char c) {
   const auto u = static_cast<unsigned char>(c);
@@ -60,39 +42,6 @@ std::string Trim(std::string_view sv) {
     --e;
   }
   return std::string(sv.substr(b, e - b));
-}
-
-std::string ExpandEnvVars(std::string_view raw) {
-  std::string out;
-  out.reserve(raw.size());
-  for (size_t i = 0; i < raw.size(); ++i) {
-    if (raw[i] == '$' && i + 1u < raw.size()) {
-      std::string var;
-      size_t end = i + 1u;
-      if (raw[end] == '{') {
-        ++end;
-        const size_t close = raw.find('}', end);
-        if (close != std::string_view::npos) {
-          var = std::string(raw.substr(end, close - end));
-          end = close + 1u;
-        }
-      } else {
-        while (end < raw.size() && IsIdentChar(raw[end])) {
-          var.push_back(raw[end]);
-          ++end;
-        }
-      }
-      if (!var.empty()) {
-        if (const char* val = std::getenv(var.c_str()); val != nullptr) {
-          out.append(val);
-        }
-        i = end - 1u;
-        continue;
-      }
-    }
-    out.push_back(raw[i]);
-  }
-  return out;
 }
 
 bool IsSvKeyword(std::string_view w) {
@@ -298,108 +247,6 @@ std::string LineSnippet(const std::vector<std::string>& lines, uint32_t line_1ba
   return s;
 }
 
-void CollectFilelistRecursive(const std::filesystem::path& flist_path,
-                              std::vector<std::filesystem::path>& out,
-                              std::unordered_set<std::string>& seen, int depth) {
-  if (depth > 8 || out.size() >= 400u) {
-    return;
-  }
-  std::ifstream in(flist_path);
-  if (!in.is_open()) {
-    return;
-  }
-  const std::filesystem::path base_dir = flist_path.parent_path();
-  std::string line;
-  while (std::getline(in, line)) {
-    if (const size_t cpos = line.find("//"); cpos != std::string::npos) {
-      line.resize(cpos);
-    }
-    if (const size_t hpos = line.find('#'); hpos != std::string::npos) {
-      line.resize(hpos);
-    }
-    const std::string trimmed = Trim(line);
-    if (trimmed.empty()) {
-      continue;
-    }
-    std::istringstream iss(trimmed);
-    std::string tok;
-    while (iss >> tok) {
-      if (tok == "-f" || tok == "-F") {
-        std::string sub;
-        if (iss >> sub) {
-          std::filesystem::path sub_p(ExpandEnvVars(sub));
-          if (sub_p.is_relative()) {
-            sub_p = base_dir / sub_p;
-          }
-          std::error_code ec;
-          const auto canon = std::filesystem::weakly_canonical(sub_p, ec);
-          if (!ec && std::filesystem::is_regular_file(canon, ec)) {
-            CollectFilelistRecursive(canon, out, seen, depth + 1);
-          }
-        }
-        continue;
-      }
-      if (tok == "-y" || tok == "-v" || tok == "+incdir+" || tok == "-I" || tok == "-top" ||
-          tok == "--top") {
-        std::string skip;
-        if (tok == "-y" || tok == "-v" || tok == "-I" || tok == "-top" || tok == "--top") {
-          (void)(iss >> skip);
-        }
-        continue;
-      }
-      if (!tok.empty() && (tok[0] == '+' || tok[0] == '-')) {
-        continue;
-      }
-      std::filesystem::path fp(ExpandEnvVars(tok));
-      if (fp.is_relative()) {
-        fp = base_dir / fp;
-      }
-      std::error_code ec;
-      const auto canon = std::filesystem::weakly_canonical(fp, ec);
-      if (!ec && std::filesystem::is_regular_file(canon, ec) && IsSvSourceExt(canon)) {
-        const std::string key = canon.string();
-        if (seen.insert(key).second && out.size() < 400u) {
-          out.push_back(canon);
-        }
-      }
-    }
-  }
-}
-
-void CollectDirRecursive(const std::filesystem::path& dir, std::vector<std::filesystem::path>& out,
-                         std::unordered_set<std::string>& seen, int depth) {
-  if (depth > 5 || out.size() >= 400u) {
-    return;
-  }
-  std::error_code ec;
-  std::vector<std::filesystem::path> subdirs;
-  for (const auto& entry : std::filesystem::directory_iterator(
-           dir, std::filesystem::directory_options::skip_permission_denied, ec)) {
-    if (ec) {
-      break;
-    }
-    std::error_code iec;
-    const auto p = entry.path();
-    const std::string fname = p.filename().string();
-    if (entry.is_directory(iec)) {
-      if (!IsSkippedDirName(fname)) {
-        subdirs.push_back(p);
-      }
-    } else if (entry.is_regular_file(iec) && IsSvSourceExt(p)) {
-      const auto canon = std::filesystem::weakly_canonical(p, iec);
-      const auto& chosen = iec ? p : canon;
-      const std::string key = chosen.string();
-      if (seen.insert(key).second && out.size() < 400u) {
-        out.push_back(chosen);
-      }
-    }
-  }
-  std::ranges::sort(subdirs);
-  for (const auto& sub : subdirs) {
-    CollectDirRecursive(sub, out, seen, depth + 1);
-  }
-}
-
 bool FileDeclaresAnyScope(const std::filesystem::path& file,
                           const std::unordered_set<std::string>& targets) {
   std::ifstream in(file);
@@ -435,40 +282,6 @@ bool FileDeclaresAnyScope(const std::filesystem::path& file,
 }
 
 }  // namespace
-
-Result<std::vector<std::filesystem::path>> SourceCodeIndex::CollectFiles(
-    const std::filesystem::path& path) {
-  std::error_code ec;
-  if (!std::filesystem::exists(path, ec)) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kIo, fmt::format("source path not found: '{}'", path.string())));
-  }
-  std::vector<std::filesystem::path> files;
-  std::unordered_set<std::string> seen;
-  if (std::filesystem::is_directory(path, ec)) {
-    CollectDirRecursive(path, files, seen, 0);
-  } else if (IsFilelistExt(path)) {
-    CollectFilelistRecursive(path, files, seen, 0);
-  } else if (IsSvSourceExt(path)) {
-    const auto canon = std::filesystem::weakly_canonical(path, ec);
-    files.push_back(ec ? path : canon);
-  } else {
-    return std::unexpected(Error::Make(
-        ErrorCode::kInvalidOption,
-        fmt::format("unsupported source attachment '{}': expected directory, .f filelist, or "
-                    ".sv/.svh/.v/.vh file",
-                    path.filename().string())));
-  }
-  std::ranges::sort(files, [](const std::filesystem::path& a, const std::filesystem::path& b) {
-    return a.string() < b.string();
-  });
-  if (files.empty()) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kInvalidOption,
-                    fmt::format("no SystemVerilog/Verilog files found in '{}'", path.string())));
-  }
-  return files;
-}
 
 std::optional<std::filesystem::path> SourceCodeIndex::DetectCompanionSourceDir(
     const std::filesystem::path& wave_path, const std::vector<std::string>& top_scopes) {

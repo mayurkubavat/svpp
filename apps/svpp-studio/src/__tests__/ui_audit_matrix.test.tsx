@@ -494,8 +494,19 @@ describe("SV++ Studio v1.0.0 — Layer 1 Exhaustive UI Audit Matrix", () => {
     expect(screen.queryByTestId("cov-bin-cp_rst_phase-b_rst_low")).not.toBeInTheDocument();
     expect(screen.getByTestId("cov-bin-cp_data_range-b_zero")).toBeInTheDocument();
 
-    await user.click(screen.getByTestId("coverage-export-ucis"));
-    expect(screen.getByTestId("coverage-export-toast")).toHaveTextContent("Exported UCIS XML");
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    vi.stubGlobal("URL", class extends URL {
+      static createObjectURL() { return "blob:svpp-coverage"; }
+      static revokeObjectURL() {}
+    });
+    try {
+      await user.click(screen.getByTestId("coverage-export-ucis"));
+      expect(click).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("coverage-export-toast")).toHaveTextContent("UCIS download requested");
+    } finally {
+      click.mockRestore();
+      vi.unstubAllGlobals();
+    }
 
     // 7b. UPF Power Panel: domains + lint findings
     await user.click(screen.getByTestId("tb-panel-power"));
@@ -553,7 +564,7 @@ describe("SV++ Studio v1.0.0 — Layer 1 Exhaustive UI Audit Matrix", () => {
       expect(useStudioStore.getState().breakpoints.some((b) => b.id === addedBp.id)).toBe(false),
     );
 
-    // Apply Force, Deposit, Release from Breakpoints panel
+    // A persistent force masks deposits until the user releases the signal.
     await user.selectOptions(screen.getByTestId("bp-force-signal"), "x_origin_pipe.stage1_q");
     await user.clear(screen.getByTestId("bp-force-value"));
     await user.type(screen.getByTestId("bp-force-value"), "8'h42");
@@ -564,12 +575,17 @@ describe("SV++ Studio v1.0.0 — Layer 1 Exhaustive UI Audit Matrix", () => {
 
     await user.click(screen.getByTestId("bp-deposit-apply"));
     await waitFor(() =>
-      expect(useStudioStore.getState().statusMessage).toMatch(/Deposited x_origin_pipe\.stage1_q/),
+      expect(useStudioStore.getState().errorMessage).toMatch(/release.*before depositing/i),
     );
+    expect(screen.getByTestId("active-force-x_origin_pipe.stage1_q")).toHaveTextContent("8'h42");
 
     await user.click(screen.getByTestId("release-force-x_origin_pipe.stage1_q"));
     await waitFor(() =>
       expect(screen.queryByTestId("active-force-x_origin_pipe.stage1_q")).not.toBeInTheDocument(),
+    );
+    await user.click(screen.getByTestId("bp-deposit-apply"));
+    await waitFor(() =>
+      expect(useStudioStore.getState().statusMessage).toMatch(/Deposited x_origin_pipe\.stage1_q/),
     );
   });
 

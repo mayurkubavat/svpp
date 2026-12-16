@@ -11,6 +11,8 @@
 
 import { fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { buildMockVerifyPatchReceipt } from "../backend/mockAnalysis";
+import { createMockWorkspace } from "../mockData";
 import { CoveragePanel } from "../components/CoveragePanel";
 import { ProposalsCopilot } from "../components/ProposalsCopilot";
 import { UvmPanel } from "../components/UvmPanel";
@@ -19,6 +21,7 @@ import type {
   CoverageReportPayload,
   DiffMismatchSpan,
   SignalTraceRow,
+  SnippetReceipt,
   UvmReportPayload,
   WaveSegment,
 } from "../types";
@@ -309,7 +312,7 @@ describe("Phase 3C-2: UVM/RAL Inspector, Coverage-Hole-to-Wave & Copilot Verify 
     expect(onAdd).toHaveBeenCalledWith(["top.stage1_q", "top.data_out"]);
   });
 
-  it("renders clickable @timestamp chips and deterministic sv++ Verify Patch receipts in Copilot", () => {
+  it("keeps timestamps clickable and never certifies a snippet or historical PASS", () => {
     const onJump = vi.fn();
     const onVerify = vi.fn();
     const messages: CopilotMessage[] = [
@@ -338,10 +341,10 @@ describe("Phase 3C-2: UVM/RAL Inspector, Coverage-Hole-to-Wave & Copilot Verify 
       },
     ];
 
-    render(
+    const panel = (items: CopilotMessage[]) => (
       <ProposalsCopilot
         decisions={[]}
-        messages={messages}
+        messages={items}
         ollamaUrl="http://127.0.0.1:11434"
         aiLoading={false}
         c1={45}
@@ -353,9 +356,11 @@ describe("Phase 3C-2: UVM/RAL Inspector, Coverage-Hole-to-Wave & Copilot Verify 
         onJumpSource={vi.fn()}
         onJumpSignalTime={onJump}
         onVerifyPatch={onVerify}
-      />,
+      />
     );
 
+    const { rerender } = render(panel(messages));
+    expect(screen.getByRole("button", { name: "Run snippet" })).toBeEnabled();
     fireEvent.click(screen.getByTestId("copilot-ts-chip-45"));
     expect(onJump).toHaveBeenCalledWith(null, 45);
 
@@ -366,6 +371,32 @@ describe("Phase 3C-2: UVM/RAL Inspector, Coverage-Hole-to-Wave & Copilot Verify 
       "m-patch-1",
     );
 
-    expect(screen.getByTestId("copilot-verify-receipt")).toHaveTextContent("sv++ PASS · X:2→0");
+    const chip = () => screen.getByTestId("copilot-verify-receipt");
+    expect(chip()).toHaveTextContent("Fix unverified");
+    expect(chip().title).not.toContain("PASS");
+
+    const preview = buildMockVerifyPatchReceipt(createMockWorkspace(), "other.sv", "module other; endmodule");
+    expect(preview).toMatchObject({ verified: false, compile_ok: null, reason: "preview" });
+    expect(preview).not.toHaveProperty("assertions_passed");
+    rerender(panel([{ ...messages[0], verifyReceipt: preview }]));
+    expect(chip()).toHaveTextContent("Preview only");
+
+    const receipt: SnippetReceipt = {
+      schema: "svpp.verify_patch/2", scope: "snippet", path: "top.sv", verified: false,
+      verdict: "UNVERIFIED", reason: "no_checks", compile_ok: true,
+      compile_errors: [], summary: "Rerun the original test.",
+    };
+    rerender(panel([{ ...messages[0], verifyReceipt: receipt }]));
+    expect(chip()).toHaveTextContent("Fix unverified");
+    rerender(panel([{ ...messages[0], verifyReceipt: {
+      ...receipt, reason: "time_limit",
+    } }]));
+    expect(chip()).toHaveTextContent("Time limit · Fix unverified");
+    rerender(panel([{ ...messages[0], verifyReceipt: {
+      ...receipt, reason: "compile_error", verdict: "FAIL", compile_ok: false,
+      compile_errors: ["top.sv:1: syntax error"],
+    } }]));
+    expect(chip()).toHaveTextContent("Snippet failed");
+    expect(chip().title).toContain("syntax error");
   });
 });

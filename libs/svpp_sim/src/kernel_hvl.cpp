@@ -201,7 +201,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
         } else if (cdef.fields[i].hvl_kind == ir::HvlKind::kQueue) {
           const uint32_t qh =
               hvl_heap.AllocQueue(cdef.fields[i].elem_width, cdef.fields[i].elem_signed,
-                                  cdef.fields[i].hvl_elem_is_string);
+                                  cdef.fields[i].hvl_elem_is_string, cdef.fields[i].queue_capacity);
           obj->fields[i] = HvlValue::FromHandle(qh);
         } else if (cdef.fields[i].hvl_kind == ir::HvlKind::kAssocArray) {
           const uint32_t ah =
@@ -418,12 +418,13 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
       h = static_cast<uint32_t>(locals[slot].ToU64().value_or(0));
     }
   }
-  const EvalVal kv = EvalExpr(design, state, *rd.key_expr, locals, now, rec_depth);
+  const EvalVal kv = rd.kind == ir::HvlKind::kQueue
+                         ? EvalQueueIndex(design, state, h, *rd.key_expr, locals, now, rec_depth)
+                         : EvalExpr(design, state, *rd.key_expr, locals, now, rec_depth);
 
   if (rd.kind == ir::HvlKind::kQueue) {
     if (const auto* q = hvl_heap.GetQueue(h); q != nullptr && !q->elems.empty()) {
-      const uint64_t idx = kv.logic.ToU64().value_or(0);
-      const size_t pos = (idx == 0xFFFF'FFFFu) ? (q->elems.size() - 1u) : static_cast<size_t>(idx);
+      const size_t pos = kv.logic.ToU64().value_or(q->elems.size());
       if (pos < q->elems.size()) {
         const HvlValue& e = q->elems[pos];
         if (rd.elem_is_real) {
@@ -468,11 +469,44 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
               .is_string = it->second.is_string, .logic = it->second.bits, .str = it->second.str};
         }
       }
+      if (aa->default_value) {
+        const auto& value = *aa->default_value;
+        return EvalVal{.is_string = value.is_string, .logic = value.bits, .str = value.str};
+      }
     }
     return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
   }
   return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
 }
+
+namespace {
+
+// IEEE 1800-2023 §§7.5.2, 7.9.1, 7.10.2.1 and A.8.2. A call without
+// parentheses reaches the kernel as a member read. Resolve both spellings
+// by receiver kind since collection and class handles share numeric IDs.
+std::optional<size_t> CollectionCount(HvlHeap& heap, ir::HvlKind kind, uint32_t handle,
+                                      std::string_view method) {
+  if (kind == ir::HvlKind::kAssocArray && (method == "num" || method == "size")) {
+    const auto* aa = heap.GetAssocArray(handle);
+    if (aa == nullptr) {
+      return 0u;
+    }
+    return aa->key_is_string ? aa->str_map.size() : aa->int_map.size();
+  }
+  if (method == "size" || method == "__foreach_size") {
+    if (kind == ir::HvlKind::kQueue) {
+      const auto* q = heap.GetQueue(handle);
+      return q != nullptr ? q->elems.size() : 0u;
+    }
+    if (kind == ir::HvlKind::kDynArray) {
+      const auto* da = heap.GetDynArray(handle);
+      return da != nullptr ? da->elems.size() : 0u;
+    }
+  }
+  return std::nullopt;
+}
+
+}  // namespace
 
 Kernel::Impl::EvalVal Kernel::Impl::EvalObjFieldRead(const ir::SimDesign& design,
                                                      const StateBuffer& state,
@@ -482,6 +516,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalObjFieldRead(const ir::SimDesign& design
   const EvalVal base = EvalExpr(design, state, *rd.obj_expr, locals, now, rec_depth);
   const auto raw_handle = static_cast<uint32_t>(base.logic.ToU64().value_or(0));
   const ir::HvlKind rkind = InferReceiverHvlKind(design, *rd.obj_expr);
+
+  if (const auto count = CollectionCount(hvl_heap, rkind, raw_handle, rd.field_name)) {
+    return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, *count, true)};
+  }
 
   // IEEE 1800-2023 §9.7 / §13.5: Paren-less `process::status` read (`proc.status`).
   if (rkind == ir::HvlKind::kProcess && rd.field_name == "status") {
@@ -753,8 +791,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
           std::vector<Logic4> tmp_locs = locals;
           std::vector<Logic4>& target_locs =
               (caller_locals_for_calls_ != nullptr) ? *caller_locals_for_calls_ : tmp_locs;
-          CommitBlockingLvalue(design, *mut_state_for_calls_, *dst, val.bits, target_locs, now,
-                               current_proc_);
+          CommitBlockingLvalue(
+              design, *mut_state_for_calls_, *dst, val.bits, target_locs, now, current_proc_,
+              val.is_string ? std::optional<std::string_view>(val.str) : std::nullopt);
         }
         return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, 1, true)};
       }
@@ -762,11 +801,17 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
     }
   }
 
-  // Queue methods (`size`, `pop_front`, `pop_back`, `__slice`, IEEE 1800-2023 §7.10)
+  if (const auto count = CollectionCount(hvl_heap, rkind, h, mc.method)) {
+    return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, *count, true)};
+  }
+
+  // Queue methods (`pop_front`, `pop_back`, `__slice`, IEEE 1800-2023 §7.10)
   if (rkind == ir::HvlKind::kQueue) {
     if (mc.method == "__slice" && mc.args.size() >= 2u) {
-      const EvalVal lo_v = EvalExpr(design, state, *mc.args[0], locals, now, rec_depth + 1);
-      const EvalVal hi_v = EvalExpr(design, state, *mc.args[1], locals, now, rec_depth + 1);
+      const EvalVal lo_v =
+          EvalQueueIndex(design, state, h, *mc.args[0], locals, now, rec_depth + 1);
+      const EvalVal hi_v =
+          EvalQueueIndex(design, state, h, *mc.args[1], locals, now, rec_depth + 1);
       uint32_t ew = 32u;
       bool es = false;
       bool estr = false;
@@ -779,7 +824,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
       // Re-fetch source queue after AllocQueue (vector growth may reallocate).
       const auto* q = hvl_heap.GetQueue(h);
       auto* dst_q = hvl_heap.GetQueue(new_h);
-      if (q != nullptr && dst_q != nullptr) {
+      if (q && dst_q && lo_v.logic.IsKnown() && hi_v.logic.IsKnown()) {
         const auto n = static_cast<int64_t>(q->elems.size());
         const int64_t lo = std::max<int64_t>(
             0, static_cast<int64_t>(lo_v.logic.Resize(64, true).ToU64().value_or(0)));
@@ -796,14 +841,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
     }
   }
 
-  // Dynamic array `.size()`
-  if (rkind == ir::HvlKind::kDynArray && (mc.method == "size" || mc.method == "__foreach_size")) {
-    const auto* da = hvl_heap.GetDynArray(h);
-    const size_t sz = (da != nullptr) ? da->elems.size() : 0u;
-    return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, sz, true)};
-  }
-
-  // Associative array methods (`num`, `size`, `exists`, `first`, `last`, `next`, `prev`, §7.9)
+  // Associative array methods (`exists`, `first`, `last`, `next`, `prev`, §7.9)
   if (rkind == ir::HvlKind::kAssocArray) {
     if (auto res = EvalAssocArrayBuiltinMethod(design, state, h, mc, locals, now, rec_depth);
         res.has_value()) {
@@ -912,7 +950,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalDpiCall(
     return EvalVal{.is_string = true, .logic = Logic4::Zero(64, false), .str = "SV++"};
   }
   if (sub.dpi_c_name == "uvm_dpi_get_tool_version_c") {
-    return EvalVal{.is_string = true, .logic = Logic4::Zero(64, false), .str = "1.7.0"};
+    return EvalVal{.is_string = true, .logic = Logic4::Zero(64, false), .str = "1.10.0"};
   }
   if (sub.dpi_c_name == "uvm_dpi_regcomp") {
     const std::string pat = !dpi_args.empty() ? dpi_args[0].str : std::string{};

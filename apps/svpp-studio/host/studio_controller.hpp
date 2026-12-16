@@ -43,6 +43,12 @@
 #include "svpp/wavedb/wavedb.hpp"
 
 struct yyjson_val;
+struct yyjson_mut_doc;
+struct yyjson_mut_val;
+
+namespace svpp::frontend {
+struct CompileResult;
+}  // namespace svpp::frontend
 
 namespace svpp::studio {
 
@@ -200,7 +206,8 @@ class StudioController {
   /// Dispatches a Waveform Control Protocol v0 (WCP) JSON command (`POST /api/wcp`).
   [[nodiscard]] Result<std::string> DispatchWcpCommand(std::string_view wcp_json);
 
-  /// Hot-reloads the active file or demo while preserving watched signals & viewport cursors.
+  /// Hot-reloads the active folder, file or demo while preserving watched signals & viewport
+  /// cursors.
   [[nodiscard]] Status ReloadWorkspace();
 
   /// Traces downstream active loads (fan-out) reading `signal_path` at `query_time`
@@ -208,7 +215,7 @@ class StudioController {
   [[nodiscard]] Result<std::string> TraceActiveLoadsJson(std::string_view signal_path,
                                                          uint64_t query_time);
 
-  /// Phase 3C: Rewinds live simulation deterministically to `target_time` via nearest checkpoint.
+  /// Phase 3C: Replays the active compiled design from time zero to `target_time`.
   [[nodiscard]] Result<std::string> RewindToTimeJson(uint64_t target_time);
 
   /// Phase 3C: Returns active SimCompare golden-vs-actual mismatch spans (`svpp.diff_overlay/1`).
@@ -220,7 +227,7 @@ class StudioController {
   /// Phase 3C: Returns UVM topology, objection timeline & RAL mirror-drift report (`svpp.uvm/1`).
   [[nodiscard]] std::string BuildUvmReportJson() const;
 
-  /// Phase 3C: Compiles & simulates candidate RTL patch in-memory, emitting `svpp.verify_patch/1`.
+  /// Phase 3C: Runs an isolated snippet in memory. `svpp.verify_patch/2` cannot certify a fix.
   [[nodiscard]] Result<std::string> VerifyRtlPatchJson(
       std::string_view virtual_path, std::string_view patched_source,
       std::optional<uint64_t> max_time = std::nullopt);
@@ -289,14 +296,25 @@ class StudioController {
     std::string error;
   };
 
+  [[nodiscard]] std::optional<sim::CodeCoverageReport> BuildCodeCoverageReportUnlocked() const;
+  void ClearRunUnlocked();
+  void SetInitialViewUnlocked();
+  Status StartKernelUnlocked(bool run_initial);
+  Status RestartKernelUnlocked();
+  Status ControlSimulationUnlocked(std::string_view action, uint64_t ticks);
+  Status InstallDesignUnlocked(frontend::CompileResult comp, std::string title,
+                               std::optional<std::string> demo_key, std::string primary_path,
+                               std::unordered_map<std::string, std::string> source_texts,
+                               std::optional<uint64_t> max_time,
+                               std::optional<std::filesystem::path> folder);
   Status LoadFromSourceUnlocked(std::string title, std::optional<std::string> demo_key,
                                 std::string virtual_path, std::string source_text,
-                                std::optional<uint64_t> max_time, bool run_initial = true);
+                                std::optional<uint64_t> max_time);
   Status LoadFromFilesUnlocked(std::string title, const std::vector<std::filesystem::path>& files,
                                const std::vector<std::filesystem::path>& include_dirs,
                                std::unordered_map<std::string, std::string> source_texts,
-                               std::optional<uint64_t> max_time, bool allow_no_modules = false,
-                               bool run_initial = true);
+                               std::optional<uint64_t> max_time, bool allow_no_modules,
+                               std::optional<std::filesystem::path> folder = std::nullopt);
   Status LoadWaveformFileUnlocked(const std::filesystem::path& path);
   Status AttachSourcesUnlocked(const std::filesystem::path& path, bool is_auto_companion = false);
   Status LoadLayoutFileUnlocked(const std::filesystem::path& path);
@@ -336,6 +354,9 @@ class StudioController {
 
   std::string title_ = "SV++";
   std::optional<std::string> demo_key_;
+  // A folder reload must rescan its root. source_path_ is only the primary editor file.
+  std::optional<std::filesystem::path> project_folder_;
+  uint64_t source_revision_ = 0;  // Changes only on successful source replacement.
   std::string source_path_;
   std::string attached_source_root_;
   std::unordered_map<std::string, std::string> source_texts_;
@@ -346,12 +367,15 @@ class StudioController {
   std::unique_ptr<wavedb::WaveDbRecorder> recorder_;
   std::unique_ptr<sim::Kernel> kernel_;
   sim::RunResult last_run_;
+  // A user cap limits the entire run. The preview/replay horizon can grow when uncapped.
+  std::optional<uint64_t> run_limit_;
   uint64_t max_time_ = 100;
 
   HeadlessUiBridge ui_;
   std::vector<ConsoleLine> console_;
   std::optional<std::string> last_evidence_json_;
   std::optional<SourceFocus> focused_source_;
+  [[nodiscard]] yyjson_mut_val* BuildActiveForcesJsonUnlocked(yyjson_mut_doc* doc) const;
   struct ActiveForceState {
     std::string path;
     std::string value;

@@ -4,7 +4,7 @@
 :tags: 11.12 18.16 18.17
 :type: simulation elaboration parsing
 */
-function int run_rs();
+function automatic int run_rs();
   int x = 0;
   randsequence(main)
     main : first second;

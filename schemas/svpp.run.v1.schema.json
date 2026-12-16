@@ -7,7 +7,30 @@
   "required": ["schema", "status", "backend", "end_time", "delta_count", "wall_us", "finished", "stdout"],
   "properties": {
     "schema": { "const": "svpp.run/1" },
-    "status": { "type": "string" },
+    "status": { "type": "string", "description": "Command status. Use verdict for simulation results." },
+    "verdict": {
+      "type": "string",
+      "enum": ["pass", "fail", "incomplete"],
+      "description": "Test result. Observed failures take priority over time limits and interruptions. A capped run without a failure is incomplete even when the command exits zero."
+    },
+    "stop_reason": { "type": "string" },
+    "fatal_count": { "type": "integer", "minimum": 0 },
+    "error_count": { "type": "integer", "minimum": 0 },
+    "uvm_report_errors": { "type": "boolean" },
+    "first_assertion_failure": {
+      "type": "object",
+      "description": "Earliest recorded failing assertion, with source location when known. Time uses simulation ticks.",
+      "required": ["time", "label", "message"],
+      "properties": {
+        "time": { "type": "integer", "minimum": 0 },
+        "label": { "type": "string" },
+        "message": { "type": "string" },
+        "file": { "type": "string" },
+        "line": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "assertions_passed": { "type": "integer", "minimum": 0 },
+    "assertions_failed": { "type": "integer", "minimum": 0 },
     "backend": { "type": "string", "enum": ["scalar", "parallel"] },
     "end_time": { "type": "integer", "minimum": 0 },
     "delta_count": { "type": "integer", "minimum": 0 },

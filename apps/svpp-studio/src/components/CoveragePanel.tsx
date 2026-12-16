@@ -24,10 +24,11 @@ export function CoveragePanel({
   report: CoverageReportPayload | null;
   knownSignals?: string[];
   onRefresh: () => void;
-  onExportUcis?: (xml: string) => void;
+  onExportUcis?: () => Promise<{ saved: boolean; cancelled?: boolean; path: string | null }>;
   onAddSignalsToWave?: (paths: string[]) => void;
 }) {
   const [holesOnly, setHolesOnly] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [exportedNote, setExportedNote] = useState<string | null>(null);
 
   const resolveHoleSignals = (holeName: string): string[] => {
@@ -44,7 +45,7 @@ export function CoveragePanel({
   };
 
   const filteredGroups = useMemo(() => {
-    if (!report) return [];
+    if (!report || report.functional_pct == null) return [];
     if (!holesOnly) return report.covergroups;
     return report.covergroups
       .map((cg) => ({
@@ -60,29 +61,6 @@ export function CoveragePanel({
       .filter((cg) => cg.pct < 100 || cg.coverpoints.length > 0 || cg.crosses.length > 0);
   }, [report, holesOnly]);
 
-  const handleExportUcis = () => {
-    if (!report) return;
-    const xml =
-      report.ucis_xml_preview ??
-      `<UCIS version="1.0" overall_pct="${report.overall_pct.toFixed(1)}" />`;
-    if (onExportUcis) {
-      onExportUcis(xml);
-    } else if (typeof window !== "undefined" && typeof Blob !== "undefined") {
-      try {
-        const blob = new Blob([xml], { type: "application/xml" });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = "svpp_coverage.ucis.xml";
-        a.click();
-        URL.revokeObjectURL(url);
-      } catch {
-        // jsdom fallback
-      }
-    }
-    setExportedNote("Exported UCIS XML");
-  };
-
   const metrics = report
     ? [
         { key: "line", label: "Line", ...report.code_coverage.line },
@@ -91,6 +69,41 @@ export function CoveragePanel({
         { key: "fsm", label: "FSM", ...report.code_coverage.fsm },
       ]
     : [];
+
+  const functional = report?.functional_pct != null && report.covergroups.length > 0;
+  const measured = functional || metrics.some((m) => m.total > 0 && m.pct != null);
+  const overall = measured && report?.source !== "waveform" ? report?.overall_pct : null;
+  const canExport = measured && report?.ucis_available && !!(onExportUcis || report.ucis_xml_preview);
+
+  const handleExportUcis = async () => {
+    if (!canExport || !report || exporting) return;
+    setExportedNote(null);
+    setExporting(true);
+    try {
+      if (onExportUcis) {
+        const result = await onExportUcis();
+        setExportedNote(result.cancelled ? "Export canceled"
+          : result.saved ? "Exported UCIS XML" : "Export failed");
+      } else if (report.ucis_xml_preview) {
+        // A browser can confirm a download request, but not a completed save.
+        const blob = new Blob([report.ucis_xml_preview], { type: "application/xml" });
+        const url = URL.createObjectURL(blob);
+        try {
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = "svpp_coverage.ucis.xml";
+          a.click();
+          setExportedNote("UCIS download requested");
+        } finally {
+          URL.revokeObjectURL(url);
+        }
+      }
+    } catch (e) {
+      setExportedNote(`Export failed · ${String(e)}`);
+    } finally {
+      setExporting(false);
+    }
+  };
 
   const navCoverpoints = useMemo(
     () =>
@@ -120,20 +133,21 @@ export function CoveragePanel({
       className="pane-column feature-panel"
       data-testid="coverage-panel"
       tabIndex={0}
-      onKeyDown={onKeyDown}
+      onKeyDown={(e) => { if (e.target === e.currentTarget) onKeyDown(e); }}
     >
       <div className="pane-bar">
         <span className="strong small">Coverage &amp; UCIS</span>
         {report && (
           <span className="status-pill mono small" data-testid="coverage-overall-pill">
-            Overall {report.overall_pct.toFixed(1)}%
+            Overall {overall == null ? "Unavailable" : `${overall.toFixed(1)}%`}
           </span>
         )}
         <span className="spacer" />
         <label className="small hole-filter-toggle">
           <input
             type="checkbox"
-            checked={holesOnly}
+            disabled={!functional}
+            checked={functional && holesOnly}
             aria-label="Show coverage holes only (<100%)"
             data-testid="coverage-hole-filter"
             onChange={(e) => setHolesOnly(e.target.checked)}
@@ -144,12 +158,12 @@ export function CoveragePanel({
           type="button"
           className="btn small icon-label-btn"
           data-testid="coverage-export-ucis"
-          disabled={!report?.ucis_available}
+          disabled={!canExport || exporting}
           onClick={handleExportUcis}
           title="Export unified UCIS XML report"
         >
           <DownloadIcon size={13} />
-          <span>Export UCIS</span>
+          <span>{exporting ? "Exporting…" : "Export UCIS"}</span>
         </button>
         <button
           type="button"
@@ -163,8 +177,14 @@ export function CoveragePanel({
       </div>
 
       <div className="pane-body feature-panel-body">
+        {report?.source === "waveform" && (
+          <div className="evidence-note small">
+            <strong>Waveform only</strong>
+            <span>Toggle counts use recorded bit transitions. Overall and code coverage require simulation data.</span>
+          </div>
+        )}
         {exportedNote && (
-          <div className="panel-toast small mono" data-testid="coverage-export-toast">
+          <div role="status" className="panel-toast small mono" data-testid="coverage-export-toast">
             {exportedNote}
           </div>
         )}
@@ -181,15 +201,19 @@ export function CoveragePanel({
                     <div className="cov-card-head small">
                       <span className="strong">{m.label}</span>
                       <span className="mono">
-                        {m.pct.toFixed(1)}% ({m.covered}/{m.total})
+                        {m.total > 0 && m.pct != null
+                          ? `${m.pct.toFixed(1)}% (${m.covered}/${m.total})` : "Unavailable"}
                       </span>
                     </div>
-                    <div className="cov-progress-track" role="progressbar" aria-valuenow={m.pct} aria-valuemin={0} aria-valuemax={100}>
-                      <div
-                        className={`cov-progress-fill ${pctColorClass(m.pct)}`}
-                        style={{ width: `${Math.min(100, Math.max(0, m.pct))}%` }}
-                      />
-                    </div>
+                    {m.total > 0 && m.pct != null && (
+                      <div className="cov-progress-track" role="progressbar" aria-label={m.label}
+                        aria-valuenow={m.pct} aria-valuemin={0} aria-valuemax={100}>
+                        <div
+                          className={`cov-progress-fill ${pctColorClass(m.pct)}`}
+                          style={{ width: `${Math.min(100, Math.max(0, m.pct))}%` }}
+                        />
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
@@ -197,9 +221,11 @@ export function CoveragePanel({
 
             <section className="panel-section" aria-label="Covergroups">
               <div className="panel-section-title small strong">
-                Covergroups ({report.functional_pct.toFixed(1)}%)
+                Covergroups {functional && `(${report.functional_pct?.toFixed(1)}%)`}
               </div>
-              {filteredGroups.length === 0 ? (
+              {!functional ? (
+                <p className="empty small">No functional coverage was recorded for this run.</p>
+              ) : filteredGroups.length === 0 ? (
                 <p className="empty small">
                   {holesOnly
                     ? "No coverage holes (<100%) in functional covergroups."
@@ -277,9 +303,9 @@ export function CoveragePanel({
                               </span>
                               <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                                 <span>
-                                  {x.pct.toFixed(1)}% ({x.covered}/{x.total})
+                                  {x.total > 0 ? `${x.pct.toFixed(1)}% (${x.covered}/${x.total})` : "Unavailable"}
                                 </span>
-                                {x.pct < 100 && onAddSignalsToWave && (
+                                {x.total > 0 && x.pct < 100 && onAddSignalsToWave && (
                                   <button
                                     type="button"
                                     className="btn small mono"

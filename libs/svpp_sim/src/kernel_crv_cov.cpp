@@ -340,8 +340,17 @@ void Kernel::Impl::ExecCovDbStmt(const ir::SimDesign& design, const StateBuffer&
       stmt.path_expr == nullptr) {
     return;
   }
+  if (!owner_kernel_->options_.allow_sv_file_io) {
+    runtime_error =
+        Error::Make(ErrorCode::kIo, "Simulator file I/O disabled for coverage database");
+    stop_requested = true;
+    return;
+  }
   const EvalVal pv = EvalExpr(design, state, *stmt.path_expr, locals, now, rec_depth + 1);
-  const std::string path = pv.str;
+  std::filesystem::path db(pv.str);
+  if (db.is_relative() && !active_work_dir.empty() && !db.empty())
+    db = active_work_dir / db;
+  const std::string path = db.string();
   if (stmt.is_load) {
     auto res = owner_kernel_->coverage_->LoadUcis(path);
     if (!res.has_value()) {

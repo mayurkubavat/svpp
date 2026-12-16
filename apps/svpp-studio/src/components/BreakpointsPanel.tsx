@@ -16,6 +16,7 @@ import type {
 export function BreakpointsPanel({
   breakpoints,
   activeForces,
+  simAvailable = false,
   sourceFiles,
   signals,
   onAddBreakpoint,
@@ -28,6 +29,7 @@ export function BreakpointsPanel({
 }: {
   breakpoints: BreakpointEntry[];
   activeForces: ActiveForceEntry[];
+  simAvailable?: boolean;
   sourceFiles: string[];
   signals: SignalSummary[];
   onAddBreakpoint: (bp: {
@@ -52,7 +54,8 @@ export function BreakpointsPanel({
   const [bpCondVal, setBpCondVal] = useState("");
   const [bpTime, setBpTime] = useState("50");
 
-  const [forcePath, setForcePath] = useState(signals[0]?.path ?? "x_origin_pipe.stage1_q");
+  const [selectedForce, setForcePath] = useState("");
+  const forcePath = signals.some(s => s.path === selectedForce) ? selectedForce : signals[0]?.path ?? "";
   const [forceVal, setForceVal] = useState("8'h00");
 
   const handleAddBp = (e: React.FormEvent) => {
@@ -265,6 +268,7 @@ export function BreakpointsPanel({
           <div className="panel-section-title small strong">
             Live Signal Force / Deposit ({activeForces.length} active)
           </div>
+          {!simAvailable && <p className="empty small">Open a design in the live simulator to change signal values.</p>}
           <div className="bp-add-form small">
             <select
               className="mono small"
@@ -291,6 +295,7 @@ export function BreakpointsPanel({
               type="button"
               className="btn small"
               data-testid="bp-force-apply"
+              disabled={!simAvailable || !forcePath || !forceVal.trim()}
               onClick={() => forcePath && forceVal.trim() && onForceSignal(forcePath, forceVal.trim())}
             >
               Force
@@ -299,6 +304,7 @@ export function BreakpointsPanel({
               type="button"
               className="btn small"
               data-testid="bp-deposit-apply"
+              disabled={!simAvailable || !forcePath || !forceVal.trim()}
               onClick={() => forcePath && forceVal.trim() && onDepositSignal(forcePath, forceVal.trim())}
             >
               Deposit
@@ -322,12 +328,13 @@ export function BreakpointsPanel({
                   <tr key={f.path} data-testid={`active-force-${f.path}`}>
                     <td>{f.path}</td>
                     <td className="val-one strong">{f.value}</td>
-                    <td>t={f.applied_at_time}</td>
+                    <td>{f.applied_at_time == null ? "Unavailable" : `t=${f.applied_at_time}`}</td>
                     <td>
                       <button
                         type="button"
                         className="btn small"
                         data-testid={`release-force-${f.path}`}
+                        disabled={!simAvailable}
                         onClick={() => onReleaseSignal(f.path)}
                       >
                         Release

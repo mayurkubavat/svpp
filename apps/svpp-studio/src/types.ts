@@ -238,6 +238,7 @@ export interface UvmRalRegister {
 }
 
 export interface UvmReportPayload {
+  available?: boolean;
   schema: "svpp.uvm/1";
   query_time: number;
   has_uvm_classes: boolean;
@@ -246,7 +247,9 @@ export interface UvmReportPayload {
   ral_registers: UvmRalRegister[];
 }
 
-export interface VerifyPatchReceipt {
+// Historical receipts report a baseline comparison even when the submitted design
+// had no matching tests. Read them for compatibility without displaying a verified fix.
+interface LegacyPatchReceipt {
   schema: "svpp.verify_patch/1";
   path: string;
   verdict: "PASS" | "FAIL";
@@ -261,6 +264,28 @@ export interface VerifyPatchReceipt {
   diff_count: number;
   summary: string;
 }
+
+export interface SnippetReceipt {
+  schema: "svpp.verify_patch/2";
+  path: string;
+  scope: "snippet";
+  verified: false;
+  verdict: "FAIL" | "UNVERIFIED";
+  reason: "compile_error" | "runtime_error" | "check_failed" | "time_limit"
+    | "interrupted" | "no_checks" | "snippet_only" | "preview";
+  compile_ok: boolean | null;
+  compile_errors: string[];
+  assertions_passed?: number;
+  assertions_failed?: number;
+  error_count?: number;
+  fatal_count?: number;
+  end_time?: number;
+  hit_time_limit?: boolean;
+  stopped_externally?: boolean;
+  summary: string;
+}
+
+export type VerifyPatchReceipt = LegacyPatchReceipt | SnippetReceipt;
 
 export type PromptIntentKind =
   | "conversational"
@@ -581,6 +606,7 @@ export interface SimControlStatus {
   backend: string;
   under_ai: boolean;
   forced_count: number;
+  active_forces?: ActiveForceEntry[];
 }
 
 export interface McpBridgeStatus {
@@ -828,6 +854,7 @@ export interface WorkspaceSummary extends TimescaleFields {
   sim_stdout: string;
   focused_source: SourceFocus | null;
   source_files: string[];
+  source_revision?: number;
   scopes: ScopeNode[];
   console: ConsoleEntry[];
   ui_state: UiState;
@@ -910,12 +937,13 @@ export interface CovergroupSummary {
 export interface CodeCoverageMetric {
   covered: number;
   total: number;
-  pct: number;
+  pct: number | null;
 }
 
 export interface CoverageReportPayload {
-  overall_pct: number;
-  functional_pct: number;
+  source?: "simulation" | "waveform";
+  overall_pct: number | null;
+  functional_pct: number | null;
   code_coverage: {
     line: CodeCoverageMetric;
     branch: CodeCoverageMetric;
@@ -929,10 +957,10 @@ export interface CoverageReportPayload {
 
 export interface PowerDomainSummary {
   name: string;
-  scope: string;
+  scope: string | null;
   state: string;
-  supply_net: string;
-  voltage: string;
+  supply_net: string | null;
+  voltage: string | null;
   isolation_strategy: string | null;
   retention_strategy: string | null;
   corrupted_signals: number;
@@ -954,14 +982,16 @@ export interface PowerTransitionEntry {
 }
 
 export interface PowerReportPayload {
+  available?: boolean;
+  lint_available?: boolean;
   upf_version: string;
-  active_pst_state: string;
+  active_pst_state: string | null;
   domains: PowerDomainSummary[];
   lint_findings: PowerLintFinding[];
   transitions: PowerTransitionEntry[];
 }
 
-export type AssertionStatusKind = "PASS" | "FAIL" | "VACUOUS" | "COVERED" | "DISABLED";
+export type AssertionStatusKind = "PASS" | "FAIL" | "VACUOUS" | "COVERED" | "DISABLED" | "UNEVALUATED";
 
 export interface AssertionSummary {
   id: string;
@@ -979,6 +1009,8 @@ export interface AssertionSummary {
 }
 
 export interface AssertionsReportPayload {
+  status?: AssertionStatusKind;
+  unevaluated?: number;
   passed: number;
   failed: number;
   vacuous: number;
@@ -1008,7 +1040,7 @@ export interface ActiveForceEntry {
   path: string;
   value: string;
   kind: "force" | "deposit";
-  applied_at_time: number;
+  applied_at_time: number | null;
 }
 
 export interface ForceActionResponse {

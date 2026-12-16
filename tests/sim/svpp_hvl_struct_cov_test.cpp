@@ -384,4 +384,207 @@ endmodule
   EXPECT_NE(out.find("VIF_MULTI_INST_OK"), std::string::npos) << out;
 }
 
+// IEEE 1800-2023 §§7.10.1, 7.10.4, 7.10.5.
+TEST(SvppHvlStructCovTest, BoundedQueuePreservesPrefixAndDestinationCapacity) {
+  constexpr std::string_view src = R"sv(
+module top #(parameter int LAST = 2);
+  int q[$:LAST], unbounded[$];
+  function automatic int copy_size(input int values[$:1]);
+    int local_q[$:1];
+    local_q = {3,4,5};
+    local_q.push_back(6);
+    return 10 * values.size() + local_q.size();
+  endfunction
+  initial begin
+    int one[$:0];
+    q = {1, 2, 3, 4};
+    q.push_back(5);
+    q.push_front(7);
+    q.insert(1, 8);
+    $display("bounded %0d %0d %0d %0d", q.size(), q[0], q[1], q[2]);
+    unbounded = q;
+    unbounded.push_back(9);
+    one = unbounded;
+    one.push_back(6);
+    $display("copy %0d %0d %0d", unbounded.size(), one.size(), one[0]);
+    $display("function %0d", copy_size(unbounded));
+  end
+endmodule
+)sv";
+  const auto out = RunAndCapture(src, "queue_capacity.sv");
+  EXPECT_NE(out.find("bounded queue overflow"), std::string::npos) << out;
+  EXPECT_NE(out.find("bounded 3 7 8 1"), std::string::npos) << out;
+  EXPECT_NE(out.find("copy 4 1 7"), std::string::npos) << out;
+  EXPECT_NE(out.find("function 22"), std::string::npos) << out;
+}
+
+TEST(SvppHvlStructCovTest, QueueWritesConvertToDeclaredElementType) {
+  constexpr std::string_view src = R"sv(
+module top;
+  byte q[$];
+  initial begin
+    q.push_back(3);
+    q[$+1] = 300;
+    q[0] = 255;
+    q.push_back(300);
+    $display("byte %0d %0d %0d", q[0], q[1], q[2]);
+    q.insert(1, 257);
+    q.push_front(128);
+    $display("insert %0d %0d", q[0], q[2]);
+  end
+endmodule
+)sv";
+  const auto out = RunAndCapture(src, "queue_byte.sv");
+  EXPECT_NE(out.find("byte -1 44 44"), std::string::npos) << out;
+  EXPECT_NE(out.find("insert -128 1"), std::string::npos) << out;
+}
+
+TEST(SvppHvlStructCovTest, BoundedQueueChargesOnlyRetainedPrefixToHeap) {
+  const auto design = svpp::frontend::CompileString("queue_copy_budget.sv", R"sv(
+module top;
+  int src[$], dst[$:0];
+  initial begin
+    for (int i=0; i<32; ++i) src.push_back(i);
+    dst = src;
+    $display("copy %0d %0d %0d", src.size(), dst.size(), dst[0]);
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  // The two declarations and the clone require three queue slots. Only
+  // one element of the copy fits in the budget after filling the source.
+  constexpr uint64_t budget = 3 * sizeof(svpp::sim::QueueSlot) + 33 * sizeof(svpp::sim::HvlValue);
+  RunOptions opts;
+  opts.max_mem_bytes_override = budget;
+  Kernel kernel(*design, opts);
+  const auto result = kernel.Run();
+  ASSERT_TRUE(result.has_value()) << result.error().Format();
+  EXPECT_NE(result->stdout_text.find("copy 32 1 0"), std::string::npos);
+  EXPECT_EQ(kernel.Heap().EstimatedBytes(), budget);
+  opts.max_mem_bytes_override = budget - 1;
+  Kernel limited(*design, opts);
+  const auto overflow = limited.Run();
+  ASSERT_FALSE(overflow.has_value());
+  EXPECT_EQ(overflow.error().code, svpp::ErrorCode::kResourceLimit);
+}
+
+TEST(SvppHvlStructCovTest, QueueDollarBindsToCurrentOperandAndSliceCopies) {
+  constexpr std::string_view src = R"sv(
+module top;
+  int q[$], r[$];
+  initial begin
+    q = {2, 3, 4};
+    r = q[1:$];
+    q = q[0:$-1];
+    $display("slice %0d %0d %0d %0d", q.size(), q[$], r.size(), r[$]);
+    q[$+1] = 7;
+    $display("append %0d %0d %0d", q.size(), q[$-1], q[$]);
+    q = q[$:0];
+    q = q[0:$-1];
+    $display("empty %0d", q.size());
+  end
+endmodule
+)sv";
+  const auto out = RunAndCapture(src, "queue_slice.sv");
+  EXPECT_NE(out.find("slice 2 3 2 4"), std::string::npos) << out;
+  EXPECT_NE(out.find("append 3 3 7"), std::string::npos) << out;
+  EXPECT_NE(out.find("empty 0"), std::string::npos) << out;
+}
+
+// IEEE 1800-2023 §§7.10.3, 13.5.2.
+TEST(SvppHvlStructCovTest, QueueRefTracksElementUntilDeletionThenRetainsValue) {
+  constexpr std::string_view src = R"sv(
+module top;
+  int q[$];
+  task automatic observe(ref int element);
+    $display("before %0d", element);
+    #2 element = 17;
+    $display("shifted %0d %0d", q[1], q[2]);
+    #2 element = 21;
+    $display("detached %0d %0d", element, q[2]);
+  endtask
+  initial begin
+    q = {1,2,3};
+    observe(q[1]);
+  end
+  initial begin
+    #1 q.push_front(0);
+    #2 q.delete(2);
+  end
+endmodule
+)sv";
+  const auto out = RunAndCapture(src, "queue_ref.sv");
+  EXPECT_NE(out.find("before 2"), std::string::npos) << out;
+  EXPECT_NE(out.find("shifted 1 17"), std::string::npos) << out;
+  EXPECT_NE(out.find("detached 21 3"), std::string::npos) << out;
+}
+
+TEST(SvppHvlStructCovTest, QueueRefIndexEvaluatedOnceAndAliasesShareDetachedValue) {
+  constexpr std::string_view src = R"sv(
+module top;
+  int q[$], i;
+  task automatic update(ref int x, ref int y);
+    q.delete();
+    q.push_back(7);
+    x = 9;
+    $display("alias %0d %0d", y, q[0]);
+  endtask
+  initial begin
+    q = {3,4};
+    i = 0;
+    update(q[i++], q[0]);
+    $display("calls %0d", i);
+  end
+endmodule
+)sv";
+  const auto out = RunAndCapture(src, "queue_ref_index.sv");
+  EXPECT_NE(out.find("alias 9 7"), std::string::npos) << out;
+  EXPECT_NE(out.find("calls 1"), std::string::npos) << out;
+}
+
+// IEEE 1800-2023 §7.9.11.
+TEST(SvppHvlStructCovTest, AssociativeArrayDefaultDoesNotInsertMissingKeys) {
+  constexpr std::string_view src = R"sv(
+module top;
+  string words[int] = '{default:"absent", 4:"four"};
+  string saved[int];
+  initial begin
+    $display("initial %s %s %0d", words[5], words[4], words.num());
+    words[5] = "five";
+    saved = words;
+    words.delete();
+    $display("after %s %s %s %0d", saved[5], saved[6], words[4], words.num());
+  end
+endmodule
+)sv";
+  const auto out = RunAndCapture(src, "assoc_default.sv");
+  EXPECT_NE(out.find("initial absent four 1"), std::string::npos) << out;
+  EXPECT_NE(out.find("after five absent absent 0"), std::string::npos) << out;
+}
+
+// IEEE 1800-2023 §15.4.
+TEST(SvppHvlStructCovTest, NonBlockingMailboxTransfersStringOnSuccessOnly) {
+  constexpr std::string_view src = R"sv(
+module top;
+  mailbox #(string) m;
+  initial begin
+    string peeked, value;
+    int ok;
+    m = new();
+    ok = m.try_put("abc");
+    ok = m.try_peek(peeked);
+    $display("peek %0d %s %0d", ok, peeked, m.num());
+    ok = m.try_get(value);
+    $display("get %0d %s %0d", ok, value, m.num());
+    ok = m.try_get(value);
+    $display("empty %0d %s", ok, value);
+  end
+endmodule
+)sv";
+  const auto out = RunAndCapture(src, "mailbox_nonblocking.sv");
+  EXPECT_NE(out.find("peek 1 abc 1"), std::string::npos) << out;
+  EXPECT_NE(out.find("get 1 abc 0"), std::string::npos) << out;
+  EXPECT_NE(out.find("empty 0 abc"), std::string::npos) << out;
+}
+
 }  // namespace

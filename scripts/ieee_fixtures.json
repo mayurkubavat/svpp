@@ -1,0 +1,280 @@
+{
+  "chapter-6/6.19.5.1--enum_first.sv": {
+    "sha256": "e258ecb03ee4d44df37e12ec65eddbcc7491715c8f9b21cfe36775e4497a99ee",
+    "action": "explicit_static",
+    "lines": [
+      19
+    ]
+  },
+  "chapter-6/6.19.5.2--enum_last.sv": {
+    "sha256": "c61627180bc24fa3b2f8fe86776925c45e6d6a4c8ac5ca3641247ca91a45884b",
+    "action": "explicit_static",
+    "lines": [
+      19
+    ]
+  },
+  "chapter-6/6.19.5.3--enum_next.sv": {
+    "sha256": "10185e4236141521ed0b39405571277dce93d920f141ba21d95e199fa425c8d0",
+    "action": "explicit_static",
+    "lines": [
+      19
+    ]
+  },
+  "chapter-6/6.19.5.4--enum_prev.sv": {
+    "sha256": "7127fd0a301cb976f3a90bee89078f274c40de3e6284de0641732d546369cafe",
+    "action": "explicit_static",
+    "lines": [
+      19
+    ]
+  },
+  "chapter-6/6.19.5.5--enum_num.sv": {
+    "sha256": "3569d21b04449ac512669fb335c0dec61a4d108c3010cb325cc936e11c15901e",
+    "action": "explicit_static",
+    "lines": [
+      19,
+      20
+    ]
+  },
+  "chapter-6/6.19.5.6--enum_name.sv": {
+    "sha256": "cc1eb8440ce50011a776167404d9e78b5e8e71a4cc9cd5bd0274a540a5c1fbb6",
+    "action": "explicit_static",
+    "lines": [
+      19,
+      20
+    ]
+  },
+  "chapter-7/unions/tagged/basic.sv": {
+    "sha256": "b5946fba5214354912546dc03d66fdf3551e600a4bd6eec029745d22193c27cb",
+    "action": "quote_pattern"
+  },
+  "chapter-8/8.7--constructor.sv": {
+    "sha256": "cf5962c48f7cbde9689de8f3c6541a270a63ef1d01a6e134db2bb3d1f2f4e6f4",
+    "action": "explicit_static",
+    "lines": [
+      26
+    ]
+  },
+  "chapter-8/8.7--constructor_param.sv": {
+    "sha256": "b7655c12879a29c8eec98dc7c37d1f42768b33a6f024820ac71b1a9db24f2594",
+    "action": "explicit_static",
+    "lines": [
+      26
+    ]
+  },
+  "chapter-9/9.4.2--event_control_sim_minimal.sv": {
+    "sha256": "6f878737b2c4e4811cbed7280fb34408b36183be1263e07e91b48797dfa002df",
+    "action": "arm_waiter"
+  },
+  "chapter-11/11.4.14.3--unpack_stream-sim.sv": {
+    "sha256": "8032ef34b771c073072d72c30c3fe4520bca3be633b4a626b08de9bc17f38b4d",
+    "action": "explicit_static",
+    "lines": [
+      23
+    ]
+  },
+  "chapter-11/11.4.14.3--unpack_stream.sv": {
+    "sha256": "311fec5f677af407ef0a03854580c9944ae04495f7fba9dd58a3ac5302a4a9fa",
+    "action": "explicit_static",
+    "lines": [
+      22
+    ]
+  },
+  "chapter-11/11.4.14.3--unpack_stream_pad-sim.sv": {
+    "sha256": "dc15066befc203046383585915d95ad4385eea2a4c22ef8d708c700c9e3a651a",
+    "action": "explicit_static",
+    "lines": [
+      25
+    ]
+  },
+  "chapter-11/11.4.14.3--unpack_stream_pad.sv": {
+    "sha256": "fc71153d8d7e5fdeab8a24fcc8196e5362c0c17efa0417abc4585a64eaa31fcc",
+    "action": "explicit_static",
+    "lines": [
+      22
+    ]
+  },
+  "chapter-12/12.7.4--while.sv": {
+    "sha256": "6c39d5209c48efcea27adb3f0dae8b92744a20096d875c42fe8b25c63c837fb3",
+    "action": "explicit_static",
+    "lines": [
+      18
+    ]
+  },
+  "chapter-12/12.7.5--dowhile.sv": {
+    "sha256": "63ca5f84e14724a17c2ad693bf7326ad1e72f26bf6a2fb46a884d21d9bf800cc",
+    "action": "explicit_static",
+    "lines": [
+      18
+    ]
+  },
+  "chapter-13/13.3.1--task-static.sv": {
+    "sha256": "d6701f84153a63bdc95a3392c892d1d75838a54b320a3464bc27c50554a00a6a",
+    "action": "explicit_static",
+    "lines": [
+      20
+    ]
+  },
+  "chapter-13/13.4.2--function-static.sv": {
+    "sha256": "8248d1c9bcf2594d1683897249336d8138c0d7df480a9907c6d063769e5dfe92",
+    "action": "explicit_static",
+    "lines": [
+      19
+    ]
+  },
+  "chapter-15/15.4--mailbox-blocking.sv": {
+    "sha256": "c53e7dcd1982626dfaa988b79baebaf98b7130383e261344b22aaa19a7284dbd",
+    "action": "explicit_static",
+    "lines": [
+      21
+    ]
+  },
+  "chapter-15/15.4--mailbox-non-blocking.sv": {
+    "sha256": "365524cb8c9346c46a1599b61b36e58628c3b57f47912f9d2787b69fa77c2db8",
+    "action": "explicit_static",
+    "lines": [
+      21
+    ]
+  },
+  "chapter-16/16.2--assert-final-uvm.sv": {
+    "sha256": "850c907cf5856747f8afd75741f400cda2e182ce9a7f1785d881021f2aa2a0ba",
+    "action": "sample_after_nba"
+  },
+  "chapter-18/18.17.2--if-else-production-statements_0.sv": {
+    "sha256": "c6287c6276805a458c82bf9bdc4e2a5055b662a28d2ceeaab2303d883b701245",
+    "action": "explicit_static",
+    "lines": [
+      20
+    ]
+  },
+  "chapter-18/18.17.2--if-else-production-statements_2.sv": {
+    "sha256": "29477925678287f10a7ddb5e30f0ad597df67c678a2e6742e322ab6458f9fc59",
+    "action": "explicit_static",
+    "lines": [
+      20
+    ]
+  },
+  "chapter-18/18.17.3--case-production-statements_0.sv": {
+    "sha256": "14541dcd5154a0377c586b14ee3f71b796a5764bbee4fca514b28ec8dc86a756",
+    "action": "explicit_static",
+    "lines": [
+      20
+    ]
+  },
+  "chapter-18/18.17.6--aborting-productions-break-and-return_0.sv": {
+    "sha256": "5675bb66c897c9912f59f2062ac49bbb4ac6c1dd879d6b62b61d4751bb6f0363",
+    "action": "explicit_static",
+    "lines": [
+      20
+    ]
+  },
+  "chapter-20/20.14--coverage.sv": {
+    "sha256": "67bd4097109b25289c17a10bcfedaaab37d4b9393af5871141f0e0cd1272693f",
+    "action": "seed_coverage"
+  },
+  "chapter-20/20.15--dist_chi_square.sv": {
+    "sha256": "806eaa94e784ac063392a09ae384fa59fb696799fe24c7577726db0cfec10bbb",
+    "action": "explicit_static",
+    "lines": [
+      20
+    ]
+  },
+  "chapter-20/20.15--dist_erlang.sv": {
+    "sha256": "c214c4d46a50760985d5862308afc51e99a9e0d5410cf14b59fe27d63091cce9",
+    "action": "explicit_static",
+    "lines": [
+      20
+    ]
+  },
+  "chapter-20/20.15--dist_exponential.sv": {
+    "sha256": "d71f57c5a083cf97562700e8eb46c719c98428f008c72b363ba6e7b7cc576cd6",
+    "action": "explicit_static",
+    "lines": [
+      20
+    ]
+  },
+  "chapter-20/20.15--dist_normal.sv": {
+    "sha256": "58ba0290f6a93b7dfcabf3f53b8d1b0b1f2dabfc6f78b9d4507fa561b42b07d7",
+    "action": "explicit_static",
+    "lines": [
+      20
+    ]
+  },
+  "chapter-20/20.15--dist_poisson.sv": {
+    "sha256": "c883e0b851ecc57fa69cb8cbf9655a9f6a68c9b0ed1f1bc6f166b2842aa90b7e",
+    "action": "explicit_static",
+    "lines": [
+      20
+    ]
+  },
+  "chapter-20/20.15--dist_t.sv": {
+    "sha256": "1fc32eb31184a5a994e65245b08086e6709df13c9b6c829329fa409d372be87a",
+    "action": "explicit_static",
+    "lines": [
+      20
+    ]
+  },
+  "chapter-20/20.15--dist_uniform.sv": {
+    "sha256": "22a2bd72857e881fdaf419cad244561d72672d95dfd71b84c4db14473de977a0",
+    "action": "explicit_static",
+    "lines": [
+      20
+    ]
+  },
+  "chapter-20/20.9--countbits.sv": {
+    "sha256": "54a1ca3e2edcd3ce19082c75f08dfadbb25adef20e90bf153dd2344b0c4c4d57",
+    "action": "explicit_static",
+    "lines": [
+      20
+    ]
+  },
+  "chapter-20/20.9--onehot.sv": {
+    "sha256": "c74ad05f1209cca9c6da83d8c12428c20afd7ff1ee4015269378799354dc5928",
+    "action": "explicit_static",
+    "lines": [
+      20,
+      21,
+      22
+    ]
+  },
+  "chapter-20/20.9--onehot0.sv": {
+    "sha256": "098df0ec3b7388e50eef258b8ca80faf53923676e51c799a72c5dd98e78d2411",
+    "action": "explicit_static",
+    "lines": [
+      20,
+      21,
+      22
+    ]
+  },
+  "chapter-21/21.2--display-boh.sv": {
+    "sha256": "5e9c621645566ede4788bff6e54c034f907a3ca72728fd9a2d9db08dd4a7501d",
+    "action": "explicit_static",
+    "lines": [
+      19
+    ]
+  },
+  "chapter-21/21.2--display.sv": {
+    "sha256": "fce78d231ace1a3c632697ce17e838661036068e14e083395f0af3a040660e51",
+    "action": "explicit_static",
+    "lines": [
+      20
+    ]
+  },
+  "chapter-21/21.2--write-boh.sv": {
+    "sha256": "94df58c01cbc0f1bb7647159dd22855a00aa16ea6814ae42a2ce2bbd0312c516",
+    "action": "explicit_static",
+    "lines": [
+      19
+    ]
+  },
+  "chapter-21/21.2--write.sv": {
+    "sha256": "242ea0354466ebe0bfa4598f84ce1aaadcb945d8b4b7e036041720a1a059b2a0",
+    "action": "explicit_static",
+    "lines": [
+      20
+    ]
+  },
+  "chapter-21/21.3--ungetc.sv": {
+    "sha256": "d08a924ead24905ee121f21e3fa58547cf82021321f8a5450d739e2d48fb0035",
+    "action": "readable_file"
+  }
+}

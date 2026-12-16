@@ -4,6 +4,49 @@
 
 namespace svpp::sim {
 
+std::shared_ptr<const uint8_t> QueueSlot::Bind(size_t index) {
+  std::erase_if(references, [](const Reference& ref) { return ref.token.expired(); });
+  for (const auto& ref : references) {
+    if (ref.index == index) {
+      return ref.token.lock();
+    }
+  }
+  auto token = std::make_shared<const uint8_t>(0);
+  references.push_back(Reference{.token = token, .index = index});
+  return token;
+}
+
+HvlValue* QueueSlot::Resolve(const std::shared_ptr<const uint8_t>& token) {
+  for (auto& ref : references) {
+    if (ref.token.lock() == token) {
+      return ref.index && *ref.index < elems.size() ? &elems[*ref.index] : &ref.detached;
+    }
+  }
+  return nullptr;
+}
+
+void QueueSlot::BeforeErase(size_t index, size_t count) {
+  for (auto& ref : references) {
+    if (!ref.index || *ref.index < index || ref.token.expired()) {
+      continue;
+    }
+    if (*ref.index < index + count) {
+      ref.detached = elems[*ref.index];
+      ref.index.reset();
+    } else {
+      *ref.index -= count;
+    }
+  }
+}
+
+void QueueSlot::BeforeInsert(size_t index) {
+  for (auto& ref : references) {
+    if (ref.index && *ref.index >= index) {
+      ++*ref.index;
+    }
+  }
+}
+
 HvlHeap::HvlHeap() {
   // Reserve sentinel slot 0 in every arena so handle 0 unambiguously represents `null`.
   events_.emplace_back();

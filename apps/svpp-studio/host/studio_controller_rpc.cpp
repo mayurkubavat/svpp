@@ -16,6 +16,63 @@
 
 namespace svpp::studio {
 
+Status StudioController::ControlSimulationUnlocked(std::string_view action, uint64_t ticks) {
+  if (!kernel_) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kInvalidOption, "no live simulation kernel loaded"));
+  }
+  if (action == "reset") {
+    SVPP_RETURN_IF_ERROR(RestartKernelUnlocked());
+  } else {
+    // The debugger tracks the last hit to resume past a time breakpoint.
+    // Reinstalling breakpoints on every advance would clear that marker.
+    Result<sim::RunResult> step_res = sim::RunResult{};
+    if (action == "step_delta") {
+      step_res = kernel_->StepDelta(1u);
+    } else if (action == "step_time") {
+      step_res = kernel_->StepTime(1u);
+    } else if (action == "run_ticks") {
+      // RunFor takes a relative duration and bypasses RunOptions::max_time.
+      const uint64_t now = kernel_->CurrentTime();
+      const uint64_t remaining = run_limit_ ? (*run_limit_ > now ? *run_limit_ - now : 0u) : ticks;
+      step_res = kernel_->RunFor(std::min(ticks, remaining));
+    } else if (action == "run_to_end") {
+      // Bound a free-running design by work, independent of timescale. StepTime
+      // honors the explicit time limit, breakpoints and $finish. On budget
+      // exhaustion the kernel stays live for the next Run to End request.
+      constexpr uint64_t kRunTimestampBudget = 10'000;
+      step_res = kernel_->StepTime(kRunTimestampBudget);
+    } else {
+      return std::unexpected(Error::Make(ErrorCode::kInvalidOption,
+                                         fmt::format("unknown simulation action '{}'", action)));
+    }
+    SVPP_ASSIGN_OR_RETURN(last_run_, std::move(step_res));
+    max_time_ = std::max(max_time_, last_run_.end_time);
+    CaptureRewindCheckpointUnlocked();
+    SyncBreakpointsFromKernelUnlocked();
+  }
+  const auto end_t = std::max<uint64_t>({20u, last_run_.end_time, wavedb_.MaxTime()});
+  (void)ui_.Apply(CmdFocusTime{
+      .t_start = 0,
+      .t_end = end_t,
+      .cursor_primary = last_run_.end_time,
+      .cursor_secondary = std::nullopt,
+  });
+  if (last_run_.stop_event.reason == sim::StopReason::kBreakpointLine ||
+      last_run_.stop_event.reason == sim::StopReason::kBreakpointTime ||
+      last_run_.stop_event.reason == sim::StopReason::kWatchpoint) {
+    console_.push_back(ConsoleLine{
+        .source = "debug",
+        .headline = last_run_.stop_event.detail.empty()
+                        ? std::string(sim::StopReasonName(last_run_.stop_event.reason))
+                        : last_run_.stop_event.detail,
+        .detail = fmt::format("t={} delta={}", last_run_.end_time, last_run_.stop_event.delta),
+    });
+  }
+  PublishMailboxStateUnlocked();
+  return OkStatus();
+}
+
 Result<std::string> StudioController::DispatchRpc(std::string_view method,
                                                   std::string_view args_json) {
   yyjson_doc* adoc =
@@ -747,51 +804,7 @@ Result<std::string> StudioController::DispatchRpc(std::string_view method,
           }
           return BuildWorkspaceSummaryJsonUnlocked();
         }
-        if (action == "reset") {
-          if (const auto it = source_texts_.find(source_path_); it != source_texts_.end()) {
-            SVPP_RETURN_IF_ERROR(LoadFromSourceUnlocked(title_, demo_key_, source_path_, it->second,
-                                                        max_time_, /*run_initial=*/false));
-          }
-          return BuildWorkspaceSummaryJsonUnlocked();
-        }
-        if (kernel_ == nullptr) {
-          return std::unexpected(
-              Error::Make(ErrorCode::kInvalidOption, "no live simulation kernel loaded"));
-        }
-        SyncBreakpointsToKernelUnlocked();
-        Result<sim::RunResult> step_res = sim::RunResult{};
-        if (action == "step_delta") {
-          step_res = kernel_->StepDelta(1u);
-        } else if (action == "step_time") {
-          step_res = kernel_->StepTime(1u);
-        } else if (action == "run_ticks") {
-          step_res = kernel_->RunFor(ticks);
-        } else {
-          step_res = kernel_->Run();
-        }
-        SVPP_ASSIGN_OR_RETURN(last_run_, std::move(step_res));
-        CaptureRewindCheckpointUnlocked();
-        SyncBreakpointsFromKernelUnlocked();
-        const auto end_t = std::max<uint64_t>({20u, last_run_.end_time, wavedb_.MaxTime()});
-        (void)ui_.Apply(CmdFocusTime{
-            .t_start = 0,
-            .t_end = end_t,
-            .cursor_primary = last_run_.end_time,
-            .cursor_secondary = std::nullopt,
-        });
-        if (last_run_.stop_event.reason == sim::StopReason::kBreakpointLine ||
-            last_run_.stop_event.reason == sim::StopReason::kBreakpointTime ||
-            last_run_.stop_event.reason == sim::StopReason::kWatchpoint) {
-          console_.push_back(ConsoleLine{
-              .source = "debug",
-              .headline = last_run_.stop_event.detail.empty()
-                              ? std::string(sim::StopReasonName(last_run_.stop_event.reason))
-                              : last_run_.stop_event.detail,
-              .detail =
-                  fmt::format("t={} delta={}", last_run_.end_time, last_run_.stop_event.delta),
-          });
-        }
-        PublishMailboxStateUnlocked();
+        SVPP_RETURN_IF_ERROR(ControlSimulationUnlocked(action, ticks));
         ui_json = ui_.Snapshot().ToJson();
         out_json = BuildWorkspaceSummaryJsonUnlocked();
       }
@@ -800,13 +813,20 @@ Result<std::string> StudioController::DispatchRpc(std::string_view method,
     }
     if (method == "get_source_file") {
       const std::scoped_lock lk(mu_);
-      const std::string p = detail::OptStr(args, "path").value_or(source_path_);
-      std::string text;
-      if (const auto it = source_texts_.find(p); it != source_texts_.end()) {
-        text = it->second;
-      } else if (!source_texts_.empty()) {
-        text = source_texts_.begin()->second;
+      const auto requested = detail::OptStr(args, "path");
+      auto it = source_texts_.find(requested.value_or(source_path_));
+      if (it == source_texts_.end() && requested) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kIo, fmt::format("source '{}' is not loaded", *requested)));
       }
+      if (!requested && focused_source_ && source_texts_.contains(focused_source_->file)) {
+        it = source_texts_.find(focused_source_->file);
+      }
+      if (it == source_texts_.end()) {
+        it = source_texts_.begin();
+      }
+      const std::string& p = it == source_texts_.end() ? source_path_ : it->first;
+      const std::string_view text = it == source_texts_.end() ? "" : std::string_view(it->second);
       yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
       yyjson_mut_val* r = yyjson_mut_obj(d);
       yyjson_mut_doc_set_root(d, r);

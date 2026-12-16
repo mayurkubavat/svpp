@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { backend, isNativeInProcessBridge, isNativeMacOsRuntime, isTauriRuntime } from "./backend";
 import {
   installStudioAutomationBus,
@@ -45,7 +45,7 @@ import { WelcomePane } from "./components/WelcomePane";
 import { WhatIfDrawer } from "./components/WhatIfDrawer";
 import { WorkbenchDock, type DockSlots, type PaneVisibility } from "./components/WorkbenchDock";
 import { isMcpAppSurface, mcpBridge } from "./mcpApp";
-import { useStudioStore } from "./store/studioStore";
+import { useStudioStore, type StudioStore } from "./store/studioStore";
 import { getThemeById, STUDIO_THEMES, type ThemeId } from "./themes";
 
 function isTypingTarget(target: EventTarget | null): boolean {
@@ -137,6 +137,11 @@ export function App() {
     bottom: true,
     right: false,
   });
+  const inspectFailure = useCallback<StudioStore["inspectFailure"]>(async (selected) => {
+    setPaneVisibility((v) => v.bottom ? v : { ...v, bottom: true });
+    await useStudioStore.getState().inspectFailure(selected);
+  }, []);
+  const assertionFailCount = workspace?.assertions_failed ?? assertionsReport?.failed ?? 0;
   const paneVisibilityRef = useRef(paneVisibility);
   paneVisibilityRef.current = paneVisibility;
 
@@ -230,7 +235,8 @@ export function App() {
       }
       if (mod && e.key.toLowerCase() === "o") {
         e.preventDefault();
-        void st.pickAndLoadFile();
+        if (e.shiftKey) void st.pickAndLoadFolder();
+        else void st.pickAndLoadFile();
         return;
       }
       if (mod && e.key.toLowerCase() === "s") {
@@ -362,6 +368,7 @@ export function App() {
         label: "File",
         items: [
           { label: "Open File (.sv / .vcd / .fst)…", keys: "⌘O", onClick: () => void store.pickAndLoadFile() },
+          { label: "Open Folder…", keys: "⇧⌘O", onClick: () => void store.pickAndLoadFolder() },
           { label: "Attach RTL Folder to Waveform…", onClick: () => void store.attachSources(undefined, "folder") },
           { label: "Attach Filelist (.f) / Source File…", onClick: () => void store.attachSources(undefined, "file") },
           { label: "Hot Reload Design (Preserve Signals)", keys: "⇧⌘R", onClick: () => void store.reloadWorkspace() },
@@ -533,6 +540,7 @@ export function App() {
       { id: "demo-c", group: "Demo", label: "Load 4-bit Sync Counter", detail: "demo/sync_counter.sv", run: () => void store.loadDemo("counter") },
       { id: "demo-t", group: "Demo", label: "Load Tri-State Bus", detail: "demo/tristate_bus.sv", run: () => void store.loadDemo("tristate") },
       { id: "file-open", group: "File", label: "Open .sv / .vcd / .fst File…", shortcut: "⌘O", run: () => void store.pickAndLoadFile() },
+      { id: "folder-open", group: "File", label: "Open Folder…", shortcut: "⇧⌘O", run: () => void store.pickAndLoadFolder() },
       { id: "file-attach-rtl", group: "File", label: "Attach RTL Folder to Loaded Waveform…", run: () => void store.attachSources(undefined, "folder") },
       { id: "file-attach-flist", group: "File", label: "Attach Filelist (.f) / Source File to Waveform…", run: () => void store.attachSources(undefined, "file") },
       { id: "file-reload", group: "File", label: "Hot Reload Design (Preserve Signals & Cursors)", shortcut: "⇧⌘R", run: () => void store.reloadWorkspace() },
@@ -565,6 +573,7 @@ export function App() {
       { id: "force-open", group: "Sim", label: "Force / Release / Deposit Signal", detail: "Live simulator override", run: () => store.openWhatIf(selectedSignal, "force") },
       { id: "panel-cov", group: "Panel", label: "Open svCov (Coverage & UCIS)", run: () => store.openDockPanel("coverage") },
       { id: "panel-pwr", group: "Panel", label: "Open svPower (UPF 3.1 Power Domains)", run: () => store.openDockPanel("power") },
+      { id: "inspect-failure", group: "Evidence", label: "Inspect first failure", detail: "svAssert · svWave · svSource", run: () => void inspectFailure() },
       { id: "panel-sva", group: "Panel", label: "Open svAssert (SVA Assertions & Cover)", run: () => store.openDockPanel("assertions") },
       { id: "panel-diag", group: "Panel", label: "Open svDiag (Compiler Diagnostics)", run: () => store.openDockPanel("diagnostics") },
       { id: "panel-bp", group: "Panel", label: "Open svDebug (Breakpoints & Forces)", shortcut: "B", run: () => store.openDockPanel("breakpoints") },
@@ -812,16 +821,11 @@ export function App() {
       ),
       coverage: (
         <CoveragePanel
+          key={store.runGeneration}
           report={coverageReport}
           knownSignals={allSignals.map((s) => s.path)}
           onRefresh={() => void store.refreshCoverage()}
-          onExportUcis={
-            isTauriRuntime()
-              ? () => {
-                  void backend.exportUcis();
-                }
-              : undefined
-          }
+          onExportUcis={isTauriRuntime() ? () => backend.exportUcis() : undefined}
           onAddSignalsToWave={(paths) => {
             void store.addSignalsToWaveform(paths);
             store.openDockPanel("waveform");
@@ -842,6 +846,7 @@ export function App() {
         <AssertionsPanel
           report={assertionsReport}
           onRefresh={() => void store.refreshAssertions()}
+          onInspect={inspectFailure}
           onJumpTime={(t, lbl) => {
             const vp = workspace?.ui_state.viewport;
             const endMax = Math.max(20, workspace?.end_time ?? 100);
@@ -853,6 +858,10 @@ export function App() {
             useStudioStore.setState({ statusMessage: `Jumped C1 to ${lbl} @ t=${t}` });
           }}
           onJumpSource={(f, ln) => {
+            if (!useStudioStore.getState().workspace?.source_files.includes(f)) {
+              useStudioStore.setState({ statusMessage: `Source unavailable · ${f}` });
+              return;
+            }
             store.openDockPanel("source");
             void store.focusSource(f, ln);
           }}
@@ -870,6 +879,7 @@ export function App() {
       ),
       breakpoints: (
         <BreakpointsPanel
+          simAvailable={workspace?.sim_control.available ?? false}
           breakpoints={breakpoints}
           activeForces={activeForces}
           sourceFiles={workspace?.source_files ?? []}
@@ -908,6 +918,7 @@ export function App() {
       traceGroups,
       traceSignalConfigs,
       expandedBuses,
+      store.runGeneration,
       coverageReport,
       powerReport,
       assertionsReport,
@@ -970,7 +981,8 @@ export function App() {
           activeDockPanel={activeDockPanel}
           breakpointCount={breakpoints.filter((b) => b.enabled).length}
           diagnosticErrorCount={diagnosticsReport?.error_count ?? 0}
-          assertionFailCount={assertionsReport?.failed ?? 0}
+          assertionFailCount={assertionFailCount}
+          onInspectFailure={inspectFailure}
           onLoadDemo={(d) => void store.loadDemo(d)}
           onPickFile={() => void store.pickAndLoadFile()}
           onSimControl={(act, ticks) => void store.simControl(act, ticks)}
@@ -1215,7 +1227,7 @@ export function App() {
                 onClick={() => store.openDockPanel("assertions")}
               >
                 <AssertionsIcon size={15} />
-                {(assertionsReport?.failed ?? 0) > 0 && <span className="rail-dot err" />}
+                {assertionFailCount > 0 && <span className="rail-dot err" />}
               </button>
               <button
                 type="button"

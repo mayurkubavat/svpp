@@ -1,3 +1,5 @@
+// Shared CLI contracts. ParsedInputs feeds compilation and simulation.
+// ClassifyRun supplies run, stats, batch and JUnit verdicts from the same result.
 #pragma once
 
 #include <yyjson.h>
@@ -22,7 +24,7 @@
 
 namespace svpp::cli {
 
-inline constexpr std::string_view kSvppVersion = "1.9.1";
+inline constexpr std::string_view kSvppVersion = "1.10.0";
 
 struct DiagCliOptions {
   svpp::DiagnosticFormat format = svpp::DiagnosticFormat::kHuman;
@@ -56,9 +58,24 @@ struct RecordedSim {
 void PrintBriefUsage();
 void PrintHelp();
 std::string WriteMut(yyjson_mut_doc* doc);
-std::string FormatRunJson(const svpp::sim::RunResult& res, std::string_view backend_name);
+// The run verdict is independent of command success and of how the kernel stopped.
+enum class RunVerdict : uint8_t { kPass, kFail, kIncomplete };
+
+struct RunOutcome {
+  RunVerdict verdict;
+  std::string detail;
+  bool uvm_report_errors = false;
+  std::optional<svpp::sim::AssertionEvent> first_failure;
+  std::string failure_file;
+  uint32_t failure_line = 0;
+};
+
+RunOutcome ClassifyRun(const svpp::ir::SimDesign& design, const svpp::sim::RunResult& res);
+const char* VerdictName(RunVerdict verdict);
+std::string FormatRunJson(const svpp::sim::RunResult& res, std::string_view backend_name,
+                          const RunOutcome& outcome, const svpp::Error* strict_error);
 std::string FormatStatsJson(const svpp::ir::SimDesign& design, const svpp::sim::RunResult& res,
-                            std::string_view backend_name);
+                            std::string_view backend_name, const RunOutcome& outcome);
 std::string FormatErrorJson(const svpp::Error& err);
 void ParseKeyValue(std::string_view kv, std::unordered_map<std::string, std::string>& out);
 
@@ -83,7 +100,7 @@ bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
 struct JunitTestCase {
   std::string classname;
   std::string name;
-  bool passed = true;
+  RunVerdict verdict;
   uint64_t wall_us = 0;
   std::string failure_message;
   std::string stdout_text;

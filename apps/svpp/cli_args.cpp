@@ -103,33 +103,81 @@ void PrintHelp() {
 
 std::string WriteMut(yyjson_mut_doc* doc) {
   size_t len = 0;
-  char* raw = yyjson_mut_write(doc, YYJSON_WRITE_NOFLAG, &len);
+  yyjson_write_err err{};
+  char* raw = yyjson_mut_write_opts(doc, YYJSON_WRITE_NOFLAG, nullptr, &len, &err);
+  if (raw == nullptr && err.code == YYJSON_WRITE_ERROR_INVALID_STRING) {
+    // Packed %s can emit arbitrary bytes. Together these flags replace malformed
+    // UTF-8 with U+FFFD and keep the rest of the report, including its verdict.
+    raw = yyjson_mut_write(doc, YYJSON_WRITE_ALLOW_INVALID_UNICODE | YYJSON_WRITE_ESCAPE_UNICODE,
+                           &len);
+  }
   std::string out(raw != nullptr ? raw : "{}", raw != nullptr ? len : 2);
   std::free(raw);
   yyjson_mut_doc_free(doc);
   return out;
 }
 
-std::string FormatRunJson(const svpp::sim::RunResult& res, std::string_view backend_name) {
-  yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
-  yyjson_mut_val* root = yyjson_mut_obj(doc);
-  yyjson_mut_doc_set_root(doc, root);
+namespace {
 
-  yyjson_mut_obj_add_str(doc, root, "schema", "svpp.run/1");
-  yyjson_mut_obj_add_str(doc, root, "status", "ok");
-  yyjson_mut_obj_add_strncpy(doc, root, "backend", backend_name.data(), backend_name.size());
+void AddRunOutcome(yyjson_mut_doc* doc, yyjson_mut_val* root, const svpp::sim::RunResult& res,
+                   const RunOutcome& outcome) {
+  const auto reason = svpp::sim::StopReasonName(res.stop_event.reason);
+  yyjson_mut_obj_add_str(doc, root, "verdict", VerdictName(outcome.verdict));
+  yyjson_mut_obj_add_strncpy(doc, root, "stop_reason", reason.data(), reason.size());
+  yyjson_mut_obj_add_uint(doc, root, "assertions_passed", res.assertions_passed);
+  yyjson_mut_obj_add_uint(doc, root, "assertions_failed", res.assertions_failed);
+  yyjson_mut_obj_add_uint(doc, root, "fatal_count", res.fatal_count);
+  yyjson_mut_obj_add_uint(doc, root, "error_count", res.error_count);
+  yyjson_mut_obj_add_bool(doc, root, "uvm_report_errors", outcome.uvm_report_errors);
+  if (outcome.first_failure) {
+    const auto& ev = *outcome.first_failure;
+    auto* first = yyjson_mut_obj_add_obj(doc, root, "first_assertion_failure");
+    yyjson_mut_obj_add_uint(doc, first, "time", ev.time);
+    yyjson_mut_obj_add_strncpy(doc, first, "label", ev.label.data(), ev.label.size());
+    yyjson_mut_obj_add_strncpy(doc, first, "message", ev.message.data(), ev.message.size());
+    if (!outcome.failure_file.empty()) {
+      yyjson_mut_obj_add_strcpy(doc, first, "file", outcome.failure_file.c_str());
+      yyjson_mut_obj_add_uint(doc, first, "line", outcome.failure_line);
+    }
+  }
   yyjson_mut_obj_add_uint(doc, root, "end_time", res.end_time);
   yyjson_mut_obj_add_uint(doc, root, "delta_count", res.delta_count);
   yyjson_mut_obj_add_uint(doc, root, "wall_us", res.wall_us);
   yyjson_mut_obj_add_bool(doc, root, "finished", res.finished_by_system_task);
   yyjson_mut_obj_add_bool(doc, root, "hit_time_limit", res.hit_time_limit);
   yyjson_mut_obj_add_bool(doc, root, "interrupted", res.stopped_externally);
+}
+
+void AddError(yyjson_mut_doc* doc, yyjson_mut_val* root, const svpp::Error& err) {
+  yyjson_mut_obj_add_str(doc, root, "schema", "svpp.error/1");
+  const std::string_view code = svpp::ErrorCodeName(err.code);
+  yyjson_mut_obj_add_strncpy(doc, root, "code", code.data(), code.size());
+  yyjson_mut_obj_add_strncpy(doc, root, "message", err.message.data(), err.message.size());
+}
+
+}  // namespace
+
+std::string FormatRunJson(const svpp::sim::RunResult& res, std::string_view backend_name,
+                          const RunOutcome& outcome, const svpp::Error* strict_error) {
+  yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+  yyjson_mut_val* root = yyjson_mut_obj(doc);
+  yyjson_mut_doc_set_root(doc, root);
+
+  if (strict_error != nullptr) {
+    AddError(doc, root, *strict_error);
+  } else {
+    yyjson_mut_obj_add_str(doc, root, "schema", "svpp.run/1");
+    // Frozen v1 "status" denotes successful execution of the command. See verdict for the test.
+    yyjson_mut_obj_add_str(doc, root, "status", "ok");
+  }
+  AddRunOutcome(doc, root, res, outcome);
+  yyjson_mut_obj_add_strncpy(doc, root, "backend", backend_name.data(), backend_name.size());
   yyjson_mut_obj_add_strncpy(doc, root, "stdout", res.stdout_text.data(), res.stdout_text.size());
   return WriteMut(doc);
 }
 
 std::string FormatStatsJson(const svpp::ir::SimDesign& design, const svpp::sim::RunResult& res,
-                            std::string_view backend_name) {
+                            std::string_view backend_name, const RunOutcome& outcome) {
   yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
   yyjson_mut_val* root = yyjson_mut_obj(doc);
   yyjson_mut_doc_set_root(doc, root);
@@ -145,19 +193,12 @@ std::string FormatStatsJson(const svpp::ir::SimDesign& design, const svpp::sim::
   yyjson_mut_obj_add_uint(doc, root, "subprograms", design.subprograms.size());
   yyjson_mut_obj_add_uint(doc, root, "dpi_exports", design.dpi_exports.size());
   yyjson_mut_obj_add_uint(doc, root, "concurrent_assertions", design.assertions.size());
-  yyjson_mut_obj_add_uint(doc, root, "assertions_passed", res.assertions_passed);
-  yyjson_mut_obj_add_uint(doc, root, "assertions_failed", res.assertions_failed);
   yyjson_mut_obj_add_uint(doc, root, "assertions_vacuous", res.assertions_vacuous);
   yyjson_mut_obj_add_uint(doc, root, "assertions_covered", res.assertions_covered);
   yyjson_mut_obj_add_uint(doc, root, "illegal_bin_hits", res.illegal_bin_hits.size());
   yyjson_mut_obj_add_uint(doc, root, "power_events", res.power_events.size());
   yyjson_mut_obj_add_uint(doc, root, "pst_transitions", res.pst_transitions.size());
-  yyjson_mut_obj_add_uint(doc, root, "end_time", res.end_time);
-  yyjson_mut_obj_add_uint(doc, root, "delta_count", res.delta_count);
-  yyjson_mut_obj_add_uint(doc, root, "wall_us", res.wall_us);
-  yyjson_mut_obj_add_bool(doc, root, "finished", res.finished_by_system_task);
-  yyjson_mut_obj_add_bool(doc, root, "hit_time_limit", res.hit_time_limit);
-  yyjson_mut_obj_add_bool(doc, root, "interrupted", res.stopped_externally);
+  AddRunOutcome(doc, root, res, outcome);
   return WriteMut(doc);
 }
 
@@ -166,10 +207,7 @@ std::string FormatErrorJson(const svpp::Error& err) {
   yyjson_mut_val* root = yyjson_mut_obj(doc);
   yyjson_mut_doc_set_root(doc, root);
 
-  yyjson_mut_obj_add_str(doc, root, "schema", "svpp.error/1");
-  const std::string_view code = svpp::ErrorCodeName(err.code);
-  yyjson_mut_obj_add_strncpy(doc, root, "code", code.data(), code.size());
-  yyjson_mut_obj_add_strncpy(doc, root, "message", err.message.data(), err.message.size());
+  AddError(doc, root, err);
   return WriteMut(doc);
 }
 

@@ -18,6 +18,7 @@ add_library(
   src/kernel_hvl.cpp
   src/kernel_crv_cov.cpp
   src/kernel_systasks.cpp
+  src/kernel_scan.cpp
   src/kernel_stmt.cpp
   src/kernel_hvl_stmt.cpp
   src/kernel_safety.cpp

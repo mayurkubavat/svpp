@@ -1076,7 +1076,7 @@ export async function runPhase3LiveCliAndOverlaysSuite(cdp, { baseUrl, hostBin, 
   await cdp.realClick('[data-testid="wave-diff-clear-btn"]');
   await cdp.evalJs(`await window.__SVPP_STUDIO__.dispatch("setMarchingMode", { enabled: false });`);
 
-  // 8. Phase 3C-2: Live `sv++ studio uvm` + UVM/RAL panel + closed-loop C++23 `verifyRtlPatch` receipt
+  // 8. Phase 3C-2: Live `sv++ studio uvm` + UVM/RAL panel + isolated `verifyRtlPatch` receipt
   const uvmJson = JSON.parse(runCli(["uvm"]));
   assert(uvmJson.schema === "svpp.uvm/1" && Array.isArray(uvmJson.ral_registers), `CLI uvm failed: ${JSON.stringify(uvmJson)}`);
   await cdp.evalJs(`await window.__SVPP_STUDIO__.dispatch("openPanel", { panel: "uvm" });`);
@@ -1094,10 +1094,10 @@ export async function runPhase3LiveCliAndOverlaysSuite(cdp, { baseUrl, hostBin, 
       path: "demo/x_origin_pipe.sv",
       source: "module x_origin_pipe; logic clk=0; logic [7:0] data_out=8'h0; always #5 clk=~clk; initial #20 $finish; endmodule",
     });
-    return { badVerdict: bad.receipt?.verdict, goodVerdict: good.receipt?.verdict, xElim: good.receipt?.x_eliminated };
+    return { badVerdict: bad.receipt?.verdict, goodVerdict: good.receipt?.verdict, verified: good.receipt?.verified, reason: good.receipt?.reason };
   `);
   assert(patchCheck.badVerdict === "FAIL", `Expected FAIL for invalid SV patch: ${JSON.stringify(patchCheck)}`);
-  assert(patchCheck.goodVerdict === "PASS" && patchCheck.xElim === true, `Expected PASS+x_eliminated: ${JSON.stringify(patchCheck)}`);
+  assert(patchCheck.goodVerdict === "UNVERIFIED" && patchCheck.verified === false && patchCheck.reason === "no_checks", `Expected unverified snippet: ${JSON.stringify(patchCheck)}`);
 
   const audit = await cdp.evalJs(`return window.__SVPP_STUDIO__.getCanvasAudit();`);
   const nanCount = Array.isArray(audit.nanViolations) ? audit.nanViolations.length : Number(audit.nanViolations ?? 0);

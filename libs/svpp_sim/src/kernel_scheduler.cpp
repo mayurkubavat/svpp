@@ -35,9 +35,10 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
     if (s.hvl_kind == ir::HvlKind::kEvent) {
       init = Logic4::FromU64(64, impl_->hvl_heap.AllocEvent(), false);
     } else if (s.hvl_kind == ir::HvlKind::kQueue) {
-      init = Logic4::FromU64(
-          64, impl_->hvl_heap.AllocQueue(s.hvl_elem_width, s.hvl_elem_signed, s.hvl_elem_is_string),
-          false);
+      init = Logic4::FromU64(64,
+                             impl_->hvl_heap.AllocQueue(s.hvl_elem_width, s.hvl_elem_signed,
+                                                        s.hvl_elem_is_string, s.queue_capacity),
+                             false);
     } else if (s.hvl_kind == ir::HvlKind::kDynArray) {
       init = Logic4::FromU64(
           64,

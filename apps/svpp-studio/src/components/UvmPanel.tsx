@@ -23,14 +23,15 @@ export function UvmPanel({
 }) {
   const [tab, setTab] = useState<UvmSubTab>("ral");
 
+  const available = report?.available ?? report?.has_uvm_classes;
   const driftCount = report?.ral_registers.filter((r) => r.mismatch).length ?? 0;
 
   const activeList = useMemo(() => {
-    if (!report) return [];
+    if (!available || !report) return [];
     if (tab === "ral") return report.ral_registers;
     if (tab === "objections") return report.objections;
     return report.components;
-  }, [report, tab]);
+  }, [available, report, tab]);
 
   const { activeIdx, setActiveIdx, onKeyDown } = useListKeyboardNav<unknown>({
     items: activeList,
@@ -54,18 +55,18 @@ export function UvmPanel({
       className="pane-column feature-panel"
       data-testid="uvm-panel"
       tabIndex={0}
-      onKeyDown={onKeyDown}
+      onKeyDown={(e) => { if (e.target === e.currentTarget) onKeyDown(e); }}
     >
       <div className="pane-bar">
         <span className="strong small">UVM &amp; RAL Inspector</span>
-        {report && (
+        {available && report && (
           <span className="status-pill mono small" data-testid="uvm-summary-pill">
             {report.components.length} comps · {report.ral_registers.length} regs
             {driftCount > 0 ? ` · ${driftCount} drift` : ""}
           </span>
         )}
         <span className="spacer" />
-        <div className="seg-group" role="tablist" aria-label="UVM views">
+        {available && <div className="seg-group" role="tablist" aria-label="UVM views">
           <button
             type="button"
             role="tab"
@@ -96,7 +97,7 @@ export function UvmPanel({
           >
             RAL
           </button>
-        </div>
+        </div>}
         <button
           type="button"
           className="ico-btn-bare"
@@ -110,7 +111,12 @@ export function UvmPanel({
 
       <div className="pane-body feature-panel-body">
         {!report ? (
-          <p className="empty small">Loading UVM &amp; RAL telemetry…</p>
+          <p className="empty small">No UVM report loaded.</p>
+        ) : !available ? (
+          <div className="evidence-note small" role="status">
+            <strong>UVM data unavailable</strong>
+            <span>This run contains no UVM recording. Use svTree to inspect RTL signals and hierarchy.</span>
+          </div>
         ) : tab === "topology" ? (
           <section className="panel-section" aria-label="UVM Topology and TLM connectivity">
             <div className="panel-section-title small strong">
@@ -190,7 +196,7 @@ export function UvmPanel({
               RAL Register Map (Desired vs. Mirrored vs. Hardware @ t={report.query_time})
             </div>
             {report.ral_registers.length === 0 ? (
-              <p className="empty small">No multi-bit registers detected in active design.</p>
+              <p className="empty small">No register model was recorded for this run.</p>
             ) : (
               <div className="cov-group-card">
                 <table className="ral-table mono small" style={{ width: "100%", borderCollapse: "collapse" }}>

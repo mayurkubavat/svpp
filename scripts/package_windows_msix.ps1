@@ -4,14 +4,14 @@
 
 .EXAMPLE
   pwsh -File scripts/package_windows_msix.ps1 `
-    -Version 1.7.0 `
+    -Version 1.10.0 `
     -Arch x64 `
     -IdentityName "MayurKubavat.SVpp" `
     -Publisher "CN=00000000-0000-0000-0000-000000000000"
 #>
 [CmdletBinding()]
 param(
-  [string]$Version = "1.7.0",
+  [string]$Version = "1.10.0",
   [ValidateSet("x64", "arm64")]
   [string]$Arch = "x64",
   [string]$BuildDir = "out/build/windows-release",

@@ -15,3 +15,6 @@ out/
 build/
 .cache/
 compile_commands.json
+
+# Local research notes and scratch inventories
+research/

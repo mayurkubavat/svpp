@@ -6,6 +6,7 @@
 #include <unordered_set>
 
 #include "lower_internal.hpp"
+#include "lower_pattern.hpp"
 
 namespace svpp::frontend::detail {
 
@@ -96,6 +97,7 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
           }
           // Class-scoped static field or class parameter (`Class#(T)::field`, `Class::param`).
           if (!node.scope_chain.empty() || !node.package_scope.empty()) {
+            SVPP_RETURN_IF_ERROR(CheckClassScope(node, sidx, expr.loc));
             if (auto se = TryLowerScopedStaticExpr(node, sidx, expr.loc); se.has_value()) {
               if (const auto cid = ResolveScopedClassTarget(node, sidx); cid.has_value()) {
                 SVPP_RETURN_IF_ERROR(
@@ -128,24 +130,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
           // parameter read inside a class method MUST shadow enclosing interface/module/package
           // declarations (while method locals/args above still shadow class properties).
           if (current_class_.IsValid() && node.package_scope.empty() && node.scope_chain.empty()) {
-            // Walk current class and base chain for parameters, localparams, and class-scoped
-            // enum literals (IEEE 1800-2023 §8.13 / §8.23, e.g. `uvm_report_catcher::THROW`).
-            ClassId cur_cid = current_class_;
-            for (int depth = 0; cur_cid.IsValid() && depth < 64; ++depth) {
-              if (cur_cid.Index() < class_param_envs_.size()) {
-                const auto& penv = class_param_envs_[cur_cid.Index()];
-                if (const auto vpit = penv.val_params.find(node.name);
-                    vpit != penv.val_params.end()) {
-                  return std::make_unique<ir::IrExpr>(
-                      ir::IrExpr{.node = ir::ConstExpr{.value = vpit->second}, .loc = expr.loc});
-                }
-                if (const auto spit = penv.str_params.find(node.name);
-                    spit != penv.str_params.end()) {
-                  return std::make_unique<ir::IrExpr>(ir::IrExpr{
-                      .node = ir::StringConstExpr{.value = spit->second}, .loc = expr.loc});
-                }
-              }
-              cur_cid = design_.classes[cur_cid.Index()].base_class;
+            if (auto param = ClassParameter(current_class_, node.name, expr.loc)) {
+              return param;
             }
             const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
             if (const auto sfit = cdef.static_fields.find(node.name);
@@ -340,7 +326,7 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
             return std::move(*bare_am);
           }
           // Packed struct / union member read (`p1.s8`, `o2.inner.tag`, `tbl[2].data`)!
-          if (const auto chain = TryResolveStructMemberChain(expr, sidx, fb); chain.has_value()) {
+          if (auto chain = TryResolveStructMemberChain(expr, sidx, fb); chain.has_value()) {
             SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr base_e,
                                   LowerExpr(*chain->root_expr, sidx, fb, nullptr, pkg_ctx));
             return std::make_unique<ir::IrExpr>(ir::IrExpr{
@@ -352,7 +338,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                                         .base_descending = true,
                                         .raw_zero_based = true,
                                         .is_real = (chain->leaf_field != nullptr &&
-                                                    chain->leaf_field->is_real)},
+                                                    chain->leaf_field->is_real),
+                                        .tag_check = std::move(chain->tag_check)},
                 .loc = expr.loc,
             });
           }
@@ -475,6 +462,9 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
           if (const ir::SimClassDef* cdef = ResolveExprClassDef(*node.base, sidx, fb);
               cdef != nullptr) {
             SVPP_RETURN_IF_ERROR(CheckFieldAccess(*cdef, node.member, expr.loc));
+            if (auto param = ClassParameter(cdef->id, node.member, expr.loc)) {
+              return param;
+            }
             // IEEE 1800-2023 §8.9: Static property read via an object handle (`obj.static_prop`).
             if (const auto sfit = cdef->static_fields.find(node.member);
                 sfit != cdef->static_fields.end()) {
@@ -522,7 +512,7 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
           }
           // 2D packed array indexing inside struct/union (`u.bytes[i]` where `bytes` is
           // `[3:0][7:0]`).
-          if (const auto chain = TryResolveStructMemberChain(*node.base, sidx, fb);
+          if (auto chain = TryResolveStructMemberChain(*node.base, sidx, fb);
               chain.has_value() && chain->leaf_field != nullptr &&
               chain->leaf_field->packed_elem_width > 0u) {
             const uint32_t ew = chain->leaf_field->packed_elem_width;
@@ -530,6 +520,7 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                                   LowerExpr(*chain->root_expr, sidx, fb, nullptr, pkg_ctx));
             SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr idx_e,
                                   LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
+            idx_e = NormalizeFieldIndex(*chain->leaf_field, std::move(idx_e), expr.loc);
             ir::IrExprPtr scaled = std::make_unique<ir::IrExpr>(ir::IrExpr{
                 .node = ir::BinaryIrExpr{.op = ir::IrBinaryOp::kMul,
                                          .lhs = std::move(idx_e),
@@ -551,7 +542,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                                         .result_signed = false,
                                         .base_lsb = 0,
                                         .base_descending = true,
-                                        .raw_zero_based = true},
+                                        .raw_zero_based = true,
+                                        .tag_check = std::move(chain->tag_check)},
                 .loc = expr.loc,
             });
           }
@@ -584,6 +576,7 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
           if (const auto* aid = std::get_if<lang::IdentExpr>(&node.base->node); aid != nullptr) {
             // Class-scoped static collection read (`Class#(T)::m_db[key]`).
             if (!aid->scope_chain.empty() || !aid->package_scope.empty()) {
+              SVPP_RETURN_IF_ERROR(CheckClassScope(*aid, sidx, node.base->loc));
               if (auto slv = TryLowerScopedStaticLval(*aid, sidx); slv.has_value()) {
                 if (const auto* sl = std::get_if<ir::SignalLval>(&slv->target);
                     sl != nullptr && is_hvl_coll(design_.signals[sl->signal.Index()].hvl_kind)) {
@@ -692,7 +685,7 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
           std::ranges::reverse(idxs);
           if (const auto* bid = std::get_if<lang::IdentExpr>(&base->node);
               bid != nullptr && sidx.has_value()) {
-            if (const auto arr_id = LookupScopeArray(*sidx, bid->name); arr_id.has_value()) {
+            if (const auto arr_id = LookupFrameArray(*sidx, bid->name, fb); arr_id.has_value()) {
               const ir::SimArray& arr = design_.arrays[arr_id->Index()];
               const size_t ndims = arr.dims.size();
               if (idxs.size() >= ndims) {
@@ -709,6 +702,15 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                 if (idxs.size() > ndims) {
                   SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr bit_e,
                                         LowerExpr(*idxs[ndims], sidx, fb, nullptr, pkg_ctx));
+                  if (IsRealOperand(*arr_e, fb)) {
+                    return std::unexpected(Error::Make(
+                        ErrorCode::kElaboration, "packed select on a real is illegal", expr.loc));
+                  }
+                  if (IsRealOperand(*bit_e, fb)) {
+                    return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                                       "real index is illegal in a packed select",
+                                                       idxs[ndims]->loc));
+                  }
                   arr_e = std::make_unique<ir::IrExpr>(ir::IrExpr{
                       .node = ir::SliceIrExpr{.base = std::move(arr_e),
                                               .lsb_expr = std::move(bit_e),
@@ -777,6 +779,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
             rep.parts.push_back(std::move(ie));
           }
           return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(rep), .loc = expr.loc});
+        } else if constexpr (std::is_same_v<T, lang::AssignExpr>) {
+          return LowerAssignmentExpr(node, sidx, fb, pkg_ctx, expr.loc);
         } else if constexpr (std::is_same_v<T, lang::UnaryExpr>) {
           SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr op,
                                 LowerExpr(*node.operand, sidx, fb, nullptr, pkg_ctx));
@@ -784,6 +788,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
           if (node.op == lang::UnaryOp::kPostInc || node.op == lang::UnaryOp::kPreInc ||
               node.op == lang::UnaryOp::kPostDec || node.op == lang::UnaryOp::kPreDec) {
             if (auto lv = LowerLvalue(*node.operand, sidx, fb); lv.has_value()) {
+              SVPP_RETURN_IF_ERROR(CheckProceduralTarget(*lv, node.operand->loc));
+              SVPP_RETURN_IF_ERROR(CheckEnumAssignment(*lv, expr, true, sidx, fb));
               incdec_lv = std::make_unique<ir::IrLvalue>(std::move(*lv));
             }
           }
@@ -794,6 +800,18 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               .loc = expr.loc,
           });
         } else if constexpr (std::is_same_v<T, lang::BinaryExpr>) {
+          const auto op = ConvertBinaryOp(node.op);
+          if (op == ir::IrBinaryOp::kEq || op == ir::IrBinaryOp::kNeq ||
+              op == ir::IrBinaryOp::kCaseEq || op == ir::IrBinaryOp::kCaseNeq) {
+            if (auto pair = TryLowerArrayPair(*node.lhs, *node.rhs, false, sidx, fb, pkg_ctx)) {
+              SVPP_ASSIGN_OR_RETURN(auto arrays, std::move(*pair));
+              return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                  .node =
+                      ir::BinaryIrExpr{
+                          .op = op, .lhs = std::move(arrays.left), .rhs = std::move(arrays.right)},
+                  .loc = expr.loc});
+            }
+          }
           SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr l, LowerExpr(*node.lhs, sidx, fb, nullptr, pkg_ctx));
           SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr r, LowerExpr(*node.rhs, sidx, fb, nullptr, pkg_ctx));
           return std::make_unique<ir::IrExpr>(ir::IrExpr{
@@ -843,29 +861,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               }
             }
           }
-          // IEEE 1800-2023 §20.6.1: `$typename(type_or_expr)` returns canonical type name string.
-          if (const auto* cid = std::get_if<lang::IdentExpr>(&node.callee->node);
-              cid != nullptr && cid->name == "$typename") {
-            std::string tname = "int";
-            if (!node.args.empty() && node.args[0] != nullptr) {
-              if (const auto* ta = std::get_if<lang::TypeArgExpr>(&node.args[0]->node);
-                  ta != nullptr && ta->type != nullptr) {
-                const lang::ResolvedType rt = ResolveDataTypeFull(*ta->type, sidx);
-                tname = !rt.type_name.empty() ? rt.type_name : ta->type->type_name;
-              } else if (const auto* aid = std::get_if<lang::IdentExpr>(&node.args[0]->node);
-                         aid != nullptr) {
-                tname = aid->name;
-                if (current_class_.IsValid() && current_class_.Index() < class_param_envs_.size()) {
-                  const auto& penv = class_param_envs_[current_class_.Index()];
-                  if (const auto tpit = penv.type_params.find(aid->name);
-                      tpit != penv.type_params.end() && !tpit->second.type_name.empty()) {
-                    tname = tpit->second.type_name;
-                  }
-                }
-              }
-            }
-            return std::make_unique<ir::IrExpr>(ir::IrExpr{
-                .node = ir::StringConstExpr{.value = std::move(tname)}, .loc = expr.loc});
+          if (auto query = TryLowerSystemQuery(node, sidx, fb, pkg_ctx, expr.loc)) {
+            return std::move(*query);
           }
           // `$bits(type)` / `$bits(typedef)` / `$bits(fixed_array)` & §20.7 array query functions.
           if (const auto* cid = std::get_if<lang::IdentExpr>(&node.callee->node);
@@ -973,6 +970,9 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                 continue;
               }
               SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ia, LowerExpr(*a, sidx, fb, nullptr, pkg_ctx));
+              if (sf.kind == ir::SysFuncKind::kSformatf) {
+                AttachTaggedPrint(*ia, *a, sidx, fb);
+              }
               sf.args.push_back(std::move(ia));
               if (sf.kind == ir::SysFuncKind::kCast || sf.kind == ir::SysFuncKind::kFgets ||
                   sf.kind == ir::SysFuncKind::kFscanf ||
