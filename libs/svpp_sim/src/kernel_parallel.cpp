@@ -147,6 +147,9 @@ void Kernel::Impl::EnsureWavePoolInitialized() {
 }
 
 void Kernel::Impl::FlushParallelCoverageAndBranches(uint32_t active_logs) {
+  for (uint32_t p = 0; p < active_logs; ++p) {
+    xprop_merges += parallel_logs[p].xprop_merges;
+  }
   if (owner_kernel_ == nullptr) {
     return;
   }
@@ -453,6 +456,7 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
       pctx.locals = &procs[pid.Index()].locals;
       pctx.local_metas = &proc.locals;
       pctx.loop_iters = 0;
+      pctx.xprop_mode = ActiveXPropMode(pid);
       EvalPureProcessIntoLog(pctx, proc);
       if (const auto& werr = parallel_logs[0].worker_error; werr.has_value()) {
         return std::unexpected(werr->second);
@@ -545,6 +549,7 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
       pctx.locals = &c->impl->procs[pid.Index()].locals;
       pctx.local_metas = &proc.locals;
       pctx.loop_iters = 0;
+      pctx.xprop_mode = c->impl->ActiveXPropMode(pid);
       EvalPureProcessIntoLog(pctx, proc);
       if (pctx.log.worker_error.has_value()) {
         break;

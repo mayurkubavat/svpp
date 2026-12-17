@@ -35,6 +35,11 @@ target_link_libraries(svpp_process_ipc_test PRIVATE svpp::frontend svpp::sim GTe
 svpp_apply_test_cxx(svpp_process_ipc_test)
 gtest_discover_tests(svpp_process_ipc_test)
 
+add_executable(svpp_xprop_test sim/svpp_xprop_test.cpp)
+target_link_libraries(svpp_xprop_test PRIVATE svpp::frontend svpp::sim svpp::wavedb GTest::gtest_main)
+svpp_apply_test_cxx(svpp_xprop_test)
+gtest_discover_tests(svpp_xprop_test)
+
 add_executable(svpp_sva_test sim/svpp_sva_test.cpp)
 target_link_libraries(svpp_sva_test PRIVATE svpp::frontend svpp::sim svpp::wavedb GTest::gtest_main)
 svpp_apply_test_cxx(svpp_sva_test)

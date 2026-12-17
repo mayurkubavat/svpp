@@ -63,6 +63,12 @@ struct RunOptions {
   uint64_t max_wave_mb = 0;           ///< Optional `WaveDb` memory cap in MiB (`0` = unlimited).
   std::vector<std::string> plusargs;  ///< Runtime `+ARG[=VAL]` plusargs.
   std::optional<std::filesystem::path> vcd_path;
+  std::string xprop_mode = "off";          ///< `"off"`, `"tmerge"`, or `"xmerge"`.
+  bool xprop_clock_edges = true;           ///< Merge ambiguous clock/reset edges under X-prop.
+  bool xprop_warn_two_state = false;       ///< Warn & count 4-state X/Z -> 2-state truncation.
+  std::vector<std::string> xprop_scopes;   ///< Optional instance path include globs.
+  std::vector<std::string> xprop_modules;  ///< Optional module name include globs.
+  std::vector<std::string> xprop_exclude;  ///< Optional scope/module exclude globs.
 };
 
 /// Summary returned by `Session::CompileString` / `Session::CompileFiles`.

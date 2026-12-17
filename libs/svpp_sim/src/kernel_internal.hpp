@@ -40,6 +40,10 @@ std::string FormatBinary(const Logic4& v, bool trim_zeros);
 std::string FormatHex(const Logic4& v, bool trim_zeros);
 std::string FormatDecimal(const Logic4& v, bool zero_width);
 bool MatchesEdge(ir::IrEdge edge, Bit4 old_lsb, Bit4 new_lsb) noexcept;
+bool IsAmbiguousEdge(ir::IrEdge edge, Bit4 old_lsb, Bit4 new_lsb) noexcept;
+Bit4 MergeTMergeBit(Bit4 a, Bit4 b) noexcept;
+Logic4 MergeTMergeLogic4(const Logic4& a, const Logic4& b);
+bool MatchesKnownBits(const Logic4& pat, int64_t val) noexcept;
 
 /// Cache-line-isolated write log for lock-free parallel wave evaluation.
 struct alignas(128) SimWriteLog {
@@ -95,6 +99,7 @@ struct alignas(128) SimWriteLog {
   std::vector<StagedBranch> branch_decisions;
   std::vector<SourceLoc> cov_line_hits;
   std::vector<StagedCovBranch> cov_branch_hits;
+  uint64_t xprop_merges = 0;
   std::optional<std::pair<ProcessId, Error>> worker_error;
 
   void Clear() noexcept {
@@ -106,6 +111,7 @@ struct alignas(128) SimWriteLog {
     branch_decisions.clear();
     cov_line_hits.clear();
     cov_branch_hits.clear();
+    xprop_merges = 0;
     worker_error.reset();
   }
 };
@@ -206,6 +212,8 @@ struct Kernel::Impl {
         false;  ///< Ready event/delay fired while `suspended == true` (IEEE §9.7).
     bool killed = false;
     bool waiting_event = false;
+    bool pending_ambiguous_edge = false;
+    bool pending_definite_edge = false;
     bool waiting_delay = false;
     bool queued_active = false;
     bool is_reactive = false;
@@ -365,6 +373,13 @@ struct Kernel::Impl {
   uint64_t assertions_covered = 0;
   uint64_t error_count = 0;
   uint64_t fatal_count = 0;
+  uint64_t xprop_merges = 0;
+  uint64_t xprop_2state_losses = 0;
+  std::vector<uint8_t> proc_xprop_enabled;
+  std::vector<uint8_t> xprop_warned_2state_sigs;
+  std::vector<uint8_t> xprop_warned_2state_arrs;
+  struct XPropOverlay;
+  XPropOverlay* xprop_overlay_ = nullptr;
   std::vector<AssertionEvent> assertion_events;
   std::vector<IllegalBinHit> illegal_bin_hits;
   std::vector<PowerDomainEvent> power_events;
@@ -837,6 +852,63 @@ struct Kernel::Impl {
   [[nodiscard]] bool CheckHeapBudget(uint64_t extra_bytes, SourceLoc loc = SourceLoc::Unknown());
   void ReportHeapLimitIfExceeded(SourceLoc loc = SourceLoc::Unknown());
   void FlushAndCloseOutputs() noexcept;
+
+  // IEEE 1800-2023 X-Optimism & X-Propagation Engine (`kernel_xprop.cpp`).
+  void InitXPropRuntime(const ir::SimDesign& design);
+  [[nodiscard]] bool IsXPropEnabled(ProcessId pid) const noexcept;
+  [[nodiscard]] XPropMode ActiveXPropMode(ProcessId pid) const noexcept;
+  [[nodiscard]] bool IsXPropClockEnabled(ProcessId pid) const noexcept;
+  [[nodiscard]] std::optional<Logic4> ReadXPropOverlaySig(SignalId sig) const;
+  [[nodiscard]] std::optional<Logic4> ReadXPropOverlayArr(ArrayId arr, uint32_t linear_idx) const;
+  void RecordXPropOverlaySigWrite(const ir::SimDesign& design, const StateBuffer& state,
+                                  SignalId sig, const Logic4& val, std::optional<int64_t> slice_lsb,
+                                  uint32_t slice_width, bool non_blocking);
+  void RecordXPropOverlayArrWrite(const ir::SimDesign& design, const StateBuffer& state,
+                                  ArrayId arr, uint32_t linear_idx, const Logic4& val,
+                                  std::optional<int64_t> slice_lsb, uint32_t slice_width,
+                                  bool non_blocking);
+  void RecordXPropOverlayLocalWrite(uint32_t slot, uint32_t width, std::optional<int64_t> slice_lsb,
+                                    uint32_t slice_width);
+  void WarnTwoStateXLoss(const ir::SimDesign& design, std::string_view target_name,
+                         std::optional<SignalId> sig, std::optional<ArrayId> arr,
+                         const Logic4& raw_val, uint64_t now);
+  void CheckIfQualifierViolations(const ir::SimDesign& design, const StateBuffer& state,
+                                  const ir::IrStmt* cur_stmt, const ir::IfIrStmt& node,
+                                  const std::vector<Logic4>& locals, uint64_t now);
+  void CheckCaseQualifierViolations(const ir::SimDesign& design, const StateBuffer& state,
+                                    const ir::IrStmt* cur_stmt, const ir::CaseIrStmt& node,
+                                    const std::vector<Logic4>& locals, uint64_t now);
+  bool TryExecXPropIf(const ir::SimDesign& design, StateBuffer& state, ProcessId pid,
+                      const ir::IrStmt* cur_stmt, const ir::IfIrStmt& node, const Logic4& cond_val,
+                      std::vector<Logic4>& locals, uint64_t now);
+  bool TryExecXPropCase(const ir::SimDesign& design, StateBuffer& state, ProcessId pid,
+                        const ir::IrStmt* cur_stmt, const ir::CaseIrStmt& node,
+                        std::vector<Logic4>& locals, uint64_t now);
+  bool TryExecXPropLoop(const ir::SimDesign& design, StateBuffer& state, ProcessId pid,
+                        const ir::IrStmt* body, const std::vector<ir::IrStmtPtr>* step,
+                        SourceLoc loc, std::string_view kind, std::string_view cond_text,
+                        const Logic4& cond_val, std::vector<Logic4>& locals, uint64_t now);
+  bool TryExecXPropAmbiguousEdge(const ir::SimDesign& design, StateBuffer& state, ProcessId pid,
+                                 const ir::IrStmt* body, std::vector<Logic4>& locals, uint64_t now);
+  void ApplyXPropUnknownSliceWrite(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
+                                   const Logic4& idx_val, const Logic4& rhs, uint32_t slice_width,
+                                   bool non_blocking, ProcessId driver);
+  void ApplyXPropUnknownLocalSliceWrite(const ir::LocalLval& lv, const Logic4& idx_val,
+                                        const Logic4& rhs, uint32_t slice_width,
+                                        std::vector<Logic4>& locals);
+  void ApplyXPropUnknownArrayWrite(const ir::SimDesign& design, StateBuffer& state,
+                                   const ir::ArrayLval& target, const Logic4& rhs,
+                                   std::optional<int64_t> slice_lsb, uint32_t slice_width,
+                                   const std::optional<Logic4>& unknown_slice_idx,
+                                   const std::vector<Logic4>& locals, uint64_t now,
+                                   bool non_blocking, ProcessId driver);
+  void EvalXPropSpeculativeStmt(const ir::SimDesign& design, StateBuffer& state, ProcessId pid,
+                                const ir::IrStmt* stmt, std::vector<Logic4>& locals, uint64_t now,
+                                uint64_t& loop_iters);
+  void MergeXPropOverlaysAndCommit(const ir::SimDesign& design, StateBuffer& state, ProcessId pid,
+                                   XPropMode mode, const std::vector<XPropOverlay>& arm_ovs,
+                                   const std::vector<std::vector<Logic4>>& arm_locals,
+                                   std::vector<Logic4>& target_locals, uint64_t now);
 };
 
 }  // namespace svpp::sim

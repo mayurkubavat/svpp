@@ -85,8 +85,18 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
                                         : std::string{};
             return EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = sv};
           }
-          const auto r = state.ReadEffective(node.signal);
-          Logic4 lv = r.has_value() ? *r : Logic4::AllX(1);
+          Logic4 lv = Logic4::AllX(1);
+          if (xprop_overlay_ != nullptr) {
+            if (const auto ov = ReadXPropOverlaySig(node.signal); ov.has_value()) {
+              lv = *ov;
+            } else {
+              const auto r = state.ReadEffective(node.signal);
+              lv = r.has_value() ? *r : Logic4::AllX(1);
+            }
+          } else {
+            const auto r = state.ReadEffective(node.signal);
+            lv = r.has_value() ? *r : Logic4::AllX(1);
+          }
           if (meta.is_real) {
             const auto rv = std::bit_cast<double>(lv.ToU64().value_or(0));
             return EvalVal{
@@ -127,6 +137,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
                 .logic = arr.elem_four_state ? Logic4::AllX(arr.elem_width, arr.elem_signed)
                                              : Logic4::Zero(arr.elem_width, arr.elem_signed),
             };
+          }
+          if (xprop_overlay_ != nullptr) {
+            if (const auto ov = ReadXPropOverlayArr(node.array, *lin); ov.has_value()) {
+              return EvalVal{.is_string = false, .logic = *ov};
+            }
           }
           const auto v = state.ReadArrayElem(node.array, *lin);
           return EvalVal{.is_string = false,
@@ -372,6 +387,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
           const EvalVal ev =
               EvalExpr(design, state, *node.else_expr, locals, now, rec_depth, w, sg);
           const uint32_t eff_w = std::max({w, tv.logic.Width(), ev.logic.Width()});
+          if (ActiveXPropMode(current_proc_) == XPropMode::kXMerge) {
+            ++xprop_merges;
+            return EvalVal{.is_string = false, .logic = Logic4::AllX(eff_w, sg)};
+          }
           const Logic4 st = tv.logic.Resize(eff_w, sg);
           const Logic4 se = ev.logic.Resize(eff_w, sg);
           Logic4 out(eff_w, sg);
@@ -525,6 +544,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
             const bool sg = node.target_signed.value_or(op.logic.IsSigned());
             Logic4 out = ResizeForAssign(op.logic, node.target_width, sg);
             if (node.to_two_state) {
+              if (!out.IsKnown()) {
+                WarnTwoStateXLoss(design, "2-state cast", std::nullopt, std::nullopt, out, now);
+              }
               out = out.ToTwoState();
             }
             return EvalVal{.is_string = false, .logic = std::move(out)};

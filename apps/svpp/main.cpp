@@ -179,6 +179,7 @@ int HandleCosimSubcommand(int argc, char** argv) {
   ScopedSignalStopGuard sig_guard;
   svpp::sim::RunOptions ropts;
   ropts.max_time = max_time;
+  ropts.xprop = in.xprop;
   ApplyRuntimeLimits(in.limits, ropts);
   ropts.stop_flag = sig_guard.StopFlag();
   auto rep = coord.Run(ropts);
@@ -283,6 +284,7 @@ int HandleCocotbSubcommand(int argc, char** argv) {
   ropts.max_time = max_time;
   ropts.vcd_path = vcd_path;
   ropts.plusargs = in.plusargs;
+  ropts.xprop = in.xprop;
   ApplyRuntimeLimits(in.limits, ropts);
   ropts.stop_flag = sig_guard.StopFlag();
   svpp::sim::Kernel kernel(*design, ropts);
@@ -663,6 +665,7 @@ int main(int argc, char** argv) {
     run_opts.plusargs.push_back(pa);
   }
   run_opts.prng_seed = crv_seed;
+  run_opts.xprop = in.xprop;
   run_opts.stop_flag = sig_guard.StopFlag();
 
   // Preserve the kernel result for JSON and JUnit even when the CLI requires exit 5.

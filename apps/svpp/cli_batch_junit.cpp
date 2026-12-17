@@ -402,6 +402,7 @@ int HandleBatchSubcommand(int argc, char** argv) {
         design->timescale = *in.timescale_override;
       }
       svpp::sim::RunOptions opts = run_opts;
+      opts.xprop = in.xprop;
       opts.plusargs = in.plusargs;
       svpp::sim::Kernel kernel(*design, opts);
       auto res = kernel.Run();
@@ -447,6 +448,7 @@ int HandleBatchSubcommand(int argc, char** argv) {
     for (const auto& r : runs) {
       const auto ct0 = std::chrono::steady_clock::now();
       svpp::sim::RunOptions opts = run_opts;
+      opts.xprop = in.xprop;
       opts.plusargs = in.plusargs;
       opts.plusargs.insert(opts.plusargs.end(), r.plusargs.begin(), r.plusargs.end());
       svpp::sim::Kernel kernel(*design, opts);

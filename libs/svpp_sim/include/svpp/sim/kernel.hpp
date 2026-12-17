@@ -76,6 +76,48 @@ enum class BackendKind : uint8_t {
   kCpuParallel,
 };
 
+/// X-propagation mode (IEEE 1800-2023 standard vs value-preserving `tmerge` vs pessimistic
+/// `xmerge`).
+enum class XPropMode : uint8_t {
+  kOff = 0,
+  kTMerge,
+  kXMerge,
+};
+
+[[nodiscard]] constexpr std::string_view XPropModeName(XPropMode mode) noexcept {
+  switch (mode) {
+    case XPropMode::kOff:
+      return "off";
+    case XPropMode::kTMerge:
+      return "tmerge";
+    case XPropMode::kXMerge:
+      return "xmerge";
+  }
+  return "off";
+}
+
+[[nodiscard]] inline std::optional<XPropMode> ParseXPropMode(std::string_view s) noexcept {
+  if (s == "off" || s == "OFF" || s == "ieee" || s == "none") {
+    return XPropMode::kOff;
+  }
+  if (s == "tmerge" || s == "TMERGE") {
+    return XPropMode::kTMerge;
+  }
+  if (s == "xmerge" || s == "XMERGE") {
+    return XPropMode::kXMerge;
+  }
+  return std::nullopt;
+}
+
+struct XPropOptions {
+  XPropMode mode = XPropMode::kOff;
+  bool clock_edges = true;      ///< Merge ambiguous clock/reset edge transitions (`0->x`, `x->1`).
+  bool warn_two_state = false;  ///< Warn & count 4-state X/Z -> 2-state truncation.
+  std::vector<std::string> scopes;   ///< Include instance path globs (empty = all non-excluded).
+  std::vector<std::string> modules;  ///< Include module name globs (empty = all non-excluded).
+  std::vector<std::string> exclude;  ///< Exclude instance path or module name globs.
+};
+
 struct RunOptions {
   BackendKind backend = BackendKind::kCpuScalar;
   uint32_t threads = 4;
@@ -93,6 +135,7 @@ struct RunOptions {
   uint64_t prng_seed = 1;             ///< Deterministic kernel PRNG seed.
   /// Allow simulated $fopen and $readmemh/b. Does not restrict compiler includes or host I/O.
   bool allow_sv_file_io = true;
+  XPropOptions xprop;
 };
 
 using KernelConfig = RunOptions;
@@ -103,10 +146,11 @@ struct BranchDecision {
   uint32_t delta = 0;
   ProcessId process = ProcessId::Invalid();
   SourceLoc loc = SourceLoc::Unknown();
-  std::string kind;       ///< `"if"`, `"case"`, `"casex"`, `"casez"`
-  std::string condition;  ///< Source expression text (e.g. `"!rst_n"`)
-  std::string evaluated;  ///< Runtime evaluated value (e.g. `"1'b0"`)
-  bool taken = false;     ///< True if `then` arm or matched `case` arm was taken
+  std::string kind;           ///< `"if"`, `"case"`, `"casex"`, `"casez"`
+  std::string condition;      ///< Source expression text (e.g. `"!rst_n"`)
+  std::string evaluated;      ///< Runtime evaluated value (e.g. `"1'b0"`)
+  bool taken = false;         ///< True if `then` arm or matched `case` arm was taken
+  bool xprop_merged = false;  ///< True if X-prop merged multiple paths at this branch
   int32_t arm_index =
       -1;  ///< `0`=then/`1`=else for `if`; matched arm index (`-1`=default) for `case`
 };
@@ -178,6 +222,8 @@ struct RunResult {
   uint64_t assertions_covered = 0;
   uint64_t error_count = 0;
   uint64_t fatal_count = 0;
+  uint64_t xprop_merges = 0;
+  uint64_t xprop_2state_losses = 0;
   std::vector<AssertionEvent> assertion_events;
   std::vector<IllegalBinHit> illegal_bin_hits;
   std::vector<PowerDomainEvent> power_events;

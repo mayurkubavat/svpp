@@ -330,6 +330,12 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
             cs.kind = ir::IrCaseKind::kCaseInside;
           else
             cs.kind = ir::IrCaseKind::kCase;
+          if (node.qualifier == lang::CaseQualifier::kUnique)
+            cs.qualifier = ir::IrBranchQualifier::kUnique;
+          else if (node.qualifier == lang::CaseQualifier::kUnique0)
+            cs.qualifier = ir::IrBranchQualifier::kUnique0;
+          else if (node.qualifier == lang::CaseQualifier::kPriority)
+            cs.qualifier = ir::IrBranchQualifier::kPriority;
           cs.selector_text = FormatAstExpr(*node.selector);
           SVPP_ASSIGN_OR_RETURN(cs.selector, LowerExpr(*node.selector, sidx, fb, nullptr, pkg_ctx));
           for (const lang::CaseItem& ci : node.items) {

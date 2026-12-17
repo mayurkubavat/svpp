@@ -46,7 +46,7 @@ ApiVersion GetApiVersion() {
   return ApiVersion{
       .major = kApiVersionMajor,
       .minor = kApiVersionMinor,
-      .product_version = "1.10.1",
+      .product_version = "1.11.0",
   };
 }
 
@@ -103,6 +103,14 @@ RunSummary Session::Run(const RunOptions& options) {
   kopts.strict_time_limit = options.strict_time_limit;
   kopts.plusargs = options.plusargs;
   kopts.vcd_path = options.vcd_path;
+  if (const auto xm = sim::ParseXPropMode(options.xprop_mode); xm.has_value()) {
+    kopts.xprop.mode = *xm;
+  }
+  kopts.xprop.clock_edges = options.xprop_clock_edges;
+  kopts.xprop.warn_two_state = options.xprop_warn_two_state;
+  kopts.xprop.scopes = options.xprop_scopes;
+  kopts.xprop.modules = options.xprop_modules;
+  kopts.xprop.exclude = options.xprop_exclude;
 
   impl_->kernel = std::make_unique<sim::Kernel>(design, kopts);
 

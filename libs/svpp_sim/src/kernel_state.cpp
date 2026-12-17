@@ -41,10 +41,18 @@ void Kernel::Impl::RecordClockingHistory(uint64_t t, const StateBuffer& st) {
 
 void Kernel::Impl::CommitSignalWrite(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
                                      const Logic4& new_val, ProcessId driver) {
+  if (xprop_overlay_ != nullptr) {
+    RecordXPropOverlaySigWrite(design, state, sig, new_val, std::nullopt, 0u, false);
+    return;
+  }
   if (!proc_assigns.empty() && !in_proc_assign_commit_ && proc_assigns.contains(sig.raw)) {
     return;
   }
   const ir::SimSignal& meta = design.signals[sig.Index()];
+  if (!meta.four_state && !new_val.IsKnown()) {
+    WarnTwoStateXLoss(design, meta.full_path, sig, std::nullopt, new_val,
+                      owner_kernel_ != nullptr ? owner_kernel_->now_ : 0u);
+  }
   const bool exact = (new_val.Width() == meta.width && new_val.IsSigned() == meta.is_signed &&
                       (meta.four_state || new_val.IsKnown()));
   Logic4 sized_buf;
@@ -193,8 +201,14 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
     std::vector<DynamicWaiter> remaining;
     for (const DynamicWaiter& w : dynamic_waiters[sig.Index()]) {
       if (MatchesEdge(w.edge, old_lsb, new_lsb)) {
+        const bool is_ambig = IsAmbiguousEdge(w.edge, old_lsb, new_lsb);
         if (procs[w.proc.Index()].waiting_event) {
           procs[w.proc.Index()].waiting_event = false;
+          if (is_ambig) {
+            procs[w.proc.Index()].pending_ambiguous_edge = true;
+          } else {
+            procs[w.proc.Index()].pending_definite_edge = true;
+          }
           if (owner_kernel_ != nullptr &&
               procs[w.proc.Index()].last_deferred_assert_time == owner_kernel_->now_ &&
               w.proc.Index() < owner_kernel_->design_.processes.size()) {
@@ -237,6 +251,16 @@ void Kernel::Impl::EnqueueActive(ProcessId pid) {
 void Kernel::Impl::CommitArrayWrite(StateBuffer& state, ArrayId arr, uint32_t linear_idx,
                                     const Logic4& val, std::optional<int64_t> slice_lsb,
                                     uint32_t slice_width) {
+  if (xprop_overlay_ != nullptr && owner_kernel_ != nullptr) {
+    RecordXPropOverlayArrWrite(owner_kernel_->design_, state, arr, linear_idx, val, slice_lsb,
+                               slice_width, false);
+    return;
+  }
+  if (owner_kernel_ != nullptr && arr.Index() < owner_kernel_->design_.arrays.size() &&
+      !owner_kernel_->design_.arrays[arr.Index()].elem_four_state && !val.IsKnown()) {
+    WarnTwoStateXLoss(owner_kernel_->design_, owner_kernel_->design_.arrays[arr.Index()].full_path,
+                      std::nullopt, arr, val, owner_kernel_->now_);
+  }
   const auto old_val = state.ReadArrayElem(arr, linear_idx);
   if (!old_val.has_value()) {
     return;
@@ -481,14 +505,28 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
             int64_t lsb = target.slice->const_lsb;
             if (target.slice->lsb_expr != nullptr) {
               const EvalVal iv = EvalExpr(design, state, *target.slice->lsb_expr, locals, now, 0);
-              if (!iv.logic.IsKnown())
+              if (!iv.logic.IsKnown()) {
+                if (IsXPropEnabled(driver)) {
+                  const Logic4 slice_rhs =
+                      (rhs_str.has_value() && lv.hvl_kind == ir::HvlKind::kString)
+                          ? Logic4::FromU64(64, InternLocalString(*rhs_str), false)
+                          : rhs;
+                  ApplyXPropUnknownSliceWrite(design, state, target.signal, iv.logic, slice_rhs,
+                                              target.slice->width, false, driver);
+                }
                 return;
+              }
               lsb = static_cast<int64_t>(
                   iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
             }
             const Logic4 slice_rhs = (rhs_str.has_value() && lv.hvl_kind == ir::HvlKind::kString)
                                          ? Logic4::FromU64(64, InternLocalString(*rhs_str), false)
                                          : rhs;
+            if (xprop_overlay_ != nullptr) {
+              RecordXPropOverlaySigWrite(design, state, target.signal, slice_rhs, lsb,
+                                         target.slice->width, false);
+              return;
+            }
             const Logic4 updated = ApplySliceWrite(*cur, slice_rhs, lsb, target.slice->width);
             CommitSignalWrite(design, state, target.signal, updated, driver);
           }
@@ -496,6 +534,33 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
           const ir::SimArray& arr = design.arrays[target.array.Index()];
           const auto lin = EvalArrayLinearIndex(design, state, arr, target.indices, locals, now, 0);
           if (!lin.has_value()) {
+            if (IsXPropEnabled(driver)) {
+              std::optional<int64_t> slice_lsb;
+              uint32_t slice_w = 0;
+              std::optional<Logic4> unk_slice;
+              if (target.slice.has_value()) {
+                int64_t lsb = target.slice->const_lsb;
+                if (target.slice->lsb_expr != nullptr) {
+                  const EvalVal iv =
+                      EvalExpr(design, state, *target.slice->lsb_expr, locals, now, 0);
+                  if (!iv.logic.IsKnown()) {
+                    unk_slice = iv.logic;
+                  } else {
+                    lsb = static_cast<int64_t>(
+                        iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
+                    slice_lsb = lsb;
+                  }
+                } else {
+                  slice_lsb = lsb;
+                }
+                slice_w = target.slice->width;
+              }
+              const Logic4 slice_rhs = (rhs_str.has_value() && lv.hvl_kind == ir::HvlKind::kString)
+                                           ? Logic4::FromU64(64, InternLocalString(*rhs_str), false)
+                                           : rhs;
+              ApplyXPropUnknownArrayWrite(design, state, target, slice_rhs, slice_lsb, slice_w,
+                                          unk_slice, locals, now, false, driver);
+            }
             return;  // IEEE 1800 §7.4.6: OOB / X-index array writes are ignored!
           }
           if (!target.slice.has_value()) {
@@ -504,8 +569,18 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
             int64_t lsb = target.slice->const_lsb;
             if (target.slice->lsb_expr != nullptr) {
               const EvalVal iv = EvalExpr(design, state, *target.slice->lsb_expr, locals, now, 0);
-              if (!iv.logic.IsKnown())
+              if (!iv.logic.IsKnown()) {
+                if (IsXPropEnabled(driver)) {
+                  const Logic4 slice_rhs =
+                      (rhs_str.has_value() && lv.hvl_kind == ir::HvlKind::kString)
+                          ? Logic4::FromU64(64, InternLocalString(*rhs_str), false)
+                          : rhs;
+                  ApplyXPropUnknownArrayWrite(design, state, target, slice_rhs, std::nullopt,
+                                              target.slice->width, iv.logic, locals, now, false,
+                                              driver);
+                }
                 return;
+              }
               lsb = static_cast<int64_t>(
                   iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
             }
@@ -875,13 +950,22 @@ void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuf
             int64_t lsb = target.slice->const_lsb;
             if (target.slice->lsb_expr != nullptr) {
               const EvalVal iv = EvalExpr(design, state, *target.slice->lsb_expr, locals, now, 0);
-              if (!iv.logic.IsKnown())
+              if (!iv.logic.IsKnown()) {
+                if (IsXPropEnabled(driver) && mut_state_for_calls_ != nullptr) {
+                  ApplyXPropUnknownSliceWrite(design, *mut_state_for_calls_, target.signal,
+                                              iv.logic, rhs, target.slice->width, true, driver);
+                }
                 return;
+              }
               lsb = static_cast<int64_t>(
                   iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
             }
             slice_lsb = lsb;
             slice_w = target.slice->width;
+          }
+          if (xprop_overlay_ != nullptr) {
+            RecordXPropOverlaySigWrite(design, state, target.signal, rhs, slice_lsb, slice_w, true);
+            return;
           }
           if (target.clocking_skew > 0 && mut_state_for_calls_ != nullptr) {
             ScheduleClockingSkewWrite(design, *mut_state_for_calls_, target.signal, rhs,
@@ -946,21 +1030,57 @@ void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuf
         } else if constexpr (std::is_same_v<T, ir::ArrayLval>) {
           const ir::SimArray& arr = design.arrays[target.array.Index()];
           const auto lin = EvalArrayLinearIndex(design, state, arr, target.indices, locals, now, 0);
-          if (!lin.has_value())
+          if (!lin.has_value()) {
+            if (IsXPropEnabled(driver) && mut_state_for_calls_ != nullptr) {
+              std::optional<int64_t> slice_lsb;
+              uint32_t slice_w = 0;
+              std::optional<Logic4> unk_slice;
+              if (target.slice.has_value()) {
+                int64_t lsb = target.slice->const_lsb;
+                if (target.slice->lsb_expr != nullptr) {
+                  const EvalVal iv =
+                      EvalExpr(design, state, *target.slice->lsb_expr, locals, now, 0);
+                  if (!iv.logic.IsKnown()) {
+                    unk_slice = iv.logic;
+                  } else {
+                    lsb = static_cast<int64_t>(
+                        iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
+                    slice_lsb = lsb;
+                  }
+                } else {
+                  slice_lsb = lsb;
+                }
+                slice_w = target.slice->width;
+              }
+              ApplyXPropUnknownArrayWrite(design, *mut_state_for_calls_, target, rhs, slice_lsb,
+                                          slice_w, unk_slice, locals, now, true, driver);
+            }
             return;
+          }
           std::optional<int64_t> slice_lsb;
           uint32_t slice_w = 0;
           if (target.slice.has_value()) {
             int64_t lsb = target.slice->const_lsb;
             if (target.slice->lsb_expr != nullptr) {
               const EvalVal iv = EvalExpr(design, state, *target.slice->lsb_expr, locals, now, 0);
-              if (!iv.logic.IsKnown())
+              if (!iv.logic.IsKnown()) {
+                if (IsXPropEnabled(driver) && mut_state_for_calls_ != nullptr) {
+                  ApplyXPropUnknownArrayWrite(design, *mut_state_for_calls_, target, rhs,
+                                              std::nullopt, target.slice->width, iv.logic, locals,
+                                              now, true, driver);
+                }
                 return;
+              }
               lsb = static_cast<int64_t>(
                   iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
             }
             slice_lsb = lsb;
             slice_w = target.slice->width;
+          }
+          if (xprop_overlay_ != nullptr) {
+            RecordXPropOverlayArrWrite(design, state, target.array, *lin, rhs, slice_lsb, slice_w,
+                                       true);
+            return;
           }
           arr_q.push_back(NbaArrayWrite{
               .arr = target.array,

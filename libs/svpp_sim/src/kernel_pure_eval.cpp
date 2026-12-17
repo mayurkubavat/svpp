@@ -265,6 +265,10 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
           const Logic4 tv = EvalPureExpr(ctx, *node.then_expr, w, sg);
           const Logic4 ev = EvalPureExpr(ctx, *node.else_expr, w, sg);
           const uint32_t eff_w = std::max({w, tv.Width(), ev.Width()});
+          if (ctx.xprop_mode == XPropMode::kXMerge) {
+            ++ctx.log.xprop_merges;
+            return Logic4::AllX(eff_w, sg);
+          }
           const Logic4 st = tv.Resize(eff_w, sg);
           const Logic4 se = ev.Resize(eff_w, sg);
           Logic4 out(eff_w, sg);

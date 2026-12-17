@@ -727,9 +727,11 @@ void Lowerer::FinalizeProcessSensitivities() {
     array_writes.erase(std::ranges::unique(array_writes).begin(), array_writes.end());
     std::ranges::sort(array_reads);
     array_reads.erase(std::ranges::unique(array_reads).begin(), array_reads.end());
-    if (proc.kind == ir::SimProcessKind::kAlwaysComb && !array_writes.empty()) {
-      // IEEE 1800-2023 §9.2.2.2.1(b): exclude unpacked arrays written within the same
-      // `always_comb`.
+    if ((proc.kind == ir::SimProcessKind::kAlwaysComb ||
+         proc.kind == ir::SimProcessKind::kAlwaysLatch) &&
+        !array_writes.empty()) {
+      // IEEE 1800-2023 §9.2.2.2.1(b) / §9.2.2.3: exclude unpacked arrays written within the same
+      // `always_comb` or `always_latch`.
       std::erase_if(array_reads,
                     [&](ArrayId aid) { return std::ranges::binary_search(array_writes, aid); });
     }
@@ -741,11 +743,13 @@ void Lowerer::FinalizeProcessSensitivities() {
 
     if (proc.kind == ir::SimProcessKind::kContinuousAssign ||
         proc.kind == ir::SimProcessKind::kGatePrimitive ||
-        proc.kind == ir::SimProcessKind::kAlwaysComb) {
+        proc.kind == ir::SimProcessKind::kAlwaysComb ||
+        proc.kind == ir::SimProcessKind::kAlwaysLatch) {
       proc.sensitivity.clear();
       for (SignalId sid : proc.read_signals) {
-        // IEEE 1800-2023 §9.2.2.2.1(b): exclude signals written within the same `always_comb`.
-        if (proc.kind == ir::SimProcessKind::kAlwaysComb &&
+        // IEEE 1800-2023 §9.2.2.2.1(b) / §9.2.2.3: exclude signals written within the same block.
+        if ((proc.kind == ir::SimProcessKind::kAlwaysComb ||
+             proc.kind == ir::SimProcessKind::kAlwaysLatch) &&
             std::ranges::binary_search(proc.write_signals, sid)) {
           continue;
         }

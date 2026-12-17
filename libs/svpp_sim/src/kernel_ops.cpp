@@ -733,9 +733,50 @@ bool MatchesEdge(ir::IrEdge edge, Bit4 old_lsb, Bit4 new_lsb) noexcept {
       return (old_lsb == Bit4::kOne && new_lsb != Bit4::kOne) ||
              (old_lsb != Bit4::kZero && new_lsb == Bit4::kZero);
     case ir::IrEdge::kEdge:
-      return old_lsb != new_lsb;
+      // IEEE 1800-2023 §9.4.2: `edge` triggers on any posedge or negedge (not x<->z).
+      return MatchesEdge(ir::IrEdge::kPosedge, old_lsb, new_lsb) ||
+             MatchesEdge(ir::IrEdge::kNegedge, old_lsb, new_lsb);
   }
   return false;
+}
+
+bool IsAmbiguousEdge(ir::IrEdge edge, Bit4 old_lsb, Bit4 new_lsb) noexcept {
+  if (edge == ir::IrEdge::kLevel || !MatchesEdge(edge, old_lsb, new_lsb)) {
+    return false;
+  }
+  return old_lsb == Bit4::kX || old_lsb == Bit4::kZ || new_lsb == Bit4::kX || new_lsb == Bit4::kZ;
+}
+
+Bit4 MergeTMergeBit(Bit4 a, Bit4 b) noexcept {
+  return (a == b && (a == Bit4::kZero || a == Bit4::kOne)) ? a : Bit4::kX;
+}
+
+Logic4 MergeTMergeLogic4(const Logic4& a, const Logic4& b) {
+  const uint32_t w = std::max(a.Width(), b.Width());
+  const bool sg = a.IsSigned() && b.IsSigned();
+  const Logic4 sa = (a.Width() == w && a.IsSigned() == sg) ? a : a.Resize(w, sg);
+  const Logic4 sb = (b.Width() == w && b.IsSigned() == sg) ? b : b.Resize(w, sg);
+  Logic4 out(w, sg);
+  for (uint32_t i = 0; i < w; ++i) {
+    out.SetBit(i, MergeTMergeBit(sa.Bit(i), sb.Bit(i)));
+  }
+  return out;
+}
+
+bool MatchesKnownBits(const Logic4& pat, int64_t val) noexcept {
+  const uint32_t w = pat.Width();
+  const auto uval = static_cast<uint64_t>(val);
+  for (uint32_t i = 0; i < w; ++i) {
+    const Bit4 pb = pat.Bit(i);
+    if (pb == Bit4::kX || pb == Bit4::kZ) {
+      continue;
+    }
+    const bool vbit = (i < 64u) ? (((uval >> i) & 1ULL) != 0ULL) : (pat.IsSigned() && val < 0);
+    if ((pb == Bit4::kOne) != vbit) {
+      return false;
+    }
+  }
+  return true;
 }
 
 }  // namespace svpp::sim::detail

@@ -412,8 +412,17 @@ Result<ir::IrStmtPtr> Lowerer::LowerMatchesIfStmt(const lang::IfStmt& node,
     if (node.else_branch != nullptr) {
       SVPP_ASSIGN_OR_RETURN(eb, LowerStmt(*node.else_branch, sidx, fb, pkg_ctx));
     }
+    ir::IrBranchQualifier ir_qual = ir::IrBranchQualifier::kNone;
+    if (node.qualifier == lang::CaseQualifier::kUnique) {
+      ir_qual = ir::IrBranchQualifier::kUnique;
+    } else if (node.qualifier == lang::CaseQualifier::kUnique0) {
+      ir_qual = ir::IrBranchQualifier::kUnique0;
+    } else if (node.qualifier == lang::CaseQualifier::kPriority) {
+      ir_qual = ir::IrBranchQualifier::kPriority;
+    }
     return std::make_unique<ir::IrStmt>(ir::IrStmt{
-        .node = ir::IfIrStmt{.cond = std::move(cond),
+        .node = ir::IfIrStmt{.qualifier = ir_qual,
+                             .cond = std::move(cond),
                              .cond_text = FormatAstExpr(*node.cond),
                              .then_branch = std::move(tb),
                              .else_branch = std::move(eb)},

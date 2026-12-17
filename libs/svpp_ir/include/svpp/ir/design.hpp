@@ -764,7 +764,15 @@ struct ForceReleaseIrStmt {
   std::vector<SignalId> rhs_reads;
 };
 
+enum class IrBranchQualifier : uint8_t {
+  kNone = 0,
+  kUnique,
+  kUnique0,
+  kPriority,
+};
+
 struct IfIrStmt {
+  IrBranchQualifier qualifier = IrBranchQualifier::kNone;
   IrExprPtr cond;
   std::string cond_text;  ///< Pretty-printed source condition for branch provenance.
   IrStmtPtr then_branch;
@@ -786,6 +794,7 @@ struct CaseIrItem {
 
 struct CaseIrStmt {
   IrCaseKind kind = IrCaseKind::kCase;
+  IrBranchQualifier qualifier = IrBranchQualifier::kNone;
   IrExprPtr selector;
   std::string selector_text;  ///< Pretty-printed source selector for branch provenance.
   std::vector<CaseIrItem> items;

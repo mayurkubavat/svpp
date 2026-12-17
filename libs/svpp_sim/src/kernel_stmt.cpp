@@ -140,6 +140,12 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
         break;
       }
       if (!c.logic.IsTrue()) {
+        if (!c.logic.IsKnown() &&
+            TryExecXPropLoop(design, state, pid, wh.body.get(), nullptr, top.stmt->loc, "while", "",
+                             c.logic, procs[pid.Index()].locals, now)) {
+          procs[pid.Index()].frames.pop_back();
+          continue;
+        }
         procs[pid.Index()].frames.pop_back();
         continue;
       }
@@ -177,6 +183,12 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
           break;
         }
         if (!c.logic.IsTrue()) {
+          if (!c.logic.IsKnown() &&
+              TryExecXPropLoop(design, state, pid, fs.body.get(), &fs.step, top.stmt->loc, "for",
+                               "", c.logic, procs[pid.Index()].locals, now)) {
+            procs[pid.Index()].frames.pop_back();
+            continue;
+          }
           procs[pid.Index()].frames.pop_back();
           continue;
         }
@@ -195,6 +207,19 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
     procs[pid.Index()].frames.pop_back();
     if (cur_stmt == nullptr) {
       continue;
+    }
+
+    // If this activation woke on an ambiguous edge (`0->x`, `x->1`, `1->x`, `x->0`) and no
+    // definite edge occurred simultaneously, merge body effects against pre-edge state.
+    if (procs[pid.Index()].pending_ambiguous_edge || procs[pid.Index()].pending_definite_edge) {
+      const bool ambig =
+          procs[pid.Index()].pending_ambiguous_edge && !procs[pid.Index()].pending_definite_edge;
+      procs[pid.Index()].pending_ambiguous_edge = false;
+      procs[pid.Index()].pending_definite_edge = false;
+      if (ambig &&
+          TryExecXPropAmbiguousEdge(design, state, pid, cur_stmt, procs[pid.Index()].locals, now)) {
+        continue;
+      }
     }
 
     // Check line breakpoints before executing `cur_stmt` (push back & pause cleanly on hit).
@@ -297,8 +322,15 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
               ApplyProcDeassign(node.signal);
             }
           } else if constexpr (std::is_same_v<T, ir::IfIrStmt>) {
+            CheckIfQualifierViolations(design, state, cur_stmt, node, procs[pid.Index()].locals,
+                                       now);
             const EvalVal c =
                 EvalExpr(design, state, *node.cond, procs[pid.Index()].locals, now, 0);
+            if (!c.logic.IsTrue() && !c.logic.IsKnown() &&
+                TryExecXPropIf(design, state, pid, cur_stmt, node, c.logic,
+                               procs[pid.Index()].locals, now)) {
+              return;
+            }
             const bool taken = c.logic.IsTrue();
             if (owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr) {
               owner_kernel_->hook_->OnBranchDecision(BranchDecision{
@@ -324,6 +356,12 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
                   ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = node.else_branch.get()});
             }
           } else if constexpr (std::is_same_v<T, ir::CaseIrStmt>) {
+            CheckCaseQualifierViolations(design, state, cur_stmt, node, procs[pid.Index()].locals,
+                                         now);
+            if (TryExecXPropCase(design, state, pid, cur_stmt, node, procs[pid.Index()].locals,
+                                 now)) {
+              return;
+            }
             const CaseSelectResult cs =
                 EvalCaseSelect(design, state, node, procs[pid.Index()].locals, now, 0);
             if (cs.chosen_body != nullptr) {
@@ -365,6 +403,11 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
           } else if constexpr (std::is_same_v<T, ir::RepeatIrStmt>) {
             const EvalVal cnt =
                 EvalExpr(design, state, *node.count, procs[pid.Index()].locals, now, 0);
+            if (!cnt.logic.IsKnown() &&
+                TryExecXPropLoop(design, state, pid, node.body.get(), nullptr, cur_stmt->loc,
+                                 "repeat", "", cnt.logic, procs[pid.Index()].locals, now)) {
+              return;
+            }
             const auto n = static_cast<int64_t>(
                 cnt.logic.Resize(64, cnt.logic.IsSigned()).ToU64().value_or(0));
             if (n > 0) {
@@ -417,6 +460,8 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
                   ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = node.body.get()});
             }
             procs[pid.Index()].waiting_event = true;
+            procs[pid.Index()].pending_ambiguous_edge = false;
+            procs[pid.Index()].pending_definite_edge = false;
             if (node.sequence_monitor.has_value()) {
               sva_monitors[*node.sequence_monitor].event_waiters.push_back(pid);
             }
@@ -780,6 +825,8 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
             if (auto* ev = hvl_heap.GetEvent(h); ev != nullptr) {
               ev->waiters.push_back(pid);
               procs[pid.Index()].waiting_event = true;
+              procs[pid.Index()].pending_ambiguous_edge = false;
+              procs[pid.Index()].pending_definite_edge = false;
               suspended = true;
             }
           } else if constexpr (std::is_same_v<T, ir::WaitOrderIrStmt>) {
@@ -852,7 +899,8 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
   if (procs[pid.Index()].frames.empty() && !procs[pid.Index()].finished) {
     const bool is_always_comb =
         pid.Index() < design.processes.size() &&
-        design.processes[pid.Index()].kind == ir::SimProcessKind::kAlwaysComb;
+        (design.processes[pid.Index()].kind == ir::SimProcessKind::kAlwaysComb ||
+         design.processes[pid.Index()].kind == ir::SimProcessKind::kAlwaysLatch);
     if (!is_always_comb) {
       procs[pid.Index()].finished = true;
       NotifyProcessFinished(pid);

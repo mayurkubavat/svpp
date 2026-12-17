@@ -71,6 +71,12 @@ void PrintHelp() {
       "  --lp-corrupt x|flip|scramble|jitter|zero|one  Power-down corruption (default: x)\n"
       "  --lp-seed <N>           Deterministic PRNG seed for UPF scramble/jitter\n"
       "  --lp-ucis <file.xml>    Write UCIS XML PST coverage database\n"
+      "  --xprop off|tmerge|xmerge  X-propagation pessimism mode (default: off)\n"
+      "  --xprop-scope <glob>    Enable X-prop only on matching instance hierarchy paths\n"
+      "  --xprop-module <name>   Enable X-prop only on matching module names\n"
+      "  --xprop-exclude <glob>  Exclude matching scopes or modules from X-prop\n"
+      "  --xprop-clock on|off    X-prop on ambiguous clock/reset edges (default: on)\n"
+      "  --xprop-warn-2state     Warn & count 4-state X/Z -> 2-state truncation\n"
       "  --backend scalar|parallel  Execution backend (default: scalar)\n"
       "  --threads <N>           Worker threads for parallel backend (default: 4)\n"
       "  --max-time <T>          Stop simulation at time T\n"
@@ -198,6 +204,8 @@ std::string FormatStatsJson(const svpp::ir::SimDesign& design, const svpp::sim::
   yyjson_mut_obj_add_uint(doc, root, "illegal_bin_hits", res.illegal_bin_hits.size());
   yyjson_mut_obj_add_uint(doc, root, "power_events", res.power_events.size());
   yyjson_mut_obj_add_uint(doc, root, "pst_transitions", res.pst_transitions.size());
+  yyjson_mut_obj_add_uint(doc, root, "xprop_merges", res.xprop_merges);
+  yyjson_mut_obj_add_uint(doc, root, "xprop_2state_losses", res.xprop_2state_losses);
   AddRunOutcome(doc, root, res, outcome);
   return WriteMut(doc);
 }
@@ -460,6 +468,7 @@ svpp::Result<RecordedSim> CompileAndRecord(const ParsedInputs& in,
   svpp::sim::RunOptions ropts;
   ropts.max_time = max_time;
   ropts.plusargs = in.plusargs;
+  ropts.xprop = in.xprop;
   ApplyRuntimeLimits(in.limits, ropts);
   ropts.stop_flag = sig_guard.StopFlag();
 
@@ -707,6 +716,81 @@ bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
   }
   if (arg == "-vcs-compat" || arg == "--vcs-compat") {
     in.comp_opts.vcs_compat_ops = true;
+    return true;
+  }
+  if (arg == "--xprop" || arg.starts_with("--xprop=")) {
+    std::string_view val;
+    if (arg == "--xprop") {
+      if (!require_arg(arg)) {
+        return true;
+      }
+      val = argv[++i];
+    } else {
+      val = arg.substr(8u);
+    }
+    const auto parsed = svpp::sim::ParseXPropMode(val);
+    if (!parsed.has_value()) {
+      err_out = std::unexpected(
+          svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                            fmt::format("invalid --xprop '{}' (expected off|tmerge|xmerge)", val)));
+    } else {
+      in.xprop.mode = *parsed;
+    }
+    return true;
+  }
+  if (arg == "--xprop-scope" || arg.starts_with("--xprop-scope=")) {
+    if (arg == "--xprop-scope") {
+      if (require_arg(arg)) {
+        in.xprop.scopes.emplace_back(argv[++i]);
+      }
+    } else {
+      in.xprop.scopes.emplace_back(arg.substr(14u));
+    }
+    return true;
+  }
+  if (arg == "--xprop-module" || arg.starts_with("--xprop-module=")) {
+    if (arg == "--xprop-module") {
+      if (require_arg(arg)) {
+        in.xprop.modules.emplace_back(argv[++i]);
+      }
+    } else {
+      in.xprop.modules.emplace_back(arg.substr(15u));
+    }
+    return true;
+  }
+  if (arg == "--xprop-exclude" || arg.starts_with("--xprop-exclude=")) {
+    if (arg == "--xprop-exclude") {
+      if (require_arg(arg)) {
+        in.xprop.exclude.emplace_back(argv[++i]);
+      }
+    } else {
+      in.xprop.exclude.emplace_back(arg.substr(16u));
+    }
+    return true;
+  }
+  if (arg == "--xprop-clock" || arg.starts_with("--xprop-clock=")) {
+    std::string_view val;
+    if (arg == "--xprop-clock") {
+      if (!require_arg(arg)) {
+        return true;
+      }
+      val = argv[++i];
+    } else {
+      val = arg.substr(14u);
+    }
+    if (val == "on" || val == "ON" || val == "1" || val == "true") {
+      in.xprop.clock_edges = true;
+    } else if (val == "off" || val == "OFF" || val == "0" || val == "false") {
+      in.xprop.clock_edges = false;
+    } else {
+      err_out = std::unexpected(
+          svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                            fmt::format("invalid --xprop-clock '{}' (expected on|off)", val)));
+    }
+    return true;
+  }
+  if (arg == "--xprop-warn-2state") {
+    in.xprop.warn_two_state = true;
     return true;
   }
   if (TryConsumeRuntimeLimitOption(argc, argv, i, in.limits, err_out)) {

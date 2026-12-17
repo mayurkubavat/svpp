@@ -42,6 +42,7 @@ struct PureEvalCtx {
   bool record_branches = false;
   bool record_cov = false;
   bool ff_nba_mode = false;
+  XPropMode xprop_mode = XPropMode::kOff;
   SimWriteLog& log;
 
   [[nodiscard]] const Logic4* FindOverlay(SignalId sig) const noexcept {

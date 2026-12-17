@@ -631,8 +631,17 @@ void Kernel::Impl::WriteLocalLval(const ir::LocalLval& lv, const Logic4& rhs,
   }
   if (!lv.slice.has_value()) {
     Logic4 v = ResizeForAssign(rhs, lv.width, lv.is_signed);
-    if (!lv.four_state)
+    if (!lv.four_state) {
+      if (!v.IsKnown()) {
+        WarnTwoStateXLoss(design, "local variable", std::nullopt, std::nullopt, v, now);
+      }
       v = v.ToTwoState();
+    }
+    if (xprop_overlay_ != nullptr) {
+      locals[lv.slot] = std::move(v);
+      RecordXPropOverlayLocalWrite(lv.slot, lv.width, std::nullopt, 0u);
+      return;
+    }
     Logic4& dst = MutLocalSlot(lv.slot, locals);
     dst = v;
     if (&dst != &locals[lv.slot]) {
@@ -642,13 +651,26 @@ void Kernel::Impl::WriteLocalLval(const ir::LocalLval& lv, const Logic4& rhs,
     int64_t lsb = lv.slice->const_lsb;
     if (lv.slice->lsb_expr != nullptr) {
       const EvalVal iv = EvalExpr(design, state, *lv.slice->lsb_expr, locals, now, rec_depth);
-      if (!iv.logic.IsKnown())
+      if (!iv.logic.IsKnown()) {
+        if (IsXPropEnabled(current_proc_)) {
+          ApplyXPropUnknownLocalSliceWrite(lv, iv.logic, rhs, lv.slice->width, locals);
+        }
         return;
+      }
       lsb = static_cast<int64_t>(iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
     }
     Logic4 updated = ApplySliceWrite(ReadLocalSlot(lv.slot, locals), rhs, lsb, lv.slice->width);
-    if (!lv.four_state)
+    if (!lv.four_state) {
+      if (!updated.IsKnown()) {
+        WarnTwoStateXLoss(design, "local variable", std::nullopt, std::nullopt, updated, now);
+      }
       updated = updated.ToTwoState();
+    }
+    if (xprop_overlay_ != nullptr) {
+      locals[lv.slot] = std::move(updated);
+      RecordXPropOverlayLocalWrite(lv.slot, lv.width, lsb, lv.slice->width);
+      return;
+    }
     Logic4& dst = MutLocalSlot(lv.slot, locals);
     dst = updated;
     if (&dst != &locals[lv.slot]) {

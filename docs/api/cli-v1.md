@@ -22,7 +22,7 @@ Lockfile: `schemas/cli_contract.v1.lock.json`.
 ## Full `sv++ --help` Output
 
 ```text
-sv++ 1.10.1 (C++23 IEEE 1800-2023 SystemVerilog & IEEE 1666 SystemC simulator)
+sv++ 1.11.0 (C++23 IEEE 1800-2023 SystemVerilog & IEEE 1666 SystemC simulator)
 
 Usage:
   sv++ [options] <file.sv>...
@@ -60,6 +60,12 @@ Simulation Options:
   --lp-corrupt x|flip|scramble|jitter|zero|one  Power-down corruption (default: x)
   --lp-seed <N>           Deterministic PRNG seed for UPF scramble/jitter
   --lp-ucis <file.xml>    Write UCIS XML PST coverage database
+  --xprop off|tmerge|xmerge  X-propagation pessimism mode (default: off)
+  --xprop-scope <glob>    Enable X-prop only on matching instance hierarchy paths
+  --xprop-module <name>   Enable X-prop only on matching module names
+  --xprop-exclude <glob>  Exclude matching scopes or modules from X-prop
+  --xprop-clock on|off    X-prop on ambiguous clock/reset edges (default: on)
+  --xprop-warn-2state     Warn & count 4-state X/Z -> 2-state truncation
   --backend scalar|parallel  Execution backend (default: scalar)
   --threads <N>           Worker threads for parallel backend (default: 4)
   --max-time <T>          Stop simulation at time T

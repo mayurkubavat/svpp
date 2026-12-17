@@ -85,6 +85,7 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
   }
 
   impl_->InitProgramAndSvaRuntime(design_);
+  impl_->InitXPropRuntime(design_);
 
   const uint32_t parts = (options_.backend == BackendKind::kCpuParallel)
                              ? std::max<uint32_t>(1, options_.threads)
@@ -102,7 +103,8 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
 
     if (proc.kind == ir::SimProcessKind::kContinuousAssign ||
         proc.kind == ir::SimProcessKind::kGatePrimitive ||
-        proc.kind == ir::SimProcessKind::kAlwaysComb) {
+        proc.kind == ir::SimProcessKind::kAlwaysComb ||
+        proc.kind == ir::SimProcessKind::kAlwaysLatch) {
       for (const ir::Sensitivity& s : proc.sensitivity) {
         impl_->static_fanout[s.signal.Index()].push_back(proc.id);
       }
@@ -122,8 +124,7 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
           Impl::ExecFrame{.kind = Impl::ExecFrame::Kind::kStmt, .stmt = proc.body.get()});
       impl_->EnqueueActive(proc.id);
     } else if (proc.kind == ir::SimProcessKind::kAlways ||
-               proc.kind == ir::SimProcessKind::kAlwaysFf ||
-               proc.kind == ir::SimProcessKind::kAlwaysLatch) {
+               proc.kind == ir::SimProcessKind::kAlwaysFf) {
       pr.frames.push_back(
           Impl::ExecFrame{.kind = Impl::ExecFrame::Kind::kAlwaysLoop, .stmt = proc.body.get()});
       impl_->EnqueueActive(proc.id);
@@ -289,6 +290,8 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
         .assertions_covered = assertions_covered,
         .error_count = error_count,
         .fatal_count = fatal_count,
+        .xprop_merges = xprop_merges,
+        .xprop_2state_losses = xprop_2state_losses,
         .assertion_events = assertion_events,
         .illegal_bin_hits = illegal_bin_hits,
         .power_events = power_events,
@@ -403,7 +406,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
               continue;
             }
             if (!has_bp && (now > 0u || current_delta > 1u) &&
-                kind == ir::SimProcessKind::kAlwaysComb &&
+                kind == ir::SimProcessKind::kAlwaysComb && !IsXPropEnabled(pid) &&
                 pid.Index() < plan.parallel_comb_eligible.size() &&
                 plan.parallel_comb_eligible[pid.Index()] && procs[pid.Index()].frames.empty() &&
                 !procs[pid.Index()].suspended && !procs[pid.Index()].killed) {
@@ -462,7 +465,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
         const bool try_par_ff =
             (options.backend == BackendKind::kCpuParallel && plan.num_partitions > 1u && !has_bp);
         auto is_ready_par_ff = [&](ProcessId pid) -> bool {
-          if (!try_par_ff || pid.Index() >= design.processes.size() ||
+          if (!try_par_ff || pid.Index() >= design.processes.size() || IsXPropEnabled(pid) ||
               pid.Index() >= plan.parallel_ff_eligible.size() ||
               !plan.parallel_ff_eligible[pid.Index()]) {
             return false;
@@ -485,7 +488,8 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
             break;
           }
           // Fast path for monolithic Verilog-2001 `always @(*)` independent blocks (e.g. CRC XOR).
-          if (try_par_ff && serial_wave[si].Index() < plan.parallel_level_comb.size() &&
+          if (try_par_ff && !IsXPropEnabled(serial_wave[si]) &&
+              serial_wave[si].Index() < plan.parallel_level_comb.size() &&
               plan.parallel_level_comb[serial_wave[si].Index()] &&
               plan.parallel_block_split[serial_wave[si].Index()]) {
             const ProcessId lpid = serial_wave[si];
@@ -526,7 +530,8 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
           const ProcessId pid = serial_wave[si];
           if (pid.Index() < design.processes.size()) {
             const ir::SimProcess& proc = design.processes[pid.Index()];
-            if (proc.kind == ir::SimProcessKind::kAlwaysComb) {
+            if (proc.kind == ir::SimProcessKind::kAlwaysComb ||
+                proc.kind == ir::SimProcessKind::kAlwaysLatch) {
               ProcRuntime& pr = procs[pid.Index()];
               if (pr.frames.empty()) {
                 FlushDeferredAssertionsForProcess(pid);
@@ -933,6 +938,8 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
       .assertions_covered = assertions_covered,
       .error_count = error_count,
       .fatal_count = fatal_count,
+      .xprop_merges = xprop_merges,
+      .xprop_2state_losses = xprop_2state_losses,
       .assertion_events = assertion_events,
       .illegal_bin_hits = illegal_bin_hits,
       .power_events = power_events,
