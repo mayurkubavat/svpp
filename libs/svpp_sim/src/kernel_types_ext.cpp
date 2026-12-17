@@ -651,9 +651,12 @@ std::vector<std::optional<Kernel::Impl::RefBinding>> Kernel::Impl::BuildRefBindi
         handle = state.ReadEffective(idx->handle_sig).value_or(Logic4::Zero(64));
       } else if (idx->local_slot && *idx->local_slot < locs.size()) {
         const auto local = *idx->local_slot;
-        if (active_ref_bindings_ && local < active_ref_bindings_->size() &&
-            (*active_ref_bindings_)[local]) {
-          handle = ReadRefBinding(design, state, *(*active_ref_bindings_)[local], now, 0).logic;
+        if (active_ref_bindings_ && local < active_ref_bindings_->size()) {
+          if (const auto& rb = (*active_ref_bindings_)[local]; rb.has_value()) {
+            handle = ReadRefBinding(design, state, *rb, now, 0).logic;
+          } else {
+            handle = ReadLocalSlot(local, locs);
+          }
         } else {
           handle = ReadLocalSlot(local, locs);
         }
