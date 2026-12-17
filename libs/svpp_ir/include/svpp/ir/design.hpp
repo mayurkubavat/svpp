@@ -738,6 +738,9 @@ struct NopStmt {};
 struct BlockIrStmt {
   std::string label;
   std::vector<IrStmtPtr> stmts;
+  /// Automatic local slots declared in this block (detached per activation for §9.3.2 fork
+  /// capture).
+  std::vector<uint32_t> auto_local_slots;
 };
 
 struct AssignIrStmt {
@@ -936,12 +939,20 @@ struct TriggerEventIrStmt {
   SignalId event_sig = SignalId::Invalid();
   std::optional<uint32_t> local_slot;
   IrExprPtr event_expr;  ///< Dynamic event handle expression (e.g. `m_events[obj].all_dropped`).
+  IrExprPtr delay;       ///< Optional delay expression for `->> #delay ev;` (IEEE §15.5.1).
 };
 
 struct WaitEventHandleIrStmt {
   SignalId event_sig = SignalId::Invalid();
   std::optional<uint32_t> local_slot;
   IrStmtPtr body;
+};
+
+/// IEEE 1800-2023 §15.5.4 `wait_order(e1, e2, ...) pass_stmt [else fail_stmt]`.
+struct WaitOrderIrStmt {
+  std::vector<IrExprPtr> events;
+  IrStmtPtr pass_stmt;
+  IrStmtPtr fail_stmt;
 };
 
 struct HvlMethodCallIrStmt {
@@ -998,8 +1009,8 @@ using IrStmtVariant =
                  WaitCondIrStmt, TaskCallIrStmt, ReturnIrStmt, BreakIrStmt, ContinueIrStmt,
                  DisplayIrStmt, ReadMemIrStmt, FinishIrStmt, AssertIrStmt, ForkIrStmt,
                  WaitForkIrStmt, DisableForkIrStmt, DisableBlockIrStmt, CastIrStmt, FileIoIrStmt,
-                 TriggerEventIrStmt, WaitEventHandleIrStmt, HvlMethodCallIrStmt, CycleDelayIrStmt,
-                 RandomizeIrStmt, CrvModeIrStmt, CovDbIrStmt, ArrayMethodIrStmt>;
+                 TriggerEventIrStmt, WaitEventHandleIrStmt, WaitOrderIrStmt, HvlMethodCallIrStmt,
+                 CycleDelayIrStmt, RandomizeIrStmt, CrvModeIrStmt, CovDbIrStmt, ArrayMethodIrStmt>;
 
 struct IrStmt {
   IrStmtVariant node;

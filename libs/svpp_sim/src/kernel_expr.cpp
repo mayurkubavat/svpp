@@ -100,22 +100,21 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
                                   rec_depth + 1);
           }
           if (node.slot < locals.size()) {
+            const Logic4& slot_val = ReadLocalSlot(node.slot, locals);
             if (current_local_metas_ != nullptr && node.slot < current_local_metas_->size()) {
               const ir::LocalSlotMeta& lm = (*current_local_metas_)[node.slot];
               if (lm.hvl_kind == ir::HvlKind::kString) {
-                const uint64_t sid = locals[node.slot].ToU64().value_or(0);
+                const uint64_t sid = slot_val.ToU64().value_or(0);
                 return EvalVal{
                     .is_string = true, .logic = Logic4::Zero(1), .str = LookupLocalString(sid)};
               }
               if (lm.is_real) {
-                const auto rv = std::bit_cast<double>(locals[node.slot].ToU64().value_or(0));
-                return EvalVal{.is_string = false,
-                               .is_real = true,
-                               .real_val = rv,
-                               .logic = locals[node.slot]};
+                const auto rv = std::bit_cast<double>(slot_val.ToU64().value_or(0));
+                return EvalVal{
+                    .is_string = false, .is_real = true, .real_val = rv, .logic = slot_val};
               }
             }
-            return EvalVal{.is_string = false, .logic = locals[node.slot]};
+            return EvalVal{.is_string = false, .logic = slot_val};
           }
           return EvalVal{.is_string = false, .logic = Logic4::AllX(node.width, node.is_signed)};
         } else if constexpr (std::is_same_v<T, ir::ArrayReadExpr>) {
@@ -898,8 +897,18 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
             }
             case ir::SysFuncKind::kRandom:
             case ir::SysFuncKind::kUrandom: {
-              // Deterministic SplitMix64 step seeded by RunOptions::prng_seed.
-              uint64_t z = (prng_state += 0x9E3779B97F4A7C15ULL);
+              // Deterministic per-process SplitMix64 step (IEEE 1800-2023 §9.7 / §18.13.1).
+              uint64_t& rng = (node.kind == ir::SysFuncKind::kUrandom)
+                                  ? ActivePrngState(current_proc_)
+                                  : prng_state;
+              if (node.kind == ir::SysFuncKind::kUrandom && !node.args.empty()) {
+                const EvalVal sv =
+                    EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
+                const auto seed = static_cast<int64_t>(
+                    sv.logic.Resize(64, sv.logic.IsSigned()).ToU64().value_or(0));
+                ProcessSrandom(current_proc_, seed);
+              }
+              uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
               z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ULL;
               z = (z ^ (z >> 27u)) * 0x94D049BB133111EBULL;
               z = z ^ (z >> 31u);
@@ -923,7 +932,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
               if (lo > hi) {
                 std::swap(lo, hi);
               }
-              uint64_t z = (prng_state += 0x9E3779B97F4A7C15ULL);
+              uint64_t& rng = ActivePrngState(current_proc_);
+              uint64_t z = (rng += 0x9E3779B97F4A7C15ULL);
               z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ULL;
               z = (z ^ (z >> 27u)) * 0x94D049BB133111EBULL;
               z = z ^ (z >> 31u);

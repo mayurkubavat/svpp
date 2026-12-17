@@ -472,11 +472,12 @@ ir::HvlKind Lowerer::ClassifyHvlKind(const lang::ResolvedType& rt,
   if (rt.kind == lang::BaseTypeKind::kVirtualInterface)
     return ir::HvlKind::kVirtualInterface;
   if (rt.kind == lang::BaseTypeKind::kNamed) {
-    if (rt.type_name == "semaphore")
+    if (rt.type_name == "semaphore" || rt.type_name == "std::semaphore")
       return ir::HvlKind::kSemaphore;
-    if (rt.type_name == "mailbox" || rt.type_name.starts_with("mailbox#("))
+    if (rt.type_name == "mailbox" || rt.type_name == "std::mailbox" ||
+        rt.type_name.starts_with("mailbox#(") || rt.type_name.starts_with("std::mailbox#("))
       return ir::HvlKind::kMailbox;
-    if (rt.type_name == "process")
+    if (rt.type_name == "process" || rt.type_name == "std::process")
       return ir::HvlKind::kProcess;
     if (LookupClassByName(rt.type_name, sidx).has_value())
       return ir::HvlKind::kClassObject;

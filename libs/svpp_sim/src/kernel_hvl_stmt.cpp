@@ -42,20 +42,37 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
         if (!procs[target_pid.Index()].finished && !procs[target_pid.Index()].killed) {
           procs[target_pid.Index()].suspended = true;
           if (target_pid == pid) {
+            procs[target_pid.Index()].resume_pending = true;
             suspended = true;
           }
         }
       } else if (node.method == "resume") {
-        if (procs[target_pid.Index()].suspended && !procs[target_pid.Index()].finished &&
-            !procs[target_pid.Index()].killed) {
-          procs[target_pid.Index()].suspended = false;
-          EnqueueActive(target_pid);
+        ProcRuntime& target = procs[target_pid.Index()];
+        if (target.suspended && !target.finished && !target.killed) {
+          target.suspended = false;
+          const bool should_run =
+              target.resume_pending ||
+              (!target.waiting_event && !target.waiting_delay && !target.waiting_fork);
+          target.resume_pending = false;
+          if (should_run) {
+            EnqueueActive(target_pid);
+          }
         }
       } else if (node.method == "await") {
         if (!procs[target_pid.Index()].finished && target_pid != pid) {
           procs[target_pid.Index()].await_waiters.push_back(pid);
           suspended = true;
         }
+      } else if (node.method == "srandom" && !node.args.empty()) {
+        const EvalVal sv =
+            EvalExpr(design, state, *node.args[0], procs[pid.Index()].locals, now, 0);
+        const auto seed =
+            static_cast<int64_t>(sv.logic.Resize(64, sv.logic.IsSigned()).ToU64().value_or(0));
+        ProcessSrandom(target_pid, seed);
+      } else if (node.method == "set_randstate" && !node.args.empty()) {
+        const EvalVal sv =
+            EvalExpr(design, state, *node.args[0], procs[pid.Index()].locals, now, 0);
+        ProcessSetRandstate(target_pid, sv.str);
       }
     }
     return OkStatus();
@@ -71,20 +88,25 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
         n = static_cast<int64_t>(nv.logic.Resize(64, nv.logic.IsSigned()).ToU64().value_or(1));
       }
       if (node.method == "get") {
+        while (!sem->waiters.empty() && (!sem->waiters.front().proc.IsValid() ||
+                                         sem->waiters.front().proc.Index() >= procs.size() ||
+                                         procs[sem->waiters.front().proc.Index()].finished ||
+                                         procs[sem->waiters.front().proc.Index()].killed)) {
+          sem->waiters.pop_front();
+        }
         if (sem->keys >= n && sem->waiters.empty()) {
           sem->keys -= n;
         } else {
           sem->waiters.push_back(SemaphoreSlot::Waiter{.proc = pid, .requested = n});
           suspended = true;
         }
+      } else if (node.method == "try_get") {
+        if (sem->keys >= n) {
+          sem->keys -= n;
+        }
       } else if (node.method == "put") {
         sem->keys += n;
-        while (!sem->waiters.empty() && sem->keys >= sem->waiters.front().requested) {
-          const SemaphoreSlot::Waiter w = sem->waiters.front();
-          sem->waiters.pop_front();
-          sem->keys -= w.requested;
-          EnqueueActive(w.proc);
-        }
+        DrainSemaphoreWaiters(*sem);
       }
     }
     return OkStatus();
@@ -104,11 +126,7 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
                 runtime_error.value_or(Error::Make(ErrorCode::kResourceLimit, "heap limit")));
           }
           mb->queue.push_back(std::move(hv));
-          if (!mb->get_waiters.empty()) {
-            const ProcessId w = mb->get_waiters.front();
-            mb->get_waiters.pop_front();
-            EnqueueActive(w);
-          }
+          WakeNextMailboxGetter(*mb);
         } else if (node.method == "put") {
           mb->put_waiters.push_back(pid);
           procs[pid.Index()].frames.push_back(
@@ -121,11 +139,10 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
           if (node.method == "get") {
             hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(val));
             mb->queue.pop_front();
-            if (!mb->put_waiters.empty()) {
-              const ProcessId w = mb->put_waiters.front();
-              mb->put_waiters.pop_front();
-              EnqueueActive(w);
-            }
+            WakeNextMailboxPutter(*mb);
+          } else {
+            // `peek()` leaves the item in place; chain wakeup to next FIFO waiter.
+            WakeNextMailboxGetter(*mb);
           }
           if (const std::optional<ir::IrLvalue>& dst = node.arg_lvals[0]; dst.has_value()) {
             CommitBlockingLvalue(
@@ -232,8 +249,10 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
     tf.ref_bindings = BuildRefBindings(sub, node.arg_lvals, nullptr,
                                        procs[pid.Index()].frames.size(), design, state, now);
     tf.saved_locals = std::move(procs[pid.Index()].locals);
+    tf.saved_shared_local_cells = std::move(procs[pid.Index()].shared_local_cells);
     tf.saved_this = procs[pid.Index()].current_this;
     procs[pid.Index()].locals = std::move(callee_locals);
+    procs[pid.Index()].shared_local_cells.clear();
     procs[pid.Index()].current_this = target_this;
     procs[pid.Index()].frames.push_back(std::move(tf));
   }

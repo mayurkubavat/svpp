@@ -124,6 +124,9 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
               const uint32_t slot = AddLocalSlot(
                   *fb, lv.name, lrt, ComputeStructDefaultInit(&lv.type, lrt, sidx, lv.name),
                   lv.unpacked_dims, sidx);
+              if (lv.is_automatic || (fb->subprogram != nullptr && !lv.is_static)) {
+                blk.auto_local_slots.push_back(slot);
+              }
               const ir::LocalSlotMeta& lmeta = (*fb->slots)[slot];
               if (lv.init != nullptr) {
                 ir::IrLvalue init_lhs{
@@ -467,6 +470,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
               const uint32_t slot = AddLocalSlot(
                   *fb, lv.name, lrt, ComputeStructDefaultInit(&lv.type, lrt, sidx, lv.name),
                   lv.unpacked_dims, sidx);
+              pre_blk.auto_local_slots.push_back(slot);
               if (lv.init != nullptr) {
                 const ir::LocalSlotMeta& lmeta = (*fb->slots)[slot];
                 ir::IrLvalue lhs{
@@ -549,6 +553,9 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                                 LowerExpr(*node.event_expr, sidx, fb, nullptr, pkg_ctx));
           ir::TriggerEventIrStmt tr;
           tr.non_blocking = node.non_blocking;
+          if (node.delay != nullptr) {
+            SVPP_ASSIGN_OR_RETURN(tr.delay, LowerExpr(*node.delay, sidx, fb, nullptr, pkg_ctx));
+          }
           if (const auto* sr = std::get_if<ir::SignalReadExpr>(&ev_e->node); sr != nullptr) {
             tr.event_sig = sr->signal;
           } else if (const auto* lr = std::get_if<ir::LocalReadExpr>(&ev_e->node); lr != nullptr) {
@@ -667,6 +674,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
             });
           }
           return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = ir::NopStmt{}, .loc = stmt.loc});
+        } else if constexpr (std::is_same_v<T, lang::WaitOrderStmt>) {
+          return LowerWaitOrderStmt(node, stmt.loc, sidx, fb, pkg_ctx);
         } else if constexpr (std::is_same_v<T, lang::ReturnStmt>) {
           if (fb != nullptr && fb->inside_fork) {
             return std::unexpected(
@@ -821,29 +830,10 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
     }
   }
 
-  // 2. Bare system task (`$finish;`, `$stop;`, `$exit;`, `$monitoron;`, `$monitoroff;`) or bare
-  // task call.
-  if (const auto* id = std::get_if<lang::IdentExpr>(&expr.node); id != nullptr) {
-    if (id->name == "$finish" || id->name == "$stop" || id->name == "$exit") {
-      return std::make_unique<ir::IrStmt>(ir::IrStmt{
-          .node =
-              ir::FinishIrStmt{.is_stop = (id->name == "$stop"), .is_exit = (id->name == "$exit")},
-          .loc = expr.loc,
-      });
-    }
-    if (id->name == "$monitoron" || id->name == "$monitoroff") {
-      ir::DisplayIrStmt ds;
-      ds.kind =
-          (id->name == "$monitoron") ? ir::DisplayKind::kMonitorOn : ir::DisplayKind::kMonitorOff;
-      return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(ds), .loc = expr.loc});
-    }
-    if (const auto sub_id = ResolveSubprogram(id->package_scope, id->name, sidx, pkg_ctx);
-        sub_id.has_value()) {
-      return std::make_unique<ir::IrStmt>(ir::IrStmt{
-          .node = ir::TaskCallIrStmt{.subprogram_id = *sub_id, .args = {}, .arg_lvals = {}},
-          .loc = expr.loc,
-      });
-    }
+  // 2. Paren-less system tasks, class/module task calls, and member calls (`p.kill;`, `m_hb;`).
+  if (auto parenless = TryLowerParenlessExprAsStmt(expr, sidx, fb, pkg_ctx);
+      parenless.has_value()) {
+    return std::move(*parenless);
   }
 
   // 3. Call expression (`$display(...)`, `$readmemh(...)`, `s1.latch_write()`,

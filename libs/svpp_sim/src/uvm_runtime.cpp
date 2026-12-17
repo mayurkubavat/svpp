@@ -22,6 +22,43 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
   const ir::HvlKind rkind = InferReceiverHvlKind(design, *node.receiver);
   const auto h = static_cast<uint32_t>(recv.logic.ToU64().value_or(0));
 
+  if (rkind == ir::HvlKind::kProcess) {
+    if (h > 0u && (h - 1u) < procs.size()) {
+      const ProcessId target_pid(h - 1u);
+      if (node.method == "kill") {
+        KillProcess(target_pid);
+      } else if (node.method == "suspend") {
+        if (!procs[target_pid.Index()].finished && !procs[target_pid.Index()].killed) {
+          procs[target_pid.Index()].suspended = true;
+          if (target_pid == current_proc_) {
+            procs[target_pid.Index()].resume_pending = true;
+          }
+        }
+      } else if (node.method == "resume") {
+        ProcRuntime& target = procs[target_pid.Index()];
+        if (target.suspended && !target.finished && !target.killed) {
+          target.suspended = false;
+          const bool should_run =
+              target.resume_pending ||
+              (!target.waiting_event && !target.waiting_delay && !target.waiting_fork);
+          target.resume_pending = false;
+          if (should_run) {
+            EnqueueActive(target_pid);
+          }
+        }
+      } else if (node.method == "srandom" && !node.args.empty()) {
+        const EvalVal sv = EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
+        const auto seed =
+            static_cast<int64_t>(sv.logic.Resize(64, sv.logic.IsSigned()).ToU64().value_or(0));
+        ProcessSrandom(target_pid, seed);
+      } else if (node.method == "set_randstate" && !node.args.empty()) {
+        const EvalVal sv = EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
+        ProcessSetRandstate(target_pid, sv.str);
+      }
+    }
+    return;
+  }
+
   if (rkind == ir::HvlKind::kCovergroup) {
     const auto* cg_slot = hvl_heap.GetCovergroup(h);
     if (cg_slot != nullptr && owner_kernel_ != nullptr && owner_kernel_->coverage_ != nullptr) {
@@ -83,11 +120,7 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
             item.is_string ? HvlValue::FromString(item.str) : HvlValue::FromLogic(item.logic);
         if (CheckHeapBudget(HvlHeap::EstimateValueBytes(hv))) {
           mb->queue.push_back(std::move(hv));
-          if (!mb->get_waiters.empty()) {
-            const ProcessId w = mb->get_waiters.front();
-            mb->get_waiters.pop_front();
-            EnqueueActive(w);
-          }
+          WakeNextMailboxGetter(*mb);
         }
       }
     }
@@ -106,11 +139,7 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
                   .value_or(1));
         }
         sem->keys += n;
-        while (!sem->waiters.empty() && sem->keys >= sem->waiters.front().requested) {
-          const ProcessId w = sem->waiters.front().proc;
-          sem->waiters.pop_front();
-          EnqueueActive(w);
-        }
+        DrainSemaphoreWaiters(*sem);
       }
     }
     return;

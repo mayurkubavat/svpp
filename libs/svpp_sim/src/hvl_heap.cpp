@@ -57,6 +57,7 @@ HvlHeap::HvlHeap() {
   assoc_arrays_.emplace_back();
   objects_.emplace_back();
   covergroups_.emplace_back();
+  local_cells_.emplace_back();
 }
 
 uint64_t HvlHeap::EstimateValueBytes(const HvlValue& val) noexcept {
@@ -248,6 +249,20 @@ CovergroupInstSlot* HvlHeap::GetCovergroup(uint32_t handle) noexcept {
 
 const CovergroupInstSlot* HvlHeap::GetCovergroup(uint32_t handle) const noexcept {
   return (handle > 0u && handle < covergroups_.size()) ? &covergroups_[handle] : nullptr;
+}
+
+uint32_t HvlHeap::AllocLocalCell(Logic4 initial) {
+  const auto id = static_cast<uint32_t>(local_cells_.size());
+  local_cells_.push_back(std::move(initial));
+  return id;
+}
+
+Logic4* HvlHeap::GetLocalCell(uint32_t handle) noexcept {
+  return (handle > 0u && handle < local_cells_.size()) ? &local_cells_[handle] : nullptr;
+}
+
+const Logic4* HvlHeap::GetLocalCell(uint32_t handle) const noexcept {
+  return (handle > 0u && handle < local_cells_.size()) ? &local_cells_[handle] : nullptr;
 }
 
 void HvlHeap::CancelWaiter(ProcessId pid) noexcept {

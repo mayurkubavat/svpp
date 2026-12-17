@@ -174,11 +174,18 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(
   bool returned = false;
   bool broke = false;
   bool continued = false;
+  std::vector<uint32_t> flocs_shared_cells;
   const auto* saved_local_metas = current_local_metas_;
   std::vector<Logic4>* saved_caller_locs = caller_locals_for_calls_;
+  const std::vector<Logic4>* saved_locals_base = current_locals_base_;
+  std::vector<uint32_t>* saved_shared_cells = current_shared_cells_;
+  const std::string_view saved_sub_path = current_subprogram_full_path_;
   const auto* saved_refs = active_ref_bindings_;
   current_local_metas_ = &sub.locals;
   caller_locals_for_calls_ = &flocs;
+  current_locals_base_ = &flocs;
+  current_shared_cells_ = &flocs_shared_cells;
+  current_subprogram_full_path_ = sub.full_path;
   active_ref_bindings_ = ref_bindings.empty() ? nullptr : &ref_bindings;
   for (const ir::IrStmtPtr& st : sub.body) {
     ExecSyncStmt(design, state, *st, sub, flocs, now, rec_depth + 1, returned, broke, continued);
@@ -186,7 +193,13 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(
       break;
     }
   }
+  if (!flocs_shared_cells.empty()) {
+    flocs = SnapshotEffectiveLocals(flocs, flocs_shared_cells);
+  }
   active_ref_bindings_ = saved_refs;
+  current_subprogram_full_path_ = saved_sub_path;
+  current_shared_cells_ = saved_shared_cells;
+  current_locals_base_ = saved_locals_base;
   caller_locals_for_calls_ = saved_caller_locs;
   current_local_metas_ = saved_local_metas;
   if (runtime_error.has_value() || stop_requested) {
@@ -474,11 +487,18 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
             bool nr = false;
             bool nb = false;
             bool nc = false;
+            std::vector<uint32_t> nlocs_shared;
             const auto* saved_nested_metas = current_local_metas_;
             std::vector<Logic4>* saved_nested_caller = caller_locals_for_calls_;
+            const std::vector<Logic4>* saved_nested_base = current_locals_base_;
+            std::vector<uint32_t>* saved_nested_shared = current_shared_cells_;
+            const std::string_view saved_nested_path = current_subprogram_full_path_;
             const auto* saved_nested_refs = active_ref_bindings_;
             current_local_metas_ = &nested.locals;
             caller_locals_for_calls_ = &nlocs;
+            current_locals_base_ = &nlocs;
+            current_shared_cells_ = &nlocs_shared;
+            current_subprogram_full_path_ = nested.full_path;
             active_ref_bindings_ = nrefs.empty() ? nullptr : &nrefs;
             for (const ir::IrStmtPtr& st : nested.body) {
               ExecSyncStmt(design, state, *st, nested, nlocs, now, rec_depth + 1, nr, nb, nc);
@@ -486,7 +506,13 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
                 break;
               }
             }
+            if (!nlocs_shared.empty()) {
+              nlocs = SnapshotEffectiveLocals(nlocs, nlocs_shared);
+            }
             active_ref_bindings_ = saved_nested_refs;
+            current_subprogram_full_path_ = saved_nested_path;
+            current_shared_cells_ = saved_nested_shared;
+            current_locals_base_ = saved_nested_base;
             caller_locals_for_calls_ = saved_nested_caller;
             current_local_metas_ = saved_nested_metas;
             if (!runtime_error.has_value() && mut_state_for_calls_ != nullptr) {
@@ -517,13 +543,34 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
             ++fatal_count;
             stop_requested = true;
           }
+        } else if constexpr (std::is_same_v<T, ir::ForkIrStmt>) {
+          // IEEE 1800-2023 §13.4.4: `fork..join_none` inside a function spawns background threads.
+          std::optional<uint32_t> origin_sub;
+          if (!design.subprograms.empty() && &sub >= design.subprograms.data() &&
+              &sub < design.subprograms.data() + design.subprograms.size()) {
+            origin_sub = static_cast<uint32_t>(&sub - design.subprograms.data());
+          }
+          const bool parent_reactive =
+              (current_proc_.IsValid() && current_proc_.Index() < procs.size())
+                  ? procs[current_proc_.Index()].is_reactive
+                  : false;
+          const ScopeId parent_prog =
+              (current_proc_.IsValid() && current_proc_.Index() < procs.size())
+                  ? procs[current_proc_.Index()].program_scope
+                  : ScopeId::Invalid();
+          std::vector<uint32_t> fallback_cells;
+          std::vector<uint32_t>& cells =
+              (current_shared_cells_ != nullptr) ? *current_shared_cells_ : fallback_cells;
+          bool dummy_susp = false;
+          SpawnForkChildren(node, current_proc_, locals, cells, origin_sub, current_this_,
+                            parent_reactive, parent_prog, dummy_susp);
         } else if constexpr (std::is_same_v<T, ir::TriggerEventIrStmt>) {
           uint32_t h = 0u;
           if (node.event_sig.IsValid()) {
             h = static_cast<uint32_t>(
                 state.ReadEffective(node.event_sig).value_or(Logic4::Zero(64)).ToU64().value_or(0));
           } else if (node.local_slot.has_value() && *node.local_slot < locals.size()) {
-            h = static_cast<uint32_t>(locals[*node.local_slot].ToU64().value_or(0));
+            h = static_cast<uint32_t>(ReadLocalSlot(*node.local_slot, locals).ToU64().value_or(0));
           } else if (node.event_expr != nullptr) {
             const EvalVal ev_v =
                 EvalExpr(design, state, *node.event_expr, locals, now, rec_depth + 1);
@@ -586,7 +633,11 @@ void Kernel::Impl::WriteLocalLval(const ir::LocalLval& lv, const Logic4& rhs,
     Logic4 v = ResizeForAssign(rhs, lv.width, lv.is_signed);
     if (!lv.four_state)
       v = v.ToTwoState();
-    locals[lv.slot] = std::move(v);
+    Logic4& dst = MutLocalSlot(lv.slot, locals);
+    dst = v;
+    if (&dst != &locals[lv.slot]) {
+      locals[lv.slot] = std::move(v);
+    }
   } else {
     int64_t lsb = lv.slice->const_lsb;
     if (lv.slice->lsb_expr != nullptr) {
@@ -595,9 +646,14 @@ void Kernel::Impl::WriteLocalLval(const ir::LocalLval& lv, const Logic4& rhs,
         return;
       lsb = static_cast<int64_t>(iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
     }
-    locals[lv.slot] = ApplySliceWrite(locals[lv.slot], rhs, lsb, lv.slice->width);
+    Logic4 updated = ApplySliceWrite(ReadLocalSlot(lv.slot, locals), rhs, lsb, lv.slice->width);
     if (!lv.four_state)
-      locals[lv.slot] = locals[lv.slot].ToTwoState();
+      updated = updated.ToTwoState();
+    Logic4& dst = MutLocalSlot(lv.slot, locals);
+    dst = updated;
+    if (&dst != &locals[lv.slot]) {
+      locals[lv.slot] = std::move(updated);
+    }
   }
 }
 
@@ -868,6 +924,18 @@ std::string Kernel::Impl::FormatDisplayArgs(const ir::SimDesign& design, const S
         break;
       }
       const auto spec = static_cast<char>(std::tolower(static_cast<unsigned char>(fmt_str[p++])));
+      if (spec == 'm') {
+        // IEEE 1800-2023 §21.2.1.6: `%m` displays hierarchical scope name without an argument.
+        if (!current_subprogram_full_path_.empty()) {
+          out += current_subprogram_full_path_;
+        } else if (current_proc_.IsValid() && current_proc_.Index() < design.processes.size() &&
+                   design.processes[current_proc_.Index()].scope.Index() < design.scopes.size()) {
+          out += design.scopes[design.processes[current_proc_.Index()].scope.Index()].full_path;
+        } else if (!design.scopes.empty()) {
+          out += design.scopes[0].full_path;
+        }
+        continue;
+      }
       if (i >= args.size()) {
         break;
       }

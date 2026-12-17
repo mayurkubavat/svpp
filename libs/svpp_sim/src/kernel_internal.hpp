@@ -158,6 +158,7 @@ struct Kernel::Impl {
   struct RefBinding {
     const ir::IrLvalue* lval = nullptr;
     std::vector<Logic4>* sync_locals = nullptr;
+    std::vector<uint32_t>* sync_shared_cells = nullptr;
     std::optional<size_t> proc_frame_owner;
     ArrayId fixed_array = ArrayId::Invalid();
     uint32_t queue_handle = 0;
@@ -184,8 +185,9 @@ struct Kernel::Impl {
     uint32_t subprogram_id = 0;  ///< For `kTaskCall`.
     const std::vector<std::optional<ir::IrLvalue>>* out_lvals = nullptr;
     std::vector<std::optional<RefBinding>> ref_bindings;  ///< Live `ref` arg bindings.
-    std::vector<Logic4> saved_locals;           ///< Caller locals restored on task return.
-    ObjectId saved_this = ObjectId::Invalid();  ///< Caller `this` handle restored on method return.
+    std::vector<Logic4> saved_locals;                ///< Caller locals restored on task return.
+    std::vector<uint32_t> saved_shared_local_cells;  ///< Caller shared-cell table restored.
+    ObjectId saved_this = ObjectId::Invalid();       ///< Caller `this` handle restored.
     SignalId cycle_clk = SignalId::Invalid();
     ir::IrEdge cycle_edge = ir::IrEdge::kPosedge;
   };
@@ -193,9 +195,15 @@ struct Kernel::Impl {
   struct ProcRuntime {
     std::vector<ExecFrame> frames;
     std::vector<Logic4> locals;
+    std::vector<uint32_t>
+        shared_local_cells;  ///< Parallel to `locals`: >0 => `HvlHeap::local_cells_`.
+    std::optional<uint32_t>
+        origin_subprogram_id;  ///< Enclosing subprogram for `fork` inside task/func.
     bool active = false;
     bool finished = false;
     bool suspended = false;
+    bool resume_pending =
+        false;  ///< Ready event/delay fired while `suspended == true` (IEEE §9.7).
     bool killed = false;
     bool waiting_event = false;
     bool waiting_delay = false;
@@ -212,6 +220,8 @@ struct Kernel::Impl {
     bool wait_any_mode = false;
     ObjectId current_this = ObjectId::Invalid();
     std::vector<ProcessId> await_waiters;
+    uint64_t rng_state = 0;  ///< Per-process RNG state (IEEE §9.7 / §18.14).
+    bool rng_initialized = false;
   };
 
   std::vector<ProcRuntime> procs;
@@ -246,8 +256,20 @@ struct Kernel::Impl {
 
   struct TimeSlot {
     std::vector<ProcessId> wake_procs;
+    std::vector<std::pair<uint32_t, bool>>
+        delayed_event_triggers;  ///< `{event_handle, is_reactive}`.
     std::vector<Kernel::ExternalCallback> ext_callbacks;
   };
+
+  struct WaitOrderWaiter {
+    ProcessId proc = ProcessId::Invalid();
+    std::vector<uint32_t> event_handles;
+    size_t next_idx = 0;
+    const ir::IrStmt* pass_stmt = nullptr;
+    const ir::IrStmt* fail_stmt = nullptr;
+    SourceLoc loc = SourceLoc::Unknown();
+  };
+  std::vector<WaitOrderWaiter> wait_order_waiters;
 
   struct DeferredAssertEntry {
     ProcessId owner_proc = ProcessId::Invalid();
@@ -385,6 +407,9 @@ struct Kernel::Impl {
 
   // Local string pool, file I/O descriptors, and positive clocking input-skew history.
   const std::vector<ir::LocalSlotMeta>* current_local_metas_ = nullptr;
+  const std::vector<Logic4>* current_locals_base_ = nullptr;
+  std::vector<uint32_t>* current_shared_cells_ = nullptr;
+  std::string_view current_subprogram_full_path_;
   std::unordered_map<uint64_t, std::string> local_string_pool;
   uint64_t next_local_str_id = 1;
   struct OpenFile {
@@ -708,6 +733,40 @@ struct Kernel::Impl {
   void TriggerEventHandle(uint32_t handle, uint64_t now);
   void NotifyProcessFinished(ProcessId pid);
   void KillProcess(ProcessId target);
+  // IEEE 1800-2023 §9 & §15 process / IPC helpers (`kernel_process_ipc.cpp`).
+  [[nodiscard]] const Logic4& ReadLocalSlot(uint32_t slot,
+                                            const std::vector<Logic4>& locals) const noexcept;
+  [[nodiscard]] Logic4& MutLocalSlot(uint32_t slot, std::vector<Logic4>& locals) noexcept;
+  [[nodiscard]] std::vector<Logic4> SnapshotEffectiveLocals(
+      const std::vector<Logic4>& locals, const std::vector<uint32_t>& shared_cells) const;
+  void PromoteLocalsToSharedCells(std::vector<Logic4>& locals, std::vector<uint32_t>& shared_cells);
+  void DetachAutoLocalSlots(const ir::SimDesign& design, ProcessId pid,
+                            const std::vector<uint32_t>& auto_slots);
+  void SpawnForkChildren(const ir::ForkIrStmt& node, ProcessId parent_pid,
+                         std::vector<Logic4>& parent_locals,
+                         std::vector<uint32_t>& parent_shared_cells,
+                         std::optional<uint32_t> origin_sub_id, ObjectId parent_this,
+                         bool parent_reactive, ScopeId parent_prog, bool& suspended);
+  void DisableNamedBlock(const ir::SimDesign& design, ProcessId caller_pid,
+                         std::string_view target_block);
+  void CancelAllProcessWaits(ProcessId pid);
+  void DrainSemaphoreWaiters(SemaphoreSlot& sem);
+  void DrainAllSemaphores();
+  void WakeNextMailboxGetter(MailboxSlot& mb);
+  void WakeNextMailboxPutter(MailboxSlot& mb);
+  void ExecWaitOrderStmt(const ir::SimDesign& design, const StateBuffer& state, ProcessId pid,
+                         const ir::WaitOrderIrStmt& node, SourceLoc loc, uint64_t now,
+                         bool& suspended);
+  [[nodiscard]] uint64_t& ActivePrngState(ProcessId pid);
+  void ProcessSrandom(ProcessId target, int64_t seed);
+  [[nodiscard]] std::string ProcessGetRandstate(ProcessId target);
+  void ProcessSetRandstate(ProcessId target, std::string_view state_str);
+  [[nodiscard]] std::optional<EvalVal> EvalProcessMethodExpr(const ir::SimDesign& design,
+                                                             const StateBuffer& state, uint32_t h,
+                                                             const ir::HvlMethodCallIrExpr& mc,
+                                                             const std::vector<Logic4>& locals,
+                                                             uint64_t now, uint32_t rec_depth);
+  [[nodiscard]] std::vector<uint32_t>* ResolveRefSharedCells(const RefBinding& rb);
   const std::vector<ir::LocalSlotMeta>* ActiveLocalMetasForProc(const ir::SimDesign& design,
                                                                 ProcessId pid) const;
   Status RunProceduralProcess(const ir::SimDesign& design, StateBuffer& state, ProcessId pid,

@@ -1,0 +1,535 @@
+// =============================================================================
+// libs/svpp_sim/src/kernel_process_ipc.cpp — IEEE 1800-2023 §9 & §15 Runtime
+// =============================================================================
+// Implements cohesive runtime support for:
+//   - §9.3.2 Shared lexical locals across `fork..join*` & `automatic` capture
+//   - §9.6.2 Cross-process & in-process `disable <named_block>`
+//   - §9.6.3 / §9.7 Recursive `disable fork` & `process::kill()` with cleanup
+//   - §9.7 / §18.14 Per-process RNG (`srandom`, `get_randstate`, `set_randstate`)
+//   - §15.3 / §15.4 Dead-waiter-safe FIFO `semaphore` & `mailbox` wakeups
+//   - §15.5.4 `wait_order` ordered event tracking
+// =============================================================================
+
+#include <fmt/format.h>
+
+#include <algorithm>
+#include <cstdlib>
+#include <ranges>
+
+#include "kernel_internal.hpp"
+
+namespace svpp::sim {
+
+namespace {
+
+uint64_t MixSplitMix64(uint64_t x) noexcept {
+  x += 0x9E3779B97F4A7C15ULL;
+  x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+  x = (x ^ (x >> 27u)) * 0x94D049BB133111EBULL;
+  return x ^ (x >> 31u);
+}
+
+}  // namespace
+
+const Logic4& Kernel::Impl::ReadLocalSlot(uint32_t slot,
+                                          const std::vector<Logic4>& locals) const noexcept {
+  if (&locals == current_locals_base_ && current_shared_cells_ != nullptr &&
+      slot < current_shared_cells_->size()) {
+    if (const uint32_t cell = (*current_shared_cells_)[slot]; cell != 0u) {
+      if (const Logic4* p = hvl_heap.GetLocalCell(cell); p != nullptr) {
+        return *p;
+      }
+    }
+  }
+  return locals[slot];
+}
+
+Logic4& Kernel::Impl::MutLocalSlot(uint32_t slot, std::vector<Logic4>& locals) noexcept {
+  if (&locals == current_locals_base_ && current_shared_cells_ != nullptr &&
+      slot < current_shared_cells_->size()) {
+    if (const uint32_t cell = (*current_shared_cells_)[slot]; cell != 0u) {
+      if (Logic4* p = hvl_heap.GetLocalCell(cell); p != nullptr) {
+        return *p;
+      }
+    }
+  }
+  return locals[slot];
+}
+
+std::vector<Logic4> Kernel::Impl::SnapshotEffectiveLocals(
+    const std::vector<Logic4>& locals, const std::vector<uint32_t>& shared_cells) const {
+  std::vector<Logic4> snap = locals;
+  const size_t n = std::min(snap.size(), shared_cells.size());
+  for (size_t i = 0; i < n; ++i) {
+    if (const uint32_t cell = shared_cells[i]; cell != 0u) {
+      if (const Logic4* p = hvl_heap.GetLocalCell(cell); p != nullptr) {
+        snap[i] = *p;
+      }
+    }
+  }
+  return snap;
+}
+
+void Kernel::Impl::PromoteLocalsToSharedCells(std::vector<Logic4>& locals,
+                                              std::vector<uint32_t>& shared_cells) {
+  if (shared_cells.size() < locals.size()) {
+    shared_cells.resize(locals.size(), 0u);
+  }
+  for (size_t i = 0; i < locals.size(); ++i) {
+    if (shared_cells[i] == 0u) {
+      shared_cells[i] = hvl_heap.AllocLocalCell(locals[i]);
+    }
+  }
+}
+
+void Kernel::Impl::DetachAutoLocalSlots(const ir::SimDesign& design, ProcessId pid,
+                                        const std::vector<uint32_t>& auto_slots) {
+  if (auto_slots.empty() || !pid.IsValid() || pid.Index() >= procs.size()) {
+    return;
+  }
+  ProcRuntime& pr = procs[pid.Index()];
+  const std::vector<ir::LocalSlotMeta>* metas = ActiveLocalMetasForProc(design, pid);
+  for (const uint32_t slot : auto_slots) {
+    if (slot < pr.shared_local_cells.size() && pr.shared_local_cells[slot] != 0u) {
+      pr.shared_local_cells[slot] = 0u;
+    }
+    if (metas != nullptr && slot < metas->size() && slot < pr.locals.size()) {
+      pr.locals[slot] = AllocInitialLocalValue((*metas)[slot]);
+    }
+  }
+}
+
+void Kernel::Impl::SpawnForkChildren(const ir::ForkIrStmt& node, ProcessId parent_pid,
+                                     std::vector<Logic4>& parent_locals,
+                                     std::vector<uint32_t>& parent_shared_cells,
+                                     std::optional<uint32_t> origin_sub_id, ObjectId parent_this,
+                                     bool parent_reactive, ScopeId parent_prog, bool& suspended) {
+  if (node.branches.empty()) {
+    return;
+  }
+  PromoteLocalsToSharedCells(parent_locals, parent_shared_cells);
+  const uint32_t gid = next_fork_group_id++;
+  const std::vector<Logic4> locals_copy = parent_locals;
+  const std::vector<uint32_t> cells_copy = parent_shared_cells;
+
+  for (const ir::IrStmtPtr& br : node.branches) {
+    const ProcessId child_pid(static_cast<uint32_t>(procs.size()));
+    ProcRuntime child;
+    child.locals = locals_copy;
+    child.shared_local_cells = cells_copy;
+    child.origin_subprogram_id = origin_sub_id;
+    child.parent_proc = parent_pid;
+    child.fork_group_id = gid;
+    child.current_this = parent_this;
+    child.is_reactive = parent_reactive;
+    child.program_scope = parent_prog;
+    // IEEE 1800-2023 §18.14.1: deterministic per-child RNG seeded from parent stream.
+    uint64_t& parent_rng = ActivePrngState(parent_pid);
+    parent_rng = MixSplitMix64(parent_rng);
+    child.rng_state = MixSplitMix64(parent_rng ^ (static_cast<uint64_t>(child_pid.raw) + 1u));
+    child.rng_initialized = true;
+    child.frames.push_back(ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = br.get()});
+    procs.push_back(std::move(child));
+    EnqueueActive(child_pid);
+  }
+  // Re-establish pointers if `procs.push_back` reallocated the vector.
+  if (parent_pid.IsValid() && parent_pid.Index() < procs.size()) {
+    if (node.join_kind == ir::IrForkJoinKind::kJoin ||
+        node.join_kind == ir::IrForkJoinKind::kJoinAny) {
+      procs[parent_pid.Index()].waiting_fork = true;
+      procs[parent_pid.Index()].waiting_fork_group = gid;
+      procs[parent_pid.Index()].wait_any_mode = (node.join_kind == ir::IrForkJoinKind::kJoinAny);
+      suspended = true;
+    }
+  }
+}
+
+void Kernel::Impl::CancelAllProcessWaits(ProcessId pid) {
+  if (!pid.IsValid() || pid.Index() >= procs.size()) {
+    return;
+  }
+  ProcRuntime& pr = procs[pid.Index()];
+  pr.waiting_event = false;
+  pr.waiting_delay = false;
+  pr.waiting_fork = false;
+  hvl_heap.CancelWaiter(pid);
+  std::erase(cond_waiters, pid);
+  std::erase_if(wait_order_waiters, [pid](const WaitOrderWaiter& w) { return w.proc == pid; });
+  for (auto& dw_list : dynamic_waiters) {
+    std::erase_if(dw_list, [pid](const DynamicWaiter& dw) { return dw.proc == pid; });
+  }
+  for (auto& [t, slot] : time_wheel) {
+    (void)t;
+    std::erase(slot.wake_procs, pid);
+  }
+  for (ProcRuntime& other : procs) {
+    std::erase(other.await_waiters, pid);
+  }
+}
+
+void Kernel::Impl::DrainSemaphoreWaiters(SemaphoreSlot& sem) {
+  while (!sem.waiters.empty()) {
+    const SemaphoreSlot::Waiter& front = sem.waiters.front();
+    if (!front.proc.IsValid() || front.proc.Index() >= procs.size() ||
+        procs[front.proc.Index()].finished || procs[front.proc.Index()].killed) {
+      sem.waiters.pop_front();
+      continue;
+    }
+    if (sem.keys >= front.requested) {
+      const ProcessId w = front.proc;
+      sem.keys -= front.requested;
+      sem.waiters.pop_front();
+      if (procs[w.Index()].suspended) {
+        procs[w.Index()].resume_pending = true;
+      } else {
+        EnqueueActive(w);
+      }
+    } else {
+      break;  // IEEE §15.3.2 strict FIFO fairness.
+    }
+  }
+}
+
+void Kernel::Impl::DrainAllSemaphores() {
+  for (SemaphoreSlot& sem : hvl_heap.Semaphores()) {
+    if (!sem.waiters.empty()) {
+      DrainSemaphoreWaiters(sem);
+    }
+  }
+}
+
+void Kernel::Impl::WakeNextMailboxGetter(MailboxSlot& mb) {
+  while (!mb.get_waiters.empty()) {
+    const ProcessId w = mb.get_waiters.front();
+    mb.get_waiters.pop_front();
+    if (w.IsValid() && w.Index() < procs.size() && !procs[w.Index()].finished &&
+        !procs[w.Index()].killed) {
+      if (procs[w.Index()].suspended) {
+        procs[w.Index()].resume_pending = true;
+      } else {
+        EnqueueActive(w);
+      }
+      return;
+    }
+  }
+}
+
+void Kernel::Impl::WakeNextMailboxPutter(MailboxSlot& mb) {
+  while (!mb.put_waiters.empty()) {
+    const ProcessId w = mb.put_waiters.front();
+    mb.put_waiters.pop_front();
+    if (w.IsValid() && w.Index() < procs.size() && !procs[w.Index()].finished &&
+        !procs[w.Index()].killed) {
+      if (procs[w.Index()].suspended) {
+        procs[w.Index()].resume_pending = true;
+      } else {
+        EnqueueActive(w);
+      }
+      return;
+    }
+  }
+}
+
+void Kernel::Impl::DisableDescendants(ProcessId parent_id) {
+  for (size_t i = 0; i < procs.size(); ++i) {
+    if (procs[i].parent_proc == parent_id && !procs[i].finished) {
+      KillProcess(ProcessId(static_cast<uint32_t>(i)));
+    }
+  }
+}
+
+void Kernel::Impl::KillProcess(ProcessId target) {
+  if (!target.IsValid() || target.Index() >= procs.size()) {
+    return;
+  }
+  ProcRuntime& pr = procs[target.Index()];
+  if (pr.finished) {
+    return;
+  }
+  pr.killed = true;
+  pr.finished = true;
+  pr.suspended = false;
+  pr.resume_pending = false;
+  pr.frames.clear();
+  CancelAllProcessWaits(target);
+  DrainAllSemaphores();
+  // IEEE 1800-2023 §9.7: `kill()` terminates the target process and all its subprocesses.
+  DisableDescendants(target);
+  NotifyProcessFinished(target);
+}
+
+void Kernel::Impl::DisableNamedBlock(const ir::SimDesign& design, ProcessId caller_pid,
+                                     std::string_view target_block) {
+  (void)design;
+  // IEEE 1800-2023 §9.6.2: terminate all active executions of the named block across processes.
+  for (size_t pi = 0; pi < procs.size(); ++pi) {
+    if (procs[pi].finished || procs[pi].killed) {
+      continue;
+    }
+    auto& fstack = procs[pi].frames;
+    std::optional<size_t> match_idx;
+    for (size_t fi = fstack.size(); fi-- > 0;) {
+      if (fstack[fi].kind == ExecFrame::Kind::kBlock && fstack[fi].stmt != nullptr) {
+        if (const auto* blk = std::get_if<ir::BlockIrStmt>(&fstack[fi].stmt->node);
+            blk != nullptr && blk->label == target_block) {
+          match_idx = fi;
+          break;
+        }
+      }
+    }
+    if (!match_idx.has_value()) {
+      continue;
+    }
+    const ProcessId target_pid(static_cast<uint32_t>(pi));
+    const bool was_waiting_fork = procs[pi].waiting_fork;
+    const uint32_t wait_group = procs[pi].waiting_fork_group;
+    while (fstack.size() > *match_idx) {
+      ExecFrame popped = std::move(fstack.back());
+      fstack.pop_back();
+      if (popped.kind == ExecFrame::Kind::kTaskCall) {
+        procs[pi].locals = std::move(popped.saved_locals);
+        procs[pi].shared_local_cells = std::move(popped.saved_shared_local_cells);
+        procs[pi].current_this = popped.saved_this;
+      }
+    }
+    CancelAllProcessWaits(target_pid);
+    DrainAllSemaphores();
+    if (was_waiting_fork) {
+      for (size_t ci = 0; ci < procs.size(); ++ci) {
+        if (procs[ci].parent_proc == target_pid && !procs[ci].finished &&
+            (wait_group == 0u || procs[ci].fork_group_id == wait_group)) {
+          KillProcess(ProcessId(static_cast<uint32_t>(ci)));
+        }
+      }
+    }
+    if (target_pid != caller_pid) {
+      if (procs[pi].frames.empty()) {
+        procs[pi].finished = true;
+        NotifyProcessFinished(target_pid);
+      } else if (procs[pi].suspended) {
+        procs[pi].resume_pending = true;
+      } else {
+        EnqueueActive(target_pid);
+      }
+    }
+  }
+}
+
+void Kernel::Impl::TriggerEventHandle(uint32_t handle, uint64_t now) {
+  if (auto* ev = hvl_heap.GetEvent(handle); ev != nullptr) {
+    ev->last_triggered_time = now;
+    std::vector<ProcessId> waiters = std::move(ev->waiters);
+    ev->waiters.clear();
+    for (ProcessId w : waiters) {
+      if (w.Index() < procs.size() && !procs[w.Index()].finished && !procs[w.Index()].killed) {
+        procs[w.Index()].waiting_event = false;
+        if (procs[w.Index()].suspended) {
+          procs[w.Index()].resume_pending = true;
+        } else {
+          EnqueueActive(w);
+        }
+      }
+    }
+  }
+
+  // IEEE 1800-2023 §15.5.4: advance or fail any active `wait_order` waiters listening on `handle`.
+  if (wait_order_waiters.empty() || handle == 0u) {
+    return;
+  }
+  std::vector<WaitOrderWaiter> remaining;
+  remaining.reserve(wait_order_waiters.size());
+  std::vector<WaitOrderWaiter> snap = std::move(wait_order_waiters);
+  wait_order_waiters.clear();
+  for (WaitOrderWaiter& w : snap) {
+    if (!w.proc.IsValid() || w.proc.Index() >= procs.size() || procs[w.proc.Index()].finished ||
+        procs[w.proc.Index()].killed) {
+      continue;
+    }
+    if (w.next_idx < w.event_handles.size() && w.event_handles[w.next_idx] == handle) {
+      ++w.next_idx;
+      if (w.next_idx >= w.event_handles.size()) {
+        procs[w.proc.Index()].waiting_event = false;
+        if (w.pass_stmt != nullptr) {
+          procs[w.proc.Index()].frames.push_back(
+              ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = w.pass_stmt});
+        }
+        if (procs[w.proc.Index()].suspended) {
+          procs[w.proc.Index()].resume_pending = true;
+        } else {
+          EnqueueActive(w.proc);
+        }
+        continue;
+      }
+      remaining.push_back(std::move(w));
+      continue;
+    }
+    bool out_of_order = false;
+    for (size_t k = w.next_idx + 1u; k < w.event_handles.size(); ++k) {
+      if (w.event_handles[k] == handle) {
+        out_of_order = true;
+        break;
+      }
+    }
+    if (out_of_order) {
+      procs[w.proc.Index()].waiting_event = false;
+      if (w.fail_stmt != nullptr) {
+        procs[w.proc.Index()].frames.push_back(
+            ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = w.fail_stmt});
+      } else {
+        ++error_count;
+        stdout_buf += "Error: wait_order events triggered out of order (IEEE 1800 §15.5.4)\n";
+      }
+      if (procs[w.proc.Index()].suspended) {
+        procs[w.proc.Index()].resume_pending = true;
+      } else {
+        EnqueueActive(w.proc);
+      }
+      continue;
+    }
+    remaining.push_back(std::move(w));
+  }
+  for (auto& r : remaining) {
+    wait_order_waiters.push_back(std::move(r));
+  }
+}
+
+void Kernel::Impl::ExecWaitOrderStmt(const ir::SimDesign& design, const StateBuffer& state,
+                                     ProcessId pid, const ir::WaitOrderIrStmt& node, SourceLoc loc,
+                                     uint64_t now, bool& suspended) {
+  std::vector<uint32_t> handles;
+  handles.reserve(node.events.size());
+  for (const ir::IrExprPtr& ev_expr : node.events) {
+    if (ev_expr == nullptr) {
+      continue;
+    }
+    const EvalVal ev_v = EvalExpr(design, state, *ev_expr, procs[pid.Index()].locals, now, 0);
+    handles.push_back(static_cast<uint32_t>(ev_v.logic.ToU64().value_or(0)));
+  }
+  size_t start_idx = 0;
+  // IEEE 1800-2023 §15.5.4: the first event may already be triggered in the current time step.
+  if (!handles.empty()) {
+    if (const auto* ev0 = hvl_heap.GetEvent(handles[0]); ev0 != nullptr &&
+                                                         ev0->last_triggered_time.has_value() &&
+                                                         *ev0->last_triggered_time == now) {
+      start_idx = 1u;
+    }
+  }
+  if (start_idx >= handles.size()) {
+    if (node.pass_stmt != nullptr) {
+      procs[pid.Index()].frames.push_back(
+          ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = node.pass_stmt.get()});
+    }
+    return;
+  }
+  wait_order_waiters.push_back(WaitOrderWaiter{
+      .proc = pid,
+      .event_handles = std::move(handles),
+      .next_idx = start_idx,
+      .pass_stmt = node.pass_stmt.get(),
+      .fail_stmt = node.fail_stmt.get(),
+      .loc = loc,
+  });
+  procs[pid.Index()].waiting_event = true;
+  suspended = true;
+}
+
+uint64_t& Kernel::Impl::ActivePrngState(ProcessId pid) {
+  if (pid.IsValid() && pid.Index() < procs.size()) {
+    ProcRuntime& pr = procs[pid.Index()];
+    if (!pr.rng_initialized) {
+      prng_state = MixSplitMix64(prng_state);
+      pr.rng_state = MixSplitMix64(prng_state ^ (static_cast<uint64_t>(pid.raw) + 1u));
+      pr.rng_initialized = true;
+    }
+    return pr.rng_state;
+  }
+  return prng_state;
+}
+
+void Kernel::Impl::ProcessSrandom(ProcessId target, int64_t seed) {
+  if (!target.IsValid() || target.Index() >= procs.size()) {
+    return;
+  }
+  ProcRuntime& pr = procs[target.Index()];
+  pr.rng_state = MixSplitMix64(static_cast<uint64_t>(seed));
+  pr.rng_initialized = true;
+}
+
+std::string Kernel::Impl::ProcessGetRandstate(ProcessId target) {
+  const uint64_t st = ActivePrngState(target);
+  return fmt::format("SVPP_RNG:{:016x}", st);
+}
+
+void Kernel::Impl::ProcessSetRandstate(ProcessId target, std::string_view state_str) {
+  if (!target.IsValid() || target.Index() >= procs.size()) {
+    return;
+  }
+  if (state_str.starts_with("SVPP_RNG:")) {
+    state_str.remove_prefix(9u);
+  }
+  const std::string hex_copy(state_str);
+  char* end_ptr = nullptr;
+  const uint64_t parsed = std::strtoull(hex_copy.c_str(), &end_ptr, 16);
+  if (end_ptr != hex_copy.c_str()) {
+    procs[target.Index()].rng_state = parsed;
+    procs[target.Index()].rng_initialized = true;
+  }
+}
+
+std::optional<Kernel::Impl::EvalVal> Kernel::Impl::EvalProcessMethodExpr(
+    const ir::SimDesign& design, const StateBuffer& state, uint32_t h,
+    const ir::HvlMethodCallIrExpr& mc, const std::vector<Logic4>& locals, uint64_t now,
+    uint32_t rec_depth) {
+  const ProcessId tpid =
+      (h > 0u && (h - 1u) < procs.size()) ? ProcessId(h - 1u) : ProcessId::Invalid();
+  if (mc.method == "status") {
+    int64_t st_code = 0;  // FINISHED
+    if (tpid.IsValid()) {
+      const ProcRuntime& target = procs[tpid.Index()];
+      if (target.killed) {
+        st_code = 4;  // KILLED
+      } else if (target.finished) {
+        st_code = 0;  // FINISHED
+      } else if (target.suspended) {
+        st_code = 3;  // SUSPENDED
+      } else if (tpid == current_proc_) {
+        st_code = 1;  // RUNNING
+      } else {
+        st_code = 2;  // WAITING
+      }
+    }
+    return EvalVal{.is_string = false, .logic = Logic4::FromI64(32, st_code, true)};
+  }
+  if (mc.method == "get_randstate") {
+    return EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = ProcessGetRandstate(tpid)};
+  }
+  if (mc.method == "srandom" && !mc.args.empty() && tpid.IsValid()) {
+    const EvalVal sv = EvalExpr(design, state, *mc.args[0], locals, now, rec_depth + 1);
+    const auto seed =
+        static_cast<int64_t>(sv.logic.Resize(64, sv.logic.IsSigned()).ToU64().value_or(0));
+    ProcessSrandom(tpid, seed);
+    return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+  }
+  if (mc.method == "set_randstate" && !mc.args.empty() && tpid.IsValid()) {
+    const EvalVal sv = EvalExpr(design, state, *mc.args[0], locals, now, rec_depth + 1);
+    ProcessSetRandstate(tpid, sv.str);
+    return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+  }
+  return std::nullopt;
+}
+
+std::vector<uint32_t>* Kernel::Impl::ResolveRefSharedCells(const RefBinding& rb) {
+  if (rb.sync_shared_cells != nullptr) {
+    return rb.sync_shared_cells;
+  }
+  if (rb.proc_frame_owner.has_value() && current_proc_.IsValid() &&
+      current_proc_.Index() < procs.size()) {
+    auto& frames = procs[current_proc_.Index()].frames;
+    if (*rb.proc_frame_owner < frames.size()) {
+      return &frames[*rb.proc_frame_owner].saved_shared_local_cells;
+    }
+  }
+  return nullptr;
+}
+
+}  // namespace svpp::sim
