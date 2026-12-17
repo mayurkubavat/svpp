@@ -330,16 +330,18 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
             SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr base_e,
                                   LowerExpr(*chain->root_expr, sidx, fb, nullptr, pkg_ctx));
             return std::make_unique<ir::IrExpr>(ir::IrExpr{
-                .node = ir::SliceIrExpr{.base = std::move(base_e),
-                                        .lsb_expr = MakeConstU32(chain->lsb_offset, expr.loc),
-                                        .width = chain->width,
-                                        .result_signed = chain->is_signed,
-                                        .base_lsb = 0,
-                                        .base_descending = true,
-                                        .raw_zero_based = true,
-                                        .is_real = (chain->leaf_field != nullptr &&
-                                                    chain->leaf_field->is_real),
-                                        .tag_check = std::move(chain->tag_check)},
+                .node =
+                    ir::SliceIrExpr{
+                        .base = std::move(base_e),
+                        .lsb_expr = MakeConstU32(chain->lsb_offset, expr.loc),
+                        .width = chain->width,
+                        .result_signed = chain->is_signed,
+                        .base_lsb = 0,
+                        .base_descending = true,
+                        .raw_zero_based = true,
+                        .is_real = (chain->leaf_field != nullptr && chain->leaf_field->is_real),
+                        .is_string = (chain->leaf_field != nullptr && chain->leaf_field->is_string),
+                        .tag_check = std::move(chain->tag_check)},
                 .loc = expr.loc,
             });
           }
@@ -594,6 +596,40 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                 }
               }
             }
+            // Local/formal parameter HVL collection read (`q[i]`, `dyn[i]`, `map[k]`, `s[i]`)
+            // shadows class static and instance fields (IEEE 1800-2023 §23.9).
+            if (fb != nullptr && aid->scope_chain.empty() && aid->package_scope.empty()) {
+              if (const auto lit = fb->slot_by_name.find(aid->name);
+                  lit != fb->slot_by_name.end()) {
+                const ir::LocalSlotMeta& lmeta = (*fb->slots)[lit->second];
+                if (is_hvl_coll(lmeta.hvl_kind)) {
+                  SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
+                                        LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
+                  return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                      .node = ir::HvlIndexReadIrExpr{.handle_sig = SignalId::Invalid(),
+                                                     .local_slot = lit->second,
+                                                     .kind = lmeta.hvl_kind,
+                                                     .elem_is_real = lmeta.hvl_elem_is_real,
+                                                     .key_expr = std::move(ke)},
+                      .loc = expr.loc,
+                  });
+                }
+              }
+              if (const auto stit = fb->static_signals.find(aid->name);
+                  stit != fb->static_signals.end() &&
+                  is_hvl_coll(design_.signals[stit->second.Index()].hvl_kind)) {
+                SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
+                                      LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
+                return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                    .node =
+                        ir::HvlIndexReadIrExpr{
+                            .handle_sig = stit->second,
+                            .kind = design_.signals[stit->second.Index()].hvl_kind,
+                            .key_expr = std::move(ke)},
+                    .loc = expr.loc,
+                });
+              }
+            }
             if (current_class_.IsValid()) {
               const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
               if (const auto sfit = cdef.static_fields.find(aid->name);
@@ -627,26 +663,6 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                                                    .local_slot = std::nullopt,
                                                    .handle_expr = std::move(he),
                                                    .kind = hk,
-                                                   .key_expr = std::move(ke)},
-                    .loc = expr.loc,
-                });
-              }
-            }
-          }
-          // Local HVL collection read (`q[i]`, `q[$]`, `dyn[i]`, `map[k]`).
-          if (const auto* hid = std::get_if<lang::IdentExpr>(&node.base->node);
-              hid != nullptr && fb != nullptr && hid->scope_chain.empty() &&
-              hid->package_scope.empty()) {
-            if (const auto lit = fb->slot_by_name.find(hid->name); lit != fb->slot_by_name.end()) {
-              const ir::LocalSlotMeta& lmeta = (*fb->slots)[lit->second];
-              if (is_hvl_coll(lmeta.hvl_kind)) {
-                SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
-                                      LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
-                return std::make_unique<ir::IrExpr>(ir::IrExpr{
-                    .node = ir::HvlIndexReadIrExpr{.handle_sig = SignalId::Invalid(),
-                                                   .local_slot = lit->second,
-                                                   .kind = lmeta.hvl_kind,
-                                                   .elem_is_real = lmeta.hvl_elem_is_real,
                                                    .key_expr = std::move(ke)},
                     .loc = expr.loc,
                 });
@@ -1072,9 +1088,16 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               if (mem->member == "pop_front" || mem->member == "pop_back") {
                 SVPP_RETURN_IF_ERROR(CheckNotConstRefWrite(*mem->base, fb, expr.loc));
               }
-              if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb);
-                  cdef != nullptr) {
-                SVPP_RETURN_IF_ERROR(CheckMethodAccess(*cdef, mem->member, expr.loc));
+              SVPP_ASSIGN_OR_RETURN(const std::optional<uint32_t> static_id,
+                                    TryResolveStaticMethodOnHandle(*mem, sidx, fb, expr.loc));
+              if (static_id.has_value()) {
+                ir::FuncCallIrExpr fc;
+                fc.subprogram_id = *static_id;
+                SVPP_RETURN_IF_ERROR(LowerOrderedCallArgs(*static_id, node.args, node.arg_names,
+                                                          sidx, fb, pkg_ctx, expr.loc, fc.args,
+                                                          fc.arg_lvals));
+                return std::make_unique<ir::IrExpr>(
+                    ir::IrExpr{.node = std::move(fc), .loc = expr.loc});
               }
               SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr recv,
                                     LowerExpr(*mem->base, sidx, fb, nullptr, pkg_ctx));

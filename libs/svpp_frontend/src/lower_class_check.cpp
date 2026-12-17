@@ -736,4 +736,201 @@ Status Lowerer::ValidateClassHierarchy() {
   return OkStatus();
 }
 
+std::string Lowerer::FormatCanonicalClassSpecName(std::string_view base_name,
+                                                  const lang::ClassDecl& cls,
+                                                  const ClassParamEnv& penv) const {
+  if (cls.params.empty()) {
+    return std::string(base_name);
+  }
+  std::vector<lang::ClassSpecArg> canonical;
+  canonical.reserve(cls.params.size());
+  for (const lang::ParamDecl& p : cls.params) {
+    lang::ClassSpecArg sa;
+    if (p.is_type_param) {
+      sa.is_type = true;
+      if (const auto tit = penv.type_params.find(p.name); tit != penv.type_params.end()) {
+        sa.type_val = tit->second;
+        if (!sa.type_val.type_name.empty()) {
+          if (const auto cit = design_.class_by_name.find(sa.type_val.type_name);
+              cit != design_.class_by_name.end() && cit->second.Index() < design_.classes.size()) {
+            sa.type_val.type_name = design_.classes[cit->second.Index()].name;
+          }
+        }
+      }
+    } else if (const auto sit = penv.str_params.find(p.name); sit != penv.str_params.end()) {
+      sa.is_string = true;
+      sa.string_val = sit->second;
+    } else if (const auto vit = penv.val_params.find(p.name); vit != penv.val_params.end()) {
+      sa.value_val = vit->second;
+    }
+    canonical.push_back(std::move(sa));
+  }
+  return lang::FormatClassSpecMangledName(base_name, canonical);
+}
+
+void Lowerer::InstantiateClassSpecialization(const std::string& mangled,
+                                             const lang::ClassSpecialization& spec) {
+  if (design_.class_by_name.contains(mangled)) {
+    return;
+  }
+  const auto base_it = design_.class_by_name.find(spec.base_class_name);
+  if (base_it == design_.class_by_name.end()) {
+    return;
+  }
+  const lang::ClassDecl* cls = class_ast_by_id_[base_it->second.Index()];
+  const ClassId cid(static_cast<uint32_t>(design_.classes.size()));
+  design_.classes.push_back(ir::SimClassDef{
+      .id = cid,
+      .name = mangled,
+      .is_virtual = cls->is_virtual,
+      .is_interface_class = cls->is_interface_class,
+      .base_class = ClassId::Invalid(),
+      .fields = {},
+      .field_index = {},
+      .vtable = {},
+      .constructor_id = std::nullopt,
+  });
+  class_ast_by_id_.push_back(cls);
+  const auto pkg_it = class_decl_pkg_.find(cls);
+  class_pkg_by_id_.push_back(pkg_it != class_decl_pkg_.end() ? pkg_it->second : std::string{});
+  const lang::ElaboratedInstance* base_owner =
+      (base_it->second.Index() < class_owner_inst_by_id_.size())
+          ? class_owner_inst_by_id_[base_it->second.Index()]
+          : nullptr;
+  class_owner_inst_by_id_.push_back(base_owner);
+  class_param_envs_.emplace_back();
+  BindDefaultClassParams(cid, *cls);
+  ApplyClassSpecOverrides(cid, *cls, spec);
+
+  const std::string canonical =
+      FormatCanonicalClassSpecName(spec.base_class_name, *cls, class_param_envs_[cid.Index()]);
+  if (const auto existing = design_.class_by_name.find(canonical);
+      existing != design_.class_by_name.end()) {
+    design_.classes.pop_back();
+    class_ast_by_id_.pop_back();
+    class_pkg_by_id_.pop_back();
+    class_owner_inst_by_id_.pop_back();
+    class_param_envs_.pop_back();
+    design_.class_by_name.emplace(mangled, existing->second);
+    return;
+  }
+
+  design_.classes[cid.Index()].name = canonical;
+  design_.class_by_name.emplace(mangled, cid);
+  if (canonical != mangled) {
+    design_.class_by_name.emplace(canonical, cid);
+  }
+}
+
+Result<std::optional<uint32_t>> Lowerer::TryResolveStaticMethodOnHandle(const lang::MemberExpr& mem,
+                                                                        std::optional<size_t> sidx,
+                                                                        const LocalFrameBuilder* fb,
+                                                                        SourceLoc loc) const {
+  const ir::SimClassDef* cdef = ResolveExprClassDef(*mem.base, sidx, fb);
+  if (cdef == nullptr) {
+    return std::optional<uint32_t>{std::nullopt};
+  }
+  SVPP_RETURN_IF_ERROR(CheckMethodAccess(*cdef, mem.member, loc));
+  // IEEE 1800-2023 §8.9: Static methods invoked via a class handle dispatch statically
+  // on the handle's declared class type and are valid even when the handle is null.
+  if (const auto smit = cdef->static_methods.find(mem.member); smit != cdef->static_methods.end()) {
+    const auto vit = cdef->vtable.find(mem.member);
+    if (vit == cdef->vtable.end() || vit->second == smit->second) {
+      return std::optional<uint32_t>{smit->second};
+    }
+  }
+  return std::optional<uint32_t>{std::nullopt};
+}
+
+Result<std::optional<ir::IrStmtPtr>> Lowerer::TryLowerStaticHandleMethodStmt(
+    const lang::CallExpr& call, const lang::MemberExpr& mem, std::optional<size_t> sidx,
+    LocalFrameBuilder* fb, const std::string& pkg_ctx, SourceLoc loc) {
+  SVPP_ASSIGN_OR_RETURN(const std::optional<uint32_t> static_id,
+                        TryResolveStaticMethodOnHandle(mem, sidx, fb, loc));
+  if (!static_id.has_value()) {
+    return std::optional<ir::IrStmtPtr>{std::nullopt};
+  }
+  ir::TaskCallIrStmt tc;
+  tc.subprogram_id = *static_id;
+  SVPP_RETURN_IF_ERROR(LowerOrderedCallArgs(*static_id, call.args, call.arg_names, sidx, fb,
+                                            pkg_ctx, loc, tc.args, tc.arg_lvals));
+  return std::optional<ir::IrStmtPtr>{
+      std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(tc), .loc = loc})};
+}
+
+SignalId Lowerer::RegisterStaticLocalSignal(const lang::VarDecl& lv, const lang::ResolvedType& lrt,
+                                            std::string name, std::string full_path,
+                                            std::optional<size_t> sidx) {
+  const SignalId ssid(static_cast<uint32_t>(design_.signals.size()));
+  ir::HvlKind hk = ClassifyHvlKind(lrt, {}, sidx);
+  bool key_is_str = false;
+  const bool elem_is_str = (lrt.kind == lang::BaseTypeKind::kString);
+  ClassId key_cid = ClassId::Invalid();
+  std::optional<uint32_t> key_eid;
+  if (!lv.unpacked_dims.empty()) {
+    const lang::RangeDim& ud = lv.unpacked_dims[0];
+    if (ud.kind == lang::RangeDim::Kind::kQueue) {
+      hk = ir::HvlKind::kQueue;
+    } else if (ud.kind == lang::RangeDim::Kind::kDynamic) {
+      hk = ir::HvlKind::kDynArray;
+    } else if (const auto aki = TryResolveAssocKeyDim(ud); aki.has_value()) {
+      hk = ir::HvlKind::kAssocArray;
+      key_is_str = aki->is_string;
+      key_cid = aki->key_class_id;
+      key_eid = aki->key_enum_id;
+    }
+  }
+  ClassId scid = ClassId::Invalid();
+  if (hk == ir::HvlKind::kClassObject ||
+      ((hk == ir::HvlKind::kQueue || hk == ir::HvlKind::kDynArray ||
+        hk == ir::HvlKind::kAssocArray) &&
+       lrt.kind == lang::BaseTypeKind::kNamed)) {
+    if (const auto cit = LookupClassByName(lrt.type_name, sidx); cit.has_value()) {
+      scid = *cit;
+    }
+  }
+  Logic4 init_val = (hk != ir::HvlKind::kNone)
+                        ? Logic4::Zero(64, false)
+                        : ComputeStructDefaultInit(&lv.type, lrt, sidx, lv.name);
+  if (lv.init != nullptr && hk == ir::HvlKind::kNone) {
+    if (lrt.kind == lang::BaseTypeKind::kReal) {
+      if (const auto* rl = std::get_if<lang::RealLiteralExpr>(&lv.init->node); rl != nullptr) {
+        init_val = Logic4::FromU64(64, std::bit_cast<uint64_t>(rl->value), false);
+      }
+    } else if (auto cv = EvalStaticLogic(*lv.init, sidx.value_or(0)); cv.has_value()) {
+      init_val = cv->Resize(lrt.width, lrt.is_signed);
+    }
+  }
+  const ScopeId owner_scope = sidx.has_value() ? scopes_[*sidx].scope_id : ScopeId(0);
+  design_.signals.push_back(ir::SimSignal{
+      .id = ssid,
+      .scope = owner_scope,
+      .name = std::move(name),
+      .full_path = std::move(full_path),
+      .width = (hk != ir::HvlKind::kNone) ? 64u : lrt.width,
+      .msb = (hk != ir::HvlKind::kNone) ? 63 : lrt.msb,
+      .lsb = (hk != ir::HvlKind::kNone) ? 0 : lrt.lsb,
+      .is_signed = (hk != ir::HvlKind::kNone) ? false : lrt.is_signed,
+      .four_state = (hk != ir::HvlKind::kNone) ? false : lrt.four_state,
+      .net_kind = NetKind::kVar,
+      .hvl_kind = hk,
+      .class_id = scid,
+      .enum_id = (hk == ir::HvlKind::kNone) ? RegisterEnumType(lrt) : std::nullopt,
+      .hvl_key_is_string = key_is_str,
+      .hvl_key_class_id = key_cid,
+      .hvl_key_enum_id = key_eid,
+      .hvl_elem_is_string = elem_is_str,
+      .hvl_elem_width = lrt.width,
+      .hvl_elem_signed = lrt.is_signed,
+      .queue_capacity = QueueCapacity(lv.unpacked_dims, sidx.value_or(0)),
+      .is_port = false,
+      .is_inout = false,
+      .init_val = std::move(init_val),
+      .backing_net = NetId::Invalid(),
+      .loc = lv.loc,
+      .is_real = (lrt.kind == lang::BaseTypeKind::kReal) && hk == ir::HvlKind::kNone,
+  });
+  return ssid;
+}
+
 }  // namespace svpp::frontend::detail

@@ -288,6 +288,12 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
   if (dt.kind == lang::BaseTypeKind::kNamed) {
     // IEEE 1800-2023 §8.23: Class-scoped typedef (`uvm_resource_types::rsrc_q_t`, `C::my_t`).
     if (!dt.package_name.empty()) {
+      if (const auto ptit = elab_.package_typedefs.find(dt.package_name);
+          ptit != elab_.package_typedefs.end()) {
+        if (const auto tit = ptit->second.find(dt.type_name); tit != ptit->second.end()) {
+          return tit->second;
+        }
+      }
       if (const auto pit = elab_.packages.find(dt.package_name);
           pit != elab_.packages.end() && pit->second != nullptr) {
         for (const lang::ModuleItem& pitem : pit->second->items) {
@@ -355,6 +361,24 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
     } else {
       for (const ScopeContext& sc : scopes_) {
         if (const auto tit = sc.elab->typedefs.find(dt.type_name); tit != sc.elab->typedefs.end()) {
+          return tit->second;
+        }
+      }
+    }
+    if (dt.package_name.empty() && dt.class_param_args.empty() &&
+        !design_.class_by_name.contains(dt.type_name)) {
+      if (current_class_.IsValid() && current_class_.Index() < class_pkg_by_id_.size() &&
+          !class_pkg_by_id_[current_class_.Index()].empty()) {
+        if (const auto ptit = elab_.package_typedefs.find(class_pkg_by_id_[current_class_.Index()]);
+            ptit != elab_.package_typedefs.end()) {
+          if (const auto tit = ptit->second.find(dt.type_name); tit != ptit->second.end()) {
+            return tit->second;
+          }
+        }
+      }
+      for (const auto& [pname, ptds] : elab_.package_typedefs) {
+        (void)pname;
+        if (const auto tit = ptds.find(dt.type_name); tit != ptds.end()) {
           return tit->second;
         }
       }

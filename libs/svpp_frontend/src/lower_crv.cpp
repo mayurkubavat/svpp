@@ -157,21 +157,27 @@ void Lowerer::BuildAllConstraintClassIrs() {
     ccir.class_id = def.id;
     ccir.name = def.name;
     for (const ir::ClassFieldMeta& fm : def.fields) {
-      if (fm.class_id.IsValid()) {
+      if (fm.hvl_kind == ir::HvlKind::kClassObject && fm.class_id.IsValid()) {
         // IEEE 1800-2023 §18.4: randomization never modifies class handles; reachable non-null
         // `rand` sub-objects are flattened dynamically by dynamic runtime class_id at solve time.
         continue;
       }
+      const bool is_arr_or_q = fm.is_array || fm.hvl_kind == ir::HvlKind::kQueue ||
+                               fm.hvl_kind == ir::HvlKind::kDynArray;
+      const uint32_t ew = is_arr_or_q ? std::max<uint32_t>(1u, fm.elem_width) : fm.width;
+      const bool is_handle_elem = fm.class_id.IsValid();
       ccir.fields.push_back(ir::RandFieldDecl{
           .name = fm.name,
           .field_index = fm.field_index,
-          .width = fm.is_array ? fm.elem_width : fm.width,
-          .is_signed = fm.is_array ? fm.elem_signed : fm.is_signed,
-          .qual = fm.rand_qual,
-          .is_array = fm.is_array,
-          .is_dynamic_array = fm.is_dynamic_array,
+          .width = ew,
+          .is_signed = is_arr_or_q ? fm.elem_signed : fm.is_signed,
+          .qual = is_handle_elem ? ir::RandQualifier::kNone : fm.rand_qual,
+          .is_array = is_arr_or_q,
+          .is_dynamic_array =
+              fm.is_dynamic_array || (fm.hvl_kind == ir::HvlKind::kQueue && !is_handle_elem &&
+                                      fm.rand_qual != ir::RandQualifier::kNone),
           .fixed_array_size = fm.fixed_array_size,
-          .elem_width = fm.elem_width,
+          .elem_width = ew,
           .elem_signed = fm.elem_signed,
           .loc = SourceLoc::Unknown(),
       });
@@ -805,7 +811,7 @@ Result<ir::RandomizeIrExpr> Lowerer::LowerRandomizeCall(const lang::CallExpr& ca
         re.std_target_decls.push_back(std::move(decl));
       }
     } else {
-      // Bare `randomize()` inside a class method -> `this.randomize()`.
+      // Bare `randomize(...)` inside a class method -> `this.randomize(...)`.
       re.is_std_randomize = false;
       re.receiver = std::make_unique<ir::IrExpr>(
           ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = call.callee->loc});
@@ -818,8 +824,11 @@ Result<ir::RandomizeIrExpr> Lowerer::LowerRandomizeCall(const lang::CallExpr& ca
     re.is_std_randomize = false;
     target_cls = InferClassDefOfExpr(*mem->base, sidx, fb);
     SVPP_ASSIGN_OR_RETURN(re.receiver, LowerExpr(*mem->base, sidx, fb, nullptr, pkg_ctx));
-    // IEEE 1800-2023 §18.11: `obj.randomize(null)` checks constraints without randomizing;
-    // `obj.randomize(f1, f2)` randomizes only the named fields.
+  }
+
+  // IEEE 1800-2023 §18.11: `randomize(null)` checks constraints without randomizing;
+  // `randomize(f1, f2)` (bare or via handle) randomizes only the named fields.
+  if (!re.is_std_randomize) {
     if (call.args.size() == 1u && std::holds_alternative<lang::NullExpr>(call.args[0]->node)) {
       re.check_only = true;
     } else {

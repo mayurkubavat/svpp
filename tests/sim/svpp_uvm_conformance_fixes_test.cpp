@@ -1,0 +1,589 @@
+// =============================================================================
+// tests/sim/svpp_uvm_conformance_fixes_test.cpp — IEEE 1800.2 / UVM 1.2 Fixes
+// =============================================================================
+// Regression suite covering the 8 IEEE 1800.2 / UVM 1.2 conformance fixes plus
+// associative-array element bit/part-select writes:
+//   1. UVM-RSRC-REGEX       (built-in DPI POSIX regex enabled by default)
+//   2. UVM-SEQ-LIBRARY      (canonical class spec default params + CRV queue.size() +
+//                            bare randomize(field) preservation)
+//   3. UVM-SEQ-DO-MACROS    (static method dispatch on null class handle, §8.9)
+//   4. UVM-OBJ-COMPARE      (element-wise queue/dynarray/assoc-array equality)
+//   5. UVM-OBJ-PACK-PRINT   (local-over-static index shadowing, string[i]=b,
+//                            inline `= new` field initializers, static local HVL vars)
+//   6. UVM-CFG-AUTOCFG      (apply_config_settings with inline `= new` scope stack)
+//   7. UVM-TLM2-SOCKETS     (package enum typedef specialization matching for nb_transport_fw)
+//   8. UVM-RPT-CATCHER-CLI  (+uvm_set_verbosity per-component phase verbosity via struct strings)
+//   9. Assoc-array element bit/part-select writes (`regs[0][7:0] = val;`)
+// =============================================================================
+
+#include <gtest/gtest.h>
+
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "svpp/frontend/lower.hpp"
+#include "svpp/sim/kernel.hpp"
+
+#ifdef SVPP_HAS_CRAVE
+#include "svpp/crave/crave_solver.hpp"
+#endif
+
+namespace {
+
+[[nodiscard]] std::string FormatErrors(const svpp::frontend::CompileResult& res) {
+  std::ostringstream ss;
+  for (const auto& d : res.diagnostics.Diagnostics()) {
+    ss << d.message << " (line " << d.span.line << ", col " << d.span.column << ")\n";
+  }
+  return ss.str();
+}
+
+[[nodiscard]] svpp::frontend::CompileResult CompileWithUvm(const std::string& tb_src,
+                                                           const std::string& tb_name) {
+  const std::filesystem::path uvm_dir = std::filesystem::path(SVPP_SHARE_DIR) / "uvm";
+  const auto tmp_dir = std::filesystem::temp_directory_path() / "svpp_uvm_conformance_fixes";
+  std::filesystem::create_directories(tmp_dir);
+  const auto tb_path = tmp_dir / tb_name;
+  {
+    std::ofstream out(tb_path);
+    out << tb_src;
+  }
+
+  svpp::frontend::CompileOptions opts;
+  opts.features.enable_crv = true;
+  opts.include_dirs.push_back(uvm_dir);
+  // Matches `-uvm` CLI defaults: HDL backdoor uses pure SV; POSIX regex uses built-in DPI bridge.
+  opts.defines.emplace("UVM_HDL_NO_DPI", "1");
+
+  std::vector<std::filesystem::path> files;
+  files.push_back(uvm_dir / "uvm_pkg.sv");
+  files.push_back(tb_path);
+  return svpp::frontend::CompileFilesWithDiagnostics(files, opts);
+}
+
+[[nodiscard]] std::string RunUvmTest(const std::string& tb_src, const std::string& tb_name,
+                                     std::vector<std::string> plusargs = {},
+                                     uint64_t max_time = 200000) {
+  auto comp = CompileWithUvm(tb_src, tb_name);
+  EXPECT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  if (!comp.Ok() || !comp.design.has_value()) {
+    return {};
+  }
+  svpp::sim::RunOptions kopts;
+  kopts.max_time = max_time;
+  kopts.plusargs = std::move(plusargs);
+  svpp::sim::Kernel kernel(*comp.design, kopts);
+#ifdef SVPP_HAS_CRAVE
+  auto solver = svpp::crave_adapter::CreateCraveSolver(svpp::crave_adapter::CraveOptions{
+      .backend = svpp::crave_adapter::CraveBackend::kZ3, .seed = 42});
+  kernel.SetConstraintSolver(solver.get());
+#endif
+  auto res = kernel.Run();
+  EXPECT_TRUE(res.has_value()) << (res.has_value() ? "" : res.error().message);
+  return res.has_value() ? res->stdout_text : std::string{};
+}
+
+TEST(SvppUvmConformanceFixesTest, UvmRsrcRegexDpiEnabled) {
+  constexpr const char* kSrc = R"sv(
+`include "uvm_macros.svh"
+import uvm_pkg::*;
+
+class rx_leaf extends uvm_component;
+  `uvm_component_utils(rx_leaf)
+  int rx_cfg = -1;
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+  endfunction
+  virtual function void build_phase(uvm_phase phase);
+    super.build_phase(phase);
+    void'(uvm_config_db#(int)::get(this, "", "rx_k", rx_cfg));
+    $display("CHK:cfg_rx:%s=%0d", get_name(), rx_cfg);
+  endfunction
+endclass
+
+class rx_test extends uvm_test;
+  `uvm_component_utils(rx_test)
+  rx_leaf ag1, ag9;
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+  endfunction
+  virtual function void build_phase(uvm_phase phase);
+    int rv;
+    bit hit, miss, ghit, gmiss;
+    super.build_phase(phase);
+    uvm_resource_db#(int)::set("/^re\\.ag[0-2]$/", "rx1", 333);
+    rv = -1;
+    hit = uvm_resource_db#(int)::read_by_name("re.ag1", "rx1", rv);
+    miss = uvm_resource_db#(int)::read_by_name("re.ag9", "rx1", rv);
+    $display("CHK:rsrc_rx=%0d:%0d:%0d", hit, miss, rv);
+
+    uvm_resource_db#(int)::set("glob.a?", "gk", 55);
+    rv = -1;
+    ghit = uvm_resource_db#(int)::read_by_name("glob.a7", "gk", rv);
+    gmiss = uvm_resource_db#(int)::read_by_name("glob.a77", "gk", rv);
+    $display("CHK:glob=%0d:%0d:%0d", ghit, gmiss, rv);
+
+    uvm_config_db#(int)::set(null, "/^uvm_test_top\\.ag[0-2]$/", "rx_k", 77);
+    ag1 = rx_leaf::type_id::create("ag1", this);
+    ag9 = rx_leaf::type_id::create("ag9", this);
+  endfunction
+endclass
+
+module top;
+  initial run_test("rx_test");
+endmodule
+)sv";
+
+  const std::string out = RunUvmTest(kSrc, "uvm_rsrc_regex_fix.sv");
+  EXPECT_NE(out.find("CHK:rsrc_rx=1:0:333"), std::string::npos) << out;
+  EXPECT_NE(out.find("CHK:glob=1:0:55"), std::string::npos) << out;
+  EXPECT_NE(out.find("CHK:cfg_rx:ag1=77"), std::string::npos) << out;
+  EXPECT_NE(out.find("CHK:cfg_rx:ag9=-1"), std::string::npos) << out;
+  EXPECT_EQ(out.find("UVM/RSRC/NOREGEX"), std::string::npos) << out;
+}
+
+#ifdef SVPP_HAS_CRAVE
+TEST(SvppUvmConformanceFixesTest, UvmSequenceLibraryCanonicalizationAndRand) {
+  constexpr const char* kSrc = R"sv(
+`include "uvm_macros.svh"
+import uvm_pkg::*;
+
+class sl_item extends uvm_sequence_item;
+  rand bit [7:0] val;
+  `uvm_object_utils(sl_item)
+  function new(string name = "sl_item"); super.new(name); endfunction
+endclass
+
+class sl_drv extends uvm_driver#(sl_item);
+  `uvm_component_utils(sl_drv)
+  int cnt = 0;
+  function new(string name, uvm_component parent); super.new(name, parent); endfunction
+  virtual task run_phase(uvm_phase phase);
+    sl_item r;
+    forever begin
+      seq_item_port.get_next_item(r);
+      cnt++;
+      #1;
+      seq_item_port.item_done();
+    end
+  endtask
+endclass
+
+class sl_seq_a extends uvm_sequence#(sl_item);
+  `uvm_object_utils(sl_seq_a)
+  function new(string name = "sl_seq_a"); super.new(name); endfunction
+  virtual task body();
+    sl_item it = sl_item::type_id::create("it");
+    start_item(it); it.val = 1; finish_item(it);
+  endtask
+endclass
+
+class sl_seq_b extends uvm_sequence#(sl_item);
+  `uvm_object_utils(sl_seq_b)
+  function new(string name = "sl_seq_b"); super.new(name); endfunction
+  virtual task body();
+    sl_item it = sl_item::type_id::create("it");
+    start_item(it); it.val = 2; finish_item(it);
+  endtask
+endclass
+
+class my_sl_lib extends uvm_sequence_library#(sl_item);
+  `uvm_object_utils(my_sl_lib)
+  `uvm_sequence_library_utils(my_sl_lib)
+  function new(string name = "my_sl_lib");
+    super.new(name);
+    init_sequence_library();
+  endfunction
+endclass
+
+class sl_test extends uvm_test;
+  `uvm_component_utils(sl_test)
+  uvm_sequencer#(sl_item) sqr;
+  sl_drv drv;
+  function new(string name, uvm_component parent); super.new(name, parent); endfunction
+  virtual function void build_phase(uvm_phase phase);
+    super.build_phase(phase);
+    sqr = uvm_sequencer#(sl_item)::type_id::create("sqr", this);
+    drv = sl_drv::type_id::create("drv", this);
+  endfunction
+  virtual function void connect_phase(uvm_phase phase);
+    super.connect_phase(phase);
+    drv.seq_item_port.connect(sqr.seq_item_export);
+  endfunction
+  virtual task run_phase(uvm_phase phase);
+    my_sl_lib slib;
+    phase.raise_objection(this);
+    slib = my_sl_lib::type_id::create("slib");
+    slib.add_sequence(sl_seq_a::get_type());
+    slib.add_sequence(sl_seq_b::get_type());
+    slib.selection_mode = UVM_SEQ_LIB_RAND;
+    slib.min_random_count = 4;
+    slib.max_random_count = 4;
+    void'(slib.randomize());
+    slib.start(sqr);
+    $display("CHK:seq_lib_rand_cnt=%0d", drv.cnt);
+    phase.drop_objection(this);
+  endtask
+endclass
+
+module top;
+  initial run_test("sl_test");
+endmodule
+)sv";
+
+  const std::string out = RunUvmTest(kSrc, "uvm_seq_library_fix.sv");
+  EXPECT_NE(out.find("CHK:seq_lib_rand_cnt=4"), std::string::npos) << out;
+  EXPECT_NE(out.find("UVM_ERROR :    0"), std::string::npos) << out;
+  EXPECT_NE(out.find("UVM_FATAL :    0"), std::string::npos) << out;
+}
+
+TEST(SvppUvmConformanceFixesTest, UvmSeqDoMacrosStaticMethodOnNullHandle) {
+  constexpr const char* kSrc = R"sv(
+`include "uvm_macros.svh"
+import uvm_pkg::*;
+
+class do_item extends uvm_sequence_item;
+  rand bit [7:0] val;
+  `uvm_object_utils(do_item)
+  function new(string name = "do_item"); super.new(name); endfunction
+endclass
+
+class do_drv extends uvm_driver#(do_item);
+  `uvm_component_utils(do_drv)
+  int last_v = -1;
+  function new(string name, uvm_component parent); super.new(name, parent); endfunction
+  virtual task run_phase(uvm_phase phase);
+    do_item r;
+    forever begin
+      seq_item_port.get_next_item(r);
+      last_v = r.val;
+      #1;
+      seq_item_port.item_done();
+    end
+  endtask
+endclass
+
+class do_seq extends uvm_sequence#(do_item);
+  `uvm_object_utils(do_seq)
+  function new(string name = "do_seq"); super.new(name); endfunction
+  virtual task body();
+    `uvm_do_with(req, { val == 8'h42; })
+  endtask
+endclass
+
+class do_test extends uvm_test;
+  `uvm_component_utils(do_test)
+  uvm_sequencer#(do_item) sqr;
+  do_drv drv;
+  function new(string name, uvm_component parent); super.new(name, parent); endfunction
+  virtual function void build_phase(uvm_phase phase);
+    super.build_phase(phase);
+    sqr = uvm_sequencer#(do_item)::type_id::create("sqr", this);
+    drv = do_drv::type_id::create("drv", this);
+  endfunction
+  virtual function void connect_phase(uvm_phase phase);
+    super.connect_phase(phase);
+    drv.seq_item_port.connect(sqr.seq_item_export);
+  endfunction
+  virtual task run_phase(uvm_phase phase);
+    do_seq seq = do_seq::type_id::create("seq");
+    phase.raise_objection(this);
+    seq.start(sqr);
+    $display("CHK:uvm_do_with=%0h", drv.last_v);
+    phase.drop_objection(this);
+  endtask
+endclass
+
+module top;
+  initial run_test("do_test");
+endmodule
+)sv";
+
+  const std::string out = RunUvmTest(kSrc, "uvm_seq_do_macros_fix.sv");
+  EXPECT_NE(out.find("CHK:uvm_do_with=42"), std::string::npos) << out;
+}
+#endif
+
+TEST(SvppUvmConformanceFixesTest, UvmObjCompareQueueField) {
+  constexpr const char* kSrc = R"sv(
+`include "uvm_macros.svh"
+import uvm_pkg::*;
+
+typedef enum bit [1:0] { E0 = 0, E1 = 1, E2 = 2 } cmp_e_t;
+
+class cmp_sub extends uvm_object;
+  bit [15:0] x;
+  `uvm_object_utils_begin(cmp_sub)
+    `uvm_field_int(x, UVM_ALL_ON)
+  `uvm_object_utils_end
+  function new(string name = "cmp_sub"); super.new(name); endfunction
+endclass
+
+class cmp_pkt extends uvm_object;
+  bit [7:0] a;
+  string s;
+  cmp_e_t e;
+  cmp_sub sub;
+  int q[$];
+  `uvm_object_utils_begin(cmp_pkt)
+    `uvm_field_int(a, UVM_ALL_ON)
+    `uvm_field_string(s, UVM_ALL_ON)
+    `uvm_field_enum(cmp_e_t, e, UVM_ALL_ON)
+    `uvm_field_object(sub, UVM_ALL_ON)
+    `uvm_field_queue_int(q, UVM_ALL_ON)
+  `uvm_object_utils_end
+  function new(string name = "cmp_pkt");
+    super.new(name);
+    sub = new("sub");
+  endfunction
+endclass
+
+module top;
+  initial begin
+    cmp_pkt p1, p2, p3;
+    p1 = cmp_pkt::type_id::create("p1");
+    p1.a = 8'hAB; p1.s = "hi"; p1.e = E2; p1.sub.x = 16'hCAFE; p1.q = '{10, 20, 30};
+    p2 = cmp_pkt::type_id::create("p2");
+    p2.copy(p1);
+    $display("CHK:copy_cmp=%0d", p1.compare(p2));
+    $cast(p3, p1.clone());
+    $display("CHK:clone_cmp=%0d", p1.compare(p3));
+    p2.q[1] = 99;
+    $display("CHK:qdiff_cmp=%0d", p1.compare(p2));
+  end
+endmodule
+)sv";
+
+  const std::string out = RunUvmTest(kSrc, "uvm_obj_compare_fix.sv");
+  EXPECT_NE(out.find("CHK:copy_cmp=1"), std::string::npos) << out;
+  EXPECT_NE(out.find("CHK:clone_cmp=1"), std::string::npos) << out;
+  EXPECT_NE(out.find("CHK:qdiff_cmp=0"), std::string::npos) << out;
+}
+
+TEST(SvppUvmConformanceFixesTest, UvmObjPackUnpackAndSprint) {
+  constexpr const char* kSrc = R"sv(
+`include "uvm_macros.svh"
+import uvm_pkg::*;
+
+class pack_obj extends uvm_object;
+  bit [7:0] a;
+  string s;
+  `uvm_object_utils_begin(pack_obj)
+    `uvm_field_int(a, UVM_ALL_ON)
+    `uvm_field_string(s, UVM_ALL_ON)
+  `uvm_object_utils_end
+  function new(string name = "pack_obj"); super.new(name); endfunction
+endclass
+
+module top;
+  initial begin
+    pack_obj p1, p2;
+    bit bits[];
+    byte unsigned bytes[];
+    int nb, unb;
+    string sp;
+
+    p1 = new("p1"); p1.a = 8'h5A; p1.s = "abc";
+    p2 = new("p2");
+    nb = p1.pack(bits);
+    unb = p2.unpack(bits);
+    $display("CHK:pack_bits=%0d:%0h:%s", (nb > 0 && unb == nb && p2.a == 8'h5A && p2.s == "abc"), p2.a, p2.s);
+
+    p2 = new("p2b");
+    nb = p1.pack_bytes(bytes);
+    unb = p2.unpack_bytes(bytes);
+    $display("CHK:pack_bytes=%0d:%0h:%s", (nb > 0 && unb == nb && p2.a == 8'h5A && p2.s == "abc"), p2.a, p2.s);
+
+    sp = p1.sprint();
+    $display("CHK:sprint=%0d", (sp.len() > 0));
+  end
+endmodule
+)sv";
+
+  const std::string out = RunUvmTest(kSrc, "uvm_obj_pack_print_fix.sv");
+  EXPECT_NE(out.find("CHK:pack_bits=1:5a:abc"), std::string::npos) << out;
+  EXPECT_NE(out.find("CHK:pack_bytes=1:5a:abc"), std::string::npos) << out;
+  EXPECT_NE(out.find("CHK:sprint=1"), std::string::npos) << out;
+}
+
+TEST(SvppUvmConformanceFixesTest, UvmCfgAutocfgApplyConfigSettings) {
+  constexpr const char* kSrc = R"sv(
+`include "uvm_macros.svh"
+import uvm_pkg::*;
+
+class ac_comp extends uvm_component;
+  int auto_x = -1;
+  string auto_s = "none";
+  `uvm_component_utils_begin(ac_comp)
+    `uvm_field_int(auto_x, UVM_ALL_ON)
+    `uvm_field_string(auto_s, UVM_ALL_ON)
+  `uvm_component_utils_end
+  function new(string name, uvm_component parent); super.new(name, parent); endfunction
+  virtual function void build_phase(uvm_phase phase);
+    super.build_phase(phase);
+    $display("CHK:auto_cfg=%0d:%s", auto_x, auto_s);
+  endfunction
+endclass
+
+class ac_test extends uvm_test;
+  `uvm_component_utils(ac_test)
+  ac_comp ac;
+  function new(string name, uvm_component parent); super.new(name, parent); endfunction
+  virtual function void build_phase(uvm_phase phase);
+    super.build_phase(phase);
+    uvm_config_db#(int)::set(this, "ac", "auto_x", 777);
+    uvm_config_db#(string)::set(this, "ac", "auto_s", "auto_ok");
+    ac = ac_comp::type_id::create("ac", this);
+  endfunction
+endclass
+
+module top;
+  initial run_test("ac_test");
+endmodule
+)sv";
+
+  const std::string out = RunUvmTest(kSrc, "uvm_cfg_autocfg_fix.sv");
+  EXPECT_NE(out.find("CHK:auto_cfg=777:auto_ok"), std::string::npos) << out;
+}
+
+TEST(SvppUvmConformanceFixesTest, UvmTlm2BlockingAndNonBlockingSockets) {
+  constexpr const char* kSrc = R"sv(
+`include "uvm_macros.svh"
+import uvm_pkg::*;
+
+class tlm_nb_init extends uvm_component;
+  `uvm_component_utils(tlm_nb_init)
+  uvm_tlm_nb_initiator_socket#(tlm_nb_init) nb_sock;
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+    nb_sock = new("nb_sock", this);
+  endfunction
+  function uvm_tlm_sync_e nb_transport_bw(uvm_tlm_generic_payload t, ref uvm_tlm_phase_e p, input uvm_tlm_time delay);
+    return UVM_TLM_COMPLETED;
+  endfunction
+endclass
+
+class tlm_nb_tgt extends uvm_component;
+  `uvm_component_utils(tlm_nb_tgt)
+  uvm_tlm_nb_target_socket#(tlm_nb_tgt) nb_sock;
+  function new(string name, uvm_component parent);
+    super.new(name, parent);
+    nb_sock = new("nb_sock", this);
+  endfunction
+  function uvm_tlm_sync_e nb_transport_fw(uvm_tlm_generic_payload t, ref uvm_tlm_phase_e p, input uvm_tlm_time delay);
+    t.set_response_status(UVM_TLM_OK_RESPONSE);
+    p = END_REQ;
+    return UVM_TLM_UPDATED;
+  endfunction
+endclass
+
+class tlm_test extends uvm_test;
+  `uvm_component_utils(tlm_test)
+  tlm_nb_init nbi;
+  tlm_nb_tgt nbt;
+  function new(string name, uvm_component parent); super.new(name, parent); endfunction
+  virtual function void build_phase(uvm_phase phase);
+    super.build_phase(phase);
+    nbi = tlm_nb_init::type_id::create("nbi", this);
+    nbt = tlm_nb_tgt::type_id::create("nbt", this);
+  endfunction
+  virtual function void connect_phase(uvm_phase phase);
+    super.connect_phase(phase);
+    nbi.nb_sock.connect(nbt.nb_sock);
+  endfunction
+  virtual task run_phase(uvm_phase phase);
+    uvm_tlm_generic_payload gp = new("gp");
+    uvm_tlm_time dly = new("dly");
+    uvm_tlm_phase_e ph = BEGIN_REQ;
+    uvm_tlm_sync_e sync;
+    phase.raise_objection(this);
+    sync = nbi.nb_sock.nb_transport_fw(gp, ph, dly);
+    $display("CHK:nb=%0d:%0d:%0d",
+             (sync == UVM_TLM_UPDATED), (ph == END_REQ),
+             (gp.get_response_status() == UVM_TLM_OK_RESPONSE));
+    phase.drop_objection(this);
+  endtask
+endclass
+
+module top;
+  initial run_test("tlm_test");
+endmodule
+)sv";
+
+  const std::string out = RunUvmTest(kSrc, "uvm_tlm2_sockets_fix.sv");
+  EXPECT_NE(out.find("CHK:nb=1:1:1"), std::string::npos) << out;
+}
+
+TEST(SvppUvmConformanceFixesTest, UvmRptCatcherAndSetVerbosityCli) {
+  constexpr const char* kSrc = R"sv(
+`include "uvm_macros.svh"
+import uvm_pkg::*;
+
+class v_leaf extends uvm_component;
+  `uvm_component_utils(v_leaf)
+  function new(string name, uvm_component parent); super.new(name, parent); endfunction
+  virtual task run_phase(uvm_phase phase);
+    #1;
+    $display("CHK:verb:%s=%0d", get_name(), get_report_verbosity_level());
+  endtask
+endclass
+
+class v_test extends uvm_test;
+  `uvm_component_utils(v_test)
+  v_leaf l0, l1;
+  function new(string name, uvm_component parent); super.new(name, parent); endfunction
+  virtual function void build_phase(uvm_phase phase);
+    super.build_phase(phase);
+    l0 = v_leaf::type_id::create("l0", this);
+    l1 = v_leaf::type_id::create("l1", this);
+  endfunction
+  virtual task run_phase(uvm_phase phase);
+    phase.raise_objection(this);
+    #2;
+    phase.drop_objection(this);
+  endtask
+endclass
+
+module top;
+  initial run_test();
+endmodule
+)sv";
+
+  const std::string out = RunUvmTest(kSrc, "uvm_rpt_set_verbosity_fix.sv",
+                                     {"UVM_TESTNAME=v_test", "UVM_VERBOSITY=UVM_LOW",
+                                      "uvm_set_verbosity=uvm_test_top.l1,_ALL_,UVM_HIGH,run"});
+  EXPECT_NE(out.find("CHK:verb:l0=100"), std::string::npos) << out;
+  EXPECT_NE(out.find("CHK:verb:l1=300"), std::string::npos) << out;
+}
+
+TEST(SvppUvmConformanceFixesTest, AssocArrayElementBitAndPartSelectWrites) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  logic [31:0] regs[int];
+  logic [15:0] smap[string];
+  initial begin
+    regs[0] = 32'hAABB_CCDD;
+    regs[0][7:0] = 8'h42;
+    regs[0][15:8] = 8'h19;
+    regs[0][31] = 1'b0;
+    regs[1][7:0] = 8'h5A;
+    smap["k"] = 16'h1234;
+    smap["k"][7:0] = 8'hEF;
+    $display("CHK:aa=%08h:%08h:%04h", regs[0], regs[1], smap["k"]);
+  end
+endmodule
+)sv";
+
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("aa_part_select.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:aa=2abb1942:0000005a:12ef"), std::string::npos)
+      << res->stdout_text;
+}
+
+}  // namespace

@@ -183,39 +183,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
       ReportHeapLimitIfExceeded();
       return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
     }
-    if (auto* obj = hvl_heap.GetObject(oid); obj != nullptr) {
-      for (size_t i = 0; i < cdef.fields.size(); ++i) {
-        if (cdef.fields[i].is_array) {
-          const uint32_t dh = hvl_heap.AllocDynArray(
-              cdef.fields[i].elem_width, cdef.fields[i].elem_signed,
-              cdef.fields[i].hvl_elem_is_string, cdef.fields[i].fixed_array_size,
-              cdef.fields[i].four_state, cdef.fields[i].fixed_array_lo,
-              cdef.fields[i].fixed_array_descending);
-          if (dh == 0u) {
-            ReportHeapLimitIfExceeded();
-            return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
-          }
-          // Re-fetch obj after potential vector growth (AllocDynArray touches dyn_arrays_, not
-          // objects_)
-          obj->fields[i] = HvlValue::FromHandle(dh);
-        } else if (cdef.fields[i].hvl_kind == ir::HvlKind::kQueue) {
-          const uint32_t qh =
-              hvl_heap.AllocQueue(cdef.fields[i].elem_width, cdef.fields[i].elem_signed,
-                                  cdef.fields[i].hvl_elem_is_string, cdef.fields[i].queue_capacity);
-          obj->fields[i] = HvlValue::FromHandle(qh);
-        } else if (cdef.fields[i].hvl_kind == ir::HvlKind::kAssocArray) {
-          const uint32_t ah =
-              hvl_heap.AllocAssocArray(cdef.fields[i].elem_width, cdef.fields[i].elem_signed,
-                                       cdef.fields[i].hvl_key_is_string);
-          obj->fields[i] = HvlValue::FromHandle(ah);
-        } else if (cdef.fields[i].hvl_kind == ir::HvlKind::kEvent) {
-          obj->fields[i] = HvlValue::FromHandle(hvl_heap.AllocEvent());
-        } else if (cdef.fields[i].hvl_kind == ir::HvlKind::kString) {
-          obj->fields[i] = HvlValue::FromString(cdef.fields[i].init_str);
-        } else {
-          obj->fields[i] = HvlValue::FromLogic(cdef.fields[i].init_val);
-        }
-      }
+    if (!InitObjectFields(design, state, oid, cdef, locals, now, rec_depth)) {
+      return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
     }
     if (cdef.constructor_id.has_value()) {
       ir::FuncCallIrExpr ctor;
@@ -293,6 +262,9 @@ ir::HvlKind Kernel::Impl::InferReceiverHvlKind(const ir::SimDesign& design,
       return ir::HvlKind::kQueue;
     }
   }
+  if (const auto* sl = std::get_if<ir::SliceIrExpr>(&recv.node); sl != nullptr && sl->is_string) {
+    return ir::HvlKind::kString;
+  }
   if (const auto* mc = std::get_if<ir::HvlMethodCallIrExpr>(&recv.node);
       mc != nullptr && mc->method == "__slice") {
     return ir::HvlKind::kQueue;
@@ -337,6 +309,28 @@ std::optional<uint32_t> Kernel::Impl::InferReceiverEnumId(const ir::SimDesign& d
   if (const auto* lr = std::get_if<ir::LocalReadExpr>(&recv.node); lr != nullptr) {
     if (current_local_metas_ != nullptr && lr->slot < current_local_metas_->size()) {
       return (*current_local_metas_)[lr->slot].enum_id;
+    }
+  }
+  if (const auto* of = std::get_if<ir::ObjFieldReadIrExpr>(&recv.node); of != nullptr) {
+    if (std::holds_alternative<ir::ThisIrExpr>(of->obj_expr->node) && current_this_.IsValid()) {
+      if (const auto* obj = hvl_heap.GetObject(current_this_);
+          obj != nullptr && obj->class_id.Index() < design.classes.size()) {
+        const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
+        if (const auto fit = cdef.field_index.find(of->field_name); fit != cdef.field_index.end()) {
+          return cdef.fields[fit->second].enum_id;
+        }
+      }
+    }
+    if (const auto* lr = std::get_if<ir::LocalReadExpr>(&of->obj_expr->node);
+        lr != nullptr && current_local_metas_ != nullptr &&
+        lr->slot < current_local_metas_->size()) {
+      const ClassId cid = (*current_local_metas_)[lr->slot].class_id;
+      if (cid.IsValid() && cid.Index() < design.classes.size()) {
+        const ir::SimClassDef& cdef = design.classes[cid.Index()];
+        if (const auto fit = cdef.field_index.find(of->field_name); fit != cdef.field_index.end()) {
+          return cdef.fields[fit->second].enum_id;
+        }
+      }
     }
   }
   return std::nullopt;
@@ -990,25 +984,32 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalDpiCall(
   }
   if (sub.dpi_c_name == "uvm_glob_to_re") {
     const std::string g = !dpi_args.empty() ? dpi_args[0].str : std::string{};
+    if (g.empty() || g == "/") {
+      return EvalVal{.is_string = true, .logic = Logic4::Zero(64, false), .str = {}};
+    }
     if (g.size() >= 2u && g.front() == '/' && g.back() == '/') {
       return EvalVal{.is_string = true, .logic = Logic4::Zero(64, false), .str = g};
     }
-    std::string out = "/^";
+    std::string out = (g.front() == '^') ? "/" : "/^";
     out.reserve(g.size() * 2u + 4u);
     for (char c : g) {
       if (c == '*') {
         out += ".*";
+      } else if (c == '+') {
+        out += ".+";
       } else if (c == '?') {
         out += '.';
-      } else if (c == '.' || c == '+' || c == '[' || c == ']' || c == '(' || c == ')' || c == '^' ||
-                 c == '$' || c == '\\' || c == '{' || c == '}' || c == '|') {
+      } else if (c == '.' || c == '[' || c == ']' || c == '(' || c == ')') {
         out += '\\';
         out += c;
       } else {
         out += c;
       }
     }
-    out += "$/";
+    if (out.back() != '$') {
+      out += '$';
+    }
+    out += '/';
     return EvalVal{.is_string = true, .logic = Logic4::Zero(64, false), .str = std::move(out)};
   }
   if (sub.dpi_c_name == "uvm_re_match") {

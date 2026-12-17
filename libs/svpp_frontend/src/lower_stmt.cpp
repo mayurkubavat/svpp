@@ -1123,10 +1123,10 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
             mem->member == "delete" || mem->member == "itoa" || mem->member == "putc") {
           SVPP_RETURN_IF_ERROR(CheckNotConstRefWrite(*mem->base, fb, expr.loc));
         }
-        if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb);
-            cdef != nullptr) {
-          SVPP_RETURN_IF_ERROR(CheckMethodAccess(*cdef, mem->member, expr.loc));
-        }
+        SVPP_ASSIGN_OR_RETURN(auto static_stmt, TryLowerStaticHandleMethodStmt(
+                                                    *call, *mem, sidx, fb, pkg_ctx, expr.loc));
+        if (static_stmt.has_value())
+          return std::move(*static_stmt);
         SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr recv,
                               LowerExpr(*mem->base, sidx, fb, nullptr, pkg_ctx));
         ir::HvlMethodCallIrStmt mc;

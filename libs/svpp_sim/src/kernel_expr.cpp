@@ -293,6 +293,17 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
               return EvalVal{.is_string = false, .logic = Bool1(l.str != r.str)};
             }
           }
+          if (node.op == ir::IrBinaryOp::kEq || node.op == ir::IrBinaryOp::kNeq ||
+              node.op == ir::IrBinaryOp::kCaseEq || node.op == ir::IrBinaryOp::kCaseNeq) {
+            const ir::HvlKind lk = InferReceiverHvlKind(design, *node.lhs);
+            const ir::HvlKind rk = InferReceiverHvlKind(design, *node.rhs);
+            if (auto ceq = EvalContainerEquality(
+                    node.op, lk, rk, static_cast<uint32_t>(l.logic.ToU64().value_or(0)),
+                    static_cast<uint32_t>(r.logic.ToU64().value_or(0)));
+                ceq.has_value()) {
+              return EvalVal{.is_string = false, .logic = std::move(*ceq)};
+            }
+          }
           if (l.is_real || r.is_real) {
             const double ld = EvalValAsDouble(l);
             const double rd = EvalValAsDouble(r);
@@ -478,6 +489,14 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
                 .logic = std::move(sl),
             };
           }
+          if (node.is_string) {
+            const uint64_t sid = sl.ToU64().value_or(0);
+            return EvalVal{
+                .is_string = true,
+                .logic = Logic4::Zero(1),
+                .str = LookupLocalString(sid),
+            };
+          }
           return EvalVal{
               .is_string = false,
               .logic = std::move(sl),
@@ -492,6 +511,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
                            .is_real = true,
                            .real_val = rv,
                            .logic = Logic4::FromU64(64, std::bit_cast<uint64_t>(rv), false)};
+          }
+          if (node.to_string_id) {
+            const uint64_t sid = InternLocalString(op.str);
+            return EvalVal{.is_string = false, .logic = Logic4::FromU64(64, sid, false)};
           }
           if (node.from_real_to_int && op.is_real) {
             const uint32_t w = node.target_width > 0 ? node.target_width : 32u;

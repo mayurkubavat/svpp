@@ -97,40 +97,28 @@ void Lowerer::RegisterAllClassDefinitions() {
     BindDefaultClassParams(cid, *cls);
   }
 
-  // 1b. Instantiate all parameterized class specializations (`Box #(int, 8)`).
-  for (const auto& [mangled, spec] : elab_.class_specializations) {
-    if (design_.class_by_name.contains(mangled)) {
-      continue;
+  // 1b. Instantiate all parameterized class specializations (`Box #(int, 8)`), sorted by
+  //     specialization nesting depth so inner types (`uvm_tlm_if#(T,P)`) canonicalize before
+  //     outer wrappers (`uvm_port_base#(uvm_tlm_if#(T,P))`).
+  std::vector<const std::pair<const std::string, lang::ClassSpecialization>*> sorted_specs;
+  sorted_specs.reserve(elab_.class_specializations.size());
+  for (const auto& kv : elab_.class_specializations) {
+    sorted_specs.push_back(&kv);
+  }
+  auto spec_depth = [](std::string_view s) {
+    size_t d = 0;
+    for (size_t pos = 0; (pos = s.find("#(", pos)) != std::string_view::npos; pos += 2u) {
+      ++d;
     }
-    const auto base_it = design_.class_by_name.find(spec.base_class_name);
-    if (base_it == design_.class_by_name.end()) {
-      continue;
-    }
-    const lang::ClassDecl* cls = class_ast_by_id_[base_it->second.Index()];
-    const ClassId cid(static_cast<uint32_t>(design_.classes.size()));
-    design_.classes.push_back(ir::SimClassDef{
-        .id = cid,
-        .name = mangled,
-        .is_virtual = cls->is_virtual,
-        .is_interface_class = cls->is_interface_class,
-        .base_class = ClassId::Invalid(),
-        .fields = {},
-        .field_index = {},
-        .vtable = {},
-        .constructor_id = std::nullopt,
-    });
-    design_.class_by_name.emplace(mangled, cid);
-    class_ast_by_id_.push_back(cls);
-    const auto pkg_it = class_decl_pkg_.find(cls);
-    class_pkg_by_id_.push_back(pkg_it != class_decl_pkg_.end() ? pkg_it->second : std::string{});
-    const lang::ElaboratedInstance* base_owner =
-        (base_it->second.Index() < class_owner_inst_by_id_.size())
-            ? class_owner_inst_by_id_[base_it->second.Index()]
-            : nullptr;
-    class_owner_inst_by_id_.push_back(base_owner);
-    class_param_envs_.emplace_back();
-    BindDefaultClassParams(cid, *cls);
-    ApplyClassSpecOverrides(cid, *cls, spec);
+    return d;
+  };
+  std::ranges::sort(sorted_specs, [&](const auto* a, const auto* b) {
+    const size_t da = spec_depth(a->first);
+    const size_t db = spec_depth(b->first);
+    return (da != db) ? (da < db) : (a->first < b->first);
+  });
+  for (const auto* kv : sorted_specs) {
+    InstantiateClassSpecialization(kv->first, kv->second);
   }
 
   // 1c. Populate class-local parameters and class-body typedefs (e.g. `type_id`).
@@ -281,8 +269,18 @@ void Lowerer::RegisterAllClassDefinitions() {
                             ? Logic4::Zero(64, false)
                             : ComputeStructDefaultInit(&f.type, frt, std::nullopt, f.name);
         std::string f_init_str;
+        bool f_init_new = false;
         if (f.init != nullptr) {
-          if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&f.init->node); sl != nullptr) {
+          if (const auto* ne = std::get_if<lang::NewExpr>(&f.init->node); ne != nullptr) {
+            f_init_new = true;
+            if ((hk == ir::HvlKind::kSemaphore || hk == ir::HvlKind::kMailbox) &&
+                !ne->args.empty() && ne->args[0] != nullptr) {
+              if (auto cv = EvalStaticLogic(*ne->args[0], 0); cv.has_value()) {
+                f_init = cv->Resize(64, true);
+              }
+            }
+          } else if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&f.init->node);
+                     sl != nullptr) {
             f_init_str = sl->value;
           } else if (const auto* rl = std::get_if<lang::RealLiteralExpr>(&f.init->node);
                      rl != nullptr && frt.kind == lang::BaseTypeKind::kReal) {
@@ -295,12 +293,14 @@ void Lowerer::RegisterAllClassDefinitions() {
         }
         const auto fidx = static_cast<uint32_t>(def.fields.size());
         def.field_index.emplace(f.name, fidx);
-        if (!frt.struct_fields.empty() && !is_array && hk == ir::HvlKind::kNone) {
+        if (!frt.struct_fields.empty()) {
           if (def.id.Index() >= class_field_types_.size()) {
             class_field_types_.resize(design_.classes.size());
           }
           class_field_types_[def.id.Index()].insert_or_assign(f.name, frt);
         }
+        const std::optional<uint32_t> feid =
+            (!is_array && hk == ir::HvlKind::kNone) ? RegisterEnumType(frt) : std::nullopt;
         def.fields.push_back(ir::ClassFieldMeta{
             .name = f.name,
             .field_index = fidx,
@@ -311,6 +311,7 @@ void Lowerer::RegisterAllClassDefinitions() {
                 (frt.kind == lang::BaseTypeKind::kReal) && !is_array && hk == ir::HvlKind::kNone,
             .hvl_kind = hk,
             .class_id = fcid,
+            .enum_id = feid,
             .rand_qual = rqual,
             .is_array = is_array,
             .is_dynamic_array = is_dyn_array,
@@ -329,6 +330,7 @@ void Lowerer::RegisterAllClassDefinitions() {
             .owner_class = design_.classes[ci].id,
             .init_val = std::move(f_init),
             .init_str = std::move(f_init_str),
+            .init_new = f_init_new,
         });
       }
     }
@@ -1081,41 +1083,8 @@ Status Lowerer::LowerAllSubprogramBodies() {
       if (lv.is_static || (!method_is_automatic && !lv.is_automatic && has_const_init) ||
           is_static_task_scalar) {
         // Persistent static variable backed by a hidden `SimSignal` in `StateBuffer`!
-        const SignalId ssid(static_cast<uint32_t>(design_.signals.size()));
-        Logic4 init_val = ComputeStructDefaultInit(&lv.type, lrt, ps.scope_idx, lv.name);
-        if (lv.init != nullptr) {
-          if (lrt.kind == lang::BaseTypeKind::kReal) {
-            if (const auto* rl = std::get_if<lang::RealLiteralExpr>(&lv.init->node);
-                rl != nullptr) {
-              init_val = Logic4::FromU64(64, std::bit_cast<uint64_t>(rl->value), false);
-            }
-          } else if (auto cv = EvalStaticLogic(*lv.init, ps.scope_idx.value_or(0));
-                     cv.has_value()) {
-            init_val = cv->Resize(lrt.width, lrt.is_signed);
-          }
-        }
-        ScopeId owner_scope(0);
-        if (const std::optional<size_t> sc = ps.scope_idx; sc.has_value()) {
-          owner_scope = scopes_[*sc].scope_id;
-        }
-        design_.signals.push_back(ir::SimSignal{
-            .id = ssid,
-            .scope = owner_scope,
-            .name = sub.name + "." + lv.name,
-            .full_path = ir_sub.full_path + "." + lv.name,
-            .width = lrt.width,
-            .msb = lrt.msb,
-            .lsb = lrt.lsb,
-            .is_signed = lrt.is_signed,
-            .four_state = lrt.four_state,
-            .net_kind = NetKind::kVar,
-            .is_port = false,
-            .is_inout = false,
-            .init_val = std::move(init_val),
-            .backing_net = NetId::Invalid(),
-            .loc = lv.loc,
-            .is_real = (lrt.kind == lang::BaseTypeKind::kReal),
-        });
+        const SignalId ssid = RegisterStaticLocalSignal(
+            lv, lrt, sub.name + "." + lv.name, ir_sub.full_path + "." + lv.name, ps.scope_idx);
         fb.static_signals.emplace(lv.name, ssid);
         fb.static_types.emplace(lv.name, lrt);
         if (ps.owner_class.IsValid() && ps.owner_class.Index() < design_.classes.size()) {

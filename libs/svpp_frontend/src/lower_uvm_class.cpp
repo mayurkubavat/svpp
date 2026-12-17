@@ -89,45 +89,153 @@ std::string Lowerer::ResolveClassSpecMangledName(std::string_view base_name,
     }
     resolved.push_back(std::move(sa));
   }
-  return lang::FormatClassSpecMangledName(base_name, resolved);
+  std::string raw = lang::FormatClassSpecMangledName(base_name, resolved);
+  if (base_cls == nullptr || base_cls->params.empty()) {
+    return raw;
+  }
+
+  // Canonicalize parameter list in declaration order, filling omitted default parameters
+  // (including dependent type parameters like `type RSP = REQ`, IEEE 1800-2023 §8.25).
+  std::vector<std::optional<lang::ClassSpecArg>> slots(base_cls->params.size());
+  for (size_t ai = 0; ai < resolved.size(); ++ai) {
+    size_t target_idx = base_cls->params.size();
+    if (!resolved[ai].param_name.empty()) {
+      for (size_t pi = 0; pi < base_cls->params.size(); ++pi) {
+        if (base_cls->params[pi].name == resolved[ai].param_name) {
+          target_idx = pi;
+          break;
+        }
+      }
+    } else if (ai < base_cls->params.size()) {
+      target_idx = ai;
+    }
+    if (target_idx < slots.size()) {
+      lang::ClassSpecArg norm = resolved[ai];
+      norm.param_name.clear();
+      if (norm.is_type && !norm.type_val.type_name.empty()) {
+        if (const auto cit = design_.class_by_name.find(norm.type_val.type_name);
+            cit != design_.class_by_name.end() && cit->second.Index() < design_.classes.size()) {
+          norm.type_val.type_name = design_.classes[cit->second.Index()].name;
+        }
+      }
+      slots[target_idx] = std::move(norm);
+    }
+  }
+
+  ClassParamEnv local_penv;
+  std::vector<lang::ClassSpecArg> canonical_args;
+  canonical_args.reserve(base_cls->params.size());
+  for (size_t pi = 0; pi < base_cls->params.size(); ++pi) {
+    const lang::ParamDecl& p = base_cls->params[pi];
+    lang::ClassSpecArg sa;
+    if (slots[pi].has_value()) {
+      sa = *slots[pi];
+    } else if (p.is_type_param) {
+      sa.is_type = true;
+      if (p.type.kind == lang::BaseTypeKind::kNamed &&
+          local_penv.type_params.contains(p.type.type_name)) {
+        sa.type_val = local_penv.type_params.at(p.type.type_name);
+      } else {
+        sa.type_val = ResolveAstTypeQuick(p.type, sidx);
+      }
+    } else if (p.default_value != nullptr) {
+      if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&p.default_value->node);
+          sl != nullptr) {
+        sa.is_string = true;
+        sa.string_val = sl->value;
+      } else if (const auto* id = std::get_if<lang::IdentExpr>(&p.default_value->node);
+                 id != nullptr && local_penv.val_params.contains(id->name)) {
+        sa.value_val = local_penv.val_params.at(id->name);
+      } else if (const auto* id2 = std::get_if<lang::IdentExpr>(&p.default_value->node);
+                 id2 != nullptr && local_penv.str_params.contains(id2->name)) {
+        sa.is_string = true;
+        sa.string_val = local_penv.str_params.at(id2->name);
+      } else if (auto cv = EvalStaticLogic(*p.default_value, sidx.value_or(0)); cv.has_value()) {
+        sa.value_val = *cv;
+      }
+    }
+    if (sa.is_type && !sa.type_val.type_name.empty()) {
+      if (const auto cit = design_.class_by_name.find(sa.type_val.type_name);
+          cit != design_.class_by_name.end() && cit->second.Index() < design_.classes.size()) {
+        sa.type_val.type_name = design_.classes[cit->second.Index()].name;
+      }
+    }
+    if (p.is_type_param || sa.is_type) {
+      local_penv.type_params.insert_or_assign(p.name, sa.type_val);
+    } else if (sa.is_string) {
+      local_penv.str_params.insert_or_assign(p.name, sa.string_val);
+    } else {
+      local_penv.val_params.insert_or_assign(p.name, sa.value_val);
+    }
+    canonical_args.push_back(std::move(sa));
+  }
+  std::string canonical = lang::FormatClassSpecMangledName(base_name, canonical_args);
+  if (design_.class_by_name.contains(canonical)) {
+    return canonical;
+  }
+  if (design_.class_by_name.contains(raw)) {
+    return raw;
+  }
+  return canonical;
 }
 
 void Lowerer::ApplyClassSpecOverrides(ClassId cid, const lang::ClassDecl& cls,
                                       const lang::ClassSpecialization& spec) {
   ClassParamEnv& penv = class_param_envs_[cid.Index()];
+  std::vector<bool> overridden(cls.params.size(), false);
   for (size_t ai = 0; ai < spec.args.size(); ++ai) {
     const lang::ClassSpecArg& a = spec.args[ai];
-    const lang::ParamDecl* target_param = nullptr;
+    size_t target_idx = cls.params.size();
     if (!a.param_name.empty()) {
-      for (const lang::ParamDecl& p : cls.params) {
-        if (p.name == a.param_name) {
-          target_param = &p;
+      for (size_t pi = 0; pi < cls.params.size(); ++pi) {
+        if (cls.params[pi].name == a.param_name) {
+          target_idx = pi;
           break;
         }
       }
     } else if (ai < cls.params.size()) {
-      target_param = &cls.params[ai];
+      target_idx = ai;
     }
-    if (target_param == nullptr) {
+    if (target_idx >= cls.params.size()) {
       continue;
     }
-    if (target_param->is_type_param || a.is_type) {
-      penv.type_params.insert_or_assign(target_param->name, a.type_val);
+    overridden[target_idx] = true;
+    const lang::ParamDecl& target_param = cls.params[target_idx];
+    if (target_param.is_type_param || a.is_type) {
+      lang::ResolvedType tv = a.type_val;
+      if (!tv.type_name.empty()) {
+        if (const auto cit = design_.class_by_name.find(tv.type_name);
+            cit != design_.class_by_name.end() && cit->second.Index() < design_.classes.size()) {
+          tv.type_name = design_.classes[cit->second.Index()].name;
+        }
+      }
+      penv.type_params.insert_or_assign(target_param.name, std::move(tv));
     } else if (a.is_string) {
-      penv.str_params.insert_or_assign(target_param->name, a.string_val);
+      penv.str_params.insert_or_assign(target_param.name, a.string_val);
     } else {
-      penv.val_params.insert_or_assign(target_param->name, a.value_val);
+      penv.val_params.insert_or_assign(target_param.name, a.value_val);
     }
   }
-  // Re-resolve defaulted dependent type parameters (`type RSP = REQ`).
-  for (size_t i = spec.args.size(); i < cls.params.size(); ++i) {
+  // Re-resolve any omitted defaulted parameters (e.g. `type RSP = REQ`, `int B = A`).
+  const ClassId saved = current_class_;
+  current_class_ = cid;
+  for (size_t i = 0; i < cls.params.size(); ++i) {
+    if (overridden[i]) {
+      continue;
+    }
     const lang::ParamDecl& p = cls.params[i];
-    if (p.is_type_param && p.type.kind == lang::BaseTypeKind::kNamed) {
-      if (const auto tit = penv.type_params.find(p.type.type_name); tit != penv.type_params.end()) {
-        penv.type_params.insert_or_assign(p.name, tit->second);
+    if (p.is_type_param) {
+      penv.type_params.insert_or_assign(p.name, ResolveAstTypeQuick(p.type, std::nullopt));
+    } else if (p.default_value != nullptr) {
+      if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&p.default_value->node);
+          sl != nullptr) {
+        penv.str_params.insert_or_assign(p.name, sl->value);
+      } else if (auto cv = EvalStaticLogic(*p.default_value, 0); cv.has_value()) {
+        penv.val_params.insert_or_assign(p.name, *cv);
       }
     }
   }
+  current_class_ = saved;
 }
 
 void Lowerer::PopulateClassLocalParamsAndTypedefs(ClassId cid, const lang::ClassDecl& cls) {

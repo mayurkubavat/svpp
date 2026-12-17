@@ -486,7 +486,10 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
               lsb = static_cast<int64_t>(
                   iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
             }
-            const Logic4 updated = ApplySliceWrite(*cur, rhs, lsb, target.slice->width);
+            const Logic4 slice_rhs = (rhs_str.has_value() && lv.hvl_kind == ir::HvlKind::kString)
+                                         ? Logic4::FromU64(64, InternLocalString(*rhs_str), false)
+                                         : rhs;
+            const Logic4 updated = ApplySliceWrite(*cur, slice_rhs, lsb, target.slice->width);
             CommitSignalWrite(design, state, target.signal, updated, driver);
           }
         } else if constexpr (std::is_same_v<T, ir::ArrayLval>) {
@@ -506,7 +509,10 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
               lsb = static_cast<int64_t>(
                   iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
             }
-            CommitArrayWrite(state, target.array, *lin, rhs, lsb, target.slice->width);
+            const Logic4 slice_rhs = (rhs_str.has_value() && lv.hvl_kind == ir::HvlKind::kString)
+                                         ? Logic4::FromU64(64, InternLocalString(*rhs_str), false)
+                                         : rhs;
+            CommitArrayWrite(state, target.array, *lin, slice_rhs, lsb, target.slice->width);
           }
         } else if constexpr (std::is_same_v<T, ir::LocalLval>) {
           if (active_ref_bindings_ != nullptr && target.slot < active_ref_bindings_->size() &&
@@ -556,6 +562,62 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
             }
             return;
           }
+          if (target.kind == ir::HvlKind::kString) {
+            // IEEE 1800-2023 §6.16: string character write `s[i] = byte_val` (zero or OOB ignored).
+            const EvalVal kv = EvalExpr(design, state, *target.key_expr, locals, now, 0);
+            if (!kv.logic.IsKnown()) {
+              return;
+            }
+            const auto idx =
+                static_cast<int64_t>(kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
+            const unsigned char ch =
+                (rhs_str.has_value() && !rhs_str->empty())
+                    ? static_cast<unsigned char>((*rhs_str)[0])
+                    : static_cast<unsigned char>(rhs.ToU64().value_or(0) & 0xFFu);
+            if (idx < 0 || ch == 0u) {
+              return;
+            }
+            const auto pos = static_cast<size_t>(idx);
+            if (target.local_slot.has_value()) {
+              const uint32_t slot = *target.local_slot;
+              if (active_ref_bindings_ != nullptr && slot < active_ref_bindings_->size() &&
+                  (*active_ref_bindings_)[slot].has_value()) {
+                const EvalVal cur_v =
+                    ReadRefBinding(design, state, *(*active_ref_bindings_)[slot], now, 0);
+                std::string s = cur_v.str;
+                if (pos < s.size()) {
+                  s[pos] = static_cast<char>(ch);
+                  WriteRefBinding(design, state, *(*active_ref_bindings_)[slot], std::nullopt,
+                                  Logic4::Zero(1), s, locals, now, driver);
+                }
+              } else if (slot < locals.size()) {
+                std::string s = LookupLocalString(locals[slot].ToU64().value_or(0));
+                if (pos < s.size()) {
+                  s[pos] = static_cast<char>(ch);
+                  locals[slot] = Logic4::FromU64(64, InternLocalString(s), false);
+                }
+              }
+            } else if (target.handle_sig.IsValid()) {
+              if (target.handle_sig.Index() < string_signals.size() &&
+                  pos < string_signals[target.handle_sig.Index()].size()) {
+                string_signals[target.handle_sig.Index()][pos] = static_cast<char>(ch);
+              }
+            } else if (target.handle_expr != nullptr) {
+              if (const auto* of = std::get_if<ir::ObjFieldReadIrExpr>(&target.handle_expr->node);
+                  of != nullptr) {
+                const EvalVal base = EvalExpr(design, state, *of->obj_expr, locals, now, 0);
+                const auto oh = static_cast<uint32_t>(base.logic.ToU64().value_or(0));
+                if (auto* obj = hvl_heap.GetObject(ObjectId(oh)); obj != nullptr) {
+                  const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
+                  if (const auto fit = cdef.field_index.find(of->field_name);
+                      fit != cdef.field_index.end() && pos < obj->fields[fit->second].str.size()) {
+                    obj->fields[fit->second].str[pos] = static_cast<char>(ch);
+                  }
+                }
+              }
+            }
+            return;
+          }
           uint32_t h = 0u;
           if (target.handle_expr != nullptr) {
             const EvalVal hv = EvalExpr(design, state, *target.handle_expr, locals, now, 0);
@@ -578,17 +640,41 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
               target.kind == ir::HvlKind::kQueue
                   ? EvalQueueIndex(design, state, h, *target.key_expr, locals, now, 0)
                   : EvalExpr(design, state, *target.key_expr, locals, now, 0);
-          HvlValue hv = rhs_str.has_value() ? HvlValue::FromString(std::string(*rhs_str))
-                                            : HvlValue::FromLogic(rhs);
+          std::optional<int64_t> slice_lsb;
+          Logic4 slice_rhs = rhs;
+          if (target.slice.has_value()) {
+            int64_t lsb = target.slice->const_lsb;
+            if (target.slice->lsb_expr != nullptr) {
+              const EvalVal iv = EvalExpr(design, state, *target.slice->lsb_expr, locals, now, 0);
+              if (!iv.logic.IsKnown()) {
+                return;
+              }
+              lsb = static_cast<int64_t>(
+                  iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
+            }
+            slice_lsb = lsb;
+            if (rhs_str.has_value() && lv.hvl_kind == ir::HvlKind::kString) {
+              slice_rhs = Logic4::FromU64(64, InternLocalString(*rhs_str), false);
+            }
+          }
+          HvlValue hv = (rhs_str.has_value() && !target.slice.has_value())
+                            ? HvlValue::FromString(std::string(*rhs_str))
+                            : HvlValue::FromLogic(rhs);
           if (target.kind == ir::HvlKind::kQueue) {
             if (auto* q = hvl_heap.GetQueue(h)) {
-              if (!hv.is_string) {
-                hv.bits = ResizeForAssign(rhs, q->elem_width, q->elem_signed);
-              }
               const auto pos = kv.logic.ToU64();
               if (!pos || *pos > q->elems.size()) {
                 stdout_buf += "Warning: invalid queue write index\n";
               } else if (*pos < q->elems.size()) {
+                if (slice_lsb.has_value()) {
+                  const Logic4 cur = q->elems[*pos].bits.Resize(q->elem_width, q->elem_signed);
+                  q->elems[*pos] = HvlValue::FromLogic(
+                      ApplySliceWrite(cur, slice_rhs, *slice_lsb, target.slice->width));
+                  return;
+                }
+                if (!hv.is_string) {
+                  hv.bits = ResizeForAssign(rhs, q->elem_width, q->elem_signed);
+                }
                 const auto old_size = HvlHeap::EstimateValueBytes(q->elems[*pos]);
                 const auto new_size = HvlHeap::EstimateValueBytes(hv);
                 if (new_size > old_size && !CheckHeapBudget(new_size - old_size)) {
@@ -603,6 +689,9 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                     "Warning: bounded queue overflow, excess elements discarded (IEEE 1800 "
                     "§7.10.5)\n";
               } else if (CheckHeapBudget(HvlHeap::EstimateValueBytes(hv))) {
+                if (!hv.is_string) {
+                  hv.bits = ResizeForAssign(rhs, q->elem_width, q->elem_signed);
+                }
                 q->elems.push_back(std::move(hv));
               }
             }
@@ -611,13 +700,27 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
               const auto raw_idx = static_cast<int64_t>(
                   kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
               if (const auto pos = da->ResolveIndex(raw_idx); pos.has_value()) {
-                da->elems[*pos] = hv;
+                if (slice_lsb.has_value()) {
+                  const Logic4 cur = da->elems[*pos].bits.Resize(da->elem_width, da->elem_signed);
+                  da->elems[*pos] = HvlValue::FromLogic(
+                      ApplySliceWrite(cur, slice_rhs, *slice_lsb, target.slice->width));
+                } else {
+                  da->elems[*pos] = hv;
+                }
               }
             }
           } else if (target.kind == ir::HvlKind::kAssocArray) {
             if (auto* aa = hvl_heap.GetAssocArray(h); aa != nullptr) {
               if (aa->key_is_string) {
-                if (!aa->str_map.contains(kv.str) &&
+                const auto it = aa->str_map.find(kv.str);
+                if (slice_lsb.has_value()) {
+                  const Logic4 cur = (it != aa->str_map.end())
+                                         ? it->second.bits.Resize(aa->elem_width, aa->elem_signed)
+                                         : Logic4::Zero(aa->elem_width, aa->elem_signed);
+                  hv = HvlValue::FromLogic(
+                      ApplySliceWrite(cur, slice_rhs, *slice_lsb, target.slice->width));
+                }
+                if (it == aa->str_map.end() &&
                     !CheckHeapBudget(HvlHeap::EstimateValueBytes(hv) + kv.str.size() + 64u)) {
                   return;
                 }
@@ -625,7 +728,15 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
               } else {
                 const auto key = static_cast<int64_t>(
                     kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
-                if (!aa->int_map.contains(key) &&
+                const auto it = aa->int_map.find(key);
+                if (slice_lsb.has_value()) {
+                  const Logic4 cur = (it != aa->int_map.end())
+                                         ? it->second.bits.Resize(aa->elem_width, aa->elem_signed)
+                                         : Logic4::Zero(aa->elem_width, aa->elem_signed);
+                  hv = HvlValue::FromLogic(
+                      ApplySliceWrite(cur, slice_rhs, *slice_lsb, target.slice->width));
+                }
+                if (it == aa->int_map.end() &&
                     !CheckHeapBudget(HvlHeap::EstimateValueBytes(hv) + 64u)) {
                   return;
                 }
@@ -680,7 +791,7 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                 fit != cdef.field_index.end()) {
               const ir::ClassFieldMeta& fm = cdef.fields[fit->second];
               const ir::HvlKind fhk = fm.hvl_kind;
-              if (target.slice.has_value() && !rhs_str.has_value()) {
+              if (target.slice.has_value()) {
                 int64_t lsb = target.slice->const_lsb;
                 if (target.slice->lsb_expr != nullptr) {
                   const EvalVal iv =
@@ -691,9 +802,13 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                   lsb = static_cast<int64_t>(
                       iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
                 }
+                const Logic4 slice_rhs =
+                    (rhs_str.has_value() && lv.hvl_kind == ir::HvlKind::kString)
+                        ? Logic4::FromU64(64, InternLocalString(*rhs_str), false)
+                        : rhs;
                 if (auto* obj2 = hvl_heap.GetObject(ObjectId(raw_h)); obj2 != nullptr) {
                   const Logic4 cur = obj2->fields[fit->second].bits.Resize(fm.width, fm.is_signed);
-                  Logic4 updated = ApplySliceWrite(cur, rhs, lsb, target.slice->width);
+                  Logic4 updated = ApplySliceWrite(cur, slice_rhs, lsb, target.slice->width);
                   if (!fm.four_state) {
                     updated = updated.ToTwoState();
                   }

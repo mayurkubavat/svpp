@@ -470,4 +470,168 @@ void Kernel::Impl::ExecAssocArrayBuiltinStmt(const ir::SimDesign& design, StateB
   }
 }
 
+bool Kernel::Impl::InitObjectFields(const ir::SimDesign& design, const StateBuffer& state,
+                                    ObjectId oid, const ir::SimClassDef& cdef,
+                                    const std::vector<Logic4>& locals, uint64_t now,
+                                    uint32_t rec_depth) {
+  for (size_t i = 0; i < cdef.fields.size(); ++i) {
+    const ir::ClassFieldMeta& fm = cdef.fields[i];
+    if (fm.is_array) {
+      const uint32_t dh = hvl_heap.AllocDynArray(
+          fm.elem_width, fm.elem_signed, fm.hvl_elem_is_string, fm.fixed_array_size, fm.four_state,
+          fm.fixed_array_lo, fm.fixed_array_descending);
+      if (dh == 0u) {
+        ReportHeapLimitIfExceeded();
+        return false;
+      }
+      if (auto* obj = hvl_heap.GetObject(oid); obj != nullptr) {
+        obj->fields[i] = HvlValue::FromHandle(dh);
+      }
+    } else if (fm.hvl_kind == ir::HvlKind::kQueue) {
+      const uint32_t qh = hvl_heap.AllocQueue(fm.elem_width, fm.elem_signed, fm.hvl_elem_is_string,
+                                              fm.queue_capacity);
+      if (auto* obj = hvl_heap.GetObject(oid); obj != nullptr) {
+        obj->fields[i] = HvlValue::FromHandle(qh);
+      }
+    } else if (fm.hvl_kind == ir::HvlKind::kAssocArray) {
+      const uint32_t ah =
+          hvl_heap.AllocAssocArray(fm.elem_width, fm.elem_signed, fm.hvl_key_is_string);
+      if (auto* obj = hvl_heap.GetObject(oid); obj != nullptr) {
+        obj->fields[i] = HvlValue::FromHandle(ah);
+      }
+    } else if (fm.hvl_kind == ir::HvlKind::kEvent) {
+      const uint32_t eh = hvl_heap.AllocEvent();
+      if (auto* obj = hvl_heap.GetObject(oid); obj != nullptr) {
+        obj->fields[i] = HvlValue::FromHandle(eh);
+      }
+    } else if (fm.hvl_kind == ir::HvlKind::kSemaphore && fm.init_new) {
+      const auto keys = static_cast<int64_t>(fm.init_val.Resize(64, true).ToU64().value_or(0));
+      const uint32_t sh = hvl_heap.AllocSemaphore(keys);
+      if (auto* obj = hvl_heap.GetObject(oid); obj != nullptr) {
+        obj->fields[i] = HvlValue::FromHandle(sh);
+      }
+    } else if (fm.hvl_kind == ir::HvlKind::kMailbox && fm.init_new) {
+      const auto bound = static_cast<uint32_t>(fm.init_val.ToU64().value_or(0));
+      const uint32_t mh = hvl_heap.AllocMailbox(bound);
+      if (auto* obj = hvl_heap.GetObject(oid); obj != nullptr) {
+        obj->fields[i] = HvlValue::FromHandle(mh);
+      }
+    } else if (fm.hvl_kind == ir::HvlKind::kClassObject && fm.init_new && fm.class_id.IsValid() &&
+               rec_depth < 64u) {
+      ir::HvlNewIrExpr sub_ne{.kind = ir::HvlKind::kClassObject, .class_id = fm.class_id};
+      const EvalVal sub_v = EvalHvlNew(design, state, sub_ne, locals, now, rec_depth + 1u);
+      if (auto* obj = hvl_heap.GetObject(oid); obj != nullptr) {
+        obj->fields[i] = HvlValue::FromLogic(sub_v.logic);
+      }
+    } else if (fm.hvl_kind == ir::HvlKind::kString) {
+      if (auto* obj = hvl_heap.GetObject(oid); obj != nullptr) {
+        obj->fields[i] = HvlValue::FromString(fm.init_str);
+      }
+    } else if (auto* obj = hvl_heap.GetObject(oid); obj != nullptr) {
+      obj->fields[i] = HvlValue::FromLogic(fm.init_val);
+    }
+  }
+  return true;
+}
+
+std::optional<Logic4> Kernel::Impl::EvalContainerEquality(ir::IrBinaryOp op, ir::HvlKind lk,
+                                                          ir::HvlKind rk, uint32_t lh,
+                                                          uint32_t rh) {
+  const bool is_case = (op == ir::IrBinaryOp::kCaseEq || op == ir::IrBinaryOp::kCaseNeq);
+  const bool is_neg = (op == ir::IrBinaryOp::kNeq || op == ir::IrBinaryOp::kCaseNeq);
+  auto elem_eq = [&](const HvlValue& a, const HvlValue& b) -> Logic4 {
+    if (a.is_string || b.is_string) {
+      return Bool1(a.str == b.str);
+    }
+    if (is_case) {
+      return EvalCaseEq(a.bits, b.bits, false);
+    }
+    const uint32_t w = std::max(a.bits.Width(), b.bits.Width());
+    const bool sg = a.bits.IsSigned() && b.bits.IsSigned();
+    return EvalBinary(ir::IrBinaryOp::kEq, a.bits.Resize(w, sg), b.bits.Resize(w, sg));
+  };
+
+  const bool l_seq = (lk == ir::HvlKind::kQueue || lk == ir::HvlKind::kDynArray);
+  const bool r_seq = (rk == ir::HvlKind::kQueue || rk == ir::HvlKind::kDynArray);
+  if (l_seq && r_seq) {
+    auto seq_size = [&](ir::HvlKind k, uint32_t h) -> size_t {
+      if (k == ir::HvlKind::kQueue) {
+        const auto* q = hvl_heap.GetQueue(h);
+        return q ? q->elems.size() : 0u;
+      }
+      const auto* d = hvl_heap.GetDynArray(h);
+      return d ? d->elems.size() : 0u;
+    };
+    auto seq_at = [&](ir::HvlKind k, uint32_t h, size_t idx) -> const HvlValue& {
+      if (k == ir::HvlKind::kQueue) {
+        return hvl_heap.GetQueue(h)->elems[idx];
+      }
+      return hvl_heap.GetDynArray(h)->elems[idx];
+    };
+    const size_t ln = seq_size(lk, lh);
+    const size_t rn = seq_size(rk, rh);
+    if (ln != rn) {
+      return Bool1(is_neg);
+    }
+    bool saw_unknown = false;
+    for (size_t i = 0; i < ln; ++i) {
+      const Logic4 eq = elem_eq(seq_at(lk, lh, i), seq_at(rk, rh, i));
+      if (!eq.IsKnown()) {
+        saw_unknown = true;
+      } else if (!eq.IsTrue()) {
+        return Bool1(is_neg);
+      }
+    }
+    if (saw_unknown) {
+      return Logic4::AllX(1);
+    }
+    return Bool1(!is_neg);
+  }
+  if (lk == ir::HvlKind::kAssocArray && rk == ir::HvlKind::kAssocArray) {
+    const auto* la = hvl_heap.GetAssocArray(lh);
+    const auto* ra = hvl_heap.GetAssocArray(rh);
+    const size_t ln = la ? (la->key_is_string ? la->str_map.size() : la->int_map.size()) : 0u;
+    const size_t rn = ra ? (ra->key_is_string ? ra->str_map.size() : ra->int_map.size()) : 0u;
+    if (ln != rn) {
+      return Bool1(is_neg);
+    }
+    if (ln == 0u) {
+      return Bool1(!is_neg);
+    }
+    bool saw_unknown = false;
+    if (la->key_is_string) {
+      for (const auto& [k, v] : la->str_map) {
+        const auto it = ra->str_map.find(k);
+        if (it == ra->str_map.end()) {
+          return Bool1(is_neg);
+        }
+        const Logic4 eq = elem_eq(v, it->second);
+        if (!eq.IsKnown()) {
+          saw_unknown = true;
+        } else if (!eq.IsTrue()) {
+          return Bool1(is_neg);
+        }
+      }
+    } else {
+      for (const auto& [k, v] : la->int_map) {
+        const auto it = ra->int_map.find(k);
+        if (it == ra->int_map.end()) {
+          return Bool1(is_neg);
+        }
+        const Logic4 eq = elem_eq(v, it->second);
+        if (!eq.IsKnown()) {
+          saw_unknown = true;
+        } else if (!eq.IsTrue()) {
+          return Bool1(is_neg);
+        }
+      }
+    }
+    if (saw_unknown) {
+      return Logic4::AllX(1);
+    }
+    return Bool1(!is_neg);
+  }
+  return std::nullopt;
+}
+
 }  // namespace svpp::sim

@@ -513,6 +513,20 @@ target_compile_definitions(svpp_uvm_diff_test PRIVATE SVPP_SHARE_DIR="${CMAKE_SO
 svpp_apply_test_cxx(svpp_uvm_diff_test)
 gtest_discover_tests(svpp_uvm_diff_test)
 
+# M17 IEEE 1800.2 / UVM 1.2 conformance regression fixes suite
+add_executable(svpp_uvm_conformance_fixes_test sim/svpp_uvm_conformance_fixes_test.cpp)
+target_link_libraries(svpp_uvm_conformance_fixes_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+target_compile_definitions(svpp_uvm_conformance_fixes_test PRIVATE SVPP_SHARE_DIR="${CMAKE_SOURCE_DIR}/share")
+if(SVPP_HAS_CRAVE)
+  target_link_libraries(svpp_uvm_conformance_fixes_test PRIVATE svpp::crave)
+  target_compile_definitions(svpp_uvm_conformance_fixes_test PRIVATE SVPP_HAS_CRAVE=1)
+  if(SVPP_CRAVE_RPATH_DIRS)
+    set_target_properties(svpp_uvm_conformance_fixes_test PROPERTIES BUILD_RPATH "${SVPP_CRAVE_RPATH_DIRS}")
+  endif()
+endif()
+svpp_apply_test_cxx(svpp_uvm_conformance_fixes_test)
+gtest_discover_tests(svpp_uvm_conformance_fixes_test)
+
 # Optional Accellera SystemC-AMS (IEEE 1666.1 ELN/TDF) lockstep co-simulation test
 if(SVPP_HAS_AMS AND NOT SVPP_ENABLE_ASAN_UBSAN AND NOT SVPP_ENABLE_TSAN)
   add_executable(svpp_ams_accellera_test cosim/svpp_ams_accellera_test.cpp)

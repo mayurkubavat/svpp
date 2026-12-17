@@ -221,15 +221,29 @@ class Lowerer {
                                                            const std::string& pkg_ctx,
                                                            SourceLoc loc);
   void BindDefaultClassParams(ClassId cid, const lang::ClassDecl& cls);
+  std::string FormatCanonicalClassSpecName(std::string_view base_name, const lang::ClassDecl& cls,
+                                           const ClassParamEnv& penv) const;
+  void InstantiateClassSpecialization(const std::string& mangled,
+                                      const lang::ClassSpecialization& spec);
   std::string ResolveClassSpecMangledName(std::string_view base_name,
                                           const std::vector<lang::ClassParamArg>& ast_args,
                                           std::optional<size_t> sidx) const;
   void ApplyClassSpecOverrides(ClassId cid, const lang::ClassDecl& cls,
                                const lang::ClassSpecialization& spec);
+  Result<std::optional<uint32_t>> TryResolveStaticMethodOnHandle(const lang::MemberExpr& mem,
+                                                                 std::optional<size_t> sidx,
+                                                                 const LocalFrameBuilder* fb,
+                                                                 SourceLoc loc) const;
+  Result<std::optional<ir::IrStmtPtr>> TryLowerStaticHandleMethodStmt(
+      const lang::CallExpr& call, const lang::MemberExpr& mem, std::optional<size_t> sidx,
+      LocalFrameBuilder* fb, const std::string& pkg_ctx, SourceLoc loc);
   void PopulateClassLocalParamsAndTypedefs(ClassId cid, const lang::ClassDecl& cls);
   ClassId ResolveBaseClassId(ClassId cid, const lang::ClassDecl& cls) const;
   ClassId ResolveClassBaseRef(const lang::ClassBaseRef& ref, std::optional<size_t> sidx) const;
   void RegisterClassStaticField(ir::SimClassDef& def, const lang::VarDecl& f);
+  SignalId RegisterStaticLocalSignal(const lang::VarDecl& lv, const lang::ResolvedType& lrt,
+                                     std::string name, std::string full_path,
+                                     std::optional<size_t> sidx);
   Status EmitClassStaticInitProcess();
   std::optional<ClassId> ResolveScopedClassChain(const std::vector<lang::ScopeSegment>& scope_chain,
                                                  std::string_view package_scope,

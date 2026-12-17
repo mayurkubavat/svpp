@@ -582,6 +582,11 @@ struct Kernel::Impl {
                             uint64_t now, uint32_t rec_depth);
   // Modular HVL built-in methods (`hvl_builtins.cpp`: string §6.16, assoc §7.9, queue §7.10).
   Logic4 AllocInitialLocalValue(const ir::LocalSlotMeta& m);
+  bool InitObjectFields(const ir::SimDesign& design, const StateBuffer& state, ObjectId oid,
+                        const ir::SimClassDef& cdef, const std::vector<Logic4>& locals,
+                        uint64_t now, uint32_t rec_depth);
+  std::optional<Logic4> EvalContainerEquality(ir::IrBinaryOp op, ir::HvlKind lk, ir::HvlKind rk,
+                                              uint32_t lh, uint32_t rh);
   std::optional<EvalVal> EvalStringBuiltinMethod(const ir::SimDesign& design,
                                                  const StateBuffer& state, const EvalVal& recv,
                                                  const ir::HvlMethodCallIrExpr& mc,

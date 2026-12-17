@@ -160,11 +160,10 @@ inline svpp::Status PrepareUvmCompileInputs(const char* argv0, const CovUvmCliOp
         svpp::ErrorCode::kIo, "unable to locate built-in UVM package directory (share/uvm)"));
   }
   comp_opts.include_dirs.push_back(*uvm_dir);
-  // Accellera UVM 1.2: use pure-SV HDL/regex and sv++'s built-in DPI-C cmdline bridge,
-  // and enable CRV syntax parsing (rand/constraint/randomize) even when built without CRAVE.
+  // Accellera UVM 1.2: use pure-SV HDL backdoor and sv++'s built-in DPI-C cmdline + POSIX regex
+  // bridges, and enable CRV syntax parsing (rand/constraint/randomize) even without CRAVE.
   comp_opts.features.enable_crv = true;
   comp_opts.defines.emplace("UVM_HDL_NO_DPI", "1");
-  comp_opts.defines.emplace("UVM_REGEX_NO_DPI", "1");
   const std::filesystem::path pkg_file = *uvm_dir / "uvm_pkg.sv";
   bool already_listed = false;
   for (const auto& f : files) {

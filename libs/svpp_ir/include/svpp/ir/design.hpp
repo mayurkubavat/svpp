@@ -342,8 +342,9 @@ struct SliceIrExpr {
   int32_t base_lsb = 0;         ///< Base vector's declared LSB.
   bool base_descending = true;  ///< True for `[msb:lsb]` with `msb >= lsb`.
   bool raw_zero_based =
-      false;             ///< True when `lsb_expr` is already 0-based (e.g. packed struct field).
-  bool is_real = false;  ///< True when slicing a `real` field from a struct (e.g. `EEnet.V`).
+      false;               ///< True when `lsb_expr` is already 0-based (e.g. packed struct field).
+  bool is_real = false;    ///< True when slicing a `real` field from a struct (e.g. `EEnet.V`).
+  bool is_string = false;  ///< True when slicing a `string` field from an unpacked struct.
   int32_t index_offset = 0;  ///< Signed offset applied before LSB normalization (for `-:`/`+:`).
   std::unique_ptr<TaggedMemberCheck> tag_check;  ///< Absent on ordinary slices and pattern tests.
 };
@@ -352,6 +353,7 @@ struct CastIrExpr {
   uint32_t target_width = 0;  ///< `0` means preserve width (e.g. `signed'(x)`).
   std::optional<bool> target_signed;
   bool to_real = false;
+  bool to_string_id = false;  ///< Intern a `string` operand into a 64-bit string pool ID.
   bool from_real_to_int = false;
   bool to_two_state = false;  ///< True for 2-state target types (`bit`, `byte`, `int`, etc.).
   IrExprPtr operand;
@@ -680,6 +682,7 @@ struct HvlIndexLval {
   HvlKind kind = HvlKind::kQueue;
   bool elem_is_real = false;  ///< True when indexing a dynamic array/queue of `real`.
   IrExprPtr key_expr;
+  std::optional<BitSliceTarget> slice;  ///< Optional bit/part/struct-field slice on element.
 };
 
 struct ObjFieldLval {
@@ -1085,6 +1088,7 @@ struct ClassFieldMeta {
   bool is_real = false;
   HvlKind hvl_kind = HvlKind::kNone;
   ClassId class_id = ClassId::Invalid();
+  std::optional<uint32_t> enum_id;
   std::optional<uint32_t> covergroup_id;
   RandQualifier rand_qual = RandQualifier::kNone;
   bool is_array = false;
@@ -1104,6 +1108,8 @@ struct ClassFieldMeta {
   ClassId owner_class = ClassId::Invalid();
   Logic4 init_val = Logic4::Zero(32, true);
   std::string init_str;
+  bool init_new =
+      false;  ///< True for inline `= new(...)` class/semaphore/mailbox field initializers.
 };
 
 struct SimClassDef {

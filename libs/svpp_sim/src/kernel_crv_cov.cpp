@@ -639,16 +639,23 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
 
   for (size_t i = 0; i < cdef.fields.size() && i < obj->fields.size(); ++i) {
     const ir::ClassFieldMeta& fm = cdef.fields[i];
-    if (fm.class_id.IsValid()) {
+    if (fm.hvl_kind == ir::HvlKind::kClassObject && fm.class_id.IsValid()) {
       continue;
     }
-    if (fm.is_array) {
+    if (fm.is_array || fm.hvl_kind == ir::HvlKind::kQueue ||
+        fm.hvl_kind == ir::HvlKind::kDynArray) {
       const uint32_t dh = obj->fields[i].AsHandle();
       std::vector<Logic4> elems;
+      const uint32_t ew = std::max<uint32_t>(1u, fm.elem_width);
       if (const auto* da = hvl_heap.GetDynArray(dh); da != nullptr) {
         elems.reserve(da->elems.size());
         for (const HvlValue& ev : da->elems) {
-          elems.push_back(ev.bits.Resize(fm.elem_width, fm.elem_signed));
+          elems.push_back(ev.bits.Resize(ew, fm.elem_signed));
+        }
+      } else if (const auto* q = hvl_heap.GetQueue(dh); q != nullptr) {
+        elems.reserve(q->elems.size());
+        for (const HvlValue& ev : q->elems) {
+          elems.push_back(ev.bits.Resize(ew, fm.elem_signed));
         }
       }
       req.array_values.insert_or_assign(fm.name, std::move(elems));
