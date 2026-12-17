@@ -187,6 +187,14 @@ class HvlHeap {
   [[nodiscard]] CovergroupInstSlot* GetCovergroup(uint32_t handle) noexcept;
   [[nodiscard]] const CovergroupInstSlot* GetCovergroup(uint32_t handle) const noexcept;
 
+  // Shared local-variable cells for `fork..join*` lexical sharing (IEEE §9.3.2) — 1-based handles.
+  [[nodiscard]] uint32_t AllocLocalCell(Logic4 initial);
+  [[nodiscard]] Logic4* GetLocalCell(uint32_t handle) noexcept;
+  [[nodiscard]] const Logic4* GetLocalCell(uint32_t handle) const noexcept;
+
+  /// Direct mutable access to semaphore slots (for draining waiters after `CancelWaiter`).
+  [[nodiscard]] std::vector<SemaphoreSlot>& Semaphores() noexcept { return semaphores_; }
+
   /// Removes `pid` from all pending semaphore/mailbox/event wait queues (used by `disable fork`).
   void CancelWaiter(ProcessId pid) noexcept;
 
@@ -209,6 +217,7 @@ class HvlHeap {
   std::vector<AssocArraySlot> assoc_arrays_;
   std::vector<ClassObjectSlot> objects_;
   std::vector<CovergroupInstSlot> covergroups_;
+  std::vector<Logic4> local_cells_;
   uint64_t max_bytes_ = 0;  ///< `0` means unlimited.
   uint64_t estimated_bytes_ = 0;
   bool memory_limit_exceeded_ = false;

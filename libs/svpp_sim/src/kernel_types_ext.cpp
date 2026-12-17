@@ -655,7 +655,7 @@ std::vector<std::optional<Kernel::Impl::RefBinding>> Kernel::Impl::BuildRefBindi
             (*active_ref_bindings_)[local]) {
           handle = ReadRefBinding(design, state, *(*active_ref_bindings_)[local], now, 0).logic;
         } else {
-          handle = locs[local];
+          handle = ReadLocalSlot(local, locs);
         }
       }
       const auto h = static_cast<uint32_t>(handle.ToU64().value_or(0));
@@ -668,6 +668,10 @@ std::vector<std::optional<Kernel::Impl::RefBinding>> Kernel::Impl::BuildRefBindi
     bindings[slot] = RefBinding{
         .lval = &lv,
         .sync_locals = sync_caller_locals,
+        .sync_shared_cells =
+            (sync_caller_locals != nullptr && sync_caller_locals == current_locals_base_)
+                ? current_shared_cells_
+                : nullptr,
         .proc_frame_owner = proc_frame_owner,
     };
   }
@@ -691,10 +695,15 @@ Kernel::Impl::EvalVal Kernel::Impl::ReadRefBinding(const ir::SimDesign& design,
     return EvalVal{.is_string = false, .logic = Logic4::AllX(32)};
   }
   const std::vector<Logic4>* ref_locs = ResolveRefLocals(rb);
+  std::vector<uint32_t>* ref_shared = ResolveRefSharedCells(rb);
   static const std::vector<Logic4> kEmptyLocals;
   const std::vector<Logic4>& locs = (ref_locs != nullptr) ? *ref_locs : kEmptyLocals;
   const auto* saved_refs = active_ref_bindings_;
+  const std::vector<Logic4>* saved_base = current_locals_base_;
+  std::vector<uint32_t>* saved_shared = current_shared_cells_;
   active_ref_bindings_ = nullptr;
+  current_locals_base_ = ref_locs;
+  current_shared_cells_ = ref_shared;
   EvalVal res = std::visit(
       [&](const auto& t) -> EvalVal {
         using T = std::decay_t<decltype(t)>;
@@ -720,12 +729,13 @@ Kernel::Impl::EvalVal Kernel::Impl::ReadRefBinding(const ir::SimDesign& design,
           return EvalVal{.is_string = false, .logic = std::move(v)};
         } else if constexpr (std::is_same_v<T, ir::LocalLval>) {
           if (t.slot < locs.size()) {
+            const Logic4& slot_val = ReadLocalSlot(t.slot, locs);
             if (rb.lval->hvl_kind == ir::HvlKind::kString) {
               return EvalVal{.is_string = true,
                              .logic = Logic4::Zero(1),
-                             .str = LookupLocalString(locs[t.slot].ToU64().value_or(0))};
+                             .str = LookupLocalString(slot_val.ToU64().value_or(0))};
             }
-            Logic4 v = locs[t.slot];
+            Logic4 v = slot_val;
             if (t.slice.has_value()) {
               int64_t lsb = t.slice->const_lsb;
               if (t.slice->lsb_expr != nullptr) {
@@ -771,6 +781,8 @@ Kernel::Impl::EvalVal Kernel::Impl::ReadRefBinding(const ir::SimDesign& design,
         }
       },
       rb.lval->target);
+  current_shared_cells_ = saved_shared;
+  current_locals_base_ = saved_base;
   active_ref_bindings_ = saved_refs;
   return res;
 }
@@ -810,10 +822,17 @@ void Kernel::Impl::WriteRefBinding(const ir::SimDesign& design, StateBuffer& sta
   }
   std::vector<Logic4> dummy_locs;
   std::vector<Logic4>* ref_locs = ResolveRefLocals(rb);
+  std::vector<uint32_t>* ref_shared = ResolveRefSharedCells(rb);
   std::vector<Logic4>& target_locs = (ref_locs != nullptr) ? *ref_locs : dummy_locs;
   const auto* saved_refs = active_ref_bindings_;
+  const std::vector<Logic4>* saved_base = current_locals_base_;
+  std::vector<uint32_t>* saved_shared = current_shared_cells_;
   active_ref_bindings_ = nullptr;
+  current_locals_base_ = ref_locs;
+  current_shared_cells_ = ref_shared;
   CommitBlockingLvalue(design, state, *rb.lval, final_val, target_locs, now, driver, rhs_str);
+  current_shared_cells_ = saved_shared;
+  current_locals_base_ = saved_base;
   active_ref_bindings_ = saved_refs;
 }
 

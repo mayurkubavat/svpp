@@ -355,10 +355,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
         if (const auto& rb_opt = (*active_ref_bindings_)[slot]; rb_opt.has_value()) {
           sv = ReadRefBinding(design, state, *rb_opt, now, rec_depth + 1).str;
         } else if (slot < locals.size()) {
-          sv = LookupLocalString(locals[slot].ToU64().value_or(0));
+          sv = LookupLocalString(ReadLocalSlot(slot, locals).ToU64().value_or(0));
         }
       } else if (slot < locals.size()) {
-        sv = LookupLocalString(locals[slot].ToU64().value_or(0));
+        sv = LookupLocalString(ReadLocalSlot(slot, locals).ToU64().value_or(0));
       }
     }
     const EvalVal kv = EvalExpr(design, state, *rd.key_expr, locals, now, rec_depth);
@@ -409,7 +409,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
         h = static_cast<uint32_t>(hv.logic.ToU64().value_or(0));
       }
     } else if (slot < locals.size()) {
-      h = static_cast<uint32_t>(locals[slot].ToU64().value_or(0));
+      h = static_cast<uint32_t>(ReadLocalSlot(slot, locals).ToU64().value_or(0));
     }
   }
   const EvalVal kv = rd.kind == ir::HvlKind::kQueue
@@ -515,7 +515,13 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalObjFieldRead(const ir::SimDesign& design
     return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, *count, true)};
   }
 
-  // IEEE 1800-2023 §9.7 / §13.5: Paren-less `process::status` read (`proc.status`).
+  // IEEE 1800-2023 §9.7 / §13.5: Paren-less `process::status` & `get_randstate` reads.
+  if (rkind == ir::HvlKind::kProcess && rd.field_name == "get_randstate") {
+    const ProcessId tpid = (raw_handle > 0u && (raw_handle - 1u) < procs.size())
+                               ? ProcessId(raw_handle - 1u)
+                               : ProcessId::Invalid();
+    return EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = ProcessGetRandstate(tpid)};
+  }
   if (rkind == ir::HvlKind::kProcess && rd.field_name == "status") {
     int64_t st_code = 0;  // FINISHED
     if (raw_handle > 0u && (raw_handle - 1u) < procs.size()) {
@@ -660,24 +666,12 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
     }
   }
 
-  // `process::self()` status method (IEEE 1800-2023 §9.7)
-  if (rkind == ir::HvlKind::kProcess && mc.method == "status") {
-    int64_t st_code = 0;  // FINISHED
-    if (h > 0u && (h - 1u) < procs.size()) {
-      const ProcRuntime& target = procs[h - 1u];
-      if (target.killed) {
-        st_code = 4;  // KILLED
-      } else if (target.finished) {
-        st_code = 0;  // FINISHED
-      } else if (target.suspended) {
-        st_code = 3;  // SUSPENDED
-      } else if (ProcessId(h - 1u) == current_proc_) {
-        st_code = 1;  // RUNNING
-      } else {
-        st_code = 2;  // WAITING
-      }
+  // `process` methods (`status`, `get_randstate`, `srandom`, `set_randstate`, IEEE §9.7)
+  if (rkind == ir::HvlKind::kProcess) {
+    if (auto res = EvalProcessMethodExpr(design, state, h, mc, locals, now, rec_depth);
+        res.has_value()) {
+      return std::move(*res);
     }
-    return EvalVal{.is_string = false, .logic = Logic4::FromI64(32, st_code, true)};
   }
 
   // String methods (IEEE 1800-2023 §6.16)
@@ -759,11 +753,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
           return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
         }
         mb->queue.push_back(std::move(hv));
-        if (!mb->get_waiters.empty()) {
-          const ProcessId w = mb->get_waiters.front();
-          mb->get_waiters.pop_front();
-          EnqueueActive(w);
-        }
+        WakeNextMailboxGetter(*mb);
         return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, 1, true)};
       }
       return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
@@ -774,11 +764,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
         if (mc.method == "try_get") {
           hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(val));
           mb->queue.pop_front();
-          if (!mb->put_waiters.empty()) {
-            const ProcessId w = mb->put_waiters.front();
-            mb->put_waiters.pop_front();
-            EnqueueActive(w);
-          }
+          WakeNextMailboxPutter(*mb);
         }
         const std::optional<ir::IrLvalue>& dst = mc.arg_lvals[0];
         if (dst.has_value() && mut_state_for_calls_ != nullptr) {

@@ -21,7 +21,11 @@ using namespace detail;
 Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuffer& state,
                                           ProcessId pid, uint64_t now,
                                           const std::filesystem::path& work_dir) {
-  if (procs[pid.Index()].suspended || procs[pid.Index()].killed || procs[pid.Index()].finished) {
+  if (procs[pid.Index()].killed || procs[pid.Index()].finished) {
+    return OkStatus();
+  }
+  if (procs[pid.Index()].suspended) {
+    procs[pid.Index()].resume_pending = true;
     return OkStatus();
   }
   current_proc_ = pid;
@@ -33,9 +37,18 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
          !pending_stop.has_value()) {
     // Re-fetch on every iteration because `ForkIrStmt` may append to `procs`!
     caller_locals_for_calls_ = &procs[pid.Index()].locals;
+    current_locals_base_ = &procs[pid.Index()].locals;
+    current_shared_cells_ = &procs[pid.Index()].shared_local_cells;
     current_this_ = procs[pid.Index()].current_this;
     current_local_metas_ = ActiveLocalMetasForProc(design, pid);
     active_ref_bindings_ = ActiveRefBindingsForProc(pid);
+    current_subprogram_full_path_ = {};
+    for (const auto& fr : std::views::reverse(procs[pid.Index()].frames)) {
+      if (fr.kind == ExecFrame::Kind::kTaskCall && fr.subprogram_id < design.subprograms.size()) {
+        current_subprogram_full_path_ = design.subprograms[fr.subprogram_id].full_path;
+        break;
+      }
+    }
     ExecFrame& top = procs[pid.Index()].frames.back();
 
     if (top.kind == ExecFrame::Kind::kCycleDelay) {
@@ -209,6 +222,7 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
                    !std::is_same_v<N, ir::EventWaitIrStmt> && !std::is_same_v<N, ir::DelayIrStmt> &&
                    !std::is_same_v<N, ir::CycleDelayIrStmt> &&
                    !std::is_same_v<N, ir::WaitEventHandleIrStmt> &&
+                   !std::is_same_v<N, ir::WaitOrderIrStmt> &&
                    !std::is_same_v<N, ir::WaitCondIrStmt> &&
                    !std::is_same_v<N, ir::ForeverIrStmt> && !std::is_same_v<N, ir::ForkIrStmt>;
           },
@@ -223,6 +237,7 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
           if constexpr (std::is_same_v<T, ir::NopStmt>) {
             // nothing
           } else if constexpr (std::is_same_v<T, ir::BlockIrStmt>) {
+            DetachAutoLocalSlots(design, pid, node.auto_local_slots);
             procs[pid.Index()].frames.push_back(
                 ExecFrame{.kind = ExecFrame::Kind::kBlock, .stmt = cur_stmt, .index = 0});
           } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
@@ -523,8 +538,10 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
                     BuildRefBindings(sub, node.arg_lvals, nullptr, procs[pid.Index()].frames.size(),
                                      design, state, now);
                 tf.saved_locals = std::move(procs[pid.Index()].locals);
+                tf.saved_shared_local_cells = std::move(procs[pid.Index()].shared_local_cells);
                 tf.saved_this = procs[pid.Index()].current_this;
                 procs[pid.Index()].locals = std::move(callee_locals);
+                procs[pid.Index()].shared_local_cells.clear();
                 procs[pid.Index()].frames.push_back(std::move(tf));
               }
             }
@@ -572,8 +589,11 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
             }
           } else if constexpr (std::is_same_v<T, ir::DisplayIrStmt>) {
             if (node.kind == ir::DisplayKind::kStrobe) {
-              strobe_queue.push_back(
-                  StrobeEntry{.stmt = &node, .locals_snapshot = procs[pid.Index()].locals});
+              strobe_queue.push_back(StrobeEntry{
+                  .stmt = &node,
+                  .locals_snapshot = SnapshotEffectiveLocals(procs[pid.Index()].locals,
+                                                             procs[pid.Index()].shared_local_cells),
+              });
             } else if (node.kind == ir::DisplayKind::kMonitor ||
                        node.kind == ir::DisplayKind::kMonitorOn ||
                        node.kind == ir::DisplayKind::kMonitorOff) {
@@ -599,36 +619,22 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
           } else if constexpr (std::is_same_v<T, ir::AssertIrStmt>) {
             ExecImmediateOrDeferredAssert(design, state, pid, cur_stmt, node, now);
           } else if constexpr (std::is_same_v<T, ir::ForkIrStmt>) {
-            // IEEE 1800-2023 §9.3.2: fork..join / join_any / join_none
-            if (!node.branches.empty()) {
-              const uint32_t gid = next_fork_group_id++;
-              const std::vector<Logic4> parent_locals = procs[pid.Index()].locals;
-              const ObjectId parent_this = procs[pid.Index()].current_this;
-              const bool parent_reactive = procs[pid.Index()].is_reactive;
-              const ScopeId parent_prog = procs[pid.Index()].program_scope;
-              for (const ir::IrStmtPtr& br : node.branches) {
-                const ProcessId child_pid(static_cast<uint32_t>(procs.size()));
-                ProcRuntime child;
-                child.locals = parent_locals;
-                child.parent_proc = pid;
-                child.fork_group_id = gid;
-                child.current_this = parent_this;
-                child.is_reactive = parent_reactive;
-                child.program_scope = parent_prog;
-                child.frames.push_back(ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = br.get()});
-                procs.push_back(std::move(child));
-                EnqueueActive(child_pid);
-              }
-              if (node.join_kind == ir::IrForkJoinKind::kJoin ||
-                  node.join_kind == ir::IrForkJoinKind::kJoinAny) {
-                procs[pid.Index()].waiting_fork = true;
-                procs[pid.Index()].waiting_fork_group = gid;
-                procs[pid.Index()].wait_any_mode = (node.join_kind == ir::IrForkJoinKind::kJoinAny);
-                suspended = true;
+            // IEEE 1800-2023 §9.3.2: fork..join / join_any / join_none with shared lexical locals.
+            std::optional<uint32_t> origin_sub = procs[pid.Index()].origin_subprogram_id;
+            for (const auto& fr : std::views::reverse(procs[pid.Index()].frames)) {
+              if (fr.kind == ExecFrame::Kind::kTaskCall) {
+                origin_sub = fr.subprogram_id;
+                break;
               }
             }
+            const ObjectId parent_this = procs[pid.Index()].current_this;
+            const bool parent_reactive = procs[pid.Index()].is_reactive;
+            const ScopeId parent_prog = procs[pid.Index()].program_scope;
+            SpawnForkChildren(node, pid, procs[pid.Index()].locals,
+                              procs[pid.Index()].shared_local_cells, origin_sub, parent_this,
+                              parent_reactive, parent_prog, suspended);
           } else if constexpr (std::is_same_v<T, ir::WaitForkIrStmt>) {
-            // IEEE 1800-2023 §9.6.1: suspend until all active children finish.
+            // IEEE 1800-2023 §9.6.1: suspend until all immediate active children finish.
             bool any_running = false;
             for (const ProcRuntime& c : procs) {
               if (c.parent_proc == pid && !c.finished) {
@@ -646,30 +652,8 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
             // IEEE 1800-2023 §9.6.3: terminate all child processes spawned by this process.
             DisableDescendants(pid);
           } else if constexpr (std::is_same_v<T, ir::DisableBlockIrStmt>) {
-            // IEEE 1800-2023 §9.6.2: unwind execution stack out of named `begin : lbl` block.
-            auto& fstack = procs[pid.Index()].frames;
-            bool found = false;
-            for (const auto& frame : std::views::reverse(fstack)) {
-              if (frame.kind == ExecFrame::Kind::kBlock && frame.stmt != nullptr) {
-                if (const auto* blk = std::get_if<ir::BlockIrStmt>(&frame.stmt->node);
-                    blk != nullptr && blk->label == node.target_block) {
-                  found = true;
-                  break;
-                }
-              }
-            }
-            if (found) {
-              while (!fstack.empty()) {
-                ExecFrame popped = std::move(fstack.back());
-                fstack.pop_back();
-                if (popped.kind == ExecFrame::Kind::kBlock && popped.stmt != nullptr) {
-                  if (const auto* blk = std::get_if<ir::BlockIrStmt>(&popped.stmt->node);
-                      blk != nullptr && blk->label == node.target_block) {
-                    break;
-                  }
-                }
-              }
-            }
+            // IEEE 1800-2023 §9.6.2: unwind named `begin : lbl` block (in-process & cross-process).
+            DisableNamedBlock(design, pid, node.target_block);
           } else if constexpr (std::is_same_v<T, ir::CastIrStmt>) {
             // IEEE 1800-2023 §6.24.2: task form of `$cast` raises runtime error on mismatch.
             const EvalVal src_v =
@@ -730,7 +714,7 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
                                    procs[pid.Index()].locals, now);
             }
           } else if constexpr (std::is_same_v<T, ir::TriggerEventIrStmt>) {
-            // IEEE 1800-2023 §15.5.1: `-> ev` (immediate) vs `->> ev` (NBA region).
+            // IEEE 1800-2023 §15.5.1: `-> ev` (immediate) vs `->> [#delay] ev` (NBA region).
             uint32_t h = 0u;
             if (node.event_sig.IsValid()) {
               h = static_cast<uint32_t>(state.ReadEffective(node.event_sig)
@@ -740,14 +724,36 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
             } else if (node.local_slot.has_value() &&
                        *node.local_slot < procs[pid.Index()].locals.size()) {
               h = static_cast<uint32_t>(
-                  procs[pid.Index()].locals[*node.local_slot].ToU64().value_or(0));
+                  ReadLocalSlot(*node.local_slot, procs[pid.Index()].locals).ToU64().value_or(0));
             } else if (node.event_expr != nullptr) {
               const EvalVal ev_v =
                   EvalExpr(design, state, *node.event_expr, procs[pid.Index()].locals, now, 0);
               h = static_cast<uint32_t>(ev_v.logic.ToU64().value_or(0));
             }
             if (node.non_blocking) {
-              if (procs[pid.Index()].is_reactive) {
+              uint64_t ticks = 0u;
+              if (node.delay != nullptr) {
+                const EvalVal dv =
+                    EvalExpr(design, state, *node.delay, procs[pid.Index()].locals, now, 0);
+                const uint64_t scale = design.timescale.TicksPerUnit();
+                if (dv.is_real) {
+                  const double scaled = dv.real_val * static_cast<double>(scale);
+                  if (scaled > 0.0 && std::isfinite(scaled)) {
+                    ticks = static_cast<uint64_t>(std::llround(scaled));
+                  }
+                } else {
+                  const uint64_t raw = dv.logic.ToU64().value_or(0);
+                  if (raw > 0u) {
+                    ticks = (raw <= std::numeric_limits<uint64_t>::max() / scale)
+                                ? (raw * scale)
+                                : std::numeric_limits<uint64_t>::max();
+                  }
+                }
+              }
+              if (ticks > 0u) {
+                time_wheel[now + ticks].delayed_event_triggers.emplace_back(
+                    h, procs[pid.Index()].is_reactive);
+              } else if (procs[pid.Index()].is_reactive) {
                 re_nba_event_triggers.push_back(h);
               } else {
                 nba_event_triggers.push_back(h);
@@ -765,7 +771,7 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
             } else if (node.local_slot.has_value() &&
                        *node.local_slot < procs[pid.Index()].locals.size()) {
               h = static_cast<uint32_t>(
-                  procs[pid.Index()].locals[*node.local_slot].ToU64().value_or(0));
+                  ReadLocalSlot(*node.local_slot, procs[pid.Index()].locals).ToU64().value_or(0));
             }
             if (node.body != nullptr) {
               procs[pid.Index()].frames.push_back(
@@ -776,6 +782,8 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
               procs[pid.Index()].waiting_event = true;
               suspended = true;
             }
+          } else if constexpr (std::is_same_v<T, ir::WaitOrderIrStmt>) {
+            ExecWaitOrderStmt(design, state, pid, node, cur_stmt->loc, now, suspended);
           } else if constexpr (std::is_same_v<T, ir::CycleDelayIrStmt>) {
             const EvalVal cv =
                 EvalExpr(design, state, *node.cycles, procs[pid.Index()].locals, now, 0);
@@ -818,7 +826,10 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
     if (!st.has_value()) {
       mut_state_for_calls_ = nullptr;
       caller_locals_for_calls_ = nullptr;
+      current_locals_base_ = nullptr;
+      current_shared_cells_ = nullptr;
       current_local_metas_ = nullptr;
+      current_subprogram_full_path_ = {};
       active_ref_bindings_ = nullptr;
       return st;
     }
@@ -830,7 +841,10 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
   if (runtime_error.has_value()) {
     mut_state_for_calls_ = nullptr;
     caller_locals_for_calls_ = nullptr;
+    current_locals_base_ = nullptr;
+    current_shared_cells_ = nullptr;
     current_local_metas_ = nullptr;
+    current_subprogram_full_path_ = {};
     active_ref_bindings_ = nullptr;
     return std::unexpected(*runtime_error);
   }
@@ -851,7 +865,10 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
   }
   mut_state_for_calls_ = nullptr;
   caller_locals_for_calls_ = nullptr;
+  current_locals_base_ = nullptr;
+  current_shared_cells_ = nullptr;
   current_local_metas_ = nullptr;
+  current_subprogram_full_path_ = {};
   active_ref_bindings_ = nullptr;
   return OkStatus();
 }
@@ -861,10 +878,15 @@ void Kernel::Impl::FinishTaskCallFrame(const ir::SimDesign& design, StateBuffer&
   ExecFrame tf = std::move(pr.frames.back());
   pr.frames.pop_back();
   const ir::SimSubprogram& sub = design.subprograms[tf.subprogram_id];
-  std::vector<Logic4> callee_locals = std::move(pr.locals);
+  std::vector<Logic4> callee_locals = SnapshotEffectiveLocals(pr.locals, pr.shared_local_cells);
   pr.locals = std::move(tf.saved_locals);
+  pr.shared_local_cells = std::move(tf.saved_shared_local_cells);
   pr.current_this = tf.saved_this;
   current_this_ = tf.saved_this;
+  caller_locals_for_calls_ = &pr.locals;
+  current_locals_base_ = &pr.locals;
+  current_shared_cells_ = &pr.shared_local_cells;
+  current_local_metas_ = ActiveLocalMetasForProc(design, pid);
   active_ref_bindings_ = ActiveRefBindingsForProc(pid);
   if (tf.out_lvals != nullptr) {
     for (size_t i = 0; i < sub.args.size() && i < tf.out_lvals->size(); ++i) {

@@ -279,8 +279,10 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               }
             }
           }
-          // Built-in `process::state` enum constants (IEEE 1800-2023 §9.7).
-          if (node.package_scope == "process") {
+          // Built-in `process::state` / `std::process::state` enum constants (IEEE 1800-2023 §9.7).
+          if (node.package_scope == "process" || node.package_scope == "std::process" ||
+              (node.scope_chain.size() == 2u && node.scope_chain[0].name == "std" &&
+               node.scope_chain[1].name == "process")) {
             int64_t val = -1;
             if (node.name == "FINISHED")
               val = 0;
@@ -897,9 +899,12 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               am_e.has_value()) {
             return std::move(*am_e);
           }
-          // `process::self()` fine-grained process handle (IEEE 1800-2023 §9.7).
+          // `process::self()` / `std::process::self()` fine-grained process handle (IEEE §9.7).
           if (const auto* cid = std::get_if<lang::IdentExpr>(&node.callee->node);
-              cid != nullptr && cid->package_scope == "process" && cid->name == "self") {
+              cid != nullptr && cid->name == "self" &&
+              (cid->package_scope == "process" || cid->package_scope == "std::process" ||
+               (cid->scope_chain.size() == 2u && cid->scope_chain[0].name == "std" &&
+                cid->scope_chain[1].name == "process"))) {
             return std::make_unique<ir::IrExpr>(ir::IrExpr{
                 .node =
                     ir::SysFuncIrExpr{

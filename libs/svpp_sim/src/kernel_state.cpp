@@ -982,21 +982,6 @@ void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuf
       lv.target);
 }
 
-void Kernel::Impl::DisableDescendants(ProcessId parent_id) {
-  for (size_t i = 0; i < procs.size(); ++i) {
-    if (procs[i].parent_proc == parent_id && !procs[i].finished) {
-      const ProcessId cid(static_cast<uint32_t>(i));
-      procs[i].finished = true;
-      procs[i].frames.clear();
-      procs[i].waiting_event = false;
-      procs[i].waiting_delay = false;
-      procs[i].waiting_fork = false;
-      hvl_heap.CancelWaiter(cid);
-      DisableDescendants(cid);
-    }
-  }
-}
-
 void Kernel::Impl::NotifyForkChildFinished(ProcessId child_id) {
   const ProcessId parent_id = procs[child_id.Index()].parent_proc;
   if (!parent_id.IsValid() || parent_id.Index() >= procs.size()) {
@@ -1010,7 +995,11 @@ void Kernel::Impl::NotifyForkChildFinished(ProcessId child_id) {
   if (parent.wait_any_mode) {
     if (group == 0u || procs[child_id.Index()].fork_group_id == group) {
       parent.waiting_fork = false;
-      EnqueueActive(parent_id);
+      if (parent.suspended) {
+        parent.resume_pending = true;
+      } else {
+        EnqueueActive(parent_id);
+      }
     }
     return;
   }
@@ -1023,20 +1012,10 @@ void Kernel::Impl::NotifyForkChildFinished(ProcessId child_id) {
   }
   if (!any_running) {
     parent.waiting_fork = false;
-    EnqueueActive(parent_id);
-  }
-}
-
-void Kernel::Impl::TriggerEventHandle(uint32_t handle, uint64_t now) {
-  if (auto* ev = hvl_heap.GetEvent(handle); ev != nullptr) {
-    ev->last_triggered_time = now;
-    std::vector<ProcessId> waiters = std::move(ev->waiters);
-    ev->waiters.clear();
-    for (ProcessId w : waiters) {
-      if (w.Index() < procs.size() && !procs[w.Index()].finished) {
-        procs[w.Index()].waiting_event = false;
-        EnqueueActive(w);
-      }
+    if (parent.suspended) {
+      parent.resume_pending = true;
+    } else {
+      EnqueueActive(parent_id);
     }
   }
 }
@@ -1047,7 +1026,11 @@ void Kernel::Impl::NotifyProcessFinished(ProcessId pid) {
     procs[pid.Index()].await_waiters.clear();
     for (ProcessId w : waiters) {
       if (w.Index() < procs.size() && !procs[w.Index()].finished && !procs[w.Index()].killed) {
-        EnqueueActive(w);
+        if (procs[w.Index()].suspended) {
+          procs[w.Index()].resume_pending = true;
+        } else {
+          EnqueueActive(w);
+        }
       }
     }
   }
@@ -1055,24 +1038,6 @@ void Kernel::Impl::NotifyProcessFinished(ProcessId pid) {
   if (owner_kernel_ != nullptr) {
     CheckProgramAutoExit(owner_kernel_->design_, pid);
   }
-}
-
-void Kernel::Impl::KillProcess(ProcessId target) {
-  if (target.Index() >= procs.size()) {
-    return;
-  }
-  ProcRuntime& pr = procs[target.Index()];
-  if (pr.finished) {
-    return;
-  }
-  pr.killed = true;
-  pr.finished = true;
-  pr.suspended = false;
-  pr.waiting_event = false;
-  pr.waiting_delay = false;
-  pr.waiting_fork = false;
-  pr.frames.clear();
-  NotifyProcessFinished(target);
 }
 
 const std::vector<ir::LocalSlotMeta>* Kernel::Impl::ActiveLocalMetasForProc(
@@ -1083,6 +1048,10 @@ const std::vector<ir::LocalSlotMeta>* Kernel::Impl::ActiveLocalMetasForProc(
         frame.subprogram_id < design.subprograms.size()) {
       return &design.subprograms[frame.subprogram_id].locals;
     }
+  }
+  if (const auto origin_sub = procs[pid.Index()].origin_subprogram_id;
+      origin_sub.has_value() && *origin_sub < design.subprograms.size()) {
+    return &design.subprograms[*origin_sub].locals;
   }
   ProcessId cur = pid;
   for (uint32_t guard = 0; guard < 32u && cur.IsValid(); ++guard) {

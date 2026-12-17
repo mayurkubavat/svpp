@@ -15,6 +15,7 @@ add_library(
   src/lower_cov.cpp
   src/lower_cov_ext.cpp
   src/lower_stmt.cpp
+  src/lower_process_ipc.cpp
   src/lower_lvalue.cpp
   src/directive_check.cpp
   src/lower_enum_check.cpp

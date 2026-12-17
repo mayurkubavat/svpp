@@ -582,14 +582,27 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
           }
           const ObjectId saved_this = current_this_;
           const ProcessId saved_proc = current_proc_;
+          const auto* saved_metas = current_local_metas_;
+          const std::vector<Logic4>* saved_base = current_locals_base_;
+          std::vector<uint32_t>* saved_shared = current_shared_cells_;
           current_this_ = procs[wpid.Index()].current_this;
           current_proc_ = wpid;
+          current_local_metas_ = ActiveLocalMetasForProc(design, wpid);
+          current_locals_base_ = &procs[wpid.Index()].locals;
+          current_shared_cells_ = &procs[wpid.Index()].shared_local_cells;
           const EvalVal cv = EvalExpr(design, state, *wc->cond, procs[wpid.Index()].locals, now, 0);
+          current_shared_cells_ = saved_shared;
+          current_locals_base_ = saved_base;
+          current_local_metas_ = saved_metas;
           current_this_ = saved_this;
           current_proc_ = saved_proc;
           if (cv.logic.IsTrue()) {
-            EnqueueActive(wpid);
-            any_woke = true;
+            if (procs[wpid.Index()].suspended) {
+              procs[wpid.Index()].resume_pending = true;
+            } else {
+              EnqueueActive(wpid);
+              any_woke = true;
+            }
           } else {
             still_waiting.push_back(wpid);
           }
@@ -805,8 +818,22 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
     TimeSlot slot = std::move(time_wheel.begin()->second);
     time_wheel.erase(time_wheel.begin());
     for (ProcessId pid : slot.wake_procs) {
+      if (pid.Index() >= procs.size() || procs[pid.Index()].finished || procs[pid.Index()].killed) {
+        continue;
+      }
       procs[pid.Index()].waiting_delay = false;
-      EnqueueActive(pid);
+      if (procs[pid.Index()].suspended) {
+        procs[pid.Index()].resume_pending = true;
+      } else {
+        EnqueueActive(pid);
+      }
+    }
+    for (const auto& [ev_h, is_re] : slot.delayed_event_triggers) {
+      if (is_re) {
+        re_nba_event_triggers.push_back(ev_h);
+      } else {
+        nba_event_triggers.push_back(ev_h);
+      }
     }
     if (!next_sim_time_callbacks.empty()) {
       std::vector<Kernel::ExternalCallback> cbs = std::move(next_sim_time_callbacks);
