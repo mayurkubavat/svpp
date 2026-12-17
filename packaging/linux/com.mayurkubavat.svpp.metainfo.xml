@@ -57,6 +57,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.10.1" date="2026-12-17">
+      <description>
+        <p>Complete IEEE 1800.2-2020 / UVM 1.2 runtime conformance (18/18 M17 suite) and IEEE 1800-2023 §9/§15 Process &amp; IPC conformance (31/31 M18 suite): built-in POSIX regex DPI for uvm_resource_db and uvm_config_db, uvm_component::apply_config_settings, uvm_sequence_library canonicalization, uvm_do macros on null handles, element-wise HVL container compare, uvm_packer bit/byte/string round-trip and sprint(), TLM-2 nb_transport_fw ref phase propagation, +uvm_set_verbosity, full std::process control (recursive/paren-less kill, suspend/resume, per-process RNG), fork..join lexical local writeback, fork..join_none inside functions, cross-process disable, suspending task output/inout/ref writeback, semaphore dead-waiter pruning, mailbox blocking peek/get chaining, wait_order, and delayed non-blocking event triggers (->> #delay ev).</p>
+      </description>
+    </release>
     <release version="1.10.0" date="2026-12-16">
       <description>
         <p>Major IEEE 1800-2023 conformance release (790/831 unmodified corpus, 831/831 reviewed fixtures, 74/74 expected rejections, 23/23 operator precedence checks): replicated structure patterns, unpacked array copies/slices/subarrays, bounded queues and associative defaults, implicit nets, specialized class parameters and interface-class inheritance checks, sequence events, $isunbounded/$typename/file seek-tell-scan system functions, --preprocess-only, CLI verdict/JUnit controls, validated live forces, whole-project replay, compilation-unit indexing, and macOS asset catalog packaging.</p>

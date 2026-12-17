@@ -17,12 +17,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Mayur Kubavat"
       VALUE "FileDescription", "SV++ SystemVerilog & UVM Simulator"
-      VALUE "FileVersion", "1.10.0.0"
+      VALUE "FileVersion", "1.10.1.0"
       VALUE "InternalName", "svpp-studio"
       VALUE "LegalCopyright", "Copyright (c) 2026 Mayur Kubavat"
       VALUE "OriginalFilename", "svpp-studio.exe"
       VALUE "ProductName", "SV++"
-      VALUE "ProductVersion", "1.10.0.0"
+      VALUE "ProductVersion", "1.10.1.0"
     END
   END
   BLOCK "VarFileInfo"
