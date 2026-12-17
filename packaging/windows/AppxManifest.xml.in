@@ -61,21 +61,6 @@
             </uap:SupportedFileTypes>
           </uap:FileTypeAssociation>
         </uap:Extension>
-      </Extensions>
-    </Application>
-
-    <Application
-      Id="SVppCli"
-      Executable="svpp.exe"
-      EntryPoint="Windows.FullTrustApplication">
-      <uap:VisualElements
-        DisplayName="SV++ CLI"
-        Description="Command-line IEEE 1800-2023 SystemVerilog and UVM 1.2 simulator"
-        BackgroundColor="transparent"
-        Square150x150Logo="Assets\Square150x150Logo.png"
-        Square44x44Logo="Assets\Square44x44Logo.png"
-        AppListEntry="none" />
-      <Extensions>
         <uap5:Extension Category="windows.appExecutionAlias" Executable="svpp.exe" EntryPoint="Windows.FullTrustApplication">
           <uap5:AppExecutionAlias>
             <uap5:ExecutionAlias Alias="svpp.exe" />
