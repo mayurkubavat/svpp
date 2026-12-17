@@ -398,6 +398,9 @@ class Lowerer {
   Result<ir::IrStmtPtr> LowerWaitOrderStmt(const lang::WaitOrderStmt& node, SourceLoc loc,
                                            std::optional<size_t> sidx, LocalFrameBuilder* fb,
                                            const std::string& pkg_ctx);
+  [[nodiscard]] static bool IsProcessScopeIdent(const lang::IdentExpr& id) noexcept;
+  [[nodiscard]] static std::optional<int64_t> LookupProcessStateEnum(
+      const lang::IdentExpr& id) noexcept;
   std::optional<StructFieldChain> TryResolveStructMemberChain(const lang::Expr& expr,
                                                               std::optional<size_t> sidx,
                                                               const LocalFrameBuilder* fb) const;

@@ -73,6 +73,65 @@ const ir::SimClassDef* Lowerer::ResolveExprClassDef(const lang::Expr& e, std::op
     }
     return nullptr;
   }
+  if (const auto* idx = std::get_if<lang::IndexExpr>(&e.node);
+      idx != nullptr && idx->base != nullptr) {
+    auto is_container = [](ir::HvlKind hk) {
+      return hk == ir::HvlKind::kQueue || hk == ir::HvlKind::kDynArray ||
+             hk == ir::HvlKind::kAssocArray;
+    };
+    auto resolve_elem = [&](ir::HvlKind hk, ClassId cid) -> const ir::SimClassDef* {
+      if (is_container(hk) && cid.IsValid() && cid.Index() < design_.classes.size()) {
+        return &design_.classes[cid.Index()];
+      }
+      return nullptr;
+    };
+    if (const auto* id = std::get_if<lang::IdentExpr>(&idx->base->node); id != nullptr) {
+      if (fb != nullptr) {
+        if (const auto it = fb->slot_by_name.find(id->name); it != fb->slot_by_name.end()) {
+          const ir::LocalSlotMeta& lm = (*fb->slots)[it->second];
+          if (const auto* c = resolve_elem(lm.hvl_kind, lm.class_id); c != nullptr) {
+            return c;
+          }
+        }
+      }
+      if (current_class_.IsValid()) {
+        const ir::SimClassDef& cur = design_.classes[current_class_.Index()];
+        if (const auto fit = cur.field_index.find(id->name); fit != cur.field_index.end()) {
+          const ir::ClassFieldMeta& fm = cur.fields[fit->second];
+          if (const auto* c = resolve_elem(fm.hvl_kind, fm.class_id); c != nullptr) {
+            return c;
+          }
+        }
+        if (const auto sfit = cur.static_fields.find(id->name); sfit != cur.static_fields.end()) {
+          const ir::SimSignal& s = design_.signals[sfit->second.Index()];
+          if (const auto* c = resolve_elem(s.hvl_kind, s.class_id); c != nullptr) {
+            return c;
+          }
+        }
+      }
+      if (sidx.has_value()) {
+        if (const auto it = scopes_[*sidx].signals.find(id->name);
+            it != scopes_[*sidx].signals.end()) {
+          const ir::SimSignal& s = design_.signals[it->second.Index()];
+          if (const auto* c = resolve_elem(s.hvl_kind, s.class_id); c != nullptr) {
+            return c;
+          }
+        }
+      }
+    } else if (const auto* mem = std::get_if<lang::MemberExpr>(&idx->base->node); mem != nullptr) {
+      if (const ir::SimClassDef* base_cls = ResolveExprClassDef(*mem->base, sidx, fb);
+          base_cls != nullptr) {
+        if (const auto fit = base_cls->field_index.find(mem->member);
+            fit != base_cls->field_index.end()) {
+          const ir::ClassFieldMeta& fm = base_cls->fields[fit->second];
+          if (const auto* c = resolve_elem(fm.hvl_kind, fm.class_id); c != nullptr) {
+            return c;
+          }
+        }
+      }
+    }
+    return nullptr;
+  }
   if (const auto* mem = std::get_if<lang::MemberExpr>(&e.node); mem != nullptr) {
     const ir::SimClassDef* base_cls = ResolveExprClassDef(*mem->base, sidx, fb);
     if (base_cls != nullptr) {

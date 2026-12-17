@@ -279,27 +279,11 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               }
             }
           }
-          // Built-in `process::state` / `std::process::state` enum constants (IEEE 1800-2023 §9.7).
-          if (node.package_scope == "process" || node.package_scope == "std::process" ||
-              (node.scope_chain.size() == 2u && node.scope_chain[0].name == "std" &&
-               node.scope_chain[1].name == "process")) {
-            int64_t val = -1;
-            if (node.name == "FINISHED")
-              val = 0;
-            else if (node.name == "RUNNING")
-              val = 1;
-            else if (node.name == "WAITING")
-              val = 2;
-            else if (node.name == "SUSPENDED")
-              val = 3;
-            else if (node.name == "KILLED")
-              val = 4;
-            if (val >= 0) {
-              return std::make_unique<ir::IrExpr>(ir::IrExpr{
-                  .node = ir::ConstExpr{.value = Logic4::FromI64(32, val, true)},
-                  .loc = expr.loc,
-              });
-            }
+          if (const auto pv = LookupProcessStateEnum(node); pv.has_value()) {
+            return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                .node = ir::ConstExpr{.value = Logic4::FromI64(32, *pv, true)},
+                .loc = expr.loc,
+            });
           }
           return std::unexpected(Error::Make(ErrorCode::kElaboration,
                                              fmt::format("unknown identifier '{}'", node.name),
@@ -901,10 +885,7 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
           }
           // `process::self()` / `std::process::self()` fine-grained process handle (IEEE §9.7).
           if (const auto* cid = std::get_if<lang::IdentExpr>(&node.callee->node);
-              cid != nullptr && cid->name == "self" &&
-              (cid->package_scope == "process" || cid->package_scope == "std::process" ||
-               (cid->scope_chain.size() == 2u && cid->scope_chain[0].name == "std" &&
-                cid->scope_chain[1].name == "process"))) {
+              cid != nullptr && cid->name == "self" && IsProcessScopeIdent(*cid)) {
             return std::make_unique<ir::IrExpr>(ir::IrExpr{
                 .node =
                     ir::SysFuncIrExpr{

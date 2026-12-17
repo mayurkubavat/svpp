@@ -173,4 +173,27 @@ Result<ir::IrStmtPtr> Lowerer::LowerWaitOrderStmt(const lang::WaitOrderStmt& nod
   return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(wo), .loc = loc});
 }
 
+bool Lowerer::IsProcessScopeIdent(const lang::IdentExpr& id) noexcept {
+  return id.package_scope == "process" || id.package_scope == "std::process" ||
+         (id.scope_chain.size() == 2u && id.scope_chain[0].name == "std" &&
+          id.scope_chain[1].name == "process");
+}
+
+std::optional<int64_t> Lowerer::LookupProcessStateEnum(const lang::IdentExpr& id) noexcept {
+  if (!IsProcessScopeIdent(id)) {
+    return std::nullopt;
+  }
+  if (id.name == "FINISHED")
+    return 0;
+  if (id.name == "RUNNING")
+    return 1;
+  if (id.name == "WAITING")
+    return 2;
+  if (id.name == "SUSPENDED")
+    return 3;
+  if (id.name == "KILLED")
+    return 4;
+  return std::nullopt;
+}
+
 }  // namespace svpp::frontend::detail
