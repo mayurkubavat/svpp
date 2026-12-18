@@ -163,6 +163,37 @@ void SvppFc4scCollector::Stop(uint32_t inst_id) noexcept {
   }
 }
 
+Status SvppFc4scCollector::SetInstName(uint32_t inst_id, std::string_view inst_name) noexcept {
+  try {
+    auto it = instances_.find(inst_id);
+    if (it == instances_.end() || it->second == nullptr || it->second->cg == nullptr) {
+      return std::unexpected(MakeSafeErrorObj(ErrorCode::kRuntime, "SetInstName: unknown handle"));
+    }
+    if (inst_name.empty()) {
+      return std::unexpected(
+          MakeSafeErrorObj(ErrorCode::kInvalidOption, "SetInstName: empty instance name"));
+    }
+    InstState& inst = *it->second;
+    if (inst.inst_name == inst_name) {
+      return OkStatus();
+    }
+    std::string unique_name(inst_name);
+    uint32_t suffix = 1u;
+    while (used_inst_names_.contains(unique_name)) {
+      unique_name = fmt::format("{}_{}", inst_name, suffix++);
+    }
+    inst.cg->set_inst_name(unique_name);
+    used_inst_names_.erase(inst.inst_name);
+    used_inst_names_.insert(unique_name);
+    inst.inst_name = std::move(unique_name);
+    return OkStatus();
+  } catch (const std::exception& ex) {
+    return std::unexpected(MakeSafeErrorObj(ErrorCode::kRuntime, "SetInstName: ", ex.what()));
+  } catch (...) {
+    return std::unexpected(MakeSafeErrorObj(ErrorCode::kRuntime, "SetInstName: unknown error"));
+  }
+}
+
 [[nodiscard]] double SvppFc4scCollector::GetInstCoverage(uint32_t inst_id) const noexcept {
   try {
     auto it = instances_.find(inst_id);

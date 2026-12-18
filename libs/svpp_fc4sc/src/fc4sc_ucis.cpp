@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 #include "fc4sc_internal.hpp"
+#include "svpp/sim/ucis_db.hpp"
 
 namespace svpp::fc4sc_adapter {
 
@@ -138,12 +139,31 @@ namespace detail {
           cps.total_bins = static_cast<uint32_t>(std::max(0, total));
           const uint32_t at_least = cp->option().at_least;
 
-          for (const auto* bb : cp->get_bins_base()) {
+          const auto* cpd_raw =
+              dynamic_cast<const fc4sc::coverpoint_base_data_model*>(cp->get_data());
+          const auto reg_bases = cp->get_bins_base();
+          for (size_t bi = 0; bi < reg_bases.size(); ++bi) {
+            const auto* bb = reg_bases[bi];
             sim::CoverageBinSummary bs;
             bs.name = bb->name();
             bs.hits = bb->get_hitcount();
             bs.at_least = at_least;
-            if (const auto* typed_b = dynamic_cast<const fc4sc::bin<int64_t>*>(bb)) {
+            const auto* bdm = (cpd_raw != nullptr && bi < cpd_raw->bins_data.size())
+                                  ? cpd_raw->bins_data[bi]
+                                  : nullptr;
+            if (bdm != nullptr && bdm->is_transition_bin()) {
+              bs.is_transition = true;
+              for (const auto& seq : bdm->get_sequences_decimal()) {
+                std::string s;
+                for (size_t si = 0; si < seq.size(); ++si) {
+                  if (si > 0u) {
+                    s += " => ";
+                  }
+                  s += seq[si];
+                }
+                bs.sequences.push_back(std::move(s));
+              }
+            } else if (const auto* typed_b = dynamic_cast<const fc4sc::bin<int64_t>*>(bb)) {
               const auto& decs = typed_b->get_intervals_decimal();
               for (const auto& iv_str : decs) {
                 int64_t lo = 0;
@@ -157,20 +177,34 @@ namespace detail {
             }
             cps.bins.push_back(std::move(bs));
           }
-          for (const auto* bb : cp->get_illegal_bins_base()) {
+          const auto ill_bases = cp->get_illegal_bins_base();
+          for (size_t bi = 0; bi < ill_bases.size(); ++bi) {
+            const auto* bb = ill_bases[bi];
             sim::CoverageBinSummary bs;
             bs.name = bb->name();
             bs.hits = bb->get_hitcount();
             bs.at_least = at_least;
             bs.is_illegal = true;
+            if (cpd_raw != nullptr && bi < cpd_raw->illegal_bins_data.size() &&
+                cpd_raw->illegal_bins_data[bi] != nullptr &&
+                cpd_raw->illegal_bins_data[bi]->is_transition_bin()) {
+              bs.is_transition = true;
+            }
             cps.bins.push_back(std::move(bs));
           }
-          for (const auto* bb : cp->get_ignore_bins_base()) {
+          const auto ign_bases = cp->get_ignore_bins_base();
+          for (size_t bi = 0; bi < ign_bases.size(); ++bi) {
+            const auto* bb = ign_bases[bi];
             sim::CoverageBinSummary bs;
             bs.name = bb->name();
             bs.hits = bb->get_hitcount();
             bs.at_least = at_least;
             bs.is_ignore = true;
+            if (cpd_raw != nullptr && bi < cpd_raw->ignore_bins_data.size() &&
+                cpd_raw->ignore_bins_data[bi] != nullptr &&
+                cpd_raw->ignore_bins_data[bi]->is_transition_bin()) {
+              bs.is_transition = true;
+            }
             cps.bins.push_back(std::move(bs));
           }
           cgs.coverpoints.push_back(std::move(cps));
@@ -183,6 +217,73 @@ namespace detail {
           cs.weight = static_cast<uint32_t>(crs->get_weight());
           cs.covered_bins = static_cast<uint32_t>(std::max(0, covered));
           cs.total_bins = static_cast<uint32_t>(std::max(0, total));
+          if (const auto* crsd = dynamic_cast<const fc4sc::cross_base_data_model*>(crs->get_data());
+              crsd != nullptr) {
+            const uint32_t x_at_least = crsd->option.at_least;
+            for (const auto& ub : crsd->user_bins) {
+              sim::CoverageBinSummary xbs;
+              xbs.name = ub.name;
+              xbs.hits = ub.hits;
+              xbs.at_least = x_at_least;
+              xbs.is_ignore = (ub.bin_type == fc4sc::bin_t::ignore_ ||
+                               ub.bin_type == fc4sc::bin_t::default_bin_);
+              xbs.is_illegal = (ub.bin_type == fc4sc::bin_t::illegal_);
+              cs.bins.push_back(std::move(xbs));
+            }
+            // Enumerate legal automatically generated Cartesian cross bins (up to 16,384).
+            if (!crsd->has_default_bin() && !crsd->cross_cvps.empty()) {
+              std::vector<size_t> dims;
+              uint64_t cart_size = 1u;
+              bool can_enum = true;
+              for (const auto* cpd_base : crsd->cross_cvps) {
+                const auto* cpd_m =
+                    dynamic_cast<const fc4sc::coverpoint_base_data_model*>(cpd_base);
+                if (cpd_m == nullptr || cpd_m->bins_data.empty()) {
+                  can_enum = false;
+                  break;
+                }
+                const size_t sz = cpd_m->bins_data.size();
+                if (cart_size > 16384u / std::max<size_t>(1u, sz)) {
+                  can_enum = false;
+                  break;
+                }
+                cart_size *= sz;
+                dims.push_back(sz);
+              }
+              if (can_enum) {
+                const auto& hit_map = crsd->get_cross_bins();
+                std::vector<size_t> prod(dims.size(), 0u);
+                for (uint64_t p = 0; p < cart_size; ++p) {
+                  if (crsd->is_auto_bin(prod)) {
+                    std::string bname;
+                    for (size_t d = 0; d < prod.size(); ++d) {
+                      if (d > 0u) {
+                        bname.push_back(',');
+                      }
+                      const auto* cpd_m = static_cast<const fc4sc::coverpoint_base_data_model*>(
+                          crsd->cross_cvps[d]);
+                      bname += cpd_m->bins_data[prod[d]]->get_name();
+                    }
+                    uint64_t h = 0u;
+                    if (const auto hit_it = hit_map.find(prod); hit_it != hit_map.end()) {
+                      h = hit_it->second;
+                    }
+                    sim::CoverageBinSummary xbs;
+                    xbs.name = std::move(bname);
+                    xbs.hits = h;
+                    xbs.at_least = x_at_least;
+                    cs.bins.push_back(std::move(xbs));
+                  }
+                  for (size_t d = dims.size(); d-- > 0u;) {
+                    if (++prod[d] < dims[d]) {
+                      break;
+                    }
+                    prod[d] = 0u;
+                  }
+                }
+              }
+            }
+          }
           cgs.crosses.push_back(std::move(cs));
         }
       }
@@ -227,6 +328,11 @@ void CollectCovergroupsFromXml(const fc4sc::ucis_db::xml_node& node,
         cgs.inst_name = cg_inst->get("name");
         cgs.type_name = cg_inst->get("alias");
         if (cgs.type_name.empty()) {
+          if (const auto* cgid = cg_inst->element("cgId")) {
+            cgs.type_name = cgid->get("cgName");
+          }
+        }
+        if (cgs.type_name.empty()) {
           cgs.type_name = cgs.inst_name;
         }
         if (const auto* opts = cg_inst->element("options")) {
@@ -267,6 +373,22 @@ void CollectCovergroupsFromXml(const fc4sc::ucis_db::xml_node& node,
                 total_hits += ParseU64(stat->get("coverageCount"), 0);
               }
             }
+            for (const auto* s_node : b_node->elements("sequence")) {
+              bs.is_transition = true;
+              if (const auto* stat = s_node->element("contents")) {
+                total_hits += ParseU64(stat->get("coverageCount"), 0);
+              }
+              std::string seq_str;
+              for (const auto* v_node : s_node->elements("seqValue")) {
+                if (!seq_str.empty()) {
+                  seq_str += " => ";
+                }
+                seq_str += v_node->text;
+              }
+              if (!seq_str.empty()) {
+                bs.sequences.push_back(std::move(seq_str));
+              }
+            }
             bs.hits = total_hits;
             if (!bs.is_ignore && !bs.is_illegal) {
               cps.total_bins++;
@@ -294,17 +416,21 @@ void CollectCovergroupsFromXml(const fc4sc::ucis_db::xml_node& node,
           }
           for (const auto* xb_node : crs_node->elements("crossBin")) {
             const std::string btype = xb_node->get("type");
-            if (btype == "ignore" || btype == "illegal") {
-              continue;
-            }
-            xs.total_bins++;
-            uint64_t hits = 0;
+            sim::CoverageBinSummary xbs;
+            xbs.name = xb_node->get("name");
+            xbs.at_least = at_least;
+            xbs.is_ignore = (btype == "ignore");
+            xbs.is_illegal = (btype == "illegal");
             if (const auto* contents = xb_node->element("contents")) {
-              hits = ParseU64(contents->get("coverageCount"), 0);
+              xbs.hits = ParseU64(contents->get("coverageCount"), 0);
             }
-            if (hits >= at_least) {
-              xs.covered_bins++;
+            if (!xbs.is_ignore && !xbs.is_illegal) {
+              xs.total_bins++;
+              if (xbs.hits >= at_least) {
+                xs.covered_bins++;
+              }
             }
+            xs.bins.push_back(std::move(xbs));
           }
           xs.coverage_pct = xs.total_bins > 0U ? (100.0 * static_cast<double>(xs.covered_bins) /
                                                   static_cast<double>(xs.total_bins))
@@ -335,6 +461,30 @@ Status MergeUcisCoverageFiles(const std::vector<std::string>& inputs,
       return std::unexpected(detail::MakeSafeErrorObj(ErrorCode::kInvalidOption,
                                                       "cov-merge requires an output file path"));
     }
+    bool has_code_cov = false;
+    for (const std::string& p : inputs) {
+      std::ifstream in(p);
+      if (in.is_open()) {
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        const std::string txt = ss.str();
+        if (txt.find("<statementCoverage>") != std::string::npos ||
+            txt.find("<branchCoverage>") != std::string::npos ||
+            txt.find("<conditionCoverage>") != std::string::npos ||
+            txt.find("<toggleCoverage>") != std::string::npos ||
+            txt.find("<fsmCoverage>") != std::string::npos) {
+          has_code_cov = true;
+          break;
+        }
+      }
+    }
+    if (has_code_cov) {
+      auto merged = sim::MergeUnifiedUcisFiles(inputs, output);
+      if (!merged.has_value()) {
+        return std::unexpected(merged.error());
+      }
+      return {};
+    }
     fc4sc::merge_coverage_db(inputs, std::string(output));
     return {};
   } catch (const std::exception& ex) {
@@ -350,6 +500,104 @@ Result<sim::CoverageReport> ReadUcisCoverageReport(std::string_view path) noexce
     sim::CoverageReport report;
     if (root != nullptr) {
       CollectCovergroupsFromXml(*root, report.covergroups);
+    }
+    // Recompute merged type_coverage_pct grouped by type_name honoring `merge_instances`.
+    std::map<std::string, std::vector<size_t>> by_type;
+    for (size_t i = 0; i < report.covergroups.size(); ++i) {
+      by_type[report.covergroups[i].type_name].push_back(i);
+    }
+    for (const auto& [tname, idxs] : by_type) {
+      (void)tname;
+      if (idxs.size() <= 1u) {
+        continue;
+      }
+      bool merge_insts = false;
+      for (const size_t idx : idxs) {
+        if (report.covergroups[idx].merge_instances) {
+          merge_insts = true;
+          break;
+        }
+      }
+      double type_pct = 0.0;
+      if (merge_insts) {
+        // Union-sum bin hits across all instances of this covergroup type.
+        std::map<std::string, std::map<std::string, std::pair<uint64_t, uint32_t>>> cp_bins;
+        std::map<std::string, uint32_t> cp_weights;
+        std::map<std::string, std::map<std::string, std::pair<uint64_t, uint32_t>>> cx_bins;
+        std::map<std::string, uint32_t> cx_weights;
+        for (const size_t idx : idxs) {
+          const auto& cg = report.covergroups[idx];
+          for (const auto& cp : cg.coverpoints) {
+            cp_weights.try_emplace(cp.name, cp.weight);
+            auto& bmap = cp_bins[cp.name];
+            for (const auto& b : cp.bins) {
+              if (b.is_ignore || b.is_illegal || b.excluded) {
+                continue;
+              }
+              auto& entry = bmap[b.name];
+              entry.first += b.hits;
+              entry.second = std::max(entry.second, b.at_least);
+            }
+          }
+          for (const auto& cx : cg.crosses) {
+            cx_weights.try_emplace(cx.name, cx.weight);
+            auto& bmap = cx_bins[cx.name];
+            for (const auto& b : cx.bins) {
+              if (b.is_ignore || b.is_illegal || b.excluded) {
+                continue;
+              }
+              auto& entry = bmap[b.name];
+              entry.first += b.hits;
+              entry.second = std::max(entry.second, b.at_least);
+            }
+          }
+        }
+        double wsum = 0.0;
+        double wtot = 0.0;
+        for (const auto& [cp_name, bmap] : cp_bins) {
+          uint64_t cov = 0;
+          const uint64_t tot = bmap.size();
+          for (const auto& [bname, hc] : bmap) {
+            (void)bname;
+            if (hc.first >= std::max<uint32_t>(1u, hc.second)) {
+              ++cov;
+            }
+          }
+          const double pct =
+              tot > 0u ? (100.0 * static_cast<double>(cov) / static_cast<double>(tot)) : 0.0;
+          const uint32_t w = cp_weights[cp_name];
+          wsum += pct * static_cast<double>(w);
+          wtot += static_cast<double>(w);
+        }
+        for (const auto& [cx_name, bmap] : cx_bins) {
+          uint64_t cov = 0;
+          const uint64_t tot = bmap.size();
+          for (const auto& [bname, hc] : bmap) {
+            (void)bname;
+            if (hc.first >= std::max<uint32_t>(1u, hc.second)) {
+              ++cov;
+            }
+          }
+          const double pct =
+              tot > 0u ? (100.0 * static_cast<double>(cov) / static_cast<double>(tot)) : 0.0;
+          const uint32_t w = cx_weights[cx_name];
+          wsum += pct * static_cast<double>(w);
+          wtot += static_cast<double>(w);
+        }
+        type_pct = wtot > 0.0 ? (wsum / wtot) : 0.0;
+      } else {
+        double wsum = 0.0;
+        double wtot = 0.0;
+        for (const size_t idx : idxs) {
+          const auto& cg = report.covergroups[idx];
+          wsum += cg.inst_coverage_pct * static_cast<double>(cg.weight);
+          wtot += static_cast<double>(cg.weight);
+        }
+        type_pct = wtot > 0.0 ? (wsum / wtot) : 0.0;
+      }
+      for (const size_t idx : idxs) {
+        report.covergroups[idx].type_coverage_pct = type_pct;
+      }
     }
     double weighted_sum = 0.0;
     double total_weight = 0.0;

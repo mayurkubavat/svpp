@@ -32,7 +32,11 @@ add_library(
   src/checkpoint.cpp
   src/checkpoint_hvl.cpp
   src/code_coverage.cpp
+  src/code_coverage_mcdc.cpp
   src/code_coverage_report.cpp
+  src/ucis_db.cpp
+  src/ucis_exclusions.cpp
+  src/ucis_merge_rank.cpp
   src/dpi_export_runtime.cpp
   src/uvm_runtime.cpp)
 
@@ -43,7 +47,7 @@ target_include_directories(
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
          $<INSTALL_INTERFACE:include>)
 
-target_link_libraries(svpp_sim PUBLIC svpp::ir)
+target_link_libraries(svpp_sim PUBLIC svpp::ir PRIVATE yyjson::yyjson)
 if(SVPP_ENABLE_PARALLEL)
   target_compile_definitions(svpp_sim PRIVATE SVPP_HAS_PARALLEL=1)
 endif()

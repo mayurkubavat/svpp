@@ -729,10 +729,7 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
       cid = *cit;
     }
   } else if (hvl_kind == ir::HvlKind::kCovergroup) {
-    if (const auto git = design_.covergroup_by_name.find(esig.type.type_name);
-        git != design_.covergroup_by_name.end()) {
-      cgid = git->second;
-    }
+    cgid = LookupCovergroupByName(esig.type.type_name, ctx_idx);
   }
   const bool key_is_str =
       !esig.unpacked_dims.empty() && esig.unpacked_dims[0].assoc_key_type == "string";
@@ -998,6 +995,7 @@ CompileResult RunCompilePipeline(std::shared_ptr<lang::SourceManager> sm,
     return res;
   }
 
+  detail::NormalizeCovergroupTransitionTokens(*pp_out);
   lang::FeatureFlags parse_features = options.features;
   parse_features.edition = effective_edition;
   parse_features.edition_policy = effective_policy;

@@ -10,6 +10,7 @@
 #include "cli_internal.hpp"
 #include "svpp/ai/ollama.hpp"
 #include "svpp/query/query.hpp"
+#include "svpp/sim/ucis_db.hpp"
 #ifdef SVPP_HAS_FC4SC
 #include "svpp/fc4sc/fc4sc_collector.hpp"
 #endif
@@ -235,10 +236,13 @@ int HandleDiagnoseSubcommand(int argc, char** argv) {
 int HandleCovMergeSubcommand(int argc, char** argv) {
   std::vector<std::string> inputs;
   std::string output;
+  std::string exclude_path;
   for (int i = 2; i < argc; ++i) {
     const std::string_view arg(argv[i]);
     if ((arg == "-o" || arg == "--out") && i + 1 < argc) {
       output = argv[++i];
+    } else if (arg == "--exclude" && i + 1 < argc) {
+      exclude_path = argv[++i];
     } else if (!arg.empty() && arg[0] == '-') {
       fmt::print(stderr, "error: unknown option '{}' for 'sv++ cov-merge'\n", arg);
       return static_cast<int>(svpp::ExitCode::kUsage);
@@ -247,8 +251,26 @@ int HandleCovMergeSubcommand(int argc, char** argv) {
     }
   }
   if (inputs.empty() || output.empty()) {
-    fmt::print(stderr, "usage: sv++ cov-merge <in1.xml> [in2.xml ...] -o <out.xml>\n");
+    fmt::print(stderr,
+               "usage: sv++ cov-merge <in1.xml> [in2.xml ...] -o <out.xml> [--exclude <file>]\n");
     return static_cast<int>(svpp::ExitCode::kUsage);
+  }
+  std::optional<svpp::sim::ExclusionSet> excl;
+  if (!exclude_path.empty()) {
+    auto loaded = svpp::sim::LoadExclusionFile(exclude_path);
+    if (!loaded.has_value()) {
+      fmt::print(stderr, "{}\n", loaded.error().Format());
+      return static_cast<int>(loaded.error().CliExitCode());
+    }
+    excl = std::move(*loaded);
+  }
+  if (excl.has_value()) {
+    auto merged = svpp::sim::MergeUnifiedUcisFiles(inputs, output, &*excl);
+    if (!merged.has_value()) {
+      fmt::print(stderr, "{}\n", merged.error().Format());
+      return static_cast<int>(merged.error().CliExitCode());
+    }
+    return 0;
   }
 #ifdef SVPP_HAS_FC4SC
   auto st = svpp::fc4sc_adapter::MergeUcisCoverageFiles(inputs, output);
@@ -258,33 +280,80 @@ int HandleCovMergeSubcommand(int argc, char** argv) {
   }
   return 0;
 #else
-  fmt::print(stderr,
-             "error: 'sv++ cov-merge' requires FC4SC coverage support (built with "
-             "SVPP_ENABLE_FC4SC=OFF)\n");
-  return static_cast<int>(svpp::ExitCode::kUnsupported);
+  auto merged = svpp::sim::MergeUnifiedUcisFiles(inputs, output);
+  if (!merged.has_value()) {
+    fmt::print(stderr, "{}\n", merged.error().Format());
+    return static_cast<int>(merged.error().CliExitCode());
+  }
+  return 0;
 #endif
 }
 
 int HandleCovReportSubcommand(int argc, char** argv) {
-  std::string input;
+  std::vector<std::string> inputs;
+  std::string exclude_path;
   bool json_out = false;
+  bool rank_mode = false;
   for (int i = 2; i < argc; ++i) {
     const std::string_view arg(argv[i]);
     if (arg == "--json") {
       json_out = true;
+    } else if (arg == "--rank") {
+      rank_mode = true;
+    } else if (arg == "--exclude" && i + 1 < argc) {
+      exclude_path = argv[++i];
     } else if (!arg.empty() && arg[0] == '-') {
       fmt::print(stderr, "error: unknown option '{}' for 'sv++ cov-report'\n", arg);
       return static_cast<int>(svpp::ExitCode::kUsage);
     } else {
-      input = std::string(arg);
+      inputs.emplace_back(arg);
     }
   }
-  if (input.empty()) {
-    fmt::print(stderr, "usage: sv++ cov-report <db.xml> [--json]\n");
+  if (inputs.empty()) {
+    fmt::print(stderr,
+               "usage: sv++ cov-report <db.xml> [db2.xml ...] [--json] [--exclude <file>] "
+               "[--rank]\n");
     return static_cast<int>(svpp::ExitCode::kUsage);
   }
+  std::optional<svpp::sim::ExclusionSet> excl;
+  if (!exclude_path.empty()) {
+    auto loaded = svpp::sim::LoadExclusionFile(exclude_path);
+    if (!loaded.has_value()) {
+      fmt::print(stderr, "{}\n", loaded.error().Format());
+      return static_cast<int>(loaded.error().CliExitCode());
+    }
+    excl = std::move(*loaded);
+  }
+  if (rank_mode) {
+    auto ranked = svpp::sim::RankUcisFilesByCoverage(inputs, svpp::sim::RankingScope::kCombined,
+                                                     excl.has_value() ? &*excl : nullptr);
+    if (!ranked.has_value()) {
+      fmt::print(stderr, "{}\n", ranked.error().Format());
+      return static_cast<int>(ranked.error().CliExitCode());
+    }
+    if (json_out) {
+      fmt::print("{}\n", svpp::sim::FormatRankingReportJson(*ranked));
+    } else {
+      fmt::print("{}", svpp::sim::FormatRankingReportText(*ranked));
+    }
+    return 0;
+  }
+  if (excl.has_value()) {
+    auto db = svpp::sim::ReadUnifiedUcisXml(inputs[0]);
+    if (!db.has_value()) {
+      fmt::print(stderr, "{}\n", db.error().Format());
+      return static_cast<int>(db.error().CliExitCode());
+    }
+    const auto audit = svpp::sim::ApplyExclusions(*db, *excl);
+    if (json_out) {
+      fmt::print("{}\n", svpp::sim::FormatExclusionAuditJson(audit));
+    } else {
+      fmt::print("{}", svpp::sim::FormatExclusionAuditText(audit));
+    }
+    return 0;
+  }
 #ifdef SVPP_HAS_FC4SC
-  auto rep = svpp::fc4sc_adapter::ReadUcisCoverageReport(input);
+  auto rep = svpp::fc4sc_adapter::ReadUcisCoverageReport(inputs[0]);
   if (!rep.has_value()) {
     fmt::print(stderr, "{}\n", rep.error().Format());
     return static_cast<int>(rep.error().CliExitCode());
@@ -296,11 +365,17 @@ int HandleCovReportSubcommand(int argc, char** argv) {
   }
   return 0;
 #else
-  (void)json_out;
-  fmt::print(stderr,
-             "error: 'sv++ cov-report' requires FC4SC coverage support (built with "
-             "SVPP_ENABLE_FC4SC=OFF)\n");
-  return static_cast<int>(svpp::ExitCode::kUnsupported);
+  auto db = svpp::sim::ReadUnifiedUcisXml(inputs[0]);
+  if (!db.has_value()) {
+    fmt::print(stderr, "{}\n", db.error().Format());
+    return static_cast<int>(db.error().CliExitCode());
+  }
+  if (json_out) {
+    fmt::print("{}\n", svpp::sim::FormatCodeCoverageJson(db->code));
+  } else {
+    fmt::print("{}", svpp::sim::FormatCodeCoverageSummaryText(db->code));
+  }
+  return 0;
 #endif
 }
 

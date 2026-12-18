@@ -780,7 +780,7 @@ void Kernel::Impl::EvalCombinationalIntoLog(const ir::SimDesign& design, const S
 
   if (proc.kind == ir::SimProcessKind::kContinuousAssign) {
     if (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr) {
-      owner_kernel_->code_cov_->RecordLineHit(proc.loc);
+      owner_kernel_->code_cov_->RecordLineHit(proc.scope, proc.loc);
     }
     if (proc.cont_net_target.has_value() && proc.cont_rhs != nullptr) {
       EvalVal rv = EvalExpr(design, state, *proc.cont_rhs, empty_locals, now, 0,

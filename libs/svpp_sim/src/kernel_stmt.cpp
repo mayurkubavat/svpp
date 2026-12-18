@@ -102,6 +102,9 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
 
     if (top.kind == ExecFrame::Kind::kRepeat) {
       if (top.remaining <= 0) {
+        if (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr) {
+          owner_kernel_->code_cov_->RecordBranchHit(top.stmt, 1u);
+        }
         procs[pid.Index()].frames.pop_back();
         continue;
       }
@@ -131,6 +134,9 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
         if (!CheckLoopBudget(activation_loop_iters, top.stmt->loc)) {
           break;
         }
+        if (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr) {
+          owner_kernel_->code_cov_->RecordBranchHit(top.stmt, 0u);
+        }
         top.index = 1;
         procs[pid.Index()].frames.push_back(
             ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = wh.body.get()});
@@ -140,7 +146,15 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
       if (runtime_error.has_value()) {
         break;
       }
-      if (!c.logic.IsTrue()) {
+      const bool wtrue = c.logic.IsTrue();
+      if (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr) {
+        owner_kernel_->code_cov_->RecordBranchHit(top.stmt, wtrue ? 0u : 1u);
+        if (c.logic.IsKnown() || wtrue) {
+          RecordConditionDecision(design, state, wh.cond.get(), wtrue, procs[pid.Index()].locals,
+                                  now, 0);
+        }
+      }
+      if (!wtrue) {
         if (!c.logic.IsKnown() &&
             TryExecXPropLoop(design, state, pid, wh.body.get(), nullptr, top.stmt->loc, "while", "",
                              c.logic, procs[pid.Index()].locals, now)) {
@@ -183,7 +197,15 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
         if (runtime_error.has_value()) {
           break;
         }
-        if (!c.logic.IsTrue()) {
+        const bool ftrue = c.logic.IsTrue();
+        if (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr) {
+          owner_kernel_->code_cov_->RecordBranchHit(top.stmt, ftrue ? 0u : 1u);
+          if (c.logic.IsKnown() || ftrue) {
+            RecordConditionDecision(design, state, fs.cond.get(), ftrue, procs[pid.Index()].locals,
+                                    now, 0);
+          }
+        }
+        if (!ftrue) {
           if (!c.logic.IsKnown() &&
               TryExecXPropLoop(design, state, pid, fs.body.get(), &fs.step, top.stmt->loc, "for",
                                "", c.logic, procs[pid.Index()].locals, now)) {
@@ -193,6 +215,8 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
           procs[pid.Index()].frames.pop_back();
           continue;
         }
+      } else if (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr) {
+        owner_kernel_->code_cov_->RecordBranchHit(top.stmt, 0u);
       }
       if (!CheckLoopBudget(activation_loop_iters, top.stmt->loc)) {
         break;
@@ -254,7 +278,7 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
           },
           cur_stmt->node);
       if (is_exec_line) {
-        owner_kernel_->code_cov_->RecordLineHit(cur_stmt->loc);
+        owner_kernel_->code_cov_->RecordLineHit(design.processes[pid.Index()].scope, cur_stmt->loc);
       }
     }
     std::visit(
@@ -348,6 +372,10 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
             }
             if (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr) {
               owner_kernel_->code_cov_->RecordBranchHit(cur_stmt, taken ? 0u : 1u);
+              if (c.logic.IsKnown() || taken) {
+                RecordConditionDecision(design, state, node.cond.get(), taken,
+                                        procs[pid.Index()].locals, now, 0);
+              }
             }
             if (taken) {
               procs[pid.Index()].frames.push_back(
@@ -412,8 +440,13 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
             const auto n = static_cast<int64_t>(
                 cnt.logic.Resize(64, cnt.logic.IsSigned()).ToU64().value_or(0));
             if (n > 0) {
+              if (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr) {
+                owner_kernel_->code_cov_->RecordBranchHit(cur_stmt, 0u);
+              }
               procs[pid.Index()].frames.push_back(
                   ExecFrame{.kind = ExecFrame::Kind::kRepeat, .stmt = cur_stmt, .remaining = n});
+            } else if (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr) {
+              owner_kernel_->code_cov_->RecordBranchHit(cur_stmt, 1u);
             }
           } else if constexpr (std::is_same_v<T, ir::ForeverIrStmt>) {
             procs[pid.Index()].frames.push_back(

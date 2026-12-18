@@ -224,6 +224,11 @@ add_dependencies(svpp_code_cov_test svpp)
 svpp_apply_test_cxx(svpp_code_cov_test)
 gtest_discover_tests(svpp_code_cov_test)
 
+add_executable(svpp_code_cov_metrics_test sim/svpp_code_cov_metrics_test.cpp)
+target_link_libraries(svpp_code_cov_metrics_test PRIVATE svpp::frontend svpp::sim yyjson::yyjson GTest::gtest_main)
+svpp_apply_test_cxx(svpp_code_cov_metrics_test)
+gtest_discover_tests(svpp_code_cov_metrics_test)
+
 add_executable(svpp_uvm_native_test sim/svpp_uvm_native_test.cpp)
 target_link_libraries(svpp_uvm_native_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
 target_compile_definitions(svpp_uvm_native_test PRIVATE
@@ -367,6 +372,13 @@ if(SVPP_HAS_FC4SC)
   target_link_libraries(svpp_cov_ieee_test PRIVATE svpp::frontend svpp::sim svpp::fc4sc GTest::gtest_main)
   svpp_apply_test_cxx(svpp_cov_ieee_test)
   gtest_discover_tests(svpp_cov_ieee_test)
+
+  add_executable(svpp_cov_transition_ucis_test crv_cov/svpp_cov_transition_ucis_test.cpp)
+  target_link_libraries(svpp_cov_transition_ucis_test PRIVATE svpp::frontend svpp::sim svpp::fc4sc yyjson::yyjson GTest::gtest_main)
+  target_compile_definitions(svpp_cov_transition_ucis_test PRIVATE SVPP_CLI_BIN_PATH="$<TARGET_FILE:svpp>")
+  add_dependencies(svpp_cov_transition_ucis_test svpp)
+  svpp_apply_test_cxx(svpp_cov_transition_ucis_test)
+  gtest_discover_tests(svpp_cov_transition_ucis_test)
 endif()
 
 if(SVPP_HAS_CRAVE AND SVPP_HAS_FC4SC)
