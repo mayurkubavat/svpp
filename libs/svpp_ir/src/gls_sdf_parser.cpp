@@ -206,7 +206,7 @@ struct SdfToken {
       return std::unexpected(Error::Make(
           ErrorCode::kCompile, fmt::format("SDF line {}: invalid min delay '{}'", line, s_min)));
     }
-    tri.min_val = *v;
+    tri.min_val = v;
   }
   if (!s_typ.empty()) {
     const auto v = ParseDoubleStrict(s_typ);
@@ -214,7 +214,7 @@ struct SdfToken {
       return std::unexpected(Error::Make(
           ErrorCode::kCompile, fmt::format("SDF line {}: invalid typ delay '{}'", line, s_typ)));
     }
-    tri.typ_val = *v;
+    tri.typ_val = v;
   }
   if (!s_max.empty()) {
     const auto v = ParseDoubleStrict(s_max);
@@ -222,7 +222,7 @@ struct SdfToken {
       return std::unexpected(Error::Make(
           ErrorCode::kCompile, fmt::format("SDF line {}: invalid max delay '{}'", line, s_max)));
     }
-    tri.max_val = *v;
+    tri.max_val = v;
   }
   return tri;
 }

@@ -28,7 +28,7 @@ namespace {
       }
     } else if (text[i] == '/' && i + 1u < text.size() && text[i + 1u] == '*') {
       i += 2u;
-      while (i + 1u < text.size() && !(text[i] == '*' && text[i + 1u] == '/')) {
+      while (i + 1u < text.size() && (text[i] != '*' || text[i + 1u] != '/')) {
         ++i;
       }
       if (i + 1u < text.size()) {

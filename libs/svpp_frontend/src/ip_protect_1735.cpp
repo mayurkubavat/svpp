@@ -216,15 +216,15 @@ std::string RedactTextTokens(std::string text, const ProtectedEnvelopeMeta& env)
 
 }  // namespace
 
-void IpKeyStore::AddKey(std::string key_owner, std::string key_name,
+void IpKeyStore::AddKey(const std::string& key_owner, const std::string& key_name,
                         std::vector<uint8_t> key_bytes) {
   keys_.insert_or_assign(MakeKeyMapId(key_owner, key_name), std::move(key_bytes));
 }
 
-void IpKeyStore::AddKeyString(std::string key_owner, std::string key_name,
+void IpKeyStore::AddKeyString(const std::string& key_owner, const std::string& key_name,
                               std::string_view key_str) {
   std::vector<uint8_t> bytes(key_str.begin(), key_str.end());
-  AddKey(std::move(key_owner), std::move(key_name), std::move(bytes));
+  AddKey(key_owner, key_name, std::move(bytes));
 }
 
 Result<std::vector<uint8_t>> IpKeyStore::Resolve(const IpKeyRequest& req) const {
@@ -272,8 +272,10 @@ Result<std::string> EncryptEnvelope1735(std::string_view plaintext_sv,
     const auto k = DeriveAes128Key(options.key_bytes);
     std::vector<uint8_t> buf(plaintext_sv.size());
     for (size_t i = 0; i < plaintext_sv.size(); ++i) {
-      buf[i] = static_cast<uint8_t>(plaintext_sv[i]) ^ k[i % k.size()] ^
-               static_cast<uint8_t>((i * 31u + 7u) & 0xFFu);
+      const auto p = static_cast<unsigned>(static_cast<uint8_t>(plaintext_sv[i]));
+      const auto kb = static_cast<unsigned>(k[i % k.size()]);
+      const auto mask = static_cast<unsigned>((i * 31u + 7u) & 0xFFu);
+      buf[i] = static_cast<uint8_t>(p ^ kb ^ mask);
     }
     payload_b64 = Base64Encode(buf);
   } else {
@@ -458,8 +460,10 @@ Result<IpDecryptBufferResult> DecryptSource1735(std::string_view file_path,
               const auto k = DeriveAes128Key(key_bytes);
               plain.resize(raw_bytes.size());
               for (size_t i = 0; i < raw_bytes.size(); ++i) {
-                plain[i] = static_cast<char>(raw_bytes[i] ^ k[i % k.size()] ^
-                                             static_cast<uint8_t>((i * 31u + 7u) & 0xFFu));
+                const auto c = static_cast<unsigned>(raw_bytes[i]);
+                const auto kb = static_cast<unsigned>(k[i % k.size()]);
+                const auto mask = static_cast<unsigned>((i * 31u + 7u) & 0xFFu);
+                plain[i] = static_cast<char>(c ^ kb ^ mask);
               }
             } else {
               return std::unexpected(

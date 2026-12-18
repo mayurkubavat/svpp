@@ -80,7 +80,7 @@ namespace {
 [[nodiscard]] ir::DelayTuple AddDelayTuples(const ir::DelayTuple& base, double base_scale,
                                             const ir::DelayTuple& inc, double inc_scale,
                                             ir::MtmCorner corner) {
-  const size_t n = std::max<size_t>(std::max(base.values.size(), inc.values.size()), 1u);
+  const size_t n = std::max({base.values.size(), inc.values.size(), size_t{1}});
   ir::DelayTuple out;
   out.values.reserve(n);
   for (size_t i = 0; i < n; ++i) {

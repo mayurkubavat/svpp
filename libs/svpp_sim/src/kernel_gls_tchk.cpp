@@ -35,7 +35,7 @@ void GlsTimingEngine::EvaluateTimingCheckOnRef(size_t tc_idx, StateBuffer& state
   }
 
   ++stats_.timing_checks_evaluated;
-  const int64_t t_ref = static_cast<int64_t>(now);
+  const auto t_ref = static_cast<int64_t>(now);
 
   switch (tc.ir.kind) {
     case ir::TimingCheckKind::kSetup: {
@@ -55,7 +55,7 @@ void GlsTimingEngine::EvaluateTimingCheckOnRef(size_t tc_idx, StateBuffer& state
       const int64_t win_lo = t_ref - tc.eff_limit1_ticks;
       const int64_t win_hi = t_ref + tc.eff_limit2_ticks;
       for (uint64_t td_u : tc.recent_data_times) {
-        const int64_t td = static_cast<int64_t>(td_u);
+        const auto td = static_cast<int64_t>(td_u);
         if (td > win_lo && td < win_hi) {
           ReportViolation(tc_idx, state, now, t_ref - td, tc.eff_limit1_ticks,
                           "setuphold violation");
@@ -81,7 +81,7 @@ void GlsTimingEngine::EvaluateTimingCheckOnRef(size_t tc_idx, StateBuffer& state
       const int64_t win_lo = t_ref - tc.eff_limit2_ticks;
       const int64_t win_hi = t_ref + tc.eff_limit1_ticks;
       for (uint64_t td_u : tc.recent_data_times) {
-        const int64_t td = static_cast<int64_t>(td_u);
+        const auto td = static_cast<int64_t>(td_u);
         if (td > win_lo && td < win_hi) {
           ReportViolation(tc_idx, state, now, t_ref - td, tc.eff_limit2_ticks,
                           "recrem removal violation");
@@ -108,7 +108,7 @@ void GlsTimingEngine::EvaluateTimingCheckOnRef(size_t tc_idx, StateBuffer& state
       if (tc.eff_limit1_ticks > 0) {
         const int64_t win_lo = t_ref - tc.eff_limit1_ticks;
         for (uint64_t td_u : tc.recent_data_times) {
-          const int64_t td = static_cast<int64_t>(td_u);
+          const auto td = static_cast<int64_t>(td_u);
           if (td > win_lo && td <= t_ref) {
             ReportViolation(tc_idx, state, now, t_ref - td, tc.eff_limit1_ticks,
                             "nochange start-offset violation");
@@ -164,7 +164,7 @@ void GlsTimingEngine::EvaluateTimingCheckOnData(size_t tc_idx, StateBuffer& stat
   }
 
   ++stats_.timing_checks_evaluated;
-  const int64_t t_data = static_cast<int64_t>(now);
+  const auto t_data = static_cast<int64_t>(now);
 
   switch (tc.ir.kind) {
     case ir::TimingCheckKind::kHold: {
@@ -178,7 +178,7 @@ void GlsTimingEngine::EvaluateTimingCheckOnData(size_t tc_idx, StateBuffer& stat
     }
     case ir::TimingCheckKind::kSetupHold: {
       if (tc.has_last_ref) {
-        const int64_t t_ref = static_cast<int64_t>(tc.last_ref_time);
+        const auto t_ref = static_cast<int64_t>(tc.last_ref_time);
         const int64_t win_lo = t_ref - tc.eff_limit1_ticks;
         const int64_t win_hi = t_ref + tc.eff_limit2_ticks;
         if (t_data > win_lo && t_data < win_hi) {
@@ -199,7 +199,7 @@ void GlsTimingEngine::EvaluateTimingCheckOnData(size_t tc_idx, StateBuffer& stat
     }
     case ir::TimingCheckKind::kRecRem: {
       if (tc.has_last_ref) {
-        const int64_t t_ref = static_cast<int64_t>(tc.last_ref_time);
+        const auto t_ref = static_cast<int64_t>(tc.last_ref_time);
         const int64_t win_lo = t_ref - tc.eff_limit2_ticks;
         const int64_t win_hi = t_ref + tc.eff_limit1_ticks;
         if (t_data > win_lo && t_data < win_hi) {

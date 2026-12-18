@@ -51,7 +51,7 @@ Result<std::vector<TfileRule>> ParseTfileString(std::string_view text) {
       }
     } else if (text[i] == '/' && i + 1u < text.size() && text[i + 1u] == '*') {
       i += 2u;
-      while (i + 1u < text.size() && !(text[i] == '*' && text[i + 1u] == '/')) {
+      while (i + 1u < text.size() && (text[i] != '*' || text[i + 1u] != '/')) {
         if (text[i] == '\n') {
           cleaned.push_back('\n');
         }

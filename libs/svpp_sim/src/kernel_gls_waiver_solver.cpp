@@ -239,7 +239,7 @@ void GlsTimingEngine::SolveNegativeLimits(std::string_view sdf_label, uint32_t s
           tc.eff_limit2_ticks = 0;
         }
       }
-      std::fill(delay.begin(), delay.end(), 0);
+      std::ranges::fill(delay, 0);
     }
 
     for (size_t i = 0; i < nodes.size(); ++i) {

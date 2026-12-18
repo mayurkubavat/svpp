@@ -122,10 +122,20 @@ GlsTimingEngine::GlsTimingEngine(const ir::SimDesign& design, const GlsTimingOpt
 
   // Load programmatic waiver rules (`tfile_paths` and `inline_tfiles`).
   for (const auto& p : opts_.tfile_paths) {
-    (void)LoadTfile(p);
+    if (const Status st = LoadTfile(p); !st.has_value()) {
+      diagnostics_.push_back(ir::SdfDiagnostic{.kind = ir::SdfDiagKind::kParseError,
+                                               .severity = ir::SdfDiagSeverity::kWarning,
+                                               .sdf_file = p.string(),
+                                               .message = st.error().message});
+    }
   }
   for (const std::string& txt : opts_.inline_tfiles) {
-    (void)LoadTfileString(txt);
+    if (const Status st = LoadTfileString(txt); !st.has_value()) {
+      diagnostics_.push_back(ir::SdfDiagnostic{.kind = ir::SdfDiagKind::kParseError,
+                                               .severity = ir::SdfDiagSeverity::kWarning,
+                                               .sdf_file = "<inline_tfile>",
+                                               .message = st.error().message});
+    }
   }
 
   RebuildSignalIndexes();

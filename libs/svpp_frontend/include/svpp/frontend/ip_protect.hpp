@@ -43,8 +43,10 @@ using IpKeyResolver = std::function<Result<std::vector<uint8_t>>(const IpKeyRequ
 /// Convenience in-memory key store mapping `(key_owner, key_name)` to raw key material.
 class IpKeyStore {
  public:
-  void AddKey(std::string key_owner, std::string key_name, std::vector<uint8_t> key_bytes);
-  void AddKeyString(std::string key_owner, std::string key_name, std::string_view key_str);
+  void AddKey(const std::string& key_owner, const std::string& key_name,
+              std::vector<uint8_t> key_bytes);
+  void AddKeyString(const std::string& key_owner, const std::string& key_name,
+                    std::string_view key_str);
   [[nodiscard]] Result<std::vector<uint8_t>> Resolve(const IpKeyRequest& req) const;
   [[nodiscard]] IpKeyResolver AsResolver() const;
   [[nodiscard]] bool Empty() const noexcept { return keys_.empty(); }

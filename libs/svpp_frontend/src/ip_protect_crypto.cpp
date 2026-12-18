@@ -78,7 +78,7 @@ uint8_t GfMul(uint8_t a, uint8_t b) noexcept {
 
 std::array<uint8_t, 176> Aes128ExpandKey(const std::array<uint8_t, 16>& key) noexcept {
   std::array<uint8_t, 176> rk{};
-  std::copy(key.begin(), key.end(), rk.begin());
+  std::ranges::copy(key, rk.begin());
   for (size_t i = 16; i < 176; i += 4) {
     std::array<uint8_t, 4> t = {rk[i - 4], rk[i - 3], rk[i - 2], rk[i - 1]};
     if (i % 16 == 0) {
@@ -128,10 +128,14 @@ void Aes128EncryptBlock(std::array<uint8_t, 16>& st, const std::array<uint8_t, 1
         const uint8_t s1 = st[k + 1];
         const uint8_t s2 = st[k + 2];
         const uint8_t s3 = st[k + 3];
-        st[k] = GfMul(2, s0) ^ GfMul(3, s1) ^ s2 ^ s3;
-        st[k + 1] = s0 ^ GfMul(2, s1) ^ GfMul(3, s2) ^ s3;
-        st[k + 2] = s0 ^ s1 ^ GfMul(2, s2) ^ GfMul(3, s3);
-        st[k + 3] = GfMul(3, s0) ^ s1 ^ s2 ^ GfMul(2, s3);
+        const auto x4 = [](uint8_t a, uint8_t b, uint8_t c, uint8_t d) noexcept -> uint8_t {
+          return static_cast<uint8_t>(static_cast<unsigned>(a) ^ static_cast<unsigned>(b) ^
+                                      static_cast<unsigned>(c) ^ static_cast<unsigned>(d));
+        };
+        st[k] = x4(GfMul(2, s0), GfMul(3, s1), s2, s3);
+        st[k + 1] = x4(s0, GfMul(2, s1), GfMul(3, s2), s3);
+        st[k + 2] = x4(s0, s1, GfMul(2, s2), GfMul(3, s3));
+        st[k + 3] = x4(GfMul(3, s0), s1, s2, GfMul(2, s3));
       }
     }
     AddRoundKey(st, rk, r);
@@ -166,10 +170,14 @@ void Aes128DecryptBlock(std::array<uint8_t, 16>& st, const std::array<uint8_t, 1
       const uint8_t s1 = st[k + 1];
       const uint8_t s2 = st[k + 2];
       const uint8_t s3 = st[k + 3];
-      st[k] = GfMul(14, s0) ^ GfMul(11, s1) ^ GfMul(13, s2) ^ GfMul(9, s3);
-      st[k + 1] = GfMul(9, s0) ^ GfMul(14, s1) ^ GfMul(11, s2) ^ GfMul(13, s3);
-      st[k + 2] = GfMul(13, s0) ^ GfMul(9, s1) ^ GfMul(14, s2) ^ GfMul(11, s3);
-      st[k + 3] = GfMul(11, s0) ^ GfMul(13, s1) ^ GfMul(9, s2) ^ GfMul(14, s3);
+      const auto x4 = [](uint8_t a, uint8_t b, uint8_t c, uint8_t d) noexcept -> uint8_t {
+        return static_cast<uint8_t>(static_cast<unsigned>(a) ^ static_cast<unsigned>(b) ^
+                                    static_cast<unsigned>(c) ^ static_cast<unsigned>(d));
+      };
+      st[k] = x4(GfMul(14, s0), GfMul(11, s1), GfMul(13, s2), GfMul(9, s3));
+      st[k + 1] = x4(GfMul(9, s0), GfMul(14, s1), GfMul(11, s2), GfMul(13, s3));
+      st[k + 2] = x4(GfMul(13, s0), GfMul(9, s1), GfMul(14, s2), GfMul(11, s3));
+      st[k + 3] = x4(GfMul(11, s0), GfMul(13, s1), GfMul(9, s2), GfMul(14, s3));
     }
   }
 }
@@ -179,7 +187,7 @@ void Aes128DecryptBlock(std::array<uint8_t, 16>& st, const std::array<uint8_t, 1
 std::array<uint8_t, 16> DeriveAes128Key(const std::vector<uint8_t>& raw) noexcept {
   std::array<uint8_t, 16> key{};
   if (raw.size() == 16u) {
-    std::copy(raw.begin(), raw.end(), key.begin());
+    std::ranges::copy(raw, key.begin());
     return key;
   }
   uint64_t h0 = 0xCBF29CE484222325ULL;
@@ -257,7 +265,7 @@ Result<std::string> Aes128CbcDecrypt(const std::vector<uint8_t>& cipher,
 }
 
 std::string Base64Encode(const std::vector<uint8_t>& bytes, size_t line_len) {
-  static constexpr char kAlphabet[] =
+  static constexpr std::string_view kAlphabet =
       "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   std::string out;
   out.reserve(((bytes.size() + 2u) / 3u) * 4u + (bytes.size() / 48u) + 4u);

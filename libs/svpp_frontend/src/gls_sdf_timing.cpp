@@ -655,8 +655,7 @@ void Lowerer::LowerGlsSpecifyAndUdps(std::span<const lang::Token> tokens) {
   ExtractUdpDefsFromTokens(sources_, tokens, design_);
 
   // 3. Instantiate parsed `specify` paths and timing checks for every matching elaborated scope.
-  for (size_t sidx = 0; sidx < scopes_.size(); ++sidx) {
-    const ScopeContext& ctx = scopes_[sidx];
+  for (const ScopeContext& ctx : scopes_) {
     const ir::SimScope& sc = design_.scopes[ctx.scope_id.Index()];
     const auto mit = mod_specifies.find(sc.module_name);
     if (mit == mod_specifies.end()) {

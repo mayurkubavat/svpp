@@ -426,7 +426,7 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
             next_t.has_value() && *next_t > time &&
             (!max_time_.has_value() || *next_t <= *max_time_)) {
           if (!earliest_next.has_value() || *next_t < *earliest_next) {
-            earliest_next = *next_t;
+            earliest_next = next_t;
           }
         }
       }

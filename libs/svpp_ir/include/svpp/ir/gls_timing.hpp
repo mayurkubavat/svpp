@@ -245,8 +245,9 @@ struct UdpSymbol {
   static constexpr uint8_t kBit0 = 1u << 0u;
   static constexpr uint8_t kBit1 = 1u << 1u;
   static constexpr uint8_t kBitX = 1u << 2u;
-  static constexpr uint8_t kBitB = kBit0 | kBit1;
-  static constexpr uint8_t kBitQ = kBit0 | kBit1 | kBitX;
+  static constexpr uint8_t kBitB = static_cast<uint8_t>(unsigned{kBit0} | unsigned{kBit1});
+  static constexpr uint8_t kBitQ =
+      static_cast<uint8_t>(unsigned{kBit0} | unsigned{kBit1} | unsigned{kBitX});
 
   bool is_edge = false;
   bool is_no_change = false;  ///< `-` in sequential next-state column.
