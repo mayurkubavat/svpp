@@ -27,6 +27,8 @@ void* OpenArrayBox::DataPtr() noexcept {
       return buf_i64.empty() ? nullptr : static_cast<void*>(buf_i64.data());
     case ir::DpiTypeKind::kReal:
       return buf_real.empty() ? nullptr : static_cast<void*>(buf_real.data());
+    case ir::DpiTypeKind::kShortReal:
+      return buf_shortreal.empty() ? nullptr : static_cast<void*>(buf_shortreal.data());
     case ir::DpiTypeKind::kUint32:
       return buf_u32.empty() ? nullptr : static_cast<void*>(buf_u32.data());
     case ir::DpiTypeKind::kVoid:
@@ -131,6 +133,17 @@ void MarshalOpenArrayToBox(const sim::DpiOpenArrayData& src, OpenArrayBox& box) 
       }
       break;
     }
+    case ir::DpiTypeKind::kShortReal: {
+      box.elem_stride_bytes = sizeof(float);
+      box.buf_shortreal.resize(box.total_elems, 0.0F);
+      for (size_t i = 0; i < box.total_elems; ++i) {
+        const uint64_t raw = src.elements[i].Resize(64, false).ToU64().value_or(0);
+        double d = 0.0;
+        std::memcpy(&d, &raw, sizeof(double));
+        box.buf_shortreal[i] = static_cast<float>(d);
+      }
+      break;
+    }
     case ir::DpiTypeKind::kUint32: {
       box.elem_stride_bytes = sizeof(uint32_t);
       box.buf_u32.resize(box.total_elems, 0u);
@@ -201,6 +214,15 @@ void MarshalBoxToOpenArray(const OpenArrayBox& box, sim::DpiOpenArrayData& dst) 
       for (size_t i = 0; i < box.total_elems; ++i) {
         uint64_t raw = 0;
         std::memcpy(&raw, &box.buf_real[i], sizeof(uint64_t));
+        dst.elements[i] = Logic4::FromU64(64, raw, false);
+      }
+      break;
+    }
+    case ir::DpiTypeKind::kShortReal: {
+      for (size_t i = 0; i < box.total_elems; ++i) {
+        const auto d = static_cast<double>(box.buf_shortreal[i]);
+        uint64_t raw = 0;
+        std::memcpy(&raw, &d, sizeof(uint64_t));
         dst.elements[i] = Logic4::FromU64(64, raw, false);
       }
       break;

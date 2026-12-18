@@ -11,7 +11,9 @@ namespace svpp::sim {
 using namespace detail;
 
 Kernel::Impl::Impl() = default;
-Kernel::Impl::~Impl() = default;
+Kernel::Impl::~Impl() {
+  AbortAllDpiFibers();
+}
 
 Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
     : design_(design), options_(std::move(options)), impl_(std::make_unique<Impl>()) {
@@ -81,9 +83,17 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
   impl_->sva_monitors.resize(design_.assertions.size());
   impl_->sva_by_clock.resize(design_.signals.size());
   for (uint32_t i = 0; i < design_.assertions.size(); ++i) {
-    const SignalId clk = design_.assertions[i].clock_sig;
-    if (clk.IsValid() && clk.Index() < impl_->sva_by_clock.size()) {
-      impl_->sva_by_clock[clk.Index()].push_back(i);
+    const auto reg_sva_clk = [&](SignalId c) {
+      if (c.IsValid() && c.Index() < impl_->sva_by_clock.size()) {
+        auto& vec = impl_->sva_by_clock[c.Index()];
+        if (std::ranges::find(vec, i) == vec.end()) {
+          vec.push_back(i);
+        }
+      }
+    };
+    reg_sva_clk(design_.assertions[i].clock_sig);
+    for (const ir::SvaClockEvent& ec : design_.assertions[i].extra_clocks) {
+      reg_sva_clk(ec.sig);
     }
   }
 
@@ -363,10 +373,10 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
   };
 
   auto has_pending_work_at_now = [&]() noexcept {
-    return !active_queue.empty() || !inactive_queue.empty() || !nba_signal_queue.empty() ||
-           !nba_array_queue.empty() || !nba_event_triggers.empty() || !pending_sva_ticks.empty() ||
-           !observed_deferred_asserts.empty() || !reactive_queue.empty() ||
-           !re_inactive_queue.empty() || !re_nba_signal_queue.empty() ||
+    return !active_queue.empty() || !inactive_queue.empty() || !nba_synch_callbacks.empty() ||
+           !nba_signal_queue.empty() || !nba_array_queue.empty() || !nba_event_triggers.empty() ||
+           !pending_sva_ticks.empty() || !observed_deferred_asserts.empty() ||
+           !reactive_queue.empty() || !re_inactive_queue.empty() || !re_nba_signal_queue.empty() ||
            !re_nba_array_queue.empty() || !re_nba_event_triggers.empty() ||
            !pending_cov_samples.empty() || !rw_synch_callbacks.empty();
   };
@@ -385,9 +395,25 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
       }
     }
 
-    // If starting a fresh time slot, capture Preponed state (IEEE 1800-2023 §4.4.2.1).
+    // If starting a fresh time slot, capture Preponed state (IEEE 1800-2023 §4.4.2.1)
+    // and execute Pre-Active `cbAtStartOfSimTime` callbacks before Active processes.
     if (current_delta == 0u) {
       preponed_state = state;
+      while (!start_of_sim_time_callbacks.empty() && !stop_requested && !pending_stop.has_value()) {
+        std::vector<Kernel::ExternalCallback> cbs = std::move(start_of_sim_time_callbacks);
+        start_of_sim_time_callbacks.clear();
+        for (auto& cb : cbs) {
+          if (cb) {
+            cb();
+          }
+          if (stop_requested || pending_stop.has_value()) {
+            break;
+          }
+        }
+      }
+      if (stop_requested || pending_stop.has_value()) {
+        break;
+      }
     }
 
     // -------------------------------------------------------------------------
@@ -634,6 +660,26 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
         continue;
       }
 
+      // 2b. PRE-NBA REGION (IEEE 1800-2023 §4.4.2.4 / VPI `cbNBASynch`)
+      if (!nba_synch_callbacks.empty()) {
+        std::vector<Kernel::ExternalCallback> cbs = std::move(nba_synch_callbacks);
+        nba_synch_callbacks.clear();
+        for (auto& cb : cbs) {
+          if (cb) {
+            cb();
+          }
+          if (stop_requested || pending_stop.has_value()) {
+            break;
+          }
+        }
+        if (stop_requested || pending_stop.has_value()) {
+          break;
+        }
+        if (!active_queue.empty() || !inactive_queue.empty()) {
+          continue;
+        }
+      }
+
       // 3. NBA REGION (non-blocking `<=` updates & `->>` non-blocking event triggers)
       if (!nba_signal_queue.empty() || !nba_array_queue.empty() || !nba_event_triggers.empty()) {
         std::vector<NbaSignalWrite> sig_writes = std::move(nba_signal_queue);
@@ -794,6 +840,19 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
       if (!stop_requested && owner_kernel_->hook_ != nullptr) {
         owner_kernel_->hook_->OnPostponed(now, state);
       }
+      // 4b. END-OF-SIM-TIME REGION (IEEE 1800-2023 §38.4 / VPI `cbAtEndOfSimTime`)
+      while (!end_of_sim_time_callbacks.empty() && !stop_requested) {
+        std::vector<Kernel::ExternalCallback> cbs = std::move(end_of_sim_time_callbacks);
+        end_of_sim_time_callbacks.clear();
+        for (auto& cb : cbs) {
+          if (cb) {
+            cb();
+          }
+          if (stop_requested) {
+            break;
+          }
+        }
+      }
       MaybeRunAutoGc();
       time_slot_settled = true;
       settled_this_iter = true;
@@ -862,6 +921,27 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
       } else {
         nba_event_triggers.push_back(ev_h);
       }
+    }
+    if (!next_start_of_sim_time_callbacks.empty()) {
+      for (auto& cb : next_start_of_sim_time_callbacks) {
+        start_of_sim_time_callbacks.push_back(std::move(cb));
+      }
+      next_start_of_sim_time_callbacks.clear();
+    }
+    for (auto& cb : slot.start_of_sim_time_callbacks) {
+      start_of_sim_time_callbacks.push_back(std::move(cb));
+    }
+    for (auto& cb : slot.nba_synch_callbacks) {
+      nba_synch_callbacks.push_back(std::move(cb));
+    }
+    for (auto& cb : slot.rw_synch_callbacks) {
+      rw_synch_callbacks.push_back(std::move(cb));
+    }
+    for (auto& cb : slot.ro_synch_callbacks) {
+      ro_synch_callbacks.push_back(std::move(cb));
+    }
+    for (auto& cb : slot.end_of_sim_time_callbacks) {
+      end_of_sim_time_callbacks.push_back(std::move(cb));
     }
     if (!next_sim_time_callbacks.empty()) {
       std::vector<Kernel::ExternalCallback> cbs = std::move(next_sim_time_callbacks);
@@ -1032,89 +1112,6 @@ Result<Logic4> Kernel::InvokeSubprogram(uint32_t subprogram_id, std::vector<Logi
     return std::unexpected(std::move(err));
   }
   return res.logic;
-}
-
-void Kernel::ScheduleAfterDelay(uint64_t delay, ExternalCallback cb) {
-  if (!cb) {
-    return;
-  }
-  if (delay == 0u) {
-    impl_->rw_synch_callbacks.push_back(std::move(cb));
-  } else {
-    impl_->time_wheel[now_ + delay].ext_callbacks.push_back(std::move(cb));
-  }
-}
-
-void Kernel::ScheduleReadWriteSynch(ExternalCallback cb) {
-  if (cb) {
-    impl_->rw_synch_callbacks.push_back(std::move(cb));
-  }
-}
-
-void Kernel::ScheduleReadOnlySynch(ExternalCallback cb) {
-  if (cb) {
-    impl_->ro_synch_callbacks.push_back(std::move(cb));
-  }
-}
-
-void Kernel::ScheduleNextSimTime(ExternalCallback cb) {
-  if (cb) {
-    impl_->next_sim_time_callbacks.push_back(std::move(cb));
-  }
-}
-
-void Kernel::RequestFinish() {
-  impl_->stop_requested = true;
-}
-
-Status Kernel::ExternalDeposit(SignalId sig, const Logic4& val) {
-  if (!sig.IsValid() || sig.Index() >= design_.signals.size()) {
-    return std::unexpected(Error::Make(ErrorCode::kSignalNotFound, "invalid SignalId"));
-  }
-  impl_->CommitSignalWrite(design_, state_, sig, val, ProcessId::Invalid());
-  return OkStatus();
-}
-
-Status Kernel::ExternalForce(SignalId sig, const Logic4& val) {
-  return impl_->ApplyForce(design_, state_, sig, val, ProcessId::Invalid());
-}
-
-Status Kernel::ExternalRelease(SignalId sig) {
-  return impl_->ApplyRelease(design_, state_, sig, ProcessId::Invalid());
-}
-
-Status Kernel::ExternalWriteArrayElem(ArrayId arr, uint32_t linear_idx, const Logic4& val) {
-  if (!arr.IsValid() || arr.Index() >= design_.arrays.size()) {
-    return std::unexpected(Error::Make(ErrorCode::kSignalNotFound, "invalid ArrayId"));
-  }
-  if (linear_idx >= design_.arrays[arr.Index()].total_elems) {
-    return std::unexpected(Error::Make(ErrorCode::kRuntime, "array element index out of bounds"));
-  }
-  impl_->CommitArrayWrite(state_, arr, linear_idx, val, std::nullopt, 0u);
-  return OkStatus();
-}
-
-std::string Kernel::ReadStringSignal(SignalId sig) const {
-  if (!sig.IsValid() || sig.Index() >= impl_->string_signals.size()) {
-    return {};
-  }
-  return impl_->string_signals[sig.Index()];
-}
-
-Status Kernel::ExternalWriteStringSignal(SignalId sig, std::string val) {
-  if (!sig.IsValid() || sig.Index() >= design_.signals.size()) {
-    return std::unexpected(Error::Make(ErrorCode::kSignalNotFound, "invalid SignalId"));
-  }
-  if (sig.Index() >= impl_->string_signals.size()) {
-    impl_->string_signals.resize(design_.signals.size());
-  }
-  const bool changed = (impl_->string_signals[sig.Index()] != val);
-  impl_->string_signals[sig.Index()] = std::move(val);
-  if (changed && hook_ != nullptr) {
-    const Logic4 cur = state_.ReadEffective(sig).value_or(Logic4::Zero(64, false));
-    hook_->OnValueChange(now_, impl_->current_delta, sig, cur, ProcessId::Invalid());
-  }
-  return OkStatus();
 }
 
 }  // namespace svpp::sim

@@ -123,7 +123,9 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
               }
               const uint32_t slot = AddLocalSlot(
                   *fb, lv.name, lrt, ComputeStructDefaultInit(&lv.type, lrt, sidx, lv.name),
-                  lv.unpacked_dims, sidx);
+                  *EffectiveUnpackedDims(lv.type, &lv.unpacked_dims, sidx), sidx);
+              (*fb->slots)[slot].hvl_elem_kind =
+                  LookupInnerElemHvlKind(lv.type, lv.unpacked_dims, sidx);
               if (lv.is_automatic || (fb->subprogram != nullptr && !lv.is_static)) {
                 blk.auto_local_slots.push_back(slot);
               }
@@ -441,7 +443,9 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
               }
               const uint32_t slot = AddLocalSlot(
                   *fb, lv.name, lrt, ComputeStructDefaultInit(&lv.type, lrt, sidx, lv.name),
-                  lv.unpacked_dims, sidx);
+                  *EffectiveUnpackedDims(lv.type, &lv.unpacked_dims, sidx), sidx);
+              (*fb->slots)[slot].hvl_elem_kind =
+                  LookupInnerElemHvlKind(lv.type, lv.unpacked_dims, sidx);
               pre_blk.auto_local_slots.push_back(slot);
               if (lv.init != nullptr) {
                 const ir::LocalSlotMeta& lmeta = (*fb->slots)[slot];

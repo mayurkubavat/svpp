@@ -238,68 +238,42 @@ void AppendUniqueSignals(std::vector<SignalId>& dst, const std::vector<SignalId>
   }
 }
 
+void AppendUniqueClock(std::vector<ir::SvaClockEvent>& dst, const ir::SvaClockEvent& primary,
+                       const ir::SvaClockEvent& ev) {
+  if (!ev.IsValid() || ev == primary) {
+    return;
+  }
+  if (std::ranges::find(dst, ev) == dst.end()) {
+    dst.push_back(ev);
+  }
+}
+
+void CollectSeqExtraClocks(const ir::SvaSeqNode* n, const ir::SvaClockEvent& primary,
+                           std::vector<ir::SvaClockEvent>& out) {
+  if (n == nullptr) {
+    return;
+  }
+  if (n->kind == ir::SvaSeqNode::Kind::kClocked) {
+    AppendUniqueClock(out, primary, n->clock);
+  }
+  CollectSeqExtraClocks(n->lhs.get(), primary, out);
+  CollectSeqExtraClocks(n->rhs.get(), primary, out);
+}
+
+void CollectPropExtraClocks(const ir::SvaPropNode* n, const ir::SvaClockEvent& primary,
+                            std::vector<ir::SvaClockEvent>& out) {
+  if (n == nullptr) {
+    return;
+  }
+  if (n->kind == ir::SvaPropNode::Kind::kClocked) {
+    AppendUniqueClock(out, primary, n->clock);
+  }
+  CollectSeqExtraClocks(n->seq.get(), primary, out);
+  CollectPropExtraClocks(n->lhs.get(), primary, out);
+  CollectPropExtraClocks(n->rhs.get(), primary, out);
+}
+
 }  // namespace
-
-lang::ElaboratedSignal Lowerer::ResolveCheckerUntypedPort(const lang::ElaboratedSignal& port,
-                                                          size_t parent_ctx_idx,
-                                                          const lang::Expr* conn_expr) const {
-  lang::ElaboratedSignal out = port;
-  const ScopeContext& pctx = scopes_[parent_ctx_idx];
-  const std::string lookup_name = [&]() -> std::string {
-    if (conn_expr == nullptr) {
-      return port.name;
-    }
-    if (const auto* id = std::get_if<lang::IdentExpr>(&conn_expr->node);
-        id != nullptr && id->package_scope.empty() && id->scope_chain.empty()) {
-      return id->name;
-    }
-    return {};
-  }();
-
-  if (!lookup_name.empty()) {
-    if (const auto tit = pctx.signal_types.find(lookup_name); tit != pctx.signal_types.end()) {
-      out.type = tit->second;
-      out.type.net_kind = lang::NetKind::kNone;
-      return out;
-    }
-  }
-  if (conn_expr != nullptr) {
-    const uint32_t w = InferAstExprWidth(*conn_expr, parent_ctx_idx, nullptr);
-    if (w > 1u) {
-      out.type.width = w;
-      out.type.msb = static_cast<int32_t>(w - 1u);
-      out.type.lsb = 0;
-    }
-  }
-  return out;
-}
-
-std::optional<std::pair<SignalId, ir::IrEdge>> Lowerer::ResolveSampledFuncClock(
-    const lang::EventControl* explicit_ev, std::optional<size_t> sidx) const {
-  if (explicit_ev != nullptr && !explicit_ev->terms.empty() && sidx.has_value()) {
-    const lang::EventTerm& term = explicit_ev->terms[0];
-    if (term.expr != nullptr) {
-      if (const auto* id = std::get_if<lang::IdentExpr>(&term.expr->node); id != nullptr) {
-        if (const auto sid = LookupScopeSignal(*sidx, id->name); sid.has_value()) {
-          return std::make_pair(*sid, ConvertEdgeKind(term.edge));
-        }
-      }
-    }
-  }
-  if (current_proc_clock_.has_value()) {
-    return current_proc_clock_;
-  }
-  if (sidx.has_value()) {
-    const auto cb_idx = scopes_[*sidx].default_clocking_idx;
-    if (cb_idx.has_value()) {
-      const ir::SimClockingBlock& cb = design_.clockings[*cb_idx];
-      if (cb.clock_sig.IsValid()) {
-        return std::make_pair(cb.clock_sig, cb.clock_edge);
-      }
-    }
-  }
-  return std::nullopt;
-}
 
 Result<ir::IrExprPtr> Lowerer::LowerSvaExprWithSubst(
     const lang::Expr& expr, size_t sidx, LocalFrameBuilder* fb,
@@ -416,6 +390,25 @@ Result<ir::SvaSeqNodePtr> Lowerer::LowerSvaSeqNode(
                                    inferred_clk, depth + 1);
         fb->slot_by_name = saved_slots;
         fb->type_by_name = saved_types;
+        if (!res.has_value()) {
+          return res;
+        }
+        if (sdecl->body.clock_event.has_value() && !sdecl->body.clock_event->terms.empty()) {
+          lang::EventControl sub_ev;
+          sub_ev.is_star = sdecl->body.clock_event->is_star;
+          for (const lang::EventTerm& t : sdecl->body.clock_event->terms) {
+            sub_ev.terms.push_back(lang::EventTerm{
+                .edge = t.edge,
+                .expr = t.expr != nullptr ? CloneAndSubstExpr(*t.expr, sub_map) : nullptr,
+            });
+          }
+          if (const auto clk = ResolveSampledFuncClock(&sub_ev, sidx); clk.has_value()) {
+            auto wrapped = make_node(ir::SvaSeqNode::Kind::kClocked);
+            wrapped->clock = ir::SvaClockEvent{.sig = clk->first, .edge = clk->second};
+            wrapped->lhs = std::move(*res);
+            return wrapped;
+          }
+        }
         return res;
       }
 
@@ -491,43 +484,118 @@ Result<ir::SvaSeqNodePtr> Lowerer::LowerSvaSeqNode(
       auto n = make_node(ir::SvaSeqNode::Kind::kMatchItem);
       SVPP_ASSIGN_OR_RETURN(n->lhs, LowerSvaSeqNode(*seq.lhs, sidx, fb, named_decls, arg_subst,
                                                     inferred_clk, depth + 1));
-      for (const lang::SvaLocalAssignAst& ma : seq.match_items) {
-        const auto lit = fb->slot_by_name.find(ma.var_name);
-        if (lit == fb->slot_by_name.end()) {
-          return std::unexpected(Error::Make(
-              ErrorCode::kElaboration,
-              fmt::format("unknown SVA local variable '{}' in sequence match item", ma.var_name),
-              ma.loc));
+      struct OrderedMatchEntry {
+        uint32_t line = 0;
+        uint32_t col = 0;
+        size_t tie = 0;
+        bool is_call = false;
+        size_t idx = 0;
+      };
+      std::vector<OrderedMatchEntry> order;
+      order.reserve(seq.match_items.size() + seq.match_calls.size());
+      for (size_t i = 0; i < seq.match_items.size(); ++i) {
+        order.push_back(OrderedMatchEntry{
+            .line = seq.match_items[i].loc.line,
+            .col = seq.match_items[i].loc.column,
+            .tie = i,
+            .is_call = false,
+            .idx = i,
+        });
+      }
+      for (size_t i = 0; i < seq.match_calls.size(); ++i) {
+        const SourceLoc cloc = (seq.match_calls[i] != nullptr) ? seq.match_calls[i]->loc : seq.loc;
+        order.push_back(OrderedMatchEntry{
+            .line = cloc.line,
+            .col = cloc.column,
+            .tie = seq.match_items.size() + i,
+            .is_call = true,
+            .idx = i,
+        });
+      }
+      std::ranges::sort(order, [](const OrderedMatchEntry& a, const OrderedMatchEntry& b) {
+        if (a.line != b.line) {
+          return a.line < b.line;
         }
-        SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ir_rhs,
-                              LowerSvaExprWithSubst(*ma.rhs, sidx, fb, arg_subst));
-        ir::SvaLocalAssignIr item;
-        item.local_slot = lit->second;
-        if (ma.compound_op.has_value()) {
-          item.compound_op = ConvertBinaryOp(*ma.compound_op);
+        if (a.col != b.col) {
+          return a.col < b.col;
         }
-        item.rhs = std::move(ir_rhs);
-        n->match_items.push_back(std::move(item));
+        return a.tie < b.tie;
+      });
+      for (const OrderedMatchEntry& oe : order) {
+        if (!oe.is_call) {
+          const lang::SvaLocalAssignAst& ma = seq.match_items[oe.idx];
+          const auto lit = fb->slot_by_name.find(ma.var_name);
+          if (lit == fb->slot_by_name.end()) {
+            return std::unexpected(Error::Make(
+                ErrorCode::kElaboration,
+                fmt::format("unknown SVA local variable '{}' in sequence match item", ma.var_name),
+                ma.loc));
+          }
+          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ir_rhs,
+                                LowerSvaExprWithSubst(*ma.rhs, sidx, fb, arg_subst));
+          ir::SvaLocalAssignIr item;
+          item.local_slot = lit->second;
+          if (ma.compound_op.has_value()) {
+            item.compound_op = ConvertBinaryOp(*ma.compound_op);
+          }
+          item.rhs = std::move(ir_rhs);
+          n->match_items.push_back(std::move(item));
+        } else if (seq.match_calls[oe.idx] != nullptr) {
+          const lang::Expr* call_e = seq.match_calls[oe.idx].get();
+          lang::ExprPtr subst_call;
+          if (!arg_subst.empty()) {
+            subst_call = CloneAndSubstExpr(*call_e, arg_subst);
+            if (subst_call != nullptr) {
+              call_e = subst_call.get();
+            }
+          }
+          SVPP_ASSIGN_OR_RETURN(ir::IrStmtPtr call_stmt, LowerExprAsStmt(*call_e, sidx, fb, {}));
+          ir::SvaLocalAssignIr item;
+          item.call_stmt = std::move(call_stmt);
+          n->match_items.push_back(std::move(item));
+        }
       }
       return n;
     }
 
     case lang::SvaSeqExpr::Kind::kClocked: {
-      if (seq.clock_event.has_value() && !inferred_clk.has_value()) {
-        inferred_clk = lang::EventControl{};
-        inferred_clk->is_star = seq.clock_event->is_star;
+      std::optional<lang::EventControl> local_clk;
+      if (seq.clock_event.has_value()) {
+        local_clk = lang::EventControl{};
+        local_clk->is_star = seq.clock_event->is_star;
         for (const lang::EventTerm& t : seq.clock_event->terms) {
-          inferred_clk->terms.push_back(lang::EventTerm{
+          local_clk->terms.push_back(lang::EventTerm{
               .edge = t.edge,
               .expr = t.expr != nullptr ? CloneAndSubstExpr(*t.expr, arg_subst) : nullptr,
           });
+        }
+        if (!inferred_clk.has_value()) {
+          inferred_clk = lang::EventControl{};
+          inferred_clk->is_star = local_clk->is_star;
+          for (const lang::EventTerm& t : local_clk->terms) {
+            inferred_clk->terms.push_back(lang::EventTerm{
+                .edge = t.edge,
+                .expr = t.expr != nullptr ? CloneAndSubstExpr(*t.expr, {}) : nullptr,
+            });
+          }
         }
       }
       if (seq.lhs == nullptr) {
         return std::unexpected(
             Error::Make(ErrorCode::kElaboration, "empty clocked SVA sequence", seq.loc));
       }
-      return LowerSvaSeqNode(*seq.lhs, sidx, fb, named_decls, arg_subst, inferred_clk, depth + 1);
+      SVPP_ASSIGN_OR_RETURN(
+          ir::SvaSeqNodePtr inner,
+          LowerSvaSeqNode(*seq.lhs, sidx, fb, named_decls, arg_subst, inferred_clk, depth + 1));
+      if (local_clk.has_value()) {
+        if (const auto clk = ResolveSampledFuncClock(&*local_clk, sidx); clk.has_value()) {
+          auto wrapped = make_node(ir::SvaSeqNode::Kind::kClocked);
+          wrapped->clock = ir::SvaClockEvent{.sig = clk->first, .edge = clk->second};
+          wrapped->lhs = std::move(inner);
+          return wrapped;
+        }
+      }
+      return inner;
     }
   }
   return std::unexpected(Error::Make(ErrorCode::kInternal, "unhandled SvaSeqExpr kind", seq.loc));
@@ -637,6 +705,25 @@ Result<ir::SvaPropNodePtr> Lowerer::LowerSvaPropNode(
                                inferred_disable, async_abort_signals, depth + 1);
           fb->slot_by_name = saved_slots;
           fb->type_by_name = saved_types;
+          if (!res.has_value()) {
+            return res;
+          }
+          if (pdecl->body.clock_event.has_value() && !pdecl->body.clock_event->terms.empty()) {
+            lang::EventControl sub_ev;
+            sub_ev.is_star = pdecl->body.clock_event->is_star;
+            for (const lang::EventTerm& t : pdecl->body.clock_event->terms) {
+              sub_ev.terms.push_back(lang::EventTerm{
+                  .edge = t.edge,
+                  .expr = t.expr != nullptr ? CloneAndSubstExpr(*t.expr, sub_map) : nullptr,
+              });
+            }
+            if (const auto clk = ResolveSampledFuncClock(&sub_ev, sidx); clk.has_value()) {
+              auto wrapped = make_prop(ir::SvaPropNode::Kind::kClocked);
+              wrapped->clock = ir::SvaClockEvent{.sig = clk->first, .edge = clk->second};
+              wrapped->lhs = std::move(*res);
+              return wrapped;
+            }
+          }
           return res;
         }
       }
@@ -820,22 +907,44 @@ Result<ir::SvaPropNodePtr> Lowerer::LowerSvaPropNode(
     }
 
     case lang::SvaPropExpr::Kind::kClocked: {
-      if (prop.clock_event.has_value() && !inferred_clk.has_value()) {
-        inferred_clk = lang::EventControl{};
-        inferred_clk->is_star = prop.clock_event->is_star;
+      std::optional<lang::EventControl> local_clk;
+      if (prop.clock_event.has_value()) {
+        local_clk = lang::EventControl{};
+        local_clk->is_star = prop.clock_event->is_star;
         for (const lang::EventTerm& t : prop.clock_event->terms) {
-          inferred_clk->terms.push_back(lang::EventTerm{
+          local_clk->terms.push_back(lang::EventTerm{
               .edge = t.edge,
               .expr = t.expr != nullptr ? CloneAndSubstExpr(*t.expr, arg_subst) : nullptr,
           });
+        }
+        if (!inferred_clk.has_value()) {
+          inferred_clk = lang::EventControl{};
+          inferred_clk->is_star = local_clk->is_star;
+          for (const lang::EventTerm& t : local_clk->terms) {
+            inferred_clk->terms.push_back(lang::EventTerm{
+                .edge = t.edge,
+                .expr = t.expr != nullptr ? CloneAndSubstExpr(*t.expr, {}) : nullptr,
+            });
+          }
         }
       }
       if (prop.lhs == nullptr) {
         return std::unexpected(
             Error::Make(ErrorCode::kElaboration, "empty clocked SVA property", prop.loc));
       }
-      return LowerSvaPropNode(*prop.lhs, sidx, fb, named_decls, arg_subst, inferred_clk,
-                              inferred_disable, async_abort_signals, depth + 1);
+      SVPP_ASSIGN_OR_RETURN(
+          ir::SvaPropNodePtr inner,
+          LowerSvaPropNode(*prop.lhs, sidx, fb, named_decls, arg_subst, inferred_clk,
+                           inferred_disable, async_abort_signals, depth + 1));
+      if (local_clk.has_value()) {
+        if (const auto clk = ResolveSampledFuncClock(&*local_clk, sidx); clk.has_value()) {
+          auto wrapped = make_prop(ir::SvaPropNode::Kind::kClocked);
+          wrapped->clock = ir::SvaClockEvent{.sig = clk->first, .edge = clk->second};
+          wrapped->lhs = std::move(inner);
+          return wrapped;
+        }
+      }
+      return inner;
     }
   }
   return std::unexpected(Error::Make(ErrorCode::kInternal, "unhandled SvaPropExpr kind", prop.loc));
@@ -1014,8 +1123,8 @@ Status Lowerer::LowerScopeAssertionsFull(size_t sidx) {
       ir_a.clock_edge = ConvertEdgeKind(term.edge);
       if (term.expr != nullptr) {
         if (const auto* cid = std::get_if<lang::IdentExpr>(&term.expr->node); cid != nullptr) {
-          if (const auto csig = ctx.signals.find(cid->name); csig != ctx.signals.end()) {
-            ir_a.clock_sig = csig->second;
+          if (const auto csig = LookupScopeSignal(sidx, cid->name); csig.has_value()) {
+            ir_a.clock_sig = *csig;
           }
         }
       }
@@ -1024,6 +1133,9 @@ Status Lowerer::LowerScopeAssertionsFull(size_t sidx) {
       ir_a.clock_sig = cb.clock_sig;
       ir_a.clock_edge = cb.clock_edge;
     }
+
+    const ir::SvaClockEvent primary_clk{.sig = ir_a.clock_sig, .edge = ir_a.clock_edge};
+    CollectPropExtraClocks(ir_a.root_prop.get(), primary_clk, ir_a.extra_clocks);
 
     if (inferred_disable == nullptr && ctx.elab->default_disable_iff != nullptr &&
         ctx.elab->default_disable_iff->cond != nullptr) {

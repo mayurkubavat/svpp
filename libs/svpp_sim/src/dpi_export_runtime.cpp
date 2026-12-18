@@ -14,6 +14,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <vector>
 
@@ -271,6 +272,391 @@ Result<Logic4> Kernel::InvokeSubprogramFull(uint32_t subprogram_id, std::vector<
     return Logic4::Zero(1);
   }
   return flocs[sub.return_slot].Resize(sub.return_width, sub.return_signed);
+}
+
+Result<DpiArgVal> Kernel::InvokeSubprogramDpi(uint32_t subprogram_id,
+                                              std::vector<DpiArgVal>& args) {
+  if (subprogram_id >= design_.subprograms.size()) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kRuntime,
+                    fmt::format("invalid subprogram ID {} in InvokeSubprogramDpi", subprogram_id)));
+  }
+  const ir::SimSubprogram& sub = design_.subprograms[subprogram_id];
+  if (sub.is_dpi_import) {
+    return std::unexpected(Error::Make(
+        ErrorCode::kRuntime,
+        fmt::format("cannot invoke DPI import '{}' via InvokeSubprogramDpi", sub.full_path)));
+  }
+
+  if (!impl_->CheckRecursionDepth(sub.full_path, sub.loc)) {
+    if (impl_->runtime_error.has_value()) {
+      Error err = std::move(*impl_->runtime_error);
+      impl_->runtime_error.reset();
+      return std::unexpected(std::move(err));
+    }
+    return std::unexpected(Error::Make(ErrorCode::kRuntime, "recursion depth exceeded"));
+  }
+
+  std::vector<Logic4> flocs;
+  flocs.reserve(sub.locals.size());
+  for (const ir::LocalSlotMeta& m : sub.locals) {
+    flocs.push_back(impl_->AllocInitialLocalValue(m));
+  }
+
+  if (args.size() < sub.args.size()) {
+    args.resize(sub.args.size());
+  }
+  for (size_t i = 0; i < sub.args.size(); ++i) {
+    if (sub.args[i].dir == ir::ArgDir::kOutput) {
+      continue;
+    }
+    const uint32_t slot = sub.args[i].local_slot;
+    if (slot >= flocs.size()) {
+      continue;
+    }
+    if (slot < sub.locals.size() && sub.locals[slot].hvl_kind == ir::HvlKind::kString) {
+      flocs[slot] = Logic4::FromU64(64u, impl_->InternLocalString(args[i].str), false);
+    } else if (sub.args[i].is_real || sub.args[i].dpi_type == ir::DpiTypeKind::kReal ||
+               sub.args[i].dpi_type == ir::DpiTypeKind::kShortReal) {
+      const double rv =
+          args[i].is_real
+              ? args[i].real_val
+              : std::bit_cast<double>(args[i].bits.Resize(64, false).ToU64().value_or(0));
+      flocs[slot] = Logic4::FromU64(64u, std::bit_cast<uint64_t>(rv), false);
+    } else {
+      flocs[slot] = args[i].bits.Resize(sub.args[i].width, sub.args[i].is_signed);
+    }
+  }
+
+  StateBuffer* prev_mut = impl_->mut_state_for_calls_;
+  const auto* prev_local_metas = impl_->current_local_metas_;
+  std::vector<Logic4>* prev_caller_locs = impl_->caller_locals_for_calls_;
+  const std::vector<Logic4>* prev_locals_base = impl_->current_locals_base_;
+  std::vector<uint32_t>* prev_shared_cells = impl_->current_shared_cells_;
+  const std::string_view prev_sub_path = impl_->current_subprogram_full_path_;
+  const std::optional<uint32_t> prev_sub_id = impl_->current_subprogram_id_;
+  const ScopeId prev_exec_scope = impl_->current_exec_scope_;
+  const auto* prev_refs = impl_->active_ref_bindings_;
+
+  struct ScopedDepthGuard {
+    uint32_t& d;
+    explicit ScopedDepthGuard(uint32_t& depth) noexcept : d(depth) { ++d; }
+    ~ScopedDepthGuard() noexcept { --d; }
+  } depth_guard{impl_->sync_call_depth};
+
+  std::vector<uint32_t> flocs_shared_cells;
+  impl_->mut_state_for_calls_ = &state_;
+  impl_->current_local_metas_ = &sub.locals;
+  impl_->caller_locals_for_calls_ = &flocs;
+  impl_->current_locals_base_ = &flocs;
+  impl_->current_shared_cells_ = &flocs_shared_cells;
+  impl_->current_subprogram_full_path_ = sub.full_path;
+  impl_->current_subprogram_id_ = subprogram_id;
+  if (sub.owner_scope.IsValid()) {
+    impl_->current_exec_scope_ = sub.owner_scope;
+  }
+  impl_->active_ref_bindings_ = nullptr;
+
+  bool returned = false;
+  bool broke = false;
+  bool continued = false;
+  for (const ir::IrStmtPtr& st : sub.body) {
+    impl_->ExecSyncStmt(design_, state_, *st, sub, flocs, now_, impl_->sync_call_depth, returned,
+                        broke, continued);
+    if (returned || impl_->runtime_error.has_value() || impl_->stop_requested) {
+      break;
+    }
+  }
+
+  impl_->active_ref_bindings_ = prev_refs;
+  impl_->current_exec_scope_ = prev_exec_scope;
+  impl_->current_subprogram_id_ = prev_sub_id;
+  impl_->current_subprogram_full_path_ = prev_sub_path;
+  impl_->current_shared_cells_ = prev_shared_cells;
+  impl_->current_locals_base_ = prev_locals_base;
+  impl_->caller_locals_for_calls_ = prev_caller_locs;
+  impl_->current_local_metas_ = prev_local_metas;
+  impl_->mut_state_for_calls_ = prev_mut;
+
+  if (impl_->runtime_error.has_value()) {
+    Error err = std::move(*impl_->runtime_error);
+    impl_->runtime_error.reset();
+    return std::unexpected(std::move(err));
+  }
+
+  for (size_t i = 0; i < sub.args.size(); ++i) {
+    if (sub.args[i].dir == ir::ArgDir::kInput) {
+      continue;
+    }
+    const uint32_t slot = sub.args[i].local_slot;
+    if (slot >= flocs.size()) {
+      continue;
+    }
+    if (slot < sub.locals.size() && sub.locals[slot].hvl_kind == ir::HvlKind::kString) {
+      args[i].is_string = true;
+      args[i].str = impl_->LookupLocalString(flocs[slot].ToU64().value_or(0));
+    } else if (sub.args[i].is_real || sub.args[i].dpi_type == ir::DpiTypeKind::kReal ||
+               sub.args[i].dpi_type == ir::DpiTypeKind::kShortReal) {
+      args[i].is_real = true;
+      args[i].real_val = std::bit_cast<double>(flocs[slot].Resize(64, false).ToU64().value_or(0));
+      args[i].bits = flocs[slot].Resize(64, false);
+    } else {
+      args[i].bits = flocs[slot].Resize(sub.args[i].width, sub.args[i].is_signed);
+    }
+  }
+
+  DpiArgVal ret;
+  if (sub.returns_void || sub.is_task || sub.return_slot >= flocs.size()) {
+    ret.bits = Logic4::Zero(1);
+    return ret;
+  }
+  if (sub.return_slot < sub.locals.size() &&
+      sub.locals[sub.return_slot].hvl_kind == ir::HvlKind::kString) {
+    ret.is_string = true;
+    ret.str = impl_->LookupLocalString(flocs[sub.return_slot].ToU64().value_or(0));
+    ret.bits = Logic4::Zero(1);
+    return ret;
+  }
+  if (sub.return_is_real || sub.return_dpi_type == ir::DpiTypeKind::kReal ||
+      sub.return_dpi_type == ir::DpiTypeKind::kShortReal) {
+    ret.is_real = true;
+    ret.real_val =
+        std::bit_cast<double>(flocs[sub.return_slot].Resize(64, false).ToU64().value_or(0));
+    ret.bits = flocs[sub.return_slot].Resize(64, false);
+    return ret;
+  }
+  ret.bits = flocs[sub.return_slot].Resize(sub.return_width, sub.return_signed);
+  return ret;
+}
+
+std::vector<DpiArgVal> Kernel::Impl::BuildDpiCallArgs(const ir::SimDesign& design,
+                                                      const StateBuffer& state,
+                                                      const ir::SimSubprogram& sub,
+                                                      const std::vector<ir::IrExprPtr>& args,
+                                                      const std::vector<Logic4>& caller_locals,
+                                                      uint64_t now, uint32_t rec_depth) {
+  std::vector<DpiArgVal> dpi_args;
+  dpi_args.reserve(sub.args.size());
+  for (size_t i = 0; i < sub.args.size(); ++i) {
+    DpiArgVal dv;
+    const bool arg_is_real = sub.args[i].is_real ||
+                             sub.args[i].dpi_type == ir::DpiTypeKind::kReal ||
+                             sub.args[i].dpi_type == ir::DpiTypeKind::kShortReal;
+    if (sub.args[i].is_open_array && i < args.size()) {
+      (void)MarshalDpiOpenArrayIn(design, state, sub.args[i], *args[i], caller_locals, now,
+                                  rec_depth, dv);
+    } else if (sub.args[i].dir != ir::ArgDir::kOutput && i < args.size()) {
+      const EvalVal av =
+          EvalExpr(design, state, *args[i], caller_locals, now, rec_depth + 1, sub.args[i].width);
+      dv.is_string = av.is_string || (sub.args[i].dpi_type == ir::DpiTypeKind::kString);
+      dv.is_real = av.is_real || arg_is_real;
+      dv.real_val = dv.is_real ? EvalValAsDouble(av) : 0.0;
+      dv.str = av.str;
+      dv.bits = dv.is_real ? Logic4::FromU64(64, std::bit_cast<uint64_t>(dv.real_val), false)
+                           : av.logic.Resize(sub.args[i].width, sub.args[i].is_signed);
+    } else {
+      dv.is_string = (sub.args[i].dpi_type == ir::DpiTypeKind::kString);
+      dv.is_real = arg_is_real;
+    }
+    dpi_args.push_back(std::move(dv));
+  }
+  return dpi_args;
+}
+
+std::string_view Kernel::Impl::ResolveDpiCallScope(const ir::SimDesign& design,
+                                                   const ir::SimSubprogram& sub) const noexcept {
+  if (sub.dpi_scope.IsValid() && sub.dpi_scope.Index() < design.scopes.size()) {
+    return design.scopes[sub.dpi_scope.Index()].full_path;
+  }
+  if (current_exec_scope_.IsValid() && current_exec_scope_.Index() < design.scopes.size()) {
+    return design.scopes[current_exec_scope_.Index()].full_path;
+  }
+  if (current_proc_.IsValid() && current_proc_.Index() < design.processes.size()) {
+    const ScopeId psc = design.processes[current_proc_.Index()].scope;
+    if (psc.IsValid() && psc.Index() < design.scopes.size()) {
+      return design.scopes[psc.Index()].full_path;
+    }
+  }
+  return {};
+}
+
+void Kernel::Impl::WritebackDpiCallOutputs(
+    const ir::SimDesign& design, StateBuffer& state, const ir::SimSubprogram& sub,
+    const std::vector<std::optional<ir::IrLvalue>>& arg_lvals, std::vector<Logic4>& caller_locals,
+    const std::vector<DpiArgVal>& dpi_args, uint64_t now) {
+  for (size_t i = 0; i < sub.args.size() && i < arg_lvals.size() && i < dpi_args.size(); ++i) {
+    const std::optional<ir::IrLvalue>& lv = arg_lvals[i];
+    if (sub.args[i].dir == ir::ArgDir::kInput || !lv.has_value()) {
+      continue;
+    }
+    if (sub.args[i].is_open_array && dpi_args[i].is_open_array) {
+      MarshalDpiOpenArrayOut(design, state, sub.args[i], *lv, caller_locals, dpi_args[i]);
+    } else if (sub.args[i].is_real || sub.args[i].dpi_type == ir::DpiTypeKind::kReal ||
+               sub.args[i].dpi_type == ir::DpiTypeKind::kShortReal) {
+      const double rv =
+          dpi_args[i].is_real
+              ? dpi_args[i].real_val
+              : std::bit_cast<double>(dpi_args[i].bits.Resize(64, false).ToU64().value_or(0));
+      CommitBlockingLvalue(design, state, *lv,
+                           Logic4::FromU64(64u, std::bit_cast<uint64_t>(rv), false), caller_locals,
+                           now, current_proc_);
+    } else {
+      CommitBlockingLvalue(
+          design, state, *lv, dpi_args[i].bits.Resize(sub.args[i].width, sub.args[i].is_signed),
+          caller_locals, now, current_proc_,
+          dpi_args[i].is_string ? std::optional<std::string_view>(dpi_args[i].str) : std::nullopt);
+    }
+  }
+}
+
+namespace {
+
+template <typename ImplT>
+void PushExportTaskFrame(ImplT& impl, const ir::SimDesign& design, ProcessId pid,
+                         uint32_t export_sub_id, const std::vector<DpiArgVal>& export_args) {
+  const ir::SimSubprogram& esub = design.subprograms[export_sub_id];
+  std::vector<Logic4> callee_locals;
+  callee_locals.reserve(esub.locals.size());
+  for (const ir::LocalSlotMeta& m : esub.locals) {
+    callee_locals.push_back(impl.AllocInitialLocalValue(m));
+  }
+  for (size_t i = 0; i < esub.args.size() && i < export_args.size(); ++i) {
+    if (esub.args[i].dir == ir::ArgDir::kOutput) {
+      continue;
+    }
+    const uint32_t slot = esub.args[i].local_slot;
+    if (slot >= callee_locals.size()) {
+      continue;
+    }
+    if (slot < esub.locals.size() && esub.locals[slot].hvl_kind == ir::HvlKind::kString) {
+      callee_locals[slot] = Logic4::FromU64(64u, impl.InternLocalString(export_args[i].str), false);
+    } else if (esub.args[i].is_real || esub.args[i].dpi_type == ir::DpiTypeKind::kReal ||
+               esub.args[i].dpi_type == ir::DpiTypeKind::kShortReal) {
+      const double rv =
+          export_args[i].is_real
+              ? export_args[i].real_val
+              : std::bit_cast<double>(export_args[i].bits.Resize(64, false).ToU64().value_or(0));
+      callee_locals[slot] = Logic4::FromU64(64u, std::bit_cast<uint64_t>(rv), false);
+    } else {
+      callee_locals[slot] = export_args[i].bits.Resize(esub.args[i].width, esub.args[i].is_signed);
+    }
+  }
+
+  typename ImplT::ExecFrame tf;
+  tf.kind = ImplT::ExecFrame::Kind::kTaskCall;
+  tf.subprogram_id = export_sub_id;
+  tf.index = 0;
+  tf.out_lvals = nullptr;
+  tf.saved_locals = std::move(impl.procs[pid.Index()].locals);
+  tf.saved_shared_local_cells = std::move(impl.procs[pid.Index()].shared_local_cells);
+  tf.saved_this = impl.procs[pid.Index()].current_this;
+  impl.procs[pid.Index()].locals = std::move(callee_locals);
+  impl.procs[pid.Index()].shared_local_cells.clear();
+  impl.procs[pid.Index()].frames.push_back(std::move(tf));
+}
+
+}  // namespace
+
+Status Kernel::Impl::StartOrResumeDpiTaskFiber(
+    const ir::SimDesign& design, StateBuffer& state, ProcessId pid, const ir::SimSubprogram& sub,
+    const std::vector<ir::IrExprPtr>& args,
+    const std::vector<std::optional<ir::IrLvalue>>& arg_lvals, uint64_t now) {
+  if (owner_kernel_ == nullptr || owner_kernel_->dpi_ == nullptr) {
+    (void)EvalDpiCall(design, state, sub, args, arg_lvals, procs[pid.Index()].locals, now, 0);
+    return runtime_error.has_value() ? std::unexpected(*runtime_error) : OkStatus();
+  }
+  std::vector<DpiArgVal> dpi_args =
+      BuildDpiCallArgs(design, state, sub, args, procs[pid.Index()].locals, now, 0);
+  const std::string_view scope_path = ResolveDpiCallScope(design, sub);
+
+  DpiFiberYield first_yield;
+  auto session = owner_kernel_->dpi_->StartImportTaskFiber(sub, scope_path, dpi_args, first_yield);
+  if (session == nullptr) {
+    // Dispatcher does not require fiber execution; fall back to synchronous DPI call.
+    (void)EvalDpiCall(design, state, sub, args, arg_lvals, procs[pid.Index()].locals, now, 0);
+    return runtime_error.has_value() ? std::unexpected(*runtime_error) : OkStatus();
+  }
+
+  if (first_yield.kind == DpiFiberYield::Kind::kCompleted) {
+    WritebackDpiCallOutputs(design, state, sub, arg_lvals, procs[pid.Index()].locals,
+                            session->ImportArgs(), now);
+    return OkStatus();
+  }
+  if (first_yield.kind == DpiFiberYield::Kind::kError) {
+    runtime_error = first_yield.error.value_or(Error::Make(ErrorCode::kRuntime, "DPI task error"));
+    stop_requested = true;
+    return std::unexpected(*runtime_error);
+  }
+
+  if (first_yield.export_sub_id >= design.subprograms.size()) {
+    session->Abort();
+    runtime_error = Error::Make(ErrorCode::kRuntime, "invalid DPI export task subprogram ID");
+    stop_requested = true;
+    return std::unexpected(*runtime_error);
+  }
+
+  ExecFrame rf;
+  rf.kind = ExecFrame::Kind::kDpiTaskResume;
+  rf.subprogram_id = sub.id;
+  rf.out_lvals = &arg_lvals;
+  rf.dpi_fiber = std::shared_ptr<DpiTaskFiberSession>(std::move(session));
+  rf.dpi_export_sub_id = first_yield.export_sub_id;
+  procs[pid.Index()].frames.push_back(std::move(rf));
+  PushExportTaskFrame(*this, design, pid, first_yield.export_sub_id, first_yield.export_args);
+  return OkStatus();
+}
+
+Status Kernel::Impl::StepDpiTaskResumeFrame(const ir::SimDesign& design, StateBuffer& state,
+                                            ProcessId pid, uint64_t now) {
+  ExecFrame& rf = procs[pid.Index()].frames.back();
+  if (rf.dpi_fiber == nullptr) {
+    procs[pid.Index()].frames.pop_back();
+    return OkStatus();
+  }
+  const DpiFiberYield next_yield =
+      rf.dpi_fiber->ResumeFromExport(rf.dpi_export_result_args, rf.dpi_export_result_ret, false);
+  rf.dpi_export_result_args.clear();
+  rf.dpi_export_result_ret = DpiArgVal{};
+
+  if (next_yield.kind == DpiFiberYield::Kind::kCompleted) {
+    const ir::SimSubprogram& imp_sub = design.subprograms[rf.subprogram_id];
+    const auto* out_lvals = rf.out_lvals;
+    std::shared_ptr<DpiTaskFiberSession> fib = std::move(rf.dpi_fiber);
+    procs[pid.Index()].frames.pop_back();
+    if (out_lvals != nullptr) {
+      WritebackDpiCallOutputs(design, state, imp_sub, *out_lvals, procs[pid.Index()].locals,
+                              fib->ImportArgs(), now);
+    }
+    return OkStatus();
+  }
+  if (next_yield.kind == DpiFiberYield::Kind::kError) {
+    rf.dpi_fiber->Abort();
+    procs[pid.Index()].frames.pop_back();
+    runtime_error = next_yield.error.value_or(Error::Make(ErrorCode::kRuntime, "DPI task error"));
+    stop_requested = true;
+    return std::unexpected(*runtime_error);
+  }
+  if (next_yield.export_sub_id >= design.subprograms.size()) {
+    rf.dpi_fiber->Abort();
+    procs[pid.Index()].frames.pop_back();
+    runtime_error = Error::Make(ErrorCode::kRuntime, "invalid DPI export task subprogram ID");
+    stop_requested = true;
+    return std::unexpected(*runtime_error);
+  }
+  rf.dpi_export_sub_id = next_yield.export_sub_id;
+  PushExportTaskFrame(*this, design, pid, next_yield.export_sub_id, next_yield.export_args);
+  return OkStatus();
+}
+
+void Kernel::Impl::AbortAllDpiFibers() noexcept {
+  for (ProcRuntime& pr : procs) {
+    for (ExecFrame& f : pr.frames) {
+      if (f.dpi_fiber != nullptr) {
+        f.dpi_fiber->Abort();
+        f.dpi_fiber.reset();
+      }
+    }
+  }
 }
 
 }  // namespace svpp::sim

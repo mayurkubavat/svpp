@@ -254,6 +254,12 @@ void Kernel::Impl::KillProcess(ProcessId target) {
   pr.finished = true;
   pr.suspended = false;
   pr.resume_pending = false;
+  for (ExecFrame& f : pr.frames) {
+    if (f.dpi_fiber != nullptr) {
+      f.dpi_fiber->Abort();
+      f.dpi_fiber.reset();
+    }
+  }
   pr.frames.clear();
   CancelAllProcessWaits(target);
   DrainAllSemaphores();

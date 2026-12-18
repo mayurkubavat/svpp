@@ -161,6 +161,8 @@ class Lowerer {
 
   struct ClassParamEnv {
     std::unordered_map<std::string, lang::ResolvedType> type_params;
+    std::unordered_map<std::string, const lang::CompactVector<lang::RangeDim>*>
+        type_param_unpacked_dims;
     std::unordered_map<std::string, Logic4> val_params;
     std::unordered_map<std::string, std::string> str_params;
     std::unordered_map<std::string, lang::ResolvedType> typedefs;
@@ -207,6 +209,8 @@ class Lowerer {
   Status CheckMethodAccess(const ir::SimClassDef& cdef, std::string_view method_name,
                            SourceLoc loc) const;
   void DiscoverInstanceClassSpecs();
+  void InstantiateNestedClassSpec(std::string_view base_name,
+                                  const std::vector<lang::ClassParamArg>& ast_args);
   void SynthesizeDefaultConstructors();
   Status EmitOwnClassFieldInits(ClassId cid, std::optional<size_t> sidx, LocalFrameBuilder* fb,
                                 const std::string& pkg_ctx, std::vector<ir::IrStmtPtr>& out_stmts);
@@ -632,6 +636,12 @@ class Lowerer {
                                                             std::string_view var_name) const;
   [[nodiscard]] const lang::CompactVector<lang::RangeDim>* LookupTypedefUnpackedDims(
       const lang::DataType& dt, std::optional<size_t> sidx) const;
+  [[nodiscard]] const lang::CompactVector<lang::RangeDim>* EffectiveUnpackedDims(
+      const lang::DataType& dt, const lang::CompactVector<lang::RangeDim>* var_udims,
+      std::optional<size_t> sidx) const;
+  [[nodiscard]] ir::HvlKind LookupInnerElemHvlKind(
+      const lang::DataType& dt, const lang::CompactVector<lang::RangeDim>& var_udims,
+      std::optional<size_t> sidx) const;
   [[nodiscard]] Logic4 ComputeStructDefaultInit(const lang::DataType* ast_dt,
                                                 const lang::ResolvedType& rt,
                                                 std::optional<size_t> sidx,

@@ -355,32 +355,42 @@ vpiHandle vpi_register_cb(p_cb_data cb_data_p) {
     ctx->lifecycle_cbs.push_back(cb_idx);
   } else if (cb_data_p->reason == cbForce || cb_data_p->reason == cbRelease) {
     ctx->force_release_cbs.push_back(cb_idx);
+  } else if (cb_data_p->reason == cbAtStartOfSimTime) {
+    std::optional<uint64_t> abs_t;
+    if (cb_data_p->time != nullptr && cb_data_p->time->type != vpiSuppressTime) {
+      abs_t = svpp::vpi::ReadVpiTime(cb_data_p->time);
+    }
+    ctx->kernel.ScheduleAtStartOfSimTime(
+        abs_t, [ctx, cb_idx, cb_gen]() { ctx->FireOneCallback(cb_idx, cb_gen); });
+  } else if (cb_data_p->reason == cbNBASynch) {
+    const uint64_t delay = svpp::vpi::ReadVpiTime(cb_data_p->time);
+    ctx->kernel.ScheduleNbaSynch(delay,
+                                 [ctx, cb_idx, cb_gen]() { ctx->FireOneCallback(cb_idx, cb_gen); });
   } else if (cb_data_p->reason == cbAfterDelay) {
     const uint64_t delay = svpp::vpi::ReadVpiTime(cb_data_p->time);
     ctx->kernel.ScheduleAfterDelay(
         delay, [ctx, cb_idx, cb_gen]() { ctx->FireOneCallback(cb_idx, cb_gen); });
   } else if (cb_data_p->reason == cbReadWriteSynch) {
     const uint64_t delay = svpp::vpi::ReadVpiTime(cb_data_p->time);
-    if (delay == 0u) {
-      ctx->kernel.ScheduleReadWriteSynch(
-          [ctx, cb_idx, cb_gen]() { ctx->FireOneCallback(cb_idx, cb_gen); });
-    } else {
-      ctx->kernel.ScheduleAfterDelay(delay, [ctx, cb_idx, cb_gen]() {
-        ctx->kernel.ScheduleReadWriteSynch(
-            [ctx, cb_idx, cb_gen]() { ctx->FireOneCallback(cb_idx, cb_gen); });
-      });
+    if (delay == 0u && ctx->in_read_only_synch) {
+      ctx->DeactivateCallback(cb_idx, /*recycle_handle=*/true);
+      ctx->RecordError(vpiError, "VPI_RO_SYNCH",
+                       "cbReadWriteSynch with delay 0 is illegal during cbReadOnlySynch");
+      return nullptr;
     }
+    ctx->kernel.ScheduleReadWriteSynchAfterDelay(
+        delay, [ctx, cb_idx, cb_gen]() { ctx->FireOneCallback(cb_idx, cb_gen); });
   } else if (cb_data_p->reason == cbReadOnlySynch) {
     const uint64_t delay = svpp::vpi::ReadVpiTime(cb_data_p->time);
-    if (delay == 0u) {
-      ctx->kernel.ScheduleReadOnlySynch(
-          [ctx, cb_idx, cb_gen]() { ctx->FireOneCallback(cb_idx, cb_gen); });
-    } else {
-      ctx->kernel.ScheduleAfterDelay(delay, [ctx, cb_idx, cb_gen]() {
-        ctx->kernel.ScheduleReadOnlySynch(
-            [ctx, cb_idx, cb_gen]() { ctx->FireOneCallback(cb_idx, cb_gen); });
-      });
+    ctx->kernel.ScheduleReadOnlySynchAfterDelay(
+        delay, [ctx, cb_idx, cb_gen]() { ctx->FireOneCallback(cb_idx, cb_gen); });
+  } else if (cb_data_p->reason == cbAtEndOfSimTime) {
+    std::optional<uint64_t> abs_t;
+    if (cb_data_p->time != nullptr && cb_data_p->time->type != vpiSuppressTime) {
+      abs_t = svpp::vpi::ReadVpiTime(cb_data_p->time);
     }
+    ctx->kernel.ScheduleAtEndOfSimTime(
+        abs_t, [ctx, cb_idx, cb_gen]() { ctx->FireOneCallback(cb_idx, cb_gen); });
   } else if (cb_data_p->reason == cbNextSimTime) {
     ctx->kernel.ScheduleNextSimTime(
         [ctx, cb_idx, cb_gen]() { ctx->FireOneCallback(cb_idx, cb_gen); });

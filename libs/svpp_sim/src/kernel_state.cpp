@@ -157,8 +157,26 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
       owner_kernel_ != nullptr) {
     const Bit4 old_lsb = old_val.Bit(0);
     const Bit4 new_lsb = new_val.Bit(0);
+    auto record_fired_clk = [&](ir::IrEdge edge) {
+      const ir::SvaClockEvent ev{.sig = sig, .edge = edge};
+      if (std::ranges::find(fired_sva_clocks, ev) == fired_sva_clocks.end()) {
+        fired_sva_clocks.push_back(ev);
+      }
+    };
     for (uint32_t aid : sva_by_clock[sig.Index()]) {
-      if (MatchesEdge(owner_kernel_->design_.assertions[aid].clock_edge, old_lsb, new_lsb)) {
+      const ir::SimConcurrentAssert& a = owner_kernel_->design_.assertions[aid];
+      bool matched_any = false;
+      if (a.clock_sig == sig && MatchesEdge(a.clock_edge, old_lsb, new_lsb)) {
+        record_fired_clk(a.clock_edge);
+        matched_any = true;
+      }
+      for (const ir::SvaClockEvent& ec : a.extra_clocks) {
+        if (ec.sig == sig && MatchesEdge(ec.edge, old_lsb, new_lsb)) {
+          record_fired_clk(ec.edge);
+          matched_any = true;
+        }
+      }
+      if (matched_any) {
         if (std::ranges::find(pending_sva_ticks, aid) == pending_sva_ticks.end()) {
           pending_sva_ticks.push_back(aid);
         }

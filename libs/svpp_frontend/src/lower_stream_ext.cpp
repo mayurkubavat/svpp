@@ -382,8 +382,18 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerBitsCall(const lang::CallE
         current_class_.Index() < class_pkg_by_id_.size()) {
       target_pkg = class_pkg_by_id_[current_class_.Index()];
     }
-    if (!target_pkg.empty()) {
-      if (const auto pit = elab_.packages.find(target_pkg); pit != elab_.packages.end()) {
+    auto search_pkg_typedef =
+        [&](const std::string& pname) -> std::optional<Result<ir::IrExprPtr>> {
+      if (const auto ptit = elab_.package_typedefs.find(pname);
+          ptit != elab_.package_typedefs.end()) {
+        if (const auto tit = ptit->second.find(id->name); tit != ptit->second.end()) {
+          return std::make_unique<ir::IrExpr>(ir::IrExpr{
+              .node = ir::ConstExpr{.value = Logic4::FromU64(32u, tit->second.width, true)},
+              .loc = loc,
+          });
+        }
+      }
+      if (const auto pit = elab_.packages.find(pname); pit != elab_.packages.end()) {
         for (const lang::ModuleItem& pitem : pit->second->items) {
           if (const auto* td = std::get_if<lang::TypedefDecl>(&pitem.node);
               td != nullptr && td->name == id->name) {
@@ -392,6 +402,32 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerBitsCall(const lang::CallE
                 .node = ir::ConstExpr{.value = Logic4::FromU64(32u, rt.width, true)},
                 .loc = loc,
             });
+          }
+        }
+      }
+      return std::nullopt;
+    };
+    if (!target_pkg.empty()) {
+      if (auto found = search_pkg_typedef(target_pkg); found.has_value()) {
+        return found;
+      }
+      if (const auto pit = elab_.packages.find(target_pkg);
+          pit != elab_.packages.end() && pit->second != nullptr) {
+        for (const lang::ModuleItem& pitem : pit->second->items) {
+          if (const auto* imp = std::get_if<lang::ImportDecl>(&pitem.node);
+              imp != nullptr && (imp->symbol_name == "*" || imp->symbol_name == id->name)) {
+            if (auto found = search_pkg_typedef(imp->package_name); found.has_value()) {
+              return found;
+            }
+          }
+        }
+      }
+    }
+    if (id->package_scope.empty()) {
+      for (const lang::ImportDecl& imp : elab_.unit_imports) {
+        if (imp.symbol_name == "*" || imp.symbol_name == id->name) {
+          if (auto found = search_pkg_typedef(imp.package_name); found.has_value()) {
+            return found;
           }
         }
       }

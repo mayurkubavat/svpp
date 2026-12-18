@@ -124,7 +124,9 @@ inline bool IsHandleVpiAllowed(const ir::SimDesign& design, const HandleObj& obj
   }
 }
 
-struct VpiSession::Impl final : public sim::PhaseHook, public sim::VpiCheckpointHook {
+struct VpiSession::Impl final : public sim::PhaseHook,
+                                public sim::VpiCheckpointHook,
+                                public sim::UvmHdlHook {
   static constexpr size_t kStrRingSize = 512;
   static constexpr size_t kVecRingSize = 128;
 
@@ -228,8 +230,26 @@ struct VpiSession::Impl final : public sim::PhaseHook, public sim::VpiCheckpoint
   }
   Result<std::vector<uint8_t>> SerializeMetadata() const noexcept override;
   Status RestoreMetadata(std::span<const uint8_t> data, uint64_t restored_time) noexcept override;
+
+  // IEEE 1800.2-2020 §21 VPI-backed UVM HDL backdoor overrides (`vpi_uvm_hdl.cpp`).
+  bool CheckPath(std::string_view path) override;
+  std::optional<Logic4> Read(std::string_view path, uint32_t out_width) override;
+  bool Deposit(std::string_view path, const Logic4& value) override;
+  bool Force(std::string_view path, const Logic4& value) override;
+  bool Release(std::string_view path) override;
+  std::optional<Logic4> ReleaseAndRead(std::string_view path, uint32_t out_width) override;
 };
 
 VpiSession::Impl*& ActiveVpiImpl() noexcept;
+void RetainUvmHdlSymbols() noexcept;
 
 }  // namespace svpp::vpi
+
+extern "C" {
+int uvm_hdl_check_path(const char* path);
+int uvm_hdl_read(const char* path, p_vpi_vecval_vpi value);
+int uvm_hdl_deposit(const char* path, const s_vpi_vecval_vpi* value);
+int uvm_hdl_force(const char* path, const s_vpi_vecval_vpi* value);
+int uvm_hdl_release(const char* path);
+int uvm_hdl_release_and_read(const char* path, p_vpi_vecval_vpi value);
+}

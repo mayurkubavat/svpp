@@ -127,10 +127,12 @@ class DpiScopeTable {
 /// C->SV `export "DPI-C"` scalar callback registry.
 using ExportCallback = std::function<int64_t(int64_t)>;
 
-/// Full multi-arg / 4-state / output-writeback C->SV export entry metadata.
+/// Full multi-arg / 4-state / IEEE-754 / output-writeback C->SV export entry metadata.
 struct ExportFullEntry {
+  uint32_t subprogram_id = 0;
   const ir::SimSubprogram* sub = nullptr;
   std::function<Result<Logic4>(std::vector<Logic4>&)> invoke;
+  std::function<Result<sim::DpiArgVal>(std::vector<sim::DpiArgVal>&)> invoke_dpi;
 };
 
 void RegisterExportCallback(std::string name, ExportCallback cb);
@@ -167,6 +169,13 @@ class DpiRuntime final : public sim::DpiDispatcher {
   [[nodiscard]] Result<sim::DpiArgVal> CallImport(const ir::SimSubprogram& sub,
                                                   std::string_view scope_path,
                                                   std::vector<sim::DpiArgVal>& args) override;
+  [[nodiscard]] std::unique_ptr<sim::DpiTaskFiberSession> StartImportTaskFiber(
+      const ir::SimSubprogram& sub, std::string_view scope_path, std::vector<sim::DpiArgVal>& args,
+      sim::DpiFiberYield& first_yield) override;
+
+  /// Returns a real callable C function pointer shim for an attached `export "DPI-C"` symbol
+  /// (honoring `svSetScope`/`svGetScope` and full IEEE 1800 §35 C ABI types).
+  [[nodiscard]] void* GetExportShim(std::string_view c_name) const noexcept;
   [[nodiscard]] Result<std::vector<uint8_t>> SerializeMetadata() const noexcept override;
   [[nodiscard]] Status RestoreMetadata(std::span<const uint8_t> data) noexcept override;
 

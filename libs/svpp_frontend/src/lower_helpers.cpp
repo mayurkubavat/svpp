@@ -78,6 +78,20 @@ std::optional<uint32_t> Lowerer::ResolveSubprogram(const std::string& pkg_scope,
         sit != scopes_[*sidx].subprograms.end()) {
       return sit->second;
     }
+    if (scopes_[*sidx].elab != nullptr && scopes_[*sidx].elab->decl != nullptr) {
+      for (const lang::ModuleItem& item : scopes_[*sidx].elab->decl->items) {
+        const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
+        if (imp == nullptr || (imp->symbol_name != "*" && imp->symbol_name != name)) {
+          continue;
+        }
+        if (const auto pit = pkg_subprograms_.find(imp->package_name);
+            pit != pkg_subprograms_.end()) {
+          if (const auto fit = pit->second.find(name); fit != pit->second.end()) {
+            return fit->second;
+          }
+        }
+      }
+    }
   }
   if (const auto uit = unit_subprograms_.find(name); uit != unit_subprograms_.end()) {
     return uit->second;

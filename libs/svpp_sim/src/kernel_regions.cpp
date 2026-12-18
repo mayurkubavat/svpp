@@ -174,6 +174,9 @@ void Kernel::Impl::InitProgramAndSvaRuntime(const ir::SimDesign& design) {
     if (a.clock_sig.IsValid()) {
       RegisterSampleClock(tracked_sample_clocks, a.clock_sig, a.clock_edge);
     }
+    for (const ir::SvaClockEvent& ec : a.extra_clocks) {
+      RegisterSampleClock(tracked_sample_clocks, ec.sig, ec.edge);
+    }
     auto reg_abort = [&](SignalId s) {
       if (s.IsValid() && s.Index() < sva_by_async_abort.size()) {
         auto& vec = sva_by_async_abort[s.Index()];
@@ -713,6 +716,148 @@ Result<bool> Kernel::Impl::StepReactiveRegionSet(const ir::SimDesign& design, St
   }
 
   return false;
+}
+
+void Kernel::ScheduleAfterDelay(uint64_t delay, ExternalCallback cb) {
+  if (!cb) {
+    return;
+  }
+  if (delay == 0u) {
+    impl_->rw_synch_callbacks.push_back(std::move(cb));
+  } else {
+    impl_->time_wheel[now_ + delay].ext_callbacks.push_back(std::move(cb));
+  }
+}
+
+void Kernel::ScheduleAtStartOfSimTime(std::optional<uint64_t> abs_time, ExternalCallback cb) {
+  if (!cb) {
+    return;
+  }
+  if (!abs_time.has_value()) {
+    impl_->next_start_of_sim_time_callbacks.push_back(std::move(cb));
+    return;
+  }
+  if (*abs_time <= now_) {
+    impl_->start_of_sim_time_callbacks.push_back(std::move(cb));
+  } else {
+    impl_->time_wheel[*abs_time].start_of_sim_time_callbacks.push_back(std::move(cb));
+  }
+}
+
+void Kernel::ScheduleNbaSynch(uint64_t delay, ExternalCallback cb) {
+  if (!cb) {
+    return;
+  }
+  if (delay == 0u) {
+    impl_->nba_synch_callbacks.push_back(std::move(cb));
+  } else {
+    impl_->time_wheel[now_ + delay].nba_synch_callbacks.push_back(std::move(cb));
+  }
+}
+
+void Kernel::ScheduleReadWriteSynch(ExternalCallback cb) {
+  if (cb) {
+    impl_->rw_synch_callbacks.push_back(std::move(cb));
+  }
+}
+
+void Kernel::ScheduleReadWriteSynchAfterDelay(uint64_t delay, ExternalCallback cb) {
+  if (!cb) {
+    return;
+  }
+  if (delay == 0u) {
+    impl_->rw_synch_callbacks.push_back(std::move(cb));
+  } else {
+    impl_->time_wheel[now_ + delay].rw_synch_callbacks.push_back(std::move(cb));
+  }
+}
+
+void Kernel::ScheduleReadOnlySynch(ExternalCallback cb) {
+  if (cb) {
+    impl_->ro_synch_callbacks.push_back(std::move(cb));
+  }
+}
+
+void Kernel::ScheduleReadOnlySynchAfterDelay(uint64_t delay, ExternalCallback cb) {
+  if (!cb) {
+    return;
+  }
+  if (delay == 0u) {
+    impl_->ro_synch_callbacks.push_back(std::move(cb));
+  } else {
+    impl_->time_wheel[now_ + delay].ro_synch_callbacks.push_back(std::move(cb));
+  }
+}
+
+void Kernel::ScheduleAtEndOfSimTime(std::optional<uint64_t> abs_time, ExternalCallback cb) {
+  if (!cb) {
+    return;
+  }
+  if (!abs_time.has_value() || *abs_time <= now_) {
+    impl_->end_of_sim_time_callbacks.push_back(std::move(cb));
+  } else {
+    impl_->time_wheel[*abs_time].end_of_sim_time_callbacks.push_back(std::move(cb));
+  }
+}
+
+void Kernel::ScheduleNextSimTime(ExternalCallback cb) {
+  if (cb) {
+    impl_->next_sim_time_callbacks.push_back(std::move(cb));
+  }
+}
+
+void Kernel::RequestFinish() {
+  impl_->stop_requested = true;
+}
+
+Status Kernel::ExternalDeposit(SignalId sig, const Logic4& val) {
+  if (!sig.IsValid() || sig.Index() >= design_.signals.size()) {
+    return std::unexpected(Error::Make(ErrorCode::kSignalNotFound, "invalid SignalId"));
+  }
+  impl_->CommitSignalWrite(design_, state_, sig, val, ProcessId::Invalid());
+  return OkStatus();
+}
+
+Status Kernel::ExternalForce(SignalId sig, const Logic4& val) {
+  return impl_->ApplyForce(design_, state_, sig, val, ProcessId::Invalid());
+}
+
+Status Kernel::ExternalRelease(SignalId sig) {
+  return impl_->ApplyRelease(design_, state_, sig, ProcessId::Invalid());
+}
+
+Status Kernel::ExternalWriteArrayElem(ArrayId arr, uint32_t linear_idx, const Logic4& val) {
+  if (!arr.IsValid() || arr.Index() >= design_.arrays.size()) {
+    return std::unexpected(Error::Make(ErrorCode::kSignalNotFound, "invalid ArrayId"));
+  }
+  if (linear_idx >= design_.arrays[arr.Index()].total_elems) {
+    return std::unexpected(Error::Make(ErrorCode::kRuntime, "array element index out of bounds"));
+  }
+  impl_->CommitArrayWrite(state_, arr, linear_idx, val, std::nullopt, 0u);
+  return OkStatus();
+}
+
+std::string Kernel::ReadStringSignal(SignalId sig) const {
+  if (!sig.IsValid() || sig.Index() >= impl_->string_signals.size()) {
+    return {};
+  }
+  return impl_->string_signals[sig.Index()];
+}
+
+Status Kernel::ExternalWriteStringSignal(SignalId sig, std::string val) {
+  if (!sig.IsValid() || sig.Index() >= design_.signals.size()) {
+    return std::unexpected(Error::Make(ErrorCode::kSignalNotFound, "invalid SignalId"));
+  }
+  if (sig.Index() >= impl_->string_signals.size()) {
+    impl_->string_signals.resize(design_.signals.size());
+  }
+  const bool changed = (impl_->string_signals[sig.Index()] != val);
+  impl_->string_signals[sig.Index()] = std::move(val);
+  if (changed && hook_ != nullptr) {
+    const Logic4 cur = state_.ReadEffective(sig).value_or(Logic4::Zero(64, false));
+    hook_->OnValueChange(now_, impl_->current_delta, sig, cur, ProcessId::Invalid());
+  }
+  return OkStatus();
 }
 
 }  // namespace svpp::sim

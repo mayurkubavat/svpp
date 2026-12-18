@@ -148,6 +148,13 @@ void ApplyMatchItems(ImplT& impl, const ir::SimDesign& design, const StateBuffer
                      const std::vector<ir::SvaLocalAssignIr>& items, std::vector<Logic4>& locs,
                      uint64_t now) {
   for (const ir::SvaLocalAssignIr& ma : items) {
+    if (ma.call_stmt != nullptr) {
+      impl.pending_sva_match_calls.push_back(typename ImplT::QueuedSvaMatchCall{
+          .stmt = ma.call_stmt.get(),
+          .locals = locs,
+      });
+      continue;
+    }
     if (ma.local_slot >= locs.size() || ma.rhs == nullptr) {
       continue;
     }
@@ -233,6 +240,9 @@ void Kernel::Impl::ExecSvaActionStmt(const ir::SimDesign& design, StateBuffer& s
     } else {
       TriggerEventHandle(h, now);
     }
+  } else if (std::holds_alternative<ir::TaskCallIrStmt>(stmt->node) ||
+             std::holds_alternative<ir::HvlMethodCallIrStmt>(stmt->node)) {
+    ExecSvaMatchCallStmt(design, state, stmt, locs_ref, now);
   }
 }
 
@@ -253,6 +263,7 @@ SvaSeqRuntimePtr Kernel::Impl::MakeSvaSeqState(const ir::SvaSeqNode* node,
     case ir::SvaSeqNode::Kind::kBool:
       break;
     case ir::SvaSeqNode::Kind::kMatchItem:
+    case ir::SvaSeqNode::Kind::kClocked:
       s->lhs = MakeSvaSeqState(node->lhs.get(), s->locals);
       break;
     case ir::SvaSeqNode::Kind::kConcat:
@@ -304,6 +315,17 @@ SvaSeqStepResult Kernel::Impl::StepSvaSeq(const ir::SimDesign& design, const Sta
         res.matches.push_back(s.locals);
       }
       res.alive = false;
+      return res;
+    }
+
+    case ir::SvaSeqNode::Kind::kClocked: {
+      if (s.lhs == nullptr) {
+        return res;
+      }
+      res = StepSvaSeq(design, st, a, *s.lhs, now);
+      if (!res.alive) {
+        s.lhs.reset();
+      }
       return res;
     }
 
@@ -739,6 +761,66 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalSampledValueFunc(const ir::SimDesign& de
     return EvalVal{.is_string = false, .logic = Bool1(pb != Bit4::kOne && cb == Bit4::kOne)};
   }
   return EvalVal{.is_string = false, .logic = Bool1(pb != Bit4::kZero && cb == Bit4::kZero)};
+}
+
+void Kernel::Impl::ExecSvaMatchCallStmt(const ir::SimDesign& design, StateBuffer& state,
+                                        const ir::IrStmt* stmt, const std::vector<Logic4>& locals,
+                                        uint64_t now) {
+  if (stmt == nullptr || fatal_count != 0) {
+    return;
+  }
+  if (const auto* tc = std::get_if<ir::TaskCallIrStmt>(&stmt->node); tc != nullptr) {
+    if (tc->subprogram_id >= design.subprograms.size()) {
+      return;
+    }
+    ir::FuncCallIrExpr call;
+    call.subprogram_id = tc->subprogram_id;
+    for (const ir::IrExprPtr& a : tc->args) {
+      if (a == nullptr) {
+        continue;
+      }
+      const EvalVal av = EvalExpr(design, state, *a, locals, now, 0);
+      call.args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node = av.is_string
+                      ? ir::IrExprVariant(ir::StringConstExpr{.value = av.str})
+                      : ir::IrExprVariant(ir::ConstExpr{.value = av.logic, .is_real = av.is_real}),
+          .loc = a->loc,
+      }));
+    }
+    StateBuffer* prev_mut = mut_state_for_calls_;
+    std::vector<Logic4> mut_locs = locals;
+    std::vector<Logic4>* prev_caller_locs = caller_locals_for_calls_;
+    mut_state_for_calls_ = &state;
+    caller_locals_for_calls_ = &mut_locs;
+    (void)EvalPureOrMutatingFunc(design, state, call, mut_locs, now, 0, &tc->arg_lvals);
+    caller_locals_for_calls_ = prev_caller_locs;
+    mut_state_for_calls_ = prev_mut;
+    return;
+  }
+  if (const auto* hm = std::get_if<ir::HvlMethodCallIrStmt>(&stmt->node); hm != nullptr) {
+    StateBuffer* prev_mut = mut_state_for_calls_;
+    std::vector<Logic4> mut_locs = locals;
+    std::vector<Logic4>* prev_caller_locs = caller_locals_for_calls_;
+    mut_state_for_calls_ = &state;
+    caller_locals_for_calls_ = &mut_locs;
+    ExecSyncHvlMethodStmt(design, state, *hm, mut_locs, now, 0);
+    caller_locals_for_calls_ = prev_caller_locs;
+    mut_state_for_calls_ = prev_mut;
+    return;
+  }
+  ExecSvaActionStmt(design, state, stmt, now, &locals);
+}
+
+void Kernel::Impl::FlushPendingSvaMatchCalls(const ir::SimDesign& design, StateBuffer& state,
+                                             uint64_t now) {
+  if (pending_sva_match_calls.empty()) {
+    return;
+  }
+  std::vector<QueuedSvaMatchCall> calls = std::move(pending_sva_match_calls);
+  pending_sva_match_calls.clear();
+  for (const QueuedSvaMatchCall& c : calls) {
+    ExecSvaMatchCallStmt(design, state, c.stmt, c.locals, now);
+  }
 }
 
 }  // namespace svpp::sim

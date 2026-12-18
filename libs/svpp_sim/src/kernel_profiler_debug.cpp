@@ -538,6 +538,8 @@ HungProcessReport Kernel::InspectHungProcesses() const {
           return "task_call";
         case Impl::ExecFrame::Kind::kCycleDelay:
           return "cycle_delay";
+        case Impl::ExecFrame::Kind::kDpiTaskResume:
+          return "dpi_task";
       }
       return "frame";
     };

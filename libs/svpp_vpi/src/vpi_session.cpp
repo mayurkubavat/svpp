@@ -30,7 +30,8 @@ namespace {
 thread_local VpiSession::Impl* g_active_vpi = nullptr;
 
 bool IsOneShotReason(PLI_INT32 reason) noexcept {
-  return reason == cbAfterDelay || reason == cbReadWriteSynch || reason == cbReadOnlySynch ||
+  return reason == cbAfterDelay || reason == cbAtStartOfSimTime || reason == cbNBASynch ||
+         reason == cbReadWriteSynch || reason == cbReadOnlySynch || reason == cbAtEndOfSimTime ||
          reason == cbNextSimTime || reason == cbStartOfSimulation || reason == cbEndOfSimulation;
 }
 
@@ -397,9 +398,13 @@ VpiSession::Impl::Impl(const ir::SimDesign& d, sim::Kernel& k) : design(d), kern
   }
   BuildGenScopeHierarchy();
   kernel.SetVpiCheckpointHook(this);
+  kernel.SetUvmHdlHook(this);
 }
 
 VpiSession::Impl::~Impl() {
+  if (kernel.GetUvmHdlHook() == this) {
+    kernel.SetUvmHdlHook(nullptr);
+  }
   if (kernel.GetVpiCheckpointHook() == this) {
     kernel.SetVpiCheckpointHook(nullptr);
   }
@@ -655,7 +660,7 @@ void VpiSession::Impl::FireOneCallback(uint32_t idx, uint32_t expected_gen,
   cb.user_data = udata;
 
   const bool prev_ro = in_read_only_synch;
-  if (reason == cbReadOnlySynch) {
+  if (reason == cbReadOnlySynch || reason == cbAtEndOfSimTime) {
     in_read_only_synch = true;
   }
   (void)rtn(&cb);
@@ -1107,6 +1112,7 @@ void RetainVpiAbiSymbols() noexcept {
   anchor ^= reinterpret_cast<uintptr_t>(&vpi_get_vlog_info);
   anchor ^= reinterpret_cast<uintptr_t>(&vpi_chk_error);
   anchor ^= reinterpret_cast<uintptr_t>(&vpi_printf);
+  RetainUvmHdlSymbols();
 }
 
 }  // namespace svpp::vpi
