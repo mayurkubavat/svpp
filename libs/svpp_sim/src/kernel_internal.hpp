@@ -352,9 +352,20 @@ struct Kernel::Impl {
     std::vector<SvaNfaState> frontier;
   };
 
+  struct SvaControlState {
+    bool locked = false;
+    bool enabled = true;
+    bool pass_nonvacuous_enabled = true;
+    bool pass_vacuous_enabled = true;
+    bool fail_enabled = true;
+  };
+
   struct SvaPropAttempt {
     uint32_t start_cycle = 0;
     uint64_t start_time = 0;
+    ProcessId expect_waiter = ProcessId::Invalid();
+    const ir::IrStmt* expect_stmt = nullptr;
+    std::optional<uint64_t> skip_tick_time;
     detail::SvaPropRuntimePtr root;
   };
 
@@ -366,6 +377,7 @@ struct Kernel::Impl {
     SvaMonitorState& operator=(SvaMonitorState&&) = default;
 
     uint32_t cycle = 0;
+    SvaControlState ctl;
     std::deque<StateBuffer>
         history;  ///< Preponed state snapshots at prior clock ticks (back=prev).
     std::vector<SvaAttempt> attempts;
@@ -376,6 +388,10 @@ struct Kernel::Impl {
   };
 
   std::vector<SvaMonitorState> sva_monitors;
+  std::unordered_map<uint64_t, SvaControlState> imm_assert_ctl;
+  std::unordered_map<std::string, SvaControlState> imm_assert_label_ctl;
+  std::unordered_map<std::string, size_t> assertion_stats_index;
+  std::vector<AssertionStats> assertion_stats;
   std::vector<std::vector<uint32_t>> sva_by_clock;
   std::vector<std::vector<uint32_t>> sva_by_async_abort;
   std::vector<uint32_t> pending_sva_ticks;
@@ -387,6 +403,8 @@ struct Kernel::Impl {
   uint64_t assertions_failed = 0;
   uint64_t assertions_vacuous = 0;
   uint64_t assertions_covered = 0;
+  uint64_t assertions_disabled = 0;
+  uint64_t assertions_killed = 0;
   uint64_t error_count = 0;
   uint64_t fatal_count = 0;
   uint64_t xprop_merges = 0;
@@ -857,6 +875,8 @@ struct Kernel::Impl {
                          const std::string* sampled_display = nullptr);
   static detail::SvaSeqRuntimePtr MakeSvaSeqState(const ir::SvaSeqNode* node,
                                                   std::vector<Logic4> locals);
+  static detail::SvaPropRuntimePtr MakeSvaPropState(const ir::SvaPropNode* node,
+                                                    std::vector<Logic4> locals);
   detail::SvaSeqStepResult StepSvaSeq(const ir::SimDesign& design, const StateBuffer& st,
                                       const ir::SimConcurrentAssert& a,
                                       detail::SvaSeqRuntimeState& s, uint64_t now);
@@ -865,6 +885,17 @@ struct Kernel::Impl {
   void CheckAsyncSvaAbortsForSignal(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
                                     uint64_t now);
   void FinalizePendingSvaAtEndOfSim(const ir::SimDesign& design, StateBuffer& state, uint64_t now);
+  void ExecAssertControlStmt(const ir::SimDesign& design, StateBuffer& state,
+                             const ir::AssertControlIrStmt& node, const std::vector<Logic4>& locals,
+                             uint64_t now);
+  void ExecExpectStmt(const ir::SimDesign& design, StateBuffer& state, ProcessId pid,
+                      const ir::IrStmt* cur_stmt, const ir::ExpectIrStmt& node, uint64_t now,
+                      bool& suspended);
+  void ResumeExpectWaiter(ProcessId pid, const ir::IrStmt* action_stmt);
+  [[nodiscard]] SvaControlState GetImmAssertControl(const ir::AssertIrStmt& as,
+                                                    const std::string& resolved_label) const;
+  AssertionStats& EnsureAssertionStats(std::string_view label, std::string_view kind,
+                                       bool is_concurrent);
   void RecordSampledClockEdge(SignalId sig, const Logic4& old_val, const Logic4& new_val);
   void CommitPendingSampledClockHistory();
   EvalVal EvalSampledValueFunc(const ir::SimDesign& design, const StateBuffer& state,

@@ -212,6 +212,22 @@ class PhaseHook {
   }
 };
 
+/// Per-assertion summary statistics (IEEE 1800-2023 §16.14.8 & §20.11).
+struct AssertionStats {
+  std::string label;
+  std::string kind;  ///< `"assert"` | `"assume"` | `"cover"` | `"expect"`
+  bool is_concurrent = false;
+  uint64_t attempts = 0;
+  uint64_t nonvacuous_pass_count = 0;
+  uint64_t vacuous_pass_count = 0;
+  uint64_t fail_count = 0;
+  uint64_t cover_count = 0;
+  uint64_t disabled_count = 0;
+  uint64_t killed_count = 0;
+  uint64_t pass_action_count = 0;
+  uint64_t fail_action_count = 0;
+};
+
 struct RunResult {
   uint64_t end_time = 0;
   uint64_t delta_count = 0;
@@ -224,11 +240,14 @@ struct RunResult {
   uint64_t assertions_failed = 0;
   uint64_t assertions_vacuous = 0;
   uint64_t assertions_covered = 0;
+  uint64_t assertions_disabled = 0;
+  uint64_t assertions_killed = 0;
   uint64_t error_count = 0;
   uint64_t fatal_count = 0;
   uint64_t xprop_merges = 0;
   uint64_t xprop_2state_losses = 0;
   std::vector<AssertionEvent> assertion_events;
+  std::vector<AssertionStats> assertion_stats;
   std::vector<IllegalBinHit> illegal_bin_hits;
   std::vector<PowerDomainEvent> power_events;
   std::vector<PstTransitionEvent> pst_transitions;

@@ -87,7 +87,8 @@ struct StmtPointerTable {
               IndexStmt(b.get());
             }
           } else if constexpr (std::is_same_v<T, ir::AssertIrStmt> ||
-                               std::is_same_v<T, ir::WaitOrderIrStmt>) {
+                               std::is_same_v<T, ir::WaitOrderIrStmt> ||
+                               std::is_same_v<T, ir::ExpectIrStmt>) {
             IndexStmt(node.pass_stmt.get());
             IndexStmt(node.fail_stmt.get());
           } else if constexpr (std::is_same_v<T, ir::TaskCallIrStmt> ||

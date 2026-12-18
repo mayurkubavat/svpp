@@ -34,7 +34,12 @@ enum class PropEvalStatus : uint8_t {
   kPass,
   kVacuousPass,
   kFail,
+  kVacuousFail,
 };
+
+bool IsPropFail(PropEvalStatus s) noexcept {
+  return s == PropEvalStatus::kFail || s == PropEvalStatus::kVacuousFail;
+}
 
 const char* AssertKindStr(ir::AssertKind k) noexcept {
   if (k == ir::AssertKind::kAssume) {
@@ -42,6 +47,9 @@ const char* AssertKindStr(ir::AssertKind k) noexcept {
   }
   if (k == ir::AssertKind::kCover) {
     return "cover";
+  }
+  if (k == ir::AssertKind::kExpect) {
+    return "expect";
   }
   return "assert";
 }
@@ -103,6 +111,7 @@ std::unique_ptr<SvaPropRuntimeState> MakePropState(const ir::SvaPropNode* node,
       break;
     case ir::SvaPropNode::Kind::kAnd:
     case ir::SvaPropNode::Kind::kOr:
+    case ir::SvaPropNode::Kind::kImplies:
       p->sub_l = MakePropState<ImplT>(node->lhs.get(), p->locals);
       p->sub_r = MakePropState<ImplT>(node->rhs.get(), p->locals);
       break;
@@ -143,10 +152,19 @@ PropEvalStatus CheckPropAsyncAbort(ImplT& impl, const ir::SimDesign& design,
         return PropEvalStatus::kPending;
       }
       const PropEvalStatus s = CheckPropAsyncAbort(impl, design, live_state, *p.sub_l, now);
-      if (s == PropEvalStatus::kPass || s == PropEvalStatus::kVacuousPass) {
+      if (s == PropEvalStatus::kPass) {
         return PropEvalStatus::kFail;
       }
-      return (s == PropEvalStatus::kFail) ? PropEvalStatus::kPass : PropEvalStatus::kPending;
+      if (s == PropEvalStatus::kVacuousPass) {
+        return PropEvalStatus::kVacuousFail;
+      }
+      if (s == PropEvalStatus::kFail) {
+        return PropEvalStatus::kPass;
+      }
+      if (s == PropEvalStatus::kVacuousFail) {
+        return PropEvalStatus::kVacuousPass;
+      }
+      return PropEvalStatus::kPending;
     }
 
     case ir::SvaPropNode::Kind::kOverlapImpl:
@@ -154,7 +172,7 @@ PropEvalStatus CheckPropAsyncAbort(ImplT& impl, const ir::SimDesign& design,
       std::vector<std::unique_ptr<SvaPropRuntimeState>> kept;
       for (auto& sub : p.subs) {
         const PropEvalStatus s = CheckPropAsyncAbort(impl, design, live_state, *sub, now);
-        if (s == PropEvalStatus::kFail) {
+        if (IsPropFail(s)) {
           return PropEvalStatus::kFail;
         }
         if (s == PropEvalStatus::kPass) {
@@ -176,7 +194,7 @@ PropEvalStatus CheckPropAsyncAbort(ImplT& impl, const ir::SimDesign& design,
     case ir::SvaPropNode::Kind::kAnd: {
       if (!p.l_done && p.sub_l != nullptr) {
         const PropEvalStatus ls = CheckPropAsyncAbort(impl, design, live_state, *p.sub_l, now);
-        if (ls == PropEvalStatus::kFail) {
+        if (IsPropFail(ls)) {
           return PropEvalStatus::kFail;
         }
         if (ls != PropEvalStatus::kPending) {
@@ -187,7 +205,7 @@ PropEvalStatus CheckPropAsyncAbort(ImplT& impl, const ir::SimDesign& design,
       }
       if (!p.r_done && p.sub_r != nullptr) {
         const PropEvalStatus rs = CheckPropAsyncAbort(impl, design, live_state, *p.sub_r, now);
-        if (rs == PropEvalStatus::kFail) {
+        if (IsPropFail(rs)) {
           return PropEvalStatus::kFail;
         }
         if (rs != PropEvalStatus::kPending) {
@@ -203,33 +221,71 @@ PropEvalStatus CheckPropAsyncAbort(ImplT& impl, const ir::SimDesign& design,
     }
 
     case ir::SvaPropNode::Kind::kOr: {
+      PropEvalStatus best_pass = PropEvalStatus::kPending;
       if (p.sub_l != nullptr) {
         const PropEvalStatus ls = CheckPropAsyncAbort(impl, design, live_state, *p.sub_l, now);
-        if (ls == PropEvalStatus::kPass || ls == PropEvalStatus::kVacuousPass) {
-          return ls;
+        if (ls == PropEvalStatus::kPass) {
+          return PropEvalStatus::kPass;
         }
-        if (ls == PropEvalStatus::kFail) {
+        if (ls == PropEvalStatus::kVacuousPass) {
+          best_pass = PropEvalStatus::kVacuousPass;
+        } else if (IsPropFail(ls)) {
           p.sub_l.reset();
         }
       }
       if (p.sub_r != nullptr) {
         const PropEvalStatus rs = CheckPropAsyncAbort(impl, design, live_state, *p.sub_r, now);
-        if (rs == PropEvalStatus::kPass || rs == PropEvalStatus::kVacuousPass) {
-          return rs;
+        if (rs == PropEvalStatus::kPass) {
+          return PropEvalStatus::kPass;
         }
-        if (rs == PropEvalStatus::kFail) {
+        if (rs == PropEvalStatus::kVacuousPass) {
+          best_pass = PropEvalStatus::kVacuousPass;
+        } else if (IsPropFail(rs)) {
           p.sub_r.reset();
         }
       }
+      if (best_pass != PropEvalStatus::kPending) {
+        return best_pass;
+      }
       return (p.sub_l == nullptr && p.sub_r == nullptr) ? PropEvalStatus::kFail
                                                         : PropEvalStatus::kPending;
+    }
+
+    case ir::SvaPropNode::Kind::kImplies: {
+      if (!p.l_done && p.sub_l != nullptr) {
+        const PropEvalStatus ls = CheckPropAsyncAbort(impl, design, live_state, *p.sub_l, now);
+        if (IsPropFail(ls)) {
+          return PropEvalStatus::kVacuousPass;
+        }
+        if (ls == PropEvalStatus::kPass || ls == PropEvalStatus::kVacuousPass) {
+          p.l_done = true;
+          p.sub_l.reset();
+        }
+      }
+      if (p.sub_r != nullptr) {
+        const PropEvalStatus rs = CheckPropAsyncAbort(impl, design, live_state, *p.sub_r, now);
+        if (rs != PropEvalStatus::kPending) {
+          if (p.l_done) {
+            return rs;
+          }
+          if (rs == PropEvalStatus::kPass || rs == PropEvalStatus::kVacuousPass) {
+            p.r_done = true;
+            p.r_vac = (rs == PropEvalStatus::kVacuousPass);
+            p.sub_r.reset();
+          }
+        }
+      }
+      if (p.l_done && p.r_done) {
+        return p.r_vac ? PropEvalStatus::kVacuousPass : PropEvalStatus::kPass;
+      }
+      return PropEvalStatus::kPending;
     }
 
     case ir::SvaPropNode::Kind::kAlways: {
       std::vector<std::unique_ptr<SvaPropRuntimeState>> kept;
       for (auto& sub : p.subs) {
         const PropEvalStatus s = CheckPropAsyncAbort(impl, design, live_state, *sub, now);
-        if (s == PropEvalStatus::kFail) {
+        if (IsPropFail(s)) {
           return PropEvalStatus::kFail;
         }
         if (s == PropEvalStatus::kPending) {
@@ -256,6 +312,24 @@ PropEvalStatus CheckPropAsyncAbort(ImplT& impl, const ir::SimDesign& design,
       return PropEvalStatus::kPending;
     }
 
+    case ir::SvaPropNode::Kind::kUntil:
+    case ir::SvaPropNode::Kind::kSUntil:
+    case ir::SvaPropNode::Kind::kUntilWith:
+    case ir::SvaPropNode::Kind::kSUntilWith: {
+      for (auto& ls : p.until_lhs_subs) {
+        if (IsPropFail(CheckPropAsyncAbort(impl, design, live_state, *ls, now))) {
+          return PropEvalStatus::kFail;
+        }
+      }
+      for (auto& rs : p.until_rhs_subs) {
+        const PropEvalStatus s = CheckPropAsyncAbort(impl, design, live_state, *rs, now);
+        if (s == PropEvalStatus::kPass || s == PropEvalStatus::kVacuousPass) {
+          return PropEvalStatus::kPass;
+        }
+      }
+      return PropEvalStatus::kPending;
+    }
+
     default:
       return PropEvalStatus::kPending;
   }
@@ -263,7 +337,8 @@ PropEvalStatus CheckPropAsyncAbort(ImplT& impl, const ir::SimDesign& design,
 
 template <typename ImplT>
 PropEvalStatus StepProp(ImplT& impl, const ir::SimDesign& design, const StateBuffer& st,
-                        const ir::SimConcurrentAssert& a, SvaPropRuntimeState& p, uint64_t now) {
+                        const StateBuffer& live_st, const ir::SimConcurrentAssert& a,
+                        SvaPropRuntimeState& p, uint64_t now) {
   const ir::SvaPropNode* n = p.node;
   if (n == nullptr) {
     return PropEvalStatus::kVacuousPass;
@@ -296,8 +371,8 @@ PropEvalStatus StepProp(ImplT& impl, const ir::SimDesign& design, const StateBuf
 
       std::vector<std::unique_ptr<SvaPropRuntimeState>> next_subs;
       for (auto& sub : p.subs) {
-        const PropEvalStatus cs = StepProp(impl, design, st, a, *sub, now);
-        if (cs == PropEvalStatus::kFail) {
+        const PropEvalStatus cs = StepProp(impl, design, st, live_st, a, *sub, now);
+        if (IsPropFail(cs)) {
           return PropEvalStatus::kFail;
         }
         if (cs == PropEvalStatus::kPass) {
@@ -313,8 +388,8 @@ PropEvalStatus StepProp(ImplT& impl, const ir::SimDesign& design, const StateBuf
           p.ante_ever_matched = true;
           if (overlap) {
             auto c = MakePropState<ImplT>(n->rhs.get(), std::move(ml));
-            const PropEvalStatus cs = StepProp(impl, design, st, a, *c, now);
-            if (cs == PropEvalStatus::kFail) {
+            const PropEvalStatus cs = StepProp(impl, design, st, live_st, a, *c, now);
+            if (IsPropFail(cs)) {
               return PropEvalStatus::kFail;
             }
             if (cs == PropEvalStatus::kPass) {
@@ -345,17 +420,26 @@ PropEvalStatus StepProp(ImplT& impl, const ir::SimDesign& design, const StateBuf
       if (p.sub_l == nullptr) {
         return PropEvalStatus::kFail;
       }
-      const PropEvalStatus s = StepProp(impl, design, st, a, *p.sub_l, now);
-      if (s == PropEvalStatus::kPass || s == PropEvalStatus::kVacuousPass) {
+      const PropEvalStatus s = StepProp(impl, design, st, live_st, a, *p.sub_l, now);
+      if (s == PropEvalStatus::kPass) {
         return PropEvalStatus::kFail;
       }
-      return (s == PropEvalStatus::kFail) ? PropEvalStatus::kPass : PropEvalStatus::kPending;
+      if (s == PropEvalStatus::kVacuousPass) {
+        return PropEvalStatus::kVacuousFail;
+      }
+      if (s == PropEvalStatus::kFail) {
+        return PropEvalStatus::kPass;
+      }
+      if (s == PropEvalStatus::kVacuousFail) {
+        return PropEvalStatus::kVacuousPass;
+      }
+      return PropEvalStatus::kPending;
     }
 
     case ir::SvaPropNode::Kind::kAnd: {
       if (!p.l_done && p.sub_l != nullptr) {
-        const PropEvalStatus ls = StepProp(impl, design, st, a, *p.sub_l, now);
-        if (ls == PropEvalStatus::kFail) {
+        const PropEvalStatus ls = StepProp(impl, design, st, live_st, a, *p.sub_l, now);
+        if (IsPropFail(ls)) {
           return PropEvalStatus::kFail;
         }
         if (ls != PropEvalStatus::kPending) {
@@ -365,8 +449,8 @@ PropEvalStatus StepProp(ImplT& impl, const ir::SimDesign& design, const StateBuf
         }
       }
       if (!p.r_done && p.sub_r != nullptr) {
-        const PropEvalStatus rs = StepProp(impl, design, st, a, *p.sub_r, now);
-        if (rs == PropEvalStatus::kFail) {
+        const PropEvalStatus rs = StepProp(impl, design, st, live_st, a, *p.sub_r, now);
+        if (IsPropFail(rs)) {
           return PropEvalStatus::kFail;
         }
         if (rs != PropEvalStatus::kPending) {
@@ -382,26 +466,64 @@ PropEvalStatus StepProp(ImplT& impl, const ir::SimDesign& design, const StateBuf
     }
 
     case ir::SvaPropNode::Kind::kOr: {
+      PropEvalStatus best_pass = PropEvalStatus::kPending;
       if (p.sub_l != nullptr) {
-        const PropEvalStatus ls = StepProp(impl, design, st, a, *p.sub_l, now);
-        if (ls == PropEvalStatus::kPass || ls == PropEvalStatus::kVacuousPass) {
-          return ls;
+        const PropEvalStatus ls = StepProp(impl, design, st, live_st, a, *p.sub_l, now);
+        if (ls == PropEvalStatus::kPass) {
+          return PropEvalStatus::kPass;
         }
-        if (ls == PropEvalStatus::kFail) {
+        if (ls == PropEvalStatus::kVacuousPass) {
+          best_pass = PropEvalStatus::kVacuousPass;
+        } else if (IsPropFail(ls)) {
           p.sub_l.reset();
         }
       }
       if (p.sub_r != nullptr) {
-        const PropEvalStatus rs = StepProp(impl, design, st, a, *p.sub_r, now);
-        if (rs == PropEvalStatus::kPass || rs == PropEvalStatus::kVacuousPass) {
-          return rs;
+        const PropEvalStatus rs = StepProp(impl, design, st, live_st, a, *p.sub_r, now);
+        if (rs == PropEvalStatus::kPass) {
+          return PropEvalStatus::kPass;
         }
-        if (rs == PropEvalStatus::kFail) {
+        if (rs == PropEvalStatus::kVacuousPass) {
+          best_pass = PropEvalStatus::kVacuousPass;
+        } else if (IsPropFail(rs)) {
           p.sub_r.reset();
         }
       }
+      if (best_pass != PropEvalStatus::kPending) {
+        return best_pass;
+      }
       return (p.sub_l == nullptr && p.sub_r == nullptr) ? PropEvalStatus::kFail
                                                         : PropEvalStatus::kPending;
+    }
+
+    case ir::SvaPropNode::Kind::kImplies: {
+      if (!p.l_done && p.sub_l != nullptr) {
+        const PropEvalStatus ls = StepProp(impl, design, st, live_st, a, *p.sub_l, now);
+        if (IsPropFail(ls)) {
+          return PropEvalStatus::kVacuousPass;
+        }
+        if (ls == PropEvalStatus::kPass || ls == PropEvalStatus::kVacuousPass) {
+          p.l_done = true;
+          p.sub_l.reset();
+        }
+      }
+      if (p.sub_r != nullptr) {
+        const PropEvalStatus rs = StepProp(impl, design, st, live_st, a, *p.sub_r, now);
+        if (rs != PropEvalStatus::kPending) {
+          if (p.l_done) {
+            return rs;
+          }
+          if (rs == PropEvalStatus::kPass || rs == PropEvalStatus::kVacuousPass) {
+            p.r_done = true;
+            p.r_vac = (rs == PropEvalStatus::kVacuousPass);
+            p.sub_r.reset();
+          }
+        }
+      }
+      if (p.l_done && p.r_done) {
+        return p.r_vac ? PropEvalStatus::kVacuousPass : PropEvalStatus::kPass;
+      }
+      return PropEvalStatus::kPending;
     }
 
     case ir::SvaPropNode::Kind::kIfElse: {
@@ -417,7 +539,7 @@ PropEvalStatus StepProp(ImplT& impl, const ir::SimDesign& design, const StateBuf
           return PropEvalStatus::kVacuousPass;
         }
       }
-      return p.sub_l != nullptr ? StepProp(impl, design, st, a, *p.sub_l, now)
+      return p.sub_l != nullptr ? StepProp(impl, design, st, live_st, a, *p.sub_l, now)
                                 : PropEvalStatus::kVacuousPass;
     }
 
@@ -427,19 +549,25 @@ PropEvalStatus StepProp(ImplT& impl, const ir::SimDesign& design, const StateBuf
     case ir::SvaPropNode::Kind::kSyncRejectOn: {
       const bool is_accept = (n->kind == ir::SvaPropNode::Kind::kAcceptOn ||
                               n->kind == ir::SvaPropNode::Kind::kSyncAcceptOn);
-      if (n->cond != nullptr &&
-          impl.EvalExpr(design, st, *n->cond, p.locals, now, 0).logic.IsTrue()) {
-        return is_accept ? PropEvalStatus::kPass : PropEvalStatus::kFail;
+      const bool is_async = (n->kind == ir::SvaPropNode::Kind::kAcceptOn ||
+                             n->kind == ir::SvaPropNode::Kind::kRejectOn);
+      if (n->cond != nullptr) {
+        const bool trig_pre = impl.EvalExpr(design, st, *n->cond, p.locals, now, 0).logic.IsTrue();
+        const bool trig_live =
+            is_async && impl.EvalExpr(design, live_st, *n->cond, p.locals, now, 0).logic.IsTrue();
+        if (trig_pre || trig_live) {
+          return is_accept ? PropEvalStatus::kPass : PropEvalStatus::kFail;
+        }
       }
-      return p.sub_l != nullptr ? StepProp(impl, design, st, a, *p.sub_l, now)
+      return p.sub_l != nullptr ? StepProp(impl, design, st, live_st, a, *p.sub_l, now)
                                 : PropEvalStatus::kPass;
     }
 
     case ir::SvaPropNode::Kind::kAlways: {
       std::vector<std::unique_ptr<SvaPropRuntimeState>> kept;
       for (auto& sub : p.subs) {
-        const PropEvalStatus cs = StepProp(impl, design, st, a, *sub, now);
-        if (cs == PropEvalStatus::kFail) {
+        const PropEvalStatus cs = StepProp(impl, design, st, live_st, a, *sub, now);
+        if (IsPropFail(cs)) {
           return PropEvalStatus::kFail;
         }
         if (cs == PropEvalStatus::kPending) {
@@ -450,8 +578,8 @@ PropEvalStatus StepProp(ImplT& impl, const ir::SimDesign& design, const StateBuf
       const uint32_t rmax = n->has_range ? n->range_max : ir::kIrSvaUnbounded;
       if (p.offset >= rmin && (rmax == ir::kIrSvaUnbounded || p.offset <= rmax)) {
         auto sub = MakePropState<ImplT>(n->lhs.get(), p.locals);
-        const PropEvalStatus cs = StepProp(impl, design, st, a, *sub, now);
-        if (cs == PropEvalStatus::kFail) {
+        const PropEvalStatus cs = StepProp(impl, design, st, live_st, a, *sub, now);
+        if (IsPropFail(cs)) {
           return PropEvalStatus::kFail;
         }
         if (cs == PropEvalStatus::kPending) {
@@ -470,7 +598,7 @@ PropEvalStatus StepProp(ImplT& impl, const ir::SimDesign& design, const StateBuf
     case ir::SvaPropNode::Kind::kEventually: {
       std::vector<std::unique_ptr<SvaPropRuntimeState>> kept;
       for (auto& sub : p.subs) {
-        const PropEvalStatus cs = StepProp(impl, design, st, a, *sub, now);
+        const PropEvalStatus cs = StepProp(impl, design, st, live_st, a, *sub, now);
         if (cs == PropEvalStatus::kPass || cs == PropEvalStatus::kVacuousPass) {
           return PropEvalStatus::kPass;
         }
@@ -482,7 +610,7 @@ PropEvalStatus StepProp(ImplT& impl, const ir::SimDesign& design, const StateBuf
       const uint32_t rmax = n->has_range ? n->range_max : ir::kIrSvaUnbounded;
       if (p.offset >= rmin && (rmax == ir::kIrSvaUnbounded || p.offset <= rmax)) {
         auto sub = MakePropState<ImplT>(n->lhs.get(), p.locals);
-        const PropEvalStatus cs = StepProp(impl, design, st, a, *sub, now);
+        const PropEvalStatus cs = StepProp(impl, design, st, live_st, a, *sub, now);
         if (cs == PropEvalStatus::kPass || cs == PropEvalStatus::kVacuousPass) {
           return PropEvalStatus::kPass;
         }
@@ -506,8 +634,8 @@ PropEvalStatus StepProp(ImplT& impl, const ir::SimDesign& design, const StateBuf
                             n->kind == ir::SvaPropNode::Kind::kSUntilWith);
       std::vector<std::unique_ptr<SvaPropRuntimeState>> next_lhs;
       for (auto& ls : p.until_lhs_subs) {
-        const PropEvalStatus r = StepProp(impl, design, st, a, *ls, now);
-        if (r == PropEvalStatus::kFail) {
+        const PropEvalStatus r = StepProp(impl, design, st, live_st, a, *ls, now);
+        if (IsPropFail(r)) {
           return PropEvalStatus::kFail;
         }
         if (r == PropEvalStatus::kPending) {
@@ -519,7 +647,7 @@ PropEvalStatus StepProp(ImplT& impl, const ir::SimDesign& design, const StateBuf
       bool rhs_passed = false;
       std::vector<std::unique_ptr<SvaPropRuntimeState>> next_rhs;
       for (auto& rs : p.until_rhs_subs) {
-        const PropEvalStatus r = StepProp(impl, design, st, a, *rs, now);
+        const PropEvalStatus r = StepProp(impl, design, st, live_st, a, *rs, now);
         if (r == PropEvalStatus::kPass || r == PropEvalStatus::kVacuousPass) {
           rhs_passed = true;
         } else if (r == PropEvalStatus::kPending) {
@@ -528,7 +656,7 @@ PropEvalStatus StepProp(ImplT& impl, const ir::SimDesign& design, const StateBuf
       }
 
       auto rhs_now = MakePropState<ImplT>(n->rhs.get(), p.locals);
-      const PropEvalStatus rnow = StepProp(impl, design, st, a, *rhs_now, now);
+      const PropEvalStatus rnow = StepProp(impl, design, st, live_st, a, *rhs_now, now);
       if (rnow == PropEvalStatus::kPass || rnow == PropEvalStatus::kVacuousPass) {
         rhs_passed = true;
       } else if (rnow == PropEvalStatus::kPending) {
@@ -541,8 +669,8 @@ PropEvalStatus StepProp(ImplT& impl, const ir::SimDesign& design, const StateBuf
       }
 
       auto lhs_now = MakePropState<ImplT>(n->lhs.get(), p.locals);
-      const PropEvalStatus lnow = StepProp(impl, design, st, a, *lhs_now, now);
-      if (lnow == PropEvalStatus::kFail) {
+      const PropEvalStatus lnow = StepProp(impl, design, st, live_st, a, *lhs_now, now);
+      if (IsPropFail(lnow)) {
         return PropEvalStatus::kFail;
       }
       if (lnow == PropEvalStatus::kPending) {
@@ -623,6 +751,13 @@ PropEvalStatus FinalizePropEndOfSim(const SvaPropRuntimeState& p) noexcept {
           (p.sub_r == nullptr) || (FinalizePropEndOfSim(*p.sub_r) == PropEvalStatus::kFail);
       return (l_fail && r_fail) ? PropEvalStatus::kFail : PropEvalStatus::kPending;
     }
+    case ir::SvaPropNode::Kind::kImplies: {
+      if (p.l_done && p.sub_r != nullptr &&
+          FinalizePropEndOfSim(*p.sub_r) == PropEvalStatus::kFail) {
+        return PropEvalStatus::kFail;
+      }
+      return PropEvalStatus::kPending;
+    }
     default:
       return PropEvalStatus::kPending;
   }
@@ -633,7 +768,145 @@ struct QueuedSvaAction {
   std::vector<Logic4> locals;
 };
 
+struct ExpectActionPair {
+  const ir::IrStmt* pass_stmt = nullptr;
+  const ir::IrStmt* fail_stmt = nullptr;
+};
+
+ExpectActionPair GetExpectActions(const ir::IrStmt* expect_stmt) noexcept {
+  if (expect_stmt == nullptr) {
+    return {};
+  }
+  if (const auto* es = std::get_if<ir::ExpectIrStmt>(&expect_stmt->node); es != nullptr) {
+    return {.pass_stmt = es->pass_stmt.get(), .fail_stmt = es->fail_stmt.get()};
+  }
+  return {};
+}
+
+template <typename ImplT>
+bool DispatchSvaOutcome(ImplT& impl, const ir::SimConcurrentAssert& a,
+                        typename ImplT::SvaMonitorState& mon,
+                        const typename ImplT::SvaPropAttempt& att, PropEvalStatus status,
+                        uint64_t now, bool is_async, std::vector<QueuedSvaAction>& queued_actions) {
+  const char* kstr = AssertKindStr(a.kind);
+  AssertionStats& stats = impl.EnsureAssertionStats(a.label, kstr, true);
+  const ExpectActionPair exp_acts = GetExpectActions(att.expect_stmt);
+  const ir::IrStmt* pass_s = att.expect_waiter.IsValid() ? exp_acts.pass_stmt : a.pass_stmt.get();
+  const ir::IrStmt* fail_s = att.expect_waiter.IsValid() ? exp_acts.fail_stmt : a.fail_stmt.get();
+
+  if (status == PropEvalStatus::kPass) {
+    if (a.kind == ir::AssertKind::kCover) {
+      ++impl.assertions_covered;
+      ++stats.cover_count;
+      impl.RecordAssertionEvent(AssertionEvent{
+          .time = now,
+          .cycle = mon.cycle,
+          .label = a.label,
+          .kind = kstr,
+          .outcome = AssertionOutcome::kCover,
+          .is_concurrent = true,
+          .loc = a.loc,
+          .message = is_async
+                         ? fmt::format("covered via accept_on (started cycle {})", att.start_cycle)
+                         : fmt::format("covered (started cycle {})", att.start_cycle),
+      });
+    } else {
+      ++impl.assertions_passed;
+      ++stats.nonvacuous_pass_count;
+      impl.RecordAssertionEvent(AssertionEvent{
+          .time = now,
+          .cycle = mon.cycle,
+          .label = a.label,
+          .kind = kstr,
+          .outcome = AssertionOutcome::kPass,
+          .is_concurrent = true,
+          .loc = a.loc,
+          .message = is_async
+                         ? fmt::format("accepted via accept_on (started cycle {})", att.start_cycle)
+                         : fmt::format("passed (started cycle {})", att.start_cycle),
+      });
+    }
+    const bool run_pass = mon.ctl.pass_nonvacuous_enabled && (pass_s != nullptr);
+    if (run_pass) {
+      ++stats.pass_action_count;
+    }
+    if (att.expect_waiter.IsValid()) {
+      impl.ResumeExpectWaiter(att.expect_waiter, run_pass ? pass_s : nullptr);
+    } else if (run_pass) {
+      queued_actions.push_back(QueuedSvaAction{.stmt = pass_s, .locals = att.root->locals});
+    }
+    return true;
+  }
+
+  if (status == PropEvalStatus::kVacuousPass) {
+    if (a.kind != ir::AssertKind::kCover) {
+      ++impl.assertions_vacuous;
+      ++stats.vacuous_pass_count;
+      impl.RecordAssertionEvent(AssertionEvent{
+          .time = now,
+          .cycle = mon.cycle,
+          .label = a.label,
+          .kind = kstr,
+          .outcome = AssertionOutcome::kVacuous,
+          .is_concurrent = true,
+          .loc = a.loc,
+          .message = is_async ? "vacuous pass" : "vacuous pass (antecedent false)",
+      });
+      const bool run_pass = mon.ctl.pass_vacuous_enabled && (pass_s != nullptr);
+      if (run_pass) {
+        ++stats.pass_action_count;
+      }
+      if (att.expect_waiter.IsValid()) {
+        impl.ResumeExpectWaiter(att.expect_waiter, run_pass ? pass_s : nullptr);
+      } else if (run_pass) {
+        queued_actions.push_back(QueuedSvaAction{.stmt = pass_s, .locals = att.root->locals});
+      }
+    }
+    return true;
+  }
+
+  if (IsPropFail(status)) {
+    if (a.kind != ir::AssertKind::kCover) {
+      ++impl.assertions_failed;
+      ++stats.fail_count;
+      impl.RecordAssertionEvent(AssertionEvent{
+          .time = now,
+          .cycle = mon.cycle,
+          .label = a.label,
+          .kind = kstr,
+          .outcome = AssertionOutcome::kFail,
+          .is_concurrent = true,
+          .loc = a.loc,
+          .message = is_async
+                         ? fmt::format("assertion '{}' rejected via reject_on at t={} (started "
+                                       "cycle {})",
+                                       a.label, now, att.start_cycle)
+                         : fmt::format("assertion '{}' failed at t={} cycle={} (started cycle {})",
+                                       a.label, now, mon.cycle, att.start_cycle),
+      });
+      const bool run_fail = mon.ctl.fail_enabled && (fail_s != nullptr);
+      if (run_fail) {
+        ++stats.fail_action_count;
+      }
+      if (att.expect_waiter.IsValid()) {
+        impl.ResumeExpectWaiter(att.expect_waiter, run_fail ? fail_s : nullptr);
+      } else if (run_fail) {
+        queued_actions.push_back(QueuedSvaAction{.stmt = fail_s, .locals = att.root->locals});
+      }
+    }
+    return true;
+  }
+
+  return false;
+}
+
 }  // namespace
+
+SvaPropRuntimePtr Kernel::Impl::MakeSvaPropState(const ir::SvaPropNode* node,
+                                                 std::vector<Logic4> locals) {
+  auto raw = MakePropState<Kernel::Impl>(node, std::move(locals));
+  return SvaPropRuntimePtr(raw.release());
+}
 
 void Kernel::Impl::CheckAsyncSvaAbortsForSignal(const ir::SimDesign& design, StateBuffer& state,
                                                 SignalId sig, uint64_t now) {
@@ -661,7 +934,10 @@ void Kernel::Impl::CheckAsyncSvaAbortsForSignal(const ir::SimDesign& design, Sta
 
     if (a.disable_iff != nullptr &&
         EvalExpr(design, state, *a.disable_iff, empty_locs, now, 0).logic.IsTrue()) {
+      std::vector<SvaPropAttempt> aborted = std::move(mon.prop_attempts);
       mon.prop_attempts.clear();
+      ++assertions_disabled;
+      ++EnsureAssertionStats(a.label, kstr, true).disabled_count;
       RecordAssertionEvent(AssertionEvent{
           .time = now,
           .cycle = mon.cycle,
@@ -672,6 +948,11 @@ void Kernel::Impl::CheckAsyncSvaAbortsForSignal(const ir::SimDesign& design, Sta
           .loc = a.loc,
           .message = "asynchronously disabled via disable iff",
       });
+      for (const SvaPropAttempt& att : aborted) {
+        if (att.expect_waiter.IsValid()) {
+          ResumeExpectWaiter(att.expect_waiter, nullptr);
+        }
+      }
       active_sva_history_ = prev_hist;
       continue;
     }
@@ -685,71 +966,7 @@ void Kernel::Impl::CheckAsyncSvaAbortsForSignal(const ir::SimDesign& design, Sta
         continue;
       }
       const PropEvalStatus st_res = CheckPropAsyncAbort(*this, design, state, *att.root, now);
-      if (st_res == PropEvalStatus::kPass) {
-        if (a.kind == ir::AssertKind::kCover) {
-          ++assertions_covered;
-          RecordAssertionEvent(AssertionEvent{
-              .time = now,
-              .cycle = mon.cycle,
-              .label = a.label,
-              .kind = kstr,
-              .outcome = AssertionOutcome::kCover,
-              .is_concurrent = true,
-              .loc = a.loc,
-              .message = fmt::format("covered via accept_on (started cycle {})", att.start_cycle),
-          });
-        } else {
-          ++assertions_passed;
-          RecordAssertionEvent(AssertionEvent{
-              .time = now,
-              .cycle = mon.cycle,
-              .label = a.label,
-              .kind = kstr,
-              .outcome = AssertionOutcome::kPass,
-              .is_concurrent = true,
-              .loc = a.loc,
-              .message = fmt::format("accepted via accept_on (started cycle {})", att.start_cycle),
-          });
-        }
-        if (a.pass_stmt != nullptr) {
-          queued_actions.push_back(
-              QueuedSvaAction{.stmt = a.pass_stmt.get(), .locals = att.root->locals});
-        }
-      } else if (st_res == PropEvalStatus::kFail) {
-        if (a.kind != ir::AssertKind::kCover) {
-          ++assertions_failed;
-          RecordAssertionEvent(AssertionEvent{
-              .time = now,
-              .cycle = mon.cycle,
-              .label = a.label,
-              .kind = kstr,
-              .outcome = AssertionOutcome::kFail,
-              .is_concurrent = true,
-              .loc = a.loc,
-              .message = fmt::format("assertion '{}' rejected via reject_on at t={} (started "
-                                     "cycle {})",
-                                     a.label, now, att.start_cycle),
-          });
-          if (a.fail_stmt != nullptr) {
-            queued_actions.push_back(
-                QueuedSvaAction{.stmt = a.fail_stmt.get(), .locals = att.root->locals});
-          }
-        }
-      } else if (st_res == PropEvalStatus::kVacuousPass) {
-        if (a.kind != ir::AssertKind::kCover) {
-          ++assertions_vacuous;
-          RecordAssertionEvent(AssertionEvent{
-              .time = now,
-              .cycle = mon.cycle,
-              .label = a.label,
-              .kind = kstr,
-              .outcome = AssertionOutcome::kVacuous,
-              .is_concurrent = true,
-              .loc = a.loc,
-              .message = "vacuous pass",
-          });
-        }
-      } else {
+      if (!DispatchSvaOutcome(*this, a, mon, att, st_res, now, true, queued_actions)) {
         surviving.push_back(std::move(att));
       }
     }
@@ -790,17 +1007,36 @@ void Kernel::Impl::EvaluatePendingSvaTicksFull(const ir::SimDesign& design, Stat
     }
     if (disabled) {
       if (!mon.prop_attempts.empty()) {
-        mon.prop_attempts.clear();
-        RecordAssertionEvent(AssertionEvent{
-            .time = now,
-            .cycle = mon.cycle,
-            .label = a.label,
-            .kind = kstr,
-            .outcome = AssertionOutcome::kDisabled,
-            .is_concurrent = true,
-            .loc = a.loc,
-            .message = "disabled via disable iff",
-        });
+        std::vector<SvaPropAttempt> aborted;
+        std::vector<SvaPropAttempt> skipped;
+        for (SvaPropAttempt& att : mon.prop_attempts) {
+          if (att.skip_tick_time.has_value() && *att.skip_tick_time == now) {
+            att.skip_tick_time.reset();
+            skipped.push_back(std::move(att));
+          } else {
+            aborted.push_back(std::move(att));
+          }
+        }
+        mon.prop_attempts = std::move(skipped);
+        if (!aborted.empty()) {
+          ++assertions_disabled;
+          ++EnsureAssertionStats(a.label, kstr, true).disabled_count;
+          RecordAssertionEvent(AssertionEvent{
+              .time = now,
+              .cycle = mon.cycle,
+              .label = a.label,
+              .kind = kstr,
+              .outcome = AssertionOutcome::kDisabled,
+              .is_concurrent = true,
+              .loc = a.loc,
+              .message = "disabled via disable iff",
+          });
+          for (const SvaPropAttempt& att : aborted) {
+            if (att.expect_waiter.IsValid()) {
+              ResumeExpectWaiter(att.expect_waiter, nullptr);
+            }
+          }
+        }
       }
       mon.history.push_back(preponed_state);
       if (mon.history.size() > kMaxSvaHistory) {
@@ -810,15 +1046,14 @@ void Kernel::Impl::EvaluatePendingSvaTicksFull(const ir::SimDesign& design, Stat
       continue;
     }
 
-    if (a.event_sequence != nullptr || a.root_prop != nullptr) {
+    if (a.event_sequence != nullptr ||
+        (a.root_prop != nullptr && !a.is_expect && mon.ctl.enabled)) {
       std::vector<Logic4> init_locs;
       init_locs.reserve(a.local_vars.size());
       for (const ir::LocalSlotMeta& lm : a.local_vars) {
         init_locs.push_back(lm.init_val);
       }
       if (a.event_sequence != nullptr) {
-        // §9.4.2.4. Start on every sampled edge, including before a waiter
-        // arrives. Range delays can produce more endpoints after a match.
         mon.event_attempts.push_back(MakeSvaSeqState(a.event_sequence.get(), std::move(init_locs)));
         bool matched = false;
         std::erase_if(mon.event_attempts, [&](const auto& attempt) {
@@ -854,6 +1089,7 @@ void Kernel::Impl::EvaluatePendingSvaTicksFull(const ir::SimDesign& design, Stat
       fresh.start_time = now;
       fresh.root = SvaPropRuntimePtr(raw_state.release());
       mon.prop_attempts.push_back(std::move(fresh));
+      ++EnsureAssertionStats(a.label, kstr, true).attempts;
     }
 
     std::vector<SvaPropAttempt> attempts = std::move(mon.prop_attempts);
@@ -864,71 +1100,14 @@ void Kernel::Impl::EvaluatePendingSvaTicksFull(const ir::SimDesign& design, Stat
       if (att.root == nullptr) {
         continue;
       }
-      const PropEvalStatus status = StepProp(*this, design, preponed_state, a, *att.root, now);
-      if (status == PropEvalStatus::kPass) {
-        if (a.kind == ir::AssertKind::kCover) {
-          ++assertions_covered;
-          RecordAssertionEvent(AssertionEvent{
-              .time = now,
-              .cycle = mon.cycle,
-              .label = a.label,
-              .kind = kstr,
-              .outcome = AssertionOutcome::kCover,
-              .is_concurrent = true,
-              .loc = a.loc,
-              .message = fmt::format("covered (started cycle {})", att.start_cycle),
-          });
-        } else {
-          ++assertions_passed;
-          RecordAssertionEvent(AssertionEvent{
-              .time = now,
-              .cycle = mon.cycle,
-              .label = a.label,
-              .kind = kstr,
-              .outcome = AssertionOutcome::kPass,
-              .is_concurrent = true,
-              .loc = a.loc,
-              .message = fmt::format("passed (started cycle {})", att.start_cycle),
-          });
-        }
-        if (a.pass_stmt != nullptr) {
-          queued_actions.push_back(
-              QueuedSvaAction{.stmt = a.pass_stmt.get(), .locals = att.root->locals});
-        }
-      } else if (status == PropEvalStatus::kVacuousPass) {
-        if (a.kind != ir::AssertKind::kCover) {
-          ++assertions_vacuous;
-          RecordAssertionEvent(AssertionEvent{
-              .time = now,
-              .cycle = mon.cycle,
-              .label = a.label,
-              .kind = kstr,
-              .outcome = AssertionOutcome::kVacuous,
-              .is_concurrent = true,
-              .loc = a.loc,
-              .message = "vacuous pass (antecedent false)",
-          });
-        }
-      } else if (status == PropEvalStatus::kFail) {
-        if (a.kind != ir::AssertKind::kCover) {
-          ++assertions_failed;
-          RecordAssertionEvent(AssertionEvent{
-              .time = now,
-              .cycle = mon.cycle,
-              .label = a.label,
-              .kind = kstr,
-              .outcome = AssertionOutcome::kFail,
-              .is_concurrent = true,
-              .loc = a.loc,
-              .message = fmt::format("assertion '{}' failed at t={} cycle={} (started cycle {})",
-                                     a.label, now, mon.cycle, att.start_cycle),
-          });
-          if (a.fail_stmt != nullptr) {
-            queued_actions.push_back(
-                QueuedSvaAction{.stmt = a.fail_stmt.get(), .locals = att.root->locals});
-          }
-        }
-      } else {
+      if (att.skip_tick_time.has_value() && *att.skip_tick_time == now) {
+        att.skip_tick_time.reset();
+        surviving.push_back(std::move(att));
+        continue;
+      }
+      const PropEvalStatus status =
+          StepProp(*this, design, preponed_state, state, a, *att.root, now);
+      if (!DispatchSvaOutcome(*this, a, mon, att, status, now, false, queued_actions)) {
         surviving.push_back(std::move(att));
       }
     }
@@ -963,6 +1142,8 @@ void Kernel::Impl::FinalizePendingSvaAtEndOfSim(const ir::SimDesign& design, Sta
       }
       if (FinalizePropEndOfSim(*att.root) == PropEvalStatus::kFail) {
         ++assertions_failed;
+        AssertionStats& stats = EnsureAssertionStats(a.label, kstr, true);
+        ++stats.fail_count;
         RecordAssertionEvent(AssertionEvent{
             .time = now,
             .cycle = mon.cycle,
@@ -975,7 +1156,8 @@ void Kernel::Impl::FinalizePendingSvaAtEndOfSim(const ir::SimDesign& design, Sta
                                    "(started cycle {})",
                                    a.label, att.start_cycle),
         });
-        if (a.fail_stmt != nullptr) {
+        if (mon.ctl.fail_enabled && a.fail_stmt != nullptr) {
+          ++stats.fail_action_count;
           queued_actions.push_back(
               QueuedSvaAction{.stmt = a.fail_stmt.get(), .locals = att.root->locals});
         }

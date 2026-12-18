@@ -31,6 +31,9 @@ add_library(
   src/lower_array_methods.cpp
   src/lower_sva.cpp
   src/lower_sva_ext.cpp
+  src/lower_sva_control.cpp
+  src/normalize_sva_tokens.cpp
+  src/normalize_sva_checker.cpp
   src/lower_real_ip.cpp
   src/lower_conformance.cpp
   src/lower_helpers.cpp

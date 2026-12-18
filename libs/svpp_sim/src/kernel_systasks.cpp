@@ -603,6 +603,10 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
           ExecCrvModeStmt(design, state, node, locals, now, rec_depth + 1);
         } else if constexpr (std::is_same_v<T, ir::CovDbIrStmt>) {
           ExecCovDbStmt(design, state, node, locals, now, rec_depth + 1);
+        } else if constexpr (std::is_same_v<T, ir::AssertControlIrStmt>) {
+          if (mut_state_for_calls_ != nullptr) {
+            ExecAssertControlStmt(design, *mut_state_for_calls_, node, locals, now);
+          }
         } else if constexpr (std::is_same_v<T, ir::HvlMethodCallIrStmt>) {
           ExecSyncHvlMethodStmt(design, state, node, locals, now, rec_depth);
         } else if constexpr (std::is_same_v<T, ir::ArrayMethodIrStmt>) {

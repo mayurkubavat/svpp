@@ -273,7 +273,7 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
                    !std::is_same_v<N, ir::CycleDelayIrStmt> &&
                    !std::is_same_v<N, ir::WaitEventHandleIrStmt> &&
                    !std::is_same_v<N, ir::WaitOrderIrStmt> &&
-                   !std::is_same_v<N, ir::WaitCondIrStmt> &&
+                   !std::is_same_v<N, ir::ExpectIrStmt> && !std::is_same_v<N, ir::WaitCondIrStmt> &&
                    !std::is_same_v<N, ir::ForeverIrStmt> && !std::is_same_v<N, ir::ForkIrStmt>;
           },
           cur_stmt->node);
@@ -908,6 +908,10 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
             ExecCrvModeStmt(design, state, node, procs[pid.Index()].locals, now, 0);
           } else if constexpr (std::is_same_v<T, ir::CovDbIrStmt>) {
             ExecCovDbStmt(design, state, node, procs[pid.Index()].locals, now, 0);
+          } else if constexpr (std::is_same_v<T, ir::AssertControlIrStmt>) {
+            ExecAssertControlStmt(design, state, node, procs[pid.Index()].locals, now);
+          } else if constexpr (std::is_same_v<T, ir::ExpectIrStmt>) {
+            ExecExpectStmt(design, state, pid, cur_stmt, node, now, suspended);
           } else if constexpr (std::is_same_v<T, ir::ArrayMethodIrStmt>) {
             ExecArrayMethodStmt(design, state, node, procs[pid.Index()].locals, now, 0);
           }

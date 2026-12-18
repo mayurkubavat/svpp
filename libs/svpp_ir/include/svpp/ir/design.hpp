@@ -897,6 +897,7 @@ enum class AssertKind : uint8_t {
   kAssert,
   kAssume,
   kCover,
+  kExpect,
 };
 
 enum class AssertDeferKind : uint8_t {
@@ -908,9 +909,31 @@ enum class AssertDeferKind : uint8_t {
 struct AssertIrStmt {
   AssertKind kind = AssertKind::kAssert;
   AssertDeferKind defer_kind = AssertDeferKind::kImmediate;
+  ScopeId scope = ScopeId::Invalid();
   std::string label;
   std::string cond_text;
   IrExprPtr cond;
+  IrStmtPtr pass_stmt;
+  IrStmtPtr fail_stmt;
+};
+
+/// IEEE 1800-2023 §20.11 Runtime Assertion Control Tasks
+/// (`$asserton`, `$assertoff`, `$assertkill`, `$assertpasson`, `$assertpassoff`,
+///  `$assertfailon`, `$assertfailoff`, `$assertnonvacuouson`, `$assertvacuousoff`,
+///  `$assertcontrol`).
+struct AssertControlIrStmt {
+  IrExprPtr control_type;    ///< IEEE Table 20-5 (1=Lock..11=VacuousOff)
+  IrExprPtr assertion_type;  ///< IEEE Table 20-6 bitmask (1=Conc,2=Imm,4=ObsDef,8=FinDef,16=Expect)
+  IrExprPtr directive_type;  ///< IEEE Table 20-7 bitmask (1=Assert,2=Cover,4=Assume,8=Expect)
+  IrExprPtr levels;          ///< Hierarchy depth (0=all descendants, 1=target only, N=N levels)
+  std::vector<std::string> target_paths;  ///< Resolved scope or assertion full paths (empty=all)
+};
+
+/// IEEE 1800-2023 §16.17 Procedural blocking `expect (property_spec) [pass] [else fail]`.
+struct ExpectIrStmt {
+  uint32_t assertion_id = 0;  ///< Index into `SimDesign::assertions` (`is_expect == true`).
+  ScopeId scope = ScopeId::Invalid();
+  std::string label;
   IrStmtPtr pass_stmt;
   IrStmtPtr fail_stmt;
 };
@@ -1022,10 +1045,11 @@ using IrStmtVariant =
     std::variant<NopStmt, BlockIrStmt, AssignIrStmt, ForceReleaseIrStmt, IfIrStmt, CaseIrStmt,
                  ForIrStmt, WhileIrStmt, RepeatIrStmt, ForeverIrStmt, DelayIrStmt, EventWaitIrStmt,
                  WaitCondIrStmt, TaskCallIrStmt, ReturnIrStmt, BreakIrStmt, ContinueIrStmt,
-                 DisplayIrStmt, ReadMemIrStmt, FinishIrStmt, AssertIrStmt, ForkIrStmt,
-                 WaitForkIrStmt, DisableForkIrStmt, DisableBlockIrStmt, CastIrStmt, FileIoIrStmt,
-                 TriggerEventIrStmt, WaitEventHandleIrStmt, WaitOrderIrStmt, HvlMethodCallIrStmt,
-                 CycleDelayIrStmt, RandomizeIrStmt, CrvModeIrStmt, CovDbIrStmt, ArrayMethodIrStmt>;
+                 DisplayIrStmt, ReadMemIrStmt, FinishIrStmt, AssertIrStmt, AssertControlIrStmt,
+                 ExpectIrStmt, ForkIrStmt, WaitForkIrStmt, DisableForkIrStmt, DisableBlockIrStmt,
+                 CastIrStmt, FileIoIrStmt, TriggerEventIrStmt, WaitEventHandleIrStmt,
+                 WaitOrderIrStmt, HvlMethodCallIrStmt, CycleDelayIrStmt, RandomizeIrStmt,
+                 CrvModeIrStmt, CovDbIrStmt, ArrayMethodIrStmt>;
 
 struct IrStmt {
   IrStmtVariant node;
@@ -1323,6 +1347,7 @@ struct SvaPropNode {
     kNot,
     kAnd,
     kOr,
+    kImplies,
     kIfElse,
     kAcceptOn,
     kRejectOn,
@@ -1352,6 +1377,7 @@ struct SimConcurrentAssert {
   std::string label;
   ScopeId scope = ScopeId::Invalid();
   AssertKind kind = AssertKind::kAssert;
+  bool is_expect = false;  ///< True for §16.17 procedural `expect` (no auto-start per clock).
   SignalId clock_sig = SignalId::Invalid();
   IrEdge clock_edge = IrEdge::kPosedge;
   IrExprPtr disable_iff;

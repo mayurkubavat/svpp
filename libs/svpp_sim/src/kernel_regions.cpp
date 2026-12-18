@@ -217,6 +217,18 @@ void Kernel::Impl::FlushDeferredAssertionsForProcess(ProcessId pid) {
 void Kernel::Impl::ExecImmediateOrDeferredAssert(const ir::SimDesign& design, StateBuffer& state,
                                                  ProcessId pid, const ir::IrStmt* cur_stmt,
                                                  const ir::AssertIrStmt& node, uint64_t now) {
+  const std::string resolved_label =
+      node.label.empty() ? fmt::format("{}_assert_L{}",
+                                       node.defer_kind == ir::AssertDeferKind::kObserved ? "def0"
+                                       : node.defer_kind == ir::AssertDeferKind::kFinal  ? "final"
+                                                                                         : "imm",
+                                       cur_stmt->loc.line)
+                         : node.label;
+  const SvaControlState ctl = GetImmAssertControl(node, resolved_label);
+  if (!ctl.enabled) {
+    return;
+  }
+
   const EvalVal c = EvalExpr(design, state, *node.cond, procs[pid.Index()].locals, now, 0);
   const bool ok = c.logic.IsTrue();
 
@@ -252,23 +264,28 @@ void Kernel::Impl::ExecImmediateOrDeferredAssert(const ir::SimDesign& design, St
   } else if (node.kind == ir::AssertKind::kCover) {
     kstr = "cover";
   }
+  AssertionStats& stats = EnsureAssertionStats(resolved_label, kstr, false);
+  ++stats.attempts;
   AssertionOutcome outcome = AssertionOutcome::kPass;
   if (node.kind == ir::AssertKind::kCover) {
     outcome = ok ? AssertionOutcome::kCover : AssertionOutcome::kVacuous;
     if (ok) {
       ++assertions_covered;
+      ++stats.cover_count;
     }
   } else if (ok) {
     outcome = AssertionOutcome::kPass;
     ++assertions_passed;
+    ++stats.nonvacuous_pass_count;
   } else {
     outcome = AssertionOutcome::kFail;
     ++assertions_failed;
+    ++stats.fail_count;
   }
   RecordAssertionEvent(AssertionEvent{
       .time = now,
       .cycle = 0,
-      .label = node.label.empty() ? fmt::format("imm_assert_L{}", cur_stmt->loc.line) : node.label,
+      .label = resolved_label,
       .kind = kstr,
       .outcome = outcome,
       .is_concurrent = false,
@@ -278,11 +295,13 @@ void Kernel::Impl::ExecImmediateOrDeferredAssert(const ir::SimDesign& design, St
              : fmt::format("({}) failed (evaluated {})", node.cond_text, c.logic.FormatCompactSv()),
   });
   if (ok) {
-    if (node.pass_stmt != nullptr) {
+    if (ctl.pass_nonvacuous_enabled && node.pass_stmt != nullptr) {
+      ++stats.pass_action_count;
       procs[pid.Index()].frames.push_back(
           ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = node.pass_stmt.get()});
     }
-  } else if (node.fail_stmt != nullptr) {
+  } else if (ctl.fail_enabled && node.fail_stmt != nullptr) {
+    ++stats.fail_action_count;
     procs[pid.Index()].frames.push_back(
         ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = node.fail_stmt.get()});
   }
@@ -304,29 +323,37 @@ void Kernel::Impl::FlushObservedDeferredAsserts(const ir::SimDesign& design, Sta
     if (as == nullptr) {
       continue;
     }
+    const std::string resolved_label =
+        as->label.empty() ? fmt::format("def0_assert_L{}", e.stmt->loc.line) : as->label;
+    const SvaControlState ctl = GetImmAssertControl(*as, resolved_label);
     const char* kstr = "assert";
     if (as->kind == ir::AssertKind::kAssume) {
       kstr = "assume";
     } else if (as->kind == ir::AssertKind::kCover) {
       kstr = "cover";
     }
+    AssertionStats& stats = EnsureAssertionStats(resolved_label, kstr, false);
+    ++stats.attempts;
     AssertionOutcome outcome = AssertionOutcome::kPass;
     if (as->kind == ir::AssertKind::kCover) {
       outcome = e.passed ? AssertionOutcome::kCover : AssertionOutcome::kVacuous;
       if (e.passed) {
         ++assertions_covered;
+        ++stats.cover_count;
       }
     } else if (e.passed) {
       outcome = AssertionOutcome::kPass;
       ++assertions_passed;
+      ++stats.nonvacuous_pass_count;
     } else {
       outcome = AssertionOutcome::kFail;
       ++assertions_failed;
+      ++stats.fail_count;
     }
     RecordAssertionEvent(AssertionEvent{
         .time = now,
         .cycle = 0,
-        .label = as->label.empty() ? fmt::format("def0_assert_L{}", e.stmt->loc.line) : as->label,
+        .label = resolved_label,
         .kind = kstr,
         .outcome = outcome,
         .is_concurrent = false,
@@ -335,8 +362,16 @@ void Kernel::Impl::FlushObservedDeferredAsserts(const ir::SimDesign& design, Sta
                             : fmt::format("({}) failed (deferred #0, evaluated {})", as->cond_text,
                                           e.evaluated_text),
     });
+    const bool allow_act = e.passed ? ctl.pass_nonvacuous_enabled : ctl.fail_enabled;
     const ir::IrStmt* act = e.passed ? as->pass_stmt.get() : as->fail_stmt.get();
-    ExecSvaActionStmt(design, state, act, now, &e.locals_snapshot, &e.sampled_display);
+    if (allow_act && act != nullptr) {
+      if (e.passed) {
+        ++stats.pass_action_count;
+      } else {
+        ++stats.fail_action_count;
+      }
+      ExecSvaActionStmt(design, state, act, now, &e.locals_snapshot, &e.sampled_display);
+    }
   }
 }
 
@@ -356,29 +391,37 @@ void Kernel::Impl::FlushFinalDeferredAsserts(const ir::SimDesign& design, StateB
     if (as == nullptr) {
       continue;
     }
+    const std::string resolved_label =
+        as->label.empty() ? fmt::format("final_assert_L{}", e.stmt->loc.line) : as->label;
+    const SvaControlState ctl = GetImmAssertControl(*as, resolved_label);
     const char* kstr = "assert";
     if (as->kind == ir::AssertKind::kAssume) {
       kstr = "assume";
     } else if (as->kind == ir::AssertKind::kCover) {
       kstr = "cover";
     }
+    AssertionStats& stats = EnsureAssertionStats(resolved_label, kstr, false);
+    ++stats.attempts;
     AssertionOutcome outcome = AssertionOutcome::kPass;
     if (as->kind == ir::AssertKind::kCover) {
       outcome = e.passed ? AssertionOutcome::kCover : AssertionOutcome::kVacuous;
       if (e.passed) {
         ++assertions_covered;
+        ++stats.cover_count;
       }
     } else if (e.passed) {
       outcome = AssertionOutcome::kPass;
       ++assertions_passed;
+      ++stats.nonvacuous_pass_count;
     } else {
       outcome = AssertionOutcome::kFail;
       ++assertions_failed;
+      ++stats.fail_count;
     }
     RecordAssertionEvent(AssertionEvent{
         .time = now,
         .cycle = 0,
-        .label = as->label.empty() ? fmt::format("final_assert_L{}", e.stmt->loc.line) : as->label,
+        .label = resolved_label,
         .kind = kstr,
         .outcome = outcome,
         .is_concurrent = false,
@@ -387,8 +430,16 @@ void Kernel::Impl::FlushFinalDeferredAsserts(const ir::SimDesign& design, StateB
                             : fmt::format("({}) failed (deferred final, evaluated {})",
                                           as->cond_text, e.evaluated_text),
     });
+    const bool allow_act = e.passed ? ctl.pass_nonvacuous_enabled : ctl.fail_enabled;
     const ir::IrStmt* act = e.passed ? as->pass_stmt.get() : as->fail_stmt.get();
-    ExecSvaActionStmt(design, state, act, now, &e.locals_snapshot, &e.sampled_display);
+    if (allow_act && act != nullptr) {
+      if (e.passed) {
+        ++stats.pass_action_count;
+      } else {
+        ++stats.fail_action_count;
+      }
+      ExecSvaActionStmt(design, state, act, now, &e.locals_snapshot, &e.sampled_display);
+    }
   }
 }
 

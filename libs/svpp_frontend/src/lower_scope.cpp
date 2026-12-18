@@ -996,6 +996,7 @@ CompileResult RunCompilePipeline(std::shared_ptr<lang::SourceManager> sm,
   }
 
   detail::NormalizeCovergroupTransitionTokens(*pp_out);
+  detail::NormalizeSvaConstructTokens(*pp_out);
   lang::FeatureFlags parse_features = options.features;
   parse_features.edition = effective_edition;
   parse_features.edition_policy = effective_policy;
