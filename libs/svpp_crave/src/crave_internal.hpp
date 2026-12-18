@@ -48,6 +48,7 @@ struct LowerContext {
   const std::unordered_map<std::string, std::vector<std::string>>& array_elem_names;
   const std::map<std::string, VarInfo>* array_size_vars = nullptr;
   std::unordered_map<std::string, int64_t> iter_env;
+  std::unordered_map<std::string, std::vector<std::string>> soft_constraints_by_var;
   size_t item_seq = 0;
   int next_local_vid = 1'000'000;
   int next_local_cid = 1;

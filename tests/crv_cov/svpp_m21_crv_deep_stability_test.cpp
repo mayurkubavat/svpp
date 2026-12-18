@@ -662,4 +662,62 @@ endmodule
   EXPECT_EQ(parallel.digest, scalar.digest);
 }
 
+TEST(SvppM21CrvDeepStabilityTest, F2_DisableSoftSemanticLifting) {
+  const std::string sv = R"sv(
+module top;
+  class BaseSoft;
+    rand logic [7:0] x;
+    rand logic [7:0] y;
+    constraint c_soft {
+      soft x == 8'd5;
+      soft y == 8'd7;
+    }
+    constraint c_range {
+      x inside {[1:50]};
+      y inside {[1:50]};
+    }
+  endclass
+
+  class DerivedDisable extends BaseSoft;
+    constraint c_lift {
+      disable soft x;
+      x inside {[20:30]};
+    }
+  endclass
+
+  logic [31:0] s0_ok, s1_ok, s2_ok, s3_ok, digest;
+
+  initial begin
+    automatic BaseSoft b = new();
+    automatic DerivedDisable d = new();
+    automatic int ok0 = 1, ok1 = 1, ok2 = 1;
+
+    // Base keeps both soft defaults: x == 5, y == 7.
+    if (!b.randomize() || b.x != 8'd5 || b.y != 8'd7) ok0 = 0;
+
+    // Derived `disable soft x;` lifts x's soft constraint while y keeps soft y == 7.
+    if (!d.randomize() || d.x < 8'd20 || d.x > 8'd30 || d.y != 8'd7) ok1 = 0;
+
+    // Inline `with { disable soft x; soft x == 8'd42; }` overrides prior soft default cleanly.
+    if (!b.randomize() with { disable soft x; soft x == 8'd42; } || b.x != 8'd42 || b.y != 8'd7)
+      ok2 = 0;
+
+    s0_ok = ok0;
+    s1_ok = ok1;
+    s2_ok = ok2;
+    s3_ok = 1;
+    digest = b.x * 31 + d.x * 7 + d.y;
+    $finish;
+  end
+endmodule
+)sv";
+
+  const SimCheckResult res =
+      RunMatrixSv("m21_f2_disable_soft.sv", sv, 209u, BackendKind::kCpuScalar, 1u);
+  EXPECT_EQ(res.s0_ok, 1u);
+  EXPECT_EQ(res.s1_ok, 1u);
+  EXPECT_EQ(res.s2_ok, 1u);
+  EXPECT_EQ(res.s3_ok, 1u);
+}
+
 }  // namespace

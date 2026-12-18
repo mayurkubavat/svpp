@@ -517,7 +517,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
               for (const ir::Sensitivity& ev : ew->events) {
                 if (ev.signal.IsValid() && ev.signal.Index() < dynamic_waiters.size()) {
                   dynamic_waiters[ev.signal.Index()].push_back(
-                      DynamicWaiter{.proc = lpid, .edge = ev.edge});
+                      DynamicWaiter{.proc = lpid, .edge = ev.edge, .iff_expr = ev.iff_expr.get()});
                 }
               }
               continue;

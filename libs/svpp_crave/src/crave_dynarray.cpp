@@ -231,6 +231,9 @@ Status EmitPhase1ConstraintItem(LowerContext& lc, const std::string& bname,
       [&](const auto& node) -> Status {
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, ir::ConstraintExprItem>) {
+          if (node.is_disable_soft) {
+            return EmitConstraintItem(lc, bname, item, guard, block_soft);
+          }
           if (!node.expr || ExprRefsDynArrayElem(*node.expr, dyn_arrays)) {
             return OkStatus();
           }

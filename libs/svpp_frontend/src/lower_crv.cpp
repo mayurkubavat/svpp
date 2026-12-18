@@ -666,7 +666,9 @@ Result<ir::ConstraintItem> Lowerer::LowerConstraintItem(
                                 LowerConstraintExpr(*node.expr, target_cls, adhoc_fields, sidx, fb,
                                                     pkg_ctx, iter_vars, captures));
           return ir::ConstraintItem{
-              .node = ir::ConstraintExprItem{.expr = std::move(e), .is_soft = node.is_soft},
+              .node = ir::ConstraintExprItem{.expr = std::move(e),
+                                             .is_soft = node.is_soft,
+                                             .is_disable_soft = node.is_disable_soft},
               .loc = item.loc,
           };
         } else if constexpr (std::is_same_v<T, lang::AstDistConstraint>) {

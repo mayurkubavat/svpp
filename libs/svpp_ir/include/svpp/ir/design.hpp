@@ -735,6 +735,7 @@ struct IrLvalue {
 struct Sensitivity {
   SignalId signal = SignalId::Invalid();
   IrEdge edge = IrEdge::kLevel;
+  std::shared_ptr<IrExpr> iff_expr;  ///< Optional IEEE §9.4.2.3 / §14.3 `iff` event guard.
 };
 
 struct NopStmt {};
@@ -1158,6 +1159,7 @@ struct SimClockingBlock {
   ScopeId owner_scope = ScopeId::Invalid();
   SignalId clock_sig = SignalId::Invalid();
   IrEdge clock_edge = IrEdge::kPosedge;
+  std::shared_ptr<IrExpr> iff_expr;  ///< Optional `clocking cb @(edge clk iff cond)`.
   bool is_default = false;
   uint64_t input_skew = 0;             ///< Default positive input skew (0 = `#1step` or `#0`).
   bool default_input_is_zero = false;  ///< True if `default input #0;` (Observed region).

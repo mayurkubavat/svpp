@@ -156,6 +156,11 @@ Status Lowerer::RegisterAllClockingBlocksEnhanced() {
         const auto& term = cb->event.terms[0];
         ir_cb.clock_edge = ConvertEventEdge(term.edge);
         ir_cb.clock_sig = resolve_sig_in_scope(sidx, term.expr.get());
+        if (term.iff_expr != nullptr) {
+          if (auto ie = LowerExpr(*term.iff_expr, sidx, nullptr, nullptr, ""); ie.has_value()) {
+            ir_cb.iff_expr = std::shared_ptr<ir::IrExpr>(std::move(*ie));
+          }
+        }
       }
       const ParsedSkew def_in = ParseSkewDetail(cb->default_input_skew, design_.timescale);
       const ParsedSkew def_out = ParseSkewDetail(cb->default_output_skew, design_.timescale);
@@ -701,7 +706,8 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerClockingEventCtrl(
         for (const ir::SimClockingBlock& cb : design_.clockings) {
           if (cb.owner_scope == scopes_[*sidx].scope_id && cb.name == id->name) {
             if (cb.clock_sig.IsValid()) {
-              ew.events.push_back(ir::Sensitivity{.signal = cb.clock_sig, .edge = cb.clock_edge});
+              ew.events.push_back(ir::Sensitivity{
+                  .signal = cb.clock_sig, .edge = cb.clock_edge, .iff_expr = cb.iff_expr});
             }
             resolved = true;
             break;
@@ -724,7 +730,8 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerClockingEventCtrl(
                 return std::unexpected(std::move(mst).error());
               }
               if (cb.clock_sig.IsValid()) {
-                ew.events.push_back(ir::Sensitivity{.signal = cb.clock_sig, .edge = cb.clock_edge});
+                ew.events.push_back(ir::Sensitivity{
+                    .signal = cb.clock_sig, .edge = cb.clock_edge, .iff_expr = cb.iff_expr});
               }
               resolved = true;
               break;
@@ -764,8 +771,17 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerClockingEventCtrl(
     if (!ev_e.has_value()) {
       return std::unexpected(std::move(ev_e).error());
     }
+    std::shared_ptr<ir::IrExpr> term_iff;
+    if (term.iff_expr != nullptr) {
+      auto ie = LowerExpr(*term.iff_expr, sidx, fb, nullptr, pkg_ctx);
+      if (!ie.has_value()) {
+        return std::unexpected(std::move(ie).error());
+      }
+      term_iff = std::shared_ptr<ir::IrExpr>(std::move(*ie));
+    }
     if (const auto* sr = std::get_if<ir::SignalReadExpr>(&(*ev_e)->node); sr != nullptr) {
-      ew.events.push_back(ir::Sensitivity{.signal = sr->signal, .edge = e});
+      ew.events.push_back(
+          ir::Sensitivity{.signal = sr->signal, .edge = e, .iff_expr = std::move(term_iff)});
     } else {
       ew.dynamic_events.push_back(
           ir::DynamicSensitivity{.target_expr = std::move(*ev_e), .edge = e});

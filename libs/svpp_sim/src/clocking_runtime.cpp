@@ -45,6 +45,15 @@ void Kernel::Impl::ResetClockingRuntimeOnRestore() {
   pending_cycle_drives.clear();
 }
 
+bool Kernel::Impl::EvalEventIffGuard(const ir::SimDesign& design, const StateBuffer& state,
+                                     const ir::IrExpr* iff_expr, uint64_t now) {
+  if (iff_expr == nullptr) {
+    return true;
+  }
+  const EvalVal res = EvalExpr(design, state, *iff_expr, {}, now, 0u);
+  return res.logic.IsTrue();
+}
+
 void Kernel::Impl::OnClockingEventsForSignal(const ir::SimDesign& design, StateBuffer& state,
                                              SignalId sig, const Logic4& old_val,
                                              const Logic4& new_val, uint64_t now) {
@@ -57,7 +66,8 @@ void Kernel::Impl::OnClockingEventsForSignal(const ir::SimDesign& design, StateB
         (preponed_state.SignalCount() == state.SignalCount()) ? preponed_state : state;
     for (uint32_t cb_idx : clockings_by_signal[sig.Index()]) {
       const ir::SimClockingBlock& cb = design.clockings[cb_idx];
-      if (!MatchesEdge(cb.clock_edge, old_lsb, new_lsb)) {
+      if (!MatchesEdge(cb.clock_edge, old_lsb, new_lsb) ||
+          !EvalEventIffGuard(design, state, cb.iff_expr.get(), now)) {
         continue;
       }
       clocking_last_event_time[cb_idx] = now;

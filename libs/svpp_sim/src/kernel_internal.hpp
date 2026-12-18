@@ -156,6 +156,7 @@ struct Kernel::Impl {
   struct DynamicWaiter {
     ProcessId proc = ProcessId::Invalid();
     ir::IrEdge edge = ir::IrEdge::kLevel;
+    const ir::IrExpr* iff_expr = nullptr;
   };
   std::vector<std::vector<DynamicWaiter>> dynamic_waiters;
   std::vector<ProcessId> cond_waiters;  ///< Suspended `wait (expr)` processes (IEEE §9.4.3).
@@ -500,6 +501,8 @@ struct Kernel::Impl {
   void RecordClockingHistory(uint64_t t, const StateBuffer& st);
   void InitClockingRuntime(const ir::SimDesign& design);
   void ResetClockingRuntimeOnRestore();
+  bool EvalEventIffGuard(const ir::SimDesign& design, const StateBuffer& state,
+                         const ir::IrExpr* iff_expr, uint64_t now);
   void OnClockingEventsForSignal(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
                                  const Logic4& old_val, const Logic4& new_val, uint64_t now);
   void FlushObservedClockingSamples(const ir::SimDesign& design, const StateBuffer& state);

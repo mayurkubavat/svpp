@@ -66,8 +66,78 @@ class DynamicDistRefExpr final : public crave::ReferenceExpression {
   crave::NodePtr var_node_;
 };
 
+void CollectConstraintVarNames(const ir::ConstraintExpr& expr,
+                               std::unordered_set<std::string>& out) {
+  std::visit(
+      [&](const auto& node) {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, ir::CVarRefExpr>) {
+          out.insert(node.name);
+        } else if constexpr (std::is_same_v<T, ir::CArrayIndexExpr>) {
+          out.insert(node.array_name);
+          if (node.index) {
+            CollectConstraintVarNames(*node.index, out);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CArraySizeExpr>) {
+          out.insert(node.array_name);
+        } else if constexpr (std::is_same_v<T, ir::CArrayReduceExpr>) {
+          out.insert(node.array_name);
+          if (node.with_expr) {
+            CollectConstraintVarNames(*node.with_expr, out);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CUnaryExpr>) {
+          if (node.operand) {
+            CollectConstraintVarNames(*node.operand, out);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CBinaryExpr>) {
+          if (node.lhs) {
+            CollectConstraintVarNames(*node.lhs, out);
+          }
+          if (node.rhs) {
+            CollectConstraintVarNames(*node.rhs, out);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CTernaryExpr>) {
+          if (node.cond) {
+            CollectConstraintVarNames(*node.cond, out);
+          }
+          if (node.then_expr) {
+            CollectConstraintVarNames(*node.then_expr, out);
+          }
+          if (node.else_expr) {
+            CollectConstraintVarNames(*node.else_expr, out);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CSliceExpr>) {
+          if (node.base) {
+            CollectConstraintVarNames(*node.base, out);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CCastExpr>) {
+          if (node.operand) {
+            CollectConstraintVarNames(*node.operand, out);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CSysFuncExpr>) {
+          if (node.arg) {
+            CollectConstraintVarNames(*node.arg, out);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CInsideExpr>) {
+          if (node.value) {
+            CollectConstraintVarNames(*node.value, out);
+          }
+          for (const ir::CInsideRange& r : node.ranges) {
+            if (r.low) {
+              CollectConstraintVarNames(*r.low, out);
+            }
+            if (r.high) {
+              CollectConstraintVarNames(*r.high, out);
+            }
+          }
+        }
+      },
+      expr.node);
+}
+
 void EmitConstraintNode(LowerContext& lc, const std::string& block_name, const crave::NodePtr& body,
-                        const crave::NodePtr& guard, bool is_soft) {
+                        const crave::NodePtr& guard, bool is_soft,
+                        const std::unordered_set<std::string>* soft_vars = nullptr) {
   crave::NodePtr full =
       guard ? crave::NodePtr(new crave::LogicalOrOpr(new crave::NotOpr(guard), body)) : body;
   crave::FixWidthVisitor fwv;
@@ -77,6 +147,11 @@ void EmitConstraintNode(LowerContext& lc, const std::string& block_name, const c
       (lc.item_seq == 0u) ? block_name : fmt::format("{}#{}", block_name, lc.item_seq);
   ++lc.item_seq;
   lc.cm.makeConstraint(cname, cid, fixed, &lc.ctx, is_soft, false);
+  if (is_soft && soft_vars != nullptr) {
+    for (const std::string& vname : *soft_vars) {
+      lc.soft_constraints_by_var[vname].push_back(cname);
+    }
+  }
 }
 
 }  // namespace
@@ -520,8 +595,29 @@ Status EmitConstraintItem(LowerContext& lc, const std::string& bname,
       [&](const auto& node) -> Status {
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, ir::ConstraintExprItem>) {
+          if (node.is_disable_soft) {
+            std::unordered_set<std::string> targets;
+            if (node.expr) {
+              CollectConstraintVarNames(*node.expr, targets);
+            }
+            for (const std::string& vname : targets) {
+              if (const auto it = lc.soft_constraints_by_var.find(vname);
+                  it != lc.soft_constraints_by_var.end()) {
+                for (const std::string& cname : it->second) {
+                  lc.cm.disableConstraint(cname);
+                }
+                it->second.clear();
+              }
+            }
+            return OkStatus();
+          }
           SVPP_ASSIGN_OR_RETURN(crave::NodePtr e, LowerConstraintExpr(lc, *node.expr));
-          EmitConstraintNode(lc, bname, e, guard, block_soft || node.is_soft);
+          const bool soft = block_soft || node.is_soft;
+          std::unordered_set<std::string> svars;
+          if (soft && node.expr) {
+            CollectConstraintVarNames(*node.expr, svars);
+          }
+          EmitConstraintNode(lc, bname, e, guard, soft, soft ? &svars : nullptr);
           return OkStatus();
         } else if constexpr (std::is_same_v<T, ir::DistConstraintItem>) {
           // Lower `x dist { v := w, [lo:hi] :/ w }` using CRAVE's distribution machinery.
@@ -557,9 +653,14 @@ Status EmitConstraintItem(LowerContext& lc, const std::string& bname,
               any_range =
                   any_range ? crave::NodePtr(new crave::LogicalOrOpr(any_range, rnode)) : rnode;
             }
+            const bool soft = block_soft || node.is_soft;
+            std::unordered_set<std::string> svars;
+            if (soft && node.target) {
+              CollectConstraintVarNames(*node.target, svars);
+            }
             EmitConstraintNode(lc, bname,
                                any_range ? any_range : crave::NodePtr(new crave::Constant(false)),
-                               guard, block_soft || node.is_soft);
+                               guard, soft, soft ? &svars : nullptr);
             return OkStatus();
           }
 
@@ -644,7 +745,12 @@ Status EmitConstraintItem(LowerContext& lc, const std::string& bname,
           crave::NodePtr bind_eq(new crave::EqualOpr(vi.node, tmp_var));
           crave::NodePtr dist_node =
               in_ranges ? crave::NodePtr(new crave::LogicalAndOpr(bind_eq, in_ranges)) : bind_eq;
-          EmitConstraintNode(lc, bname, dist_node, guard, block_soft || node.is_soft);
+          const bool soft = block_soft || node.is_soft;
+          std::unordered_set<std::string> svars;
+          if (soft && node.target) {
+            CollectConstraintVarNames(*node.target, svars);
+          }
+          EmitConstraintNode(lc, bname, dist_node, guard, soft, soft ? &svars : nullptr);
           return OkStatus();
         } else if constexpr (std::is_same_v<T, ir::SolveOrderItem>) {
           for (const std::string& bname_var : node.before) {

@@ -227,6 +227,7 @@ struct ConstraintItem;
 struct ConstraintExprItem {
   ConstraintExprPtr expr;
   bool is_soft = false;
+  bool is_disable_soft = false;  ///< IEEE 1800-2023 §18.5.14.2 `disable soft <ref>;`
 };
 
 struct DistConstraintItem {

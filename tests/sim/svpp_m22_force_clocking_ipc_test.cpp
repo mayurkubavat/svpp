@@ -755,4 +755,50 @@ TEST(SvppM22SchedForceProgramTest, M7_R3_WaitOrderCrossRegion_ParallelParity) {
   ExpectScalarParallelParity(kSv, "PAR_WO_PASS t=5 sum=13\n");
 }
 
+TEST(SvppM22SchedForceProgramTest, M5_ClockingIffEventGating) {
+  static constexpr std::string_view kSv = R"sv(
+    module top;
+      logic clk = 1'b0;
+      logic en = 1'b0;
+      logic [7:0] d = 8'h11;
+      int wakes = 0;
+      always #5 clk = ~clk;
+
+      clocking cb @(posedge clk iff en);
+        default input #1step;
+        input d;
+      endclocking
+
+      initial begin
+        // t=5: posedge clk with en==0 -> gated out!
+        #7;
+        d = 8'h22;
+        en = 1'b1;
+        // t=15: posedge clk with en==1 -> fires & samples d==8'h22!
+        #10;
+        en = 1'b0;
+        d = 8'h33;
+        // t=25: posedge clk with en==0 -> gated out!
+        #10;
+        en = 1'b1;
+        d = 8'h44;
+        // t=35: posedge clk with en==1 -> fires & samples d==8'h44!
+        #12;
+        $display("IFF_DONE wakes=%0d", wakes);
+        $finish;
+      end
+
+      initial begin
+        forever begin
+          @(cb);
+          wakes = wakes + 1;
+          $display("CB_WAKE t=%0t d=%0h", $time, cb.d);
+        end
+      end
+    endmodule
+  )sv";
+
+  ExpectScalarParallelParity(kSv, "CB_WAKE t=15 d=22\nCB_WAKE t=35 d=44\nIFF_DONE wakes=2\n");
+}
+
 }  // namespace

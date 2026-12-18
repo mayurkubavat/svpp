@@ -472,7 +472,7 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
                 procs[pid.Index()].last_clock_edge = ev.edge;
               }
               dynamic_waiters[ev.signal.Index()].push_back(
-                  DynamicWaiter{.proc = pid, .edge = ev.edge});
+                  DynamicWaiter{.proc = pid, .edge = ev.edge, .iff_expr = ev.iff_expr.get()});
             }
             for (const ir::DynamicSensitivity& dev : node.dynamic_events) {
               if (dev.target_expr == nullptr) {
