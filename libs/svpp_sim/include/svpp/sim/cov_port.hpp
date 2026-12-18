@@ -72,7 +72,13 @@ struct CoverageBinSummary {
   uint32_t at_least = 1;
   bool is_illegal = false;
   bool is_ignore = false;
+  bool is_transition = false;
+  bool excluded = false;
+  std::string exclusion_id;
+  std::string exclusion_rationale;
+  std::string exclusion_author;
   std::vector<std::pair<int64_t, int64_t>> intervals;
+  std::vector<std::string> sequences;
 };
 
 /// Structured summary of one coverpoint.
@@ -82,6 +88,7 @@ struct CoverpointSummary {
   uint32_t weight = 1;
   uint32_t covered_bins = 0;
   uint32_t total_bins = 0;
+  uint32_t excluded_bins = 0;
   std::vector<CoverageBinSummary> bins;
 };
 
@@ -92,6 +99,8 @@ struct CrossSummary {
   uint32_t weight = 1;
   uint32_t covered_bins = 0;
   uint32_t total_bins = 0;
+  uint32_t excluded_bins = 0;
+  std::vector<CoverageBinSummary> bins;
 };
 
 /// Structured summary of one covergroup instance.
@@ -138,6 +147,13 @@ class CoverageCollector {
 
   /// Pauses sampling on covergroup instance `inst_id` (IEEE 1800 §19.8 `stop()`).
   virtual void Stop(uint32_t inst_id) noexcept = 0;
+
+  /// Renames covergroup instance `inst_id` (IEEE 1800 §19.8 `set_inst_name()`).
+  [[nodiscard]] virtual Status SetInstName(uint32_t inst_id, std::string_view inst_name) noexcept {
+    (void)inst_id;
+    (void)inst_name;
+    return OkStatus();
+  }
 
   /// Returns instance coverage percentage `[0.0, 100.0]` (`cg.get_inst_coverage()`).
   [[nodiscard]] virtual double GetInstCoverage(uint32_t inst_id) const noexcept = 0;

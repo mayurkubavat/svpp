@@ -716,6 +716,15 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
         owner_kernel_->coverage_->Stop(cg_slot->collector_handle);
         return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
       }
+      if (mc.method == "set_inst_name" && !mc.args.empty()) {
+        const EvalVal nv = EvalExpr(design, state, *mc.args[0], locals, now, rec_depth + 1);
+        if (auto st = owner_kernel_->coverage_->SetInstName(cg_slot->collector_handle, nv.str);
+            !st.has_value()) {
+          runtime_error = std::move(st).error();
+          stop_requested = true;
+        }
+        return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+      }
     }
     return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
   }

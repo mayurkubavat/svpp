@@ -85,6 +85,12 @@ std::string FormatCodeCoverageSummaryText(const CodeCoverageReport& report) {
   };
   row("Line", report.line_summary);
   row("Branch", report.branch_summary);
+  if (report.condition_summary.total > 0u) {
+    row("Condition", report.condition_summary);
+  }
+  if (report.mcdc_summary.total > 0u) {
+    row("MC/DC", report.mcdc_summary);
+  }
   row("Toggle", report.toggle_summary);
   if (report.fsm_state_summary.total > 0u) {
     row("FSM States", report.fsm_state_summary);
@@ -98,27 +104,38 @@ std::string FormatCodeCoverageSummaryText(const CodeCoverageReport& report) {
   // List uncovered holes concisely.
   std::vector<std::string> holes;
   for (const LineCovItem& l : report.lines) {
-    if (l.hits == 0u) {
+    if (!l.excluded && l.hits == 0u) {
       holes.push_back(fmt::format("  [LINE]   {}:{} ({})", l.file, l.line, l.scope));
     }
   }
   for (const BranchCovItem& b : report.branches) {
     for (const BranchArmCov& a : b.arms) {
-      if (a.hits == 0u) {
+      if (!a.excluded && a.hits == 0u) {
         holes.push_back(fmt::format("  [BRANCH] {}:{} {} ({}) arm[{}]='{}'", b.file, b.line, b.kind,
                                     b.condition, a.index, a.label));
       }
     }
   }
+  for (const ConditionCovItem& c : report.conditions) {
+    for (const ConditionAtomCov& a : c.atoms) {
+      if (a.excluded) {
+        continue;
+      }
+      if (!a.mcdc_covered) {
+        holes.push_back(fmt::format("  [MC/DC]  {}:{} ({}) atom[{}]='{}' (T={} F={})", c.file,
+                                    c.line, c.expr, a.index, a.expr, a.true_hits, a.false_hits));
+      }
+    }
+  }
   for (const FsmCovItem& f : report.fsms) {
     for (const FsmStateCov& s : f.states) {
-      if (s.hits == 0u) {
+      if (!s.excluded && s.hits == 0u) {
         holes.push_back(
             fmt::format("  [FSM-ST] {} state '{}' (val={})", f.full_path, s.name, s.value));
       }
     }
     for (const FsmTransitionCov& t : f.transitions) {
-      if (t.hits == 0u) {
+      if (!t.excluded && t.hits == 0u) {
         holes.push_back(fmt::format("  [FSM-TR] {} transition '{}' -> '{}'", f.full_path,
                                     t.from_name, t.to_name));
       }
@@ -141,6 +158,10 @@ std::string FormatCodeCoverageJson(const CodeCoverageReport& report) {
   WriteMetricJson(oss, report.line_summary);
   oss << R"(,"branch":)";
   WriteMetricJson(oss, report.branch_summary);
+  oss << R"(,"condition":)";
+  WriteMetricJson(oss, report.condition_summary);
+  oss << R"(,"mcdc":)";
+  WriteMetricJson(oss, report.mcdc_summary);
   oss << R"(,"toggle":)";
   WriteMetricJson(oss, report.toggle_summary);
   oss << R"(,"fsm_state":)";
@@ -155,7 +176,8 @@ std::string FormatCodeCoverageJson(const CodeCoverageReport& report) {
     }
     const LineCovItem& l = report.lines[i];
     oss << R"({"file":")" << EscapeJson(l.file) << R"(","line":)" << l.line << R"(,"scope":")"
-        << EscapeJson(l.scope) << R"(","hits":)" << l.hits << '}';
+        << EscapeJson(l.scope) << R"(","module":")" << EscapeJson(l.module_name) << R"(","hits":)"
+        << l.hits << R"(,"excluded":)" << (l.excluded ? "true" : "false") << '}';
   }
   oss << R"(],"branches":[)";
   for (size_t i = 0; i < report.branches.size(); ++i) {
@@ -164,15 +186,37 @@ std::string FormatCodeCoverageJson(const CodeCoverageReport& report) {
     }
     const BranchCovItem& b = report.branches[i];
     oss << R"({"file":")" << EscapeJson(b.file) << R"(","line":)" << b.line << R"(,"scope":")"
-        << EscapeJson(b.scope) << R"(","kind":")" << EscapeJson(b.kind) << R"(","condition":")"
-        << EscapeJson(b.condition) << R"(","arms":[)";
+        << EscapeJson(b.scope) << R"(","module":")" << EscapeJson(b.module_name) << R"(","kind":")"
+        << EscapeJson(b.kind) << R"(","condition":")" << EscapeJson(b.condition) << R"(","arms":[)";
     for (size_t j = 0; j < b.arms.size(); ++j) {
       if (j > 0u) {
         oss << ',';
       }
       const BranchArmCov& a = b.arms[j];
       oss << R"({"index":)" << a.index << R"(,"label":")" << EscapeJson(a.label) << R"(","hits":)"
-          << a.hits << '}';
+          << a.hits << R"(,"excluded":)" << (a.excluded ? "true" : "false") << '}';
+    }
+    oss << "]}";
+  }
+  oss << R"(],"conditions":[)";
+  for (size_t i = 0; i < report.conditions.size(); ++i) {
+    if (i > 0u) {
+      oss << ',';
+    }
+    const ConditionCovItem& c = report.conditions[i];
+    oss << R"({"file":")" << EscapeJson(c.file) << R"(","line":)" << c.line << R"(,"scope":")"
+        << EscapeJson(c.scope) << R"(","module":")" << EscapeJson(c.module_name) << R"(","kind":")"
+        << EscapeJson(c.kind) << R"(","expr":")" << EscapeJson(c.expr) << R"(","cond_pct":)"
+        << c.cond_pct << R"(,"mcdc_pct":)" << c.mcdc_pct << R"(,"atoms":[)";
+    for (size_t j = 0; j < c.atoms.size(); ++j) {
+      if (j > 0u) {
+        oss << ',';
+      }
+      const ConditionAtomCov& a = c.atoms[j];
+      oss << R"({"index":)" << a.index << R"(,"expr":")" << EscapeJson(a.expr)
+          << R"(","true_hits":)" << a.true_hits << R"(,"false_hits":)" << a.false_hits
+          << R"(,"mcdc_covered":)" << (a.mcdc_covered ? "true" : "false") << R"(,"excluded":)"
+          << (a.excluded ? "true" : "false") << '}';
     }
     oss << "]}";
   }
@@ -183,15 +227,17 @@ std::string FormatCodeCoverageJson(const CodeCoverageReport& report) {
     }
     const ToggleSignalCov& t = report.toggles[i];
     oss << R"({"signal":")" << EscapeJson(t.full_path) << R"(","scope":")" << EscapeJson(t.scope)
-        << R"(","width":)" << t.width << R"(,"covered_bins":)" << t.covered_bins
-        << R"(,"total_bins":)" << t.total_bins << R"(,"pct":)" << t.pct << R"(,"bits":[)";
+        << R"(","module":")" << EscapeJson(t.module_name) << R"(","width":)" << t.width
+        << R"(,"covered_bins":)" << t.covered_bins << R"(,"total_bins":)" << t.total_bins
+        << R"(,"pct":)" << t.pct << R"(,"bits":[)";
     for (size_t j = 0; j < t.bits.size(); ++j) {
       if (j > 0u) {
         oss << ',';
       }
       const ToggleBitCov& tb = t.bits[j];
       oss << R"({"bit":)" << tb.bit << R"(,"rise_01":)" << tb.rise_01 << R"(,"fall_10":)"
-          << tb.fall_10 << '}';
+          << tb.fall_10 << R"(,"to_x":)" << tb.to_x << R"(,"from_x":)" << tb.from_x << R"(,"to_z":)"
+          << tb.to_z << R"(,"from_z":)" << tb.from_z << '}';
     }
     oss << "]}";
   }
@@ -292,8 +338,10 @@ std::string FormatCodeCoverageUcisFragment(const CodeCoverageReport& report) {
   // Statement (Line) Coverage
   oss << "    <statementCoverage>\n";
   for (const LineCovItem& l : report.lines) {
-    oss << "      <statementId file=\"" << l.file_id << "\" line=\"" << l.line << "\" scope=\""
-        << EscapeXml(l.scope) << "\">\n"
+    oss << "      <statementId file=\"" << l.file_id << "\" fileName=\"" << EscapeXml(l.file)
+        << "\" line=\"" << l.line << "\" scope=\"" << EscapeXml(l.scope) << "\" module=\""
+        << EscapeXml(l.module_name) << "\" excluded=\"" << (l.excluded ? "true" : "false")
+        << "\">\n"
         << "        <contents coverageCount=\"" << l.hits << "\"/>\n"
         << "      </statementId>\n";
   }
@@ -302,12 +350,13 @@ std::string FormatCodeCoverageUcisFragment(const CodeCoverageReport& report) {
   // Branch Coverage
   oss << "    <branchCoverage>\n";
   for (const BranchCovItem& b : report.branches) {
-    oss << "      <branch file=\"" << b.file_id << "\" line=\"" << b.line << "\" kind=\""
-        << EscapeXml(b.kind) << "\" condition=\"" << EscapeXml(b.condition) << "\" scope=\""
-        << EscapeXml(b.scope) << "\">\n";
+    oss << "      <branch file=\"" << b.file_id << "\" fileName=\"" << EscapeXml(b.file)
+        << "\" line=\"" << b.line << "\" kind=\"" << EscapeXml(b.kind) << "\" condition=\""
+        << EscapeXml(b.condition) << "\" scope=\"" << EscapeXml(b.scope) << "\" module=\""
+        << EscapeXml(b.module_name) << "\">\n";
     for (const BranchArmCov& a : b.arms) {
       oss << "        <branchBin index=\"" << a.index << "\" name=\"" << EscapeXml(a.label)
-          << "\">\n"
+          << "\" excluded=\"" << (a.excluded ? "true" : "false") << "\">\n"
           << "          <contents coverageCount=\"" << a.hits << "\"/>\n"
           << "        </branchBin>\n";
     }
@@ -315,15 +364,46 @@ std::string FormatCodeCoverageUcisFragment(const CodeCoverageReport& report) {
   }
   oss << "    </branchCoverage>\n";
 
-  // Toggle Coverage
+  // Condition & MC/DC Coverage
+  if (!report.conditions.empty()) {
+    oss << "    <conditionCoverage>\n";
+    for (const ConditionCovItem& c : report.conditions) {
+      oss << "      <condition file=\"" << c.file_id << "\" fileName=\"" << EscapeXml(c.file)
+          << "\" line=\"" << c.line << "\" kind=\"" << EscapeXml(c.kind) << "\" expr=\""
+          << EscapeXml(c.expr) << "\" scope=\"" << EscapeXml(c.scope) << "\" module=\""
+          << EscapeXml(c.module_name) << "\">\n";
+      for (const ConditionAtomCov& a : c.atoms) {
+        oss << "        <atom index=\"" << a.index << "\" expr=\"" << EscapeXml(a.expr)
+            << "\" trueHits=\"" << a.true_hits << "\" falseHits=\"" << a.false_hits << "\" mcdc=\""
+            << (a.mcdc_covered ? "true" : "false") << "\" excluded=\""
+            << (a.excluded ? "true" : "false") << "\"/>\n";
+      }
+      for (const ConditionEvalRow& r : c.eval_rows) {
+        oss << "        <evalRow bits=\"" << r.bits << "\" mask=\"" << r.mask << "\" decision=\""
+            << (r.decision ? 1 : 0) << "\" coverageCount=\"" << r.hits << "\"/>\n";
+      }
+      oss << "      </condition>\n";
+    }
+    oss << "    </conditionCoverage>\n";
+  }
+
+  // Toggle Coverage (4-state bit-level)
   oss << "    <toggleCoverage>\n";
   for (const ToggleSignalCov& t : report.toggles) {
-    oss << "      <toggleObject name=\"" << EscapeXml(t.full_path) << "\" width=\"" << t.width
+    oss << "      <toggleObject name=\"" << EscapeXml(t.full_path) << "\" scope=\""
+        << EscapeXml(t.scope) << "\" module=\"" << EscapeXml(t.module_name) << "\" width=\""
+        << t.width << "\" strict2State=\"" << (report.strict_2state_toggle ? "true" : "false")
         << "\">\n";
     for (const ToggleBitCov& tb : t.bits) {
-      oss << "        <toggleBit bit=\"" << tb.bit << "\">\n"
+      oss << "        <toggleBit bit=\"" << tb.bit << "\" excluded01=\""
+          << (tb.excluded_01 ? "true" : "false") << "\" excluded10=\""
+          << (tb.excluded_10 ? "true" : "false") << "\">\n"
           << R"(          <toggleBin name="0->1" coverageCount=")" << tb.rise_01 << "\"/>\n"
           << R"(          <toggleBin name="1->0" coverageCount=")" << tb.fall_10 << "\"/>\n"
+          << R"(          <toggleBin name="to_x" coverageCount=")" << tb.to_x << "\"/>\n"
+          << R"(          <toggleBin name="from_x" coverageCount=")" << tb.from_x << "\"/>\n"
+          << R"(          <toggleBin name="to_z" coverageCount=")" << tb.to_z << "\"/>\n"
+          << R"(          <toggleBin name="from_z" coverageCount=")" << tb.from_z << "\"/>\n"
           << "        </toggleBit>\n";
     }
     oss << "      </toggleObject>\n";
@@ -334,15 +414,17 @@ std::string FormatCodeCoverageUcisFragment(const CodeCoverageReport& report) {
   oss << "    <fsmCoverage>\n";
   for (const FsmCovItem& f : report.fsms) {
     oss << "      <fsm name=\"" << EscapeXml(f.full_path) << "\" scope=\"" << EscapeXml(f.scope)
-        << "\">\n";
+        << "\" module=\"" << EscapeXml(f.module_name) << "\">\n";
     for (const FsmStateCov& s : f.states) {
-      oss << "        <fsmState name=\"" << EscapeXml(s.name) << "\" value=\"" << s.value << "\">\n"
+      oss << "        <fsmState name=\"" << EscapeXml(s.name) << "\" value=\"" << s.value
+          << "\" excluded=\"" << (s.excluded ? "true" : "false") << "\">\n"
           << "          <contents coverageCount=\"" << s.hits << "\"/>\n"
           << "        </fsmState>\n";
     }
     for (const FsmTransitionCov& tr : f.transitions) {
       oss << "        <fsmTransition from=\"" << EscapeXml(tr.from_name) << "\" to=\""
-          << EscapeXml(tr.to_name) << "\">\n"
+          << EscapeXml(tr.to_name) << "\" fromVal=\"" << tr.from_val << "\" toVal=\"" << tr.to_val
+          << "\" excluded=\"" << (tr.excluded ? "true" : "false") << "\">\n"
           << "          <contents coverageCount=\"" << tr.hits << "\"/>\n"
           << "        </fsmTransition>\n";
     }
@@ -428,15 +510,25 @@ Status WriteCodeCoverageUcisXml(const CodeCoverageReport& code_report, std::stri
     for (const CovergroupSummary& cg : func_report->covergroups) {
       out << "      <cgInstance name=\"" << EscapeXml(cg.inst_name) << "\" alias=\""
           << EscapeXml(cg.type_name) << "\">\n";
-      out << "        <options weight=\"" << cg.weight << "\" goal=\"" << cg.goal << "\"/>\n";
+      out << "        <options weight=\"" << cg.weight << "\" goal=\"" << cg.goal
+          << "\" at_least=\"" << cg.at_least << "\" auto_bin_max=\"" << cg.auto_bin_max
+          << "\" per_instance=\"" << (cg.per_instance ? "true" : "false") << "\" merge_instances=\""
+          << (cg.merge_instances ? "true" : "false") << "\"/>\n";
       for (const CoverpointSummary& cp : cg.coverpoints) {
+        const uint32_t cp_al = cp.bins.empty() ? cg.at_least : cp.bins[0].at_least;
         out << "        <coverpoint name=\"" << EscapeXml(cp.name) << "\">\n";
-        out << "          <options weight=\"" << cp.weight << "\" at_least=\"1\"/>\n";
+        out << "          <options weight=\"" << cp.weight << "\" at_least=\"" << cp_al << "\"/>\n";
         for (const CoverageBinSummary& b : cp.bins) {
           const char* btype = b.is_illegal ? "illegal" : (b.is_ignore ? "ignore" : "default");
           out << "          <coverpointBin name=\"" << EscapeXml(b.name) << "\" type=\"" << btype
-              << "\">\n";
-          if (b.intervals.empty()) {
+              << "\" excluded=\"" << (b.excluded ? "true" : "false") << "\">\n";
+          if (b.is_transition) {
+            out << "            <sequence><contents coverageCount=\"" << b.hits << "\"/>";
+            if (!b.sequences.empty()) {
+              out << "<seqValue>" << EscapeXml(b.sequences[0]) << "</seqValue>";
+            }
+            out << "</sequence>\n";
+          } else if (b.intervals.empty()) {
             out << R"(            <range from="0" to="0"><contents coverageCount=")" << b.hits
                 << "\"/></range>\n";
           } else {
@@ -452,12 +544,23 @@ Status WriteCodeCoverageUcisXml(const CodeCoverageReport& code_report, std::stri
         out << "        </coverpoint>\n";
       }
       for (const CrossSummary& crs : cg.crosses) {
+        const uint32_t cx_al = crs.bins.empty() ? cg.at_least : crs.bins[0].at_least;
         out << "        <cross name=\"" << EscapeXml(crs.name) << "\">\n";
-        out << "          <options weight=\"" << crs.weight << "\" at_least=\"1\"/>\n";
-        for (uint32_t i = 0; i < crs.total_bins; ++i) {
-          const uint64_t cnt = (i < crs.covered_bins) ? 1u : 0u;
-          out << "          <crossBin name=\"bin_" << i
-              << R"(" type="default"><contents coverageCount=")" << cnt << "\"/></crossBin>\n";
+        out << "          <options weight=\"" << crs.weight << "\" at_least=\"" << cx_al
+            << "\"/>\n";
+        if (!crs.bins.empty()) {
+          for (const CoverageBinSummary& xb : crs.bins) {
+            const char* btype = xb.is_illegal ? "illegal" : (xb.is_ignore ? "ignore" : "default");
+            out << "          <crossBin name=\"" << EscapeXml(xb.name) << "\" type=\"" << btype
+                << "\" excluded=\"" << (xb.excluded ? "true" : "false")
+                << R"("><contents coverageCount=")" << xb.hits << "\"/></crossBin>\n";
+          }
+        } else {
+          for (uint32_t i = 0; i < crs.total_bins; ++i) {
+            const uint64_t cnt = (i < crs.covered_bins) ? 1u : 0u;
+            out << "          <crossBin name=\"bin_" << i
+                << R"(" type="default"><contents coverageCount=")" << cnt << "\"/></crossBin>\n";
+          }
         }
         out << "        </cross>\n";
       }

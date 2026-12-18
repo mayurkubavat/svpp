@@ -403,4 +403,274 @@ void Lowerer::FilterBinRangesWithExpr(const lang::Expr& with_expr, uint32_t cp_w
   ranges = CoalesceBinRanges(std::move(kept));
 }
 
+namespace {
+
+std::optional<uint32_t> ParseSmallUintToken(const lang::Token& tok) noexcept {
+  if (tok.kind != lang::TokenKind::kIntLiteral || tok.text.empty()) {
+    return std::nullopt;
+  }
+  uint64_t val = 0;
+  for (const char ch : tok.text) {
+    if (ch == '_') {
+      continue;
+    }
+    if (ch < '0' || ch > '9') {
+      return std::nullopt;
+    }
+    val = val * 10u + static_cast<uint64_t>(ch - '0');
+    if (val > 64u) {
+      return std::nullopt;
+    }
+  }
+  return static_cast<uint32_t>(val);
+}
+
+lang::Token MakeSynthToken(lang::TokenKind kind, std::string text, SourceLoc loc) {
+  lang::Token tok;
+  tok.kind = kind;
+  tok.text = std::move(text);
+  tok.loc = loc;
+  return tok;
+}
+
+bool TryParseStarRepeatSuffix(const std::vector<lang::Token>& toks, size_t pos, size_t end,
+                              uint32_t& min_rep, uint32_t& max_rep, size_t& after_pos) {
+  if (pos + 3u >= end || toks[pos].kind != lang::TokenKind::kLBracket ||
+      toks[pos + 1u].kind != lang::TokenKind::kStar) {
+    return false;
+  }
+  const auto lo = ParseSmallUintToken(toks[pos + 2u]);
+  if (!lo.has_value()) {
+    return false;
+  }
+  size_t p = pos + 3u;
+  uint32_t hi = *lo;
+  if (p + 1u < end && toks[p].kind == lang::TokenKind::kColon) {
+    const auto parsed_hi = ParseSmallUintToken(toks[p + 1u]);
+    if (!parsed_hi.has_value()) {
+      return false;
+    }
+    hi = *parsed_hi;
+    p += 2u;
+  }
+  if (p >= end || toks[p].kind != lang::TokenKind::kRBracket || hi == 0u || *lo > hi || hi > 32u) {
+    return false;
+  }
+  min_rep = *lo;
+  max_rep = hi;
+  after_pos = p + 1u;
+  return true;
+}
+
+std::vector<std::vector<lang::Token>> ExpandGroupedTransSeq(const std::vector<lang::Token>& toks,
+                                                            size_t start, size_t end,
+                                                            bool& changed) {
+  constexpr size_t kMaxExpandedSeqs = 64u;
+  std::vector<std::vector<lang::Token>> acc(1u);
+  size_t p = start;
+  while (p < end) {
+    if (toks[p].kind == lang::TokenKind::kLParen) {
+      int depth = 1;
+      size_t q = p + 1u;
+      while (q < end && depth > 0) {
+        if (toks[q].kind == lang::TokenKind::kLParen) {
+          ++depth;
+        } else if (toks[q].kind == lang::TokenKind::kRParen) {
+          --depth;
+        }
+        ++q;
+      }
+      if (depth == 0) {
+        const size_t close_idx = q - 1u;
+        uint32_t lo = 0;
+        uint32_t hi = 0;
+        size_t after_rep = q;
+        if (TryParseStarRepeatSuffix(toks, q, end, lo, hi, after_rep)) {
+          changed = true;
+          bool inner_changed = false;
+          const auto inner_seqs = ExpandGroupedTransSeq(toks, p + 1u, close_idx, inner_changed);
+          std::vector<std::vector<lang::Token>> next_acc;
+          for (const auto& prefix : acc) {
+            for (const auto& inner : inner_seqs) {
+              for (uint32_t rep = lo; rep <= hi && next_acc.size() < kMaxExpandedSeqs; ++rep) {
+                std::vector<lang::Token> seq = prefix;
+                if (rep == 0u) {
+                  // Drop trailing `=>` if this optional sub-sequence repeats 0 times.
+                  if (!seq.empty() && seq.back().kind == lang::TokenKind::kEqArrow) {
+                    seq.pop_back();
+                  }
+                } else {
+                  for (uint32_t r = 0; r < rep; ++r) {
+                    if (r > 0u) {
+                      seq.push_back(MakeSynthToken(lang::TokenKind::kEqArrow, "=>", toks[p].loc));
+                    }
+                    seq.insert(seq.end(), inner.begin(), inner.end());
+                  }
+                }
+                next_acc.push_back(std::move(seq));
+              }
+            }
+          }
+          acc = std::move(next_acc);
+          p = after_rep;
+          continue;
+        }
+      }
+    }
+    for (auto& seq : acc) {
+      if (toks[p].kind == lang::TokenKind::kEqArrow &&
+          (seq.empty() || seq.back().kind == lang::TokenKind::kEqArrow)) {
+        continue;
+      }
+      seq.push_back(toks[p]);
+    }
+    ++p;
+  }
+  return acc;
+}
+
+}  // namespace
+
+void NormalizeCovergroupTransitionTokens(lang::PreprocessOutput& pp_out) {
+  const auto& toks = pp_out.tokens;
+  // Fast exit: check if there is any `)` immediately followed by `[` `*` inside a covergroup.
+  bool maybe_grouped_rep = false;
+  int cg_depth = 0;
+  for (size_t i = 0; i + 2u < toks.size(); ++i) {
+    if (toks[i].kind == lang::TokenKind::kKwCovergroup) {
+      ++cg_depth;
+    } else if (toks[i].kind == lang::TokenKind::kKwEndgroup && cg_depth > 0) {
+      --cg_depth;
+    } else if (cg_depth > 0 && toks[i].kind == lang::TokenKind::kRParen &&
+               toks[i + 1u].kind == lang::TokenKind::kLBracket &&
+               toks[i + 2u].kind == lang::TokenKind::kStar) {
+      maybe_grouped_rep = true;
+      break;
+    }
+  }
+  if (!maybe_grouped_rep) {
+    return;
+  }
+
+  std::vector<lang::Token> out;
+  out.reserve(toks.size() + 32u);
+  cg_depth = 0;
+  bool any_changed = false;
+
+  for (size_t i = 0; i < toks.size();) {
+    if (toks[i].kind == lang::TokenKind::kKwCovergroup) {
+      ++cg_depth;
+      out.push_back(toks[i++]);
+      continue;
+    }
+    if (toks[i].kind == lang::TokenKind::kKwEndgroup && cg_depth > 0) {
+      --cg_depth;
+      out.push_back(toks[i++]);
+      continue;
+    }
+    const bool is_bin_kw =
+        cg_depth > 0 && toks[i].kind == lang::TokenKind::kIdent &&
+        (toks[i].text == "bins" || toks[i].text == "ignore_bins" || toks[i].text == "illegal_bins");
+    if (!is_bin_kw) {
+      out.push_back(toks[i++]);
+      continue;
+    }
+
+    // Copy header up to `=` (inclusive).
+    size_t j = i;
+    while (j < toks.size() && toks[j].kind != lang::TokenKind::kAssign &&
+           toks[j].kind != lang::TokenKind::kSemicolon) {
+      out.push_back(toks[j++]);
+    }
+    if (j >= toks.size() || toks[j].kind != lang::TokenKind::kAssign || j + 1u >= toks.size() ||
+        toks[j + 1u].kind != lang::TokenKind::kLParen) {
+      i = j;
+      continue;
+    }
+    out.push_back(toks[j++]);  // `=`
+
+    // Locate end of transition list (`;` or `iff` at paren depth 0).
+    size_t list_end = j;
+    int pdepth = 0;
+    while (list_end < toks.size()) {
+      const lang::TokenKind k = toks[list_end].kind;
+      if (k == lang::TokenKind::kLParen) {
+        ++pdepth;
+      } else if (k == lang::TokenKind::kRParen && pdepth > 0) {
+        --pdepth;
+      } else if (pdepth == 0 &&
+                 (k == lang::TokenKind::kSemicolon || k == lang::TokenKind::kKwIff)) {
+        break;
+      }
+      ++list_end;
+    }
+
+    // Rewrite each top-level `( ... )[*m[:n]]?` element separated by `,`.
+    size_t cur = j;
+    bool first_emitted = true;
+    while (cur < list_end) {
+      if (toks[cur].kind == lang::TokenKind::kComma) {
+        ++cur;
+        continue;
+      }
+      if (toks[cur].kind != lang::TokenKind::kLParen) {
+        out.push_back(toks[cur++]);
+        continue;
+      }
+      int d = 1;
+      size_t q = cur + 1u;
+      while (q < list_end && d > 0) {
+        if (toks[q].kind == lang::TokenKind::kLParen) {
+          ++d;
+        } else if (toks[q].kind == lang::TokenKind::kRParen) {
+          --d;
+        }
+        ++q;
+      }
+      if (d != 0) {
+        out.insert(out.end(), toks.begin() + static_cast<ptrdiff_t>(cur),
+                   toks.begin() + static_cast<ptrdiff_t>(list_end));
+        cur = list_end;
+        break;
+      }
+      const size_t close_idx = q - 1u;
+      uint32_t outer_lo = 1u;
+      uint32_t outer_hi = 1u;
+      size_t after_elem = q;
+      const bool has_outer_rep =
+          TryParseStarRepeatSuffix(toks, q, list_end, outer_lo, outer_hi, after_elem);
+      bool item_changed = has_outer_rep;
+      const auto expanded_inner = ExpandGroupedTransSeq(toks, cur + 1u, close_idx, item_changed);
+      if (item_changed) {
+        any_changed = true;
+      }
+      for (const auto& base_seq : expanded_inner) {
+        for (uint32_t rep = outer_lo; rep <= outer_hi; ++rep) {
+          if (rep == 0u || base_seq.empty()) {
+            continue;
+          }
+          if (!first_emitted) {
+            out.push_back(MakeSynthToken(lang::TokenKind::kComma, ",", toks[cur].loc));
+          }
+          first_emitted = false;
+          out.push_back(MakeSynthToken(lang::TokenKind::kLParen, "(", toks[cur].loc));
+          for (uint32_t r = 0; r < rep; ++r) {
+            if (r > 0u) {
+              out.push_back(MakeSynthToken(lang::TokenKind::kEqArrow, "=>", toks[cur].loc));
+            }
+            out.insert(out.end(), base_seq.begin(), base_seq.end());
+          }
+          out.push_back(MakeSynthToken(lang::TokenKind::kRParen, ")", toks[close_idx].loc));
+        }
+      }
+      cur = after_elem;
+    }
+    i = list_end;
+  }
+
+  if (any_changed) {
+    pp_out.tokens = std::move(out);
+  }
+}
+
 }  // namespace svpp::frontend::detail

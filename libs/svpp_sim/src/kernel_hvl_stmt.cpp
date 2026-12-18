@@ -25,6 +25,14 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
         owner_kernel_->coverage_->Start(cg_slot->collector_handle);
       } else if (node.method == "stop") {
         owner_kernel_->coverage_->Stop(cg_slot->collector_handle);
+      } else if (node.method == "set_inst_name" && !node.args.empty()) {
+        const EvalVal nv =
+            EvalExpr(design, state, *node.args[0], procs[pid.Index()].locals, now, 0);
+        if (auto st = owner_kernel_->coverage_->SetInstName(cg_slot->collector_handle, nv.str);
+            !st.has_value()) {
+          runtime_error = std::move(st).error();
+          stop_requested = true;
+        }
       }
     }
     return OkStatus();

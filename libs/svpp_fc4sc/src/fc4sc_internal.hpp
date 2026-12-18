@@ -121,6 +121,7 @@ class SvppFc4scCollector final : public sim::CoverageCollector {
       std::span<const sim::SamplePointValue> values) noexcept override;
   void Start(uint32_t inst_id) noexcept override;
   void Stop(uint32_t inst_id) noexcept override;
+  [[nodiscard]] Status SetInstName(uint32_t inst_id, std::string_view inst_name) noexcept override;
   [[nodiscard]] double GetInstCoverage(uint32_t inst_id) const noexcept override;
   [[nodiscard]] double GetTypeCoverage(std::string_view type_name) const noexcept override;
   [[nodiscard]] double GetTotalCoverage() const noexcept override;

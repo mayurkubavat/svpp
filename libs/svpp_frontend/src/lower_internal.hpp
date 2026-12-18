@@ -313,6 +313,8 @@ class Lowerer {
   void RegisterCovergroupEntry(const lang::CovergroupDecl* cg,
                                const lang::ElaboratedInstance* owner_inst, ClassId owner_class);
   void PreRegisterAllCovergroups();
+  [[nodiscard]] std::optional<uint32_t> LookupCovergroupByName(std::string_view name,
+                                                               size_t scope_idx) const;
   void ApplyCovOptions(const std::vector<lang::AstCovOptionAssign>& ast_opts,
                        std::optional<size_t> sidx, ir::CoverageOptionsIR& inst_opts,
                        ir::CoverageOptionsIR& type_opts);
@@ -735,5 +737,8 @@ class Lowerer {
   std::vector<ConstraintReduceCtx> reduce_ctx_stack_;
   std::unordered_map<std::string, uint32_t> seq_event_monitors_;
 };
+
+/// Expands grouped transition sequence repetitions `(seq)[*m[:n]]` inside covergroup bins.
+void NormalizeCovergroupTransitionTokens(lang::PreprocessOutput& pp_out);
 
 }  // namespace svpp::frontend::detail

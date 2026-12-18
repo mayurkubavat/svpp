@@ -374,6 +374,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
             const bool cond_true = c.logic.IsTrue();
             if (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr) {
               owner_kernel_->code_cov_->RecordBranchHit(&expr, cond_true ? 0u : 1u);
+              RecordConditionDecision(design, state, node.cond.get(), cond_true, locals, now,
+                                      rec_depth);
             }
             EvalVal res = EvalExpr(design, state, cond_true ? *node.then_expr : *node.else_expr,
                                    locals, now, rec_depth, w, sg);
@@ -1123,6 +1125,37 @@ std::optional<uint32_t> Kernel::Impl::EvalArrayLinearIndex(
     linear = linear * arr.dims[d].count + *norm;
   }
   return linear;
+}
+
+void Kernel::Impl::RecordConditionDecision(const ir::SimDesign& design, const StateBuffer& state,
+                                           const ir::IrExpr* cond_expr, bool decision_true,
+                                           const std::vector<Logic4>& locals, uint64_t now,
+                                           uint32_t rec_depth) {
+  if (recording_cond_cov_ || cond_expr == nullptr || owner_kernel_ == nullptr ||
+      owner_kernel_->code_cov_ == nullptr) {
+    return;
+  }
+  const auto atoms = owner_kernel_->code_cov_->GetConditionAtoms(cond_expr);
+  if (atoms.empty()) {
+    return;
+  }
+  recording_cond_cov_ = true;
+  uint32_t bits = 0u;
+  uint32_t mask = 0u;
+  for (size_t i = 0; i < atoms.size() && i < CodeCoverageCollector::kMaxMcdcAtoms; ++i) {
+    if (atoms[i].expr == nullptr || !atoms[i].is_pure) {
+      continue;
+    }
+    const EvalVal av = EvalExpr(design, state, *atoms[i].expr, locals, now, rec_depth + 1u);
+    if (av.logic.IsKnown() || av.logic.IsTrue()) {
+      mask |= (uint32_t{1} << i);
+      if (av.logic.IsTrue()) {
+        bits |= (uint32_t{1} << i);
+      }
+    }
+  }
+  recording_cond_cov_ = false;
+  owner_kernel_->code_cov_->RecordConditionEval(cond_expr, bits, mask, decision_true);
 }
 
 }  // namespace svpp::sim

@@ -146,6 +146,35 @@ std::optional<uint32_t> EvalPureArrayIndex(PureEvalCtx& ctx, const ir::SimArray&
   return linear;
 }
 
+void StagePureConditionDecision(PureEvalCtx& ctx, const ir::IrExpr* cond_expr, bool decision_true) {
+  if (!ctx.record_cov || ctx.code_cov == nullptr || cond_expr == nullptr) {
+    return;
+  }
+  const auto atoms = ctx.code_cov->GetConditionAtoms(cond_expr);
+  if (atoms.empty()) {
+    return;
+  }
+  const bool saved_cov = ctx.record_cov;
+  ctx.record_cov = false;
+  uint32_t bits = 0u;
+  uint32_t mask = 0u;
+  for (size_t i = 0; i < atoms.size() && i < CodeCoverageCollector::kMaxMcdcAtoms; ++i) {
+    if (atoms[i].expr == nullptr || !atoms[i].is_pure) {
+      continue;
+    }
+    const Logic4 av = EvalPureExpr(ctx, *atoms[i].expr);
+    if (av.IsKnown() || av.IsTrue()) {
+      mask |= (uint32_t{1} << i);
+      if (av.IsTrue()) {
+        bits |= (uint32_t{1} << i);
+      }
+    }
+  }
+  ctx.record_cov = saved_cov;
+  ctx.log.cov_cond_hits.push_back(SimWriteLog::StagedCovCond{
+      .expr = cond_expr, .bits = bits, .mask = mask, .decision = decision_true});
+}
+
 Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint32_t> ctx_width,
                     std::optional<bool> ctx_signed) {
   return std::visit(
@@ -256,6 +285,7 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
             if (ctx.record_cov) {
               ctx.log.cov_branch_hits.push_back(
                   SimWriteLog::StagedCovBranch{.ir_node = &expr, .arm_index = cond_true ? 0u : 1u});
+              StagePureConditionDecision(ctx, node.cond.get(), cond_true);
             }
             const Logic4 res =
                 EvalPureExpr(ctx, cond_true ? *node.then_expr : *node.else_expr, w, sg);
@@ -616,7 +646,10 @@ void EvalPureStmt(PureEvalCtx& ctx, const ir::IrStmt& stmt) {
   }
   if (ctx.record_cov && stmt.loc.IsKnown() && !std::holds_alternative<ir::NopStmt>(stmt.node) &&
       !std::holds_alternative<ir::BlockIrStmt>(stmt.node)) {
-    ctx.log.cov_line_hits.push_back(stmt.loc);
+    const ScopeId sc = (ctx.pid.IsValid() && ctx.pid.Index() < ctx.design.processes.size())
+                           ? ctx.design.processes[ctx.pid.Index()].scope
+                           : ScopeId::Invalid();
+    ctx.log.cov_line_hits.push_back(SimWriteLog::StagedCovLine{.scope = sc, .loc = stmt.loc});
   }
   std::visit(
       [&](const auto& node) {
@@ -658,6 +691,9 @@ void EvalPureStmt(PureEvalCtx& ctx, const ir::IrStmt& stmt) {
           if (ctx.record_cov) {
             ctx.log.cov_branch_hits.push_back(
                 SimWriteLog::StagedCovBranch{.ir_node = &stmt, .arm_index = taken ? 0u : 1u});
+            if (c.IsKnown() || taken) {
+              StagePureConditionDecision(ctx, node.cond.get(), taken);
+            }
           }
           if (taken) {
             if (node.then_branch != nullptr) {
@@ -806,8 +842,22 @@ void EvalPureStmt(PureEvalCtx& ctx, const ir::IrStmt& stmt) {
             }
           }
           while (!ctx.log.worker_error.has_value()) {
-            if (node.cond != nullptr && !EvalPureExpr(ctx, *node.cond).IsTrue()) {
-              break;
+            if (node.cond != nullptr) {
+              const Logic4 fc = EvalPureExpr(ctx, *node.cond);
+              const bool ftrue = fc.IsTrue();
+              if (ctx.record_cov) {
+                ctx.log.cov_branch_hits.push_back(
+                    SimWriteLog::StagedCovBranch{.ir_node = &stmt, .arm_index = ftrue ? 0u : 1u});
+                if (fc.IsKnown() || ftrue) {
+                  StagePureConditionDecision(ctx, node.cond.get(), ftrue);
+                }
+              }
+              if (!ftrue) {
+                break;
+              }
+            } else if (ctx.record_cov) {
+              ctx.log.cov_branch_hits.push_back(
+                  SimWriteLog::StagedCovBranch{.ir_node = &stmt, .arm_index = 0u});
             }
             ++ctx.loop_iters;
             if (ctx.max_loop_iters > 0u && ctx.loop_iters > ctx.max_loop_iters) {
@@ -854,7 +904,8 @@ void EvalPureProcessIntoLog(PureEvalCtx& ctx, const ir::SimProcess& proc) {
   }
   if (proc.kind == ir::SimProcessKind::kContinuousAssign) {
     if (ctx.record_cov && proc.loc.IsKnown()) {
-      ctx.log.cov_line_hits.push_back(proc.loc);
+      ctx.log.cov_line_hits.push_back(
+          SimWriteLog::StagedCovLine{.scope = proc.scope, .loc = proc.loc});
     }
     if (proc.cont_net_target.has_value() && proc.cont_rhs != nullptr) {
       Logic4 rv = EvalPureExpr(ctx, *proc.cont_rhs, proc.cont_net_target->width);

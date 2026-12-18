@@ -87,9 +87,19 @@ struct alignas(128) SimWriteLog {
     ProcessId proc = ProcessId::Invalid();
     BranchDecision decision;
   };
+  struct StagedCovLine {
+    ScopeId scope = ScopeId::Invalid();
+    SourceLoc loc = SourceLoc::Unknown();
+  };
   struct StagedCovBranch {
     const void* ir_node = nullptr;
     uint32_t arm_index = 0;
+  };
+  struct StagedCovCond {
+    const ir::IrExpr* expr = nullptr;
+    uint32_t bits = 0;
+    uint32_t mask = 0;
+    bool decision = false;
   };
   std::vector<DirectWrite> direct_writes;
   std::vector<NetDriverWrite> net_writes;
@@ -97,8 +107,9 @@ struct alignas(128) SimWriteLog {
   std::vector<NbaSigEntry> nba_sig_writes;
   std::vector<NbaArrEntry> nba_arr_writes;
   std::vector<StagedBranch> branch_decisions;
-  std::vector<SourceLoc> cov_line_hits;
+  std::vector<StagedCovLine> cov_line_hits;
   std::vector<StagedCovBranch> cov_branch_hits;
+  std::vector<StagedCovCond> cov_cond_hits;
   uint64_t xprop_merges = 0;
   std::optional<std::pair<ProcessId, Error>> worker_error;
 
@@ -111,6 +122,7 @@ struct alignas(128) SimWriteLog {
     branch_decisions.clear();
     cov_line_hits.clear();
     cov_branch_hits.clear();
+    cov_cond_hits.clear();
     xprop_merges = 0;
     worker_error.reset();
   }
@@ -889,6 +901,10 @@ struct Kernel::Impl {
                             const std::vector<Logic4>& driver_vals, uint64_t now);
   static std::string FormatRealDisplay(double val, char spec, bool has_width, uint32_t field_width,
                                        bool has_prec, uint32_t prec);
+  bool recording_cond_cov_ = false;
+  void RecordConditionDecision(const ir::SimDesign& design, const StateBuffer& state,
+                               const ir::IrExpr* cond_expr, bool decision_true,
+                               const std::vector<Logic4>& locals, uint64_t now, uint32_t rec_depth);
   [[nodiscard]] bool CheckExternalStop() noexcept;
   [[nodiscard]] bool CheckLoopBudget(uint64_t& iter_count, SourceLoc loc = SourceLoc::Unknown());
   [[nodiscard]] uint32_t ActiveTaskCallDepth(ProcessId pid) const noexcept;

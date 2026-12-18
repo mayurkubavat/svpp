@@ -155,11 +155,14 @@ void Kernel::Impl::FlushParallelCoverageAndBranches(uint32_t active_logs) {
   }
   if (owner_kernel_->code_cov_ != nullptr) {
     for (uint32_t p = 0; p < active_logs; ++p) {
-      for (const SourceLoc& loc : parallel_logs[p].cov_line_hits) {
-        owner_kernel_->code_cov_->RecordLineHit(loc);
+      for (const auto& lh : parallel_logs[p].cov_line_hits) {
+        owner_kernel_->code_cov_->RecordLineHit(lh.scope, lh.loc);
       }
       for (const auto& bh : parallel_logs[p].cov_branch_hits) {
         owner_kernel_->code_cov_->RecordBranchHit(bh.ir_node, bh.arm_index);
+      }
+      for (const auto& ch : parallel_logs[p].cov_cond_hits) {
+        owner_kernel_->code_cov_->RecordConditionEval(ch.expr, ch.bits, ch.mask, ch.decision);
       }
     }
   }
@@ -370,6 +373,7 @@ Status Kernel::Impl::RunSplittableCombBlock(const ir::SimDesign& design, StateBu
         .record_branches = c->record_branches,
         .record_cov = c->record_cov,
         .ff_nba_mode = false,
+        .code_cov = c->impl->owner_kernel_ != nullptr ? c->impl->owner_kernel_->code_cov_ : nullptr,
         .log = c->impl->parallel_logs[w],
     };
     for (size_t i = begin; i < end; ++i) {
@@ -449,6 +453,7 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
         .record_branches = record_branches,
         .record_cov = record_cov,
         .ff_nba_mode = false,
+        .code_cov = owner_kernel_ != nullptr ? owner_kernel_->code_cov_ : nullptr,
         .log = parallel_logs[0],
     };
     for (ProcessId pid : comb_wave) {
@@ -542,6 +547,7 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
         .record_branches = c->record_branches,
         .record_cov = c->record_cov,
         .ff_nba_mode = false,
+        .code_cov = c->impl->owner_kernel_ != nullptr ? c->impl->owner_kernel_->code_cov_ : nullptr,
         .log = c->impl->parallel_logs[w],
     };
     for (ProcessId pid : c->impl->parallel_per_part[w]) {
@@ -642,6 +648,7 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
         .record_branches = c->record_branches,
         .record_cov = c->record_cov,
         .ff_nba_mode = true,
+        .code_cov = c->impl->owner_kernel_ != nullptr ? c->impl->owner_kernel_->code_cov_ : nullptr,
         .log = c->impl->parallel_logs[w],
     };
     for (ProcessId pid : c->impl->parallel_per_part[w]) {

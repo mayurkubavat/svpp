@@ -365,4 +365,21 @@ Status Lowerer::LowerAllCovergroupBodies() {
   return OkStatus();
 }
 
+std::optional<uint32_t> Lowerer::LookupCovergroupByName(std::string_view name,
+                                                        size_t scope_idx) const {
+  if (scope_idx < scopes_.size()) {
+    const lang::ElaboratedInstance* cur = scopes_[scope_idx].elab;
+    for (const PendingCovergroup& pcg : pending_covergroups_) {
+      if (pcg.owner_inst == cur && pcg.decl != nullptr && pcg.decl->name == name) {
+        return pcg.id;
+      }
+    }
+  }
+  if (const auto git = design_.covergroup_by_name.find(std::string(name));
+      git != design_.covergroup_by_name.end()) {
+    return git->second;
+  }
+  return std::nullopt;
+}
+
 }  // namespace svpp::frontend::detail
