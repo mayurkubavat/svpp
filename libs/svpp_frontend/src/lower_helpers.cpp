@@ -364,6 +364,13 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
           return tit->second;
         }
       }
+      if (scopes_.empty()) {
+        for (const lang::ElaboratedInstance& root : elab_.roots) {
+          if (const auto tit = root.typedefs.find(dt.type_name); tit != root.typedefs.end()) {
+            return tit->second;
+          }
+        }
+      }
     }
     if (dt.package_name.empty() && dt.class_param_args.empty() &&
         !design_.class_by_name.contains(dt.type_name)) {

@@ -179,6 +179,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
     }
     return EvalVal{.is_string = false, .logic = Logic4::FromU64(64, h, false)};
   }
+  if (ne.is_shallow_copy && ne.kind == ir::HvlKind::kClassObject) {
+    return EvalShallowCopyObject(design, state, ne, locals, now, rec_depth);
+  }
   if (ne.kind == ir::HvlKind::kClassObject && ne.class_id.IsValid() &&
       ne.class_id.Index() < design.classes.size()) {
     const ir::SimClassDef& cdef = design.classes[ne.class_id.Index()];
@@ -613,6 +616,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalObjFieldRead(const ir::SimDesign& design
       }
       return EvalVal{.is_string = false, .logic = v};
     }
+  } else if (rkind == ir::HvlKind::kClassObject && raw_handle == 0u) {
+    ReportNullHandleDeref("reading member", rd.field_name, rd.obj_expr->loc);
   }
   return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
 }
@@ -872,6 +877,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
       target_sub_id = mit->second;
       target_this = ObjectId(h);
     }
+  } else if (rkind == ir::HvlKind::kClassObject && h == 0u) {
+    ReportNullHandleDeref("calling method", mc.method, mc.receiver->loc);
   }
 
   if (target_sub_id.has_value() && *target_sub_id < design.subprograms.size()) {

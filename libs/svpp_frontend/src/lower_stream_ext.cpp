@@ -27,6 +27,33 @@ Result<uint32_t> Lowerer::StreamSliceSize(const lang::StreamExpr& stream,
     if (const auto it = block_typedefs_.find(name->name); it != block_typedefs_.end()) {
       return it->second.width;
     }
+    if (current_class_.IsValid()) {
+      ClassId walk = current_class_;
+      for (uint32_t guard = 0; guard < 32u && walk.IsValid(); ++guard) {
+        if (walk.Index() < class_param_envs_.size()) {
+          const ClassParamEnv& penv = class_param_envs_[walk.Index()];
+          if (const auto tpit = penv.type_params.find(name->name); tpit != penv.type_params.end()) {
+            return std::max<uint32_t>(1u, tpit->second.width);
+          }
+          if (const auto tdit = penv.typedefs.find(name->name); tdit != penv.typedefs.end()) {
+            return std::max<uint32_t>(1u, tdit->second.width);
+          }
+          if (const auto vpit = penv.val_params.find(name->name); vpit != penv.val_params.end()) {
+            const auto sv = static_cast<int64_t>(
+                vpit->second.Resize(64, vpit->second.IsSigned()).ToU64().value_or(0));
+            if (sv <= 0 || !std::in_range<uint32_t>(sv)) {
+              return std::unexpected(Error::Make(
+                  ErrorCode::kElaboration,
+                  "stream slice size must be a positive integral constant or a simple type "
+                  "(IEEE 1800 §11.4.14.2)",
+                  size.loc));
+            }
+            return static_cast<uint32_t>(sv);
+          }
+        }
+        walk = design_.classes[walk.Index()].base_class;
+      }
+    }
     if (sidx && scopes_[*sidx].elab->typedefs.contains(name->name)) {
       return scopes_[*sidx].elab->typedefs.at(name->name).width;
     }
@@ -49,10 +76,28 @@ std::optional<uint64_t> FixedStreamBits(const ir::SimDesign& design, const ir::I
     const auto& sig = design.signals[signal->signal.Index()];
     if (sig.hvl_kind == ir::HvlKind::kNone)
       return sig.width;
+  } else if (const auto* top_local = std::get_if<ir::LocalReadExpr>(&expr.node)) {
+    return top_local->width;
   } else if (const auto* value = std::get_if<ir::ConstExpr>(&expr.node)) {
     return value->value.Width();
   } else if (const auto* slice = std::get_if<ir::SliceIrExpr>(&expr.node)) {
     return slice->width;
+  } else if (const auto* cat = std::get_if<ir::ConcatIrExpr>(&expr.node)) {
+    uint64_t width = 0;
+    for (const auto& part : cat->parts) {
+      if (!part) {
+        return std::nullopt;
+      }
+      if (const auto bits = FixedStreamBits(design, *part)) {
+        width += *bits;
+      } else {
+        return std::nullopt;
+      }
+    }
+    return width;
+  } else if (const auto* cast = std::get_if<ir::CastIrExpr>(&expr.node);
+             cast != nullptr && cast->target_width > 0u) {
+    return cast->target_width;
   } else if (const auto* stream = std::get_if<ir::StreamIrExpr>(&expr.node)) {
     uint64_t width = 0;
     for (const auto& item : stream->items) {
@@ -172,6 +217,31 @@ Result<ir::IrExprPtr> Lowerer::LowerStreamExpr(const lang::StreamExpr& se,
           }
         }
       }
+      if (item.hvl_kind == ir::HvlKind::kNone && current_class_.IsValid()) {
+        const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
+        if (const auto fit = cdef.field_index.find(id->name); fit != cdef.field_index.end()) {
+          const ir::ClassFieldMeta& fm = cdef.fields[fit->second];
+          if (fm.hvl_kind == ir::HvlKind::kQueue || fm.hvl_kind == ir::HvlKind::kDynArray ||
+              fm.hvl_kind == ir::HvlKind::kString) {
+            item.hvl_kind = fm.hvl_kind;
+            item.elem_width = fm.elem_width;
+            item.elem_is_string = fm.hvl_elem_is_string;
+          }
+        }
+      }
+    } else if (const auto* mem = std::get_if<lang::MemberExpr>(&el->node); mem != nullptr) {
+      if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb);
+          cdef != nullptr) {
+        if (const auto fit = cdef->field_index.find(mem->member); fit != cdef->field_index.end()) {
+          const ir::ClassFieldMeta& fm = cdef->fields[fit->second];
+          if (fm.hvl_kind == ir::HvlKind::kQueue || fm.hvl_kind == ir::HvlKind::kDynArray ||
+              fm.hvl_kind == ir::HvlKind::kString) {
+            item.hvl_kind = fm.hvl_kind;
+            item.elem_width = fm.elem_width;
+            item.elem_is_string = fm.hvl_elem_is_string;
+          }
+        }
+      }
     }
     SVPP_ASSIGN_OR_RETURN(item.expr, LowerExpr(*el, sidx, fb, nullptr, pkg_ctx));
     ir_se.items.push_back(std::move(item));
@@ -222,6 +292,31 @@ Result<ir::IrLvalue> Lowerer::LowerStreamLvalue(const lang::StreamExpr& se,
             item.elem_width = s.hvl_elem_width;
             item.elem_signed = s.hvl_elem_signed;
             item.elem_is_string = s.hvl_elem_is_string;
+          }
+        }
+      }
+      if (item.hvl_kind == ir::HvlKind::kNone && current_class_.IsValid()) {
+        const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
+        if (const auto fit = cdef.field_index.find(id->name); fit != cdef.field_index.end()) {
+          const ir::ClassFieldMeta& fm = cdef.fields[fit->second];
+          if (fm.hvl_kind == ir::HvlKind::kQueue || fm.hvl_kind == ir::HvlKind::kDynArray) {
+            item.hvl_kind = fm.hvl_kind;
+            item.elem_width = fm.elem_width;
+            item.elem_signed = fm.elem_signed;
+            item.elem_is_string = fm.hvl_elem_is_string;
+          }
+        }
+      }
+    } else if (const auto* mem = std::get_if<lang::MemberExpr>(&el->node); mem != nullptr) {
+      if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb);
+          cdef != nullptr) {
+        if (const auto fit = cdef->field_index.find(mem->member); fit != cdef->field_index.end()) {
+          const ir::ClassFieldMeta& fm = cdef->fields[fit->second];
+          if (fm.hvl_kind == ir::HvlKind::kQueue || fm.hvl_kind == ir::HvlKind::kDynArray) {
+            item.hvl_kind = fm.hvl_kind;
+            item.elem_width = fm.elem_width;
+            item.elem_signed = fm.elem_signed;
+            item.elem_is_string = fm.hvl_elem_is_string;
           }
         }
       }
@@ -483,6 +578,125 @@ Result<ir::IrExprPtr> Lowerer::LowerCastExprExt(const lang::CastExpr& node,
       cast.operand,
       LowerExpr(*node.operand, sidx, fb, type_hint.has_value() ? &(*type_hint) : nullptr, pkg_ctx));
   return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(cast), .loc = loc});
+}
+
+void NormalizeMatchesCaseGuardTokens(lang::PreprocessOutput& pp_out) {
+  using K = lang::TokenKind;
+  auto& toks = pp_out.tokens;
+  struct CaseFrame {
+    bool is_matches = false;
+    bool expecting_arm = false;
+    int begin_depth = 0;
+  };
+  std::vector<CaseFrame> stack;
+  for (size_t i = 0; i < toks.size(); ++i) {
+    const K k = toks[i].kind;
+    if (k == K::kKwCase || k == K::kKwCasex || k == K::kKwCasez) {
+      // Scan past `(<selector>)` to check for `matches`.
+      size_t j = i + 1u;
+      if (j < toks.size() && toks[j].Is(K::kLParen)) {
+        int pdepth = 1;
+        ++j;
+        while (j < toks.size() && pdepth > 0) {
+          if (toks[j].Is(K::kLParen)) {
+            ++pdepth;
+          } else if (toks[j].Is(K::kRParen)) {
+            --pdepth;
+          }
+          ++j;
+        }
+      }
+      const bool is_m = (j < toks.size() && toks[j].Is(K::kKwMatches));
+      stack.push_back(CaseFrame{.is_matches = is_m, .expecting_arm = is_m, .begin_depth = 0});
+      if (is_m) {
+        i = j;
+      }
+      continue;
+    }
+    if (stack.empty()) {
+      continue;
+    }
+    if (k == K::kKwEndcase) {
+      stack.pop_back();
+      if (!stack.empty() && stack.back().is_matches && stack.back().begin_depth == 0) {
+        stack.back().expecting_arm = true;
+      }
+      continue;
+    }
+    CaseFrame& top = stack.back();
+    if (!top.is_matches) {
+      continue;
+    }
+    if (top.expecting_arm) {
+      if (k == K::kKwDefault) {
+        size_t j = i + 1u;
+        if (j < toks.size() && toks[j].Is(K::kColon)) {
+          i = j;
+        }
+        top.expecting_arm = false;
+        continue;
+      }
+      if (k == K::kKwTagged) {
+        int pdepth = 0;
+        int bdepth = 0;
+        int kdepth = 0;
+        for (size_t j = i + 1u; j < toks.size(); ++j) {
+          const K tk = toks[j].kind;
+          if (tk == K::kLParen) {
+            ++pdepth;
+          } else if (tk == K::kRParen) {
+            --pdepth;
+          } else if (tk == K::kLBrace || tk == K::kTickLBrace) {
+            ++bdepth;
+          } else if (tk == K::kRBrace) {
+            --bdepth;
+          } else if (tk == K::kLBracket) {
+            ++kdepth;
+          } else if (tk == K::kRBracket) {
+            --kdepth;
+          } else if (pdepth == 0 && bdepth == 0 && kdepth == 0) {
+            if (tk == K::kAmpAmp && toks[j].text == "&&&") {
+              toks[j].kind = K::kComma;
+              toks[j].text = ",";
+            } else if (tk == K::kColon) {
+              i = j;
+              top.expecting_arm = false;
+              break;
+            } else if (tk == K::kKwEndcase) {
+              break;
+            }
+          }
+        }
+        continue;
+      }
+    } else {
+      if (k == K::kKwBegin || k == K::kKwFork) {
+        ++top.begin_depth;
+      } else if (k == K::kKwEnd || k == K::kKwJoin || k == K::kKwJoinAny || k == K::kKwJoinNone) {
+        if (top.begin_depth > 0) {
+          --top.begin_depth;
+        }
+        if (top.begin_depth == 0 && (i + 1u >= toks.size() || !toks[i + 1u].Is(K::kKwElse))) {
+          top.expecting_arm = true;
+        }
+      } else if (top.begin_depth == 0 && k == K::kSemicolon) {
+        if (i + 1u >= toks.size() || !toks[i + 1u].Is(K::kKwElse)) {
+          top.expecting_arm = true;
+        }
+      } else if (top.begin_depth == 0 && k == K::kLParen) {
+        // Skip balanced parenthesized conditions/headers (`if (...)`, `for (...;...;...)`).
+        int pdepth = 1;
+        while (i + 1u < toks.size() && pdepth > 0) {
+          ++i;
+          if (toks[i].Is(K::kLParen)) {
+            ++pdepth;
+          } else if (toks[i].Is(K::kRParen)) {
+            --pdepth;
+          }
+        }
+      }
+    }
+  }
 }
 
 }  // namespace svpp::frontend::detail

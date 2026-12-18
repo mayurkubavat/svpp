@@ -1070,21 +1070,11 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
       if (mem->member != "new") {
         SVPP_RETURN_IF_ERROR(CheckMethodAccess(base_def, mem->member, expr.loc));
       }
-      const ir::SimSubprogram& callee_sub = design_.subprograms[*target_sub];
       ir::TaskCallIrStmt tc;
       tc.subprogram_id = *target_sub;
       tc.preserve_this = true;
-      for (size_t i = 0; i < call->args.size(); ++i) {
-        SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae,
-                              LowerExpr(*call->args[i], sidx, fb, nullptr, pkg_ctx));
-        tc.args.push_back(std::move(ae));
-        if (i < callee_sub.args.size() && callee_sub.args[i].dir != ir::ArgDir::kInput) {
-          SVPP_ASSIGN_OR_RETURN(ir::IrLvalue lv, LowerLvalue(*call->args[i], sidx, fb));
-          tc.arg_lvals.emplace_back(std::move(lv));
-        } else {
-          tc.arg_lvals.emplace_back(std::nullopt);
-        }
-      }
+      SVPP_RETURN_IF_ERROR(LowerOrderedCallArgs(*target_sub, call->args, call->arg_names, sidx, fb,
+                                                pkg_ctx, expr.loc, tc.args, tc.arg_lvals));
       return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(tc), .loc = expr.loc});
     }
 

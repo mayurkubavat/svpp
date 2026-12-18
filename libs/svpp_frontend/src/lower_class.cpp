@@ -120,6 +120,7 @@ void Lowerer::RegisterAllClassDefinitions() {
   for (const auto* kv : sorted_specs) {
     InstantiateClassSpecialization(kv->first, kv->second);
   }
+  DiscoverInstanceClassSpecs();
 
   // 1c. Populate class-local parameters and class-body typedefs (e.g. `type_id`).
   for (size_t i = 0; i < design_.classes.size(); ++i) {
@@ -201,6 +202,16 @@ void Lowerer::RegisterAllClassDefinitions() {
           if (const auto tit = class_owner_inst_by_id_[ci]->typedefs.find(f.type.type_name);
               tit != class_owner_inst_by_id_[ci]->typedefs.end()) {
             frt = tit->second;
+          }
+        }
+        if ((frt.struct_fields.empty() || !frt.is_tagged_union) &&
+            (f.type.kind == lang::BaseTypeKind::kNamed ||
+             f.type.kind == lang::BaseTypeKind::kUnionTagged ||
+             f.type.kind == lang::BaseTypeKind::kStructPacked)) {
+          const lang::ResolvedType full_rt = ResolveDataTypeFull(f.type, std::nullopt);
+          if (full_rt.is_tagged_union ||
+              (frt.struct_fields.empty() && !full_rt.struct_fields.empty())) {
+            frt = full_rt;
           }
         }
         ir::HvlKind hk = ClassifyHvlKind(frt, {});
@@ -327,6 +338,8 @@ void Lowerer::RegisterAllClassDefinitions() {
             .hvl_elem_is_string = elem_is_str,
             .is_local = f.is_local,
             .is_protected = f.is_protected,
+            .is_const = f.is_const,
+            .has_const_init = f.is_const && (f.init != nullptr),
             .owner_class = design_.classes[ci].id,
             .init_val = std::move(f_init),
             .init_str = std::move(f_init_str),
@@ -698,6 +711,7 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
       }
     }
   }
+  SynthesizeDefaultConstructors();
   SVPP_RETURN_IF_ERROR(ValidateClassHierarchy());
 
   // 1. Package subprograms (skipping out-of-block `Class::method` already bound above).
@@ -1141,22 +1155,29 @@ Status Lowerer::LowerAllSubprogramBodies() {
       }
     }
 
-    for (const lang::StmtPtr& st : sub.body) {
-      current_class_ = ps.owner_class;
-      auto st_res = LowerStmt(*st, ps.scope_idx, &fb, ps.pkg_name);
-      if (!st_res.has_value()) {
-        if (!Recovering()) {
-          return std::unexpected(std::move(st_res).error());
+    const bool is_class_ctor =
+        ps.owner_class.IsValid() && (sub.name == "new" || sub.name.ends_with("::new"));
+    if (is_class_ctor) {
+      SVPP_RETURN_IF_ERROR(LowerConstructorBody(ps, fb, ir_sub));
+    } else {
+      for (const lang::StmtPtr& st : sub.body) {
+        current_class_ = ps.owner_class;
+        auto st_res = LowerStmt(*st, ps.scope_idx, &fb, ps.pkg_name);
+        if (!st_res.has_value()) {
+          if (!Recovering()) {
+            return std::unexpected(std::move(st_res).error());
+          }
+          RecordLowerError(st_res.error());
+          continue;
         }
-        RecordLowerError(st_res.error());
-        continue;
+        ir_sub.body.push_back(std::move(*st_res));
       }
-      ir_sub.body.push_back(std::move(*st_res));
     }
     current_class_ = ClassId::Invalid();
     current_return_type_.reset();
     block_typedefs_ = std::move(saved_typedefs);
   }
+  SVPP_RETURN_IF_ERROR(LowerSynthesizedConstructors());
   return OkStatus();
 }
 

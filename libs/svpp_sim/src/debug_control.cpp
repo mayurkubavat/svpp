@@ -414,22 +414,31 @@ Status Kernel::Impl::ApplyRelease(const ir::SimDesign& design, StateBuffer& stat
   const ir::SimSignal& meta = design.signals[sig.Index()];
   if (meta.backing_net.IsValid() && meta.backing_net.Index() < design.nets.size()) {
     const ir::SimNet& net = design.nets[meta.backing_net.Index()];
-    std::vector<Logic4> full_drivers;
-    full_drivers.reserve(net.drivers.size());
-    for (size_t i = 0; i < net.drivers.size(); ++i) {
-      const ir::NetDriverSlot& ds = net.drivers[i];
-      if (ds.bit_lsb == 0u && ds.width == net.width) {
-        full_drivers.push_back(net_drivers[meta.backing_net.Index()][i]);
-      } else {
-        Logic4 padded = Logic4::AllZ(net.width, false);
-        const Logic4& dv = net_drivers[meta.backing_net.Index()][i];
-        for (uint32_t b = 0; b < ds.width && (ds.bit_lsb + b) < net.width; ++b) {
-          padded.SetBit(ds.bit_lsb + b, dv.Bit(b));
+    const auto& drv_vals = net_drivers[meta.backing_net.Index()];
+    Logic4 resolved;
+    if (net.resolution_fn.has_value()) {
+      const uint64_t cur_now = (owner_kernel_ != nullptr) ? owner_kernel_->now_ : 0u;
+      resolved = ResolveUserNettype(design, state, net, drv_vals, cur_now);
+    } else if (net.is_real && !drv_vals.empty()) {
+      resolved = drv_vals.back().Resize(net.width, false);
+    } else {
+      std::vector<Logic4> full_drivers;
+      full_drivers.reserve(net.drivers.size());
+      for (size_t i = 0; i < net.drivers.size(); ++i) {
+        const ir::NetDriverSlot& ds = net.drivers[i];
+        if (ds.bit_lsb == 0u && ds.width == net.width) {
+          full_drivers.push_back(drv_vals[i]);
+        } else {
+          Logic4 padded = Logic4::AllZ(net.width, false);
+          const Logic4& dv = drv_vals[i];
+          for (uint32_t b = 0; b < ds.width && (ds.bit_lsb + b) < net.width; ++b) {
+            padded.SetBit(ds.bit_lsb + b, dv.Bit(b));
+          }
+          full_drivers.push_back(std::move(padded));
         }
-        full_drivers.push_back(std::move(padded));
       }
+      resolved = Logic4::ResolveTri(full_drivers, net.width, net.kind);
     }
-    const Logic4 resolved = Logic4::ResolveTri(full_drivers, net.width, net.kind);
     const auto dep_st = state.Deposit(sig, resolved);
     (void)dep_st;
   }
@@ -619,22 +628,31 @@ Status Kernel::Impl::ApplySvRelease(const ir::SimDesign& design, StateBuffer& st
   if (is_net_or_cont) {
     if (meta.backing_net.IsValid() && meta.backing_net.Index() < design.nets.size()) {
       const ir::SimNet& net = design.nets[meta.backing_net.Index()];
-      std::vector<Logic4> full_drivers;
-      full_drivers.reserve(net.drivers.size());
-      for (size_t i = 0; i < net.drivers.size(); ++i) {
-        const ir::NetDriverSlot& ds = net.drivers[i];
-        if (ds.bit_lsb == 0u && ds.width == net.width) {
-          full_drivers.push_back(net_drivers[meta.backing_net.Index()][i]);
-        } else {
-          Logic4 padded = Logic4::AllZ(net.width, false);
-          const Logic4& dv = net_drivers[meta.backing_net.Index()][i];
-          for (uint32_t b = 0; b < ds.width && (ds.bit_lsb + b) < net.width; ++b) {
-            padded.SetBit(ds.bit_lsb + b, dv.Bit(b));
+      const auto& drv_vals = net_drivers[meta.backing_net.Index()];
+      Logic4 resolved;
+      if (net.resolution_fn.has_value()) {
+        const uint64_t cur_now = (owner_kernel_ != nullptr) ? owner_kernel_->now_ : 0u;
+        resolved = ResolveUserNettype(design, state, net, drv_vals, cur_now);
+      } else if (net.is_real && !drv_vals.empty()) {
+        resolved = drv_vals.back().Resize(net.width, false);
+      } else {
+        std::vector<Logic4> full_drivers;
+        full_drivers.reserve(net.drivers.size());
+        for (size_t i = 0; i < net.drivers.size(); ++i) {
+          const ir::NetDriverSlot& ds = net.drivers[i];
+          if (ds.bit_lsb == 0u && ds.width == net.width) {
+            full_drivers.push_back(drv_vals[i]);
+          } else {
+            Logic4 padded = Logic4::AllZ(net.width, false);
+            const Logic4& dv = drv_vals[i];
+            for (uint32_t b = 0; b < ds.width && (ds.bit_lsb + b) < net.width; ++b) {
+              padded.SetBit(ds.bit_lsb + b, dv.Bit(b));
+            }
+            full_drivers.push_back(std::move(padded));
           }
-          full_drivers.push_back(std::move(padded));
         }
+        resolved = Logic4::ResolveTri(full_drivers, net.width, net.kind);
       }
-      const Logic4 resolved = Logic4::ResolveTri(full_drivers, net.width, net.kind);
       const auto dep_st = state.Deposit(sig, resolved);
       (void)dep_st;
     } else if (has_cont_driver && sig.Index() < continuous_writers.size()) {

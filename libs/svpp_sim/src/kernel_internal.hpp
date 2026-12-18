@@ -738,6 +738,10 @@ struct Kernel::Impl {
   bool InitObjectFields(const ir::SimDesign& design, const StateBuffer& state, ObjectId oid,
                         const ir::SimClassDef& cdef, const std::vector<Logic4>& locals,
                         uint64_t now, uint32_t rec_depth);
+  EvalVal EvalShallowCopyObject(const ir::SimDesign& design, const StateBuffer& state,
+                                const ir::HvlNewIrExpr& ne, const std::vector<Logic4>& locals,
+                                uint64_t now, uint32_t rec_depth);
+  void ReportNullHandleDeref(std::string_view op, std::string_view member, SourceLoc loc);
   std::optional<Logic4> EvalContainerEquality(ir::IrBinaryOp op, ir::HvlKind lk, ir::HvlKind rk,
                                               uint32_t lh, uint32_t rh);
   std::optional<EvalVal> EvalStringBuiltinMethod(const ir::SimDesign& design,

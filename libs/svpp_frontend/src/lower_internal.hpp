@@ -200,8 +200,17 @@ class Lowerer {
                                SourceLoc loc) const;
   Status CheckFieldAccess(const ir::SimClassDef& cdef, std::string_view field_name,
                           SourceLoc loc) const;
+  Status CheckFieldWriteAccess(const ir::SimClassDef& cdef, std::string_view field_name,
+                               bool via_this, const LocalFrameBuilder* fb, SourceLoc loc) const;
   Status CheckMethodAccess(const ir::SimClassDef& cdef, std::string_view method_name,
                            SourceLoc loc) const;
+  void DiscoverInstanceClassSpecs();
+  void SynthesizeDefaultConstructors();
+  Status EmitOwnClassFieldInits(ClassId cid, std::optional<size_t> sidx, LocalFrameBuilder* fb,
+                                const std::string& pkg_ctx, std::vector<ir::IrStmtPtr>& out_stmts);
+  Status LowerConstructorBody(const PendingSubprogram& ps, LocalFrameBuilder& fb,
+                              ir::SimSubprogram& ir_sub);
+  Status LowerSynthesizedConstructors();
   void IndexClassSyntax(std::span<const lang::Token> tokens,
                         std::span<const lang::ModuleItem> unit_items);
   Status CheckClassScope(const lang::IdentExpr& id, std::optional<size_t> sidx,
@@ -383,7 +392,7 @@ class Lowerer {
   [[nodiscard]] std::string FormatVirtualInterfaceTypeQuick(const lang::DataType& dt,
                                                             std::optional<size_t> sidx) const;
   Status RegisterAllSubprogramSignatures();
-  void BindNettypeResolutionFunctions();
+  Status BindNettypeResolutionFunctions();
   static std::optional<ir::SysFuncKind> TryClassifyRnmSysFunc(std::string_view name) noexcept;
   static ir::DpiTypeKind ClassifyDpiType(const lang::DataType& dt, const lang::ResolvedType& rt);
   uint32_t RegisterDpiImportStub(std::string full_path, std::optional<size_t> scope_idx,
@@ -761,6 +770,13 @@ class Lowerer {
   std::set<std::array<uint32_t, 5>> early_unit_uses_;
   std::unordered_map<std::string, uint32_t> unit_subprograms_;
   std::vector<PendingSubprogram> pending_subprograms_;
+  struct SynthesizedCtor {
+    uint32_t sub_id = 0;
+    ClassId class_id = ClassId::Invalid();
+    std::optional<size_t> scope_idx;
+    std::string pkg_name;
+  };
+  std::vector<SynthesizedCtor> synthesized_ctors_;
   std::unordered_map<std::string, lang::ResolvedType> block_typedefs_;
   std::optional<lang::ResolvedType> current_return_type_;
   std::unordered_set<uint32_t> var_init_proc_ids_;
@@ -777,5 +793,9 @@ void NormalizeCovergroupTransitionTokens(lang::PreprocessOutput& pp_out);
 
 /// Normalizes untyped `let`, `checker` `rand` free vars, procedural `checker`, and `expect`.
 void NormalizeSvaConstructTokens(lang::PreprocessOutput& pp_out);
+
+/// Rewrites `&&&` guards inside `case (...) matches` arms into comma-separated guard expressions
+/// so IEEE 1800-2023 §12.6 guarded pattern arms parse cleanly with zero line shifts.
+void NormalizeMatchesCaseGuardTokens(lang::PreprocessOutput& pp_out);
 
 }  // namespace svpp::frontend::detail

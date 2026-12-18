@@ -396,6 +396,7 @@ void Lowerer::RegisterClassStaticField(ir::SimClassDef& def, const lang::VarDecl
       .loc = f.loc,
       .is_real = is_real && hk == ir::HvlKind::kNone,
       .is_shortreal = frt.is_shortreal,
+      .is_const = f.is_const,
   });
   const auto* cls = class_ast_by_id_[def.id.Index()];
   if (needs_init && (cls->params.empty() || def.name != cls->name)) {
@@ -408,6 +409,8 @@ void Lowerer::RegisterClassStaticField(ir::SimClassDef& def, const lang::VarDecl
   def.static_field_access.emplace(f.name, ir::ClassMemberAccess{
                                               .is_local = f.is_local,
                                               .is_protected = f.is_protected,
+                                              .is_const = f.is_const,
+                                              .has_const_init = f.is_const && (f.init != nullptr),
                                               .owner_class = def.id,
                                           });
 }
