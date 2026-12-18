@@ -278,7 +278,20 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
           },
           cur_stmt->node);
       if (is_exec_line) {
-        owner_kernel_->code_cov_->RecordLineHit(design.processes[pid.Index()].scope, cur_stmt->loc);
+        ProcessId owner_pid = pid;
+        for (uint32_t hop = 0; hop < 64u && owner_pid.Index() >= design.processes.size() &&
+                               owner_pid.Index() < procs.size();
+             ++hop) {
+          const ProcessId par = procs[owner_pid.Index()].parent_proc;
+          if (!par.IsValid() || par == owner_pid) {
+            break;
+          }
+          owner_pid = par;
+        }
+        const ScopeId line_scope = (owner_pid.Index() < design.processes.size())
+                                       ? design.processes[owner_pid.Index()].scope
+                                       : ScopeId::Invalid();
+        owner_kernel_->code_cov_->RecordLineHit(line_scope, cur_stmt->loc);
       }
     }
     std::visit(
