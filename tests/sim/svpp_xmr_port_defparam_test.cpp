@@ -1,5 +1,6 @@
 // =============================================================================
-// svpp_m20_xmr_port_defparam_test.cpp — Wave 1 Matrix M20 (ConfigBindHier) Part 2
+// svpp_xmr_port_defparam_test.cpp — IEEE 1800-2023 Upward XMR, Inout/Ref Collapsing, Array Slicing
+// & Defparam
 //   Features 4..7 × Contexts 0..3 = 16 corners:
 //     F4: upward_xmr_root        (SV-23.8-UPWARD-XMR)
 //     F5: inout_ref_collapse     (SV-23.3-INOUT-REF-COLLAPSE)
@@ -36,7 +37,7 @@ struct ScopedTempDir {
     static std::atomic<uint64_t> counter{0};
     const uint64_t id = counter.fetch_add(1u);
     path = std::filesystem::temp_directory_path() /
-           ("svpp_m20_p2_" + std::string(tag) + "_" + std::to_string(id));
+           ("svpp_hier_p2_" + std::string(tag) + "_" + std::to_string(id));
     std::error_code ec;
     std::filesystem::remove_all(path, ec);
     std::filesystem::create_directories(path, ec);
@@ -63,7 +64,7 @@ struct ScopedTempDir {
 
 Result<RunResult> RunSvString(std::string_view src, const CompileOptions& copts = {},
                               uint64_t max_time = 200) {
-  auto design = CompileString("m20_p2_test.sv", std::string(src), copts);
+  auto design = CompileString("xmr_port_defparam_test.sv", std::string(src), copts);
   if (!design.has_value()) {
     return std::unexpected(design.error());
   }
@@ -85,13 +86,13 @@ Result<RunResult> RunSvFiles(const std::vector<std::filesystem::path>& files,
   return kernel.Run();
 }
 
-class SvppM20XmrPortDefparamTest : public ::testing::Test {};
+class SvppXmrPortDefparamTest : public ::testing::Test {};
 
 // =============================================================================
 // Feature 4: upward_xmr_root (SV-23.8-UPWARD-XMR)
 // =============================================================================
 
-TEST_F(SvppM20XmrPortDefparamTest, F4C0_UpwardXmrRoot_FlatRtl) {
+TEST_F(SvppXmrPortDefparamTest, UpwardXmrRoot_FlatRtl) {
   constexpr std::string_view kSv = R"sv(
     int unit_seed = 7;
     function automatic int unit_bump(input int x);
@@ -120,7 +121,7 @@ TEST_F(SvppM20XmrPortDefparamTest, F4C0_UpwardXmrRoot_FlatRtl) {
       mid u_mid();
       initial begin
         #3;
-        $display("F4C0_ACK=%0h", $root.top.u_mid.u_leaf_ack);
+        $display("ACK=%0h", $root.top.u_mid.u_leaf_ack);
         $finish;
       end
     endmodule
@@ -130,10 +131,10 @@ TEST_F(SvppM20XmrPortDefparamTest, F4C0_UpwardXmrRoot_FlatRtl) {
   ASSERT_TRUE(res.has_value()) << res.error().Format();
   EXPECT_EQ(res->stdout_text,
             "F4C0 obs=25 unit=17\n"
-            "F4C0_ACK=a5\n");
+            "ACK=a5\n");
 }
 
-TEST_F(SvppM20XmrPortDefparamTest, F4C1_UpwardXmrRoot_NestedGenerate) {
+TEST_F(SvppXmrPortDefparamTest, UpwardXmrRoot_NestedGenerate) {
   constexpr std::string_view kSv = R"sv(
     module leaf #(parameter int ID = 0);
       logic [7:0] val;
@@ -176,14 +177,14 @@ TEST_F(SvppM20XmrPortDefparamTest, F4C1_UpwardXmrRoot_NestedGenerate) {
   EXPECT_EQ(res->stdout_text, "F4C1 r0=40 r1=41 ltag=101 anon=49\n");
 }
 
-TEST_F(SvppM20XmrPortDefparamTest, F4C2_UpwardXmrRoot_MultiLibrary) {
+TEST_F(SvppXmrPortDefparamTest, UpwardXmrRoot_MultiLibrary) {
   ScopedTempDir tmp("f4c2");
   tmp.WriteFile("lib_a/mid.sv", R"sv(
     module leaf;
       initial begin
         #1;
         // Upward XMR via logical module name `mid` works even when `mid` came from `lib_a`!
-        $display("F4C2_A cfg=%0d root=%0d", mid.cfg, $root.top.global_k);
+        $display("A cfg=%0d root=%0d", mid.cfg, $root.top.global_k);
       end
     endmodule
 
@@ -196,7 +197,7 @@ TEST_F(SvppM20XmrPortDefparamTest, F4C2_UpwardXmrRoot_MultiLibrary) {
     module leaf_b;
       initial begin
         #2;
-        $display("F4C2_B cfg=%0d root=%0d", mid.cfg, $root.top.global_k);
+        $display("B cfg=%0d root=%0d", mid.cfg, $root.top.global_k);
       end
     endmodule
 
@@ -230,11 +231,11 @@ TEST_F(SvppM20XmrPortDefparamTest, F4C2_UpwardXmrRoot_MultiLibrary) {
   const auto res = RunSvFiles({top_sv}, copts);
   ASSERT_TRUE(res.has_value()) << res.error().Format();
   EXPECT_EQ(res->stdout_text,
-            "F4C2_A cfg=11 root=7\n"
-            "F4C2_B cfg=22 root=7\n");
+            "A cfg=11 root=7\n"
+            "B cfg=22 root=7\n");
 }
 
-TEST_F(SvppM20XmrPortDefparamTest, F4C3_UpwardXmrRoot_ParameterizedHierarchy) {
+TEST_F(SvppXmrPortDefparamTest, UpwardXmrRoot_ParameterizedHierarchy) {
   constexpr std::string_view kSv = R"sv(
     module sub #(parameter int W = 8);
       localparam int DOUBLE_W = W * 2;
@@ -267,7 +268,7 @@ TEST_F(SvppM20XmrPortDefparamTest, F4C3_UpwardXmrRoot_ParameterizedHierarchy) {
 // Feature 5: inout_ref_collapse (SV-23.3-INOUT-REF-COLLAPSE)
 // =============================================================================
 
-TEST_F(SvppM20XmrPortDefparamTest, F5C0_InoutRefCollapse_FlatRtl) {
+TEST_F(SvppXmrPortDefparamTest, InoutRefCollapse_FlatRtl) {
   constexpr std::string_view kSv = R"sv(
     module io_leaf(
       inout wire [7:0] bus,
@@ -292,7 +293,7 @@ TEST_F(SvppM20XmrPortDefparamTest, F5C0_InoutRefCollapse_FlatRtl) {
     module ref_mutator(ref logic [7:0] shared_v, ref int shared_arr[2]);
       initial begin
         #3;
-        $display("F5C0_REF_IN v=%0h a0=%0d", shared_v, shared_arr[0]);
+        $display("REF_IN v=%0h a0=%0d", shared_v, shared_arr[0]);
         shared_v = 8'hC3;
         shared_arr[1] = 99;
       end
@@ -313,11 +314,11 @@ TEST_F(SvppM20XmrPortDefparamTest, F5C0_InoutRefCollapse_FlatRtl) {
         shared_arr[0] = 42;
         shared_arr[1] = 0;
         #1;  // Neither drives -> tri1 pulls to 0xFF
-        $display("F5C0_Z bus=%0h obs=%0h", bus, obs);
+        $display("Z bus=%0h obs=%0h", bus, obs);
         p_en = 1; #1;  // t=2: Parent drives child
-        $display("F5C0_P bus=%0h obs=%0h", bus, obs);
+        $display("P bus=%0h obs=%0h", bus, obs);
         p_en = 0; c_en = 1; #2;  // t=4: Child drives parent; ref_mutator ran at t=3
-        $display("F5C0_C bus=%0h obs=%0h ref_v=%0h ref_a1=%0d", bus, obs, shared_v, shared_arr[1]);
+        $display("C bus=%0h obs=%0h ref_v=%0h ref_a1=%0d", bus, obs, shared_v, shared_arr[1]);
         $finish;
       end
     endmodule
@@ -326,13 +327,13 @@ TEST_F(SvppM20XmrPortDefparamTest, F5C0_InoutRefCollapse_FlatRtl) {
   const auto res = RunSvString(kSv);
   ASSERT_TRUE(res.has_value()) << res.error().Format();
   EXPECT_EQ(res->stdout_text,
-            "F5C0_Z bus=ff obs=ff\n"
-            "F5C0_P bus=5a obs=5a\n"
-            "F5C0_REF_IN v=11 a0=42\n"
-            "F5C0_C bus=3c obs=3c ref_v=c3 ref_a1=99\n");
+            "Z bus=ff obs=ff\n"
+            "P bus=5a obs=5a\n"
+            "REF_IN v=11 a0=42\n"
+            "C bus=3c obs=3c ref_v=c3 ref_a1=99\n");
 }
 
-TEST_F(SvppM20XmrPortDefparamTest, F5C1_InoutRefCollapse_NestedGenerate) {
+TEST_F(SvppXmrPortDefparamTest, InoutRefCollapse_NestedGenerate) {
   constexpr std::string_view kSv = R"sv(
     module nib_drv(inout wire [3:0] nib, input logic en, input logic [3:0] v);
       assign nib = en ? v : 4'bz;
@@ -372,7 +373,7 @@ TEST_F(SvppM20XmrPortDefparamTest, F5C1_InoutRefCollapse_NestedGenerate) {
   EXPECT_EQ(res->stdout_text, "F5C1 b0=5a b1=6b a0=15 a1=16\n");
 }
 
-TEST_F(SvppM20XmrPortDefparamTest, F5C2_InoutRefCollapse_MultiLibrary) {
+TEST_F(SvppXmrPortDefparamTest, InoutRefCollapse_MultiLibrary) {
   ScopedTempDir tmp("f5c2");
   tmp.WriteFile("lib_a/xcvr.sv", R"sv(
     module xcvr(inout wire [7:0] pad, input logic oe, ref logic [7:0] tag);
@@ -396,9 +397,9 @@ TEST_F(SvppM20XmrPortDefparamTest, F5C2_InoutRefCollapse_MultiLibrary) {
       xcvr u1(.pad(pad), .oe(oe1), .tag(tag1));
 
       initial begin
-        #1 $display("F5C2_T1 pad=%0h", pad);
+        #1 $display("T1 pad=%0h", pad);
         oe0 = 0; oe1 = 1;
-        #2 $display("F5C2_T3 pad=%0h tag0=%0h tag1=%0h", pad, tag0, tag1);
+        #2 $display("T3 pad=%0h tag0=%0h tag1=%0h", pad, tag0, tag1);
         $finish;
       end
     endmodule
@@ -420,11 +421,11 @@ TEST_F(SvppM20XmrPortDefparamTest, F5C2_InoutRefCollapse_MultiLibrary) {
   const auto res = RunSvFiles({top_sv}, copts);
   ASSERT_TRUE(res.has_value()) << res.error().Format();
   EXPECT_EQ(res->stdout_text,
-            "F5C2_T1 pad=aa\n"
-            "F5C2_T3 pad=bb tag0=1a tag1=2b\n");
+            "T1 pad=aa\n"
+            "T3 pad=bb tag0=1a tag1=2b\n");
 }
 
-TEST_F(SvppM20XmrPortDefparamTest, F5C3_InoutRefCollapse_ParameterizedHierarchy) {
+TEST_F(SvppXmrPortDefparamTest, InoutRefCollapse_ParameterizedHierarchy) {
   constexpr std::string_view kSv = R"sv(
     module wide_io #(parameter int W = 8) (
       inout wire [W-1:0] bus,
@@ -457,7 +458,7 @@ TEST_F(SvppM20XmrPortDefparamTest, F5C3_InoutRefCollapse_ParameterizedHierarchy)
 // Feature 6: inst_iface_array_slice (SV-27.5-GEN-ARRAY-SLICE)
 // =============================================================================
 
-TEST_F(SvppM20XmrPortDefparamTest, F6C0_InstIfaceArraySlice_FlatRtl) {
+TEST_F(SvppXmrPortDefparamTest, InstIfaceArraySlice_FlatRtl) {
   constexpr std::string_view kSv = R"sv(
     interface link_if(input logic clk);
       logic [7:0] tx;
@@ -506,7 +507,7 @@ TEST_F(SvppM20XmrPortDefparamTest, F6C0_InstIfaceArraySlice_FlatRtl) {
   EXPECT_EQ(res->stdout_text, "F6C0 desc=41312111 asc=41312111 pads=1010 if0=aa if1=bb\n");
 }
 
-TEST_F(SvppM20XmrPortDefparamTest, F6C1_InstIfaceArraySlice_NestedGenerate) {
+TEST_F(SvppXmrPortDefparamTest, InstIfaceArraySlice_NestedGenerate) {
   constexpr std::string_view kSv = R"sv(
     interface ch_if;
       logic [7:0] d;
@@ -551,7 +552,7 @@ TEST_F(SvppM20XmrPortDefparamTest, F6C1_InstIfaceArraySlice_NestedGenerate) {
   EXPECT_EQ(res->stdout_text, "F6C1 v0=0101 v1=0011 q0=11 q1=12\n");
 }
 
-TEST_F(SvppM20XmrPortDefparamTest, F6C2_InstIfaceArraySlice_MultiLibrary) {
+TEST_F(SvppXmrPortDefparamTest, InstIfaceArraySlice_MultiLibrary) {
   ScopedTempDir tmp("f6c2");
   tmp.WriteFile("lib_inc/lane.sv", R"sv(
     module lane(input logic [7:0] d, output logic [7:0] q);
@@ -595,7 +596,7 @@ TEST_F(SvppM20XmrPortDefparamTest, F6C2_InstIfaceArraySlice_MultiLibrary) {
   EXPECT_EQ(res->stdout_text, "F6C2 dout=1f11\n");
 }
 
-TEST_F(SvppM20XmrPortDefparamTest, F6C3_InstIfaceArraySlice_ParameterizedHierarchy) {
+TEST_F(SvppXmrPortDefparamTest, InstIfaceArraySlice_ParameterizedHierarchy) {
   constexpr std::string_view kSv = R"sv(
     interface p_if #(parameter int W = 8);
       logic [W-1:0] v;
@@ -633,7 +634,7 @@ TEST_F(SvppM20XmrPortDefparamTest, F6C3_InstIfaceArraySlice_ParameterizedHierarc
 // Feature 7: defparam_param_order (SV-23.10-DEFPARAM-PRECEDENCE)
 // =============================================================================
 
-TEST_F(SvppM20XmrPortDefparamTest, F7C0_DefparamParamOrder_FlatRtl) {
+TEST_F(SvppXmrPortDefparamTest, DefparamParamOrder_FlatRtl) {
   constexpr std::string_view kSv = R"sv(
     module leaf #(parameter int P = 1);
       localparam int LP = P * 3;
@@ -670,7 +671,7 @@ TEST_F(SvppM20XmrPortDefparamTest, F7C0_DefparamParamOrder_FlatRtl) {
   EXPECT_EQ(res->stdout_text, "F7C0 mid_lp=36 other_lp=27\n");
 }
 
-TEST_F(SvppM20XmrPortDefparamTest, F7C1_DefparamParamOrder_NestedGenerate) {
+TEST_F(SvppXmrPortDefparamTest, DefparamParamOrder_NestedGenerate) {
   constexpr std::string_view kSv = R"sv(
     module cell_p #(parameter int K = 1);
       localparam int RES = K + 100;
@@ -710,7 +711,7 @@ TEST_F(SvppM20XmrPortDefparamTest, F7C1_DefparamParamOrder_NestedGenerate) {
   EXPECT_EQ(res->stdout_text, "F7C1 g0=110 g1=120 e0=102 e1=155\n");
 }
 
-TEST_F(SvppM20XmrPortDefparamTest, F7C2_DefparamParamOrder_MultiLibrary) {
+TEST_F(SvppXmrPortDefparamTest, DefparamParamOrder_MultiLibrary) {
   ScopedTempDir tmp("f7c2");
   tmp.WriteFile("lib_a/blk.sv", R"sv(
     module blk #(parameter int SCALE = 1) (output logic [15:0] y);
@@ -757,7 +758,7 @@ TEST_F(SvppM20XmrPortDefparamTest, F7C2_DefparamParamOrder_MultiLibrary) {
   EXPECT_EQ(res->stdout_text, "F7C2 y0=40 y1=600\n");
 }
 
-TEST_F(SvppM20XmrPortDefparamTest, F7C3_DefparamParamOrder_ParameterizedHierarchy) {
+TEST_F(SvppXmrPortDefparamTest, DefparamParamOrder_ParameterizedHierarchy) {
   constexpr std::string_view kSv = R"sv(
     module wide_blk #(parameter int W = 4) (
       input logic [W-1:0] a,

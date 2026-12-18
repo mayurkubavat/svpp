@@ -1,18 +1,19 @@
 // =============================================================================
-// tests/crv_cov/svpp_m21_crv_deep_stability_test.cpp
-// Wave 1 Matrix M21 (`CrvDeepStability`): Features F0..F3 x Scopes S0..S3
+// tests/crv_cov/svpp_crv_crv_deep_stability_test.cpp
+// IEEE 1800-2023 §18 RNG Hierarchy Stability, solve..before/dist, soft/disable soft &
+// foreach/unique
 // =============================================================================
 
 #include <gtest/gtest.h>
 
 #include <string>
 
-#include "svpp_m21_test_helpers.hpp"
+#include "svpp_crv_stability_helpers.hpp"
 
 namespace {
 
-using svpp::m21_test::RunMatrixSv;
-using svpp::m21_test::SimCheckResult;
+using svpp::crv_test::RunMatrixSv;
+using svpp::crv_test::SimCheckResult;
 using svpp::sim::BackendKind;
 
 // =============================================================================
@@ -20,7 +21,7 @@ using svpp::sim::BackendKind;
 //     Covers corners (0,0), (0,1), (0,2), (0,3) + scalar==parallel parity
 // =============================================================================
 
-TEST(SvppM21CrvDeepStabilityTest, F0_RngHierarchyStabilityAllScopes) {
+TEST(SvppCrvRngStabilityTest, RngHierarchyStabilityAllScopes) {
   const std::string sv = R"sv(
 class BaseItem;
   rand bit [15:0] x;
@@ -231,7 +232,7 @@ endmodule
 )sv";
 
   const SimCheckResult scalar =
-      RunMatrixSv("m21_f0_rng.sv", sv, 2026u, BackendKind::kCpuScalar, 1u);
+      RunMatrixSv("crv_f0_rng.sv", sv, 2026u, BackendKind::kCpuScalar, 1u);
   EXPECT_EQ(scalar.s0_ok, 1u);
   EXPECT_EQ(scalar.s1_ok, 1u);
   EXPECT_EQ(scalar.s2_ok, 1u);
@@ -239,7 +240,7 @@ endmodule
   EXPECT_NE(scalar.digest, 0u);
 
   const SimCheckResult parallel =
-      RunMatrixSv("m21_f0_rng.sv", sv, 2026u, BackendKind::kCpuParallel, 4u);
+      RunMatrixSv("crv_f0_rng.sv", sv, 2026u, BackendKind::kCpuParallel, 4u);
   EXPECT_EQ(parallel.s0_ok, 1u);
   EXPECT_EQ(parallel.s1_ok, 1u);
   EXPECT_EQ(parallel.s2_ok, 1u);
@@ -252,7 +253,7 @@ endmodule
 //     Covers corners (1,0), (1,1), (1,2), (1,3)
 // =============================================================================
 
-TEST(SvppM21CrvDeepStabilityTest, F1_SolveBeforeAndDistAllScopes) {
+TEST(SvppCrvRngStabilityTest, SolveBeforeAndDistAllScopes) {
   const std::string sv = R"sv(
 class SbBase;
   rand bit sel;
@@ -384,14 +385,14 @@ endmodule
 )sv";
 
   const SimCheckResult scalar =
-      RunMatrixSv("m21_f1_sb_dist.sv", sv, 101u, BackendKind::kCpuScalar, 1u);
+      RunMatrixSv("crv_f1_sb_dist.sv", sv, 101u, BackendKind::kCpuScalar, 1u);
   EXPECT_EQ(scalar.s0_ok, 1u);
   EXPECT_EQ(scalar.s1_ok, 1u);
   EXPECT_EQ(scalar.s2_ok, 1u);
   EXPECT_EQ(scalar.s3_ok, 1u);
 
   const SimCheckResult parallel =
-      RunMatrixSv("m21_f1_sb_dist.sv", sv, 101u, BackendKind::kCpuParallel, 4u);
+      RunMatrixSv("crv_f1_sb_dist.sv", sv, 101u, BackendKind::kCpuParallel, 4u);
   EXPECT_EQ(parallel.digest, scalar.digest);
 }
 
@@ -400,7 +401,7 @@ endmodule
 //     Covers corners (2,0), (2,1), (2,2), (2,3)
 // =============================================================================
 
-TEST(SvppM21CrvDeepStabilityTest, F2_SoftDisableInheritAllScopes) {
+TEST(SvppCrvRngStabilityTest, SoftDisableInheritAllScopes) {
   const std::string sv = R"sv(
 class SoftBase;
   rand bit [7:0] x;
@@ -499,14 +500,14 @@ endmodule
 )sv";
 
   const SimCheckResult scalar =
-      RunMatrixSv("m21_f2_soft.sv", sv, 202u, BackendKind::kCpuScalar, 1u);
+      RunMatrixSv("crv_f2_soft.sv", sv, 202u, BackendKind::kCpuScalar, 1u);
   EXPECT_EQ(scalar.s0_ok, 1u);
   EXPECT_EQ(scalar.s1_ok, 1u);
   EXPECT_EQ(scalar.s2_ok, 1u);
   EXPECT_EQ(scalar.s3_ok, 1u);
 
   const SimCheckResult parallel =
-      RunMatrixSv("m21_f2_soft.sv", sv, 202u, BackendKind::kCpuParallel, 4u);
+      RunMatrixSv("crv_f2_soft.sv", sv, 202u, BackendKind::kCpuParallel, 4u);
   EXPECT_EQ(parallel.digest, scalar.digest);
 }
 
@@ -515,7 +516,7 @@ endmodule
 //     Covers corners (3,0), (3,1), (3,2), (3,3)
 // =============================================================================
 
-TEST(SvppM21CrvDeepStabilityTest, F3_ForeachUniqueSizeAllScopes) {
+TEST(SvppCrvRngStabilityTest, ForeachUniqueSizeAllScopes) {
   const std::string sv = R"sv(
 class DynBase;
   rand bit [1:0] elems[];
@@ -651,18 +652,18 @@ endmodule
 )sv";
 
   const SimCheckResult scalar =
-      RunMatrixSv("m21_f3_foreach.sv", sv, 303u, BackendKind::kCpuScalar, 1u);
+      RunMatrixSv("crv_f3_foreach.sv", sv, 303u, BackendKind::kCpuScalar, 1u);
   EXPECT_EQ(scalar.s0_ok, 1u);
   EXPECT_EQ(scalar.s1_ok, 1u);
   EXPECT_EQ(scalar.s2_ok, 1u);
   EXPECT_EQ(scalar.s3_ok, 1u);
 
   const SimCheckResult parallel =
-      RunMatrixSv("m21_f3_foreach.sv", sv, 303u, BackendKind::kCpuParallel, 4u);
+      RunMatrixSv("crv_f3_foreach.sv", sv, 303u, BackendKind::kCpuParallel, 4u);
   EXPECT_EQ(parallel.digest, scalar.digest);
 }
 
-TEST(SvppM21CrvDeepStabilityTest, F2_DisableSoftSemanticLifting) {
+TEST(SvppCrvRngStabilityTest, DisableSoftSemanticLifting) {
   const std::string sv = R"sv(
 module top;
   class BaseSoft;
@@ -713,7 +714,7 @@ endmodule
 )sv";
 
   const SimCheckResult res =
-      RunMatrixSv("m21_f2_disable_soft.sv", sv, 209u, BackendKind::kCpuScalar, 1u);
+      RunMatrixSv("crv_f2_disable_soft.sv", sv, 209u, BackendKind::kCpuScalar, 1u);
   EXPECT_EQ(res.s0_ok, 1u);
   EXPECT_EQ(res.s1_ok, 1u);
   EXPECT_EQ(res.s2_ok, 1u);

@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/crv_cov/svpp_m21_test_helpers.hpp — Shared Helpers for M21 CRV Suite
+// tests/crv_cov/svpp_crv_stability_helpers.hpp — Shared Helpers for CRV CRV Suite
 // =============================================================================
 
 #pragma once
@@ -16,7 +16,7 @@
 #include "svpp/frontend/lower.hpp"
 #include "svpp/sim/kernel.hpp"
 
-namespace svpp::m21_test {
+namespace svpp::crv_test {
 
 inline frontend::CompileOptions CrvOpts() {
   frontend::CompileOptions opts;
@@ -89,4 +89,4 @@ inline bool VarsContain(const sim::SolveOutcome& u, std::string_view name) {
   return std::ranges::find(u.conflicting_vars, name) != u.conflicting_vars.end();
 }
 
-}  // namespace svpp::m21_test
+}  // namespace svpp::crv_test

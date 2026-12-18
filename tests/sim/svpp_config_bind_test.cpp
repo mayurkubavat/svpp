@@ -1,5 +1,5 @@
 // =============================================================================
-// svpp_m20_config_bind_hier_test.cpp — Wave 1 Matrix M20 (ConfigBindHier) Part 1
+// svpp_config_bind_test.cpp — IEEE 1800-2023 Config, Libmap, Cell Search & Generate Bind
 //   Features 0..3 × Contexts 0..3 = 16 corners:
 //     F0: config_libmap_view   (SV-33.4-CONFIG-LIBMAP)
 //     F1: lib_cell_search      (SV-33.7-LIB-CELL-SEARCH)
@@ -37,7 +37,7 @@ struct ScopedTempDir {
     static std::atomic<uint64_t> counter{0};
     const uint64_t id = counter.fetch_add(1u);
     path = std::filesystem::temp_directory_path() /
-           ("svpp_m20_" + std::string(tag) + "_" + std::to_string(id));
+           ("svpp_hier_" + std::string(tag) + "_" + std::to_string(id));
     std::error_code ec;
     std::filesystem::remove_all(path, ec);
     std::filesystem::create_directories(path, ec);
@@ -64,7 +64,7 @@ struct ScopedTempDir {
 
 Result<RunResult> RunSvString(std::string_view src, const CompileOptions& copts = {},
                               uint64_t max_time = 200) {
-  auto design = CompileString("m20_test.sv", std::string(src), copts);
+  auto design = CompileString("config_bind_test.sv", std::string(src), copts);
   if (!design.has_value()) {
     return std::unexpected(design.error());
   }
@@ -101,13 +101,13 @@ std::pair<int, std::string> RunCliCommand(const std::string& args) {
   return {raw_rc, out};
 }
 
-class SvppM20ConfigBindHierTest : public ::testing::Test {};
+class SvppConfigBindTest : public ::testing::Test {};
 
 // =============================================================================
 // Feature 0: config_libmap_view (SV-33.4-CONFIG-LIBMAP)
 // =============================================================================
 
-TEST_F(SvppM20ConfigBindHierTest, F0C0_ConfigLibmapView_FlatRtl) {
+TEST_F(SvppConfigBindTest, ConfigLibmapView_FlatRtl) {
   ScopedTempDir tmp("f0c0");
   tmp.WriteFile("rtl/alu.sv", R"sv(
     module alu(input logic [7:0] a, input logic [7:0] b, output logic [7:0] y);
@@ -158,7 +158,7 @@ TEST_F(SvppM20ConfigBindHierTest, F0C0_ConfigLibmapView_FlatRtl) {
   EXPECT_NE(cli_out.find("F0C0 y0=18 y1=16"), std::string::npos) << cli_out;
 }
 
-TEST_F(SvppM20ConfigBindHierTest, F0C1_ConfigLibmapView_NestedGenerate) {
+TEST_F(SvppConfigBindTest, ConfigLibmapView_NestedGenerate) {
   ScopedTempDir tmp("f0c1");
   tmp.WriteFile("fast/op.sv", R"sv(
     module op_unit(input logic [7:0] x, output logic [7:0] y);
@@ -206,7 +206,7 @@ TEST_F(SvppM20ConfigBindHierTest, F0C1_ConfigLibmapView_NestedGenerate) {
   EXPECT_EQ(res->stdout_text, "F0C1 out0=15 out1=55\n");
 }
 
-TEST_F(SvppM20ConfigBindHierTest, F0C2_ConfigLibmapView_MultiLibrary) {
+TEST_F(SvppConfigBindTest, ConfigLibmapView_MultiLibrary) {
   ScopedTempDir tmp("f0c2");
   tmp.WriteFile("rtl/leaf.sv", R"sv(
     module leaf(input logic [7:0] d, output logic [7:0] q);
@@ -258,7 +258,7 @@ TEST_F(SvppM20ConfigBindHierTest, F0C2_ConfigLibmapView_MultiLibrary) {
   EXPECT_EQ(res->stdout_text, "F0C2 qa=8 qb=107\n");
 }
 
-TEST_F(SvppM20ConfigBindHierTest, F0C3_ConfigLibmapView_ParameterizedHierarchy) {
+TEST_F(SvppConfigBindTest, ConfigLibmapView_ParameterizedHierarchy) {
   ScopedTempDir tmp("f0c3");
   tmp.WriteFile("add_lib/calc.sv", R"sv(
     module calc #(parameter int W = 8) (
@@ -314,7 +314,7 @@ TEST_F(SvppM20ConfigBindHierTest, F0C3_ConfigLibmapView_ParameterizedHierarchy) 
 // Feature 1: lib_cell_search (SV-33.7-LIB-CELL-SEARCH)
 // =============================================================================
 
-TEST_F(SvppM20ConfigBindHierTest, F1C0_LibCellSearch_FlatRtl) {
+TEST_F(SvppConfigBindTest, LibCellSearch_FlatRtl) {
   ScopedTempDir tmp("f1c0");
   const auto v_file = tmp.WriteFile("cells.v", R"sv(
     `celldefine
@@ -378,7 +378,7 @@ TEST_F(SvppM20ConfigBindHierTest, F1C0_LibCellSearch_FlatRtl) {
   EXPECT_NE(cli_out.find("F1C0 inv=1 inc=11 tag=42"), std::string::npos) << cli_out;
 }
 
-TEST_F(SvppM20ConfigBindHierTest, F1C1_LibCellSearch_NestedGenerate) {
+TEST_F(SvppConfigBindTest, LibCellSearch_NestedGenerate) {
   ScopedTempDir tmp("f1c1");
   // Transitive cell dependency: `cell_stage` in `-y` instantiates `cell_leaf` in `-v`!
   const auto v_file = tmp.WriteFile("leaf_lib.sv", R"sv(
@@ -422,7 +422,7 @@ TEST_F(SvppM20ConfigBindHierTest, F1C1_LibCellSearch_NestedGenerate) {
   EXPECT_EQ(res->stdout_text, "F1C1 res0=14 res1=7\n");
 }
 
-TEST_F(SvppM20ConfigBindHierTest, F1C2_LibCellSearch_MultiLibrary) {
+TEST_F(SvppConfigBindTest, LibCellSearch_MultiLibrary) {
   ScopedTempDir tmp("f1c2");
   tmp.WriteFile("stdcells/std_xor.sv", R"sv(
     `celldefine
@@ -474,7 +474,7 @@ TEST_F(SvppM20ConfigBindHierTest, F1C2_LibCellSearch_MultiLibrary) {
   EXPECT_EQ(res->stdout_text, "F1C2 qa=a5 qb=5a\n");
 }
 
-TEST_F(SvppM20ConfigBindHierTest, F1C3_LibCellSearch_ParameterizedHierarchy) {
+TEST_F(SvppConfigBindTest, LibCellSearch_ParameterizedHierarchy) {
   ScopedTempDir tmp("f1c3");
   tmp.WriteFile("ydir/cell_scale.sv", R"sv(
     `celldefine
@@ -512,7 +512,7 @@ TEST_F(SvppM20ConfigBindHierTest, F1C3_LibCellSearch_ParameterizedHierarchy) {
 // Feature 2: bind_module_inst (SV-23.11-BIND-TARGETS)
 // =============================================================================
 
-TEST_F(SvppM20ConfigBindHierTest, F2C0_BindModuleInst_FlatRtl) {
+TEST_F(SvppConfigBindTest, BindModuleInst_FlatRtl) {
   constexpr std::string_view kSv = R"sv(
     module leaf(input logic clk, input logic vld, input logic [7:0] d);
       logic [7:0] q;
@@ -521,7 +521,7 @@ TEST_F(SvppM20ConfigBindHierTest, F2C0_BindModuleInst_FlatRtl) {
 
     module mon(input logic clk, input logic vld, input logic [7:0] d);
       p_nz: assert property (@(posedge clk) vld |-> (d != 8'h00));
-      always @(posedge clk) if (vld) $display("F2C0_MON d=%0h", d);
+      always @(posedge clk) if (vld) $display("MON d=%0h", d);
     endmodule
 
     bind leaf : u_a mon u_m(.clk(clk), .vld(vld), .d(d));
@@ -546,12 +546,12 @@ TEST_F(SvppM20ConfigBindHierTest, F2C0_BindModuleInst_FlatRtl) {
   ASSERT_TRUE(res.has_value()) << res.error().Format();
   EXPECT_EQ(res->assertions_passed, 2u);
   EXPECT_EQ(res->assertions_failed, 0u);
-  EXPECT_NE(res->stdout_text.find("F2C0_MON d=33"), std::string::npos);
-  EXPECT_NE(res->stdout_text.find("F2C0_MON d=44"), std::string::npos);
-  EXPECT_EQ(res->stdout_text.find("F2C0_MON d=0"), std::string::npos);
+  EXPECT_NE(res->stdout_text.find("MON d=33"), std::string::npos);
+  EXPECT_NE(res->stdout_text.find("MON d=44"), std::string::npos);
+  EXPECT_EQ(res->stdout_text.find("MON d=0"), std::string::npos);
 }
 
-TEST_F(SvppM20ConfigBindHierTest, F2C1_BindModuleInst_NestedGenerate) {
+TEST_F(SvppConfigBindTest, BindModuleInst_NestedGenerate) {
   constexpr std::string_view kSv = R"sv(
     module node(input logic clk, input logic [7:0] tag);
       logic [7:0] r;
@@ -559,7 +559,7 @@ TEST_F(SvppM20ConfigBindHierTest, F2C1_BindModuleInst_NestedGenerate) {
     endmodule
 
     module probe #(parameter int KIND = 0) (input logic clk, input logic [7:0] tag);
-      always @(posedge clk) $display("F2C1_P%0d tag=%0h", KIND, tag);
+      always @(posedge clk) $display("P%0d tag=%0h", KIND, tag);
     endmodule
 
     // Bind targeting named nested generate AND unnamed `genblk1[1].u_u`!
@@ -590,12 +590,12 @@ TEST_F(SvppM20ConfigBindHierTest, F2C1_BindModuleInst_NestedGenerate) {
 
   const auto res = RunSvString(kSv);
   ASSERT_TRUE(res.has_value()) << res.error().Format();
-  EXPECT_NE(res->stdout_text.find("F2C1_P1 tag=11"), std::string::npos);
-  EXPECT_NE(res->stdout_text.find("F2C1_P2 tag=77"), std::string::npos);
-  EXPECT_EQ(res->stdout_text.find("F2C1_P1 tag=10"), std::string::npos);
+  EXPECT_NE(res->stdout_text.find("P1 tag=11"), std::string::npos);
+  EXPECT_NE(res->stdout_text.find("P2 tag=77"), std::string::npos);
+  EXPECT_EQ(res->stdout_text.find("P1 tag=10"), std::string::npos);
 }
 
-TEST_F(SvppM20ConfigBindHierTest, F2C2_BindModuleInst_MultiLibrary) {
+TEST_F(SvppConfigBindTest, BindModuleInst_MultiLibrary) {
   ScopedTempDir tmp("f2c2");
   tmp.WriteFile("rtl/alu.sv", R"sv(
     module alu(input logic clk, input logic [7:0] a, output logic [7:0] y);
@@ -610,7 +610,7 @@ TEST_F(SvppM20ConfigBindHierTest, F2C2_BindModuleInst_MultiLibrary) {
   const auto top_sv = tmp.WriteFile("top.sv", R"sv(
     module alu_mon(input logic clk, input logic [7:0] y);
       p_ok: assert property (@(posedge clk) y > 8'd0);
-      always @(posedge clk) $display("F2C2_MON y=%0d", y);
+      always @(posedge clk) $display("MON y=%0d", y);
     endmodule
 
     // Bind by logical module name `alu` -> attaches to BOTH `rtl_lib.alu` AND `behav_lib.alu`!
@@ -643,11 +643,11 @@ TEST_F(SvppM20ConfigBindHierTest, F2C2_BindModuleInst_MultiLibrary) {
   ASSERT_TRUE(res.has_value()) << res.error().Format();
   EXPECT_EQ(res->assertions_passed, 2u);
   EXPECT_EQ(res->assertions_failed, 0u);
-  EXPECT_NE(res->stdout_text.find("F2C2_MON y=6"), std::string::npos);
-  EXPECT_NE(res->stdout_text.find("F2C2_MON y=25"), std::string::npos);
+  EXPECT_NE(res->stdout_text.find("MON y=6"), std::string::npos);
+  EXPECT_NE(res->stdout_text.find("MON y=25"), std::string::npos);
 }
 
-TEST_F(SvppM20ConfigBindHierTest, F2C3_BindModuleInst_ParameterizedHierarchy) {
+TEST_F(SvppConfigBindTest, BindModuleInst_ParameterizedHierarchy) {
   constexpr std::string_view kSv = R"sv(
     module pipe #(parameter int W = 8) (
       input logic clk,
@@ -685,7 +685,7 @@ TEST_F(SvppM20ConfigBindHierTest, F2C3_BindModuleInst_ParameterizedHierarchy) {
 // Feature 3: bind_in_generate (SV-23.11-BIND-GENERATE)
 // =============================================================================
 
-TEST_F(SvppM20ConfigBindHierTest, F3C0_BindInGenerate_FlatRtl) {
+TEST_F(SvppConfigBindTest, BindInGenerate_FlatRtl) {
   constexpr std::string_view kSv = R"sv(
     module dut(input logic clk, input logic [7:0] d);
       logic [7:0] q;
@@ -720,7 +720,7 @@ TEST_F(SvppM20ConfigBindHierTest, F3C0_BindInGenerate_FlatRtl) {
   EXPECT_EQ(res->stdout_text.find("F3C0 MODE=1"), std::string::npos);
 }
 
-TEST_F(SvppM20ConfigBindHierTest, F3C1_BindInGenerate_NestedGenerate) {
+TEST_F(SvppConfigBindTest, BindInGenerate_NestedGenerate) {
   constexpr std::string_view kSv = R"sv(
     module cell_dut(input logic clk, input logic [7:0] val);
       logic [7:0] r;
@@ -756,7 +756,7 @@ TEST_F(SvppM20ConfigBindHierTest, F3C1_BindInGenerate_NestedGenerate) {
   EXPECT_EQ(res->stdout_text.find("F3C1 ID=1"), std::string::npos);
 }
 
-TEST_F(SvppM20ConfigBindHierTest, F3C2_BindInGenerate_MultiLibrary) {
+TEST_F(SvppConfigBindTest, BindInGenerate_MultiLibrary) {
   ScopedTempDir tmp("f3c2");
   tmp.WriteFile("lib0/worker.sv", R"sv(
     module worker(input logic clk, input logic [7:0] a, output logic [7:0] y);
@@ -806,7 +806,7 @@ TEST_F(SvppM20ConfigBindHierTest, F3C2_BindInGenerate_MultiLibrary) {
   EXPECT_NE(res->stdout_text.find("F3C2 LANE=1 y=45"), std::string::npos);
 }
 
-TEST_F(SvppM20ConfigBindHierTest, F3C3_BindInGenerate_ParameterizedHierarchy) {
+TEST_F(SvppConfigBindTest, BindInGenerate_ParameterizedHierarchy) {
   constexpr std::string_view kSv = R"sv(
     module stage #(parameter int W = 8) (
       input logic clk,

@@ -1,20 +1,20 @@
 // =============================================================================
-// tests/crv_cov/svpp_m21_crv_deep_stability_part2_test.cpp
-// Wave 1 Matrix M21 (`CrvDeepStability`): Features F4..F7 x Scopes S0..S3
+// tests/crv_cov/svpp_crv_crv_deep_stability_part2_test.cpp
+// IEEE 1800-2023 §18 Array Reduction Constraints, Inline Hooks, randcase/randsequence & UNSAT Core
 // =============================================================================
 
 #include <gtest/gtest.h>
 
 #include <string>
 
-#include "svpp_m21_test_helpers.hpp"
+#include "svpp_crv_stability_helpers.hpp"
 
 namespace {
 
-using svpp::m21_test::CoreContains;
-using svpp::m21_test::RunMatrixSv;
-using svpp::m21_test::SimCheckResult;
-using svpp::m21_test::VarsContain;
+using svpp::crv_test::CoreContains;
+using svpp::crv_test::RunMatrixSv;
+using svpp::crv_test::SimCheckResult;
+using svpp::crv_test::VarsContain;
 using svpp::sim::BackendKind;
 using svpp::sim::SolveOutcome;
 
@@ -23,7 +23,7 @@ using svpp::sim::SolveOutcome;
 //     Covers corners (4,0), (4,1), (4,2), (4,3)
 // =============================================================================
 
-TEST(SvppM21CrvDeepStabilityTest, F4_ArrayReduceConstraintsAllScopes) {
+TEST(SvppCrvRngStabilityTest, ArrayReduceConstraintsAllScopes) {
   const std::string sv = R"sv(
 class ReduceFixed;
   rand bit [7:0] a[4];
@@ -199,14 +199,14 @@ endmodule
 )sv";
 
   const SimCheckResult scalar =
-      RunMatrixSv("m21_f4_reduce.sv", sv, 404u, BackendKind::kCpuScalar, 1u);
+      RunMatrixSv("crv_f4_reduce.sv", sv, 404u, BackendKind::kCpuScalar, 1u);
   EXPECT_EQ(scalar.s0_ok, 1u);
   EXPECT_EQ(scalar.s1_ok, 1u);
   EXPECT_EQ(scalar.s2_ok, 1u);
   EXPECT_EQ(scalar.s3_ok, 1u);
 
   const SimCheckResult parallel =
-      RunMatrixSv("m21_f4_reduce.sv", sv, 404u, BackendKind::kCpuParallel, 4u);
+      RunMatrixSv("crv_f4_reduce.sv", sv, 404u, BackendKind::kCpuParallel, 4u);
   EXPECT_EQ(parallel.digest, scalar.digest);
 }
 
@@ -215,7 +215,7 @@ endmodule
 //     Covers corners (5,0), (5,1), (5,2), (5,3)
 // =============================================================================
 
-TEST(SvppM21CrvDeepStabilityTest, F5_InlineLocalHooksStdAllScopes) {
+TEST(SvppCrvRngStabilityTest, InlineLocalHooksStdAllScopes) {
   const std::string sv = R"sv(
 class HookBase;
   rand bit [7:0] addr;
@@ -376,14 +376,14 @@ endmodule
 )sv";
 
   const SimCheckResult scalar =
-      RunMatrixSv("m21_f5_hooks.sv", sv, 505u, BackendKind::kCpuScalar, 1u);
+      RunMatrixSv("crv_f5_hooks.sv", sv, 505u, BackendKind::kCpuScalar, 1u);
   EXPECT_EQ(scalar.s0_ok, 1u);
   EXPECT_EQ(scalar.s1_ok, 1u);
   EXPECT_EQ(scalar.s2_ok, 1u);
   EXPECT_EQ(scalar.s3_ok, 1u);
 
   const SimCheckResult parallel =
-      RunMatrixSv("m21_f5_hooks.sv", sv, 505u, BackendKind::kCpuParallel, 4u);
+      RunMatrixSv("crv_f5_hooks.sv", sv, 505u, BackendKind::kCpuParallel, 4u);
   EXPECT_EQ(parallel.digest, scalar.digest) << "SCALAR:\n"
                                             << scalar.stdout_text << "PARALLEL:\n"
                                             << parallel.stdout_text;
@@ -394,7 +394,7 @@ endmodule
 //     Covers corners (6,0), (6,1), (6,2), (6,3)
 // =============================================================================
 
-TEST(SvppM21CrvDeepStabilityTest, F6_RandcaseRandseqAllScopes) {
+TEST(SvppCrvRngStabilityTest, RandcaseRandseqAllScopes) {
   const std::string sv = R"sv(
 class SeqGenBase;
   virtual function int run_rc(int zero_w, int pos_w);
@@ -523,14 +523,14 @@ endmodule
 )sv";
 
   const SimCheckResult scalar =
-      RunMatrixSv("m21_f6_rc_rs.sv", sv, 606u, BackendKind::kCpuScalar, 1u);
+      RunMatrixSv("crv_f6_rc_rs.sv", sv, 606u, BackendKind::kCpuScalar, 1u);
   EXPECT_EQ(scalar.s0_ok, 1u);
   EXPECT_EQ(scalar.s1_ok, 1u);
   EXPECT_EQ(scalar.s2_ok, 1u);
   EXPECT_EQ(scalar.s3_ok, 1u);
 
   const SimCheckResult parallel =
-      RunMatrixSv("m21_f6_rc_rs.sv", sv, 606u, BackendKind::kCpuParallel, 4u);
+      RunMatrixSv("crv_f6_rc_rs.sv", sv, 606u, BackendKind::kCpuParallel, 4u);
   EXPECT_EQ(parallel.digest, scalar.digest) << "SCALAR:\n"
                                             << scalar.stdout_text << "PARALLEL:\n"
                                             << parallel.stdout_text;
@@ -541,7 +541,7 @@ endmodule
 //     Covers corners (7,0), (7,1), (7,2), (7,3)
 // =============================================================================
 
-TEST(SvppM21CrvDeepStabilityTest, F7_UnsatCoreRollbackAllScopes) {
+TEST(SvppCrvRngStabilityTest, UnsatCoreRollbackAllScopes) {
   const std::string sv = R"sv(
 class UnsatBase;
   rand bit [7:0] x;
@@ -707,7 +707,7 @@ module top;
 endmodule
 )sv";
 
-  const SimCheckResult res = RunMatrixSv("m21_f7_unsat.sv", sv, 707u, BackendKind::kCpuScalar, 1u);
+  const SimCheckResult res = RunMatrixSv("crv_f7_unsat.sv", sv, 707u, BackendKind::kCpuScalar, 1u);
   EXPECT_EQ(res.s0_ok, 1u);
   EXPECT_EQ(res.s1_ok, 1u);
   EXPECT_EQ(res.s2_ok, 1u);

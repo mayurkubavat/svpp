@@ -1,5 +1,7 @@
-/// @file svpp_m22_test_helpers.hpp
-/// @brief Shared test harness helpers for the Wave 1 Matrix M22 (`SchedulingForceProgram`) suite.
+/// @file svpp_sched_force_helpers.hpp
+/// @brief Shared test harness helpers for IEEE 1800-2023 scheduling, force/release, and program
+/// tests
+/// (`SchedulingForceProgram`) suite.
 
 #pragma once
 
@@ -13,7 +15,7 @@
 #include "svpp/frontend/lower.hpp"
 #include "svpp/sim/kernel.hpp"
 
-namespace svpp::test::m22 {
+namespace svpp::test::sched_force {
 
 using svpp::Result;
 using svpp::frontend::CompileString;
@@ -25,7 +27,7 @@ using svpp::sim::RunResult;
 
 inline Result<RunResult> RunSv(std::string_view src, BackendKind backend = BackendKind::kCpuScalar,
                                uint32_t threads = 1u, std::optional<uint64_t> max_time = 500u) {
-  auto design = CompileString("m22_sched_force_program.sv", std::string(src));
+  auto design = CompileString("sched_sched_force_program.sv", std::string(src));
   if (!design.has_value()) {
     return std::unexpected(design.error());
   }
@@ -39,7 +41,7 @@ inline Result<RunResult> RunSv(std::string_view src, BackendKind backend = Backe
 
 inline void ExpectScalarParallelParity(std::string_view src, std::string_view expected_stdout,
                                        uint64_t max_time = 500u, uint32_t expected_errors = 0u) {
-  auto design = CompileString("m22_parallel_parity.sv", std::string(src));
+  auto design = CompileString("sched_parallel_parity.sv", std::string(src));
   ASSERT_TRUE(design.has_value()) << design.error().Format();
 
   RunOptions scalar_opts;
@@ -81,4 +83,4 @@ inline uint32_t CountOutcome(const RunResult& res, std::string_view label,
   return n;
 }
 
-}  // namespace svpp::test::m22
+}  // namespace svpp::test::sched_force

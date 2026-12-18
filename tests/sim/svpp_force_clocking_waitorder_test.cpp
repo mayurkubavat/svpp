@@ -1,5 +1,6 @@
-/// @file svpp_m22_force_clocking_ipc_test.cpp
-/// @brief Wave 1 Matrix M22 (`SchedulingForceProgram`) conformance suite (M4-M7: 16 corners).
+/// @file svpp_sched_force_clocking_ipc_test.cpp
+/// @brief IEEE 1800-2023 partial/XMR force, clocking, sequence .triggered, and wait_order tests
+/// (M4-M7: 16 corners).
 ///
 /// Covers:
 ///   M4: force_slice_struct_xmr    (`SV-10.6-ASSIGN-FORCE-PREC`)
@@ -10,17 +11,17 @@
 #include <string>
 #include <string_view>
 
-#include "svpp_m22_test_helpers.hpp"
+#include "svpp_sched_force_helpers.hpp"
 
 namespace {
 
-using namespace svpp::test::m22;
+using namespace svpp::test::sched_force;
 
 // =============================================================================
 // M4: force_slice_struct_xmr (`SV-10.6-ASSIGN-FORCE-PREC`)
 // =============================================================================
 
-TEST(SvppM22SchedForceProgramTest, M4_R0_ForceSliceStructXmr_ActiveNba) {
+TEST(SvppSchedForceProgramTest, ForceSliceStructXmr_ActiveNba) {
   constexpr std::string_view kSv = R"sv(
     typedef struct packed {
       logic [3:0] tag;
@@ -94,7 +95,7 @@ TEST(SvppM22SchedForceProgramTest, M4_R0_ForceSliceStructXmr_ActiveNba) {
             "PKT_R tag=e pay=99\n");
 }
 
-TEST(SvppM22SchedForceProgramTest, M4_R1_ForceSliceStructXmr_ObservedReactive) {
+TEST(SvppSchedForceProgramTest, ForceSliceStructXmr_ObservedReactive) {
   constexpr std::string_view kSv = R"sv(
     typedef struct packed {
       logic [3:0] hi;
@@ -142,7 +143,7 @@ TEST(SvppM22SchedForceProgramTest, M4_R1_ForceSliceStructXmr_ObservedReactive) {
             "RE_R w=54 p=d2\n");
 }
 
-TEST(SvppM22SchedForceProgramTest, M4_R2_ForceSliceStructXmr_PreponedPostponed) {
+TEST(SvppSchedForceProgramTest, ForceSliceStructXmr_PreponedPostponed) {
   constexpr std::string_view kSv = R"sv(
     typedef struct packed {
       logic [3:0] hi;
@@ -191,7 +192,7 @@ TEST(SvppM22SchedForceProgramTest, M4_R2_ForceSliceStructXmr_PreponedPostponed) 
             "ST10 out=82 st=29\n");
 }
 
-TEST(SvppM22SchedForceProgramTest, M4_R3_ForceSliceStructXmr_ParallelParity) {
+TEST(SvppSchedForceProgramTest, ForceSliceStructXmr_ParallelParity) {
   constexpr std::string_view kSv = R"sv(
     typedef struct packed {
       logic [3:0] hi;
@@ -235,7 +236,7 @@ TEST(SvppM22SchedForceProgramTest, M4_R3_ForceSliceStructXmr_ParallelParity) {
 // Minimal inline SV fixture specifically testing IEEE §14 clocking skew compliance.
 // =============================================================================
 
-TEST(SvppM22SchedForceProgramTest, M5_R0_Clocking1StepSkews_ActiveNba) {
+TEST(SvppSchedForceProgramTest, Clocking1StepSkews_ActiveNba) {
   constexpr std::string_view kSv = R"sv(
     module top;
       logic clk = 1'b0;
@@ -285,7 +286,7 @@ TEST(SvppM22SchedForceProgramTest, M5_R0_Clocking1StepSkews_ActiveNba) {
             "T28 dout=ee\n");
 }
 
-TEST(SvppM22SchedForceProgramTest, M5_R1_Clocking1StepSkews_ObservedReactive) {
+TEST(SvppSchedForceProgramTest, Clocking1StepSkews_ObservedReactive) {
   constexpr std::string_view kSv = R"sv(
     program tb_m5_r1(input logic clk);
       initial begin
@@ -331,7 +332,7 @@ TEST(SvppM22SchedForceProgramTest, M5_R1_Clocking1StepSkews_ObservedReactive) {
             "RE2 t=15 prep=20 obs=30 drv=5a\n");
 }
 
-TEST(SvppM22SchedForceProgramTest, M5_R2_Clocking1StepSkews_PreponedPostponed) {
+TEST(SvppSchedForceProgramTest, Clocking1StepSkews_PreponedPostponed) {
   constexpr std::string_view kSv = R"sv(
     module top;
       logic clk = 1'b0;
@@ -368,7 +369,7 @@ TEST(SvppM22SchedForceProgramTest, M5_R2_Clocking1StepSkews_PreponedPostponed) {
   EXPECT_EQ(res->stdout_text, "POST t=5 cb_din=2a live_din=7f dout=c4\n");
 }
 
-TEST(SvppM22SchedForceProgramTest, M5_R3_Clocking1StepSkews_ParallelParity) {
+TEST(SvppSchedForceProgramTest, Clocking1StepSkews_ParallelParity) {
   constexpr std::string_view kSv = R"sv(
     module top;
       logic clk = 1'b0;
@@ -409,7 +410,7 @@ TEST(SvppM22SchedForceProgramTest, M5_R3_Clocking1StepSkews_ParallelParity) {
 // M6: seq_triggered_endpoint (`SV-9.4.2-SEQ-TRIGGERED-EVT`)
 // =============================================================================
 
-TEST(SvppM22SchedForceProgramTest, M6_R0_SeqTriggeredEndpoint_ActiveNba) {
+TEST(SvppSchedForceProgramTest, SeqTriggeredEndpoint_ActiveNba) {
   constexpr std::string_view kSv = R"sv(
     module top;
       bit clk, a, b, c, ready;
@@ -446,7 +447,7 @@ TEST(SvppM22SchedForceProgramTest, M6_R0_SeqTriggeredEndpoint_ActiveNba) {
   EXPECT_NE(res->stdout_text.find("NEXT t=12 val=0\n"), std::string::npos) << res->stdout_text;
 }
 
-TEST(SvppM22SchedForceProgramTest, M6_R1_SeqTriggeredEndpoint_ObservedReactive) {
+TEST(SvppSchedForceProgramTest, SeqTriggeredEndpoint_ObservedReactive) {
   constexpr std::string_view kSv = R"sv(
     program tb_m6_r1(output logic ack);
       initial begin
@@ -485,7 +486,7 @@ TEST(SvppM22SchedForceProgramTest, M6_R1_SeqTriggeredEndpoint_ObservedReactive) 
             "ACK_LOOPBACK t=15\n");
 }
 
-TEST(SvppM22SchedForceProgramTest, M6_R2_SeqTriggeredEndpoint_PreponedPostponed) {
+TEST(SvppSchedForceProgramTest, SeqTriggeredEndpoint_PreponedPostponed) {
   constexpr std::string_view kSv = R"sv(
     module top;
       bit clk, a, b;
@@ -514,7 +515,7 @@ TEST(SvppM22SchedForceProgramTest, M6_R2_SeqTriggeredEndpoint_PreponedPostponed)
             "ST20 t=20 trig=0\n");
 }
 
-TEST(SvppM22SchedForceProgramTest, M6_R3_SeqTriggeredEndpoint_ParallelParity) {
+TEST(SvppSchedForceProgramTest, SeqTriggeredEndpoint_ParallelParity) {
   constexpr std::string_view kSv = R"sv(
     module top;
       bit clk, a, b;
@@ -548,7 +549,7 @@ TEST(SvppM22SchedForceProgramTest, M6_R3_SeqTriggeredEndpoint_ParallelParity) {
 // M7: wait_order_cross_region (`SV-15.5.4-WAIT-ORDER-REACTIVE`)
 // =============================================================================
 
-TEST(SvppM22SchedForceProgramTest, M7_R0_WaitOrderCrossRegion_ActiveNba) {
+TEST(SvppSchedForceProgramTest, WaitOrderCrossRegion_ActiveNba) {
   constexpr std::string_view kSv = R"sv(
     module top;
       event e1, e2, e3;
@@ -619,7 +620,7 @@ TEST(SvppM22SchedForceProgramTest, M7_R0_WaitOrderCrossRegion_ActiveNba) {
       << res->stdout_text;
 }
 
-TEST(SvppM22SchedForceProgramTest, M7_R1_WaitOrderCrossRegion_ObservedReactive) {
+TEST(SvppSchedForceProgramTest, WaitOrderCrossRegion_ObservedReactive) {
   constexpr std::string_view kSv = R"sv(
     program tb_m7_r1(input logic clk);
       initial begin
@@ -662,7 +663,7 @@ TEST(SvppM22SchedForceProgramTest, M7_R1_WaitOrderCrossRegion_ObservedReactive) 
   EXPECT_EQ(res->stdout_text, "RE_WO_PASS t=5\n");
 }
 
-TEST(SvppM22SchedForceProgramTest, M7_R2_WaitOrderCrossRegion_PreponedPostponed) {
+TEST(SvppSchedForceProgramTest, WaitOrderCrossRegion_PreponedPostponed) {
   constexpr std::string_view kSv = R"sv(
     module top;
       event e1, e2;
@@ -715,7 +716,7 @@ TEST(SvppM22SchedForceProgramTest, M7_R2_WaitOrderCrossRegion_PreponedPostponed)
             "ST12 status=4\n");
 }
 
-TEST(SvppM22SchedForceProgramTest, M7_R3_WaitOrderCrossRegion_ParallelParity) {
+TEST(SvppSchedForceProgramTest, WaitOrderCrossRegion_ParallelParity) {
   constexpr std::string_view kSv = R"sv(
     program tb_m7_r3(input logic clk);
       initial begin
@@ -755,7 +756,7 @@ TEST(SvppM22SchedForceProgramTest, M7_R3_WaitOrderCrossRegion_ParallelParity) {
   ExpectScalarParallelParity(kSv, "PAR_WO_PASS t=5 sum=13\n");
 }
 
-TEST(SvppM22SchedForceProgramTest, M5_ClockingIffEventGating) {
+TEST(SvppSchedForceProgramTest, ClockingIffEventGating) {
   static constexpr std::string_view kSv = R"sv(
     module top;
       logic clk = 1'b0;

@@ -1,5 +1,6 @@
-/// @file svpp_m22_sched_force_program_test.cpp
-/// @brief Wave 1 Matrix M22 (`SchedulingForceProgram`) conformance suite (M0-M3: 16 corners).
+/// @file svpp_sched_sched_force_program_test.cpp
+/// @brief IEEE 1800-2023 program Reactive scheduling and assign/force/release conformance tests
+/// (M0-M3: 16 corners).
 ///
 /// Covers:
 ///   M0: program_reactive_loopback (`SV-24.3-PROGRAM-REACTIVE`)
@@ -10,17 +11,17 @@
 #include <string>
 #include <string_view>
 
-#include "svpp_m22_test_helpers.hpp"
+#include "svpp_sched_force_helpers.hpp"
 
 namespace {
 
-using namespace svpp::test::m22;
+using namespace svpp::test::sched_force;
 
 // =============================================================================
 // M0: program_reactive_loopback (`SV-24.3-PROGRAM-REACTIVE`)
 // =============================================================================
 
-TEST(SvppM22SchedForceProgramTest, M0_R0_ProgramReactiveLoopback_ActiveNba) {
+TEST(SvppSchedForceProgramTest, ProgramReactiveLoopback_ActiveNba) {
   constexpr std::string_view kSv = R"sv(
     program automatic tb_m0_r0(
       input logic clk,
@@ -67,7 +68,7 @@ TEST(SvppM22SchedForceProgramTest, M0_R0_ProgramReactiveLoopback_ActiveNba) {
             "OBS2 t=15 q=2 y=15\n");
 }
 
-TEST(SvppM22SchedForceProgramTest, M0_R1_ProgramReactiveLoopback_ObservedReactive) {
+TEST(SvppSchedForceProgramTest, ProgramReactiveLoopback_ObservedReactive) {
   constexpr std::string_view kSv = R"sv(
     program tb_m0_r1(input logic go, output logic back);
       initial begin
@@ -107,7 +108,7 @@ TEST(SvppM22SchedForceProgramTest, M0_R1_ProgramReactiveLoopback_ObservedReactiv
             "5_ACTIVE_LOOPBACK t=0\n");
 }
 
-TEST(SvppM22SchedForceProgramTest, M0_R2_ProgramReactiveLoopback_PreponedPostponed) {
+TEST(SvppSchedForceProgramTest, ProgramReactiveLoopback_PreponedPostponed) {
   constexpr std::string_view kSv = R"sv(
     program tb_m0_r2(input logic clk, input logic [7:0] y, output logic [7:0] stim);
       initial begin
@@ -147,7 +148,7 @@ TEST(SvppM22SchedForceProgramTest, M0_R2_ProgramReactiveLoopback_PreponedPostpon
   EXPECT_NE(res->stdout_text.find("MON t=5 y=42\n"), std::string::npos) << res->stdout_text;
 }
 
-TEST(SvppM22SchedForceProgramTest, M0_R3_ProgramReactiveLoopback_ParallelParity) {
+TEST(SvppSchedForceProgramTest, ProgramReactiveLoopback_ParallelParity) {
   constexpr std::string_view kSv = R"sv(
     program tb_m0_r3(input logic clk, input logic [7:0] sum, output logic [7:0] base);
       initial begin
@@ -187,7 +188,7 @@ TEST(SvppM22SchedForceProgramTest, M0_R3_ProgramReactiveLoopback_ParallelParity)
 // M1: program_implicit_exit (`SV-24.3-PROGRAM-REACTIVE`)
 // =============================================================================
 
-TEST(SvppM22SchedForceProgramTest, M1_R0_ProgramImplicitExit_ActiveNba) {
+TEST(SvppSchedForceProgramTest, ProgramImplicitExit_ActiveNba) {
   constexpr std::string_view kSv = R"sv(
     program automatic tb_m1_r0(input logic clk, input logic [7:0] cnt);
       int bg_hits;
@@ -232,7 +233,7 @@ TEST(SvppM22SchedForceProgramTest, M1_R0_ProgramImplicitExit_ActiveNba) {
   EXPECT_NE(res->stdout_text.find("TOP_FINAL t=15 cnt=2\n"), std::string::npos) << res->stdout_text;
 }
 
-TEST(SvppM22SchedForceProgramTest, M1_R1_ProgramImplicitExit_ObservedReactive) {
+TEST(SvppSchedForceProgramTest, ProgramImplicitExit_ObservedReactive) {
   constexpr std::string_view kSv = R"sv(
     program automatic prog_early(input logic clk);
       initial begin
@@ -276,7 +277,7 @@ TEST(SvppM22SchedForceProgramTest, M1_R1_ProgramImplicitExit_ObservedReactive) {
   EXPECT_NE(res->stdout_text.find("LATE_DONE t=25 cnt=3\n"), std::string::npos) << res->stdout_text;
 }
 
-TEST(SvppM22SchedForceProgramTest, M1_R2_ProgramImplicitExit_PreponedPostponed) {
+TEST(SvppSchedForceProgramTest, ProgramImplicitExit_PreponedPostponed) {
   constexpr std::string_view kSv = R"sv(
     program automatic tb_m1_r2(input logic clk, input logic [7:0] echoed, output logic [7:0] out_v);
       initial begin
@@ -313,7 +314,7 @@ TEST(SvppM22SchedForceProgramTest, M1_R2_ProgramImplicitExit_PreponedPostponed) 
       << res->stdout_text;
 }
 
-TEST(SvppM22SchedForceProgramTest, M1_R3_ProgramImplicitExit_ParallelParity) {
+TEST(SvppSchedForceProgramTest, ProgramImplicitExit_ParallelParity) {
   constexpr std::string_view kSv = R"sv(
     program automatic tb_m1_r3(input logic clk, input logic [7:0] acc, output logic [7:0] seed);
       initial begin
@@ -345,7 +346,7 @@ TEST(SvppM22SchedForceProgramTest, M1_R3_ProgramImplicitExit_ParallelParity) {
 // M2: proc_assign_vs_force (`SV-10.6-ASSIGN-FORCE-PREC`)
 // =============================================================================
 
-TEST(SvppM22SchedForceProgramTest, M2_R0_ProcAssignVsForce_ActiveNba) {
+TEST(SvppSchedForceProgramTest, ProcAssignVsForce_ActiveNba) {
   constexpr std::string_view kSv = R"sv(
     module top;
       logic [7:0] a, b, c, q;
@@ -397,7 +398,7 @@ TEST(SvppM22SchedForceProgramTest, M2_R0_ProcAssignVsForce_ActiveNba) {
             "NORM=55\n");
 }
 
-TEST(SvppM22SchedForceProgramTest, M2_R1_ProcAssignVsForce_ObservedReactive) {
+TEST(SvppSchedForceProgramTest, ProcAssignVsForce_ObservedReactive) {
   constexpr std::string_view kSv = R"sv(
     program tb_m2_r1(input logic clk);
       initial begin
@@ -435,7 +436,7 @@ TEST(SvppM22SchedForceProgramTest, M2_R1_ProcAssignVsForce_ObservedReactive) {
             "RE_RESTORED t=15 q=34\n");
 }
 
-TEST(SvppM22SchedForceProgramTest, M2_R2_ProcAssignVsForce_PreponedPostponed) {
+TEST(SvppSchedForceProgramTest, ProcAssignVsForce_PreponedPostponed) {
   constexpr std::string_view kSv = R"sv(
     module top;
       logic [7:0] a = 8'h05, b = 8'h03, q = 8'h00;
@@ -468,7 +469,7 @@ TEST(SvppM22SchedForceProgramTest, M2_R2_ProcAssignVsForce_PreponedPostponed) {
   EXPECT_NE(res->stdout_text.find("MON t=10 q=23\n"), std::string::npos) << res->stdout_text;
 }
 
-TEST(SvppM22SchedForceProgramTest, M2_R3_ProcAssignVsForce_ParallelParity) {
+TEST(SvppSchedForceProgramTest, ProcAssignVsForce_ParallelParity) {
   constexpr std::string_view kSv = R"sv(
     module top;
       logic [7:0] a = 8'h10, b = 8'h02, c = 8'h04, q = 8'h00;
@@ -506,7 +507,7 @@ TEST(SvppM22SchedForceProgramTest, M2_R3_ProcAssignVsForce_ParallelParity) {
 // M3: release_net_vs_var (`SV-10.6.2-RELEASE-NET-VAR`)
 // =============================================================================
 
-TEST(SvppM22SchedForceProgramTest, M3_R0_ReleaseNetVsVar_ActiveNba) {
+TEST(SvppSchedForceProgramTest, ReleaseNetVsVar_ActiveNba) {
   constexpr std::string_view kSv = R"sv(
     module top;
       logic [7:0] a = 8'h10;
@@ -560,7 +561,7 @@ TEST(SvppM22SchedForceProgramTest, M3_R0_ReleaseNetVsVar_ActiveNba) {
             "NEXT net=31 reg=44 comb=32\n");
 }
 
-TEST(SvppM22SchedForceProgramTest, M3_R1_ReleaseNetVsVar_ObservedReactive) {
+TEST(SvppSchedForceProgramTest, ReleaseNetVsVar_ObservedReactive) {
   constexpr std::string_view kSv = R"sv(
     program tb_m3_r1(input logic clk);
       initial begin
@@ -603,7 +604,7 @@ TEST(SvppM22SchedForceProgramTest, M3_R1_ReleaseNetVsVar_ObservedReactive) {
             "RE_NEXT t=25 net=45 var=30\n");
 }
 
-TEST(SvppM22SchedForceProgramTest, M3_R2_ReleaseNetVsVar_PreponedPostponed) {
+TEST(SvppSchedForceProgramTest, ReleaseNetVsVar_PreponedPostponed) {
   constexpr std::string_view kSv = R"sv(
     module top;
       logic [7:0] src = 8'h10;
@@ -643,7 +644,7 @@ TEST(SvppM22SchedForceProgramTest, M3_R2_ReleaseNetVsVar_PreponedPostponed) {
       << res->stdout_text;
 }
 
-TEST(SvppM22SchedForceProgramTest, M3_R3_ReleaseNetVsVar_ParallelParity) {
+TEST(SvppSchedForceProgramTest, ReleaseNetVsVar_ParallelParity) {
   constexpr std::string_view kSv = R"sv(
     module top;
       logic [7:0] a = 8'h08, b = 8'h04;

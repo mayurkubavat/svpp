@@ -50,12 +50,12 @@ target_link_libraries(svpp_sched_sva_ieee_test PRIVATE svpp::frontend svpp::sim 
 svpp_apply_test_cxx(svpp_sched_sva_ieee_test)
 gtest_discover_tests(svpp_sched_sva_ieee_test)
 
-add_executable(svpp_m22_sched_force_program_test
-  sim/svpp_m22_sched_force_program_test.cpp
-  sim/svpp_m22_force_clocking_ipc_test.cpp)
-target_link_libraries(svpp_m22_sched_force_program_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
-svpp_apply_test_cxx(svpp_m22_sched_force_program_test)
-gtest_discover_tests(svpp_m22_sched_force_program_test)
+add_executable(svpp_sched_force_program_test
+  sim/svpp_program_force_release_test.cpp
+  sim/svpp_force_clocking_waitorder_test.cpp)
+target_link_libraries(svpp_sched_force_program_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_sched_force_program_test)
+gtest_discover_tests(svpp_sched_force_program_test)
 
 add_executable(svpp_real_ip_uvm_gate_test sim/svpp_real_ip_uvm_gate_test.cpp)
 target_link_libraries(svpp_real_ip_uvm_gate_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
@@ -341,15 +341,15 @@ if(SVPP_HAS_CRAVE)
   svpp_apply_test_cxx(svpp_crv_ieee_test)
   gtest_discover_tests(svpp_crv_ieee_test)
 
-  add_executable(svpp_m21_crv_deep_stability_test
-    crv_cov/svpp_m21_crv_deep_stability_test.cpp
-    crv_cov/svpp_m21_crv_deep_stability_part2_test.cpp)
-  target_link_libraries(svpp_m21_crv_deep_stability_test PRIVATE svpp::frontend svpp::sim svpp::crave GTest::gtest_main)
+  add_executable(svpp_crv_rng_stability_test
+    crv_cov/svpp_crv_rng_stability_test.cpp
+    crv_cov/svpp_crv_reduce_unsat_test.cpp)
+  target_link_libraries(svpp_crv_rng_stability_test PRIVATE svpp::frontend svpp::sim svpp::crave GTest::gtest_main)
   if(SVPP_CRAVE_RPATH_DIRS)
-    set_target_properties(svpp_m21_crv_deep_stability_test PROPERTIES BUILD_RPATH "${SVPP_CRAVE_RPATH_DIRS}")
+    set_target_properties(svpp_crv_rng_stability_test PROPERTIES BUILD_RPATH "${SVPP_CRAVE_RPATH_DIRS}")
   endif()
-  svpp_apply_test_cxx(svpp_m21_crv_deep_stability_test)
-  gtest_discover_tests(svpp_m21_crv_deep_stability_test)
+  svpp_apply_test_cxx(svpp_crv_rng_stability_test)
+  gtest_discover_tests(svpp_crv_rng_stability_test)
 endif()
 
 if(SVPP_HAS_FC4SC)
@@ -555,16 +555,16 @@ svpp_apply_test_cxx(svpp_uvm_conformance_fixes_test)
 gtest_discover_tests(svpp_uvm_conformance_fixes_test)
 
 # Wave 1 Matrix M20 (ConfigBindHier): 8 features × 4 contexts = 32 legal corners
-add_executable(svpp_m20_config_bind_hier_test
-  sim/svpp_m20_config_bind_hier_test.cpp
-  sim/svpp_m20_xmr_port_defparam_test.cpp)
-target_link_libraries(svpp_m20_config_bind_hier_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
-target_compile_definitions(svpp_m20_config_bind_hier_test PRIVATE
+add_executable(svpp_config_bind_hier_test
+  sim/svpp_config_bind_test.cpp
+  sim/svpp_xmr_port_defparam_test.cpp)
+target_link_libraries(svpp_config_bind_hier_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+target_compile_definitions(svpp_config_bind_hier_test PRIVATE
   SVPP_CLI_BIN_PATH="$<TARGET_FILE:svpp>"
 )
-add_dependencies(svpp_m20_config_bind_hier_test svpp)
-svpp_apply_test_cxx(svpp_m20_config_bind_hier_test)
-gtest_discover_tests(svpp_m20_config_bind_hier_test)
+add_dependencies(svpp_config_bind_hier_test svpp)
+svpp_apply_test_cxx(svpp_config_bind_hier_test)
+gtest_discover_tests(svpp_config_bind_hier_test)
 
 # Optional Accellera SystemC-AMS (IEEE 1666.1 ELN/TDF) lockstep co-simulation test
 if(SVPP_HAS_AMS AND NOT SVPP_ENABLE_ASAN_UBSAN AND NOT SVPP_ENABLE_TSAN)
