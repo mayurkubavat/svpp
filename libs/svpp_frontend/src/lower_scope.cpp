@@ -11,6 +11,7 @@
 #include "elab_bind_gen.hpp"
 #include "lower_internal.hpp"
 #include "svpp/ir/partition.hpp"
+#include "upf_builtin_pkg.hpp"
 
 namespace svpp::frontend {
 
@@ -1037,6 +1038,16 @@ CompileResult RunCompilePipeline(std::shared_ptr<lang::SourceManager> sm,
   detail::NormalizeUnnamedGenerateBlocks(*cu);
   detail::StashedGenerateBinds stashed_gen_binds;
   detail::ExtractGenerateNestedBinds(*cu, stashed_gen_binds);
+  if (auto st = detail::InjectBuiltinUpfPackageIfNeeded(*res.sources, *cu, pp_out->tokens, pp_opts,
+                                                        parse_features, res.diagnostics);
+      !st.has_value() || res.diagnostics.HasErrors()) {
+    if (!res.diagnostics.HasErrors() && !st.has_value()) {
+      Diagnostic d = Diagnostic::FromError(st.error());
+      res.sources->EnrichDiagnostic(d, st.error().loc);
+      res.diagnostics.Emit(std::move(d));
+    }
+    return res;
+  }
 
   lang::ElaborateOptions elab_opts;
   elab_opts.top_module = options.top_module;

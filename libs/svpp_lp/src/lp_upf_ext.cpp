@@ -470,6 +470,45 @@ Status PreprocessRecursive(std::string_view script, const std::filesystem::path&
       ParseBindChecker(toks, cur_scope, ext_out);
       continue;
     }
+    if (cmd == "add_power_state" && toks.size() >= 4u) {
+      for (size_t i = 2u; i + 2u < toks.size(); ++i) {
+        if (toks[i] == "-state" && !toks[i + 1u].starts_with('-') &&
+            toks[i + 1u].find(' ') == std::string::npos &&
+            toks[i + 2u].find('-') != std::string::npos && !toks[i + 2u].starts_with("-state") &&
+            !toks[i + 2u].starts_with("-transition") && !toks[i + 2u].starts_with("-complete") &&
+            !toks[i + 2u].starts_with("-update")) {
+          toks[i + 1u] = toks[i + 1u] + " " + toks[i + 2u];
+          toks.erase(toks.begin() + static_cast<std::ptrdiff_t>(i + 2u));
+          ++i;
+        }
+      }
+    }
+    if (cmd == "set_isolation" && toks.size() >= 2u) {
+      const std::string& iso_name = toks[1];
+      for (size_t i = 2u; i + 1u < toks.size(); ++i) {
+        if (toks[i] == "-clamp_value" && ToLowerCopy(toks[i + 1u]) == "any") {
+          ext_out.any_clamp_isos.insert(iso_name);
+          toks[i + 1u] = "0";
+          break;
+        }
+      }
+    }
+    if (cmd == "set_level_shifter" && toks.size() >= 2u) {
+      const std::string& ls_name = toks[1];
+      for (size_t i = 2u; i + 1u < toks.size(); ++i) {
+        if (toks[i] == "-internal_supply_set" || toks[i] == "-shifter_supply_set" ||
+            toks[i] == "-supply_set") {
+          ext_out.ls_shifter_supply[ls_name] = toks[i + 1u];
+          toks.erase(toks.begin() + static_cast<std::ptrdiff_t>(i),
+                     toks.begin() + static_cast<std::ptrdiff_t>(i + 2u));
+          --i;
+        } else if (toks[i] == "-input_supply_set") {
+          toks[i] = "-source";
+        } else if (toks[i] == "-output_supply_set") {
+          toks[i] = "-sink";
+        }
+      }
+    }
 
     if (depth > 0 && !cur_scope.empty()) {
       QualifyChildCommandTokens(toks, cur_scope);

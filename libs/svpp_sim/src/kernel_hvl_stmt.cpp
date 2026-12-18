@@ -263,4 +263,101 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
   return OkStatus();
 }
 
+std::optional<Kernel::Impl::EvalVal> Kernel::Impl::TryCallUpfDpiBridge(
+    const ir::SimDesign& design, const ir::SimSubprogram& sub,
+    const std::vector<DpiArgVal>& dpi_args, uint64_t now) {
+  if (owner_kernel_ == nullptr || owner_kernel_->lp_ == nullptr ||
+      !sub.dpi_c_name.starts_with("sclp_dpi_")) {
+    return std::nullopt;
+  }
+  PowerIntentEngine& lp = *owner_kernel_->lp_;
+  const std::string_view arg0 =
+      !dpi_args.empty() ? std::string_view(dpi_args[0].str) : std::string_view{};
+  const double arg1_real = (dpi_args.size() >= 2u) ? dpi_args[1].real_val : 1.0;
+  const std::string_view arg1_str =
+      (dpi_args.size() >= 2u) ? std::string_view(dpi_args[1].str) : std::string_view{};
+  const std::string_view arg2_str =
+      (dpi_args.size() >= 3u) ? std::string_view(dpi_args[2].str) : std::string_view{};
+
+  auto apply_immediate_lp = [&]() {
+    if (mut_state_for_calls_ == nullptr) {
+      return;
+    }
+    std::vector<SignalId> changed;
+    if (auto st = lp.OnPostDelta(now, current_delta, *mut_state_for_calls_, changed);
+        !st.has_value()) {
+      runtime_error = st.error();
+      stop_requested = true;
+      return;
+    }
+    auto pevs = lp.DrainPendingEvents();
+    for (auto& ev : pevs) {
+      if (owner_kernel_->hook_ != nullptr) {
+        owner_kernel_->hook_->OnPowerDomainEvent(ev);
+      }
+      power_events.push_back(std::move(ev));
+    }
+    auto psts = lp.DrainPendingPstTransitions();
+    for (auto& tr : psts) {
+      if (owner_kernel_->hook_ != nullptr) {
+        owner_kernel_->hook_->OnPstTransitionEvent(tr);
+      }
+      pst_transitions.push_back(std::move(tr));
+    }
+    for (SignalId sig : changed) {
+      if (!sig.IsValid() || sig.Index() >= design.signals.size()) {
+        continue;
+      }
+      if (const auto cur = mut_state_for_calls_->ReadEffective(sig); cur.has_value()) {
+        const Logic4 prev =
+            (sig.Index() < lp_prev_state.size()) ? lp_prev_state[sig.Index()] : *cur;
+        OnSignalChanged(sig, prev, *cur, ProcessId::Invalid());
+      }
+    }
+  };
+
+  if (sub.dpi_c_name == "sclp_dpi_supply_on") {
+    const bool ok = lp.SupplyOn(arg0, arg1_real);
+    apply_immediate_lp();
+    return EvalVal{.is_string = false, .logic = Bool1(ok)};
+  }
+  if (sub.dpi_c_name == "sclp_dpi_supply_off") {
+    const bool ok = lp.SupplyOff(arg0);
+    apply_immediate_lp();
+    return EvalVal{.is_string = false, .logic = Bool1(ok)};
+  }
+  if (sub.dpi_c_name == "sclp_dpi_supply_partial_on") {
+    const bool ok = lp.SupplyPartialOn(arg0, arg1_real);
+    apply_immediate_lp();
+    return EvalVal{.is_string = false, .logic = Bool1(ok)};
+  }
+  if (sub.dpi_c_name == "sclp_dpi_supply_undetermined") {
+    const bool ok = lp.SupplyUndetermined(arg0);
+    apply_immediate_lp();
+    return EvalVal{.is_string = false, .logic = Bool1(ok)};
+  }
+  if (sub.dpi_c_name == "sclp_dpi_supply_exists") {
+    return EvalVal{.is_string = false, .logic = Bool1(lp.SupplyExists(arg0))};
+  }
+  if (sub.dpi_c_name == "sclp_dpi_get_supply_state") {
+    return EvalVal{.is_string = false, .logic = Logic4::FromI64(32, lp.GetSupplyState(arg0), true)};
+  }
+  if (sub.dpi_c_name == "sclp_dpi_get_supply_voltage") {
+    const double v = lp.GetSupplyVoltage(arg0);
+    return EvalVal{.is_string = false,
+                   .is_real = true,
+                   .real_val = v,
+                   .logic = Logic4::FromU64(64, std::bit_cast<uint64_t>(v), false)};
+  }
+  if (sub.dpi_c_name == "sclp_dpi_get_domain_simstate") {
+    return EvalVal{.is_string = false,
+                   .logic = Logic4::FromI64(32, lp.GetDomainSimstateInt(arg0), true)};
+  }
+  if (sub.dpi_c_name == "sclp_dpi_bind_checker") {
+    const bool ok = lp.BindRuntimeChecker(arg0, arg1_str, arg2_str);
+    return EvalVal{.is_string = false, .logic = Bool1(ok)};
+  }
+  return std::nullopt;
+}
+
 }  // namespace svpp::sim

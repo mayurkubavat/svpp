@@ -33,9 +33,37 @@ void SvppLpEngine::EvaluateIsolations(uint64_t time, uint32_t delta, StateBuffer
       continue;
     }
     bool active = false;
+    bool ctrl_unknown = false;
     if (bi.ctrl_sig.IsValid()) {
-      const bool v = ReadBoolSignal(bi.ctrl_sig, state);
-      active = (bi.def.isolation_sense == sc_lp::signal_sense_e::LOW) ? !v : v;
+      const auto raw_v = state.ReadEffective(bi.ctrl_sig);
+      if (!raw_v.has_value() || !raw_v->IsKnown()) {
+        ctrl_unknown = true;
+        active = false;
+      } else {
+        const bool v = raw_v->IsTrue();
+        active = (bi.def.isolation_sense == sc_lp::signal_sense_e::LOW) ? !v : v;
+      }
+    }
+    if (ctrl_unknown) {
+      if (const auto dit = domains_.find(bi.domain);
+          dit != domains_.end() && dit->second.simstate != sc_lp::simstate_e::NORMAL &&
+          !bi.ctrl_unknown_viol_fired) {
+        bi.ctrl_unknown_viol_fired = true;
+        EmitEvent(sim::PowerDomainEvent{
+            .time = time,
+            .delta = delta,
+            .domain = bi.domain,
+            .kind = sim::LpDomainEventKind::kCrossDomainViolation,
+            .switch_name = dit->second.controlling_switch,
+            .detail = fmt::format("isolation '{}' control signal '{}' is X/Z while domain '{}' "
+                                  "is non-NORMAL",
+                                  bi.def.name, bi.def.isolation_signal, bi.domain),
+            .affected_signals = bi.target_signals,
+            .affected_paths = {},
+        });
+      }
+    } else {
+      bi.ctrl_unknown_viol_fired = false;
     }
     std::string iso_net = bi.def.isolation_power_net;
     if (iso_net.empty() && !bi.def.isolation_supply_set.empty()) {
@@ -76,32 +104,40 @@ void SvppLpEngine::EvaluateIsolations(uint64_t time, uint32_t delta, StateBuffer
         if (!sid.IsValid() || sid.Index() >= bound_signals_.size()) {
           continue;
         }
-        const BoundSignal& bs = bound_signals_[sid.Index()];
+        BoundSignal& bs = bound_signals_[sid.Index()];
         if (active) {
           Logic4 clamp = Logic4::Zero(bs.width, bs.is_signed);
-          switch (bi.def.clamp_value) {
-            case sc_lp::clamp_value_e::ZERO:
-              clamp = Logic4::Zero(bs.width, bs.is_signed);
-              break;
-            case sc_lp::clamp_value_e::ONE:
-              clamp = MakeAllOnes(bs.width, bs.is_signed);
-              break;
-            case sc_lp::clamp_value_e::HIGH_Z:
-              clamp = Logic4::AllZ(bs.width, bs.is_signed);
-              break;
-            case sc_lp::clamp_value_e::LATCH: {
-              const Logic4 latched =
-                  state.ReadEffective(sid).value_or(Logic4::Zero(bs.width, bs.is_signed));
-              bi.latched_values.insert_or_assign(sid.raw, latched);
-              clamp = latched;
-              break;
+          if (bi.clamp_any) {
+            clamp = Logic4::Zero(bs.width, bs.is_signed);
+          } else {
+            switch (bi.def.clamp_value) {
+              case sc_lp::clamp_value_e::ZERO:
+                clamp = Logic4::Zero(bs.width, bs.is_signed);
+                break;
+              case sc_lp::clamp_value_e::ONE:
+                clamp = MakeAllOnes(bs.width, bs.is_signed);
+                break;
+              case sc_lp::clamp_value_e::HIGH_Z:
+                clamp = Logic4::AllZ(bs.width, bs.is_signed);
+                break;
+              case sc_lp::clamp_value_e::LATCH: {
+                const Logic4 latched =
+                    state.ReadEffective(sid).value_or(Logic4::Zero(bs.width, bs.is_signed));
+                bi.latched_values.insert_or_assign(sid.raw, latched);
+                clamp = latched;
+                break;
+              }
             }
           }
+          bs.iso_clamped = true;
+          bs.ls_corrupt_forced = false;
           const auto res = state.Force(sid, clamp);
           if (res.has_value() && *res) {
             RecordChanged(sid, changed);
           }
         } else {
+          bs.iso_clamped = false;
+          bs.ls_corrupt_forced = false;
           const auto res = state.Release(sid);
           if (res.has_value() && *res) {
             RecordChanged(sid, changed);
@@ -109,6 +145,24 @@ void SvppLpEngine::EvaluateIsolations(uint64_t time, uint32_t delta, StateBuffer
         }
         affected.push_back(sid);
         affected_paths.push_back(bs.hier_path);
+      }
+      if (!active) {
+        if (const auto dit = domains_.find(bi.domain);
+            dit != domains_.end() && dit->second.simstate != sc_lp::simstate_e::NORMAL) {
+          EmitEvent(sim::PowerDomainEvent{
+              .time = time,
+              .delta = delta,
+              .domain = bi.domain,
+              .kind = sim::LpDomainEventKind::kCrossDomainViolation,
+              .switch_name = dit->second.controlling_switch,
+              .detail = fmt::format(
+                  "isolation sequence violation: isolation '{}' deasserted while domain '{}' "
+                  "is still non-NORMAL ({})",
+                  bi.def.name, bi.domain, sc_lp::to_cstr(dit->second.simstate)),
+              .affected_signals = affected,
+              .affected_paths = affected_paths,
+          });
+        }
       }
       EmitEvent(sim::PowerDomainEvent{
           .time = time,
@@ -204,9 +258,18 @@ void SvppLpEngine::EvaluateRetentions(
       std::vector<std::string> paths;
       for (size_t idx : br.bound_sig_indices) {
         BoundSignal& bs = bound_signals_[idx];
+        const uint64_t s = options_.seed ^ Fnv1a64(bs.hier_path) ^ salt;
+        if (bs.retained_shadow != nullptr) {
+          *bs.retained_shadow = ComputeCorruptValue(*bs.retained_shadow, bs.width, bs.is_signed,
+                                                    bs.four_state, options_.corrupt_policy, s);
+        }
         if (bs.ops.corrupt_fn) {
-          bs.ops.corrupt_fn(ToSclpPolicy(options_.corrupt_policy),
-                            options_.seed ^ Fnv1a64(bs.hier_path) ^ salt);
+          bs.ops.corrupt_fn(ToSclpPolicy(options_.corrupt_policy), s);
+          if (live_state_ != nullptr) {
+            if (const auto after = live_state_->ReadDriven(bs.id); after.has_value()) {
+              bs.last_corrupted_val = *after;
+            }
+          }
         }
         affected.push_back(bs.id);
         paths.push_back(bs.hier_path);
@@ -234,11 +297,20 @@ void SvppLpEngine::EvaluateRetentions(
                         ret_sup.voltage_uv / 1000, min_floor_uv / 1000, dom.name));
       }
       dom.retention_valid = false;
+    } else if (!ret_supply_ok) {
+      br.brownout_hazard_fired = false;
+      if ((dom.retention_valid || dom.awaiting_restore) && !br.ret_supply_off_hazard_fired) {
+        br.ret_supply_off_hazard_fired = true;
+        dom.retention_valid = false;
+        dom.awaiting_restore = false;
+        corrupt_retained_regs(
+            0x9E70FF01ULL, fmt::format("retention supply '{}' dropped {} on domain '{}'", ret_net,
+                                       sc_lp::to_cstr(ret_sup.state), dom.name));
+      }
+      dom.retention_valid = false;
     } else {
       br.brownout_hazard_fired = false;
-      if (!ret_supply_ok) {
-        dom.retention_valid = false;
-      }
+      br.ret_supply_off_hazard_fired = false;
     }
 
     const sc_lp::simstate_e next_dom_st = next_simstates.at(dom.name);
@@ -249,7 +321,8 @@ void SvppLpEngine::EvaluateRetentions(
     const bool ret_cond_ok = br.def.retention_condition.empty() ||
                              BoolExprEval(br.def.retention_condition, cond_map).Eval();
 
-    if (dom.retention_valid && next_dom_st != sc_lp::simstate_e::NORMAL && !ret_cond_ok) {
+    if (dom.retention_valid && (next_dom_st != sc_lp::simstate_e::NORMAL || dom.awaiting_restore) &&
+        !ret_cond_ok) {
       if (!br.ret_cond_hazard_fired) {
         br.ret_cond_hazard_fired = true;
         dom.retention_valid = false;
@@ -258,7 +331,7 @@ void SvppLpEngine::EvaluateRetentions(
                               fmt::format("retention condition '{}' violated on domain '{}'",
                                           br.def.retention_condition, dom.name));
       }
-    } else if (ret_cond_ok || next_dom_st == sc_lp::simstate_e::NORMAL) {
+    } else if (ret_cond_ok || (next_dom_st == sc_lp::simstate_e::NORMAL && !dom.awaiting_restore)) {
       br.ret_cond_hazard_fired = false;
     }
 
@@ -323,7 +396,7 @@ void SvppLpEngine::EvaluateRetentions(
     const bool rest_cond_ok =
         br.def.restore_condition.empty() || BoolExprEval(br.def.restore_condition, cond_map).Eval();
 
-    if (br.initialized && save_active_lvl && rest_active_lvl && save_cond_ok && rest_cond_ok) {
+    if (br.initialized && save_active_lvl && rest_active_lvl) {
       if (!br.sim_sr_hazard_fired) {
         br.sim_sr_hazard_fired = true;
         dom.retention_valid = false;
@@ -337,18 +410,23 @@ void SvppLpEngine::EvaluateRetentions(
     }
     br.sim_sr_hazard_fired = false;
 
-    const bool save_trig = br.save_sig.IsValid() && save_cond_ok &&
+    const bool save_edge = br.save_sig.IsValid() &&
                            trigger_edge(cur_save, br.prev_save, br.def.save_sense, !br.initialized);
-    const bool rest_trig =
-        br.restore_sig.IsValid() && rest_cond_ok &&
+    const bool rest_edge =
+        br.restore_sig.IsValid() &&
         trigger_edge(cur_restore, br.prev_restore, br.def.restore_sense, !br.initialized);
     br.prev_save = cur_save;
     br.prev_restore = cur_restore;
     br.initialized = true;
 
-    if (save_trig) {
-      if (dom.simstate != sc_lp::simstate_e::NORMAL || next_dom_st != sc_lp::simstate_e::NORMAL ||
-          !ret_supply_ok) {
+    if (save_edge) {
+      if (!save_cond_ok) {
+        dom.retention_valid = false;
+        corrupt_retained_regs(0x5A7EC04DULL,
+                              fmt::format("retention save condition '{}' violated on domain '{}'",
+                                          br.def.save_condition, dom.name));
+      } else if (dom.simstate != sc_lp::simstate_e::NORMAL ||
+                 next_dom_st != sc_lp::simstate_e::NORMAL || !ret_supply_ok) {
         dom.retention_valid = false;
         corrupt_retained_regs(
             0x5A7E0FFULL,
@@ -378,12 +456,20 @@ void SvppLpEngine::EvaluateRetentions(
       }
     }
 
-    if (rest_trig) {
-      if (next_dom_st != sc_lp::simstate_e::NORMAL || !dom.retention_valid || !ret_supply_ok) {
+    if (rest_edge) {
+      if (!rest_cond_ok) {
+        dom.retention_valid = false;
+        corrupt_retained_regs(
+            0x9E57C04DULL, fmt::format("retention restore condition '{}' violated on domain '{}'",
+                                       br.def.restore_condition, dom.name));
+      } else if (next_dom_st != sc_lp::simstate_e::NORMAL || !dom.retention_valid ||
+                 !ret_supply_ok) {
         dom.retention_valid = false;
         corrupt_retained_regs(
             0x9E5709EULL,
-            fmt::format("retention restore triggered without valid saved state on '{}'", dom.name));
+            fmt::format("retention restore triggered while primary OFF or without valid saved "
+                        "state on '{}'",
+                        dom.name));
       } else {
         std::vector<SignalId> affected;
         std::vector<std::string> paths;
@@ -391,6 +477,7 @@ void SvppLpEngine::EvaluateRetentions(
           if (bound_signals_[idx].ops.restore_fn) {
             bound_signals_[idx].ops.restore_fn();
           }
+          bound_signals_[idx].last_corrupted_val.reset();
           affected.push_back(bound_signals_[idx].id);
           paths.push_back(bound_signals_[idx].hier_path);
         }

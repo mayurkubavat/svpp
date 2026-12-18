@@ -37,6 +37,7 @@ Status SvppLpEngine::OnPostDeltaImpl(uint64_t time, uint32_t delta, StateBuffer&
   EvaluateRetentions(time, delta, state, logic_vars, next_simstates);
   ApplySimstateTransitions(time, delta, next_simstates);
   CheckDualRailSrams(time, delta);
+  EvaluateCrossDomainChecks(time, delta, state, changed);
   EvaluateBoundCheckers(time, delta, state);
 
   active_changed_ = nullptr;
@@ -61,7 +62,7 @@ Status SvppLpEngine::OnPreTimestepImpl(uint64_t time, StateBuffer& state,
 
   // 1. Evaluate quiescent PST tables, transitions & cross-domain legality checks.
   CheckPsts(time);
-  EvaluateCrossDomainChecks(time, last_delta_, state);
+  EvaluateCrossDomainChecks(time, last_delta_, state, changed);
   EvaluateBoundCheckers(time, last_delta_, state);
 
   // 2. Re-scramble `CORRUPT` domain registers on each timestep under `kJitter`.
@@ -100,8 +101,11 @@ Status SvppLpEngine::OnPostStopImpl(StateBuffer& state) {
   }
   if (!options_.use_global_simcontext && elaborated_) {
     live_state_ = &state;
+    std::vector<SignalId> stop_changed;
+    active_changed_ = &stop_changed;
     CheckPsts(last_time_);
-    EvaluateCrossDomainChecks(last_time_, last_delta_, state);
+    EvaluateCrossDomainChecks(last_time_, last_delta_, state, stop_changed);
+    active_changed_ = nullptr;
   }
   if (options_.ucis_out.empty()) {
     return OkStatus();
@@ -445,11 +449,16 @@ void SvppLpEngine::ApplySimstateTransitions(
     const sc_lp::simstate_e prev_st = dom.simstate;
     const sc_lp::simstate_e next_st = next_simstates.at(dname);
     if (prev_st == next_st) {
-      // Keep unpowered registers corrupted if an ungated clock/assign overwrote them while OFF,
-      // without double-flipping already-corrupted values under `kFlip`.
-      if (next_st == sc_lp::simstate_e::CORRUPT && live_state_ != nullptr) {
+      // Keep unpowered registers/outputs corrupted if an ungated clock/assign overwrote them while
+      // OFF/UNDETERMINED/PARTIAL_ON, without double-flipping under `kFlip`.
+      if (next_st != sc_lp::simstate_e::NORMAL && live_state_ != nullptr) {
+        const bool seq_only = (next_st == sc_lp::simstate_e::CORRUPT_STATE_ON_CHANGE ||
+                               next_st == sc_lp::simstate_e::CORRUPT_ON_ACTIVITY);
         for (BoundSignal& bs : bound_signals_) {
           if (bs.domain != dname || !SignalAllowsCorruption(bs) || !bs.ops.corrupt_fn) {
+            continue;
+          }
+          if (seq_only && !bs.is_sequential) {
             continue;
           }
           const auto cur = live_state_->ReadDriven(bs.id);
@@ -475,27 +484,26 @@ void SvppLpEngine::ApplySimstateTransitions(
       }
       std::vector<SignalId> affected;
       std::vector<std::string> paths;
-      if (next_st == sc_lp::simstate_e::CORRUPT ||
-          next_st == sc_lp::simstate_e::CORRUPT_ON_ACTIVITY) {
-        for (BoundSignal& bs : bound_signals_) {
-          if (bs.domain != dname || !SignalAllowsCorruption(bs)) {
-            continue;
-          }
-          if (next_st == sc_lp::simstate_e::CORRUPT_ON_ACTIVITY && !bs.is_sequential) {
-            continue;
-          }
-          if (bs.ops.corrupt_fn) {
-            bs.ops.corrupt_fn(ToSclpPolicy(options_.corrupt_policy),
-                              options_.seed ^ Fnv1a64(bs.hier_path) ^ dom.collapse_epoch);
-            if (live_state_ != nullptr) {
-              if (const auto after = live_state_->ReadDriven(bs.id); after.has_value()) {
-                bs.last_corrupted_val = *after;
-              }
+      const bool seq_only = (next_st == sc_lp::simstate_e::CORRUPT_ON_ACTIVITY ||
+                             next_st == sc_lp::simstate_e::CORRUPT_STATE_ON_CHANGE);
+      for (BoundSignal& bs : bound_signals_) {
+        if (bs.domain != dname || !SignalAllowsCorruption(bs)) {
+          continue;
+        }
+        if (seq_only && !bs.is_sequential) {
+          continue;
+        }
+        if (bs.ops.corrupt_fn) {
+          bs.ops.corrupt_fn(ToSclpPolicy(options_.corrupt_policy),
+                            options_.seed ^ Fnv1a64(bs.hier_path) ^ dom.collapse_epoch);
+          if (live_state_ != nullptr) {
+            if (const auto after = live_state_->ReadDriven(bs.id); after.has_value()) {
+              bs.last_corrupted_val = *after;
             }
           }
-          affected.push_back(bs.id);
-          paths.push_back(bs.hier_path);
         }
+        affected.push_back(bs.id);
+        paths.push_back(bs.hier_path);
       }
       if (prev_st == sc_lp::simstate_e::NORMAL) {
         const std::string sw_note = dom.controlling_switch.empty()
@@ -507,10 +515,35 @@ void SvppLpEngine::ApplySimstateTransitions(
             .domain = dname,
             .kind = sim::LpDomainEventKind::kEnterCorrupt,
             .switch_name = dom.controlling_switch,
-            .detail = fmt::format("UPF power collapse of domain '{}' ({})", dname, sw_note),
+            .detail = fmt::format("UPF power collapse of domain '{}' ({}, {})", dname, sw_note,
+                                  sc_lp::to_cstr(next_st)),
             .affected_signals = std::move(affected),
             .affected_paths = std::move(paths),
         });
+        for (const BoundIso& bi : isolations_) {
+          if (bi.domain != dname || bi.def.no_isolation || bi.last_active) {
+            continue;
+          }
+          std::vector<std::string> iso_paths;
+          for (SignalId sid : bi.target_signals) {
+            if (sid.IsValid() && sid.Index() < bound_signals_.size()) {
+              iso_paths.push_back(bound_signals_[sid.Index()].hier_path);
+            }
+          }
+          EmitEvent(sim::PowerDomainEvent{
+              .time = time,
+              .delta = delta,
+              .domain = dname,
+              .kind = sim::LpDomainEventKind::kCrossDomainViolation,
+              .switch_name = dom.controlling_switch,
+              .detail = fmt::format(
+                  "isolation sequence violation: domain '{}' shut off ({}) while isolation '{}' "
+                  "is inactive",
+                  dname, sc_lp::to_cstr(next_st), bi.def.name),
+              .affected_signals = bi.target_signals,
+              .affected_paths = std::move(iso_paths),
+          });
+        }
       }
     } else {
       for (BoundSignal& bs : bound_signals_) {
@@ -533,6 +566,25 @@ void SvppLpEngine::ApplySimstateTransitions(
 }
 
 void SvppLpEngine::CheckDualRailSrams(uint64_t time, uint32_t delta) {
+  auto corrupt_comb_readers = [&](const BoundMemory& bm, uint64_t seed) {
+    if (live_state_ == nullptr) {
+      return;
+    }
+    for (SignalId rsig : bm.comb_readers) {
+      if (!rsig.IsValid() || rsig.Index() >= bound_signals_.size()) {
+        continue;
+      }
+      BoundSignal& bs = bound_signals_[rsig.Index()];
+      if (bs.iso_clamped || !bs.ops.corrupt_fn) {
+        continue;
+      }
+      bs.ops.corrupt_fn(ToSclpPolicy(options_.corrupt_policy), seed ^ Fnv1a64(bs.hier_path));
+      if (const auto after = live_state_->ReadDriven(bs.id); after.has_value()) {
+        bs.last_corrupted_val = *after;
+      }
+    }
+  };
+
   for (BoundMemory& bm : bound_memories_) {
     const bool periph_on = bm.periph_domain.empty() || !domains_.contains(bm.periph_domain) ||
                            domains_.at(bm.periph_domain).simstate == sc_lp::simstate_e::NORMAL;
@@ -546,20 +598,29 @@ void SvppLpEngine::CheckDualRailSrams(uint64_t time, uint32_t delta) {
                                : 1ULL;
     const uint64_t seed = options_.seed ^ Fnv1a64(bm.hier_path) ^ epoch;
 
-    if (!array_on) {
+    if (!array_on || (!bm.has_retention_rail && !periph_on)) {
       if (!bm.array_was_off && bm.ops.corrupt_array_fn) {
         bm.ops.corrupt_array_fn(ToSclpPolicy(options_.corrupt_policy), seed);
+        if (bm.ops.snapshot_fn) {
+          bm.ops.snapshot_fn();
+        }
+        corrupt_comb_readers(bm, seed);
         EmitEvent(sim::PowerDomainEvent{
             .time = time,
             .delta = delta,
             .domain = bm.periph_domain,
             .kind = sim::LpDomainEventKind::kEnterCorrupt,
             .switch_name = {},
-            .detail = fmt::format("SRAM array '{}' rail '{}' turned OFF (array corrupted)",
-                                  bm.hier_path, bm.array_net),
+            .detail = fmt::format("SRAM array '{}' rail '{}' entered {} (array corrupted)",
+                                  bm.hier_path, bm.array_net, sc_lp::to_cstr(arr_sup.state)),
             .affected_signals = {},
             .affected_paths = {bm.hier_path},
         });
+      } else if (bm.array_was_off && bm.ops.check_write_disturb_fn) {
+        // Keep unpowered SRAM words corrupted if written while OFF/UNDETERMINED/PARTIAL_ON.
+        if (bm.ops.check_write_disturb_fn(ToSclpPolicy(options_.corrupt_policy), seed)) {
+          corrupt_comb_readers(bm, seed);
+        }
       }
       bm.array_was_off = true;
       bm.in_retention = false;
@@ -621,24 +682,43 @@ void SvppLpEngine::CheckPsts(uint64_t time) {
         const std::string& sup_name = pst_def.supplies[i];
         const std::string& exp_port_state = row_states[i];
         const sc_lp::supply_net_type actual = GetSupplyImpl(sup_name);
+        const std::string resolved_sup = ResolveSupplyTarget(sup_name);
         bool cell_ok = false;
-        const auto pit = intent_.supply_ports.find(sup_name);
-        if (pit != intent_.supply_ports.end() && pit->second.states.contains(exp_port_state)) {
-          const auto& ps = pit->second.states.at(exp_port_state);
-          if (ps.state == sc_lp::supply_state_e::OFF) {
-            cell_ok = (actual.state == sc_lp::supply_state_e::OFF);
-          } else {
-            cell_ok = (actual.state == ps.state && actual.voltage_uv >= ps.min_voltage_uv &&
-                       actual.voltage_uv <= ps.max_voltage_uv);
-          }
+        const auto ss_it = active_ss_states_.find(sup_name);
+        if (ss_it != active_ss_states_.end() && !ss_it->second.empty() &&
+            ss_it->second == exp_port_state) {
+          cell_ok = true;
         } else {
-          const std::string low = ToLowerCopy(exp_port_state);
-          if (low == "off") {
-            cell_ok = (actual.state == sc_lp::supply_state_e::OFF);
-          } else if (low == "partial" || low == "partial_on") {
-            cell_ok = (actual.state == sc_lp::supply_state_e::PARTIAL_ON);
+          auto pit = intent_.supply_ports.find(sup_name);
+          if (pit == intent_.supply_ports.end() && resolved_sup != sup_name) {
+            pit = intent_.supply_ports.find(resolved_sup);
+          }
+          if (pit != intent_.supply_ports.end() && pit->second.states.contains(exp_port_state)) {
+            const auto& ps = pit->second.states.at(exp_port_state);
+            const std::string exp_low = ToLowerCopy(exp_port_state);
+            if (ps.state == sc_lp::supply_state_e::OFF) {
+              cell_ok = (actual.state == sc_lp::supply_state_e::OFF);
+            } else if (actual.state == sc_lp::supply_state_e::PARTIAL_ON &&
+                       (ps.state == sc_lp::supply_state_e::PARTIAL_ON ||
+                        exp_low.find("partial") != std::string::npos ||
+                        exp_low.find("ret") != std::string::npos)) {
+              cell_ok = (actual.voltage_uv >= ps.min_voltage_uv &&
+                         actual.voltage_uv <= ps.max_voltage_uv);
+            } else {
+              cell_ok = (actual.state == ps.state && actual.voltage_uv >= ps.min_voltage_uv &&
+                         actual.voltage_uv <= ps.max_voltage_uv);
+            }
           } else {
-            cell_ok = (actual.state == sc_lp::supply_state_e::FULL_ON);
+            const std::string low = ToLowerCopy(exp_port_state);
+            if (low == "off") {
+              cell_ok = (actual.state == sc_lp::supply_state_e::OFF);
+            } else if (low == "undetermined" || low == "undet") {
+              cell_ok = (actual.state == sc_lp::supply_state_e::UNDETERMINED);
+            } else if (low == "partial" || low == "partial_on") {
+              cell_ok = (actual.state == sc_lp::supply_state_e::PARTIAL_ON);
+            } else {
+              cell_ok = (actual.state == sc_lp::supply_state_e::FULL_ON);
+            }
           }
         }
         if (!cell_ok) {

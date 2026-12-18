@@ -423,6 +423,23 @@ if(SVPP_HAS_LP)
   endif()
   svpp_apply_test_cxx(svpp_lp_track2_test)
   gtest_discover_tests(svpp_lp_track2_test)
+
+  # IEEE 1801-2018 / UPF 3.1 Dynamic Power-Aware RTL Simulation (PA-Sim) Suites
+  add_executable(svpp_upf_pasim_test sim/svpp_upf_pasim_test.cpp)
+  target_link_libraries(svpp_upf_pasim_test PRIVATE svpp::frontend svpp::sim svpp::lp GTest::gtest_main)
+  if(SVPP_LP_RPATH_DIRS)
+    set_target_properties(svpp_upf_pasim_test PROPERTIES BUILD_RPATH "${SVPP_LP_RPATH_DIRS}")
+  endif()
+  svpp_apply_test_cxx(svpp_upf_pasim_test)
+  gtest_discover_tests(svpp_upf_pasim_test)
+
+  add_executable(svpp_upf_retention_shifter_test sim/svpp_upf_retention_shifter_test.cpp)
+  target_link_libraries(svpp_upf_retention_shifter_test PRIVATE svpp::frontend svpp::sim svpp::lp GTest::gtest_main)
+  if(SVPP_LP_RPATH_DIRS)
+    set_target_properties(svpp_upf_retention_shifter_test PROPERTIES BUILD_RPATH "${SVPP_LP_RPATH_DIRS}")
+  endif()
+  svpp_apply_test_cxx(svpp_upf_retention_shifter_test)
+  gtest_discover_tests(svpp_upf_retention_shifter_test)
 endif()
 
 if(SVPP_HAS_LP AND SVPP_HAS_UVM_SYSTEMC AND SVPP_HAS_FC4SC AND SVPP_HAS_CRAVE)

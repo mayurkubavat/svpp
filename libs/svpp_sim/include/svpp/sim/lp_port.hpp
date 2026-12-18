@@ -329,9 +329,25 @@ class PowerIntentEngine {
   [[nodiscard]] virtual bool SupplyOff(std::string_view net_or_port) noexcept = 0;
   [[nodiscard]] virtual bool SupplyPartialOn(std::string_view net_or_port,
                                              double voltage_v) noexcept = 0;
+  [[nodiscard]] virtual bool SupplyUndetermined(std::string_view net_or_port) noexcept {
+    (void)net_or_port;
+    return false;
+  }
+  [[nodiscard]] virtual bool SupplyExists(std::string_view net_or_port) const noexcept {
+    (void)net_or_port;
+    return false;
+  }
   [[nodiscard]] virtual int GetSupplyState(std::string_view net_or_port) const noexcept = 0;
   [[nodiscard]] virtual double GetSupplyVoltage(std::string_view net_or_port) const noexcept = 0;
   [[nodiscard]] virtual int GetDomainSimstateInt(std::string_view domain) const noexcept = 0;
+  [[nodiscard]] virtual bool BindRuntimeChecker(std::string_view instance_name,
+                                                std::string_view checker_module,
+                                                std::string_view target_scope) noexcept {
+    (void)instance_name;
+    (void)checker_module;
+    (void)target_scope;
+    return false;
+  }
 
   /// Registers a power-aware assertion/monitor hook for UPF `bind_checker -module <name>`.
   virtual void RegisterBindCheckerHook(

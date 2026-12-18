@@ -113,10 +113,14 @@ struct UpfBoundCheckerDef {
 struct UpfExtData {
   std::vector<UpfCellMapDef> cell_maps;
   std::vector<UpfBoundCheckerDef> checkers;
+  std::unordered_map<std::string, std::string> ls_shifter_supply;
+  std::set<std::string> any_clamp_isos;
 
   void Clear() {
     cell_maps.clear();
     checkers.clear();
+    ls_shifter_supply.clear();
+    any_clamp_isos.clear();
   }
 };
 
@@ -147,9 +151,13 @@ class SvppLpEngine final : public sim::PowerIntentEngine {
   bool SupplyOn(std::string_view net_or_port, double voltage_v) noexcept override;
   bool SupplyOff(std::string_view net_or_port) noexcept override;
   bool SupplyPartialOn(std::string_view net_or_port, double voltage_v) noexcept override;
+  bool SupplyUndetermined(std::string_view net_or_port) noexcept override;
+  bool SupplyExists(std::string_view net_or_port) const noexcept override;
   int GetSupplyState(std::string_view net_or_port) const noexcept override;
   double GetSupplyVoltage(std::string_view net_or_port) const noexcept override;
   int GetDomainSimstateInt(std::string_view domain) const noexcept override;
+  bool BindRuntimeChecker(std::string_view instance_name, std::string_view checker_module,
+                          std::string_view target_scope) noexcept override;
   void RegisterBindCheckerHook(std::string_view checker_module,
                                sim::LpCheckerCallback callback) noexcept override;
 
@@ -168,7 +176,9 @@ class SvppLpEngine final : public sim::PowerIntentEngine {
     bool is_retained = false;
     bool has_iso_rule = false;
     bool no_isolation = false;
+    bool iso_clamped = false;
     bool has_level_shifter = false;
+    bool ls_corrupt_forced = false;
     bool simstate_enabled = true;
     sc_lp::corruption_control_e corrupt_control = sc_lp::corruption_control_e::ALL;
     std::shared_ptr<Logic4> retained_shadow;
@@ -185,8 +195,10 @@ class SvppLpEngine final : public sim::PowerIntentEngine {
     bool elem_four_state = true;
     std::string periph_domain;
     std::string array_net;
+    bool has_retention_rail = false;
     bool in_retention = false;
     bool array_was_off = false;
+    std::vector<SignalId> comb_readers;
     std::shared_ptr<std::vector<Logic4>> snapshot_words;
     sc_lp::memory_array_ops ops;
   };
@@ -235,6 +247,8 @@ class SvppLpEngine final : public sim::PowerIntentEngine {
     std::string domain;
     SignalId ctrl_sig = SignalId::Invalid();
     bool last_active = false;
+    bool clamp_any = false;
+    bool ctrl_unknown_viol_fired = false;
     std::vector<SignalId> target_signals;
     std::unordered_map<uint32_t, Logic4> latched_values;
   };
@@ -251,6 +265,7 @@ class SvppLpEngine final : public sim::PowerIntentEngine {
     bool save_level_holding = false;
     bool sim_sr_hazard_fired = false;
     bool brownout_hazard_fired = false;
+    bool ret_supply_off_hazard_fired = false;
     bool ret_cond_hazard_fired = false;
     std::vector<size_t> bound_sig_indices;
   };
@@ -268,6 +283,7 @@ class SvppLpEngine final : public sim::PowerIntentEngine {
   struct BoundLevelShifter {
     sc_lp::upf_level_shifter_def def;
     std::string domain;
+    std::string shifter_supply_set;
     std::vector<size_t> bound_sig_indices;
   };
 
@@ -305,6 +321,7 @@ class SvppLpEngine final : public sim::PowerIntentEngine {
   void RecordChanged(SignalId sig, std::vector<SignalId>& out) const;
   void EmitEvent(sim::PowerDomainEvent ev);
   void EmitPstTransition(sim::PstTransitionEvent ev);
+  std::string ResolveSupplyTarget(std::string_view net_or_port) const;
   sc_lp::supply_net_type GetSupplyImpl(std::string_view net_or_port) const;
   bool SetSupplyImpl(std::string_view net_or_port, sc_lp::supply_state_e st,
                      int32_t voltage_uv) noexcept;
@@ -333,7 +350,8 @@ class SvppLpEngine final : public sim::PowerIntentEngine {
   void CheckPsts(uint64_t time);
   void BindLevelShiftersAndExtensions();
   void RunExtensionLint();
-  void EvaluateCrossDomainChecks(uint64_t time, uint32_t delta, const StateBuffer& state);
+  void EvaluateCrossDomainChecks(uint64_t time, uint32_t delta, StateBuffer& state,
+                                 std::vector<SignalId>& changed);
   void EvaluateBoundCheckers(uint64_t time, uint32_t delta, const StateBuffer& state);
   void AppendExtensionSummary(sim::PowerSummaryReport& rep) const;
   void RunStaticLint();

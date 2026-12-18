@@ -705,6 +705,9 @@ struct Kernel::Impl {
   void MarshalDpiOpenArrayOut(const ir::SimDesign& design, StateBuffer& mut_state,
                               const ir::SubprogramArgMeta& meta, const ir::IrLvalue& lv,
                               const std::vector<Logic4>& caller_locals, const DpiArgVal& in_val);
+  std::optional<EvalVal> TryCallUpfDpiBridge(const ir::SimDesign& design,
+                                             const ir::SimSubprogram& sub,
+                                             const std::vector<DpiArgVal>& dpi_args, uint64_t now);
   EvalVal EvalPureOrMutatingFunc(
       const ir::SimDesign& design, const StateBuffer& state, const ir::FuncCallIrExpr& call,
       const std::vector<Logic4>& caller_locals, uint64_t now, uint32_t rec_depth,

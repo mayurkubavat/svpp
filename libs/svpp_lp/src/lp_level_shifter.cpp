@@ -53,6 +53,10 @@ void SvppLpEngine::BindLevelShiftersAndExtensions() {
     BoundLevelShifter bls;
     bls.def = ls_def;
     bls.domain = ls_def.domain;
+    if (const auto sit = ext_data_.ls_shifter_supply.find(ls_def.name);
+        sit != ext_data_.ls_shifter_supply.end()) {
+      bls.shifter_supply_set = sit->second;
+    }
     for (size_t idx = 0; idx < bound_signals_.size(); ++idx) {
       BoundSignal& bs = bound_signals_[idx];
       bool match = false;
@@ -72,6 +76,15 @@ void SvppLpEngine::BindLevelShiftersAndExtensions() {
           match = match_in;
         } else {
           match = match_out || match_in;
+        }
+      }
+      if (match && bs.sink_domain.empty() && !ls_def.sink_supply_set.empty()) {
+        for (const auto& [dn, rdom] : domains_) {
+          if (dn != bs.domain && rdom.primary_supply_set == ls_def.sink_supply_set) {
+            bs.sink_domain = dn;
+            bs.is_boundary = true;
+            break;
+          }
         }
       }
       if (match && !ls_def.source_supply_set.empty()) {
@@ -218,9 +231,9 @@ void SvppLpEngine::RunExtensionLint() {
   }
 }
 
-void SvppLpEngine::EvaluateCrossDomainChecks(uint64_t time, uint32_t delta,
-                                             const StateBuffer& state) {
-  // 1. Check `add_power_state ... -illegal` states on domains & supply sets.
+void SvppLpEngine::EvaluateCrossDomainChecks(uint64_t time, uint32_t delta, StateBuffer& state,
+                                             std::vector<SignalId>& changed) {
+  // 1. Check `add_power_state ... -illegal` states & illegal transitions on domains & supply sets.
   for (const auto& [dname, ddef] : intent_.domains) {
     const auto dom_it = domains_.find(dname);
     if (dom_it == domains_.end()) {
@@ -245,6 +258,26 @@ void SvppLpEngine::EvaluateCrossDomainChecks(uint64_t time, uint32_t delta,
       }
     } else {
       last_illegal_state_.erase(dname);
+    }
+    if (!active.empty() && !dom_it->second.prev_active_power_state.empty() &&
+        active != dom_it->second.prev_active_power_state) {
+      if (!sc_lp::is_upf_transition_legal(ddef.transitions, dom_it->second.prev_active_power_state,
+                                          active)) {
+        EmitEvent(sim::PowerDomainEvent{
+            .time = time,
+            .delta = delta,
+            .domain = dname,
+            .kind = sim::LpDomainEventKind::kPstViolation,
+            .switch_name = dom_it->second.controlling_switch,
+            .detail = fmt::format("illegal domain power transition '{}' -> '{}' on '{}'",
+                                  dom_it->second.prev_active_power_state, active, dname),
+            .affected_signals = {},
+            .affected_paths = {},
+        });
+      }
+    }
+    if (!active.empty()) {
+      dom_it->second.prev_active_power_state = active;
     }
   }
 
@@ -273,11 +306,28 @@ void SvppLpEngine::EvaluateCrossDomainChecks(uint64_t time, uint32_t delta,
     } else {
       last_illegal_state_.erase(map_key);
     }
+    const auto pit = prev_ss_states_.find(ss_name);
+    if (pit != prev_ss_states_.end() && !pit->second.empty() && pit->second != ait->second) {
+      if (!sc_lp::is_upf_transition_legal(ss_def.transitions, pit->second, ait->second)) {
+        EmitEvent(sim::PowerDomainEvent{
+            .time = time,
+            .delta = delta,
+            .domain = ss_name,
+            .kind = sim::LpDomainEventKind::kPstViolation,
+            .switch_name = {},
+            .detail = fmt::format("illegal supply_set transition '{}' -> '{}' on '{}'", pit->second,
+                                  ait->second, ss_name),
+            .affected_signals = {},
+            .affected_paths = {},
+        });
+      }
+    }
+    prev_ss_states_[ss_name] = ait->second;
   }
 
   // 2. Check cross-domain boundary signals for missing isolation & level-shifter violations.
   for (size_t idx = 0; idx < bound_signals_.size(); ++idx) {
-    const BoundSignal& bs = bound_signals_[idx];
+    BoundSignal& bs = bound_signals_[idx];
     if (!bs.is_boundary || bs.domain.empty() || bs.sink_domain.empty() ||
         bs.domain == bs.sink_domain) {
       continue;
@@ -291,53 +341,124 @@ void SvppLpEngine::EvaluateCrossDomainChecks(uint64_t time, uint32_t delta,
     const RuntimeDomain& src_dom = src_it->second;
     const RuntimeDomain& dst_dom = dst_it->second;
 
-    // 2a. Un-isolated crossing from powered-OFF source domain into powered-ON sink domain!
+    const BoundLevelShifter* matched_ls = nullptr;
+    for (const BoundLevelShifter& bls : level_shifters_) {
+      if (std::ranges::find(bls.bound_sig_indices, idx) != bls.bound_sig_indices.end()) {
+        matched_ls = &bls;
+        break;
+      }
+    }
+
+    auto apply_ls_corrupt = [&](std::string ls_err, const std::string& vkey) {
+      const std::string ls_map_key = "ls:" + bs.hier_path;
+      if (last_xdom_violation_[ls_map_key] != vkey) {
+        last_xdom_violation_[ls_map_key] = vkey;
+        EmitEvent(sim::PowerDomainEvent{
+            .time = time,
+            .delta = delta,
+            .domain = bs.domain,
+            .kind = sim::LpDomainEventKind::kLevelShifterViolation,
+            .switch_name = {},
+            .detail = std::move(ls_err),
+            .affected_signals = {bs.id},
+            .affected_paths = {bs.hier_path},
+        });
+      }
+      if (!bs.iso_clamped) {
+        const Logic4 cur =
+            state.ReadEffective(bs.id).value_or(Logic4::Zero(bs.width, bs.is_signed));
+        const Logic4 bad =
+            ComputeCorruptValue(cur, bs.width, bs.is_signed, bs.four_state, options_.corrupt_policy,
+                                options_.seed ^ Fnv1a64(bs.hier_path) ^ 0x1515'1515ULL);
+        const auto res = state.Force(bs.id, bad);
+        bs.ls_corrupt_forced = true;
+        if (res.has_value() && *res) {
+          RecordChanged(bs.id, changed);
+        }
+      }
+    };
+
+    auto release_ls_corrupt = [&]() {
+      if (bs.ls_corrupt_forced) {
+        bs.ls_corrupt_forced = false;
+        if (!bs.iso_clamped) {
+          const auto res = state.Release(bs.id);
+          if (res.has_value() && *res) {
+            RecordChanged(bs.id, changed);
+          }
+        }
+      }
+    };
+
+    // 2a. Check level-shifter's own supply (`-internal_supply_set` / `-shifter_supply_set`).
+    if (matched_ls != nullptr && !matched_ls->shifter_supply_set.empty() && !bs.iso_clamped) {
+      const auto ls_sup = GetSupplyImpl(matched_ls->shifter_supply_set);
+      if (ls_sup.state == sc_lp::supply_state_e::OFF ||
+          ls_sup.state == sc_lp::supply_state_e::UNDETERMINED) {
+        const std::string vkey =
+            fmt::format("ls_sup:{}:{}", bs.hier_path, sc_lp::to_cstr(ls_sup.state));
+        apply_ls_corrupt(
+            fmt::format("level shifter '{}' supply '{}' is {} on '{}'", matched_ls->def.name,
+                        matched_ls->shifter_supply_set, sc_lp::to_cstr(ls_sup.state), bs.hier_path),
+            vkey);
+        continue;
+      }
+    }
+
+    // 2b. Un-isolated crossing from powered-OFF / non-NORMAL source domain into ON sink domain.
     if (src_dom.simstate != sc_lp::simstate_e::NORMAL &&
         dst_dom.simstate == sc_lp::simstate_e::NORMAL) {
-      const bool clamped_now = state.IsForced(bs.id);
-      if (!clamped_now && !bs.no_isolation) {
+      if (!bs.iso_clamped && !bs.no_isolation) {
+        const std::string iso_map_key = "iso:" + bs.hier_path;
         const std::string vkey =
             fmt::format("iso:{}:{}:{}", bs.hier_path, src_dom.collapse_epoch, dst_dom.name);
-        if (last_xdom_violation_[bs.hier_path] != vkey) {
-          last_xdom_violation_[bs.hier_path] = vkey;
+        if (last_xdom_violation_[iso_map_key] != vkey) {
+          last_xdom_violation_[iso_map_key] = vkey;
           EmitEvent(sim::PowerDomainEvent{
               .time = time,
               .delta = delta,
               .domain = bs.domain,
               .kind = sim::LpDomainEventKind::kCrossDomainViolation,
               .switch_name = src_dom.controlling_switch,
-              .detail = fmt::format("un-isolated crossing '{}' from OFF domain '{}' into ON "
+              .detail = fmt::format("un-isolated crossing '{}' from {} domain '{}' into ON "
                                     "domain '{}'",
-                                    bs.hier_path, bs.domain, bs.sink_domain),
+                                    bs.hier_path, sc_lp::to_cstr(src_dom.simstate), bs.domain,
+                                    bs.sink_domain),
               .affected_signals = {bs.id},
               .affected_paths = {bs.hier_path},
           });
         }
       }
+      if (bs.iso_clamped) {
+        bs.ls_corrupt_forced = false;
+        continue;
+      }
+    }
+
+    // 2c. Voltage mismatch / level-shifter rule violation while both supplies are active (ON or
+    //     PARTIAL_ON), or when a shifter's source/sink supply is UNDETERMINED while un-isolated.
+    const auto src_sup = GetSupplyImpl(src_dom.primary_power_net);
+    const auto dst_sup = GetSupplyImpl(dst_dom.primary_power_net);
+    const bool src_active = (src_sup.state == sc_lp::supply_state_e::FULL_ON ||
+                             src_sup.state == sc_lp::supply_state_e::PARTIAL_ON);
+    const bool dst_active = (dst_sup.state == sc_lp::supply_state_e::FULL_ON ||
+                             dst_sup.state == sc_lp::supply_state_e::PARTIAL_ON);
+
+    if (matched_ls != nullptr && !bs.iso_clamped &&
+        (src_sup.state == sc_lp::supply_state_e::UNDETERMINED ||
+         dst_sup.state == sc_lp::supply_state_e::UNDETERMINED)) {
+      const std::string vkey =
+          fmt::format("ls_undet:{}:{}:{}", bs.hier_path, sc_lp::to_cstr(src_sup.state),
+                      sc_lp::to_cstr(dst_sup.state));
+      apply_ls_corrupt(
+          fmt::format("level shifter '{}' sees UNDETERMINED supply crossing ({} -> {}) on '{}'",
+                      matched_ls->def.name, sc_lp::to_cstr(src_sup.state),
+                      sc_lp::to_cstr(dst_sup.state), bs.hier_path),
+          vkey);
       continue;
     }
 
-    // 2b. Voltage mismatch / level-shifter rule violation while BOTH domains are powered ON!
-    if (src_dom.simstate == sc_lp::simstate_e::NORMAL &&
-        dst_dom.simstate == sc_lp::simstate_e::NORMAL) {
-      const auto src_sup = GetSupplyImpl(src_dom.primary_power_net);
-      const auto dst_sup = GetSupplyImpl(dst_dom.primary_power_net);
-      const bool both_on = (src_sup.state == sc_lp::supply_state_e::FULL_ON ||
-                            src_sup.state == sc_lp::supply_state_e::PARTIAL_ON) &&
-                           (dst_sup.state == sc_lp::supply_state_e::FULL_ON ||
-                            dst_sup.state == sc_lp::supply_state_e::PARTIAL_ON);
-      if (!both_on) {
-        continue;
-      }
-
-      const BoundLevelShifter* matched_ls = nullptr;
-      for (const BoundLevelShifter& bls : level_shifters_) {
-        if (std::ranges::find(bls.bound_sig_indices, idx) != bls.bound_sig_indices.end()) {
-          matched_ls = &bls;
-          break;
-        }
-      }
-
+    if (src_active && dst_active && !bs.iso_clamped) {
       const int32_t thresh = (matched_ls != nullptr) ? matched_ls->def.threshold_uv : 50'000;
       const int32_t diff_uv = std::abs(src_sup.voltage_uv - dst_sup.voltage_uv);
 
@@ -365,24 +486,33 @@ void SvppLpEngine::EvaluateCrossDomainChecks(uint64_t time, uint32_t delta,
       }
 
       if (!ls_err.empty()) {
+        const std::string ls_map_key = "ls:" + bs.hier_path;
         const std::string vkey =
             fmt::format("ls:{}:{}:{}", bs.hier_path, src_sup.voltage_uv, dst_sup.voltage_uv);
-        if (last_xdom_violation_[bs.hier_path] != vkey) {
-          last_xdom_violation_[bs.hier_path] = vkey;
-          EmitEvent(sim::PowerDomainEvent{
-              .time = time,
-              .delta = delta,
-              .domain = bs.domain,
-              .kind = sim::LpDomainEventKind::kLevelShifterViolation,
-              .switch_name = {},
-              .detail = std::move(ls_err),
-              .affected_signals = {bs.id},
-              .affected_paths = {bs.hier_path},
-          });
+        if (matched_ls != nullptr) {
+          apply_ls_corrupt(std::move(ls_err), vkey);
+        } else {
+          if (last_xdom_violation_[ls_map_key] != vkey) {
+            last_xdom_violation_[ls_map_key] = vkey;
+            EmitEvent(sim::PowerDomainEvent{
+                .time = time,
+                .delta = delta,
+                .domain = bs.domain,
+                .kind = sim::LpDomainEventKind::kLevelShifterViolation,
+                .switch_name = {},
+                .detail = std::move(ls_err),
+                .affected_signals = {bs.id},
+                .affected_paths = {bs.hier_path},
+            });
+          }
+          release_ls_corrupt();
         }
       } else {
-        last_xdom_violation_.erase(bs.hier_path);
+        release_ls_corrupt();
+        last_xdom_violation_.erase("ls:" + bs.hier_path);
       }
+    } else {
+      release_ls_corrupt();
     }
   }
 }

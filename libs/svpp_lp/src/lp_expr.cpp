@@ -416,8 +416,12 @@ bool SupplyExprEval::MatchSupplyRhs(const sc_lp::supply_net_type& actual,
     if (pos_ < src_.size() && src_[pos_] == ',') {
       ++pos_;
       SkipWs();
+    }
+    if (pos_ < src_.size() && (std::isdigit(static_cast<unsigned char>(src_[pos_])) != 0 ||
+                               src_[pos_] == '.' || src_[pos_] == '+' || src_[pos_] == '-')) {
       const size_t vs = pos_;
-      while (pos_ < src_.size() && src_[pos_] != '}' && src_[pos_] != ',') {
+      while (pos_ < src_.size() && src_[pos_] != '}' && src_[pos_] != ',' &&
+             std::isspace(static_cast<unsigned char>(src_[pos_])) == 0) {
         ++pos_;
       }
       const std::string vstr(src_.substr(vs, pos_ - vs));

@@ -242,14 +242,18 @@ Status SvppLpEngine::OnElaborateImpl(const ir::SimDesign& design, StateBuffer& s
   // 3. Classify SV signals as sequential vs combinational and detect cross-domain boundaries.
   std::vector<bool> is_seq(design.signals.size(), false);
   std::vector<std::unordered_set<std::string>> reader_domains(design.signals.size());
+  std::vector<std::vector<SignalId>> array_comb_readers(design.arrays.size());
 
   for (const ir::SimProcess& proc : design.processes) {
     const bool proc_seq =
         (proc.kind == ir::SimProcessKind::kAlwaysFf) ||
+        (proc.kind == ir::SimProcessKind::kAlwaysLatch) ||
         (proc.kind == ir::SimProcessKind::kAlways &&
          std::ranges::any_of(proc.sensitivity, [](const auto& s) {
            return s.edge == ir::IrEdge::kPosedge || s.edge == ir::IrEdge::kNegedge;
          }));
+    const bool proc_comb = (proc.kind == ir::SimProcessKind::kContinuousAssign) ||
+                           (proc.kind == ir::SimProcessKind::kAlwaysComb);
     std::string proc_dom;
     if (proc.scope.IsValid() && proc.scope.Index() < design.scopes.size()) {
       proc_dom = FindDomainForPath(design.scopes[proc.scope.Index()].full_path);
@@ -259,9 +263,25 @@ Status SvppLpEngine::OnElaborateImpl(const ir::SimDesign& design, StateBuffer& s
         is_seq[w.Index()] = true;
       }
     }
-    for (SignalId r : proc.read_signals) {
-      if (r.IsValid() && r.Index() < design.signals.size() && !proc_dom.empty()) {
-        reader_domains[r.Index()].insert(proc_dom);
+    const bool proc_rtl =
+        (proc.kind != ir::SimProcessKind::kInitial && proc.kind != ir::SimProcessKind::kFinal);
+    if (proc_rtl) {
+      for (SignalId r : proc.read_signals) {
+        if (r.IsValid() && r.Index() < design.signals.size() && !proc_dom.empty()) {
+          reader_domains[r.Index()].insert(proc_dom);
+        }
+      }
+    }
+    if (proc_comb) {
+      for (ArrayId aid : proc.read_arrays) {
+        if (aid.IsValid() && aid.Index() < array_comb_readers.size()) {
+          for (SignalId w : proc.write_signals) {
+            if (w.IsValid() && std::ranges::find(array_comb_readers[aid.Index()], w) ==
+                                   array_comb_readers[aid.Index()].end()) {
+              array_comb_readers[aid.Index()].push_back(w);
+            }
+          }
+        }
       }
     }
   }
@@ -507,6 +527,7 @@ Status SvppLpEngine::OnElaborateImpl(const ir::SimDesign& design, StateBuffer& s
     bi.def = iso_def;
     bi.domain = iso_def.domain;
     bi.ctrl_sig = FindSvSignal(iso_def.isolation_signal);
+    bi.clamp_any = ext_data_.any_clamp_isos.contains(iso_def.name);
     if (!iso_def.no_isolation) {
       dit->second.has_iso_strategy = true;
     }
@@ -614,6 +635,9 @@ Status SvppLpEngine::OnElaborateImpl(const ir::SimDesign& design, StateBuffer& s
     bm.elem_signed = arr.elem_signed;
     bm.elem_four_state = arr.elem_four_state;
     bm.periph_domain = FindDomainForPath(arr.full_path);
+    if (arr.id.IsValid() && arr.id.Index() < array_comb_readers.size()) {
+      bm.comb_readers = array_comb_readers[arr.id.Index()];
+    }
     bm.snapshot_words = std::make_shared<std::vector<Logic4>>();
 
     if (!bm.periph_domain.empty() && domains_.contains(bm.periph_domain)) {
@@ -650,6 +674,8 @@ Status SvppLpEngine::OnElaborateImpl(const ir::SimDesign& design, StateBuffer& s
             bm.array_net = intent_.supply_sets.at(rdef.retention_supply_set).power_net;
           }
           if (!bm.array_net.empty()) {
+            bm.has_retention_rail =
+                (bm.array_net != domains_.at(bm.periph_domain).primary_power_net);
             break;
           }
         }

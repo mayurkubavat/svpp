@@ -159,6 +159,66 @@ bool SvppLpEngine::SupplyPartialOn(std::string_view net_or_port, double voltage_
                        sc_lp::supply_net_type::volts_to_uv(voltage_v));
 }
 
+bool SvppLpEngine::SupplyUndetermined(std::string_view net_or_port) noexcept {
+  return SetSupplyImpl(net_or_port, sc_lp::supply_state_e::UNDETERMINED, 0);
+}
+
+bool SvppLpEngine::SupplyExists(std::string_view net_or_port) const noexcept {
+  try {
+    if (net_or_port.empty()) {
+      return false;
+    }
+    const std::string resolved = ResolveSupplyTarget(net_or_port);
+    if (net_values_.contains(resolved) || intent_.supply_ports.contains(resolved) ||
+        intent_.supply_nets.contains(resolved)) {
+      return true;
+    }
+    const std::string norm = sc_lp::upf_design_intent::normalize_path(resolved, intent_.design_top);
+    if (net_values_.contains(norm) || intent_.supply_ports.contains(norm) ||
+        intent_.supply_nets.contains(norm)) {
+      return true;
+    }
+    for (const auto& [sw_name, sw_def] : intent_.power_switches) {
+      if (resolved == sw_name + "/" + sw_def.output_supply_port.first) {
+        return true;
+      }
+    }
+    return false;
+  } catch (...) {
+    return false;
+  }
+}
+
+bool SvppLpEngine::BindRuntimeChecker(std::string_view instance_name,
+                                      std::string_view checker_module,
+                                      std::string_view target_scope) noexcept {
+  try {
+    if (instance_name.empty() || checker_module.empty()) {
+      return false;
+    }
+    for (const BoundCheckerRuntime& existing : bound_checkers_) {
+      if (existing.def.instance_name == instance_name) {
+        return true;
+      }
+    }
+    BoundCheckerRuntime rt;
+    rt.def.instance_name = std::string(instance_name);
+    rt.def.checker_module = std::string(checker_module);
+    rt.def.target_scope = std::string(target_scope);
+    if (!target_scope.empty()) {
+      if (domains_.contains(std::string(target_scope))) {
+        rt.domain = std::string(target_scope);
+      } else {
+        rt.domain = FindDomainForPath(target_scope);
+      }
+    }
+    bound_checkers_.push_back(std::move(rt));
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
 int SvppLpEngine::GetSupplyState(std::string_view net_or_port) const noexcept {
   try {
     return static_cast<int>(GetSupplyImpl(net_or_port).state);
@@ -206,6 +266,41 @@ void SvppLpEngine::EmitPstTransition(sim::PstTransitionEvent ev) {
   pending_pst_transitions_.push_back(std::move(ev));
 }
 
+std::string SvppLpEngine::ResolveSupplyTarget(std::string_view net_or_port) const {
+  std::string raw(net_or_port);
+  if (raw.empty()) {
+    return raw;
+  }
+  if (const auto sit = intent_.supply_sets.find(raw); sit != intent_.supply_sets.end()) {
+    if (!sit->second.power_net.empty()) {
+      return sit->second.power_net;
+    }
+  }
+  const size_t dot = raw.find('.');
+  if (dot != std::string::npos) {
+    const std::string prefix = raw.substr(0, dot);
+    const std::string suffix = raw.substr(dot + 1u);
+    if (const auto sit = intent_.supply_sets.find(prefix); sit != intent_.supply_sets.end()) {
+      if (suffix == "power" && !sit->second.power_net.empty()) {
+        return sit->second.power_net;
+      }
+      if (suffix == "ground" && !sit->second.ground_net.empty()) {
+        return sit->second.ground_net;
+      }
+    }
+    if (const auto dit = domains_.find(prefix); dit != domains_.end()) {
+      if ((suffix == "primary" || suffix == "primary.power") &&
+          !dit->second.primary_power_net.empty()) {
+        return dit->second.primary_power_net;
+      }
+      if (suffix == "primary.ground" && !dit->second.primary_ground_net.empty()) {
+        return dit->second.primary_ground_net;
+      }
+    }
+  }
+  return raw;
+}
+
 sc_lp::supply_net_type SvppLpEngine::GetSupplyImpl(std::string_view net_or_port) const {
   if (options_.use_global_simcontext) {
     std::scoped_lock<std::mutex> lock(LpGlobalMutex());
@@ -214,11 +309,11 @@ sc_lp::supply_net_type SvppLpEngine::GetSupplyImpl(std::string_view net_or_port)
   if (!enabled_) {
     return MakeSupplyNet(sc_lp::supply_state_e::FULL_ON, 1'000'000);
   }
-  if (const auto it = net_values_.find(std::string(net_or_port)); it != net_values_.end()) {
+  const std::string key = ResolveSupplyTarget(net_or_port);
+  if (const auto it = net_values_.find(key); it != net_values_.end()) {
     return it->second;
   }
-  const std::string norm =
-      sc_lp::upf_design_intent::normalize_path(net_or_port, intent_.design_top);
+  const std::string norm = sc_lp::upf_design_intent::normalize_path(key, intent_.design_top);
   if (const auto it2 = net_values_.find(norm); it2 != net_values_.end()) {
     return it2->second;
   }
@@ -235,9 +330,10 @@ bool SvppLpEngine::SetSupplyImpl(std::string_view net_or_port, sc_lp::supply_sta
     if (!enabled_ && intent_.empty()) {
       return true;
     }
-    const std::string key(net_or_port);
-    const sc_lp::supply_net_type val =
-        MakeSupplyNet(st, (st == sc_lp::supply_state_e::OFF) ? 0 : voltage_uv);
+    const std::string key = ResolveSupplyTarget(net_or_port);
+    const bool zero_v =
+        (st == sc_lp::supply_state_e::OFF || st == sc_lp::supply_state_e::UNDETERMINED);
+    const sc_lp::supply_net_type val = MakeSupplyNet(st, zero_v ? 0 : voltage_uv);
     net_values_[key] = val;
     for (const auto& conn : intent_.connections) {
       bool matches_port = false;
