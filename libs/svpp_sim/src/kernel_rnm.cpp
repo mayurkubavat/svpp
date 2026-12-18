@@ -293,16 +293,19 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRnmSysFunc(const ir::SimDesign& design,
 Logic4 Kernel::Impl::ResolveUserNettype(const ir::SimDesign& design, StateBuffer& state,
                                         const ir::SimNet& net,
                                         const std::vector<Logic4>& driver_vals, uint64_t now) {
+  const bool net_signed = (net.signal.IsValid() && net.signal.Index() < design.signals.size())
+                              ? design.signals[net.signal.Index()].is_signed
+                              : false;
   if (!net.resolution_fn.has_value() || *net.resolution_fn >= design.subprograms.size()) {
-    return driver_vals.empty() ? Logic4::Zero(net.width, false)
-                               : driver_vals.back().Resize(net.width, false);
+    return driver_vals.empty() ? Logic4::Zero(net.width, net_signed)
+                               : driver_vals.back().Resize(net.width, net_signed);
   }
   // Allocate a temporary dynamic array `T drivers[]` populated with all driver values.
-  const uint32_t dh = hvl_heap.AllocDynArray(net.width, false, false);
+  const uint32_t dh = hvl_heap.AllocDynArray(net.width, net_signed, false);
   if (auto* da = hvl_heap.GetDynArray(dh); da != nullptr) {
     da->elems.reserve(driver_vals.size());
     for (const Logic4& dv : driver_vals) {
-      da->elems.push_back(HvlValue{.bits = dv.Resize(net.width, false)});
+      da->elems.push_back(HvlValue{.bits = dv.Resize(net.width, net_signed)});
     }
   }
   ir::FuncCallIrExpr call;
@@ -322,7 +325,7 @@ Logic4 Kernel::Impl::ResolveUserNettype(const ir::SimDesign& design, StateBuffer
     const double rv = EvalValAsDouble(res);
     return Logic4::FromU64(64, std::bit_cast<uint64_t>(rv), false);
   }
-  return res.logic.Resize(net.width, false);
+  return res.logic.Resize(net.width, net_signed);
 }
 
 std::string Kernel::Impl::FormatRealDisplay(double val, char spec, bool has_width,

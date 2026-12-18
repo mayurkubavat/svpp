@@ -617,6 +617,15 @@ add_dependencies(svpp_scale_compile_ckpt_gc_test svpp)
 svpp_apply_test_cxx(svpp_scale_compile_ckpt_gc_test)
 gtest_discover_tests(svpp_scale_compile_ckpt_gc_test)
 
+# IEEE 1800-2023 Custom nettype RNM, OOP Inheritance/Casting/Abstract/const/extern,
+# tagged union Pattern Matching, Streaming Pack/Unpack & Array Methods Suite
+add_executable(svpp_types_oop_rnm_test
+  sim/svpp_rnm_oop_types_test.cpp
+  sim/svpp_tagged_stream_array_test.cpp)
+target_link_libraries(svpp_types_oop_rnm_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_types_oop_rnm_test)
+gtest_discover_tests(svpp_types_oop_rnm_test)
+
 # Optional Accellera SystemC-AMS (IEEE 1666.1 ELN/TDF) lockstep co-simulation test
 if(SVPP_HAS_AMS AND NOT SVPP_ENABLE_ASAN_UBSAN AND NOT SVPP_ENABLE_TSAN)
   add_executable(svpp_ams_accellera_test cosim/svpp_ams_accellera_test.cpp)

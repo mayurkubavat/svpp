@@ -133,6 +133,7 @@ struct SimSignal {
   bool is_real = false;          ///< True for IEEE-754 `real`/`shortreal`/`realtime` variables.
   bool is_shortreal = false;     ///< True for 32-bit IEEE-754 `shortreal`.
   bool is_user_nettype = false;  ///< True for IEEE 1800-2023 §6.6.7 user-defined `nettype`.
+  bool is_const = false;         ///< True for `const` variables / static const class properties.
 };
 
 struct ArrayDimInfo {
@@ -481,6 +482,7 @@ struct HvlNewIrExpr {
   std::string inst_name;
   IrExprPtr size_or_bound;
   std::vector<IrExprPtr> args;
+  bool is_shallow_copy = false;  ///< True for IEEE 1800-2023 §8.12 shallow copy (`b = new a;`).
 };
 
 struct HvlMethodCallIrExpr {
@@ -597,6 +599,7 @@ struct ArrayMethodIrExpr {
   uint32_t elem_width = 32;
   bool elem_signed = true;
   bool elem_is_string = false;
+  bool index_is_string = false;  ///< True for string-keyed associative arrays (`int aa[string]`).
   uint32_t item_slot = 0;
   uint32_t index_slot = 0;
   IrExprPtr with_expr;
@@ -1099,6 +1102,8 @@ struct LocalSlotMeta {
 struct ClassMemberAccess {
   bool is_local = false;
   bool is_protected = false;
+  bool is_const = false;        ///< True for IEEE 1800-2023 §8.19 `const` class property.
+  bool has_const_init = false;  ///< True for global `const` with declaration initializer.
   ClassId owner_class = ClassId::Invalid();
 };
 
@@ -1128,6 +1133,8 @@ struct ClassFieldMeta {
   bool hvl_elem_is_string = false;
   bool is_local = false;
   bool is_protected = false;
+  bool is_const = false;        ///< True for IEEE 1800-2023 §8.19 `const` class property.
+  bool has_const_init = false;  ///< True for global `const` with declaration initializer.
   ClassId owner_class = ClassId::Invalid();
   Logic4 init_val = Logic4::Zero(32, true);
   std::string init_str;

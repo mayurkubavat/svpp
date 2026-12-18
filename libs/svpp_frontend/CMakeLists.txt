@@ -12,6 +12,7 @@ add_library(
   src/lower_class.cpp
   src/lower_class_constants.cpp
   src/lower_class_check.cpp
+  src/lower_class_ctor.cpp
   src/lower_uvm_class.cpp
   src/lower_crv.cpp
   src/lower_crv_ext.cpp

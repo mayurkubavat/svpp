@@ -1,3 +1,5 @@
+#include <fmt/format.h>
+
 #include "lower_internal.hpp"
 
 namespace svpp::frontend::detail {
@@ -76,11 +78,146 @@ std::optional<ir::SysFuncKind> Lowerer::TryClassifyRnmSysFunc(std::string_view n
   return std::nullopt;
 }
 
-void Lowerer::BindNettypeResolutionFunctions() {
+Status Lowerer::BindNettypeResolutionFunctions() {
+  auto validate_resolution_fn = [&](const lang::ResolvedType& rt, std::string_view nt_name,
+                                    const std::string& resolve_pkg, const std::string& resolve_fn,
+                                    std::optional<size_t> sidx, const std::string& fallback_pkg,
+                                    SourceLoc loc) -> Result<uint32_t> {
+    std::optional<uint32_t> sub_id = ResolveSubprogram(resolve_pkg, resolve_fn, sidx, fallback_pkg);
+    if (!sub_id.has_value() && resolve_pkg.empty() && !fallback_pkg.empty()) {
+      sub_id = ResolveSubprogram(fallback_pkg, resolve_fn, sidx, "");
+    }
+    if (!sub_id.has_value() || *sub_id >= design_.subprograms.size()) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kElaboration,
+                      fmt::format("nettype '{}' references unresolved resolution function '{}' "
+                                  "(IEEE 1800-2023 §6.6.7)",
+                                  nt_name, resolve_fn),
+                      loc));
+    }
+    const ir::SimSubprogram& ir_sub = design_.subprograms[*sub_id];
+    if (ir_sub.is_task) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kElaboration,
+          fmt::format("nettype '{}' resolution handler '{}' must be a function, not a task "
+                      "(IEEE 1800-2023 §6.6.7)",
+                      nt_name, resolve_fn),
+          loc));
+    }
+    if (ir_sub.returns_void) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kElaboration,
+                      fmt::format("nettype '{}' resolution function '{}' cannot return void "
+                                  "(IEEE 1800-2023 §6.6.7)",
+                                  nt_name, resolve_fn),
+                      loc));
+    }
+    const PendingSubprogram* ps_found = nullptr;
+    for (const PendingSubprogram& ps : pending_subprograms_) {
+      if (ps.id == *sub_id && ps.decl != nullptr) {
+        ps_found = &ps;
+        break;
+      }
+    }
+    if (ps_found != nullptr) {
+      const lang::SubprogramDecl& decl = *ps_found->decl;
+      if (decl.args.size() != 1u) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kElaboration,
+            fmt::format("nettype '{}' resolution function '{}' must take exactly one dynamic-array "
+                        "input argument (got {}) (IEEE 1800-2023 §6.6.7)",
+                        nt_name, resolve_fn, decl.args.size()),
+            loc));
+      }
+      const lang::SubprogramArg& arg0 = decl.args[0];
+      if (arg0.dir != lang::PortDir::kInput) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kElaboration,
+            fmt::format("nettype '{}' resolution function '{}' argument '{}' must have direction "
+                        "'input' (IEEE 1800-2023 §6.6.7)",
+                        nt_name, resolve_fn, arg0.name),
+            loc));
+      }
+      const lang::CompactVector<lang::RangeDim>* td_udims =
+          arg0.unpacked_dims.empty() ? LookupTypedefUnpackedDims(arg0.type, ps_found->scope_idx)
+                                     : nullptr;
+      const lang::CompactVector<lang::RangeDim>& eff_udims =
+          (td_udims != nullptr) ? *td_udims : arg0.unpacked_dims;
+      if (eff_udims.size() != 1u || eff_udims[0].kind != lang::RangeDim::Kind::kDynamic) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kElaboration,
+            fmt::format("nettype '{}' resolution function '{}' argument '{}' must be a 1D dynamic "
+                        "array of the nettype data type (IEEE 1800-2023 §6.6.7)",
+                        nt_name, resolve_fn, arg0.name),
+            loc));
+      }
+      const std::string saved_pkg = current_pkg_ctx_;
+      current_pkg_ctx_ = ps_found->pkg_name;
+      const lang::ResolvedType ret_rt = ResolveDataTypeFull(decl.return_type, ps_found->scope_idx);
+      const lang::ResolvedType arg_rt = ResolveDataTypeFull(arg0.type, ps_found->scope_idx);
+      current_pkg_ctx_ = saved_pkg;
+
+      const bool nt_is_real = (rt.kind == lang::BaseTypeKind::kReal);
+      const bool ret_is_real = (ret_rt.kind == lang::BaseTypeKind::kReal);
+      const bool arg_is_real = (arg_rt.kind == lang::BaseTypeKind::kReal);
+      if (ret_is_real != nt_is_real || (!nt_is_real && ret_rt.width != rt.width)) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kElaboration,
+            fmt::format("nettype '{}' resolution function '{}' return type does not match nettype "
+                        "data type (IEEE 1800-2023 §6.6.7)",
+                        nt_name, resolve_fn),
+            loc));
+      }
+      if (arg_is_real != nt_is_real || (!nt_is_real && arg_rt.width != rt.width)) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kElaboration,
+            fmt::format("nettype '{}' resolution function '{}' dynamic-array element type does not "
+                        "match nettype data type (IEEE 1800-2023 §6.6.7)",
+                        nt_name, resolve_fn),
+            loc));
+      }
+    }
+    return *sub_id;
+  };
+
+  // Validate all package-scoped `nettype ... with <fn>` declarations.
+  for (const auto& [pname, pdecl] : elab_.packages) {
+    if (pdecl == nullptr) {
+      continue;
+    }
+    for (const lang::ModuleItem& item : pdecl->items) {
+      if (const auto* td = std::get_if<lang::TypedefDecl>(&item.node);
+          td != nullptr && td->is_nettype && !td->nettype_resolve_fn.empty()) {
+        const std::string saved_pkg = current_pkg_ctx_;
+        current_pkg_ctx_ = pname;
+        const lang::ResolvedType rt = ResolveDataTypeFull(td->type, std::nullopt);
+        current_pkg_ctx_ = saved_pkg;
+        const std::string rpkg = td->nettype_resolve_pkg.empty() ? pname : td->nettype_resolve_pkg;
+        SVPP_ASSIGN_OR_RETURN(const uint32_t ignored_id,
+                              validate_resolution_fn(rt, td->name, rpkg, td->nettype_resolve_fn,
+                                                     std::nullopt, pname, td->loc));
+        (void)ignored_id;
+      }
+    }
+  }
+
+  // Validate all module/scope-scoped `nettype ... with <fn>` declarations and bind nets.
   for (size_t sidx = 0; sidx < scopes_.size(); ++sidx) {
     const ScopeContext& ctx = scopes_[sidx];
+    if (ctx.elab != nullptr) {
+      for (const auto& [tname, trt] : ctx.elab->typedefs) {
+        if (!trt.is_user_nettype || trt.nettype_resolve_fn.empty()) {
+          continue;
+        }
+        SVPP_ASSIGN_OR_RETURN(
+            const uint32_t ignored_id,
+            validate_resolution_fn(trt, tname, trt.nettype_resolve_pkg, trt.nettype_resolve_fn,
+                                   sidx, "", ctx.elab->loc));
+        (void)ignored_id;
+      }
+    }
     for (const auto& [sname, rt] : ctx.signal_types) {
-      if (!rt.is_user_nettype || rt.nettype_resolve_fn.empty()) {
+      if (!rt.is_user_nettype) {
         continue;
       }
       const auto sit = ctx.signals.find(sname);
@@ -91,13 +228,17 @@ void Lowerer::BindNettypeResolutionFunctions() {
       const NetId nid = EnsureBackingNet(sid);
       ir::SimNet& net = design_.nets[nid.Index()];
       net.is_real = (rt.kind == lang::BaseTypeKind::kReal);
-      if (const auto sub_id =
-              ResolveSubprogram(rt.nettype_resolve_pkg, rt.nettype_resolve_fn, sidx, "");
-          sub_id.has_value()) {
+      if (!rt.nettype_resolve_fn.empty()) {
+        SVPP_ASSIGN_OR_RETURN(
+            const uint32_t sub_id,
+            validate_resolution_fn(rt, rt.user_nettype_name.empty() ? sname : rt.user_nettype_name,
+                                   rt.nettype_resolve_pkg, rt.nettype_resolve_fn, sidx, "",
+                                   design_.signals[sid.Index()].loc));
         net.resolution_fn = sub_id;
       }
     }
   }
+  return OkStatus();
 }
 
 }  // namespace svpp::frontend::detail

@@ -203,6 +203,13 @@ Kernel::Impl::ExprTypeInfo Kernel::Impl::InferExprTypeInfo(
           }
           return {.width = 32u, .is_signed = true};
         } else if constexpr (std::is_same_v<T, ir::ArrayMethodIrExpr>) {
+          if (node.with_expr != nullptr &&
+              (node.kind == ir::ArrayMethodKind::kSum ||
+               node.kind == ir::ArrayMethodKind::kProduct ||
+               node.kind == ir::ArrayMethodKind::kAnd || node.kind == ir::ArrayMethodKind::kOr ||
+               node.kind == ir::ArrayMethodKind::kXor)) {
+            return InferExprTypeInfo(design, *node.with_expr, locals);
+          }
           return {.width = node.elem_width, .is_signed = node.elem_signed};
         } else if constexpr (std::is_same_v<T, ir::HvlIndexReadIrExpr>) {
           if (node.handle_sig.IsValid() && node.handle_sig.Index() < design.signals.size()) {

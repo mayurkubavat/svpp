@@ -319,8 +319,13 @@ Result<ir::SimDesign> Lowerer::Run(
     RecordLowerError(st.error());
   }
 
-  // Pass 2b: Bind IEEE 1800-2023 §6.6.7 user-defined `nettype ... with <resolve_fn>` handlers.
-  BindNettypeResolutionFunctions();
+  // Pass 2b: Bind & validate IEEE 1800-2023 §6.6.7 user-defined `nettype ... with <resolve_fn>`.
+  if (auto st = BindNettypeResolutionFunctions(); !st.has_value()) {
+    if (!Recovering()) {
+      return std::unexpected(std::move(st).error());
+    }
+    RecordLowerError(st.error());
+  }
 
   // Pass 3: Lower all subprogram bodies.
   if (auto st = LowerAllSubprogramBodies(); !st.has_value()) {
@@ -718,7 +723,9 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
         .is_real = f.is_real,
     });
   }
-  const NetKind nk = ConvertNetKind(esig.type.net_kind);
+  const NetKind nk = (esig.type.is_user_nettype && esig.type.net_kind == lang::NetKind::kNone)
+                         ? NetKind::kWire
+                         : ConvertNetKind(esig.type.net_kind);
   ClassId cid = ClassId::Invalid();
   std::optional<uint32_t> cgid;
   if (hvl_kind == ir::HvlKind::kClassObject ||
@@ -996,6 +1003,7 @@ CompileResult RunCompilePipeline(std::shared_ptr<lang::SourceManager> sm,
   }
 
   detail::NormalizeCovergroupTransitionTokens(*pp_out);
+  detail::NormalizeMatchesCaseGuardTokens(*pp_out);
   lang::FeatureFlags parse_features = options.features;
   parse_features.edition = effective_edition;
   parse_features.edition_policy = effective_policy;

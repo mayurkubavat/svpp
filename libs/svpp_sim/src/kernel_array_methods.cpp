@@ -52,6 +52,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
                                                         uint64_t now, uint32_t rec_depth) {
   struct ElemEntry {
     int64_t sv_index = 0;
+    std::string str_key;
     HvlValue val;
   };
   std::vector<ElemEntry> items;
@@ -87,6 +88,20 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
           items.push_back(ElemEntry{.sv_index = static_cast<int64_t>(i), .val = da->elems[i]});
         }
       }
+    } else if (am.collection_kind == ir::HvlKind::kAssocArray) {
+      if (const auto* aa = hvl_heap.GetAssocArray(h); aa != nullptr) {
+        if (aa->key_is_string) {
+          items.reserve(aa->str_map.size());
+          for (const auto& [k, v] : aa->str_map) {
+            items.push_back(ElemEntry{.sv_index = 0, .str_key = k, .val = v});
+          }
+        } else {
+          items.reserve(aa->int_map.size());
+          for (const auto& [k, v] : aa->int_map) {
+            items.push_back(ElemEntry{.sv_index = k, .val = v});
+          }
+        }
+      }
     } else {
       if (const auto* q = hvl_heap.GetQueue(h); q != nullptr) {
         items.reserve(q->elems.size());
@@ -109,7 +124,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
     }
     eval_locals[am.item_slot] =
         e.val.is_string ? Logic4::FromU64(64u, InternLocalString(e.val.str), false) : e.val.bits;
-    eval_locals[am.index_slot] = Logic4::FromI64(32u, e.sv_index, true);
+    eval_locals[am.index_slot] = am.index_is_string
+                                     ? Logic4::FromU64(64u, InternLocalString(e.str_key), false)
+                                     : Logic4::FromI64(32u, e.sv_index, true);
     return EvalExpr(design, state, *am.with_expr, eval_locals, now, rec_depth + 1);
   };
 
@@ -118,7 +135,16 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
       am.kind == ir::ArrayMethodKind::kAnd || am.kind == ir::ArrayMethodKind::kOr ||
       am.kind == ir::ArrayMethodKind::kXor) {
     if (items.empty()) {
-      return EvalVal{.is_string = false, .logic = Logic4::Zero(am.elem_width, am.elem_signed)};
+      uint32_t rw = am.elem_width;
+      bool rs = am.elem_signed;
+      if (am.with_expr != nullptr) {
+        const ExprTypeInfo wt = InferExprTypeInfo(design, *am.with_expr, eval_locals);
+        if (wt.width > 0u) {
+          rw = wt.width;
+          rs = wt.is_signed;
+        }
+      }
+      return EvalVal{.is_string = false, .logic = Logic4::Zero(rw, rs)};
     }
     Logic4 acc = eval_with(items[0]).logic;
     for (size_t i = 1; i < items.size(); ++i) {
@@ -144,7 +170,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
                               am.kind == ir::ArrayMethodKind::kFindLastIndex ||
                               am.kind == ir::ArrayMethodKind::kUniqueIndex);
   const uint32_t out_h =
-      returns_index ? hvl_heap.AllocQueue(32u, true, false)
+      returns_index ? (am.index_is_string ? hvl_heap.AllocQueue(64u, false, true)
+                                          : hvl_heap.AllocQueue(32u, true, false))
                     : hvl_heap.AllocQueue(am.elem_width, am.elem_signed, am.elem_is_string);
   if (hvl_heap.GetQueue(out_h) == nullptr) {
     return EvalVal{.is_string = false, .logic = Logic4::Zero(64u, false)};
@@ -157,7 +184,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
       return;
     }
     if (returns_index) {
-      out_q->elems.push_back(HvlValue::FromLogic(Logic4::FromI64(32u, e.sv_index, true)));
+      if (am.index_is_string) {
+        out_q->elems.push_back(HvlValue::FromString(e.str_key));
+      } else {
+        out_q->elems.push_back(HvlValue::FromLogic(Logic4::FromI64(32u, e.sv_index, true)));
+      }
     } else {
       out_q->elems.push_back(e.val);
     }

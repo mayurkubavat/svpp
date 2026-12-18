@@ -929,6 +929,9 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                     driver);
               }
             }
+          } else if (raw_h == 0u &&
+                     InferReceiverHvlKind(design, *target.obj_expr) == ir::HvlKind::kClassObject) {
+            ReportNullHandleDeref("writing member", target.field_name, target.obj_expr->loc);
           }
         } else if constexpr (std::is_same_v<T, ir::StreamLval>) {
           CommitStreamLval(design, state, target, rhs, locals, now, driver);

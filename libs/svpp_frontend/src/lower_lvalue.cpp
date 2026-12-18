@@ -405,7 +405,8 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
     ClassId fcid = ClassId::Invalid();
     std::optional<uint32_t> fcgid;
     if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb); cdef != nullptr) {
-      SVPP_RETURN_IF_ERROR(CheckFieldAccess(*cdef, mem->member, expr.loc));
+      const bool via_this = std::holds_alternative<lang::ThisExpr>(mem->base->node);
+      SVPP_RETURN_IF_ERROR(CheckFieldWriteAccess(*cdef, mem->member, via_this, fb, expr.loc));
       // IEEE 1800-2023 §8.9: Static property written via an object handle (`obj.static_prop = v`).
       if (const auto sfit = cdef->static_fields.find(mem->member);
           sfit != cdef->static_fields.end()) {
@@ -642,6 +643,17 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
           }
         }
       }
+      if (auto plv = TryLowerPackageVarLval(*hid, sidx, ix->base->loc); plv.has_value()) {
+        if (const auto* sl = std::get_if<ir::SignalLval>(&plv->target);
+            sl != nullptr && is_hvl_coll(design_.signals[sl->signal.Index()].hvl_kind)) {
+          const ir::SimSignal& sig = design_.signals[sl->signal.Index()];
+          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke, LowerExpr(*ix->index, sidx, fb, nullptr, ""));
+          return make_idx_lv(
+              ir::HvlIndexLval{
+                  .handle_sig = sl->signal, .kind = sig.hvl_kind, .key_expr = std::move(ke)},
+              sig.hvl_elem_width, sig.hvl_elem_signed, false, sig.hvl_elem_is_string, sig.class_id);
+        }
+      }
     }
     // Collect chained indices `grid[r][c]`.
     std::vector<const lang::Expr*> idx_exprs;
@@ -727,7 +739,8 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
       SVPP_RETURN_IF_ERROR(CheckClassScope(*id, sidx, expr.loc));
       if (auto slv = TryLowerScopedStaticLval(*id, sidx); slv.has_value()) {
         if (const auto cid = ResolveScopedClassTarget(*id, sidx); cid.has_value()) {
-          SVPP_RETURN_IF_ERROR(CheckFieldAccess(design_.classes[cid->Index()], id->name, expr.loc));
+          SVPP_RETURN_IF_ERROR(
+              CheckFieldWriteAccess(design_.classes[cid->Index()], id->name, false, fb, expr.loc));
         }
         return std::move(*slv);
       }
@@ -769,7 +782,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
     if (current_class_.IsValid()) {
       const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
       if (const auto sfit = cdef.static_fields.find(id->name); sfit != cdef.static_fields.end()) {
-        SVPP_RETURN_IF_ERROR(CheckFieldAccess(cdef, id->name, expr.loc));
+        SVPP_RETURN_IF_ERROR(CheckFieldWriteAccess(cdef, id->name, true, fb, expr.loc));
         const ir::SimSignal& s = design_.signals[sfit->second.Index()];
         return ir::IrLvalue{
             .target = ir::SignalLval{.signal = sfit->second, .slice = std::nullopt},
@@ -783,7 +796,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
         };
       }
       if (const auto fit = cdef.field_index.find(id->name); fit != cdef.field_index.end()) {
-        SVPP_RETURN_IF_ERROR(CheckFieldAccess(cdef, id->name, expr.loc));
+        SVPP_RETURN_IF_ERROR(CheckFieldWriteAccess(cdef, id->name, true, fb, expr.loc));
         const ir::ClassFieldMeta& fm = cdef.fields[fit->second];
         return ir::IrLvalue{
             .target = ir::ObjFieldLval{.obj_expr = std::make_unique<ir::IrExpr>(
@@ -875,184 +888,6 @@ void Lowerer::ComposeSliceOntoLval(ir::IrLvalue& lv, uint32_t add_lsb, uint32_t 
   }
   lv.width = new_width;
   lv.is_signed = false;
-}
-
-Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::IrLvalue& lhs,
-                                            const lang::Expr& lhs_ast, std::optional<size_t> sidx,
-                                            LocalFrameBuilder* fb, const std::string& pkg_ctx,
-                                            SourceLoc loc) {
-  ir::HvlNewIrExpr hn;
-  hn.kind = lhs.hvl_kind;
-  if (ne.array_size != nullptr) {
-    hn.kind = ir::HvlKind::kDynArray;
-    SVPP_ASSIGN_OR_RETURN(hn.size_or_bound, LowerExpr(*ne.array_size, sidx, fb, nullptr, pkg_ctx));
-  }
-  if (const auto* sl = std::get_if<ir::SignalLval>(&lhs.target); sl != nullptr) {
-    const ir::SimSignal& s = design_.signals[sl->signal.Index()];
-    hn.kind = (ne.array_size != nullptr) ? ir::HvlKind::kDynArray : s.hvl_kind;
-    hn.class_id = s.class_id;
-    hn.covergroup_id = s.covergroup_id;
-    hn.inst_name = s.full_path;
-  } else if (const auto* ll = std::get_if<ir::LocalLval>(&lhs.target);
-             ll != nullptr && fb != nullptr && ll->slot < fb->slots->size()) {
-    hn.kind = (ne.array_size != nullptr) ? ir::HvlKind::kDynArray : (*fb->slots)[ll->slot].hvl_kind;
-    hn.class_id = (*fb->slots)[ll->slot].class_id;
-    hn.covergroup_id = (*fb->slots)[ll->slot].covergroup_id;
-    hn.inst_name = (*fb->slots)[ll->slot].name;
-  } else if (const auto* ofl = std::get_if<ir::ObjFieldLval>(&lhs.target); ofl != nullptr) {
-    if (lhs.class_id.IsValid() || lhs.hvl_kind != ir::HvlKind::kNone) {
-      hn.kind = (ne.array_size != nullptr) ? ir::HvlKind::kDynArray : lhs.hvl_kind;
-      hn.class_id = lhs.class_id;
-      hn.covergroup_id = lhs.covergroup_id;
-      hn.inst_name = ofl->field_name;
-    } else if (current_class_.IsValid()) {
-      const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
-      if (const auto fit = cdef.field_index.find(ofl->field_name); fit != cdef.field_index.end()) {
-        const ir::ClassFieldMeta& fm = cdef.fields[fit->second];
-        hn.kind = (ne.array_size != nullptr) ? ir::HvlKind::kDynArray : fm.hvl_kind;
-        hn.class_id = fm.class_id;
-        hn.covergroup_id = fm.covergroup_id;
-        hn.inst_name = cdef.name + "." + fm.name;
-      }
-    }
-  } else if (lhs.class_id.IsValid()) {
-    hn.kind = (ne.array_size != nullptr) ? ir::HvlKind::kDynArray : lhs.hvl_kind;
-    hn.class_id = lhs.class_id;
-  }
-  (void)lhs_ast;
-  // IEEE 1800-2023 §8.8: Typed constructor call `Base b = Derived::new(args);` /
-  // `Base b = pkg::Derived#(T)::new(args);`.
-  if (ne.array_size == nullptr && (!ne.class_scope.empty() || !ne.scope_chain.empty())) {
-    const auto scoped_cid = ResolveScopedClassChain(ne.scope_chain, ne.class_scope, sidx);
-    if (!scoped_cid.has_value()) {
-      const std::string target_label =
-          !ne.class_scope.empty() ? ne.class_scope : sv::sema::FormatScopeChain(ne.scope_chain);
-      return std::unexpected(
-          Error::Make(ErrorCode::kCompile,
-                      fmt::format("unknown class '{}' in typed constructor call '{}::new(...)' "
-                                  "(IEEE 1800-2023 §8.8)",
-                                  target_label, target_label),
-                      loc));
-    }
-    if (hn.class_id.IsValid() && hn.class_id.Index() < design_.classes.size() &&
-        !IsSubclassOrSame(*scoped_cid, hn.class_id)) {
-      return std::unexpected(
-          Error::Make(ErrorCode::kCompile,
-                      fmt::format("typed constructor '{}::new(...)' is not assignment-compatible "
-                                  "with target handle class '{}' (IEEE 1800-2023 §8.8)",
-                                  design_.classes[scoped_cid->Index()].name,
-                                  design_.classes[hn.class_id.Index()].name),
-                      loc));
-    }
-    hn.kind = ir::HvlKind::kClassObject;
-    hn.class_id = *scoped_cid;
-  }
-
-  // Defense-in-depth (SVPP-BUG-02): fail loudly instead of silently allocating a null/empty
-  // handle if an unresolved class specialization reaches `new(...)`.
-  if (ne.array_size == nullptr &&
-      (hn.kind == ir::HvlKind::kNone ||
-       (hn.kind == ir::HvlKind::kClassObject && !hn.class_id.IsValid()))) {
-    std::string lhs_type_name;
-    if (const auto* ll = std::get_if<ir::LocalLval>(&lhs.target);
-        ll != nullptr && fb != nullptr && ll->slot < fb->slots->size()) {
-      const std::string& lname = (*fb->slots)[ll->slot].name;
-      if (const auto tit = fb->type_by_name.find(lname); tit != fb->type_by_name.end()) {
-        lhs_type_name = tit->second.type_name;
-      }
-    } else if (const auto* sl = std::get_if<ir::SignalLval>(&lhs.target);
-               sl != nullptr && sidx.has_value() && *sidx < scopes_.size()) {
-      const std::string& sname = design_.signals[sl->signal.Index()].name;
-      if (const auto tit = scopes_[*sidx].signal_types.find(sname);
-          tit != scopes_[*sidx].signal_types.end()) {
-        lhs_type_name = tit->second.type_name;
-      }
-    }
-    const bool is_unresolved_spec =
-        (hn.kind == ir::HvlKind::kClassObject) || (lhs_type_name.find("#(") != std::string::npos);
-    bool is_unspecialized_template = false;
-    if (current_class_.IsValid() && current_class_.Index() < class_ast_by_id_.size()) {
-      const lang::ClassDecl* cur_cls = class_ast_by_id_[current_class_.Index()];
-      if (cur_cls != nullptr && !cur_cls->params.empty() &&
-          design_.classes[current_class_.Index()].name == cur_cls->name) {
-        is_unspecialized_template = true;
-      }
-    }
-    if (is_unresolved_spec && !is_unspecialized_template) {
-      return std::unexpected(
-          Error::Make(ErrorCode::kCompile,
-                      fmt::format("unresolved class specialization '{}' in 'new(...)'",
-                                  lhs_type_name.empty() ? hn.inst_name : lhs_type_name),
-                      loc));
-    }
-  }
-
-  if (hn.kind == ir::HvlKind::kClassObject && hn.class_id.IsValid() &&
-      hn.class_id.Index() < design_.classes.size()) {
-    const ir::SimClassDef& cdef = design_.classes[hn.class_id.Index()];
-    bool is_template_type_param_default = false;
-    if (cdef.is_virtual && current_class_.IsValid() &&
-        current_class_.Index() < class_ast_by_id_.size() &&
-        current_class_.Index() < class_param_envs_.size()) {
-      const lang::ClassDecl* cur_cls = class_ast_by_id_[current_class_.Index()];
-      if (cur_cls != nullptr && !cur_cls->params.empty() &&
-          design_.classes[current_class_.Index()].name == cur_cls->name) {
-        ClassId walk = current_class_;
-        for (uint32_t g = 0; g < 16u && walk.IsValid() && !is_template_type_param_default; ++g) {
-          if (walk.Index() < class_param_envs_.size()) {
-            for (const auto& [_, tp_rt] : class_param_envs_[walk.Index()].type_params) {
-              if (tp_rt.type_name == cdef.name) {
-                is_template_type_param_default = true;
-                break;
-              }
-            }
-          }
-          walk = design_.classes[walk.Index()].base_class;
-        }
-      }
-    }
-    if (cdef.is_virtual && !is_template_type_param_default) {
-      return std::unexpected(Error::Make(
-          ErrorCode::kElaboration,
-          fmt::format("cannot directly instantiate abstract (virtual) class '{}'", cdef.name),
-          loc));
-    }
-  }
-  if (hn.kind == ir::HvlKind::kClassObject && hn.class_id.IsValid() &&
-      hn.class_id.Index() < design_.classes.size() && !ne.arg_names.empty()) {
-    if (const auto& ctor_id = design_.classes[hn.class_id.Index()].constructor_id;
-        ctor_id.has_value()) {
-      std::vector<std::optional<ir::IrLvalue>> unused_lvals;
-      SVPP_RETURN_IF_ERROR(LowerOrderedCallArgs(*ctor_id, ne.args, ne.arg_names, sidx, fb, pkg_ctx,
-                                                loc, hn.args, unused_lvals));
-    } else {
-      for (const lang::ExprPtr& a : ne.args) {
-        if (a == nullptr) {
-          hn.args.push_back(std::make_unique<ir::IrExpr>(
-              ir::IrExpr{.node = ir::ConstExpr{.value = Logic4::Zero(32, true)}, .loc = loc}));
-        } else {
-          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae, LowerExpr(*a, sidx, fb, nullptr, pkg_ctx));
-          hn.args.push_back(std::move(ae));
-        }
-      }
-    }
-  } else {
-    for (const lang::ExprPtr& a : ne.args) {
-      if (a == nullptr) {
-        hn.args.push_back(std::make_unique<ir::IrExpr>(
-            ir::IrExpr{.node = ir::ConstExpr{.value = Logic4::Zero(32, true)}, .loc = loc}));
-      } else {
-        SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae, LowerExpr(*a, sidx, fb, nullptr, pkg_ctx));
-        hn.args.push_back(std::move(ae));
-      }
-    }
-  }
-  if ((hn.kind == ir::HvlKind::kSemaphore || hn.kind == ir::HvlKind::kMailbox) &&
-      !hn.args.empty()) {
-    hn.size_or_bound = std::move(hn.args[0]);
-    hn.args.clear();
-  }
-  return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(hn), .loc = loc});
 }
 
 Result<ir::IrExprPtr> Lowerer::LowerStructAssignPattern(const lang::AssignPatternExpr& pat,

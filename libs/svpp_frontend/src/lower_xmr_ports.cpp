@@ -380,8 +380,9 @@ std::optional<Status> Lowerer::TryLowerInoutAssign(size_t sidx,
     return std::nullopt;
   }
 
+  const lang::ResolvedType* lhs_struct = InferLhsStructType(*ca.lhs, sidx, nullptr);
   for (const InoutSlice& sl : target_slices) {
-    auto rhs_full = LowerExpr(*ca.rhs, sidx, nullptr, nullptr, "");
+    auto rhs_full = LowerExpr(*ca.rhs, sidx, nullptr, lhs_struct, "");
     if (!rhs_full.has_value()) {
       return std::unexpected(std::move(rhs_full).error());
     }

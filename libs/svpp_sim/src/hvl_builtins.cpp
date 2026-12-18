@@ -10,6 +10,8 @@
 //     num, size, delete
 // =============================================================================
 
+#include <fmt/format.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
@@ -536,6 +538,76 @@ bool Kernel::Impl::InitObjectFields(const ir::SimDesign& design, const StateBuff
     }
   }
   return true;
+}
+
+void Kernel::Impl::ReportNullHandleDeref(std::string_view op, std::string_view member,
+                                         SourceLoc loc) {
+  if (!runtime_error.has_value()) {
+    runtime_error = Error::Make(
+        ErrorCode::kRuntime,
+        fmt::format("null class handle dereference {} '{}' (IEEE 1800-2023 §8.4)", op, member),
+        loc);
+  }
+  stop_requested = true;
+}
+
+Kernel::Impl::EvalVal Kernel::Impl::EvalShallowCopyObject(const ir::SimDesign& design,
+                                                          const StateBuffer& state,
+                                                          const ir::HvlNewIrExpr& ne,
+                                                          const std::vector<Logic4>& locals,
+                                                          uint64_t now, uint32_t rec_depth) {
+  if (ne.args.empty() || ne.args[0] == nullptr) {
+    return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
+  }
+  const EvalVal src_v = EvalExpr(design, state, *ne.args[0], locals, now, rec_depth + 1);
+  const auto src_h = static_cast<uint32_t>(src_v.logic.ToU64().value_or(0));
+  const auto* src_obj = hvl_heap.GetObject(ObjectId(src_h));
+  if (src_h == 0u || src_obj == nullptr || src_obj->class_id.Index() >= design.classes.size()) {
+    if (!runtime_error.has_value()) {
+      runtime_error = Error::Make(
+          ErrorCode::kRuntime,
+          "cannot shallow-copy null class object handle (IEEE 1800-2023 §8.12)", ne.args[0]->loc);
+    }
+    stop_requested = true;
+    return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
+  }
+  const ClassId src_cid = src_obj->class_id;
+  std::vector<HvlValue> copied_fields = src_obj->fields;
+  const ir::SimClassDef& cdef = design.classes[src_cid.Index()];
+  const ObjectId dst_oid = hvl_heap.AllocObject(src_cid, copied_fields.size());
+  if (!dst_oid.IsValid()) {
+    ReportHeapLimitIfExceeded();
+    return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
+  }
+  SeedNewObjectRng(dst_oid);
+  for (size_t i = 0; i < copied_fields.size() && i < cdef.fields.size(); ++i) {
+    const ir::ClassFieldMeta& fm = cdef.fields[i];
+    if (fm.is_array || fm.hvl_kind == ir::HvlKind::kDynArray ||
+        fm.hvl_kind == ir::HvlKind::kQueue) {
+      const ir::HvlKind hk = fm.is_array ? ir::HvlKind::kDynArray : fm.hvl_kind;
+      const Logic4 cloned =
+          CloneContainerIfNeeded(hk, hk, copied_fields[i].bits, fm.queue_capacity);
+      copied_fields[i] = HvlValue::FromLogic(cloned);
+    } else if (fm.hvl_kind == ir::HvlKind::kAssocArray) {
+      const auto ah = static_cast<uint32_t>(copied_fields[i].bits.ToU64().value_or(0));
+      if (const auto* src_aa = hvl_heap.GetAssocArray(ah); src_aa != nullptr) {
+        const auto copy_aa = *src_aa;
+        const uint32_t new_ah =
+            hvl_heap.AllocAssocArray(copy_aa.elem_width, copy_aa.elem_signed, copy_aa.key_is_string,
+                                     copy_aa.elem_is_handle, copy_aa.key_is_handle);
+        if (auto* dst_aa = hvl_heap.GetAssocArray(new_ah); dst_aa != nullptr) {
+          dst_aa->int_map = copy_aa.int_map;
+          dst_aa->str_map = copy_aa.str_map;
+          dst_aa->default_value = copy_aa.default_value;
+        }
+        copied_fields[i] = HvlValue::FromHandle(new_ah);
+      }
+    }
+  }
+  if (auto* dst_obj = hvl_heap.GetObject(dst_oid); dst_obj != nullptr) {
+    dst_obj->fields = std::move(copied_fields);
+  }
+  return EvalVal{.is_string = false, .logic = Logic4::FromU64(64, dst_oid.raw, false)};
 }
 
 std::optional<Logic4> Kernel::Impl::EvalContainerEquality(ir::IrBinaryOp op, ir::HvlKind lk,

@@ -220,6 +220,10 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
       target_sub_id = mit->second;
       target_this = ObjectId(h);
     }
+  } else if (rkind == ir::HvlKind::kClassObject && h == 0u) {
+    ReportNullHandleDeref("calling method", node.method, cur_stmt->loc);
+    return std::unexpected(runtime_error.value_or(
+        Error::Make(ErrorCode::kRuntime, "null class handle dereference", cur_stmt->loc)));
   }
 
   if (target_sub_id.has_value() && *target_sub_id < design.subprograms.size()) {
