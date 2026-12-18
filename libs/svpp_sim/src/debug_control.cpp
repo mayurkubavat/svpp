@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <limits>
+#include <utility>
 
 #include "kernel_internal.hpp"
 
@@ -430,6 +431,280 @@ Status Kernel::Impl::ApplyRelease(const ir::SimDesign& design, StateBuffer& stat
     }
   }
   return OkStatus();
+}
+
+Status Kernel::Impl::ApplySvForce(const ir::SimDesign& design, StateBuffer& state,
+                                  const ir::ForceReleaseIrStmt& node,
+                                  const std::vector<Logic4>& locals, uint64_t now,
+                                  ProcessId driver) {
+  const SignalId sig = node.signal;
+  if (!sig.IsValid() || sig.Index() >= design.signals.size() || node.rhs == nullptr) {
+    return std::unexpected(Error::Make(ErrorCode::kSignalNotFound, "invalid force target"));
+  }
+  const ir::SimSignal& meta = design.signals[sig.Index()];
+  uint32_t slice_lsb = 0u;
+  uint32_t slice_w = 0u;  // 0 == full signal
+  if (node.slice.has_value()) {
+    int64_t lsb = node.slice->const_lsb;
+    if (node.slice->lsb_expr != nullptr) {
+      const EvalVal iv = EvalExpr(design, state, *node.slice->lsb_expr, locals, now, 0);
+      if (!iv.logic.IsKnown()) {
+        return OkStatus();
+      }
+      lsb = static_cast<int64_t>(iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
+    }
+    if (lsb < 0 || std::cmp_greater_equal(lsb, meta.width)) {
+      return OkStatus();
+    }
+    slice_lsb = static_cast<uint32_t>(lsb);
+    slice_w = node.slice->width;
+  }
+
+  const uint32_t target_w = (slice_w > 0u) ? slice_w : meta.width;
+  const EvalVal v = EvalExpr(design, state, *node.rhs, locals, now, 0, target_w);
+
+  // Remove any previously registered dynamic force entries for `sig` covered by this new force.
+  if (const auto it = active_dynamic_forces.find(sig.raw); it != active_dynamic_forces.end()) {
+    auto& entries = it->second;
+    std::erase_if(entries, [&](const ActiveForceEntry& e) {
+      if (slice_w == 0u) {
+        return true;
+      }
+      if (e.width == 0u) {
+        return false;
+      }
+      return e.lsb >= slice_lsb && (e.lsb + e.width) <= (slice_lsb + slice_w);
+    });
+    if (entries.empty()) {
+      active_dynamic_forces.erase(it);
+    }
+  }
+
+  // Register dynamic RHS tracking (IEEE 1800-2023 §10.6.2) when RHS depends on signals.
+  if (!node.rhs_reads.empty()) {
+    if (force_fanout.size() < design.signals.size()) {
+      force_fanout.resize(design.signals.size());
+    }
+    active_dynamic_forces[sig.raw].push_back(ActiveForceEntry{
+        .lsb = slice_lsb,
+        .width = slice_w,
+        .rhs = node.rhs.get(),
+        .locals_snapshot = locals,
+        .rhs_reads = node.rhs_reads,
+    });
+    for (SignalId dep : node.rhs_reads) {
+      if (dep.IsValid() && dep.Index() < force_fanout.size()) {
+        auto& fans = force_fanout[dep.Index()];
+        if (std::ranges::find(fans, sig) == fans.end()) {
+          fans.push_back(sig);
+        }
+      }
+    }
+  }
+
+  const auto prev = state.ReadEffective(sig);
+  bool changed = false;
+  if (slice_w == 0u) {
+    Logic4 sized = ResizeForAssign(v.logic, meta.width, meta.is_signed);
+    if (!meta.four_state) {
+      sized = sized.ToTwoState();
+    }
+    SVPP_ASSIGN_OR_RETURN(changed, state.Force(sig, sized));
+  } else {
+    SVPP_ASSIGN_OR_RETURN(changed, state.ForceSlice(sig, slice_lsb, slice_w, v.logic));
+  }
+  if (changed && prev.has_value()) {
+    if (const auto cur = state.ReadEffective(sig); cur.has_value()) {
+      OnSignalChanged(sig, *prev, *cur, driver);
+    }
+  }
+  return OkStatus();
+}
+
+Status Kernel::Impl::ApplySvRelease(const ir::SimDesign& design, StateBuffer& state,
+                                    const ir::ForceReleaseIrStmt& node,
+                                    const std::vector<Logic4>& locals, uint64_t now,
+                                    ProcessId driver) {
+  const SignalId sig = node.signal;
+  if (!sig.IsValid() || sig.Index() >= design.signals.size()) {
+    return std::unexpected(Error::Make(ErrorCode::kSignalNotFound, "invalid release target"));
+  }
+  const ir::SimSignal& meta = design.signals[sig.Index()];
+  uint32_t slice_lsb = 0u;
+  uint32_t slice_w = 0u;  // 0 == full signal
+  if (node.slice.has_value()) {
+    int64_t lsb = node.slice->const_lsb;
+    if (node.slice->lsb_expr != nullptr) {
+      const EvalVal iv = EvalExpr(design, state, *node.slice->lsb_expr, locals, now, 0);
+      if (!iv.logic.IsKnown()) {
+        return OkStatus();
+      }
+      lsb = static_cast<int64_t>(iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
+    }
+    if (lsb < 0 || std::cmp_greater_equal(lsb, meta.width)) {
+      return OkStatus();
+    }
+    slice_lsb = static_cast<uint32_t>(lsb);
+    slice_w = node.slice->width;
+  }
+
+  // Clear matching dynamic force entries for `sig`.
+  if (const auto it = active_dynamic_forces.find(sig.raw); it != active_dynamic_forces.end()) {
+    auto& entries = it->second;
+    std::erase_if(entries, [&](const ActiveForceEntry& e) {
+      if (slice_w == 0u) {
+        return true;
+      }
+      if (e.width == 0u) {
+        return false;
+      }
+      return e.lsb >= slice_lsb && (e.lsb + e.width) <= (slice_lsb + slice_w);
+    });
+    if (entries.empty()) {
+      active_dynamic_forces.erase(it);
+    }
+  }
+
+  // IEEE 1800-2023 §10.6.2 net vs. variable release semantics:
+  //   - Active procedural `assign` on variable: re-establish procedural `assign` immediately.
+  //   - Net (`wire`/etc.) or continuous `assign` / gate primitive driver: immediately re-evaluate
+  //     and restore the continuous driver's value.
+  //   - Variable with NO active procedural `assign` and NO continuous driver: HOLD the forced
+  //     value until the next procedural assignment writes to the variable.
+  const bool has_proc_assign = proc_assigns.contains(sig.raw);
+  bool has_cont_driver = false;
+  if (sig.Index() < continuous_writers.size()) {
+    for (ProcessId cpid : continuous_writers[sig.Index()]) {
+      if (cpid.Index() < design.processes.size()) {
+        const ir::SimProcessKind pk = design.processes[cpid.Index()].kind;
+        if (pk == ir::SimProcessKind::kContinuousAssign ||
+            pk == ir::SimProcessKind::kGatePrimitive) {
+          has_cont_driver = true;
+          break;
+        }
+      }
+    }
+  }
+  const bool is_net_or_cont =
+      (meta.net_kind != NetKind::kVar) || meta.backing_net.IsValid() || has_cont_driver;
+  const bool hold_var_forced = !has_proc_assign && !is_net_or_cont;
+
+  const auto prev = state.ReadEffective(sig);
+  bool changed = false;
+  if (slice_w == 0u) {
+    SVPP_ASSIGN_OR_RETURN(changed, state.Release(sig, hold_var_forced));
+  } else {
+    SVPP_ASSIGN_OR_RETURN(changed, state.ReleaseSlice(sig, slice_lsb, slice_w, hold_var_forced));
+  }
+
+  if (is_net_or_cont) {
+    if (meta.backing_net.IsValid() && meta.backing_net.Index() < design.nets.size()) {
+      const ir::SimNet& net = design.nets[meta.backing_net.Index()];
+      std::vector<Logic4> full_drivers;
+      full_drivers.reserve(net.drivers.size());
+      for (size_t i = 0; i < net.drivers.size(); ++i) {
+        const ir::NetDriverSlot& ds = net.drivers[i];
+        if (ds.bit_lsb == 0u && ds.width == net.width) {
+          full_drivers.push_back(net_drivers[meta.backing_net.Index()][i]);
+        } else {
+          Logic4 padded = Logic4::AllZ(net.width, false);
+          const Logic4& dv = net_drivers[meta.backing_net.Index()][i];
+          for (uint32_t b = 0; b < ds.width && (ds.bit_lsb + b) < net.width; ++b) {
+            padded.SetBit(ds.bit_lsb + b, dv.Bit(b));
+          }
+          full_drivers.push_back(std::move(padded));
+        }
+      }
+      const Logic4 resolved = Logic4::ResolveTri(full_drivers, net.width, net.kind);
+      const auto dep_st = state.Deposit(sig, resolved);
+      (void)dep_st;
+    } else if (has_cont_driver && sig.Index() < continuous_writers.size()) {
+      for (ProcessId cpid : continuous_writers[sig.Index()]) {
+        if (cpid.Index() >= design.processes.size()) {
+          continue;
+        }
+        const ir::SimProcess& cproc = design.processes[cpid.Index()];
+        if (cproc.kind == ir::SimProcessKind::kContinuousAssign && cproc.body != nullptr) {
+          if (const auto* asgn = std::get_if<ir::AssignIrStmt>(&cproc.body->node);
+              asgn != nullptr && asgn->rhs != nullptr) {
+            if (const auto* sl = std::get_if<ir::SignalLval>(&asgn->lhs.target);
+                sl != nullptr && sl->signal == sig && !sl->slice.has_value()) {
+              const EvalVal cv = EvalExpr(design, state, *asgn->rhs, {}, now, 0, meta.width);
+              Logic4 sized = ResizeForAssign(cv.logic, meta.width, meta.is_signed);
+              if (!meta.four_state) {
+                sized = sized.ToTwoState();
+              }
+              const auto dep_st = state.Deposit(sig, sized);
+              (void)dep_st;
+              continue;
+            }
+          }
+          EnqueueActive(cpid);
+        } else if (cproc.kind == ir::SimProcessKind::kContinuousAssign ||
+                   cproc.kind == ir::SimProcessKind::kGatePrimitive) {
+          EnqueueActive(cpid);
+        }
+      }
+    }
+  }
+
+  if (has_proc_assign) {
+    ReapplyProcAssignOnRelease(design, state, sig, now);
+  }
+
+  if (prev.has_value()) {
+    if (const auto cur = state.ReadEffective(sig); cur.has_value()) {
+      if (changed || !detail::EvalCaseEq(*prev, *cur, false).IsTrue()) {
+        OnSignalChanged(sig, *prev, *cur, driver);
+      }
+    }
+  }
+  return OkStatus();
+}
+
+void Kernel::Impl::ReevalDynamicForcesOnDepChange(const ir::SimDesign& design, StateBuffer& state,
+                                                  SignalId dep_sig, uint64_t now) {
+  if (in_force_reeval_ || !dep_sig.IsValid() || dep_sig.Index() >= force_fanout.size() ||
+      force_fanout[dep_sig.Index()].empty()) {
+    return;
+  }
+  in_force_reeval_ = true;
+  const std::vector<SignalId> targets = force_fanout[dep_sig.Index()];
+  for (SignalId target : targets) {
+    const auto it = active_dynamic_forces.find(target.raw);
+    if (it == active_dynamic_forces.end()) {
+      continue;
+    }
+    const ir::SimSignal& meta = design.signals[target.Index()];
+    const std::vector<ActiveForceEntry> snap = it->second;
+    for (const ActiveForceEntry& e : snap) {
+      if (e.rhs == nullptr) {
+        continue;
+      }
+      if (std::ranges::find(e.rhs_reads, dep_sig) == e.rhs_reads.end()) {
+        continue;
+      }
+      const uint32_t target_w = (e.width > 0u) ? e.width : meta.width;
+      const EvalVal v = EvalExpr(design, state, *e.rhs, e.locals_snapshot, now, 0, target_w);
+      const auto prev = state.ReadEffective(target);
+      Result<bool> ch = false;
+      if (e.width == 0u) {
+        Logic4 sized = ResizeForAssign(v.logic, meta.width, meta.is_signed);
+        if (!meta.four_state) {
+          sized = sized.ToTwoState();
+        }
+        ch = state.Force(target, sized);
+      } else {
+        ch = state.ForceSlice(target, e.lsb, e.width, v.logic);
+      }
+      if (ch.has_value() && *ch && prev.has_value()) {
+        if (const auto cur = state.ReadEffective(target); cur.has_value()) {
+          OnSignalChanged(target, *prev, *cur, ProcessId::Invalid());
+        }
+      }
+    }
+  }
+  in_force_reeval_ = false;
 }
 
 void Kernel::Impl::RequeueActiveFront(ProcessId pid) {

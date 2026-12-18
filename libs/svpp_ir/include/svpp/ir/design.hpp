@@ -455,6 +455,7 @@ enum class SysFuncKind : uint8_t {
   kCoverageGetMax,
   kCoverageMerge,
   kCoverageSave,
+  kSeqTriggered,
 };
 
 struct SysFuncIrExpr {
@@ -760,6 +761,7 @@ struct ForceReleaseIrStmt {
   enum class Kind : uint8_t { kForce, kRelease, kAssign, kDeassign };
   Kind kind = Kind::kForce;
   SignalId signal = SignalId::Invalid();
+  std::optional<BitSliceTarget> slice;  ///< Optional bit/part-select or packed struct field slice.
   IrExprPtr rhs;
   std::vector<SignalId> rhs_reads;
 };

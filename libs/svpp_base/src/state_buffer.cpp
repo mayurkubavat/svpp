@@ -331,7 +331,57 @@ Result<bool> StateBuffer::Force(SignalId id, const Logic4& value) {
   return changed;
 }
 
-Result<bool> StateBuffer::Release(SignalId id) {
+Result<bool> StateBuffer::ForceSlice(SignalId id, uint32_t lsb, uint32_t width,
+                                     const Logic4& value) {
+  if (!id.IsValid() || id.Index() >= signals_.size()) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kSignalNotFound, fmt::format("invalid SignalId({})", id.raw)));
+  }
+  const SignalLayout& lay = signals_[id.Index()];
+  if (width == 0u || lsb >= lay.width) {
+    return false;
+  }
+  const uint32_t eff_w = std::min(width, lay.width - lsb);
+  Logic4 sized = value.Resize(eff_w, false);
+  if (!lay.four_state) {
+    sized = sized.ToTwoState();
+  }
+  bool changed = false;
+  for (uint32_t b = 0u; b < eff_w; ++b) {
+    const uint32_t dst_bit = lsb + b;
+    const size_t idx = static_cast<size_t>(lay.word_offset) + (dst_bit / 32u);
+    const uint32_t bit_mask = 1u << (dst_bit % 32u);
+    const uint32_t old_fm = force_mask_[idx];
+    const uint32_t old_eff_v =
+        ((val_words_[idx] & ~old_fm) | (force_val_[idx] & old_fm)) & bit_mask;
+    const uint32_t old_eff_x = ((xz_words_[idx] & ~old_fm) | (force_xz_[idx] & old_fm)) & bit_mask;
+
+    const Bit4 sb = sized.Bit(b);
+    const bool bv = (sb == Bit4::kOne || sb == Bit4::kZ);
+    const bool bx = (sb == Bit4::kX || sb == Bit4::kZ);
+
+    force_mask_[idx] |= bit_mask;
+    if (bv) {
+      force_val_[idx] |= bit_mask;
+    } else {
+      force_val_[idx] &= ~bit_mask;
+    }
+    if (bx) {
+      force_xz_[idx] |= bit_mask;
+    } else {
+      force_xz_[idx] &= ~bit_mask;
+    }
+
+    const uint32_t new_eff_v = bv ? bit_mask : 0u;
+    const uint32_t new_eff_x = bx ? bit_mask : 0u;
+    if (old_eff_v != new_eff_v || old_eff_x != new_eff_x) {
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+Result<bool> StateBuffer::Release(SignalId id, bool hold_forced_value) {
   if (!id.IsValid() || id.Index() >= signals_.size()) {
     return std::unexpected(
         Error::Make(ErrorCode::kSignalNotFound, fmt::format("invalid SignalId({})", id.raw)));
@@ -346,10 +396,52 @@ Result<bool> StateBuffer::Release(SignalId id) {
     }
     const uint32_t old_eff_v = (val_words_[idx] & ~old_fm) | (force_val_[idx] & old_fm);
     const uint32_t old_eff_x = (xz_words_[idx] & ~old_fm) | (force_xz_[idx] & old_fm);
+    if (hold_forced_value) {
+      val_words_[idx] = old_eff_v;
+      xz_words_[idx] = old_eff_x;
+    }
     force_mask_[idx] = 0u;
     force_val_[idx] = 0u;
     force_xz_[idx] = 0u;
     if (old_eff_v != val_words_[idx] || old_eff_x != xz_words_[idx]) {
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+Result<bool> StateBuffer::ReleaseSlice(SignalId id, uint32_t lsb, uint32_t width,
+                                       bool hold_forced_value) {
+  if (!id.IsValid() || id.Index() >= signals_.size()) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kSignalNotFound, fmt::format("invalid SignalId({})", id.raw)));
+  }
+  const SignalLayout& lay = signals_[id.Index()];
+  if (width == 0u || lsb >= lay.width) {
+    return false;
+  }
+  const uint32_t eff_w = std::min(width, lay.width - lsb);
+  bool changed = false;
+  for (uint32_t b = 0u; b < eff_w; ++b) {
+    const uint32_t dst_bit = lsb + b;
+    const size_t idx = static_cast<size_t>(lay.word_offset) + (dst_bit / 32u);
+    const uint32_t bit_mask = 1u << (dst_bit % 32u);
+    const uint32_t old_fm = force_mask_[idx];
+    if ((old_fm & bit_mask) == 0u) {
+      continue;
+    }
+    const uint32_t old_eff_v = force_val_[idx] & bit_mask;
+    const uint32_t old_eff_x = force_xz_[idx] & bit_mask;
+    if (hold_forced_value) {
+      val_words_[idx] = (val_words_[idx] & ~bit_mask) | old_eff_v;
+      xz_words_[idx] = (xz_words_[idx] & ~bit_mask) | old_eff_x;
+    }
+    force_mask_[idx] &= ~bit_mask;
+    force_val_[idx] &= ~bit_mask;
+    force_xz_[idx] &= ~bit_mask;
+    const uint32_t new_eff_v = val_words_[idx] & bit_mask;
+    const uint32_t new_eff_x = xz_words_[idx] & bit_mask;
+    if (old_eff_v != new_eff_v || old_eff_x != new_eff_x) {
       changed = true;
     }
   }

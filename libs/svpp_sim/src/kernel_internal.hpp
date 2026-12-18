@@ -311,6 +311,7 @@ struct Kernel::Impl {
   ActiveMonitor active_monitor;
   std::vector<bool> program_scope_exited;
   std::vector<ScopeId> all_program_scopes;
+  bool pending_implicit_finish = false;
   std::vector<Kernel::ExternalCallback> rw_synch_callbacks;
   std::vector<Kernel::ExternalCallback> ro_synch_callbacks;
   std::vector<Kernel::ExternalCallback> next_sim_time_callbacks;
@@ -357,6 +358,7 @@ struct Kernel::Impl {
     std::vector<SvaPropAttempt> prop_attempts;
     std::vector<detail::SvaSeqRuntimePtr> event_attempts;
     std::vector<ProcessId> event_waiters;
+    std::optional<uint64_t> last_event_match_time;
   };
 
   std::vector<SvaMonitorState> sva_monitors;
@@ -483,6 +485,18 @@ struct Kernel::Impl {
   std::vector<std::vector<SignalId>> proc_assign_fanout;
   bool in_proc_assign_commit_ = false;
 
+  // IEEE 1800-2023 §10.6.2 dynamic procedural `force` tracking (whole or bit/part-select).
+  struct ActiveForceEntry {
+    uint32_t lsb = 0;
+    uint32_t width = 0;  ///< 0 means full signal width.
+    const ir::IrExpr* rhs = nullptr;
+    std::vector<Logic4> locals_snapshot;
+    std::vector<SignalId> rhs_reads;
+  };
+  std::unordered_map<uint32_t, std::vector<ActiveForceEntry>> active_dynamic_forces;
+  std::vector<std::vector<SignalId>> force_fanout;
+  bool in_force_reeval_ = false;
+
   void RecordClockingHistory(uint64_t t, const StateBuffer& st);
   void InitClockingRuntime(const ir::SimDesign& design);
   void ResetClockingRuntimeOnRestore();
@@ -595,6 +609,14 @@ struct Kernel::Impl {
                                     SignalId dep_sig, uint64_t now);
   void ReapplyProcAssignOnRelease(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
                                   uint64_t now);
+  Status ApplySvForce(const ir::SimDesign& design, StateBuffer& state,
+                      const ir::ForceReleaseIrStmt& node, const std::vector<Logic4>& locals,
+                      uint64_t now, ProcessId driver);
+  Status ApplySvRelease(const ir::SimDesign& design, StateBuffer& state,
+                        const ir::ForceReleaseIrStmt& node, const std::vector<Logic4>& locals,
+                        uint64_t now, ProcessId driver);
+  void ReevalDynamicForcesOnDepChange(const ir::SimDesign& design, StateBuffer& state,
+                                      SignalId dep_sig, uint64_t now);
   std::optional<uint32_t> EvalArrayLinearIndex(const ir::SimDesign& design,
                                                const StateBuffer& state, const ir::SimArray& arr,
                                                const std::vector<ir::IrExprPtr>& idx_exprs,
@@ -840,6 +862,7 @@ struct Kernel::Impl {
   void FlushMonitorPostponed(const ir::SimDesign& design, const StateBuffer& state, uint64_t now);
   void ExecProgramExit(const ir::SimDesign& design, ProcessId pid);
   void CheckProgramAutoExit(const ir::SimDesign& design, ProcessId finished_pid);
+  bool PollCondWaiters(const ir::SimDesign& design, const StateBuffer& state, uint64_t now);
   Result<bool> StepReactiveRegionSet(const ir::SimDesign& design, StateBuffer& state, uint64_t now,
                                      const std::filesystem::path& work_dir,
                                      const RunSliceOpts& slice, uint64_t& deltas_this_slice,

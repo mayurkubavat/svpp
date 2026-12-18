@@ -331,8 +331,19 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                 .loc = expr.loc,
             });
           }
-          // Named event `.triggered` property!
+          // Sequence `.triggered` endpoint (IEEE 1800-2023 §16.9.11 / §9.4.2.4) or named event
+          // `.triggered`!
           if (node.member == "triggered") {
+            if (sidx.has_value()) {
+              SVPP_ASSIGN_OR_RETURN(const auto seq_mon, LowerSequenceEvent(*node.base, *sidx, fb));
+              if (seq_mon.has_value()) {
+                ir::SysFuncIrExpr sf;
+                sf.kind = ir::SysFuncKind::kSeqTriggered;
+                sf.args.push_back(MakeConstU32(*seq_mon, expr.loc));
+                return std::make_unique<ir::IrExpr>(
+                    ir::IrExpr{.node = std::move(sf), .loc = expr.loc});
+              }
+            }
             SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr recv,
                                   LowerExpr(*node.base, sidx, fb, nullptr, pkg_ctx));
             return std::make_unique<ir::IrExpr>(ir::IrExpr{

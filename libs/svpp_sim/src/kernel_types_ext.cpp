@@ -191,7 +191,8 @@ Kernel::Impl::ExprTypeInfo Kernel::Impl::InferExprTypeInfo(
           if (node.kind == ir::SysFuncKind::kOneHot || node.kind == ir::SysFuncKind::kOneHot0 ||
               node.kind == ir::SysFuncKind::kIsUnknown || node.kind == ir::SysFuncKind::kRose ||
               node.kind == ir::SysFuncKind::kFell || node.kind == ir::SysFuncKind::kStable ||
-              node.kind == ir::SysFuncKind::kChanged) {
+              node.kind == ir::SysFuncKind::kChanged ||
+              node.kind == ir::SysFuncKind::kSeqTriggered) {
             return {.width = 1u, .is_signed = false};
           }
           return {.width = 32u, .is_signed = true};

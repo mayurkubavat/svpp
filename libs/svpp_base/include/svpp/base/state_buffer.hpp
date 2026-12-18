@@ -162,8 +162,19 @@ class StateBuffer {
   /// Applies a procedural `force` override on `id`, returning `true` if effective value changed.
   [[nodiscard]] Result<bool> Force(SignalId id, const Logic4& value);
 
+  /// Applies a procedural `force` override on bit slice `[lsb, lsb + width)` of `id`.
+  [[nodiscard]] Result<bool> ForceSlice(SignalId id, uint32_t lsb, uint32_t width,
+                                        const Logic4& value);
+
   /// Releases any procedural `force` on `id`, returning `true` if effective value changed.
-  [[nodiscard]] Result<bool> Release(SignalId id);
+  /// When `hold_forced_value` is true (IEEE 1800-2023 §10.6.2 variable `release` without an active
+  /// procedural `assign`), the forced bits are committed into the underlying driven value before
+  /// clearing the force mask so the variable holds its forced value until the next assignment.
+  [[nodiscard]] Result<bool> Release(SignalId id, bool hold_forced_value = false);
+
+  /// Releases procedural `force` on bit slice `[lsb, lsb + width)` of `id`.
+  [[nodiscard]] Result<bool> ReleaseSlice(SignalId id, uint32_t lsb, uint32_t width,
+                                          bool hold_forced_value = false);
 
   /// Reads unpacked array element `flat_index` (out-of-bounds returns X/0 per IEEE 1800 §7.4.6).
   [[nodiscard]] Result<Logic4> ReadArrayElem(ArrayId id, uint32_t flat_index) const;

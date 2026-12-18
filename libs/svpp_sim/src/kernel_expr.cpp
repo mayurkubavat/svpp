@@ -993,6 +993,21 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
             case ir::SysFuncKind::kStable:
             case ir::SysFuncKind::kChanged:
               return EvalSampledValueFunc(design, state, node, locals, now, rec_depth);
+            case ir::SysFuncKind::kSeqTriggered: {
+              bool matched_now = false;
+              if (!node.args.empty() && node.args[0] != nullptr) {
+                const EvalVal idv =
+                    EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
+                const auto mid = static_cast<uint32_t>(idv.logic.ToU64().value_or(UINT32_MAX));
+                if (mid < sva_monitors.size() &&
+                    sva_monitors[mid].last_event_match_time.has_value() &&
+                    *sva_monitors[mid].last_event_match_time == now) {
+                  matched_now = true;
+                }
+              }
+              return EvalVal{.is_string = false,
+                             .logic = Logic4::FromU64(1, matched_now ? 1u : 0u, false)};
+            }
             case ir::SysFuncKind::kRealtime:
             case ir::SysFuncKind::kItor:
             case ir::SysFuncKind::kRtoi:

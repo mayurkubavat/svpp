@@ -275,44 +275,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
               .loc = stmt.loc,
           });
         } else if constexpr (std::is_same_v<T, lang::ForceReleaseStmt>) {
-          const ForbidAssignmentExpr restrict_assignment(fb);
-          SVPP_ASSIGN_OR_RETURN(ir::IrLvalue lhs, LowerLvalue(*node.lhs, sidx, fb));
-          if (node.kind == lang::ForceReleaseStmt::Kind::kAssign ||
-              node.kind == lang::ForceReleaseStmt::Kind::kDeassign) {
-            SVPP_RETURN_IF_ERROR(CheckProceduralTarget(lhs, node.lhs->loc));
-          }
-          const auto* sl = std::get_if<ir::SignalLval>(&lhs.target);
-          if (sl == nullptr) {
-            return std::unexpected(
-                Error::Make(ErrorCode::kElaboration,
-                            "force/release/assign/deassign target must be a signal", stmt.loc));
-          }
-          ir::IrExprPtr rhs;
-          std::vector<SignalId> rhs_reads;
-          if (node.rhs != nullptr) {
-            SVPP_ASSIGN_OR_RETURN(rhs, LowerExpr(*node.rhs, sidx, fb, nullptr, pkg_ctx));
-            CollectExprReads(*rhs, rhs_reads);
-            std::ranges::sort(rhs_reads);
-            rhs_reads.erase(std::ranges::unique(rhs_reads).begin(), rhs_reads.end());
-          }
-          ir::ForceReleaseIrStmt::Kind fk = ir::ForceReleaseIrStmt::Kind::kForce;
-          if (node.kind == lang::ForceReleaseStmt::Kind::kRelease) {
-            fk = ir::ForceReleaseIrStmt::Kind::kRelease;
-          } else if (node.kind == lang::ForceReleaseStmt::Kind::kAssign) {
-            fk = ir::ForceReleaseIrStmt::Kind::kAssign;
-          } else if (node.kind == lang::ForceReleaseStmt::Kind::kDeassign) {
-            fk = ir::ForceReleaseIrStmt::Kind::kDeassign;
-          }
-          return std::make_unique<ir::IrStmt>(ir::IrStmt{
-              .node =
-                  ir::ForceReleaseIrStmt{
-                      .kind = fk,
-                      .signal = sl->signal,
-                      .rhs = std::move(rhs),
-                      .rhs_reads = std::move(rhs_reads),
-                  },
-              .loc = stmt.loc,
-          });
+          return LowerForceReleaseStmt(node, stmt.loc, sidx, fb, pkg_ctx);
         } else if constexpr (std::is_same_v<T, lang::ExprStmt>) {
           return LowerExprAsStmt(*node.expr, sidx, fb, pkg_ctx);
         } else if constexpr (std::is_same_v<T, lang::IfStmt>) {

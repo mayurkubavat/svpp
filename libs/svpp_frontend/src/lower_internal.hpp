@@ -425,6 +425,11 @@ class Lowerer {
   Result<ir::IrStmtPtr> LowerWaitOrderStmt(const lang::WaitOrderStmt& node, SourceLoc loc,
                                            std::optional<size_t> sidx, LocalFrameBuilder* fb,
                                            const std::string& pkg_ctx);
+  Result<ir::IrStmtPtr> LowerForceReleaseStmt(const lang::ForceReleaseStmt& node, SourceLoc loc,
+                                              std::optional<size_t> sidx, LocalFrameBuilder* fb,
+                                              const std::string& pkg_ctx);
+  [[nodiscard]] std::optional<ir::IrLvalue> TryLowerHierarchicalSignalLvalue(
+      const lang::MemberExpr& mem, std::optional<size_t> sidx, LocalFrameBuilder* fb) const;
   [[nodiscard]] static bool IsProcessScopeIdent(const lang::IdentExpr& id) noexcept;
   [[nodiscard]] static std::optional<int64_t> LookupProcessStateEnum(
       const lang::IdentExpr& id) noexcept;
@@ -728,6 +733,7 @@ class Lowerer {
   std::vector<ir::SimProcess> static_stream_inits_;
   std::vector<std::unordered_map<std::string, lang::ResolvedType>> class_field_types_;
   std::vector<ConstraintReduceCtx> reduce_ctx_stack_;
+  std::unordered_map<std::string, uint32_t> seq_event_monitors_;
 };
 
 }  // namespace svpp::frontend::detail

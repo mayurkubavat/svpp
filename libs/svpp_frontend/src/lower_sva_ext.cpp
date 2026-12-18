@@ -809,26 +809,67 @@ Result<ir::SvaPropNodePtr> Lowerer::LowerSvaPropNode(
 // sampling does not depend on when the procedural statement starts waiting.
 Result<std::optional<uint32_t>> Lowerer::LowerSequenceEvent(const lang::Expr& expr, size_t sidx,
                                                             const LocalFrameBuilder* caller) {
-  const ScopeContext& ctx = scopes_[sidx];
-  const auto* call = std::get_if<lang::CallExpr>(&expr.node);
-  if (ctx.elab->sva_decls.empty() || (call != nullptr && call->callee == nullptr)) {
+  const lang::Expr* target = &expr;
+  if (const auto* mem = std::get_if<lang::MemberExpr>(&target->node);
+      mem != nullptr && mem->member == "triggered" && mem->base != nullptr) {
+    target = mem->base.get();
+  } else if (const auto* tcall = std::get_if<lang::CallExpr>(&target->node);
+             tcall != nullptr && tcall->args.empty() && tcall->callee != nullptr) {
+    if (const auto* tmem = std::get_if<lang::MemberExpr>(&tcall->callee->node);
+        tmem != nullptr && tmem->member == "triggered" && tmem->base != nullptr) {
+      target = tmem->base.get();
+    }
+  }
+  size_t seq_sidx = sidx;
+  std::string seq_name;
+  const lang::CallExpr* call = std::get_if<lang::CallExpr>(&target->node);
+  const lang::Expr* callee_expr = (call == nullptr) ? target : call->callee.get();
+  if (callee_expr == nullptr) {
     return std::nullopt;
   }
-  const auto* id = std::get_if<lang::IdentExpr>(call == nullptr ? &expr.node : &call->callee->node);
-  if (id == nullptr || !id->package_scope.empty() ||
-      (caller != nullptr &&
-       (caller->slot_by_name.contains(id->name) || caller->static_signals.contains(id->name)))) {
+  lang::Expr synth_ident;
+  const lang::Expr* clone_target = target;
+  if (const auto* id = std::get_if<lang::IdentExpr>(&callee_expr->node); id != nullptr) {
+    if (!id->package_scope.empty() ||
+        (caller != nullptr &&
+         (caller->slot_by_name.contains(id->name) || caller->static_signals.contains(id->name)))) {
+      return std::nullopt;
+    }
+    seq_name = id->name;
+  } else if (const auto* hmem = std::get_if<lang::MemberExpr>(&callee_expr->node);
+             hmem != nullptr && hmem->base != nullptr && call == nullptr) {
+    const auto hier_sidx = ResolveHierarchicalScopeTarget(*hmem->base, sidx, caller);
+    if (!hier_sidx.has_value() || *hier_sidx >= scopes_.size()) {
+      return std::nullopt;
+    }
+    seq_sidx = *hier_sidx;
+    seq_name = hmem->member;
+    synth_ident.node = lang::IdentExpr{.name = seq_name};
+    synth_ident.loc = expr.loc;
+    clone_target = &synth_ident;
+  } else {
+    return std::nullopt;
+  }
+  const ScopeContext& ctx = scopes_[seq_sidx];
+  if (ctx.elab->sva_decls.empty()) {
     return std::nullopt;
   }
   const auto& decls = ctx.elab->sva_decls;
   const auto it = std::ranges::find_if(
-      decls, [&](const auto* decl) { return decl->is_sequence && decl->name == id->name; });
+      decls, [&](const auto* decl) { return decl->is_sequence && decl->name == seq_name; });
   if (it == decls.end()) {
     return std::nullopt;
   }
   if ((call == nullptr ? 0u : call->args.size()) != (*it)->formal_args.size()) {
     return std::unexpected(
         Error::Make(ErrorCode::kElaboration, "wrong argument count for sequence event", expr.loc));
+  }
+  const bool argless = (call == nullptr || call->args.empty());
+  const std::string cache_key = argless ? fmt::format("{}:{}", seq_sidx, seq_name) : std::string{};
+  if (argless) {
+    if (const auto cit = seq_event_monitors_.find(cache_key); cit != seq_event_monitors_.end()) {
+      return cit->second;
+    }
   }
   std::unordered_map<std::string, const lang::SvaNamedDecl*> named_decls;
   for (const auto* decl : decls) {
@@ -842,7 +883,7 @@ Result<std::optional<uint32_t>> Lowerer::LowerSequenceEvent(const lang::Expr& ex
   std::optional<lang::EventControl> inferred_clk;
   lang::SvaSeqExpr instance;
   SvaExprClone cloner{.event_caller = caller, .event_frame = &frame};
-  instance.expr = cloner.CloneAndSubstExpr(expr, {});
+  instance.expr = cloner.CloneAndSubstExpr(*clone_target, {});
   if (cloner.automatic_arg != nullptr) {
     return std::unexpected(Error::Make(ErrorCode::kElaboration,
                                        "sequence event arguments must be static (IEEE §9.4.2.4)",
@@ -850,8 +891,8 @@ Result<std::optional<uint32_t>> Lowerer::LowerSequenceEvent(const lang::Expr& ex
   }
   instance.loc = expr.loc;
   SVPP_ASSIGN_OR_RETURN(monitor.event_sequence,
-                        LowerSvaSeqNode(instance, sidx, &frame, named_decls, {}, inferred_clk));
-  const auto clock = ResolveSampledFuncClock(inferred_clk ? &*inferred_clk : nullptr, sidx);
+                        LowerSvaSeqNode(instance, seq_sidx, &frame, named_decls, {}, inferred_clk));
+  const auto clock = ResolveSampledFuncClock(inferred_clk ? &*inferred_clk : nullptr, seq_sidx);
   if (!clock.has_value()) {
     return std::unexpected(
         Error::Make(ErrorCode::kElaboration, "sequence event requires a clock", expr.loc));
@@ -861,6 +902,9 @@ Result<std::optional<uint32_t>> Lowerer::LowerSequenceEvent(const lang::Expr& ex
   const auto index = static_cast<uint32_t>(design_.assertions.size());
   monitor.id = index;
   design_.assertions.push_back(std::move(monitor));
+  if (argless) {
+    seq_event_monitors_.emplace(cache_key, index);
+  }
   return index;
 }
 

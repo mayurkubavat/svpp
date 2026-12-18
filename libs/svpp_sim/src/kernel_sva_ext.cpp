@@ -827,10 +827,16 @@ void Kernel::Impl::EvaluatePendingSvaTicksFull(const ir::SimDesign& design, Stat
           return !step.alive;
         });
         if (matched) {
+          mon.last_event_match_time = now;
           for (ProcessId pid : mon.event_waiters) {
-            if (procs[pid.Index()].waiting_event) {
+            if (pid.Index() < procs.size() && !procs[pid.Index()].finished &&
+                !procs[pid.Index()].killed && procs[pid.Index()].waiting_event) {
               procs[pid.Index()].waiting_event = false;
-              EnqueueActive(pid);
+              if (procs[pid.Index()].suspended) {
+                procs[pid.Index()].resume_pending = true;
+              } else {
+                EnqueueActive(pid);
+              }
             }
           }
           mon.event_waiters.clear();
