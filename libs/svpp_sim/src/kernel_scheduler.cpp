@@ -90,6 +90,7 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
   impl_->InitProgramAndSvaRuntime(design_);
   impl_->InitXPropRuntime(design_);
   impl_->InitGlsTiming(design_);
+  impl_->InitProfiler(design_, options_);
 
   const uint32_t parts = (options_.backend == BackendKind::kCpuParallel)
                              ? std::max<uint32_t>(1, options_.threads)
@@ -220,6 +221,7 @@ Status Kernel::Impl::EnsureInitialized() {
           state.ReadEffective(SignalId(static_cast<uint32_t>(i))).value_or(Logic4::AllX(1)));
     }
     vcd.WriteInitial(0, init_vals);
+    vcd.WriteInitialArrays(design, state);
   }
 
   if (gls_timing != nullptr) {
@@ -256,6 +258,7 @@ Status Kernel::Impl::RunFinalBlocksIfNeeded() {
   }
 
   FlushAndCloseOutputs();
+  FlushProfilerOutputIfConfigured();
 
   if (owner_kernel_->lp_ != nullptr) {
     SVPP_RETURN_IF_ERROR(owner_kernel_->lp_->OnPostStop(state));
@@ -443,7 +446,19 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
 
         // Evaluate pure combinational wave (adaptive scalar / persistent spin-barrier parallel).
         if (!comb_wave.empty()) {
+          const auto t0 = profiler_enabled ? std::chrono::steady_clock::now()
+                                           : std::chrono::steady_clock::time_point{};
           SVPP_RETURN_IF_ERROR(RunParallelCombWave(design, state, comb_wave, now));
+          if (profiler_enabled) {
+            const auto dt =
+                static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                          std::chrono::steady_clock::now() - t0)
+                                          .count());
+            const uint64_t per_p = dt / std::max<size_t>(1u, comb_wave.size());
+            for (ProcessId cpid : comb_wave) {
+              RecordProcessProfile(cpid, per_p);
+            }
+          }
           if (runtime_error.has_value()) {
             return std::unexpected(*runtime_error);
           }
@@ -464,7 +479,15 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
           log.Clear();
           for (ProcessId pid : fallback_comb_wave) {
             const ir::SimProcess& proc = design.processes[pid.Index()];
+            const auto t0 = profiler_enabled ? std::chrono::steady_clock::now()
+                                             : std::chrono::steady_clock::time_point{};
             EvalCombinationalIntoLog(design, state, proc, now, log);
+            if (profiler_enabled) {
+              RecordProcessProfile(
+                  pid, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                 std::chrono::steady_clock::now() - t0)
+                                                 .count()));
+            }
             if (runtime_error.has_value() || stop_requested) {
               break;
             }
@@ -565,7 +588,15 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
               }
             }
           }
+          const auto t0 = profiler_enabled ? std::chrono::steady_clock::now()
+                                           : std::chrono::steady_clock::time_point{};
           SVPP_RETURN_IF_ERROR(RunProceduralProcess(design, state, pid, now, options.work_dir));
+          if (profiler_enabled) {
+            RecordProcessProfile(
+                pid, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                               std::chrono::steady_clock::now() - t0)
+                                               .count()));
+          }
           if (runtime_error.has_value()) {
             return std::unexpected(*runtime_error);
           }

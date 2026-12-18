@@ -106,6 +106,24 @@ inline Logic4 ExtractBitSlice(const Logic4& full, uint32_t lsb, uint32_t width,
   return out;
 }
 
+/// Returns false if IEEE 1735-2014 IP protection rights forbid VPI introspection of `obj`.
+inline bool IsHandleVpiAllowed(const ir::SimDesign& design, const HandleObj& obj) noexcept {
+  switch (obj.kind) {
+    case HandleKind::kSignal:
+    case HandleKind::kBitSelect:
+    case HandleKind::kStructMember:
+      return design.IsSignalVpiAllowed(SignalId(obj.index));
+    case HandleKind::kArray:
+    case HandleKind::kArraySlice:
+    case HandleKind::kArrayWord:
+      return design.IsArrayVpiAllowed(ArrayId(obj.index));
+    case HandleKind::kParameter:
+      return design.IsScopeVpiAllowed(ScopeId(obj.index));
+    default:
+      return true;
+  }
+}
+
 struct VpiSession::Impl final : public sim::PhaseHook, public sim::VpiCheckpointHook {
   static constexpr size_t kStrRingSize = 512;
   static constexpr size_t kVecRingSize = 128;

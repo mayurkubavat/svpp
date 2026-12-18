@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -415,7 +416,16 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
     req.object_id = ObjectId::Invalid();
     req.adhoc_fields = re.std_target_decls;
     req.rng_seed = NextProcessSolveSeed(current_proc_);
+    const auto t0 = profiler_enabled ? std::chrono::steady_clock::now()
+                                     : std::chrono::steady_clock::time_point{};
     auto res = solver.Solve(req);
+    if (profiler_enabled) {
+      RecordConstraintProfile(
+          "std::randomize", res.has_value() && res->sat,
+          static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - t0)
+                                    .count()));
+    }
     if (!res.has_value()) {
       runtime_error = std::move(res).error();
       stop_requested = true;
@@ -743,7 +753,16 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
   }
 
   // 3. Call ConstraintSolver::Solve().
+  const auto t0 =
+      profiler_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   auto res = solver.Solve(req);
+  if (profiler_enabled) {
+    RecordConstraintProfile(
+        cdef.name, res.has_value() && res->sat,
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count()));
+  }
   if (!res.has_value()) {
     runtime_error = std::move(res).error();
     stop_requested = true;

@@ -253,7 +253,8 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
     if (debugger.HasActiveBreakpoints() && cur_stmt->loc.IsKnown()) {
       if (skip_line_bp_once.has_value() && *skip_line_bp_once == cur_stmt->loc) {
         skip_line_bp_once.reset();
-      } else if (auto hit = debugger.CheckLineHit(design, cur_stmt->loc, now, current_delta);
+      } else if (auto hit =
+                     debugger.CheckLineHit(design, cur_stmt->loc, now, current_delta, &state);
                  hit.has_value()) {
         procs[pid.Index()].frames.push_back(
             ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = cur_stmt});
@@ -749,6 +750,8 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
             ExecFileIoStmt(design, state, node, procs[pid.Index()].locals, now, pid);
           } else if constexpr (std::is_same_v<T, ir::TimeSysTaskIrStmt>) {
             ExecTimeSysTask(design, state, node, procs[pid.Index()].locals, now);
+          } else if constexpr (std::is_same_v<T, ir::DumpControlIrStmt>) {
+            ExecDumpControlStmt(design, state, node, procs[pid.Index()].locals, now);
           } else if constexpr (std::is_same_v<T, ir::TriggerEventIrStmt>) {
             // IEEE 1800-2023 §15.5.1: `-> ev` (immediate) vs `->> [#delay] ev` (NBA region).
             uint32_t h = 0u;
@@ -936,6 +939,29 @@ void Kernel::Impl::FinishTaskCallFrame(const ir::SimDesign& design, StateBuffer&
       }
     }
   }
+}
+
+const std::vector<ir::LocalSlotMeta>* Kernel::Impl::ActiveLocalMetasForProc(
+    const ir::SimDesign& design, ProcessId pid) const {
+  const auto& frames = procs[pid.Index()].frames;
+  for (const auto& frame : std::views::reverse(frames)) {
+    if (frame.kind == ExecFrame::Kind::kTaskCall &&
+        frame.subprogram_id < design.subprograms.size()) {
+      return &design.subprograms[frame.subprogram_id].locals;
+    }
+  }
+  if (const auto origin_sub = procs[pid.Index()].origin_subprogram_id;
+      origin_sub.has_value() && *origin_sub < design.subprograms.size()) {
+    return &design.subprograms[*origin_sub].locals;
+  }
+  ProcessId cur = pid;
+  for (uint32_t guard = 0; guard < 32u && cur.IsValid(); ++guard) {
+    if (cur.Index() < design.processes.size()) {
+      return &design.processes[cur.Index()].locals;
+    }
+    cur = procs[cur.Index()].parent_proc;
+  }
+  return nullptr;
 }
 
 }  // namespace svpp::sim

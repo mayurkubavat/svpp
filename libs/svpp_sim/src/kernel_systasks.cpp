@@ -90,6 +90,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(
   std::vector<uint32_t>* saved_shared_cells = current_shared_cells_;
   const std::string_view saved_sub_path = current_subprogram_full_path_;
   const std::optional<uint32_t> saved_sub_id = current_subprogram_id_;
+  const ScopeId saved_exec_scope = current_exec_scope_;
   const auto* saved_refs = active_ref_bindings_;
   current_local_metas_ = &sub.locals;
   caller_locals_for_calls_ = &flocs;
@@ -97,6 +98,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(
   current_shared_cells_ = &flocs_shared_cells;
   current_subprogram_full_path_ = sub.full_path;
   current_subprogram_id_ = call.subprogram_id;
+  if (sub.owner_scope.IsValid()) {
+    current_exec_scope_ = sub.owner_scope;
+  }
   active_ref_bindings_ = ref_bindings.empty() ? nullptr : &ref_bindings;
   for (const ir::IrStmtPtr& st : sub.body) {
     ExecSyncStmt(design, state, *st, sub, flocs, now, rec_depth + 1, returned, broke, continued);
@@ -108,6 +112,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(
     flocs = SnapshotEffectiveLocals(flocs, flocs_shared_cells);
   }
   active_ref_bindings_ = saved_refs;
+  current_exec_scope_ = saved_exec_scope;
   current_subprogram_id_ = saved_sub_id;
   current_subprogram_full_path_ = saved_sub_path;
   current_shared_cells_ = saved_shared_cells;
@@ -543,6 +548,8 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
           }
         } else if constexpr (std::is_same_v<T, ir::TimeSysTaskIrStmt>) {
           ExecTimeSysTask(design, state, node, locals, now);
+        } else if constexpr (std::is_same_v<T, ir::DumpControlIrStmt>) {
+          ExecDumpControlStmt(design, state, node, locals, now);
         } else if constexpr (std::is_same_v<T, ir::ForceReleaseIrStmt>) {
           if (mut_state_for_calls_ != nullptr) {
             if (node.kind == ir::ForceReleaseIrStmt::Kind::kForce && node.rhs != nullptr) {

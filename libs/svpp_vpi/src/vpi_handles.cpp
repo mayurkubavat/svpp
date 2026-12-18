@@ -538,17 +538,39 @@ vpiHandle vpi_handle_by_name(const PLI_BYTE8* name, vpiHandle scope) {
     return git->second;
   }
   if (const auto sid = ctx->design.FindSignal(full_name); sid.has_value()) {
+    if (!ctx->design.IsSignalVpiAllowed(*sid)) {
+      ctx->RecordError(vpiError, "VPI_IP_PROTECTED",
+                       "VPI access denied by IEEE 1735 IP protection rights");
+      return nullptr;
+    }
     return ctx->signal_handles[static_cast<uint32_t>(sid->Index())];
   }
   if (const auto ait = ctx->design.array_by_path.find(full_name);
       ait != ctx->design.array_by_path.end()) {
+    if (!ctx->design.IsArrayVpiAllowed(ait->second)) {
+      ctx->RecordError(vpiError, "VPI_IP_PROTECTED",
+                       "VPI access denied by IEEE 1735 IP protection rights");
+      return nullptr;
+    }
     return ctx->array_handles[static_cast<uint32_t>(ait->second.Index())];
   }
   if (const auto scit = ctx->design.scope_by_path.find(full_name);
       scit != ctx->design.scope_by_path.end()) {
+    const svpp::ir::SimScope& target_sc = ctx->design.scopes[scit->second.Index()];
+    if (target_sc.parent.IsValid() && !ctx->design.IsScopeVpiAllowed(target_sc.parent)) {
+      ctx->RecordError(vpiError, "VPI_IP_PROTECTED",
+                       "VPI internal sub-scope access denied by IEEE 1735 IP protection rights");
+      return nullptr;
+    }
     return ctx->scope_handles[static_cast<uint32_t>(scit->second.Index())];
   }
   if (const auto pit = ctx->param_by_path.find(full_name); pit != ctx->param_by_path.end()) {
+    const auto* pobj = static_cast<const svpp::vpi::HandleObj*>(pit->second);
+    if (pobj != nullptr && !svpp::vpi::IsHandleVpiAllowed(ctx->design, *pobj)) {
+      ctx->RecordError(vpiError, "VPI_IP_PROTECTED",
+                       "VPI parameter access denied by IEEE 1735 IP protection rights");
+      return nullptr;
+    }
     return pit->second;
   }
   // Support direct `path.struct_sig.field` lookup when queried from root/module scope.
@@ -592,47 +614,54 @@ vpiHandle vpi_iterate(PLI_INT32 type, vpiHandle refHandle) {
     if (ref->kind == svpp::vpi::HandleKind::kScope && ref->index < ctx->design.scopes.size()) {
       const svpp::ir::SimScope& sc = ctx->design.scopes[ref->index];
       if (type == vpiModule || type == vpiInternalScope || type == vpiInstance) {
-        for (svpp::ScopeId cid : sc.children) {
-          items.push_back(ctx->scope_handles[static_cast<uint32_t>(cid.Index())]);
+        if (ctx->design.IsScopeVpiAllowed(sc.id)) {
+          for (svpp::ScopeId cid : sc.children) {
+            items.push_back(ctx->scope_handles[static_cast<uint32_t>(cid.Index())]);
+          }
+          if (type == vpiInternalScope || type == vpiInstance) {
+            for (uint32_t aid : ctx->scope_gen_arrays[ref->index]) {
+              items.push_back(ctx->gen_array_handles[aid]);
+            }
+          }
         }
-        if (type == vpiInternalScope || type == vpiInstance) {
+      } else if (type == vpiGenScopeArray) {
+        if (ctx->design.IsScopeVpiAllowed(sc.id)) {
           for (uint32_t aid : ctx->scope_gen_arrays[ref->index]) {
             items.push_back(ctx->gen_array_handles[aid]);
           }
         }
-      } else if (type == vpiGenScopeArray) {
-        for (uint32_t aid : ctx->scope_gen_arrays[ref->index]) {
-          items.push_back(ctx->gen_array_handles[aid]);
-        }
       } else if (type == vpiNet) {
         for (svpp::SignalId sid : sc.signals) {
           if (!ctx->signal_in_gen_scope[sid.Index()] &&
-              ctx->design.signals[sid.Index()].net_kind != svpp::NetKind::kVar) {
+              ctx->design.signals[sid.Index()].net_kind != svpp::NetKind::kVar &&
+              ctx->design.IsSignalVpiAllowed(sid)) {
             items.push_back(ctx->signal_handles[static_cast<uint32_t>(sid.Index())]);
           }
         }
       } else if (type == vpiReg || type == vpiVariables) {
         for (svpp::SignalId sid : sc.signals) {
           if (!ctx->signal_in_gen_scope[sid.Index()] &&
-              ctx->design.signals[sid.Index()].net_kind == svpp::NetKind::kVar) {
+              ctx->design.signals[sid.Index()].net_kind == svpp::NetKind::kVar &&
+              ctx->design.IsSignalVpiAllowed(sid)) {
             items.push_back(ctx->signal_handles[static_cast<uint32_t>(sid.Index())]);
           }
         }
       } else if (type == vpiPort) {
         for (svpp::SignalId sid : sc.signals) {
-          if (!ctx->signal_in_gen_scope[sid.Index()] && ctx->design.signals[sid.Index()].is_port) {
+          if (!ctx->signal_in_gen_scope[sid.Index()] && ctx->design.signals[sid.Index()].is_port &&
+              ctx->design.IsSignalVpiAllowed(sid)) {
             items.push_back(ctx->signal_handles[static_cast<uint32_t>(sid.Index())]);
           }
         }
       } else if (type == vpiParameter) {
-        if (ref->index < ctx->scope_param_handles.size()) {
+        if (ctx->design.IsScopeVpiAllowed(sc.id) && ref->index < ctx->scope_param_handles.size()) {
           for (vpiHandle ph : ctx->scope_param_handles[ref->index]) {
             items.push_back(ph);
           }
         }
       } else if (type == vpiRegArray || type == vpiNetArray || type == vpiMemory) {
         for (svpp::ArrayId aid : sc.arrays) {
-          if (!ctx->array_in_gen_scope[aid.Index()]) {
+          if (!ctx->array_in_gen_scope[aid.Index()] && ctx->design.IsArrayVpiAllowed(aid)) {
             items.push_back(ctx->array_handles[static_cast<uint32_t>(aid.Index())]);
           }
         }
@@ -940,6 +969,9 @@ PLI_BYTE8* vpi_get_str(PLI_INT32 property, vpiHandle object) {
   const auto* obj = static_cast<const svpp::vpi::HandleObj*>(object);
   if (!obj->in_use) {
     return ctx->InternStr("");
+  }
+  if (!svpp::vpi::IsHandleVpiAllowed(ctx->design, *obj)) {
+    return ctx->InternStr("<protected>");
   }
 
   switch (obj->kind) {

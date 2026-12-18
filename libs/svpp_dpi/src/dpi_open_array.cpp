@@ -279,9 +279,44 @@ void RetainOpenArrayAbiSymbols() noexcept {
   anchor ^= reinterpret_cast<uintptr_t>(&svGetBitArrElem1VecVal);
   anchor ^= reinterpret_cast<uintptr_t>(&svPutLogicArrElem1VecVal);
   anchor ^= reinterpret_cast<uintptr_t>(&svGetLogicArrElem1VecVal);
+  anchor ^= reinterpret_cast<uintptr_t>(&svPutBitArrElem2VecVal);
+  anchor ^= reinterpret_cast<uintptr_t>(&svGetBitArrElem2VecVal);
+  anchor ^= reinterpret_cast<uintptr_t>(&svPutLogicArrElem2VecVal);
+  anchor ^= reinterpret_cast<uintptr_t>(&svGetLogicArrElem2VecVal);
+  anchor ^= reinterpret_cast<uintptr_t>(&svPutBitArrElem3VecVal);
+  anchor ^= reinterpret_cast<uintptr_t>(&svGetBitArrElem3VecVal);
+  anchor ^= reinterpret_cast<uintptr_t>(&svPutLogicArrElem3VecVal);
+  anchor ^= reinterpret_cast<uintptr_t>(&svGetLogicArrElem3VecVal);
+  anchor ^= reinterpret_cast<uintptr_t>(&svPutLogicArrElemVecVal);
+  anchor ^= reinterpret_cast<uintptr_t>(&svGetLogicArrElemVecVal);
 }
 
 }  // namespace svpp::dpi::detail
+
+namespace svpp::dpi {
+
+void ScopedOpenArrayHandle::BoxDeleter::operator()(void* p) const noexcept {
+  delete static_cast<detail::OpenArrayBox*>(p);
+}
+
+ScopedOpenArrayHandle::ScopedOpenArrayHandle(const sim::DpiOpenArrayData& data)
+    : box_(new detail::OpenArrayBox()) {
+  detail::MarshalOpenArrayToBox(data, *static_cast<detail::OpenArrayBox*>(box_.get()));
+}
+
+ScopedOpenArrayHandle::~ScopedOpenArrayHandle() = default;
+
+svOpenArrayHandle ScopedOpenArrayHandle::Handle() const noexcept {
+  return box_.get();
+}
+
+void ScopedOpenArrayHandle::CopyBackTo(sim::DpiOpenArrayData& dst) const {
+  if (box_ != nullptr) {
+    detail::MarshalBoxToOpenArray(*static_cast<const detail::OpenArrayBox*>(box_.get()), dst);
+  }
+}
+
+}  // namespace svpp::dpi
 
 extern "C" {
 
@@ -654,6 +689,188 @@ void svGetLogicArrElem1VecVal(svLogicVecVal* d, const svOpenArrayHandle s, int i
     return;
   }
   std::memcpy(d, ptr, nbytes);
+}
+
+static void PutBitVecAtPtr(svpp::dpi::detail::OpenArrayBox* box, void* ptr,
+                           const svBitVecVal* s) noexcept {
+  if (box == nullptr || ptr == nullptr || s == nullptr) {
+    return;
+  }
+  if (box->elem_dpi_type == svpp::ir::DpiTypeKind::kBitScalar) {
+    *static_cast<svBit*>(ptr) = static_cast<svBit>(s[0] & 1u);
+    return;
+  }
+  if (box->elem_dpi_type == svpp::ir::DpiTypeKind::kLogicScalar) {
+    *static_cast<svLogic*>(ptr) = ((s[0] & 1u) != 0u) ? sv_1 : sv_0;
+    return;
+  }
+  const size_t nbytes = box->WordsPerElem() * sizeof(svBitVecVal);
+  if (box->elem_stride_bytes >= nbytes) {
+    std::memcpy(ptr, s, nbytes);
+  }
+}
+
+static void GetBitVecAtPtr(const svpp::dpi::detail::OpenArrayBox* box, const void* ptr,
+                           svBitVecVal* d) noexcept {
+  if (box == nullptr || ptr == nullptr || d == nullptr) {
+    return;
+  }
+  if (box->elem_dpi_type == svpp::ir::DpiTypeKind::kBitScalar) {
+    d[0] = static_cast<svBitVecVal>(*static_cast<const svBit*>(ptr) & 1u);
+    return;
+  }
+  if (box->elem_dpi_type == svpp::ir::DpiTypeKind::kLogicScalar) {
+    d[0] = (*static_cast<const svLogic*>(ptr) == sv_1) ? 1u : 0u;
+    return;
+  }
+  const size_t nbytes = box->WordsPerElem() * sizeof(svBitVecVal);
+  if (box->elem_stride_bytes >= nbytes) {
+    std::memcpy(d, ptr, nbytes);
+  }
+}
+
+static void PutLogicVecAtPtr(svpp::dpi::detail::OpenArrayBox* box, void* ptr,
+                             const svLogicVecVal* s) noexcept {
+  if (box == nullptr || ptr == nullptr || s == nullptr) {
+    return;
+  }
+  if (box->elem_dpi_type == svpp::ir::DpiTypeKind::kLogicScalar) {
+    const uint32_t a = s[0].aval & 1u;
+    const uint32_t b = s[0].bval & 1u;
+    *static_cast<svLogic*>(ptr) = static_cast<svLogic>((b << 1u) | a);
+    return;
+  }
+  if (box->elem_dpi_type == svpp::ir::DpiTypeKind::kBitScalar) {
+    *static_cast<svBit*>(ptr) = ((s[0].bval & 1u) == 0u && (s[0].aval & 1u) != 0u) ? sv_1 : sv_0;
+    return;
+  }
+  const size_t nbytes = box->WordsPerElem() * sizeof(svLogicVecVal);
+  if (box->elem_dpi_type == svpp::ir::DpiTypeKind::kLogicVec && box->elem_stride_bytes >= nbytes) {
+    std::memcpy(ptr, s, nbytes);
+  }
+}
+
+static void GetLogicVecAtPtr(const svpp::dpi::detail::OpenArrayBox* box, const void* ptr,
+                             svLogicVecVal* d) noexcept {
+  if (box == nullptr || ptr == nullptr || d == nullptr) {
+    return;
+  }
+  if (box->elem_dpi_type == svpp::ir::DpiTypeKind::kLogicScalar) {
+    const auto v = static_cast<uint32_t>(*static_cast<const svLogic*>(ptr));
+    d[0].aval = v & 1u;
+    d[0].bval = (v >> 1u) & 1u;
+    return;
+  }
+  if (box->elem_dpi_type == svpp::ir::DpiTypeKind::kBitScalar) {
+    d[0].aval = static_cast<uint32_t>(*static_cast<const svBit*>(ptr) & 1u);
+    d[0].bval = 0u;
+    return;
+  }
+  const size_t nbytes = box->WordsPerElem() * sizeof(svLogicVecVal);
+  if (box->elem_dpi_type == svpp::ir::DpiTypeKind::kLogicVec && box->elem_stride_bytes >= nbytes) {
+    std::memcpy(d, ptr, nbytes);
+  }
+}
+
+void svPutBitArrElem2VecVal(const svOpenArrayHandle d, const svBitVecVal* s, int indx1, int indx2) {
+  PutBitVecAtPtr(static_cast<svpp::dpi::detail::OpenArrayBox*>(d),
+                 svGetArrElemPtr2(d, indx1, indx2), s);
+}
+
+void svGetBitArrElem2VecVal(svBitVecVal* d, const svOpenArrayHandle s, int indx1, int indx2) {
+  GetBitVecAtPtr(static_cast<const svpp::dpi::detail::OpenArrayBox*>(s),
+                 svGetArrElemPtr2(s, indx1, indx2), d);
+}
+
+void svPutLogicArrElem2VecVal(const svOpenArrayHandle d, const svLogicVecVal* s, int indx1,
+                              int indx2) {
+  PutLogicVecAtPtr(static_cast<svpp::dpi::detail::OpenArrayBox*>(d),
+                   svGetArrElemPtr2(d, indx1, indx2), s);
+}
+
+void svGetLogicArrElem2VecVal(svLogicVecVal* d, const svOpenArrayHandle s, int indx1, int indx2) {
+  GetLogicVecAtPtr(static_cast<const svpp::dpi::detail::OpenArrayBox*>(s),
+                   svGetArrElemPtr2(s, indx1, indx2), d);
+}
+
+void svPutBitArrElem3VecVal(const svOpenArrayHandle d, const svBitVecVal* s, int indx1, int indx2,
+                            int indx3) {
+  PutBitVecAtPtr(static_cast<svpp::dpi::detail::OpenArrayBox*>(d),
+                 svGetArrElemPtr3(d, indx1, indx2, indx3), s);
+}
+
+void svGetBitArrElem3VecVal(svBitVecVal* d, const svOpenArrayHandle s, int indx1, int indx2,
+                            int indx3) {
+  GetBitVecAtPtr(static_cast<const svpp::dpi::detail::OpenArrayBox*>(s),
+                 svGetArrElemPtr3(s, indx1, indx2, indx3), d);
+}
+
+void svPutLogicArrElem3VecVal(const svOpenArrayHandle d, const svLogicVecVal* s, int indx1,
+                              int indx2, int indx3) {
+  PutLogicVecAtPtr(static_cast<svpp::dpi::detail::OpenArrayBox*>(d),
+                   svGetArrElemPtr3(d, indx1, indx2, indx3), s);
+}
+
+void svGetLogicArrElem3VecVal(svLogicVecVal* d, const svOpenArrayHandle s, int indx1, int indx2,
+                              int indx3) {
+  GetLogicVecAtPtr(static_cast<const svpp::dpi::detail::OpenArrayBox*>(s),
+                   svGetArrElemPtr3(s, indx1, indx2, indx3), d);
+}
+
+void svPutLogicArrElemVecVal(const svOpenArrayHandle d, const svLogicVecVal* s, int indx1, ...) {
+  if (d == nullptr || s == nullptr) {
+    return;
+  }
+  auto* box = static_cast<svpp::dpi::detail::OpenArrayBox*>(d);
+  if (box->dims.empty()) {
+    return;
+  }
+  size_t lin = 0;
+  if (!svpp::dpi::detail::NormalizeDimIndex(box->dims[0], indx1, lin)) {
+    return;
+  }
+  if (box->dims.size() > 1u) {
+    va_list ap;
+    va_start(ap, indx1);
+    for (size_t dim = 1u; dim < box->dims.size(); ++dim) {
+      size_t nd = 0;
+      if (!svpp::dpi::detail::NormalizeDimIndex(box->dims[dim], va_arg(ap, int), nd)) {
+        va_end(ap);
+        return;
+      }
+      lin = lin * box->dims[dim].count + nd;
+    }
+    va_end(ap);
+  }
+  PutLogicVecAtPtr(box, svpp::dpi::detail::ElemPtrAtLinear(box, lin), s);
+}
+
+void svGetLogicArrElemVecVal(svLogicVecVal* d, const svOpenArrayHandle s, int indx1, ...) {
+  if (d == nullptr || s == nullptr) {
+    return;
+  }
+  auto* box = static_cast<svpp::dpi::detail::OpenArrayBox*>(s);
+  if (box->dims.empty()) {
+    return;
+  }
+  size_t lin = 0;
+  if (!svpp::dpi::detail::NormalizeDimIndex(box->dims[0], indx1, lin)) {
+    return;
+  }
+  if (box->dims.size() > 1u) {
+    va_list ap;
+    va_start(ap, indx1);
+    for (size_t dim = 1u; dim < box->dims.size(); ++dim) {
+      size_t nd = 0;
+      if (!svpp::dpi::detail::NormalizeDimIndex(box->dims[dim], va_arg(ap, int), nd)) {
+        va_end(ap);
+        return;
+      }
+      lin = lin * box->dims[dim].count + nd;
+    }
+    va_end(ap);
+  }
+  GetLogicVecAtPtr(box, svpp::dpi::detail::ElemPtrAtLinear(box, lin), d);
 }
 
 }  // extern "C"

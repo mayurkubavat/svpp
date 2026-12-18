@@ -53,6 +53,25 @@ namespace svpp::dpi {
 [[nodiscard]] Logic4 SvBitVecToLogic4(const svBitVecVal* vec, uint32_t width,
                                       bool is_signed = false);
 
+/// RAII handle marshaling `sim::DpiOpenArrayData` to a live IEEE 1800 §35.5.6.1
+/// `svOpenArrayHandle`.
+class ScopedOpenArrayHandle {
+ public:
+  explicit ScopedOpenArrayHandle(const sim::DpiOpenArrayData& data);
+  ~ScopedOpenArrayHandle();
+  ScopedOpenArrayHandle(const ScopedOpenArrayHandle&) = delete;
+  ScopedOpenArrayHandle& operator=(const ScopedOpenArrayHandle&) = delete;
+
+  [[nodiscard]] svOpenArrayHandle Handle() const noexcept;
+  void CopyBackTo(sim::DpiOpenArrayData& dst) const;
+
+ private:
+  struct BoxDeleter {
+    void operator()(void* p) const noexcept;
+  };
+  std::unique_ptr<void, BoxDeleter> box_;
+};
+
 /// RAII wrapper around a dynamically loaded C/C++ DPI-C shared library (`dlopen`).
 class DpiLibrary {
  public:

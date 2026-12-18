@@ -78,6 +78,34 @@ struct TimescaleInfo {
 struct SourceFileInfo {
   uint32_t id = 0;
   std::string path;
+  bool ip_protected = false;
+};
+
+/// IEEE 1735-2014 error-handling policy for diagnostics inside protected envelopes.
+enum class IpErrorHandling : uint8_t {
+  kRedact = 0,     ///< Redact source snippets & sensitive identifiers (default for protected IP).
+  kHide = 1,       ///< Emit generic opaque error without line/column/detail.
+  kDelegated = 2,  ///< Emit only the delegated error status with redacted source lines.
+  kPlain = 3,      ///< Unredacted diagnostics (only when explicitly permitted by rights block).
+};
+
+/// IEEE 1735-2014 parsed rights block governing visibility & introspection of a protected scope.
+struct IpProtectionRights {
+  bool allow_waveform = false;  ///< Permit VCD/FST/WaveDb dumping of internal signals.
+  bool allow_vpi = false;       ///< Permit VPI handle/value/name introspection of internals.
+  bool allow_debug = false;     ///< Permit breakpoints, force/deposit, source-loc trace.
+  IpErrorHandling error_handling = IpErrorHandling::kRedact;
+  /// Explicitly visible port/signal names granted via `viewport = (object = "...")`.
+  std::vector<std::string> viewport_signals;
+
+  [[nodiscard]] bool IsViewportSignal(std::string_view local_name) const noexcept {
+    for (const std::string& vp : viewport_signals) {
+      if (vp == local_name || vp == "*") {
+        return true;
+      }
+    }
+    return false;
+  }
 };
 
 struct StructFieldInfo {
@@ -150,6 +178,7 @@ struct SimSignal {
   bool is_shortreal = false;     ///< True for 32-bit IEEE-754 `shortreal`.
   bool is_user_nettype = false;  ///< True for IEEE 1800-2023 §6.6.7 user-defined `nettype`.
   bool is_const = false;         ///< True for `const` variables / static const class properties.
+  bool ip_protected = false;     ///< True if declared inside an IEEE 1735-2014 protected scope.
 };
 
 struct ArrayDimInfo {
@@ -170,6 +199,7 @@ struct SimArray {
   uint32_t total_elems = 0;
   Logic4 elem_init = Logic4::AllX(1);
   SourceLoc loc = SourceLoc::Unknown();
+  bool ip_protected = false;  ///< True if declared inside an IEEE 1735-2014 protected scope.
 
   /// Converts a user SV index `idx` along dimension `dim_idx` into a 0-based
   /// normalized offset (`std::nullopt` if out of bounds).
@@ -219,6 +249,8 @@ struct SimScope {
   bool has_timescale = false;
   bool is_program = false;
   bool is_checker = false;
+  bool ip_protected = false;       ///< True if elaborated from an IEEE 1735-2014 protected region.
+  IpProtectionRights ip_rights{};  ///< Active IEEE 1735-2014 rights block when `ip_protected`.
   std::vector<ScopeId> children;
   std::vector<SignalId> signals;
   std::vector<ArrayId> arrays;
@@ -477,6 +509,7 @@ enum class SysFuncKind : uint8_t {
   kCoverageMerge,
   kCoverageSave,
   kSeqTriggered,
+  kTrBegin,
 };
 
 struct SysFuncIrExpr {
@@ -1111,15 +1144,36 @@ struct ArrayMethodIrStmt {
   IrExprPtr with_expr;
 };
 
-using IrStmtVariant =
-    std::variant<NopStmt, BlockIrStmt, AssignIrStmt, ForceReleaseIrStmt, IfIrStmt, CaseIrStmt,
-                 ForIrStmt, WhileIrStmt, RepeatIrStmt, ForeverIrStmt, DelayIrStmt, EventWaitIrStmt,
-                 WaitCondIrStmt, TaskCallIrStmt, ReturnIrStmt, BreakIrStmt, ContinueIrStmt,
-                 DisplayIrStmt, ReadMemIrStmt, FinishIrStmt, AssertIrStmt, AssertControlIrStmt,
-                 ExpectIrStmt, ForkIrStmt, WaitForkIrStmt, DisableForkIrStmt, DisableBlockIrStmt,
-                 CastIrStmt, FileIoIrStmt, TriggerEventIrStmt, WaitEventHandleIrStmt,
-                 WaitOrderIrStmt, HvlMethodCallIrStmt, CycleDelayIrStmt, RandomizeIrStmt,
-                 CrvModeIrStmt, CovDbIrStmt, ArrayMethodIrStmt, TimeSysTaskIrStmt>;
+/// IEEE 1800-2023 §21.7 waveform dump control & transaction recording system tasks
+/// (`$dumpfile`, `$dumpvars`, `$dumpoff`, `$dumpon`, `$dumplimit`, `$dumpflush`,
+///  `$svpp_tr_begin`, `$svpp_tr_end`).
+struct DumpControlIrStmt {
+  enum class Kind : uint8_t {
+    kDumpFile,
+    kDumpVars,
+    kDumpOff,
+    kDumpOn,
+    kDumpLimit,
+    kDumpFlush,
+    kTrBegin,
+    kTrEnd,
+  };
+  Kind kind = Kind::kDumpVars;
+  IrExprPtr path_or_stream_expr;        ///< Filename (`$dumpfile`), stream name (`$svpp_tr_begin`).
+  IrExprPtr level_or_limit_or_id_expr;  ///< Depth (`$dumpvars`), bytes (`$dumplimit`), ID
+                                        ///< (`$svpp_tr_end`).
+  IrExprPtr label_or_status_expr;       ///< Label (`$svpp_tr_begin`) or status (`$svpp_tr_end`).
+  std::vector<std::string> target_paths;  ///< Resolved scope or signal paths for `$dumpvars`.
+};
+
+using IrStmtVariant = std::variant<
+    NopStmt, BlockIrStmt, AssignIrStmt, ForceReleaseIrStmt, IfIrStmt, CaseIrStmt, ForIrStmt,
+    WhileIrStmt, RepeatIrStmt, ForeverIrStmt, DelayIrStmt, EventWaitIrStmt, WaitCondIrStmt,
+    TaskCallIrStmt, ReturnIrStmt, BreakIrStmt, ContinueIrStmt, DisplayIrStmt, ReadMemIrStmt,
+    FinishIrStmt, AssertIrStmt, AssertControlIrStmt, ExpectIrStmt, ForkIrStmt, WaitForkIrStmt,
+    DisableForkIrStmt, DisableBlockIrStmt, CastIrStmt, FileIoIrStmt, TriggerEventIrStmt,
+    WaitEventHandleIrStmt, WaitOrderIrStmt, HvlMethodCallIrStmt, CycleDelayIrStmt, RandomizeIrStmt,
+    CrvModeIrStmt, CovDbIrStmt, ArrayMethodIrStmt, TimeSysTaskIrStmt, DumpControlIrStmt>;
 
 struct IrStmt {
   IrStmtVariant node;
@@ -1285,6 +1339,7 @@ struct SimSubprogram {
   bool dpi_is_context = false;
   std::string dpi_c_name;
   ScopeId dpi_scope = ScopeId::Invalid();
+  ScopeId owner_scope = ScopeId::Invalid();
   DpiTypeKind return_dpi_type = DpiTypeKind::kVoid;
   std::vector<SubprogramArgMeta> args;
   std::vector<LocalSlotMeta> locals;
@@ -1525,6 +1580,78 @@ struct SimDesign {
   [[nodiscard]] std::optional<SignalId> FindSignal(std::string_view path) const {
     const auto it = signal_by_path.find(std::string(path));
     return it != signal_by_path.end() ? std::optional<SignalId>(it->second) : std::nullopt;
+  }
+
+  /// IEEE 1735-2014 visibility helpers (zero leakage when protected rights forbid access).
+  [[nodiscard]] bool IsScopeProtected(ScopeId sc) const noexcept {
+    return sc.IsValid() && sc.Index() < scopes.size() && scopes[sc.Index()].ip_protected;
+  }
+  [[nodiscard]] bool IsSignalWaveformAllowed(SignalId sid) const noexcept {
+    if (!sid.IsValid() || sid.Index() >= signals.size()) {
+      return false;
+    }
+    const SimSignal& s = signals[sid.Index()];
+    if (!s.ip_protected || !s.scope.IsValid() || s.scope.Index() >= scopes.size()) {
+      return true;
+    }
+    const SimScope& sc = scopes[s.scope.Index()];
+    return !sc.ip_protected || sc.ip_rights.allow_waveform || sc.ip_rights.IsViewportSignal(s.name);
+  }
+  [[nodiscard]] bool IsSignalVpiAllowed(SignalId sid) const noexcept {
+    if (!sid.IsValid() || sid.Index() >= signals.size()) {
+      return false;
+    }
+    const SimSignal& s = signals[sid.Index()];
+    if (!s.ip_protected || !s.scope.IsValid() || s.scope.Index() >= scopes.size()) {
+      return true;
+    }
+    const SimScope& sc = scopes[s.scope.Index()];
+    return !sc.ip_protected || sc.ip_rights.allow_vpi || sc.ip_rights.IsViewportSignal(s.name);
+  }
+  [[nodiscard]] bool IsSignalDebugAllowed(SignalId sid) const noexcept {
+    if (!sid.IsValid() || sid.Index() >= signals.size()) {
+      return false;
+    }
+    const SimSignal& s = signals[sid.Index()];
+    if (!s.ip_protected || !s.scope.IsValid() || s.scope.Index() >= scopes.size()) {
+      return true;
+    }
+    const SimScope& sc = scopes[s.scope.Index()];
+    return !sc.ip_protected || sc.ip_rights.allow_debug || sc.ip_rights.IsViewportSignal(s.name);
+  }
+  [[nodiscard]] bool IsArrayWaveformAllowed(ArrayId aid) const noexcept {
+    if (!aid.IsValid() || aid.Index() >= arrays.size()) {
+      return false;
+    }
+    const SimArray& a = arrays[aid.Index()];
+    if (!a.ip_protected || !a.scope.IsValid() || a.scope.Index() >= scopes.size()) {
+      return true;
+    }
+    const SimScope& sc = scopes[a.scope.Index()];
+    return !sc.ip_protected || sc.ip_rights.allow_waveform || sc.ip_rights.IsViewportSignal(a.name);
+  }
+  [[nodiscard]] bool IsArrayVpiAllowed(ArrayId aid) const noexcept {
+    if (!aid.IsValid() || aid.Index() >= arrays.size()) {
+      return false;
+    }
+    const SimArray& a = arrays[aid.Index()];
+    if (!a.ip_protected || !a.scope.IsValid() || a.scope.Index() >= scopes.size()) {
+      return true;
+    }
+    const SimScope& sc = scopes[a.scope.Index()];
+    return !sc.ip_protected || sc.ip_rights.allow_vpi || sc.ip_rights.IsViewportSignal(a.name);
+  }
+  [[nodiscard]] bool IsScopeVpiAllowed(ScopeId sc) const noexcept {
+    if (!sc.IsValid() || sc.Index() >= scopes.size()) {
+      return true;
+    }
+    return !scopes[sc.Index()].ip_protected || scopes[sc.Index()].ip_rights.allow_vpi;
+  }
+  [[nodiscard]] bool IsScopeDebugAllowed(ScopeId sc) const noexcept {
+    if (!sc.IsValid() || sc.Index() >= scopes.size()) {
+      return true;
+    }
+    return !scopes[sc.Index()].ip_protected || scopes[sc.Index()].ip_rights.allow_debug;
   }
 };
 

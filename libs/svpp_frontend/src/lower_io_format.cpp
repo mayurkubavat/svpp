@@ -505,6 +505,127 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerIoAndTimeStmt(
     return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(ts), .loc = loc});
   }
 
+  if (name == "$dumpfile" || name == "$dumpvars" || name == "$dumpoff" || name == "$dumpon" ||
+      name == "$dumplimit" || name == "$dumpflush" || name == "$svpp_tr_begin" ||
+      name == "$begin_tr" || name == "$svpp_tr_end" || name == "$end_tr") {
+    ir::DumpControlIrStmt dc;
+    if (name == "$dumpfile") {
+      dc.kind = ir::DumpControlIrStmt::Kind::kDumpFile;
+      if (!call.args.empty() && call.args[0] != nullptr) {
+        auto e = LowerExpr(*call.args[0], sidx, fb, nullptr, pkg_ctx);
+        if (!e.has_value()) {
+          return std::unexpected(std::move(e).error());
+        }
+        dc.path_or_stream_expr = std::move(*e);
+      }
+    } else if (name == "$dumpvars") {
+      dc.kind = ir::DumpControlIrStmt::Kind::kDumpVars;
+      if (!call.args.empty() && call.args[0] != nullptr) {
+        auto e = LowerExpr(*call.args[0], sidx, fb, nullptr, pkg_ctx);
+        if (!e.has_value()) {
+          return std::unexpected(std::move(e).error());
+        }
+        dc.level_or_limit_or_id_expr = std::move(*e);
+      }
+      auto extract_dotted_path = [](const lang::Expr& ex) -> std::string {
+        std::vector<std::string> parts;
+        const lang::Expr* cur = &ex;
+        while (cur != nullptr) {
+          if (const auto* mem = std::get_if<lang::MemberExpr>(&cur->node); mem != nullptr) {
+            parts.push_back(mem->member);
+            cur = mem->base.get();
+          } else if (const auto* id = std::get_if<lang::IdentExpr>(&cur->node); id != nullptr) {
+            parts.push_back(id->name);
+            break;
+          } else {
+            return {};
+          }
+        }
+        std::string full;
+        for (size_t k = parts.size(); k-- > 0u;) {
+          if (!full.empty()) {
+            full.push_back('.');
+          }
+          full += parts[k];
+        }
+        return full;
+      };
+      for (size_t i = 1u; i < call.args.size(); ++i) {
+        if (call.args[i] == nullptr) {
+          continue;
+        }
+        if (const auto target_idx = ResolveHierarchicalScopeTarget(*call.args[i], sidx, fb);
+            target_idx.has_value() && *target_idx < scopes_.size()) {
+          dc.target_paths.push_back(
+              design_.scopes[scopes_[*target_idx].scope_id.Index()].full_path);
+          continue;
+        }
+        const std::string raw_path = extract_dotted_path(*call.args[i]);
+        if (raw_path.empty()) {
+          continue;
+        }
+        if (design_.scope_by_path.contains(raw_path) || design_.signal_by_path.contains(raw_path) ||
+            design_.array_by_path.contains(raw_path)) {
+          dc.target_paths.push_back(raw_path);
+        } else if (sidx.has_value() && *sidx < scopes_.size()) {
+          const std::string qualified =
+              design_.scopes[scopes_[*sidx].scope_id.Index()].full_path + "." + raw_path;
+          dc.target_paths.push_back(qualified);
+        } else {
+          dc.target_paths.push_back(raw_path);
+        }
+      }
+    } else if (name == "$dumpoff") {
+      dc.kind = ir::DumpControlIrStmt::Kind::kDumpOff;
+    } else if (name == "$dumpon") {
+      dc.kind = ir::DumpControlIrStmt::Kind::kDumpOn;
+    } else if (name == "$dumplimit") {
+      dc.kind = ir::DumpControlIrStmt::Kind::kDumpLimit;
+      if (!call.args.empty() && call.args[0] != nullptr) {
+        auto e = LowerExpr(*call.args[0], sidx, fb, nullptr, pkg_ctx);
+        if (!e.has_value()) {
+          return std::unexpected(std::move(e).error());
+        }
+        dc.level_or_limit_or_id_expr = std::move(*e);
+      }
+    } else if (name == "$dumpflush") {
+      dc.kind = ir::DumpControlIrStmt::Kind::kDumpFlush;
+    } else if (name == "$svpp_tr_begin" || name == "$begin_tr") {
+      dc.kind = ir::DumpControlIrStmt::Kind::kTrBegin;
+      if (!call.args.empty() && call.args[0] != nullptr) {
+        auto e = LowerExpr(*call.args[0], sidx, fb, nullptr, pkg_ctx);
+        if (!e.has_value()) {
+          return std::unexpected(std::move(e).error());
+        }
+        dc.path_or_stream_expr = std::move(*e);
+      }
+      if (call.args.size() >= 2u && call.args[1] != nullptr) {
+        auto e = LowerExpr(*call.args[1], sidx, fb, nullptr, pkg_ctx);
+        if (!e.has_value()) {
+          return std::unexpected(std::move(e).error());
+        }
+        dc.label_or_status_expr = std::move(*e);
+      }
+    } else {
+      dc.kind = ir::DumpControlIrStmt::Kind::kTrEnd;
+      if (!call.args.empty() && call.args[0] != nullptr) {
+        auto e = LowerExpr(*call.args[0], sidx, fb, nullptr, pkg_ctx);
+        if (!e.has_value()) {
+          return std::unexpected(std::move(e).error());
+        }
+        dc.level_or_limit_or_id_expr = std::move(*e);
+      }
+      if (call.args.size() >= 2u && call.args[1] != nullptr) {
+        auto e = LowerExpr(*call.args[1], sidx, fb, nullptr, pkg_ctx);
+        if (!e.has_value()) {
+          return std::unexpected(std::move(e).error());
+        }
+        dc.label_or_status_expr = std::move(*e);
+      }
+    }
+    return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(dc), .loc = loc});
+  }
+
   return std::nullopt;
 }
 
@@ -572,6 +693,25 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerIoSysFunc(
       } else {
         sf.arg_lvals.emplace_back(std::nullopt);
       }
+    }
+    return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(sf), .loc = loc});
+  }
+
+  if (name == "$svpp_tr_begin" || name == "$begin_tr") {
+    ir::SysFuncIrExpr sf;
+    sf.kind = ir::SysFuncKind::kTrBegin;
+    for (const lang::ExprPtr& a : call.args) {
+      if (a == nullptr) {
+        sf.args.push_back(nullptr);
+        sf.arg_lvals.emplace_back(std::nullopt);
+        continue;
+      }
+      auto ai = LowerExpr(*a, sidx, fb, nullptr, pkg_ctx);
+      if (!ai.has_value()) {
+        return std::unexpected(std::move(ai).error());
+      }
+      sf.args.push_back(std::move(*ai));
+      sf.arg_lvals.emplace_back(std::nullopt);
     }
     return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(sf), .loc = loc});
   }

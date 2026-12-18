@@ -67,13 +67,32 @@ class FstWriter {
   /// Records t=0 initial values for all signals (indexed by `SignalId` or spec index).
   void WriteInitial(uint64_t time, const std::vector<Logic4>& values);
 
+  /// Records t=0 initial values for all included multidimensional unpacked array elements.
+  void WriteInitialArrays(uint64_t time, const ir::SimDesign& design, const StateBuffer& state);
+
   /// Records a single signal value transition at `time` (non-decreasing).
   void RecordChange(uint64_t time, SignalId id, const Logic4& value);
+
+  /// Records a multidimensional unpacked array element transition at `time`.
+  void RecordArrayChange(uint64_t time, ArrayId arr, uint32_t linear_idx, const Logic4& value);
+
+  /// Enables or disables value-change recording (`$dumpoff` / `$dumpon`).
+  void SetDumpingEnabled(bool enabled) noexcept;
+
+  /// Sets `$dumplimit(bytes)` hard size cap (`0` = unlimited).
+  void SetDumpLimitBytes(uint64_t limit_bytes) noexcept;
+
+  /// Explicitly flushes buffered VCDATA block and output stream (`$dumpflush`).
+  [[nodiscard]] Status Flush();
 
   /// Flushes pending VCDATA block, writes GEOM + HIER blocks, back-patches HDR, and closes.
   [[nodiscard]] Status Close();
 
   [[nodiscard]] bool IsOpen() const noexcept;
+  [[nodiscard]] bool IsDumpingEnabled() const noexcept;
+  [[nodiscard]] bool HitDumpLimit() const noexcept;
+  [[nodiscard]] uint64_t BytesWritten() const noexcept;
+  [[nodiscard]] uint64_t FlushedBlockCount() const noexcept;
   [[nodiscard]] uint64_t IncludedSignalCount() const noexcept;
 
  private:
@@ -91,11 +110,15 @@ class FstRecorder final : public sim::PhaseHook {
 
   void OnValueChange(uint64_t time, uint32_t delta, SignalId sig, const Logic4& value,
                      ProcessId driver) override;
+  void OnArrayValueChange(uint64_t time, uint32_t delta, ArrayId arr, uint32_t linear_idx,
+                          const Logic4& value, ProcessId driver) override;
   void OnBranchDecision(const sim::BranchDecision& decision) override;
   void OnAssertionEvent(const sim::AssertionEvent& event) override;
   void OnIllegalBinHit(const sim::IllegalBinHit& hit) override;
   void OnPowerDomainEvent(const sim::PowerDomainEvent& event) override;
   void OnPstTransitionEvent(const sim::PstTransitionEvent& event) override;
+  void OnDumpControl(const sim::DumpControlEvent& event) override;
+  void OnTransactionEvent(const sim::TransactionEvent& event) override;
   void OnPostponed(uint64_t time, const StateBuffer& state) override;
 
  private:

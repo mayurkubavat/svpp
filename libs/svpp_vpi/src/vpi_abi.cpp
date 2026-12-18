@@ -22,6 +22,17 @@ void vpi_get_value(vpiHandle expr, p_vpi_value value_p) {
   if (!obj->in_use) {
     return;
   }
+  if (!svpp::vpi::IsHandleVpiAllowed(ctx->design, *obj)) {
+    ctx->RecordError(vpiError, "VPI_IP_PROTECTED",
+                     "vpi_get_value denied by IEEE 1735 IP protection rights");
+    if (value_p->format == vpiStringVal || value_p->format == vpiBinStrVal ||
+        value_p->format == vpiHexStrVal) {
+      value_p->value.str = ctx->InternStr("<protected>");
+    } else if (value_p->format == vpiIntVal) {
+      value_p->value.integer = 0;
+    }
+    return;
+  }
 
   switch (obj->kind) {
     case svpp::vpi::HandleKind::kConstInt: {
@@ -109,6 +120,11 @@ vpiHandle vpi_put_value(vpiHandle object, p_vpi_value value_p, p_vpi_time time_p
   }
   const auto* obj = static_cast<const svpp::vpi::HandleObj*>(object);
   if (!obj->in_use) {
+    return nullptr;
+  }
+  if (!svpp::vpi::IsHandleVpiAllowed(ctx->design, *obj)) {
+    ctx->RecordError(vpiError, "VPI_IP_PROTECTED",
+                     "vpi_put_value denied by IEEE 1735 IP protection rights");
     return nullptr;
   }
   const auto base_flag = static_cast<PLI_INT32>(static_cast<uint32_t>(flags) & 0x0FFFu);
@@ -283,6 +299,14 @@ vpiHandle vpi_register_cb(p_cb_data cb_data_p) {
   auto* ctx = svpp::vpi::ActiveVpiImpl();
   if (ctx == nullptr || cb_data_p == nullptr) {
     return nullptr;
+  }
+  if (cb_data_p->obj != nullptr) {
+    const auto* wobj = static_cast<const svpp::vpi::HandleObj*>(cb_data_p->obj);
+    if (wobj->in_use && !svpp::vpi::IsHandleVpiAllowed(ctx->design, *wobj)) {
+      ctx->RecordError(vpiError, "VPI_IP_PROTECTED",
+                       "vpi_register_cb denied by IEEE 1735 IP protection rights");
+      return nullptr;
+    }
   }
   const uint32_t cb_idx = ctx->AllocCallbackSlot();
   const uint32_t cb_gen = ctx->callbacks[cb_idx].generation;

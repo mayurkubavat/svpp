@@ -964,6 +964,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
               return EvalVal{.is_string = false,
                              .logic = Logic4::FromU64(1, matched_now ? 1u : 0u, false)};
             }
+            case ir::SysFuncKind::kTrBegin:
+              return EvalTrBeginSysFunc(design, state, node, locals, now, rec_depth);
             case ir::SysFuncKind::kRealtime:
             case ir::SysFuncKind::kItor:
             case ir::SysFuncKind::kRtoi:

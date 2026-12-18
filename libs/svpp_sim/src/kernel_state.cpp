@@ -235,7 +235,8 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
 
   // Check interactive watchpoints (after fanout/waiters are queued so resume is deterministic).
   if (owner_kernel_ != nullptr && debugger.HasActiveBreakpoints() && !pending_stop.has_value()) {
-    if (auto hit = debugger.CheckWatchHit(sig, new_val, owner_kernel_->now_, current_delta);
+    if (auto hit = debugger.CheckWatchHit(sig, new_val, owner_kernel_->now_, current_delta,
+                                          &owner_kernel_->state_);
         hit.has_value()) {
       pending_stop = std::move(*hit);
     }
@@ -279,6 +280,9 @@ void Kernel::Impl::CommitArrayWrite(StateBuffer& state, ArrayId arr, uint32_t li
   }
   const auto after_val = state.ReadArrayElem(arr, linear_idx);
   if (after_val.has_value() && *after_val != *old_val) {
+    if (vcd.IsOpen() && owner_kernel_ != nullptr) {
+      vcd.RecordArrayChange(owner_kernel_->now_, arr, linear_idx, *after_val);
+    }
     if (owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr) {
       owner_kernel_->hook_->OnArrayValueChange(owner_kernel_->now_, current_delta, arr, linear_idx,
                                                *after_val, ProcessId::Invalid());
@@ -1169,29 +1173,6 @@ void Kernel::Impl::NotifyProcessFinished(ProcessId pid) {
   if (owner_kernel_ != nullptr) {
     CheckProgramAutoExit(owner_kernel_->design_, pid);
   }
-}
-
-const std::vector<ir::LocalSlotMeta>* Kernel::Impl::ActiveLocalMetasForProc(
-    const ir::SimDesign& design, ProcessId pid) const {
-  const auto& frames = procs[pid.Index()].frames;
-  for (const auto& frame : std::views::reverse(frames)) {
-    if (frame.kind == ExecFrame::Kind::kTaskCall &&
-        frame.subprogram_id < design.subprograms.size()) {
-      return &design.subprograms[frame.subprogram_id].locals;
-    }
-  }
-  if (const auto origin_sub = procs[pid.Index()].origin_subprogram_id;
-      origin_sub.has_value() && *origin_sub < design.subprograms.size()) {
-    return &design.subprograms[*origin_sub].locals;
-  }
-  ProcessId cur = pid;
-  for (uint32_t guard = 0; guard < 32u && cur.IsValid(); ++guard) {
-    if (cur.Index() < design.processes.size()) {
-      return &design.processes[cur.Index()].locals;
-    }
-    cur = procs[cur.Index()].parent_proc;
-  }
-  return nullptr;
 }
 
 }  // namespace svpp::sim

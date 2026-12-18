@@ -923,8 +923,8 @@ module sram_infeasible_macro (input wire clk, input wire d);
   reg notif = 1'b0;
   wire d_clk, d_d;
   specify
-    // Infeasible negative limits: setup + hold = -5 + 3 = -2 <= 0!
-    $setuphold(posedge clk, d, -5, 3, notif, , , d_clk, d_d);
+    // Legal default specify limits; SDF below annotates infeasible (-5, 3) where setup + hold <= 0.
+    $setuphold(posedge clk, d, -1, 4, notif, , , d_clk, d_d);
   endspecify
 endmodule
 
@@ -950,7 +950,21 @@ module top;
 endmodule
 )sv";
 
-  auto out = RunGls(kSv);
+  constexpr std::string_view kInfeasibleSdf = R"sdf(
+(DELAYFILE
+  (SDFVERSION "3.0")
+  (TIMESCALE 1ns)
+  (CELL
+    (CELLTYPE "sram_infeasible_macro")
+    (INSTANCE top.u_bad)
+    (TIMINGCHECK
+      (SETUPHOLD (posedge clk) d (-5:-5:-5) (3:3:3))
+    )
+  )
+)
+)sdf";
+
+  auto out = RunGls(kSv, {}, kInfeasibleSdf);
   EXPECT_NE(out.res.stdout_text.find("SRAM_RR_LEGAL rdata=00"), std::string::npos)
       << out.res.stdout_text;
   EXPECT_NE(out.res.stdout_text.find("SRAM_RR_VIOL rdata=xx"), std::string::npos)

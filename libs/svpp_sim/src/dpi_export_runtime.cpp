@@ -204,20 +204,49 @@ Result<Logic4> Kernel::InvokeSubprogramFull(uint32_t subprogram_id, std::vector<
   StateBuffer* prev_mut = impl_->mut_state_for_calls_;
   const auto* prev_local_metas = impl_->current_local_metas_;
   std::vector<Logic4>* prev_caller_locs = impl_->caller_locals_for_calls_;
+  const std::vector<Logic4>* prev_locals_base = impl_->current_locals_base_;
+  std::vector<uint32_t>* prev_shared_cells = impl_->current_shared_cells_;
+  const std::string_view prev_sub_path = impl_->current_subprogram_full_path_;
+  const std::optional<uint32_t> prev_sub_id = impl_->current_subprogram_id_;
+  const ScopeId prev_exec_scope = impl_->current_exec_scope_;
+  const auto* prev_refs = impl_->active_ref_bindings_;
+
+  struct ScopedDepthGuard {
+    uint32_t& d;
+    explicit ScopedDepthGuard(uint32_t& depth) noexcept : d(depth) { ++d; }
+    ~ScopedDepthGuard() noexcept { --d; }
+  } depth_guard{impl_->sync_call_depth};
+
+  std::vector<uint32_t> flocs_shared_cells;
   impl_->mut_state_for_calls_ = &state_;
   impl_->current_local_metas_ = &sub.locals;
   impl_->caller_locals_for_calls_ = &flocs;
+  impl_->current_locals_base_ = &flocs;
+  impl_->current_shared_cells_ = &flocs_shared_cells;
+  impl_->current_subprogram_full_path_ = sub.full_path;
+  impl_->current_subprogram_id_ = subprogram_id;
+  if (sub.owner_scope.IsValid()) {
+    impl_->current_exec_scope_ = sub.owner_scope;
+  }
+  impl_->active_ref_bindings_ = nullptr;
 
   bool returned = false;
   bool broke = false;
   bool continued = false;
   for (const ir::IrStmtPtr& st : sub.body) {
-    impl_->ExecSyncStmt(design_, state_, *st, sub, flocs, now_, 0, returned, broke, continued);
+    impl_->ExecSyncStmt(design_, state_, *st, sub, flocs, now_, impl_->sync_call_depth, returned,
+                        broke, continued);
     if (returned || impl_->runtime_error.has_value() || impl_->stop_requested) {
       break;
     }
   }
 
+  impl_->active_ref_bindings_ = prev_refs;
+  impl_->current_exec_scope_ = prev_exec_scope;
+  impl_->current_subprogram_id_ = prev_sub_id;
+  impl_->current_subprogram_full_path_ = prev_sub_path;
+  impl_->current_shared_cells_ = prev_shared_cells;
+  impl_->current_locals_base_ = prev_locals_base;
   impl_->caller_locals_for_calls_ = prev_caller_locs;
   impl_->current_local_metas_ = prev_local_metas;
   impl_->mut_state_for_calls_ = prev_mut;
