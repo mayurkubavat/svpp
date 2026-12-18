@@ -112,6 +112,7 @@ struct alignas(128) SimWriteLog {
   std::vector<StagedCovBranch> cov_branch_hits;
   std::vector<StagedCovCond> cov_cond_hits;
   uint64_t xprop_merges = 0;
+  uint64_t fastpath_evals = 0;
   std::optional<std::pair<ProcessId, Error>> worker_error;
 
   void Clear() noexcept {
@@ -125,6 +126,7 @@ struct alignas(128) SimWriteLog {
     cov_branch_hits.clear();
     cov_cond_hits.clear();
     xprop_merges = 0;
+    fastpath_evals = 0;
     worker_error.reset();
   }
 };
@@ -352,6 +354,8 @@ struct Kernel::Impl {
   std::optional<Error> runtime_error;
 
   ir::PartitionPlan plan;
+  DesignLayoutCertificate layout_cert;
+  uint64_t fastpath_eval_count = 0;
   std::vector<detail::SimWriteLog> parallel_logs;
   std::vector<std::vector<ProcessId>> parallel_per_part;
   detail::ParallelWavePoolPtr wave_pool;

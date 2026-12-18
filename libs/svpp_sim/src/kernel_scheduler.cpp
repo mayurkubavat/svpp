@@ -59,6 +59,9 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
     (void)state_.AddArray(a.elem_width, a.total_elems, a.elem_signed, a.elem_four_state,
                           a.elem_init);
   }
+  if (auto cert = state_.BuildLayoutCertificate(); cert.has_value()) {
+    impl_->layout_cert = *cert;
+  }
 
   // 2. Initialize multi-driver net slots to AllZ.
   impl_->net_drivers.resize(design_.nets.size());
@@ -140,6 +143,14 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
 }
 
 Kernel::~Kernel() = default;
+
+const DesignLayoutCertificate& Kernel::LayoutCertificate() const noexcept {
+  return impl_->layout_cert;
+}
+
+uint64_t Kernel::FastPathEvalCount() const noexcept {
+  return impl_->fastpath_eval_count;
+}
 
 void Kernel::SetConstraintSolver(ConstraintSolver* solver) noexcept {
   solver_ = solver;

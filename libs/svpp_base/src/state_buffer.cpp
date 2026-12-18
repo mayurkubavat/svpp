@@ -3,6 +3,7 @@
 #include <fmt/format.h>
 
 #include <array>
+#include <limits>
 #include <utility>
 
 namespace svpp {
@@ -318,6 +319,9 @@ Result<bool> StateBuffer::Force(SignalId id, const Logic4& value) {
     const uint32_t old_eff_x = (xz_words_[idx] & ~old_fm) | (force_xz_[idx] & old_fm);
 
     const uint32_t word_mask = (i + 1 == lay.word_count) ? TopWordMask(lay.width) : 0xFFFF'FFFFu;
+    if (old_fm == 0u && word_mask != 0u) {
+      ++active_force_words_;
+    }
     force_mask_[idx] = word_mask;
     force_val_[idx] = new_v[i];
     force_xz_[idx] = new_x[i];
@@ -361,6 +365,9 @@ Result<bool> StateBuffer::ForceSlice(SignalId id, uint32_t lsb, uint32_t width,
     const bool bx = (sb == Bit4::kX || sb == Bit4::kZ);
 
     force_mask_[idx] |= bit_mask;
+    if (old_fm == 0u && force_mask_[idx] != 0u) {
+      ++active_force_words_;
+    }
     if (bv) {
       force_val_[idx] |= bit_mask;
     } else {
@@ -403,6 +410,7 @@ Result<bool> StateBuffer::Release(SignalId id, bool hold_forced_value) {
     force_mask_[idx] = 0u;
     force_val_[idx] = 0u;
     force_xz_[idx] = 0u;
+    --active_force_words_;
     if (old_eff_v != val_words_[idx] || old_eff_x != xz_words_[idx]) {
       changed = true;
     }
@@ -437,6 +445,9 @@ Result<bool> StateBuffer::ReleaseSlice(SignalId id, uint32_t lsb, uint32_t width
       xz_words_[idx] = (xz_words_[idx] & ~bit_mask) | old_eff_x;
     }
     force_mask_[idx] &= ~bit_mask;
+    if (force_mask_[idx] == 0u) {
+      --active_force_words_;
+    }
     force_val_[idx] &= ~bit_mask;
     force_xz_[idx] &= ~bit_mask;
     const uint32_t new_eff_v = val_words_[idx] & bit_mask;
@@ -495,6 +506,70 @@ Result<bool> StateBuffer::WriteArrayElem(ArrayId id, uint32_t flat_index, const 
     }
   }
   return changed;
+}
+
+bool DesignLayoutCertificate::Covers(const StateBuffer& buf) const noexcept {
+  return valid && buf.SignalCount() == signal_count && buf.ArrayCount() == array_count &&
+         buf.ValWords().size() == total_signal_words &&
+         buf.XzWords().size() == total_signal_words &&
+         buf.ForceMaskWords().size() == total_signal_words;
+}
+
+Result<DesignLayoutCertificate> StateBuffer::BuildLayoutCertificate() const {
+  if (val_words_.size() != xz_words_.size() || val_words_.size() != force_mask_.size() ||
+      val_words_.size() != force_val_.size() || val_words_.size() != force_xz_.size()) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kInternal, "StateBuffer planar signal vectors differ in length"));
+  }
+  if (array_val_words_.size() != array_xz_words_.size()) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kInternal, "StateBuffer planar array vectors differ in length"));
+  }
+  if (val_words_.size() > std::numeric_limits<uint32_t>::max() ||
+      array_val_words_.size() > std::numeric_limits<uint32_t>::max() ||
+      signals_.size() > std::numeric_limits<uint32_t>::max() ||
+      arrays_.size() > std::numeric_limits<uint32_t>::max()) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kInternal, "StateBuffer exceeds 32-bit planar layout ceiling"));
+  }
+
+  const auto total_sig_words = static_cast<uint32_t>(val_words_.size());
+  uint32_t prev_sig_end = 0u;
+  for (size_t i = 0; i < signals_.size(); ++i) {
+    const SignalLayout& lay = signals_[i];
+    // Overflow-safe check matching `KernelSafety.layoutCertValid`.
+    if (lay.word_count == 0u || lay.word_offset > total_sig_words ||
+        lay.word_count > total_sig_words - lay.word_offset || lay.word_offset < prev_sig_end) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kInternal,
+                      fmt::format("StateBuffer layout certificate violation on SignalId({})", i)));
+    }
+    prev_sig_end = lay.word_offset + lay.word_count;
+  }
+
+  const auto total_arr_words = static_cast<uint32_t>(array_val_words_.size());
+  uint32_t prev_arr_end = 0u;
+  for (size_t i = 0; i < arrays_.size(); ++i) {
+    const ArrayLayout& lay = arrays_[i];
+    const uint64_t span_words =
+        static_cast<uint64_t>(lay.elem_word_count) * static_cast<uint64_t>(lay.elem_count);
+    if (lay.elem_word_count == 0u || lay.word_offset > total_arr_words ||
+        span_words > static_cast<uint64_t>(total_arr_words - lay.word_offset) ||
+        lay.word_offset < prev_arr_end) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kInternal,
+                      fmt::format("StateBuffer layout certificate violation on ArrayId({})", i)));
+    }
+    prev_arr_end = lay.word_offset + static_cast<uint32_t>(span_words);
+  }
+
+  return DesignLayoutCertificate{
+      .signal_count = static_cast<uint32_t>(signals_.size()),
+      .array_count = static_cast<uint32_t>(arrays_.size()),
+      .total_signal_words = total_sig_words,
+      .total_array_words = total_arr_words,
+      .valid = true,
+  };
 }
 
 }  // namespace svpp

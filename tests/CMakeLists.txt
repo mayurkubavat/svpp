@@ -687,3 +687,29 @@ if(SVPP_HAS_AMS AND NOT SVPP_ENABLE_ASAN_UBSAN AND NOT SVPP_ENABLE_TSAN)
   svpp_apply_adapter_cxx(svpp_ams_accellera_test)
   add_test(NAME SvppAmsAccelleraElnCosim COMMAND svpp_ams_accellera_test)
 endif()
+
+# Execution tiers, verified fast-path StateBuffer, valsem oracle, IR cache,
+# native fused C++20 C/DPI-C export library & InFormal SEC translation validation
+add_library(svpp_exec_tier_dpi_lib MODULE sim/exec_tier_dpi_lib.c)
+target_include_directories(svpp_exec_tier_dpi_lib PRIVATE "${CMAKE_SOURCE_DIR}/libs/svpp_dpi/include")
+if(APPLE)
+  target_link_options(svpp_exec_tier_dpi_lib PRIVATE "-Wl,-undefined,dynamic_lookup")
+endif()
+if(NOT MSVC)
+  target_compile_options(svpp_exec_tier_dpi_lib PRIVATE -ffp-contract=off)
+else()
+  target_compile_options(svpp_exec_tier_dpi_lib PRIVATE /fp:precise)
+endif()
+
+add_executable(svpp_exec_tier_valsem_tv_test
+  sim/svpp_exec_tier_valsem_tv_test.cpp
+  sim/svpp_exec_tier_matrix_test.cpp)
+target_link_libraries(svpp_exec_tier_valsem_tv_test PRIVATE
+  svpp::frontend svpp::sim svpp::dpi svpp::vpi yyjson::yyjson GTest::gtest_main)
+set_target_properties(svpp_exec_tier_valsem_tv_test PROPERTIES ENABLE_EXPORTS ON)
+target_compile_definitions(svpp_exec_tier_valsem_tv_test PRIVATE
+  SVPP_EXEC_TIER_DPI_LIB_PATH="$<TARGET_FILE:svpp_exec_tier_dpi_lib>"
+)
+add_dependencies(svpp_exec_tier_valsem_tv_test svpp_exec_tier_dpi_lib)
+svpp_apply_test_cxx(svpp_exec_tier_valsem_tv_test)
+gtest_discover_tests(svpp_exec_tier_valsem_tv_test)

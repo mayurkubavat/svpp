@@ -149,6 +149,7 @@ void Kernel::Impl::EnsureWavePoolInitialized() {
 void Kernel::Impl::FlushParallelCoverageAndBranches(uint32_t active_logs) {
   for (uint32_t p = 0; p < active_logs; ++p) {
     xprop_merges += parallel_logs[p].xprop_merges;
+    fastpath_eval_count += parallel_logs[p].fastpath_evals;
   }
   if (owner_kernel_ == nullptr) {
     return;
@@ -472,7 +473,11 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
       pctx.local_metas = &proc.locals;
       pctx.loop_iters = 0;
       pctx.xprop_mode = ActiveXPropMode(pid);
-      EvalPureProcessIntoLog(pctx, proc);
+      const bool fp_elig = pid.Index() < plan.two_state_cone_eligible.size() &&
+                           plan.two_state_cone_eligible[pid.Index()];
+      if (!TryEvalTwoStateFastPathProcess(pctx, proc, layout_cert, fp_elig)) {
+        EvalPureProcessIntoLog(pctx, proc);
+      }
       if (const auto& werr = parallel_logs[0].worker_error; werr.has_value()) {
         return std::unexpected(werr->second);
       }
@@ -566,7 +571,11 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
       pctx.local_metas = &proc.locals;
       pctx.loop_iters = 0;
       pctx.xprop_mode = c->impl->ActiveXPropMode(pid);
-      EvalPureProcessIntoLog(pctx, proc);
+      const bool fp_elig = pid.Index() < c->impl->plan.two_state_cone_eligible.size() &&
+                           c->impl->plan.two_state_cone_eligible[pid.Index()];
+      if (!TryEvalTwoStateFastPathProcess(pctx, proc, c->impl->layout_cert, fp_elig)) {
+        EvalPureProcessIntoLog(pctx, proc);
+      }
       if (pctx.log.worker_error.has_value()) {
         break;
       }
@@ -669,7 +678,11 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
       pctx.local_metas = &proc.locals;
       pctx.loop_iters = 0;
       pctx.xprop_mode = c->impl->ActiveXPropMode(pid);
-      EvalPureStmt(pctx, *ew.body);
+      const bool fp_elig = pid.Index() < c->impl->plan.two_state_cone_eligible.size() &&
+                           c->impl->plan.two_state_cone_eligible[pid.Index()];
+      if (!TryEvalTwoStateFastPathProcess(pctx, proc, c->impl->layout_cert, fp_elig)) {
+        EvalPureStmt(pctx, *ew.body);
+      }
       if (pctx.log.worker_error.has_value()) {
         break;
       }
@@ -693,6 +706,7 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
   // Flush coverage and staged branch decisions in exact `ff_wave` arrival order (matching scalar).
   for (uint32_t p = 0; p < active_workers; ++p) {
     xprop_merges += parallel_logs[p].xprop_merges;
+    fastpath_eval_count += parallel_logs[p].fastpath_evals;
   }
   if (owner_kernel_ != nullptr) {
     if (owner_kernel_->code_cov_ != nullptr) {
