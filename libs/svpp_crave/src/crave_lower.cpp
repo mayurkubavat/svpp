@@ -72,7 +72,7 @@ void EmitConstraintNode(LowerContext& lc, const std::string& block_name, const c
       guard ? crave::NodePtr(new crave::LogicalOrOpr(new crave::NotOpr(guard), body)) : body;
   crave::FixWidthVisitor fwv;
   crave::NodePtr fixed(fwv.fixWidth(*full));
-  const int cid = crave::new_constraint_id();
+  const int cid = lc.AllocLocalConstraintId();
   const std::string cname =
       (lc.item_seq == 0u) ? block_name : fmt::format("{}#{}", block_name, lc.item_seq);
   ++lc.item_seq;
@@ -228,28 +228,119 @@ Result<crave::NodePtr> LowerConstraintExpr(LowerContext& lc, const ir::Constrain
           if (sz == 0u) {
             return crave::NodePtr(new crave::Constant(0u, node.elem_width, node.elem_signed));
           }
+          auto lookup_elem = [&](size_t idx) -> crave::NodePtr {
+            std::string ename = ArrayElemKey(node.array_name, idx);
+            if (!node.field_suffix.empty()) {
+              ename.push_back('.');
+              ename.append(node.field_suffix);
+            }
+            if (const auto vit = lc.vars.find(ename); vit != lc.vars.end()) {
+              return vit->second.node;
+            }
+            if (const auto sit = lc.req.state_values.find(ename);
+                sit != lc.req.state_values.end()) {
+              return MakeCraveConstant(sit->second.Resize(node.elem_width, node.elem_signed));
+            }
+            return crave::NodePtr(new crave::Constant(0u, node.elem_width, node.elem_signed));
+          };
           if (const auto cidx =
                   TryEvalConstI64(*node.index, lc.req.state_values, lc.iter_env, lc.array_sizes);
               cidx.has_value()) {
             if (*cidx >= 0 && static_cast<size_t>(*cidx) < sz) {
-              const std::string ename = ArrayElemKey(node.array_name, static_cast<size_t>(*cidx));
-              if (const auto vit = lc.vars.find(ename); vit != lc.vars.end()) {
-                return vit->second.node;
-              }
+              return lookup_elem(static_cast<size_t>(*cidx));
             }
             return crave::NodePtr(new crave::Constant(0u, node.elem_width, node.elem_signed));
           }
           // Dynamic index into array: build ITE mux over `0..sz-1`.
           SVPP_ASSIGN_OR_RETURN(crave::NodePtr idx_node, LowerConstraintExpr(lc, *node.index));
-          crave::NodePtr acc = lc.vars.at(ArrayElemKey(node.array_name, sz - 1u)).node;
+          crave::NodePtr acc = lookup_elem(sz - 1u);
           for (size_t k = sz - 1u; k > 0u; --k) {
             const size_t i = k - 1u;
             crave::NodePtr cond(new crave::EqualOpr(
                 idx_node, new crave::Constant(static_cast<uint64_t>(i), 32u, false)));
-            acc = crave::NodePtr(new crave::IfThenElse(
-                cond, lc.vars.at(ArrayElemKey(node.array_name, i)).node, acc));
+            acc = crave::NodePtr(new crave::IfThenElse(cond, lookup_elem(i), acc));
           }
           return acc;
+        } else if constexpr (std::is_same_v<T, ir::CArrayReduceExpr>) {
+          const size_t sz =
+              lc.array_sizes.contains(node.array_name) ? lc.array_sizes.at(node.array_name) : 0u;
+          const uint32_t ew = std::max<uint32_t>(1u, node.elem_width);
+          if (sz == 0u) {
+            return crave::NodePtr(new crave::Constant(0u, ew, node.elem_signed));
+          }
+          std::vector<crave::NodePtr> terms;
+          terms.reserve(sz);
+          const auto saved_iter = lc.iter_env;
+          for (size_t i = 0; i < sz; ++i) {
+            if (node.with_expr != nullptr) {
+              lc.iter_env[node.index_var] = static_cast<int64_t>(i);
+              auto tres = LowerConstraintExpr(lc, *node.with_expr);
+              if (!tres.has_value()) {
+                lc.iter_env = saved_iter;
+                return std::unexpected(std::move(tres).error());
+              }
+              terms.push_back(std::move(*tres));
+            } else {
+              const std::string ename = ArrayElemKey(node.array_name, i);
+              if (const auto vit = lc.vars.find(ename); vit != lc.vars.end()) {
+                terms.push_back(vit->second.node);
+              } else {
+                terms.push_back(crave::NodePtr(new crave::Constant(0u, ew, node.elem_signed)));
+              }
+            }
+          }
+          lc.iter_env = saved_iter;
+          const bool is_bool = crave::is_boolean_ir_node(*terms[0]);
+          crave::NodePtr acc;
+          if (node.op == ir::CArrayReduceOp::kSum && is_bool) {
+            for (const crave::NodePtr& t : terms) {
+              crave::NodePtr elem(new crave::IfThenElse(t, new crave::Constant(1u, 32u, true),
+                                                        new crave::Constant(0u, 32u, true)));
+              acc = acc ? crave::NodePtr(new crave::PlusOpr(acc, elem)) : elem;
+            }
+          } else if (is_bool) {
+            acc = terms[0];
+            for (size_t i = 1u; i < terms.size(); ++i) {
+              switch (node.op) {
+                case ir::CArrayReduceOp::kProduct:
+                case ir::CArrayReduceOp::kAnd:
+                  acc = crave::NodePtr(new crave::LogicalAndOpr(acc, terms[i]));
+                  break;
+                case ir::CArrayReduceOp::kOr:
+                  acc = crave::NodePtr(new crave::LogicalOrOpr(acc, terms[i]));
+                  break;
+                case ir::CArrayReduceOp::kXor:
+                  acc = crave::NodePtr(new crave::NotEqualOpr(acc, terms[i]));
+                  break;
+                case ir::CArrayReduceOp::kSum:
+                  break;
+              }
+            }
+          } else {
+            acc = terms[0];
+            for (size_t i = 1u; i < terms.size(); ++i) {
+              switch (node.op) {
+                case ir::CArrayReduceOp::kSum:
+                  acc = crave::NodePtr(new crave::PlusOpr(acc, terms[i]));
+                  break;
+                case ir::CArrayReduceOp::kProduct:
+                  acc = crave::NodePtr(new crave::MultipliesOpr(acc, terms[i]));
+                  break;
+                case ir::CArrayReduceOp::kAnd:
+                  acc = crave::NodePtr(new crave::AndOpr(acc, terms[i]));
+                  break;
+                case ir::CArrayReduceOp::kOr:
+                  acc = crave::NodePtr(new crave::OrOpr(acc, terms[i]));
+                  break;
+                case ir::CArrayReduceOp::kXor:
+                  acc = crave::NodePtr(new crave::XorOpr(acc, terms[i]));
+                  break;
+              }
+            }
+          }
+          return (!is_bool || node.op == ir::CArrayReduceOp::kSum)
+                     ? crave::NodePtr(new crave::SelfDeterminedExpr(acc))
+                     : acc;
         } else if constexpr (std::is_same_v<T, ir::CUnaryExpr>) {
           SVPP_ASSIGN_OR_RETURN(crave::NodePtr op, LowerConstraintExpr(lc, *node.operand));
           const unsigned ow = crave::expr_width_ir_node(*op, true);
@@ -541,7 +632,7 @@ Status EmitConstraintItem(LowerContext& lc, const std::string& bname,
           }
 
           // Register `DynamicDistRefExpr` into `vcon` using CRAVE's exact Context protocol!
-          const int tmp_id = crave::new_var_id();
+          const int tmp_id = lc.AllocLocalVarId();
           crave::NodePtr tmp_var =
               lc.ctx.new_var(static_cast<unsigned>(tmp_id), vi.width, vi.is_signed);
           auto ref_expr = std::make_shared<DynamicDistRefExpr>(std::move(sdist), std::move(udist),

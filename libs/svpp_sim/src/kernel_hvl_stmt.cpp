@@ -202,6 +202,10 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
       }
     }
   } else if (const auto* obj = hvl_heap.GetObject(ObjectId(h)); obj != nullptr) {
+    if (TryExecObjectRngMethodStmt(design, state, ObjectId(h), node, procs[pid.Index()].locals, now,
+                                   0)) {
+      return OkStatus();
+    }
     // OOP class virtual task / void-method call!
     const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
     if (const auto mit = cdef.vtable.find(node.method); mit != cdef.vtable.end()) {

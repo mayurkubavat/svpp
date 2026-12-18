@@ -147,6 +147,9 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
 
   // Synchronous OOP class void-method dispatch (`ap.write(tx)`, `child.build_phase(phase)`, etc.)!
   if (const auto* obj = hvl_heap.GetObject(ObjectId(h)); obj != nullptr) {
+    if (TryExecObjectRngMethodStmt(design, state, ObjectId(h), node, locals, now, rec_depth)) {
+      return;
+    }
     const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
     if (const auto mit = cdef.vtable.find(node.method); mit != cdef.vtable.end()) {
       ir::FuncCallIrExpr call;

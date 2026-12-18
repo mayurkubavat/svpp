@@ -132,6 +132,8 @@ struct ClassObjectSlot {
   std::vector<HvlValue> fields;
   std::unordered_map<std::string, bool> field_rand_mode;
   std::unordered_map<std::string, bool> constraint_mode;
+  uint64_t rng_state = 0;        ///< Per-object RNG state (IEEE 1800-2023 §18.14).
+  bool rng_initialized = false;  ///< True once seeded from creating thread's RNG.
 };
 
 struct CovergroupInstSlot {

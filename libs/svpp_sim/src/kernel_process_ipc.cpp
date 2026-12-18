@@ -123,10 +123,11 @@ void Kernel::Impl::SpawnForkChildren(const ir::ForkIrStmt& node, ProcessId paren
     child.current_this = parent_this;
     child.is_reactive = parent_reactive;
     child.program_scope = parent_prog;
-    // IEEE 1800-2023 §18.14.1: deterministic per-child RNG seeded from parent stream.
+    // IEEE 1800-2023 §18.14.1: deterministic per-child RNG seeded from parent stream
+    // strictly in source order (independent of sibling forks or global ProcessId counts).
     uint64_t& parent_rng = ActivePrngState(parent_pid);
     parent_rng = MixSplitMix64(parent_rng);
-    child.rng_state = MixSplitMix64(parent_rng ^ (static_cast<uint64_t>(child_pid.raw) + 1u));
+    child.rng_state = MixSplitMix64(parent_rng ^ 0xA5A5A5A55A5A5A5AULL);
     child.rng_initialized = true;
     child.frames.push_back(ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = br.get()});
     procs.push_back(std::move(child));
@@ -433,17 +434,46 @@ void Kernel::Impl::ExecWaitOrderStmt(const ir::SimDesign& design, const StateBuf
   suspended = true;
 }
 
+void Kernel::Impl::SeedTopLevelProcessRngs() {
+  for (size_t i = 0; i < procs.size(); ++i) {
+    procs[i].rng_state =
+        MixSplitMix64(prng_state ^ (static_cast<uint64_t>(i + 1u) * 0x9E3779B97F4A7C15ULL));
+    procs[i].rng_initialized = true;
+  }
+}
+
+void Kernel::Impl::SeedNewObjectRng(ObjectId oid) {
+  auto* obj = hvl_heap.GetObject(oid);
+  if (obj == nullptr) {
+    return;
+  }
+  uint64_t& thread_rng = ActivePrngState(current_proc_);
+  thread_rng = MixSplitMix64(thread_rng);
+  obj->rng_state = MixSplitMix64(thread_rng ^ 0x517CC1B727220A95ULL);
+  obj->rng_initialized = true;
+}
+
 uint64_t& Kernel::Impl::ActivePrngState(ProcessId pid) {
   if (pid.IsValid() && pid.Index() < procs.size()) {
     ProcRuntime& pr = procs[pid.Index()];
     if (!pr.rng_initialized) {
-      prng_state = MixSplitMix64(prng_state);
-      pr.rng_state = MixSplitMix64(prng_state ^ (static_cast<uint64_t>(pid.raw) + 1u));
+      pr.rng_state =
+          MixSplitMix64(prng_state ^ (static_cast<uint64_t>(pid.raw + 1u) * 0x9E3779B97F4A7C15ULL));
       pr.rng_initialized = true;
     }
     return pr.rng_state;
   }
   return prng_state;
+}
+
+uint64_t& Kernel::Impl::ObjectRngState(ObjectId oid) {
+  if (auto* obj = hvl_heap.GetObject(oid); obj != nullptr) {
+    if (!obj->rng_initialized) {
+      SeedNewObjectRng(oid);
+    }
+    return obj->rng_state;
+  }
+  return ActivePrngState(current_proc_);
 }
 
 void Kernel::Impl::ProcessSrandom(ProcessId target, int64_t seed) {
@@ -466,6 +496,8 @@ void Kernel::Impl::ProcessSetRandstate(ProcessId target, std::string_view state_
   }
   if (state_str.starts_with("SVPP_RNG:")) {
     state_str.remove_prefix(9u);
+  } else if (state_str.starts_with("SVPP_OBJ_RNG:")) {
+    state_str.remove_prefix(13u);
   }
   const std::string hex_copy(state_str);
   char* end_ptr = nullptr;
@@ -474,6 +506,103 @@ void Kernel::Impl::ProcessSetRandstate(ProcessId target, std::string_view state_
     procs[target.Index()].rng_state = parsed;
     procs[target.Index()].rng_initialized = true;
   }
+}
+
+void Kernel::Impl::ObjectSrandom(ObjectId target, int64_t seed) {
+  auto* obj = hvl_heap.GetObject(target);
+  if (obj == nullptr) {
+    return;
+  }
+  obj->rng_state = MixSplitMix64(static_cast<uint64_t>(seed));
+  obj->rng_initialized = true;
+  if (owner_kernel_ != nullptr && owner_kernel_->solver_ != nullptr) {
+    owner_kernel_->solver_->ResetObjectState(target);
+  }
+}
+
+std::string Kernel::Impl::ObjectGetRandstate(ObjectId target) {
+  const uint64_t st = ObjectRngState(target);
+  return fmt::format("SVPP_OBJ_RNG:{:016x}", st);
+}
+
+void Kernel::Impl::ObjectSetRandstate(ObjectId target, std::string_view state_str) {
+  auto* obj = hvl_heap.GetObject(target);
+  if (obj == nullptr) {
+    return;
+  }
+  if (state_str.starts_with("SVPP_OBJ_RNG:")) {
+    state_str.remove_prefix(13u);
+  } else if (state_str.starts_with("SVPP_RNG:")) {
+    state_str.remove_prefix(9u);
+  }
+  const std::string hex_copy(state_str);
+  char* end_ptr = nullptr;
+  const uint64_t parsed = std::strtoull(hex_copy.c_str(), &end_ptr, 16);
+  if (end_ptr != hex_copy.c_str()) {
+    obj->rng_state = parsed;
+    obj->rng_initialized = true;
+  }
+}
+
+uint32_t Kernel::Impl::NextProcessSolveSeed(ProcessId pid) {
+  uint64_t& st = ActivePrngState(pid);
+  st = MixSplitMix64(st);
+  const uint64_t mixed = MixSplitMix64(st ^ 0xD6E8FEB86659FD93ULL);
+  const auto seed32 = static_cast<uint32_t>(mixed ^ (mixed >> 32u));
+  return (seed32 == 0u) ? 1u : seed32;
+}
+
+uint32_t Kernel::Impl::NextObjectSolveSeed(ObjectId oid) {
+  uint64_t& st = ObjectRngState(oid);
+  st = MixSplitMix64(st);
+  const uint64_t mixed = MixSplitMix64(st ^ 0xD6E8FEB86659FD93ULL);
+  const auto seed32 = static_cast<uint32_t>(mixed ^ (mixed >> 32u));
+  return (seed32 == 0u) ? 1u : seed32;
+}
+
+std::optional<Kernel::Impl::EvalVal> Kernel::Impl::TryEvalObjectRngMethodExpr(
+    const ir::SimDesign& design, const StateBuffer& state, ObjectId oid,
+    const ir::HvlMethodCallIrExpr& mc, const std::vector<Logic4>& locals, uint64_t now,
+    uint32_t rec_depth) {
+  if (mc.method == "get_randstate") {
+    return EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = ObjectGetRandstate(oid)};
+  }
+  if (mc.method == "srandom" && !mc.args.empty()) {
+    const EvalVal sv = EvalExpr(design, state, *mc.args[0], locals, now, rec_depth + 1);
+    const auto seed =
+        static_cast<int64_t>(sv.logic.Resize(64, sv.logic.IsSigned()).ToU64().value_or(0));
+    ObjectSrandom(oid, seed);
+    return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+  }
+  if (mc.method == "set_randstate" && !mc.args.empty()) {
+    const EvalVal sv = EvalExpr(design, state, *mc.args[0], locals, now, rec_depth + 1);
+    ObjectSetRandstate(oid, sv.str);
+    return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+  }
+  return std::nullopt;
+}
+
+bool Kernel::Impl::TryExecObjectRngMethodStmt(const ir::SimDesign& design, const StateBuffer& state,
+                                              ObjectId oid, const ir::HvlMethodCallIrStmt& node,
+                                              const std::vector<Logic4>& locals, uint64_t now,
+                                              uint32_t rec_depth) {
+  if (node.method == "srandom" && !node.args.empty()) {
+    const EvalVal sv = EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
+    const auto seed =
+        static_cast<int64_t>(sv.logic.Resize(64, sv.logic.IsSigned()).ToU64().value_or(0));
+    ObjectSrandom(oid, seed);
+    return true;
+  }
+  if (node.method == "set_randstate" && !node.args.empty()) {
+    const EvalVal sv = EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
+    ObjectSetRandstate(oid, sv.str);
+    return true;
+  }
+  if (node.method == "get_randstate") {
+    (void)ObjectGetRandstate(oid);
+    return true;
+  }
+  return false;
 }
 
 std::optional<Kernel::Impl::EvalVal> Kernel::Impl::EvalProcessMethodExpr(

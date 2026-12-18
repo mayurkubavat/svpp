@@ -271,8 +271,9 @@ void Kernel::Impl::ExecArrayMethodStmt(const ir::SimDesign& design, StateBuffer&
   if (am.kind == ir::ArrayMethodKind::kReverse) {
     std::ranges::reverse(elems);
   } else if (am.kind == ir::ArrayMethodKind::kShuffle) {
+    uint64_t& rng = ActivePrngState(current_proc_);
     for (size_t i = elems.size() - 1u; i > 0u; --i) {
-      const auto j = static_cast<size_t>(NextXorshift64(prng_state) % (i + 1u));
+      const auto j = static_cast<size_t>(NextXorshift64(rng) % (i + 1u));
       std::swap(elems[i], elems[j]);
     }
   } else if (am.kind == ir::ArrayMethodKind::kSort || am.kind == ir::ArrayMethodKind::kRsort) {

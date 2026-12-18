@@ -230,6 +230,9 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
   if (HasLocalScopeRoot(expr)) {
     return LowerLocalScopeConstraintExpr(expr, sidx, fb, pkg_ctx, captures);
   }
+  if (auto riter = TryLowerConstraintReduceIterExpr(expr, iter_vars); riter.has_value()) {
+    return std::move(*riter);
+  }
   if (const auto* lit = std::get_if<lang::IntLiteralExpr>(&expr.node); lit != nullptr) {
     auto parsed = Logic4::ParseSvLiteral(lit->raw);
     if (!parsed.has_value()) {
@@ -308,9 +311,22 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
         return make_node(ir::CArraySizeExpr{.array_name = aid->name});
       }
       if (const auto chain = ResolveNestedFieldChain(*mem->base, target_cls, design_.classes);
-          chain.has_value() && chain->leaf->is_array) {
+          chain.has_value() &&
+          (chain->leaf->is_array || chain->leaf->hvl_kind == ir::HvlKind::kQueue ||
+           chain->leaf->hvl_kind == ir::HvlKind::kDynArray)) {
         return make_node(ir::CArraySizeExpr{.array_name = chain->dotted_name});
       }
+    }
+    if (auto red = TryLowerConstraintArrayReduce(*mem->base, mem->member, nullptr, target_cls,
+                                                 adhoc_fields, sidx, fb, pkg_ctx, iter_vars,
+                                                 captures, expr.loc);
+        red.has_value()) {
+      return std::move(*red);
+    }
+    if (auto oam = TryLowerConstraintObjArrayMember(*mem, target_cls, adhoc_fields, sidx, fb,
+                                                    pkg_ctx, iter_vars, captures, expr.loc);
+        oam.has_value()) {
+      return std::move(*oam);
     }
     if (const auto chain = ResolveNestedFieldChain(expr, target_cls, design_.classes);
         chain.has_value() && !chain->leaf->class_id.IsValid()) {
@@ -332,7 +348,8 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
         if (const auto fit = target_cls->field_index.find(aid->name);
             fit != target_cls->field_index.end()) {
           const ir::ClassFieldMeta& fm = target_cls->fields[fit->second];
-          if (fm.is_array) {
+          if (fm.is_array || fm.hvl_kind == ir::HvlKind::kQueue ||
+              fm.hvl_kind == ir::HvlKind::kDynArray) {
             is_arr = true;
             ew = fm.elem_width;
             es = fm.elem_signed;
@@ -347,7 +364,9 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
             .array_name = aid->name, .index = std::move(ie), .elem_width = ew, .elem_signed = es});
       }
     } else if (const auto chain = ResolveNestedFieldChain(*ix->base, target_cls, design_.classes);
-               chain.has_value() && chain->leaf->is_array) {
+               chain.has_value() &&
+               (chain->leaf->is_array || chain->leaf->hvl_kind == ir::HvlKind::kQueue ||
+                chain->leaf->hvl_kind == ir::HvlKind::kDynArray)) {
       SVPP_ASSIGN_OR_RETURN(ir::ConstraintExprPtr ie,
                             LowerConstraintExpr(*ix->index, target_cls, adhoc_fields, sidx, fb,
                                                 pkg_ctx, iter_vars, captures));
@@ -573,6 +592,10 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
     } else if (cast->target_type == "longint") {
       cc.target_width = 64;
       cc.target_signed = true;
+    } else if (cast->target_data_type != nullptr) {
+      const lang::ResolvedType rt = ResolveAstTypeQuick(*cast->target_data_type, sidx);
+      cc.target_width = std::max<uint32_t>(1u, rt.width);
+      cc.target_signed = rt.is_signed;
     } else if (cast->width_expr != nullptr) {
       cc.target_width = static_cast<uint32_t>(EvalStaticLogic(*cast->width_expr, sidx.value_or(0))
                                                   .value_or(Logic4::FromU64(32, 32))
@@ -582,14 +605,23 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
     return make_node(std::move(cc));
   }
   if (const auto* call = std::get_if<lang::CallExpr>(&expr.node); call != nullptr) {
-    if (const auto* mem = std::get_if<lang::MemberExpr>(&call->callee->node);
-        mem != nullptr && mem->member == "size") {
-      if (const auto* aid = std::get_if<lang::IdentExpr>(&mem->base->node); aid != nullptr) {
-        return make_node(ir::CArraySizeExpr{.array_name = aid->name});
+    if (const auto* mem = std::get_if<lang::MemberExpr>(&call->callee->node); mem != nullptr) {
+      if (mem->member == "size") {
+        if (const auto* aid = std::get_if<lang::IdentExpr>(&mem->base->node); aid != nullptr) {
+          return make_node(ir::CArraySizeExpr{.array_name = aid->name});
+        }
+        if (const auto chain = ResolveNestedFieldChain(*mem->base, target_cls, design_.classes);
+            chain.has_value() &&
+            (chain->leaf->is_array || chain->leaf->hvl_kind == ir::HvlKind::kQueue ||
+             chain->leaf->hvl_kind == ir::HvlKind::kDynArray)) {
+          return make_node(ir::CArraySizeExpr{.array_name = chain->dotted_name});
+        }
       }
-      if (const auto chain = ResolveNestedFieldChain(*mem->base, target_cls, design_.classes);
-          chain.has_value() && chain->leaf->is_array) {
-        return make_node(ir::CArraySizeExpr{.array_name = chain->dotted_name});
+      if (auto red =
+              TryLowerConstraintArrayReduce(*mem->base, mem->member, call, target_cls, adhoc_fields,
+                                            sidx, fb, pkg_ctx, iter_vars, captures, expr.loc);
+          red.has_value()) {
+        return std::move(*red);
       }
     }
     if (const auto* cid = std::get_if<lang::IdentExpr>(&call->callee->node);
@@ -715,6 +747,9 @@ Result<ir::ConstraintItem> Lowerer::LowerConstraintItem(
         } else if constexpr (std::is_same_v<T, lang::AstForeachConstraint>) {
           ir::ForeachConstraintItem fe;
           fe.array_name = node.array_name;
+          if (fe.array_name.starts_with("this.")) {
+            fe.array_name.erase(0, 5u);
+          }
           fe.iter_var = node.iter_var;
           const auto prev = iter_vars;
           iter_vars.insert_or_assign(node.iter_var, std::make_pair(32u, true));
@@ -775,6 +810,10 @@ const ir::SimClassDef* Lowerer::InferClassDefOfExpr(const lang::Expr& e, std::op
         }
       }
     }
+  }
+  if (const auto* ix = std::get_if<lang::IndexExpr>(&e.node);
+      ix != nullptr && ix->base != nullptr) {
+    return InferClassDefOfExpr(*ix->base, sidx, fb);
   }
   return nullptr;
 }

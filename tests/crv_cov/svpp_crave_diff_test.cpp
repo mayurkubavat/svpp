@@ -287,6 +287,8 @@ struct OracleEval {
                 return a.Resize(a.Width(), false);
             }
             return a;
+          } else if constexpr (std::is_same_v<T, svpp::ir::CArrayReduceExpr>) {
+            return Logic4::Zero(node.elem_width, node.elem_signed);
           } else if constexpr (std::is_same_v<T, svpp::ir::CInsideExpr>) {
             const Logic4 v = Eval(*node.value);
             for (const svpp::ir::CInsideRange& r : node.ranges) {

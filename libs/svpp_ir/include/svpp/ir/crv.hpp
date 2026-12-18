@@ -132,10 +132,31 @@ struct CArrayIndexExpr {
   ConstraintExprPtr index;
   uint32_t elem_width = 32;
   bool elem_signed = true;
+  std::string field_suffix;  ///< Non-empty for object-array member access `arr[i].field`.
 };
 
 struct CArraySizeExpr {
   std::string array_name;  ///< `arr.size()`
+};
+
+/// Array reduction method inside a solver constraint (IEEE 1800-2023 §18.5.8.2).
+enum class CArrayReduceOp : uint8_t {
+  kSum,
+  kProduct,
+  kAnd,
+  kOr,
+  kXor,
+};
+
+struct CArrayReduceExpr {
+  std::string array_name;
+  CArrayReduceOp op = CArrayReduceOp::kSum;
+  ConstraintExprPtr with_expr;  ///< Optional `with (expr)`; null reduces elements directly.
+  std::string item_var;         ///< Iterator name (`"item"` or explicit `(x)`).
+  std::string index_var;        ///< Synthetic iterator name bound to 0-based index `i`.
+  uint32_t elem_width = 32;
+  bool elem_signed = false;
+  bool is_obj_array = false;  ///< True when `array_name` is an array of class handles.
 };
 
 struct CUnaryExpr {
@@ -184,9 +205,9 @@ struct CInsideExpr {
   std::vector<CInsideRange> ranges;
 };
 
-using ConstraintExprVariant =
-    std::variant<CConstExpr, CVarRefExpr, CArrayIndexExpr, CArraySizeExpr, CUnaryExpr, CBinaryExpr,
-                 CTernaryExpr, CSliceExpr, CCastExpr, CSysFuncExpr, CInsideExpr>;
+using ConstraintExprVariant = std::variant<CConstExpr, CVarRefExpr, CArrayIndexExpr, CArraySizeExpr,
+                                           CArrayReduceExpr, CUnaryExpr, CBinaryExpr, CTernaryExpr,
+                                           CSliceExpr, CCastExpr, CSysFuncExpr, CInsideExpr>;
 
 struct ConstraintExpr {
   ConstraintExprVariant node;

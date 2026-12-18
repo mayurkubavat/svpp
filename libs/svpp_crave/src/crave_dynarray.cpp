@@ -22,6 +22,10 @@ void CollectSizeRefsExpr(const ir::ConstraintExpr& expr, std::unordered_set<std:
           }
         } else if constexpr (std::is_same_v<T, ir::CArraySizeExpr>) {
           out_names.insert(node.array_name);
+        } else if constexpr (std::is_same_v<T, ir::CArrayReduceExpr>) {
+          if (node.with_expr) {
+            CollectSizeRefsExpr(*node.with_expr, out_names, max_const);
+          }
         } else if constexpr (std::is_same_v<T, ir::CArrayIndexExpr>) {
           if (node.index) {
             CollectSizeRefsExpr(*node.index, out_names, max_const);
@@ -142,6 +146,11 @@ bool ExprRefsDynArrayElem(const ir::ConstraintExpr& expr,
             return true;
           }
           return node.index && ExprRefsDynArrayElem(*node.index, dyn_arrays);
+        } else if constexpr (std::is_same_v<T, ir::CArrayReduceExpr>) {
+          if (dyn_arrays.contains(node.array_name)) {
+            return true;
+          }
+          return node.with_expr && ExprRefsDynArrayElem(*node.with_expr, dyn_arrays);
         } else if constexpr (std::is_same_v<T, ir::CUnaryExpr>) {
           return node.operand && ExprRefsDynArrayElem(*node.operand, dyn_arrays);
         } else if constexpr (std::is_same_v<T, ir::CBinaryExpr>) {

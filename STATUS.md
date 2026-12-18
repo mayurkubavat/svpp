@@ -4,6 +4,20 @@
 
 ## Current Milestone
 
+**Wave 1 Matrix M21 (`CrvDeepStability`) — IEEE 1800-2023 §18 Hierarchical RNG, Array-Reduction Constraints, UNSAT MUS/Rollback & 32-Corner 4-Scope Closure (`libs/svpp_{ir,frontend,sim,crave}/`, `tests/crv_cov/`):**
+
+- **§18.14 Per-Thread & Per-Object RNG Hierarchy & Stability (`SV-18.14-RNG-HIERARCHY`):**
+  - Added independent per-object RNG state (`ClassObjectSlot::{rng_state, rng_initialized}` seeded from the creating thread at `new`) and built-in `srandom`/`get_randstate`/`set_randstate` methods on class objects alongside `process::self()` (`kernel_process_ipc.cpp`, `kernel_hvl.cpp`, `kernel_hvl_stmt.cpp`, `uvm_runtime.cpp`, `lower_expr.cpp`, `lower_crv_ext.cpp`).
+  - Made top-level process RNG seeding and `fork` child RNG derivation strictly source-order deterministic from the parent RNG (`SeedTopLevelProcessRngs`, `SpawnForkChildren`), switched `shuffle()` to the active thread RNG (`kernel_array_methods.cpp`), passed per-call `SolveRequest::rng_seed` from thread/object RNGs (`kernel_crv_cov.cpp`), and added deterministic Z3 multi-variable partition canonicalization (`libs/svpp_crave/src/crave_canonical.cpp`) so scalar (`--threads 1`), parallel (`--threads 4`), repeated runs, and `get_randstate()`/`set_randstate()` produce bit-identical streams.
+- **§18.5.8.2 Array Reduction Methods Inside Solver Constraints (`SV-18.5.8.2-ARRAY-REDUCE-CONSTR`):**
+  - Added `CArrayReduceOp`/`CArrayReduceExpr` and `CArrayIndexExpr::field_suffix` (`libs/svpp_ir/include/svpp/ir/crv.hpp`), lowered `.sum()`, `.product()`, `.and()`, `.or()`, `.xor()` (bare and `with (expr)` using `item`/`item.index`/`item.field`) across fixed arrays, dynamic arrays, queues, and nested `rand` subobject arrays (`lower_crv.cpp`, `lower_crv_ext.cpp`, `crave_lower.cpp`, `crave_dynarray.cpp`), and fixed `kQueue` read/write-back and `IndexExpr` class-def inference for nested subobject arrays (`kernel_crv_cov.cpp`, `lower_crv.cpp`).
+- **§18.6.1 UNSAT Rollback & Minimal Unsat-Core (MUS) Diagnostics (`SV-18.6-UNSAT-CORE-DIAG`):**
+  - Added `SolveOutcome::conflicting_vars` (`crv_port.hpp`) and deletion-based MUS minimization + involved-variable extraction (`libs/svpp_crave/src/crave_unsat.cpp`) covering fixed-size and two-phase dynamic-array UNSAT without mutating `rand`/`randc` fields or live RNG state on failure (`crave_solver.cpp`).
+- **32-Corner Matrix M21 Suite & Verification:**
+  - Added `svpp_m21_crv_deep_stability_test` (`tests/crv_cov/svpp_m21_{test_helpers.hpp,crv_deep_stability_test.cpp,crv_deep_stability_part2_test.cpp}`) exercising all 8 clauses × 4 scopes (`single_class`, `derived_polymorphic`, `fork_multi_thread`, `nested_subobject_array`).
+  - Note: `disable soft <ref>;` remains syntactically accepted (`SvppIeeeClausesTest.DisableSoftConstraintAccepted`), while semantic override of `soft` constraints uses hard constraints, derived overrides, and `constraint_mode(0)` (the upstream `svlang/sdk` parser emits a no-op for `disable soft` and was intentionally left untouched).
+  - **Verified:** `clang-format --dry-run --Werror` clean, `clang-tidy` 0 errors across all 15 modified/added `libs/` `.cpp` files, DAG/purity/`<= 1,200 LOC` clean, full `dev` `ctest` `490/490` PASS (including `SvppM21CrvDeepStabilityTest` `8/8` × 3 repeats), and `asan-ubsan` `63/63` PASS (`SvppM21CrvDeepStabilityTest`, `SvppCrvIeeeTest`, `SvppCraveTest`, `SvppCraveDiffTest`, `SvppIeeeClausesTest`, `SvppProcessIpcTest`).
+
 **`v1.10.0` Release — IEEE 1800-2023 Conformance, Rejection Hardening, Workbench Reliability & Packaging (`libs/svpp_{ir,frontend,sim,fc4sc,sdk,vpi}/`, `apps/{svpp,svpp-studio}/`, `schemas/`, `scripts/`, `tests/`):**
 
 - **IEEE 1800-2023 Language & Runtime Conformance (`790/831` unmodified corpus, `831/831` with audited `--reviewed-fixtures` controls, `74/74` expected rejections, `23/23` operator precedence checks):**

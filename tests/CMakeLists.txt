@@ -333,6 +333,16 @@ if(SVPP_HAS_CRAVE)
   endif()
   svpp_apply_test_cxx(svpp_crv_ieee_test)
   gtest_discover_tests(svpp_crv_ieee_test)
+
+  add_executable(svpp_m21_crv_deep_stability_test
+    crv_cov/svpp_m21_crv_deep_stability_test.cpp
+    crv_cov/svpp_m21_crv_deep_stability_part2_test.cpp)
+  target_link_libraries(svpp_m21_crv_deep_stability_test PRIVATE svpp::frontend svpp::sim svpp::crave GTest::gtest_main)
+  if(SVPP_CRAVE_RPATH_DIRS)
+    set_target_properties(svpp_m21_crv_deep_stability_test PROPERTIES BUILD_RPATH "${SVPP_CRAVE_RPATH_DIRS}")
+  endif()
+  svpp_apply_test_cxx(svpp_m21_crv_deep_stability_test)
+  gtest_discover_tests(svpp_m21_crv_deep_stability_test)
 endif()
 
 if(SVPP_HAS_FC4SC)
