@@ -697,11 +697,14 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
   if (owner_kernel_ != nullptr) {
     if (owner_kernel_->code_cov_ != nullptr) {
       for (uint32_t p = 0; p < active_workers; ++p) {
-        for (const SourceLoc& loc : parallel_logs[p].cov_line_hits) {
-          owner_kernel_->code_cov_->RecordLineHit(loc);
+        for (const auto& lh : parallel_logs[p].cov_line_hits) {
+          owner_kernel_->code_cov_->RecordLineHit(lh.scope, lh.loc);
         }
         for (const auto& bh : parallel_logs[p].cov_branch_hits) {
           owner_kernel_->code_cov_->RecordBranchHit(bh.ir_node, bh.arm_index);
+        }
+        for (const auto& ch : parallel_logs[p].cov_cond_hits) {
+          owner_kernel_->code_cov_->RecordConditionEval(ch.expr, ch.bits, ch.mask, ch.decision);
         }
       }
     }
