@@ -511,6 +511,24 @@ Result<ir::SvaSeqNodePtr> Lowerer::LowerSvaSeqNode(
       }
       return n;
     }
+
+    case lang::SvaSeqExpr::Kind::kClocked: {
+      if (seq.clock_event.has_value() && !inferred_clk.has_value()) {
+        inferred_clk = lang::EventControl{};
+        inferred_clk->is_star = seq.clock_event->is_star;
+        for (const lang::EventTerm& t : seq.clock_event->terms) {
+          inferred_clk->terms.push_back(lang::EventTerm{
+              .edge = t.edge,
+              .expr = t.expr != nullptr ? CloneAndSubstExpr(*t.expr, arg_subst) : nullptr,
+          });
+        }
+      }
+      if (seq.lhs == nullptr) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kElaboration, "empty clocked SVA sequence", seq.loc));
+      }
+      return LowerSvaSeqNode(*seq.lhs, sidx, fb, named_decls, arg_subst, inferred_clk, depth + 1);
+    }
   }
   return std::unexpected(Error::Make(ErrorCode::kInternal, "unhandled SvaSeqExpr kind", seq.loc));
 }
@@ -799,6 +817,25 @@ Result<ir::SvaPropNodePtr> Lowerer::LowerSvaPropNode(
           n->lhs, LowerSvaPropNode(*prop.lhs, sidx, fb, named_decls, arg_subst, inferred_clk,
                                    inferred_disable, async_abort_signals, depth + 1));
       return n;
+    }
+
+    case lang::SvaPropExpr::Kind::kClocked: {
+      if (prop.clock_event.has_value() && !inferred_clk.has_value()) {
+        inferred_clk = lang::EventControl{};
+        inferred_clk->is_star = prop.clock_event->is_star;
+        for (const lang::EventTerm& t : prop.clock_event->terms) {
+          inferred_clk->terms.push_back(lang::EventTerm{
+              .edge = t.edge,
+              .expr = t.expr != nullptr ? CloneAndSubstExpr(*t.expr, arg_subst) : nullptr,
+          });
+        }
+      }
+      if (prop.lhs == nullptr) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kElaboration, "empty clocked SVA property", prop.loc));
+      }
+      return LowerSvaPropNode(*prop.lhs, sidx, fb, named_decls, arg_subst, inferred_clk,
+                              inferred_disable, async_abort_signals, depth + 1);
     }
   }
   return std::unexpected(Error::Make(ErrorCode::kInternal, "unhandled SvaPropExpr kind", prop.loc));
