@@ -860,10 +860,28 @@ void Lowerer::CollectStmtReads(const ir::IrStmt& s, std::vector<SignalId>& out,
         } else if constexpr (std::is_same_v<T, ir::AssertIrStmt>) {
           if (node.cond != nullptr)
             CollectExprReads(*node.cond, out, sub_reads, out_arrays, sub_array_reads);
+          // IEEE 1800-2023 §9.2.2.2 & §16.4: deferred assertion action blocks execute in
+          // Observed/Postponed and must not add combinational feedback to `always_comb`.
+          if (node.defer_kind == ir::AssertDeferKind::kImmediate) {
+            if (node.pass_stmt != nullptr)
+              CollectStmtReads(*node.pass_stmt, out, sub_reads, out_arrays, sub_array_reads);
+            if (node.fail_stmt != nullptr)
+              CollectStmtReads(*node.fail_stmt, out, sub_reads, out_arrays, sub_array_reads);
+          }
+        } else if constexpr (std::is_same_v<T, ir::ExpectIrStmt>) {
           if (node.pass_stmt != nullptr)
             CollectStmtReads(*node.pass_stmt, out, sub_reads, out_arrays, sub_array_reads);
           if (node.fail_stmt != nullptr)
             CollectStmtReads(*node.fail_stmt, out, sub_reads, out_arrays, sub_array_reads);
+        } else if constexpr (std::is_same_v<T, ir::AssertControlIrStmt>) {
+          if (node.control_type != nullptr)
+            CollectExprReads(*node.control_type, out, sub_reads, out_arrays, sub_array_reads);
+          if (node.assertion_type != nullptr)
+            CollectExprReads(*node.assertion_type, out, sub_reads, out_arrays, sub_array_reads);
+          if (node.directive_type != nullptr)
+            CollectExprReads(*node.directive_type, out, sub_reads, out_arrays, sub_array_reads);
+          if (node.levels != nullptr)
+            CollectExprReads(*node.levels, out, sub_reads, out_arrays, sub_array_reads);
         } else if constexpr (std::is_same_v<T, ir::TaskCallIrStmt>) {
           for (const ir::IrExprPtr& a : node.args)
             CollectExprReads(*a, out, sub_reads, out_arrays, sub_array_reads);

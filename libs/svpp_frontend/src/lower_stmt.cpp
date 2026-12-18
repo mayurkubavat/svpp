@@ -279,6 +279,9 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
         } else if constexpr (std::is_same_v<T, lang::ExprStmt>) {
           return LowerExprAsStmt(*node.expr, sidx, fb, pkg_ctx);
         } else if constexpr (std::is_same_v<T, lang::IfStmt>) {
+          if (auto exp = TryLowerExpectStmt(node, sidx, fb, pkg_ctx, stmt.loc); exp.has_value()) {
+            return std::move(*exp);
+          }
           return LowerMatchesIfStmt(node, sidx, fb, pkg_ctx, stmt.loc);
         } else if constexpr (std::is_same_v<T, lang::CaseStmt>) {
           if (node.kind == lang::CaseKind::kCaseMatches) {
@@ -706,9 +709,13 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
             }
             label = scopes_[*sidx].elab->full_path + "." + label;
           }
+          const ScopeId assert_scope = (sidx.has_value() && *sidx < scopes_.size())
+                                           ? scopes_[*sidx].scope_id
+                                           : ScopeId::Invalid();
           return std::make_unique<ir::IrStmt>(ir::IrStmt{
               .node = ir::AssertIrStmt{.kind = ak,
                                        .defer_kind = dk,
+                                       .scope = assert_scope,
                                        .label = std::move(label),
                                        .cond_text = FormatAstExpr(*node.cond),
                                        .cond = std::move(cond),
@@ -797,6 +804,13 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
         return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(ds), .loc = expr.loc});
       }
     }
+  }
+
+  // 1b. IEEE 1800-2023 §20.11 Runtime Assertion Control tasks (`$asserton`, `$assertoff`,
+  // `$assertkill`, `$assertpasson/off`, `$assertfailon/off`, `$assertnonvacuouson`,
+  // `$assertvacuousoff`, `$assertcontrol`) — both parenthesized and paren-less forms.
+  if (auto ac_stmt = TryLowerAssertControlStmt(expr, sidx, fb, pkg_ctx); ac_stmt.has_value()) {
+    return std::move(*ac_stmt);
   }
 
   // 2. Paren-less system tasks, class/module task calls, and member calls (`p.kill;`, `m_hb;`).

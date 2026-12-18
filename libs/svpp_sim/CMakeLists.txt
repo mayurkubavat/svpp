@@ -30,6 +30,7 @@ add_library(
   src/kernel_safety.cpp
   src/kernel_sva.cpp
   src/kernel_sva_ext.cpp
+  src/kernel_sva_control.cpp
   src/debug_control.cpp
   src/checkpoint.cpp
   src/checkpoint_hvl.cpp

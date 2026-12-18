@@ -724,13 +724,12 @@ Result<ir::SvaPropNodePtr> Lowerer::LowerSvaPropNode(
     }
 
     case lang::SvaPropExpr::Kind::kImplies: {
-      // IEEE 1800-2023 §16.12.7: `lhs implies rhs` === `(not lhs) or rhs`.
-      auto neg_lhs = make_prop(ir::SvaPropNode::Kind::kNot);
+      // IEEE 1800-2023 §16.12.7 & §16.14.8(h): preserve `implies` node so false LHS yields
+      // a vacuous pass rather than a non-vacuous pass via `(not lhs) or rhs`.
+      auto n = make_prop(ir::SvaPropNode::Kind::kImplies);
       SVPP_ASSIGN_OR_RETURN(
-          neg_lhs->lhs, LowerSvaPropNode(*prop.lhs, sidx, fb, named_decls, arg_subst, inferred_clk,
-                                         inferred_disable, async_abort_signals, depth + 1));
-      auto n = make_prop(ir::SvaPropNode::Kind::kOr);
-      n->lhs = std::move(neg_lhs);
+          n->lhs, LowerSvaPropNode(*prop.lhs, sidx, fb, named_decls, arg_subst, inferred_clk,
+                                   inferred_disable, async_abort_signals, depth + 1));
       SVPP_ASSIGN_OR_RETURN(
           n->rhs, LowerSvaPropNode(*prop.rhs, sidx, fb, named_decls, arg_subst, inferred_clk,
                                    inferred_disable, async_abort_signals, depth + 1));
@@ -921,6 +920,10 @@ Status Lowerer::LowerScopeAssertionsFull(size_t sidx) {
       // IEEE 1800-2023 §16.14.4: `restrict property` is formal-only and ignored in simulation.
       continue;
     }
+    if (ca->label.starts_with("__svpp_expect_")) {
+      // Lowered on demand by `TryLowerExpectStmt` with the caller's automatic local frame.
+      continue;
+    }
     const lang::GenerateContext* gctx = cai < ctx.elab->concurrent_assert_gen_ctxs.size()
                                             ? ctx.elab->concurrent_assert_gen_ctxs[cai].get()
                                             : nullptr;
@@ -928,8 +931,11 @@ Status Lowerer::LowerScopeAssertionsFull(size_t sidx) {
     ir::SimConcurrentAssert ir_a;
     ir_a.id = static_cast<uint32_t>(design_.assertions.size());
     ir_a.scope = ctx.scope_id;
-    ir_a.label = ca->label.empty() ? fmt::format("{}.sva_{}", ctx.elab->full_path, ir_a.id)
-                                   : (ctx.elab->full_path + "." + ca->label);
+    const std::string label_base = (gctx != nullptr && !gctx->prefix.empty())
+                                       ? (ctx.elab->full_path + "." + gctx->prefix)
+                                       : ctx.elab->full_path;
+    ir_a.label = ca->label.empty() ? fmt::format("{}.sva_{}", label_base, ir_a.id)
+                                   : (label_base + "." + ca->label);
     if (ca->kind == lang::ConcurrentAssertDecl::Kind::kAssume) {
       ir_a.kind = ir::AssertKind::kAssume;
     } else if (ca->kind == lang::ConcurrentAssertDecl::Kind::kCover) {
@@ -980,6 +986,11 @@ Status Lowerer::LowerScopeAssertionsFull(size_t sidx) {
       const ir::SimClockingBlock& cb = design_.clockings[*ctx.default_clocking_idx];
       ir_a.clock_sig = cb.clock_sig;
       ir_a.clock_edge = cb.clock_edge;
+    }
+
+    if (inferred_disable == nullptr && ctx.elab->default_disable_iff != nullptr &&
+        ctx.elab->default_disable_iff->cond != nullptr) {
+      inferred_disable = CloneAndSubstExpr(*ctx.elab->default_disable_iff->cond, {});
     }
 
     if (inferred_disable != nullptr) {

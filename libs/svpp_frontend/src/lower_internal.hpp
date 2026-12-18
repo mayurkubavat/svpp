@@ -427,6 +427,15 @@ class Lowerer {
                                                                    std::optional<size_t> sidx,
                                                                    LocalFrameBuilder* fb,
                                                                    const std::string& pkg_ctx);
+  std::optional<Result<ir::IrStmtPtr>> TryLowerAssertControlStmt(const lang::Expr& expr,
+                                                                 std::optional<size_t> sidx,
+                                                                 LocalFrameBuilder* fb,
+                                                                 const std::string& pkg_ctx);
+  std::optional<Result<ir::IrStmtPtr>> TryLowerExpectStmt(const lang::IfStmt& node,
+                                                          std::optional<size_t> sidx,
+                                                          LocalFrameBuilder* fb,
+                                                          const std::string& pkg_ctx,
+                                                          SourceLoc loc);
   Result<ir::IrStmtPtr> LowerWaitOrderStmt(const lang::WaitOrderStmt& node, SourceLoc loc,
                                            std::optional<size_t> sidx, LocalFrameBuilder* fb,
                                            const std::string& pkg_ctx);
@@ -765,5 +774,8 @@ class Lowerer {
 
 /// Expands grouped transition sequence repetitions `(seq)[*m[:n]]` inside covergroup bins.
 void NormalizeCovergroupTransitionTokens(lang::PreprocessOutput& pp_out);
+
+/// Normalizes untyped `let`, `checker` `rand` free vars, procedural `checker`, and `expect`.
+void NormalizeSvaConstructTokens(lang::PreprocessOutput& pp_out);
 
 }  // namespace svpp::frontend::detail

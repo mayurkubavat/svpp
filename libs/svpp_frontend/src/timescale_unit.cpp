@@ -916,6 +916,7 @@ bool PrepareCompilationUnits(CompileResult& result, const std::vector<uint32_t>&
       return false;
     }
     NormalizeCovergroupTransitionTokens(*pp_out);
+    NormalizeSvaConstructTokens(*pp_out);
     auto cu = lang::ParseTokens(*pp_out, parse_features, result.sources.get(), &result.diagnostics);
     if (!cu.has_value() || result.diagnostics.HasErrors()) {
       if (!cu.has_value()) {
@@ -976,6 +977,7 @@ bool PrepareCompilationUnits(CompileResult& result, const std::vector<uint32_t>&
       continue;
     }
     NormalizeCovergroupTransitionTokens(*pp_out);
+    NormalizeSvaConstructTokens(*pp_out);
     auto cu = lang::ParseTokens(*pp_out, parse_features, result.sources.get(), &result.diagnostics);
     if (!cu.has_value() || result.diagnostics.HasErrors()) {
       if (!cu.has_value()) {

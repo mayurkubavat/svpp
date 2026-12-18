@@ -205,6 +205,20 @@ void Kernel::Impl::ExecSvaActionStmt(const ir::SimDesign& design, StateBuffer& s
     std::vector<Logic4> locs = locs_ref;
     const EvalVal rv = EvalExpr(design, state, *asgn->rhs, locs, now, 0, asgn->lhs.width);
     CommitBlockingLvalue(design, state, asgn->lhs, rv.logic, locs, now, ProcessId::Invalid());
+  } else if (const auto* ifst = std::get_if<ir::IfIrStmt>(&stmt->node); ifst != nullptr) {
+    if (ifst->cond != nullptr &&
+        EvalExpr(design, state, *ifst->cond, locs_ref, now, 0).logic.IsTrue()) {
+      ExecSvaActionStmt(design, state, ifst->then_branch.get(), now, locals_override);
+    } else if (ifst->else_branch != nullptr) {
+      ExecSvaActionStmt(design, state, ifst->else_branch.get(), now, locals_override);
+    }
+  } else if (const auto* ac = std::get_if<ir::AssertControlIrStmt>(&stmt->node); ac != nullptr) {
+    ExecAssertControlStmt(design, state, *ac, locs_ref, now);
+  } else if (const auto* fin = std::get_if<ir::FinishIrStmt>(&stmt->node); fin != nullptr) {
+    if (!fin->is_exit) {
+      finished = true;
+      stop_requested = true;
+    }
   } else if (const auto* trig = std::get_if<ir::TriggerEventIrStmt>(&stmt->node); trig != nullptr) {
     uint32_t h = 0u;
     if (trig->event_sig.IsValid()) {
