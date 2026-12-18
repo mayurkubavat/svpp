@@ -1,6 +1,9 @@
 add_library(
   svpp_frontend STATIC
   src/lower_scope.cpp
+  src/config_libmap.cpp
+  src/elab_bind_gen.cpp
+  src/lower_xmr_ports.cpp
   src/lower_array.cpp
   src/lower_system_queries.cpp
   src/lower_clocking_bind.cpp

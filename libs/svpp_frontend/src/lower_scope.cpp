@@ -6,7 +6,9 @@
 #include <map>
 #include <utility>
 
+#include "config_libmap.hpp"
 #include "directive_check.hpp"
+#include "elab_bind_gen.hpp"
 #include "lower_internal.hpp"
 #include "svpp/ir/partition.hpp"
 
@@ -440,7 +442,7 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
       .parent = parent_scope,
       .name = inst.inst_name,
       .full_path = inst.full_path,
-      .module_name = inst.module_name,
+      .module_name = std::string(LogicalModuleName(inst.module_name)),
       .is_program = inst.is_program,
       .is_checker = inst.is_checker,
       .children = {},
@@ -535,19 +537,29 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
             TryBindInterfacePort(ctx_idx, *parent_ctx_idx, port, cit->second)) {
           continue;
         }
+        if (port.port_dir == lang::PortDir::kRef && cit != port_conn_map.end() &&
+            TryBindRefPort(ctx_idx, *parent_ctx_idx, port, cit->second, port.loc)) {
+          continue;
+        }
       }
       if (port.port_dir == lang::PortDir::kInout && parent_ctx_idx.has_value()) {
         const auto cit = port_conn_map.find(port.name);
         if (cit != port_conn_map.end()) {
           std::vector<InoutSlice> slices;
+          const uint32_t expected_w =
+              (inst.array_elem_index.has_value() && inst.array_total_elems > 1u)
+                  ? (port.type.width * inst.array_total_elems)
+                  : port.type.width;
           if (cit->second == nullptr) {
             // Implicit `.name` or `.*` connection.
-            SVPP_RETURN_IF_ERROR(ResolveParentInoutByName(*parent_ctx_idx, port.name, 0,
-                                                          port.type.width, port.loc, slices));
+            SVPP_RETURN_IF_ERROR(ResolveParentInoutByName(*parent_ctx_idx, port.name, 0, expected_w,
+                                                          port.loc, slices));
           } else {
             SVPP_RETURN_IF_ERROR(
-                ResolveParentInoutExpr(*parent_ctx_idx, *cit->second, 0, port.type.width, slices));
+                ResolveParentInoutExpr(*parent_ctx_idx, *cit->second, 0, expected_w, slices));
           }
+          SVPP_RETURN_IF_ERROR(
+              SliceInoutForInstanceArray(*parent_ctx_idx, inst, port.type.width, slices));
           // Merge child port pull kind (`tri0`/`tri1`) onto every backing parent SimNet!
           const NetKind child_nk = ConvertNetKind(port.type.net_kind);
           for (const InoutSlice& sl : slices) {
@@ -871,12 +883,12 @@ Status Lowerer::ResolveParentInoutByName(size_t parent_idx, const std::string& n
     }
     return OkStatus();
   }
-  if (const auto sit = pctx.signals.find(name); sit != pctx.signals.end()) {
+  if (const auto sig = LookupScopeSignal(parent_idx, name); sig.has_value()) {
     out.push_back(InoutSlice{
-        .phys_sig = sit->second,
+        .phys_sig = *sig,
         .phys_lsb = 0,
         .child_lsb = child_lsb,
-        .width = std::min(width, design_.signals[sit->second.Index()].width),
+        .width = std::min(width, design_.signals[sig->Index()].width),
     });
     return OkStatus();
   }
@@ -889,7 +901,6 @@ Status Lowerer::ResolveParentInoutByName(size_t parent_idx, const std::string& n
 Status Lowerer::ResolveParentInoutExpr(size_t parent_idx, const lang::Expr& expr,
                                        uint32_t child_lsb, uint32_t expected_width,
                                        std::vector<InoutSlice>& out) {
-  const ScopeContext& pctx = scopes_[parent_idx];
   if (const auto* id = std::get_if<lang::IdentExpr>(&expr.node); id != nullptr) {
     return ResolveParentInoutByName(parent_idx, id->name, child_lsb, expected_width, expr.loc, out);
   }
@@ -899,34 +910,14 @@ Status Lowerer::ResolveParentInoutExpr(size_t parent_idx, const lang::Expr& expr
       SVPP_ASSIGN_OR_RETURN(const int64_t lo, EvalStaticI64(*sl->rhs, parent_idx));
       const auto w = static_cast<uint32_t>(std::abs(hi - lo) + 1);
       const auto bit_lo = static_cast<uint32_t>(std::min(hi, lo));
-      if (const auto sit = pctx.signals.find(bid->name); sit != pctx.signals.end()) {
-        const ir::SimSignal& psig = design_.signals[sit->second.Index()];
-        const auto rel_lsb = static_cast<uint32_t>(
-            std::abs(static_cast<int64_t>(bit_lo) - std::min(psig.msb, psig.lsb)));
-        out.push_back(InoutSlice{
-            .phys_sig = sit->second,
-            .phys_lsb = rel_lsb,
-            .child_lsb = child_lsb,
-            .width = w,
-        });
-        return OkStatus();
-      }
+      return ResolveParentInoutSlice(parent_idx, bid->name, bit_lo, w, child_lsb, expr.loc, out);
     }
   }
   if (const auto* idx = std::get_if<lang::IndexExpr>(&expr.node); idx != nullptr) {
     if (const auto* bid = std::get_if<lang::IdentExpr>(&idx->base->node); bid != nullptr) {
       SVPP_ASSIGN_OR_RETURN(const int64_t bit, EvalStaticI64(*idx->index, parent_idx));
-      if (const auto sit = pctx.signals.find(bid->name); sit != pctx.signals.end()) {
-        const ir::SimSignal& psig = design_.signals[sit->second.Index()];
-        const auto rel_lsb = static_cast<uint32_t>(std::abs(bit - std::min(psig.msb, psig.lsb)));
-        out.push_back(InoutSlice{
-            .phys_sig = sit->second,
-            .phys_lsb = rel_lsb,
-            .child_lsb = child_lsb,
-            .width = 1,
-        });
-        return OkStatus();
-      }
+      return ResolveParentInoutSlice(parent_idx, bid->name, static_cast<uint32_t>(bit), 1u,
+                                     child_lsb, expr.loc, out);
     }
   }
   if (const auto* cat = std::get_if<lang::ConcatExpr>(&expr.node); cat != nullptr) {
@@ -1032,19 +1023,72 @@ CompileResult RunCompilePipeline(std::shared_ptr<lang::SourceManager> sm,
     cu->default_nettype = "wire";
   }
   detail::NormalizeSequenceEvents(*cu);
+  detail::ConfigLibState cfg_state;
+  if (auto st = detail::PrepareConfigAndLibraries(*res.sources, fids, *cu, options, pp_opts,
+                                                  parse_features, res.diagnostics, cfg_state);
+      !st.has_value() || res.diagnostics.HasErrors()) {
+    if (!res.diagnostics.HasErrors() && !st.has_value()) {
+      Diagnostic d = Diagnostic::FromError(st.error());
+      res.sources->EnrichDiagnostic(d, st.error().loc);
+      res.diagnostics.Emit(std::move(d));
+    }
+    return res;
+  }
+  detail::NormalizeUnnamedGenerateBlocks(*cu);
+  detail::StashedGenerateBinds stashed_gen_binds;
+  detail::ExtractGenerateNestedBinds(*cu, stashed_gen_binds);
+
   lang::ElaborateOptions elab_opts;
   elab_opts.top_module = options.top_module;
+  elab_opts.config_name = options.config_name;
   elab_opts.param_overrides = options.param_overrides;
   elab_opts.allow_no_modules = options.allow_no_modules;
   elab_opts.sources = res.sources.get();
-  elab_opts.diagnostics = &res.diagnostics;
-  auto elab = lang::Elaborate(*cu, elab_opts);
-  if (!elab.has_value() || res.diagnostics.HasErrors()) {
-    if (!res.diagnostics.HasErrors() && !elab.has_value()) {
-      Diagnostic d = Diagnostic::FromError(elab.error());
-      res.sources->EnrichDiagnostic(d, elab.error().loc);
-      res.diagnostics.Emit(std::move(d));
+
+  std::optional<lang::ElaboratedDesign> elab_opt;
+  DiagnosticBag final_elab_diags(options.diag_filter);
+  for (uint32_t pass = 0u; pass < 6u; ++pass) {
+    DiagnosticBag pass_diags(options.diag_filter);
+    elab_opts.diagnostics = &pass_diags;
+    auto elab = lang::Elaborate(*cu, elab_opts);
+    if (!elab.has_value() || pass_diags.HasErrors()) {
+      for (const Diagnostic& d : pass_diags.Diagnostics()) {
+        res.diagnostics.Emit(d);
+      }
+      if (!res.diagnostics.HasErrors() && !elab.has_value()) {
+        Diagnostic d = Diagnostic::FromError(elab.error());
+        res.sources->EnrichDiagnostic(d, elab.error().loc);
+        res.diagnostics.Emit(std::move(d));
+      }
+      return res;
     }
+    bool need_reelab = false;
+    if (detail::HoistCrossBranchDefparams(*elab, *cu)) {
+      need_reelab = true;
+    }
+    if (detail::RefineConfigBindingsFromElab(*elab, *cu, cfg_state)) {
+      need_reelab = true;
+    }
+    if (!need_reelab) {
+      if (detail::MaterializeGenerateNestedBinds(*elab, stashed_gen_binds, *cu)) {
+        need_reelab = true;
+      }
+      if (detail::ExpandMultiLibraryBinds(*elab, *cu, cfg_state)) {
+        need_reelab = true;
+      }
+    }
+    if (!need_reelab || pass == 5u) {
+      elab_opt = std::move(*elab);
+      final_elab_diags = std::move(pass_diags);
+      break;
+    }
+  }
+  for (const Diagnostic& d : final_elab_diags.Diagnostics()) {
+    res.diagnostics.Emit(d);
+  }
+  auto& elab = elab_opt;
+
+  if (!elab.has_value()) {
     return res;
   }
 

@@ -537,6 +537,18 @@ endif()
 svpp_apply_test_cxx(svpp_uvm_conformance_fixes_test)
 gtest_discover_tests(svpp_uvm_conformance_fixes_test)
 
+# Wave 1 Matrix M20 (ConfigBindHier): 8 features × 4 contexts = 32 legal corners
+add_executable(svpp_m20_config_bind_hier_test
+  sim/svpp_m20_config_bind_hier_test.cpp
+  sim/svpp_m20_xmr_port_defparam_test.cpp)
+target_link_libraries(svpp_m20_config_bind_hier_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+target_compile_definitions(svpp_m20_config_bind_hier_test PRIVATE
+  SVPP_CLI_BIN_PATH="$<TARGET_FILE:svpp>"
+)
+add_dependencies(svpp_m20_config_bind_hier_test svpp)
+svpp_apply_test_cxx(svpp_m20_config_bind_hier_test)
+gtest_discover_tests(svpp_m20_config_bind_hier_test)
+
 # Optional Accellera SystemC-AMS (IEEE 1666.1 ELN/TDF) lockstep co-simulation test
 if(SVPP_HAS_AMS AND NOT SVPP_ENABLE_ASAN_UBSAN AND NOT SVPP_ENABLE_TSAN)
   add_executable(svpp_ams_accellera_test cosim/svpp_ams_accellera_test.cpp)

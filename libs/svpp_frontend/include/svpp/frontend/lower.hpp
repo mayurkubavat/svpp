@@ -53,6 +53,12 @@ struct CompileOptions {
   std::vector<std::filesystem::path> include_dirs;
   std::unordered_map<std::string, std::string> defines;
   std::optional<std::string> top_module;
+  std::optional<std::string> config_name;
+  std::vector<std::filesystem::path> libmap_files;
+  std::vector<std::string> lib_search_order;
+  std::vector<std::filesystem::path> lib_files;
+  std::vector<std::filesystem::path> lib_dirs;
+  std::vector<std::string> lib_exts;
   std::unordered_map<std::string, std::string> param_overrides;
   lang::FeatureFlags features{};
   lang::LrmEdition lrm_edition = lang::LrmEdition::kSv2023;

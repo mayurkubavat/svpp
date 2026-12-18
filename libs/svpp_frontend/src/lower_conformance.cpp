@@ -15,25 +15,6 @@ namespace svpp::frontend::detail {
 
 namespace {
 
-bool CollectMemberSegments(const lang::Expr& expr, std::vector<std::string>& out) {
-  if (const auto* id = std::get_if<lang::IdentExpr>(&expr.node); id != nullptr) {
-    if (!id->package_scope.empty() || !id->scope_chain.empty()) {
-      return false;
-    }
-    out.push_back(id->name);
-    return true;
-  }
-  if (const auto* mem = std::get_if<lang::MemberExpr>(&expr.node);
-      mem != nullptr && mem->base != nullptr) {
-    if (!CollectMemberSegments(*mem->base, out)) {
-      return false;
-    }
-    out.push_back(mem->member);
-    return true;
-  }
-  return false;
-}
-
 bool AppendPackedDimsFromType(const lang::ResolvedType& rt,
                               std::vector<std::pair<int32_t, int32_t>>& dims) {
   if (!rt.packed_dims.empty()) {
@@ -273,64 +254,78 @@ std::optional<size_t> Lowerer::ResolveHierarchicalScopeTarget(const lang::Expr& 
                                                               std::optional<size_t> sidx,
                                                               const LocalFrameBuilder* fb) const {
   std::vector<std::string> segs;
-  if (!CollectMemberSegments(expr, segs) || segs.empty()) {
+  bool is_rooted = false;
+  if (!CollectHierarchicalPath(expr, sidx, segs, is_rooted) || segs.empty()) {
     return std::nullopt;
   }
   const std::string& head = segs[0];
+  auto matches_scope = [](const lang::ElaboratedInstance& e, std::string_view n) noexcept {
+    return e.inst_name == n || e.module_name == n || LogicalModuleName(e.module_name) == n;
+  };
 
-  // If `head` resolves to a direct child instance of current scope, start there.
   std::optional<size_t> cur;
-  if (sidx.has_value() && *sidx < scopes_.size()) {
-    if (const auto cit = scopes_[*sidx].child_scopes.find(head);
-        cit != scopes_[*sidx].child_scopes.end()) {
-      cur = cit->second;
-    }
-  }
-
-  // Otherwise check if `head` is shadowed by a local/signal/class-field variable before doing
-  // upward/root hierarchical scope search (IEEE 1800-2023 §23.7 / §23.8).
-  if (!cur.has_value()) {
-    if (fb != nullptr && (fb->slot_by_name.contains(head) || fb->static_signals.contains(head))) {
-      return std::nullopt;
-    }
-    if (current_class_.IsValid() && current_class_.Index() < design_.classes.size()) {
-      const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
-      if (cdef.field_index.contains(head) || cdef.static_fields.contains(head)) {
-        return std::nullopt;
+  if (is_rooted) {
+    for (size_t r = 0; r < scopes_.size(); ++r) {
+      if (!scopes_[r].parent_ctx_idx.has_value() && scopes_[r].elab != nullptr &&
+          matches_scope(*scopes_[r].elab, head)) {
+        cur = r;
+        break;
       }
     }
+  } else {
+    // If `head` resolves to a direct child instance of current scope, start there.
     if (sidx.has_value() && *sidx < scopes_.size()) {
-      const ScopeContext& sc = scopes_[*sidx];
-      if (sc.signals.contains(head) || sc.arrays.contains(head) ||
-          sc.inout_aliases.contains(head)) {
+      if (const auto cit = scopes_[*sidx].child_scopes.find(head);
+          cit != scopes_[*sidx].child_scopes.end()) {
+        cur = cit->second;
+      }
+    }
+
+    // Otherwise check if `head` is shadowed by a local/signal/class-field variable before doing
+    // upward/root hierarchical scope search (IEEE 1800-2023 §23.7 / §23.8).
+    if (!cur.has_value()) {
+      if (fb != nullptr && (fb->slot_by_name.contains(head) || fb->static_signals.contains(head))) {
         return std::nullopt;
       }
-    }
-
-    // 1. Upward search through enclosing instance chain (IEEE 1800-2023 §23.8).
-    if (sidx.has_value()) {
-      std::optional<size_t> walk = sidx;
-      for (uint32_t guard = 0; guard < 128u && walk.has_value(); ++guard) {
-        const ScopeContext& sc = scopes_[*walk];
-        if (sc.elab != nullptr && (sc.elab->module_name == head || sc.elab->inst_name == head)) {
-          cur = walk;
-          break;
+      if (current_class_.IsValid() && current_class_.Index() < design_.classes.size()) {
+        const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
+        if (cdef.field_index.contains(head) || cdef.static_fields.contains(head)) {
+          return std::nullopt;
         }
-        if (const auto cit = sc.child_scopes.find(head); cit != sc.child_scopes.end()) {
-          cur = cit->second;
-          break;
-        }
-        walk = sc.parent_ctx_idx;
       }
-    }
+      if (sidx.has_value() && *sidx < scopes_.size()) {
+        const ScopeContext& sc = scopes_[*sidx];
+        if (sc.signals.contains(head) || sc.arrays.contains(head) ||
+            sc.inout_aliases.contains(head)) {
+          return std::nullopt;
+        }
+      }
 
-    // 2. Top-level root module/instance name (IEEE 1800-2023 §23.6).
-    if (!cur.has_value()) {
-      for (size_t r = 0; r < scopes_.size(); ++r) {
-        if (!scopes_[r].parent_ctx_idx.has_value() && scopes_[r].elab != nullptr &&
-            (scopes_[r].elab->module_name == head || scopes_[r].elab->inst_name == head)) {
-          cur = r;
-          break;
+      // 1. Upward search through enclosing instance chain (IEEE 1800-2023 §23.8).
+      if (sidx.has_value()) {
+        std::optional<size_t> walk = sidx;
+        for (uint32_t guard = 0; guard < 128u && walk.has_value(); ++guard) {
+          const ScopeContext& sc = scopes_[*walk];
+          if (sc.elab != nullptr && matches_scope(*sc.elab, head)) {
+            cur = walk;
+            break;
+          }
+          if (const auto cit = sc.child_scopes.find(head); cit != sc.child_scopes.end()) {
+            cur = cit->second;
+            break;
+          }
+          walk = sc.parent_ctx_idx;
+        }
+      }
+
+      // 2. Top-level root module/instance name (IEEE 1800-2023 §23.6).
+      if (!cur.has_value()) {
+        for (size_t r = 0; r < scopes_.size(); ++r) {
+          if (!scopes_[r].parent_ctx_idx.has_value() && scopes_[r].elab != nullptr &&
+              matches_scope(*scopes_[r].elab, head)) {
+            cur = r;
+            break;
+          }
         }
       }
     }

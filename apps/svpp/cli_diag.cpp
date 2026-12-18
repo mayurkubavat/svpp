@@ -167,7 +167,7 @@ int HandleCheckSubcommand(int argc, char** argv) {
                               : std::filesystem::path(arg));
   }
 
-  if (in.files.empty()) {
+  if (in.files.empty() && in.comp_opts.libmap_files.empty()) {
     const svpp::Error err = svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
                                               "'sv++ check' requires at least one input file");
     PrintCliError(err, in.diag_opts, json_mode);

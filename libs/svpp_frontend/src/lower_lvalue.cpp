@@ -337,23 +337,9 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
     if (auto cb_or_arr = TryLowerClockingOrArrayLvalue(expr, sidx, fb); cb_or_arr.has_value()) {
       return std::move(*cb_or_arr);
     }
-    if (const auto* bid = std::get_if<lang::IdentExpr>(&mem->base->node);
-        bid != nullptr && sidx.has_value()) {
-      // Direct child interface signal (`u_if.data = 8'h55`).
-      if (const auto cit = scopes_[*sidx].child_scopes.find(bid->name);
-          cit != scopes_[*sidx].child_scopes.end()) {
-        const ScopeContext& cctx = scopes_[cit->second];
-        if (const auto sit = cctx.signals.find(mem->member); sit != cctx.signals.end()) {
-          const ir::SimSignal& s = design_.signals[sit->second.Index()];
-          return ir::IrLvalue{
-              .target = ir::SignalLval{.signal = sit->second, .slice = std::nullopt},
-              .width = s.width,
-              .is_signed = s.is_signed,
-              .four_state = s.four_state,
-              .hvl_kind = s.hvl_kind,
-          };
-        }
-      }
+    // Hierarchical / interface signal lvalue (downward, upward §23.8, `$root`, generate `[i]`).
+    if (auto xmr_lv = TryLowerHierarchicalXmrLvalue(*mem, sidx, fb, expr.loc); xmr_lv.has_value()) {
+      return std::move(*xmr_lv);
     }
     const std::string eff_pkg =
         !current_pkg_ctx_.empty()

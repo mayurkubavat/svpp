@@ -304,8 +304,9 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
     }
 
     for (const lang::ElaboratedSignal& port : celab.ports) {
-      if (port.port_dir == lang::PortDir::kInout) {
-        continue;  // Already aliased directly to parent physical nets!
+      if (port.port_dir == lang::PortDir::kInout || port.port_dir == lang::PortDir::kRef ||
+          scopes_[child_sidx].ref_ports.contains(port.name)) {
+        continue;  // Already aliased directly to parent physical nets or variables!
       }
       const auto pit = pmap.find(port.name);
       if (pit == pmap.end()) {
@@ -320,6 +321,17 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
       lang::Expr implicit_parent_expr{.node = std::move(implicit_parent_id), .loc = iast.loc};
       const lang::Expr& parent_expr =
           (pit->second != nullptr) ? *pit->second : implicit_parent_expr;
+
+      if (celab.array_elem_index.has_value()) {
+        if (auto st = LowerInstanceArrayPortConn(sidx, child_sidx, port, parent_expr, iast.loc);
+            !st.has_value()) {
+          if (!Recovering()) {
+            return std::unexpected(std::move(st).error());
+          }
+          RecordLowerError(st.error());
+        }
+        continue;
+      }
 
       if (port.port_dir == lang::PortDir::kInput) {
         // `child.port = parent_expr;`
@@ -502,39 +514,9 @@ void Lowerer::AddLvalContAssign(ScopeId scope, ir::IrLvalue lhs, ir::IrExprPtr r
 Status Lowerer::LowerContinuousAssign(size_t sidx, const lang::ContinuousAssignDecl& ca) {
   const ScopeContext& ctx = scopes_[sidx];
 
-  // Check if LHS is an `inout` aliased port!
-  if (const auto* id = std::get_if<lang::IdentExpr>(&ca.lhs->node); id != nullptr) {
-    if (const auto ait = ctx.inout_aliases.find(id->name); ait != ctx.inout_aliases.end()) {
-      for (const InoutSlice& sl : ait->second) {
-        SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr rhs_full,
-                              LowerExpr(*ca.rhs, sidx, nullptr, nullptr, ""));
-        ir::IrExprPtr piece_rhs = std::move(rhs_full);
-        if (sl.child_lsb != 0 || ait->second.size() > 1) {
-          piece_rhs = std::make_unique<ir::IrExpr>(ir::IrExpr{
-              .node =
-                  ir::SliceIrExpr{
-                      .base = std::move(piece_rhs),
-                      .lsb_expr = MakeConstU32(sl.child_lsb, ca.loc),
-                      .width = sl.width,
-                      .result_signed = false,
-                      .base_lsb = 0,
-                      .base_descending = true,
-                      .raw_zero_based = true,
-                  },
-              .loc = ca.loc,
-          });
-        }
-        ir::SimProcess proc;
-        proc.id = ProcessId(static_cast<uint32_t>(design_.processes.size()));
-        proc.scope = ctx.scope_id;
-        proc.kind = ir::SimProcessKind::kContinuousAssign;
-        proc.loc = ca.loc;
-        proc.cont_net_target = AllocNetDriver(sl.phys_sig, sl.phys_lsb, sl.width, ca.loc);
-        proc.cont_rhs = std::move(piece_rhs);
-        design_.processes.push_back(std::move(proc));
-      }
-      return OkStatus();
-    }
+  // Check if LHS is an `inout` aliased port (whole vector, slice, or bit-select).
+  if (auto st = TryLowerInoutAssign(sidx, ca); st.has_value()) {
+    return std::move(*st);
   }
 
   SVPP_ASSIGN_OR_RETURN(ir::IrLvalue lhs, LowerLvalue(*ca.lhs, sidx, nullptr));
@@ -562,50 +544,9 @@ Status Lowerer::LowerGateInst(size_t sidx, const lang::GateInstDecl& gate) {
     gate_width = static_cast<uint32_t>(std::abs(hi - lo) + 1);
   }
 
-  // Check if terminal[0] (output) is an `inout` aliased port!
-  if (const auto* id = std::get_if<lang::IdentExpr>(&gate.terminals[0]->node); id != nullptr) {
-    if (const auto ait = ctx.inout_aliases.find(id->name); ait != ctx.inout_aliases.end()) {
-      for (const InoutSlice& sl : ait->second) {
-        SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr data_full,
-                              LowerExpr(*gate.terminals[1], sidx, nullptr, nullptr, ""));
-        ir::IrExprPtr data_piece = std::move(data_full);
-        if (sl.child_lsb != 0 || ait->second.size() > 1) {
-          data_piece = std::make_unique<ir::IrExpr>(ir::IrExpr{
-              .node =
-                  ir::SliceIrExpr{
-                      .base = std::move(data_piece),
-                      .lsb_expr = MakeConstU32(sl.child_lsb, gate.loc),
-                      .width = sl.width,
-                      .result_signed = false,
-                      .base_lsb = 0,
-                      .base_descending = true,
-                      .raw_zero_based = true,
-                  },
-              .loc = gate.loc,
-          });
-        }
-        ir::IrExprPtr ctrl_e;
-        if (is_tristate && gate.terminals.size() >= 3) {
-          SVPP_ASSIGN_OR_RETURN(ctrl_e, LowerExpr(*gate.terminals[2], sidx, nullptr, nullptr, ""));
-        }
-        ir::SimProcess proc;
-        proc.id = ProcessId(static_cast<uint32_t>(design_.processes.size()));
-        proc.scope = ctx.scope_id;
-        proc.kind = ir::SimProcessKind::kGatePrimitive;
-        proc.loc = gate.loc;
-        proc.gate_spec = ir::GateEvalSpec{
-            .kind = gk,
-            .width = sl.width,
-            .data_expr = std::move(data_piece),
-            .ctrl_expr = std::move(ctrl_e),
-            .extra_inputs = {},
-            .net_target = AllocNetDriver(sl.phys_sig, sl.phys_lsb, sl.width, gate.loc),
-            .direct_target = std::nullopt,
-        };
-        design_.processes.push_back(std::move(proc));
-      }
-      return OkStatus();
-    }
+  // Check if terminal[0] (output) is an `inout` aliased port (whole vector or bit-select).
+  if (auto st = TryLowerInoutGate(sidx, gate, gk, is_tristate); st.has_value()) {
+    return std::move(*st);
   }
 
   SVPP_ASSIGN_OR_RETURN(ir::IrLvalue out_lval, LowerLvalue(*gate.terminals[0], sidx, nullptr));

@@ -65,6 +65,8 @@ struct ScopeContext {
   std::unordered_map<std::string, uint32_t> subprograms;
   /// Instance-local classes declared directly inside this module/interface (`class C ...`).
   std::unordered_map<std::string, ClassId> local_classes;
+  /// `ref` port names aliased directly to parent signals or arrays (IEEE 1800-2023 §23.3.2.2).
+  std::unordered_set<std::string> ref_ports;
 };
 
 struct LocalFrameBuilder {
@@ -622,6 +624,31 @@ class Lowerer {
   [[nodiscard]] std::optional<ArrayId> LookupScopeArray(size_t sidx, const std::string& name) const;
   [[nodiscard]] const lang::ConstValue* LookupScopeParam(size_t sidx,
                                                          const std::string& name) const;
+  [[nodiscard]] static std::string_view LogicalModuleName(std::string_view raw) noexcept;
+  [[nodiscard]] bool TryBindRefPort(size_t ctx_idx, size_t parent_ctx_idx,
+                                    const lang::ElaboratedSignal& port, const lang::Expr* conn_expr,
+                                    SourceLoc loc);
+  [[nodiscard]] std::optional<std::pair<uint32_t, uint32_t>> ResolveInstanceArrayElemSlice(
+      size_t parent_ctx_idx, const lang::ElaboratedInstance& celab) const;
+  Status SliceInoutForInstanceArray(size_t parent_ctx_idx, const lang::ElaboratedInstance& inst,
+                                    uint32_t port_width, std::vector<InoutSlice>& slices) const;
+  Status ResolveParentInoutSlice(size_t parent_idx, const std::string& name, uint32_t bit_lo,
+                                 uint32_t width, uint32_t child_lsb, SourceLoc loc,
+                                 std::vector<InoutSlice>& out);
+  Status LowerInstanceArrayPortConn(size_t sidx, size_t child_sidx,
+                                    const lang::ElaboratedSignal& port,
+                                    const lang::Expr& parent_expr, SourceLoc loc);
+  std::optional<Status> TryLowerInoutAssign(size_t sidx, const lang::ContinuousAssignDecl& ca);
+  std::optional<Status> TryLowerInoutGate(size_t sidx, const lang::GateInstDecl& gate,
+                                          ir::SimGateKind gk, bool is_tristate);
+  [[nodiscard]] bool CollectHierarchicalPath(const lang::Expr& expr, std::optional<size_t> sidx,
+                                             std::vector<std::string>& segs, bool& is_rooted) const;
+  [[nodiscard]] std::optional<Result<ir::IrExprPtr>> TryLowerHierarchicalXmrExpr(
+      const lang::MemberExpr& node, std::optional<size_t> sidx, const LocalFrameBuilder* fb,
+      SourceLoc loc) const;
+  [[nodiscard]] std::optional<Result<ir::IrLvalue>> TryLowerHierarchicalXmrLvalue(
+      const lang::MemberExpr& node, std::optional<size_t> sidx, const LocalFrameBuilder* fb,
+      SourceLoc loc) const;
 
   struct ScopedGenCtx {
     const lang::GenerateContext*& slot;

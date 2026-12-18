@@ -54,7 +54,13 @@ void PrintHelp() {
       "  sv++ -gui        [file.sv]\n"
       "\n"
       "Simulation Options:\n"
-      "  --top <module>          Select explicit top module\n"
+      "  --top <module|config>   Select explicit top module or configuration\n"
+      "  --config <name>         Select IEEE 1800-2023 Clause 33 configuration\n"
+      "  -libmap <file>          Load IEEE 1800-2023 Clause 33 library map file\n"
+      "  -L <lib>                Append library to default search order\n"
+      "  -v <file>               Add on-demand library cell file\n"
+      "  -y <dir>                Add on-demand library cell search directory\n"
+      "  +libext+<ext>[+<ext>]   File extensions searched under -y directories\n"
       "  -f <filelist>           Read options/files (relative to CWD)\n"
       "  -F <filelist>           Read options/files (relative to filelist dir)\n"
       "  -I <dir>, +incdir+<dir> Add include search directory\n"
@@ -449,7 +455,13 @@ svpp::Status ParseFilelist(const std::filesystem::path& fl_path, bool relative_t
     out.enable_uvm = true;
   }
   for (const std::string& libf : fl_res.lib_files) {
-    out.files.emplace_back(libf);
+    out.comp_opts.lib_files.emplace_back(libf);
+  }
+  for (const std::string& libd : fl_res.lib_dirs) {
+    out.comp_opts.lib_dirs.emplace_back(libd);
+  }
+  for (const std::string& ext : fl_res.lib_exts) {
+    out.comp_opts.lib_exts.push_back(ext);
   }
   for (const std::string& f : fl_res.files) {
     out.files.emplace_back(f);
@@ -540,6 +552,24 @@ bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
     }
     return true;
   }
+  if (arg == "--config" || arg == "-config") {
+    if (require_arg(arg)) {
+      in.comp_opts.config_name = argv[++i];
+    }
+    return true;
+  }
+  if (arg == "-libmap" || arg == "--libmap") {
+    if (require_arg(arg)) {
+      in.comp_opts.libmap_files.push_back(resolve_cli_path(argv[++i]));
+    }
+    return true;
+  }
+  if (arg == "-L") {
+    if (require_arg(arg)) {
+      in.comp_opts.lib_search_order.emplace_back(argv[++i]);
+    }
+    return true;
+  }
   if (arg == "-C") {
     if (require_arg(arg)) {
       in.cli_cwd = resolve_cli_path(argv[++i]);
@@ -560,8 +590,19 @@ bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
   }
   if (arg == "-v") {
     if (require_arg(arg)) {
-      in.files.push_back(resolve_cli_path(argv[++i]));
+      in.comp_opts.lib_files.push_back(resolve_cli_path(argv[++i]));
     }
+    return true;
+  }
+  if (arg == "-y") {
+    if (require_arg(arg)) {
+      in.comp_opts.lib_dirs.push_back(resolve_cli_path(argv[++i]));
+    }
+    return true;
+  }
+  if (arg.starts_with("+libext+")) {
+    SplitPlusList(arg.substr(8),
+                  [&](std::string_view ext) { in.comp_opts.lib_exts.emplace_back(ext); });
     return true;
   }
   if (arg == "-I") {

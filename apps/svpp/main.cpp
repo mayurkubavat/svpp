@@ -131,7 +131,7 @@ int HandleCosimSubcommand(int argc, char** argv) {
     }
   }
 
-  if (in.files.empty()) {
+  if (in.files.empty() && in.comp_opts.libmap_files.empty()) {
     fmt::print(stderr, "usage: sv++ cosim <dut.sv> [--ref <ref.sv|ref.vcd>] [--bind ...]\n");
     return static_cast<int>(svpp::ExitCode::kUsage);
   }
@@ -622,7 +622,7 @@ int main(int argc, char** argv) {
     return static_cast<int>(svpp::ExitCode::kUsage);
   }
 
-  if (in.files.empty()) {
+  if (in.files.empty() && in.comp_opts.libmap_files.empty()) {
     PrintBriefUsage();
     return static_cast<int>(svpp::ExitCode::kUsage);
   }
