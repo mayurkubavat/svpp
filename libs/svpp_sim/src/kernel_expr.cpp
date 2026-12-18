@@ -562,13 +562,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
         } else if constexpr (std::is_same_v<T, ir::SysFuncIrExpr>) {
           switch (node.kind) {
             case ir::SysFuncKind::kTime: {
-              const uint64_t scale = design.timescale.TicksPerUnit();
-              const uint64_t t = (scale <= 1u) ? now : ((now + (scale / 2u)) / scale);
+              const uint64_t t = ScaleTimeToScopeInt(design, now);
               return EvalVal{.is_string = false, .logic = Logic4::FromU64(64, t, false)};
             }
             case ir::SysFuncKind::kStime: {
-              const uint64_t scale = design.timescale.TicksPerUnit();
-              const uint64_t t = (scale <= 1u) ? now : ((now + (scale / 2u)) / scale);
+              const uint64_t t = ScaleTimeToScopeInt(design, now);
               return EvalVal{.is_string = false,
                              .logic = Logic4::FromU64(32, t & 0xFFFF'FFFFu, false)};
             }
@@ -588,13 +586,27 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
               if (node.args.empty())
                 return EvalVal{};
               const EvalVal a = EvalExpr(design, state, *node.args[0], locals, now, rec_depth);
-              const uint64_t v = a.logic.ToU64().value_or(0);
+              // IEEE 1800-2023 §20.8.1: X/Z bits are treated as 0 (2-state unsigned conversion).
+              const Logic4 clean = a.logic.IsKnown() ? a.logic : a.logic.ToTwoState();
               uint32_t bits = 0;
-              if (v > 1u) {
-                uint64_t x = v - 1u;
-                while (x > 0u) {
-                  x >>= 1u;
-                  ++bits;
+              if (clean.Width() <= 64u) {
+                const uint64_t v = clean.ToU64().value_or(0);
+                if (v > 1u) {
+                  uint64_t x = v - 1u;
+                  while (x > 0u) {
+                    x >>= 1u;
+                    ++bits;
+                  }
+                }
+              } else {
+                // Wide unsigned vector: find highest set bit of (val - 1).
+                const Logic4 minus_one = EvalBinary(ir::IrBinaryOp::kSub, clean,
+                                                    Logic4::FromU64(clean.Width(), 1u, false));
+                for (uint32_t b = clean.Width(); b > 0u; --b) {
+                  if (minus_one.Bit(b - 1u) == Bit4::kOne) {
+                    bits = b;
+                    break;
+                  }
                 }
               }
               return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, bits, true)};
@@ -693,38 +705,17 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
                   current_proc_.IsValid() ? (static_cast<uint64_t>(current_proc_.raw) + 1u) : 0u;
               return EvalVal{.is_string = false, .logic = Logic4::FromU64(64, ph, false)};
             }
-            case ir::SysFuncKind::kFopen: {
-              if (node.args.empty()) {
-                return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
-              }
-              const EvalVal pv = EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
-              std::string mode = "w";
-              if (node.args.size() >= 2u) {
-                const EvalVal mv =
-                    EvalExpr(design, state, *node.args[1], locals, now, rec_depth + 1);
-                if (mv.is_string && !mv.str.empty()) {
-                  mode = mv.str;
-                }
-              }
-              const int32_t fd = ExecFopen(pv.str, mode);
-              return EvalVal{.is_string = false, .logic = Logic4::FromI64(32, fd, true)};
-            }
+            case ir::SysFuncKind::kFopen:
             case ir::SysFuncKind::kFseek:
             case ir::SysFuncKind::kFtell:
             case ir::SysFuncKind::kRewind:
             case ir::SysFuncKind::kFgetc:
-            case ir::SysFuncKind::kUngetc: {
-              std::array<int32_t, 3> args{};
-              for (size_t i = 0; i < node.args.size() && i < args.size(); ++i) {
-                const auto value =
-                    EvalExpr(design, state, *node.args[i], locals, now, rec_depth + 1);
-                args[i] = static_cast<int32_t>(value.logic.Resize(32, true).ToU64().value_or(0));
-              }
-              if (node.kind == ir::SysFuncKind::kUngetc)
-                std::swap(args[0], args[1]);
-              const int32_t rc = ExecFilePosition(node.kind, args[0], args[1], args[2]);
-              return EvalVal{.is_string = false, .logic = Logic4::FromI64(32, rc, true)};
-            }
+            case ir::SysFuncKind::kUngetc:
+            case ir::SysFuncKind::kFeof:
+            case ir::SysFuncKind::kFgets:
+            case ir::SysFuncKind::kFread:
+            case ir::SysFuncKind::kFerror:
+              return EvalFileIoSysFunc(design, state, node, locals, now, rec_depth);
             case ir::SysFuncKind::kCoverageGet:
             case ir::SysFuncKind::kCoverageGetMax:
             case ir::SysFuncKind::kCoverageControl:
@@ -804,51 +795,6 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
                 return status(values[0] == 3 ? 1 : -1);
               const uint64_t n = node.kind == ir::SysFuncKind::kCoverageGetMax ? total : covered;
               return status(n > INT32_MAX ? -2 : static_cast<int32_t>(n));
-            }
-            case ir::SysFuncKind::kFeof: {
-              if (node.args.empty()) {
-                return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, 1u, true)};
-              }
-              const auto fd = static_cast<int32_t>(
-                  EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1)
-                      .logic.Resize(32, true)
-                      .ToU64()
-                      .value_or(0));
-              const auto fit = open_files.find(fd);
-              const bool at_eof = (fit == open_files.end() || !fit->second->stream.is_open() ||
-                                   (!fit->second->pushed &&
-                                    fit->second->stream.peek() == std::char_traits<char>::eof()));
-              return EvalVal{.is_string = false,
-                             .logic = Logic4::FromU64(32, at_eof ? 1u : 0u, true)};
-            }
-            case ir::SysFuncKind::kFgets: {
-              if (node.args.size() < 2u || node.arg_lvals.empty() ||
-                  !node.arg_lvals[0].has_value() || mut_state_for_calls_ == nullptr) {
-                return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
-              }
-              const auto fd = static_cast<int32_t>(
-                  EvalExpr(design, state, *node.args[1], locals, now, rec_depth + 1)
-                      .logic.Resize(32, true)
-                      .ToU64()
-                      .value_or(0));
-              const auto fit = open_files.find(fd);
-              if (fit == open_files.end() || !fit->second->stream.is_open()) {
-                return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
-              }
-              std::string line;
-              if (!std::getline(fit->second->stream, line)) {
-                return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
-              }
-              if (!fit->second->stream.eof()) {
-                line.push_back('\n');
-              }
-              std::vector<Logic4> fallback_locs = locals;
-              std::vector<Logic4>& target_locs =
-                  (caller_locals_for_calls_ != nullptr) ? *caller_locals_for_calls_ : fallback_locs;
-              CommitBlockingLvalue(design, *mut_state_for_calls_, *node.arg_lvals[0],
-                                   Logic4::Zero(64), target_locs, now, current_proc_,
-                                   std::string_view(line));
-              return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, line.size(), true)};
             }
             case ir::SysFuncKind::kSscanf:
             case ir::SysFuncKind::kFscanf: {
@@ -930,14 +876,22 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
                 return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
               }
               if (dst_lv != nullptr && mut_state_for_calls_ != nullptr) {
+                EvalVal rhs_val{
+                    .is_string = parsed->is_string,
+                    .is_real = parsed->is_real,
+                    .real_val = parsed->real_val,
+                    .logic = parsed->bits,
+                    .str = parsed->str,
+                };
+                CoerceAssignRhs(design, *dst_lv, rhs_val);
                 std::vector<Logic4> fallback_locs = locals;
                 std::vector<Logic4>& target_locs = (caller_locals_for_calls_ != nullptr)
                                                        ? *caller_locals_for_calls_
                                                        : fallback_locs;
-                CommitBlockingLvalue(design, *mut_state_for_calls_, *dst_lv, parsed->bits,
+                CommitBlockingLvalue(design, *mut_state_for_calls_, *dst_lv, rhs_val.logic,
                                      target_locs, now, current_proc_,
-                                     parsed->is_string
-                                         ? std::optional<std::string_view>(parsed->str)
+                                     rhs_val.is_string
+                                         ? std::optional<std::string_view>(rhs_val.str)
                                          : std::nullopt);
               }
               return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, 1u, true)};

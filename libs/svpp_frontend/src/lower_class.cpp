@@ -972,6 +972,7 @@ uint32_t Lowerer::RegisterSubprogramStub(std::string full_path, std::optional<si
 Status Lowerer::LowerAllSubprogramBodies() {
   for (const PendingSubprogram& ps : pending_subprograms_) {
     ir::SimSubprogram& ir_sub = design_.subprograms[ps.id];
+    AssignSubprogramTimescale(ir_sub, ps.scope_idx, ps.pkg_name);
     const lang::SubprogramDecl& sub = *ps.decl;
     ir_sub.args.clear();
 

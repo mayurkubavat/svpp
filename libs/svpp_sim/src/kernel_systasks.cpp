@@ -17,97 +17,6 @@ namespace svpp::sim {
 
 using namespace detail;
 
-int32_t Kernel::Impl::ExecFopen(std::string_view path_str, std::string_view mode_str) {
-  if (!owner_kernel_->options_.allow_sv_file_io) {
-    // Expression evaluation returns a descriptor. Propagate the error through the scheduler.
-    if (!runtime_error) {
-      runtime_error = Error::Make(ErrorCode::kIo, "Simulator file I/O disabled for $fopen");
-    }
-    stop_requested = true;
-    return 0;
-  }
-  std::filesystem::path p(path_str);
-  if (p.is_relative() && !active_work_dir.empty()) {
-    p = active_work_dir / p;
-  }
-  std::ios::openmode om = std::ios::out | std::ios::trunc;
-  if (mode_str == "r" || mode_str == "rb") {
-    om = std::ios::in;
-  } else if (mode_str == "r+" || mode_str == "r+b" || mode_str == "rb+") {
-    om = std::ios::in | std::ios::out;
-  } else if (mode_str == "w" || mode_str == "wb") {
-    om = std::ios::out | std::ios::trunc;
-  } else if (mode_str == "w+" || mode_str == "w+b" || mode_str == "wb+") {
-    om = std::ios::in | std::ios::out | std::ios::trunc;
-  } else if (mode_str == "a" || mode_str == "ab") {
-    om = std::ios::out | std::ios::app;
-  } else if (mode_str == "a+" || mode_str == "a+b" || mode_str == "ab+") {
-    om = std::ios::in | std::ios::out | std::ios::app;
-  } else {
-    return 0;
-  }
-  if (mode_str.find('b') != std::string_view::npos) {
-    om |= std::ios::binary;
-  }
-  auto of = std::make_unique<OpenFile>();
-  of->mode = std::string(mode_str);
-  of->readable = (om & std::ios::in) != std::ios::openmode{};
-  of->stream.open(p, om);
-  if (!of->stream.is_open()) {
-    return 0;
-  }
-  const int32_t fd = next_fd++;
-  open_files.emplace(fd, std::move(of));
-  return fd;
-}
-
-int32_t Kernel::Impl::ExecFilePosition(ir::SysFuncKind kind, int32_t fd, int32_t arg,
-                                       int32_t origin) {
-  using K = ir::SysFuncKind;
-  const auto it = open_files.find(fd);
-  if (it == open_files.end())
-    return -1;
-  auto& file = *it->second;
-  auto& stream = file.stream;
-  if (kind == K::kUngetc) {
-    if (!file.readable || arg == -1 || file.pushed)
-      return -1;
-    file.pushed = static_cast<unsigned char>(arg);
-    stream.clear();
-    return 0;  // IEEE 1800 §21.3.4.1 returns status, independent of the pushed byte.
-  }
-  if (kind == K::kFgetc) {
-    if (!file.readable)
-      return -1;
-    if (file.pushed) {
-      const auto byte = *file.pushed;
-      file.pushed.reset();
-      return byte;
-    }
-    return stream.get();
-  }
-  // Filebuf has one joint read/write position. Access it directly so
-  // ftell after EOF and positioning on a write-only descriptor both work.
-  auto* buf = stream.rdbuf();
-  if (kind == K::kFtell) {
-    const std::streamoff at = buf->pubseekoff(0, std::ios::cur);
-    if (at < 0 || at > INT32_MAX)
-      return -1;
-    return static_cast<int32_t>(at) - static_cast<int32_t>(file.pushed.has_value());
-  }
-  if (origin < 0 || origin > 2)
-    return -1;
-  const auto dir = origin == 0 ? std::ios::beg : origin == 1 ? std::ios::cur : std::ios::end;
-  std::streamoff offset = arg;
-  if (origin == 1 && file.pushed)
-    --offset;
-  if (buf->pubseekoff(offset, dir) == std::streampos(-1))
-    return -1;
-  stream.clear();
-  file.pushed.reset();
-  return 0;
-}
-
 Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(
     const ir::SimDesign& design, const StateBuffer& state, const ir::FuncCallIrExpr& call,
     const std::vector<Logic4>& caller_locals, uint64_t now, uint32_t rec_depth,
@@ -180,12 +89,14 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(
   const std::vector<Logic4>* saved_locals_base = current_locals_base_;
   std::vector<uint32_t>* saved_shared_cells = current_shared_cells_;
   const std::string_view saved_sub_path = current_subprogram_full_path_;
+  const std::optional<uint32_t> saved_sub_id = current_subprogram_id_;
   const auto* saved_refs = active_ref_bindings_;
   current_local_metas_ = &sub.locals;
   caller_locals_for_calls_ = &flocs;
   current_locals_base_ = &flocs;
   current_shared_cells_ = &flocs_shared_cells;
   current_subprogram_full_path_ = sub.full_path;
+  current_subprogram_id_ = call.subprogram_id;
   active_ref_bindings_ = ref_bindings.empty() ? nullptr : &ref_bindings;
   for (const ir::IrStmtPtr& st : sub.body) {
     ExecSyncStmt(design, state, *st, sub, flocs, now, rec_depth + 1, returned, broke, continued);
@@ -197,6 +108,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(
     flocs = SnapshotEffectiveLocals(flocs, flocs_shared_cells);
   }
   active_ref_bindings_ = saved_refs;
+  current_subprogram_id_ = saved_sub_id;
   current_subprogram_full_path_ = saved_sub_path;
   current_shared_cells_ = saved_shared_cells;
   current_locals_base_ = saved_locals_base;
@@ -493,12 +405,14 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
             const std::vector<Logic4>* saved_nested_base = current_locals_base_;
             std::vector<uint32_t>* saved_nested_shared = current_shared_cells_;
             const std::string_view saved_nested_path = current_subprogram_full_path_;
+            const std::optional<uint32_t> saved_nested_sub_id = current_subprogram_id_;
             const auto* saved_nested_refs = active_ref_bindings_;
             current_local_metas_ = &nested.locals;
             caller_locals_for_calls_ = &nlocs;
             current_locals_base_ = &nlocs;
             current_shared_cells_ = &nlocs_shared;
             current_subprogram_full_path_ = nested.full_path;
+            current_subprogram_id_ = node.subprogram_id;
             active_ref_bindings_ = nrefs.empty() ? nullptr : &nrefs;
             for (const ir::IrStmtPtr& st : nested.body) {
               ExecSyncStmt(design, state, *st, nested, nlocs, now, rec_depth + 1, nr, nb, nc);
@@ -510,6 +424,7 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
               nlocs = SnapshotEffectiveLocals(nlocs, nlocs_shared);
             }
             active_ref_bindings_ = saved_nested_refs;
+            current_subprogram_id_ = saved_nested_sub_id;
             current_subprogram_full_path_ = saved_nested_path;
             current_shared_cells_ = saved_nested_shared;
             current_locals_base_ = saved_nested_base;
@@ -609,6 +524,21 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
           if (mut_state_for_calls_ != nullptr) {
             ExecArrayMethodStmt(design, *mut_state_for_calls_, node, locals, now, rec_depth + 1);
           }
+        } else if constexpr (std::is_same_v<T, ir::FileIoIrStmt>) {
+          if (mut_state_for_calls_ != nullptr) {
+            ExecFileIoStmt(design, *mut_state_for_calls_, node, locals, now, current_proc_);
+          }
+        } else if constexpr (std::is_same_v<T, ir::ReadMemIrStmt>) {
+          if (mut_state_for_calls_ != nullptr) {
+            if (auto rm_st =
+                    ExecReadMem(design, *mut_state_for_calls_, node, locals, now, active_work_dir);
+                !rm_st.has_value()) {
+              runtime_error = rm_st.error();
+              stop_requested = true;
+            }
+          }
+        } else if constexpr (std::is_same_v<T, ir::TimeSysTaskIrStmt>) {
+          ExecTimeSysTask(design, state, node, locals, now);
         } else if constexpr (std::is_same_v<T, ir::ForceReleaseIrStmt>) {
           if (mut_state_for_calls_ != nullptr) {
             if (node.kind == ir::ForceReleaseIrStmt::Kind::kForce && node.rhs != nullptr) {
@@ -989,15 +919,9 @@ std::string Kernel::Impl::FormatDisplayArgs(const ir::SimDesign& design, const S
         case 'b':
           out += apply_pad(FormatBinary(arg.logic, has_width), false);
           break;
-        case 't': {
-          if (arg.is_real) {
-            out += FormatRealDisplay(arg.real_val, 'g', has_width, field_width, has_prec, prec);
-          } else {
-            const uint64_t tv = arg.logic.ToU64().value_or(now);
-            out += fmt::format("{}", tv);
-          }
+        case 't':
+          out += FormatTimeDisplay(design, arg, now, has_width, field_width, has_prec, prec);
           break;
-        }
         case 'f':
         case 'e':
         case 'g':
@@ -1012,29 +936,9 @@ std::string Kernel::Impl::FormatDisplayArgs(const ir::SimDesign& design, const S
           out += text;
           break;
         }
-        case 'p': {
-          const auto& layout = source.tagged_print;
-          if (!layout) {
-            out += FormatDecimal(arg.logic, zero_width);
-            break;
-          }
-          const auto tag =
-              ExtractSlice(arg.logic, layout->tag_lsb, layout->tag_width, false).ToU64();
-          if (!tag || *tag >= layout->members.size()) {
-            out.push_back('x');
-            break;
-          }
-          const auto& field = layout->members[*tag];
-          out += "'{" + field.name;
-          if (field.width != 0u) {
-            const auto payload =
-                ExtractSlice(arg.logic, field.lsb_offset, field.width, field.is_signed);
-            out.push_back(':');
-            out += FormatDecimal(payload, true);
-          }
-          out.push_back('}');
+        case 'p':
+          out += FormatPercentP(design, state, source, arg, zero_width);
           break;
-        }
         case 'c':
           out.push_back(static_cast<char>(arg.logic.ToU64().value_or(0) & 0xFFu));
           break;
@@ -1055,118 +959,6 @@ std::string Kernel::Impl::FormatDisplay(const ir::SimDesign& design, const State
     out.push_back('\n');
   }
   return out;
-}
-
-Status Kernel::Impl::ExecReadMem(const ir::SimDesign& design, StateBuffer& state,
-                                 const ir::ReadMemIrStmt& rm, const std::vector<Logic4>& locals,
-                                 uint64_t now, const std::filesystem::path& work_dir) {
-  if (!owner_kernel_->options_.allow_sv_file_io) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kIo, rm.is_hex ? "Simulator file I/O disabled for $readmemh"
-                                              : "Simulator file I/O disabled for $readmemb"));
-  }
-  const EvalVal fn = EvalExpr(design, state, *rm.filename_expr, locals, now, 0);
-  std::filesystem::path fpath(fn.str);
-  if (fpath.is_relative()) {
-    fpath = work_dir / fpath;
-  }
-  std::ifstream in(fpath, std::ios::binary);
-  if (!in.is_open()) {
-    return std::unexpected(Error::Make(
-        ErrorCode::kIo, fmt::format("failed to open $readmem file '{}'", fpath.string())));
-  }
-  std::ostringstream ss;
-  ss << in.rdbuf();
-  const std::string content = ss.str();
-
-  // Tokenize memory file stripping `//` and `/* ... */` comments.
-  std::vector<std::string> tokens;
-  size_t pos = 0;
-  while (pos < content.size()) {
-    if (std::isspace(static_cast<unsigned char>(content[pos])) != 0) {
-      ++pos;
-      continue;
-    }
-    if (content[pos] == '/' && pos + 1 < content.size() && content[pos + 1] == '/') {
-      while (pos < content.size() && content[pos] != '\n')
-        ++pos;
-      continue;
-    }
-    if (content[pos] == '/' && pos + 1 < content.size() && content[pos + 1] == '*') {
-      pos += 2;
-      while (pos + 1 < content.size() && (content[pos] != '*' || content[pos + 1] != '/'))
-        ++pos;
-      pos = (pos + 1 < content.size()) ? (pos + 2) : content.size();
-      continue;
-    }
-    const size_t start = pos;
-    while (pos < content.size() && std::isspace(static_cast<unsigned char>(content[pos])) == 0) {
-      ++pos;
-    }
-    tokens.push_back(content.substr(start, pos - start));
-  }
-
-  const ir::SimArray& arr = design.arrays[rm.array.Index()];
-  if (arr.dims.size() > 1u) {
-    // Row-major load across flattened multi-dimensional unpacked array.
-    uint32_t lin = 0;
-    for (const std::string& tok : tokens) {
-      if (tok.empty())
-        continue;
-      if (tok[0] == '@') {
-        lin = static_cast<uint32_t>(std::strtoull(tok.c_str() + 1, nullptr, 16));
-        continue;
-      }
-      if (lin < arr.total_elems) {
-        const std::string lit = fmt::format("{}'{}{}", arr.elem_width, rm.is_hex ? 'h' : 'b', tok);
-        if (auto lv = Logic4::ParseSvLiteral(lit); lv.has_value()) {
-          const auto wr = state.WriteArrayElem(rm.array, lin, *lv);
-          (void)wr;
-        }
-        ++lin;
-      }
-    }
-    return OkStatus();
-  }
-
-  // 1D unpacked array (IEEE 1800-2023 §21.4): default address sweep goes from
-  // min(left, right) to max(left, right) incrementing by +1; only explicit
-  // `start_addr > finish_addr` steps downward (-1).
-  const ir::ArrayDimInfo& dim = arr.dims[0];
-  int64_t start_addr = std::min(dim.left, dim.right);
-  int64_t finish_addr = std::max(dim.left, dim.right);
-  if (rm.start_expr != nullptr) {
-    const EvalVal sv = EvalExpr(design, state, *rm.start_expr, locals, now, 0);
-    start_addr = static_cast<int64_t>(sv.logic.Resize(64, sv.logic.IsSigned()).ToU64().value_or(0));
-  }
-  if (rm.finish_expr != nullptr) {
-    const EvalVal fv = EvalExpr(design, state, *rm.finish_expr, locals, now, 0);
-    finish_addr =
-        static_cast<int64_t>(fv.logic.Resize(64, fv.logic.IsSigned()).ToU64().value_or(0));
-  }
-  const int64_t step = (start_addr <= finish_addr) ? 1 : -1;
-  int64_t cur_addr = start_addr;
-
-  for (const std::string& tok : tokens) {
-    if (tok.empty())
-      continue;
-    if (tok[0] == '@') {
-      cur_addr = static_cast<int64_t>(std::strtoull(tok.c_str() + 1, nullptr, 16));
-      continue;
-    }
-    if ((step > 0 && cur_addr > finish_addr) || (step < 0 && cur_addr < finish_addr)) {
-      break;
-    }
-    if (const auto norm = arr.NormalizeIndex(0, cur_addr); norm.has_value()) {
-      const std::string lit = fmt::format("{}'{}{}", arr.elem_width, rm.is_hex ? 'h' : 'b', tok);
-      if (auto lv = Logic4::ParseSvLiteral(lit); lv.has_value()) {
-        const auto wr = state.WriteArrayElem(rm.array, *norm, *lv);
-        (void)wr;
-      }
-    }
-    cur_addr += step;
-  }
-  return OkStatus();
 }
 
 }  // namespace svpp::sim

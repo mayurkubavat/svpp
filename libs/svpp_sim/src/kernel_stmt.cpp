@@ -44,9 +44,11 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
     current_local_metas_ = ActiveLocalMetasForProc(design, pid);
     active_ref_bindings_ = ActiveRefBindingsForProc(pid);
     current_subprogram_full_path_ = {};
+    current_subprogram_id_.reset();
     for (const auto& fr : std::views::reverse(procs[pid.Index()].frames)) {
       if (fr.kind == ExecFrame::Kind::kTaskCall && fr.subprogram_id < design.subprograms.size()) {
         current_subprogram_full_path_ = design.subprograms[fr.subprogram_id].full_path;
+        current_subprogram_id_ = fr.subprogram_id;
         break;
       }
     }
@@ -467,25 +469,7 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
           } else if constexpr (std::is_same_v<T, ir::DelayIrStmt>) {
             const EvalVal dv =
                 EvalExpr(design, state, *node.delay, procs[pid.Index()].locals, now, 0);
-            uint64_t ticks = 0;
-            if (node.is_step) {
-              ticks = 1u;
-            } else {
-              const uint64_t scale = design.timescale.TicksPerUnit();
-              if (dv.is_real) {
-                const double scaled = dv.real_val * static_cast<double>(scale);
-                if (scaled > 0.0 && std::isfinite(scaled)) {
-                  ticks = static_cast<uint64_t>(std::llround(scaled));
-                }
-              } else {
-                const uint64_t raw = dv.logic.ToU64().value_or(0);
-                if (raw > 0u) {
-                  ticks = (raw <= std::numeric_limits<uint64_t>::max() / scale)
-                              ? (raw * scale)
-                              : std::numeric_limits<uint64_t>::max();
-                }
-              }
-            }
+            const uint64_t ticks = ScaleDelayToTicks(design, dv, node.is_step);
             if (node.body != nullptr) {
               procs[pid.Index()].frames.push_back(
                   ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = node.body.get()});
@@ -762,49 +746,9 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
               st = std::unexpected(*runtime_error);
             }
           } else if constexpr (std::is_same_v<T, ir::FileIoIrStmt>) {
-            const auto fd = (node.fd_expr != nullptr)
-                                ? static_cast<int32_t>(EvalExpr(design, state, *node.fd_expr,
-                                                                procs[pid.Index()].locals, now, 0)
-                                                           .logic.Resize(32, true)
-                                                           .ToU64()
-                                                           .value_or(0))
-                                : 0;
-            if (node.kind == ir::FileIoIrStmt::Kind::kFclose) {
-              if (const auto fit = open_files.find(fd); fit != open_files.end()) {
-                fit->second->stream.close();
-                open_files.erase(fit);
-              }
-            } else if (node.kind == ir::FileIoIrStmt::Kind::kFwrite ||
-                       node.kind == ir::FileIoIrStmt::Kind::kFdisplay) {
-              if (const auto fit = open_files.find(fd);
-                  fit != open_files.end() && fit->second->stream.is_open()) {
-                std::string formatted =
-                    FormatDisplayArgs(design, state, node.args, procs[pid.Index()].locals, now);
-                fit->second->stream << formatted;
-                if (node.kind == ir::FileIoIrStmt::Kind::kFdisplay) {
-                  fit->second->stream << '\n';
-                }
-                fit->second->stream.flush();
-              }
-            } else if (node.kind == ir::FileIoIrStmt::Kind::kFgets) {
-              if (const auto fit = open_files.find(fd);
-                  fit != open_files.end() && fit->second->stream.is_open() &&
-                  !node.arg_lvals.empty() && node.arg_lvals[0].has_value()) {
-                std::string line;
-                if (std::getline(fit->second->stream, line)) {
-                  if (!fit->second->stream.eof()) {
-                    line.push_back('\n');
-                  }
-                  CommitBlockingLvalue(design, state, *node.arg_lvals[0], Logic4::Zero(64),
-                                       procs[pid.Index()].locals, now, pid, std::string_view(line));
-                }
-              }
-            } else if (node.kind == ir::FileIoIrStmt::Kind::kFscanf && !node.args.empty()) {
-              const EvalVal fmt_v =
-                  EvalExpr(design, state, *node.args[0], procs[pid.Index()].locals, now, 0);
-              (void)ExecFscanfImpl(design, fd, fmt_v.str, node.arg_lvals, 1u,
-                                   procs[pid.Index()].locals, now);
-            }
+            ExecFileIoStmt(design, state, node, procs[pid.Index()].locals, now, pid);
+          } else if constexpr (std::is_same_v<T, ir::TimeSysTaskIrStmt>) {
+            ExecTimeSysTask(design, state, node, procs[pid.Index()].locals, now);
           } else if constexpr (std::is_same_v<T, ir::TriggerEventIrStmt>) {
             // IEEE 1800-2023 §15.5.1: `-> ev` (immediate) vs `->> [#delay] ev` (NBA region).
             uint32_t h = 0u;
@@ -827,20 +771,7 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
               if (node.delay != nullptr) {
                 const EvalVal dv =
                     EvalExpr(design, state, *node.delay, procs[pid.Index()].locals, now, 0);
-                const uint64_t scale = design.timescale.TicksPerUnit();
-                if (dv.is_real) {
-                  const double scaled = dv.real_val * static_cast<double>(scale);
-                  if (scaled > 0.0 && std::isfinite(scaled)) {
-                    ticks = static_cast<uint64_t>(std::llround(scaled));
-                  }
-                } else {
-                  const uint64_t raw = dv.logic.ToU64().value_or(0);
-                  if (raw > 0u) {
-                    ticks = (raw <= std::numeric_limits<uint64_t>::max() / scale)
-                                ? (raw * scale)
-                                : std::numeric_limits<uint64_t>::max();
-                  }
-                }
+                ticks = ScaleDelayToTicks(design, dv, false);
               }
               if (ticks > 0u) {
                 time_wheel[now + ticks].delayed_event_triggers.emplace_back(
@@ -924,6 +855,7 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
       current_shared_cells_ = nullptr;
       current_local_metas_ = nullptr;
       current_subprogram_full_path_ = {};
+      current_subprogram_id_.reset();
       active_ref_bindings_ = nullptr;
       return st;
     }
@@ -939,6 +871,7 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
     current_shared_cells_ = nullptr;
     current_local_metas_ = nullptr;
     current_subprogram_full_path_ = {};
+    current_subprogram_id_.reset();
     active_ref_bindings_ = nullptr;
     return std::unexpected(*runtime_error);
   }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
@@ -230,6 +231,7 @@ struct Kernel::Impl {
     bool waiting_delay = false;
     bool queued_active = false;
     bool is_reactive = false;
+    ScopeId owner_scope = ScopeId::Invalid();
     ScopeId program_scope = ScopeId::Invalid();
     SignalId last_clock_sig = SignalId::Invalid();
     ir::IrEdge last_clock_edge = ir::IrEdge::kPosedge;
@@ -274,6 +276,21 @@ struct Kernel::Impl {
   struct StrobeEntry {
     const ir::DisplayIrStmt* stmt = nullptr;
     std::vector<Logic4> locals_snapshot;
+  };
+
+  struct FileStrobeEntry {
+    int32_t fd = 0;
+    const ir::FileIoIrStmt* stmt = nullptr;
+    std::vector<Logic4> locals_snapshot;
+    ScopeId owner_scope = ScopeId::Invalid();
+  };
+
+  struct TimeFormatState {
+    bool configured = false;
+    int32_t units_exp = -9;
+    uint32_t prec_digits = 0;
+    std::string suffix;
+    uint32_t min_width = 20;
   };
 
   struct TimeSlot {
@@ -322,6 +339,8 @@ struct Kernel::Impl {
   std::vector<DeferredAssertEntry> observed_deferred_asserts;
   std::vector<DeferredAssertEntry> final_deferred_asserts;
   std::vector<StrobeEntry> strobe_queue;
+  std::vector<FileStrobeEntry> file_strobe_queue;
+  TimeFormatState time_format;
   ActiveMonitor active_monitor;
   std::vector<bool> program_scope_exited;
   std::vector<ScopeId> all_program_scopes;
@@ -441,16 +460,21 @@ struct Kernel::Impl {
   const std::vector<Logic4>* current_locals_base_ = nullptr;
   std::vector<uint32_t>* current_shared_cells_ = nullptr;
   std::string_view current_subprogram_full_path_;
+  std::optional<uint32_t> current_subprogram_id_;
   std::unordered_map<uint64_t, std::string> local_string_pool;
   uint64_t next_local_str_id = 1;
   struct OpenFile {
     std::fstream stream;
     std::string mode;
     bool readable = false;
+    bool writable = false;
+    int32_t last_error = 0;
+    std::string last_error_msg;
     std::optional<unsigned char> pushed;
   };
-  std::unordered_map<int32_t, std::unique_ptr<OpenFile>> open_files;
-  int32_t next_fd = 1;
+  std::array<std::unique_ptr<OpenFile>, 31> mcd_channels;  ///< MCD bits 1..30 (bit 0 = stdout).
+  std::unordered_map<uint32_t, std::unique_ptr<OpenFile>> open_files;  ///< Bit-31 FDs.
+  uint32_t next_fd_id = 3;  ///< 0=stdin, 1=stdout, 2=stderr reserved per IEEE §21.3.1.
   std::filesystem::path active_work_dir;
   bool track_clocking_history = false;
   std::vector<std::vector<std::pair<uint64_t, Logic4>>> sig_history;
@@ -538,8 +562,41 @@ struct Kernel::Impl {
                                      const std::vector<Logic4>& locals, uint64_t now);
   uint64_t InternLocalString(std::string_view sv);
   std::string LookupLocalString(uint64_t id) const;
-  int32_t ExecFopen(std::string_view path_str, std::string_view mode_str);
+  [[nodiscard]] ScopeId ActiveScopeId(const ir::SimDesign& design) const noexcept;
+  [[nodiscard]] ir::TimescaleInfo ActiveTimescale(const ir::SimDesign& design) const noexcept;
+  [[nodiscard]] uint64_t ScaleDelayToTicks(const ir::SimDesign& design, const EvalVal& dv,
+                                           bool is_step) const noexcept;
+  [[nodiscard]] uint64_t ScaleTimeToScopeInt(const ir::SimDesign& design,
+                                             uint64_t now) const noexcept;
+  [[nodiscard]] double ScaleTimeToScopeReal(const ir::SimDesign& design,
+                                            uint64_t now) const noexcept;
+  void ExecTimeSysTask(const ir::SimDesign& design, const StateBuffer& state,
+                       const ir::TimeSysTaskIrStmt& stmt, const std::vector<Logic4>& locals,
+                       uint64_t now);
+  std::string FormatTimeDisplay(const ir::SimDesign& design, const EvalVal& arg, uint64_t now,
+                                bool has_width, uint32_t field_width, bool has_prec,
+                                uint32_t prec) const;
+  std::string FormatStructFields(const ir::SimDesign& design, const Logic4& val,
+                                 const std::vector<ir::PrintFieldInfo>& fields) const;
+  std::string FormatPercentP(const ir::SimDesign& design, const StateBuffer& state,
+                             const ir::IrExpr& source, const EvalVal& arg, bool zero_width) const;
+  int32_t ExecFopenMcd(std::string_view path_str);
+  int32_t ExecFopenFd(std::string_view path_str, std::string_view mode_str);
+  void ExecFclose(int32_t desc);
+  void ExecFileWrite(int32_t desc, std::string_view text, bool newline);
+  void ExecFileFlush(std::optional<int32_t> desc);
+  int32_t ExecFgetsImpl(int32_t desc, std::string& line_out);
+  int32_t ExecFreadImpl(const ir::SimDesign& design, StateBuffer& state, int32_t desc,
+                        ArrayId arr_id, const ir::IrLvalue* dst_lv,
+                        std::optional<int64_t> start_opt, std::optional<int64_t> count_opt,
+                        std::vector<Logic4>& target_locs, uint64_t now);
+  int32_t ExecFerrorImpl(int32_t desc, std::string& msg_out);
   int32_t ExecFilePosition(ir::SysFuncKind kind, int32_t fd, int32_t arg, int32_t origin);
+  EvalVal EvalFileIoSysFunc(const ir::SimDesign& design, const StateBuffer& state,
+                            const ir::SysFuncIrExpr& node, const std::vector<Logic4>& locals,
+                            uint64_t now, uint32_t rec_depth);
+  void ExecFileIoStmt(const ir::SimDesign& design, StateBuffer& state, const ir::FileIoIrStmt& node,
+                      std::vector<Logic4>& target_locs, uint64_t now, ProcessId pid);
   int32_t ExecScan(const ir::SimDesign& design, std::istream& input, std::string_view fmt_str,
                    const std::vector<std::optional<ir::IrLvalue>>& out_lvals, size_t lval_offset,
                    std::vector<Logic4>& target_locs, uint64_t now);

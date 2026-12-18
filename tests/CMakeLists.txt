@@ -617,6 +617,18 @@ add_dependencies(svpp_scale_compile_ckpt_gc_test svpp)
 svpp_apply_test_cxx(svpp_scale_compile_ckpt_gc_test)
 gtest_discover_tests(svpp_scale_compile_ckpt_gc_test)
 
+# IEEE 1800-2023 mixed timescales, compilation units, preprocessor macros, file I/O, formatting & math
+add_executable(svpp_timescale_preproc_io_test
+  sim/svpp_timescale_preproc_test.cpp
+  sim/svpp_file_io_format_math_test.cpp)
+target_link_libraries(svpp_timescale_preproc_io_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+target_compile_definitions(svpp_timescale_preproc_io_test PRIVATE
+  SVPP_CLI_BIN_PATH="$<TARGET_FILE:svpp>"
+)
+add_dependencies(svpp_timescale_preproc_io_test svpp)
+svpp_apply_test_cxx(svpp_timescale_preproc_io_test)
+gtest_discover_tests(svpp_timescale_preproc_io_test)
+
 # Optional Accellera SystemC-AMS (IEEE 1666.1 ELN/TDF) lockstep co-simulation test
 if(SVPP_HAS_AMS AND NOT SVPP_ENABLE_ASAN_UBSAN AND NOT SVPP_ENABLE_TSAN)
   add_executable(svpp_ams_accellera_test cosim/svpp_ams_accellera_test.cpp)

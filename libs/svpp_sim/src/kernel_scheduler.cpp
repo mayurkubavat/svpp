@@ -100,6 +100,7 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
   for (size_t i = 0; i < design_.processes.size(); ++i) {
     const ir::SimProcess& proc = design_.processes[i];
     Impl::ProcRuntime& pr = impl_->procs[i];
+    pr.owner_scope = proc.scope;
     for (const ir::LocalSlotMeta& lm : proc.locals) {
       pr.locals.push_back(impl_->AllocInitialLocalValue(lm));
     }
@@ -725,6 +726,15 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
         strobe_queue.clear();
         for (const auto& entry : strobes) {
           stdout_buf += FormatDisplay(design, state, *entry.stmt, entry.locals_snapshot, now);
+        }
+      }
+      if (!file_strobe_queue.empty()) {
+        std::vector<FileStrobeEntry> fstrobes = std::move(file_strobe_queue);
+        file_strobe_queue.clear();
+        for (const auto& entry : fstrobes) {
+          const std::string formatted =
+              FormatDisplayArgs(design, state, entry.stmt->args, entry.locals_snapshot, now);
+          ExecFileWrite(entry.fd, formatted, true);
         }
       }
       FlushMonitorPostponed(design, state, now);

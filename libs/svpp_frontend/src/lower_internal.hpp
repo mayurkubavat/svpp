@@ -17,6 +17,8 @@
 
 namespace svpp::frontend::detail {
 
+struct UnitDirectiveInfo;
+
 Status ResolveClassConstants(lang::CompilationUnit& unit, std::span<const lang::Token> tokens);
 void NormalizeSequenceEvents(lang::CompilationUnit& unit);
 
@@ -115,7 +117,8 @@ class Lowerer {
 
   Result<ir::SimDesign> Run(std::span<const lang::ModuleItem> unit_items = {},
                             std::span<const lang::Token> tokens = {},
-                            const std::unordered_map<std::string, lang::NetKind>& net_types = {});
+                            const std::unordered_map<std::string, lang::NetKind>& net_types = {},
+                            const UnitDirectiveInfo* directives = nullptr);
 
  private:
   [[nodiscard]] bool Recovering() const noexcept { return diags_ != nullptr; }
@@ -440,8 +443,25 @@ class Lowerer {
                                                               const LocalFrameBuilder* fb) const;
   const lang::ResolvedType* InferBaseStructType(const lang::Expr& expr, std::optional<size_t> sidx,
                                                 const LocalFrameBuilder* fb) const;
-  void AttachTaggedPrint(ir::IrExpr& arg, const lang::Expr& source, std::optional<size_t> sidx,
-                         const LocalFrameBuilder* fb) const;
+  void AttachFormatPrintInfo(ir::IrExpr& arg, const lang::Expr& source, std::optional<size_t> sidx,
+                             const LocalFrameBuilder* fb) const;
+  [[nodiscard]] ir::TimescaleInfo ActiveScopeTimescale(std::optional<size_t> sidx) const noexcept;
+  void AssignSubprogramTimescale(ir::SimSubprogram& ir_sub, std::optional<size_t> scope_idx,
+                                 const std::string& pkg_name) const noexcept;
+  [[nodiscard]] std::optional<ArrayId> TryLookupUnpackedArrayArg(const lang::Expr& expr,
+                                                                 std::optional<size_t> sidx,
+                                                                 const LocalFrameBuilder* fb) const;
+  [[nodiscard]] std::optional<Result<ir::IrExprPtr>> TryLowerFormatArgExpr(
+      const lang::Expr& expr, std::optional<size_t> sidx, LocalFrameBuilder* fb,
+      const std::string& pkg_ctx);
+  [[nodiscard]] std::optional<uint32_t> LookupEnumIdByMembers(
+      const std::vector<std::pair<std::string, Logic4>>& members) const noexcept;
+  [[nodiscard]] std::optional<Result<ir::IrStmtPtr>> TryLowerIoAndTimeStmt(
+      const lang::CallExpr& call, std::string_view name, std::optional<size_t> sidx,
+      LocalFrameBuilder* fb, const std::string& pkg_ctx, SourceLoc loc);
+  [[nodiscard]] std::optional<Result<ir::IrExprPtr>> TryLowerIoSysFunc(
+      const lang::CallExpr& call, std::string_view name, std::optional<size_t> sidx,
+      LocalFrameBuilder* fb, const std::string& pkg_ctx, SourceLoc loc);
   Status LowerStaticStreamInit(const lang::VarDecl& lv, const lang::ResolvedType& rt,
                                SignalId target, std::optional<size_t> sidx,
                                const LocalFrameBuilder& fb, const std::string& pkg_ctx);
@@ -618,8 +638,10 @@ class Lowerer {
     bool is_real = false;
     bool is_step = false;
   };
-  [[nodiscard]] ParsedTimeLiteral EvalTimeLiteral(std::string_view raw) const noexcept;
-  [[nodiscard]] uint64_t EvalTimeLiteralTicks(std::string_view raw) const noexcept;
+  [[nodiscard]] ParsedTimeLiteral EvalTimeLiteral(
+      std::string_view raw, std::optional<size_t> sidx = std::nullopt) const noexcept;
+  [[nodiscard]] uint64_t EvalTimeLiteralTicks(
+      std::string_view raw, std::optional<size_t> sidx = std::nullopt) const noexcept;
   Result<Logic4> EvalStaticLogic(const lang::Expr& e, size_t sidx) const;
   Result<Logic4> EvalStaticLogicRealIp(const lang::Expr& e, size_t sidx) const;
   Result<uint32_t> IndexedPartWidth(const lang::Expr& width, size_t sidx) const;
@@ -718,6 +740,7 @@ class Lowerer {
   std::string current_pkg_ctx_;
   std::optional<std::pair<SignalId, ir::IrEdge>> current_proc_clock_;
   std::unordered_map<std::string, std::unordered_map<std::string, uint32_t>> pkg_subprograms_;
+  std::unordered_map<std::string, lang::ConstValue> unit_params_;
   std::unordered_map<std::string, std::unordered_map<std::string, SignalId>> pkg_signals_;
   struct PendingGlobalInit {
     const lang::VarDecl* decl;
@@ -736,6 +759,8 @@ class Lowerer {
   std::vector<std::unordered_map<std::string, lang::ResolvedType>> class_field_types_;
   std::vector<ConstraintReduceCtx> reduce_ctx_stack_;
   std::unordered_map<std::string, uint32_t> seq_event_monitors_;
+  std::unordered_map<std::string, ir::TimescaleInfo> element_timescales_;
+  std::optional<ir::TimescaleInfo> unit_timescale_;
 };
 
 /// Expands grouped transition sequence repetitions `(seq)[*m[:n]]` inside covergroup bins.

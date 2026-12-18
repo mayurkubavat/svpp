@@ -119,7 +119,10 @@ void Kernel::Impl::CoerceAssignRhs(const ir::SimDesign& design, const ir::IrLval
     return;
   }
   if (rhs.is_real && lv.hvl_kind == ir::HvlKind::kNone && lv.width <= 64u) {
-    const auto iv = static_cast<int64_t>(std::llround(rhs.real_val));
+    int64_t iv = 0;
+    if (std::isfinite(rhs.real_val) && rhs.real_val >= -9.0e18 && rhs.real_val <= 9.0e18) {
+      iv = static_cast<int64_t>(std::llround(rhs.real_val));
+    }
     rhs.is_real = false;
     rhs.logic = Logic4::FromI64(std::max<uint32_t>(1u, lv.width), iv, lv.is_signed);
   }
@@ -146,18 +149,17 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRnmSysFunc(const ir::SimDesign& design,
   };
 
   switch (node.kind) {
-    case ir::SysFuncKind::kRealtime: {
-      const uint64_t scale = design.timescale.TicksPerUnit();
-      const double rt = (scale <= 1u) ? static_cast<double>(now)
-                                      : (static_cast<double>(now) / static_cast<double>(scale));
-      return make_real(rt);
-    }
+    case ir::SysFuncKind::kRealtime:
+      return make_real(ScaleTimeToScopeReal(design, now));
     case ir::SysFuncKind::kItor:
       return make_real(EvalValAsDouble(eval_arg(0)));
     case ir::SysFuncKind::kRtoi: {
       const double dv = EvalValAsDouble(eval_arg(0));
-      return EvalVal{.is_string = false,
-                     .logic = Logic4::FromI64(32, static_cast<int64_t>(dv), true)};
+      int64_t iv = 0;
+      if (std::isfinite(dv) && dv >= -9.0e18 && dv <= 9.0e18) {
+        iv = static_cast<int64_t>(dv);
+      }
+      return EvalVal{.is_string = false, .logic = Logic4::FromI64(32, iv, true)};
     }
     case ir::SysFuncKind::kRealToBits: {
       const double dv = EvalValAsDouble(eval_arg(0));

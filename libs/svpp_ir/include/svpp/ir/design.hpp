@@ -44,9 +44,8 @@ struct TimescaleInfo {
   int32_t unit_exp = -9;
   int32_t precision_exp = -9;
 
-  /// Number of kernel simulation ticks (`10^{precision_exp}` s) per timeunit (`10^{unit_exp}` s).
-  [[nodiscard]] constexpr uint64_t TicksPerUnit() const noexcept {
-    const int32_t diff = unit_exp - precision_exp;
+  /// Computes `10^{diff}` clamped to `[1, 10^{15}]` for non-negative `diff`.
+  [[nodiscard]] static constexpr uint64_t Pow10(int32_t diff) noexcept {
     if (diff <= 0) {
       return 1u;
     }
@@ -56,6 +55,22 @@ struct TimescaleInfo {
       scale *= 10u;
     }
     return scale;
+  }
+
+  /// Number of local precision steps (`10^{precision_exp}` s) per timeunit (`10^{unit_exp}` s).
+  [[nodiscard]] constexpr uint64_t TicksPerUnit() const noexcept {
+    return Pow10(unit_exp - precision_exp);
+  }
+
+  /// Number of global simulation ticks (`10^{global_prec_exp}` s) per this scope's timeunit.
+  [[nodiscard]] constexpr uint64_t GlobalTicksPerUnit(int32_t global_prec_exp) const noexcept {
+    return Pow10(unit_exp - global_prec_exp);
+  }
+
+  /// Number of global simulation ticks (`10^{global_prec_exp}` s) per this scope's precision step.
+  [[nodiscard]] constexpr uint64_t GlobalTicksPerPrecisionStep(
+      int32_t global_prec_exp) const noexcept {
+    return Pow10(precision_exp - global_prec_exp);
   }
 };
 
@@ -198,6 +213,8 @@ struct SimScope {
   std::string name;
   std::string full_path;
   std::string module_name;
+  TimescaleInfo timescale{};
+  bool has_timescale = false;
   bool is_program = false;
   bool is_checker = false;
   std::vector<ScopeId> children;
@@ -450,6 +467,8 @@ enum class SysFuncKind : uint8_t {
   kRewind,
   kFgetc,
   kUngetc,
+  kFread,
+  kFerror,
   kCoverageControl,
   kCoverageGet,
   kCoverageGetMax,
@@ -462,7 +481,8 @@ struct SysFuncIrExpr {
   SysFuncKind kind = SysFuncKind::kTime;
   std::vector<IrExprPtr> args;
   std::vector<std::optional<struct IrLvalue>> arg_lvals;
-  SignalId clock_sig = SignalId::Invalid();  ///< Explicit/inferred clock for `$past`/`$rose`/etc.
+  ArrayId array_target = ArrayId::Invalid();  ///< Unpacked array target for `$fread(mem, fd, ...)`.
+  SignalId clock_sig = SignalId::Invalid();   ///< Explicit/inferred clock for `$past`/`$rose`/etc.
   IrEdge clock_edge = IrEdge::kPosedge;
 };
 
@@ -623,11 +643,39 @@ using IrExprVariant =
                  RandomizeIrExpr, CrvModeIrExpr, CovTypeQueryIrExpr, StreamIrExpr,
                  ArrayMethodIrExpr, CollectionLitIrExpr, InsideIrExpr, AssignmentIrExpr>;
 
-/// Layout retained for §21.2.1.6 formatting, indexed by a tagged union's discriminant.
-struct TaggedPrintInfo {
+/// Recursive field layout retained for IEEE 1800-2023 §21.2.1.7 `%p` formatting.
+struct PrintFieldInfo {
+  std::string name;
+  uint32_t lsb_offset = 0;
+  uint32_t width = 1;
+  bool is_signed = false;
+  bool four_state = true;
+  bool is_real = false;
+  bool is_string = false;
+  bool is_void = false;
+  std::optional<uint32_t> enum_id;
+  std::vector<PrintFieldInfo> sub_fields;
+};
+
+/// Type metadata attached to `%p` format arguments (tagged unions, structs, enums, arrays).
+struct FormatPrintInfo {
+  enum class Kind : uint8_t {
+    kTaggedUnion = 0,
+    kStruct,
+    kEnum,
+    kFixedArray,
+    kHvlContainer,
+  };
+  Kind kind = Kind::kTaggedUnion;
   uint32_t tag_lsb = 0;
   uint32_t tag_width = 0;
-  std::vector<StructFieldInfo> members;
+  std::optional<uint32_t> enum_id;
+  ArrayId array_id = ArrayId::Invalid();
+  HvlKind hvl_kind = HvlKind::kNone;
+  bool elem_is_string = false;
+  bool elem_is_real = false;
+  std::optional<uint32_t> elem_enum_id;
+  std::vector<PrintFieldInfo> members;
 };
 
 struct IrExpr {
@@ -635,7 +683,7 @@ struct IrExpr {
   SourceLoc loc = SourceLoc::Unknown();
   uint32_t cached_width = 0;   ///< Precomputed self-determined width (`0` = dynamic/uncached).
   bool cached_signed = false;  ///< Precomputed self-determined signedness.
-  std::unique_ptr<TaggedPrintInfo> tagged_print;  ///< Only on tagged format arguments.
+  std::unique_ptr<FormatPrintInfo> format_print;  ///< Attached for `%p` format arguments.
 };
 
 // =============================================================================
@@ -882,6 +930,7 @@ struct DisplayIrStmt {
 
 struct ReadMemIrStmt {
   bool is_hex = true;
+  bool is_write = false;  ///< True for `$writememh`/`$writememb` (IEEE 1800-2023 §21.4).
   IrExprPtr filename_expr;
   ArrayId array = ArrayId::Invalid();
   IrExprPtr start_expr;
@@ -940,13 +989,29 @@ struct FileIoIrStmt {
     kFclose,
     kFwrite,
     kFdisplay,
+    kFstrobe,
+    kFflush,
     kFscanf,
     kFgets,
+    kFread,
+    kFerror,
   };
   Kind kind = Kind::kFdisplay;
   IrExprPtr fd_expr;
+  ArrayId array_target = ArrayId::Invalid();
   std::vector<IrExprPtr> args;
   std::vector<std::optional<IrLvalue>> arg_lvals;
+};
+
+/// IEEE 1800-2023 §20.4.1 `$printtimescale` and §20.4.2 `$timeformat` system tasks.
+struct TimeSysTaskIrStmt {
+  enum class Kind : uint8_t {
+    kPrintTimescale,
+    kTimeFormat,
+  };
+  Kind kind = Kind::kPrintTimescale;
+  ScopeId target_scope = ScopeId::Invalid();
+  std::vector<IrExprPtr> args;
 };
 
 struct TriggerEventIrStmt {
@@ -1025,7 +1090,8 @@ using IrStmtVariant =
                  DisplayIrStmt, ReadMemIrStmt, FinishIrStmt, AssertIrStmt, ForkIrStmt,
                  WaitForkIrStmt, DisableForkIrStmt, DisableBlockIrStmt, CastIrStmt, FileIoIrStmt,
                  TriggerEventIrStmt, WaitEventHandleIrStmt, WaitOrderIrStmt, HvlMethodCallIrStmt,
-                 CycleDelayIrStmt, RandomizeIrStmt, CrvModeIrStmt, CovDbIrStmt, ArrayMethodIrStmt>;
+                 CycleDelayIrStmt, RandomizeIrStmt, CrvModeIrStmt, CovDbIrStmt, ArrayMethodIrStmt,
+                 TimeSysTaskIrStmt>;
 
 struct IrStmt {
   IrStmtVariant node;
@@ -1173,6 +1239,8 @@ struct SimClockingBlock {
 struct SimSubprogram {
   uint32_t id = 0;
   std::string full_path;
+  TimescaleInfo timescale{};
+  bool has_timescale = false;
   bool is_task = false;
   bool is_automatic = false;
   bool returns_void = true;

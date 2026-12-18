@@ -843,8 +843,13 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
                 ir::IrExpr{.node = ir::StringConstExpr{.value = " "}, .loc = expr.loc}));
             continue;
           }
-          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ia, LowerExpr(*a, sidx, fb, nullptr, pkg_ctx));
-          AttachTaggedPrint(*ia, *a, sidx, fb);
+          ir::IrExprPtr ia;
+          if (auto arr_fmt = TryLowerFormatArgExpr(*a, sidx, fb, pkg_ctx); arr_fmt.has_value()) {
+            SVPP_ASSIGN_OR_RETURN(ia, std::move(*arr_fmt));
+          } else {
+            SVPP_ASSIGN_OR_RETURN(ia, LowerExpr(*a, sidx, fb, nullptr, pkg_ctx));
+            AttachFormatPrintInfo(*ia, *a, sidx, fb);
+          }
           ds.args.push_back(std::move(ia));
         }
         return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(ds), .loc = expr.loc});
@@ -860,9 +865,14 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
                 ir::IrExpr{.node = ir::StringConstExpr{.value = " "}, .loc = expr.loc}));
             continue;
           }
-          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ia,
-                                LowerExpr(*call->args[ai], sidx, fb, nullptr, pkg_ctx));
-          AttachTaggedPrint(*ia, *call->args[ai], sidx, fb);
+          ir::IrExprPtr ia;
+          if (auto arr_fmt = TryLowerFormatArgExpr(*call->args[ai], sidx, fb, pkg_ctx);
+              arr_fmt.has_value()) {
+            SVPP_ASSIGN_OR_RETURN(ia, std::move(*arr_fmt));
+          } else {
+            SVPP_ASSIGN_OR_RETURN(ia, LowerExpr(*call->args[ai], sidx, fb, nullptr, pkg_ctx));
+            AttachFormatPrintInfo(*ia, *call->args[ai], sidx, fb);
+          }
           sf.args.push_back(std::move(ia));
         }
         return std::make_unique<ir::IrStmt>(ir::IrStmt{
@@ -957,10 +967,19 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
               fio.arg_lvals.emplace_back(std::nullopt);
               continue;
             }
-            SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ia,
-                                  LowerExpr(*call->args[i], sidx, fb, nullptr, pkg_ctx));
-            if (cid->name == "$fwrite" || cid->name == "$fdisplay") {
-              AttachTaggedPrint(*ia, *call->args[i], sidx, fb);
+            ir::IrExprPtr ia;
+            if ((cid->name == "$fwrite" || cid->name == "$fdisplay") &&
+                TryLookupUnpackedArrayArg(*call->args[i], sidx, fb).has_value()) {
+              if (auto arr_fmt = TryLowerFormatArgExpr(*call->args[i], sidx, fb, pkg_ctx);
+                  arr_fmt.has_value()) {
+                SVPP_ASSIGN_OR_RETURN(ia, std::move(*arr_fmt));
+              }
+            }
+            if (ia == nullptr) {
+              SVPP_ASSIGN_OR_RETURN(ia, LowerExpr(*call->args[i], sidx, fb, nullptr, pkg_ctx));
+              if (cid->name == "$fwrite" || cid->name == "$fdisplay") {
+                AttachFormatPrintInfo(*ia, *call->args[i], sidx, fb);
+              }
             }
             fio.args.push_back(std::move(ia));
             if (fio.kind == ir::FileIoIrStmt::Kind::kFscanf && i >= 2) {
@@ -996,6 +1015,10 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
                                  .else_branch = nullptr},
             .loc = SourceLoc::Unknown(),
         });
+      }
+      if (auto io_time = TryLowerIoAndTimeStmt(*call, cid->name, sidx, fb, pkg_ctx, expr.loc);
+          io_time.has_value()) {
+        return std::move(*io_time);
       }
       // Other system tasks (`$dumpfile`, `$dumpvars`, etc.) -> Nop for now.
       return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = ir::NopStmt{}, .loc = expr.loc});

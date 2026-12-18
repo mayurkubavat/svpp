@@ -20,7 +20,9 @@ add_library(
   src/lower_stmt.cpp
   src/lower_process_ipc.cpp
   src/lower_lvalue.cpp
+  src/lower_io_format.cpp
   src/directive_check.cpp
+  src/timescale_unit.cpp
   src/lower_enum_check.cpp
   src/lower_assignment_expr.cpp
   src/lower_expr.cpp

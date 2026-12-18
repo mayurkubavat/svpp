@@ -58,7 +58,7 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
         } else if constexpr (std::is_same_v<T, lang::StringLiteralExpr>) {
           return LowerStringLiteralExpr(node, sidx, expr.loc);
         } else if constexpr (std::is_same_v<T, lang::TimeLiteralExpr>) {
-          const ParsedTimeLiteral tl = EvalTimeLiteral(node.raw);
+          const ParsedTimeLiteral tl = EvalTimeLiteral(node.raw, sidx);
           const uint64_t bits = tl.is_real ? std::bit_cast<uint64_t>(tl.real_units) : tl.int_units;
           return std::make_unique<ir::IrExpr>(ir::IrExpr{
               .node =
@@ -828,6 +828,10 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
           }
           if (const auto* cid = std::get_if<lang::IdentExpr>(&node.callee->node);
               cid != nullptr && !cid->name.empty() && cid->name[0] == '$') {
+            if (auto io_fn = TryLowerIoSysFunc(node, cid->name, sidx, fb, pkg_ctx, expr.loc);
+                io_fn.has_value()) {
+              return std::move(*io_fn);
+            }
             ir::SysFuncIrExpr sf;
             if (cid->name == "$signed")
               sf.kind = ir::SysFuncKind::kSigned;
@@ -904,9 +908,16 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                 }));
                 continue;
               }
-              SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ia, LowerExpr(*a, sidx, fb, nullptr, pkg_ctx));
-              if (sf.kind == ir::SysFuncKind::kSformatf) {
-                AttachTaggedPrint(*ia, *a, sidx, fb);
+              ir::IrExprPtr ia;
+              if (sf.kind == ir::SysFuncKind::kSformatf &&
+                  TryLookupUnpackedArrayArg(*a, sidx, fb).has_value()) {
+                auto arr_fmt = TryLowerFormatArgExpr(*a, sidx, fb, pkg_ctx);
+                SVPP_ASSIGN_OR_RETURN(ia, std::move(*arr_fmt));
+              } else {
+                SVPP_ASSIGN_OR_RETURN(ia, LowerExpr(*a, sidx, fb, nullptr, pkg_ctx));
+                if (sf.kind == ir::SysFuncKind::kSformatf) {
+                  AttachFormatPrintInfo(*ia, *a, sidx, fb);
+                }
               }
               sf.args.push_back(std::move(ia));
               if (sf.kind == ir::SysFuncKind::kCast || sf.kind == ir::SysFuncKind::kFgets ||

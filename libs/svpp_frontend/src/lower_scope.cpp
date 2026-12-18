@@ -11,108 +11,12 @@
 #include "elab_bind_gen.hpp"
 #include "lower_internal.hpp"
 #include "svpp/ir/partition.hpp"
+#include "timescale_unit.hpp"
 #include "upf_builtin_pkg.hpp"
 
 namespace svpp::frontend {
 
 namespace detail {
-
-ir::IrUnaryOp ConvertUnaryOp(lang::UnaryOp op) noexcept {
-  switch (op) {
-    case lang::UnaryOp::kPlus:
-      return ir::IrUnaryOp::kPlus;
-    case lang::UnaryOp::kMinus:
-      return ir::IrUnaryOp::kMinus;
-    case lang::UnaryOp::kBitNot:
-      return ir::IrUnaryOp::kBitNot;
-    case lang::UnaryOp::kLogNot:
-      return ir::IrUnaryOp::kLogNot;
-    case lang::UnaryOp::kRedAnd:
-      return ir::IrUnaryOp::kRedAnd;
-    case lang::UnaryOp::kRedNand:
-      return ir::IrUnaryOp::kRedNand;
-    case lang::UnaryOp::kRedOr:
-      return ir::IrUnaryOp::kRedOr;
-    case lang::UnaryOp::kRedNor:
-      return ir::IrUnaryOp::kRedNor;
-    case lang::UnaryOp::kRedXor:
-      return ir::IrUnaryOp::kRedXor;
-    case lang::UnaryOp::kRedXnor:
-      return ir::IrUnaryOp::kRedXnor;
-    case lang::UnaryOp::kPostInc:
-      return ir::IrUnaryOp::kPostInc;
-    case lang::UnaryOp::kPreInc:
-      return ir::IrUnaryOp::kPreInc;
-    case lang::UnaryOp::kPostDec:
-      return ir::IrUnaryOp::kPostDec;
-    case lang::UnaryOp::kPreDec:
-      return ir::IrUnaryOp::kPreDec;
-    default:
-      return ir::IrUnaryOp::kPlus;
-  }
-}
-
-ir::IrBinaryOp ConvertBinaryOp(lang::BinaryOp op) noexcept {
-  switch (op) {
-    case lang::BinaryOp::kAdd:
-      return ir::IrBinaryOp::kAdd;
-    case lang::BinaryOp::kSub:
-      return ir::IrBinaryOp::kSub;
-    case lang::BinaryOp::kMul:
-      return ir::IrBinaryOp::kMul;
-    case lang::BinaryOp::kDiv:
-      return ir::IrBinaryOp::kDiv;
-    case lang::BinaryOp::kMod:
-      return ir::IrBinaryOp::kMod;
-    case lang::BinaryOp::kPow:
-      return ir::IrBinaryOp::kPow;
-    case lang::BinaryOp::kBitAnd:
-      return ir::IrBinaryOp::kBitAnd;
-    case lang::BinaryOp::kBitOr:
-      return ir::IrBinaryOp::kBitOr;
-    case lang::BinaryOp::kBitXor:
-      return ir::IrBinaryOp::kBitXor;
-    case lang::BinaryOp::kBitXnor:
-      return ir::IrBinaryOp::kBitXnor;
-    case lang::BinaryOp::kLogAnd:
-      return ir::IrBinaryOp::kLogAnd;
-    case lang::BinaryOp::kLogOr:
-      return ir::IrBinaryOp::kLogOr;
-    case lang::BinaryOp::kEq:
-      return ir::IrBinaryOp::kEq;
-    case lang::BinaryOp::kNeq:
-      return ir::IrBinaryOp::kNeq;
-    case lang::BinaryOp::kCaseEq:
-      return ir::IrBinaryOp::kCaseEq;
-    case lang::BinaryOp::kCaseNeq:
-      return ir::IrBinaryOp::kCaseNeq;
-    case lang::BinaryOp::kWildEq:
-      return ir::IrBinaryOp::kWildEq;
-    case lang::BinaryOp::kWildNeq:
-      return ir::IrBinaryOp::kWildNeq;
-    case lang::BinaryOp::kLt:
-      return ir::IrBinaryOp::kLt;
-    case lang::BinaryOp::kLe:
-      return ir::IrBinaryOp::kLe;
-    case lang::BinaryOp::kGt:
-      return ir::IrBinaryOp::kGt;
-    case lang::BinaryOp::kGe:
-      return ir::IrBinaryOp::kGe;
-    case lang::BinaryOp::kShl:
-      return ir::IrBinaryOp::kShl;
-    case lang::BinaryOp::kShr:
-      return ir::IrBinaryOp::kShr;
-    case lang::BinaryOp::kAShl:
-      return ir::IrBinaryOp::kAShl;
-    case lang::BinaryOp::kAShr:
-      return ir::IrBinaryOp::kAShr;
-    case lang::BinaryOp::kImplies:
-      return ir::IrBinaryOp::kImplies;
-    case lang::BinaryOp::kIff:
-      return ir::IrBinaryOp::kIff;
-  }
-  return ir::IrBinaryOp::kAdd;
-}
 
 ir::SimGateKind ConvertGateKind(lang::GateKind k) noexcept {
   switch (k) {
@@ -252,14 +156,26 @@ struct Lowerer::PortSyntax {
   std::map<std::array<uint32_t, 3>, lang::TokenKind> kinds;
 };
 
-Result<ir::SimDesign> Lowerer::Run(
-    std::span<const lang::ModuleItem> unit_items, std::span<const lang::Token> tokens,
-    const std::unordered_map<std::string, lang::NetKind>& net_types) {
+Result<ir::SimDesign> Lowerer::Run(std::span<const lang::ModuleItem> unit_items,
+                                   std::span<const lang::Token> tokens,
+                                   const std::unordered_map<std::string, lang::NetKind>& net_types,
+                                   const UnitDirectiveInfo* directives) {
   const size_t errs_before = (diags_ != nullptr) ? diags_->ErrorCount() : 0u;
   design_.timescale = ir::TimescaleInfo{
       .unit_exp = elab_.timescale.unit_exp,
       .precision_exp = elab_.timescale.precision_exp,
   };
+  if (directives != nullptr) {
+    element_timescales_ = directives->element_timescales;
+    unit_timescale_ = directives->unit_timescale;
+    if (directives->has_any_timescale) {
+      design_.timescale = directives->unit_timescale.value_or(
+          ir::TimescaleInfo{.unit_exp = -9, .precision_exp = -9});
+      if (directives->finest_precision_exp.has_value()) {
+        design_.timescale.precision_exp = *directives->finest_precision_exp;
+      }
+    }
+  }
   for (const lang::SourceFile& f : sources_.Files()) {
     design_.files.push_back(ir::SourceFileInfo{.id = f.id, .path = f.path});
   }
@@ -281,6 +197,23 @@ Result<ir::SimDesign> Lowerer::Run(
       }
       RecordLowerError(st.error());
     }
+  }
+
+  // Compute finest global precision across all elaborated scopes and packages (IEEE §3.14.2.3).
+  if (!design_.scopes.empty() && design_.scopes[0].has_timescale) {
+    design_.timescale.unit_exp = design_.scopes[0].timescale.unit_exp;
+  }
+  for (const ir::SimScope& sc : design_.scopes) {
+    if (sc.has_timescale) {
+      design_.timescale.precision_exp =
+          std::min(design_.timescale.precision_exp, sc.timescale.precision_exp);
+    }
+  }
+  for (const auto& [ename, ets] : element_timescales_) {
+    design_.timescale.precision_exp = std::min(design_.timescale.precision_exp, ets.precision_exp);
+  }
+  if (design_.timescale.precision_exp > design_.timescale.unit_exp) {
+    design_.timescale.precision_exp = design_.timescale.unit_exp;
   }
 
   if (auto st = CheckEnumDeclarations(unit_items); !st.has_value()) {
@@ -438,12 +371,24 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
       scope_lparams.emplace_back(pname, *lv);
     }
   }
+  const std::string logical_mod(LogicalModuleName(inst.module_name));
+  ir::TimescaleInfo scope_ts = design_.timescale;
+  bool scope_has_ts = false;
+  if (const auto tsit = element_timescales_.find(logical_mod); tsit != element_timescales_.end()) {
+    scope_ts = tsit->second;
+    scope_has_ts = true;
+  } else if (unit_timescale_.has_value()) {
+    scope_ts = *unit_timescale_;
+    scope_has_ts = true;
+  }
   design_.scopes.push_back(ir::SimScope{
       .id = sid,
       .parent = parent_scope,
       .name = inst.inst_name,
       .full_path = inst.full_path,
-      .module_name = std::string(LogicalModuleName(inst.module_name)),
+      .module_name = logical_mod,
+      .timescale = scope_ts,
+      .has_timescale = scope_has_ts,
       .is_program = inst.is_program,
       .is_checker = inst.is_checker,
       .children = {},
@@ -978,43 +923,19 @@ CompileResult RunCompilePipeline(std::shared_ptr<lang::SourceManager> sm,
   pp_opts.vcs_compat_ops = options.vcs_compat_ops;
   pp_opts.edition_policy = effective_policy;
   pp_opts.diagnostics = &res.diagnostics;
-  lang::Preprocessor pp(*res.sources, pp_opts);
-  auto pp_out = pp.PreprocessFiles(fids);
-  if (!pp_out.has_value()) {
-    if (!res.diagnostics.HasErrors()) {
-      Diagnostic d = Diagnostic::FromError(pp_out.error());
-      res.sources->EnrichDiagnostic(d, pp_out.error().loc);
-      res.diagnostics.Emit(std::move(d));
-    }
-    return res;
-  }
 
-  std::unordered_map<std::string, lang::NetKind> net_types;
-  detail::CheckResetallPlacement(res, fids, options, pp_opts, *pp_out, net_types);
-  if (res.diagnostics.HasErrors() || preprocess_only) {
-    return res;
-  }
-
-  detail::NormalizeCovergroupTransitionTokens(*pp_out);
   lang::FeatureFlags parse_features = options.features;
   parse_features.edition = effective_edition;
   parse_features.edition_policy = effective_policy;
-  auto cu = lang::ParseTokens(*pp_out, parse_features, res.sources.get(), &res.diagnostics);
-  if (!cu.has_value() || res.diagnostics.HasErrors()) {
-    if (!res.diagnostics.HasErrors() && !cu.has_value()) {
-      Diagnostic d = Diagnostic::FromError(cu.error());
-      res.sources->EnrichDiagnostic(d, cu.error().loc);
-      res.diagnostics.Emit(std::move(d));
-    }
-    return res;
-  }
 
-  if (auto resolved = detail::ResolveClassConstants(*cu, pp_out->tokens); !resolved) {
-    Diagnostic d = Diagnostic::FromError(resolved.error());
-    res.sources->EnrichDiagnostic(d, resolved.error().loc);
-    res.diagnostics.Emit(std::move(d));
+  detail::PreparedCompilationUnits prepared;
+  if (!detail::PrepareCompilationUnits(res, fids, options, pp_opts, parse_features, preprocess_only,
+                                       prepared)) {
     return res;
   }
+  auto& cu_ref = prepared.cu;
+  auto* cu = &cu_ref;
+  const auto& net_types = prepared.directives.net_types;
   // The SDK only retains the last directive. Mixed compilation units are
   // checked per design element when implicit nets are allocated.
   if (std::ranges::any_of(net_types,
@@ -1036,7 +957,7 @@ CompileResult RunCompilePipeline(std::shared_ptr<lang::SourceManager> sm,
   detail::NormalizeUnnamedGenerateBlocks(*cu);
   detail::StashedGenerateBinds stashed_gen_binds;
   detail::ExtractGenerateNestedBinds(*cu, stashed_gen_binds);
-  if (auto st = detail::InjectBuiltinUpfPackageIfNeeded(*res.sources, *cu, pp_out->tokens, pp_opts,
+  if (auto st = detail::InjectBuiltinUpfPackageIfNeeded(*res.sources, *cu, prepared.tokens, pp_opts,
                                                         parse_features, res.diagnostics);
       !st.has_value() || res.diagnostics.HasErrors()) {
     if (!res.diagnostics.HasErrors() && !st.has_value()) {
@@ -1101,7 +1022,12 @@ CompileResult RunCompilePipeline(std::shared_ptr<lang::SourceManager> sm,
     return res;
   }
 
-  if (options.timescale_override.has_value()) {
+  detail::ValidateSfcuForeignTypedefs(res, *elab, prepared.directives);
+  if (res.diagnostics.HasErrors()) {
+    return res;
+  }
+
+  if (options.timescale_override.has_value() && !prepared.directives.has_any_timescale) {
     elab->timescale = lang::Timescale{
         .unit_exp = options.timescale_override->unit_exp,
         .precision_exp = options.timescale_override->precision_exp,
@@ -1110,7 +1036,7 @@ CompileResult RunCompilePipeline(std::shared_ptr<lang::SourceManager> sm,
   // ElaboratedDesign retains $unit classes and subprograms but omits variable declarations.
   // Borrow the parsed items for lowering while the compilation unit is still alive.
   detail::Lowerer lowerer(*res.sources, *elab, &res.diagnostics);
-  auto design = lowerer.Run(cu->unit_items, pp_out->tokens, net_types);
+  auto design = lowerer.Run(cu->unit_items, prepared.tokens, net_types, &prepared.directives);
   if (!design.has_value() || res.diagnostics.HasErrors()) {
     if (!res.diagnostics.HasErrors() && !design.has_value()) {
       Diagnostic d = Diagnostic::FromError(design.error());

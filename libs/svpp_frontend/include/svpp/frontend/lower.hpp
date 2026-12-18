@@ -48,6 +48,12 @@ using sv::syntax::NetKind;
 
 namespace svpp::frontend {
 
+/// IEEE 1800-2023 §3.12.1 compilation-unit partitioning mode (`-mfcu` vs `-sfcu`).
+enum class CompilationUnitMode : uint8_t {
+  kMfcu = 0,  ///< Multi-file single shared compilation unit (`$unit` & macros shared across files).
+  kSfcu = 1,  ///< Single-file isolated compilation unit per file (shared `package`/`module`s only).
+};
+
 /// End-to-end compile options (preprocessor + parser feature flags + elaboration + diagnostics).
 struct CompileOptions {
   std::vector<std::filesystem::path> include_dirs;
@@ -65,6 +71,7 @@ struct CompileOptions {
   lang::EditionPolicy edition_policy = lang::EditionPolicy::All();
   DiagnosticFilter diag_filter{};
   std::optional<ir::TimescaleInfo> timescale_override;
+  CompilationUnitMode cu_mode = CompilationUnitMode::kMfcu;
   uint64_t max_macro_expansions = lang::PreprocessOptions{}.max_macro_expansions;
   size_t max_expanded_bytes = lang::PreprocessOptions{}.max_expanded_bytes;
   bool vcs_compat_ops = false;

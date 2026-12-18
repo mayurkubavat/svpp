@@ -51,7 +51,7 @@ Summary of the acyclic library DAG under `libs/` (contributor reference; not ABI
 | `svpp_crave` | 1 | `CraveBackend`, `CraveOptions` |
 | `svpp_dpi` | 1 | `DpiLibrary`, `DpiScopeTable`, `ScopeEntry`, `ExportFullEntry`, `DpiRuntime` |
 | `svpp_fc4sc` | 1 | — |
-| `svpp_frontend` | 2 | `CompileOptions`, `CompileResult`, `PreprocessResult`, `DesignUnitKind`, `AnalyzedUnitRecord`, `LogicalLibrary`, `AnalyzeOptions`, `AnalyzeResult` ... |
+| `svpp_frontend` | 2 | `CompilationUnitMode`, `CompileOptions`, `CompileResult`, `PreprocessResult`, `DesignUnitKind`, `AnalyzedUnitRecord`, `LogicalLibrary`, `AnalyzeOptions` ... |
 | `svpp_ir` | 4 | `CoverageOptionsIR`, `BinKind`, `BinRangeIR`, `TransRepeatKind`, `TransStepIR`, `WildcardPatternIR`, `BinSpecIR`, `CoverpointIR` ... |
 | `svpp_lp` | 1 | — |
 | `svpp_mcp` | 1 | `SessionFactories`, `McpServer`, `Session` |

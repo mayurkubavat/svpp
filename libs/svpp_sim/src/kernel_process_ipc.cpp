@@ -122,6 +122,9 @@ void Kernel::Impl::SpawnForkChildren(const ir::ForkIrStmt& node, ProcessId paren
     child.fork_group_id = gid;
     child.current_this = parent_this;
     child.is_reactive = parent_reactive;
+    child.owner_scope = (parent_pid.IsValid() && parent_pid.Index() < procs.size())
+                            ? procs[parent_pid.Index()].owner_scope
+                            : ScopeId::Invalid();
     child.program_scope = parent_prog;
     // IEEE 1800-2023 §18.14.1: deterministic per-child RNG seeded from parent stream
     // strictly in source order (independent of sibling forks or global ProcessId counts).

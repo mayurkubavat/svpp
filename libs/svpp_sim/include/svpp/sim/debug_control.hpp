@@ -139,6 +139,8 @@ class DebugController {
 /// Parses a value-plusarg match for IEEE 1800-2023 §21.6 `$value$plusargs(fmt, var)`.
 struct ParsedPlusargValue {
   bool is_string = false;
+  bool is_real = false;
+  double real_val = 0.0;
   Logic4 bits = Logic4::Zero(32, true);
   std::string str;
 };

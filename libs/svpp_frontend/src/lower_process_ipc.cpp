@@ -51,6 +51,18 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerParenlessExprAsStmt(
           (id->name == "$monitoron") ? ir::DisplayKind::kMonitorOn : ir::DisplayKind::kMonitorOff;
       return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(ds), .loc = expr.loc});
     }
+    if (id->name == "$printtimescale") {
+      return std::make_unique<ir::IrStmt>(ir::IrStmt{
+          .node = ir::TimeSysTaskIrStmt{.kind = ir::TimeSysTaskIrStmt::Kind::kPrintTimescale},
+          .loc = expr.loc,
+      });
+    }
+    if (id->name == "$fflush") {
+      return std::make_unique<ir::IrStmt>(ir::IrStmt{
+          .node = ir::FileIoIrStmt{.kind = ir::FileIoIrStmt::Kind::kFflush},
+          .loc = expr.loc,
+      });
+    }
     if (id->package_scope.empty() && id->scope_chain.empty() && current_class_.IsValid()) {
       const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
       if (const auto smit = cdef.static_methods.find(id->name); smit != cdef.static_methods.end()) {

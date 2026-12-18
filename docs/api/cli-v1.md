@@ -95,6 +95,8 @@ Simulation Options:
   --save <ckpt>           Save deterministic simulation checkpoint at pause/end
   --restart <ckpt>        Restore simulation state from checkpoint before running
   -timescale <u/p>        Override default simulation timescale (e.g. 1ns/1ps)
+  -mfcu                   Multi-file single compilation unit (default, IEEE §3.12.1)
+  -sfcu                   Single-file isolated compilation units (IEEE §3.12.1)
   +<ARG>[=<VAL>]          Forward runtime plusarg to $test$plusargs/$value$plusargs
   --diag-format=FMT       Diagnostic format: human|json|sarif (default: human)
   -Werror                 Promote all compiler warnings to errors

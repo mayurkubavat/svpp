@@ -1,7 +1,9 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
+#include <cstdlib>
 #include <istream>
 #include <streambuf>
 
@@ -133,9 +135,19 @@ int32_t Kernel::Impl::ExecFscanfImpl(const ir::SimDesign& design, int32_t fd,
                                      const std::vector<std::optional<ir::IrLvalue>>& out_lvals,
                                      size_t lval_offset, std::vector<Logic4>& target_locs,
                                      uint64_t now) {
-  const auto fit = open_files.find(fd);
-  if (fit == open_files.end() || !fit->second->stream.is_open() || !fit->second->readable)
+  const auto u = static_cast<uint32_t>(fd);
+  if ((u & 0x8000'0000u) == 0u) {
     return -1;
+  }
+  const auto fit = open_files.find(u);
+  if (fit == open_files.end() || !fit->second->stream.is_open()) {
+    return -1;
+  }
+  if (!fit->second->readable) {
+    fit->second->last_error = -1;
+    fit->second->last_error_msg = "file descriptor not open for reading";
+    return -1;
+  }
   ScanBuffer buffer(fit->second->stream.rdbuf(), fit->second->pushed);
   std::istream input(&buffer);
   return ExecScan(design, input, fmt_str, out_lvals, lval_offset, target_locs, now);
@@ -180,7 +192,7 @@ int32_t Kernel::Impl::ExecScan(const ir::SimDesign& design, std::istream& input,
     if (spec == 'x')
       spec = 'h';
     // Unformatted %u/%z require raw binary transfer, never decimal parsing.
-    if (std::string_view("csdboh").find(spec) == std::string_view::npos)
+    if (std::string_view("csdbohfeg").find(spec) == std::string_view::npos)
       break;
     if (spec != 'c')
       input >> std::ws;
@@ -200,7 +212,23 @@ int32_t Kernel::Impl::ExecScan(const ir::SimDesign& design, std::istream& input,
     const bool native = dst && dst->hvl_kind == ir::HvlKind::kString;
     std::optional<Logic4> parsed;
     std::string tok;
-    if (spec == 'c') {
+    if (spec == 'f' || spec == 'e' || spec == 'g') {
+      size_t used = 0;
+      while (used < limit && input.peek() != std::char_traits<char>::eof()) {
+        const auto c = static_cast<unsigned char>(input.peek());
+        if (std::isspace(c) != 0)
+          break;
+        if (c != '_')
+          tok.push_back(static_cast<char>(c));
+        (void)input.get();
+        ++used;
+      }
+      char* end = nullptr;
+      const double dv = std::strtod(tok.c_str(), &end);
+      if (tok.empty() || end == tok.c_str())
+        break;
+      parsed = Logic4::FromU64(64, std::bit_cast<uint64_t>(dv), false);
+    } else if (spec == 'c') {
       parsed = Logic4::FromU64(width, static_cast<unsigned char>(input.get()), sign);
     } else if (spec == 'd') {
       parsed = ReadDecimal(input, limit, width, sign);

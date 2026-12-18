@@ -486,9 +486,11 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
   return rt;
 }
 
-Lowerer::ParsedTimeLiteral Lowerer::EvalTimeLiteral(std::string_view raw) const noexcept {
+Lowerer::ParsedTimeLiteral Lowerer::EvalTimeLiteral(std::string_view raw,
+                                                    std::optional<size_t> sidx) const noexcept {
   // IEEE 1800-2023 §5.8: Parse `<number><unit>` (`s`, `ms`, `us`, `ns`, `ps`, `fs`, `step`),
-  // scale to `design_.timescale.unit_exp`, and round to `design_.timescale.precision_exp`.
+  // scale to active scope's `timeunit`, and round to active scope's `timeprecision`.
+  const ir::TimescaleInfo ts = ActiveScopeTimescale(sidx);
   std::string num_str;
   num_str.reserve(raw.size());
   bool has_dot = false;
@@ -509,16 +511,17 @@ Lowerer::ParsedTimeLiteral Lowerer::EvalTimeLiteral(std::string_view raw) const 
     }
   }
   const std::string_view unit = raw.substr(pos);
-  const uint64_t ticks_per_unit = design_.timescale.TicksPerUnit();
+  const uint64_t ticks_per_unit = ts.TicksPerUnit();
   if (unit == "step") {
+    const uint64_t global_ticks_per_unit = ts.GlobalTicksPerUnit(design_.timescale.precision_exp);
     return ParsedTimeLiteral{
-        .int_units = (ticks_per_unit <= 1u) ? 1u : 0u,
-        .real_units = 1.0 / static_cast<double>(ticks_per_unit),
-        .is_real = (ticks_per_unit > 1u),
+        .int_units = (global_ticks_per_unit <= 1u) ? 1u : 0u,
+        .real_units = 1.0 / static_cast<double>(global_ticks_per_unit),
+        .is_real = (global_ticks_per_unit > 1u),
         .is_step = true,
     };
   }
-  int32_t lit_exp = design_.timescale.unit_exp;
+  int32_t lit_exp = ts.unit_exp;
   if (unit == "s") {
     lit_exp = 0;
   } else if (unit == "ms") {
@@ -532,7 +535,7 @@ Lowerer::ParsedTimeLiteral Lowerer::EvalTimeLiteral(std::string_view raw) const 
   } else if (unit == "fs") {
     lit_exp = -15;
   }
-  const int32_t exp_diff = lit_exp - design_.timescale.unit_exp;
+  const int32_t exp_diff = lit_exp - ts.unit_exp;
   // Exact integer fast path when the literal has no decimal point and unit >= module timeunit.
   if (!has_dot && exp_diff >= 0 && !num_str.empty()) {
     uint64_t v = std::strtoull(num_str.c_str(), nullptr, 10);
@@ -592,8 +595,9 @@ Lowerer::ParsedTimeLiteral Lowerer::EvalTimeLiteral(std::string_view raw) const 
   };
 }
 
-uint64_t Lowerer::EvalTimeLiteralTicks(std::string_view raw) const noexcept {
-  const ParsedTimeLiteral tl = EvalTimeLiteral(raw);
+uint64_t Lowerer::EvalTimeLiteralTicks(std::string_view raw,
+                                       std::optional<size_t> sidx) const noexcept {
+  const ParsedTimeLiteral tl = EvalTimeLiteral(raw, sidx);
   return tl.int_units;
 }
 
@@ -604,7 +608,7 @@ Result<Logic4> Lowerer::EvalStaticLogic(const lang::Expr& e, size_t sidx) const 
     }
   }
   if (const auto* tl = std::get_if<lang::TimeLiteralExpr>(&e.node); tl != nullptr) {
-    return Logic4::FromU64(64u, EvalTimeLiteralTicks(tl->raw), false);
+    return Logic4::FromU64(64u, EvalTimeLiteralTicks(tl->raw, sidx), false);
   }
   if (const auto* id = std::get_if<lang::IdentExpr>(&e.node); id != nullptr) {
     if (current_class_.IsValid() && current_class_.Index() < class_param_envs_.size()) {

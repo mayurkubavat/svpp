@@ -19,6 +19,8 @@ add_library(
   src/kernel_hvl.cpp
   src/kernel_crv_cov.cpp
   src/kernel_systasks.cpp
+  src/kernel_file_io.cpp
+  src/kernel_timescale_fmt.cpp
   src/kernel_scan.cpp
   src/kernel_stmt.cpp
   src/kernel_xprop.cpp

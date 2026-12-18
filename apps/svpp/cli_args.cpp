@@ -104,6 +104,8 @@ void PrintHelp() {
       "  --save <ckpt>           Save deterministic simulation checkpoint at pause/end\n"
       "  --restart <ckpt>        Restore simulation state from checkpoint before running\n"
       "  -timescale <u/p>        Override default simulation timescale (e.g. 1ns/1ps)\n"
+      "  -mfcu                   Multi-file single compilation unit (default, IEEE §3.12.1)\n"
+      "  -sfcu                   Single-file isolated compilation units (IEEE §3.12.1)\n"
       "  +<ARG>[=<VAL>]          Forward runtime plusarg to $test$plusargs/$value$plusargs\n"
       "  --diag-format=FMT       Diagnostic format: human|json|sarif (default: human)\n"
       "  -Werror                 Promote all compiler warnings to errors\n"
@@ -422,7 +424,7 @@ svpp::Status ParseFilelist(const std::filesystem::path& fl_path, bool relative_t
       const size_t q2 = diag.message.rfind('\'');
       if (q2 != std::string::npos && q2 > q1) {
         const std::string_view tok = std::string_view(diag.message).substr(q1, q2 - q1);
-        if (tok.starts_with("+") && tok.size() > 1u) {
+        if (tok.starts_with('+') && tok.size() > 1u) {
           out.plusargs.emplace_back(tok.substr(1u));
         } else if (tok == "-Werror") {
           out.comp_opts.diag_filter.warnings_as_errors = true;
@@ -430,7 +432,11 @@ svpp::Status ParseFilelist(const std::filesystem::path& fl_path, bool relative_t
           out.comp_opts.diag_filter.AddSuppress(std::string(tok.substr(5u)));
         } else if (tok == "-vcs-compat" || tok == "--vcs-compat") {
           out.comp_opts.vcs_compat_ops = true;
-        } else if (tok.starts_with("-")) {
+        } else if (tok == "-mfcu" || tok == "--mfcu") {
+          out.comp_opts.cu_mode = svpp::frontend::CompilationUnitMode::kMfcu;
+        } else if (tok == "-sfcu" || tok == "--sfcu") {
+          out.comp_opts.cu_mode = svpp::frontend::CompilationUnitMode::kSfcu;
+        } else if (tok.starts_with('-')) {
           return std::unexpected(svpp::Error::Make(
               svpp::ErrorCode::kInvalidOption,
               fmt::format("unknown option '{}' in filelist '{}'", tok, fl_path.string())));
@@ -723,7 +729,7 @@ bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
     }
     return true;
   }
-  if (arg.starts_with("+") && arg.size() > 1) {
+  if (arg.starts_with('+') && arg.size() > 1) {
     in.plusargs.emplace_back(arg.substr(1));
     return true;
   }
@@ -761,6 +767,14 @@ bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
   }
   if (arg == "-vcs-compat" || arg == "--vcs-compat") {
     in.comp_opts.vcs_compat_ops = true;
+    return true;
+  }
+  if (arg == "-mfcu" || arg == "--mfcu") {
+    in.comp_opts.cu_mode = svpp::frontend::CompilationUnitMode::kMfcu;
+    return true;
+  }
+  if (arg == "-sfcu" || arg == "--sfcu") {
+    in.comp_opts.cu_mode = svpp::frontend::CompilationUnitMode::kSfcu;
     return true;
   }
   if (arg == "--xprop" || arg.starts_with("--xprop=")) {

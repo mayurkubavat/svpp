@@ -98,6 +98,11 @@ void Kernel::Impl::ReportHeapLimitIfExceeded(SourceLoc loc) {
 
 void Kernel::Impl::FlushAndCloseOutputs() noexcept {
   vcd.Flush();
+  for (auto& ch : mcd_channels) {
+    if (ch != nullptr && ch->stream.is_open()) {
+      ch->stream.flush();
+    }
+  }
   for (auto& [fd, of] : open_files) {
     (void)fd;
     if (of != nullptr && of->stream.is_open()) {

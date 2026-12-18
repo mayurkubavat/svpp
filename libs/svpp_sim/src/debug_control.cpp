@@ -3,6 +3,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cstdlib>
 #include <filesystem>
@@ -309,7 +310,25 @@ std::optional<ParsedPlusargValue> MatchValuePlusarg(const std::vector<std::strin
       return std::nullopt;
     }
     char* end = nullptr;
+    if (spec == 'f' || spec == 'g' || spec == 'e') {
+      const double dv = std::strtod(cleaned.c_str(), &end);
+      if (end == cleaned.c_str()) {
+        return std::nullopt;
+      }
+      return ParsedPlusargValue{
+          .is_string = false,
+          .is_real = true,
+          .real_val = dv,
+          .bits = Logic4::FromU64(64, std::bit_cast<uint64_t>(dv), false),
+      };
+    }
     if (spec == 'd') {
+      if (cleaned == "x" || cleaned == "X") {
+        return ParsedPlusargValue{.is_string = false, .bits = Logic4::AllX(w, dest_signed)};
+      }
+      if (cleaned == "z" || cleaned == "Z" || cleaned == "?") {
+        return ParsedPlusargValue{.is_string = false, .bits = Logic4::AllZ(w, dest_signed)};
+      }
       const long long v = std::strtoll(cleaned.c_str(), &end, 10);
       if (end == cleaned.c_str()) {
         return std::nullopt;

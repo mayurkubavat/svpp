@@ -120,30 +120,6 @@ std::optional<Lowerer::StructFieldChain> Lowerer::TryResolveStructMemberChain(
   };
 }
 
-void Lowerer::AttachTaggedPrint(ir::IrExpr& arg, const lang::Expr& source,
-                                std::optional<size_t> sidx, const LocalFrameBuilder* fb) const {
-  const auto* rt = InferBaseStructType(source, sidx, fb);
-  if (rt == nullptr || !rt->is_tagged_union) {
-    return;
-  }
-  auto info = std::make_unique<ir::TaggedPrintInfo>();
-  info->tag_lsb = rt->tag_lsb;
-  info->tag_width = rt->tag_width;
-  info->members.resize(rt->struct_fields.size());
-  for (const auto& f : rt->struct_fields) {
-    if (f.tag_index >= info->members.size()) {
-      return;
-    }
-    info->members[f.tag_index] = ir::StructFieldInfo{.name = f.name,
-                                                     .lsb_offset = f.lsb_offset,
-                                                     .width = f.is_void ? 0u : f.width,
-                                                     .is_signed = f.is_signed,
-                                                     .four_state = f.four_state,
-                                                     .is_real = f.is_real};
-  }
-  arg.tagged_print = std::move(info);
-}
-
 const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
                                                        std::optional<size_t> sidx,
                                                        const LocalFrameBuilder* fb) const {

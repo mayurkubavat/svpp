@@ -95,23 +95,39 @@ uint32_t Lowerer::LookupPackedElemWidth(const lang::Expr& base, std::optional<si
 ir::IrExprPtr Lowerer::TryLowerPackageConstIdent(const lang::IdentExpr& node,
                                                  std::optional<size_t> sidx,
                                                  const std::string& pkg_ctx, SourceLoc loc) const {
+  auto lookup_const_value = [&](const lang::ConstValue& cv) -> ir::IrExprPtr {
+    if (const auto* lv = std::get_if<Logic4>(&cv); lv != nullptr) {
+      return std::make_unique<ir::IrExpr>(
+          ir::IrExpr{.node = ir::ConstExpr{.value = *lv}, .loc = loc});
+    }
+    if (const auto* sv = std::get_if<std::string>(&cv); sv != nullptr) {
+      return std::make_unique<ir::IrExpr>(
+          ir::IrExpr{.node = ir::StringConstExpr{.value = *sv}, .loc = loc});
+    }
+    if (const auto* rv = std::get_if<double>(&cv); rv != nullptr) {
+      return std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node = ir::ConstExpr{.value = Logic4::FromU64(64, std::bit_cast<uint64_t>(*rv), false),
+                                .is_real = true},
+          .loc = loc});
+    }
+    return nullptr;
+  };
   auto lookup_in_pkg = [&](const std::string& pname) -> ir::IrExprPtr {
+    if (pname == "$unit") {
+      if (const auto upit = unit_params_.find(node.name); upit != unit_params_.end()) {
+        if (auto e = lookup_const_value(upit->second); e != nullptr) {
+          return e;
+        }
+      }
+      if (const auto ueit = elab_.unit_enums.find(node.name); ueit != elab_.unit_enums.end()) {
+        return std::make_unique<ir::IrExpr>(
+            ir::IrExpr{.node = ir::ConstExpr{.value = ueit->second}, .loc = loc});
+      }
+    }
     if (const auto pit = elab_.package_params.find(pname); pit != elab_.package_params.end()) {
       if (const auto it = pit->second.find(node.name); it != pit->second.end()) {
-        if (const auto* lv = std::get_if<Logic4>(&it->second); lv != nullptr) {
-          return std::make_unique<ir::IrExpr>(
-              ir::IrExpr{.node = ir::ConstExpr{.value = *lv}, .loc = loc});
-        }
-        if (const auto* sv = std::get_if<std::string>(&it->second); sv != nullptr) {
-          return std::make_unique<ir::IrExpr>(
-              ir::IrExpr{.node = ir::StringConstExpr{.value = *sv}, .loc = loc});
-        }
-        if (const auto* rv = std::get_if<double>(&it->second); rv != nullptr) {
-          return std::make_unique<ir::IrExpr>(ir::IrExpr{
-              .node =
-                  ir::ConstExpr{.value = Logic4::FromU64(64, std::bit_cast<uint64_t>(*rv), false),
-                                .is_real = true},
-              .loc = loc});
+        if (auto e = lookup_const_value(it->second); e != nullptr) {
+          return e;
         }
       }
     }
@@ -161,6 +177,11 @@ ir::IrExprPtr Lowerer::TryLowerPackageConstIdent(const lang::IdentExpr& node,
   }
   // A declaration in $unit precedes wildcard imports from the same scope.
   if (pkg_ctx.empty()) {
+    if (const auto upit = unit_params_.find(node.name); upit != unit_params_.end()) {
+      if (auto e = lookup_const_value(upit->second); e != nullptr) {
+        return e;
+      }
+    }
     if (const auto sid = LookupUnitVariable(node, loc); sid.has_value()) {
       return std::make_unique<ir::IrExpr>(
           ir::IrExpr{.node = ir::SignalReadExpr{.signal = *sid}, .loc = loc});
@@ -309,6 +330,23 @@ void Lowerer::RegisterGlobalVars(std::span<const lang::ModuleItem> unit_items,
   for (const auto& [pname, pdecl] : elab_.packages) {
     if (pdecl != nullptr) {
       register_vars(pname, pdecl->items);
+    }
+  }
+  for (const lang::ModuleItem& item : unit_items) {
+    const auto* pd = std::get_if<lang::ParamDecl>(&item.node);
+    if (pd == nullptr || pd->default_value == nullptr) {
+      continue;
+    }
+    if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&pd->default_value->node);
+        sl != nullptr) {
+      unit_params_.insert_or_assign(pd->name, sl->value);
+    } else if (const auto* rl = std::get_if<lang::RealLiteralExpr>(&pd->default_value->node);
+               rl != nullptr) {
+      unit_params_.insert_or_assign(pd->name, rl->value);
+    } else if (auto cv = EvalStaticLogic(*pd->default_value, scopes_.size()); cv.has_value()) {
+      const lang::ResolvedType rt = ResolveAstTypeQuick(pd->type, std::nullopt);
+      unit_params_.insert_or_assign(pd->name,
+                                    rt.width > 0u ? cv->Resize(rt.width, rt.is_signed) : *cv);
     }
   }
   register_vars("$unit", unit_items);
