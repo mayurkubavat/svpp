@@ -130,9 +130,20 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
       impl_->EnqueueActive(proc.id);
     }
   }
+  impl_->SeedTopLevelProcessRngs();
 }
 
 Kernel::~Kernel() = default;
+
+void Kernel::SetConstraintSolver(ConstraintSolver* solver) noexcept {
+  solver_ = solver;
+  if (solver_ != nullptr && options_.prng_seed == 0u && !impl_->initialized) {
+    if (const uint32_t s = solver_->Seed(); s != 0u) {
+      impl_->prng_state = static_cast<uint64_t>(s);
+      impl_->SeedTopLevelProcessRngs();
+    }
+  }
+}
 
 Status Kernel::Impl::EnsureInitialized() {
   if (initialized) {

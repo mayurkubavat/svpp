@@ -183,6 +183,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
       ReportHeapLimitIfExceeded();
       return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
     }
+    SeedNewObjectRng(oid);
     if (!InitObjectFields(design, state, oid, cdef, locals, now, rec_depth)) {
       return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
     }
@@ -578,6 +579,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalObjFieldRead(const ir::SimDesign& design
 
   // Class object field read (`this.x` / `obj.x`).
   if (const auto* obj = hvl_heap.GetObject(ObjectId(raw_handle)); obj != nullptr) {
+    if (rd.field_name == "get_randstate") {
+      return EvalVal{.is_string = true,
+                     .logic = Logic4::Zero(1),
+                     .str = ObjectGetRandstate(ObjectId(raw_handle))};
+    }
     const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
     if (const auto fit = cdef.field_index.find(rd.field_name); fit != cdef.field_index.end()) {
       const HvlValue& fv = obj->fields[fit->second];
@@ -842,6 +848,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
       }
     }
   } else if (const auto* obj = hvl_heap.GetObject(ObjectId(h)); obj != nullptr) {
+    if (auto rng_res =
+            TryEvalObjectRngMethodExpr(design, state, ObjectId(h), mc, locals, now, rec_depth);
+        rng_res.has_value()) {
+      return std::move(*rng_res);
+    }
     // OOP Class virtual method call (`obj.compute(...)`)!
     const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
     if (const auto mit = cdef.vtable.find(mc.method); mit != cdef.vtable.end()) {

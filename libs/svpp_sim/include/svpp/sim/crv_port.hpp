@@ -21,6 +21,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -57,6 +58,9 @@ struct SolveRequest {
   std::unordered_map<std::string, bool> field_rand_mode;
   /// Per-constraint-block `constraint_mode(0/1)` overrides (`false` disables named constraint).
   std::unordered_map<std::string, bool> constraint_mode;
+  /// Optional per-call RNG seed (IEEE 1800-2023 §18.14 per-object / per-thread RNG stability).
+  /// When set, the solver uses an isolated PRNG seeded with this value rather than shared state.
+  std::optional<uint32_t> rng_seed;
 };
 
 /// Outcome returned by `ConstraintSolver::Solve()`.
@@ -68,6 +72,8 @@ struct SolveOutcome {
   std::unordered_map<std::string, std::vector<Logic4>> array_assignments;
   /// Minimal unsatisfiable constraint subsets when `sat == false`.
   std::vector<std::vector<std::string>> unsat_cores;
+  /// Deduplicated `rand`/`randc` variable names participating in `unsat_cores`.
+  std::vector<std::string> conflicting_vars;
   /// Soft constraint names relaxed/dropped to achieve SAT.
   std::vector<std::string> inactive_softs;
   /// Human-readable diagnostic summary (for UNSAT / CLI / MCP / Studio).
@@ -90,6 +96,9 @@ class ConstraintSolver {
 
   /// Reseeds the solver's deterministic PRNG stream (`--seed`).
   virtual void SetSeed(uint32_t seed) noexcept = 0;
+
+  /// Returns the solver's configured seed (0 if unspecified).
+  [[nodiscard]] virtual uint32_t Seed() const noexcept { return 0u; }
 
   /// Releases any per-object `randc` cyclic state associated with `object_id`.
   virtual void ResetObjectState(ObjectId object_id) noexcept = 0;

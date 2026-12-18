@@ -277,7 +277,7 @@ class Kernel {
   void SetPhaseHook(PhaseHook* hook) noexcept { hook_ = hook; }
   [[nodiscard]] PhaseHook* GetPhaseHook() const noexcept { return hook_; }
   void SetDpiDispatcher(DpiDispatcher* dpi) noexcept { dpi_ = dpi; }
-  void SetConstraintSolver(ConstraintSolver* solver) noexcept { solver_ = solver; }
+  void SetConstraintSolver(ConstraintSolver* solver) noexcept;
   void SetCoverageCollector(CoverageCollector* coverage) noexcept { coverage_ = coverage; }
   void SetCodeCoverageCollector(CodeCoverageCollector* code_cov) noexcept { code_cov_ = code_cov; }
   void SetPowerIntentEngine(PowerIntentEngine* lp) noexcept { lp_ = lp; }

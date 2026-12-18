@@ -777,15 +777,34 @@ struct Kernel::Impl {
   void ExecWaitOrderStmt(const ir::SimDesign& design, const StateBuffer& state, ProcessId pid,
                          const ir::WaitOrderIrStmt& node, SourceLoc loc, uint64_t now,
                          bool& suspended);
+  void SeedTopLevelProcessRngs();
+  void SeedNewObjectRng(ObjectId oid);
   [[nodiscard]] uint64_t& ActivePrngState(ProcessId pid);
+  [[nodiscard]] uint64_t& ObjectRngState(ObjectId oid);
   void ProcessSrandom(ProcessId target, int64_t seed);
   [[nodiscard]] std::string ProcessGetRandstate(ProcessId target);
   void ProcessSetRandstate(ProcessId target, std::string_view state_str);
+  void ObjectSrandom(ObjectId target, int64_t seed);
+  [[nodiscard]] std::string ObjectGetRandstate(ObjectId target);
+  void ObjectSetRandstate(ObjectId target, std::string_view state_str);
+  [[nodiscard]] uint32_t NextProcessSolveSeed(ProcessId pid);
+  [[nodiscard]] uint32_t NextObjectSolveSeed(ObjectId oid);
   [[nodiscard]] std::optional<EvalVal> EvalProcessMethodExpr(const ir::SimDesign& design,
                                                              const StateBuffer& state, uint32_t h,
                                                              const ir::HvlMethodCallIrExpr& mc,
                                                              const std::vector<Logic4>& locals,
                                                              uint64_t now, uint32_t rec_depth);
+  [[nodiscard]] std::optional<EvalVal> TryEvalObjectRngMethodExpr(const ir::SimDesign& design,
+                                                                  const StateBuffer& state,
+                                                                  ObjectId oid,
+                                                                  const ir::HvlMethodCallIrExpr& mc,
+                                                                  const std::vector<Logic4>& locals,
+                                                                  uint64_t now, uint32_t rec_depth);
+  [[nodiscard]] bool TryExecObjectRngMethodStmt(const ir::SimDesign& design,
+                                                const StateBuffer& state, ObjectId oid,
+                                                const ir::HvlMethodCallIrStmt& node,
+                                                const std::vector<Logic4>& locals, uint64_t now,
+                                                uint32_t rec_depth);
   [[nodiscard]] std::vector<uint32_t>* ResolveRefSharedCells(const RefBinding& rb);
   const std::vector<ir::LocalSlotMeta>* ActiveLocalMetasForProc(const ir::SimDesign& design,
                                                                 ProcessId pid) const;

@@ -212,6 +212,31 @@ class Lowerer {
   Result<ir::ConstraintExprPtr> LowerLocalScopeConstraintExpr(
       const lang::Expr& expr, std::optional<size_t> sidx, LocalFrameBuilder* fb,
       const std::string& pkg_ctx, std::vector<std::pair<std::string, ir::IrExprPtr>>& captures);
+  struct ConstraintReduceCtx {
+    std::string iter_name;
+    std::string index_var;
+    std::string array_name;
+    uint32_t elem_width = 32;
+    bool elem_signed = false;
+    ClassId elem_class_id = ClassId::Invalid();
+  };
+
+  std::optional<Result<ir::ConstraintExprPtr>> TryLowerConstraintReduceIterExpr(
+      const lang::Expr& expr,
+      const std::unordered_map<std::string, std::pair<uint32_t, bool>>& iter_vars) const;
+  std::optional<Result<ir::ConstraintExprPtr>> TryLowerConstraintArrayReduce(
+      const lang::Expr& base_expr, std::string_view method_name, const lang::CallExpr* call,
+      const ir::SimClassDef* target_cls,
+      const std::unordered_map<std::string, ir::RandFieldDecl>* adhoc_fields,
+      std::optional<size_t> sidx, LocalFrameBuilder* fb, const std::string& pkg_ctx,
+      const std::unordered_map<std::string, std::pair<uint32_t, bool>>& iter_vars,
+      std::vector<std::pair<std::string, ir::IrExprPtr>>& captures, SourceLoc loc);
+  std::optional<Result<ir::ConstraintExprPtr>> TryLowerConstraintObjArrayMember(
+      const lang::MemberExpr& mem, const ir::SimClassDef* target_cls,
+      const std::unordered_map<std::string, ir::RandFieldDecl>* adhoc_fields,
+      std::optional<size_t> sidx, LocalFrameBuilder* fb, const std::string& pkg_ctx,
+      const std::unordered_map<std::string, std::pair<uint32_t, bool>>& iter_vars,
+      std::vector<std::pair<std::string, ir::IrExprPtr>>& captures, SourceLoc loc);
   std::optional<Result<ir::IrStmtPtr>> TryLowerCrvModeStmt(const lang::CallExpr& call,
                                                            std::optional<size_t> sidx,
                                                            LocalFrameBuilder* fb,
@@ -702,6 +727,7 @@ class Lowerer {
   std::unordered_set<uint32_t> var_init_proc_ids_;
   std::vector<ir::SimProcess> static_stream_inits_;
   std::vector<std::unordered_map<std::string, lang::ResolvedType>> class_field_types_;
+  std::vector<ConstraintReduceCtx> reduce_ctx_stack_;
 };
 
 }  // namespace svpp::frontend::detail

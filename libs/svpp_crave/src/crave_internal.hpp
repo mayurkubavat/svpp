@@ -1,16 +1,21 @@
 #pragma once
 
 #include <crave/backend/SolveOrder.hpp>
+#include <crave/backend/VariableGenerator.hpp>
 #include <crave/frontend/Distribution.hpp>
 #include <crave/ir/ConstraintManager.hpp>
+#include <crave/ir/ConstraintPartition.hpp>
 #include <crave/ir/Context.hpp>
 #include <crave/ir/DistReferenceExpr.hpp>
 #include <crave/ir/Node.hpp>
 #include <crave/ir/VariableContainer.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <memory>
 #include <optional>
+#include <random>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -41,9 +46,14 @@ struct LowerContext {
   const std::unordered_map<std::string, VarInfo>& vars;
   const std::unordered_map<std::string, size_t>& array_sizes;
   const std::unordered_map<std::string, std::vector<std::string>>& array_elem_names;
-  const std::unordered_map<std::string, VarInfo>* array_size_vars = nullptr;
+  const std::map<std::string, VarInfo>* array_size_vars = nullptr;
   std::unordered_map<std::string, int64_t> iter_env;
   size_t item_seq = 0;
+  int next_local_vid = 1'000'000;
+  int next_local_cid = 1;
+
+  [[nodiscard]] int AllocLocalVarId() noexcept { return next_local_vid++; }
+  [[nodiscard]] int AllocLocalConstraintId() noexcept { return next_local_cid++; }
 };
 
 uint64_t MaskForWidth(uint32_t w) noexcept;
@@ -67,5 +77,18 @@ uint32_t ComputeDynArraySizeCap(const std::vector<const ir::ConstraintBlockIR*>&
 Status EmitPhase1ConstraintItem(LowerContext& lc, const std::string& bname,
                                 const ir::ConstraintItem& item, const crave::NodePtr& guard,
                                 bool block_soft, const std::unordered_set<std::string>& dyn_arrays);
+
+using SatSubsetCheckFn = std::function<bool(const std::unordered_set<std::string>& active_blocks)>;
+void RefineUnsatOutcome(sim::SolveOutcome& outcome, std::string_view backend_name,
+                        const std::vector<ir::RandFieldDecl>& fields,
+                        const std::vector<const ir::ConstraintBlockIR*>& blocks,
+                        const sim::SolveRequest& req, const SatSubsetCheckFn& is_subset_sat);
+
+std::unordered_map<int, Logic4> CanonicalizeMultiVarZ3Partitions(
+    const crave::VariableContainer& vcon, const std::vector<crave::ConstraintPartition>& partitions,
+    const crave::SolveOrder& solve_order, const std::vector<std::string>& inactive_soft_list,
+    const std::vector<std::pair<std::string, VarInfo>>& active_rand_scalars,
+    const std::vector<std::pair<std::string, std::vector<VarInfo>>>& active_rand_arrays,
+    const crave::VariableGenerator& var_gen, std::mt19937& active_rng);
 
 }  // namespace svpp::crave_adapter::detail

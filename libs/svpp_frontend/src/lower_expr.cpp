@@ -913,12 +913,19 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
             return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(sf), .loc = expr.loc});
           }
 
-          // IEEE 1800-2023 §18.14.2: built-in `get_randstate()` on any class object.
+          // IEEE 1800-2023 §18.14.2: built-in `get_randstate()` / `srandom()` / `set_randstate()`.
           if (const auto* cid = std::get_if<lang::IdentExpr>(&node.callee->node);
-              cid != nullptr && current_class_.IsValid() && cid->name == "get_randstate" &&
+              cid != nullptr && current_class_.IsValid() &&
+              (cid->name == "get_randstate" || cid->name == "srandom" ||
+               cid->name == "set_randstate") &&
               cid->package_scope.empty() && cid->scope_chain.empty()) {
-            return std::make_unique<ir::IrExpr>(ir::IrExpr{
-                .node = ir::StringConstExpr{.value = "SVPP000000000001"}, .loc = expr.loc});
+            ir::HvlMethodCallIrExpr mc;
+            mc.receiver =
+                std::make_unique<ir::IrExpr>(ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = expr.loc});
+            mc.method = cid->name;
+            SVPP_RETURN_IF_ERROR(LowerHvlCallArgs(node.args, sidx, fb, pkg_ctx, nullptr, false,
+                                                  expr.loc, mc.args, mc.arg_lvals));
+            return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(mc), .loc = expr.loc});
           }
 
           // `super.method(...)` expression call (direct base-class dispatch preserving `this`).
