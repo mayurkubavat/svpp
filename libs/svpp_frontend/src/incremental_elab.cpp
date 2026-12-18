@@ -1,0 +1,558 @@
+// =============================================================================
+// svpp_frontend/src/incremental_elab.cpp — Partitioned Incremental Elaboration
+// =============================================================================
+
+#include <fmt/format.h>
+#include <yyjson.h>
+
+#include <algorithm>
+#include <chrono>
+#include <deque>
+#include <unordered_set>
+
+#include "separate_compile_internal.hpp"
+#include "svpp/frontend/separate_compile.hpp"
+
+namespace svpp::frontend {
+
+namespace {
+
+std::string MakeUnitKey(std::string_view lib, std::string_view unit) {
+  std::string k;
+  k.reserve(lib.size() + 2u + unit.size());
+  k.append(lib);
+  k.append("::");
+  k.append(unit);
+  return k;
+}
+
+}  // namespace
+
+ElabCache::ElabCache(std::filesystem::path cache_dir) : cache_dir_(std::move(cache_dir)) {}
+
+void ElabCache::Clear() noexcept {
+  partitions_by_path_.clear();
+  partitions_by_hash_.clear();
+  unit_source_hashes_.clear();
+}
+
+bool ElabCache::HasPartition(std::string_view instance_path,
+                             uint64_t combined_hash) const noexcept {
+  const auto it = partitions_by_path_.find(std::string(instance_path));
+  if (it != partitions_by_path_.end() && it->second.combined_hash == combined_hash) {
+    return true;
+  }
+  return partitions_by_hash_.contains(combined_hash);
+}
+
+std::optional<uint64_t> ElabCache::PreviousPartitionHash(
+    std::string_view instance_path) const noexcept {
+  const auto it = partitions_by_path_.find(std::string(instance_path));
+  if (it == partitions_by_path_.end()) {
+    return std::nullopt;
+  }
+  return it->second.combined_hash;
+}
+
+void ElabCache::RecordPartition(const PartitionFingerprint& fp) {
+  partitions_by_path_.insert_or_assign(fp.instance_path, fp);
+  partitions_by_hash_.insert_or_assign(fp.combined_hash, fp);
+}
+
+bool ElabCache::HasUnitDigest(std::string_view library, std::string_view unit_name,
+                              uint64_t source_hash) const noexcept {
+  const auto it = unit_source_hashes_.find(MakeUnitKey(library, unit_name));
+  return it != unit_source_hashes_.end() && it->second == source_hash;
+}
+
+void ElabCache::RecordUnitDigest(std::string_view library, std::string_view unit_name,
+                                 uint64_t source_hash) {
+  unit_source_hashes_.insert_or_assign(MakeUnitKey(library, unit_name), source_hash);
+}
+
+Status ElabCache::Load() {
+  if (cache_dir_.empty()) {
+    return OkStatus();
+  }
+  const std::filesystem::path cache_file = cache_dir_ / "elab_cache.json";
+  if (!std::filesystem::exists(cache_file)) {
+    return OkStatus();
+  }
+  SVPP_ASSIGN_OR_RETURN(std::string raw, sc_detail::ReadTextFile(cache_file));
+  yyjson_doc* doc = yyjson_read(raw.data(), raw.size(), 0);
+  if (doc == nullptr) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kIo, fmt::format("corrupt elab cache '{}'", cache_file.string())));
+  }
+  yyjson_val* root = yyjson_doc_get_root(doc);
+  Clear();
+  if (yyjson_val* parts = yyjson_obj_get(root, "partitions");
+      parts != nullptr && yyjson_is_arr(parts)) {
+    size_t idx = 0;
+    size_t max = 0;
+    yyjson_val* po = nullptr;
+    yyjson_arr_foreach(parts, idx, max, po) {
+      if (!yyjson_is_obj(po)) {
+        continue;
+      }
+      PartitionFingerprint fp;
+      if (auto* v = yyjson_obj_get(po, "instance_path"); v && yyjson_is_str(v)) {
+        fp.instance_path = yyjson_get_str(v);
+      }
+      if (auto* v = yyjson_obj_get(po, "module_name"); v && yyjson_is_str(v)) {
+        fp.module_name = yyjson_get_str(v);
+      }
+      if (auto* v = yyjson_obj_get(po, "library"); v && yyjson_is_str(v)) {
+        fp.library = yyjson_get_str(v);
+      }
+      if (auto* v = yyjson_obj_get(po, "source_hash"); v && yyjson_is_uint(v)) {
+        fp.source_hash = yyjson_get_uint(v);
+      }
+      if (auto* v = yyjson_obj_get(po, "param_env_hash"); v && yyjson_is_uint(v)) {
+        fp.param_env_hash = yyjson_get_uint(v);
+      }
+      if (auto* v = yyjson_obj_get(po, "interface_sig_hash"); v && yyjson_is_uint(v)) {
+        fp.interface_sig_hash = yyjson_get_uint(v);
+      }
+      if (auto* v = yyjson_obj_get(po, "dep_hash"); v && yyjson_is_uint(v)) {
+        fp.dep_hash = yyjson_get_uint(v);
+      }
+      if (auto* v = yyjson_obj_get(po, "combined_hash"); v && yyjson_is_uint(v)) {
+        fp.combined_hash = yyjson_get_uint(v);
+      }
+      if (auto* v = yyjson_obj_get(po, "signal_count"); v && yyjson_is_uint(v)) {
+        fp.signal_count = static_cast<uint32_t>(yyjson_get_uint(v));
+      }
+      if (auto* v = yyjson_obj_get(po, "array_count"); v && yyjson_is_uint(v)) {
+        fp.array_count = static_cast<uint32_t>(yyjson_get_uint(v));
+      }
+      RecordPartition(fp);
+    }
+  }
+  if (yyjson_val* units = yyjson_obj_get(root, "unit_digests");
+      units != nullptr && yyjson_is_obj(units)) {
+    size_t idx = 0;
+    size_t max = 0;
+    yyjson_val* k = nullptr;
+    yyjson_val* v = nullptr;
+    yyjson_obj_foreach(units, idx, max, k, v) {
+      if (yyjson_is_str(k) && yyjson_is_uint(v)) {
+        unit_source_hashes_.emplace(yyjson_get_str(k), yyjson_get_uint(v));
+      }
+    }
+  }
+  yyjson_doc_free(doc);
+  return OkStatus();
+}
+
+Status ElabCache::Save() const {
+  if (cache_dir_.empty()) {
+    return OkStatus();
+  }
+  yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+  yyjson_mut_val* root = yyjson_mut_obj(doc);
+  yyjson_mut_doc_set_root(doc, root);
+  yyjson_mut_obj_add_str(doc, root, "schema", "svpp.elab_cache/1");
+
+  std::vector<const PartitionFingerprint*> sorted_parts;
+  sorted_parts.reserve(partitions_by_path_.size());
+  for (const auto& [k, fp] : partitions_by_path_) {
+    (void)k;
+    sorted_parts.push_back(&fp);
+  }
+  std::ranges::sort(sorted_parts, [](const PartitionFingerprint* a, const PartitionFingerprint* b) {
+    return a->instance_path < b->instance_path;
+  });
+
+  yyjson_mut_val* parts_arr = yyjson_mut_arr(doc);
+  for (const PartitionFingerprint* fp : sorted_parts) {
+    yyjson_mut_val* po = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_strcpy(doc, po, "instance_path", fp->instance_path.c_str());
+    yyjson_mut_obj_add_strcpy(doc, po, "module_name", fp->module_name.c_str());
+    yyjson_mut_obj_add_strcpy(doc, po, "library", fp->library.c_str());
+    yyjson_mut_obj_add_uint(doc, po, "source_hash", fp->source_hash);
+    yyjson_mut_obj_add_uint(doc, po, "param_env_hash", fp->param_env_hash);
+    yyjson_mut_obj_add_uint(doc, po, "interface_sig_hash", fp->interface_sig_hash);
+    yyjson_mut_obj_add_uint(doc, po, "dep_hash", fp->dep_hash);
+    yyjson_mut_obj_add_uint(doc, po, "combined_hash", fp->combined_hash);
+    yyjson_mut_obj_add_uint(doc, po, "signal_count", fp->signal_count);
+    yyjson_mut_obj_add_uint(doc, po, "array_count", fp->array_count);
+    yyjson_mut_arr_append(parts_arr, po);
+  }
+  yyjson_mut_obj_add_val(doc, root, "partitions", parts_arr);
+
+  yyjson_mut_val* uobj = yyjson_mut_obj(doc);
+  std::vector<std::string> ukeys;
+  ukeys.reserve(unit_source_hashes_.size());
+  for (const auto& [k, h] : unit_source_hashes_) {
+    (void)h;
+    ukeys.push_back(k);
+  }
+  std::ranges::sort(ukeys);
+  for (const std::string& k : ukeys) {
+    yyjson_mut_obj_add_uint(doc, uobj, k.c_str(), unit_source_hashes_.at(k));
+  }
+  yyjson_mut_obj_add_val(doc, root, "unit_digests", uobj);
+
+  return sc_detail::WriteTextFile(cache_dir_ / "elab_cache.json", sc_detail::WriteMutJson(doc));
+}
+
+namespace sc_detail {
+
+void ComputeAndUpdatePartitionCache(
+    const ir::SimDesign& design,
+    const std::unordered_map<std::string, std::string>& unit_provenance,
+    const std::unordered_map<std::string, uint64_t>& unit_source_hashes,
+    const std::unordered_map<std::string, std::vector<std::string>>& unit_pkg_deps,
+    ElabCache* cache, std::vector<PartitionFingerprint>& partitions_out,
+    ElabCacheStats& stats_out) {
+  partitions_out.clear();
+  if (design.scopes.empty()) {
+    return;
+  }
+
+  // Compute fingerprints strictly bottom-up so every parent's `dep_hash` incorporates its
+  // children's `combined_hash` (sound invalidation propagation on parameter/port/interface edits).
+  std::vector<PartitionFingerprint> by_scope(design.scopes.size());
+  std::vector<uint8_t> computed(design.scopes.size(), 0u);
+
+  auto compute_scope = [&](auto&& self, ScopeId sid) -> const PartitionFingerprint& {
+    const size_t idx = sid.Index();
+    if (computed[idx] != 0u) {
+      return by_scope[idx];
+    }
+    const ir::SimScope& sc = design.scopes[idx];
+    PartitionFingerprint fp;
+    fp.instance_path = sc.full_path;
+    fp.module_name = sc.module_name;
+    if (const auto pit = unit_provenance.find(sc.module_name); pit != unit_provenance.end()) {
+      fp.library = pit->second;
+    } else {
+      fp.library = "work";
+    }
+    if (const auto sit = unit_source_hashes.find(sc.module_name); sit != unit_source_hashes.end()) {
+      fp.source_hash = sit->second;
+    } else {
+      fp.source_hash = HashStr(kFnvOffsetBasis, sc.module_name);
+    }
+
+    // 1. Resolved parameter environment hash (sorted by parameter name).
+    std::vector<std::pair<std::string, const Logic4*>> sorted_params;
+    sorted_params.reserve(sc.localparams.size());
+    for (const auto& [pname, pval] : sc.localparams) {
+      sorted_params.emplace_back(pname, &pval);
+    }
+    std::ranges::sort(sorted_params,
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+    uint64_t ph = kFnvOffsetBasis;
+    ph = HashU64(ph, sorted_params.size());
+    for (const auto& [pname, pval] : sorted_params) {
+      ph = HashStr(ph, pname);
+      ph = HashLogic4(ph, *pval);
+    }
+    fp.param_env_hash = ph;
+
+    // 2. Port & interface signature hash (exact resolved signal widths/directions/kinds).
+    uint64_t ih = kFnvOffsetBasis;
+    std::vector<SignalId> sorted_sigs = sc.signals;
+    std::ranges::sort(sorted_sigs, [&](SignalId a, SignalId b) {
+      return design.signals[a.Index()].name < design.signals[b.Index()].name;
+    });
+    ih = HashU64(ih, sorted_sigs.size());
+    for (SignalId s_id : sorted_sigs) {
+      const ir::SimSignal& s = design.signals[s_id.Index()];
+      ih = HashStr(ih, s.name);
+      ih = HashU64(ih, s.width);
+      ih = HashU64(ih, s.is_signed ? 1u : 0u);
+      ih = HashU64(ih, s.four_state ? 1u : 0u);
+      ih = HashU64(ih, static_cast<uint64_t>(s.net_kind));
+      ih = HashU64(ih, static_cast<uint64_t>(s.hvl_kind));
+      ih = HashU64(ih, s.is_port ? 1u : 0u);
+      ih = HashU64(ih, s.is_input_port ? 1u : 0u);
+      ih = HashU64(ih, s.is_inout ? 1u : 0u);
+    }
+    for (ArrayId a_id : sc.arrays) {
+      const ir::SimArray& a = design.arrays[a_id.Index()];
+      ih = HashStr(ih, a.name);
+      ih = HashU64(ih, a.elem_width);
+      ih = HashU64(ih, a.total_elems);
+    }
+    fp.interface_sig_hash = ih;
+    fp.signal_count = static_cast<uint32_t>(sc.signals.size());
+    fp.array_count = static_cast<uint32_t>(sc.arrays.size());
+
+    // 3. Dependency hash: imported packages + child instance fingerprints.
+    uint64_t dh = kFnvOffsetBasis;
+    if (const auto pit = unit_pkg_deps.find(sc.module_name); pit != unit_pkg_deps.end()) {
+      for (const std::string& pkg_name : pit->second) {
+        dh = HashStr(dh, pkg_name);
+        if (const auto sh = unit_source_hashes.find(pkg_name); sh != unit_source_hashes.end()) {
+          dh = HashU64(dh, sh->second);
+        }
+      }
+    }
+    std::vector<std::pair<std::string, uint64_t>> child_hashes;
+    child_hashes.reserve(sc.children.size());
+    for (ScopeId child : sc.children) {
+      const PartitionFingerprint& cfp = self(self, child);
+      child_hashes.emplace_back(design.scopes[child.Index()].name, cfp.combined_hash);
+    }
+    std::ranges::sort(child_hashes, [](const auto& a, const auto& b) { return a.first < b.first; });
+    dh = HashU64(dh, child_hashes.size());
+    for (const auto& [cname, chash] : child_hashes) {
+      dh = HashStr(dh, cname);
+      dh = HashU64(dh, chash);
+    }
+    fp.dep_hash = dh;
+
+    // 4. Combined partition fingerprint.
+    uint64_t ch = kFnvOffsetBasis;
+    ch = HashStr(ch, fp.library);
+    ch = HashStr(ch, fp.module_name);
+    ch = HashU64(ch, fp.source_hash);
+    ch = HashU64(ch, fp.param_env_hash);
+    ch = HashU64(ch, fp.interface_sig_hash);
+    ch = HashU64(ch, fp.dep_hash);
+    fp.combined_hash = ch;
+
+    by_scope[idx] = std::move(fp);
+    computed[idx] = 1u;
+    return by_scope[idx];
+  };
+
+  for (size_t i = 0; i < design.scopes.size(); ++i) {
+    (void)compute_scope(compute_scope, ScopeId(static_cast<uint32_t>(i)));
+  }
+
+  stats_out.total_partitions = static_cast<uint32_t>(by_scope.size());
+  for (const PartitionFingerprint& fp : by_scope) {
+    if (cache != nullptr) {
+      const auto prev = cache->PreviousPartitionHash(fp.instance_path);
+      if (cache->HasPartition(fp.instance_path, fp.combined_hash)) {
+        ++stats_out.cache_hits;
+        stats_out.hit_partitions.push_back(fp.instance_path);
+      } else {
+        ++stats_out.cache_misses;
+        stats_out.missed_partitions.push_back(fp.instance_path);
+        if (prev.has_value() && *prev != fp.combined_hash) {
+          stats_out.invalidated_partitions.push_back(fp.instance_path);
+        }
+      }
+      cache->RecordPartition(fp);
+    } else {
+      ++stats_out.cache_misses;
+      stats_out.missed_partitions.push_back(fp.instance_path);
+    }
+    partitions_out.push_back(fp);
+  }
+}
+
+}  // namespace sc_detail
+
+Result<ElaboratedSnapshot> ElaborateFromLibraries(const ElaborateSnapshotOptions& options) {
+  const auto t_start = std::chrono::steady_clock::now();
+
+  std::vector<std::string> search_order = options.library_search_order;
+  if (search_order.empty()) {
+    search_order.emplace_back("work");
+  }
+
+  // Load requested logical libraries in strict `-L` search order.
+  std::vector<sc_detail::LibraryDiskData> libs;
+  libs.reserve(search_order.size());
+  for (const std::string& lib_name : search_order) {
+    SVPP_ASSIGN_OR_RETURN(auto disk,
+                          sc_detail::LoadLibraryDiskData(options.lib_root_dir, lib_name));
+    libs.push_back(std::move(disk));
+  }
+
+  // Optional disk-backed cache when caller passed `cache_dir` instead of in-memory `ElabCache*`.
+  std::unique_ptr<ElabCache> owned_cache;
+  ElabCache* active_cache = options.elab_cache;
+  if (active_cache == nullptr && options.cache_dir.has_value()) {
+    owned_cache = std::make_unique<ElabCache>(*options.cache_dir);
+    SVPP_RETURN_IF_ERROR(owned_cache->Load());
+    active_cache = owned_cache.get();
+  }
+
+  // Build winning unit index (`unit_name -> (lib_idx, unit_ptr)`) honoring `-L` search order.
+  struct ResolvedUnit {
+    size_t lib_idx = 0;
+    const AnalyzedUnitRecord* rec = nullptr;
+  };
+  std::unordered_map<std::string, ResolvedUnit> unit_index;
+  std::unordered_map<std::string, ResolvedUnit> pkg_index;
+  for (size_t li = 0; li < libs.size(); ++li) {
+    for (const AnalyzedUnitRecord& u : libs[li].lib.units) {
+      if (u.kind == DesignUnitKind::kPackage) {
+        pkg_index.try_emplace(u.name, ResolvedUnit{.lib_idx = li, .rec = &u});
+      } else {
+        unit_index.try_emplace(u.name, ResolvedUnit{.lib_idx = li, .rec = &u});
+      }
+    }
+  }
+
+  // Pick root unit (`top_module` / `config_name`, or first module in first library).
+  std::string root_name;
+  if (options.config_name.has_value() && unit_index.contains(*options.config_name)) {
+    root_name = *options.config_name;
+  } else if (options.top_module.has_value()) {
+    root_name = *options.top_module;
+  } else if (!libs.empty() && !libs[0].lib.units.empty()) {
+    for (const AnalyzedUnitRecord& u : libs[0].lib.units) {
+      if (u.kind == DesignUnitKind::kModule) {
+        root_name = u.name;
+      }
+    }
+  }
+  if (root_name.empty() || !unit_index.contains(root_name)) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kElaboration,
+                    fmt::format("top unit '{}' not found across logical libraries", root_name)));
+  }
+
+  // Transitive cross-library dependency closure starting from `root_name`.
+  std::deque<ResolvedUnit> queue;
+  std::unordered_set<std::string> visited_units;
+  std::unordered_set<std::string> visited_pkgs;
+  std::vector<ResolvedUnit> ordered_pkgs;
+  std::vector<ResolvedUnit> ordered_units;
+
+  auto enqueue_pkg = [&](const std::string& pname) {
+    if (visited_pkgs.insert(pname).second) {
+      if (const auto it = pkg_index.find(pname); it != pkg_index.end()) {
+        queue.push_back(it->second);
+        ordered_pkgs.push_back(it->second);
+      }
+    }
+  };
+  auto enqueue_unit = [&](const std::string& uname) {
+    if (visited_units.insert(uname).second) {
+      if (const auto it = unit_index.find(uname); it != unit_index.end()) {
+        queue.push_back(it->second);
+        ordered_units.push_back(it->second);
+      }
+    }
+  };
+
+  // Also include all packages in searched libraries that any referenced unit imports.
+  enqueue_unit(root_name);
+  while (!queue.empty()) {
+    const ResolvedUnit cur = queue.front();
+    queue.pop_front();
+    for (const std::string& pkg : cur.rec->imported_packages) {
+      enqueue_pkg(pkg);
+    }
+    for (const std::string& ref : cur.rec->referenced_units) {
+      if (pkg_index.contains(ref)) {
+        enqueue_pkg(ref);
+      } else {
+        enqueue_unit(ref);
+      }
+    }
+  }
+
+  // Assemble deduplicated source entries (packages first, then design units) & track unit cache.
+  ElaboratedSnapshot snap;
+  snap.top_module = options.top_module.value_or(root_name);
+  snap.library_search_order = search_order;
+  snap.effective_compile_opts = options.compile_opts;
+  if (!snap.effective_compile_opts.top_module.has_value()) {
+    snap.effective_compile_opts.top_module = snap.top_module;
+  }
+  if (options.config_name.has_value()) {
+    snap.effective_compile_opts.config_name = options.config_name;
+  }
+
+  std::unordered_map<std::string, uint64_t> unit_source_hashes;
+  std::unordered_map<std::string, std::vector<std::string>> unit_pkg_deps;
+  std::unordered_set<std::string> emitted_source_keys;
+
+  auto emit_resolved = [&](const ResolvedUnit& ru) {
+    const sc_detail::LibraryDiskData& ldata = libs[ru.lib_idx];
+    const AnalyzedUnitRecord& rec = *ru.rec;
+    snap.unit_provenance.insert_or_assign(rec.name, rec.library);
+    unit_source_hashes.insert_or_assign(rec.name, rec.source_hash);
+    unit_pkg_deps.insert_or_assign(rec.name, rec.imported_packages);
+
+    if (active_cache != nullptr) {
+      if (active_cache->HasUnitDigest(rec.library, rec.name, rec.source_hash)) {
+        ++snap.cache_stats.unit_cache_hits;
+      } else {
+        ++snap.cache_stats.unit_cache_misses;
+      }
+      active_cache->RecordUnitDigest(rec.library, rec.name, rec.source_hash);
+    } else {
+      ++snap.cache_stats.unit_cache_misses;
+    }
+
+    // Merge library's analyze-time include_dirs & defines into effective compile options.
+    for (const std::string& inc : ldata.include_dirs) {
+      const std::filesystem::path p(inc);
+      if (std::ranges::find(snap.effective_compile_opts.include_dirs, p) ==
+          snap.effective_compile_opts.include_dirs.end()) {
+        snap.effective_compile_opts.include_dirs.push_back(p);
+      }
+    }
+    for (const auto& [k, v] : ldata.defines) {
+      snap.effective_compile_opts.defines.try_emplace(k, v);
+    }
+
+    const std::string skey = rec.library + ":" + rec.cached_source_relpath;
+    if (emitted_source_keys.insert(skey).second) {
+      if (const auto sit = ldata.lib.unit_sources.find(rec.cached_source_relpath);
+          sit != ldata.lib.unit_sources.end()) {
+        snap.resolved_sources.push_back(ElaboratedSnapshot::ResolvedSourceEntry{
+            .library = rec.library,
+            .virtual_path = rec.source_path,
+            .source_hash = rec.source_hash,
+            .content = sit->second,
+        });
+      }
+    }
+  };
+
+  for (const ResolvedUnit& ru : ordered_pkgs) {
+    emit_resolved(ru);
+  }
+  for (const ResolvedUnit& ru : ordered_units) {
+    emit_resolved(ru);
+  }
+
+  // Compile and elaborate the resolved cross-library unit closure.
+  std::string combined;
+  for (const auto& se : snap.resolved_sources) {
+    combined += se.content;
+    combined += '\n';
+  }
+  CompileResult comp = CompileStringWithDiagnostics(snap.top_module + ".sv", std::move(combined),
+                                                    snap.effective_compile_opts);
+  if (!comp.design.has_value() || comp.diagnostics.HasErrors()) {
+    return std::unexpected(comp.diagnostics.FirstError());
+  }
+  snap.design = std::move(*comp.design);
+  snap.design_hash = ComputeSimDesignHash(snap.design);
+
+  // Compute bottom-up partition fingerprints & record incremental cache hits/misses/invalidations.
+  sc_detail::ComputeAndUpdatePartitionCache(snap.design, snap.unit_provenance, unit_source_hashes,
+                                            unit_pkg_deps, active_cache, snap.partitions,
+                                            snap.cache_stats);
+
+  if (owned_cache != nullptr) {
+    SVPP_RETURN_IF_ERROR(owned_cache->Save());
+  } else if (active_cache != nullptr && !active_cache->CacheDir().empty()) {
+    SVPP_RETURN_IF_ERROR(active_cache->Save());
+  }
+
+  if (options.snapshot_out.has_value()) {
+    snap.snapshot_path = *options.snapshot_out;
+    SVPP_RETURN_IF_ERROR(SaveElaboratedSnapshot(snap, *options.snapshot_out));
+  }
+
+  const auto t_end = std::chrono::steady_clock::now();
+  snap.cache_stats.elab_wall_us = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(t_end - t_start).count());
+  return snap;
+}
+
+}  // namespace svpp::frontend

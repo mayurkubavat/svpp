@@ -17,7 +17,7 @@ Lockfile: `schemas/cli_contract.v1.lock.json`.
 
 ## Frozen Subcommands
 
-`check`, `inspect`, `cone`, `x-origin`, `wave-window`, `diff-traces`, `diagnose`, `cosim`, `cocotb`, `batch`, `cov-merge`, `cov-report`, `mcp`, `studio`
+`analyze`, `elaborate`, `simulate`, `check`, `inspect`, `cone`, `x-origin`, `wave-window`, `diff-traces`, `diagnose`, `cosim`, `cocotb`, `batch`, `cov-merge`, `cov-report`, `mcp`, `studio`
 
 ## Full `sv++ --help` Output
 
@@ -26,6 +26,9 @@ sv++ 1.11.0 (C++23 IEEE 1800-2023 SystemVerilog & IEEE 1666 SystemC simulator)
 
 Usage:
   sv++ [options] <file.sv>...
+  sv++ analyze     [-work <lib>] [--lib-dir <dir>] [options] <file.sv>...
+  sv++ elaborate   -top <top> [-L <lib>...] [--lib-dir <dir>] [--cache-dir <dir>] -o <snap>
+  sv++ simulate    <snapshot> [options]
   sv++ check       [options] <file.sv>...
   sv++ inspect     [options] <file.sv|trace.vcd>
   sv++ cone        [options] <file.sv> --signal <path>

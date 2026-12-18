@@ -58,6 +58,10 @@ HvlHeap::HvlHeap() {
   objects_.emplace_back();
   covergroups_.emplace_back();
   local_cells_.emplace_back();
+  object_alive_.push_back(0u);
+  queue_alive_.push_back(0u);
+  dyn_array_alive_.push_back(0u);
+  assoc_array_alive_.push_back(0u);
 }
 
 uint64_t HvlHeap::EstimateValueBytes(const HvlValue& val) noexcept {
@@ -78,6 +82,9 @@ bool HvlHeap::TryAccountBytes(uint64_t delta_bytes) noexcept {
     }
   }
   estimated_bytes_ += delta_bytes;
+  if (estimated_bytes_ > gc_stats_.peak_estimated_bytes) {
+    gc_stats_.peak_estimated_bytes = estimated_bytes_;
+  }
   return true;
 }
 
@@ -119,6 +126,10 @@ SemaphoreSlot* HvlHeap::GetSemaphore(uint32_t handle) noexcept {
   return (handle > 0u && handle < semaphores_.size()) ? &semaphores_[handle] : nullptr;
 }
 
+const SemaphoreSlot* HvlHeap::GetSemaphore(uint32_t handle) const noexcept {
+  return (handle > 0u && handle < semaphores_.size()) ? &semaphores_[handle] : nullptr;
+}
+
 uint32_t HvlHeap::AllocMailbox(uint32_t bound) {
   if (!TryAccountBytes(sizeof(MailboxSlot))) {
     return 0u;
@@ -133,38 +144,64 @@ MailboxSlot* HvlHeap::GetMailbox(uint32_t handle) noexcept {
   return (handle > 0u && handle < mailboxes_.size()) ? &mailboxes_[handle] : nullptr;
 }
 
+const MailboxSlot* HvlHeap::GetMailbox(uint32_t handle) const noexcept {
+  return (handle > 0u && handle < mailboxes_.size()) ? &mailboxes_[handle] : nullptr;
+}
+
 uint32_t HvlHeap::AllocQueue(uint32_t elem_width, bool elem_signed, bool elem_string,
-                             uint32_t max_bound) {
+                             uint32_t max_bound, bool elem_is_handle) {
   if (!TryAccountBytes(sizeof(QueueSlot))) {
     return 0u;
   }
-  const auto id = static_cast<uint32_t>(queues_.size());
-  queues_.push_back(QueueSlot{
+  QueueSlot slot{
       .elem_width = elem_width,
       .elem_signed = elem_signed,
       .elem_string = elem_string,
+      .elem_is_handle = elem_is_handle,
       .max_bound = max_bound,
       .elems = {},
-  });
+  };
+  uint32_t id = 0u;
+  if (!free_queues_.empty()) {
+    id = free_queues_.back();
+    free_queues_.pop_back();
+    queues_[id] = std::move(slot);
+    queue_alive_[id] = 1u;
+  } else {
+    id = static_cast<uint32_t>(queues_.size());
+    queues_.push_back(std::move(slot));
+    queue_alive_.push_back(1u);
+  }
+  ++allocs_since_gc_;
+  ++gc_stats_.live_containers;
+  if (gc_stats_.live_containers > gc_stats_.peak_live_containers) {
+    gc_stats_.peak_live_containers = gc_stats_.live_containers;
+  }
   return id;
 }
 
 QueueSlot* HvlHeap::GetQueue(uint32_t handle) noexcept {
-  return (handle > 0u && handle < queues_.size()) ? &queues_[handle] : nullptr;
+  return (handle > 0u && handle < queues_.size() && queue_alive_[handle] != 0u) ? &queues_[handle]
+                                                                                : nullptr;
+}
+
+const QueueSlot* HvlHeap::GetQueue(uint32_t handle) const noexcept {
+  return (handle > 0u && handle < queues_.size() && queue_alive_[handle] != 0u) ? &queues_[handle]
+                                                                                : nullptr;
 }
 
 uint32_t HvlHeap::AllocDynArray(uint32_t elem_width, bool elem_signed, bool elem_string,
                                 uint32_t fixed_size, bool elem_four_state, int64_t index_lo,
-                                bool index_descending) {
+                                bool index_descending, bool elem_is_handle) {
   const uint64_t cost = sizeof(DynArraySlot) + static_cast<uint64_t>(fixed_size) * sizeof(HvlValue);
   if (!TryAccountBytes(cost)) {
     return 0u;
   }
-  const auto id = static_cast<uint32_t>(dyn_arrays_.size());
   DynArraySlot slot{
       .elem_width = elem_width,
       .elem_signed = elem_signed,
       .elem_string = elem_string,
+      .elem_is_handle = elem_is_handle,
       .index_lo = index_lo,
       .index_descending = index_descending,
       .elems = {},
@@ -176,31 +213,80 @@ uint32_t HvlHeap::AllocDynArray(uint32_t elem_width, bool elem_signed, bool elem
                                                           : Logic4::Zero(elem_width, elem_signed));
     slot.elems.assign(fixed_size, fill);
   }
-  dyn_arrays_.push_back(std::move(slot));
+  uint32_t id = 0u;
+  if (!free_dyn_arrays_.empty()) {
+    id = free_dyn_arrays_.back();
+    free_dyn_arrays_.pop_back();
+    dyn_arrays_[id] = std::move(slot);
+    dyn_array_alive_[id] = 1u;
+  } else {
+    id = static_cast<uint32_t>(dyn_arrays_.size());
+    dyn_arrays_.push_back(std::move(slot));
+    dyn_array_alive_.push_back(1u);
+  }
+  ++allocs_since_gc_;
+  ++gc_stats_.live_containers;
+  if (gc_stats_.live_containers > gc_stats_.peak_live_containers) {
+    gc_stats_.peak_live_containers = gc_stats_.live_containers;
+  }
   return id;
 }
 
 DynArraySlot* HvlHeap::GetDynArray(uint32_t handle) noexcept {
-  return (handle > 0u && handle < dyn_arrays_.size()) ? &dyn_arrays_[handle] : nullptr;
+  return (handle > 0u && handle < dyn_arrays_.size() && dyn_array_alive_[handle] != 0u)
+             ? &dyn_arrays_[handle]
+             : nullptr;
 }
 
-uint32_t HvlHeap::AllocAssocArray(uint32_t elem_width, bool elem_signed, bool key_is_string) {
+const DynArraySlot* HvlHeap::GetDynArray(uint32_t handle) const noexcept {
+  return (handle > 0u && handle < dyn_arrays_.size() && dyn_array_alive_[handle] != 0u)
+             ? &dyn_arrays_[handle]
+             : nullptr;
+}
+
+uint32_t HvlHeap::AllocAssocArray(uint32_t elem_width, bool elem_signed, bool key_is_string,
+                                  bool elem_is_handle, bool key_is_handle) {
   if (!TryAccountBytes(sizeof(AssocArraySlot))) {
     return 0u;
   }
-  const auto id = static_cast<uint32_t>(assoc_arrays_.size());
-  assoc_arrays_.push_back(AssocArraySlot{
+  AssocArraySlot slot{
       .elem_width = elem_width,
       .elem_signed = elem_signed,
       .key_is_string = key_is_string,
+      .elem_is_handle = elem_is_handle,
+      .key_is_handle = key_is_handle,
       .str_map = {},
       .int_map = {},
-  });
+  };
+  uint32_t id = 0u;
+  if (!free_assoc_arrays_.empty()) {
+    id = free_assoc_arrays_.back();
+    free_assoc_arrays_.pop_back();
+    assoc_arrays_[id] = std::move(slot);
+    assoc_array_alive_[id] = 1u;
+  } else {
+    id = static_cast<uint32_t>(assoc_arrays_.size());
+    assoc_arrays_.push_back(std::move(slot));
+    assoc_array_alive_.push_back(1u);
+  }
+  ++allocs_since_gc_;
+  ++gc_stats_.live_containers;
+  if (gc_stats_.live_containers > gc_stats_.peak_live_containers) {
+    gc_stats_.peak_live_containers = gc_stats_.live_containers;
+  }
   return id;
 }
 
 AssocArraySlot* HvlHeap::GetAssocArray(uint32_t handle) noexcept {
-  return (handle > 0u && handle < assoc_arrays_.size()) ? &assoc_arrays_[handle] : nullptr;
+  return (handle > 0u && handle < assoc_arrays_.size() && assoc_array_alive_[handle] != 0u)
+             ? &assoc_arrays_[handle]
+             : nullptr;
+}
+
+const AssocArraySlot* HvlHeap::GetAssocArray(uint32_t handle) const noexcept {
+  return (handle > 0u && handle < assoc_arrays_.size() && assoc_array_alive_[handle] != 0u)
+             ? &assoc_arrays_[handle]
+             : nullptr;
 }
 
 ObjectId HvlHeap::AllocObject(ClassId class_id, size_t field_count) {
@@ -209,22 +295,208 @@ ObjectId HvlHeap::AllocObject(ClassId class_id, size_t field_count) {
   if (!TryAccountBytes(cost)) {
     return ObjectId::Invalid();
   }
-  const ObjectId id(static_cast<uint32_t>(objects_.size()));
-  objects_.push_back(ClassObjectSlot{
+  ClassObjectSlot slot{
       .class_id = class_id,
       .fields = std::vector<HvlValue>(field_count),
-  });
-  return id;
+  };
+  uint32_t raw_id = 0u;
+  if (!free_objects_.empty()) {
+    raw_id = free_objects_.back();
+    free_objects_.pop_back();
+    objects_[raw_id] = std::move(slot);
+    object_alive_[raw_id] = 1u;
+  } else {
+    raw_id = static_cast<uint32_t>(objects_.size());
+    objects_.push_back(std::move(slot));
+    object_alive_.push_back(1u);
+  }
+  ++allocs_since_gc_;
+  ++gc_stats_.total_allocated_objects;
+  ++gc_stats_.live_objects;
+  if (gc_stats_.live_objects > gc_stats_.peak_live_objects) {
+    gc_stats_.peak_live_objects = gc_stats_.live_objects;
+  }
+  return ObjectId(raw_id);
 }
 
 ClassObjectSlot* HvlHeap::GetObject(ObjectId id) noexcept {
-  return (id.IsValid() && id.raw > 0u && id.Index() < objects_.size()) ? &objects_[id.Index()]
-                                                                       : nullptr;
+  return (id.IsValid() && id.raw > 0u && id.Index() < objects_.size() &&
+          object_alive_[id.Index()] != 0u)
+             ? &objects_[id.Index()]
+             : nullptr;
 }
 
 const ClassObjectSlot* HvlHeap::GetObject(ObjectId id) const noexcept {
-  return (id.IsValid() && id.raw > 0u && id.Index() < objects_.size()) ? &objects_[id.Index()]
-                                                                       : nullptr;
+  return (id.IsValid() && id.raw > 0u && id.Index() < objects_.size() &&
+          object_alive_[id.Index()] != 0u)
+             ? &objects_[id.Index()]
+             : nullptr;
+}
+
+void HvlHeap::SweepUnmarked(const std::vector<uint8_t>& marked_objects,
+                            const std::vector<uint8_t>& marked_queues,
+                            const std::vector<uint8_t>& marked_dyn_arrays,
+                            const std::vector<uint8_t>& marked_assoc_arrays) noexcept {
+  ++gc_stats_.collections;
+  allocs_since_gc_ = 0u;
+
+  for (size_t i = 1u; i < objects_.size(); ++i) {
+    if (object_alive_[i] == 0u) {
+      continue;
+    }
+    if (i < marked_objects.size() && marked_objects[i] != 0u) {
+      continue;
+    }
+    uint64_t freed_bytes = sizeof(ClassObjectSlot);
+    for (const HvlValue& fv : objects_[i].fields) {
+      freed_bytes += EstimateValueBytes(fv);
+    }
+    objects_[i] = ClassObjectSlot{};
+    object_alive_[i] = 0u;
+    free_objects_.push_back(static_cast<uint32_t>(i));
+    ReleaseBytes(freed_bytes);
+    if (gc_stats_.live_objects > 0u) {
+      --gc_stats_.live_objects;
+    }
+    ++gc_stats_.reclaimed_objects;
+  }
+
+  for (size_t i = 1u; i < queues_.size(); ++i) {
+    if (queue_alive_[i] == 0u) {
+      continue;
+    }
+    if (i < marked_queues.size() && marked_queues[i] != 0u) {
+      continue;
+    }
+    uint64_t freed_bytes = sizeof(QueueSlot);
+    for (const HvlValue& ev : queues_[i].elems) {
+      freed_bytes += EstimateValueBytes(ev);
+    }
+    queues_[i] = QueueSlot{};
+    queue_alive_[i] = 0u;
+    free_queues_.push_back(static_cast<uint32_t>(i));
+    ReleaseBytes(freed_bytes);
+    if (gc_stats_.live_containers > 0u) {
+      --gc_stats_.live_containers;
+    }
+    ++gc_stats_.reclaimed_containers;
+  }
+
+  for (size_t i = 1u; i < dyn_arrays_.size(); ++i) {
+    if (dyn_array_alive_[i] == 0u) {
+      continue;
+    }
+    if (i < marked_dyn_arrays.size() && marked_dyn_arrays[i] != 0u) {
+      continue;
+    }
+    uint64_t freed_bytes = sizeof(DynArraySlot);
+    for (const HvlValue& ev : dyn_arrays_[i].elems) {
+      freed_bytes += EstimateValueBytes(ev);
+    }
+    dyn_arrays_[i] = DynArraySlot{};
+    dyn_array_alive_[i] = 0u;
+    free_dyn_arrays_.push_back(static_cast<uint32_t>(i));
+    ReleaseBytes(freed_bytes);
+    if (gc_stats_.live_containers > 0u) {
+      --gc_stats_.live_containers;
+    }
+    ++gc_stats_.reclaimed_containers;
+  }
+
+  for (size_t i = 1u; i < assoc_arrays_.size(); ++i) {
+    if (assoc_array_alive_[i] == 0u) {
+      continue;
+    }
+    if (i < marked_assoc_arrays.size() && marked_assoc_arrays[i] != 0u) {
+      continue;
+    }
+    uint64_t freed_bytes = sizeof(AssocArraySlot);
+    for (const auto& [k, v] : assoc_arrays_[i].str_map) {
+      freed_bytes += k.size() + EstimateValueBytes(v);
+    }
+    for (const auto& [k, v] : assoc_arrays_[i].int_map) {
+      (void)k;
+      freed_bytes += sizeof(int64_t) + EstimateValueBytes(v);
+    }
+    assoc_arrays_[i] = AssocArraySlot{};
+    assoc_array_alive_[i] = 0u;
+    free_assoc_arrays_.push_back(static_cast<uint32_t>(i));
+    ReleaseBytes(freed_bytes);
+    if (gc_stats_.live_containers > 0u) {
+      --gc_stats_.live_containers;
+    }
+    ++gc_stats_.reclaimed_containers;
+  }
+}
+
+void HvlHeap::RebuildFreeListsAndStats() noexcept {
+  free_objects_.clear();
+  free_queues_.clear();
+  free_dyn_arrays_.clear();
+  free_assoc_arrays_.clear();
+  if (object_alive_.size() != objects_.size()) {
+    object_alive_.assign(objects_.size(), 1u);
+    if (!object_alive_.empty()) {
+      object_alive_[0] = 0u;
+    }
+  }
+  if (queue_alive_.size() != queues_.size()) {
+    queue_alive_.assign(queues_.size(), 1u);
+    if (!queue_alive_.empty()) {
+      queue_alive_[0] = 0u;
+    }
+  }
+  if (dyn_array_alive_.size() != dyn_arrays_.size()) {
+    dyn_array_alive_.assign(dyn_arrays_.size(), 1u);
+    if (!dyn_array_alive_.empty()) {
+      dyn_array_alive_[0] = 0u;
+    }
+  }
+  if (assoc_array_alive_.size() != assoc_arrays_.size()) {
+    assoc_array_alive_.assign(assoc_arrays_.size(), 1u);
+    if (!assoc_array_alive_.empty()) {
+      assoc_array_alive_[0] = 0u;
+    }
+  }
+
+  uint64_t live_obj = 0u;
+  for (size_t i = objects_.size(); i-- > 1u;) {
+    if (object_alive_[i] != 0u) {
+      ++live_obj;
+    } else {
+      free_objects_.push_back(static_cast<uint32_t>(i));
+    }
+  }
+  uint64_t live_cont = 0u;
+  for (size_t i = queues_.size(); i-- > 1u;) {
+    if (queue_alive_[i] != 0u) {
+      ++live_cont;
+    } else {
+      free_queues_.push_back(static_cast<uint32_t>(i));
+    }
+  }
+  for (size_t i = dyn_arrays_.size(); i-- > 1u;) {
+    if (dyn_array_alive_[i] != 0u) {
+      ++live_cont;
+    } else {
+      free_dyn_arrays_.push_back(static_cast<uint32_t>(i));
+    }
+  }
+  for (size_t i = assoc_arrays_.size(); i-- > 1u;) {
+    if (assoc_array_alive_[i] != 0u) {
+      ++live_cont;
+    } else {
+      free_assoc_arrays_.push_back(static_cast<uint32_t>(i));
+    }
+  }
+  gc_stats_.live_objects = live_obj;
+  gc_stats_.live_containers = live_cont;
+  if (live_obj > gc_stats_.peak_live_objects) {
+    gc_stats_.peak_live_objects = live_obj;
+  }
+  if (live_cont > gc_stats_.peak_live_containers) {
+    gc_stats_.peak_live_containers = live_cont;
+  }
 }
 
 uint32_t HvlHeap::AllocCovergroup(uint32_t covergroup_id, uint32_t collector_handle,

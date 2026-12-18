@@ -148,11 +148,14 @@ class DpiRuntime final : public sim::DpiDispatcher {
   [[nodiscard]] Result<sim::DpiArgVal> CallImport(const ir::SimSubprogram& sub,
                                                   std::string_view scope_path,
                                                   std::vector<sim::DpiArgVal>& args) override;
+  [[nodiscard]] Result<std::vector<uint8_t>> SerializeMetadata() const noexcept override;
+  [[nodiscard]] Status RestoreMetadata(std::span<const uint8_t> data) noexcept override;
 
  private:
   [[nodiscard]] Result<void*> ResolveImportSymbol(std::string_view c_name) const;
 
   std::vector<DpiLibrary> libs_;
+  std::vector<std::string> lib_paths_;
   std::unordered_map<std::string, BuiltinHandler> builtins_;
   DpiScopeTable scopes_;
   sim::Kernel* kernel_ = nullptr;

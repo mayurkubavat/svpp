@@ -145,6 +145,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
     uint32_t elem_w = 64u;
     bool elem_sg = false;
     bool elem_str = false;
+    bool elem_is_h = false;
     if (!ne.args.empty() && ne.args[0] != nullptr) {
       const EvalVal src_v = EvalExpr(design, state, *ne.args[0], locals, now, rec_depth + 1);
       const auto src_h = static_cast<uint32_t>(src_v.logic.ToU64().value_or(0));
@@ -153,14 +154,17 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
         elem_w = src_da->elem_width;
         elem_sg = src_da->elem_signed;
         elem_str = src_da->elem_string;
+        elem_is_h = src_da->elem_is_handle;
       } else if (const auto* src_q = hvl_heap.GetQueue(src_h); src_q != nullptr) {
         init_elems.assign(src_q->elems.begin(), src_q->elems.end());
         elem_w = src_q->elem_width;
         elem_sg = src_q->elem_signed;
         elem_str = src_q->elem_string;
+        elem_is_h = src_q->elem_is_handle;
       }
     }
-    const uint32_t h = hvl_heap.AllocDynArray(elem_w, elem_sg, elem_str);
+    const uint32_t h =
+        hvl_heap.AllocDynArray(elem_w, elem_sg, elem_str, 0u, false, 0, false, elem_is_h);
     if (h == 0u) {
       hvl_heap.ReleaseBytes(elem_bytes);
       ReportHeapLimitIfExceeded();

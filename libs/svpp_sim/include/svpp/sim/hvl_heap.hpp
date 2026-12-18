@@ -79,6 +79,7 @@ struct QueueSlot {
   uint32_t elem_width = 32;
   bool elem_signed = true;
   bool elem_string = false;
+  bool elem_is_handle = false;
   uint32_t max_bound = 0;  ///< `0` means unbounded.
   std::deque<HvlValue> elems;
 
@@ -101,6 +102,7 @@ struct DynArraySlot {
   uint32_t elem_width = 32;
   bool elem_signed = true;
   bool elem_string = false;
+  bool elem_is_handle = false;
   int64_t index_lo = 0;
   bool index_descending = false;
   std::vector<HvlValue> elems;
@@ -122,6 +124,8 @@ struct AssocArraySlot {
   uint32_t elem_width = 32;
   bool elem_signed = true;
   bool key_is_string = false;
+  bool elem_is_handle = false;
+  bool key_is_handle = false;
   std::map<std::string, HvlValue> str_map;
   std::map<int64_t, HvlValue> int_map;
   std::optional<HvlValue> default_value;
@@ -143,6 +147,20 @@ struct CovergroupInstSlot {
   std::string inst_name;
 };
 
+/// Diagnostic counters for automatic mark-and-sweep HVL heap garbage collection.
+struct HvlGcStats {
+  uint64_t collections = 0;
+  uint64_t live_objects = 0;
+  uint64_t reclaimed_objects = 0;
+  uint64_t peak_live_objects = 0;
+  uint64_t total_allocated_objects = 0;
+  uint64_t live_containers = 0;
+  uint64_t reclaimed_containers = 0;
+  uint64_t peak_live_containers = 0;
+  uint64_t reclaimed_strings = 0;
+  uint64_t peak_estimated_bytes = 0;
+};
+
 /// Value-semantic arena holding all dynamic HVL runtime state (copyable for `KernelSnapshot`).
 class HvlHeap {
  public:
@@ -156,30 +174,37 @@ class HvlHeap {
   // Semaphores (`semaphore sem = new(n);`) — 1-based handle (`0` = null).
   [[nodiscard]] uint32_t AllocSemaphore(int64_t initial_keys);
   [[nodiscard]] SemaphoreSlot* GetSemaphore(uint32_t handle) noexcept;
+  [[nodiscard]] const SemaphoreSlot* GetSemaphore(uint32_t handle) const noexcept;
 
   // Mailboxes (`mailbox mb = new(bound);`) — 1-based handle (`0` = null).
   [[nodiscard]] uint32_t AllocMailbox(uint32_t bound = 0);
   [[nodiscard]] MailboxSlot* GetMailbox(uint32_t handle) noexcept;
+  [[nodiscard]] const MailboxSlot* GetMailbox(uint32_t handle) const noexcept;
 
   // Queues (`T q[$]`), dynamic arrays (`T d[]`), associative arrays (`T m[K]`) — 1-based handles.
   [[nodiscard]] uint32_t AllocQueue(uint32_t elem_width, bool elem_signed, bool elem_string = false,
-                                    uint32_t max_bound = 0);
+                                    uint32_t max_bound = 0, bool elem_is_handle = false);
   [[nodiscard]] QueueSlot* GetQueue(uint32_t handle) noexcept;
+  [[nodiscard]] const QueueSlot* GetQueue(uint32_t handle) const noexcept;
 
   [[nodiscard]] uint32_t AllocDynArray(uint32_t elem_width, bool elem_signed,
                                        bool elem_string = false, uint32_t fixed_size = 0,
                                        bool elem_four_state = false, int64_t index_lo = 0,
-                                       bool index_descending = false);
+                                       bool index_descending = false, bool elem_is_handle = false);
   [[nodiscard]] DynArraySlot* GetDynArray(uint32_t handle) noexcept;
+  [[nodiscard]] const DynArraySlot* GetDynArray(uint32_t handle) const noexcept;
 
-  [[nodiscard]] uint32_t AllocAssocArray(uint32_t elem_width, bool elem_signed, bool key_is_string);
+  [[nodiscard]] uint32_t AllocAssocArray(uint32_t elem_width, bool elem_signed, bool key_is_string,
+                                         bool elem_is_handle = false, bool key_is_handle = false);
   [[nodiscard]] AssocArraySlot* GetAssocArray(uint32_t handle) noexcept;
+  [[nodiscard]] const AssocArraySlot* GetAssocArray(uint32_t handle) const noexcept;
 
   // OOP class objects (`Obj o = new(...);`) — 1-based `ObjectId` (`0` == `null`).
   [[nodiscard]] ObjectId AllocObject(ClassId class_id, size_t field_count);
   [[nodiscard]] ClassObjectSlot* GetObject(ObjectId id) noexcept;
   [[nodiscard]] const ClassObjectSlot* GetObject(ObjectId id) const noexcept;
-  [[nodiscard]] size_t ObjectCount() const noexcept {
+  [[nodiscard]] size_t ObjectCount() const noexcept { return gc_stats_.live_objects; }
+  [[nodiscard]] size_t ObjectSlotCapacity() const noexcept {
     return objects_.size() > 1u ? (objects_.size() - 1u) : 0u;
   }
 
@@ -197,6 +222,65 @@ class HvlHeap {
   /// Direct mutable access to semaphore slots (for draining waiters after `CancelWaiter`).
   [[nodiscard]] std::vector<SemaphoreSlot>& Semaphores() noexcept { return semaphores_; }
 
+  // Read-only arena accessors (for GC reachability tracing and binary checkpoint serialization).
+  [[nodiscard]] const std::vector<EventSlot>& Events() const noexcept { return events_; }
+  [[nodiscard]] const std::vector<SemaphoreSlot>& Semaphores() const noexcept {
+    return semaphores_;
+  }
+  [[nodiscard]] const std::vector<MailboxSlot>& Mailboxes() const noexcept { return mailboxes_; }
+  [[nodiscard]] const std::vector<QueueSlot>& Queues() const noexcept { return queues_; }
+  [[nodiscard]] const std::vector<DynArraySlot>& DynArrays() const noexcept { return dyn_arrays_; }
+  [[nodiscard]] const std::vector<AssocArraySlot>& AssocArrays() const noexcept {
+    return assoc_arrays_;
+  }
+  [[nodiscard]] const std::vector<ClassObjectSlot>& Objects() const noexcept { return objects_; }
+  [[nodiscard]] const std::vector<CovergroupInstSlot>& Covergroups() const noexcept {
+    return covergroups_;
+  }
+  [[nodiscard]] const std::vector<Logic4>& LocalCells() const noexcept { return local_cells_; }
+
+  [[nodiscard]] bool IsObjectAlive(uint32_t id) const noexcept {
+    return id > 0u && id < object_alive_.size() && object_alive_[id] != 0u;
+  }
+  [[nodiscard]] bool IsQueueAlive(uint32_t id) const noexcept {
+    return id > 0u && id < queue_alive_.size() && queue_alive_[id] != 0u;
+  }
+  [[nodiscard]] bool IsDynArrayAlive(uint32_t id) const noexcept {
+    return id > 0u && id < dyn_array_alive_.size() && dyn_array_alive_[id] != 0u;
+  }
+  [[nodiscard]] bool IsAssocArrayAlive(uint32_t id) const noexcept {
+    return id > 0u && id < assoc_array_alive_.size() && assoc_array_alive_[id] != 0u;
+  }
+
+  // Mutable arena accessors for binary checkpoint restoration (`checkpoint_hvl.cpp`).
+  [[nodiscard]] std::vector<EventSlot>& MutableEvents() noexcept { return events_; }
+  [[nodiscard]] std::vector<MailboxSlot>& MutableMailboxes() noexcept { return mailboxes_; }
+  [[nodiscard]] std::vector<QueueSlot>& MutableQueues() noexcept { return queues_; }
+  [[nodiscard]] std::vector<DynArraySlot>& MutableDynArrays() noexcept { return dyn_arrays_; }
+  [[nodiscard]] std::vector<AssocArraySlot>& MutableAssocArrays() noexcept { return assoc_arrays_; }
+  [[nodiscard]] std::vector<ClassObjectSlot>& MutableObjects() noexcept { return objects_; }
+  [[nodiscard]] std::vector<CovergroupInstSlot>& MutableCovergroups() noexcept {
+    return covergroups_;
+  }
+  [[nodiscard]] std::vector<Logic4>& MutableLocalCells() noexcept { return local_cells_; }
+  [[nodiscard]] std::vector<uint8_t>& MutableObjectAlive() noexcept { return object_alive_; }
+  [[nodiscard]] std::vector<uint8_t>& MutableQueueAlive() noexcept { return queue_alive_; }
+  [[nodiscard]] std::vector<uint8_t>& MutableDynArrayAlive() noexcept { return dyn_array_alive_; }
+  [[nodiscard]] std::vector<uint8_t>& MutableAssocArrayAlive() noexcept {
+    return assoc_array_alive_;
+  }
+  void RebuildFreeListsAndStats() noexcept;
+
+  // Automatic mark-and-sweep GC support.
+  [[nodiscard]] uint64_t AllocsSinceGc() const noexcept { return allocs_since_gc_; }
+  void ResetAllocsSinceGc() noexcept { allocs_since_gc_ = 0; }
+  [[nodiscard]] const HvlGcStats& GcStats() const noexcept { return gc_stats_; }
+  void RecordReclaimedStrings(uint64_t count) noexcept { gc_stats_.reclaimed_strings += count; }
+  void SweepUnmarked(const std::vector<uint8_t>& marked_objects,
+                     const std::vector<uint8_t>& marked_queues,
+                     const std::vector<uint8_t>& marked_dyn_arrays,
+                     const std::vector<uint8_t>& marked_assoc_arrays) noexcept;
+
   /// Removes `pid` from all pending semaphore/mailbox/event wait queues (used by `disable fork`).
   void CancelWaiter(ProcessId pid) noexcept;
 
@@ -207,6 +291,7 @@ class HvlHeap {
   [[nodiscard]] bool IsMemoryLimitExceeded() const noexcept { return memory_limit_exceeded_; }
   [[nodiscard]] bool TryAccountBytes(uint64_t delta_bytes) noexcept;
   void ReleaseBytes(uint64_t delta_bytes) noexcept;
+  void ClearMemoryLimitExceeded() noexcept { memory_limit_exceeded_ = false; }
   [[nodiscard]] static uint64_t EstimateValueBytes(const HvlValue& val) noexcept;
 
  private:
@@ -220,6 +305,19 @@ class HvlHeap {
   std::vector<ClassObjectSlot> objects_;
   std::vector<CovergroupInstSlot> covergroups_;
   std::vector<Logic4> local_cells_;
+
+  // GC occupancy flags & LIFO free lists for bounded-RSS slot reuse.
+  std::vector<uint8_t> object_alive_;
+  std::vector<uint32_t> free_objects_;
+  std::vector<uint8_t> queue_alive_;
+  std::vector<uint32_t> free_queues_;
+  std::vector<uint8_t> dyn_array_alive_;
+  std::vector<uint32_t> free_dyn_arrays_;
+  std::vector<uint8_t> assoc_array_alive_;
+  std::vector<uint32_t> free_assoc_arrays_;
+  HvlGcStats gc_stats_{};
+  uint64_t allocs_since_gc_ = 0;
+
   uint64_t max_bytes_ = 0;  ///< `0` means unlimited.
   uint64_t estimated_bytes_ = 0;
   bool memory_limit_exceeded_ = false;

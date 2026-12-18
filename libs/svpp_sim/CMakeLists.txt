@@ -2,6 +2,7 @@ add_library(
   svpp_sim STATIC
   src/vcd.cpp
   src/hvl_heap.cpp
+  src/hvl_gc.cpp
   src/hvl_builtins.cpp
   src/kernel_ops.cpp
   src/kernel_pure_eval.cpp
@@ -29,6 +30,7 @@ add_library(
   src/kernel_sva_ext.cpp
   src/debug_control.cpp
   src/checkpoint.cpp
+  src/checkpoint_hvl.cpp
   src/code_coverage.cpp
   src/code_coverage_report.cpp
   src/dpi_export_runtime.cpp

@@ -35,19 +35,22 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
     if (s.hvl_kind == ir::HvlKind::kEvent) {
       init = Logic4::FromU64(64, impl_->hvl_heap.AllocEvent(), false);
     } else if (s.hvl_kind == ir::HvlKind::kQueue) {
-      init = Logic4::FromU64(64,
-                             impl_->hvl_heap.AllocQueue(s.hvl_elem_width, s.hvl_elem_signed,
-                                                        s.hvl_elem_is_string, s.queue_capacity),
-                             false);
+      init = Logic4::FromU64(
+          64,
+          impl_->hvl_heap.AllocQueue(s.hvl_elem_width, s.hvl_elem_signed, s.hvl_elem_is_string,
+                                     s.queue_capacity, s.class_id.IsValid()),
+          false);
     } else if (s.hvl_kind == ir::HvlKind::kDynArray) {
       init = Logic4::FromU64(
           64,
-          impl_->hvl_heap.AllocDynArray(s.hvl_elem_width, s.hvl_elem_signed, s.hvl_elem_is_string),
+          impl_->hvl_heap.AllocDynArray(s.hvl_elem_width, s.hvl_elem_signed, s.hvl_elem_is_string,
+                                        0u, false, 0, false, s.class_id.IsValid()),
           false);
     } else if (s.hvl_kind == ir::HvlKind::kAssocArray) {
       init = Logic4::FromU64(
           64,
-          impl_->hvl_heap.AllocAssocArray(s.hvl_elem_width, s.hvl_elem_signed, s.hvl_key_is_string),
+          impl_->hvl_heap.AllocAssocArray(s.hvl_elem_width, s.hvl_elem_signed, s.hvl_key_is_string,
+                                          s.class_id.IsValid(), s.hvl_key_class_id.IsValid()),
           false);
     }
     (void)state_.AddSignal(s.width, s.is_signed, s.four_state, init);
@@ -742,6 +745,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
       if (!stop_requested && owner_kernel_->hook_ != nullptr) {
         owner_kernel_->hook_->OnPostponed(now, state);
       }
+      MaybeRunAutoGc();
       time_slot_settled = true;
       settled_this_iter = true;
     }

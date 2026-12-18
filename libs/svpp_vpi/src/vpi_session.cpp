@@ -396,9 +396,13 @@ VpiSession::Impl::Impl(const ir::SimDesign& d, sim::Kernel& k) : design(d), kern
     array_handles[arr_idx] = AllocStatic(HandleKind::kArray, arr_idx);
   }
   BuildGenScopeHierarchy();
+  kernel.SetVpiCheckpointHook(this);
 }
 
 VpiSession::Impl::~Impl() {
+  if (kernel.GetVpiCheckpointHook() == this) {
+    kernel.SetVpiCheckpointHook(nullptr);
+  }
   if (!keep_libs_open) {
     for (void* lib : loaded_libs) {
       if (lib != nullptr) {

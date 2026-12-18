@@ -31,11 +31,29 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <span>
 #include <string>
+#include <vector>
 
 #include "svpp/base/error.hpp"
 
 namespace svpp::sim {
+
+/// Optional checkpoint serialization/re-binding hook implemented by `VpiSession` (`libs/svpp_vpi`)
+/// so `svpp_sim` stays decoupled from VPI headers while preserving VPI callback/handle metadata.
+class VpiCheckpointHook {
+ public:
+  virtual ~VpiCheckpointHook() = default;
+  [[nodiscard]] virtual Result<std::vector<uint8_t>> SerializeMetadata() const noexcept {
+    return std::vector<uint8_t>{};
+  }
+  [[nodiscard]] virtual Status RestoreMetadata(std::span<const uint8_t> data,
+                                               uint64_t restored_time) noexcept {
+    (void)data;
+    (void)restored_time;
+    return OkStatus();
+  }
+};
 
 /// Human-inspectable summary decoded from a checkpoint's framed JSON header.
 struct CheckpointMetadata {
@@ -48,6 +66,12 @@ struct CheckpointMetadata {
   uint64_t signal_count = 0;
   uint64_t array_count = 0;
   uint64_t forced_count = 0;
+  uint64_t hvl_object_count = 0;
+  uint64_t hvl_container_count = 0;
+  uint64_t active_proc_count = 0;
+  bool has_upf_state = false;
+  bool has_dpi_meta = false;
+  bool has_vpi_meta = false;
   std::string raw_json;
 };
 

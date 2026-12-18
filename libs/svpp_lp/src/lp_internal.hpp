@@ -160,6 +160,8 @@ class SvppLpEngine final : public sim::PowerIntentEngine {
                           std::string_view target_scope) noexcept override;
   void RegisterBindCheckerHook(std::string_view checker_module,
                                sim::LpCheckerCallback callback) noexcept override;
+  Result<std::vector<uint8_t>> SerializeState() const noexcept override;
+  Status DeserializeState(std::span<const uint8_t> data, StateBuffer& state) noexcept override;
 
  private:
   struct BoundSignal {

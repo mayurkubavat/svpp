@@ -35,6 +35,7 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
   while (!procs[pid.Index()].frames.empty() && !procs[pid.Index()].finished &&
          !procs[pid.Index()].suspended && !procs[pid.Index()].killed && !stop_requested &&
          !pending_stop.has_value()) {
+    MaybeRunAutoGc();
     // Re-fetch on every iteration because `ForkIrStmt` may append to `procs`!
     caller_locals_for_calls_ = &procs[pid.Index()].locals;
     current_locals_base_ = &procs[pid.Index()].locals;
