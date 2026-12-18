@@ -33,7 +33,9 @@ add_library(
   src/lower_sva_ext.cpp
   src/lower_real_ip.cpp
   src/lower_conformance.cpp
-  src/lower_helpers.cpp)
+  src/lower_helpers.cpp
+  src/separate_compile.cpp
+  src/incremental_elab.cpp)
 
 add_library(svpp::frontend ALIAS svpp_frontend)
 
@@ -42,5 +44,5 @@ target_include_directories(
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
          $<INSTALL_INTERFACE:include>)
 
-target_link_libraries(svpp_frontend PUBLIC sv::sema sv::syntax svpp::ir)
+target_link_libraries(svpp_frontend PUBLIC sv::sema sv::syntax svpp::ir PRIVATE yyjson::yyjson)
 svpp_apply_strict_cxx(svpp_frontend)

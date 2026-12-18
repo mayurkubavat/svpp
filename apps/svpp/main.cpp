@@ -460,6 +460,15 @@ int main(int argc, char** argv) {
     if (sub == "replay-cex") {
       return HandleReplayCexSubcommand(argc, argv);
     }
+    if (sub == "analyze") {
+      return HandleAnalyzeSubcommand(argc, argv);
+    }
+    if (sub == "elaborate") {
+      return HandleElaborateSubcommand(argc, argv);
+    }
+    if (sub == "simulate") {
+      return HandleSimulateSubcommand(argc, argv);
+    }
   }
 
   ParsedInputs in;

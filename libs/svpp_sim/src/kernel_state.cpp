@@ -402,7 +402,8 @@ Logic4 Kernel::Impl::CloneContainerIfNeeded(ir::HvlKind dst_hk, ir::HvlKind src_
   if (dst_hk == ir::HvlKind::kAssocArray) {
     if (const auto* src = hvl_heap.GetAssocArray(src_h); src != nullptr) {
       const uint32_t dst_h =
-          hvl_heap.AllocAssocArray(src->elem_width, src->elem_signed, src->key_is_string);
+          hvl_heap.AllocAssocArray(src->elem_width, src->elem_signed, src->key_is_string,
+                                   src->elem_is_handle, src->key_is_handle);
       const auto* src2 = hvl_heap.GetAssocArray(src_h);
       auto* dst = hvl_heap.GetAssocArray(dst_h);
       if (src2 != nullptr && dst != nullptr) {
@@ -416,8 +417,8 @@ Logic4 Kernel::Impl::CloneContainerIfNeeded(ir::HvlKind dst_hk, ir::HvlKind src_
     // Allocate only the retained prefix. Charging or releasing discarded
     // elements would change the memory available to unrelated heap objects.
     const auto clone = [&](const auto* src, auto get_source) {
-      const uint32_t dst_h =
-          hvl_heap.AllocQueue(src->elem_width, src->elem_signed, src->elem_string, capacity);
+      const uint32_t dst_h = hvl_heap.AllocQueue(src->elem_width, src->elem_signed,
+                                                 src->elem_string, capacity, src->elem_is_handle);
       auto* dst = hvl_heap.GetQueue(dst_h);
       if (!dst) {
         ReportHeapLimitIfExceeded();
@@ -449,7 +450,8 @@ Logic4 Kernel::Impl::CloneContainerIfNeeded(ir::HvlKind dst_hk, ir::HvlKind src_
     if (eff_src == ir::HvlKind::kQueue) {
       if (const auto* src = hvl_heap.GetQueue(src_h); src != nullptr) {
         const uint32_t dst_h =
-            hvl_heap.AllocDynArray(src->elem_width, src->elem_signed, src->elem_string);
+            hvl_heap.AllocDynArray(src->elem_width, src->elem_signed, src->elem_string, 0u, false,
+                                   0, false, src->elem_is_handle);
         const auto* src2 = hvl_heap.GetQueue(src_h);
         auto* dst = hvl_heap.GetDynArray(dst_h);
         if (src2 != nullptr && dst != nullptr) {
@@ -460,7 +462,7 @@ Logic4 Kernel::Impl::CloneContainerIfNeeded(ir::HvlKind dst_hk, ir::HvlKind src_
     } else if (const auto* src = hvl_heap.GetDynArray(src_h); src != nullptr) {
       const uint32_t dst_h =
           hvl_heap.AllocDynArray(src->elem_width, src->elem_signed, src->elem_string, 0u, false,
-                                 src->index_lo, src->index_descending);
+                                 src->index_lo, src->index_descending, src->elem_is_handle);
       const auto* src2 = hvl_heap.GetDynArray(src_h);
       auto* dst = hvl_heap.GetDynArray(dst_h);
       if (src2 != nullptr && dst != nullptr) {

@@ -365,6 +365,100 @@ void DpiRuntime::RegisterBuiltinHandler(std::string c_name, BuiltinHandler handl
 Status DpiRuntime::LoadLibrary(const std::filesystem::path& path) {
   SVPP_ASSIGN_OR_RETURN(DpiLibrary lib, DpiLibrary::Open(path));
   libs_.push_back(std::move(lib));
+  lib_paths_.push_back(path.string());
+  return OkStatus();
+}
+
+Result<std::vector<uint8_t>> DpiRuntime::SerializeMetadata() const noexcept {
+  std::vector<uint8_t> out;
+  auto push_u32 = [&](uint32_t v) {
+    for (size_t i = 0; i < 4u; ++i) {
+      out.push_back(static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu));
+    }
+  };
+  auto push_str = [&](std::string_view s) {
+    push_u32(static_cast<uint32_t>(s.size()));
+    out.insert(out.end(), s.begin(), s.end());
+  };
+  push_u32(0x44504931u);  // "DPI1"
+  push_u32(static_cast<uint32_t>(lib_paths_.size()));
+  for (const std::string& p : lib_paths_) {
+    push_str(p);
+  }
+  std::vector<std::string> scope_names;
+  scope_names.reserve(scope_handles_.size());
+  for (const auto& [name, sc] : scope_handles_) {
+    (void)sc;
+    scope_names.push_back(name);
+  }
+  std::ranges::sort(scope_names);
+  push_u32(static_cast<uint32_t>(scope_names.size()));
+  for (const std::string& sn : scope_names) {
+    push_str(sn);
+  }
+  std::vector<std::string> builtin_names;
+  builtin_names.reserve(builtins_.size());
+  for (const auto& [name, fn] : builtins_) {
+    (void)fn;
+    builtin_names.push_back(name);
+  }
+  std::ranges::sort(builtin_names);
+  push_u32(static_cast<uint32_t>(builtin_names.size()));
+  for (const std::string& bn : builtin_names) {
+    push_str(bn);
+  }
+  return out;
+}
+
+Status DpiRuntime::RestoreMetadata(std::span<const uint8_t> data) noexcept {
+  size_t pos = 0;
+  auto read_u32 = [&](uint32_t& out) -> bool {
+    if (pos + 4u > data.size()) {
+      return false;
+    }
+    out = 0;
+    for (size_t i = 0; i < 4u; ++i) {
+      out |= static_cast<uint32_t>(data[pos++]) << (i * 8u);
+    }
+    return true;
+  };
+  auto read_str = [&](std::string& out) -> bool {
+    uint32_t len = 0;
+    if (!read_u32(len) || pos + len > data.size()) {
+      return false;
+    }
+    out.assign(reinterpret_cast<const char*>(data.data() + pos), len);
+    pos += len;
+    return true;
+  };
+  uint32_t magic = 0;
+  uint32_t nlibs = 0;
+  if (!read_u32(magic) || magic != 0x44504931u || !read_u32(nlibs)) {
+    return std::unexpected(Error::Make(ErrorCode::kIo, "invalid DPI checkpoint metadata"));
+  }
+  for (uint32_t i = 0; i < nlibs; ++i) {
+    std::string lp;
+    if (!read_str(lp)) {
+      return std::unexpected(Error::Make(ErrorCode::kIo, "truncated DPI library path"));
+    }
+    if (std::ranges::find(lib_paths_, lp) == lib_paths_.end() && std::filesystem::exists(lp)) {
+      SVPP_RETURN_IF_ERROR(LoadLibrary(lp));
+    }
+  }
+  uint32_t nscopes = 0;
+  if (!read_u32(nscopes)) {
+    return std::unexpected(Error::Make(ErrorCode::kIo, "truncated DPI scope metadata"));
+  }
+  for (uint32_t i = 0; i < nscopes; ++i) {
+    std::string sn;
+    if (!read_str(sn)) {
+      return std::unexpected(Error::Make(ErrorCode::kIo, "truncated DPI scope name"));
+    }
+    if (!scope_handles_.contains(sn)) {
+      scope_handles_.emplace(sn, scopes_.RegisterScope(sn));
+    }
+  }
+  scopes_.Activate();
   return OkStatus();
 }
 

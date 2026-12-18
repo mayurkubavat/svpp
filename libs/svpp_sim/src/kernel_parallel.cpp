@@ -370,6 +370,7 @@ Status Kernel::Impl::RunSplittableCombBlock(const ir::SimDesign& design, StateBu
         .record_branches = c->record_branches,
         .record_cov = c->record_cov,
         .ff_nba_mode = false,
+        .xprop_mode = c->impl->ActiveXPropMode(c->pid),
         .log = c->impl->parallel_logs[w],
     };
     for (size_t i = begin; i < end; ++i) {
@@ -391,7 +392,8 @@ Status Kernel::Impl::RunSplittableCombBlock(const ir::SimDesign& design, StateBu
     }
   }
   FlushParallelCoverageAndBranches(nparts);
-  // Chunk w holds statements [begin_w..end_w), so iterating p=0..nparts-1 commits in exact order!
+  // Chunk w holds statements [begin_w..end_w), so iterating p=0..nparts-1 commits in exact order
+  // matching `CommitMergedCombLogs` (all direct writes, then all array writes).
   for (uint32_t p = 0; p < nparts; ++p) {
     for (const auto& w : parallel_logs[p].direct_writes) {
       if (!w.slice_lsb.has_value()) {
@@ -404,6 +406,8 @@ Status Kernel::Impl::RunSplittableCombBlock(const ir::SimDesign& design, StateBu
         }
       }
     }
+  }
+  for (uint32_t p = 0; p < nparts; ++p) {
     for (const auto& w : parallel_logs[p].array_writes) {
       CommitArrayWrite(state, w.arr, w.linear_idx, w.value, w.slice_lsb, w.slice_width);
     }
@@ -431,6 +435,12 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
 
   const bool record_branches = (owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr);
   const bool record_cov = (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr);
+
+  // Always sort `comb_wave` by ascending ProcessId so scalar and N-worker parallel runs evaluate
+  // and commit combinational writes, fanout wakeups, and waveform edges in bit-identical order.
+  if (comb_wave.size() > 1u) {
+    std::ranges::sort(comb_wave, [](ProcessId a, ProcessId b) { return a.raw < b.raw; });
+  }
 
   // Adaptive cutoff: keep tiny delta waves zero-overhead on the calling thread.
   if (!want_parallel || comb_wave.size() < 2u || total_cost < kParallelCostCutoff) {
@@ -467,8 +477,8 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
     return OkStatus();
   }
 
-  // Sort wave by ProcessId once so every worker's write log is naturally ascending by ProcessId.
-  std::ranges::sort(comb_wave, [](ProcessId a, ProcessId b) { return a.raw < b.raw; });
+  // `comb_wave` is already sorted by ascending ProcessId above so every worker's write log is
+  // naturally ascending by ProcessId.
 
   const uint32_t nparts = plan.num_partitions;
   if (parallel_per_part.size() < nparts) {
@@ -651,6 +661,7 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
       pctx.locals = &c->impl->procs[pid.Index()].locals;
       pctx.local_metas = &proc.locals;
       pctx.loop_iters = 0;
+      pctx.xprop_mode = c->impl->ActiveXPropMode(pid);
       EvalPureStmt(pctx, *ew.body);
       if (pctx.log.worker_error.has_value()) {
         break;
@@ -672,7 +683,29 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
     }
   }
 
-  FlushParallelCoverageAndBranches(active_workers);
+  // Flush coverage and staged branch decisions in exact `ff_wave` arrival order (matching scalar).
+  for (uint32_t p = 0; p < active_workers; ++p) {
+    xprop_merges += parallel_logs[p].xprop_merges;
+  }
+  if (owner_kernel_ != nullptr) {
+    if (owner_kernel_->code_cov_ != nullptr) {
+      for (uint32_t p = 0; p < active_workers; ++p) {
+        for (const SourceLoc& loc : parallel_logs[p].cov_line_hits) {
+          owner_kernel_->code_cov_->RecordLineHit(loc);
+        }
+        for (const auto& bh : parallel_logs[p].cov_branch_hits) {
+          owner_kernel_->code_cov_->RecordBranchHit(bh.ir_node, bh.arm_index);
+        }
+      }
+    }
+    if (owner_kernel_->hook_ != nullptr) {
+      for (uint32_t p = 0; p < active_workers; ++p) {
+        for (const auto& sb : parallel_logs[p].branch_decisions) {
+          owner_kernel_->hook_->OnBranchDecision(sb.decision);
+        }
+      }
+    }
+  }
 
   // Workers processed contiguous chunks of `ff_wave`, so concatenating p=0..active-1
   // preserves the exact wave execution order of NBA writes!
@@ -703,9 +736,12 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
     const auto& ew = std::get<ir::EventWaitIrStmt>(proc.body->node);
     ProcRuntime& pr = procs[pid.Index()];
     pr.waiting_event = true;
+    pr.pending_ambiguous_edge = false;
+    pr.pending_definite_edge = false;
     for (const ir::Sensitivity& ev : ew.events) {
       if (ev.signal.IsValid() && ev.signal.Index() < dynamic_waiters.size()) {
-        dynamic_waiters[ev.signal.Index()].push_back(DynamicWaiter{.proc = pid, .edge = ev.edge});
+        dynamic_waiters[ev.signal.Index()].push_back(
+            DynamicWaiter{.proc = pid, .edge = ev.edge, .iff_expr = ev.iff_expr.get()});
       }
     }
   }

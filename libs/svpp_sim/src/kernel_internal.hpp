@@ -235,6 +235,7 @@ struct Kernel::Impl {
 
   std::vector<ProcRuntime> procs;
   HvlHeap hvl_heap;
+  std::vector<ObjectId> pinned_objects;
   std::vector<std::string> string_signals;
   StateBuffer preponed_state;
   StateBuffer initial_state;
@@ -897,6 +898,14 @@ struct Kernel::Impl {
   [[nodiscard]] bool CheckHeapBudget(uint64_t extra_bytes, SourceLoc loc = SourceLoc::Unknown());
   void ReportHeapLimitIfExceeded(SourceLoc loc = SourceLoc::Unknown());
   void FlushAndCloseOutputs() noexcept;
+
+  // Automatic mark-and-sweep HVL heap garbage collection (`hvl_gc.cpp`).
+  HvlGcStats CollectGarbageNow();
+  void MaybeRunAutoGc();
+
+  // Extended checkpoint codec (`checkpoint_hvl.cpp`).
+  void WriteExtendedCheckpointSection(void* writer_ptr, const void* stbl_ptr) const;
+  [[nodiscard]] Status ReadExtendedCheckpointSection(void* reader_ptr, const void* stbl_ptr);
 
   // IEEE 1800-2023 X-Optimism & X-Propagation Engine (`kernel_xprop.cpp`).
   void InitXPropRuntime(const ir::SimDesign& design);

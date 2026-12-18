@@ -25,6 +25,10 @@ struct PureTypeInfo {
   bool is_signed = false;
 };
 
+Logic4 ResizeForPureAssign(const Logic4& rhs, uint32_t target_w, bool target_signed) {
+  return rhs.Resize(target_w, rhs.IsSigned()).Resize(target_w, target_signed);
+}
+
 PureTypeInfo InferPureTypeInfo(const PureEvalCtx& ctx, const ir::IrExpr& expr) noexcept {
   if (expr.cached_width > 0u) {
     return {.width = expr.cached_width, .is_signed = expr.cached_signed};
@@ -444,7 +448,7 @@ void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, const Logic4
             const ir::SimSignal& meta = ctx.design.signals[target.signal.Index()];
             Logic4 full_val;
             if (!slice_lsb.has_value()) {
-              full_val = rhs.Resize(meta.width, meta.is_signed);
+              full_val = ResizeForPureAssign(rhs, meta.width, meta.is_signed);
             } else {
               const Logic4* prev_ov = ctx.FindOverlay(target.signal);
               Logic4 base =
@@ -497,7 +501,7 @@ void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, const Logic4
           } else {
             Logic4 full_val;
             if (!slice_lsb.has_value()) {
-              full_val = rhs.Resize(arr.elem_width, arr.elem_signed);
+              full_val = ResizeForPureAssign(rhs, arr.elem_width, arr.elem_signed);
             } else {
               const Logic4* prev_ov = ctx.FindArrayOverlay(target.array, *lin);
               Logic4 base = prev_ov != nullptr ? *prev_ov
@@ -523,7 +527,7 @@ void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, const Logic4
             return;
           }
           if (!target.slice.has_value()) {
-            Logic4 v = rhs.Resize(target.width, target.is_signed);
+            Logic4 v = ResizeForPureAssign(rhs, target.width, target.is_signed);
             if (!target.four_state) {
               v = v.ToTwoState();
             }

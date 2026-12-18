@@ -566,6 +566,28 @@ add_dependencies(svpp_config_bind_hier_test svpp)
 svpp_apply_test_cxx(svpp_config_bind_hier_test)
 gtest_discover_tests(svpp_config_bind_hier_test)
 
+# Separate compilation, incremental elaboration, full-state checkpointing, N-worker parallelism & HVL GC
+add_executable(svpp_scale_compile_ckpt_gc_test
+  sim/svpp_separate_compile_ckpt_test.cpp
+  sim/svpp_full_state_ckpt_test.cpp
+  sim/svpp_parallel_gc_scale_test.cpp)
+target_link_libraries(svpp_scale_compile_ckpt_gc_test PRIVATE
+  svpp::frontend svpp::sim svpp::wavedb svpp::dpi svpp::vpi GTest::gtest_main)
+set_target_properties(svpp_scale_compile_ckpt_gc_test PROPERTIES ENABLE_EXPORTS ON)
+target_compile_definitions(svpp_scale_compile_ckpt_gc_test PRIVATE
+  SVPP_CLI_BIN_PATH="$<TARGET_FILE:svpp>"
+)
+if(SVPP_HAS_LP)
+  target_link_libraries(svpp_scale_compile_ckpt_gc_test PRIVATE svpp::lp)
+  target_compile_definitions(svpp_scale_compile_ckpt_gc_test PRIVATE SVPP_HAS_LP=1)
+  if(SVPP_LP_RPATH_DIRS)
+    set_target_properties(svpp_scale_compile_ckpt_gc_test PROPERTIES BUILD_RPATH "${SVPP_LP_RPATH_DIRS}")
+  endif()
+endif()
+add_dependencies(svpp_scale_compile_ckpt_gc_test svpp)
+svpp_apply_test_cxx(svpp_scale_compile_ckpt_gc_test)
+gtest_discover_tests(svpp_scale_compile_ckpt_gc_test)
+
 # Optional Accellera SystemC-AMS (IEEE 1666.1 ELN/TDF) lockstep co-simulation test
 if(SVPP_HAS_AMS AND NOT SVPP_ENABLE_ASAN_UBSAN AND NOT SVPP_ENABLE_TSAN)
   add_executable(svpp_ams_accellera_test cosim/svpp_ams_accellera_test.cpp)

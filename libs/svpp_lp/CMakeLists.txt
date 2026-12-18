@@ -6,6 +6,7 @@ add_library(svpp_lp STATIC
   src/lp_eval.cpp
   src/lp_upf_ext.cpp
   src/lp_level_shifter.cpp
+  src/lp_checkpoint.cpp
 )
 add_library(svpp::lp ALIAS svpp_lp)
 

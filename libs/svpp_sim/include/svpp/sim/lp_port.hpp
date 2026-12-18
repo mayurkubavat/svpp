@@ -40,6 +40,7 @@
 #include <filesystem>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -339,6 +340,20 @@ class PowerIntentEngine {
       LpCheckerCallback callback) noexcept {  // NOLINT(performance-unnecessary-value-param)
     (void)checker_module;
     (void)callback;
+  }
+
+  /// Serializes live UPF power domain, supply net, switch, isolation, retention, and PST state
+  /// for deterministic checkpoint/restart.
+  [[nodiscard]] virtual Result<std::vector<uint8_t>> SerializeState() const noexcept {
+    return std::vector<uint8_t>{};
+  }
+
+  /// Restores UPF runtime state from a previously serialized checkpoint blob.
+  [[nodiscard]] virtual Status DeserializeState(std::span<const uint8_t> data,
+                                                StateBuffer& state) noexcept {
+    (void)data;
+    (void)state;
+    return OkStatus();
   }
 };
 

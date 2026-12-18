@@ -66,22 +66,25 @@ Logic4 Kernel::Impl::AllocInitialLocalValue(const ir::LocalSlotMeta& m) {
     return Logic4::FromU64(64, hvl_heap.AllocEvent(), false);
   }
   if (m.hvl_kind == ir::HvlKind::kQueue) {
-    return Logic4::FromU64(64,
-                           hvl_heap.AllocQueue(m.hvl_elem_width, m.hvl_elem_signed,
-                                               m.hvl_elem_is_string, m.queue_capacity),
-                           false);
+    return Logic4::FromU64(
+        64,
+        hvl_heap.AllocQueue(m.hvl_elem_width, m.hvl_elem_signed, m.hvl_elem_is_string,
+                            m.queue_capacity, m.class_id.IsValid()),
+        false);
   }
   if (m.hvl_kind == ir::HvlKind::kDynArray) {
     return Logic4::FromU64(
         64,
         hvl_heap.AllocDynArray(m.hvl_elem_width, m.hvl_elem_signed, m.hvl_elem_is_string,
                                m.fixed_array_size, m.hvl_elem_four_state, m.fixed_array_lo,
-                               m.fixed_array_descending),
+                               m.fixed_array_descending, m.class_id.IsValid()),
         false);
   }
   if (m.hvl_kind == ir::HvlKind::kAssocArray) {
     return Logic4::FromU64(
-        64, hvl_heap.AllocAssocArray(m.hvl_elem_width, m.hvl_elem_signed, m.hvl_key_is_string),
+        64,
+        hvl_heap.AllocAssocArray(m.hvl_elem_width, m.hvl_elem_signed, m.hvl_key_is_string,
+                                 m.class_id.IsValid(), m.hvl_key_class_id.IsValid()),
         false);
   }
   return m.init_val;
@@ -479,7 +482,7 @@ bool Kernel::Impl::InitObjectFields(const ir::SimDesign& design, const StateBuff
     if (fm.is_array) {
       const uint32_t dh = hvl_heap.AllocDynArray(
           fm.elem_width, fm.elem_signed, fm.hvl_elem_is_string, fm.fixed_array_size, fm.four_state,
-          fm.fixed_array_lo, fm.fixed_array_descending);
+          fm.fixed_array_lo, fm.fixed_array_descending, fm.class_id.IsValid());
       if (dh == 0u) {
         ReportHeapLimitIfExceeded();
         return false;
@@ -489,13 +492,14 @@ bool Kernel::Impl::InitObjectFields(const ir::SimDesign& design, const StateBuff
       }
     } else if (fm.hvl_kind == ir::HvlKind::kQueue) {
       const uint32_t qh = hvl_heap.AllocQueue(fm.elem_width, fm.elem_signed, fm.hvl_elem_is_string,
-                                              fm.queue_capacity);
+                                              fm.queue_capacity, fm.class_id.IsValid());
       if (auto* obj = hvl_heap.GetObject(oid); obj != nullptr) {
         obj->fields[i] = HvlValue::FromHandle(qh);
       }
     } else if (fm.hvl_kind == ir::HvlKind::kAssocArray) {
       const uint32_t ah =
-          hvl_heap.AllocAssocArray(fm.elem_width, fm.elem_signed, fm.hvl_key_is_string);
+          hvl_heap.AllocAssocArray(fm.elem_width, fm.elem_signed, fm.hvl_key_is_string,
+                                   fm.class_id.IsValid(), fm.hvl_key_class_id.IsValid());
       if (auto* obj = hvl_heap.GetObject(oid); obj != nullptr) {
         obj->fields[i] = HvlValue::FromHandle(ah);
       }

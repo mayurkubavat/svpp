@@ -106,7 +106,7 @@ inline Logic4 ExtractBitSlice(const Logic4& full, uint32_t lsb, uint32_t width,
   return out;
 }
 
-struct VpiSession::Impl final : public sim::PhaseHook {
+struct VpiSession::Impl final : public sim::PhaseHook, public sim::VpiCheckpointHook {
   static constexpr size_t kStrRingSize = 512;
   static constexpr size_t kVecRingSize = 128;
 
@@ -208,6 +208,8 @@ struct VpiSession::Impl final : public sim::PhaseHook {
       prev_hook->OnPostponed(time, state);
     }
   }
+  Result<std::vector<uint8_t>> SerializeMetadata() const noexcept override;
+  Status RestoreMetadata(std::span<const uint8_t> data, uint64_t restored_time) noexcept override;
 };
 
 VpiSession::Impl*& ActiveVpiImpl() noexcept;

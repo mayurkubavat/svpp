@@ -39,6 +39,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -49,6 +50,7 @@
 #include "svpp/base/state_buffer.hpp"
 #include "svpp/ir/design.hpp"
 #include "svpp/ir/partition.hpp"
+#include "svpp/sim/checkpoint.hpp"
 #include "svpp/sim/code_coverage.hpp"
 #include "svpp/sim/cov_port.hpp"
 #include "svpp/sim/crv_port.hpp"
@@ -135,6 +137,8 @@ struct RunOptions {
   uint64_t prng_seed = 1;             ///< Deterministic kernel PRNG seed.
   /// Allow simulated $fopen and $readmemh/b. Does not restrict compiler includes or host I/O.
   bool allow_sv_file_io = true;
+  bool enable_hvl_gc = true;  ///< Automatic mark-and-sweep GC for HVL heap objects/containers.
+  uint32_t hvl_gc_threshold = 512;  ///< Trigger automatic GC after N allocations (0 = manual only).
   XPropOptions xprop;
 };
 
@@ -261,6 +265,13 @@ class DpiDispatcher {
   [[nodiscard]] virtual Result<DpiArgVal> CallImport(const ir::SimSubprogram& sub,
                                                      std::string_view scope_path,
                                                      std::vector<DpiArgVal>& args) = 0;
+  [[nodiscard]] virtual Result<std::vector<uint8_t>> SerializeMetadata() const noexcept {
+    return std::vector<uint8_t>{};
+  }
+  [[nodiscard]] virtual Status RestoreMetadata(std::span<const uint8_t> data) noexcept {
+    (void)data;
+    return OkStatus();
+  }
 };
 
 /// IEEE 1800-2023 §4.4 simulation kernel owning live `StateBuffer` and event queues.
@@ -281,6 +292,8 @@ class Kernel {
   void SetCoverageCollector(CoverageCollector* coverage) noexcept { coverage_ = coverage; }
   void SetCodeCoverageCollector(CodeCoverageCollector* code_cov) noexcept { code_cov_ = code_cov; }
   void SetPowerIntentEngine(PowerIntentEngine* lp) noexcept { lp_ = lp; }
+  void SetVpiCheckpointHook(VpiCheckpointHook* hook) noexcept { vpi_ckpt_hook_ = hook; }
+  [[nodiscard]] VpiCheckpointHook* GetVpiCheckpointHook() const noexcept { return vpi_ckpt_hook_; }
   [[nodiscard]] ConstraintSolver* GetConstraintSolver() const noexcept { return solver_; }
   [[nodiscard]] CoverageCollector* GetCoverageCollector() const noexcept { return coverage_; }
   [[nodiscard]] CodeCoverageCollector* GetCodeCoverageCollector() const noexcept {
@@ -349,6 +362,13 @@ class Kernel {
   [[nodiscard]] Status SaveCheckpoint(const std::filesystem::path& path) const;
   [[nodiscard]] Status LoadCheckpoint(const std::filesystem::path& path);
 
+  // Automatic & explicit mark-and-sweep HVL heap garbage collection
+  // (`libs/svpp_sim/src/hvl_gc.cpp`).
+  HvlGcStats CollectGarbage();
+  [[nodiscard]] HvlGcStats GcStats() const noexcept;
+  void PinObject(ObjectId id);
+  void UnpinObject(ObjectId id);
+
   [[nodiscard]] bool IsFinished() const noexcept;
   [[nodiscard]] uint64_t CurrentTime() const noexcept { return now_; }
   [[nodiscard]] uint32_t CurrentDelta() const noexcept;
@@ -372,6 +392,7 @@ class Kernel {
   CoverageCollector* coverage_ = nullptr;
   CodeCoverageCollector* code_cov_ = nullptr;
   PowerIntentEngine* lp_ = nullptr;
+  VpiCheckpointHook* vpi_ckpt_hook_ = nullptr;
   std::atomic<bool> external_stop_{false};
   std::unique_ptr<Impl> impl_;
 };
