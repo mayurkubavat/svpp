@@ -916,7 +916,9 @@ bool PrepareCompilationUnits(CompileResult& result, const std::vector<uint32_t>&
       return false;
     }
     NormalizeCovergroupTransitionTokens(*pp_out);
-    NormalizeSvaConstructTokens(*pp_out);
+    if (parse_features.edition >= lang::LrmEdition::kSv2009) {
+      NormalizeSvaConstructTokens(*pp_out);
+    }
     NormalizeMatchesCaseGuardTokens(*pp_out);
     auto cu = lang::ParseTokens(*pp_out, parse_features, result.sources.get(), &result.diagnostics);
     if (!cu.has_value() || result.diagnostics.HasErrors()) {
@@ -978,7 +980,9 @@ bool PrepareCompilationUnits(CompileResult& result, const std::vector<uint32_t>&
       continue;
     }
     NormalizeCovergroupTransitionTokens(*pp_out);
-    NormalizeSvaConstructTokens(*pp_out);
+    if (parse_features.edition >= lang::LrmEdition::kSv2009) {
+      NormalizeSvaConstructTokens(*pp_out);
+    }
     NormalizeMatchesCaseGuardTokens(*pp_out);
     auto cu = lang::ParseTokens(*pp_out, parse_features, result.sources.get(), &result.diagnostics);
     if (!cu.has_value() || result.diagnostics.HasErrors()) {

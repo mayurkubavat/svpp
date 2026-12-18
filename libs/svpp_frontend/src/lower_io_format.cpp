@@ -169,6 +169,9 @@ std::optional<ArrayId> Lowerer::TryLookupUnpackedArrayArg(const lang::Expr& expr
     if (const auto sit = fb->static_arrays.find(id->name); sit != fb->static_arrays.end()) {
       return sit->second;
     }
+    if (fb->slot_by_name.contains(id->name) || fb->static_signals.contains(id->name)) {
+      return std::nullopt;
+    }
   }
   if (sidx.has_value() && *sidx < scopes_.size()) {
     if (const auto ait = scopes_[*sidx].arrays.find(id->name); ait != scopes_[*sidx].arrays.end()) {
