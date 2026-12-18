@@ -5,6 +5,7 @@
 #include <fmt/format.h>
 
 #include <cctype>
+#include <cmath>
 #include <optional>
 #include <span>
 #include <string>
@@ -243,7 +244,11 @@ Status Lowerer::LowerUdpInstance(size_t parent_sidx, size_t child_sidx) {
   SignalId out_sig = SignalId::Invalid();
   if (conns[0].expr != nullptr) {
     if (const auto* id = std::get_if<lang::IdentExpr>(&conns[0].expr->node); id != nullptr) {
-      if (const auto it = parent_ctx.signals.find(id->name); it != parent_ctx.signals.end()) {
+      if (const auto ait = parent_ctx.inout_aliases.find(id->name);
+          ait != parent_ctx.inout_aliases.end() && !ait->second.empty()) {
+        out_sig = ait->second[0].phys_sig;
+      } else if (const auto it = parent_ctx.signals.find(id->name);
+                 it != parent_ctx.signals.end()) {
         out_sig = it->second;
       }
     }
@@ -258,7 +263,11 @@ Status Lowerer::LowerUdpInstance(size_t parent_sidx, size_t child_sidx) {
     SignalId isig = SignalId::Invalid();
     if (conns[i].expr != nullptr) {
       if (const auto* id = std::get_if<lang::IdentExpr>(&conns[i].expr->node); id != nullptr) {
-        if (const auto it = parent_ctx.signals.find(id->name); it != parent_ctx.signals.end()) {
+        if (const auto ait = parent_ctx.inout_aliases.find(id->name);
+            ait != parent_ctx.inout_aliases.end() && !ait->second.empty()) {
+          isig = ait->second[0].phys_sig;
+        } else if (const auto it = parent_ctx.signals.find(id->name);
+                   it != parent_ctx.signals.end()) {
           isig = it->second;
         }
       }
@@ -287,6 +296,14 @@ Status Lowerer::LowerUdpInstance(size_t parent_sidx, size_t child_sidx) {
     in_sigs.push_back(isig);
   }
 
+  const ir::SimScope& psc = design_.scopes[parent_ctx.scope_id.Index()];
+  const int32_t scope_unit =
+      psc.has_timescale ? psc.timescale.unit_exp : design_.timescale.unit_exp;
+  const double scale =
+      std::pow(10.0, static_cast<double>(scope_unit - design_.timescale.precision_exp));
+  ir::DelayTuple udp_delays = ExtractDelayTupleAfterLoc(celab.inst_ast->loc, parent_sidx,
+                                                        /*stop_at_lparen_non_strength=*/true);
+
   design_.gls.udp_instances.push_back(ir::UdpInstanceIR{
       .udp_def_idx = UINT32_MAX,
       .parent_scope = parent_ctx.scope_id,
@@ -294,6 +311,8 @@ Status Lowerer::LowerUdpInstance(size_t parent_sidx, size_t child_sidx) {
       .output_sig = out_sig,
       .input_sigs = std::move(in_sigs),
       .inst_path = celab.full_path,
+      .delays = std::move(udp_delays),
+      .unit_to_precision_scale = scale,
   });
   return OkStatus();
 }

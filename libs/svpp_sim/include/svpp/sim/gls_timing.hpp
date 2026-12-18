@@ -112,12 +112,13 @@ struct GlsTimingStats {
 class GlsTimingEngine {
  public:
   using CommitSignalFn = std::function<void(SignalId, const Logic4&)>;
+  using CommitUdpFn = std::function<void(const ir::UdpInstanceIR&, const Logic4&)>;
   using ScheduleWakeFn = std::function<void(uint64_t)>;
   using EmitStdoutFn = std::function<void(std::string_view)>;
 
   GlsTimingEngine(const ir::SimDesign& design, const GlsTimingOptions& opts,
                   const std::vector<std::string>& plusargs, CommitSignalFn commit_fn,
-                  ScheduleWakeFn wake_fn, EmitStdoutFn stdout_fn);
+                  ScheduleWakeFn wake_fn, EmitStdoutFn stdout_fn, CommitUdpFn commit_udp_fn = {});
 
   /// Initializes sequential UDP states, combinational UDPs, and §31.9 delayed signals at `t=0`.
   void InitializeAtZero(StateBuffer& state);
@@ -168,6 +169,42 @@ class GlsTimingEngine {
 
   /// Returns solved non-negative §31.9 delayed-signal offset in ticks (0 if none).
   [[nodiscard]] uint64_t DelayedSignalOffsetTicks(SignalId delayed_sig) const noexcept;
+
+  /// Live VPI delay reflection & mutation helpers (IEEE 1800-2023 §38.17 / §38.28).
+  struct SpecifyPathDelayView {
+    ScopeId scope = ScopeId::Invalid();
+    std::string src_port;
+    std::string dst_port;
+    ir::DelayTuple delays;
+    double delay_scale = 1.0;
+    bool has_pathpulse = false;
+    ir::DelayTriplet pulse_reject;
+    ir::DelayTriplet pulse_error;
+    double pulse_scale = 1.0;
+  };
+  struct TimingCheckLimitView {
+    ScopeId scope = ScopeId::Invalid();
+    ir::TimingCheckKind kind = ir::TimingCheckKind::kSetup;
+    std::string ref_port;
+    std::string data_port;
+    ir::DelayTriplet limit1;
+    ir::DelayTriplet limit2;
+    double scale = 1.0;
+  };
+  [[nodiscard]] size_t SpecifyPathCount() const noexcept { return specify_paths_.size(); }
+  [[nodiscard]] std::optional<SpecifyPathDelayView> GetSpecifyPathDelay(size_t idx) const;
+  [[nodiscard]] bool PutSpecifyPathDelay(size_t idx, const ir::DelayTuple& delays, double scale,
+                                         bool append, bool pulse_re,
+                                         const ir::DelayTriplet* pulse_reject = nullptr,
+                                         const ir::DelayTriplet* pulse_error = nullptr);
+  [[nodiscard]] size_t TimingCheckCount() const noexcept { return timing_checks_.size(); }
+  [[nodiscard]] std::optional<TimingCheckLimitView> GetTimingCheckLimits(size_t idx) const;
+  [[nodiscard]] bool PutTimingCheckLimits(size_t idx, const ir::DelayTriplet& limit1,
+                                          const std::optional<ir::DelayTriplet>& limit2,
+                                          double scale, bool append);
+  [[nodiscard]] std::optional<std::pair<ir::DelayTuple, double>> GetSignalPortDelay(
+      SignalId sig) const;
+  void PutSignalPortDelay(SignalId sig, const ir::DelayTuple& delays, double scale, bool append);
 
   [[nodiscard]] ir::MtmCorner EffectiveCorner() const noexcept { return corner_; }
   [[nodiscard]] GlsDelayMode EffectiveDelayMode() const noexcept { return delay_mode_; }
@@ -232,6 +269,20 @@ class GlsTimingEngine {
     uint64_t nochange_start = 0;
     bool has_nochange_end = false;
     uint64_t nochange_end = 0;
+    bool skew_ref_armed = false;
+    bool skew_ref_expired = false;
+    uint64_t skew_ref_time = 0;
+    uint64_t skew_ref_gen = 0;
+    bool skew_data_armed = false;
+    bool skew_data_expired = false;
+    uint64_t skew_data_time = 0;
+    uint64_t skew_data_gen = 0;
+  };
+
+  struct SkewTimerEvent {
+    size_t tc_idx = 0;
+    bool is_ref_arm = true;
+    uint64_t gen = 0;
   };
 
   struct DelayedWireLink {
@@ -261,6 +312,7 @@ class GlsTimingEngine {
   void EvaluateTimingCheckOnRef(size_t tc_idx, StateBuffer& state, uint64_t now);
   void EvaluateTimingCheckOnData(size_t tc_idx, StateBuffer& state, uint64_t now);
   void EvaluateTimingCheckOnRefOpp(size_t tc_idx, StateBuffer& state, uint64_t now);
+  void FlushSkewTimersAtTime(StateBuffer& state, uint64_t now);
   void ReportViolation(size_t tc_idx, StateBuffer& state, uint64_t now, int64_t measured_ticks,
                        int64_t limit_ticks, std::string_view detail);
   void ScheduleTimedCommit(SignalId sig, uint64_t deliver_time, const Logic4& val, uint64_t now,
@@ -281,6 +333,7 @@ class GlsTimingEngine {
   bool disable_timing_checks_ = false;
   bool transport_path_delays_ = false;
   CommitSignalFn commit_fn_;
+  CommitUdpFn commit_udp_fn_;
   ScheduleWakeFn wake_fn_;
   EmitStdoutFn stdout_fn_;
 
@@ -303,6 +356,7 @@ class GlsTimingEngine {
   std::vector<RuntimeTimingCheck> timing_checks_;
   std::vector<std::vector<size_t>> checks_by_ref_sig_;
   std::vector<std::vector<size_t>> checks_by_data_sig_;
+  std::map<uint64_t, std::vector<SkewTimerEvent>> skew_timers_by_time_;
 
   std::vector<DelayedWireLink> delayed_links_;
   std::vector<std::vector<size_t>> delayed_links_by_orig_;

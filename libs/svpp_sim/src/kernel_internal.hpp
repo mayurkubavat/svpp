@@ -154,6 +154,8 @@ using SvaPropRuntimePtr = std::unique_ptr<SvaPropRuntimeState, SvaPropStateDelet
 
 }  // namespace detail
 
+class GateSwitchEngine;
+
 struct Kernel::Impl {
   Impl();
   ~Impl();
@@ -1098,6 +1100,20 @@ struct Kernel::Impl {
   void ExecSdfAnnotate(const ir::SimDesign& design, StateBuffer& state,
                        const ir::TimeSysTaskIrStmt& stmt, const std::vector<Logic4>& locals,
                        uint64_t now);
+
+  // IEEE 1800-2023 §6.6 / §10.11 / §28 Gate/Switch/Strength/Trireg/Alias Engine.
+  std::unique_ptr<GateSwitchEngine> gate_switch;
+  bool in_gate_switch_commit_ = false;
+  void InitGateSwitch(const ir::SimDesign& design);
+  GateSwitchEngine& EnsureGateSwitchEngine(const ir::SimDesign& design);
+  void InitGateSwitchAtZero(StateBuffer& state);
+  void OnGateSwitchNetDriverWrite(StateBuffer& state, NetId net_id, DriverId drv_id,
+                                  const Logic4& slice_val, ProcessId driver, uint64_t now);
+  [[nodiscard]] bool InterceptGateSwitchDirectWrite(StateBuffer& state, SignalId sig,
+                                                    const Logic4& new_val, ProcessId driver,
+                                                    uint64_t now);
+  void NotifyGateSwitchSignalChanged(StateBuffer& state, SignalId sig, uint64_t now);
+  void FlushGateSwitchEventsAtTime(StateBuffer& state, uint64_t now);
 
   // Waveform dump control (`$dumpfile`/`$dumpvars`/`$dumpoff`/`$dumpon`/`$dumplimit`/`$dumpflush`),
   // transaction streams, hung-process introspection, and low-overhead profiler

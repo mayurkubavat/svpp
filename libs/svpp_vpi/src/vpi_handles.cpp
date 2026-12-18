@@ -665,6 +665,8 @@ vpiHandle vpi_iterate(PLI_INT32 type, vpiHandle refHandle) {
             items.push_back(ctx->array_handles[static_cast<uint32_t>(aid.Index())]);
           }
         }
+      } else if (type == vpiModPath || type == vpiTchk || type == vpiPrimitive) {
+        svpp::vpi::CollectDelayIterItems(*ctx, type, sc.id, items);
       }
     } else if (ref->kind == svpp::vpi::HandleKind::kGenScopeArray &&
                ref->index < ctx->gen_arrays.size()) {
@@ -956,6 +958,11 @@ PLI_INT32 vpi_get(PLI_INT32 property, vpiHandle object) {
       return 0;
     }
 
+    case svpp::vpi::HandleKind::kModPath:
+    case svpp::vpi::HandleKind::kTchk:
+    case svpp::vpi::HandleKind::kPrimitive:
+      return svpp::vpi::GetDelayObjIntProp(*ctx, *obj, property).value_or(0);
+
     default:
       return 0;
   }
@@ -1140,6 +1147,11 @@ PLI_BYTE8* vpi_get_str(PLI_INT32 property, vpiHandle object) {
         return ctx->InternStr("vpiMemoryWord");
       break;
     }
+    case svpp::vpi::HandleKind::kModPath:
+    case svpp::vpi::HandleKind::kTchk:
+    case svpp::vpi::HandleKind::kPrimitive:
+      return svpp::vpi::GetDelayObjStrProp(*ctx, *obj, property).value_or(ctx->InternStr(""));
+
     default:
       break;
   }

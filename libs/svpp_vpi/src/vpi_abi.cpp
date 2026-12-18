@@ -90,6 +90,10 @@ void vpi_get_value(vpiHandle expr, p_vpi_value value_p) {
       }
       const svpp::ir::SimSignal& meta = ctx->design.signals[obj->index];
       const svpp::SignalId sid(obj->index);
+      if (value_p->format == vpiStrengthVal &&
+          svpp::vpi::TryFillSignalStrengthVal(*ctx, sid, 0u, value_p)) {
+        return;
+      }
       if (meta.hvl_kind == svpp::ir::HvlKind::kString) {
         const std::string s = ctx->kernel.ReadStringSignal(sid);
         if (value_p->format == vpiObjTypeVal || value_p->format == vpiStringVal) {

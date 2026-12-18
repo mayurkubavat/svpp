@@ -80,6 +80,8 @@ struct ParsedTimingCheck {
   std::vector<std::string> timecheck_cond_tokens;
   std::string delayed_ref;
   std::string delayed_data;
+  bool event_based_flag = false;
+  bool remain_active_flag = false;
 };
 
 struct ParsedModuleSpecify {
@@ -282,20 +284,28 @@ class SpecifyTokenParser {
       ++pos_;
     }
 
-    // Collect source port(s) until `=>` or `*>`.
-    while (pos_ < end_ && toks_[pos_].text != "=>" && toks_[pos_].text != "*>" &&
-           toks_[pos_].text != ";") {
+    // Collect source port(s) until `=>` or `*>` (which may lex as `*` followed by `>`).
+    auto at_full_arrow = [&]() noexcept -> bool {
+      return (pos_ < end_ && toks_[pos_].text == "*>") ||
+             (pos_ + 1u < end_ && toks_[pos_].text == "*" && toks_[pos_ + 1u].text == ">");
+    };
+    while (pos_ < end_ && toks_[pos_].text != "=>" && !at_full_arrow() && toks_[pos_].text != ";") {
       if (toks_[pos_].kind == lang::TokenKind::kIdent) {
         p.src_ports.push_back(toks_[pos_].text);
       }
       ++pos_;
     }
-    if (pos_ >= end_ || (toks_[pos_].text != "=>" && toks_[pos_].text != "*>")) {
+    if (pos_ >= end_ || (toks_[pos_].text != "=>" && !at_full_arrow())) {
       SkipToSemicolon();
       return;
     }
-    p.is_full = (toks_[pos_].text == "*>");
-    ++pos_;  // `=>` or `*>`
+    if (at_full_arrow()) {
+      p.is_full = true;
+      pos_ += (toks_[pos_].text == "*>") ? 1u : 2u;
+    } else {
+      p.is_full = false;
+      ++pos_;  // `=>`
+    }
 
     // Destination port(s): either `(q +: d)` / `(q -: d)` / `(q : d)` or `y1, y2`.
     if (pos_ < end_ && toks_[pos_].text == "(") {
@@ -460,6 +470,10 @@ class SpecifyTokenParser {
       kind = ir::TimingCheckKind::kPeriod;
     } else if (name == "$skew") {
       kind = ir::TimingCheckKind::kSkew;
+    } else if (name == "$timeskew") {
+      kind = ir::TimingCheckKind::kTimeSkew;
+    } else if (name == "$fullskew") {
+      kind = ir::TimingCheckKind::kFullSkew;
     } else if (name == "$nochange") {
       kind = ir::TimingCheckKind::kNoChange;
     }
@@ -575,6 +589,46 @@ class SpecifyTokenParser {
           }
         }
         break;
+      case ir::TimingCheckKind::kTimeSkew:
+        // IEEE §31.4.4: `$timeskew(ref_event, data_event, limit [, notifier [, ev_flag [,
+        // rem_flag]]])`
+        if (args.size() >= 3u) {
+          tc.ref_ev = ParseTimingEventSlice(arg(0).first, arg(0).second);
+          tc.data_ev = ParseTimingEventSlice(arg(1).first, arg(1).second);
+          tc.limit1 = ParseTripletFromSlice(arg(2).first, arg(2).second);
+          if (args.size() >= 4u) {
+            tc.notifier = ExtractIdentFromSlice(arg(3).first, arg(3).second);
+          }
+          if (args.size() >= 5u) {
+            const auto fl = ParseTripletFromSlice(arg(4).first, arg(4).second);
+            tc.event_based_flag = fl.HasAny() && fl.Select(ir::MtmCorner::kTyp) != 0.0;
+          }
+          if (args.size() >= 6u) {
+            const auto fl = ParseTripletFromSlice(arg(5).first, arg(5).second);
+            tc.remain_active_flag = fl.HasAny() && fl.Select(ir::MtmCorner::kTyp) != 0.0;
+          }
+        }
+        break;
+      case ir::TimingCheckKind::kFullSkew:
+        // IEEE §31.4.5: `$fullskew(ref_ev, data_ev, lim1, lim2 [, notif [, ev_flag [, rem_flag]]])`
+        if (args.size() >= 4u) {
+          tc.ref_ev = ParseTimingEventSlice(arg(0).first, arg(0).second);
+          tc.data_ev = ParseTimingEventSlice(arg(1).first, arg(1).second);
+          tc.limit1 = ParseTripletFromSlice(arg(2).first, arg(2).second);
+          tc.limit2 = ParseTripletFromSlice(arg(3).first, arg(3).second);
+          if (args.size() >= 5u) {
+            tc.notifier = ExtractIdentFromSlice(arg(4).first, arg(4).second);
+          }
+          if (args.size() >= 6u) {
+            const auto fl = ParseTripletFromSlice(arg(5).first, arg(5).second);
+            tc.event_based_flag = fl.HasAny() && fl.Select(ir::MtmCorner::kTyp) != 0.0;
+          }
+          if (args.size() >= 7u) {
+            const auto fl = ParseTripletFromSlice(arg(6).first, arg(6).second);
+            tc.remain_active_flag = fl.HasAny() && fl.Select(ir::MtmCorner::kTyp) != 0.0;
+          }
+        }
+        break;
       case ir::TimingCheckKind::kNoChange:
         // `$nochange(ref_event, data_event, start_offset, end_offset [, notifier])`
         if (args.size() >= 4u) {
@@ -671,6 +725,10 @@ void Lowerer::LowerGlsSpecifyAndUdps(std::span<const lang::Token> tokens) {
       if (name.empty()) {
         return SignalId::Invalid();
       }
+      if (const auto ait = ctx.inout_aliases.find(name);
+          ait != ctx.inout_aliases.end() && !ait->second.empty()) {
+        return ait->second[0].phys_sig;
+      }
       if (const auto it = ctx.signals.find(name); it != ctx.signals.end()) {
         return it->second;
       }
@@ -757,6 +815,8 @@ void Lowerer::LowerGlsSpecifyAndUdps(std::span<const lang::Token> tokens) {
       tc.delayed_data_name = ptc.delayed_data;
       tc.delayed_ref_sig = lookup_sig(ptc.delayed_ref);
       tc.delayed_data_sig = lookup_sig(ptc.delayed_data);
+      tc.event_based_flag = ptc.event_based_flag;
+      tc.remain_active_flag = ptc.remain_active_flag;
       if (tc.ref_sig.IsValid()) {
         design_.gls.timing_checks.push_back(std::move(tc));
       }

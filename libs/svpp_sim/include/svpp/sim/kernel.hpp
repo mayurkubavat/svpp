@@ -403,9 +403,23 @@ class Kernel {
   [[nodiscard]] Status LoadTfile(const std::filesystem::path& path);
   [[nodiscard]] Status LoadTfileString(std::string_view text);
   [[nodiscard]] const GlsTimingEngine* GlsTiming() const noexcept;
+  [[nodiscard]] GlsTimingEngine* MutableGlsTiming();
   [[nodiscard]] GlsTimingStats GlsStats() const noexcept;
   [[nodiscard]] const std::vector<TimingViolationEvent>& GlsTimingViolations() const noexcept;
   [[nodiscard]] const std::vector<ir::SdfDiagnostic>& GlsDiagnostics() const noexcept;
+
+  // Live Gate/Switch/Strength/Net-Delay VPI Reflection (`kernel_gate_switch.cpp`).
+  [[nodiscard]] size_t GateSwitchPrimitiveCount() const noexcept;
+  [[nodiscard]] std::optional<std::pair<ir::DelayTuple, double>> GetGateSwitchPrimitiveDelay(
+      size_t idx, ScopeId* out_scope = nullptr, std::string* out_name = nullptr) const;
+  [[nodiscard]] bool PutGateSwitchPrimitiveDelay(size_t idx, const ir::DelayTuple& delays,
+                                                 double scale, bool append);
+  [[nodiscard]] std::optional<std::pair<ir::DelayTuple, double>> GetGateSwitchNetDelay(
+      SignalId sig) const;
+  [[nodiscard]] bool PutGateSwitchNetDelay(SignalId sig, const ir::DelayTuple& delays, double scale,
+                                           bool append);
+  [[nodiscard]] std::optional<ir::StrengthBit> GetSignalBitStrength(
+      SignalId sig, uint32_t bit = 0) const noexcept;
   [[nodiscard]] uint64_t PrngState() const noexcept;
   void SetPrngState(uint64_t state) noexcept;
   [[nodiscard]] uint64_t NextPrng() noexcept;

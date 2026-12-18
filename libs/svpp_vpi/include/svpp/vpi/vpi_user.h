@@ -24,6 +24,7 @@ typedef void* vpiHandle;
 #define vpiIterator 27
 #define vpiMemory 29
 #define vpiMemoryWord 30
+#define vpiModPath 31
 #define vpiModule 32
 #define vpiNamedBegin 33
 #define vpiNamedEvent 34
@@ -32,12 +33,16 @@ typedef void* vpiHandle;
 #define vpiNetBit 37
 #define vpiParameter 41
 #define vpiPartSelect 42
+#define vpiPathTerm 43
 #define vpiPort 44
 #define vpiPortBit 45
+#define vpiPrimitive 46
 #define vpiRealVar 47
 #define vpiReg 48
 #define vpiRegBit 49
 #define vpiTask 59
+#define vpiTchk 60
+#define vpiTchkTerm 61
 #define vpiTimeVar 63
 #define vpiIndex 78
 #define vpiLeftRange 79
@@ -99,6 +104,31 @@ typedef void* vpiHandle;
 #define vpiAutomatic 50
 #define vpiSigned 65
 #define vpiLocalParam 70
+
+/* Timing check types & properties (IEEE 1800-2023 Annex K) */
+#define vpiTchkType 44
+#define vpiSetup 1
+#define vpiHold 2
+#define vpiPeriod 3
+#define vpiWidth 4
+#define vpiSkew 5
+#define vpiRecovery 6
+#define vpiNoChange 7
+#define vpiSetupHold 8
+#define vpiFullskew 9
+#define vpiRecrem 10
+#define vpiRemoval 11
+#define vpiTimeskew 12
+
+/* Drive & charge strength bitmasks (IEEE 1800-2023 Annex K) */
+#define vpiSupplyDrive 0x80
+#define vpiStrongDrive 0x40
+#define vpiPullDrive 0x20
+#define vpiWeakDrive 0x08
+#define vpiLargeCharge 0x10
+#define vpiMediumCharge 0x04
+#define vpiSmallCharge 0x02
+#define vpiHiZ 0x01
 
 /* Value formats */
 #define vpiBinStrVal 1
@@ -173,6 +203,15 @@ typedef struct t_vpi_time {
   double real;
 } s_vpi_time, *p_vpi_time;
 
+typedef struct t_vpi_delay {
+  struct t_vpi_time* da;  /* pointer to user-allocated array of s_vpi_time */
+  PLI_INT32 no_of_delays; /* number of delays */
+  PLI_INT32 time_type;    /* [vpiScaledRealTime, vpiSimTime] */
+  PLI_INT32 mtm_flag;     /* true for min:typ:max values */
+  PLI_INT32 append_flag;  /* true for append */
+  PLI_INT32 pulsere_flag; /* true for pulsere values */
+} s_vpi_delay, *p_vpi_delay;
+
 typedef struct t_vpi_vecval_vpi {
   PLI_UINT32 aval;
   PLI_UINT32 bval;
@@ -234,6 +273,8 @@ PLI_INT32 vpi_get(PLI_INT32 property, vpiHandle object);
 PLI_BYTE8* vpi_get_str(PLI_INT32 property, vpiHandle object);
 void vpi_get_value(vpiHandle expr, p_vpi_value value_p);
 vpiHandle vpi_put_value(vpiHandle object, p_vpi_value value_p, p_vpi_time time_p, PLI_INT32 flags);
+void vpi_get_delays(vpiHandle object, p_vpi_delay delay_p);
+void vpi_put_delays(vpiHandle object, p_vpi_delay delay_p);
 void vpi_get_time(vpiHandle object, p_vpi_time time_p);
 vpiHandle vpi_register_cb(p_cb_data cb_data_p);
 PLI_INT32 vpi_remove_cb(vpiHandle cb_obj);

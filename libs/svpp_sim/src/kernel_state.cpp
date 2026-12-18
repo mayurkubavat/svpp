@@ -64,6 +64,12 @@ void Kernel::Impl::CommitSignalWrite(const ir::SimDesign& design, StateBuffer& s
     }
     val_ptr = &sized_buf;
   }
+  if (gate_switch != nullptr && !in_gate_switch_commit_ && driver.IsValid()) {
+    const uint64_t cur_now = (owner_kernel_ != nullptr) ? owner_kernel_->now_ : 0u;
+    if (InterceptGateSwitchDirectWrite(state, sig, *val_ptr, driver, cur_now)) {
+      return;
+    }
+  }
   Logic4 prev;
   Logic4 cur;
   const auto changed = CommitOrInterceptGls(design, state, sig, *val_ptr, prev, cur, driver);
@@ -95,6 +101,12 @@ void Kernel::Impl::CommitNetDriverWrite(const ir::SimDesign& design, StateBuffer
     // driver wins without 4-state bit tri-resolution corrupting IEEE-754 bits.
     CommitSignalWrite(design, state, net.signal, net_drivers[net_id.Index()][drv_id.Index()],
                       driver);
+    return;
+  }
+
+  if (gate_switch != nullptr && !net.resolution_fn.has_value() && !net.is_real) {
+    const uint64_t cur_now = (owner_kernel_ != nullptr) ? owner_kernel_->now_ : 0u;
+    OnGateSwitchNetDriverWrite(state, net_id, drv_id, slice_val, driver, cur_now);
     return;
   }
 
@@ -232,6 +244,9 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
     dynamic_waiters[sig.Index()] = std::move(remaining);
   }
   NotifyGlsSignalChanged(sig, old_val, new_val, driver);
+  if (gate_switch != nullptr && owner_kernel_ != nullptr) {
+    NotifyGateSwitchSignalChanged(owner_kernel_->state_, sig, owner_kernel_->now_);
+  }
 
   // Check interactive watchpoints (after fanout/waiters are queued so resume is deterministic).
   if (owner_kernel_ != nullptr && debugger.HasActiveBreakpoints() && !pending_stop.has_value()) {

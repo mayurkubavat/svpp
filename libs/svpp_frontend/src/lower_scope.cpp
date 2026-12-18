@@ -54,55 +54,19 @@ ir::SimGateKind ConvertGateKind(lang::GateKind k) noexcept {
   return ir::SimGateKind::kBufif1;
 }
 
-NetKind ConvertNetKind(lang::NetKind nk) noexcept {
-  switch (nk) {
-    case lang::NetKind::kNone:
-      return NetKind::kVar;
-    case lang::NetKind::kWire:
-    case lang::NetKind::kUwire:
-    case lang::NetKind::kTri:
-    case lang::NetKind::kTriand:
-    case lang::NetKind::kTrior:
-    case lang::NetKind::kTrireg:
-    case lang::NetKind::kWand:
-    case lang::NetKind::kWor:
-    case lang::NetKind::kInterconnect:
-    case lang::NetKind::kUserDefined:
-      return NetKind::kWire;
-    case lang::NetKind::kTri0:
-    case lang::NetKind::kSupply0:
-      return NetKind::kTri0;
-    case lang::NetKind::kTri1:
-    case lang::NetKind::kSupply1:
-      return NetKind::kTri1;
-  }
-  return NetKind::kVar;
-}
-
-/// Merges IEEE 1800 §23.3.3.2 net pull kinds across an `inout` port boundary.
-NetKind MergeNetKind(NetKind a, NetKind b) noexcept {
-  if (a == NetKind::kTri0 || b == NetKind::kTri0) {
-    return NetKind::kTri0;
-  }
-  if (a == NetKind::kTri1 || b == NetKind::kTri1) {
-    return NetKind::kTri1;
-  }
-  if (a != NetKind::kVar) {
-    return a;
-  }
-  return b != NetKind::kVar ? b : NetKind::kWire;
-}
-
 Logic4 DefaultInitForType(const lang::ResolvedType& rt) {
-  if (rt.net_kind == lang::NetKind::kTri0) {
+  if (rt.net_kind == lang::NetKind::kTri0 || rt.net_kind == lang::NetKind::kSupply0) {
     return Logic4::Zero(rt.width, rt.is_signed);
   }
-  if (rt.net_kind == lang::NetKind::kTri1) {
+  if (rt.net_kind == lang::NetKind::kTri1 || rt.net_kind == lang::NetKind::kSupply1) {
     Logic4 v = Logic4::Zero(rt.width, rt.is_signed);
     for (uint32_t b = 0; b < rt.width; ++b) {
       v.SetBit(b, Bit4::kOne);
     }
     return v;
+  }
+  if (rt.net_kind == lang::NetKind::kTrireg) {
+    return Logic4::AllX(rt.width, rt.is_signed);
   }
   if (rt.kind == lang::BaseTypeKind::kReal) {
     return Logic4::Zero(64, false);
@@ -184,6 +148,7 @@ Result<ir::SimDesign> Lowerer::Run(std::span<const lang::ModuleItem> unit_items,
 
   // Pass 0: Pre-register all OOP `class` definitions & `covergroup` types so handles resolve in
   // Pass 1.
+  IndexDelayTokens(tokens);
   IndexClassSyntax(tokens, unit_items);
   RegisterAllClassDefinitions();
   PreRegisterAllCovergroups();
@@ -315,6 +280,17 @@ Result<ir::SimDesign> Lowerer::Run(std::span<const lang::ModuleItem> unit_items,
         var_init_proc_ids_.insert(static_cast<uint32_t>(i));
       }
     }
+    const auto shift = static_cast<uint32_t>(static_stream_inits_.size());
+    design_.gate_switch.driver_meta_by_proc.clear();
+    for (size_t di = 0; di < design_.gate_switch.driver_meta.size(); ++di) {
+      ir::DriverStrengthDelayIR& dm = design_.gate_switch.driver_meta[di];
+      if (dm.proc.IsValid() && dm.proc.Index() >= first_behavior) {
+        dm.proc = ProcessId(dm.proc.raw + shift);
+      }
+      if (dm.proc.IsValid()) {
+        design_.gate_switch.driver_meta_by_proc.emplace(dm.proc.raw, di);
+      }
+    }
   }
 
   // Pass 4b: Lower concurrent SVA assertions (`assert/assume/cover property`).
@@ -337,6 +313,8 @@ Result<ir::SimDesign> Lowerer::Run(std::span<const lang::ModuleItem> unit_items,
 
   // Pass 4d: Lower IEEE 1800-2023 §29 UDP tables and §30-§31 `specify` paths/timing checks.
   LowerGlsSpecifyAndUdps(tokens);
+  LowerNetStrengthAndDelays();
+  AttachUdpDelaysAndNets();
 
   if (diags_ != nullptr && diags_->ErrorCount() > errs_before) {
     return std::unexpected(diags_->FirstError());
@@ -524,14 +502,16 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
             psig.net_kind = merged;
             const NetId nid = EnsureBackingNet(sl.phys_sig);
             design_.nets[nid.Index()].kind = merged;
-            if (merged == NetKind::kTri0) {
+            if (merged == NetKind::kTri0 || merged == NetKind::kSupply0) {
               psig.init_val = Logic4::Zero(psig.width, psig.is_signed);
-            } else if (merged == NetKind::kTri1) {
+            } else if (merged == NetKind::kTri1 || merged == NetKind::kSupply1) {
               Logic4 ones = Logic4::Zero(psig.width, psig.is_signed);
               for (uint32_t b = 0; b < psig.width; ++b) {
                 ones.SetBit(b, Bit4::kOne);
               }
               psig.init_val = std::move(ones);
+            } else if (merged == NetKind::kTrireg) {
+              psig.init_val = Logic4::AllX(psig.width, psig.is_signed);
             }
           }
           scopes_[ctx_idx].inout_aliases.emplace(port.name, std::move(slices));

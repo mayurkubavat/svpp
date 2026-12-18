@@ -298,8 +298,12 @@ struct UdpInstanceIR {
   ScopeId parent_scope = ScopeId::Invalid();
   ScopeId udp_scope = ScopeId::Invalid();
   SignalId output_sig = SignalId::Invalid();
+  NetId output_net = NetId::Invalid();
+  DriverId output_driver = DriverId::Invalid();
   std::vector<SignalId> input_sigs;
   std::string inst_path;
+  DelayTuple delays;
+  double unit_to_precision_scale = 1.0;
 };
 
 // =============================================================================
@@ -353,6 +357,8 @@ enum class TimingCheckKind : uint8_t {
   kPeriod,
   kSkew,
   kNoChange,
+  kTimeSkew,
+  kFullSkew,
 };
 
 [[nodiscard]] constexpr std::string_view TimingCheckKindName(TimingCheckKind k) noexcept {
@@ -377,6 +383,10 @@ enum class TimingCheckKind : uint8_t {
       return "$skew";
     case TimingCheckKind::kNoChange:
       return "$nochange";
+    case TimingCheckKind::kTimeSkew:
+      return "$timeskew";
+    case TimingCheckKind::kFullSkew:
+      return "$fullskew";
   }
   return "$timingcheck";
 }
@@ -405,6 +415,8 @@ struct TimingCheckIR {
   SignalId delayed_data_sig = SignalId::Invalid();
   std::string delayed_ref_name;
   std::string delayed_data_name;
+  bool event_based_flag = false;    ///< Optional flag for `$timeskew` / `$fullskew` (§31.4.4-5).
+  bool remain_active_flag = false;  ///< Optional flag for `$timeskew` / `$fullskew` (§31.4.4-5).
 };
 
 struct GlsTimingIR {

@@ -616,6 +616,11 @@ class SdfParser {
         two_ports = false;
       } else if (kw == "SKEW") {
         tc.kind = TimingCheckKind::kSkew;
+      } else if (kw == "TIMESKEW") {
+        tc.kind = TimingCheckKind::kTimeSkew;
+      } else if (kw == "FULLSKEW") {
+        tc.kind = TimingCheckKind::kFullSkew;
+        two_limits = true;
       } else if (kw == "NOCHANGE") {
         tc.kind = TimingCheckKind::kNoChange;
         two_limits = true;

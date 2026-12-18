@@ -206,6 +206,29 @@ std::optional<SignalId> GlsTimingEngine::ResolveSdfPortSignal(ScopeId scope,
       return sid;
     }
   }
+  // Fallback for `inout`-aliased ports bound onto parent physical nets via specify/tchk IR.
+  for (const RuntimeSpecifyPath& rp : specify_paths_) {
+    if (rp.ir.scope != scope) {
+      continue;
+    }
+    if ((rp.ir.src_port == clean || rp.ir.src_port == base_name) && rp.ir.src_sig.IsValid()) {
+      return rp.ir.src_sig;
+    }
+    if ((rp.ir.dst_port == clean || rp.ir.dst_port == base_name) && rp.ir.dst_sig.IsValid()) {
+      return rp.ir.dst_sig;
+    }
+  }
+  for (const RuntimeTimingCheck& rtc : timing_checks_) {
+    if (rtc.ir.scope != scope) {
+      continue;
+    }
+    if ((rtc.ir.ref_port == clean || rtc.ir.ref_port == base_name) && rtc.ir.ref_sig.IsValid()) {
+      return rtc.ir.ref_sig;
+    }
+    if ((rtc.ir.data_port == clean || rtc.ir.data_port == base_name) && rtc.ir.data_sig.IsValid()) {
+      return rtc.ir.data_sig;
+    }
+  }
   return std::nullopt;
 }
 
@@ -559,6 +582,138 @@ Status GlsTimingEngine::AnnotateSdfString(std::string_view sdf_text, std::string
   }
   return AnnotateSdf(*parsed, virtual_name, target_scope, corner_override, scale_factors,
                      scale_type, state, now);
+}
+
+std::optional<GlsTimingEngine::SpecifyPathDelayView> GlsTimingEngine::GetSpecifyPathDelay(
+    size_t idx) const {
+  if (idx >= specify_paths_.size()) {
+    return std::nullopt;
+  }
+  const RuntimeSpecifyPath& rp = specify_paths_[idx];
+  return SpecifyPathDelayView{
+      .scope = rp.ir.scope,
+      .src_port = rp.ir.src_port,
+      .dst_port = rp.ir.dst_port,
+      .delays = rp.active_delays,
+      .delay_scale = rp.delay_scale,
+      .has_pathpulse = rp.ir.has_pathpulse,
+      .pulse_reject = rp.ir.pulse_reject,
+      .pulse_error = rp.ir.pulse_error,
+      .pulse_scale = rp.ir.unit_to_precision_scale,
+  };
+}
+
+bool GlsTimingEngine::PutSpecifyPathDelay(size_t idx, const ir::DelayTuple& delays, double scale,
+                                          bool append, bool pulse_re,
+                                          const ir::DelayTriplet* pulse_reject,
+                                          const ir::DelayTriplet* pulse_error) {
+  if (idx >= specify_paths_.size()) {
+    return false;
+  }
+  RuntimeSpecifyPath& rp = specify_paths_[idx];
+  if (pulse_re) {
+    if (pulse_reject != nullptr) {
+      rp.ir.has_pathpulse = true;
+      rp.ir.pulse_reject = *pulse_reject;
+      rp.ir.pulse_error = (pulse_error != nullptr) ? *pulse_error : *pulse_reject;
+      rp.ir.unit_to_precision_scale = scale;
+    }
+    return true;
+  }
+  if (append) {
+    rp.active_delays = AddDelayTuples(rp.active_delays, rp.delay_scale, delays, scale, corner_);
+    rp.delay_scale = 1.0;
+  } else {
+    rp.active_delays = delays;
+    rp.delay_scale = scale;
+  }
+  rp.has_sdf_override = true;
+  RebuildSignalIndexes();
+  return true;
+}
+
+std::optional<GlsTimingEngine::TimingCheckLimitView> GlsTimingEngine::GetTimingCheckLimits(
+    size_t idx) const {
+  if (idx >= timing_checks_.size()) {
+    return std::nullopt;
+  }
+  const RuntimeTimingCheck& tc = timing_checks_[idx];
+  return TimingCheckLimitView{
+      .scope = tc.ir.scope,
+      .kind = tc.ir.kind,
+      .ref_port = tc.ir.ref_port,
+      .data_port = tc.ir.data_port,
+      .limit1 = tc.ir.limit1,
+      .limit2 = tc.ir.limit2,
+      .scale = tc.ir.unit_to_precision_scale,
+  };
+}
+
+bool GlsTimingEngine::PutTimingCheckLimits(size_t idx, const ir::DelayTriplet& limit1,
+                                           const std::optional<ir::DelayTriplet>& limit2,
+                                           double scale, bool append) {
+  if (idx >= timing_checks_.size()) {
+    return false;
+  }
+  RuntimeTimingCheck& tc = timing_checks_[idx];
+  if (append) {
+    const double cur1 = tc.ir.limit1.Select(corner_) * tc.ir.unit_to_precision_scale;
+    const double add1 = limit1.Select(corner_) * scale;
+    tc.ir.limit1 = ir::DelayTriplet::Single(cur1 + add1);
+    if (limit2.has_value()) {
+      const double cur2 = tc.ir.limit2.Select(corner_) * tc.ir.unit_to_precision_scale;
+      const double add2 = limit2->Select(corner_) * scale;
+      tc.ir.limit2 = ir::DelayTriplet::Single(cur2 + add2);
+    }
+    tc.ir.unit_to_precision_scale = 1.0;
+  } else {
+    tc.ir.limit1 = limit1;
+    if (limit2.has_value()) {
+      tc.ir.limit2 = *limit2;
+    }
+    tc.ir.unit_to_precision_scale = scale;
+  }
+  RecomputeAllCheckLimits();
+  SolveNegativeLimits("<vpi>", 0);
+  return true;
+}
+
+std::optional<std::pair<ir::DelayTuple, double>> GlsTimingEngine::GetSignalPortDelay(
+    SignalId sig) const {
+  if (!sig.IsValid()) {
+    return std::nullopt;
+  }
+  const auto it = port_delays_by_sig_.find(sig.raw);
+  if (it == port_delays_by_sig_.end()) {
+    return std::nullopt;
+  }
+  if (it->second.has_interconnect) {
+    return std::make_pair(it->second.iopath_or_interconnect, it->second.interconnect_scale);
+  }
+  if (it->second.has_port) {
+    return std::make_pair(it->second.port_delay, it->second.port_scale);
+  }
+  return std::nullopt;
+}
+
+void GlsTimingEngine::PutSignalPortDelay(SignalId sig, const ir::DelayTuple& delays, double scale,
+                                         bool append) {
+  if (!sig.IsValid() || sig.Index() >= design_.signals.size()) {
+    return;
+  }
+  RuntimePortDelay& pd = port_delays_by_sig_[sig.raw];
+  pd.sig = sig;
+  pd.scope = design_.signals[sig.Index()].scope;
+  if (append && pd.has_interconnect) {
+    pd.iopath_or_interconnect =
+        AddDelayTuples(pd.iopath_or_interconnect, pd.interconnect_scale, delays, scale, corner_);
+    pd.interconnect_scale = 1.0;
+  } else {
+    pd.iopath_or_interconnect = delays;
+    pd.interconnect_scale = scale;
+  }
+  pd.has_interconnect = true;
+  RebuildSignalIndexes();
 }
 
 }  // namespace svpp::sim

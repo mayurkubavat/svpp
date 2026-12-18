@@ -4,6 +4,7 @@
 #include <chrono>
 #include <limits>
 
+#include "kernel_gate_switch_internal.hpp"
 #include "kernel_internal.hpp"
 
 namespace svpp::sim {
@@ -90,6 +91,7 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
   impl_->InitProgramAndSvaRuntime(design_);
   impl_->InitXPropRuntime(design_);
   impl_->InitGlsTiming(design_);
+  impl_->InitGateSwitch(design_);
   impl_->InitProfiler(design_, options_);
 
   const uint32_t parts = (options_.backend == BackendKind::kCpuParallel)
@@ -227,6 +229,7 @@ Status Kernel::Impl::EnsureInitialized() {
   if (gls_timing != nullptr) {
     gls_timing->InitializeAtZero(state);
   }
+  InitGateSwitchAtZero(state);
 
   initial_state = state;
   RecordClockingHistory(0, state);
@@ -845,6 +848,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
     TimeSlot slot = std::move(time_wheel.begin()->second);
     time_wheel.erase(time_wheel.begin());
     FlushGlsEventsAtTime(design, state, now);
+    FlushGateSwitchEventsAtTime(state, now);
     for (ProcessId pid : slot.wake_procs) {
       if (pid.Index() >= procs.size() || procs[pid.Index()].finished || procs[pid.Index()].killed) {
         continue;

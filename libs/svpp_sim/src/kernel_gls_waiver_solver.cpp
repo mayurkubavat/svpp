@@ -344,7 +344,19 @@ GlsTimingEngine& Kernel::Impl::EnsureGlsTimingEngine(const ir::SimDesign& design
           // Ensure the time wheel visits `target_time` so `FlushGlsEventsAtTime` runs.
           (void)time_wheel[target_time];
         },
-        [this](std::string_view msg) { stdout_buf.append(msg); });
+        [this](std::string_view msg) { stdout_buf.append(msg); },
+        [this, &design](const ir::UdpInstanceIR& inst, const Logic4& val) {
+          const bool prev = in_gls_commit_;
+          in_gls_commit_ = false;
+          if (inst.output_net.IsValid() && inst.output_driver.IsValid()) {
+            CommitNetDriverWrite(design, owner_kernel_->state_, inst.output_net, inst.output_driver,
+                                 val, ProcessId::Invalid());
+          } else {
+            CommitSignalWrite(design, owner_kernel_->state_, inst.output_sig, val,
+                              ProcessId::Invalid());
+          }
+          in_gls_commit_ = prev;
+        });
   }
   return *gls_timing;
 }
@@ -446,6 +458,10 @@ Status Kernel::LoadTfileString(std::string_view text) {
 
 const GlsTimingEngine* Kernel::GlsTiming() const noexcept {
   return impl_->gls_timing.get();
+}
+
+GlsTimingEngine* Kernel::MutableGlsTiming() {
+  return &impl_->EnsureGlsTimingEngine(design_);
 }
 
 GlsTimingStats Kernel::GlsStats() const noexcept {

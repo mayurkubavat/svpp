@@ -658,6 +658,12 @@ target_link_libraries(svpp_gls_sdf_pulse_waiver_test PRIVATE svpp::frontend svpp
 svpp_apply_test_cxx(svpp_gls_sdf_pulse_waiver_test)
 gtest_discover_tests(svpp_gls_sdf_pulse_waiver_test)
 
+add_executable(svpp_gate_switch_strength_test
+  sim/svpp_gate_switch_strength_test.cpp)
+target_link_libraries(svpp_gate_switch_strength_test PRIVATE svpp::frontend svpp::sim svpp::vpi GTest::gtest_main)
+svpp_apply_test_cxx(svpp_gate_switch_strength_test)
+gtest_discover_tests(svpp_gate_switch_strength_test)
+
 # IEEE 1735-2014 IP Protection, IEEE 1800-2023 DPI-C Re-Entrancy/Open Arrays & Mixed-Language Co-Sim
 add_executable(svpp_ip_protect_dpi_cosim_test sim/svpp_ip_protect_dpi_cosim_test.cpp)
 target_link_libraries(svpp_ip_protect_dpi_cosim_test PRIVATE

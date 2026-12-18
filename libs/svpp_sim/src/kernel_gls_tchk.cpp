@@ -50,6 +50,44 @@ void GlsTimingEngine::EvaluateTimingCheckOnRef(size_t tc_idx, StateBuffer& state
     case ir::TimingCheckKind::kHold:
     case ir::TimingCheckKind::kSkew:
       break;
+    case ir::TimingCheckKind::kTimeSkew: {
+      if (!tc.skew_ref_armed || tc.ir.remain_active_flag) {
+        tc.skew_ref_armed = true;
+        tc.skew_ref_time = now;
+        const uint64_t gen = ++tc.skew_ref_gen;
+        if (!tc.ir.event_based_flag && tc.eff_limit1_ticks >= 0) {
+          const uint64_t expire_t = now + static_cast<uint64_t>(tc.eff_limit1_ticks) + 1u;
+          skew_timers_by_time_[expire_t].push_back(
+              SkewTimerEvent{.tc_idx = tc_idx, .is_ref_arm = true, .gen = gen});
+          wake_fn_(expire_t);
+        }
+      }
+      break;
+    }
+    case ir::TimingCheckKind::kFullSkew: {
+      if (tc.skew_data_expired) {
+        tc.skew_data_expired = false;
+      } else if (tc.skew_data_armed) {
+        const int64_t diff = t_ref - static_cast<int64_t>(tc.skew_data_time);
+        if (diff > tc.eff_limit2_ticks) {
+          ReportViolation(tc_idx, state, now, diff, tc.eff_limit2_ticks,
+                          "fullskew data-to-ref violation");
+        }
+        tc.skew_data_armed = false;
+      } else if (!tc.skew_ref_armed || tc.ir.remain_active_flag) {
+        tc.skew_ref_armed = true;
+        tc.skew_ref_expired = false;
+        tc.skew_ref_time = now;
+        const uint64_t gen = ++tc.skew_ref_gen;
+        if (!tc.ir.event_based_flag && tc.eff_limit1_ticks >= 0) {
+          const uint64_t expire_t = now + static_cast<uint64_t>(tc.eff_limit1_ticks) + 1u;
+          skew_timers_by_time_[expire_t].push_back(
+              SkewTimerEvent{.tc_idx = tc_idx, .is_ref_arm = true, .gen = gen});
+          wake_fn_(expire_t);
+        }
+      }
+      break;
+    }
     case ir::TimingCheckKind::kSetupHold: {
       // IEEE 1800 §31.3.3 / §31.9 unified window: `(t_ref - setup) < t_data < (t_ref + hold)`.
       const int64_t win_lo = t_ref - tc.eff_limit1_ticks;
@@ -218,6 +256,40 @@ void GlsTimingEngine::EvaluateTimingCheckOnData(size_t tc_idx, StateBuffer& stat
       }
       break;
     }
+    case ir::TimingCheckKind::kTimeSkew: {
+      if (tc.skew_ref_armed) {
+        const int64_t diff = t_data - static_cast<int64_t>(tc.skew_ref_time);
+        if (diff > tc.eff_limit1_ticks) {
+          ReportViolation(tc_idx, state, now, diff, tc.eff_limit1_ticks, "timeskew violation");
+        }
+        tc.skew_ref_armed = false;
+      }
+      break;
+    }
+    case ir::TimingCheckKind::kFullSkew: {
+      if (tc.skew_ref_expired) {
+        tc.skew_ref_expired = false;
+      } else if (tc.skew_ref_armed) {
+        const int64_t diff = t_data - static_cast<int64_t>(tc.skew_ref_time);
+        if (diff > tc.eff_limit1_ticks) {
+          ReportViolation(tc_idx, state, now, diff, tc.eff_limit1_ticks,
+                          "fullskew ref-to-data violation");
+        }
+        tc.skew_ref_armed = false;
+      } else if (!tc.skew_data_armed || tc.ir.remain_active_flag) {
+        tc.skew_data_armed = true;
+        tc.skew_data_expired = false;
+        tc.skew_data_time = now;
+        const uint64_t gen = ++tc.skew_data_gen;
+        if (!tc.ir.event_based_flag && tc.eff_limit2_ticks >= 0) {
+          const uint64_t expire_t = now + static_cast<uint64_t>(tc.eff_limit2_ticks) + 1u;
+          skew_timers_by_time_[expire_t].push_back(
+              SkewTimerEvent{.tc_idx = tc_idx, .is_ref_arm = false, .gen = gen});
+          wake_fn_(expire_t);
+        }
+      }
+      break;
+    }
     case ir::TimingCheckKind::kNoChange: {
       if (tc.nochange_active) {
         ReportViolation(tc_idx, state, now, t_data - static_cast<int64_t>(tc.nochange_start),
@@ -310,6 +382,54 @@ uint64_t GlsTimingEngine::DelayedSignalOffsetTicks(SignalId delayed_sig) const n
   }
   const auto it = delayed_offset_by_sig_.find(delayed_sig.raw);
   return it != delayed_offset_by_sig_.end() ? it->second : 0u;
+}
+
+void GlsTimingEngine::FlushSkewTimersAtTime(StateBuffer& state, uint64_t now) {
+  const auto it = skew_timers_by_time_.find(now);
+  if (it == skew_timers_by_time_.end()) {
+    return;
+  }
+  std::vector<SkewTimerEvent> evs = std::move(it->second);
+  skew_timers_by_time_.erase(it);
+  if (disable_timing_checks_) {
+    return;
+  }
+  for (const SkewTimerEvent& ev : evs) {
+    if (ev.tc_idx >= timing_checks_.size()) {
+      continue;
+    }
+    RuntimeTimingCheck& tc = timing_checks_[ev.tc_idx];
+    if (EffectiveWaiverForScope(tc.ir.scope) == ir::TfileAction::kTcheckOff) {
+      continue;
+    }
+    if (ev.is_ref_arm) {
+      if (tc.skew_ref_armed && tc.skew_ref_gen == ev.gen) {
+        const int64_t elapsed = static_cast<int64_t>(now) - static_cast<int64_t>(tc.skew_ref_time);
+        if (elapsed > tc.eff_limit1_ticks) {
+          ++stats_.timing_checks_evaluated;
+          ReportViolation(ev.tc_idx, state, now, elapsed, tc.eff_limit1_ticks,
+                          tc.ir.kind == ir::TimingCheckKind::kFullSkew
+                              ? "fullskew ref-to-data timer violation"
+                              : "timeskew timer violation");
+        }
+        tc.skew_ref_armed = false;
+        if (tc.ir.kind == ir::TimingCheckKind::kFullSkew) {
+          tc.skew_ref_expired = true;
+        }
+      }
+    } else {
+      if (tc.skew_data_armed && tc.skew_data_gen == ev.gen) {
+        const int64_t elapsed = static_cast<int64_t>(now) - static_cast<int64_t>(tc.skew_data_time);
+        if (elapsed > tc.eff_limit2_ticks) {
+          ++stats_.timing_checks_evaluated;
+          ReportViolation(ev.tc_idx, state, now, elapsed, tc.eff_limit2_ticks,
+                          "fullskew data-to-ref timer violation");
+        }
+        tc.skew_data_armed = false;
+        tc.skew_data_expired = true;
+      }
+    }
+  }
 }
 
 }  // namespace svpp::sim

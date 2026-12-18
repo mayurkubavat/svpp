@@ -37,7 +37,9 @@ Standard IEEE 1800 C ABI header.
 
 ### `libs/svpp_vpi/include/svpp/vpi/vpi_user.h`
 
-Standard IEEE 1800 C ABI header.
+| Symbol | Description |
+| :--- | :--- |
+| `struct t_vpi_time` | — |
 
 ## Internal C++23 Library Headers
 
@@ -52,7 +54,7 @@ Summary of the acyclic library DAG under `libs/` (contributor reference; not ABI
 | `svpp_dpi` | 1 | `ScopedOpenArrayHandle`, `BoxDeleter`, `DpiLibrary`, `DpiScopeTable`, `ScopeEntry`, `ExportFullEntry`, `DpiRuntime` |
 | `svpp_fc4sc` | 1 | — |
 | `svpp_frontend` | 4 | `IpKeyRequest`, `IpKeyStore`, `ProtectedEnvelopeMeta`, `IpEncryptOptions`, `IpDecryptBufferResult`, `CompilationUnitMode`, `CompileOptions`, `CompileResult` ... |
-| `svpp_ir` | 5 | `CoverageOptionsIR`, `BinKind`, `BinRangeIR`, `TransRepeatKind`, `TransStepIR`, `WildcardPatternIR`, `BinSpecIR`, `CoverpointIR` ... |
+| `svpp_ir` | 6 | `CoverageOptionsIR`, `BinKind`, `BinRangeIR`, `TransRepeatKind`, `TransStepIR`, `WildcardPatternIR`, `BinSpecIR`, `CoverpointIR` ... |
 | `svpp_lp` | 1 | — |
 | `svpp_mcp` | 1 | `SessionFactories`, `McpServer`, `Session` |
 | `svpp_query` | 1 | `EdgeQueryKind`, `EdgeHit`, `FirstXHit`, `TraceIndex`, `WhatIfMutation`, `SignalDiff`, `WhatIfReport`, `JournalEntry` ... |

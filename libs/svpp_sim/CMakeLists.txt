@@ -29,6 +29,8 @@ add_library(
   src/kernel_gls_tchk.cpp
   src/kernel_gls_sdf_annotate.cpp
   src/kernel_gls_waiver_solver.cpp
+  src/kernel_gate_switch.cpp
+  src/kernel_gate_switch_eval.cpp
   src/kernel_hvl_stmt.cpp
   src/kernel_process_ipc.cpp
   src/kernel_safety.cpp

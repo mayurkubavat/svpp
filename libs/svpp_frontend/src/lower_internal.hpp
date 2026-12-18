@@ -123,6 +123,19 @@ class Lowerer {
  private:
   Status LowerUdpInstance(size_t parent_sidx, size_t child_sidx);
   void LowerGlsSpecifyAndUdps(std::span<const lang::Token> tokens);
+  void IndexDelayTokens(std::span<const lang::Token> tokens);
+  [[nodiscard]] ir::DelayTuple ExtractDelayTupleAfterLoc(SourceLoc loc, size_t sidx,
+                                                         bool stop_at_lparen_non_strength) const;
+  Status ResolveSignalBitRef(size_t sidx, const lang::Expr& expr, bool ensure_net,
+                             ir::SignalBitRef& out);
+  void RegisterDriverStrengthDelay(NetId net, DriverId driver, SignalId direct_sig, ProcessId proc,
+                                   ScopeId scope, std::string prim_name,
+                                   const lang::DriveStrengthSpec& drive_str, ir::DelayTuple delays,
+                                   double scale);
+  Status LowerSwitchOrPullInst(size_t sidx, const lang::GateInstDecl& gate);
+  Status LowerScopeAliases(size_t sidx);
+  void LowerNetStrengthAndDelays();
+  void AttachUdpDelaysAndNets();
   [[nodiscard]] bool Recovering() const noexcept { return diags_ != nullptr; }
   void RecordLowerError(const Error& err, DiagnosticCode code = DiagnosticCode::kElabGeneral,
                         uint32_t span_len = 1) const;
@@ -788,6 +801,8 @@ class Lowerer {
   std::unordered_map<std::string, uint32_t> seq_event_monitors_;
   std::unordered_map<std::string, ir::TimescaleInfo> element_timescales_;
   std::optional<ir::TimescaleInfo> unit_timescale_;
+  std::span<const lang::Token> tokens_;
+  std::unordered_map<uint64_t, size_t> token_idx_by_loc_;
 };
 
 /// Expands grouped transition sequence repetitions `(seq)[*m[:n]]` inside covergroup bins.

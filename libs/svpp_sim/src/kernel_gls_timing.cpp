@@ -81,7 +81,8 @@ namespace {
 
 GlsTimingEngine::GlsTimingEngine(const ir::SimDesign& design, const GlsTimingOptions& opts,
                                  const std::vector<std::string>& plusargs, CommitSignalFn commit_fn,
-                                 ScheduleWakeFn wake_fn, EmitStdoutFn stdout_fn)
+                                 ScheduleWakeFn wake_fn, EmitStdoutFn stdout_fn,
+                                 CommitUdpFn commit_udp_fn)
     : design_(design),
       opts_(opts),
       corner_(opts.corner),
@@ -90,6 +91,7 @@ GlsTimingEngine::GlsTimingEngine(const ir::SimDesign& design, const GlsTimingOpt
       disable_timing_checks_(opts.disable_timing_checks),
       transport_path_delays_(opts.transport_path_delays),
       commit_fn_(std::move(commit_fn)),
+      commit_udp_fn_(std::move(commit_udp_fn)),
       wake_fn_(std::move(wake_fn)),
       stdout_fn_(std::move(stdout_fn)) {
   ApplyPlusargs(plusargs);
@@ -277,7 +279,11 @@ void GlsTimingEngine::InitializeAtZero(StateBuffer& state) {
     if (def.is_sequential) {
       Logic4 qv = Logic4::Zero(1, false);
       qv.SetBit(0, udp_states_[ui]);
-      commit_fn_(inst.output_sig, qv);
+      if (commit_udp_fn_) {
+        commit_udp_fn_(inst, qv);
+      } else {
+        commit_fn_(inst.output_sig, qv);
+      }
     } else {
       EvalUdpInstance(ui, state, std::nullopt, Bit4::kX, Bit4::kX, 0u);
     }
@@ -394,7 +400,21 @@ void GlsTimingEngine::EvalUdpInstance(size_t udp_idx, StateBuffer& state,
     }
     Logic4 out_v = Logic4::Zero(1, false);
     out_v.SetBit(0, result);
-    commit_fn_(inst.output_sig, out_v);
+    if (!inst.delays.Empty() && delay_mode_ != GlsDelayMode::kZero) {
+      const auto prev = state.ReadEffective(inst.output_sig);
+      const Bit4 prev_b = (prev.has_value() && prev->Width() > 0u) ? prev->Bit(0) : Bit4::kX;
+      const uint64_t dt = RoundToNonNegTicks(inst.delays.SelectTransition(prev_b, result, corner_) *
+                                             inst.unit_to_precision_scale);
+      if (dt > 0u) {
+        ScheduleTimedCommit(inst.output_sig, now + dt, out_v, now, false, false);
+        return;
+      }
+    }
+    if (commit_udp_fn_) {
+      commit_udp_fn_(inst, out_v);
+    } else {
+      commit_fn_(inst.output_sig, out_v);
+    }
     return;
   }
 
@@ -450,7 +470,19 @@ void GlsTimingEngine::EvalUdpInstance(size_t udp_idx, StateBuffer& state,
     udp_states_[udp_idx] = next_q;
     Logic4 out_v = Logic4::Zero(1, false);
     out_v.SetBit(0, next_q);
-    commit_fn_(inst.output_sig, out_v);
+    if (!inst.delays.Empty() && delay_mode_ != GlsDelayMode::kZero) {
+      const uint64_t dt = RoundToNonNegTicks(inst.delays.SelectTransition(cur_q, next_q, corner_) *
+                                             inst.unit_to_precision_scale);
+      if (dt > 0u) {
+        ScheduleTimedCommit(inst.output_sig, now + dt, out_v, now, false, false);
+        return;
+      }
+    }
+    if (commit_udp_fn_) {
+      commit_udp_fn_(inst, out_v);
+    } else {
+      commit_fn_(inst.output_sig, out_v);
+    }
   }
 }
 
@@ -682,7 +714,7 @@ bool GlsTimingEngine::InterceptTimedWrite(StateBuffer& state, SignalId sig, cons
 }
 
 void GlsTimingEngine::FlushEventsAtTime(StateBuffer& state, uint64_t now) {
-  (void)state;
+  FlushSkewTimersAtTime(state, now);
   // 1. Deliver §31.9 delayed-wire events scheduled for `now`.
   if (const auto dit = delayed_wire_events_by_time_.find(now);
       dit != delayed_wire_events_by_time_.end()) {

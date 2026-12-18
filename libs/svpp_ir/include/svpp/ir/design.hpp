@@ -33,6 +33,7 @@
 #include "svpp/base/logic4.hpp"
 #include "svpp/ir/cov.hpp"
 #include "svpp/ir/crv.hpp"
+#include "svpp/ir/gate_switch.hpp"
 #include "svpp/ir/gls_timing.hpp"
 
 namespace svpp::ir {
@@ -1570,6 +1571,7 @@ struct SimDesign {
   std::vector<SimConcurrentAssert> assertions;
   std::vector<SimProcess> processes;
   GlsTimingIR gls;
+  GateSwitchIR gate_switch;
 
   std::unordered_map<std::string, SignalId> signal_by_path;
   std::unordered_map<std::string, ArrayId> array_by_path;

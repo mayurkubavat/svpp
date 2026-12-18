@@ -384,7 +384,7 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
     }
   }
 
-  // 4. Lower gate primitives (`bufif1`, `bufif0`, `notif1`, `notif0`, `and`, `or`, ...).
+  // 4. Lower gate, switch & pull primitives (`bufif1`, `and`, `nmos`, `tran`, `pullup`, ...).
   for (size_t gi = 0; gi < elab.gates.size(); ++gi) {
     const lang::GateInstDecl* gate = elab.gates[gi];
     const lang::GenerateContext* gctx =
@@ -396,6 +396,14 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
       }
       RecordLowerError(st.error());
     }
+  }
+
+  // 4a. Lower IEEE 1800-2023 §10.11 net `alias` statements.
+  if (auto st = LowerScopeAliases(sidx); !st.has_value()) {
+    if (!Recovering()) {
+      return std::unexpected(std::move(st).error());
+    }
+    RecordLowerError(st.error());
   }
 
   // 5. Lower procedural processes (`initial`, `final`, `always`, `always_ff`, `always_comb`).
@@ -522,9 +530,26 @@ void Lowerer::AddLvalContAssign(ScopeId scope, ir::IrLvalue lhs, ir::IrExprPtr r
 
 Status Lowerer::LowerContinuousAssign(size_t sidx, const lang::ContinuousAssignDecl& ca) {
   const ScopeContext& ctx = scopes_[sidx];
+  const size_t proc_start = design_.processes.size();
+  const ir::SimScope& sc = design_.scopes[ctx.scope_id.Index()];
+  const int32_t scope_unit = sc.has_timescale ? sc.timescale.unit_exp : design_.timescale.unit_exp;
+  const double scale =
+      std::pow(10.0, static_cast<double>(scope_unit - design_.timescale.precision_exp));
+  const ir::DelayTuple ca_delays =
+      ExtractDelayTupleAfterLoc(ca.loc, sidx, /*stop_at_lparen_non_strength=*/true);
 
   // Check if LHS is an `inout` aliased port (whole vector, slice, or bit-select).
   if (auto st = TryLowerInoutAssign(sidx, ca); st.has_value()) {
+    if (st->has_value() && (!ca.drive_strength.Empty() || !ca_delays.Empty())) {
+      for (size_t pi = proc_start; pi < design_.processes.size(); ++pi) {
+        const ir::SimProcess& p = design_.processes[pi];
+        if (p.cont_net_target.has_value()) {
+          RegisterDriverStrengthDelay(p.cont_net_target->net, p.cont_net_target->driver,
+                                      SignalId::Invalid(), p.id, ctx.scope_id, "assign",
+                                      ca.drive_strength, ca_delays, scale);
+        }
+      }
+    }
     return std::move(*st);
   }
 
@@ -532,10 +557,32 @@ Status Lowerer::LowerContinuousAssign(size_t sidx, const lang::ContinuousAssignD
   const lang::ResolvedType* struct_hint = InferLhsStructType(*ca.lhs, sidx, nullptr);
   SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr rhs, LowerExpr(*ca.rhs, sidx, nullptr, struct_hint, ""));
   AddLvalContAssign(ctx.scope_id, std::move(lhs), std::move(rhs), ca.loc);
+  if ((!ca.drive_strength.Empty() || !ca_delays.Empty()) && design_.processes.size() > proc_start) {
+    const ir::SimProcess& p = design_.processes.back();
+    NetId nid = NetId::Invalid();
+    DriverId did = DriverId::Invalid();
+    SignalId direct_sig = SignalId::Invalid();
+    if (p.cont_net_target.has_value()) {
+      nid = p.cont_net_target->net;
+      did = p.cont_net_target->driver;
+    } else if (p.body != nullptr) {
+      if (const auto* as = std::get_if<ir::AssignIrStmt>(&p.body->node); as != nullptr) {
+        if (const auto* sl = std::get_if<ir::SignalLval>(&as->lhs.target); sl != nullptr) {
+          direct_sig = sl->signal;
+        }
+      }
+    }
+    RegisterDriverStrengthDelay(nid, did, direct_sig, p.id, ctx.scope_id, "assign",
+                                ca.drive_strength, ca_delays, scale);
+  }
   return OkStatus();
 }
 
 Status Lowerer::LowerGateInst(size_t sidx, const lang::GateInstDecl& gate) {
+  if (gate.kind == lang::GateKind::kSwitchUni || gate.kind == lang::GateKind::kSwitchBidi ||
+      gate.kind == lang::GateKind::kPull) {
+    return LowerSwitchOrPullInst(sidx, gate);
+  }
   if (gate.terminals.size() < 2) {
     return std::unexpected(Error::Make(ErrorCode::kElaboration,
                                        "gate primitive requires at least 2 terminals", gate.loc));
@@ -544,6 +591,14 @@ Status Lowerer::LowerGateInst(size_t sidx, const lang::GateInstDecl& gate) {
   const ir::SimGateKind gk = ConvertGateKind(gate.kind);
   const bool is_tristate = (gk == ir::SimGateKind::kBufif0 || gk == ir::SimGateKind::kBufif1 ||
                             gk == ir::SimGateKind::kNotif0 || gk == ir::SimGateKind::kNotif1);
+  const ir::SimScope& sc = design_.scopes[ctx.scope_id.Index()];
+  const int32_t scope_unit = sc.has_timescale ? sc.timescale.unit_exp : design_.timescale.unit_exp;
+  const double scale =
+      std::pow(10.0, static_cast<double>(scope_unit - design_.timescale.precision_exp));
+  const ir::DelayTuple gate_delays =
+      ExtractDelayTupleAfterLoc(gate.loc, sidx, /*stop_at_lparen_non_strength=*/true);
+  const std::string prim_label = gate.inst_name.empty() ? gate.primitive_kw : gate.inst_name;
+  const size_t proc_start = design_.processes.size();
 
   uint32_t gate_width = 1;
   if (gate.array_range.has_value() && gate.array_range->msb != nullptr &&
@@ -555,6 +610,16 @@ Status Lowerer::LowerGateInst(size_t sidx, const lang::GateInstDecl& gate) {
 
   // Check if terminal[0] (output) is an `inout` aliased port (whole vector or bit-select).
   if (auto st = TryLowerInoutGate(sidx, gate, gk, is_tristate); st.has_value()) {
+    if (st->has_value() && (!gate.drive_strength.Empty() || !gate_delays.Empty())) {
+      for (size_t pi = proc_start; pi < design_.processes.size(); ++pi) {
+        const ir::SimProcess& p = design_.processes[pi];
+        if (p.gate_spec.has_value() && p.gate_spec->net_target.has_value()) {
+          RegisterDriverStrengthDelay(p.gate_spec->net_target->net, p.gate_spec->net_target->driver,
+                                      SignalId::Invalid(), p.id, ctx.scope_id, prim_label,
+                                      gate.drive_strength, gate_delays, scale);
+        }
+      }
+    }
     return std::move(*st);
   }
 
@@ -610,8 +675,19 @@ Status Lowerer::LowerGateInst(size_t sidx, const lang::GateInstDecl& gate) {
   proc.scope = ctx.scope_id;
   proc.kind = ir::SimProcessKind::kGatePrimitive;
   proc.loc = gate.loc;
+  const NetId drv_net = spec.net_target.has_value() ? spec.net_target->net : NetId::Invalid();
+  const DriverId drv_id =
+      spec.net_target.has_value() ? spec.net_target->driver : DriverId::Invalid();
+  SignalId direct_sig = SignalId::Invalid();
+  if (!drv_net.IsValid() && spec.direct_target.has_value()) {
+    if (const auto* sl = std::get_if<ir::SignalLval>(&spec.direct_target->target); sl != nullptr) {
+      direct_sig = sl->signal;
+    }
+  }
   proc.gate_spec = std::move(spec);
   design_.processes.push_back(std::move(proc));
+  RegisterDriverStrengthDelay(drv_net, drv_id, direct_sig, design_.processes.back().id,
+                              ctx.scope_id, prim_label, gate.drive_strength, gate_delays, scale);
   return OkStatus();
 }
 

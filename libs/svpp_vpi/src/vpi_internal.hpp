@@ -26,6 +26,9 @@ enum class HandleKind : uint8_t {
   kConstInt,
   kIterator,
   kCallback,
+  kModPath,
+  kTchk,
+  kPrimitive,
 };
 
 struct HandleObj {
@@ -89,6 +92,14 @@ struct RegisteredCb {
 uint64_t ReadVpiTime(p_vpi_time tp) noexcept;
 void FillVpiValue(const Logic4& lv, p_vpi_value value_p, bool is_real, VpiSession::Impl& ctx);
 Logic4 DecodeVpiValue(p_vpi_value value_p, uint32_t width, bool is_signed, bool is_real);
+void CollectDelayIterItems(VpiSession::Impl& ctx, PLI_INT32 type, ScopeId scope_id,
+                           std::vector<vpiHandle>& items);
+std::optional<PLI_INT32> GetDelayObjIntProp(VpiSession::Impl& ctx, const HandleObj& obj,
+                                            PLI_INT32 property);
+std::optional<PLI_BYTE8*> GetDelayObjStrProp(VpiSession::Impl& ctx, const HandleObj& obj,
+                                             PLI_INT32 property);
+bool TryFillSignalStrengthVal(VpiSession::Impl& ctx, SignalId sig, uint32_t bit,
+                              p_vpi_value value_p);
 
 /// Encodes `(ArrayId, linear_idx)` into a single 64-bit lookup key.
 inline constexpr uint64_t MakeArrayWatchKey(uint32_t arr_idx, uint32_t linear_idx) noexcept {
@@ -179,6 +190,8 @@ struct VpiSession::Impl final : public sim::PhaseHook, public sim::VpiCheckpoint
   size_t str_ring_pos = 0;
   std::array<std::vector<s_vpi_vecval_vpi>, kVecRingSize> vec_ring;
   size_t vec_ring_pos = 0;
+  std::array<s_vpi_strengthval, kStrRingSize> strength_ring{};
+  size_t strength_ring_pos = 0;
 
   // Persistent simulator info for `vpi_get_vlog_info` (never evicted by scratch rings).
   std::string product_name = "svpp";

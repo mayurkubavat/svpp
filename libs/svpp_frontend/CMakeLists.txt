@@ -43,6 +43,7 @@ add_library(
   src/upf_builtin_pkg.cpp
   src/gls_udp_lower.cpp
   src/gls_sdf_timing.cpp
+  src/lower_gate_switch.cpp
   src/ip_protect_1735.cpp
   src/ip_protect_crypto.cpp
   src/separate_compile.cpp
