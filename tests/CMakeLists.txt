@@ -50,6 +50,13 @@ target_link_libraries(svpp_sched_sva_ieee_test PRIVATE svpp::frontend svpp::sim 
 svpp_apply_test_cxx(svpp_sched_sva_ieee_test)
 gtest_discover_tests(svpp_sched_sva_ieee_test)
 
+add_executable(svpp_m22_sched_force_program_test
+  sim/svpp_m22_sched_force_program_test.cpp
+  sim/svpp_m22_force_clocking_ipc_test.cpp)
+target_link_libraries(svpp_m22_sched_force_program_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_m22_sched_force_program_test)
+gtest_discover_tests(svpp_m22_sched_force_program_test)
+
 add_executable(svpp_real_ip_uvm_gate_test sim/svpp_real_ip_uvm_gate_test.cpp)
 target_link_libraries(svpp_real_ip_uvm_gate_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
 svpp_apply_test_cxx(svpp_real_ip_uvm_gate_test)

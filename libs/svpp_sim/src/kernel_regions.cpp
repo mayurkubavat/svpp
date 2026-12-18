@@ -445,6 +445,9 @@ void Kernel::Impl::ExecProgramExit(const ir::SimDesign& design, ProcessId pid) {
     if (!program_scope_exited[prog_scope.Index()]) {
       program_scope_exited[prog_scope.Index()] = true;
       for (size_t i = 0; i < procs.size(); ++i) {
+        if (i < design.processes.size() && design.processes[i].kind == ir::SimProcessKind::kFinal) {
+          continue;
+        }
         if (procs[i].program_scope == prog_scope && !procs[i].finished) {
           KillProcess(ProcessId(static_cast<uint32_t>(i)));
         }
@@ -455,7 +458,8 @@ void Kernel::Impl::ExecProgramExit(const ir::SimDesign& design, ProcessId pid) {
   }
 
   // IEEE 1800 §24.7: when all programs have exited and no design `initial` processes remain live,
-  // execute an implicit `$finish`.
+  // schedule an implicit `$finish` after the current time slot settles (so Re-NBA, Active
+  // loopback, and Postponed `$strobe`/`$monitor`/`assert final` complete cleanly).
   if (all_program_scopes.empty()) {
     return;
   }
@@ -474,27 +478,96 @@ void Kernel::Impl::ExecProgramExit(const ir::SimDesign& design, ProcessId pid) {
     }
   }
   if (!any_design_initial_alive) {
-    stop_requested = true;
+    pending_implicit_finish = true;
   }
 }
 
 void Kernel::Impl::CheckProgramAutoExit(const ir::SimDesign& design, ProcessId finished_pid) {
-  if (finished_pid.Index() >= procs.size()) {
+  if (finished_pid.Index() >= procs.size() || all_program_scopes.empty()) {
     return;
   }
   const ScopeId prog_scope = procs[finished_pid.Index()].program_scope;
-  if (!prog_scope.IsValid() || prog_scope.Index() >= program_scope_exited.size() ||
-      program_scope_exited[prog_scope.Index()]) {
+  if (prog_scope.IsValid() && prog_scope.Index() < program_scope_exited.size() &&
+      !program_scope_exited[prog_scope.Index()]) {
+    for (size_t i = 0; i < design.processes.size() && i < procs.size(); ++i) {
+      if (procs[i].program_scope == prog_scope &&
+          design.processes[i].kind == ir::SimProcessKind::kInitial && !procs[i].finished &&
+          !procs[i].killed) {
+        return;
+      }
+    }
+    ExecProgramExit(design, finished_pid);
     return;
   }
+
+  // If a module `initial` finished after all programs already exited, check implicit `$finish`.
+  for (ScopeId ps : all_program_scopes) {
+    if (ps.Index() < program_scope_exited.size() && !program_scope_exited[ps.Index()]) {
+      return;
+    }
+  }
   for (size_t i = 0; i < design.processes.size() && i < procs.size(); ++i) {
-    if (procs[i].program_scope == prog_scope &&
+    if (!design.processes[i].is_reactive &&
         design.processes[i].kind == ir::SimProcessKind::kInitial && !procs[i].finished &&
         !procs[i].killed) {
       return;
     }
   }
-  ExecProgramExit(design, finished_pid);
+  pending_implicit_finish = true;
+}
+
+bool Kernel::Impl::PollCondWaiters(const ir::SimDesign& design, const StateBuffer& state,
+                                   uint64_t now) {
+  if (cond_waiters.empty()) {
+    return false;
+  }
+  std::vector<ProcessId> still_waiting;
+  still_waiting.reserve(cond_waiters.size());
+  bool any_woke = false;
+  const std::vector<ProcessId> snap_waiters = std::move(cond_waiters);
+  cond_waiters.clear();
+  for (const ProcessId wpid : snap_waiters) {
+    if (wpid.Index() >= procs.size() || procs[wpid.Index()].killed ||
+        procs[wpid.Index()].frames.empty()) {
+      continue;
+    }
+    const ExecFrame& topf = procs[wpid.Index()].frames.back();
+    if (topf.kind != ExecFrame::Kind::kStmt || topf.stmt == nullptr) {
+      continue;
+    }
+    const auto* wc = std::get_if<ir::WaitCondIrStmt>(&topf.stmt->node);
+    if (wc == nullptr || wc->cond == nullptr) {
+      continue;
+    }
+    const ObjectId saved_this = current_this_;
+    const ProcessId saved_proc = current_proc_;
+    const auto* saved_metas = current_local_metas_;
+    const std::vector<Logic4>* saved_base = current_locals_base_;
+    std::vector<uint32_t>* saved_shared = current_shared_cells_;
+    current_this_ = procs[wpid.Index()].current_this;
+    current_proc_ = wpid;
+    current_local_metas_ = ActiveLocalMetasForProc(design, wpid);
+    current_locals_base_ = &procs[wpid.Index()].locals;
+    current_shared_cells_ = &procs[wpid.Index()].shared_local_cells;
+    const EvalVal cv = EvalExpr(design, state, *wc->cond, procs[wpid.Index()].locals, now, 0);
+    current_shared_cells_ = saved_shared;
+    current_locals_base_ = saved_base;
+    current_local_metas_ = saved_metas;
+    current_this_ = saved_this;
+    current_proc_ = saved_proc;
+    if (cv.logic.IsTrue()) {
+      if (procs[wpid.Index()].suspended) {
+        procs[wpid.Index()].resume_pending = true;
+      } else {
+        EnqueueActive(wpid);
+        any_woke = true;
+      }
+    } else {
+      still_waiting.push_back(wpid);
+    }
+  }
+  cond_waiters = std::move(still_waiting);
+  return any_woke;
 }
 
 Result<bool> Kernel::Impl::StepReactiveRegionSet(const ir::SimDesign& design, StateBuffer& state,

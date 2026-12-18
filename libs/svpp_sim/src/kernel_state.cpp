@@ -192,6 +192,8 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
                               owner_kernel_->now_);
     ReevalProcAssignsOnDepChange(owner_kernel_->design_, owner_kernel_->state_, sig,
                                  owner_kernel_->now_);
+    ReevalDynamicForcesOnDepChange(owner_kernel_->design_, owner_kernel_->state_, sig,
+                                   owner_kernel_->now_);
   }
 
   // Wake dynamic event waiters (`@(posedge clk)`, `@(negedge rst)`, `@(*)`).

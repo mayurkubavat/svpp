@@ -116,11 +116,14 @@ void Kernel::Impl::OnClockingEventsForSignal(const ir::SimDesign& design, StateB
             ScheduleClockingSkewWrite(design, state, pd.target_sig, std::move(pd.value),
                                       pd.output_skew, now, pd.driver);
           } else {
-            nba_signal_queue.push_back(NbaSignalWrite{.sig = pd.target_sig,
-                                                      .slice_lsb = std::nullopt,
-                                                      .slice_width = 0,
-                                                      .value = std::move(pd.value),
-                                                      .driver = pd.driver});
+            const bool is_re = pd.driver.IsValid() && pd.driver.Index() < procs.size() &&
+                               procs[pd.driver.Index()].is_reactive;
+            auto& q = is_re ? re_nba_signal_queue : nba_signal_queue;
+            q.push_back(NbaSignalWrite{.sig = pd.target_sig,
+                                       .slice_lsb = std::nullopt,
+                                       .slice_width = 0,
+                                       .value = std::move(pd.value),
+                                       .driver = pd.driver});
           }
           continue;
         }
@@ -285,11 +288,14 @@ bool Kernel::Impl::CommitClockingObjFieldWrite(const ir::SimDesign& design, Stat
       if (oskew > 0u) {
         ScheduleClockingSkewWrite(design, state, sit->second, rhs, oskew, now, driver);
       } else if (is_nba) {
-        nba_signal_queue.push_back(NbaSignalWrite{.sig = sit->second,
-                                                  .slice_lsb = std::nullopt,
-                                                  .slice_width = 0,
-                                                  .value = rhs,
-                                                  .driver = driver});
+        const bool is_re =
+            driver.IsValid() && driver.Index() < procs.size() && procs[driver.Index()].is_reactive;
+        auto& q = is_re ? re_nba_signal_queue : nba_signal_queue;
+        q.push_back(NbaSignalWrite{.sig = sit->second,
+                                   .slice_lsb = std::nullopt,
+                                   .slice_width = 0,
+                                   .value = rhs,
+                                   .driver = driver});
       } else {
         CommitSignalWrite(design, state, sit->second, rhs, driver);
       }
@@ -372,11 +378,14 @@ void Kernel::Impl::ScheduleIntraCycleDrive(const ir::SimDesign& design, StateBuf
     if (oskew > 0u) {
       ScheduleClockingSkewWrite(design, state, target_sig, rhs, oskew, now, driver);
     } else {
-      nba_signal_queue.push_back(NbaSignalWrite{.sig = target_sig,
-                                                .slice_lsb = std::nullopt,
-                                                .slice_width = 0,
-                                                .value = rhs,
-                                                .driver = driver});
+      const bool is_re =
+          driver.IsValid() && driver.Index() < procs.size() && procs[driver.Index()].is_reactive;
+      auto& q = is_re ? re_nba_signal_queue : nba_signal_queue;
+      q.push_back(NbaSignalWrite{.sig = target_sig,
+                                 .slice_lsb = std::nullopt,
+                                 .slice_width = 0,
+                                 .value = rhs,
+                                 .driver = driver});
     }
     return;
   }

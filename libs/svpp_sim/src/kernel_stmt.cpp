@@ -308,12 +308,12 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
             }
           } else if constexpr (std::is_same_v<T, ir::ForceReleaseIrStmt>) {
             if (node.kind == ir::ForceReleaseIrStmt::Kind::kForce && node.rhs != nullptr) {
-              const EvalVal v =
-                  EvalExpr(design, state, *node.rhs, procs[pid.Index()].locals, now, 0);
-              const Status f_st = ApplyForce(design, state, node.signal, v.logic, pid);
+              const Status f_st =
+                  ApplySvForce(design, state, node, procs[pid.Index()].locals, now, pid);
               (void)f_st;
             } else if (node.kind == ir::ForceReleaseIrStmt::Kind::kRelease) {
-              const Status r_st = ApplyRelease(design, state, node.signal, pid);
+              const Status r_st =
+                  ApplySvRelease(design, state, node, procs[pid.Index()].locals, now, pid);
               (void)r_st;
             } else if (node.kind == ir::ForceReleaseIrStmt::Kind::kAssign && node.rhs != nullptr) {
               ApplyProcAssign(design, state, node.signal, node.rhs.get(), node.rhs_reads,

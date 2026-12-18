@@ -44,8 +44,8 @@ std::optional<Lowerer::StructFieldChain> Lowerer::TryResolveStructMemberChain(
     }
   }
   if ((root_rt == nullptr || root_rt->struct_fields.empty()) && chain.size() >= 2u) {
-    // IEEE 1800-2023 §7.2.1/§25.9: Struct signal inside child interface (`u_if.bus.hi`) or
-    // virtual interface (`vif.rx_pkt.data0`, `obj.vif.bus.hi`).
+    // IEEE 1800-2023 §7.2.1/§25.9: Struct signal inside child interface (`u_if.bus.hi`),
+    // virtual interface (`vif.rx_pkt.data0`), or hierarchical XMR (`dut.sub.pkt.tag`).
     if (const auto if_sidx = FindInterfaceScopeForExpr(*cur, sidx, fb); if_sidx.has_value()) {
       const auto& stypes = scopes_[*if_sidx].signal_types;
       if (const auto sit = stypes.find(std::string(chain[0]));
@@ -53,6 +53,23 @@ std::optional<Lowerer::StructFieldChain> Lowerer::TryResolveStructMemberChain(
         root_expr = nodes[0];
         root_rt = &sit->second;
         chain_start = 1u;
+      }
+    }
+    if (root_rt == nullptr || root_rt->struct_fields.empty()) {
+      for (size_t split = 0u; split + 1u < chain.size(); ++split) {
+        const lang::Expr* scope_e = (split == 0u) ? cur : nodes[split - 1u];
+        const auto target_sidx = ResolveHierarchicalScopeTarget(*scope_e, sidx, fb);
+        if (!target_sidx.has_value() || *target_sidx >= scopes_.size()) {
+          continue;
+        }
+        const auto& stypes = scopes_[*target_sidx].signal_types;
+        if (const auto sit = stypes.find(std::string(chain[split]));
+            sit != stypes.end() && !sit->second.struct_fields.empty()) {
+          root_expr = nodes[split];
+          root_rt = &sit->second;
+          chain_start = split + 1u;
+          break;
+        }
       }
     }
   }
@@ -206,11 +223,16 @@ const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
           }
         }
       }
-      if (fb != nullptr) {
-        if (const auto tit = fb->type_by_name.find(aid->name);
-            tit != fb->type_by_name.end() && !tit->second.struct_fields.empty()) {
-          return &tit->second;
-        }
+    }
+  }
+  // Hierarchical packed struct signal (`u_dut.u_sub.pkt`).
+  if (const auto* mem = std::get_if<lang::MemberExpr>(&expr.node);
+      mem != nullptr && mem->base != nullptr) {
+    if (const auto target_sidx = ResolveHierarchicalScopeTarget(*mem->base, sidx, fb);
+        target_sidx.has_value() && *target_sidx < scopes_.size()) {
+      const auto& stypes = scopes_[*target_sidx].signal_types;
+      if (const auto sit = stypes.find(mem->member); sit != stypes.end()) {
+        return &sit->second;
       }
     }
   }
@@ -337,23 +359,8 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
     if (auto cb_or_arr = TryLowerClockingOrArrayLvalue(expr, sidx, fb); cb_or_arr.has_value()) {
       return std::move(*cb_or_arr);
     }
-    if (const auto* bid = std::get_if<lang::IdentExpr>(&mem->base->node);
-        bid != nullptr && sidx.has_value()) {
-      // Direct child interface signal (`u_if.data = 8'h55`).
-      if (const auto cit = scopes_[*sidx].child_scopes.find(bid->name);
-          cit != scopes_[*sidx].child_scopes.end()) {
-        const ScopeContext& cctx = scopes_[cit->second];
-        if (const auto sit = cctx.signals.find(mem->member); sit != cctx.signals.end()) {
-          const ir::SimSignal& s = design_.signals[sit->second.Index()];
-          return ir::IrLvalue{
-              .target = ir::SignalLval{.signal = sit->second, .slice = std::nullopt},
-              .width = s.width,
-              .is_signed = s.is_signed,
-              .four_state = s.four_state,
-              .hvl_kind = s.hvl_kind,
-          };
-        }
-      }
+    if (auto hier_lv = TryLowerHierarchicalSignalLvalue(*mem, sidx, fb); hier_lv.has_value()) {
+      return std::move(*hier_lv);
     }
     const std::string eff_pkg =
         !current_pkg_ctx_.empty()

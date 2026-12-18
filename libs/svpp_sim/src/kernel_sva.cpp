@@ -205,6 +205,20 @@ void Kernel::Impl::ExecSvaActionStmt(const ir::SimDesign& design, StateBuffer& s
     std::vector<Logic4> locs = locs_ref;
     const EvalVal rv = EvalExpr(design, state, *asgn->rhs, locs, now, 0, asgn->lhs.width);
     CommitBlockingLvalue(design, state, asgn->lhs, rv.logic, locs, now, ProcessId::Invalid());
+  } else if (const auto* trig = std::get_if<ir::TriggerEventIrStmt>(&stmt->node); trig != nullptr) {
+    uint32_t h = 0u;
+    if (trig->event_sig.IsValid()) {
+      h = static_cast<uint32_t>(
+          state.ReadEffective(trig->event_sig).value_or(Logic4::Zero(64)).ToU64().value_or(0));
+    } else if (trig->event_expr != nullptr) {
+      const EvalVal ev_v = EvalExpr(design, state, *trig->event_expr, locs_ref, now, 0);
+      h = static_cast<uint32_t>(ev_v.logic.ToU64().value_or(0));
+    }
+    if (trig->non_blocking) {
+      re_nba_event_triggers.push_back(h);
+    } else {
+      TriggerEventHandle(h, now);
+    }
   }
 }
 

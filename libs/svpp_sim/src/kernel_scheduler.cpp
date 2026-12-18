@@ -227,6 +227,7 @@ Status Kernel::Impl::RunFinalBlocksIfNeeded() {
         pending_stop.reset();
         ProcRuntime& pr = procs[proc.id.Index()];
         pr.finished = false;
+        pr.killed = false;
         pr.frames.push_back(ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = proc.body.get()});
         SVPP_RETURN_IF_ERROR(RunProceduralProcess(design, state, proc.id, owner_kernel_->now_,
                                                   owner_kernel_->options_.work_dir));
@@ -566,56 +567,8 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
       }
 
       // 1b. Re-evaluate level-sensitive `wait (expr)` waiters (IEEE 1800-2023 §9.4.3).
-      if (!cond_waiters.empty()) {
-        std::vector<ProcessId> still_waiting;
-        still_waiting.reserve(cond_waiters.size());
-        bool any_woke = false;
-        const std::vector<ProcessId> snap_waiters = std::move(cond_waiters);
-        cond_waiters.clear();
-        for (const ProcessId wpid : snap_waiters) {
-          if (wpid.Index() >= procs.size() || procs[wpid.Index()].killed ||
-              procs[wpid.Index()].frames.empty()) {
-            continue;
-          }
-          const ExecFrame& topf = procs[wpid.Index()].frames.back();
-          if (topf.kind != ExecFrame::Kind::kStmt || topf.stmt == nullptr) {
-            continue;
-          }
-          const auto* wc = std::get_if<ir::WaitCondIrStmt>(&topf.stmt->node);
-          if (wc == nullptr || wc->cond == nullptr) {
-            continue;
-          }
-          const ObjectId saved_this = current_this_;
-          const ProcessId saved_proc = current_proc_;
-          const auto* saved_metas = current_local_metas_;
-          const std::vector<Logic4>* saved_base = current_locals_base_;
-          std::vector<uint32_t>* saved_shared = current_shared_cells_;
-          current_this_ = procs[wpid.Index()].current_this;
-          current_proc_ = wpid;
-          current_local_metas_ = ActiveLocalMetasForProc(design, wpid);
-          current_locals_base_ = &procs[wpid.Index()].locals;
-          current_shared_cells_ = &procs[wpid.Index()].shared_local_cells;
-          const EvalVal cv = EvalExpr(design, state, *wc->cond, procs[wpid.Index()].locals, now, 0);
-          current_shared_cells_ = saved_shared;
-          current_locals_base_ = saved_base;
-          current_local_metas_ = saved_metas;
-          current_this_ = saved_this;
-          current_proc_ = saved_proc;
-          if (cv.logic.IsTrue()) {
-            if (procs[wpid.Index()].suspended) {
-              procs[wpid.Index()].resume_pending = true;
-            } else {
-              EnqueueActive(wpid);
-              any_woke = true;
-            }
-          } else {
-            still_waiting.push_back(wpid);
-          }
-        }
-        cond_waiters = std::move(still_waiting);
-        if (any_woke) {
-          continue;
-        }
+      if (PollCondWaiters(design, state, now)) {
+        continue;
       }
 
       // 2. INACTIVE REGION (`#0` resumptions)
@@ -666,6 +619,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
       }
       if (!pending_sva_ticks.empty()) {
         EvaluatePendingSvaTicks(design, state, now);
+        (void)PollCondWaiters(design, state, now);
       }
       if (!pending_cov_samples.empty()) {
         std::vector<uint32_t> cov_handles = std::move(pending_cov_samples);
@@ -693,6 +647,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
         break;
       }
       if (ran_reactive) {
+        (void)PollCondWaiters(design, state, now);
         continue;
       }
 
@@ -780,6 +735,9 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
       settled_this_iter = true;
     }
 
+    if (pending_implicit_finish) {
+      stop_requested = true;
+    }
     if (stop_requested) {
       break;
     }

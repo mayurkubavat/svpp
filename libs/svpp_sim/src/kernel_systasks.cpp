@@ -611,7 +611,15 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
           }
         } else if constexpr (std::is_same_v<T, ir::ForceReleaseIrStmt>) {
           if (mut_state_for_calls_ != nullptr) {
-            if (node.kind == ir::ForceReleaseIrStmt::Kind::kAssign && node.rhs != nullptr) {
+            if (node.kind == ir::ForceReleaseIrStmt::Kind::kForce && node.rhs != nullptr) {
+              const Status f_st =
+                  ApplySvForce(design, *mut_state_for_calls_, node, locals, now, current_proc_);
+              (void)f_st;
+            } else if (node.kind == ir::ForceReleaseIrStmt::Kind::kRelease) {
+              const Status r_st =
+                  ApplySvRelease(design, *mut_state_for_calls_, node, locals, now, current_proc_);
+              (void)r_st;
+            } else if (node.kind == ir::ForceReleaseIrStmt::Kind::kAssign && node.rhs != nullptr) {
               ApplyProcAssign(design, *mut_state_for_calls_, node.signal, node.rhs.get(),
                               node.rhs_reads, locals, now, current_proc_);
             } else if (node.kind == ir::ForceReleaseIrStmt::Kind::kDeassign) {

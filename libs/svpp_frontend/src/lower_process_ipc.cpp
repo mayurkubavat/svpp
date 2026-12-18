@@ -10,9 +10,28 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
+#include <utility>
+
 #include "lower_internal.hpp"
 
 namespace svpp::frontend::detail {
+namespace {
+
+struct ForbidAssignmentExpr {
+  LocalFrameBuilder* frame;
+  bool previous;
+
+  explicit ForbidAssignmentExpr(LocalFrameBuilder* fb)
+      : frame(fb), previous(fb && std::exchange(fb->assignment_forbidden, true)) {}
+  ~ForbidAssignmentExpr() {
+    if (frame) {
+      frame->assignment_forbidden = previous;
+    }
+  }
+};
+
+}  // namespace
 
 std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerParenlessExprAsStmt(
     const lang::Expr& expr, std::optional<size_t> sidx, LocalFrameBuilder* fb,
@@ -171,6 +190,75 @@ Result<ir::IrStmtPtr> Lowerer::LowerWaitOrderStmt(const lang::WaitOrderStmt& nod
     SVPP_ASSIGN_OR_RETURN(wo.fail_stmt, LowerStmt(*node.fail_stmt, sidx, fb, pkg_ctx));
   }
   return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(wo), .loc = loc});
+}
+
+Result<ir::IrStmtPtr> Lowerer::LowerForceReleaseStmt(const lang::ForceReleaseStmt& node,
+                                                     SourceLoc loc, std::optional<size_t> sidx,
+                                                     LocalFrameBuilder* fb,
+                                                     const std::string& pkg_ctx) {
+  const ForbidAssignmentExpr restrict_assignment(fb);
+  SVPP_ASSIGN_OR_RETURN(ir::IrLvalue lhs, LowerLvalue(*node.lhs, sidx, fb));
+  if (node.kind == lang::ForceReleaseStmt::Kind::kAssign ||
+      node.kind == lang::ForceReleaseStmt::Kind::kDeassign) {
+    SVPP_RETURN_IF_ERROR(CheckProceduralTarget(lhs, node.lhs->loc));
+  }
+  auto* sl = std::get_if<ir::SignalLval>(&lhs.target);
+  if (sl == nullptr) {
+    return std::unexpected(Error::Make(
+        ErrorCode::kElaboration, "force/release/assign/deassign target must be a signal", loc));
+  }
+  ir::IrExprPtr rhs;
+  std::vector<SignalId> rhs_reads;
+  if (node.rhs != nullptr) {
+    SVPP_ASSIGN_OR_RETURN(rhs, LowerExpr(*node.rhs, sidx, fb, nullptr, pkg_ctx));
+    CollectExprReads(*rhs, rhs_reads);
+    std::ranges::sort(rhs_reads);
+    rhs_reads.erase(std::ranges::unique(rhs_reads).begin(), rhs_reads.end());
+  }
+  ir::ForceReleaseIrStmt::Kind fk = ir::ForceReleaseIrStmt::Kind::kForce;
+  if (node.kind == lang::ForceReleaseStmt::Kind::kRelease) {
+    fk = ir::ForceReleaseIrStmt::Kind::kRelease;
+  } else if (node.kind == lang::ForceReleaseStmt::Kind::kAssign) {
+    fk = ir::ForceReleaseIrStmt::Kind::kAssign;
+  } else if (node.kind == lang::ForceReleaseStmt::Kind::kDeassign) {
+    fk = ir::ForceReleaseIrStmt::Kind::kDeassign;
+  }
+  return std::make_unique<ir::IrStmt>(ir::IrStmt{
+      .node =
+          ir::ForceReleaseIrStmt{
+              .kind = fk,
+              .signal = sl->signal,
+              .slice = std::move(sl->slice),
+              .rhs = std::move(rhs),
+              .rhs_reads = std::move(rhs_reads),
+          },
+      .loc = loc,
+  });
+}
+
+std::optional<ir::IrLvalue> Lowerer::TryLowerHierarchicalSignalLvalue(const lang::MemberExpr& mem,
+                                                                      std::optional<size_t> sidx,
+                                                                      LocalFrameBuilder* fb) const {
+  const auto target_sidx = ResolveHierarchicalScopeTarget(*mem.base, sidx, fb);
+  if (!target_sidx.has_value() || *target_sidx >= scopes_.size()) {
+    return std::nullopt;
+  }
+  const ScopeContext& tctx = scopes_[*target_sidx];
+  const auto sit = tctx.signals.find(mem.member);
+  if (sit == tctx.signals.end()) {
+    return std::nullopt;
+  }
+  const ir::SimSignal& s = design_.signals[sit->second.Index()];
+  return ir::IrLvalue{
+      .target = ir::SignalLval{.signal = sit->second, .slice = std::nullopt},
+      .width = s.width,
+      .is_signed = s.is_signed,
+      .four_state = s.four_state,
+      .is_real = s.is_real,
+      .hvl_kind = s.hvl_kind,
+      .class_id = s.class_id,
+      .enum_id = s.enum_id,
+  };
 }
 
 bool Lowerer::IsProcessScopeIdent(const lang::IdentExpr& id) noexcept {

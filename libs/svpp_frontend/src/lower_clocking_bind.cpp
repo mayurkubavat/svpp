@@ -331,39 +331,35 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerClockingOrArrayExpr(
     return std::nullopt;
   }
 
-  // 2a. Nested clocking read: `<base>.<cb_name>.<sig>`.
+  // 2a. Nested clocking read: `<base>.<cb_name>.<sig>` (child interface or hierarchical scope).
   if (const auto* inner_mem = std::get_if<lang::MemberExpr>(&mem->base->node);
       inner_mem != nullptr) {
-    if (const auto* iface_id = std::get_if<lang::IdentExpr>(&inner_mem->base->node);
-        iface_id != nullptr && sidx.has_value()) {
-      if (const auto cit = scopes_[*sidx].child_scopes.find(iface_id->name);
-          cit != scopes_[*sidx].child_scopes.end()) {
-        const ScopeId iface_scope = scopes_[cit->second].scope_id;
-        for (const ir::SimClockingBlock& cb : design_.clockings) {
-          if (cb.owner_scope == iface_scope && cb.name == inner_mem->member) {
-            if (auto mst = ValidateModportExprAccess(*inner_mem->base, cb.name, /*is_write=*/false,
-                                                     sidx, fb, expr.loc);
-                !mst.has_value()) {
-              return std::unexpected(std::move(mst).error());
-            }
-            if (!cb.input_skews.contains(mem->member)) {
-              return std::unexpected(
-                  Error::Make(ErrorCode::kElaboration,
-                              fmt::format("cannot read non-input clocking signal '{}.{}'", cb.name,
-                                          mem->member),
-                              expr.loc));
-            }
-            return std::make_unique<ir::IrExpr>(ir::IrExpr{
-                .node = ir::ObjFieldReadIrExpr{.obj_expr = std::make_unique<ir::IrExpr>(ir::IrExpr{
-                                                   .node = ir::ScopeHandleIrExpr{.interface_scope =
-                                                                                     iface_scope},
-                                                   .loc = expr.loc}),
-                                               .field_name = mem->member,
-                                               .preponed_sample = true,
-                                               .input_skew = cb.input_skews.at(mem->member),
-                                               .clocking_name = cb.name},
-                .loc = expr.loc});
+    if (const auto target_sidx = ResolveHierarchicalScopeTarget(*inner_mem->base, sidx, fb);
+        target_sidx.has_value() && *target_sidx < scopes_.size()) {
+      const ScopeId iface_scope = scopes_[*target_sidx].scope_id;
+      for (const ir::SimClockingBlock& cb : design_.clockings) {
+        if (cb.owner_scope == iface_scope && cb.name == inner_mem->member) {
+          if (auto mst = ValidateModportExprAccess(*inner_mem->base, cb.name, /*is_write=*/false,
+                                                   sidx, fb, expr.loc);
+              !mst.has_value()) {
+            return std::unexpected(std::move(mst).error());
           }
+          if (!cb.input_skews.contains(mem->member)) {
+            return std::unexpected(Error::Make(
+                ErrorCode::kElaboration,
+                fmt::format("cannot read non-input clocking signal '{}.{}'", cb.name, mem->member),
+                expr.loc));
+          }
+          return std::make_unique<ir::IrExpr>(ir::IrExpr{
+              .node = ir::ObjFieldReadIrExpr{.obj_expr = std::make_unique<ir::IrExpr>(ir::IrExpr{
+                                                 .node = ir::ScopeHandleIrExpr{.interface_scope =
+                                                                                   iface_scope},
+                                                 .loc = expr.loc}),
+                                             .field_name = mem->member,
+                                             .preponed_sample = true,
+                                             .input_skew = cb.input_skews.at(mem->member),
+                                             .clocking_name = cb.name},
+              .loc = expr.loc});
         }
       }
     }
@@ -485,44 +481,41 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerClockingOrArrayLvalue(
     return std::nullopt;
   }
 
-  // 1. Nested clocking output drive: `bus.cb.sig <= ...`, `ifs[i].cb.sig <= ...`, `vif.cb.sig <=
-  // ...`
+  // 1. Nested clocking output drive: `bus.cb.sig <= ...`, `top.cb.sig <= ...`, `ifs[i].cb.sig <=
+  // ...`, `vif.cb.sig <= ...`
   if (const auto* inner_mem = std::get_if<lang::MemberExpr>(&mem->base->node);
       inner_mem != nullptr) {
-    if (const auto* iface_id = std::get_if<lang::IdentExpr>(&inner_mem->base->node);
-        iface_id != nullptr && sidx.has_value()) {
-      if (const auto cit = scopes_[*sidx].child_scopes.find(iface_id->name);
-          cit != scopes_[*sidx].child_scopes.end()) {
-        const ScopeId iface_scope = scopes_[cit->second].scope_id;
-        for (uint32_t cbi = 0; cbi < design_.clockings.size(); ++cbi) {
-          const ir::SimClockingBlock& cb = design_.clockings[cbi];
-          if (cb.owner_scope == iface_scope && cb.name == inner_mem->member) {
-            if (auto mst = ValidateModportExprAccess(*inner_mem->base, cb.name, /*is_write=*/true,
-                                                     sidx, fb, expr.loc);
-                !mst.has_value()) {
-              return std::unexpected(std::move(mst).error());
-            }
-            if (!cb.output_skews.contains(mem->member)) {
-              return std::unexpected(
-                  Error::Make(ErrorCode::kElaboration,
-                              fmt::format("cannot drive non-output clocking signal '{}.{}'",
-                                          cb.name, mem->member),
-                              expr.loc));
-            }
-            const SignalId csig = cb.signals.at(mem->member);
-            const ir::SimSignal& s = design_.signals[csig.Index()];
-            return ir::IrLvalue{
-                .target = ir::SignalLval{.signal = csig,
-                                         .slice = std::nullopt,
-                                         .clocking_skew = cb.output_skews.at(mem->member),
-                                         .clocking_block_id = cbi},
-                .width = s.width,
-                .is_signed = s.is_signed,
-                .four_state = s.four_state,
-                .hvl_kind = s.hvl_kind,
-                .class_id = s.class_id,
-                .enum_id = s.enum_id};
+    if (const auto target_sidx = ResolveHierarchicalScopeTarget(*inner_mem->base, sidx, fb);
+        target_sidx.has_value() && *target_sidx < scopes_.size()) {
+      const ScopeId iface_scope = scopes_[*target_sidx].scope_id;
+      for (uint32_t cbi = 0; cbi < design_.clockings.size(); ++cbi) {
+        const ir::SimClockingBlock& cb = design_.clockings[cbi];
+        if (cb.owner_scope == iface_scope && cb.name == inner_mem->member) {
+          if (auto mst = ValidateModportExprAccess(*inner_mem->base, cb.name, /*is_write=*/true,
+                                                   sidx, fb, expr.loc);
+              !mst.has_value()) {
+            return std::unexpected(std::move(mst).error());
           }
+          if (!cb.output_skews.contains(mem->member)) {
+            return std::unexpected(
+                Error::Make(ErrorCode::kElaboration,
+                            fmt::format("cannot drive non-output clocking signal '{}.{}'", cb.name,
+                                        mem->member),
+                            expr.loc));
+          }
+          const SignalId csig = cb.signals.at(mem->member);
+          const ir::SimSignal& s = design_.signals[csig.Index()];
+          return ir::IrLvalue{
+              .target = ir::SignalLval{.signal = csig,
+                                       .slice = std::nullopt,
+                                       .clocking_skew = cb.output_skews.at(mem->member),
+                                       .clocking_block_id = cbi},
+              .width = s.width,
+              .is_signed = s.is_signed,
+              .four_state = s.four_state,
+              .hvl_kind = s.hvl_kind,
+              .class_id = s.class_id,
+              .enum_id = s.enum_id};
         }
       }
     }
@@ -719,30 +712,26 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerClockingEventCtrl(
         }
       }
       if (const auto* mem = std::get_if<lang::MemberExpr>(&term.expr->node); mem != nullptr) {
-        if (const auto* bid = std::get_if<lang::IdentExpr>(&mem->base->node);
-            bid != nullptr && sidx.has_value()) {
-          if (const auto cit = scopes_[*sidx].child_scopes.find(bid->name);
-              cit != scopes_[*sidx].child_scopes.end()) {
-            const ScopeId iface_scope = scopes_[cit->second].scope_id;
-            bool resolved = false;
-            for (const ir::SimClockingBlock& cb : design_.clockings) {
-              if (cb.owner_scope == iface_scope && cb.name == mem->member) {
-                if (auto mst = ValidateModportExprAccess(*mem->base, cb.name, /*is_write=*/false,
-                                                         sidx, fb, loc);
-                    !mst.has_value()) {
-                  return std::unexpected(std::move(mst).error());
-                }
-                if (cb.clock_sig.IsValid()) {
-                  ew.events.push_back(
-                      ir::Sensitivity{.signal = cb.clock_sig, .edge = cb.clock_edge});
-                }
-                resolved = true;
-                break;
+        if (const auto target_sidx = ResolveHierarchicalScopeTarget(*mem->base, sidx, fb);
+            target_sidx.has_value() && *target_sidx < scopes_.size()) {
+          const ScopeId iface_scope = scopes_[*target_sidx].scope_id;
+          bool resolved = false;
+          for (const ir::SimClockingBlock& cb : design_.clockings) {
+            if (cb.owner_scope == iface_scope && cb.name == mem->member) {
+              if (auto mst = ValidateModportExprAccess(*mem->base, cb.name, /*is_write=*/false,
+                                                       sidx, fb, loc);
+                  !mst.has_value()) {
+                return std::unexpected(std::move(mst).error());
               }
+              if (cb.clock_sig.IsValid()) {
+                ew.events.push_back(ir::Sensitivity{.signal = cb.clock_sig, .edge = cb.clock_edge});
+              }
+              resolved = true;
+              break;
             }
-            if (resolved) {
-              continue;
-            }
+          }
+          if (resolved) {
+            continue;
           }
         }
         bool matched_cb_name = false;
