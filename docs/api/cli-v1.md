@@ -43,7 +43,13 @@ Usage:
   sv++ -gui        [file.sv]
 
 Simulation Options:
-  --top <module>          Select explicit top module
+  --top <module|config>   Select explicit top module or configuration
+  --config <name>         Select IEEE 1800-2023 Clause 33 configuration
+  -libmap <file>          Load IEEE 1800-2023 Clause 33 library map file
+  -L <lib>                Append library to default search order
+  -v <file>               Add on-demand library cell file
+  -y <dir>                Add on-demand library cell search directory
+  +libext+<ext>[+<ext>]   File extensions searched under -y directories
   -f <filelist>           Read options/files (relative to CWD)
   -F <filelist>           Read options/files (relative to filelist dir)
   -I <dir>, +incdir+<dir> Add include search directory
