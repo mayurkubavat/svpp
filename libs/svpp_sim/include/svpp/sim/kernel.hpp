@@ -442,6 +442,8 @@ class Kernel {
   [[nodiscard]] const ir::SimDesign& Design() const noexcept { return design_; }
   [[nodiscard]] const StateBuffer& State() const noexcept { return state_; }
   [[nodiscard]] StateBuffer& MutableState() noexcept { return state_; }
+  [[nodiscard]] const DesignLayoutCertificate& LayoutCertificate() const noexcept;
+  [[nodiscard]] uint64_t FastPathEvalCount() const noexcept;
   [[nodiscard]] const HvlHeap& Heap() const noexcept;
   [[nodiscard]] KernelSnapshot CaptureSnapshot() const;
   void RestoreSnapshot(const KernelSnapshot& snap);

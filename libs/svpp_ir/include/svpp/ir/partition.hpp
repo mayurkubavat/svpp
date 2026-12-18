@@ -47,6 +47,13 @@ struct PartitionPlan {
   /// True when a pure clock-edge `always_ff`/`always` process emits only NBA writes & is
   /// parallel-safe.
   std::vector<bool> parallel_ff_eligible;
+  /// True when a pure 1-word (<=32b) RTL process operates exclusively on 2-state, force-free,
+  /// single-driver signals and locals, enabling the check-free planar 2-state fast path.
+  std::vector<bool> two_state_cone_eligible;
+  /// True when a signal is targeted by any procedural `force`/`release`/`assign`/`deassign`.
+  std::vector<bool> signal_is_forced_target;
+  /// True when any process in the design contains a procedural `force`/`release` statement.
+  bool design_has_procedural_force = false;
   /// Static estimated AST operation cost per process (used for load balancing & adaptive cutoff).
   std::vector<uint32_t> process_cost;
 };

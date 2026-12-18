@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -99,80 +100,6 @@ struct ScopedDpiScopeGuard {
   ScopedDpiScopeGuard(const ScopedDpiScopeGuard&) = delete;
   ScopedDpiScopeGuard& operator=(const ScopedDpiScopeGuard&) = delete;
 };
-
-#if defined(__clang__)
-__attribute__((no_sanitize("function")))
-#endif
-uint64_t InvokeCAbi64(void* sym, size_t nargs, const std::array<uintptr_t, 8>& a) {
-  switch (nargs) {
-    case 0:
-      return reinterpret_cast<uint64_t (*)()>(sym)();
-    case 1:
-      return reinterpret_cast<uint64_t (*)(uintptr_t)>(sym)(a[0]);
-    case 2:
-      return reinterpret_cast<uint64_t (*)(uintptr_t, uintptr_t)>(sym)(a[0], a[1]);
-    case 3:
-      return reinterpret_cast<uint64_t (*)(uintptr_t, uintptr_t, uintptr_t)>(sym)(a[0], a[1], a[2]);
-    case 4:
-      return reinterpret_cast<uint64_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t)>(sym)(
-          a[0], a[1], a[2], a[3]);
-    case 5:
-      return reinterpret_cast<uint64_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t)>(
-          sym)(a[0], a[1], a[2], a[3], a[4]);
-    case 6:
-      return reinterpret_cast<uint64_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
-                                           uintptr_t)>(sym)(a[0], a[1], a[2], a[3], a[4], a[5]);
-    case 7:
-      return reinterpret_cast<uint64_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
-                                           uintptr_t, uintptr_t)>(sym)(a[0], a[1], a[2], a[3], a[4],
-                                                                       a[5], a[6]);
-    default:
-      return reinterpret_cast<uint64_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
-                                           uintptr_t, uintptr_t, uintptr_t)>(sym)(
-          a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
-  }
-}
-
-#if defined(__clang__)
-__attribute__((no_sanitize("function")))
-#endif
-void InvokeCAbiVoid(void* sym, size_t nargs, const std::array<uintptr_t, 8>& a) {
-  switch (nargs) {
-    case 0:
-      reinterpret_cast<void (*)()>(sym)();
-      return;
-    case 1:
-      reinterpret_cast<void (*)(uintptr_t)>(sym)(a[0]);
-      return;
-    case 2:
-      reinterpret_cast<void (*)(uintptr_t, uintptr_t)>(sym)(a[0], a[1]);
-      return;
-    case 3:
-      reinterpret_cast<void (*)(uintptr_t, uintptr_t, uintptr_t)>(sym)(a[0], a[1], a[2]);
-      return;
-    case 4:
-      reinterpret_cast<void (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t)>(sym)(a[0], a[1], a[2],
-                                                                                  a[3]);
-      return;
-    case 5:
-      reinterpret_cast<void (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t)>(sym)(
-          a[0], a[1], a[2], a[3], a[4]);
-      return;
-    case 6:
-      reinterpret_cast<void (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t)>(
-          sym)(a[0], a[1], a[2], a[3], a[4], a[5]);
-      return;
-    case 7:
-      reinterpret_cast<void (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
-                                uintptr_t)>(sym)(a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
-      return;
-    default:
-      reinterpret_cast<void (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
-                                uintptr_t, uintptr_t)>(sym)(a[0], a[1], a[2], a[3], a[4], a[5],
-                                                            a[6], a[7]);
-      return;
-  }
-}
 
 }  // namespace
 
@@ -562,10 +489,10 @@ Result<sim::DpiArgVal> DpiRuntime::CallImport(const ir::SimSubprogram& sub,
   if (const auto bit = builtins_.find(sub.dpi_c_name); bit != builtins_.end()) {
     return bit->second(scope_path, args);
   }
-  if (sub.args.size() > 8u) {
+  if (sub.args.size() > 16u) {
     return std::unexpected(
         Error::Make(ErrorCode::kRuntime,
-                    fmt::format("DPI-C import '{}' exceeds 8-argument marshaling limit (got {})",
+                    fmt::format("DPI-C import '{}' exceeds 16-argument marshaling limit (got {})",
                                 sub.dpi_c_name, sub.args.size())));
   }
   SVPP_ASSIGN_OR_RETURN(void* sym, ResolveImportSymbol(sub.dpi_c_name));
@@ -580,10 +507,16 @@ Result<sim::DpiArgVal> DpiRuntime::CallImport(const ir::SimSubprogram& sub,
     int32_t i32 = 0;
     uint32_t u32 = 0;
     int64_t i64 = 0;
+    double dbl = 0.0;
     const char* cstr = nullptr;
   };
   std::vector<ArgStorage> storage(sub.args.size());
-  std::array<uintptr_t, 8> raw_args{};
+  std::array<uintptr_t, 16> raw_args{};
+  std::array<uint8_t, 16> raw_sizes{};
+  raw_sizes.fill(8u);
+  std::array<double, 8> fp_args{};
+  size_t n_int = 0;
+  size_t n_fp = 0;
 
   for (size_t i = 0; i < sub.args.size(); ++i) {
     const ir::SubprogramArgMeta& meta = sub.args[i];
@@ -593,7 +526,7 @@ Result<sim::DpiArgVal> DpiRuntime::CallImport(const ir::SimSubprogram& sub,
     if (meta.is_open_array && av.is_open_array) {
       storage[i].open_array = std::make_unique<detail::OpenArrayBox>();
       detail::MarshalOpenArrayToBox(av.open_array, *storage[i].open_array);
-      raw_args[i] = reinterpret_cast<uintptr_t>(storage[i].open_array.get());
+      raw_args[n_int++] = reinterpret_cast<uintptr_t>(storage[i].open_array.get());
       continue;
     }
 
@@ -603,7 +536,7 @@ Result<sim::DpiArgVal> DpiRuntime::CallImport(const ir::SimSubprogram& sub,
         if (storage[i].logic_vec.empty()) {
           storage[i].logic_vec.push_back(svLogicVecVal{.aval = 0u, .bval = 0u});
         }
-        raw_args[i] = reinterpret_cast<uintptr_t>(storage[i].logic_vec.data());
+        raw_args[n_int++] = reinterpret_cast<uintptr_t>(storage[i].logic_vec.data());
         break;
       }
       case ir::DpiTypeKind::kBitVec: {
@@ -611,53 +544,72 @@ Result<sim::DpiArgVal> DpiRuntime::CallImport(const ir::SimSubprogram& sub,
         if (storage[i].bit_vec.empty()) {
           storage[i].bit_vec.push_back(0u);
         }
-        raw_args[i] = reinterpret_cast<uintptr_t>(storage[i].bit_vec.data());
+        raw_args[n_int++] = reinterpret_cast<uintptr_t>(storage[i].bit_vec.data());
         break;
       }
       case ir::DpiTypeKind::kLogicScalar: {
         storage[i].logic_scalar = Bit4ToSvLogic(av.bits.Bit(0));
-        raw_args[i] = is_out ? reinterpret_cast<uintptr_t>(&storage[i].logic_scalar)
-                             : static_cast<uintptr_t>(storage[i].logic_scalar);
+        raw_sizes[n_int] = is_out ? 8u : 1u;
+        raw_args[n_int++] = is_out ? reinterpret_cast<uintptr_t>(&storage[i].logic_scalar)
+                                   : static_cast<uintptr_t>(storage[i].logic_scalar);
         break;
       }
       case ir::DpiTypeKind::kBitScalar: {
         storage[i].bit_scalar = (av.bits.Bit(0) == Bit4::kOne) ? sv_1 : sv_0;
-        raw_args[i] = is_out ? reinterpret_cast<uintptr_t>(&storage[i].bit_scalar)
-                             : static_cast<uintptr_t>(storage[i].bit_scalar);
+        raw_sizes[n_int] = is_out ? 8u : 1u;
+        raw_args[n_int++] = is_out ? reinterpret_cast<uintptr_t>(&storage[i].bit_scalar)
+                                   : static_cast<uintptr_t>(storage[i].bit_scalar);
         break;
       }
       case ir::DpiTypeKind::kString: {
         storage[i].cstr = av.str.c_str();
-        raw_args[i] = is_out ? reinterpret_cast<uintptr_t>(&storage[i].cstr)
-                             : reinterpret_cast<uintptr_t>(storage[i].cstr);
+        raw_args[n_int++] = is_out ? reinterpret_cast<uintptr_t>(&storage[i].cstr)
+                                   : reinterpret_cast<uintptr_t>(storage[i].cstr);
         break;
       }
-      case ir::DpiTypeKind::kInt64:
       case ir::DpiTypeKind::kReal: {
+        storage[i].dbl =
+            av.is_real ? av.real_val
+                       : std::bit_cast<double>(av.bits.Resize(64, false).ToU64().value_or(0ULL));
+        if (is_out) {
+          raw_args[n_int++] = reinterpret_cast<uintptr_t>(&storage[i].dbl);
+        } else {
+          if (n_fp >= fp_args.size()) {
+            return std::unexpected(Error::Make(
+                ErrorCode::kRuntime,
+                fmt::format("DPI-C import '{}' exceeds 8 real arguments", sub.dpi_c_name)));
+          }
+          fp_args[n_fp++] = storage[i].dbl;
+        }
+        break;
+      }
+      case ir::DpiTypeKind::kInt64: {
         storage[i].i64 =
             static_cast<int64_t>(av.bits.Resize(64, meta.is_signed).ToU64().value_or(0));
-        raw_args[i] = is_out ? reinterpret_cast<uintptr_t>(&storage[i].i64)
-                             : static_cast<uintptr_t>(storage[i].i64);
+        raw_args[n_int++] = is_out ? reinterpret_cast<uintptr_t>(&storage[i].i64)
+                                   : static_cast<uintptr_t>(storage[i].i64);
         break;
       }
       case ir::DpiTypeKind::kUint32: {
         storage[i].u32 = static_cast<uint32_t>(av.bits.ToU64().value_or(0));
-        raw_args[i] = is_out ? reinterpret_cast<uintptr_t>(&storage[i].u32)
-                             : static_cast<uintptr_t>(storage[i].u32);
+        raw_sizes[n_int] = is_out ? 8u : 4u;
+        raw_args[n_int++] = is_out ? reinterpret_cast<uintptr_t>(&storage[i].u32)
+                                   : static_cast<uintptr_t>(storage[i].u32);
         break;
       }
       case ir::DpiTypeKind::kChandle: {
         storage[i].i64 = static_cast<int64_t>(av.bits.Resize(64, false).ToU64().value_or(0));
-        raw_args[i] = is_out ? reinterpret_cast<uintptr_t>(&storage[i].i64)
-                             : static_cast<uintptr_t>(storage[i].i64);
+        raw_args[n_int++] = is_out ? reinterpret_cast<uintptr_t>(&storage[i].i64)
+                                   : static_cast<uintptr_t>(storage[i].i64);
         break;
       }
       case ir::DpiTypeKind::kVoid:
       case ir::DpiTypeKind::kInt32: {
         storage[i].i32 =
             static_cast<int32_t>(av.bits.Resize(32, meta.is_signed).ToU64().value_or(0));
-        raw_args[i] = is_out ? reinterpret_cast<uintptr_t>(&storage[i].i32)
-                             : static_cast<uintptr_t>(static_cast<intptr_t>(storage[i].i32));
+        raw_sizes[n_int] = is_out ? 8u : 4u;
+        raw_args[n_int++] = is_out ? reinterpret_cast<uintptr_t>(&storage[i].i32)
+                                   : static_cast<uintptr_t>(static_cast<intptr_t>(storage[i].i32));
         break;
       }
     }
@@ -665,10 +617,16 @@ Result<sim::DpiArgVal> DpiRuntime::CallImport(const ir::SimSubprogram& sub,
 
   sim::DpiArgVal ret;
   if (sub.returns_void || sub.return_dpi_type == ir::DpiTypeKind::kVoid) {
-    InvokeCAbiVoid(sym, sub.args.size(), raw_args);
+    detail::DispatchCAbiVoid(sym, n_int, n_fp, raw_args, raw_sizes, fp_args);
     ret.bits = Logic4::Zero(1);
+  } else if (sub.return_dpi_type == ir::DpiTypeKind::kReal) {
+    const double d = detail::DispatchCAbiDouble(sym, n_int, n_fp, raw_args, raw_sizes, fp_args);
+    ret.is_real = true;
+    ret.real_val = d;
+    ret.bits = Logic4::FromU64(64, std::bit_cast<uint64_t>(d), false);
   } else {
-    const uint64_t raw_ret = InvokeCAbi64(sym, sub.args.size(), raw_args);
+    const uint64_t raw_ret =
+        detail::DispatchCAbiInt64(sym, n_int, n_fp, raw_args, raw_sizes, fp_args);
     if (sub.return_dpi_type == ir::DpiTypeKind::kString) {
       // NOLINTNEXTLINE(performance-no-int-to-ptr)
       const auto* s = reinterpret_cast<const char*>(static_cast<uintptr_t>(raw_ret));
@@ -724,8 +682,12 @@ Result<sim::DpiArgVal> DpiRuntime::CallImport(const ir::SimSubprogram& sub,
         args[i].is_string = true;
         args[i].str = (storage[i].cstr != nullptr) ? std::string(storage[i].cstr) : std::string{};
         break;
-      case ir::DpiTypeKind::kInt64:
       case ir::DpiTypeKind::kReal:
+        args[i].is_real = true;
+        args[i].real_val = storage[i].dbl;
+        args[i].bits = Logic4::FromU64(64, std::bit_cast<uint64_t>(storage[i].dbl), false);
+        break;
+      case ir::DpiTypeKind::kInt64:
       case ir::DpiTypeKind::kChandle:
         args[i].bits = Logic4::FromI64(meta.width, storage[i].i64, meta.is_signed);
         break;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -7,6 +8,20 @@
 #include "svpp/dpi/dpi.hpp"
 
 namespace svpp::dpi::detail {
+
+/// Full C ABI dispatch supporting up to 16 integer/pointer args and up to 8 IEEE 754 `double` args.
+[[nodiscard]] uint64_t DispatchCAbiInt64(void* sym, size_t n_int, size_t n_fp,
+                                         const std::array<uintptr_t, 16>& int_args,
+                                         const std::array<uint8_t, 16>& int_sizes,
+                                         const std::array<double, 8>& fp_args) noexcept;
+[[nodiscard]] double DispatchCAbiDouble(void* sym, size_t n_int, size_t n_fp,
+                                        const std::array<uintptr_t, 16>& int_args,
+                                        const std::array<uint8_t, 16>& int_sizes,
+                                        const std::array<double, 8>& fp_args) noexcept;
+void DispatchCAbiVoid(void* sym, size_t n_int, size_t n_fp,
+                      const std::array<uintptr_t, 16>& int_args,
+                      const std::array<uint8_t, 16>& int_sizes,
+                      const std::array<double, 8>& fp_args) noexcept;
 
 /// Concrete backing storage for an IEEE 1800-2023 §35.5.6.1 `svOpenArrayHandle`.
 struct OpenArrayBox {

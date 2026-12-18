@@ -14,6 +14,7 @@ function(svpp_apply_strict_cxx target_name)
     target_compile_options(${target_name} PRIVATE
       /EHs-c-
       /GR-
+      /fp:precise
       /W4
       /permissive-
       /Zc:__cplusplus
@@ -34,6 +35,7 @@ function(svpp_apply_strict_cxx target_name)
   target_compile_options(${target_name} PRIVATE
     -fno-exceptions
     -fno-rtti
+    -ffp-contract=off
     -Wall
     -Wextra
     -Wpedantic
@@ -73,6 +75,7 @@ function(svpp_apply_test_cxx target_name)
     )
     target_compile_options(${target_name} PRIVATE
       /EHsc
+      /fp:precise
       /W4
       /permissive-
       /Zc:__cplusplus
@@ -85,6 +88,7 @@ function(svpp_apply_test_cxx target_name)
     return()
   endif()
   target_compile_options(${target_name} PRIVATE
+    -ffp-contract=off
     -Wall
     -Wextra
     -Wpedantic
@@ -119,6 +123,7 @@ function(svpp_apply_adapter_cxx target_name)
     target_compile_options(${target_name} PRIVATE
       /EHsc
       /GR
+      /fp:precise
       /W4
       /permissive-
       /Zc:__cplusplus
@@ -133,6 +138,7 @@ function(svpp_apply_adapter_cxx target_name)
   target_compile_options(${target_name} PRIVATE
     -fexceptions
     -frtti
+    -ffp-contract=off
     -Wall
     -Wextra
     -Wpedantic

@@ -35,6 +35,7 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "svpp/base/error.hpp"
@@ -115,6 +116,21 @@ struct alignas(128) PartitionWriteLog {
 static_assert(alignof(PartitionWriteLog) == 128,
               "PartitionWriteLog must be 128-byte aligned for Apple Silicon M-series P-cores");
 
+class StateBuffer;
+
+/// Machine-checked layout certificate built once at `Kernel` construction verifying
+/// that every `SignalId` and `ArrayId` slice has non-overflowing
+/// `word_offset + word_count <= total_words` (matching `KernelSafety.layoutCertValid`).
+struct DesignLayoutCertificate {
+  uint32_t signal_count = 0;
+  uint32_t array_count = 0;
+  uint32_t total_signal_words = 0;
+  uint32_t total_array_words = 0;
+  bool valid = false;
+
+  [[nodiscard]] bool Covers(const StateBuffer& buf) const noexcept;
+};
+
 /// Flat planar SoA simulation state with orthogonal `force`/`release` planes.
 class StateBuffer {
  public:
@@ -187,6 +203,62 @@ class StateBuffer {
   [[nodiscard]] std::span<const uint32_t> XzWords() const noexcept { return xz_words_; }
   [[nodiscard]] std::span<const uint32_t> ForceMaskWords() const noexcept { return force_mask_; }
 
+  /// Builds and verifies a `DesignLayoutCertificate` once after design elaboration.
+  [[nodiscard]] Result<DesignLayoutCertificate> BuildLayoutCertificate() const;
+
+  /// O(1) check: true iff any signal word currently has a non-zero `force_mask_`.
+  [[nodiscard]] bool HasAnyActiveForce() const noexcept { return active_force_words_ != 0u; }
+
+  /// Direct unchecked signal layout lookup (caller holds a valid `DesignLayoutCertificate`).
+  [[nodiscard]] const SignalLayout& LayoutUnchecked(SignalId id) const noexcept {
+    return signals_[id.Index()];
+  }
+
+  /// Check-free single-word effective `(val, xz)` read for certified `word_count == 1` signals.
+  [[nodiscard]] std::pair<uint32_t, uint32_t> ReadEffectiveWordUnchecked(
+      SignalId id) const noexcept {
+    const uint32_t idx = signals_[id.Index()].word_offset;
+    const uint32_t fm = force_mask_[idx];
+    const uint32_t v = (val_words_[idx] & ~fm) | (force_val_[idx] & fm);
+    const uint32_t x = (xz_words_[idx] & ~fm) | (force_xz_[idx] & fm);
+    return {v, x};
+  }
+
+  /// Check-free single-word 2-state unforced read (caller verified `!HasAnyActiveForce()` and
+  /// `word_count == 1 && !four_state`).
+  [[nodiscard]] uint32_t ReadTwoStateUnforcedWordUnchecked(SignalId id) const noexcept {
+    return val_words_[signals_[id.Index()].word_offset];
+  }
+
+  /// Check-free single-word deposit returning true iff the effective `(val, xz)` word changed.
+  [[nodiscard]] bool DepositWordUnchecked(SignalId id, uint32_t val, uint32_t xz) noexcept {
+    const SignalLayout& lay = signals_[id.Index()];
+    const uint32_t mask = TopWordMask(lay.width);
+    const uint32_t masked_v = val & mask;
+    const uint32_t masked_x = lay.four_state ? (xz & mask) : 0u;
+    const uint32_t idx = lay.word_offset;
+    const uint32_t fm = force_mask_[idx];
+    const uint32_t old_eff_v = (val_words_[idx] & ~fm) | (force_val_[idx] & fm);
+    const uint32_t old_eff_x = (xz_words_[idx] & ~fm) | (force_xz_[idx] & fm);
+    val_words_[idx] = masked_v;
+    xz_words_[idx] = masked_x;
+    const uint32_t new_eff_v = (masked_v & ~fm) | (force_val_[idx] & fm);
+    const uint32_t new_eff_x = (masked_x & ~fm) | (force_xz_[idx] & fm);
+    return old_eff_v != new_eff_v || old_eff_x != new_eff_x;
+  }
+
+  /// Check-free single-word 2-state unforced deposit returning true iff `val` changed.
+  [[nodiscard]] bool DepositTwoStateUnforcedWordUnchecked(SignalId id, uint32_t val) noexcept {
+    const SignalLayout& lay = signals_[id.Index()];
+    const uint32_t masked_v = val & TopWordMask(lay.width);
+    const uint32_t idx = lay.word_offset;
+    const uint32_t prev_v = val_words_[idx];
+    const uint32_t prev_x = xz_words_[idx];
+    val_words_[idx] = masked_v;
+    xz_words_[idx] = 0u;
+    return prev_v != masked_v || prev_x != 0u;
+  }
+
   bool operator==(const StateBuffer& rhs) const noexcept = default;
 
  private:
@@ -196,6 +268,7 @@ class StateBuffer {
   std::vector<uint32_t> force_mask_;
   std::vector<uint32_t> force_val_;
   std::vector<uint32_t> force_xz_;
+  uint32_t active_force_words_ = 0;
 
   std::vector<ArrayLayout> arrays_;
   std::vector<uint32_t> array_val_words_;

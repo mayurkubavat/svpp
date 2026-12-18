@@ -6,7 +6,13 @@ add_library(
   src/hvl_builtins.cpp
   src/kernel_ops.cpp
   src/kernel_pure_eval.cpp
+  src/kernel_fastpath.cpp
   src/kernel_parallel.cpp
+  src/ir_cache_expr_codec.cpp
+  src/ir_cache_stmt_codec.cpp
+  src/ir_cache_serialize.cpp
+  src/ir_native_codegen.cpp
+  src/ir_sec_btor2.cpp
   src/kernel_scheduler.cpp
   src/kernel_regions.cpp
   src/kernel_state.cpp
@@ -58,7 +64,7 @@ target_include_directories(
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
          $<INSTALL_INTERFACE:include>)
 
-target_link_libraries(svpp_sim PUBLIC svpp::ir PRIVATE yyjson::yyjson)
+target_link_libraries(svpp_sim PUBLIC svpp::ir PRIVATE yyjson::yyjson ${CMAKE_DL_LIBS})
 if(SVPP_ENABLE_PARALLEL)
   target_compile_definitions(svpp_sim PRIVATE SVPP_HAS_PARALLEL=1)
 endif()
