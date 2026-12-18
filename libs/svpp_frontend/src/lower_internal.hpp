@@ -121,6 +121,8 @@ class Lowerer {
                             const UnitDirectiveInfo* directives = nullptr);
 
  private:
+  Status LowerUdpInstance(size_t parent_sidx, size_t child_sidx);
+  void LowerGlsSpecifyAndUdps(std::span<const lang::Token> tokens);
   [[nodiscard]] bool Recovering() const noexcept { return diags_ != nullptr; }
   void RecordLowerError(const Error& err, DiagnosticCode code = DiagnosticCode::kElabGeneral,
                         uint32_t span_len = 1) const;

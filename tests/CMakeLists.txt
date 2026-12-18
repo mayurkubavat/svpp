@@ -645,6 +645,19 @@ target_link_libraries(svpp_types_oop_rnm_test PRIVATE svpp::frontend svpp::sim G
 svpp_apply_test_cxx(svpp_types_oop_rnm_test)
 gtest_discover_tests(svpp_types_oop_rnm_test)
 
+# IEEE 1800-2023 §29-§31 & IEEE 1497-2001 GLS Signoff & SDF Timing Scale Suites
+add_executable(svpp_gls_notifier_timing_test
+  sim/svpp_gls_notifier_timing_test.cpp)
+target_link_libraries(svpp_gls_notifier_timing_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_gls_notifier_timing_test)
+gtest_discover_tests(svpp_gls_notifier_timing_test)
+
+add_executable(svpp_gls_sdf_pulse_waiver_test
+  sim/svpp_gls_sdf_pulse_waiver_test.cpp)
+target_link_libraries(svpp_gls_sdf_pulse_waiver_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_gls_sdf_pulse_waiver_test)
+gtest_discover_tests(svpp_gls_sdf_pulse_waiver_test)
+
 # Optional Accellera SystemC-AMS (IEEE 1666.1 ELN/TDF) lockstep co-simulation test
 if(SVPP_HAS_AMS AND NOT SVPP_ENABLE_ASAN_UBSAN AND NOT SVPP_ENABLE_TSAN)
   add_executable(svpp_ams_accellera_test cosim/svpp_ams_accellera_test.cpp)

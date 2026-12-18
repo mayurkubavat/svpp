@@ -33,6 +33,7 @@
 #include "svpp/base/logic4.hpp"
 #include "svpp/ir/cov.hpp"
 #include "svpp/ir/crv.hpp"
+#include "svpp/ir/gls_timing.hpp"
 
 namespace svpp::ir {
 
@@ -1029,11 +1030,12 @@ struct FileIoIrStmt {
   std::vector<std::optional<IrLvalue>> arg_lvals;
 };
 
-/// IEEE 1800-2023 §20.4.1 `$printtimescale` and §20.4.2 `$timeformat` system tasks.
+/// IEEE 1800-2023 §20.4.1 `$printtimescale`, §20.4.2 `$timeformat`, and IEEE 1497 `$sdf_annotate`.
 struct TimeSysTaskIrStmt {
   enum class Kind : uint8_t {
     kPrintTimescale,
     kTimeFormat,
+    kSdfAnnotate,
   };
   Kind kind = Kind::kPrintTimescale;
   ScopeId target_scope = ScopeId::Invalid();
@@ -1512,6 +1514,7 @@ struct SimDesign {
   std::vector<SimDpiExport> dpi_exports;
   std::vector<SimConcurrentAssert> assertions;
   std::vector<SimProcess> processes;
+  GlsTimingIR gls;
 
   std::unordered_map<std::string, SignalId> signal_by_path;
   std::unordered_map<std::string, ArrayId> array_by_path;

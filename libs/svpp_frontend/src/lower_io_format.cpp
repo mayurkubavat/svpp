@@ -468,6 +468,43 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerIoAndTimeStmt(
     return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(ts), .loc = loc});
   }
 
+  if (name == "$sdf_annotate") {
+    ir::TimeSysTaskIrStmt ts;
+    ts.kind = ir::TimeSysTaskIrStmt::Kind::kSdfAnnotate;
+    if (sidx.has_value() && *sidx < scopes_.size()) {
+      ts.target_scope = scopes_[*sidx].scope_id;
+    }
+    for (size_t i = 0; i < call.args.size(); ++i) {
+      const lang::ExprPtr& a = call.args[i];
+      if (a == nullptr) {
+        ts.args.push_back(nullptr);
+        continue;
+      }
+      if (i == 1u) {
+        if (const auto target_idx = ResolveHierarchicalScopeTarget(*a, sidx, fb);
+            target_idx.has_value() && *target_idx < scopes_.size()) {
+          ts.target_scope = scopes_[*target_idx].scope_id;
+          ts.args.push_back(nullptr);
+          continue;
+        }
+        if (const auto* id = std::get_if<lang::IdentExpr>(&a->node); id != nullptr) {
+          if (const auto it = design_.scope_by_path.find(id->name);
+              it != design_.scope_by_path.end()) {
+            ts.target_scope = it->second;
+            ts.args.push_back(nullptr);
+            continue;
+          }
+        }
+      }
+      auto e = LowerExpr(*a, sidx, fb, nullptr, pkg_ctx);
+      if (!e.has_value()) {
+        return std::unexpected(std::move(e).error());
+      }
+      ts.args.push_back(std::move(*e));
+    }
+    return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(ts), .loc = loc});
+  }
+
   return std::nullopt;
 }
 

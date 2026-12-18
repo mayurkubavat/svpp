@@ -208,6 +208,10 @@ double Kernel::Impl::ScaleTimeToScopeReal(const ir::SimDesign& design,
 void Kernel::Impl::ExecTimeSysTask(const ir::SimDesign& design, const StateBuffer& state,
                                    const ir::TimeSysTaskIrStmt& stmt,
                                    const std::vector<Logic4>& locals, uint64_t now) {
+  if (stmt.kind == ir::TimeSysTaskIrStmt::Kind::kSdfAnnotate) {
+    ExecSdfAnnotate(design, owner_kernel_->state_, stmt, locals, now);
+    return;
+  }
   if (stmt.kind == ir::TimeSysTaskIrStmt::Kind::kPrintTimescale) {
     ScopeId sid = stmt.target_scope.IsValid() ? stmt.target_scope : ActiveScopeId(design);
     if (!sid.IsValid() && !design.scopes.empty()) {

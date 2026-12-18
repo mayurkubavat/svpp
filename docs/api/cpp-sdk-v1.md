@@ -51,12 +51,12 @@ Summary of the acyclic library DAG under `libs/` (contributor reference; not ABI
 | `svpp_crave` | 1 | `CraveBackend`, `CraveOptions` |
 | `svpp_dpi` | 1 | `DpiLibrary`, `DpiScopeTable`, `ScopeEntry`, `ExportFullEntry`, `DpiRuntime` |
 | `svpp_fc4sc` | 1 | — |
-| `svpp_frontend` | 2 | `CompilationUnitMode`, `CompileOptions`, `CompileResult`, `PreprocessResult`, `DesignUnitKind`, `AnalyzedUnitRecord`, `LogicalLibrary`, `AnalyzeOptions` ... |
-| `svpp_ir` | 4 | `CoverageOptionsIR`, `BinKind`, `BinRangeIR`, `TransRepeatKind`, `TransStepIR`, `WildcardPatternIR`, `BinSpecIR`, `CoverpointIR` ... |
+| `svpp_frontend` | 3 | `CompilationUnitMode`, `CompileOptions`, `CompileResult`, `PreprocessResult`, `DesignUnitKind`, `AnalyzedUnitRecord`, `LogicalLibrary`, `AnalyzeOptions` ... |
+| `svpp_ir` | 5 | `CoverageOptionsIR`, `BinKind`, `BinRangeIR`, `TransRepeatKind`, `TransStepIR`, `WildcardPatternIR`, `BinSpecIR`, `CoverpointIR` ... |
 | `svpp_lp` | 1 | — |
 | `svpp_mcp` | 1 | `SessionFactories`, `McpServer`, `Session` |
 | `svpp_query` | 1 | `EdgeQueryKind`, `EdgeHit`, `FirstXHit`, `TraceIndex`, `WhatIfMutation`, `SignalDiff`, `WhatIfReport`, `JournalEntry` ... |
 | `svpp_sc` | 2 | `ScLvWords`, `XGuardMode`, `XGuardViolation`, `PortBinding`, `ScModelAdapter`, `CosimReport`, `CosimCoordinator`, `TlmCommand` ... |
-| `svpp_sim` | 12 | `VpiCheckpointHook`, `CheckpointMetadata`, `CodeCoverageOptions`, `CodeCovMetricSummary`, `LineCovItem`, `BranchArmCov`, `BranchCovItem`, `ConditionAtomCov` ... |
+| `svpp_sim` | 13 | `VpiCheckpointHook`, `CheckpointMetadata`, `CodeCoverageOptions`, `CodeCovMetricSummary`, `LineCovItem`, `BranchArmCov`, `BranchCovItem`, `ConditionAtomCov` ... |
 | `svpp_vpi` | 1 | `CocotbEnv`, `VpiSession` |
 | `svpp_wavedb` | 2 | `FstWriter`, `SignalSpec`, `FstRecorder`, `EvidenceKind`, `WaveTransition`, `DeltaTransitionEntry`, `WaveSignalRecord`, `InspectSignalEntry` ... |

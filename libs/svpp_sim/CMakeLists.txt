@@ -25,6 +25,10 @@ add_library(
   src/kernel_stmt.cpp
   src/kernel_xprop.cpp
   src/kernel_xprop_ext.cpp
+  src/kernel_gls_timing.cpp
+  src/kernel_gls_tchk.cpp
+  src/kernel_gls_sdf_annotate.cpp
+  src/kernel_gls_waiver_solver.cpp
   src/kernel_hvl_stmt.cpp
   src/kernel_process_ipc.cpp
   src/kernel_safety.cpp

@@ -41,6 +41,8 @@ add_library(
   src/lower_conformance.cpp
   src/lower_helpers.cpp
   src/upf_builtin_pkg.cpp
+  src/gls_udp_lower.cpp
+  src/gls_sdf_timing.cpp
   src/separate_compile.cpp
   src/incremental_elab.cpp)
 

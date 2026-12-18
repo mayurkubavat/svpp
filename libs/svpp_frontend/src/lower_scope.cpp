@@ -333,6 +333,9 @@ Result<ir::SimDesign> Lowerer::Run(std::span<const lang::ModuleItem> unit_items,
     RecordLowerError(st.error());
   }
 
+  // Pass 4d: Lower IEEE 1800-2023 §29 UDP tables and §30-§31 `specify` paths/timing checks.
+  LowerGlsSpecifyAndUdps(tokens);
+
   if (diags_ != nullptr && diags_->ErrorCount() > errs_before) {
     return std::unexpected(diags_->FirstError());
   }

@@ -89,6 +89,7 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
 
   impl_->InitProgramAndSvaRuntime(design_);
   impl_->InitXPropRuntime(design_);
+  impl_->InitGlsTiming(design_);
 
   const uint32_t parts = (options_.backend == BackendKind::kCpuParallel)
                              ? std::max<uint32_t>(1, options_.threads)
@@ -219,6 +220,10 @@ Status Kernel::Impl::EnsureInitialized() {
           state.ReadEffective(SignalId(static_cast<uint32_t>(i))).value_or(Logic4::AllX(1)));
     }
     vcd.WriteInitial(0, init_vals);
+  }
+
+  if (gls_timing != nullptr) {
+    gls_timing->InitializeAtZero(state);
   }
 
   initial_state = state;
@@ -808,6 +813,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
     time_slot_settled = false;
     TimeSlot slot = std::move(time_wheel.begin()->second);
     time_wheel.erase(time_wheel.begin());
+    FlushGlsEventsAtTime(design, state, now);
     for (ProcessId pid : slot.wake_procs) {
       if (pid.Index() >= procs.size() || procs[pid.Index()].finished || procs[pid.Index()].killed) {
         continue;

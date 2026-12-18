@@ -55,6 +55,7 @@
 #include "svpp/sim/cov_port.hpp"
 #include "svpp/sim/crv_port.hpp"
 #include "svpp/sim/debug_control.hpp"
+#include "svpp/sim/gls_timing.hpp"
 #include "svpp/sim/hvl_heap.hpp"
 #include "svpp/sim/lp_port.hpp"
 
@@ -140,9 +141,11 @@ struct RunOptions {
   bool enable_hvl_gc = true;  ///< Automatic mark-and-sweep GC for HVL heap objects/containers.
   uint32_t hvl_gc_threshold = 512;  ///< Trigger automatic GC after N allocations (0 = manual only).
   XPropOptions xprop;
+  GlsTimingOptions gls;
 };
 
 using KernelConfig = RunOptions;
+using SimOptions = RunOptions;
 
 /// Runtime `if`/`else`/`case` branch decision recorded for causal cone & X-origin provenance.
 struct BranchDecision {
@@ -373,6 +376,21 @@ class Kernel {
   [[nodiscard]] std::optional<ParsedPlusargValue> ValuePlusarg(std::string_view fmt_str,
                                                                uint32_t width = 32,
                                                                bool is_signed = true) const;
+
+  // GLS Timing, IEEE 1497-2001 SDF Annotation & Per-Instance Waivers (`kernel_gls_timing.cpp`).
+  [[nodiscard]] Status AnnotateSdfFile(const std::filesystem::path& path,
+                                       ScopeId target_scope = ScopeId::Invalid(),
+                                       std::optional<ir::MtmCorner> corner_override = std::nullopt);
+  [[nodiscard]] Status AnnotateSdfString(
+      std::string_view sdf_text, std::string_view virtual_name = "<sdf>",
+      ScopeId target_scope = ScopeId::Invalid(),
+      std::optional<ir::MtmCorner> corner_override = std::nullopt);
+  [[nodiscard]] Status LoadTfile(const std::filesystem::path& path);
+  [[nodiscard]] Status LoadTfileString(std::string_view text);
+  [[nodiscard]] const GlsTimingEngine* GlsTiming() const noexcept;
+  [[nodiscard]] GlsTimingStats GlsStats() const noexcept;
+  [[nodiscard]] const std::vector<TimingViolationEvent>& GlsTimingViolations() const noexcept;
+  [[nodiscard]] const std::vector<ir::SdfDiagnostic>& GlsDiagnostics() const noexcept;
   [[nodiscard]] uint64_t PrngState() const noexcept;
   void SetPrngState(uint64_t state) noexcept;
   [[nodiscard]] uint64_t NextPrng() noexcept;

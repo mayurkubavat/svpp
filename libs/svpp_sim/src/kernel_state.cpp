@@ -66,7 +66,7 @@ void Kernel::Impl::CommitSignalWrite(const ir::SimDesign& design, StateBuffer& s
   }
   Logic4 prev;
   Logic4 cur;
-  const auto changed = state.DepositWithChange(sig, *val_ptr, prev, cur);
+  const auto changed = CommitOrInterceptGls(design, state, sig, *val_ptr, prev, cur, driver);
   if (!changed.has_value() || !*changed) {
     return;
   }
@@ -231,6 +231,7 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
     }
     dynamic_waiters[sig.Index()] = std::move(remaining);
   }
+  NotifyGlsSignalChanged(sig, old_val, new_val, driver);
 
   // Check interactive watchpoints (after fanout/waiters are queued so resume is deterministic).
   if (owner_kernel_ != nullptr && debugger.HasActiveBreakpoints() && !pending_stop.has_value()) {

@@ -1074,6 +1074,29 @@ struct Kernel::Impl {
                                    XPropMode mode, const std::vector<XPropOverlay>& arm_ovs,
                                    const std::vector<std::vector<Logic4>>& arm_locals,
                                    std::vector<Logic4>& target_locals, uint64_t now);
+
+  // IEEE 1800-2023 §29-§31 GLS Timing, UDP, SDF & Waiver Engine (`kernel_gls_timing.cpp`).
+  std::unique_ptr<GlsTimingEngine> gls_timing;
+  bool in_gls_commit_ = false;
+  void InitGlsTiming(const ir::SimDesign& design);
+  GlsTimingEngine& EnsureGlsTimingEngine(const ir::SimDesign& design);
+  [[nodiscard]] bool InterceptGlsWrite(const ir::SimDesign& design, StateBuffer& state,
+                                       SignalId sig, const Logic4& new_val, ProcessId driver);
+  [[nodiscard]] Result<bool> CommitOrInterceptGls(const ir::SimDesign& design, StateBuffer& state,
+                                                  SignalId sig, const Logic4& val, Logic4& prev,
+                                                  Logic4& cur, ProcessId driver) {
+    if (gls_timing != nullptr && !in_gls_commit_ &&
+        InterceptGlsWrite(design, state, sig, val, driver)) {
+      return false;
+    }
+    return state.DepositWithChange(sig, val, prev, cur);
+  }
+  void NotifyGlsSignalChanged(SignalId sig, const Logic4& old_val, const Logic4& new_val,
+                              ProcessId driver);
+  void FlushGlsEventsAtTime(const ir::SimDesign& design, StateBuffer& state, uint64_t now);
+  void ExecSdfAnnotate(const ir::SimDesign& design, StateBuffer& state,
+                       const ir::TimeSysTaskIrStmt& stmt, const std::vector<Logic4>& locals,
+                       uint64_t now);
 };
 
 }  // namespace svpp::sim

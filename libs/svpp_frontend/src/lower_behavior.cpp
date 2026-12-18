@@ -282,6 +282,15 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
     if (celab.inst_ast == nullptr) {
       continue;
     }
+    if (celab.decl != nullptr && celab.decl->is_primitive) {
+      if (auto st = LowerUdpInstance(sidx, child_sidx); !st.has_value()) {
+        if (!Recovering()) {
+          return std::unexpected(std::move(st).error());
+        }
+        RecordLowerError(st.error());
+      }
+      continue;
+    }
     const ScopedGenCtx child_gen_guard(active_gen_ctx_, celab.gen_ctx.get());
     const lang::ModuleInstDecl& iast = *celab.inst_ast;
     std::unordered_map<std::string, const lang::Expr*> pmap;
