@@ -527,6 +527,7 @@ struct Kernel::Impl {
   const std::vector<std::optional<RefBinding>>* active_ref_bindings_ = nullptr;
   Kernel* owner_kernel_ = nullptr;
   ProcessId current_proc_ = ProcessId::Invalid();
+  ScopeId current_exec_scope_ = ScopeId::Invalid();
   ObjectId current_this_ = ObjectId::Invalid();
   size_t uvm_dpi_arg_idx_ = 0;
   std::vector<std::string> uvm_dpi_regex_patterns_;
@@ -1074,6 +1075,48 @@ struct Kernel::Impl {
                                    XPropMode mode, const std::vector<XPropOverlay>& arm_ovs,
                                    const std::vector<std::vector<Logic4>>& arm_locals,
                                    std::vector<Logic4>& target_locals, uint64_t now);
+
+  // Waveform dump control (`$dumpfile`/`$dumpvars`/`$dumpoff`/`$dumpon`/`$dumplimit`/`$dumpflush`),
+  // transaction streams, hung-process introspection, and low-overhead profiler
+  // (`kernel_profiler_debug.cpp`).
+  struct ProcProfileCounter {
+    uint64_t call_count = 0;
+    uint64_t total_ns = 0;
+    uint64_t max_ns = 0;
+  };
+  struct ConstraintProfileCounter {
+    uint64_t call_count = 0;
+    uint64_t sat_count = 0;
+    uint64_t unsat_count = 0;
+    uint64_t total_ns = 0;
+    uint64_t max_ns = 0;
+  };
+  bool profiler_enabled = false;
+  std::optional<std::filesystem::path> profile_json_path;
+  std::vector<ProcProfileCounter> proc_profile;
+  std::unordered_map<std::string, ConstraintProfileCounter> constraint_profile;
+  std::vector<uint64_t> class_alloc_counts;
+  std::filesystem::path pending_dumpfile_path;
+  std::vector<VcdDumpRule> dump_rules;
+  uint64_t pending_dump_limit_bytes = 0;
+  bool dump_rules_configured = false;
+  uint64_t next_tr_id = 1;
+
+  void InitProfiler(const ir::SimDesign& design, const RunOptions& opts);
+  void RecordProcessProfile(ProcessId pid, uint64_t elapsed_ns) noexcept;
+  void RecordConstraintProfile(std::string_view class_name, bool sat, uint64_t elapsed_ns);
+  void RecordClassAlloc(ClassId cid) noexcept;
+  void FlushProfilerOutputIfConfigured() const;
+  void ExecDumpControlStmt(const ir::SimDesign& design, const StateBuffer& state,
+                           const ir::DumpControlIrStmt& stmt, const std::vector<Logic4>& locals,
+                           uint64_t now);
+  EvalVal EvalTrBeginSysFunc(const ir::SimDesign& design, const StateBuffer& state,
+                             const ir::SysFuncIrExpr& node, const std::vector<Logic4>& locals,
+                             uint64_t now, uint32_t rec_depth);
+  uint64_t BeginTransactionImpl(uint64_t now, std::string stream, std::string label,
+                                uint64_t parent_id,
+                                std::vector<std::pair<std::string, std::string>> attrs);
+  void EndTransactionImpl(uint64_t now, uint64_t tr_id, std::string status);
 };
 
 }  // namespace svpp::sim

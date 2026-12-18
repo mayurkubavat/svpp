@@ -234,7 +234,8 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
 
   // Check interactive watchpoints (after fanout/waiters are queued so resume is deterministic).
   if (owner_kernel_ != nullptr && debugger.HasActiveBreakpoints() && !pending_stop.has_value()) {
-    if (auto hit = debugger.CheckWatchHit(sig, new_val, owner_kernel_->now_, current_delta);
+    if (auto hit = debugger.CheckWatchHit(sig, new_val, owner_kernel_->now_, current_delta,
+                                          &owner_kernel_->state_);
         hit.has_value()) {
       pending_stop = std::move(*hit);
     }
@@ -278,6 +279,9 @@ void Kernel::Impl::CommitArrayWrite(StateBuffer& state, ArrayId arr, uint32_t li
   }
   const auto after_val = state.ReadArrayElem(arr, linear_idx);
   if (after_val.has_value() && *after_val != *old_val) {
+    if (vcd.IsOpen() && owner_kernel_ != nullptr) {
+      vcd.RecordArrayChange(owner_kernel_->now_, arr, linear_idx, *after_val);
+    }
     if (owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr) {
       owner_kernel_->hook_->OnArrayValueChange(owner_kernel_->now_, current_delta, arr, linear_idx,
                                                *after_val, ProcessId::Invalid());

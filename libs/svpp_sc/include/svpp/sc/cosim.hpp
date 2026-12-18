@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -50,6 +51,45 @@ struct ScLvWords {
 /// Bit-exact planar conversion from IEEE 1666 `sc_lv` words back to `svpp::Logic4`.
 [[nodiscard]] Logic4 ScLvToLogic4(const ScLvWords& lv, bool is_signed = false);
 
+/// IEEE 1164 VHDL 9-state `std_logic` enumeration for mixed-language SV <-> VHDL boundaries.
+enum class VhdlStdLogic : uint8_t {
+  kU = 0,     ///< `'U'` uninitialized -> SV `X`
+  kX = 1,     ///< `'X'` forcing unknown -> SV `X`
+  k0 = 2,     ///< `'0'` forcing 0 -> SV `0`
+  k1 = 3,     ///< `'1'` forcing 1 -> SV `1`
+  kZ = 4,     ///< `'Z'` high impedance -> SV `Z`
+  kW = 5,     ///< `'W'` weak unknown -> SV `X`
+  kL = 6,     ///< `'L'` weak 0 -> SV `0`
+  kH = 7,     ///< `'H'` weak 1 -> SV `1`
+  kDash = 8,  ///< `'-'` don't care -> SV `X`
+};
+
+[[nodiscard]] char VhdlStdLogicToChar(VhdlStdLogic v) noexcept;
+[[nodiscard]] VhdlStdLogic CharToVhdlStdLogic(char c) noexcept;
+[[nodiscard]] Bit4 VhdlStdLogicToBit4(VhdlStdLogic v) noexcept;
+[[nodiscard]] VhdlStdLogic Bit4ToVhdlStdLogic(Bit4 b) noexcept;
+[[nodiscard]] std::vector<VhdlStdLogic> Logic4ToVhdlStdLogicVec(const Logic4& v);
+[[nodiscard]] Logic4 VhdlStdLogicVecToLogic4(std::span<const VhdlStdLogic> vec,
+                                             bool is_signed = false);
+[[nodiscard]] Logic4 VhdlStdLogicStringToLogic4(std::string_view str, bool is_signed = false);
+
+/// Typed field value for SV <-> SystemC/VHDL packed & unpacked struct boundary conversion.
+struct StructFieldValue {
+  std::string name;
+  uint32_t width = 1;
+  bool is_real = false;
+  double real_val = 0.0;
+  Logic4 logic_val = Logic4::Zero(1);
+};
+
+/// Unpacks a packed/struct `SimSignal` value into typed field entries.
+[[nodiscard]] std::vector<StructFieldValue> UnpackStructSignal(const ir::SimSignal& meta,
+                                                               const Logic4& packed);
+
+/// Packs typed field entries back into a `SimSignal`'s bit-exact `Logic4` layout.
+[[nodiscard]] Logic4 PackStructSignal(const ir::SimSignal& meta,
+                                      std::span<const StructFieldValue> fields);
+
 enum class XGuardMode : uint8_t {
   kWarnAndCoerceZero,  ///< Record violation and coerce X/Z -> 0 on 2-state SC port.
   kStrictError,        ///< Record violation and return `ErrorCode::kRuntime`.
@@ -70,6 +110,8 @@ struct PortBinding {
   bool sc_is_2state = true;  ///< Enables SV->SC `XGuard` checks on 2-state SC ports.
   bool drive_sv = false;     ///< When `sv_to_sc == false`, deposits SC output back into SV kernel.
   bool is_real = false;      ///< True for IEEE-754 `real` / AMS analog port bindings (`double`).
+  uint32_t domain_id = 0;    ///< Target external domain index (0 = primary `sc_model`).
+  bool check_finite_real = false;  ///< When true, NaN/Inf on `real`/`wreal` triggers XGuard.
 };
 
 /// Pluggable in-process SystemC model adapter invoked on every SV Postponed boundary.
@@ -119,9 +161,10 @@ struct CosimReport {
   wavedb::WaveDb sc_wavedb;
   wavedb::EvidencePacket diff_packet;
   bool equivalent = true;
+  uint64_t cosim_delta_cycles = 0;  ///< Total cross-domain zero-time delta-cycle iterations.
 };
 
-/// Lockstep SV + SystemC co-simulation coordinator backed by `svpp::sim::PhaseHook`.
+/// Lockstep SV + SystemC / VHDL / RNM multi-domain co-simulation coordinator.
 class CosimCoordinator {
  public:
   CosimCoordinator(const ir::SimDesign& design, ScModelAdapter& sc_model,
@@ -129,14 +172,22 @@ class CosimCoordinator {
                    XGuardMode xguard_mode = XGuardMode::kWarnAndCoerceZero,
                    uint64_t compare_start_time = 0);
 
+  /// Attaches an additional external domain adapter (e.g. VHDL or RNM) and returns its
+  /// `domain_id` (domain `0` is always the primary `sc_model` passed to the constructor).
+  [[nodiscard]] uint32_t AddDomain(ScModelAdapter& domain);
+
+  /// Sets maximum zero-time cross-domain delta iterations per timestamp (watchdog).
+  void SetMaxCosimDeltasPerTime(uint32_t limit) noexcept { max_cosim_deltas_per_time_ = limit; }
+
   [[nodiscard]] Result<CosimReport> Run(sim::RunOptions options = {});
 
  private:
   const ir::SimDesign& design_;
-  ScModelAdapter& sc_model_;
+  std::vector<ScModelAdapter*> domains_;
   std::vector<PortBinding> bindings_;
   XGuardMode xguard_mode_;
   uint64_t compare_start_time_ = 0;
+  uint32_t max_cosim_deltas_per_time_ = 1024;
 };
 
 }  // namespace svpp::sc

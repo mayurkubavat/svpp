@@ -645,6 +645,28 @@ target_link_libraries(svpp_types_oop_rnm_test PRIVATE svpp::frontend svpp::sim G
 svpp_apply_test_cxx(svpp_types_oop_rnm_test)
 gtest_discover_tests(svpp_types_oop_rnm_test)
 
+# IEEE 1735-2014 IP Protection, IEEE 1800-2023 DPI-C Re-Entrancy/Open Arrays & Mixed-Language Co-Sim
+add_executable(svpp_ip_protect_dpi_cosim_test sim/svpp_ip_protect_dpi_cosim_test.cpp)
+target_link_libraries(svpp_ip_protect_dpi_cosim_test PRIVATE
+  svpp::frontend svpp::sim svpp::dpi svpp::sc svpp::vpi svpp::wavedb GTest::gtest_main)
+set_target_properties(svpp_ip_protect_dpi_cosim_test PROPERTIES ENABLE_EXPORTS ON)
+svpp_apply_test_cxx(svpp_ip_protect_dpi_cosim_test)
+gtest_discover_tests(svpp_ip_protect_dpi_cosim_test)
+
+# Scalable Waveform Dumping, Interactive X-Origin/Breakpoints/Hung-Process Debug & Profiler
+add_executable(svpp_wave_debug_profiler_test sim/svpp_wave_debug_profiler_test.cpp)
+target_link_libraries(svpp_wave_debug_profiler_test PRIVATE
+  svpp::frontend svpp::sim svpp::sc svpp::wavedb GTest::gtest_main)
+if(SVPP_HAS_CRAVE)
+  target_link_libraries(svpp_wave_debug_profiler_test PRIVATE svpp::crave)
+  target_compile_definitions(svpp_wave_debug_profiler_test PRIVATE SVPP_HAS_CRAVE=1)
+  if(SVPP_CRAVE_RPATH_DIRS)
+    set_target_properties(svpp_wave_debug_profiler_test PROPERTIES BUILD_RPATH "${SVPP_CRAVE_RPATH_DIRS}")
+  endif()
+endif()
+svpp_apply_test_cxx(svpp_wave_debug_profiler_test)
+gtest_discover_tests(svpp_wave_debug_profiler_test)
+
 # Optional Accellera SystemC-AMS (IEEE 1666.1 ELN/TDF) lockstep co-simulation test
 if(SVPP_HAS_AMS AND NOT SVPP_ENABLE_ASAN_UBSAN AND NOT SVPP_ENABLE_TSAN)
   add_executable(svpp_ams_accellera_test cosim/svpp_ams_accellera_test.cpp)

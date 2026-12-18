@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <fstream>
 #include <iterator>
 #include <map>
+#include <sstream>
 #include <utility>
 
 #include "config_libmap.hpp"
@@ -1066,16 +1068,42 @@ CompileResult RunFilePipeline(const std::vector<std::filesystem::path>& files,
   DiagnosticBag diags(options.diag_filter);
   std::vector<uint32_t> fids;
   fids.reserve(files.size());
+  std::vector<ProtectedEnvelopeMeta> ip_envelopes;
+  std::vector<std::pair<std::string, std::string>> redacted_buffers;
   for (const auto& path : files) {
-    auto fid = sm->LoadFile(path);
-    if (!fid.has_value()) {
-      diags.EmitError(DiagnosticCode::kIoError, fid.error().message,
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) {
+      diags.EmitError(DiagnosticCode::kIoError, fmt::format("failed to open '{}'", path.string()),
                       DiagnosticSpan{.file_path = path.string()});
       continue;
     }
-    fids.push_back(*fid);
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    std::string raw = ss.str();
+    if (raw.contains("`pragma protect")) {
+      auto dec = DecryptSource1735(path.string(), raw, options.ip_key_resolver);
+      if (!dec.has_value()) {
+        diags.EmitError(DiagnosticCode::kParseInvalidDecl, dec.error().message,
+                        DiagnosticSpan{.file_path = path.string()});
+        continue;
+      }
+      const uint32_t fid = sm->AddBuffer(path.string(), std::move(dec->decrypted_source));
+      fids.push_back(fid);
+      for (ProtectedEnvelopeMeta& env : dec->envelopes) {
+        env.file_id = fid;
+        ip_envelopes.push_back(std::move(env));
+      }
+      redacted_buffers.emplace_back(path.string(), std::move(dec->redacted_source));
+    } else {
+      const uint32_t fid = sm->AddBuffer(path.string(), raw);
+      fids.push_back(fid);
+      redacted_buffers.emplace_back(path.string(), std::move(raw));
+    }
   }
-  return RunCompilePipeline(std::move(sm), fids, options, std::move(diags), preprocess_only);
+  CompileResult res =
+      RunCompilePipeline(std::move(sm), fids, options, std::move(diags), preprocess_only);
+  FinalizeProtectedCompilation(res, ip_envelopes, redacted_buffers);
+  return res;
 }
 
 }  // namespace
@@ -1096,6 +1124,24 @@ CompileResult CompileStringWithDiagnostics(std::string virtual_path, std::string
   auto sm = std::make_shared<lang::SourceManager>();
   for (const auto& dir : options.include_dirs) {
     sm->AddIncludeDir(dir);
+  }
+  if (content.contains("`pragma protect")) {
+    DiagnosticBag diags(options.diag_filter);
+    auto dec = DecryptSource1735(virtual_path, content, options.ip_key_resolver);
+    if (!dec.has_value()) {
+      diags.EmitError(DiagnosticCode::kParseInvalidDecl, dec.error().message,
+                      DiagnosticSpan{.file_path = virtual_path});
+      return CompileResult{.design = std::nullopt, .diagnostics = std::move(diags), .sources = sm};
+    }
+    const uint32_t fid = sm->AddBuffer(virtual_path, std::move(dec->decrypted_source));
+    for (ProtectedEnvelopeMeta& env : dec->envelopes) {
+      env.file_id = fid;
+    }
+    std::vector<std::pair<std::string, std::string>> redacted;
+    redacted.emplace_back(virtual_path, std::move(dec->redacted_source));
+    CompileResult res = RunCompilePipeline(std::move(sm), {fid}, options, std::move(diags));
+    FinalizeProtectedCompilation(res, dec->envelopes, redacted);
+    return res;
   }
   const uint32_t fid = sm->AddBuffer(std::move(virtual_path), std::move(content));
   return RunCompilePipeline(std::move(sm), {fid}, options, DiagnosticBag(options.diag_filter));

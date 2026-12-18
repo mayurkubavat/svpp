@@ -41,6 +41,8 @@ add_library(
   src/lower_conformance.cpp
   src/lower_helpers.cpp
   src/upf_builtin_pkg.cpp
+  src/ip_protect_1735.cpp
+  src/ip_protect_crypto.cpp
   src/separate_compile.cpp
   src/incremental_elab.cpp)
 

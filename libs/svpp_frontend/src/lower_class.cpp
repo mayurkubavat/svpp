@@ -891,6 +891,7 @@ uint32_t Lowerer::RegisterDpiImportStub(std::string full_path, std::optional<siz
   ir_sub.dpi_is_context = dpi.is_context;
   ir_sub.dpi_c_name = dpi.c_name.empty() ? dpi.sv_name : dpi.c_name;
   ir_sub.dpi_scope = scope_idx.has_value() ? scopes_[*scope_idx].scope_id : ScopeId::Invalid();
+  ir_sub.owner_scope = ir_sub.dpi_scope;
   ir_sub.loc = dpi.loc;
 
   if (!dpi.is_task && dpi.return_type.kind != lang::BaseTypeKind::kVoid) {
@@ -942,6 +943,7 @@ uint32_t Lowerer::RegisterSubprogramStub(std::string full_path, std::optional<si
   ir_sub.full_path = std::move(full_path);
   ir_sub.is_task = sub.is_task;
   ir_sub.is_automatic = sub.is_automatic;
+  ir_sub.owner_scope = scope_idx.has_value() ? scopes_[*scope_idx].scope_id : ScopeId::Invalid();
   ir_sub.loc = sub.loc;
 
   if (!sub.is_task && sub.return_type.kind != lang::BaseTypeKind::kVoid) {

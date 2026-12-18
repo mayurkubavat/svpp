@@ -168,6 +168,13 @@ std::string SerializePacket(const EvidencePacket& pkt, uint32_t stage, bool trun
         }
         yyjson_mut_obj_add_val(doc, obj, "inputs", ins);
       }
+      if (stage < 3u && !c.loads.empty()) {
+        yyjson_mut_val* lds = yyjson_mut_arr(doc);
+        for (const std::string& ld_sig : c.loads) {
+          yyjson_mut_arr_add_strncpy(doc, lds, ld_sig.data(), ld_sig.size());
+        }
+        yyjson_mut_obj_add_val(doc, obj, "loads", lds);
+      }
       if (stage < 3u && !c.branches.empty()) {
         yyjson_mut_val* brs = yyjson_mut_arr(doc);
         for (const BranchProvenance& br : c.branches) {
@@ -350,14 +357,17 @@ WaveDbStats WaveDb::Stats() const noexcept {
 void WaveDb::RegisterDesign(const ir::SimDesign& design) {
   signals_.clear();
   by_path_.clear();
+  array_elem_signals_.clear();
   process_meta_.clear();
   writers_of_signal_.clear();
+  readers_of_signal_.clear();
   source_files_.clear();
   branches_by_proc_.clear();
   assertions_.clear();
   illegal_bin_hits_.clear();
   power_events_.clear();
   pst_transitions_.clear();
+  transactions_.clear();
   max_time_ = 0;
   estimated_bytes_ = 0;
   truncated_ = false;
@@ -369,33 +379,78 @@ void WaveDb::RegisterDesign(const ir::SimDesign& design) {
 
   source_files_.reserve(design.files.size());
   for (const ir::SourceFileInfo& f : design.files) {
-    source_files_.push_back(f.path);
+    source_files_.push_back(f.ip_protected ? "<protected>" : f.path);
   }
 
   signals_.reserve(design.signals.size());
   writers_of_signal_.resize(design.signals.size());
+  readers_of_signal_.resize(design.signals.size());
   for (const ir::SimSignal& s : design.signals) {
+    const bool wave_hidden = !design.IsSignalWaveformAllowed(s.id);
+    const bool dbg_hidden = !design.IsSignalDebugAllowed(s.id);
     signals_.push_back(WaveSignalRecord{
         .id = s.id,
         .path = s.full_path,
         .width = s.width,
         .is_signed = s.is_signed,
         .is_real = s.is_real,
+        .ip_protected_hidden = wave_hidden,
+        .ip_debug_hidden = dbg_hidden,
         .transitions = {},
     });
     by_path_.emplace(s.full_path, s.id);
   }
 
+  // Register multidimensional unpacked array elements for waveform capture (bounded to 4096).
+  array_elem_signals_.resize(design.arrays.size());
+  for (size_t ai = 0; ai < design.arrays.size(); ++ai) {
+    const ir::SimArray& a = design.arrays[ai];
+    if (!design.IsArrayWaveformAllowed(a.id) || a.total_elems == 0u || a.total_elems > 4096u) {
+      continue;
+    }
+    array_elem_signals_[ai].reserve(a.total_elems);
+    for (uint32_t k = 0; k < a.total_elems; ++k) {
+      std::string suffix;
+      if (a.dims.empty()) {
+        suffix = fmt::format("[{}]", k);
+      } else {
+        std::vector<int32_t> idxs(a.dims.size(), 0);
+        uint32_t rem = k;
+        for (size_t d = a.dims.size(); d-- > 0u;) {
+          const uint32_t cnt = std::max<uint32_t>(1u, a.dims[d].count);
+          const uint32_t off = rem % cnt;
+          rem /= cnt;
+          idxs[d] = (a.dims[d].left <= a.dims[d].right)
+                        ? (a.dims[d].left + static_cast<int32_t>(off))
+                        : (a.dims[d].left - static_cast<int32_t>(off));
+        }
+        for (int32_t idx : idxs) {
+          suffix += fmt::format("[{}]", idx);
+        }
+      }
+      const SignalId eid = AddSignal(a.full_path + suffix, a.elem_width, a.elem_signed, false);
+      array_elem_signals_[ai].push_back(eid);
+    }
+  }
+  writers_of_signal_.resize(signals_.size());
+  readers_of_signal_.resize(signals_.size());
+
   process_meta_.reserve(design.processes.size());
   for (const ir::SimProcess& p : design.processes) {
+    const bool proc_hidden = !design.IsScopeDebugAllowed(p.scope);
     process_meta_.push_back(ProcessMeta{
-        .source_loc = detail::FormatLoc(design, p.loc),
+        .source_loc = proc_hidden ? "<protected>" : detail::FormatLoc(design, p.loc),
         .read_signals = p.read_signals,
         .write_signals = p.write_signals,
     });
     for (SignalId w : p.write_signals) {
       if (w.Index() < writers_of_signal_.size()) {
         writers_of_signal_[w.Index()].push_back(p.id);
+      }
+    }
+    for (SignalId r : p.read_signals) {
+      if (r.Index() < readers_of_signal_.size()) {
+        readers_of_signal_[r.Index()].push_back(p.id);
       }
     }
   }
@@ -474,6 +529,9 @@ SignalId WaveDb::AddSignal(std::string path, uint32_t width, bool is_signed, boo
 void WaveDb::RecordTransition(SignalId sig, uint64_t time, uint32_t delta, const Logic4& value,
                               ProcessId driver, bool forced) {
   if (!sig.IsValid() || sig.Index() >= signals_.size()) {
+    return;
+  }
+  if (signals_[sig.Index()].ip_protected_hidden) {
     return;
   }
   max_time_ = std::max(max_time_, time);
@@ -926,11 +984,110 @@ void WaveDbRecorder::CaptureInitial(const StateBuffer& state) {
       db_.RecordTransition(s.id, 0, 0, *v, ProcessId::Invalid(), state.IsForced(s.id));
     }
   }
+  for (size_t ai = 0; ai < design_.arrays.size(); ++ai) {
+    const ir::SimArray& a = design_.arrays[ai];
+    if (!design_.IsArrayWaveformAllowed(a.id) || a.total_elems > 4096u) {
+      continue;
+    }
+    for (uint32_t k = 0; k < a.total_elems; ++k) {
+      if (const auto v = state.ReadArrayElem(a.id, k); v.has_value()) {
+        db_.RecordArrayTransition(a.id, k, 0, 0, *v, ProcessId::Invalid());
+      }
+    }
+  }
 }
 
 void WaveDbRecorder::OnValueChange(uint64_t time, uint32_t delta, SignalId sig, const Logic4& value,
                                    ProcessId driver) {
   db_.RecordTransition(sig, time, delta, value, driver, false);
+}
+
+void WaveDbRecorder::OnArrayValueChange(uint64_t time, uint32_t delta, ArrayId arr,
+                                        uint32_t linear_idx, const Logic4& value,
+                                        ProcessId driver) {
+  db_.RecordArrayTransition(arr, linear_idx, time, delta, value, driver);
+}
+
+void WaveDbRecorder::OnTransactionEvent(const sim::TransactionEvent& event) {
+  db_.RecordTransactionEvent(event);
+}
+
+void WaveDb::RecordArrayTransition(ArrayId arr, uint32_t linear_idx, uint64_t time, uint32_t delta,
+                                   const Logic4& value, ProcessId driver) {
+  if (!arr.IsValid() || arr.Index() >= array_elem_signals_.size() ||
+      linear_idx >= array_elem_signals_[arr.Index()].size()) {
+    return;
+  }
+  RecordTransition(array_elem_signals_[arr.Index()][linear_idx], time, delta, value, driver, false);
+}
+
+void WaveDb::RecordTransactionEvent(const sim::TransactionEvent& event) {
+  max_time_ = std::max(max_time_, event.time);
+  if (event.is_begin) {
+    transactions_.push_back(TransactionRecord{
+        .id = event.id,
+        .stream = event.stream,
+        .label = event.label,
+        .start_time = event.time,
+        .end_time = event.time,
+        .active = true,
+        .status = event.status.empty() ? "active" : event.status,
+        .parent_id = event.parent_id,
+        .attributes = event.attributes,
+    });
+    return;
+  }
+  for (TransactionRecord& tr : std::views::reverse(transactions_)) {
+    if (tr.id == event.id) {
+      tr.end_time = event.time;
+      tr.active = false;
+      tr.status = event.status.empty() ? "ok" : event.status;
+      return;
+    }
+  }
+}
+
+std::vector<TransactionRecord> WaveDb::TransactionsInWindow(std::string_view stream_glob,
+                                                            uint64_t t_start,
+                                                            uint64_t t_end) const {
+  std::vector<TransactionRecord> out;
+  for (const TransactionRecord& tr : transactions_) {
+    if (!MatchGlob(stream_glob, tr.stream)) {
+      continue;
+    }
+    const uint64_t tr_end = tr.active ? max_time_ : tr.end_time;
+    if (tr_end >= t_start && tr.start_time <= t_end) {
+      out.push_back(tr);
+    }
+  }
+  return out;
+}
+
+std::string WaveDb::TransactionsToJson() const {
+  yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+  yyjson_mut_val* root = yyjson_mut_obj(doc);
+  yyjson_mut_doc_set_root(doc, root);
+  yyjson_mut_obj_add_str(doc, root, "schema", "svpp.transactions/1");
+  yyjson_mut_val* arr = yyjson_mut_arr(doc);
+  for (const TransactionRecord& tr : transactions_) {
+    yyjson_mut_val* o = yyjson_mut_obj(doc);
+    yyjson_mut_obj_add_uint(doc, o, "id", tr.id);
+    yyjson_mut_obj_add_strncpy(doc, o, "stream", tr.stream.data(), tr.stream.size());
+    yyjson_mut_obj_add_strncpy(doc, o, "label", tr.label.data(), tr.label.size());
+    yyjson_mut_obj_add_uint(doc, o, "start_time", tr.start_time);
+    yyjson_mut_obj_add_uint(doc, o, "end_time", tr.end_time);
+    yyjson_mut_obj_add_bool(doc, o, "active", tr.active);
+    yyjson_mut_obj_add_strncpy(doc, o, "status", tr.status.data(), tr.status.size());
+    yyjson_mut_obj_add_uint(doc, o, "parent_id", tr.parent_id);
+    yyjson_mut_arr_append(arr, o);
+  }
+  yyjson_mut_obj_add_val(doc, root, "transactions", arr);
+  size_t len = 0;
+  char* raw = yyjson_mut_write(doc, YYJSON_WRITE_NOFLAG, &len);
+  std::string out(raw != nullptr ? raw : "{}", raw != nullptr ? len : 2);
+  std::free(raw);
+  yyjson_mut_doc_free(doc);
+  return out;
 }
 
 void WaveDbRecorder::OnBranchDecision(const sim::BranchDecision& decision) {

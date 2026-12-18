@@ -190,6 +190,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
       ReportHeapLimitIfExceeded();
       return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
     }
+    RecordClassAlloc(ne.class_id);
     SeedNewObjectRng(oid);
     if (!InitObjectFields(design, state, oid, cdef, locals, now, rec_depth)) {
       return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
@@ -1073,6 +1074,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalDpiCall(
   std::string_view scope_path;
   if (sub.dpi_scope.IsValid() && sub.dpi_scope.Index() < design.scopes.size()) {
     scope_path = design.scopes[sub.dpi_scope.Index()].full_path;
+  } else if (current_exec_scope_.IsValid() && current_exec_scope_.Index() < design.scopes.size()) {
+    scope_path = design.scopes[current_exec_scope_.Index()].full_path;
   } else if (current_proc_.IsValid() && current_proc_.Index() < design.processes.size()) {
     const ScopeId psc = design.processes[current_proc_.Index()].scope;
     if (psc.IsValid() && psc.Index() < design.scopes.size()) {

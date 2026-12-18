@@ -84,6 +84,11 @@ std::string_view StopReasonName(StopReason reason) noexcept {
 }
 
 uint32_t DebugController::AddLineBreakpoint(std::string file, uint32_t line) {
+  return AddConditionalLineBreakpoint(std::move(file), line, {});
+}
+
+uint32_t DebugController::AddConditionalLineBreakpoint(
+    std::string file, uint32_t line, std::function<bool(const StateBuffer&)> predicate) {
   const uint32_t id = next_id_++;
   breakpoints_.push_back(BreakpointInfo{
       .id = id,
@@ -92,6 +97,7 @@ uint32_t DebugController::AddLineBreakpoint(std::string file, uint32_t line) {
       .hit_count = 0,
       .file = std::move(file),
       .line = line,
+      .custom_line_pred = std::move(predicate),
   });
   return id;
 }
@@ -111,15 +117,28 @@ uint32_t DebugController::AddTimeBreakpoint(uint64_t time) {
 Result<uint32_t> DebugController::AddWatchpoint(const ir::SimDesign& design,
                                                 std::string_view signal_path,
                                                 std::optional<Logic4> match_value) {
+  const WatchPredicateKind pred =
+      match_value.has_value() ? WatchPredicateKind::kEqual : WatchPredicateKind::kAnyChange;
+  return AddConditionalWatchpoint(design, signal_path, pred, std::move(match_value));
+}
+
+Result<uint32_t> DebugController::AddConditionalWatchpoint(
+    const ir::SimDesign& design, std::string_view signal_path, WatchPredicateKind predicate,
+    std::optional<Logic4> target_value,
+    std::function<bool(const Logic4&, const StateBuffer&)> custom_pred) {
   const auto sid = design.FindSignal(signal_path);
   if (!sid.has_value()) {
     return std::unexpected(Error::Make(ErrorCode::kSignalNotFound,
                                        fmt::format("unknown watchpoint signal '{}'", signal_path)));
   }
+  if (!design.IsSignalDebugAllowed(*sid)) {
+    return std::unexpected(Error::Make(
+        ErrorCode::kRuntime, "watchpoint denied by IEEE 1735 IP protection debug rights"));
+  }
   const ir::SimSignal& meta = design.signals[sid->Index()];
   std::optional<Logic4> sized_match;
-  if (match_value.has_value()) {
-    sized_match = match_value->Resize(meta.width, meta.is_signed);
+  if (target_value.has_value()) {
+    sized_match = target_value->Resize(meta.width, meta.is_signed);
   }
   const uint32_t id = next_id_++;
   breakpoints_.push_back(BreakpointInfo{
@@ -130,6 +149,8 @@ Result<uint32_t> DebugController::AddWatchpoint(const ir::SimDesign& design,
       .signal = *sid,
       .signal_path = meta.full_path,
       .match_value = std::move(sized_match),
+      .watch_pred = predicate,
+      .custom_watch_pred = std::move(custom_pred),
   });
   return id;
 }
@@ -164,10 +185,14 @@ bool DebugController::HasActiveBreakpoints() const noexcept {
 }
 
 std::optional<StopEvent> DebugController::CheckLineHit(const ir::SimDesign& design, SourceLoc loc,
-                                                       uint64_t time, uint32_t delta) {
+                                                       uint64_t time, uint32_t delta,
+                                                       const StateBuffer* state) {
   const uint32_t eff_file = loc.HasExpansion() ? loc.expansion_file : loc.file;
   const uint32_t eff_line = loc.HasExpansion() ? loc.expansion_line : loc.line;
   if (!loc.IsKnown() || eff_file == 0u || (eff_file - 1u) >= design.files.size()) {
+    return std::nullopt;
+  }
+  if (design.files[eff_file - 1u].ip_protected) {
     return std::nullopt;
   }
   const std::string_view src_file = design.files[eff_file - 1u].path;
@@ -176,6 +201,9 @@ std::optional<StopEvent> DebugController::CheckLineHit(const ir::SimDesign& desi
       continue;
     }
     if (bp.line == eff_line && FilePathMatches(bp.file, src_file)) {
+      if (bp.custom_line_pred && (state == nullptr || !bp.custom_line_pred(*state))) {
+        continue;
+      }
       ++bp.hit_count;
       const std::string loc_str = FormatSourceLoc(design, loc);
       return StopEvent{
@@ -192,15 +220,55 @@ std::optional<StopEvent> DebugController::CheckLineHit(const ir::SimDesign& desi
 }
 
 std::optional<StopEvent> DebugController::CheckWatchHit(SignalId sig, const Logic4& new_val,
-                                                        uint64_t time, uint32_t delta) {
+                                                        uint64_t time, uint32_t delta,
+                                                        const StateBuffer* state) {
   for (BreakpointInfo& bp : breakpoints_) {
     if (!bp.enabled || bp.kind != BreakpointKind::kWatch || bp.signal != sig) {
       continue;
     }
-    if (bp.match_value.has_value()) {
-      if (!detail::EvalCaseEq(new_val, *bp.match_value, false).IsTrue()) {
-        continue;
-      }
+    bool matched = true;
+    switch (bp.watch_pred) {
+      case WatchPredicateKind::kAnyChange:
+        if (bp.match_value.has_value()) {
+          matched = detail::EvalCaseEq(new_val, *bp.match_value, false).IsTrue();
+        }
+        break;
+      case WatchPredicateKind::kEqual:
+        matched = !bp.match_value.has_value() ||
+                  detail::EvalCaseEq(new_val, *bp.match_value, false).IsTrue();
+        break;
+      case WatchPredicateKind::kNotEqual:
+        matched = bp.match_value.has_value() &&
+                  !detail::EvalCaseEq(new_val, *bp.match_value, false).IsTrue();
+        break;
+      case WatchPredicateKind::kGreaterThan:
+        if (bp.match_value.has_value()) {
+          const auto cmp = detail::CompareLogic4(new_val, *bp.match_value, new_val.IsSigned());
+          matched = cmp.has_value() && *cmp > 0;
+        } else {
+          matched = false;
+        }
+        break;
+      case WatchPredicateKind::kLessThan:
+        if (bp.match_value.has_value()) {
+          const auto cmp = detail::CompareLogic4(new_val, *bp.match_value, new_val.IsSigned());
+          matched = cmp.has_value() && *cmp < 0;
+        } else {
+          matched = false;
+        }
+        break;
+      case WatchPredicateKind::kHasX:
+        matched = new_val.HasX();
+        break;
+      case WatchPredicateKind::kHasZ:
+        matched = new_val.HasZ();
+        break;
+      case WatchPredicateKind::kCustom:
+        matched = bp.custom_watch_pred && state != nullptr && bp.custom_watch_pred(new_val, *state);
+        break;
+    }
+    if (!matched) {
+      continue;
     }
     ++bp.hit_count;
     const std::string vs = new_val.FormatCompactSv();
@@ -765,6 +833,10 @@ Status Kernel::ForceSignal(std::string_view path, const Logic4& val) {
     return std::unexpected(
         Error::Make(ErrorCode::kSignalNotFound, fmt::format("unknown signal '{}'", path)));
   }
+  if (!design_.IsSignalDebugAllowed(*sid)) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kRuntime, "force denied by IEEE 1735 IP protection debug rights"));
+  }
   return impl_->ApplyForce(design_, state_, *sid, val, ProcessId::Invalid());
 }
 
@@ -774,6 +846,10 @@ Status Kernel::ReleaseSignal(std::string_view path) {
     return std::unexpected(
         Error::Make(ErrorCode::kSignalNotFound, fmt::format("unknown signal '{}'", path)));
   }
+  if (!design_.IsSignalDebugAllowed(*sid)) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kRuntime, "release denied by IEEE 1735 IP protection debug rights"));
+  }
   return impl_->ApplyRelease(design_, state_, *sid, ProcessId::Invalid());
 }
 
@@ -782,6 +858,10 @@ Status Kernel::DepositSignal(std::string_view path, const Logic4& val) {
   if (!sid.has_value()) {
     return std::unexpected(
         Error::Make(ErrorCode::kSignalNotFound, fmt::format("unknown signal '{}'", path)));
+  }
+  if (!design_.IsSignalDebugAllowed(*sid)) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kRuntime, "deposit denied by IEEE 1735 IP protection debug rights"));
   }
   return ExternalDeposit(*sid, val);
 }

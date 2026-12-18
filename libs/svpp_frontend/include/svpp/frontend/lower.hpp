@@ -38,6 +38,7 @@
 #include "sv/syntax/source.hpp"
 #include "svpp/base/diagnostic.hpp"
 #include "svpp/base/error.hpp"
+#include "svpp/frontend/ip_protect.hpp"
 #include "svpp/ir/design.hpp"
 
 namespace svpp::lang {
@@ -76,6 +77,8 @@ struct CompileOptions {
   size_t max_expanded_bytes = lang::PreprocessOptions{}.max_expanded_bytes;
   bool vcs_compat_ops = false;
   bool allow_no_modules = false;
+  IpKeyResolver
+      ip_key_resolver;  ///< Optional IEEE 1735-2014 key-store callback for `pragma protect`.
 };
 
 /// Multi-diagnostic compilation output retaining `SourceManager` for snippet/caret rendering.

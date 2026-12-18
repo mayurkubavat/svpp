@@ -87,10 +87,23 @@ Bit4 SvLogicToBit4(svLogic s) noexcept {
   }
 }
 
+struct ScopedDpiScopeGuard {
+  svScope prev = nullptr;
+  explicit ScopedDpiScopeGuard(svScope next_scope) noexcept : prev(svGetScope()) {
+    if (next_scope != nullptr) {
+      svSetScope(next_scope);
+    }
+  }
+  ScopedDpiScopeGuard() noexcept : prev(svGetScope()) {}
+  ~ScopedDpiScopeGuard() noexcept { svSetScope(prev); }
+  ScopedDpiScopeGuard(const ScopedDpiScopeGuard&) = delete;
+  ScopedDpiScopeGuard& operator=(const ScopedDpiScopeGuard&) = delete;
+};
+
 #if defined(__clang__)
 __attribute__((no_sanitize("function")))
 #endif
-uint64_t InvokeCAbi64(void* sym, size_t nargs, const std::array<uintptr_t, 6>& a) {
+uint64_t InvokeCAbi64(void* sym, size_t nargs, const std::array<uintptr_t, 8>& a) {
   switch (nargs) {
     case 0:
       return reinterpret_cast<uint64_t (*)()>(sym)();
@@ -106,16 +119,24 @@ uint64_t InvokeCAbi64(void* sym, size_t nargs, const std::array<uintptr_t, 6>& a
     case 5:
       return reinterpret_cast<uint64_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t)>(
           sym)(a[0], a[1], a[2], a[3], a[4]);
-    default:
+    case 6:
       return reinterpret_cast<uint64_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
                                            uintptr_t)>(sym)(a[0], a[1], a[2], a[3], a[4], a[5]);
+    case 7:
+      return reinterpret_cast<uint64_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
+                                           uintptr_t, uintptr_t)>(sym)(a[0], a[1], a[2], a[3], a[4],
+                                                                       a[5], a[6]);
+    default:
+      return reinterpret_cast<uint64_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
+                                           uintptr_t, uintptr_t, uintptr_t)>(sym)(
+          a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
   }
 }
 
 #if defined(__clang__)
 __attribute__((no_sanitize("function")))
 #endif
-void InvokeCAbiVoid(void* sym, size_t nargs, const std::array<uintptr_t, 6>& a) {
+void InvokeCAbiVoid(void* sym, size_t nargs, const std::array<uintptr_t, 8>& a) {
   switch (nargs) {
     case 0:
       reinterpret_cast<void (*)()>(sym)();
@@ -137,9 +158,18 @@ void InvokeCAbiVoid(void* sym, size_t nargs, const std::array<uintptr_t, 6>& a) 
       reinterpret_cast<void (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t)>(sym)(
           a[0], a[1], a[2], a[3], a[4]);
       return;
-    default:
+    case 6:
       reinterpret_cast<void (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t)>(
           sym)(a[0], a[1], a[2], a[3], a[4], a[5]);
+      return;
+    case 7:
+      reinterpret_cast<void (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
+                                uintptr_t)>(sym)(a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
+      return;
+    default:
+      reinterpret_cast<void (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
+                                uintptr_t, uintptr_t)>(sym)(a[0], a[1], a[2], a[3], a[4], a[5],
+                                                            a[6], a[7]);
       return;
   }
 }
@@ -318,6 +348,7 @@ void RegisterScopedExport(svScope scope, std::string name, ExportFullEntry entry
 }
 
 Result<int64_t> InvokeExportCallback(std::string_view name, int64_t arg) {
+  ScopedDpiScopeGuard scope_guard;
   if (const ExportFullEntry* fe = FindScopedExport(name); fe != nullptr && fe->invoke) {
     std::vector<Logic4> sv_args;
     if (fe->sub != nullptr && !fe->sub->args.empty()) {
@@ -336,6 +367,7 @@ Result<int64_t> InvokeExportCallback(std::string_view name, int64_t arg) {
 }
 
 Result<Logic4> InvokeExportFull(std::string_view name, std::vector<Logic4>& args) {
+  ScopedDpiScopeGuard scope_guard;
   const ExportFullEntry* fe = FindScopedExport(name);
   if (fe == nullptr || !fe->invoke) {
     return std::unexpected(
@@ -518,24 +550,25 @@ Result<void*> DpiRuntime::ResolveImportSymbol(std::string_view c_name) const {
 Result<sim::DpiArgVal> DpiRuntime::CallImport(const ir::SimSubprogram& sub,
                                               std::string_view scope_path,
                                               std::vector<sim::DpiArgVal>& args) {
-  if (const auto bit = builtins_.find(sub.dpi_c_name); bit != builtins_.end()) {
-    return bit->second(scope_path, args);
-  }
-  if (sub.args.size() > 6u) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kRuntime,
-                    fmt::format("DPI-C import '{}' exceeds 6-argument marshaling limit (got {})",
-                                sub.dpi_c_name, sub.args.size())));
-  }
-  SVPP_ASSIGN_OR_RETURN(void* sym, ResolveImportSymbol(sub.dpi_c_name));
-
-  svScope prev_scope = svGetScope();
+  svScope call_scope = nullptr;
   if (!scope_path.empty()) {
     if (const auto sit = scope_handles_.find(std::string(scope_path));
         sit != scope_handles_.end()) {
-      svSetScope(sit->second);
+      call_scope = sit->second;
     }
   }
+  ScopedDpiScopeGuard scope_guard(call_scope);
+
+  if (const auto bit = builtins_.find(sub.dpi_c_name); bit != builtins_.end()) {
+    return bit->second(scope_path, args);
+  }
+  if (sub.args.size() > 8u) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kRuntime,
+                    fmt::format("DPI-C import '{}' exceeds 8-argument marshaling limit (got {})",
+                                sub.dpi_c_name, sub.args.size())));
+  }
+  SVPP_ASSIGN_OR_RETURN(void* sym, ResolveImportSymbol(sub.dpi_c_name));
 
   // Backing storage for pointer & open-array arguments.
   struct ArgStorage {
@@ -550,7 +583,7 @@ Result<sim::DpiArgVal> DpiRuntime::CallImport(const ir::SimSubprogram& sub,
     const char* cstr = nullptr;
   };
   std::vector<ArgStorage> storage(sub.args.size());
-  std::array<uintptr_t, 6> raw_args{};
+  std::array<uintptr_t, 8> raw_args{};
 
   for (size_t i = 0; i < sub.args.size(); ++i) {
     const ir::SubprogramArgMeta& meta = sub.args[i];
@@ -659,7 +692,7 @@ Result<sim::DpiArgVal> DpiRuntime::CallImport(const ir::SimSubprogram& sub,
     }
   }
 
-  svSetScope(prev_scope);
+  // Scope restoration happens automatically via `scope_guard` upon return.
 
   // Marshal `output`/`inout` arguments back into `args`.
   for (size_t i = 0; i < sub.args.size(); ++i) {
@@ -842,6 +875,7 @@ int svpp_dpi_invoke_export_args(const char* name, int nargs, const int64_t* in_a
   if (name == nullptr || nargs < 0) {
     return -1;
   }
+  svpp::dpi::ScopedDpiScopeGuard scope_guard;
   const svpp::dpi::ExportFullEntry* fe = svpp::dpi::FindScopedExport(name);
   if (fe == nullptr || !fe->invoke) {
     return -1;
@@ -878,6 +912,7 @@ int svpp_dpi_invoke_export_logic(const char* name, int nargs, svLogicVecVal* con
   if (name == nullptr || nargs < 0) {
     return -1;
   }
+  svpp::dpi::ScopedDpiScopeGuard scope_guard;
   const svpp::dpi::ExportFullEntry* fe = svpp::dpi::FindScopedExport(name);
   if (fe == nullptr || !fe->invoke || fe->sub == nullptr) {
     return -1;

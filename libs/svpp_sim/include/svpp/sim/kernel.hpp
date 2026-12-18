@@ -57,6 +57,7 @@
 #include "svpp/sim/debug_control.hpp"
 #include "svpp/sim/hvl_heap.hpp"
 #include "svpp/sim/lp_port.hpp"
+#include "svpp/sim/profiler_debug.hpp"
 
 namespace svpp::sim {
 
@@ -140,6 +141,7 @@ struct RunOptions {
   bool enable_hvl_gc = true;  ///< Automatic mark-and-sweep GC for HVL heap objects/containers.
   uint32_t hvl_gc_threshold = 512;  ///< Trigger automatic GC after N allocations (0 = manual only).
   XPropOptions xprop;
+  ProfileOptions profile;  ///< Also auto-enabled via `+svpp_profile` / `+svpp_profile_json=<path>`.
 };
 
 using KernelConfig = RunOptions;
@@ -206,6 +208,8 @@ class PhaseHook {
   virtual void OnIllegalBinHit(const IllegalBinHit& hit) { (void)hit; }
   virtual void OnPowerDomainEvent(const PowerDomainEvent& event) { (void)event; }
   virtual void OnPstTransitionEvent(const PstTransitionEvent& event) { (void)event; }
+  virtual void OnDumpControl(const DumpControlEvent& event) { (void)event; }
+  virtual void OnTransactionEvent(const TransactionEvent& event) { (void)event; }
   virtual void OnPostponed(uint64_t time, const StateBuffer& state) {
     (void)time;
     (void)state;
@@ -367,6 +371,17 @@ class Kernel {
   [[nodiscard]] Result<RunResult> RunUntil(uint64_t target_time);
   [[nodiscard]] Result<RunResult> StepTime(uint64_t steps = 1);
   [[nodiscard]] Result<RunResult> StepDelta(uint64_t deltas = 1);
+
+  // Hung-process / UVM objection introspection, driver/load trace, transactions & profiler.
+  [[nodiscard]] HungProcessReport InspectHungProcesses() const;
+  [[nodiscard]] SignalConnectivityReport TraceSignalDriversAndLoads(
+      std::string_view signal_path) const;
+  [[nodiscard]] ProfileReport CaptureProfileReport() const;
+  uint64_t BeginTransaction(std::string stream, std::string label, uint64_t parent_id = 0,
+                            std::vector<std::pair<std::string, std::string>> attributes = {});
+  void EndTransaction(uint64_t tr_id, std::string status = "ok");
+  [[nodiscard]] bool DumpHitLimit() const noexcept;
+  [[nodiscard]] uint64_t DumpBytesWritten() const noexcept;
 
   // Plusargs queries (IEEE 1800 §21.6) & deterministic kernel PRNG.
   [[nodiscard]] bool TestPlusarg(std::string_view prefix) const noexcept;

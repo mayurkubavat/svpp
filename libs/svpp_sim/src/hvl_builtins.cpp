@@ -579,6 +579,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalShallowCopyObject(const ir::SimDesign& d
     ReportHeapLimitIfExceeded();
     return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
   }
+  RecordClassAlloc(src_cid);
   SeedNewObjectRng(dst_oid);
   for (size_t i = 0; i < copied_fields.size() && i < cdef.fields.size(); ++i) {
     const ir::ClassFieldMeta& fm = cdef.fields[i];

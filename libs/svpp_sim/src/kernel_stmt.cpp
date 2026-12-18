@@ -253,7 +253,8 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
     if (debugger.HasActiveBreakpoints() && cur_stmt->loc.IsKnown()) {
       if (skip_line_bp_once.has_value() && *skip_line_bp_once == cur_stmt->loc) {
         skip_line_bp_once.reset();
-      } else if (auto hit = debugger.CheckLineHit(design, cur_stmt->loc, now, current_delta);
+      } else if (auto hit =
+                     debugger.CheckLineHit(design, cur_stmt->loc, now, current_delta, &state);
                  hit.has_value()) {
         procs[pid.Index()].frames.push_back(
             ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = cur_stmt});
@@ -749,6 +750,8 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
             ExecFileIoStmt(design, state, node, procs[pid.Index()].locals, now, pid);
           } else if constexpr (std::is_same_v<T, ir::TimeSysTaskIrStmt>) {
             ExecTimeSysTask(design, state, node, procs[pid.Index()].locals, now);
+          } else if constexpr (std::is_same_v<T, ir::DumpControlIrStmt>) {
+            ExecDumpControlStmt(design, state, node, procs[pid.Index()].locals, now);
           } else if constexpr (std::is_same_v<T, ir::TriggerEventIrStmt>) {
             // IEEE 1800-2023 §15.5.1: `-> ev` (immediate) vs `->> [#delay] ev` (NBA region).
             uint32_t h = 0u;

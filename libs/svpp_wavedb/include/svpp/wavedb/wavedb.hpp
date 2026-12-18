@@ -80,6 +80,8 @@ struct WaveSignalRecord {
   uint32_t width = 1;
   bool is_signed = false;
   bool is_real = false;
+  bool ip_protected_hidden = false;  ///< True when IEEE 1735 rights forbid waveform visibility.
+  bool ip_debug_hidden = false;      ///< True when IEEE 1735 rights forbid debug/driver trace.
   std::vector<WaveTransition> transitions;
 };
 
@@ -117,6 +119,7 @@ struct DriverConeNode {
   ProcessId driver_process = ProcessId::Invalid();
   std::string source_loc;
   std::vector<std::string> inputs;
+  std::vector<std::string> loads;
   std::vector<BranchProvenance> branches;
   std::optional<std::string> power_domain;
   std::optional<std::string> power_cause;
@@ -201,6 +204,19 @@ struct WaveDbStats {
   [[nodiscard]] std::string ToJson() const;
 };
 
+/// Recorded transaction on a named stream (`$svpp_tr_begin`/`$svpp_tr_end` or `BeginTransaction`).
+struct TransactionRecord {
+  uint64_t id = 0;
+  std::string stream;
+  std::string label;
+  uint64_t start_time = 0;
+  uint64_t end_time = 0;
+  bool active = true;
+  std::string status = "active";
+  uint64_t parent_id = 0;
+  std::vector<std::pair<std::string, std::string>> attributes;
+};
+
 /// Selective IEEE 1800 §21.7.1.2 `$dumpvars(depth, scope)` filter for VCD/FST export.
 struct FstDumpFilter {
   uint32_t depth = 0;  ///< `0` = all levels under `scope`; `1` = direct signals in `scope` only.
@@ -208,7 +224,11 @@ struct FstDumpFilter {
       scope;  ///< Empty = entire design; otherwise hierarchical scope prefix (e.g. `top.u0`).
   int8_t timescale_exp = -9;  ///< Base-10 log seconds (`-9` = `1ns`, `-12` = `1ps`).
   uint64_t vc_block_max_bytes =
-      4ULL * 1024ULL * 1024ULL;  ///< Max raw VC bytes before flushing a block.
+      4ULL * 1024ULL * 1024ULL;   ///< Max raw VC bytes before flushing a block.
+  uint64_t dump_limit_bytes = 0;  ///< Optional `$dumplimit(bytes)` cap (`0` = unlimited).
+  bool include_arrays = true;     ///< Include multidimensional unpacked array elements.
+  /// Optional additional `(depth, scope)` rules when multiple `$dumpvars` targets are active.
+  std::vector<std::pair<uint32_t, std::string>> extra_scopes;
 };
 
 /// Returns true if hierarchical signal `path` is included by `filter` (`$dumpvars(depth, scope)`).
@@ -235,6 +255,21 @@ class WaveDb {
   /// Records a single signal value transition (appends in non-decreasing time order).
   void RecordTransition(SignalId sig, uint64_t time, uint32_t delta, const Logic4& value,
                         ProcessId driver = ProcessId::Invalid(), bool forced = false);
+
+  /// Records a multidimensional unpacked array element transition.
+  void RecordArrayTransition(ArrayId arr, uint32_t linear_idx, uint64_t time, uint32_t delta,
+                             const Logic4& value, ProcessId driver = ProcessId::Invalid());
+
+  /// Records a transaction stream begin/end event.
+  void RecordTransactionEvent(const sim::TransactionEvent& event);
+
+  [[nodiscard]] const std::vector<TransactionRecord>& Transactions() const noexcept {
+    return transactions_;
+  }
+  [[nodiscard]] std::vector<TransactionRecord> TransactionsInWindow(std::string_view stream_glob,
+                                                                    uint64_t t_start,
+                                                                    uint64_t t_end) const;
+  [[nodiscard]] std::string TransactionsToJson() const;
 
   /// Records a runtime `if`/`case` branch decision for causal provenance attribution.
   void RecordBranchDecision(const sim::BranchDecision& decision);
@@ -357,14 +392,17 @@ class WaveDb {
 
   std::vector<WaveSignalRecord> signals_;
   std::unordered_map<std::string, SignalId> by_path_;
+  std::vector<std::vector<SignalId>> array_elem_signals_;
   std::vector<ProcessMeta> process_meta_;
   std::vector<std::vector<ProcessId>> writers_of_signal_;
+  std::vector<std::vector<ProcessId>> readers_of_signal_;
   std::vector<std::string> source_files_;
   std::unordered_map<uint32_t, std::vector<BranchProvenance>> branches_by_proc_;
   std::vector<AssertionRecord> assertions_;
   std::vector<sim::IllegalBinHit> illegal_bin_hits_;
   std::vector<sim::PowerDomainEvent> power_events_;
   std::vector<sim::PstTransitionEvent> pst_transitions_;
+  std::vector<TransactionRecord> transactions_;
   uint64_t max_time_ = 0;
   uint64_t memory_cap_bytes_ = 0;  ///< `0` means unlimited.
   uint64_t estimated_bytes_ = 0;
@@ -389,11 +427,14 @@ class WaveDbRecorder final : public sim::PhaseHook {
 
   void OnValueChange(uint64_t time, uint32_t delta, SignalId sig, const Logic4& value,
                      ProcessId driver) override;
+  void OnArrayValueChange(uint64_t time, uint32_t delta, ArrayId arr, uint32_t linear_idx,
+                          const Logic4& value, ProcessId driver) override;
   void OnBranchDecision(const sim::BranchDecision& decision) override;
   void OnAssertionEvent(const sim::AssertionEvent& event) override;
   void OnIllegalBinHit(const sim::IllegalBinHit& hit) noexcept override;
   void OnPowerDomainEvent(const sim::PowerDomainEvent& event) override;
   void OnPstTransitionEvent(const sim::PstTransitionEvent& event) override;
+  void OnTransactionEvent(const sim::TransactionEvent& event) override;
 
  private:
   WaveDb& db_;

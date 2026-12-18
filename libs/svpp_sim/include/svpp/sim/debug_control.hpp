@@ -25,6 +25,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -33,6 +34,7 @@
 #include "svpp/base/error.hpp"
 #include "svpp/base/ids.hpp"
 #include "svpp/base/logic4.hpp"
+#include "svpp/base/state_buffer.hpp"
 #include "svpp/ir/design.hpp"
 
 namespace svpp::sim {
@@ -44,6 +46,18 @@ enum class BreakpointKind : uint8_t {
 };
 
 [[nodiscard]] std::string_view BreakpointKindName(BreakpointKind kind) noexcept;
+
+/// Comparison predicate for conditional signal watchpoints.
+enum class WatchPredicateKind : uint8_t {
+  kAnyChange = 0,
+  kEqual,
+  kNotEqual,
+  kGreaterThan,
+  kLessThan,
+  kHasX,
+  kHasZ,
+  kCustom,
+};
 
 struct BreakpointInfo {
   uint32_t id = 0;
@@ -57,6 +71,9 @@ struct BreakpointInfo {
   SignalId signal = SignalId::Invalid();  ///< For `kWatch`
   std::string signal_path;                ///< For `kWatch`
   std::optional<Logic4> match_value;      ///< Optional `signal == val` filter for `kWatch`
+  WatchPredicateKind watch_pred = WatchPredicateKind::kAnyChange;
+  std::function<bool(const Logic4&, const StateBuffer&)> custom_watch_pred;
+  std::function<bool(const StateBuffer&)> custom_line_pred;
 };
 
 enum class StopReason : uint8_t {
@@ -95,10 +112,16 @@ class DebugController {
   DebugController() = default;
 
   [[nodiscard]] uint32_t AddLineBreakpoint(std::string file, uint32_t line);
+  [[nodiscard]] uint32_t AddConditionalLineBreakpoint(
+      std::string file, uint32_t line, std::function<bool(const StateBuffer&)> predicate);
   [[nodiscard]] uint32_t AddTimeBreakpoint(uint64_t time);
   [[nodiscard]] Result<uint32_t> AddWatchpoint(const ir::SimDesign& design,
                                                std::string_view signal_path,
                                                std::optional<Logic4> match_value = std::nullopt);
+  [[nodiscard]] Result<uint32_t> AddConditionalWatchpoint(
+      const ir::SimDesign& design, std::string_view signal_path, WatchPredicateKind predicate,
+      std::optional<Logic4> target_value = std::nullopt,
+      std::function<bool(const Logic4&, const StateBuffer&)> custom_pred = {});
 
   bool SetEnabled(uint32_t id, bool enabled) noexcept;
   bool Remove(uint32_t id) noexcept;
@@ -111,11 +134,13 @@ class DebugController {
 
   /// Checks whether executing a statement at `loc` hits an enabled line breakpoint.
   [[nodiscard]] std::optional<StopEvent> CheckLineHit(const ir::SimDesign& design, SourceLoc loc,
-                                                      uint64_t time, uint32_t delta);
+                                                      uint64_t time, uint32_t delta,
+                                                      const StateBuffer* state = nullptr);
 
   /// Checks whether a signal transition hits an enabled watchpoint.
   [[nodiscard]] std::optional<StopEvent> CheckWatchHit(SignalId sig, const Logic4& new_val,
-                                                       uint64_t time, uint32_t delta);
+                                                       uint64_t time, uint32_t delta,
+                                                       const StateBuffer* state = nullptr);
 
   /// Returns the earliest enabled time breakpoint strictly greater than `after_time`, if any.
   [[nodiscard]] std::optional<uint64_t> NextTimeBreakpoint(uint64_t after_time) const noexcept;

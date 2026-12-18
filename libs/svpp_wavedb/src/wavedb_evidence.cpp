@@ -19,6 +19,9 @@ EvidencePacket WaveDb::InspectState(uint64_t time, std::string_view glob_pattern
 
   std::vector<SignalId> matched;
   for (const WaveSignalRecord& rec : signals_) {
+    if (rec.ip_protected_hidden) {
+      continue;
+    }
     if (MatchGlob(glob_pattern, rec.path)) {
       matched.push_back(rec.id);
     }
@@ -62,8 +65,9 @@ EvidencePacket WaveDb::ActiveDriverCone(std::string_view signal_path, uint64_t t
   }
 
   const auto root = FindSignal(signal_path);
-  if (!root.has_value()) {
-    pkt.summary = fmt::format("signal '{}' not found", signal_path);
+  if (!root.has_value() || signals_[root->Index()].ip_debug_hidden) {
+    pkt.summary = root.has_value() ? "signal access denied by IEEE 1735 protection rights"
+                                   : fmt::format("signal '{}' not found", signal_path);
     return pkt;
   }
 
@@ -131,13 +135,28 @@ EvidencePacket WaveDb::ActiveDriverCone(std::string_view signal_path, uint64_t t
 
     if (drv.IsValid() && drv.Index() < process_meta_.size()) {
       const ProcessMeta& pm = process_meta_[drv.Index()];
-      node.source_loc = pm.source_loc;
+      node.source_loc = rec.ip_debug_hidden ? "<protected>" : pm.source_loc;
       node.branches = BranchesForProcessAt(drv, node.last_change_time);
       for (SignalId in_sid : pm.read_signals) {
-        if (in_sid.Index() < signals_.size()) {
+        if (in_sid.Index() < signals_.size() && !signals_[in_sid.Index()].ip_debug_hidden) {
           node.inputs.push_back(signals_[in_sid.Index()].path);
           if (depth + 1u <= max_depth && visited.insert(in_sid.Index()).second) {
             bfs.emplace(in_sid, depth + 1u);
+          }
+        }
+      }
+    }
+    if (sid.Index() < readers_of_signal_.size()) {
+      for (ProcessId lpid : readers_of_signal_[sid.Index()]) {
+        if (lpid.Index() < process_meta_.size()) {
+          for (SignalId out_sid : process_meta_[lpid.Index()].write_signals) {
+            if (out_sid != sid && out_sid.Index() < signals_.size() &&
+                !signals_[out_sid.Index()].ip_debug_hidden) {
+              const std::string& lp = signals_[out_sid.Index()].path;
+              if (std::ranges::find(node.loads, lp) == node.loads.end()) {
+                node.loads.push_back(lp);
+              }
+            }
           }
         }
       }
@@ -163,8 +182,9 @@ EvidencePacket WaveDb::FindXOrigin(std::string_view signal_path, uint64_t time,
   }
 
   const auto root = FindSignal(signal_path);
-  if (!root.has_value()) {
-    pkt.summary = fmt::format("signal '{}' not found", signal_path);
+  if (!root.has_value() || signals_[root->Index()].ip_debug_hidden) {
+    pkt.summary = root.has_value() ? "X-origin trace denied by IEEE 1735 protection rights"
+                                   : fmt::format("signal '{}' not found", signal_path);
     return pkt;
   }
 
@@ -261,10 +281,10 @@ EvidencePacket WaveDb::FindXOrigin(std::string_view signal_path, uint64_t time,
 
     if (power_ev == nullptr && drv.IsValid() && drv.Index() < process_meta_.size()) {
       const ProcessMeta& pm = process_meta_[drv.Index()];
-      node.source_loc = pm.source_loc;
+      node.source_loc = rec.ip_debug_hidden ? "<protected>" : pm.source_loc;
       node.branches = BranchesForProcessAt(drv, node.last_change_time);
       for (SignalId in_sid : pm.read_signals) {
-        if (in_sid.Index() >= signals_.size()) {
+        if (in_sid.Index() >= signals_.size() || signals_[in_sid.Index()].ip_debug_hidden) {
           continue;
         }
         node.inputs.push_back(signals_[in_sid.Index()].path);
@@ -272,9 +292,27 @@ EvidencePacket WaveDb::FindXOrigin(std::string_view signal_path, uint64_t time,
           continue;
         }
         if (auto in_entry = find_x_entry(in_sid, cur_time); in_entry.has_value()) {
-          if (!next_x_entry.has_value() || in_entry->time <= next_x_entry->time) {
+          const bool earlier =
+              !next_x_entry.has_value() || in_entry->time < next_x_entry->time ||
+              (in_entry->time == next_x_entry->time && in_entry->delta <= next_x_entry->delta);
+          if (earlier) {
             next_x_input = in_sid;
             next_x_entry = in_entry;
+          }
+        }
+      }
+    }
+    if (cur_sig.Index() < readers_of_signal_.size()) {
+      for (ProcessId lpid : readers_of_signal_[cur_sig.Index()]) {
+        if (lpid.Index() < process_meta_.size()) {
+          for (SignalId out_sid : process_meta_[lpid.Index()].write_signals) {
+            if (out_sid != cur_sig && out_sid.Index() < signals_.size() &&
+                !signals_[out_sid.Index()].ip_debug_hidden) {
+              const std::string& lp = signals_[out_sid.Index()].path;
+              if (std::ranges::find(node.loads, lp) == node.loads.end()) {
+                node.loads.push_back(lp);
+              }
+            }
           }
         }
       }

@@ -63,6 +63,20 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerParenlessExprAsStmt(
           .loc = expr.loc,
       });
     }
+    if (id->name == "$dumpvars" || id->name == "$dumpoff" || id->name == "$dumpon" ||
+        id->name == "$dumpflush") {
+      ir::DumpControlIrStmt dc;
+      if (id->name == "$dumpoff") {
+        dc.kind = ir::DumpControlIrStmt::Kind::kDumpOff;
+      } else if (id->name == "$dumpon") {
+        dc.kind = ir::DumpControlIrStmt::Kind::kDumpOn;
+      } else if (id->name == "$dumpflush") {
+        dc.kind = ir::DumpControlIrStmt::Kind::kDumpFlush;
+      } else {
+        dc.kind = ir::DumpControlIrStmt::Kind::kDumpVars;
+      }
+      return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(dc), .loc = expr.loc});
+    }
     if (id->package_scope.empty() && id->scope_chain.empty() && current_class_.IsValid()) {
       const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
       if (const auto smit = cdef.static_methods.find(id->name); smit != cdef.static_methods.end()) {
