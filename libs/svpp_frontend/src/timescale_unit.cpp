@@ -183,8 +183,9 @@ std::vector<LineOverrideEntry> ExtractLineOverrides(std::string_view content) {
         }
         const std::string_view num_sv = rest.substr(0, n_end);
         uint32_t num = 0;
-        const auto [ptr, ec] = std::from_chars(num_sv.begin(), num_sv.end(), num, 10);
-        if (ec == std::errc{} && ptr == num_sv.end() && num > 0u) {
+        const auto [ptr, ec] =
+            std::from_chars(num_sv.data(), num_sv.data() + num_sv.size(), num, 10);
+        if (ec == std::errc{} && ptr == num_sv.data() + num_sv.size() && num > 0u) {
           rest = TrimSv(rest.substr(n_end));
           if (!rest.empty() && rest.front() == '"') {
             rest.remove_prefix(1u);
@@ -945,6 +946,12 @@ bool PrepareCompilationUnits(CompileResult& result, const std::vector<uint32_t>&
     std::unordered_set<std::string> unit_typedefs;
     std::vector<lang::ImportDecl> unit_imports;
     std::vector<lang::ModuleItem> isolated_unit_items;
+
+    FileUnitData() = default;
+    FileUnitData(const FileUnitData&) = delete;
+    FileUnitData& operator=(const FileUnitData&) = delete;
+    FileUnitData(FileUnitData&&) = default;
+    FileUnitData& operator=(FileUnitData&&) = default;
   };
   std::vector<FileUnitData> units;
   units.reserve(fids.size());

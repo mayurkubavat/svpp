@@ -128,9 +128,9 @@ void Aes128EncryptBlock(std::array<uint8_t, 16>& st, const std::array<uint8_t, 1
         const uint8_t s1 = st[k + 1];
         const uint8_t s2 = st[k + 2];
         const uint8_t s3 = st[k + 3];
-        const auto x4 = [](uint8_t a, uint8_t b, uint8_t c, uint8_t d) noexcept -> uint8_t {
-          return static_cast<uint8_t>(static_cast<unsigned>(a) ^ static_cast<unsigned>(b) ^
-                                      static_cast<unsigned>(c) ^ static_cast<unsigned>(d));
+        const auto x4 = [](uint8_t v0, uint8_t v1, uint8_t v2, uint8_t v3) noexcept -> uint8_t {
+          return static_cast<uint8_t>(static_cast<unsigned>(v0) ^ static_cast<unsigned>(v1) ^
+                                      static_cast<unsigned>(v2) ^ static_cast<unsigned>(v3));
         };
         st[k] = x4(GfMul(2, s0), GfMul(3, s1), s2, s3);
         st[k + 1] = x4(s0, GfMul(2, s1), GfMul(3, s2), s3);
