@@ -11,7 +11,7 @@
 #>
 [CmdletBinding()]
 param(
-  [string]$Version = "1.10.0",
+  [string]$Version = "1.12.0",
   [ValidateSet("x64", "arm64")]
   [string]$Arch = "x64",
   [string]$BuildDir = "out/build/windows-release",
@@ -96,7 +96,7 @@ Copy-Item -Force $StudioExe (Join-Path $StageDir "svpp-studio.exe")
 Copy-Item -Force $CliExe (Join-Path $StageDir "svpp.exe")
 Copy-Item -Recurse -Force (Join-Path $DistRoot "*") (Join-Path $StageDir "dist")
 Copy-Item -Recurse -Force (Join-Path $UvmDir "*") (Join-Path $StageDir "share/uvm")
-foreach ($extraShare in @("uvm-ms", "vams")) {
+foreach ($extraShare in @("uvm2020", "uvm-ms", "vams")) {
   $extraSrc = Join-Path $RepoRoot "share/$extraShare"
   if (Test-Path $extraSrc) {
     $extraDst = Join-Path $StageDir "share/$extraShare"

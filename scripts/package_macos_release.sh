@@ -212,7 +212,7 @@ for uvm_req in uvm_pkg.sv uvm_macros.svh base/uvm_root.svh seq/uvm_sequence.svh 
     exit 1
   fi
 done
-for extra_share in uvm-ms vams; do
+for extra_share in uvm2020 uvm-ms vams; do
   if [[ -d "${REPO_ROOT}/share/${extra_share}" ]]; then
     rm -rf "${APP_DIR}/Contents/share/${extra_share}"
     mkdir -p "${APP_DIR}/Contents/share/${extra_share}"

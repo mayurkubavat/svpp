@@ -8,6 +8,8 @@ BUNDLE_DIR="/Applications/${APP_NAME}.app"
 MACOS_DIR="${BUNDLE_DIR}/Contents/MacOS"
 RESOURCES_DIR="${BUNDLE_DIR}/Contents/Resources"
 LOCAL_BIN_DIR="${HOME}/.local/bin"
+SVPP_VERSION="$(sed -nE 's/^[[:space:]]*VERSION[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CMakeLists.txt | head -n 1)"
+SVPP_VERSION="${SVPP_VERSION:-1.12.0}"
 
 echo "==> Generating Apple Calendar–style SV++ AppIcon.icns & SVG assets"
 ICON_TMP_DIR="$(mktemp -d)"
@@ -23,9 +25,9 @@ echo "==> Building SV++ React/Vite frontend (apps/svpp-studio/dist/)"
     npm run build
 )
 
-echo "==> Building pure-C++23 release binaries (svpp & svpp-studio)"
+echo "==> Building pure-C++23 release binaries (svpp & svpp-studio) v${SVPP_VERSION}"
 cmake --preset release
-cmake --build --preset release --target svpp svpp-studio
+cmake --build --preset release --target svpp svpp-studio -j "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
 
 BIN_PATH="out/build/release/apps/svpp-studio/host/svpp-studio"
 CLI_PATH="out/build/release/apps/svpp/svpp"
@@ -46,7 +48,7 @@ if [[ -d share/uvm ]]; then
     mkdir -p "${BUNDLE_DIR}/Contents/share/uvm"
     cp -R share/uvm/. "${BUNDLE_DIR}/Contents/share/uvm/"
 fi
-for extra_share in uvm-ms vams; do
+for extra_share in uvm2020 uvm-ms vams; do
     if [[ -d "share/${extra_share}" ]]; then
         rm -rf "${BUNDLE_DIR}/Contents/share/${extra_share}"
         mkdir -p "${BUNDLE_DIR}/Contents/share/${extra_share}"
@@ -59,7 +61,7 @@ if [[ -f "${ICON_TMP_DIR}/AppIcon.icns" ]]; then
     cp "${ICON_TMP_DIR}/AppIcon.icns" "${RESOURCES_DIR}/AppIcon.icns"
 fi
 
-cat > "${BUNDLE_DIR}/Contents/Info.plist" <<'PLIST'
+cat > "${BUNDLE_DIR}/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -71,9 +73,9 @@ cat > "${BUNDLE_DIR}/Contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key>
   <string>com.mayurkubavat.svpp</string>
   <key>CFBundleVersion</key>
-  <string>1.10.0</string>
+  <string>${SVPP_VERSION}</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.10.0</string>
+  <string>${SVPP_VERSION}</string>
   <key>CFBundleExecutable</key>
   <string>svpp-studio</string>
   <key>CFBundleIconFile</key>
@@ -88,15 +90,15 @@ PLIST
 
 echo "==> Installing CLI into ${LOCAL_BIN_DIR} (svpp + sv++ symlink)"
 mkdir -p "${LOCAL_BIN_DIR}"
-cp "${CLI_PATH}" "${LOCAL_BIN_DIR}/svpp"
-chmod +x "${LOCAL_BIN_DIR}/svpp"
+rm -f "${LOCAL_BIN_DIR}/svpp" "${LOCAL_BIN_DIR}/sv++"
+ln -sf "${MACOS_DIR}/svpp" "${LOCAL_BIN_DIR}/svpp"
 ln -sf svpp "${LOCAL_BIN_DIR}/sv++"
 if [[ -d share/uvm ]]; then
     rm -rf "${HOME}/.local/share/uvm"
     mkdir -p "${HOME}/.local/share/uvm"
     cp -R share/uvm/. "${HOME}/.local/share/uvm/"
 fi
-for extra_share in uvm-ms vams; do
+for extra_share in uvm2020 uvm-ms vams; do
     if [[ -d "share/${extra_share}" ]]; then
         rm -rf "${HOME}/.local/share/${extra_share}"
         mkdir -p "${HOME}/.local/share/${extra_share}"

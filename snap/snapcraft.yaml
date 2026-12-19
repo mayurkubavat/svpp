@@ -116,6 +116,9 @@ parts:
       install -d "$CRAFT_PART_INSTALL/share/svpp/uvm"
       cp -a "$CRAFT_PART_SRC/share/uvm/." "$CRAFT_PART_INSTALL/share/svpp/uvm/"
 
+      install -d "$CRAFT_PART_INSTALL/share/svpp/uvm2020"
+      cp -a "$CRAFT_PART_SRC/share/uvm2020/." "$CRAFT_PART_INSTALL/share/svpp/uvm2020/"
+
       install -d "$CRAFT_PART_INSTALL/share/svpp/uvm-ms"
       cp -a "$CRAFT_PART_SRC/share/uvm-ms/." "$CRAFT_PART_INSTALL/share/svpp/uvm-ms/"
 
