@@ -159,7 +159,8 @@ Result<NativeModelHandle> NativeModelHandle::Load(const std::filesystem::path& l
 #ifdef _WIN32
   (void)lib_path;
   (void)model_prefix;
-  return std::unexpected(Error::Make(ErrorCode::kUnsupported, "dlopen unavailable on Windows"));
+  return std::unexpected(
+      Error::Make(ErrorCode::kUnsupportedConstruct, "dlopen unavailable on Windows"));
 #else
   void* h = dlopen(lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
   if (h == nullptr) {

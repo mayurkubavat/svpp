@@ -565,6 +565,8 @@ Result<sim::DpiArgVal> InvokeNativeDpiImport(void* sym, const ir::SimSubprogram&
 #elif defined(__x86_64__)
   svpp_dpi_x64_call(sym, abi.gpr.data(), abi.fpr.data(), abi.stack.data(), stack_bytes, &raw_ret);
 #else
+  (void)sym;
+  (void)stack_bytes;
   return std::unexpected(
       Error::Make(ErrorCode::kUnsupportedConstruct, "unsupported CPU ABI for native DPI-C call"));
 #endif
