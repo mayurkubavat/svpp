@@ -91,6 +91,11 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
       continue;
     }
 
+    if (top.kind == ExecFrame::Kind::kDpiTaskResume) {
+      SVPP_RETURN_IF_ERROR(StepDpiTaskResumeFrame(design, state, pid, now));
+      continue;
+    }
+
     if (top.kind == ExecFrame::Kind::kTaskCall) {
       const ir::SimSubprogram& sub = design.subprograms[top.subprogram_id];
       if (top.index >= sub.body.size()) {
@@ -567,10 +572,15 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
             if (node.subprogram_id < design.subprograms.size()) {
               const ir::SimSubprogram& sub = design.subprograms[node.subprogram_id];
               if (sub.is_dpi_import) {
-                (void)EvalDpiCall(design, state, sub, node.args, node.arg_lvals,
-                                  procs[pid.Index()].locals, now, 0);
-                if (runtime_error.has_value()) {
-                  st = std::unexpected(*runtime_error);
+                if (sub.is_task && sub.dpi_is_context) {
+                  st = StartOrResumeDpiTaskFiber(design, state, pid, sub, node.args, node.arg_lvals,
+                                                 now);
+                } else {
+                  (void)EvalDpiCall(design, state, sub, node.args, node.arg_lvals,
+                                    procs[pid.Index()].locals, now, 0);
+                  if (runtime_error.has_value()) {
+                    st = std::unexpected(*runtime_error);
+                  }
                 }
               } else if (!CheckRecursionDepth(sub.full_path, cur_stmt->loc)) {
                 st = std::unexpected(runtime_error.value_or(
@@ -938,6 +948,43 @@ void Kernel::Impl::FinishTaskCallFrame(const ir::SimDesign& design, StateBuffer&
             str_opt.has_value() ? std::optional<std::string_view>(*str_opt) : std::nullopt);
       }
     }
+  }
+  if (!pr.frames.empty() && pr.frames.back().kind == ExecFrame::Kind::kDpiTaskResume) {
+    ExecFrame& rf = pr.frames.back();
+    rf.dpi_export_result_args.clear();
+    rf.dpi_export_result_args.reserve(sub.args.size());
+    for (size_t i = 0; i < sub.args.size(); ++i) {
+      DpiArgVal dv;
+      const uint32_t slot = sub.args[i].local_slot;
+      if (slot < callee_locals.size()) {
+        if (slot < sub.locals.size() && sub.locals[slot].hvl_kind == ir::HvlKind::kString) {
+          dv.is_string = true;
+          dv.str = LookupLocalString(callee_locals[slot].ToU64().value_or(0));
+        } else if (sub.args[i].is_real || sub.args[i].dpi_type == ir::DpiTypeKind::kReal ||
+                   sub.args[i].dpi_type == ir::DpiTypeKind::kShortReal) {
+          dv.is_real = true;
+          dv.real_val =
+              std::bit_cast<double>(callee_locals[slot].Resize(64, false).ToU64().value_or(0));
+          dv.bits = callee_locals[slot].Resize(64, false);
+        } else {
+          dv.bits = callee_locals[slot].Resize(sub.args[i].width, sub.args[i].is_signed);
+        }
+      }
+      rf.dpi_export_result_args.push_back(std::move(dv));
+    }
+    DpiArgVal ret;
+    if (!sub.returns_void && !sub.is_task && sub.return_slot < callee_locals.size()) {
+      if (sub.return_is_real || sub.return_dpi_type == ir::DpiTypeKind::kReal ||
+          sub.return_dpi_type == ir::DpiTypeKind::kShortReal) {
+        ret.is_real = true;
+        ret.real_val = std::bit_cast<double>(
+            callee_locals[sub.return_slot].Resize(64, false).ToU64().value_or(0));
+        ret.bits = callee_locals[sub.return_slot].Resize(64, false);
+      } else {
+        ret.bits = callee_locals[sub.return_slot].Resize(sub.return_width, sub.return_signed);
+      }
+    }
+    rf.dpi_export_result_ret = std::move(ret);
   }
 }
 

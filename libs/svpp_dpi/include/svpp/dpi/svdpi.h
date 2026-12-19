@@ -92,7 +92,7 @@ void svGetLogicArrElem3VecVal(svLogicVecVal* d, const svOpenArrayHandle s, int i
 void svPutLogicArrElemVecVal(const svOpenArrayHandle d, const svLogicVecVal* s, int indx1, ...);
 void svGetLogicArrElemVecVal(svLogicVecVal* d, const svOpenArrayHandle s, int indx1, ...);
 
-/* C->SV Export Trampolines (sv++ §35.8 runtime bridges) */
+/* C->SV Export Trampolines & Direct C Export Shims (sv++ §35.8 runtime bridges) */
 int64_t svpp_dpi_invoke_export(const char* name, int64_t arg);
 int svpp_dpi_invoke_export_args(const char* name, int nargs, const int64_t* in_args,
                                 int64_t* out_args, int64_t* ret_val);
@@ -100,6 +100,7 @@ int svpp_dpi_invoke_export_logic(const char* name, int nargs, svLogicVecVal* con
                                  svLogicVecVal* ret_vec);
 int svpp_dpi_invoke_export_task(const char* name, int nargs, const int64_t* in_args,
                                 int64_t* out_args);
+void* svpp_dpi_get_export_shim(const char* name);
 
 #ifdef __cplusplus
 }

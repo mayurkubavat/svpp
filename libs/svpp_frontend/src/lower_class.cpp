@@ -224,8 +224,9 @@ void Lowerer::RegisterAllClassDefinitions() {
         uint32_t fixed_arr_sz = 0;
         int64_t fixed_arr_lo = 0;
         bool fixed_arr_desc = false;
-        if (!f.unpacked_dims.empty()) {
-          const lang::RangeDim& ud = f.unpacked_dims[0];
+        const auto& f_udims = *EffectiveUnpackedDims(f.type, &f.unpacked_dims, std::nullopt);
+        if (!f_udims.empty()) {
+          const lang::RangeDim& ud = f_udims[0];
           if (ud.kind == lang::RangeDim::Kind::kDynamic) {
             hk = ir::HvlKind::kDynArray;
             is_array = true;
@@ -326,7 +327,7 @@ void Lowerer::RegisterAllClassDefinitions() {
             .rand_qual = rqual,
             .is_array = is_array,
             .is_dynamic_array = is_dyn_array,
-            .queue_capacity = QueueCapacity(f.unpacked_dims, 0),
+            .queue_capacity = QueueCapacity(f_udims, 0),
             .fixed_array_size = fixed_arr_sz,
             .fixed_array_lo = fixed_arr_lo,
             .fixed_array_descending = fixed_arr_desc,
@@ -854,7 +855,8 @@ ir::DpiTypeKind Lowerer::ClassifyDpiType(const lang::DataType& dt, const lang::R
     case lang::BaseTypeKind::kLongint:
       return ir::DpiTypeKind::kInt64;
     case lang::BaseTypeKind::kReal:
-      return ir::DpiTypeKind::kReal;
+      return (dt.is_shortreal || rt.is_shortreal) ? ir::DpiTypeKind::kShortReal
+                                                  : ir::DpiTypeKind::kReal;
     case lang::BaseTypeKind::kInt:
     case lang::BaseTypeKind::kShortint:
     case lang::BaseTypeKind::kByte:
@@ -900,7 +902,8 @@ uint32_t Lowerer::RegisterDpiImportStub(std::string full_path, std::optional<siz
     ir_sub.return_width = rt.width;
     ir_sub.return_signed = rt.is_signed;
     ir_sub.return_four_state = rt.four_state;
-    ir_sub.return_is_real = (dpi.return_type.kind == lang::BaseTypeKind::kReal);
+    ir_sub.return_is_real = (rt.kind == lang::BaseTypeKind::kReal);
+    ir_sub.return_is_shortreal = (dpi.return_type.is_shortreal || rt.is_shortreal);
     ir_sub.return_dpi_type = ClassifyDpiType(dpi.return_type, rt);
   } else {
     ir_sub.returns_void = true;
@@ -925,7 +928,8 @@ uint32_t Lowerer::RegisterDpiImportStub(std::string full_path, std::optional<siz
         .width = art.width,
         .is_signed = art.is_signed,
         .four_state = art.four_state,
-        .is_real = (arg.type.kind == lang::BaseTypeKind::kReal),
+        .is_real = (art.kind == lang::BaseTypeKind::kReal),
+        .is_shortreal = (arg.type.is_shortreal || art.is_shortreal),
         .is_open_array = !arg.unpacked_dims.empty(),
         .dpi_type = ClassifyDpiType(arg.type, art),
     });
@@ -953,6 +957,8 @@ uint32_t Lowerer::RegisterSubprogramStub(std::string full_path, std::optional<si
     ir_sub.return_signed = rt.is_signed;
     ir_sub.return_four_state = rt.four_state;
     ir_sub.return_is_real = (rt.kind == lang::BaseTypeKind::kReal);
+    ir_sub.return_is_shortreal = (sub.return_type.is_shortreal || rt.is_shortreal);
+    ir_sub.return_dpi_type = ClassifyDpiType(sub.return_type, rt);
   } else {
     ir_sub.returns_void = true;
   }
@@ -1021,6 +1027,8 @@ Status Lowerer::LowerAllSubprogramBodies() {
         const size_t pos = sub.name.rfind("::");
         return (pos != std::string::npos) ? sub.name.substr(pos + 2u) : sub.name;
       }();
+      ir_sub.return_is_shortreal = (sub.return_type.is_shortreal || ret_rt.is_shortreal);
+      ir_sub.return_dpi_type = ClassifyDpiType(sub.return_type, ret_rt);
       ir_sub.return_slot =
           AddLocalSlot(fb, ret_name, ret_rt, DefaultInitForType(ret_rt), {}, ps.scope_idx);
       if (ret_rt.kind == lang::BaseTypeKind::kReal) {
@@ -1045,12 +1053,11 @@ Status Lowerer::LowerAllSubprogramBodies() {
           arg_init = cv->Resize(art.width, art.is_signed);
         }
       }
-      const lang::CompactVector<lang::RangeDim>* td_udims =
-          arg.unpacked_dims.empty() ? LookupTypedefUnpackedDims(arg.type, ps.scope_idx) : nullptr;
-      const lang::CompactVector<lang::RangeDim>& eff_udims =
-          (td_udims != nullptr) ? *td_udims : arg.unpacked_dims;
+      const auto& eff_udims = *EffectiveUnpackedDims(arg.type, &arg.unpacked_dims, ps.scope_idx);
       const uint32_t slot =
           AddLocalSlot(fb, arg.name, art, std::move(arg_init), eff_udims, ps.scope_idx);
+      (*fb.slots)[slot].hvl_elem_kind =
+          LookupInnerElemHvlKind(arg.type, arg.unpacked_dims, ps.scope_idx);
       if (arg.dir == lang::PortDir::kRef && arg.is_const) {
         fb.const_ref_names.insert(arg.name);
       }
@@ -1085,6 +1092,9 @@ Status Lowerer::LowerAllSubprogramBodies() {
           .is_signed = art.is_signed,
           .four_state = art.four_state,
           .is_real = is_real_arg,
+          .is_shortreal = is_real_arg && (arg.type.is_shortreal || art.is_shortreal),
+          .is_open_array = !arg.unpacked_dims.empty(),
+          .dpi_type = ClassifyDpiType(arg.type, art),
       });
     }
 
@@ -1112,7 +1122,9 @@ Status Lowerer::LowerAllSubprogramBodies() {
       } else {
         const uint32_t slot = AddLocalSlot(
             fb, lv.name, lrt, ComputeStructDefaultInit(&lv.type, lrt, ps.scope_idx, lv.name),
-            lv.unpacked_dims, ps.scope_idx);
+            *EffectiveUnpackedDims(lv.type, &lv.unpacked_dims, ps.scope_idx), ps.scope_idx);
+        (*fb.slots)[slot].hvl_elem_kind =
+            LookupInnerElemHvlKind(lv.type, lv.unpacked_dims, ps.scope_idx);
         const ir::LocalSlotMeta& lmeta = (*fb.slots)[slot];
         if (lv.init != nullptr) {
           ir::IrLvalue init_lhs{

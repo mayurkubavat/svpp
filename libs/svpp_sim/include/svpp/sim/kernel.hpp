@@ -284,6 +284,44 @@ struct DpiArgVal {
   DpiOpenArrayData open_array;
 };
 
+/// Optional VPI-backed IEEE 1800.2-2020 §21 UVM HDL backdoor hook (implemented by `svpp_vpi`).
+class UvmHdlHook {
+ public:
+  virtual ~UvmHdlHook() = default;
+  [[nodiscard]] virtual bool CheckPath(std::string_view path) = 0;
+  [[nodiscard]] virtual std::optional<Logic4> Read(std::string_view path, uint32_t out_width) = 0;
+  [[nodiscard]] virtual bool Deposit(std::string_view path, const Logic4& value) = 0;
+  [[nodiscard]] virtual bool Force(std::string_view path, const Logic4& value) = 0;
+  [[nodiscard]] virtual bool Release(std::string_view path) = 0;
+  [[nodiscard]] virtual std::optional<Logic4> ReleaseAndRead(std::string_view path,
+                                                             uint32_t out_width) = 0;
+};
+
+/// Result of starting or resuming a cooperative suspending `import "DPI-C" context task` fiber.
+struct DpiFiberYield {
+  enum class Kind : uint8_t {
+    kCompleted,       ///< C task returned normally; `ImportArgs()` holds updated outputs.
+    kYieldForExport,  ///< C task invoked an `export "DPI-C" task`; kernel must run `export_sub_id`.
+    kError,           ///< Runtime error inside DPI call.
+  };
+  Kind kind = Kind::kCompleted;
+  uint32_t export_sub_id = 0;
+  std::vector<DpiArgVal> export_args;
+  DpiArgVal import_ret;
+  std::optional<Error> error;
+};
+
+/// Opaque cooperative fiber session for an active suspending `import "DPI-C" context task`.
+class DpiTaskFiberSession {
+ public:
+  virtual ~DpiTaskFiberSession() = default;
+  [[nodiscard]] virtual DpiFiberYield ResumeFromExport(
+      const std::vector<DpiArgVal>& updated_export_args, const DpiArgVal& export_ret,
+      bool failed = false) = 0;
+  [[nodiscard]] virtual std::vector<DpiArgVal>& ImportArgs() noexcept = 0;
+  virtual void Abort() noexcept = 0;
+};
+
 /// Abstract DPI-C invocation bridge implemented by `svpp::dpi::DpiRuntime` in `libs/svpp_dpi`.
 class DpiDispatcher {
  public:
@@ -291,6 +329,15 @@ class DpiDispatcher {
   [[nodiscard]] virtual Result<DpiArgVal> CallImport(const ir::SimSubprogram& sub,
                                                      std::string_view scope_path,
                                                      std::vector<DpiArgVal>& args) = 0;
+  [[nodiscard]] virtual std::unique_ptr<DpiTaskFiberSession> StartImportTaskFiber(
+      const ir::SimSubprogram& sub, std::string_view scope_path, std::vector<DpiArgVal>& args,
+      DpiFiberYield& first_yield) {
+    (void)sub;
+    (void)scope_path;
+    (void)args;
+    (void)first_yield;
+    return nullptr;
+  }
   [[nodiscard]] virtual Result<std::vector<uint8_t>> SerializeMetadata() const noexcept {
     return std::vector<uint8_t>{};
   }
@@ -320,6 +367,8 @@ class Kernel {
   void SetPowerIntentEngine(PowerIntentEngine* lp) noexcept { lp_ = lp; }
   void SetVpiCheckpointHook(VpiCheckpointHook* hook) noexcept { vpi_ckpt_hook_ = hook; }
   [[nodiscard]] VpiCheckpointHook* GetVpiCheckpointHook() const noexcept { return vpi_ckpt_hook_; }
+  void SetUvmHdlHook(UvmHdlHook* hook) noexcept { uvm_hdl_hook_ = hook; }
+  [[nodiscard]] UvmHdlHook* GetUvmHdlHook() const noexcept { return uvm_hdl_hook_; }
   [[nodiscard]] ConstraintSolver* GetConstraintSolver() const noexcept { return solver_; }
   [[nodiscard]] CoverageCollector* GetCoverageCollector() const noexcept { return coverage_; }
   [[nodiscard]] CodeCoverageCollector* GetCodeCoverageCollector() const noexcept {
@@ -338,10 +387,20 @@ class Kernel {
   [[nodiscard]] Result<Logic4> InvokeSubprogramFull(uint32_t subprogram_id,
                                                     std::vector<Logic4>& args);
 
+  /// Invokes an SV subprogram with full `DpiArgVal` marshaling (strings, IEEE-754 real/shortreal,
+  /// 4-state vectors, and `output`/`inout` writebacks).
+  [[nodiscard]] Result<DpiArgVal> InvokeSubprogramDpi(uint32_t subprogram_id,
+                                                      std::vector<DpiArgVal>& args);
+
   // Cooperative VPI / co-simulation scheduling & value-injection hooks (IEEE 1800 §36-§38).
   void ScheduleAfterDelay(uint64_t delay, ExternalCallback cb);
+  void ScheduleAtStartOfSimTime(std::optional<uint64_t> abs_time, ExternalCallback cb);
+  void ScheduleNbaSynch(uint64_t delay, ExternalCallback cb);
   void ScheduleReadWriteSynch(ExternalCallback cb);
+  void ScheduleReadWriteSynchAfterDelay(uint64_t delay, ExternalCallback cb);
   void ScheduleReadOnlySynch(ExternalCallback cb);
+  void ScheduleReadOnlySynchAfterDelay(uint64_t delay, ExternalCallback cb);
+  void ScheduleAtEndOfSimTime(std::optional<uint64_t> abs_time, ExternalCallback cb);
   void ScheduleNextSimTime(ExternalCallback cb);
   void RequestFinish();
 
@@ -461,6 +520,7 @@ class Kernel {
   CodeCoverageCollector* code_cov_ = nullptr;
   PowerIntentEngine* lp_ = nullptr;
   VpiCheckpointHook* vpi_ckpt_hook_ = nullptr;
+  UvmHdlHook* uvm_hdl_hook_ = nullptr;
   std::atomic<bool> external_stop_{false};
   std::unique_ptr<Impl> impl_;
 };

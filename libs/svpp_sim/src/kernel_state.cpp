@@ -169,8 +169,26 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
       owner_kernel_ != nullptr) {
     const Bit4 old_lsb = old_val.Bit(0);
     const Bit4 new_lsb = new_val.Bit(0);
+    auto record_fired_clk = [&](ir::IrEdge edge) {
+      const ir::SvaClockEvent ev{.sig = sig, .edge = edge};
+      if (std::ranges::find(fired_sva_clocks, ev) == fired_sva_clocks.end()) {
+        fired_sva_clocks.push_back(ev);
+      }
+    };
     for (uint32_t aid : sva_by_clock[sig.Index()]) {
-      if (MatchesEdge(owner_kernel_->design_.assertions[aid].clock_edge, old_lsb, new_lsb)) {
+      const ir::SimConcurrentAssert& a = owner_kernel_->design_.assertions[aid];
+      bool matched_any = false;
+      if (a.clock_sig == sig && MatchesEdge(a.clock_edge, old_lsb, new_lsb)) {
+        record_fired_clk(a.clock_edge);
+        matched_any = true;
+      }
+      for (const ir::SvaClockEvent& ec : a.extra_clocks) {
+        if (ec.sig == sig && MatchesEdge(ec.edge, old_lsb, new_lsb)) {
+          record_fired_clk(ec.edge);
+          matched_any = true;
+        }
+      }
+      if (matched_any) {
         if (std::ranges::find(pending_sva_ticks, aid) == pending_sva_ticks.end()) {
           pending_sva_ticks.push_back(aid);
         }
@@ -1130,64 +1148,6 @@ void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuf
         }
       },
       lv.target);
-}
-
-void Kernel::Impl::NotifyForkChildFinished(ProcessId child_id) {
-  const ProcessId parent_id = procs[child_id.Index()].parent_proc;
-  if (!parent_id.IsValid() || parent_id.Index() >= procs.size()) {
-    return;
-  }
-  ProcRuntime& parent = procs[parent_id.Index()];
-  if (!parent.waiting_fork || parent.finished) {
-    return;
-  }
-  const uint32_t group = parent.waiting_fork_group;
-  if (parent.wait_any_mode) {
-    if (group == 0u || procs[child_id.Index()].fork_group_id == group) {
-      parent.waiting_fork = false;
-      if (parent.suspended) {
-        parent.resume_pending = true;
-      } else {
-        EnqueueActive(parent_id);
-      }
-    }
-    return;
-  }
-  bool any_running = false;
-  for (const ProcRuntime& c : procs) {
-    if (c.parent_proc == parent_id && !c.finished && (group == 0u || c.fork_group_id == group)) {
-      any_running = true;
-      break;
-    }
-  }
-  if (!any_running) {
-    parent.waiting_fork = false;
-    if (parent.suspended) {
-      parent.resume_pending = true;
-    } else {
-      EnqueueActive(parent_id);
-    }
-  }
-}
-
-void Kernel::Impl::NotifyProcessFinished(ProcessId pid) {
-  if (pid.Index() < procs.size()) {
-    std::vector<ProcessId> waiters = std::move(procs[pid.Index()].await_waiters);
-    procs[pid.Index()].await_waiters.clear();
-    for (ProcessId w : waiters) {
-      if (w.Index() < procs.size() && !procs[w.Index()].finished && !procs[w.Index()].killed) {
-        if (procs[w.Index()].suspended) {
-          procs[w.Index()].resume_pending = true;
-        } else {
-          EnqueueActive(w);
-        }
-      }
-    }
-  }
-  NotifyForkChildFinished(pid);
-  if (owner_kernel_ != nullptr) {
-    CheckProgramAutoExit(owner_kernel_->design_, pid);
-  }
 }
 
 }  // namespace svpp::sim

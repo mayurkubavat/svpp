@@ -719,3 +719,37 @@ target_compile_definitions(svpp_exec_tier_valsem_tv_test PRIVATE
 add_dependencies(svpp_exec_tier_valsem_tv_test svpp_exec_tier_dpi_lib)
 svpp_apply_test_cxx(svpp_exec_tier_valsem_tv_test)
 gtest_discover_tests(svpp_exec_tier_valsem_tv_test)
+
+# IEEE 1800-2023 SVA local-var/multi-clock, VPI PLI sub-regions, & DPI-C ABI/export-shims/fibers
+add_library(svpp_dpi_fiber_abi_lib MODULE dpi/dpi_fiber_abi_lib.c)
+target_include_directories(svpp_dpi_fiber_abi_lib PRIVATE "${CMAKE_SOURCE_DIR}/libs/svpp_dpi/include")
+if(APPLE)
+  target_link_options(svpp_dpi_fiber_abi_lib PRIVATE "-Wl,-undefined,dynamic_lookup")
+endif()
+if(NOT MSVC)
+  target_compile_options(svpp_dpi_fiber_abi_lib PRIVATE -ffp-contract=off)
+else()
+  target_compile_options(svpp_dpi_fiber_abi_lib PRIVATE /fp:precise)
+endif()
+
+add_executable(svpp_sva_local_vpi_dpi_test sim/svpp_sva_local_vpi_dpi_test.cpp)
+target_link_libraries(svpp_sva_local_vpi_dpi_test PRIVATE
+  svpp::frontend svpp::sim svpp::vpi svpp::dpi GTest::gtest_main)
+set_target_properties(svpp_sva_local_vpi_dpi_test PROPERTIES ENABLE_EXPORTS ON)
+target_compile_definitions(svpp_sva_local_vpi_dpi_test PRIVATE
+  SVPP_DPI_FIBER_ABI_LIB_PATH="$<TARGET_FILE:svpp_dpi_fiber_abi_lib>"
+)
+add_dependencies(svpp_sva_local_vpi_dpi_test svpp_dpi_fiber_abi_lib)
+svpp_apply_test_cxx(svpp_sva_local_vpi_dpi_test)
+gtest_discover_tests(svpp_sva_local_vpi_dpi_test)
+
+# IEEE 1800.2-2020 UVM 2020.3.1 core & VPI/Kernel-backed uvm_hdl_* DPI backdoor
+add_executable(svpp_uvm2020_hdl_backdoor_test sim/svpp_uvm2020_hdl_backdoor_test.cpp)
+target_link_libraries(svpp_uvm2020_hdl_backdoor_test PRIVATE
+  svpp::frontend svpp::sim svpp::vpi svpp::dpi GTest::gtest_main)
+set_target_properties(svpp_uvm2020_hdl_backdoor_test PROPERTIES ENABLE_EXPORTS ON)
+target_compile_definitions(svpp_uvm2020_hdl_backdoor_test PRIVATE
+  SVPP_SHARE_DIR="${CMAKE_SOURCE_DIR}/share"
+)
+svpp_apply_test_cxx(svpp_uvm2020_hdl_backdoor_test)
+gtest_discover_tests(svpp_uvm2020_hdl_backdoor_test)

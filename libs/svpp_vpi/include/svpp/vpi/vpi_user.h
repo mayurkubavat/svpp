@@ -182,6 +182,7 @@ typedef void* vpiHandle;
 #define cbStartOfSimulation 11
 #define cbEndOfSimulation 12
 #define cbError 13
+#define cbNBASynch 30
 #define cbAtEndOfSimTime 31
 
 /* Control operations */

@@ -458,6 +458,13 @@ const lang::CompactVector<lang::RangeDim>* Lowerer::LookupTypedefUnpackedDims(
   if (current_class_.IsValid() && current_class_.Index() < class_ast_by_id_.size()) {
     ClassId walk = current_class_;
     for (uint32_t g = 0; g < 32u && walk.IsValid(); ++g) {
+      if (dt.package_name.empty() && walk.Index() < class_param_envs_.size()) {
+        const auto& tpud = class_param_envs_[walk.Index()].type_param_unpacked_dims;
+        if (const auto tpit = tpud.find(dt.type_name);
+            tpit != tpud.end() && tpit->second != nullptr) {
+          return tpit->second;
+        }
+      }
       if (walk.Index() < class_ast_by_id_.size() && class_ast_by_id_[walk.Index()] != nullptr) {
         for (const lang::TypedefDecl& td : class_ast_by_id_[walk.Index()]->typedefs) {
           if (td.name == dt.type_name && !td.unpacked_dims.empty()) {
@@ -476,6 +483,20 @@ const lang::CompactVector<lang::RangeDim>* Lowerer::LookupTypedefUnpackedDims(
         return u;
       }
     }
+    if (const auto cit = LookupClassByName(dt.package_name, sidx); cit.has_value()) {
+      ClassId walk = *cit;
+      for (uint32_t g = 0; g < 32u && walk.IsValid(); ++g) {
+        if (walk.Index() < class_ast_by_id_.size() && class_ast_by_id_[walk.Index()] != nullptr) {
+          for (const lang::TypedefDecl& td : class_ast_by_id_[walk.Index()]->typedefs) {
+            if (td.name == dt.type_name && !td.unpacked_dims.empty()) {
+              return &td.unpacked_dims;
+            }
+          }
+        }
+        walk = (walk.Index() < design_.classes.size()) ? design_.classes[walk.Index()].base_class
+                                                       : ClassId::Invalid();
+      }
+    }
   }
   if (sidx.has_value() && *sidx < scopes_.size() && scopes_[*sidx].elab != nullptr &&
       scopes_[*sidx].elab->decl != nullptr) {
@@ -492,6 +513,46 @@ const lang::CompactVector<lang::RangeDim>* Lowerer::LookupTypedefUnpackedDims(
     }
   }
   return nullptr;
+}
+
+const lang::CompactVector<lang::RangeDim>* Lowerer::EffectiveUnpackedDims(
+    const lang::DataType& dt, const lang::CompactVector<lang::RangeDim>* var_udims,
+    std::optional<size_t> sidx) const {
+  if (var_udims != nullptr && !var_udims->empty()) {
+    return var_udims;
+  }
+  if (const auto* td_udims = LookupTypedefUnpackedDims(dt, sidx);
+      td_udims != nullptr && !td_udims->empty()) {
+    return td_udims;
+  }
+  return var_udims;
+}
+
+ir::HvlKind Lowerer::LookupInnerElemHvlKind(const lang::DataType& dt,
+                                            const lang::CompactVector<lang::RangeDim>& var_udims,
+                                            std::optional<size_t> sidx) const {
+  auto classify = [](lang::RangeDim::Kind k) {
+    if (k == lang::RangeDim::Kind::kQueue)
+      return ir::HvlKind::kQueue;
+    if (k == lang::RangeDim::Kind::kDynamic)
+      return ir::HvlKind::kDynArray;
+    if (k == lang::RangeDim::Kind::kAssociative)
+      return ir::HvlKind::kAssocArray;
+    return ir::HvlKind::kNone;
+  };
+  if (!var_udims.empty()) {
+    if (var_udims.size() >= 2u) {
+      return classify(var_udims[1].kind);
+    }
+    if (const auto* td_udims = LookupTypedefUnpackedDims(dt, sidx);
+        td_udims != nullptr && !td_udims->empty()) {
+      return classify((*td_udims)[0].kind);
+    }
+  } else if (const auto* td_udims = LookupTypedefUnpackedDims(dt, sidx);
+             td_udims != nullptr && td_udims->size() >= 2u) {
+    return classify((*td_udims)[1].kind);
+  }
+  return ir::HvlKind::kNone;
 }
 
 Logic4 Lowerer::ComputeStructDefaultInit(const lang::DataType* ast_dt, const lang::ResolvedType& rt,
@@ -672,6 +733,15 @@ Status Lowerer::ValidateForeachTargetDims(const lang::ForeachStmt& node, std::op
 
   if (TryResolveAssocArrayExpr(*node.array_expr, sidx, fb, pkg_ctx).has_value()) {
     max_dims = 1u;
+    if (const auto* aid = std::get_if<lang::IdentExpr>(&node.array_expr->node);
+        aid != nullptr && fb != nullptr) {
+      if (const auto lit = fb->slot_by_name.find(aid->name);
+          lit != fb->slot_by_name.end() && lit->second < fb->slots->size()) {
+        if ((*fb->slots)[lit->second].hvl_elem_kind != ir::HvlKind::kNone) {
+          max_dims = 2u;
+        }
+      }
+    }
   } else if (const auto* id = std::get_if<lang::IdentExpr>(&node.array_expr->node); id != nullptr) {
     if (fb != nullptr) {
       if (const auto lit = fb->slot_by_name.find(id->name);

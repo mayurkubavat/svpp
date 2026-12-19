@@ -1,7 +1,4 @@
 #include <fmt/format.h>
-#ifndef _WIN32
-#include <regex.h>
-#endif
 
 #include <algorithm>
 #include <bit>
@@ -15,9 +12,6 @@
 #include <unordered_set>
 
 #include "kernel_internal.hpp"
-#ifdef _WIN32
-#include "win_regex_internal.hpp"
-#endif
 
 namespace svpp::sim {
 
@@ -922,137 +916,43 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalDpiCall(
       const EvalVal av =
           EvalExpr(design, state, *args[i], caller_locals, now, rec_depth + 1, sub.args[i].width);
       dv.is_string = av.is_string || (sub.args[i].dpi_type == ir::DpiTypeKind::kString);
-      dv.is_real = av.is_real || (sub.args[i].dpi_type == ir::DpiTypeKind::kReal);
+      dv.is_real = av.is_real || (sub.args[i].dpi_type == ir::DpiTypeKind::kReal) ||
+                   (sub.args[i].dpi_type == ir::DpiTypeKind::kShortReal);
       dv.real_val = dv.is_real ? EvalValAsDouble(av) : 0.0;
       dv.str = av.str;
       dv.bits = dv.is_real ? Logic4::FromU64(64, std::bit_cast<uint64_t>(dv.real_val), false)
                            : av.logic.Resize(sub.args[i].width, sub.args[i].is_signed);
     } else {
       dv.is_string = (sub.args[i].dpi_type == ir::DpiTypeKind::kString);
-      dv.is_real = (sub.args[i].dpi_type == ir::DpiTypeKind::kReal);
+      dv.is_real = (sub.args[i].dpi_type == ir::DpiTypeKind::kReal) ||
+                   (sub.args[i].dpi_type == ir::DpiTypeKind::kShortReal);
     }
     dpi_args.push_back(std::move(dv));
   }
 
-  // Built-in Accellera UVM 1.2 DPI-C cmdline & POSIX regex bridge (`uvm_svcmd_dpi.svh`):
-  // enables `+UVM_TESTNAME`, `+UVM_VERBOSITY`, `+UVM_MAX_QUIT_COUNT`, `+UVM_NO_RELNOTES`,
-  // `+UVM_PHASE_TRACE`, `+uvm_set_verbosity`, etc. natively with zero external shared library.
-  if (sub.dpi_c_name == "uvm_dpi_get_next_arg_c") {
-    const int64_t init_flag =
-        !dpi_args.empty() ? static_cast<int64_t>(dpi_args[0].bits.ToU64().value_or(0)) : 0;
-    if (init_flag != 0) {
-      uvm_dpi_arg_idx_ = 0;
-    }
-    std::string out_arg;
-    if (owner_kernel_ != nullptr) {
-      if (uvm_dpi_arg_idx_ == 0u) {
-        out_arg = "sv++";
-        ++uvm_dpi_arg_idx_;
-      } else {
-        const size_t pidx = uvm_dpi_arg_idx_ - 1u;
-        if (pidx < owner_kernel_->options_.plusargs.size()) {
-          out_arg = "+" + owner_kernel_->options_.plusargs[pidx];
-          ++uvm_dpi_arg_idx_;
+  // Built-in Accellera UVM 1.2 & 1800.2-2020 cmdline, POSIX regex & HDL backdoor DPI bridge.
+  StateBuffer* target_state = (mut_state_for_calls_ != nullptr)
+                                  ? mut_state_for_calls_
+                                  : (owner_kernel_ != nullptr ? &owner_kernel_->state_ : nullptr);
+  if (target_state != nullptr) {
+    if (auto uvm_res = TryCallUvmDpiBridge(design, *target_state, sub, dpi_args, now);
+        uvm_res.has_value()) {
+      for (size_t i = 0; i < sub.args.size() && i < arg_lvals.size(); ++i) {
+        const std::optional<ir::IrLvalue>& lv = arg_lvals[i];
+        if (sub.args[i].dir != ir::ArgDir::kInput && lv.has_value()) {
+          std::vector<Logic4> fallback_locs = caller_locals;
+          std::vector<Logic4>& clocs =
+              (caller_locals_for_calls_ != nullptr) ? *caller_locals_for_calls_ : fallback_locs;
+          CommitBlockingLvalue(design, *target_state, *lv,
+                               dpi_args[i].bits.Resize(sub.args[i].width, sub.args[i].is_signed),
+                               clocs, now, current_proc_,
+                               dpi_args[i].is_string
+                                   ? std::optional<std::string_view>(dpi_args[i].str)
+                                   : std::nullopt);
         }
       }
+      return *uvm_res;
     }
-    return EvalVal{.is_string = true, .logic = Logic4::Zero(64, false), .str = std::move(out_arg)};
-  }
-  if (sub.dpi_c_name == "uvm_dpi_get_tool_name_c") {
-    return EvalVal{.is_string = true, .logic = Logic4::Zero(64, false), .str = "SV++"};
-  }
-  if (sub.dpi_c_name == "uvm_dpi_get_tool_version_c") {
-    return EvalVal{.is_string = true, .logic = Logic4::Zero(64, false), .str = "1.11.0"};
-  }
-  if (sub.dpi_c_name == "uvm_dpi_regcomp") {
-    const std::string pat = !dpi_args.empty() ? dpi_args[0].str : std::string{};
-#ifndef _WIN32
-    regex_t rx{};
-    if (regcomp(&rx, pat.c_str(), REG_EXTENDED | REG_NOSUB) != 0) {
-      return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
-    }
-    regfree(&rx);
-#endif
-    uvm_dpi_regex_patterns_.push_back(pat);
-    return EvalVal{
-        .is_string = false,
-        .logic = Logic4::FromU64(64u, static_cast<uint64_t>(uvm_dpi_regex_patterns_.size()), false),
-    };
-  }
-  if (sub.dpi_c_name == "uvm_dpi_regexec") {
-    const uint64_t h = !dpi_args.empty() ? dpi_args[0].bits.ToU64().value_or(0) : 0u;
-    const std::string target = (dpi_args.size() >= 2u) ? dpi_args[1].str : std::string{};
-    if (h == 0u || h > uvm_dpi_regex_patterns_.size()) {
-      return EvalVal{.is_string = false, .logic = Logic4::FromU64(32u, 1u, true)};
-    }
-#ifdef _WIN32
-    const int rc = MatchWinRegex(uvm_dpi_regex_patterns_[h - 1u], target) ? 0 : 1;
-#else
-    regex_t rx{};
-    if (regcomp(&rx, uvm_dpi_regex_patterns_[h - 1u].c_str(), REG_EXTENDED | REG_NOSUB) != 0) {
-      return EvalVal{.is_string = false, .logic = Logic4::FromU64(32u, 1u, true)};
-    }
-    const int rc = regexec(&rx, target.c_str(), 0, nullptr, 0);
-    regfree(&rx);
-#endif
-    return EvalVal{.is_string = false, .logic = Logic4::FromU64(32u, (rc == 0) ? 0u : 1u, true)};
-  }
-  if (sub.dpi_c_name == "uvm_dpi_regfree") {
-    return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
-  }
-  if (sub.dpi_c_name == "uvm_glob_to_re") {
-    const std::string g = !dpi_args.empty() ? dpi_args[0].str : std::string{};
-    if (g.empty() || g == "/") {
-      return EvalVal{.is_string = true, .logic = Logic4::Zero(64, false), .str = {}};
-    }
-    if (g.size() >= 2u && g.front() == '/' && g.back() == '/') {
-      return EvalVal{.is_string = true, .logic = Logic4::Zero(64, false), .str = g};
-    }
-    std::string out = (g.front() == '^') ? "/" : "/^";
-    out.reserve(g.size() * 2u + 4u);
-    for (char c : g) {
-      if (c == '*') {
-        out += ".*";
-      } else if (c == '+') {
-        out += ".+";
-      } else if (c == '?') {
-        out += '.';
-      } else if (c == '.' || c == '[' || c == ']' || c == '(' || c == ')') {
-        out += '\\';
-        out += c;
-      } else {
-        out += c;
-      }
-    }
-    if (out.back() != '$') {
-      out += '$';
-    }
-    out += '/';
-    return EvalVal{.is_string = true, .logic = Logic4::Zero(64, false), .str = std::move(out)};
-  }
-  if (sub.dpi_c_name == "uvm_re_match") {
-    std::string re = !dpi_args.empty() ? dpi_args[0].str : std::string{};
-    const std::string target = (dpi_args.size() >= 2u) ? dpi_args[1].str : std::string{};
-    if (re.empty()) {
-      return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
-    }
-    if (re.size() >= 2u && re.front() == '/' && re.back() == '/') {
-      re = re.substr(1u, re.size() - 2u);
-    }
-#ifdef _WIN32
-    const int rc = MatchWinRegex(re, target) ? 0 : 1;
-#else
-    regex_t rx{};
-    if (regcomp(&rx, re.c_str(), REG_EXTENDED | REG_NOSUB) != 0) {
-      return EvalVal{.is_string = false, .logic = Logic4::FromU64(32u, 1u, true)};
-    }
-    const int rc = regexec(&rx, target.c_str(), 0, nullptr, 0);
-    regfree(&rx);
-#endif
-    return EvalVal{.is_string = false, .logic = Logic4::FromU64(32u, (rc == 0) ? 0u : 1u, true)};
-  }
-  if (sub.dpi_c_name == "uvm_dump_re_cache") {
-    return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
   }
 
   // Built-in IEEE 1801 `package UPF;` DPI-C bridge (`systemc_lp_upf_pkg.sv` / builtin `UPF`):
@@ -1100,6 +1000,15 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalDpiCall(
         if (sub.args[i].is_open_array && dpi_args[i].is_open_array) {
           MarshalDpiOpenArrayOut(design, *mut_state_for_calls_, sub.args[i], *lv, clocs,
                                  dpi_args[i]);
+        } else if (sub.args[i].dpi_type == ir::DpiTypeKind::kReal ||
+                   sub.args[i].dpi_type == ir::DpiTypeKind::kShortReal) {
+          const double rv =
+              dpi_args[i].is_real
+                  ? dpi_args[i].real_val
+                  : std::bit_cast<double>(dpi_args[i].bits.Resize(64, false).ToU64().value_or(0));
+          CommitBlockingLvalue(design, *mut_state_for_calls_, *lv,
+                               Logic4::FromU64(64u, std::bit_cast<uint64_t>(rv), false), clocs, now,
+                               current_proc_);
         } else {
           CommitBlockingLvalue(design, *mut_state_for_calls_, *lv,
                                dpi_args[i].bits.Resize(sub.args[i].width, sub.args[i].is_signed),

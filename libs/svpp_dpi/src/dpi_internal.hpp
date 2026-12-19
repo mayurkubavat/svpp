@@ -9,20 +9,6 @@
 
 namespace svpp::dpi::detail {
 
-/// Full C ABI dispatch supporting up to 16 integer/pointer args and up to 8 IEEE 754 `double` args.
-[[nodiscard]] uint64_t DispatchCAbiInt64(void* sym, size_t n_int, size_t n_fp,
-                                         const std::array<uintptr_t, 16>& int_args,
-                                         const std::array<uint8_t, 16>& int_sizes,
-                                         const std::array<double, 8>& fp_args) noexcept;
-[[nodiscard]] double DispatchCAbiDouble(void* sym, size_t n_int, size_t n_fp,
-                                        const std::array<uintptr_t, 16>& int_args,
-                                        const std::array<uint8_t, 16>& int_sizes,
-                                        const std::array<double, 8>& fp_args) noexcept;
-void DispatchCAbiVoid(void* sym, size_t n_int, size_t n_fp,
-                      const std::array<uintptr_t, 16>& int_args,
-                      const std::array<uint8_t, 16>& int_sizes,
-                      const std::array<double, 8>& fp_args) noexcept;
-
 /// Concrete backing storage for an IEEE 1800-2023 §35.5.6.1 `svOpenArrayHandle`.
 struct OpenArrayBox {
   std::vector<ir::ArrayDimInfo> dims;
@@ -38,6 +24,7 @@ struct OpenArrayBox {
   std::vector<uint32_t> buf_u32;
   std::vector<int64_t> buf_i64;
   std::vector<double> buf_real;
+  std::vector<float> buf_shortreal;
   std::vector<svLogicVecVal> buf_logic_vec;
   std::vector<svBitVecVal> buf_bit_vec;
   std::vector<svLogic> buf_logic_scalar;
@@ -58,5 +45,35 @@ void MarshalBoxToOpenArray(const OpenArrayBox& box, sim::DpiOpenArrayData& dst);
 
 /// Anchors open-array & part-select `extern "C"` symbols so dead-stripping never drops them.
 void RetainOpenArrayAbiSymbols() noexcept;
+
+/// Anchors export-shim `extern "C"` symbols so dead-stripping never drops them.
+void RetainFiberAbiSymbols() noexcept;
+
+/// Looks up the active scoped export entry for `name` under `svGetScope()`.
+[[nodiscard]] const ExportFullEntry* FindScopedExportForAbi(std::string_view name);
+
+/// Allocates/returns a real C function pointer shim slot for `c_name`.
+[[nodiscard]] void* RegisterExportShimSlot(std::string c_name);
+[[nodiscard]] void* LookupExportShimSlot(std::string_view c_name) noexcept;
+void ClearExportShimSlots() noexcept;
+
+/// Invokes an arbitrary C function symbol with full multi-arg (>6) & IEEE-754 real/shortreal ABI.
+[[nodiscard]] Result<sim::DpiArgVal> InvokeNativeDpiImport(void* sym, const ir::SimSubprogram& sub,
+                                                           std::vector<sim::DpiArgVal>& args);
+
+/// Runs an `import "DPI-C" context task` on a cooperative lockstep fiber.
+[[nodiscard]] std::unique_ptr<sim::DpiTaskFiberSession> StartNativeDpiTaskFiber(
+    void* sym, const ir::SimSubprogram& sub, svScope call_scope, std::vector<sim::DpiArgVal> args,
+    sim::DpiFiberYield& first_yield);
+
+/// Returns true if the current thread is executing inside a cooperative DPI task fiber and
+/// yields to the kernel to execute an `export "DPI-C" task` (which may block on `#delay`/`@`).
+[[nodiscard]] bool TryYieldActiveFiberForExport(uint32_t export_sub_id,
+                                                std::vector<sim::DpiArgVal>& args,
+                                                sim::DpiArgVal& out_ret, bool& out_failed);
+
+/// Shares the parent thread's active DPI scope/export registry with a lockstep fiber thread.
+[[nodiscard]] void* CaptureActiveDpiStatePtr() noexcept;
+void BindFiberActiveDpiStatePtr(void* state_ptr) noexcept;
 
 }  // namespace svpp::dpi::detail

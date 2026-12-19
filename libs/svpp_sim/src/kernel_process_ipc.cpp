@@ -254,6 +254,12 @@ void Kernel::Impl::KillProcess(ProcessId target) {
   pr.finished = true;
   pr.suspended = false;
   pr.resume_pending = false;
+  for (ExecFrame& f : pr.frames) {
+    if (f.dpi_fiber != nullptr) {
+      f.dpi_fiber->Abort();
+      f.dpi_fiber.reset();
+    }
+  }
   pr.frames.clear();
   CancelAllProcessWaits(target);
   DrainAllSemaphores();
@@ -662,6 +668,64 @@ std::vector<uint32_t>* Kernel::Impl::ResolveRefSharedCells(const RefBinding& rb)
     }
   }
   return nullptr;
+}
+
+void Kernel::Impl::NotifyForkChildFinished(ProcessId child_id) {
+  const ProcessId parent_id = procs[child_id.Index()].parent_proc;
+  if (!parent_id.IsValid() || parent_id.Index() >= procs.size()) {
+    return;
+  }
+  ProcRuntime& parent = procs[parent_id.Index()];
+  if (!parent.waiting_fork || parent.finished) {
+    return;
+  }
+  const uint32_t group = parent.waiting_fork_group;
+  if (parent.wait_any_mode) {
+    if (group == 0u || procs[child_id.Index()].fork_group_id == group) {
+      parent.waiting_fork = false;
+      if (parent.suspended) {
+        parent.resume_pending = true;
+      } else {
+        EnqueueActive(parent_id);
+      }
+    }
+    return;
+  }
+  bool any_running = false;
+  for (const ProcRuntime& c : procs) {
+    if (c.parent_proc == parent_id && !c.finished && (group == 0u || c.fork_group_id == group)) {
+      any_running = true;
+      break;
+    }
+  }
+  if (!any_running) {
+    parent.waiting_fork = false;
+    if (parent.suspended) {
+      parent.resume_pending = true;
+    } else {
+      EnqueueActive(parent_id);
+    }
+  }
+}
+
+void Kernel::Impl::NotifyProcessFinished(ProcessId pid) {
+  if (pid.Index() < procs.size()) {
+    std::vector<ProcessId> waiters = std::move(procs[pid.Index()].await_waiters);
+    procs[pid.Index()].await_waiters.clear();
+    for (ProcessId w : waiters) {
+      if (w.Index() < procs.size() && !procs[w.Index()].finished && !procs[w.Index()].killed) {
+        if (procs[w.Index()].suspended) {
+          procs[w.Index()].resume_pending = true;
+        } else {
+          EnqueueActive(w);
+        }
+      }
+    }
+  }
+  NotifyForkChildFinished(pid);
+  if (owner_kernel_ != nullptr) {
+    CheckProgramAutoExit(owner_kernel_->design_, pid);
+  }
 }
 
 }  // namespace svpp::sim

@@ -42,6 +42,7 @@ add_library(
   src/kernel_safety.cpp
   src/kernel_sva.cpp
   src/kernel_sva_ext.cpp
+  src/kernel_sva_multiclk.cpp
   src/kernel_sva_control.cpp
   src/debug_control.cpp
   src/kernel_profiler_debug.cpp

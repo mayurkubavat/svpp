@@ -528,6 +528,7 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                       .node = ir::HvlIndexReadIrExpr{.handle_sig = SignalId::Invalid(),
                                                      .local_slot = lit->second,
                                                      .kind = lmeta.hvl_kind,
+                                                     .elem_kind = lmeta.hvl_elem_kind,
                                                      .elem_is_real = lmeta.hvl_elem_is_real,
                                                      .key_expr = std::move(ke)},
                       .loc = expr.loc,
@@ -589,21 +590,61 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
             }
           }
           // HVL collection read (`q[i]`, `q[$]`, `dyn[i]`, `map[k]`).
-          if (const auto* hid = std::get_if<lang::IdentExpr>(&node.base->node);
-              hid != nullptr && sidx.has_value()) {
-            if (const auto sit = scopes_[*sidx].signals.find(hid->name);
-                sit != scopes_[*sidx].signals.end()) {
-              const ir::SimSignal& sig = design_.signals[sit->second.Index()];
-              if (sig.hvl_kind == ir::HvlKind::kQueue || sig.hvl_kind == ir::HvlKind::kDynArray ||
-                  sig.hvl_kind == ir::HvlKind::kAssocArray ||
-                  sig.hvl_kind == ir::HvlKind::kString) {
+          if (const auto* hid = std::get_if<lang::IdentExpr>(&node.base->node); hid != nullptr) {
+            if (sidx.has_value() && hid->package_scope.empty() && hid->scope_chain.empty()) {
+              if (const auto sit = scopes_[*sidx].signals.find(hid->name);
+                  sit != scopes_[*sidx].signals.end()) {
+                const ir::SimSignal& sig = design_.signals[sit->second.Index()];
+                if (is_hvl_coll(sig.hvl_kind)) {
+                  SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
+                                        LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
+                  return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                      .node = ir::HvlIndexReadIrExpr{.handle_sig = sit->second,
+                                                     .local_slot = std::nullopt,
+                                                     .kind = sig.hvl_kind,
+                                                     .elem_is_real = sig.hvl_elem_is_real,
+                                                     .key_expr = std::move(ke)},
+                      .loc = expr.loc,
+                  });
+                }
+              }
+            }
+            if (auto plv = TryLowerPackageVarLval(*hid, sidx, node.base->loc); plv.has_value()) {
+              if (const auto* sl = std::get_if<ir::SignalLval>(&plv->target);
+                  sl != nullptr && is_hvl_coll(design_.signals[sl->signal.Index()].hvl_kind)) {
+                const ir::SimSignal& sig = design_.signals[sl->signal.Index()];
                 SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
                                       LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
                 return std::make_unique<ir::IrExpr>(ir::IrExpr{
-                    .node = ir::HvlIndexReadIrExpr{.handle_sig = sit->second,
+                    .node = ir::HvlIndexReadIrExpr{.handle_sig = sl->signal,
                                                    .local_slot = std::nullopt,
                                                    .kind = sig.hvl_kind,
                                                    .elem_is_real = sig.hvl_elem_is_real,
+                                                   .key_expr = std::move(ke)},
+                    .loc = expr.loc,
+                });
+              }
+            }
+          }
+          // Nested HVL collection read (`all[aa_iter][q_iter]` where outer element is a
+          // queue/array).
+          if (const auto* inner_idx = std::get_if<lang::IndexExpr>(&node.base->node);
+              inner_idx != nullptr) {
+            if (const auto* outer_id = std::get_if<lang::IdentExpr>(&inner_idx->base->node);
+                outer_id != nullptr && fb != nullptr && outer_id->scope_chain.empty() &&
+                outer_id->package_scope.empty()) {
+              if (const auto lit = fb->slot_by_name.find(outer_id->name);
+                  lit != fb->slot_by_name.end() &&
+                  (*fb->slots)[lit->second].hvl_elem_kind != ir::HvlKind::kNone) {
+                SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr he,
+                                      LowerExpr(*node.base, sidx, fb, nullptr, pkg_ctx));
+                SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
+                                      LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
+                return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                    .node = ir::HvlIndexReadIrExpr{.handle_sig = SignalId::Invalid(),
+                                                   .local_slot = std::nullopt,
+                                                   .handle_expr = std::move(he),
+                                                   .kind = (*fb->slots)[lit->second].hvl_elem_kind,
                                                    .key_expr = std::move(ke)},
                     .loc = expr.loc,
                 });
@@ -686,10 +727,23 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
             }
           }
           if (target_rt == nullptr || target_rt->struct_fields.empty()) {
-            return std::unexpected(Error::Make(
-                ErrorCode::kElaboration,
-                "assignment pattern `'{...}` requires a known packed struct target type",
-                expr.loc));
+            // Queue, dynamic array, or unpacked struct assignment pattern (`'{}`, `'{a, b}`).
+            ir::CollectionLitIrExpr clit;
+            clit.kind = ir::HvlKind::kQueue;
+            clit.elem_width =
+                (target_rt != nullptr && target_rt->width > 0u) ? target_rt->width : 64u;
+            clit.elem_signed = (target_rt != nullptr) ? target_rt->is_signed : false;
+            clit.elem_is_string =
+                (target_rt != nullptr && target_rt->kind == lang::BaseTypeKind::kString);
+            for (const lang::PatternItem& it : node.items) {
+              if (it.value != nullptr) {
+                SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ev,
+                                      LowerExpr(*it.value, sidx, fb, nullptr, pkg_ctx));
+                clit.elems.push_back(std::move(ev));
+              }
+            }
+            return std::make_unique<ir::IrExpr>(
+                ir::IrExpr{.node = std::move(clit), .loc = expr.loc});
           }
           return LowerStructAssignPattern(node, *target_rt, sidx, fb, pkg_ctx, expr.loc);
         } else if constexpr (std::is_same_v<T, lang::ConcatExpr>) {

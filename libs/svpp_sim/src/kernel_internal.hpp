@@ -154,6 +154,12 @@ struct SvaPropStateDeleter {
 };
 using SvaPropRuntimePtr = std::unique_ptr<SvaPropRuntimeState, SvaPropStateDeleter>;
 
+struct SvaMultiClkAttempt;
+struct SvaMultiClkAttemptDeleter {
+  void operator()(SvaMultiClkAttempt* p) const noexcept;
+};
+using SvaMultiClkAttemptPtr = std::unique_ptr<SvaMultiClkAttempt, SvaMultiClkAttemptDeleter>;
+
 }  // namespace detail
 
 class GateSwitchEngine;
@@ -201,12 +207,13 @@ struct Kernel::Impl {
       kAlwaysLoop,
       kTaskCall,
       kCycleDelay,
+      kDpiTaskResume,
     };
     Kind kind = Kind::kStmt;
     const ir::IrStmt* stmt = nullptr;
     size_t index = 0;            ///< Next statement index in block/task, or phase in `For`/`While`.
     int64_t remaining = 0;       ///< Remaining count for `Repeat` or `CycleDelay` (`##N`).
-    uint32_t subprogram_id = 0;  ///< For `kTaskCall`.
+    uint32_t subprogram_id = 0;  ///< For `kTaskCall` or `kDpiTaskResume` (import subprogram ID).
     const std::vector<std::optional<ir::IrLvalue>>* out_lvals = nullptr;
     std::vector<std::optional<RefBinding>> ref_bindings;  ///< Live `ref` arg bindings.
     std::vector<Logic4> saved_locals;                ///< Caller locals restored on task return.
@@ -214,6 +221,10 @@ struct Kernel::Impl {
     ObjectId saved_this = ObjectId::Invalid();       ///< Caller `this` handle restored.
     SignalId cycle_clk = SignalId::Invalid();
     ir::IrEdge cycle_edge = ir::IrEdge::kPosedge;
+    std::shared_ptr<DpiTaskFiberSession> dpi_fiber;
+    uint32_t dpi_export_sub_id = 0;
+    std::vector<DpiArgVal> dpi_export_result_args;
+    DpiArgVal dpi_export_result_ret;
   };
 
   struct ProcRuntime {
@@ -301,7 +312,12 @@ struct Kernel::Impl {
     std::vector<ProcessId> wake_procs;
     std::vector<std::pair<uint32_t, bool>>
         delayed_event_triggers;  ///< `{event_handle, is_reactive}`.
+    std::vector<Kernel::ExternalCallback> start_of_sim_time_callbacks;
     std::vector<Kernel::ExternalCallback> ext_callbacks;
+    std::vector<Kernel::ExternalCallback> nba_synch_callbacks;
+    std::vector<Kernel::ExternalCallback> rw_synch_callbacks;
+    std::vector<Kernel::ExternalCallback> ro_synch_callbacks;
+    std::vector<Kernel::ExternalCallback> end_of_sim_time_callbacks;
   };
 
   struct WaitOrderWaiter {
@@ -349,8 +365,12 @@ struct Kernel::Impl {
   std::vector<bool> program_scope_exited;
   std::vector<ScopeId> all_program_scopes;
   bool pending_implicit_finish = false;
+  std::vector<Kernel::ExternalCallback> start_of_sim_time_callbacks;
+  std::vector<Kernel::ExternalCallback> next_start_of_sim_time_callbacks;
+  std::vector<Kernel::ExternalCallback> nba_synch_callbacks;
   std::vector<Kernel::ExternalCallback> rw_synch_callbacks;
   std::vector<Kernel::ExternalCallback> ro_synch_callbacks;
+  std::vector<Kernel::ExternalCallback> end_of_sim_time_callbacks;
   std::vector<Kernel::ExternalCallback> next_sim_time_callbacks;
   std::map<uint64_t, TimeSlot> time_wheel;
   std::optional<Error> runtime_error;
@@ -407,6 +427,7 @@ struct Kernel::Impl {
         history;  ///< Preponed state snapshots at prior clock ticks (back=prev).
     std::vector<SvaAttempt> attempts;
     std::vector<SvaPropAttempt> prop_attempts;
+    std::vector<detail::SvaMultiClkAttemptPtr> multiclk_attempts;
     std::vector<detail::SvaSeqRuntimePtr> event_attempts;
     std::vector<ProcessId> event_waiters;
     std::optional<uint64_t> last_event_match_time;
@@ -420,6 +441,12 @@ struct Kernel::Impl {
   std::vector<std::vector<uint32_t>> sva_by_clock;
   std::vector<std::vector<uint32_t>> sva_by_async_abort;
   std::vector<uint32_t> pending_sva_ticks;
+  std::vector<ir::SvaClockEvent> fired_sva_clocks;
+  struct QueuedSvaMatchCall {
+    const ir::IrStmt* stmt = nullptr;
+    std::vector<Logic4> locals;
+  };
+  std::vector<QueuedSvaMatchCall> pending_sva_match_calls;
   const std::deque<StateBuffer>* active_sva_history_ = nullptr;
   std::unordered_map<uint64_t, std::deque<StateBuffer>> clock_sva_history;
   std::vector<std::vector<ir::IrEdge>> tracked_sample_clocks;
@@ -537,6 +564,7 @@ struct Kernel::Impl {
   ObjectId current_this_ = ObjectId::Invalid();
   size_t uvm_dpi_arg_idx_ = 0;
   std::vector<std::string> uvm_dpi_regex_patterns_;
+  std::string uvm_dpi_regex_err_;
 
   // IEEE 1800-2023 §10.6.1 procedural continuous `assign` / `deassign` runtime state.
   struct ProcAssignEntry {
@@ -804,6 +832,29 @@ struct Kernel::Impl {
   void MarshalDpiOpenArrayOut(const ir::SimDesign& design, StateBuffer& mut_state,
                               const ir::SubprogramArgMeta& meta, const ir::IrLvalue& lv,
                               const std::vector<Logic4>& caller_locals, const DpiArgVal& in_val);
+  std::vector<DpiArgVal> BuildDpiCallArgs(const ir::SimDesign& design, const StateBuffer& state,
+                                          const ir::SimSubprogram& sub,
+                                          const std::vector<ir::IrExprPtr>& args,
+                                          const std::vector<Logic4>& caller_locals, uint64_t now,
+                                          uint32_t rec_depth);
+  std::string_view ResolveDpiCallScope(const ir::SimDesign& design,
+                                       const ir::SimSubprogram& sub) const noexcept;
+  void WritebackDpiCallOutputs(const ir::SimDesign& design, StateBuffer& state,
+                               const ir::SimSubprogram& sub,
+                               const std::vector<std::optional<ir::IrLvalue>>& arg_lvals,
+                               std::vector<Logic4>& caller_locals,
+                               const std::vector<DpiArgVal>& dpi_args, uint64_t now);
+  Status StartOrResumeDpiTaskFiber(const ir::SimDesign& design, StateBuffer& state, ProcessId pid,
+                                   const ir::SimSubprogram& sub,
+                                   const std::vector<ir::IrExprPtr>& args,
+                                   const std::vector<std::optional<ir::IrLvalue>>& arg_lvals,
+                                   uint64_t now);
+  Status StepDpiTaskResumeFrame(const ir::SimDesign& design, StateBuffer& state, ProcessId pid,
+                                uint64_t now);
+  void AbortAllDpiFibers() noexcept;
+  std::optional<EvalVal> TryCallUvmDpiBridge(const ir::SimDesign& design, StateBuffer& state,
+                                             const ir::SimSubprogram& sub,
+                                             std::vector<DpiArgVal>& dpi_args, uint64_t now);
   std::optional<EvalVal> TryCallUpfDpiBridge(const ir::SimDesign& design,
                                              const ir::SimSubprogram& sub,
                                              const std::vector<DpiArgVal>& dpi_args, uint64_t now);
@@ -950,6 +1001,11 @@ struct Kernel::Impl {
                                       detail::SvaSeqRuntimeState& s, uint64_t now);
   void EvaluatePendingSvaTicks(const ir::SimDesign& design, StateBuffer& state, uint64_t now);
   void EvaluatePendingSvaTicksFull(const ir::SimDesign& design, StateBuffer& state, uint64_t now);
+  void EvaluateMultiClkSvaTick(const ir::SimDesign& design, StateBuffer& state, uint32_t aid,
+                               uint64_t now);
+  void ExecSvaMatchCallStmt(const ir::SimDesign& design, StateBuffer& state, const ir::IrStmt* stmt,
+                            const std::vector<Logic4>& locals, uint64_t now);
+  void FlushPendingSvaMatchCalls(const ir::SimDesign& design, StateBuffer& state, uint64_t now);
   void CheckAsyncSvaAbortsForSignal(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
                                     uint64_t now);
   void FinalizePendingSvaAtEndOfSim(const ir::SimDesign& design, StateBuffer& state, uint64_t now);

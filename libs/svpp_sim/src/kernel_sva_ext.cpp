@@ -103,6 +103,7 @@ std::unique_ptr<SvaPropRuntimeState> MakePropState(const ir::SvaPropNode* node,
       p->seq_inst = ImplT::MakeSvaSeqState(node->seq.get(), p->locals);
       break;
     case ir::SvaPropNode::Kind::kNot:
+    case ir::SvaPropNode::Kind::kClocked:
     case ir::SvaPropNode::Kind::kAcceptOn:
     case ir::SvaPropNode::Kind::kRejectOn:
     case ir::SvaPropNode::Kind::kSyncAcceptOn:
@@ -144,6 +145,7 @@ PropEvalStatus CheckPropAsyncAbort(ImplT& impl, const ir::SimDesign& design,
     case ir::SvaPropNode::Kind::kSyncAcceptOn:
     case ir::SvaPropNode::Kind::kSyncRejectOn:
     case ir::SvaPropNode::Kind::kIfElse:
+    case ir::SvaPropNode::Kind::kClocked:
       return p.sub_l != nullptr ? CheckPropAsyncAbort(impl, design, live_state, *p.sub_l, now)
                                 : PropEvalStatus::kPending;
 
@@ -681,6 +683,9 @@ PropEvalStatus StepProp(ImplT& impl, const ir::SimDesign& design, const StateBuf
       }
       return PropEvalStatus::kPending;
     }
+    case ir::SvaPropNode::Kind::kClocked:
+      return p.sub_l != nullptr ? StepProp(impl, design, st, live_st, a, *p.sub_l, now)
+                                : PropEvalStatus::kFail;
   }
   return PropEvalStatus::kPending;
 }
@@ -725,6 +730,7 @@ PropEvalStatus FinalizePropEndOfSim(const SvaPropRuntimeState& p) noexcept {
     case ir::SvaPropNode::Kind::kSyncAcceptOn:
     case ir::SvaPropNode::Kind::kSyncRejectOn:
     case ir::SvaPropNode::Kind::kIfElse:
+    case ir::SvaPropNode::Kind::kClocked:
       return p.sub_l != nullptr ? FinalizePropEndOfSim(*p.sub_l) : PropEvalStatus::kPending;
     case ir::SvaPropNode::Kind::kAlways: {
       if (n->is_strong) {
@@ -972,10 +978,12 @@ void Kernel::Impl::CheckAsyncSvaAbortsForSignal(const ir::SimDesign& design, Sta
     }
     mon.prop_attempts = std::move(surviving);
     active_sva_history_ = prev_hist;
+    FlushPendingSvaMatchCalls(design, state, now);
     for (const QueuedSvaAction& act : queued_actions) {
       ExecSvaActionStmt(design, state, act.stmt, now, &act.locals);
     }
   }
+  fired_sva_clocks.clear();
 }
 
 void Kernel::Impl::EvaluatePendingSvaTicksFull(const ir::SimDesign& design, StateBuffer& state,
@@ -992,6 +1000,10 @@ void Kernel::Impl::EvaluatePendingSvaTicksFull(const ir::SimDesign& design, Stat
       continue;
     }
     const ir::SimConcurrentAssert& a = design.assertions[aid];
+    if (!a.extra_clocks.empty()) {
+      EvaluateMultiClkSvaTick(design, state, aid, now);
+      continue;
+    }
     SvaMonitorState& mon = sva_monitors[aid];
     ++mon.cycle;
 
@@ -1118,10 +1130,12 @@ void Kernel::Impl::EvaluatePendingSvaTicksFull(const ir::SimDesign& design, Stat
       mon.history.pop_front();
     }
     active_sva_history_ = prev_hist;
+    FlushPendingSvaMatchCalls(design, state, now);
     for (const QueuedSvaAction& act : queued_actions) {
       ExecSvaActionStmt(design, state, act.stmt, now, &act.locals);
     }
   }
+  fired_sva_clocks.clear();
 }
 
 void Kernel::Impl::FinalizePendingSvaAtEndOfSim(const ir::SimDesign& design, StateBuffer& state,

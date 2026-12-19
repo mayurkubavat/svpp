@@ -552,7 +552,8 @@ struct HvlIndexReadIrExpr {
   std::optional<uint32_t> local_slot;
   IrExprPtr handle_expr;  ///< Optional dynamic base expression (e.g. `obj.arr[i]`).
   HvlKind kind = HvlKind::kQueue;
-  bool elem_is_real = false;  ///< True when indexing a dynamic array/queue of `real`.
+  HvlKind elem_kind = HvlKind::kNone;  ///< Inner container kind (e.g. assoc array of queues).
+  bool elem_is_real = false;           ///< True when indexing a dynamic array/queue of `real`.
   IrExprPtr key_expr;
 };
 
@@ -1198,6 +1199,7 @@ enum class DpiTypeKind : uint8_t {
   kUint32,
   kInt64,
   kReal,
+  kShortReal,
   kString,
   kLogicVec,
   kBitVec,
@@ -1215,6 +1217,7 @@ struct SubprogramArgMeta {
   bool is_signed = false;
   bool four_state = true;
   bool is_real = false;
+  bool is_shortreal = false;
   bool is_open_array = false;
   DpiTypeKind dpi_type = DpiTypeKind::kInt32;
 };
@@ -1237,6 +1240,7 @@ struct LocalSlotMeta {
   std::optional<uint32_t> hvl_key_enum_id;
   bool hvl_elem_is_string = false;
   bool hvl_elem_is_real = false;
+  HvlKind hvl_elem_kind = HvlKind::kNone;
   uint32_t queue_capacity = 0;
   uint32_t fixed_array_size = 0;
   int64_t fixed_array_lo = 0;
@@ -1336,6 +1340,7 @@ struct SimSubprogram {
   bool return_signed = false;
   bool return_four_state = true;
   bool return_is_real = false;
+  bool return_is_shortreal = false;
   bool is_dpi_import = false;
   bool dpi_is_context = false;
   std::string dpi_c_name;
@@ -1430,10 +1435,18 @@ struct SimSvaSeqStep {
   IrExprPtr expr;
 };
 
+struct SvaClockEvent {
+  SignalId sig = SignalId::Invalid();
+  IrEdge edge = IrEdge::kPosedge;
+  [[nodiscard]] bool IsValid() const noexcept { return sig.IsValid(); }
+  bool operator==(const SvaClockEvent&) const noexcept = default;
+};
+
 struct SvaLocalAssignIr {
   uint32_t local_slot = 0;
   std::optional<IrBinaryOp> compound_op;
   IrExprPtr rhs;
+  IrStmtPtr call_stmt;  ///< Non-null for §16.11 sequence match-item subroutine calls.
 };
 
 enum class IrSvaRepeatKind : uint8_t {
@@ -1457,6 +1470,7 @@ struct SvaSeqNode {
     kAnd,
     kOr,
     kMatchItem,
+    kClocked,
   };
   Kind kind = Kind::kBool;
   IrExprPtr expr;
@@ -1465,6 +1479,7 @@ struct SvaSeqNode {
   uint32_t min_val = 0;
   uint32_t max_val = 0;
   IrSvaRepeatKind repeat_kind = IrSvaRepeatKind::kNone;
+  SvaClockEvent clock;
   std::vector<SvaLocalAssignIr> match_items;
 };
 
@@ -1492,6 +1507,7 @@ struct SvaPropNode {
     kSUntil,
     kUntilWith,
     kSUntilWith,
+    kClocked,
   };
   Kind kind = Kind::kSequence;
   bool is_strong = false;
@@ -1502,6 +1518,7 @@ struct SvaPropNode {
   IrExprPtr cond;
   SvaPropNodePtr lhs;
   SvaPropNodePtr rhs;
+  SvaClockEvent clock;
 };
 
 struct SimConcurrentAssert {
@@ -1512,6 +1529,7 @@ struct SimConcurrentAssert {
   bool is_expect = false;  ///< True for §16.17 procedural `expect` (no auto-start per clock).
   SignalId clock_sig = SignalId::Invalid();
   IrEdge clock_edge = IrEdge::kPosedge;
+  std::vector<SvaClockEvent> extra_clocks;  ///< Additional §16.13 multi-clock events.
   IrExprPtr disable_iff;
   std::vector<SignalId> disable_signals;
   std::vector<SignalId> async_abort_signals;
