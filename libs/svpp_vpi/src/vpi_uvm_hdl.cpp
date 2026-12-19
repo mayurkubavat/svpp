@@ -305,6 +305,16 @@ Logic4 ReadVecValToLogic4(const s_vpi_vecval_vpi* vec, uint32_t width) {
   return Logic4::FromPlanes(w, false, std::move(val), std::move(xz));
 }
 
+std::optional<uint32_t> TargetBitWidth(VpiSession::Impl& impl, std::string_view path) {
+  auto tgt = ResolveVpiPath(impl, path);
+  if (!tgt.has_value()) {
+    return std::nullopt;
+  }
+  const uint32_t w = tgt->is_part_select ? tgt->part_width : HandleWidth(tgt->handle);
+  ReleaseTarget(*tgt);
+  return std::clamp<uint32_t>(w, 1u, kDefaultUvmHdlMaxWidth);
+}
+
 }  // namespace
 
 bool VpiSession::Impl::CheckPath(std::string_view path) {
@@ -420,11 +430,15 @@ int uvm_hdl_read(const char* path, p_vpi_vecval_vpi value) {
   if (ctx == nullptr || path == nullptr || value == nullptr) {
     return 0;
   }
-  auto res = ctx->Read(path, svpp::vpi::kDefaultUvmHdlMaxWidth);
+  const auto width = svpp::vpi::TargetBitWidth(*ctx, path);
+  if (!width.has_value()) {
+    return 0;
+  }
+  auto res = ctx->Read(path, *width);
   if (!res.has_value()) {
     return 0;
   }
-  svpp::vpi::WriteLogic4ToVecVal(*res, value, svpp::vpi::kDefaultUvmHdlMaxWidth);
+  svpp::vpi::WriteLogic4ToVecVal(*res, value, *width);
   return 1;
 }
 
@@ -433,7 +447,11 @@ int uvm_hdl_deposit(const char* path, const s_vpi_vecval_vpi* value) {
   if (ctx == nullptr || path == nullptr || value == nullptr) {
     return 0;
   }
-  const svpp::Logic4 lv = svpp::vpi::ReadVecValToLogic4(value, svpp::vpi::kDefaultUvmHdlMaxWidth);
+  const auto width = svpp::vpi::TargetBitWidth(*ctx, path);
+  if (!width.has_value()) {
+    return 0;
+  }
+  const svpp::Logic4 lv = svpp::vpi::ReadVecValToLogic4(value, *width);
   return ctx->Deposit(path, lv) ? 1 : 0;
 }
 
@@ -442,7 +460,11 @@ int uvm_hdl_force(const char* path, const s_vpi_vecval_vpi* value) {
   if (ctx == nullptr || path == nullptr || value == nullptr) {
     return 0;
   }
-  const svpp::Logic4 lv = svpp::vpi::ReadVecValToLogic4(value, svpp::vpi::kDefaultUvmHdlMaxWidth);
+  const auto width = svpp::vpi::TargetBitWidth(*ctx, path);
+  if (!width.has_value()) {
+    return 0;
+  }
+  const svpp::Logic4 lv = svpp::vpi::ReadVecValToLogic4(value, *width);
   return ctx->Force(path, lv) ? 1 : 0;
 }
 
@@ -459,11 +481,15 @@ int uvm_hdl_release_and_read(const char* path, p_vpi_vecval_vpi value) {
   if (ctx == nullptr || path == nullptr || value == nullptr) {
     return 0;
   }
-  auto res = ctx->ReleaseAndRead(path, svpp::vpi::kDefaultUvmHdlMaxWidth);
+  const auto width = svpp::vpi::TargetBitWidth(*ctx, path);
+  if (!width.has_value()) {
+    return 0;
+  }
+  auto res = ctx->ReleaseAndRead(path, *width);
   if (!res.has_value()) {
     return 0;
   }
-  svpp::vpi::WriteLogic4ToVecVal(*res, value, svpp::vpi::kDefaultUvmHdlMaxWidth);
+  svpp::vpi::WriteLogic4ToVecVal(*res, value, *width);
   return 1;
 }
 
