@@ -10,6 +10,7 @@
 namespace svpp::sim::native_detail {
 
 inline constexpr std::string_view kNativeRuntimeCommon = R"cpp(
+#include <bit>
 #include <cstdint>
 #include <cstring>
 
@@ -109,7 +110,7 @@ inline constexpr std::string_view kNativeRuntime4State = R"cpp(
   inline V4 v_red_xor(V4 v) noexcept {
     if ((v.b & mask64(v.w)) != 0ULL)
       return V4{1ULL, 1ULL, 1u, false};
-    return V4{static_cast<uint64_t>(__builtin_parityll(v.a & mask64(v.w))), 0ULL, 1u, false};
+    return V4{static_cast<uint64_t>(std::popcount(v.a & mask64(v.w)) & 1), 0ULL, 1u, false};
   }
   inline V4 v_red_xnor(V4 v) noexcept {
     return v_lnot(v_red_xor(v));
@@ -328,7 +329,7 @@ inline constexpr std::string_view kNativeRuntime2State = R"cpp(
     return v_lnot(v);
   }
   inline V2 v_red_xor(V2 v) noexcept {
-    return V2{static_cast<uint64_t>(__builtin_parityll(v.a & mask64(v.w))), 1u, false};
+    return V2{static_cast<uint64_t>(std::popcount(v.a & mask64(v.w)) & 1), 1u, false};
   }
   inline V2 v_red_xnor(V2 v) noexcept {
     return v_lnot(v_red_xor(v));
