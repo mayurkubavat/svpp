@@ -566,8 +566,8 @@ TEST_P(ExecTierCornerMatrixTest, VerifyCorner) {
 
 INSTANTIATE_TEST_SUITE_P(SvppExecTierValsemTvTest, ExecTierCornerMatrixTest,
                          ::testing::ValuesIn(AllLegalCorners()),
-                         [](const ::testing::TestParamInfo<CornerSpec>& info) {
-                           return CornerLabel(info.param);
+                         [](const ::testing::TestParamInfo<CornerSpec>& pi) {
+                           return CornerLabel(pi.param);
                          });
 
 }  // namespace
