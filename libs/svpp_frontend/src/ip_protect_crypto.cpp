@@ -170,9 +170,9 @@ void Aes128DecryptBlock(std::array<uint8_t, 16>& st, const std::array<uint8_t, 1
       const uint8_t s1 = st[k + 1];
       const uint8_t s2 = st[k + 2];
       const uint8_t s3 = st[k + 3];
-      const auto x4 = [](uint8_t a, uint8_t b, uint8_t c, uint8_t d) noexcept -> uint8_t {
-        return static_cast<uint8_t>(static_cast<unsigned>(a) ^ static_cast<unsigned>(b) ^
-                                    static_cast<unsigned>(c) ^ static_cast<unsigned>(d));
+      const auto x4 = [](uint8_t v0, uint8_t v1, uint8_t v2, uint8_t v3) noexcept -> uint8_t {
+        return static_cast<uint8_t>(static_cast<unsigned>(v0) ^ static_cast<unsigned>(v1) ^
+                                    static_cast<unsigned>(v2) ^ static_cast<unsigned>(v3));
       };
       st[k] = x4(GfMul(14, s0), GfMul(11, s1), GfMul(13, s2), GfMul(9, s3));
       st[k + 1] = x4(GfMul(9, s0), GfMul(14, s1), GfMul(11, s2), GfMul(13, s3));
@@ -207,10 +207,12 @@ std::vector<uint8_t> Aes128CbcEncrypt(std::string_view plain, const std::vector<
                                       const std::array<uint8_t, 16>& iv) {
   const auto rk = Aes128ExpandKey(DeriveAes128Key(key_raw));
   const size_t pad = 16u - (plain.size() % 16u);
-  std::vector<uint8_t> buf(plain.size() + pad);
-  std::memcpy(buf.data(), plain.data(), plain.size());
-  std::fill(buf.begin() + static_cast<ptrdiff_t>(plain.size()), buf.end(),
-            static_cast<uint8_t>(pad));
+  std::vector<uint8_t> buf;
+  buf.reserve(plain.size() + pad);
+  for (char ch : plain) {
+    buf.push_back(static_cast<uint8_t>(ch));
+  }
+  buf.resize(plain.size() + pad, static_cast<uint8_t>(pad));
 
   std::vector<uint8_t> out;
   out.reserve(16u + buf.size());
