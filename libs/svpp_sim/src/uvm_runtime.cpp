@@ -248,7 +248,7 @@ int ExecPosixRegex(const std::string& pat, const std::string& target) {
     return 0;
   }
 #ifdef _WIN32
-  return MatchWinRegex(pat, target) ? 0 : 1;
+  return detail::MatchWinRegex(pat, target) ? 0 : 1;
 #else
   regex_t rx{};
   if (regcomp(&rx, pat.c_str(), REG_EXTENDED | REG_NOSUB) != 0) {
