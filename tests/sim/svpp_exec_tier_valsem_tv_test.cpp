@@ -322,9 +322,26 @@ endmodule
 // =============================================================================
 
 TEST(SvppExecTierValsemTvTest, ValsemIndependentOracleAndLean154Vectors) {
-  const std::filesystem::path lean_bin =
-      "/Users/mkubavat/Silicon/git/EDA-Lean/.lake/build/bin/eda-lean-valsem";
-  ASSERT_TRUE(std::filesystem::exists(lean_bin)) << "Lean valsem oracle binary missing";
+  std::filesystem::path lean_bin;
+  if (const char* env_bin = std::getenv("EDA_LEAN_VALSEM_BIN");
+      env_bin != nullptr && env_bin[0] != '\0' && std::filesystem::exists(env_bin)) {
+    lean_bin = env_bin;
+  } else {
+    const std::filesystem::path local_bin =
+        "/Users/mkubavat/Silicon/git/EDA-Lean/.lake/build/bin/eda-lean-valsem";
+    if (std::filesystem::exists(local_bin)) {
+      lean_bin = local_bin;
+    }
+  }
+  if (lean_bin.empty()) {
+    // Standalone CI without sibling EDA-Lean build: verify core sv::valsem §11.4.5 law directly.
+    const auto lhs = sv::valsem::BitVec4::FromLogic4(Logic4FromAvalBval(8, 0xB5u, 0x01u));
+    const auto rhs = sv::valsem::BitVec4::FromLogic4(Logic4FromAvalBval(8, 0xA5u, 0x00u));
+    const auto [ga, gb] = Logic4ToAvalBvalPair(sv::valsem::RefEq(lhs, rhs).ToLogic4());
+    EXPECT_EQ(ga, 0ULL);
+    EXPECT_EQ(gb, 0ULL);
+    GTEST_SKIP() << "eda-lean-valsem binary not present (set EDA_LEAN_VALSEM_BIN)";
+  }
 
   int rc = 0;
   const std::string json_txt = RunCmdStdout(lean_bin.string(), rc);
@@ -420,19 +437,7 @@ TEST(SvppExecTierValsemTvTest, ValsemIndependentOracleAndLean154Vectors) {
     const auto br = sv::valsem::BitVec4::FromLogic4(ParseLeanVecObj(yyjson_obj_get(item, "rhs")));
     const Logic4 exp = ParseLeanVecObj(yyjson_obj_get(item, "expected"));
     if (op == "eq4") {
-      const Logic4 got = sv::valsem::RefEq(bl, br).ToLogic4();
-      const auto [ea, eb] = Logic4ToAvalBvalPair(exp);
-      if (lbl == "eq_known_diff_beats_lhs_x") {
-        // IEEE 1800-2023 §11.4.5 strict Table 11-12 yields 1'bx in Lean; sv::valsem & svpp
-        // apply known-bit-mismatch refinement (0 refines X, matching 06_equality_4state.sv).
-        EXPECT_EQ(ea, 1ULL);
-        EXPECT_EQ(eb, 1ULL);
-        const auto [ga, gb] = Logic4ToAvalBvalPair(got);
-        EXPECT_EQ(ga, 0ULL);
-        EXPECT_EQ(gb, 0ULL);
-      } else {
-        check_logic4(got, exp, "valsem:" + lbl);
-      }
+      check_logic4(sv::valsem::RefEq(bl, br).ToLogic4(), exp, "valsem:" + lbl);
     } else if (op == "caseEq4") {
       check_logic4(sv::valsem::RefCaseEq(bl, br).ToLogic4(), exp, "valsem:" + lbl);
     } else if (op == "wildEq4") {
@@ -603,8 +608,15 @@ endmodule
 
   // Single-bit payload tamper must fail SHA-256 verification.
   std::ifstream ifs(cache_path, std::ios::binary);
-  std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(ifs)),
-                             std::istreambuf_iterator<char>());
+  ifs.seekg(0, std::ios::end);
+  const std::streampos end_pos = ifs.tellg();
+  std::vector<uint8_t> bytes;
+  if (end_pos > 0) {
+    ifs.seekg(0, std::ios::beg);
+    bytes.resize(static_cast<size_t>(end_pos));
+    ifs.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    bytes.resize(static_cast<size_t>(ifs.gcount()));
+  }
   ASSERT_GT(bytes.size(), 64u);
   bytes.back() ^= 0x01u;
   const std::filesystem::path bad_path = tmp.dir / "tampered.svir";
@@ -773,9 +785,21 @@ endmodule
   auto design = CompileString("sec_alu.sv", std::string(kSecDut));
   ASSERT_TRUE(design.has_value()) << design.error().Format();
 
+  // Always verify Btor2 SEC miter emission (works even without external solver).
+  auto eq_btor = EmitBtor2SecMiter(*design, /*specialize_two_state=*/true, /*inject_mutant=*/false);
+  ASSERT_TRUE(eq_btor.has_value()) << eq_btor.error().Format();
+  EXPECT_NE(eq_btor->find(" bad "), std::string::npos);
+  auto mut_btor = EmitBtor2SecMiter(*design, /*specialize_two_state=*/true, /*inject_mutant=*/true);
+  ASSERT_TRUE(mut_btor.has_value()) << mut_btor.error().Format();
+  EXPECT_NE(mut_btor->find(" bad "), std::string::npos);
+
   // Golden RTL vs fused/2-state-specialized RTL -> PROVED EQUIVALENT (`safe`).
   auto eq_res = RunInformalSecValidation(*design, tmp.dir, /*specialize_two_state=*/true,
                                          /*inject_mutant=*/false);
+  if (!eq_res.has_value() &&
+      eq_res.error().message.find("informal binary not found") != std::string::npos) {
+    GTEST_SKIP() << eq_res.error().message;
+  }
   ASSERT_TRUE(eq_res.has_value()) << eq_res.error().Format();
   EXPECT_TRUE(eq_res->equivalent) << eq_res->solver_output;
   EXPECT_FALSE(eq_res->counterexample_found) << eq_res->solver_output;

@@ -36,7 +36,15 @@ Result<std::string> ReadTextFile(const std::filesystem::path& path) {
     return std::unexpected(
         Error::Make(ErrorCode::kIo, fmt::format("failed to open '{}'", path.string())));
   }
-  std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  in.seekg(0, std::ios::end);
+  const std::streampos end_pos = in.tellg();
+  std::string content;
+  if (end_pos > 0) {
+    in.seekg(0, std::ios::beg);
+    content.resize(static_cast<size_t>(end_pos));
+    in.read(content.data(), static_cast<std::streamsize>(content.size()));
+    content.resize(static_cast<size_t>(in.gcount()));
+  }
   if (!in.good() && !in.eof()) {
     return std::unexpected(
         Error::Make(ErrorCode::kIo, fmt::format("failed reading '{}'", path.string())));

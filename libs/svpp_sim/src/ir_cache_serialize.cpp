@@ -596,7 +596,15 @@ Result<ir::SimDesign> LoadSimDesignCache(const std::filesystem::path& path,
     return std::unexpected(
         Error::Make(ErrorCode::kIo, fmt::format("IR cache '{}' not found", path.string())));
   }
-  std::vector<uint8_t> raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+  ifs.seekg(0, std::ios::end);
+  const std::streampos end_pos = ifs.tellg();
+  std::vector<uint8_t> raw;
+  if (end_pos > 0) {
+    ifs.seekg(0, std::ios::beg);
+    raw.resize(static_cast<size_t>(end_pos));
+    ifs.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+    raw.resize(static_cast<size_t>(ifs.gcount()));
+  }
   if (raw.size() < 8u + 4u + 8u + 32u + 4u) {
     return std::unexpected(Error::Make(ErrorCode::kIo, "IR cache file is truncated"));
   }
