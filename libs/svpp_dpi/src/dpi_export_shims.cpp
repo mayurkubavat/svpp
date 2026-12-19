@@ -131,11 +131,17 @@ __asm__(
   extern "C" void svpp_dpi_export_shim_##N(void) {}
 #endif
 
-#define SVPP_DEFINE_SHIM_8(BASE, A, B, C, D, E, F, G, H)                          \
-  SVPP_DEFINE_SHIM(A)                                                             \
-  SVPP_DEFINE_SHIM(B)                                                             \
-  SVPP_DEFINE_SHIM(C) SVPP_DEFINE_SHIM(D) SVPP_DEFINE_SHIM(E) SVPP_DEFINE_SHIM(F) \
-      SVPP_DEFINE_SHIM(G) SVPP_DEFINE_SHIM(H)
+// clang-format off
+#define SVPP_DEFINE_SHIM_8(BASE, A, B, C, D, E, F, G, H) \
+  SVPP_DEFINE_SHIM(A)                                    \
+  SVPP_DEFINE_SHIM(B)                                    \
+  SVPP_DEFINE_SHIM(C)                                    \
+  SVPP_DEFINE_SHIM(D)                                    \
+  SVPP_DEFINE_SHIM(E)                                    \
+  SVPP_DEFINE_SHIM(F)                                    \
+  SVPP_DEFINE_SHIM(G)                                    \
+  SVPP_DEFINE_SHIM(H)
+// clang-format on
 
 SVPP_DEFINE_SHIM_8(0, 0, 1, 2, 3, 4, 5, 6, 7)
 SVPP_DEFINE_SHIM_8(8, 8, 9, 10, 11, 12, 13, 14, 15)

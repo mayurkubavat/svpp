@@ -120,6 +120,12 @@ Result<ir::BlockIrStmt> Lowerer::LowerFixedArrayPattern(ArrayId aid,
             "array assignment pattern requires an unpacked structure value for each element",
             value->loc));
       }
+      if (nested != nullptr && (hint == nullptr || hint->struct_fields.empty())) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kElaboration,
+            "array assignment pattern does not allow a nested pattern for a scalar element",
+            value->loc));
+      }
       SVPP_ASSIGN_OR_RETURN(auto rhs, LowerExpr(*value, sidx, fb, hint, pkg_ctx));
       std::vector<ir::IrExprPtr> indices;
       indices.reserve(path.size());

@@ -3,6 +3,7 @@ add_library(svpp_dpi STATIC
   src/dpi_open_array.cpp
   src/dpi_fiber_abi.cpp
   src/dpi_export_shims.cpp
+  src/native_exec_host.cpp
 )
 add_library(svpp::dpi ALIAS svpp_dpi)
 

@@ -5,11 +5,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
-#include <array>
 #include <cstdint>
-#include <cstdio>
-#include <filesystem>
-#include <fstream>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -27,44 +23,6 @@ namespace {
 
 uint64_t Mask64(uint32_t w) noexcept {
   return (w >= 64u) ? ~uint64_t{0} : ((w == 0u) ? 0ULL : ((uint64_t{1} << w) - 1ULL));
-}
-
-std::string QuoteShellArg(const std::filesystem::path& p) {
-  std::string out = "'";
-  for (char c : p.string()) {
-    if (c == '\'') {
-      out += "'\\''";
-    } else {
-      out.push_back(c);
-    }
-  }
-  out.push_back('\'');
-  return out;
-}
-
-std::string RunCommandCapture(const std::string& cmd, int& exit_code) {
-  std::string out;
-#ifdef _WIN32
-  FILE* pipe = _popen(cmd.c_str(), "r");
-#else
-  // NOLINTNEXTLINE(bugprone-command-processor)
-  FILE* pipe = popen(cmd.c_str(), "r");
-#endif
-  if (pipe == nullptr) {
-    exit_code = -1;
-    return out;
-  }
-  std::array<char, 512> buf{};
-  while (std::fgets(buf.data(), static_cast<int>(buf.size()), pipe) != nullptr) {
-    out += buf.data();
-  }
-#ifdef _WIN32
-  exit_code = _pclose(pipe);
-#else
-  const int st = pclose(pipe);
-  exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : st;
-#endif
-  return out;
 }
 
 struct BtorBuilder {
@@ -445,53 +403,6 @@ Result<std::string> EmitBtor2SecMiter(const ir::SimDesign& design, bool speciali
   const uint32_t bad_id = b.next_id++;
   b.os << bad_id << " bad " << any_diff << "\n";
   return b.os.str();
-}
-
-Result<SecValidationResult> RunInformalSecValidation(const ir::SimDesign& design,
-                                                     const std::filesystem::path& work_dir,
-                                                     bool specialize_two_state, bool inject_mutant,
-                                                     const std::filesystem::path& informal_bin) {
-  std::error_code ec;
-  std::filesystem::create_directories(work_dir, ec);
-  SVPP_ASSIGN_OR_RETURN(std::string btor2,
-                        EmitBtor2SecMiter(design, specialize_two_state, inject_mutant));
-  const std::filesystem::path miter_path =
-      work_dir / (inject_mutant ? "sec_miter_mutant.btor2" : "sec_miter_equiv.btor2");
-  {
-    std::ofstream ofs(miter_path, std::ios::binary | std::ios::trunc);
-    if (!ofs.is_open()) {
-      return std::unexpected(Error::Make(ErrorCode::kIo, "failed writing Btor2 SEC miter"));
-    }
-    ofs << btor2;
-  }
-
-  std::filesystem::path solver = informal_bin;
-  if (solver.empty()) {
-    const std::filesystem::path default_informal =
-        "/Users/mkubavat/Silicon/git/informal/target/release/informal";
-    if (std::filesystem::exists(default_informal)) {
-      solver = default_informal;
-    }
-  }
-  if (solver.empty() || !std::filesystem::exists(solver)) {
-    return std::unexpected(Error::Make(ErrorCode::kRuntime,
-                                       "informal binary not found for SEC translation validation"));
-  }
-
-  const std::string cmd =
-      fmt::format("{} check --json --only informal-kind,informal-bmc --timeout 15 {} 2>/dev/null",
-                  QuoteShellArg(solver), QuoteShellArg(miter_path));
-  int rc = 0;
-  const std::string out = RunCommandCapture(cmd, rc);
-  const bool is_safe = (out.find(R"("verdict": "safe")") != std::string::npos || rc == 20);
-  const bool is_unsafe = (out.find(R"("verdict": "unsafe")") != std::string::npos || rc == 10);
-  return SecValidationResult{
-      .equivalent = is_safe && !is_unsafe,
-      .counterexample_found = is_unsafe,
-      .solver_used = solver.string(),
-      .solver_output = out,
-      .miter_path = miter_path,
-  };
 }
 
 }  // namespace svpp::sim
