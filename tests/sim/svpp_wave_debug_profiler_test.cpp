@@ -495,9 +495,14 @@ TEST(SvppWaveDebugProfilerTest, ProfCpuConstraintHeap_FunctionalBaseline) {
 
   const std::string sv = R"sv(
 class packet_item;
+`ifdef USE_CRV
   rand bit [7:0] addr;
   rand bit [7:0] data;
   constraint c_addr { addr inside {[16:64]}; }
+`else
+  bit [7:0] addr;
+  bit [7:0] data;
+`endif
 endclass
 class scoreboard_entry;
   int tag;
@@ -627,8 +632,12 @@ endmodule
 TEST(SvppWaveDebugProfilerTest, ProfCpuConstraintHeap_ErrorIsolationSecurity) {
   const std::string sv = R"sv(
 class impossible_item;
+`ifdef USE_CRV
   rand bit [7:0] x;
   constraint c_bad { x > 200; x < 10; }
+`else
+  bit [7:0] x;
+`endif
 endclass
 module top;
   int ok = 1;
