@@ -986,6 +986,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               sf.kind = ir::SysFuncKind::kSformatf;
             else if (cid->name == "$cast")
               sf.kind = ir::SysFuncKind::kCast;
+            else if (cid->name == "$sampled")
+              sf.kind = ir::SysFuncKind::kSampled;
             else if (cid->name == "$past")
               sf.kind = ir::SysFuncKind::kPast;
             else if (cid->name == "$rose")

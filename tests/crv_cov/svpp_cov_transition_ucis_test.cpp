@@ -1160,4 +1160,134 @@ module top;
   std::filesystem::remove_all(tmp);
 }
 
+TEST(SvppCovTransitionUcisTest, WideCoverpointBinsAbove64BitsDistinctHighBits) {
+  const std::string sv = R"sv(
+module top;
+  logic [64:0] d65;
+  logic [127:0] d128;
+  covergroup cg65;
+    option.per_instance = 1;
+    cp: coverpoint d65 {
+      bins low = {65'd0};
+      bins high = {65'h10000000000000000};
+    }
+  endgroup
+  covergroup cg128;
+    option.per_instance = 1;
+    cp: coverpoint d128 {
+      bins low = {128'd0};
+      bins high = {128'h80000000000000000000000000000000};
+    }
+  endgroup
+  int p65_one, p65_both, p128_one, p128_both;
+  initial begin
+    cg65 c65;
+    cg128 c128;
+    c65 = new();
+    c128 = new();
+    d65 = 65'd0; c65.sample(); p65_one = c65.get_inst_coverage();
+    d65 = 65'h10000000000000000; c65.sample(); p65_both = c65.get_inst_coverage();
+    d128 = 128'd0; c128.sample(); p128_one = c128.get_inst_coverage();
+    d128 = 128'h80000000000000000000000000000000; c128.sample(); p128_both = c128.get_inst_coverage();
+    $display("WIDE %0d %0d %0d %0d", p65_one, p65_both, p128_one, p128_both);
+    $finish;
+  end
+endmodule
+)sv";
+  auto design = CompileString("wide_cov.sv", sv, CovOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto fc = CreateFc4scCollector();
+  Kernel kernel(*design, RunOptions{.max_time = 100});
+  kernel.SetCoverageCollector(fc.get());
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_NE(res->stdout_text.find("WIDE 50 100 50 100"), std::string::npos) << res->stdout_text;
+}
+
+TEST(SvppCovTransitionUcisTest, ExplicitFourStateCoverpointBinsMatchExactXAndZ) {
+  const std::string sv = R"sv(
+module top;
+  logic v;
+  covergroup cg;
+    option.per_instance = 1;
+    cp: coverpoint v {
+      bins bin_x = {1'bx};
+      bins bin_z = {1'bz};
+    }
+  endgroup
+  int pct0, pct1, pct_x, pct_xz;
+  initial begin
+    cg c;
+    c = new();
+    v = 1'b0; c.sample(); pct0 = c.get_inst_coverage();
+    v = 1'b1; c.sample(); pct1 = c.get_inst_coverage();
+    v = 1'bx; c.sample(); pct_x = c.get_inst_coverage();
+    v = 1'bz; c.sample(); pct_xz = c.get_inst_coverage();
+    $display("XZ %0d %0d %0d %0d", pct0, pct1, pct_x, pct_xz);
+    $finish;
+  end
+endmodule
+)sv";
+  auto design = CompileString("xz_cov.sv", sv, CovOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto fc = CreateFc4scCollector();
+  Kernel kernel(*design, RunOptions{.max_time = 100});
+  kernel.SetCoverageCollector(fc.get());
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_NE(res->stdout_text.find("XZ 0 0 50 100"), std::string::npos) << res->stdout_text;
+}
+
+TEST(SvppCovTransitionUcisTest, UcisMergeRejectsIncompatibleBinDefinitions) {
+  const std::string sv_a = R"sv(
+module top;
+  covergroup cg with function sample(bit v);
+    option.per_instance = 1;
+    cp: coverpoint v { bins alpha = {0}; bins beta = {1}; }
+  endgroup
+  cg c;
+  initial begin c = new(); c.set_inst_name("top.cg"); c.sample(0); $finish; end
+endmodule
+)sv";
+  const std::string sv_b_swapped = R"sv(
+module top;
+  covergroup cg with function sample(bit v);
+    option.per_instance = 1;
+    cp: coverpoint v { bins alpha = {1}; bins beta = {0}; }
+  endgroup
+  cg c;
+  initial begin c = new(); c.set_inst_name("top.cg"); c.sample(0); $finish; end
+endmodule
+)sv";
+  const auto tmp = std::filesystem::temp_directory_path() / "svpp_ucis_incompat";
+  std::filesystem::create_directories(tmp);
+  const auto fa = tmp / "model_a.xml";
+  const auto fb = tmp / "model_b.xml";
+  const auto fout = tmp / "merged.xml";
+
+  const UnifiedCoverageDb da = RunCovSimToDb("model_a", "a.sv", sv_a);
+  const UnifiedCoverageDb db = RunCovSimToDb("model_b", "b.sv", sv_b_swapped);
+  ASSERT_TRUE(WriteUnifiedUcisXml(da, fa.string()).has_value());
+  ASSERT_TRUE(WriteUnifiedUcisXml(db, fb.string()).has_value());
+
+  // Both unified merge (including empty exclusion list) and default FC4SC merge MUST reject!
+  ExclusionSet empty_excl;
+  auto u_res = MergeUnifiedUcisFiles({fa.string(), fb.string()}, fout.string(), &empty_excl);
+  EXPECT_FALSE(u_res.has_value());
+  if (!u_res.has_value()) {
+    EXPECT_NE(u_res.error().message.find("incompatible"), std::string::npos)
+        << u_res.error().message;
+  }
+
+  auto f_res =
+      svpp::fc4sc_adapter::MergeUcisCoverageFiles({fa.string(), fb.string()}, fout.string());
+  EXPECT_FALSE(f_res.has_value());
+  if (!f_res.has_value()) {
+    EXPECT_NE(f_res.error().message.find("incompatible"), std::string::npos)
+        << f_res.error().message;
+  }
+
+  std::filesystem::remove_all(tmp);
+}
+
 }  // namespace

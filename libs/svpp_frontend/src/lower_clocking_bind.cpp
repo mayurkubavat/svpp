@@ -783,8 +783,8 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerClockingEventCtrl(
       ew.events.push_back(
           ir::Sensitivity{.signal = sr->signal, .edge = e, .iff_expr = std::move(term_iff)});
     } else {
-      ew.dynamic_events.push_back(
-          ir::DynamicSensitivity{.target_expr = std::move(*ev_e), .edge = e});
+      ew.dynamic_events.push_back(ir::DynamicSensitivity{
+          .target_expr = std::move(*ev_e), .edge = e, .iff_expr = std::move(term_iff)});
     }
   }
 

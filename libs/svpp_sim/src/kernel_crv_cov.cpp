@@ -272,9 +272,10 @@ void Kernel::Impl::SampleCovergroupInstance(const ir::SimDesign& design, const S
     }
     if (sp.iff_pass && cp.expr != nullptr) {
       const EvalVal ev = EvalExpr(design, state, *cp.expr, cg_locals, now, rec_depth + 1);
-      sp.has_xz = !ev.logic.IsKnown();
+      const Logic4 sized = ev.logic.Resize(cp.width, cp.is_signed);
+      sp.has_xz = !sized.IsKnown();
+      sp.raw_val = sized;
       if (!sp.has_xz) {
-        const Logic4 sized = ev.logic.Resize(cp.width, cp.is_signed);
         if (cp.is_signed) {
           sp.signed_val = static_cast<int64_t>(sized.Resize(64, true).ToU64().value_or(0));
           sp.unsigned_val = static_cast<uint64_t>(sp.signed_val);

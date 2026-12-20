@@ -519,6 +519,7 @@ enum class SysFuncKind : uint8_t {
   kCoverageSave,
   kSeqTriggered,
   kTrBegin,
+  kSampled,
 };
 
 struct SysFuncIrExpr {
@@ -936,6 +937,7 @@ struct DynamicSensitivity {
   IrExprPtr target_expr;
   IrEdge edge = IrEdge::kLevel;
   std::string clocking_name;  ///< Non-empty for `@(vif.cb)` / `@(ifs[i].cb)` clocking events.
+  std::shared_ptr<IrExpr> iff_expr;  ///< Optional IEEE §9.4.2.3 `iff` guard expression.
 };
 
 struct EventWaitIrStmt {

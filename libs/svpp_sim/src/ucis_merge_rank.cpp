@@ -41,7 +41,14 @@ namespace {
   return out;
 }
 
-void MergeCovergroupInto(CovergroupSummary& dst, const CovergroupSummary& src) {
+bool IntervalsEqualNormalized(std::vector<std::pair<int64_t, int64_t>> a,
+                              std::vector<std::pair<int64_t, int64_t>> b) {
+  std::ranges::sort(a);
+  std::ranges::sort(b);
+  return a == b;
+}
+
+Status MergeCovergroupInto(CovergroupSummary& dst, const CovergroupSummary& src) {
   dst.weight = std::max(dst.weight, src.weight);
   dst.goal = std::max(dst.goal, src.goal);
   dst.at_least = std::max(dst.at_least, src.at_least);
@@ -64,7 +71,7 @@ void MergeCovergroupInto(CovergroupSummary& dst, const CovergroupSummary& src) {
     for (const CoverageBinSummary& sb : scp.bins) {
       CoverageBinSummary* db = nullptr;
       for (CoverageBinSummary& b : dcp->bins) {
-        if (b.name == sb.name && b.is_ignore == sb.is_ignore && b.is_illegal == sb.is_illegal) {
+        if (b.name == sb.name) {
           db = &b;
           break;
         }
@@ -72,6 +79,16 @@ void MergeCovergroupInto(CovergroupSummary& dst, const CovergroupSummary& src) {
       if (db == nullptr) {
         dcp->bins.push_back(sb);
       } else {
+        if (db->is_ignore != sb.is_ignore || db->is_illegal != sb.is_illegal ||
+            db->is_transition != sb.is_transition ||
+            !IntervalsEqualNormalized(db->intervals, sb.intervals) ||
+            db->sequences != sb.sequences) {
+          return std::unexpected(Error::Make(
+              ErrorCode::kInvalidOption,
+              fmt::format("cov-merge: incompatible coverpoint bin definition for '{}.{}.{}' "
+                          "(bin ranges or type differ across merged models)",
+                          dst.inst_name, scp.name, sb.name)));
+        }
         db->hits += sb.hits;
         db->at_least = std::max(db->at_least, sb.at_least);
         db->is_transition = db->is_transition || sb.is_transition;
@@ -95,7 +112,7 @@ void MergeCovergroupInto(CovergroupSummary& dst, const CovergroupSummary& src) {
     for (const CoverageBinSummary& sb : scx.bins) {
       CoverageBinSummary* db = nullptr;
       for (CoverageBinSummary& b : dcx->bins) {
-        if (b.name == sb.name && b.is_ignore == sb.is_ignore && b.is_illegal == sb.is_illegal) {
+        if (b.name == sb.name) {
           db = &b;
           break;
         }
@@ -103,12 +120,21 @@ void MergeCovergroupInto(CovergroupSummary& dst, const CovergroupSummary& src) {
       if (db == nullptr) {
         dcx->bins.push_back(sb);
       } else {
+        if (db->is_ignore != sb.is_ignore || db->is_illegal != sb.is_illegal ||
+            !IntervalsEqualNormalized(db->intervals, sb.intervals)) {
+          return std::unexpected(
+              Error::Make(ErrorCode::kInvalidOption,
+                          fmt::format("cov-merge: incompatible cross bin definition for '{}.{}.{}' "
+                                      "(bin definitions differ across merged models)",
+                                      dst.inst_name, scx.name, sb.name)));
+        }
         db->hits += sb.hits;
         db->at_least = std::max(db->at_least, sb.at_least);
         db->excluded = db->excluded && sb.excluded;
       }
     }
   }
+  return OkStatus();
 }
 
 void MergeCodeInto(CodeCoverageReport& dst, const CodeCoverageReport& src) {
@@ -438,7 +464,7 @@ Result<UnifiedCoverageDb> MergeUnifiedUcis(std::span<const UnifiedCoverageDb> in
       if (dcg == nullptr) {
         merged.functional.covergroups.push_back(scg);
       } else {
-        MergeCovergroupInto(*dcg, scg);
+        SVPP_RETURN_IF_ERROR(MergeCovergroupInto(*dcg, scg));
       }
     }
     for (const IllegalBinHit& ih : src.functional.illegal_hits) {

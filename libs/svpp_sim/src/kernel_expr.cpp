@@ -974,6 +974,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
               return EvalVal{.is_string = false,
                              .logic = Logic4::FromU64(32, val & 0xFFFF'FFFFu, false)};
             }
+            case ir::SysFuncKind::kSampled:
             case ir::SysFuncKind::kPast:
             case ir::SysFuncKind::kRose:
             case ir::SysFuncKind::kFell:

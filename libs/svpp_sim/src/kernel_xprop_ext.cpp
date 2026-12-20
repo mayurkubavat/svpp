@@ -395,12 +395,54 @@ bool Kernel::Impl::TryExecXPropCase(const ir::SimDesign& design, StateBuffer& st
   std::vector<int32_t> reachable_arms;
   std::unordered_set<int32_t> seen_arms;
   const std::vector<uint32_t> unk_bits = CollectUnknownBitPositions(sel.logic);
-  if (unk_bits.size() <= 8u) {
-    const uint32_t combos = 1u << unk_bits.size();
+
+  // Project unknown selector bits to the subset that can actually influence at least one pattern
+  // (bits that are wildcard `?` across every candidate pattern are irrelevant to arm selection).
+  auto is_care_bit = [&](uint32_t bit) -> bool {
+    for (size_t ii = 0; ii < node.items.size(); ++ii) {
+      if (node.items[ii].is_default) {
+        continue;
+      }
+      for (const EvalPattern& ep : item_pats[ii]) {
+        if (ep.is_range) {
+          return true;
+        }
+        if (node.kind == ir::IrCaseKind::kCase) {
+          return true;
+        }
+        const Bit4 pb = ep.val.Bit(bit);
+        if (node.kind == ir::IrCaseKind::kCasez) {
+          if (pb != Bit4::kZ) {
+            return true;
+          }
+        } else if (node.kind == ir::IrCaseKind::kCasex ||
+                   node.kind == ir::IrCaseKind::kCaseInside) {
+          if (pb != Bit4::kZ && pb != Bit4::kX) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+  std::vector<uint32_t> eff_unk_bits;
+  eff_unk_bits.reserve(unk_bits.size());
+  for (const uint32_t bit : unk_bits) {
+    if (is_care_bit(bit)) {
+      eff_unk_bits.push_back(bit);
+    }
+  }
+
+  if (eff_unk_bits.size() <= 8u) {
+    const uint32_t combos = 1u << eff_unk_bits.size();
+    Logic4 base_sel = sel.logic;
+    for (const uint32_t bit : unk_bits) {
+      base_sel.SetBit(bit, Bit4::kZero);
+    }
     for (uint32_t mask = 0; mask < combos; ++mask) {
-      Logic4 csel = sel.logic;
-      for (size_t bi = 0; bi < unk_bits.size(); ++bi) {
-        csel.SetBit(unk_bits[bi], ((mask >> bi) & 1u) != 0u ? Bit4::kOne : Bit4::kZero);
+      Logic4 csel = base_sel;
+      for (size_t bi = 0; bi < eff_unk_bits.size(); ++bi) {
+        csel.SetBit(eff_unk_bits[bi], ((mask >> bi) & 1u) != 0u ? Bit4::kOne : Bit4::kZero);
       }
       const int32_t arm = match_concrete(csel);
       if (seen_arms.insert(arm).second) {
@@ -408,36 +450,105 @@ bool Kernel::Impl::TryExecXPropCase(const ir::SimDesign& design, StateBuffer& st
       }
     }
   } else {
-    bool definite_found = false;
-    for (size_t ii = 0; ii < node.items.size(); ++ii) {
-      if (node.items[ii].is_default) {
-        continue;
-      }
-      bool poss = false;
-      bool def = false;
-      for (const EvalPattern& ep : item_pats[ii]) {
-        if (ep.is_range) {
-          poss = true;
-        } else {
-          if (PatternPossiblyMatchesKnownBits(sel.logic, ep.val, node.kind)) {
+    // Bounded recursive cube-splitting over priority-ordered implicants: proves joint
+    // exhaustiveness across arms without hitting the conservative fallback unless budget runs out.
+    size_t split_budget = 512u;
+    auto explore_cube = [&](auto& self, const Logic4& cube) -> void {
+      int32_t first_poss_arm = -1;
+      uint32_t split_bit = UINT32_MAX;
+      for (size_t ii = 0; ii < node.items.size(); ++ii) {
+        if (node.items[ii].is_default) {
+          continue;
+        }
+        bool poss = false;
+        bool def = false;
+        for (const EvalPattern& ep : item_pats[ii]) {
+          if (ep.is_range) {
             poss = true;
-          }
-          if (PatternDefinitelyMatchesAllResolutions(sel.logic, ep.val, node.kind)) {
-            def = true;
+          } else {
+            if (PatternPossiblyMatchesKnownBits(cube, ep.val, node.kind)) {
+              poss = true;
+              if (split_bit == UINT32_MAX) {
+                for (const uint32_t bit : eff_unk_bits) {
+                  if (cube.Bit(bit) == Bit4::kZero || cube.Bit(bit) == Bit4::kOne) {
+                    continue;
+                  }
+                  const Bit4 pb = ep.val.Bit(bit);
+                  const bool is_dc = (node.kind == ir::IrCaseKind::kCasez && pb == Bit4::kZ) ||
+                                     ((node.kind == ir::IrCaseKind::kCasex ||
+                                       node.kind == ir::IrCaseKind::kCaseInside) &&
+                                      (pb == Bit4::kZ || pb == Bit4::kX));
+                  if (!is_dc) {
+                    split_bit = bit;
+                    break;
+                  }
+                }
+              }
+            }
+            if (PatternDefinitelyMatchesAllResolutions(cube, ep.val, node.kind)) {
+              def = true;
+            }
           }
         }
+        if (def) {
+          if (seen_arms.insert(static_cast<int32_t>(ii)).second) {
+            reachable_arms.push_back(static_cast<int32_t>(ii));
+          }
+          return;
+        }
+        if (poss && first_poss_arm < 0) {
+          first_poss_arm = static_cast<int32_t>(ii);
+        }
       }
-      if (poss && seen_arms.insert(static_cast<int32_t>(ii)).second) {
-        reachable_arms.push_back(static_cast<int32_t>(ii));
+      if (first_poss_arm < 0) {
+        if (seen_arms.insert(def_idx).second) {
+          reachable_arms.push_back(def_idx);
+        }
+        return;
       }
-      if (def) {
-        definite_found = true;
-        break;
+      if (split_bit != UINT32_MAX && split_budget > 0u) {
+        --split_budget;
+        Logic4 c0 = cube;
+        c0.SetBit(split_bit, Bit4::kZero);
+        self(self, c0);
+        Logic4 c1 = cube;
+        c1.SetBit(split_bit, Bit4::kOne);
+        self(self, c1);
+        return;
       }
-    }
-    if (!definite_found && seen_arms.insert(def_idx).second) {
-      reachable_arms.push_back(def_idx);
-    }
+      // Conservative over-approximation only when split budget is exhausted or ranges are present.
+      bool definite_found = false;
+      for (size_t ii = 0; ii < node.items.size(); ++ii) {
+        if (node.items[ii].is_default) {
+          continue;
+        }
+        bool poss = false;
+        bool def = false;
+        for (const EvalPattern& ep : item_pats[ii]) {
+          if (ep.is_range) {
+            poss = true;
+          } else {
+            if (PatternPossiblyMatchesKnownBits(cube, ep.val, node.kind)) {
+              poss = true;
+            }
+            if (PatternDefinitelyMatchesAllResolutions(cube, ep.val, node.kind)) {
+              def = true;
+            }
+          }
+        }
+        if (poss && seen_arms.insert(static_cast<int32_t>(ii)).second) {
+          reachable_arms.push_back(static_cast<int32_t>(ii));
+        }
+        if (def) {
+          definite_found = true;
+          break;
+        }
+      }
+      if (!definite_found && seen_arms.insert(def_idx).second) {
+        reachable_arms.push_back(def_idx);
+      }
+    };
+    explore_cube(explore_cube, sel.logic);
   }
 
   if (reachable_arms.empty()) {

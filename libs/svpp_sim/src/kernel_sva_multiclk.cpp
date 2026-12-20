@@ -21,8 +21,6 @@ using namespace detail;
 
 namespace {
 
-constexpr size_t kMaxMultiClkHistory = 64u;
-
 uint64_t MakeClkKey(SignalId sig, ir::IrEdge edge) noexcept {
   return (static_cast<uint64_t>(sig.raw) << 2u) | static_cast<uint64_t>(edge);
 }
@@ -695,7 +693,7 @@ void Kernel::Impl::EvaluateMultiClkSvaTick(const ir::SimDesign& design, StateBuf
   auto push_history = [&]() {
     if (lead_fired) {
       mon.history.push_back(preponed_state);
-      if (mon.history.size() > kMaxMultiClkHistory) {
+      if (mon.history.size() > sva_history_limit_) {
         mon.history.pop_front();
       }
     }

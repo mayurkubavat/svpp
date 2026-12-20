@@ -22,6 +22,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -29,6 +30,7 @@
 #include <vector>
 
 #include "svpp/base/error.hpp"
+#include "svpp/base/logic4.hpp"
 #include "svpp/ir/cov.hpp"
 
 namespace svpp::sim {
@@ -60,6 +62,8 @@ struct SamplePointValue {
   bool iff_pass = true;
   bool has_xz = false;
   bool is_cross = false;
+  /// Full-width 4-state sampled value (used for >64-bit coverpoints and explicit X/Z bins).
+  std::optional<Logic4> raw_val;
   /// Per-bin `iff` guard results parallel to `CoverpointIR::bins` (or `CrossIR::bins`); empty = all
   /// pass.
   std::vector<uint8_t> bin_iff_pass;

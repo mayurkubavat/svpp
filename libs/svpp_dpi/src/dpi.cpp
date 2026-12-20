@@ -430,7 +430,13 @@ void DpiRuntime::Attach(const ir::SimDesign& design, sim::Kernel& kernel) {
             -> Result<sim::DpiArgVal> { return kernel.InvokeSubprogramDpi(sub_id, sv_args); },
     };
     RegisterScopedExport(exp_scope, exp.c_name, std::move(entry));
-    (void)detail::RegisterExportShimSlot(exp.c_name);
+    if (detail::RegisterExportShimSlot(exp.c_name) == nullptr) {
+      fmt::print(stderr,
+                 "warning: DPI-C direct export shim capacity ({}) exhausted while registering "
+                 "'{}'; svpp_dpi_get_export_shim will return null (named "
+                 "svpp_dpi_invoke_export remains available)\n",
+                 detail::ExportShimCapacity(), exp.c_name);
+    }
   }
 
   kernel.SetDpiDispatcher(this);

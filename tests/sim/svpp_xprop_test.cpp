@@ -463,4 +463,61 @@ endmodule
   EXPECT_NE(r_excl.res.stdout_text.find("A=0101x010 B=0101x010 TB=01010010"), std::string::npos);
 }
 
+TEST(SvppXProp, TmergeCasezExhaustiveWithMoreThanEightUnknownSelectorBits) {
+  constexpr std::string_view kSv = R"sv(
+module top;
+  logic [9:0] s10;
+  logic y_agree1, y_agree0, y_conflict, y_prio10;
+
+  always_comb begin
+    casez (s10)
+      10'b0?????????: y_agree1 = 1'b1;
+      10'b1?????????: y_agree1 = 1'b1;
+      default:        y_agree1 = 1'b0;
+    endcase
+
+    casez (s10)
+      10'b0?????????: y_agree0 = 1'b0;
+      10'b1?????????: y_agree0 = 1'b0;
+      default:        y_agree0 = 1'b1;
+    endcase
+
+    casez (s10)
+      10'b0?????????: y_conflict = 1'b0;
+      10'b1?????????: y_conflict = 1'b1;
+      default:        y_conflict = 1'b0;
+    endcase
+
+    // 10-bit priority-encoded exhaustive tree (all 10 unknown bits are care bits).
+    casez (s10)
+      10'b1?????????: y_prio10 = 1'b1;
+      10'b01????????: y_prio10 = 1'b1;
+      10'b001???????: y_prio10 = 1'b1;
+      10'b0001??????: y_prio10 = 1'b1;
+      10'b00001?????: y_prio10 = 1'b1;
+      10'b000001????: y_prio10 = 1'b1;
+      10'b0000001???: y_prio10 = 1'b1;
+      10'b00000001??: y_prio10 = 1'b1;
+      10'b000000001?: y_prio10 = 1'b1;
+      10'b000000000?: y_prio10 = 1'b1;
+      default:        y_prio10 = 1'b0;
+    endcase
+  end
+
+  initial begin
+    s10 = 10'bxxxxxxxxxx;
+    #1;
+    $display("TM10 %b%b%b%b", y_agree1, y_agree0, y_conflict, y_prio10);
+    $finish;
+  end
+endmodule
+)sv";
+
+  svpp::sim::XPropOptions tmerge{.mode = svpp::sim::XPropMode::kTMerge};
+  auto r_sc = RunSv(kSv, tmerge, svpp::sim::BackendKind::kCpuScalar);
+  auto r_par = RunSv(kSv, tmerge, svpp::sim::BackendKind::kCpuParallel);
+  EXPECT_NE(r_sc.res.stdout_text.find("TM10 10x1"), std::string::npos) << r_sc.res.stdout_text;
+  EXPECT_EQ(r_sc.res.stdout_text, r_par.res.stdout_text);
+}
+
 }  // namespace

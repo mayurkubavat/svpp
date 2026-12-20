@@ -27,8 +27,6 @@ using namespace detail;
 
 namespace {
 
-constexpr size_t kMaxSvaHistory = 64u;
-
 enum class PropEvalStatus : uint8_t {
   kPending,
   kPass,
@@ -1051,7 +1049,7 @@ void Kernel::Impl::EvaluatePendingSvaTicksFull(const ir::SimDesign& design, Stat
         }
       }
       mon.history.push_back(preponed_state);
-      if (mon.history.size() > kMaxSvaHistory) {
+      if (mon.history.size() > sva_history_limit_) {
         mon.history.pop_front();
       }
       active_sva_history_ = prev_hist;
@@ -1089,7 +1087,7 @@ void Kernel::Impl::EvaluatePendingSvaTicksFull(const ir::SimDesign& design, Stat
           mon.event_waiters.clear();
         }
         mon.history.push_back(preponed_state);
-        if (mon.history.size() > kMaxSvaHistory) {
+        if (mon.history.size() > sva_history_limit_) {
           mon.history.pop_front();
         }
         active_sva_history_ = prev_hist;
@@ -1126,7 +1124,7 @@ void Kernel::Impl::EvaluatePendingSvaTicksFull(const ir::SimDesign& design, Stat
     mon.prop_attempts = std::move(surviving);
 
     mon.history.push_back(preponed_state);
-    if (mon.history.size() > kMaxSvaHistory) {
+    if (mon.history.size() > sva_history_limit_) {
       mon.history.pop_front();
     }
     active_sva_history_ = prev_hist;

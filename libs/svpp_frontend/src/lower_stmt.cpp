@@ -630,11 +630,18 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                                                    "edge event control on a real is illegal",
                                                    term.expr->loc));
               }
+              std::shared_ptr<ir::IrExpr> term_iff;
+              if (term.iff_expr != nullptr) {
+                SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ie,
+                                      LowerExpr(*term.iff_expr, sidx, fb, nullptr, pkg_ctx));
+                term_iff = std::shared_ptr<ir::IrExpr>(std::move(ie));
+              }
               if (const auto* sr = std::get_if<ir::SignalReadExpr>(&ev_e->node); sr != nullptr) {
-                ew.events.push_back(ir::Sensitivity{.signal = sr->signal, .edge = e});
+                ew.events.push_back(ir::Sensitivity{
+                    .signal = sr->signal, .edge = e, .iff_expr = std::move(term_iff)});
               } else {
-                ew.dynamic_events.push_back(
-                    ir::DynamicSensitivity{.target_expr = std::move(ev_e), .edge = e});
+                ew.dynamic_events.push_back(ir::DynamicSensitivity{
+                    .target_expr = std::move(ev_e), .edge = e, .iff_expr = std::move(term_iff)});
               }
             }
           }

@@ -46,11 +46,14 @@ void Kernel::Impl::ResetClockingRuntimeOnRestore() {
 }
 
 bool Kernel::Impl::EvalEventIffGuard(const ir::SimDesign& design, const StateBuffer& state,
-                                     const ir::IrExpr* iff_expr, uint64_t now) {
+                                     const ir::IrExpr* iff_expr, uint64_t now,
+                                     const std::vector<Logic4>* locals) {
   if (iff_expr == nullptr) {
     return true;
   }
-  const EvalVal res = EvalExpr(design, state, *iff_expr, {}, now, 0u);
+  static const std::vector<Logic4> kEmptyLocals;
+  const EvalVal res =
+      EvalExpr(design, state, *iff_expr, locals != nullptr ? *locals : kEmptyLocals, now, 0u);
   return res.logic.IsTrue();
 }
 

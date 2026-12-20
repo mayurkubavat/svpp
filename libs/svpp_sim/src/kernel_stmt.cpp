@@ -341,8 +341,14 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
                   ScheduleIntraCycleDrive(design, state, node, rhs.logic, procs[pid.Index()].locals,
                                           now, pid);
                 } else if (node.non_blocking) {
+                  uint64_t nba_delay_ticks = 0u;
+                  if (node.intra_delay != nullptr) {
+                    const EvalVal dv = EvalExpr(design, state, *node.intra_delay,
+                                                procs[pid.Index()].locals, now, 0);
+                    nba_delay_ticks = ScaleDelayToTicks(design, dv, false);
+                  }
                   ScheduleNbaLvalue(design, state, node.lhs, rhs.logic, procs[pid.Index()].locals,
-                                    now, pid);
+                                    now, pid, nba_delay_ticks);
                 } else {
                   const ir::HvlKind rhs_hk = InferReceiverHvlKind(design, *node.rhs);
                   CommitBlockingLvalue(
@@ -531,8 +537,8 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
                     const ir::SimScope& sc = design.scopes[raw_h - 1u];
                     for (SignalId sid : sc.signals) {
                       if (design.signals[sid.Index()].name == ofr->field_name) {
-                        dynamic_waiters[sid.Index()].push_back(
-                            DynamicWaiter{.proc = pid, .edge = dev.edge});
+                        dynamic_waiters[sid.Index()].push_back(DynamicWaiter{
+                            .proc = pid, .edge = dev.edge, .iff_expr = dev.iff_expr.get()});
                         break;
                       }
                     }

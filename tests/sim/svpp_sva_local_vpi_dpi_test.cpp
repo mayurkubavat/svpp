@@ -798,4 +798,71 @@ endmodule
   EXPECT_EQ(ReadU64(design, kernel, "top.obs_hb"), 7u);
 }
 
+TEST(SvppSvaLocalVpiDpiTest, DpiDirectExportShimCapacityExceeds64AndInvokesAllSlots) {
+  std::string sv = "module worker #(parameter int TAG = 0);\n";
+  for (int i = 1; i <= 80; ++i) {
+    sv += "  export \"DPI-C\" function sv_exp_" + std::to_string(i) + ";\n";
+    sv += "  function int sv_exp_" + std::to_string(i) + "(); return TAG + " + std::to_string(i) +
+          "; endfunction\n";
+  }
+  sv += R"sv(
+endmodule
+module top;
+  import "DPI-C" context function int c_check_80_exports();
+  worker #(1000) u0();
+  worker #(2000) u1();
+  int ok_cnt = 0;
+  initial begin
+    #1;
+    ok_cnt = c_check_80_exports();
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto cr = svpp::frontend::CompileStringWithDiagnostics("dpi_80_exports.sv", sv);
+  ASSERT_TRUE(cr.Ok() && cr.design.has_value()) << FormatDiags(cr);
+  const auto& design = cr.design.value();
+
+  svpp::sim::Kernel kernel(design);
+  svpp::dpi::DpiRuntime dpi;
+  dpi.RegisterBuiltinHandler(
+      "c_check_80_exports",
+      [&](std::string_view /*scope*/,
+          std::vector<svpp::sim::DpiArgVal>& /*args*/) -> svpp::Result<svpp::sim::DpiArgVal> {
+        using ExportFn = int (*)();
+        svScope s0 = svGetScopeFromName("top.u0");
+        svScope s1 = svGetScopeFromName("top.u1");
+        EXPECT_NE(s0, nullptr);
+        EXPECT_NE(s1, nullptr);
+        int passed = 0;
+        if (s0 != nullptr && s1 != nullptr) {
+          for (int i = 1; i <= 80; ++i) {
+            const std::string name = "sv_exp_" + std::to_string(i);
+            void* raw = svpp_dpi_get_export_shim(name.c_str());
+            EXPECT_NE(raw, nullptr) << "missing direct shim for " << name;
+            if (raw == nullptr) {
+              continue;
+            }
+            auto fn = reinterpret_cast<ExportFn>(raw);
+            svSetScope(s0);
+            const int v0 = fn();
+            svSetScope(s1);
+            const int v1 = fn();
+            EXPECT_EQ(v0, 1000 + i);
+            EXPECT_EQ(v1, 2000 + i);
+            if (v0 == 1000 + i && v1 == 2000 + i) {
+              ++passed;
+            }
+          }
+        }
+        return svpp::sim::DpiArgVal{.bits = svpp::Logic4::FromI64(32, passed, true)};
+      });
+  dpi.Attach(design, kernel);
+
+  auto st = kernel.Run();
+  ASSERT_TRUE(st.has_value()) << st.error().Format();
+  EXPECT_EQ(ReadU64(design, kernel, "top.ok_cnt"), 80u);
+}
+
 }  // namespace

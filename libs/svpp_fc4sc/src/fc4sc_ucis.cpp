@@ -485,6 +485,23 @@ Status MergeUcisCoverageFiles(const std::vector<std::string>& inputs,
       }
       return {};
     }
+    // Validate covergroup/bin schema compatibility across all inputs before merging so
+    // default merging and `--exclude` merging enforce identical model-compatibility rules.
+    {
+      std::vector<sim::UnifiedCoverageDb> dbs;
+      dbs.reserve(inputs.size());
+      for (const std::string& p : inputs) {
+        auto db = sim::ReadUnifiedUcisXml(p);
+        if (!db.has_value()) {
+          return std::unexpected(db.error());
+        }
+        dbs.push_back(std::move(*db));
+      }
+      auto compat = sim::MergeUnifiedUcis(dbs);
+      if (!compat.has_value()) {
+        return std::unexpected(compat.error());
+      }
+    }
     fc4sc::merge_coverage_db(inputs, std::string(output));
     return {};
   } catch (const std::exception& ex) {

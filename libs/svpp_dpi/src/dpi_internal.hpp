@@ -55,6 +55,7 @@ void RetainFiberAbiSymbols() noexcept;
 /// Allocates/returns a real C function pointer shim slot for `c_name`.
 [[nodiscard]] void* RegisterExportShimSlot(std::string c_name);
 [[nodiscard]] void* LookupExportShimSlot(std::string_view c_name) noexcept;
+[[nodiscard]] size_t ExportShimCapacity() noexcept;
 void ClearExportShimSlots() noexcept;
 
 /// Invokes an arbitrary C function symbol with full multi-arg (>6) & IEEE-754 real/shortreal ABI.

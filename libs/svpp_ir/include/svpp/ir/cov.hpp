@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "svpp/base/error.hpp"
+#include "svpp/base/logic4.hpp"
 
 namespace svpp::ir {
 
@@ -60,8 +61,10 @@ struct BinRangeIR {
   int64_t low = 0;
   int64_t high = 0;
   bool is_range = false;
-  bool is_open_low = false;   ///< `[$:hi]`
-  bool is_open_high = false;  ///< `[lo:$]`
+  bool is_open_low = false;          ///< `[$:hi]`
+  bool is_open_high = false;         ///< `[lo:$]`
+  std::optional<Logic4> low_logic;   ///< Exact arbitrary-width / 4-state lower bound.
+  std::optional<Logic4> high_logic;  ///< Exact arbitrary-width / 4-state upper bound.
 };
 
 /// Repetition operator on a transition step (IEEE 1800-2023 §19.5.2).

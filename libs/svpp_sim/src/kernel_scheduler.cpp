@@ -853,7 +853,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
         }
       }
       FlushMonitorPostponed(design, state, now);
-      CommitPendingSampledClockHistory();
+      CommitPendingSampledClockHistory(design, now);
       while (!ro_synch_callbacks.empty() && !stop_requested) {
         std::vector<Kernel::ExternalCallback> cbs = std::move(ro_synch_callbacks);
         ro_synch_callbacks.clear();
@@ -952,6 +952,18 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
       } else {
         nba_event_triggers.push_back(ev_h);
       }
+    }
+    for (auto& nw : slot.delayed_nba_signals) {
+      nba_signal_queue.push_back(std::move(nw));
+    }
+    for (auto& na : slot.delayed_nba_arrays) {
+      nba_array_queue.push_back(std::move(na));
+    }
+    for (auto& nw : slot.delayed_re_nba_signals) {
+      re_nba_signal_queue.push_back(std::move(nw));
+    }
+    for (auto& na : slot.delayed_re_nba_arrays) {
+      re_nba_array_queue.push_back(std::move(na));
     }
     if (!next_start_of_sim_time_callbacks.empty()) {
       for (auto& cb : next_start_of_sim_time_callbacks) {

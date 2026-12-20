@@ -807,6 +807,8 @@ void CodeCoverageCollector::Reset() noexcept {
       slot.key.store(0u, std::memory_order_relaxed);
       slot.count.store(0u, std::memory_order_relaxed);
     }
+    std::lock_guard<std::mutex> lk(cm.overflow_mu);
+    cm.overflow_rows.clear();
   }
 }
 
@@ -1005,6 +1007,20 @@ CodeCoverageReport CodeCoverageCollector::BuildReport() const {
           .decision = ((k >> 24u) & 1ULL) != 0u,
           .hits = cnt,
       });
+    }
+    {
+      std::lock_guard<std::mutex> lk(cm.overflow_mu);
+      for (const auto& [k, cnt] : cm.overflow_rows) {
+        if (k == 0u || cnt == 0u) {
+          continue;
+        }
+        ci.eval_rows.push_back(ConditionEvalRow{
+            .bits = static_cast<uint32_t>(k & 0xFFFULL),
+            .mask = static_cast<uint32_t>((k >> 12u) & 0xFFFULL),
+            .decision = ((k >> 24u) & 1ULL) != 0u,
+            .hits = cnt,
+        });
+      }
     }
     std::ranges::sort(ci.eval_rows, [](const ConditionEvalRow& a, const ConditionEvalRow& b) {
       if (a.mask != b.mask) {

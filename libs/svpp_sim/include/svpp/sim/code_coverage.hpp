@@ -31,6 +31,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -378,6 +379,8 @@ class CodeCoverageCollector {
     std::vector<ConditionAtomRef> atom_refs;
     std::vector<ConditionAtomMeta> atoms;
     std::array<CondRowSlot, kCondRowTableSlots> row_table{};
+    mutable std::mutex overflow_mu;
+    std::unordered_map<uint64_t, uint64_t> overflow_rows;
   };
 
   struct ToggleMeta {

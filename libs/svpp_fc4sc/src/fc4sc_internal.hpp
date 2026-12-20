@@ -38,12 +38,18 @@ void ParseIllegalExceptionMessage(std::string_view msg, std::string& bin_name,
 
 struct WildcardBinMeta {
   bool has_real_intervals = true;
+  bool is_wildcard = false;
   std::vector<ir::WildcardPatternIR> patterns;
+  std::vector<ir::BinRangeIR> logic_ranges;
 };
 
 struct CpCustomMeta {
   bool any_bin_iff = false;
   bool any_sparse_wc = false;
+  bool is_wide_or_4state = false;
+  bool has_explicit_xz_bins = false;
+  uint32_t width = 32;
+  bool is_signed = false;
   std::vector<size_t> regular_spec_idx;
   std::vector<size_t> ignore_spec_idx;
   std::vector<size_t> illegal_spec_idx;
@@ -52,7 +58,9 @@ struct CpCustomMeta {
   std::vector<WildcardBinMeta> ignore_wildcards;
   std::vector<WildcardBinMeta> illegal_wildcards;
 
-  [[nodiscard]] bool NeedsCustom() const noexcept { return any_bin_iff || any_sparse_wc; }
+  [[nodiscard]] bool NeedsCustom() const noexcept {
+    return any_bin_iff || any_sparse_wc || is_wide_or_4state;
+  }
 };
 
 struct CrossCustomMeta {

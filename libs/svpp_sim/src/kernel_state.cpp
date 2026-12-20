@@ -206,7 +206,10 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
       }
       const ir::SimCovergroup& scg = owner_kernel_->design_.covergroups[trig.cg_id];
       for (const ir::Sensitivity& sens : scg.event_sensitivity) {
-        if (sens.signal == sig && MatchesEdge(sens.edge, old_lsb, new_lsb)) {
+        const bool iff_ok = sens.iff_expr == nullptr ||
+                            EvalEventIffGuard(owner_kernel_->design_, owner_kernel_->state_,
+                                              sens.iff_expr.get(), owner_kernel_->now_);
+        if (sens.signal == sig && MatchesEdge(sens.edge, old_lsb, new_lsb) && iff_ok) {
           if (std::ranges::find(pending_cov_samples, trig.cg_handle) == pending_cov_samples.end()) {
             pending_cov_samples.push_back(trig.cg_handle);
           }
@@ -232,9 +235,11 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
     const Bit4 new_lsb = new_val.Bit(0);
     std::vector<DynamicWaiter> remaining;
     for (const DynamicWaiter& w : dynamic_waiters[sig.Index()]) {
-      const bool iff_ok = w.iff_expr == nullptr || owner_kernel_ == nullptr ||
-                          EvalEventIffGuard(owner_kernel_->design_, owner_kernel_->state_,
-                                            w.iff_expr, owner_kernel_->now_);
+      const bool iff_ok =
+          w.iff_expr == nullptr || owner_kernel_ == nullptr ||
+          EvalEventIffGuard(
+              owner_kernel_->design_, owner_kernel_->state_, w.iff_expr, owner_kernel_->now_,
+              (w.proc.Index() < procs.size()) ? &procs[w.proc.Index()].locals : nullptr);
       if (MatchesEdge(w.edge, old_lsb, new_lsb) && iff_ok) {
         const bool is_ambig = IsAmbiguousEdge(w.edge, old_lsb, new_lsb);
         if (procs[w.proc.Index()].waiting_event) {
@@ -991,11 +996,18 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
 void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuffer& state,
                                      const ir::IrLvalue& lv, const Logic4& rhs,
                                      const std::vector<Logic4>& locals, uint64_t now,
-                                     ProcessId driver) {
+                                     ProcessId driver, uint64_t delay_ticks) {
   const bool is_reactive_driver =
       driver.IsValid() && driver.Index() < procs.size() && procs[driver.Index()].is_reactive;
-  auto& sig_q = is_reactive_driver ? re_nba_signal_queue : nba_signal_queue;
-  auto& arr_q = is_reactive_driver ? re_nba_array_queue : nba_array_queue;
+  auto* sig_q_ptr = is_reactive_driver ? &re_nba_signal_queue : &nba_signal_queue;
+  auto* arr_q_ptr = is_reactive_driver ? &re_nba_array_queue : &nba_array_queue;
+  if (delay_ticks > 0u) {
+    TimeSlot& slot = time_wheel[now + delay_ticks];
+    sig_q_ptr = is_reactive_driver ? &slot.delayed_re_nba_signals : &slot.delayed_nba_signals;
+    arr_q_ptr = is_reactive_driver ? &slot.delayed_re_nba_arrays : &slot.delayed_nba_arrays;
+  }
+  auto& sig_q = *sig_q_ptr;
+  auto& arr_q = *arr_q_ptr;
   std::visit(
       [&](const auto& target) {
         using T = std::decay_t<decltype(target)>;
@@ -1151,7 +1163,7 @@ void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuf
           for (const ir::IrLvalue& part : target.parts) {
             cursor -= part.width;
             const Logic4 slice = ExtractSlice(sized, cursor, part.width, part.is_signed);
-            ScheduleNbaLvalue(design, state, part, slice, locals, now, driver);
+            ScheduleNbaLvalue(design, state, part, slice, locals, now, driver, delay_ticks);
           }
         }
       },

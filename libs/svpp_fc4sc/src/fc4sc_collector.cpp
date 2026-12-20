@@ -451,8 +451,11 @@ Result<std::vector<sim::IllegalBinHit>> SvppFc4scCollector::SampleImpl(
       continue;
     }
     const size_t idx = idx_it->second;
-    // IEEE 1800-2023 §19.5: X/Z values are excluded from sampling.
-    if (sv.has_xz || !sv.iff_pass) {
+    const bool allow_xz = inst.type_state != nullptr && idx < inst.type_state->cp_custom.size() &&
+                          inst.type_state->cp_custom[idx].has_explicit_xz_bins;
+    // IEEE 1800-2023 §19.5: X/Z values are excluded from sampling unless explicit 4-state bins
+    // exist.
+    if (!sv.iff_pass || (sv.has_xz && !allow_xz)) {
       inst.staged_iffs[idx] = false;
       continue;
     }

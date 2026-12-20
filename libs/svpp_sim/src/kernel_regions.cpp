@@ -24,6 +24,21 @@ using namespace detail;
 
 namespace {
 
+constexpr size_t kMinSvaHistoryDepth = 64u;
+constexpr size_t kDynamicSvaHistoryDepth = 4096u;
+
+uint64_t MakeSampleClockKeyLocal(SignalId sig, ir::IrEdge edge) noexcept {
+  return (static_cast<uint64_t>(sig.raw) << 2u) | static_cast<uint64_t>(edge);
+}
+
+struct SampleClockScanCtx {
+  std::vector<std::vector<ir::IrEdge>>& table;
+  size_t& max_history_depth;
+  std::vector<detail::GatedPastSite>& gated_sites;
+  std::unordered_map<uint64_t, std::vector<size_t>>& gated_by_clock;
+  std::unordered_map<const ir::SysFuncIrExpr*, size_t>& gated_by_node;
+};
+
 void RegisterSampleClock(std::vector<std::vector<ir::IrEdge>>& table, SignalId sig,
                          ir::IrEdge edge) {
   if (!sig.IsValid() || sig.Index() >= table.size()) {
@@ -35,7 +50,8 @@ void RegisterSampleClock(std::vector<std::vector<ir::IrEdge>>& table, SignalId s
   }
 }
 
-void ScanExprSampleClocks(const ir::IrExpr* expr, std::vector<std::vector<ir::IrEdge>>& table) {
+void ScanExprSampleClocks(const ir::IrExpr* expr, SampleClockScanCtx& ctx, SignalId cur_clk,
+                          ir::IrEdge cur_edge) {
   if (expr == nullptr) {
     return;
   }
@@ -43,43 +59,74 @@ void ScanExprSampleClocks(const ir::IrExpr* expr, std::vector<std::vector<ir::Ir
       [&](const auto& node) {
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, ir::SysFuncIrExpr>) {
+          const SignalId eff_clk = node.clock_sig.IsValid() ? node.clock_sig : cur_clk;
+          const ir::IrEdge eff_edge = node.clock_sig.IsValid() ? node.clock_edge : cur_edge;
           if (node.clock_sig.IsValid()) {
-            RegisterSampleClock(table, node.clock_sig, node.clock_edge);
+            RegisterSampleClock(ctx.table, node.clock_sig, node.clock_edge);
+          }
+          if (node.kind == ir::SysFuncKind::kPast) {
+            size_t site_depth = kMinSvaHistoryDepth;
+            if (node.args.size() >= 2u && node.args[1] != nullptr) {
+              if (const auto* ce = std::get_if<ir::ConstExpr>(&node.args[1]->node); ce != nullptr) {
+                const uint64_t n = std::max<uint64_t>(1u, ce->value.ToU64().value_or(1u));
+                const size_t needed = static_cast<size_t>(std::min<uint64_t>(n + 2u, 1'048'576u));
+                site_depth = std::max(site_depth, needed);
+                ctx.max_history_depth = std::max(ctx.max_history_depth, needed);
+              } else {
+                site_depth = std::max(site_depth, kDynamicSvaHistoryDepth);
+                ctx.max_history_depth = std::max(ctx.max_history_depth, kDynamicSvaHistoryDepth);
+              }
+            }
+            if (node.args.size() >= 3u && node.args[2] != nullptr && eff_clk.IsValid() &&
+                !ctx.gated_by_node.contains(&node)) {
+              RegisterSampleClock(ctx.table, eff_clk, eff_edge);
+              const uint64_t key = MakeSampleClockKeyLocal(eff_clk, eff_edge);
+              const size_t idx = ctx.gated_sites.size();
+              ctx.gated_sites.push_back(detail::GatedPastSite{
+                  .node = &node,
+                  .clock_key = key,
+                  .max_depth = site_depth,
+                  .values = {},
+              });
+              ctx.gated_by_clock[key].push_back(idx);
+              ctx.gated_by_node.emplace(&node, idx);
+            }
           }
           for (const ir::IrExprPtr& a : node.args) {
-            ScanExprSampleClocks(a.get(), table);
+            ScanExprSampleClocks(a.get(), ctx, cur_clk, cur_edge);
           }
         } else if constexpr (std::is_same_v<T, ir::AssignmentIrExpr>) {
-          ScanExprSampleClocks(node.rhs.get(), table);
+          ScanExprSampleClocks(node.rhs.get(), ctx, cur_clk, cur_edge);
         } else if constexpr (std::is_same_v<T, ir::UnaryIrExpr>) {
-          ScanExprSampleClocks(node.operand.get(), table);
+          ScanExprSampleClocks(node.operand.get(), ctx, cur_clk, cur_edge);
         } else if constexpr (std::is_same_v<T, ir::BinaryIrExpr>) {
-          ScanExprSampleClocks(node.lhs.get(), table);
-          ScanExprSampleClocks(node.rhs.get(), table);
+          ScanExprSampleClocks(node.lhs.get(), ctx, cur_clk, cur_edge);
+          ScanExprSampleClocks(node.rhs.get(), ctx, cur_clk, cur_edge);
         } else if constexpr (std::is_same_v<T, ir::TernaryIrExpr>) {
-          ScanExprSampleClocks(node.cond.get(), table);
-          ScanExprSampleClocks(node.then_expr.get(), table);
-          ScanExprSampleClocks(node.else_expr.get(), table);
+          ScanExprSampleClocks(node.cond.get(), ctx, cur_clk, cur_edge);
+          ScanExprSampleClocks(node.then_expr.get(), ctx, cur_clk, cur_edge);
+          ScanExprSampleClocks(node.else_expr.get(), ctx, cur_clk, cur_edge);
         } else if constexpr (std::is_same_v<T, ir::ConcatIrExpr> ||
                              std::is_same_v<T, ir::ReplicateIrExpr>) {
           for (const ir::IrExprPtr& p : node.parts) {
-            ScanExprSampleClocks(p.get(), table);
+            ScanExprSampleClocks(p.get(), ctx, cur_clk, cur_edge);
           }
         } else if constexpr (std::is_same_v<T, ir::SliceIrExpr>) {
-          ScanExprSampleClocks(node.base.get(), table);
-          ScanExprSampleClocks(node.lsb_expr.get(), table);
+          ScanExprSampleClocks(node.base.get(), ctx, cur_clk, cur_edge);
+          ScanExprSampleClocks(node.lsb_expr.get(), ctx, cur_clk, cur_edge);
         } else if constexpr (std::is_same_v<T, ir::CastIrExpr>) {
-          ScanExprSampleClocks(node.operand.get(), table);
+          ScanExprSampleClocks(node.operand.get(), ctx, cur_clk, cur_edge);
         } else if constexpr (std::is_same_v<T, ir::FuncCallIrExpr>) {
           for (const ir::IrExprPtr& a : node.args) {
-            ScanExprSampleClocks(a.get(), table);
+            ScanExprSampleClocks(a.get(), ctx, cur_clk, cur_edge);
           }
         }
       },
       expr->node);
 }
 
-void ScanStmtSampleClocks(const ir::IrStmt* stmt, std::vector<std::vector<ir::IrEdge>>& table) {
+void ScanStmtSampleClocks(const ir::IrStmt* stmt, SampleClockScanCtx& ctx, SignalId cur_clk,
+                          ir::IrEdge cur_edge) {
   if (stmt == nullptr) {
     return;
   }
@@ -88,55 +135,91 @@ void ScanStmtSampleClocks(const ir::IrStmt* stmt, std::vector<std::vector<ir::Ir
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, ir::BlockIrStmt>) {
           for (const ir::IrStmtPtr& s : node.stmts) {
-            ScanStmtSampleClocks(s.get(), table);
+            ScanStmtSampleClocks(s.get(), ctx, cur_clk, cur_edge);
           }
         } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
-          ScanExprSampleClocks(node.rhs.get(), table);
+          ScanExprSampleClocks(node.rhs.get(), ctx, cur_clk, cur_edge);
         } else if constexpr (std::is_same_v<T, ir::IfIrStmt>) {
-          ScanExprSampleClocks(node.cond.get(), table);
-          ScanStmtSampleClocks(node.then_branch.get(), table);
-          ScanStmtSampleClocks(node.else_branch.get(), table);
+          ScanExprSampleClocks(node.cond.get(), ctx, cur_clk, cur_edge);
+          ScanStmtSampleClocks(node.then_branch.get(), ctx, cur_clk, cur_edge);
+          ScanStmtSampleClocks(node.else_branch.get(), ctx, cur_clk, cur_edge);
         } else if constexpr (std::is_same_v<T, ir::CaseIrStmt>) {
-          ScanExprSampleClocks(node.selector.get(), table);
+          ScanExprSampleClocks(node.selector.get(), ctx, cur_clk, cur_edge);
           for (const ir::CaseIrItem& it : node.items) {
-            ScanStmtSampleClocks(it.body.get(), table);
+            ScanStmtSampleClocks(it.body.get(), ctx, cur_clk, cur_edge);
           }
         } else if constexpr (std::is_same_v<T, ir::ForIrStmt>) {
-          ScanExprSampleClocks(node.cond.get(), table);
-          ScanStmtSampleClocks(node.body.get(), table);
+          ScanExprSampleClocks(node.cond.get(), ctx, cur_clk, cur_edge);
+          ScanStmtSampleClocks(node.body.get(), ctx, cur_clk, cur_edge);
         } else if constexpr (std::is_same_v<T, ir::WhileIrStmt> ||
                              std::is_same_v<T, ir::WaitCondIrStmt>) {
-          ScanExprSampleClocks(node.cond.get(), table);
-          ScanStmtSampleClocks(node.body.get(), table);
+          ScanExprSampleClocks(node.cond.get(), ctx, cur_clk, cur_edge);
+          ScanStmtSampleClocks(node.body.get(), ctx, cur_clk, cur_edge);
         } else if constexpr (std::is_same_v<T, ir::RepeatIrStmt> ||
                              std::is_same_v<T, ir::ForeverIrStmt> ||
                              std::is_same_v<T, ir::DelayIrStmt> ||
                              std::is_same_v<T, ir::CycleDelayIrStmt> ||
                              std::is_same_v<T, ir::WaitEventHandleIrStmt>) {
-          ScanStmtSampleClocks(node.body.get(), table);
+          ScanStmtSampleClocks(node.body.get(), ctx, cur_clk, cur_edge);
         } else if constexpr (std::is_same_v<T, ir::EventWaitIrStmt>) {
+          SignalId next_clk = cur_clk;
+          ir::IrEdge next_edge = cur_edge;
           for (const ir::Sensitivity& ev : node.events) {
             if (ev.edge == ir::IrEdge::kPosedge || ev.edge == ir::IrEdge::kNegedge ||
                 ev.edge == ir::IrEdge::kEdge) {
-              RegisterSampleClock(table, ev.signal, ev.edge);
+              RegisterSampleClock(ctx.table, ev.signal, ev.edge);
+              next_clk = ev.signal;
+              next_edge = ev.edge;
             }
           }
-          ScanStmtSampleClocks(node.body.get(), table);
+          ScanStmtSampleClocks(node.body.get(), ctx, next_clk, next_edge);
         } else if constexpr (std::is_same_v<T, ir::DisplayIrStmt>) {
           for (const ir::IrExprPtr& a : node.args) {
-            ScanExprSampleClocks(a.get(), table);
+            ScanExprSampleClocks(a.get(), ctx, cur_clk, cur_edge);
           }
         } else if constexpr (std::is_same_v<T, ir::AssertIrStmt>) {
-          ScanExprSampleClocks(node.cond.get(), table);
-          ScanStmtSampleClocks(node.pass_stmt.get(), table);
-          ScanStmtSampleClocks(node.fail_stmt.get(), table);
+          ScanExprSampleClocks(node.cond.get(), ctx, cur_clk, cur_edge);
+          ScanStmtSampleClocks(node.pass_stmt.get(), ctx, cur_clk, cur_edge);
+          ScanStmtSampleClocks(node.fail_stmt.get(), ctx, cur_clk, cur_edge);
         } else if constexpr (std::is_same_v<T, ir::ForkIrStmt>) {
           for (const ir::IrStmtPtr& b : node.branches) {
-            ScanStmtSampleClocks(b.get(), table);
+            ScanStmtSampleClocks(b.get(), ctx, cur_clk, cur_edge);
           }
         }
       },
       stmt->node);
+}
+
+void ScanSvaSeqSampleClocks(const ir::SvaSeqNode* seq, SampleClockScanCtx& ctx, SignalId cur_clk,
+                            ir::IrEdge cur_edge) {
+  if (seq == nullptr) {
+    return;
+  }
+  if (seq->kind == ir::SvaSeqNode::Kind::kClocked && seq->clock.sig.IsValid()) {
+    cur_clk = seq->clock.sig;
+    cur_edge = seq->clock.edge;
+  }
+  ScanExprSampleClocks(seq->expr.get(), ctx, cur_clk, cur_edge);
+  for (const ir::SvaLocalAssignIr& mi : seq->match_items) {
+    ScanExprSampleClocks(mi.rhs.get(), ctx, cur_clk, cur_edge);
+  }
+  ScanSvaSeqSampleClocks(seq->lhs.get(), ctx, cur_clk, cur_edge);
+  ScanSvaSeqSampleClocks(seq->rhs.get(), ctx, cur_clk, cur_edge);
+}
+
+void ScanSvaPropSampleClocks(const ir::SvaPropNode* prop, SampleClockScanCtx& ctx, SignalId cur_clk,
+                             ir::IrEdge cur_edge) {
+  if (prop == nullptr) {
+    return;
+  }
+  if (prop->kind == ir::SvaPropNode::Kind::kClocked && prop->clock.sig.IsValid()) {
+    cur_clk = prop->clock.sig;
+    cur_edge = prop->clock.edge;
+  }
+  ScanSvaSeqSampleClocks(prop->seq.get(), ctx, cur_clk, cur_edge);
+  ScanExprSampleClocks(prop->cond.get(), ctx, cur_clk, cur_edge);
+  ScanSvaPropSampleClocks(prop->lhs.get(), ctx, cur_clk, cur_edge);
+  ScanSvaPropSampleClocks(prop->rhs.get(), ctx, cur_clk, cur_edge);
 }
 
 bool IsTimeOnlyExpr(const ir::IrExpr& expr) noexcept {
@@ -168,6 +251,17 @@ void Kernel::Impl::InitProgramAndSvaRuntime(const ir::SimDesign& design) {
 
   sva_by_async_abort.assign(design.signals.size(), {});
   tracked_sample_clocks.assign(design.signals.size(), {});
+  sva_history_limit_ = kMinSvaHistoryDepth;
+  gated_past_sites.clear();
+  gated_past_by_clock.clear();
+  gated_past_by_node.clear();
+  SampleClockScanCtx scan_ctx{
+      .table = tracked_sample_clocks,
+      .max_history_depth = sva_history_limit_,
+      .gated_sites = gated_past_sites,
+      .gated_by_clock = gated_past_by_clock,
+      .gated_by_node = gated_past_by_node,
+  };
 
   for (uint32_t i = 0; i < design.assertions.size(); ++i) {
     const ir::SimConcurrentAssert& a = design.assertions[i];
@@ -177,6 +271,10 @@ void Kernel::Impl::InitProgramAndSvaRuntime(const ir::SimDesign& design) {
     for (const ir::SvaClockEvent& ec : a.extra_clocks) {
       RegisterSampleClock(tracked_sample_clocks, ec.sig, ec.edge);
     }
+    ScanSvaPropSampleClocks(a.root_prop.get(), scan_ctx, a.clock_sig, a.clock_edge);
+    ScanSvaSeqSampleClocks(a.event_sequence.get(), scan_ctx, a.clock_sig, a.clock_edge);
+    ScanStmtSampleClocks(a.pass_stmt.get(), scan_ctx, a.clock_sig, a.clock_edge);
+    ScanStmtSampleClocks(a.fail_stmt.get(), scan_ctx, a.clock_sig, a.clock_edge);
     auto reg_abort = [&](SignalId s) {
       if (s.IsValid() && s.Index() < sva_by_async_abort.size()) {
         auto& vec = sva_by_async_abort[s.Index()];
@@ -199,12 +297,12 @@ void Kernel::Impl::InitProgramAndSvaRuntime(const ir::SimDesign& design) {
     }
   }
   for (const ir::SimProcess& proc : design.processes) {
-    ScanStmtSampleClocks(proc.body.get(), tracked_sample_clocks);
-    ScanExprSampleClocks(proc.cont_rhs.get(), tracked_sample_clocks);
+    ScanStmtSampleClocks(proc.body.get(), scan_ctx, SignalId::Invalid(), ir::IrEdge::kPosedge);
+    ScanExprSampleClocks(proc.cont_rhs.get(), scan_ctx, SignalId::Invalid(), ir::IrEdge::kPosedge);
   }
   for (const ir::SimSubprogram& sub : design.subprograms) {
     for (const ir::IrStmtPtr& st : sub.body) {
-      ScanStmtSampleClocks(st.get(), tracked_sample_clocks);
+      ScanStmtSampleClocks(st.get(), scan_ctx, SignalId::Invalid(), ir::IrEdge::kPosedge);
     }
   }
 }

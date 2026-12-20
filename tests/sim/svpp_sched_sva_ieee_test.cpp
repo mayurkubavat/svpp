@@ -1177,4 +1177,180 @@ TEST(SvppSchedSvaIeeeTest, SvaReentrantActionBlockMutatingDisableIffAsanSafe) {
   EXPECT_NE(res->stdout_text.find("REENTRANT_ASYNC_FAIL"), std::string::npos) << res->stdout_text;
 }
 
+// 11. IEEE 1800-2023 §10.4.2 Intra-Assignment Delayed NBA (Scalar & Indexed LHS)
+TEST(SvppSchedSvaIeeeTest, DelayedNbaScalarAndIndexedLhsEvalAtScheduleTime) {
+  constexpr std::string_view kSv = R"sv(
+    `timescale 1ns/1ps
+    module top;
+      bit clk;
+      bit q;
+      int data[0:1];
+      int idx, val;
+
+      always @(posedge clk) q <= #3 1'b1;
+
+      initial begin
+        data[0] = 0;
+        data[1] = 0;
+        idx = 0;
+        val = 7;
+        data[idx] <= #2 val;
+        idx = 1;
+        val = 9;
+        #1;
+        clk = 1'b1;
+        $display("ARR_EARLY %0d %0d", data[0], data[1]);
+        #1;
+        $display("SCALAR_EARLY %0d", q);
+        #1;
+        $display("ARR_LATE %0d %0d", data[0], data[1]);
+        #2;
+        $display("SCALAR_LATE %0d", q);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("delayed_nba.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  for (const auto backend :
+       {svpp::sim::BackendKind::kCpuScalar, svpp::sim::BackendKind::kCpuParallel}) {
+    svpp::sim::RunOptions opts;
+    opts.backend = backend;
+    opts.threads = 2;
+    svpp::sim::Kernel kernel(*design, opts);
+    auto res = kernel.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_NE(res->stdout_text.find("ARR_EARLY 0 0"), std::string::npos) << res->stdout_text;
+    EXPECT_NE(res->stdout_text.find("SCALAR_EARLY 0"), std::string::npos) << res->stdout_text;
+    EXPECT_NE(res->stdout_text.find("ARR_LATE 7 0"), std::string::npos) << res->stdout_text;
+    EXPECT_NE(res->stdout_text.find("SCALAR_LATE 1"), std::string::npos) << res->stdout_text;
+  }
+}
+
+// 12. IEEE 1800-2023 §9.4.2.3 Qualified Event Control (`@(posedge clk iff en)`)
+TEST(SvppSchedSvaIeeeTest, QualifiedEdgeEventIffGuardFiltersTriggers) {
+  constexpr std::string_view kSv = R"sv(
+    `timescale 1ns/1ps
+    module top;
+      bit clk, en;
+      int hits;
+      always @(posedge clk iff en) hits = hits + 1;
+      initial begin
+        hits = 0;
+        #1; clk = 1;
+        #1; en = 1;
+        #1; clk = 0;
+        #1; clk = 1;
+        #1; clk = 0;
+        #1; en = 0;
+        #1; clk = 1;
+        #1;
+        $display("IFF_HITS %0d", hits);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("guarded_edge.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  for (const auto backend :
+       {svpp::sim::BackendKind::kCpuScalar, svpp::sim::BackendKind::kCpuParallel}) {
+    svpp::sim::RunOptions opts;
+    opts.backend = backend;
+    opts.threads = 2;
+    svpp::sim::Kernel kernel(*design, opts);
+    auto res = kernel.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_NE(res->stdout_text.find("IFF_HITS 1"), std::string::npos) << res->stdout_text;
+  }
+}
+
+// 13. IEEE 1800-2023 §16.9.3 `$sampled(expr)` Full-Width Preponed Value vs Live Post-NBA Value
+TEST(SvppSchedSvaIeeeTest, SampledReturnsFullWidthPreponedValueInActionBlock) {
+  constexpr std::string_view kSv = R"sv(
+    `timescale 1ns/1ps
+    module top;
+      bit clk;
+      logic [7:0] bus;
+      int d, sampled_bus, sampled_d, live_d;
+      always @(posedge clk) d <= 9;
+      cover property (@(posedge clk) d == 3) begin
+        sampled_bus = $sampled(bus);
+        sampled_d = $sampled(d);
+        live_d = d;
+      end
+      initial begin
+        bus = 8'hA5;
+        d = 3;
+        sampled_bus = -1;
+        sampled_d = -1;
+        live_d = -1;
+        #1; clk = 1;
+        #1;
+        $display("SAMPLED %0d %0d %0d", sampled_bus, sampled_d, live_d);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("sampled_action.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::Kernel kernel(*design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_NE(res->stdout_text.find("SAMPLED 165 3 9"), std::string::npos) << res->stdout_text;
+}
+
+// 14. IEEE 1800-2023 §16.9.3 `$past` Beyond 64 Cycles & Gated `$past(d, 1, en)` Across Long Gaps
+TEST(SvppSchedSvaIeeeTest, PastHistoryBeyond64CyclesAndGatedSamplingAcrossLongGaps) {
+  constexpr std::string_view kSv = R"sv(
+    `timescale 1ns/1ps
+    module top;
+      bit clk, en;
+      logic [7:0] d, proc_d65, proc_gated;
+      int sva_d65_hits, sva_d68_hits, sva_gated_hits;
+
+      always @(posedge clk) begin
+        proc_d65 <= $past(d, 65);
+        proc_gated <= $past(d, 1, en);
+      end
+
+      cover property (@(posedge clk) (d == 8'd70) && ($past(d, 65) == 8'd5))
+        sva_d65_hits = sva_d65_hits + 1;
+      cover property (@(posedge clk) (d == 8'd70) && ($past(d, 68) == 8'd2))
+        sva_d68_hits = sva_d68_hits + 1;
+      cover property (@(posedge clk) (d == 8'd70) && ($past(d, 1, en) == 8'd3))
+        sva_gated_hits = sva_gated_hits + 1;
+
+      initial begin
+        sva_d65_hits = 0;
+        sva_d68_hits = 0;
+        sva_gated_hits = 0;
+        for (int i = 1; i <= 70; i++) begin
+          d = i[7:0];
+          en = (i == 3);
+          #1 clk = 1;
+          #1 clk = 0;
+        end
+        #1;
+        $display("PAST %0d %0d %0d %0d %0d",
+                 proc_d65, proc_gated, sva_d65_hits, sva_d68_hits, sva_gated_hits);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("past_deep_gated.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::Kernel kernel(*design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_NE(res->stdout_text.find("PAST 5 3 1 1 1"), std::string::npos) << res->stdout_text;
+}
+
 }  // namespace

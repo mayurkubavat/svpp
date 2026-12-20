@@ -831,4 +831,56 @@ module top;
   EXPECT_EQ(rank.redundant_tests[0], "tf_idle_only");
 }
 
+TEST(SvppCodeCovMetricsTest, McdcTruthTableOrderInvarianceBeyond64Rows) {
+  auto make_sv = [](const std::vector<uint32_t>& vectors) {
+    std::string sv = R"sv(
+module top;
+  bit clk;
+  logic [6:0] d;
+  logic y;
+  always @(posedge clk) begin
+    if (d[0] && d[1] && d[2] && d[3] && d[4] && d[5] && d[6]) y = 1'b1;
+    else y = 1'b0;
+  end
+  initial begin
+)sv";
+    for (const uint32_t v : vectors) {
+      sv += "    d = 7'd" + std::to_string(v) + "; #1 clk = 1'b1; #1 clk = 1'b0;\n";
+    }
+    sv += "    $finish;\n  end\nendmodule\n";
+    return sv;
+  };
+
+  // 65 distinct 7-bit vectors containing the all-ones witness (127) and all 7 single-bit
+  // neighbors (126, 125, 123, 119, 111, 95, 63), placed in 3 different arrival orders.
+  std::vector<uint32_t> base_vecs;
+  for (uint32_t v = 0; v < 57u; ++v) {
+    base_vecs.push_back(v);
+  }
+  const std::vector<uint32_t> witnesses = {127u, 126u, 125u, 123u, 119u, 111u, 95u, 63u};
+
+  // Order 1: witnesses first, filler last.
+  std::vector<uint32_t> order_early = witnesses;
+  order_early.insert(order_early.end(), base_vecs.begin(), base_vecs.end());
+
+  // Order 2: all-ones witness (127) very last (65th distinct row).
+  std::vector<uint32_t> order_late = base_vecs;
+  order_late.insert(order_late.end(), {126u, 125u, 123u, 119u, 111u, 95u, 63u, 127u});
+
+  // Order 3: one single-bit neighbor (63) very last (65th distinct row).
+  std::vector<uint32_t> order_neighbor_last = base_vecs;
+  order_neighbor_last.insert(order_neighbor_last.end(),
+                             {127u, 126u, 125u, 123u, 119u, 111u, 95u, 63u});
+
+  for (const auto& vecs : {order_early, order_late, order_neighbor_last}) {
+    ASSERT_EQ(vecs.size(), 65u);
+    const UnifiedCoverageDb db = RunCodeSimToDb("mcdc_order", "mcdc65.sv", make_sv(vecs));
+    ASSERT_EQ(db.code.conditions.size(), 1u);
+    EXPECT_EQ(db.code.conditions[0].eval_rows.size(), 65u);
+    EXPECT_EQ(db.code.conditions[0].covered_mcdc_atoms, 7u);
+    EXPECT_EQ(db.code.conditions[0].total_mcdc_atoms, 7u);
+    EXPECT_DOUBLE_EQ(db.code.mcdc_summary.pct, 100.0);
+  }
+}
+
 }  // namespace

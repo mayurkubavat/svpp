@@ -160,6 +160,13 @@ struct SvaMultiClkAttemptDeleter {
 };
 using SvaMultiClkAttemptPtr = std::unique_ptr<SvaMultiClkAttempt, SvaMultiClkAttemptDeleter>;
 
+struct GatedPastSite {
+  const ir::SysFuncIrExpr* node = nullptr;
+  uint64_t clock_key = 0;
+  size_t max_depth = 64u;
+  std::deque<Logic4> values;
+};
+
 }  // namespace detail
 
 class GateSwitchEngine;
@@ -312,6 +319,10 @@ struct Kernel::Impl {
     std::vector<ProcessId> wake_procs;
     std::vector<std::pair<uint32_t, bool>>
         delayed_event_triggers;  ///< `{event_handle, is_reactive}`.
+    std::vector<NbaSignalWrite> delayed_nba_signals;
+    std::vector<NbaArrayWrite> delayed_nba_arrays;
+    std::vector<NbaSignalWrite> delayed_re_nba_signals;
+    std::vector<NbaArrayWrite> delayed_re_nba_arrays;
     std::vector<Kernel::ExternalCallback> start_of_sim_time_callbacks;
     std::vector<Kernel::ExternalCallback> ext_callbacks;
     std::vector<Kernel::ExternalCallback> nba_synch_callbacks;
@@ -449,6 +460,10 @@ struct Kernel::Impl {
   std::vector<QueuedSvaMatchCall> pending_sva_match_calls;
   const std::deque<StateBuffer>* active_sva_history_ = nullptr;
   std::unordered_map<uint64_t, std::deque<StateBuffer>> clock_sva_history;
+  size_t sva_history_limit_ = 64u;
+  std::vector<detail::GatedPastSite> gated_past_sites;
+  std::unordered_map<uint64_t, std::vector<size_t>> gated_past_by_clock;
+  std::unordered_map<const ir::SysFuncIrExpr*, size_t> gated_past_by_node;
   std::vector<std::vector<ir::IrEdge>> tracked_sample_clocks;
   std::vector<uint64_t> pending_sample_clock_ticks;
   uint64_t assertions_passed = 0;
@@ -592,7 +607,8 @@ struct Kernel::Impl {
   void InitClockingRuntime(const ir::SimDesign& design);
   void ResetClockingRuntimeOnRestore();
   bool EvalEventIffGuard(const ir::SimDesign& design, const StateBuffer& state,
-                         const ir::IrExpr* iff_expr, uint64_t now);
+                         const ir::IrExpr* iff_expr, uint64_t now,
+                         const std::vector<Logic4>* locals = nullptr);
   void OnClockingEventsForSignal(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
                                  const Logic4& old_val, const Logic4& new_val, uint64_t now);
   void FlushObservedClockingSamples(const ir::SimDesign& design, const StateBuffer& state);
@@ -906,7 +922,8 @@ struct Kernel::Impl {
                             ir::HvlKind rhs_hvl_kind = ir::HvlKind::kNone);
   void ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuffer& state,
                          const ir::IrLvalue& lv, const Logic4& rhs,
-                         const std::vector<Logic4>& locals, uint64_t now, ProcessId driver);
+                         const std::vector<Logic4>& locals, uint64_t now, ProcessId driver,
+                         uint64_t delay_ticks = 0u);
   Logic4 EvalGateOutput(const ir::SimDesign& design, const StateBuffer& state,
                         const ir::GateEvalSpec& spec, uint64_t now);
   void EvalCombinationalIntoLog(const ir::SimDesign& design, const StateBuffer& state,
@@ -1024,7 +1041,7 @@ struct Kernel::Impl {
   AssertionStats& EnsureAssertionStats(std::string_view label, std::string_view kind,
                                        bool is_concurrent);
   void RecordSampledClockEdge(SignalId sig, const Logic4& old_val, const Logic4& new_val);
-  void CommitPendingSampledClockHistory();
+  void CommitPendingSampledClockHistory(const ir::SimDesign& design, uint64_t now);
   EvalVal EvalSampledValueFunc(const ir::SimDesign& design, const StateBuffer& state,
                                const ir::SysFuncIrExpr& node, const std::vector<Logic4>& locals,
                                uint64_t now, uint32_t rec_depth);

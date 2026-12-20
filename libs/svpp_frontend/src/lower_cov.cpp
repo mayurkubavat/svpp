@@ -123,12 +123,19 @@ ir::BinRangeIR Lowerer::LowerBinRange(const lang::AstBinRange& r, std::optional<
   if (r.low != nullptr) {
     const Logic4 lv = EvalStaticLogic(*r.low, sidx.value_or(0)).value_or(Logic4::Zero(32, true));
     out.low = static_cast<int64_t>(lv.Resize(64, lv.IsSigned()).ToU64().value_or(0));
+    if (lv.Width() > 64u || !lv.IsKnown()) {
+      out.low_logic = lv;
+    }
   }
   if (r.high != nullptr) {
     const Logic4 hv = EvalStaticLogic(*r.high, sidx.value_or(0)).value_or(Logic4::Zero(32, true));
     out.high = static_cast<int64_t>(hv.Resize(64, hv.IsSigned()).ToU64().value_or(0));
+    if (hv.Width() > 64u || !hv.IsKnown()) {
+      out.high_logic = hv;
+    }
   } else if (!r.is_range) {
     out.high = out.low;
+    out.high_logic = out.low_logic;
   }
   return out;
 }
@@ -204,7 +211,14 @@ Status Lowerer::LowerAllCovergroupBodies() {
           } else if (term.edge == lang::EdgeKind::kEdge) {
             edge = ir::IrEdge::kEdge;
           }
-          scg.event_sensitivity.push_back(ir::Sensitivity{.signal = *ev_sig, .edge = edge});
+          std::shared_ptr<ir::IrExpr> term_iff;
+          if (term.iff_expr != nullptr) {
+            if (auto ie = LowerExpr(*term.iff_expr, sidx, nullptr, nullptr, ""); ie.has_value()) {
+              term_iff = std::shared_ptr<ir::IrExpr>(std::move(*ie));
+            }
+          }
+          scg.event_sensitivity.push_back(
+              ir::Sensitivity{.signal = *ev_sig, .edge = edge, .iff_expr = std::move(term_iff)});
         }
       }
     }

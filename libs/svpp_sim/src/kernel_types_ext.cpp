@@ -170,6 +170,10 @@ Kernel::Impl::ExprTypeInfo Kernel::Impl::InferExprTypeInfo(
           return {.width = node.target_width > 0u ? node.target_width : inner.width,
                   .is_signed = node.target_signed.value_or(inner.is_signed)};
         } else if constexpr (std::is_same_v<T, ir::SysFuncIrExpr>) {
+          if ((node.kind == ir::SysFuncKind::kSampled || node.kind == ir::SysFuncKind::kPast) &&
+              !node.args.empty() && node.args[0] != nullptr) {
+            return InferExprTypeInfo(design, *node.args[0], locals);
+          }
           if (node.kind == ir::SysFuncKind::kSigned && !node.args.empty()) {
             const ExprTypeInfo inner = InferExprTypeInfo(design, *node.args[0], locals);
             return {.width = inner.width, .is_signed = true};

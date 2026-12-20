@@ -28,8 +28,6 @@ using namespace detail;
 
 namespace {
 
-constexpr size_t kMaxSvaHistory = 64u;
-
 uint64_t MakeSampleClockKey(SignalId sig, ir::IrEdge edge) noexcept {
   return (static_cast<uint64_t>(sig.raw) << 2u) | static_cast<uint64_t>(edge);
 }
@@ -667,15 +665,35 @@ void Kernel::Impl::RecordSampledClockEdge(SignalId sig, const Logic4& old_val,
   }
 }
 
-void Kernel::Impl::CommitPendingSampledClockHistory() {
+void Kernel::Impl::CommitPendingSampledClockHistory(const ir::SimDesign& design, uint64_t now) {
   if (pending_sample_clock_ticks.empty()) {
     return;
   }
+  static const std::vector<Logic4> kEmptyLocals;
   for (uint64_t key : pending_sample_clock_ticks) {
     auto& hist = clock_sva_history[key];
     hist.push_back(preponed_state);
-    if (hist.size() > kMaxSvaHistory) {
+    if (hist.size() > sva_history_limit_) {
       hist.pop_front();
+    }
+    if (const auto git = gated_past_by_clock.find(key); git != gated_past_by_clock.end()) {
+      for (const size_t sidx : git->second) {
+        GatedPastSite& site = gated_past_sites[sidx];
+        if (site.node == nullptr || site.node->args.size() < 3u || site.node->args[0] == nullptr ||
+            site.node->args[2] == nullptr) {
+          continue;
+        }
+        const EvalVal en_v =
+            EvalExpr(design, preponed_state, *site.node->args[2], kEmptyLocals, now, 0u);
+        if (en_v.logic.IsTrue()) {
+          const EvalVal val_v =
+              EvalExpr(design, preponed_state, *site.node->args[0], kEmptyLocals, now, 0u);
+          site.values.push_back(val_v.logic);
+          if (site.values.size() > site.max_depth) {
+            site.values.pop_front();
+          }
+        }
+      }
     }
   }
   pending_sample_clock_ticks.clear();
@@ -688,6 +706,12 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalSampledValueFunc(const ir::SimDesign& de
                                                          uint64_t now, uint32_t rec_depth) {
   if (node.args.empty() || node.args[0] == nullptr) {
     return EvalVal{.is_string = false, .logic = Bool1(false)};
+  }
+
+  if (node.kind == ir::SysFuncKind::kSampled) {
+    const StateBuffer* sample_st =
+        (preponed_state.SignalCount() == state.SignalCount()) ? &preponed_state : &state;
+    return EvalExpr(design, *sample_st, *node.args[0], locals, now, rec_depth + 1);
   }
 
   const std::deque<StateBuffer>* hist = nullptr;
@@ -723,6 +747,15 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalSampledValueFunc(const ir::SimDesign& de
       n = std::max<uint32_t>(1u, static_cast<uint32_t>(nv.logic.ToU64().value_or(1)));
     }
     const ir::IrExpr* en_expr = (node.args.size() >= 3u) ? node.args[2].get() : nullptr;
+    if (en_expr != nullptr) {
+      if (const auto git = gated_past_by_node.find(&node); git != gated_past_by_node.end()) {
+        const GatedPastSite& site = gated_past_sites[git->second];
+        if (site.values.size() >= n) {
+          return EvalVal{.is_string = false, .logic = site.values[site.values.size() - n]};
+        }
+        return EvalExpr(design, *fallback_st, *node.args[0], locals, now, rec_depth + 1);
+      }
+    }
     if (hist != nullptr && !hist->empty()) {
       if (en_expr == nullptr) {
         if (hist->size() >= n) {

@@ -471,14 +471,39 @@ Status SvppFc4scCollector::RegisterCovergroupImpl(const ir::CovergroupIR& cg) {
     }
 
     CpCustomMeta cp_meta;
+    cp_meta.width = cp.width == 0U ? 32U : cp.width;
+    cp_meta.is_signed = cp.is_signed;
+    if (cp_meta.width > 64U) {
+      cp_meta.is_wide_or_4state = true;
+    }
+    for (const ir::BinSpecIR& b : cp.bins) {
+      if (!b.is_wildcard) {
+        for (const ir::BinRangeIR& r : b.ranges) {
+          if ((r.low_logic.has_value() && !r.low_logic->IsKnown()) ||
+              (r.high_logic.has_value() && !r.high_logic->IsKnown())) {
+            cp_meta.is_wide_or_4state = true;
+            cp_meta.has_explicit_xz_bins = true;
+          } else if ((r.low_logic.has_value() && r.low_logic->Width() > 64U) ||
+                     (r.high_logic.has_value() && r.high_logic->Width() > 64U)) {
+            cp_meta.is_wide_or_4state = true;
+          }
+        }
+      }
+    }
     auto* raw_cpd = dynamic_cast<fc4sc::coverpoint_base_data_model*>(raw_cp->get_data());
-    auto track_added = [](std::vector<size_t>& idx_vec, std::vector<WildcardBinMeta>* wc_vec,
-                          size_t before, size_t after, size_t spec_idx, bool has_real_ivs,
-                          const std::vector<ir::WildcardPatternIR>& wcs) {
+    auto track_added = [&](std::vector<size_t>& idx_vec, std::vector<WildcardBinMeta>* wc_vec,
+                           size_t before, size_t after, size_t spec_idx, bool has_real_ivs,
+                           const std::vector<ir::WildcardPatternIR>& wcs,
+                           const std::vector<ir::BinRangeIR>& l_ranges, bool is_wc) {
       for (size_t k = before; k < after; ++k) {
         idx_vec.push_back(spec_idx);
         if (wc_vec != nullptr) {
-          wc_vec->push_back(WildcardBinMeta{.has_real_intervals = has_real_ivs, .patterns = wcs});
+          wc_vec->push_back(WildcardBinMeta{
+              .has_real_intervals = has_real_ivs,
+              .is_wildcard = is_wc,
+              .patterns = wcs,
+              .logic_ranges = cp_meta.is_wide_or_4state ? l_ranges : std::vector<ir::BinRangeIR>{},
+          });
         }
       }
     };
@@ -505,7 +530,7 @@ Status SvppFc4scCollector::RegisterCovergroupImpl(const ir::CovergroupIR& cg) {
         }
         const size_t after = raw_cpd != nullptr ? raw_cpd->ignore_bins_data.size() : 0u;
         track_added(cp_meta.ignore_spec_idx, &cp_meta.ignore_wildcards, before, after, bi,
-                    !ivs.empty(), b.wildcard_patterns);
+                    !ivs.empty(), b.wildcard_patterns, b.ranges, b.is_wildcard);
       } else if (b.kind == ir::BinKind::kIllegal) {
         const auto ivs = ResolveRanges(b.ranges, dom_lo, dom_hi);
         excl_intervals.insert(excl_intervals.end(), ivs.begin(), ivs.end());
@@ -517,7 +542,7 @@ Status SvppFc4scCollector::RegisterCovergroupImpl(const ir::CovergroupIR& cg) {
         }
         const size_t after = raw_cpd != nullptr ? raw_cpd->illegal_bins_data.size() : 0u;
         track_added(cp_meta.illegal_spec_idx, &cp_meta.illegal_wildcards, before, after, bi,
-                    !ivs.empty(), b.wildcard_patterns);
+                    !ivs.empty(), b.wildcard_patterns, b.ranges, b.is_wildcard);
       } else if (b.kind == ir::BinKind::kIgnoreTransition) {
         std::vector<fc4sc::trans<int64_t>> ts;
         ts.reserve(b.transitions.size());
@@ -529,8 +554,8 @@ Status SvppFc4scCollector::RegisterCovergroupImpl(const ir::CovergroupIR& cg) {
           AddTransitionBinList<fc4sc::ignore_transition_bin<int64_t>>(*raw_cp, b.name, ts);
         }
         const size_t after = raw_cpd != nullptr ? raw_cpd->ignore_bins_data.size() : 0u;
-        track_added(cp_meta.ignore_spec_idx, &cp_meta.ignore_wildcards, before, after, bi, true,
-                    {});
+        track_added(cp_meta.ignore_spec_idx, &cp_meta.ignore_wildcards, before, after, bi, true, {},
+                    {}, false);
       } else if (b.kind == ir::BinKind::kIllegalTransition) {
         std::vector<fc4sc::trans<int64_t>> ts;
         ts.reserve(b.transitions.size());
@@ -543,7 +568,7 @@ Status SvppFc4scCollector::RegisterCovergroupImpl(const ir::CovergroupIR& cg) {
         }
         const size_t after = raw_cpd != nullptr ? raw_cpd->illegal_bins_data.size() : 0u;
         track_added(cp_meta.illegal_spec_idx, &cp_meta.illegal_wildcards, before, after, bi, true,
-                    {});
+                    {}, {}, false);
       } else if (b.kind == ir::BinKind::kExplicit || b.kind == ir::BinKind::kArray ||
                  b.kind == ir::BinKind::kFixedArray || b.kind == ir::BinKind::kTransition ||
                  b.kind == ir::BinKind::kTransitionArray) {
@@ -671,7 +696,7 @@ Status SvppFc4scCollector::RegisterCovergroupImpl(const ir::CovergroupIR& cg) {
         }
         const size_t after = raw_cpd != nullptr ? raw_cpd->bins_data.size() : 0u;
         track_added(cp_meta.regular_spec_idx, &cp_meta.regular_wildcards, before, after, bi,
-                    !b.ranges.empty(), b.wildcard_patterns);
+                    !b.ranges.empty(), b.wildcard_patterns, b.ranges, b.is_wildcard);
       }
     } else {
       // IEEE 1800-2023 §19.5.1 automatic bins over the coverpoint's exact bit-width domain.
@@ -700,7 +725,7 @@ Status SvppFc4scCollector::RegisterCovergroupImpl(const ir::CovergroupIR& cg) {
         fc4sc::default_sequence_bin<int64_t>(b.name).add_to_cvp(*raw_cp);
       }
       const size_t after = raw_cpd != nullptr ? raw_cpd->default_bins_data.size() : 0u;
-      track_added(cp_meta.default_spec_idx, nullptr, before, after, bi, true, {});
+      track_added(cp_meta.default_spec_idx, nullptr, before, after, bi, true, {}, {}, false);
     }
 
     if (cp_meta.NeedsCustom()) {
