@@ -123,8 +123,12 @@ void Lowerer::RegisterAllClassDefinitions() {
   DiscoverInstanceClassSpecs();
 
   // 1c. Populate class-local parameters and class-body typedefs (e.g. `type_id`).
-  for (size_t i = 0; i < design_.classes.size(); ++i) {
-    PopulateClassLocalParamsAndTypedefs(design_.classes[i].id, *class_ast_by_id_[i]);
+  //     Run two passes so cross-class typedef chains (`typedef ref_c#(T, D) ref_t;
+  //     typedef ref_t::step_res_t step_res_t;`) resolve regardless of class ordering.
+  for (int pass = 0; pass < 2; ++pass) {
+    for (size_t i = 0; i < design_.classes.size(); ++i) {
+      PopulateClassLocalParamsAndTypedefs(design_.classes[i].id, *class_ast_by_id_[i]);
+    }
   }
 
   // 2. Link base classes (including parameterized base classes) & flatten inherited fields.

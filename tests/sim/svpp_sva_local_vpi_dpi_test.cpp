@@ -732,4 +732,70 @@ endmodule
   EXPECT_EQ(ReadU64(design, kernel, "top.out_sum"), 63u);
 }
 
+TEST(SvppSvaLocalVpiDpiTest, VoidDpiImportCalledInsideConstructorAndFunction) {
+  constexpr const char* kSrc = R"sv(
+package dpi_ctor_pkg;
+  import "DPI-C" function void c_record_bits(input int bits);
+
+  class cfg_c;
+    static bit loaded = 1'b0;
+    static int bits = 7;
+
+    static function void load();
+      if (loaded) return;
+      loaded = 1'b1;
+      c_record_bits(bits);
+    endfunction
+  endclass
+
+  class hist_c;
+    int hb;
+    function new(int b = -1);
+      if (b < 0) begin
+        cfg_c::load();
+        hb = cfg_c::bits;
+      end else begin
+        hb = b;
+      end
+    endfunction
+  endclass
+endpackage
+
+module top;
+  import dpi_ctor_pkg::*;
+  int obs_hb = 0;
+
+  initial begin
+    hist_c h;
+    h = new();
+    obs_hb = h.hb;
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto cr = svpp::frontend::CompileStringWithDiagnostics("void_dpi_in_ctor.sv", kSrc);
+  ASSERT_TRUE(cr.Ok() && cr.design.has_value()) << FormatDiags(cr);
+  const auto& design = cr.design.value();
+
+  svpp::sim::Kernel kernel(design);
+  svpp::dpi::DpiRuntime dpi;
+  int64_t recorded_bits = -1;
+  dpi.RegisterBuiltinHandler(
+      "c_record_bits",
+      [&](std::string_view /*scope*/,
+          std::vector<svpp::sim::DpiArgVal>& args) -> svpp::Result<svpp::sim::DpiArgVal> {
+        if (!args.empty()) {
+          recorded_bits = static_cast<int64_t>(args[0].bits.Resize(64, true).ToU64().value_or(0));
+        }
+        return svpp::sim::DpiArgVal{};
+      });
+  dpi.Attach(design, kernel);
+
+  auto st = kernel.Run();
+  ASSERT_TRUE(st.has_value()) << st.error().Format();
+  EXPECT_EQ(recorded_bits, 7);
+  EXPECT_EQ(ReadU64(design, kernel, "top.obs_hb"), 7u);
+}
+
 }  // namespace

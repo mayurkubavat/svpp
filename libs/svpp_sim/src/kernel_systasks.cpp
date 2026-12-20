@@ -358,6 +358,11 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
           // Evaluate nested void-function call inside function.
           if (node.subprogram_id < design.subprograms.size()) {
             const ir::SimSubprogram& nested = design.subprograms[node.subprogram_id];
+            if (nested.is_dpi_import) {
+              (void)EvalDpiCall(design, state, nested, node.args, node.arg_lvals, locals, now,
+                                rec_depth + 1);
+              return;
+            }
             if (!CheckRecursionDepth(nested.full_path, stmt.loc)) {
               return;
             }
@@ -369,11 +374,7 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
             std::vector<Logic4> nlocs;
             nlocs.reserve(nested.locals.size());
             for (const ir::LocalSlotMeta& m : nested.locals) {
-              if (m.hvl_kind == ir::HvlKind::kString && !m.init_str.empty()) {
-                nlocs.push_back(Logic4::FromU64(64, InternLocalString(m.init_str), false));
-              } else {
-                nlocs.push_back(m.init_val);
-              }
+              nlocs.push_back(AllocInitialLocalValue(m));
             }
             for (size_t i = 0; i < nested.args.size() && i < node.args.size(); ++i) {
               if (NeedsArgumentValue(nested.args[i].dir, *node.args[i])) {
@@ -383,10 +384,12 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
                   return;
                 }
                 const uint32_t slot = nested.args[i].local_slot;
-                if (slot < nested.locals.size() &&
-                    nested.locals[slot].hvl_kind == ir::HvlKind::kString) {
+                if (slot >= nlocs.size()) {
+                  continue;
+                }
+                if (nested.locals[slot].hvl_kind == ir::HvlKind::kString) {
                   nlocs[slot] = Logic4::FromU64(64, InternLocalString(av.str), false);
-                } else if (slot < nested.locals.size() && nested.args[i].dir != ir::ArgDir::kRef &&
+                } else if (nested.args[i].dir != ir::ArgDir::kRef &&
                            nested.locals[slot].hvl_kind == ir::HvlKind::kQueue) {
                   nlocs[slot] = CloneContainerIfNeeded(
                       ir::HvlKind::kQueue, InferReceiverHvlKind(design, *node.args[i]), av.logic,

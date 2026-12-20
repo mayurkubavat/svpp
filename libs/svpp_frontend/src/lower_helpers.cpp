@@ -320,6 +320,8 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
       }
       // IEEE 1800-2023 §8.25: Inside a specialized class method (`function codec::ham_t
       // codec::mask_ham(...)`), resolve `codec::ham_t` in the active specialization first.
+      // Also dereference class-local typedefs/type params (e.g. `typedef ref_c#(T, D) ref_t;
+      // typedef ref_t::step_res_t step_res_t;`) and block/scope typedefs.
       std::optional<ClassId> scoped_cid;
       if (current_class_.IsValid() && current_class_.Index() < class_ast_by_id_.size() &&
           class_ast_by_id_[current_class_.Index()] != nullptr &&
@@ -327,6 +329,40 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
         scoped_cid = current_class_;
       } else {
         scoped_cid = LookupClassByName(dt.package_name, sidx);
+      }
+      if (!scoped_cid.has_value() && current_class_.IsValid()) {
+        ClassId walk = current_class_;
+        for (uint32_t g = 0; g < 32u && walk.IsValid() && !scoped_cid.has_value(); ++g) {
+          if (walk.Index() < class_param_envs_.size()) {
+            const auto& penv = class_param_envs_[walk.Index()];
+            if (const auto tdit = penv.typedefs.find(dt.package_name);
+                tdit != penv.typedefs.end() && tdit->second.kind == lang::BaseTypeKind::kNamed &&
+                !tdit->second.type_name.empty()) {
+              scoped_cid = LookupClassByName(tdit->second.type_name, sidx);
+            } else if (const auto tpit = penv.type_params.find(dt.package_name);
+                       tpit != penv.type_params.end() &&
+                       tpit->second.kind == lang::BaseTypeKind::kNamed &&
+                       !tpit->second.type_name.empty()) {
+              scoped_cid = LookupClassByName(tpit->second.type_name, sidx);
+            }
+          }
+          walk = design_.classes[walk.Index()].base_class;
+        }
+      }
+      if (!scoped_cid.has_value()) {
+        if (const auto bit = block_typedefs_.find(dt.package_name);
+            bit != block_typedefs_.end() && bit->second.kind == lang::BaseTypeKind::kNamed &&
+            !bit->second.type_name.empty()) {
+          scoped_cid = LookupClassByName(bit->second.type_name, sidx);
+        }
+      }
+      if (!scoped_cid.has_value() && sidx.has_value() && *sidx < scopes_.size() &&
+          scopes_[*sidx].elab != nullptr) {
+        if (const auto stit = scopes_[*sidx].elab->typedefs.find(dt.package_name);
+            stit != scopes_[*sidx].elab->typedefs.end() &&
+            stit->second.kind == lang::BaseTypeKind::kNamed && !stit->second.type_name.empty()) {
+          scoped_cid = LookupClassByName(stit->second.type_name, sidx);
+        }
       }
       if (scoped_cid.has_value()) {
         ClassId walk = *scoped_cid;

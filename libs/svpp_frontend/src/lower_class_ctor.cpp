@@ -926,11 +926,30 @@ void Lowerer::InstantiateNestedClassSpec(std::string_view base_name,
     spec.args.push_back(std::move(sa));
   }
   const std::string mangled = ResolveClassSpecMangledName(base_name, ast_args, std::nullopt);
-  size_t depth = 0u;
-  for (size_t p = 0u; (p = mangled.find("#(", p)) != std::string::npos; p += 2u) {
-    ++depth;
+  // Measure true parenthesis nesting depth (not total `#(` occurrences, which double-counts
+  // sibling args such as `uvm_tlm_if_base#(T, T)` and `uvm_registry_common#(reg#(T), ..., T)`).
+  size_t cur_depth = 0u;
+  size_t max_depth = 0u;
+  bool in_str = false;
+  for (size_t i = 0u; i < mangled.size(); ++i) {
+    const char c = mangled[i];
+    if (c == '"' && (i == 0u || mangled[i - 1u] != '\\')) {
+      in_str = !in_str;
+      continue;
+    }
+    if (in_str) {
+      continue;
+    }
+    if (c == '(') {
+      ++cur_depth;
+      if (cur_depth > max_depth) {
+        max_depth = cur_depth;
+      }
+    } else if (c == ')' && cur_depth > 0u) {
+      --cur_depth;
+    }
   }
-  if (depth > 4u) {
+  if (max_depth > 8u) {
     return;
   }
   if (!design_.class_by_name.contains(mangled)) {

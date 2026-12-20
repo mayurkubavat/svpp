@@ -633,8 +633,7 @@ module top;
 endmodule
 )sv";
 
-  const std::string out =
-      RunUvmTest(kSrc, "uvm12_string_default_topo.sv", {"UVM_NO_RELNOTES"});
+  const std::string out = RunUvmTest(kSrc, "uvm12_string_default_topo.sv", {"UVM_NO_RELNOTES"});
   EXPECT_NE(out.find("CHK:sep=46:tag=4142"), std::string::npos) << out;
   EXPECT_NE(out.find("child_h"), std::string::npos) << out;
   EXPECT_NE(out.find("topo_leaf"), std::string::npos) << out;
@@ -690,8 +689,8 @@ module top;
 endmodule
 )sv";
 
-  const std::string out = RunUvmTestWithSubdir(kSrc, "uvm2020_parenless_printer.sv", "uvm2020",
-                                               {"UVM_NO_RELNOTES"});
+  const std::string out =
+      RunUvmTestWithSubdir(kSrc, "uvm2020_parenless_printer.sv", "uvm2020", {"UVM_NO_RELNOTES"});
   EXPECT_NE(out.find("CHK:paren=123:124:77:port=1"), std::string::npos) << out;
   EXPECT_EQ(out.find("DRVCONNECT"), std::string::npos) << out;
   EXPECT_NE(out.find("val"), std::string::npos) << out;
@@ -1089,6 +1088,203 @@ endmodule
   ASSERT_TRUE(res.has_value()) << res.error().message;
   EXPECT_NE(res->stdout_text.find("CHK:localparam_td=4:4:3"), std::string::npos)
       << res->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, NestedVoidFuncQueueLocalInNonVoidFunc) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  function automatic void split_tok(input string raw, output string num_part, output string unit_part);
+    string parts[$];
+    int i;
+    num_part = "";
+    unit_part = "";
+    for (i = 0; i < raw.len(); i++) begin
+      if (raw[i] >= "0" && raw[i] <= "9") begin
+        parts.push_back(raw.substr(i, i));
+      end else begin
+        unit_part = {unit_part, raw.substr(i, i)};
+      end
+    end
+    foreach (parts[idx]) begin
+      num_part = {num_part, parts[idx]};
+    end
+  endfunction
+
+  function automatic bit parse_time_ps(input string raw, output longint unsigned ps);
+    string n, u;
+    longint unsigned v;
+    split_tok(raw, n, u);
+    if (n.len() == 0) return 1'b0;
+    v = n.atoi();
+    if (u == "us") ps = v * 64'd1_000_000;
+    else if (u == "ps") ps = v;
+    else return 1'b0;
+    return 1'b1;
+  endfunction
+
+  initial begin
+    longint unsigned ps1, ps2;
+    bit ok1, ok2;
+    ok1 = parse_time_ps("250us", ps1);
+    ok2 = parse_time_ps("750ps", ps2);
+    $display("CHK:nested_q=%0b:%0d:%0b:%0d", ok1, ps1, ok2, ps2);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("nested_void_func_queue.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:nested_q=1:250000000:1:750"), std::string::npos)
+      << res->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, ChainedParamClassTypedefStructMember) {
+  constexpr const char* kSrc = R"sv(
+package chained_td_pkg;
+  class z_ref_c #(type T = logic [31:0], int D = 8);
+    typedef struct packed {
+      logic push_accepted;
+      logic pop_accepted;
+      T     pop_data;
+    } step_res_t;
+
+    function void step(input logic push, input T data, output step_res_t res);
+      res = '0;
+      res.push_accepted = push;
+      res.pop_accepted = 1'b1;
+      res.pop_data = data;
+    endfunction
+  endclass
+
+  // Deliberately ordered alphabetically before `z_ref_c` to test order independence.
+  class a_mon_c #(type T = logic [31:0], int D = 8);
+    typedef z_ref_c#(T, D) ref_t;
+    typedef ref_t::step_res_t step_res_t;
+    ref_t m_ref;
+
+    function new();
+      m_ref = new();
+    endfunction
+
+    function void sample();
+      step_res_t res;
+      m_ref.step(1'b1, 32'hDEAD_BEEF, res);
+      $display("CHK:chained_td=%0d:%0b:%0b:%0h", $bits(res), res.push_accepted, res.pop_accepted,
+               res.pop_data);
+    endfunction
+  endclass
+endpackage
+
+module top;
+  import chained_td_pkg::*;
+  initial begin
+    a_mon_c#(logic [31:0], 8) m;
+    m = new();
+    m.sample();
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("chained_param_typedef.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:chained_td=34:1:1:deadbeef"), std::string::npos)
+      << res->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, Uvm2020ParamVifConfigDbAndParamAnalysisPort) {
+  constexpr const char* kSrc = R"sv(
+`include "uvm_macros.svh"
+import uvm_pkg::*;
+
+typedef struct packed {
+  logic [15:0] payload;
+} rv_pkt_t;
+
+interface rv_if #(type T = logic [7:0]);
+  T data;
+endinterface
+
+class ecc_item #(int unsigned DW = 64, int unsigned EW = 8) extends uvm_object;
+  logic [DW-1:0] data;
+  logic [EW-1:0] ecc;
+  `uvm_object_param_utils(ecc_item#(DW, EW))
+  function new(string name = "ecc_item");
+    super.new(name);
+  endfunction
+endclass
+
+class ecc_sub #(int unsigned DW = 64, int unsigned EW = 8)
+    extends uvm_subscriber#(ecc_item#(DW, EW));
+  `uvm_component_param_utils(ecc_sub#(DW, EW))
+  ecc_item#(DW, EW) items[$];
+  function new(string name = "ecc_sub", uvm_component parent = null);
+    super.new(name, parent);
+  endfunction
+  virtual function void write(ecc_item#(DW, EW) t);
+    items.push_back(t);
+  endfunction
+endclass
+
+class param_uvm2020_test extends uvm_test;
+  `uvm_component_utils(param_uvm2020_test)
+  uvm_analysis_port#(ecc_item#(64, 8)) ap;
+  ecc_sub#(64, 8) sub;
+  virtual rv_if#(rv_pkt_t) vif;
+
+  function new(string name = "param_uvm2020_test", uvm_component parent = null);
+    super.new(name, parent);
+  endfunction
+
+  virtual function void build_phase(uvm_phase phase);
+    super.build_phase(phase);
+    ap = new("ap", this);
+    sub = ecc_sub#(64, 8)::type_id::create("sub", this);
+    if (!uvm_config_db#(virtual rv_if#(rv_pkt_t))::get(this, "", "vif", vif)) begin
+      `uvm_fatal("NO_VIF", "uvm_config_db get failed")
+    end
+  endfunction
+
+  virtual function void connect_phase(uvm_phase phase);
+    super.connect_phase(phase);
+    ap.connect(sub.analysis_export);
+  endfunction
+
+  virtual task run_phase(uvm_phase phase);
+    ecc_item#(64, 8) tr;
+    phase.raise_objection(this);
+    tr = ecc_item#(64, 8)::type_id::create("tr");
+    tr.data = 64'hCAFE_BABE_1234_5678;
+    tr.ecc = 8'h5A;
+    ap.write(tr);
+    $display("CHK:uvm2020_param=vif:%0b:ap_sz:%0d:sub_n:%0d:ecc:%0h",
+             (vif != null), ap.size(), sub.items.size(),
+             (sub.items.size() > 0) ? sub.items[0].ecc : 8'h00);
+    phase.drop_objection(this);
+  endtask
+endclass
+
+module top;
+  rv_if#(rv_pkt_t) u_if();
+  initial begin
+    uvm_config_db#(virtual rv_if#(rv_pkt_t))::set(null, "*", "vif", u_if);
+    run_test("param_uvm2020_test");
+  end
+endmodule
+)sv";
+
+  const std::string out =
+      RunUvmTestWithSubdir(kSrc, "uvm2020_param_vif_ap.sv", "uvm2020", {"UVM_NO_RELNOTES"});
+  EXPECT_NE(out.find("CHK:uvm2020_param=vif:1:ap_sz:1:sub_n:1:ecc:5a"), std::string::npos) << out;
+  EXPECT_NE(out.find("UVM_ERROR :    0"), std::string::npos) << out;
+  EXPECT_NE(out.find("UVM_FATAL :    0"), std::string::npos) << out;
 }
 
 }  // namespace
