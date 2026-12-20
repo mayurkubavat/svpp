@@ -8,8 +8,8 @@ Runs every SystemVerilog fixture under `tests/compliance/expr_4state/` through:
   4. `verilator --binary` (for 2-state fixtures tagged `// oracle: verilator`)
   5. `insim` (when present on PATH or standard local path, unless `--no-insim`)
 
-Optionally (`--svlang-cross-check`), runs a read-only cross-check against
-`/Users/mkubavat/Silicon/git/svlang/tools/gates/expr_gate.py` fixtures (if present).
+With --svlang-cross-check, compare both compilers against five reviewed
+positive and negative fixtures from the sibling svlang checkout.
 
 Emits a crisp pass/fail summary table with unified diffs on any mismatch and exits
 non-zero on any failure.
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import hashlib
 import json
 import os
 import re
@@ -28,6 +29,11 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+if __package__:
+    from . import ieee_verdict as verdict
+else:
+    import ieee_verdict as verdict
 
 
 def normalize_transcript(text: str) -> str:
@@ -88,7 +94,7 @@ def find_default_svpp(repo_root: Path) -> Path:
 
 
 def run_svpp(svpp_bin: Path, sv_file: Path, backend: str, threads: int | None) -> dict:
-    cmd = [str(svpp_bin), str(sv_file), "--json", "--backend", backend]
+    cmd = [str(svpp_bin), str(sv_file), "--json", "--strict-time-limit", "--backend", backend]
     if threads is not None and backend == "parallel":
         cmd.extend(["--threads", str(threads)])
     t0 = time.monotonic()
@@ -102,10 +108,11 @@ def run_svpp(svpp_bin: Path, sv_file: Path, backend: str, threads: int | None) -
             "stderr": f"sv++ ({backend}) timed out after 30s",
         }
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
-    try:
-        payload = json.loads(proc.stdout.strip())
-    except json.JSONDecodeError:
-        payload = {"stdout": proc.stdout, "stderr": proc.stderr}
+    payload = verdict.read_payload(proc.stdout)
+    problem = verdict.run_error(payload, backend)
+    if not problem and not normalize_transcript(payload["stdout"]):
+        problem = "missing expression output"
+    payload["evidence_error"] = problem
     payload["returncode"] = proc.returncode
     payload["elapsed_ms"] = elapsed_ms
     if proc.stderr.strip():
@@ -219,65 +226,77 @@ def run_insim(insim_bin: Path, sv_file: Path) -> tuple[str | None, str | None]:
     return normalize_transcript("\n".join(lines)), None
 
 
-def run_svlang_cross_check(svpp_bin: Path, svlang_root: Path) -> dict:
-    """Read-only cross-check against svlang's expr_gate.py & expression test fixtures."""
-    gate_script = svlang_root / "tools" / "gates" / "expr_gate.py"
-    if not gate_script.is_file():
-        return {
-            "enabled": True,
-            "skipped": True,
-            "reason": f"svlang expr_gate.py not found at {gate_script}",
-            "checked": 0,
-            "crashes": 0,
-            "hangs": 0,
-            "ok": True,
-        }
+# The two class-new errors are the return expression and the call argument.
+# A different diagnostic or two equally wrong compilers do not satisfy the case.
+SVLANG_CASES = {
+    "conformance/ieee1800_2023/negative/class_new_expr_errors.sv": [(11, 16), (23, 20)],
+    "conformance/ieee1800_2023/positive/packed_range_casts_and_pkg_nets.sv": [],
+    "netlist/signed_context.sv": [],
+    "netlist/signed_port.sv": [],
+    "netlist/type_param_cast.sv": [],
+}
 
-    # Gather read-only expression-related test fixtures from svlang/testdata (never modify!).
-    testdata_dir = svlang_root / "testdata"
-    sv_files: list[Path] = []
-    if testdata_dir.is_dir():
-        for p in sorted(testdata_dir.rglob("*.sv")):
-            s = str(p).lower()
-            if any(k in s for k in ("expr", "width", "signed", "cast", "arith", "case", "4state")):
-                sv_files.append(p)
-        sv_files = sv_files[:40]
 
-    checked = 0
-    clean = 0
-    diag_err = 0
-    crashes = 0
-    hangs = 0
-    failures: list[dict] = []
-    for sv_file in sv_files:
-        checked += 1
-        cmd = [str(svpp_bin), "check", "--diag-format=json", "-I", str(sv_file.parent), str(sv_file)]
+def validate_compilers(candidate, reference, source: Path, expected: list[tuple[int, int]]) -> str:
+    errors = verdict.compiler_errors(verdict.read_payload(candidate.stdout))
+    if candidate.returncode != int(bool(expected)) or errors is None or len(errors) != len(expected):
+        return "unexpected SV++ status or error count"
+    for error, (line, column) in zip(errors, expected):
+        loc = error.get("location")
+        if (not isinstance(loc, dict) or Path(str(loc.get("file"))) != source
+                or (loc.get("line"), loc.get("column")) != (line, column)
+                or error["code"] != "E3099" or "'new' is only legal" not in error["message"]):
+            return "wrong SV++ class-new diagnostic"
+    log = reference.stdout + "\n" + reference.stderr
+    summaries = re.findall(r"^(\d+) error\(s\), \d+ warning\(s\)$", log, re.M)
+    diagnostics = [s for s in log.splitlines() if ": error:" in s]
+    if (reference.returncode != int(bool(expected)) or summaries != [str(len(expected))]
+            or len(diagnostics) != len(expected)):
+        return "unexpected svlang status or error count"
+    for diagnostic, (line, column) in zip(diagnostics, expected):
+        if not diagnostic.startswith(f"{source}:{line}:{column}: error: 'new' is only legal"):
+            return "wrong svlang class-new diagnostic"
+    return ""
+
+
+def run_svlang_cross_check(svpp_bin: Path, svlang_root: Path, svlang_bin: Path) -> dict:
+    """Compare compile diagnostics, not expression type dumps or simulator output."""
+    rows = []
+    failures = []
+    crashes = hangs = clean = diag_err = 0
+    for name, expected in SVLANG_CASES.items():
+        source = (svlang_root / "testdata" / name).resolve()
+        row = {"file": name, "expected": expected}
+        rows.append(row)
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
+            row["sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+            candidate = subprocess.run([svpp_bin, "check", "--diag-format=json", source],
+                                       capture_output=True, text=True, timeout=15, check=False)
+            reference = subprocess.run([svlang_bin, "check", source],
+                                       capture_output=True, text=True, timeout=15, check=False)
+            row["svpp_rc"] = candidate.returncode
+            row["svlang_rc"] = reference.returncode
+            row["svpp_output"] = candidate.stdout + candidate.stderr
+            row["svlang_output"] = reference.stdout + reference.stderr
+            crashes += int(any(r.returncode < 0 or r.returncode >= 126 for r in (candidate, reference)))
+            problem = validate_compilers(candidate, reference, source, expected)
         except subprocess.TimeoutExpired:
             hangs += 1
-            failures.append({"file": str(sv_file), "reason": "timeout (>15s)"})
-            continue
-        if proc.returncode < 0 or proc.returncode not in (0, 1):
-            crashes += 1
-            failures.append({"file": str(sv_file), "reason": f"unexpected rc={proc.returncode}"})
-            continue
-        if proc.returncode == 0:
-            clean += 1
-        else:
+            problem = "timeout (>15s)"
+        except OSError as error:
+            problem = str(error)
+        if problem:
+            failures.append({"file": name, "reason": problem})
+        elif expected:
             diag_err += 1
-
+        else:
+            clean += 1
     return {
-        "enabled": True,
-        "skipped": False,
-        "gate_script": str(gate_script),
-        "checked": checked,
-        "clean": clean,
-        "diag_err": diag_err,
-        "crashes": crashes,
-        "hangs": hangs,
-        "ok": crashes == 0 and hangs == 0,
-        "failures": failures,
+        "enabled": True, "skipped": False, "svlang": str(svlang_bin),
+        "checked": sum("svlang_rc" in row for row in rows),
+        "clean": clean, "diag_err": diag_err, "crashes": crashes, "hangs": hangs,
+        "ok": not failures and clean + diag_err == len(SVLANG_CASES) > 0,
+        "failures": failures, "cases": rows,
     }
 
 
@@ -321,14 +340,15 @@ def main() -> int:
     parser.add_argument(
         "--svlang-cross-check",
         action="store_true",
-        help="Run read-only cross-check against /Users/mkubavat/Silicon/git/svlang/tools/gates/expr_gate.py fixtures",
+        help="Compare actual SV++ and svlang compiler decisions on reviewed expression fixtures",
     )
     parser.add_argument(
         "--svlang-root",
         type=Path,
-        default=Path("/Users/mkubavat/Silicon/git/svlang"),
+        default=repo_root.parent / "svlang",
         help="Read-only svlang repository path",
     )
+    parser.add_argument("--svlang-bin", type=Path, help="svlang executable for --svlang-cross-check")
     parser.add_argument("--json", action="store_true", help="Emit JSON report instead of ASCII table")
     args = parser.parse_args()
 
@@ -370,12 +390,13 @@ def main() -> int:
             scalar = run_svpp(args.svpp, sv_file, "scalar", None)
             parallel = run_svpp(args.svpp, sv_file, "parallel", args.threads)
 
-            scalar_ok = scalar.get("returncode") == 0
-            parallel_ok = parallel.get("returncode") == 0
+            scalar_ok = scalar.get("returncode") == 0 and not scalar.get("evidence_error")
+            parallel_ok = parallel.get("returncode") == 0 and not parallel.get("evidence_error")
             scalar_out = normalize_transcript(str(scalar.get("stdout", "")))
             parallel_out = normalize_transcript(str(parallel.get("stdout", "")))
 
-            self_fail_lines = [ln for ln in scalar_out.splitlines() if ln.startswith("FAIL")]
+            self_fail_lines = [ln for ln in scalar_out.splitlines()
+                               if re.match(r"^\s*(?:FAIL|ERROR|FATAL)\b", ln, re.I)]
             det_ok = scalar_ok and parallel_ok and scalar_out == parallel_out and not self_fail_lines
 
             case_entry: dict = {
@@ -391,13 +412,13 @@ def main() -> int:
                 "diffs": [],
             }
 
-            if not scalar_ok:
-                case_entry["diffs"].append(
-                    f"sv++ scalar failed (rc={scalar.get('returncode')}): {scalar.get('stderr', '') or scalar_out}"
-                )
-            elif self_fail_lines:
+            for mode, result, ok in (("scalar", scalar, scalar_ok), ("parallel", parallel, parallel_ok)):
+                if not ok:
+                    detail = result.get("stderr") or result.get("evidence_error") or result.get("stdout")
+                    case_entry["diffs"].append(f"sv++ {mode} failed (rc={result['returncode']}): {detail}")
+            if self_fail_lines:
                 case_entry["diffs"].append(f"self-check failed: {self_fail_lines[0]}")
-            elif not det_ok:
+            elif scalar_ok and parallel_ok and not det_ok:
                 case_entry["diffs"].append(
                     unified_diff_snippet("sv++(scalar)", scalar_out, "sv++(parallel)", parallel_out)
                 )
@@ -456,10 +477,11 @@ def main() -> int:
                         case_ok = False
                     elif scalar_ok and scalar_out == in_out:
                         case_entry["insim"] = "MATCH"
-                    elif "insim" in notes:
-                        case_entry["insim"] = f"KNOWN-DIFF ({notes['insim']})"
                     else:
+                        # An explanatory note cannot authorize a whole transcript.
                         case_entry["insim"] = "MISMATCH"
+                        if "insim" in notes:
+                            case_entry["diffs"].append(f"insim note: {notes['insim']}")
                         case_entry["diffs"].append(
                             unified_diff_snippet("insim", in_out or "", "sv++", scalar_out)
                         )
@@ -472,8 +494,9 @@ def main() -> int:
 
     svlang_report = None
     if args.svlang_cross_check:
-        svlang_report = run_svlang_cross_check(args.svpp, args.svlang_root)
-        if not svlang_report.get("ok", True):
+        svlang_bin = args.svlang_bin or Path(shutil.which("svlang") or args.svlang_root / "target/release/svlang")
+        svlang_report = run_svlang_cross_check(args.svpp, args.svlang_root, svlang_bin)
+        if svlang_report.get("ok") is not True:
             all_ok = False
 
     summary = {
@@ -493,7 +516,7 @@ def main() -> int:
         ),
         "insim_matched": sum(1 for r in results if r["insim"] == "MATCH"),
         "insim_checked": sum(1 for r in results if r["insim"] in ("MATCH", "MISMATCH", "ERR")),
-        "insim_known_diff": sum(1 for r in results if r["insim"].startswith("KNOWN-DIFF")),
+        "insim_known_diff": 0,  # retained for v1 consumers
         "insim_skipped": sum(1 for r in results if r["insim"].startswith("SKIP")),
         "all_ok": all_ok,
         "cases": results,
@@ -513,8 +536,6 @@ def main() -> int:
         iv_col = "SKIP" if r["iverilog"].startswith("SKIP") else r["iverilog"]
         if r["insim"].startswith("SKIP"):
             in_col = "SKIP"
-        elif r["insim"].startswith("KNOWN-DIFF"):
-            in_col = "KNOWN-DIFF"
         else:
             in_col = r["insim"]
         st = "PASS" if r["pass"] else "FAIL"
@@ -523,7 +544,7 @@ def main() -> int:
         )
         if r["iverilog"].startswith("SKIP"):
             print(f"    note: iverilog {r['iverilog']}")
-        if r["insim"].startswith("SKIP") or r["insim"].startswith("KNOWN-DIFF"):
+        if r["insim"].startswith("SKIP"):
             print(f"    note: insim {r['insim']}")
     print("-" * len(hdr))
     print(

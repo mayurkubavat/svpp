@@ -68,6 +68,7 @@ void WriteHvlHeapSection(BinWriter& w, const HvlHeap& heap) {
     w.Bool(qs[i].elem_string);
     w.Bool(qs[i].elem_is_handle);
     w.U32(qs[i].max_bound);
+    w.U32(qs[i].elem_max_bound);
     w.U32(static_cast<uint32_t>(qs[i].elems.size()));
     for (const HvlValue& hv : qs[i].elems) {
       w.Value(hv);
@@ -87,6 +88,7 @@ void WriteHvlHeapSection(BinWriter& w, const HvlHeap& heap) {
     w.Bool(das[i].elem_signed);
     w.Bool(das[i].elem_string);
     w.Bool(das[i].elem_is_handle);
+    w.U32(das[i].elem_max_bound);
     w.I64(das[i].index_lo);
     w.Bool(das[i].index_descending);
     w.U32(static_cast<uint32_t>(das[i].elems.size()));
@@ -107,8 +109,10 @@ void WriteHvlHeapSection(BinWriter& w, const HvlHeap& heap) {
     w.U32(aas[i].elem_width);
     w.Bool(aas[i].elem_signed);
     w.Bool(aas[i].key_is_string);
+    w.Bool(aas[i].elem_string);
     w.Bool(aas[i].elem_is_handle);
     w.Bool(aas[i].key_is_handle);
+    w.U32(aas[i].elem_max_bound);
     w.U32(static_cast<uint32_t>(aas[i].str_map.size()));
     for (const auto& [k, v] : aas[i].str_map) {
       w.Str(k);
@@ -287,7 +291,8 @@ Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap) {
     }
     uint32_t ne = 0;
     if (!r.U32(qs[i].elem_width) || !r.Bool(qs[i].elem_signed) || !r.Bool(qs[i].elem_string) ||
-        !r.Bool(qs[i].elem_is_handle) || !r.U32(qs[i].max_bound) || !r.U32(ne)) {
+        !r.Bool(qs[i].elem_is_handle) || !r.U32(qs[i].max_bound) || !r.U32(qs[i].elem_max_bound) ||
+        !r.U32(ne)) {
       return fail("truncated checkpoint HVL queue header");
     }
     for (uint32_t k = 0; k < ne; ++k) {
@@ -319,8 +324,8 @@ Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap) {
     }
     uint32_t ne = 0;
     if (!r.U32(das[i].elem_width) || !r.Bool(das[i].elem_signed) || !r.Bool(das[i].elem_string) ||
-        !r.Bool(das[i].elem_is_handle) || !r.I64(das[i].index_lo) ||
-        !r.Bool(das[i].index_descending) || !r.U32(ne)) {
+        !r.Bool(das[i].elem_is_handle) || !r.U32(das[i].elem_max_bound) ||
+        !r.I64(das[i].index_lo) || !r.Bool(das[i].index_descending) || !r.U32(ne)) {
       return fail("truncated checkpoint HVL dyn_array header");
     }
     das[i].elems.resize(ne);
@@ -351,7 +356,8 @@ Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap) {
     }
     uint32_t ns = 0;
     if (!r.U32(aas[i].elem_width) || !r.Bool(aas[i].elem_signed) || !r.Bool(aas[i].key_is_string) ||
-        !r.Bool(aas[i].elem_is_handle) || !r.Bool(aas[i].key_is_handle) || !r.U32(ns)) {
+        !r.Bool(aas[i].elem_string) || !r.Bool(aas[i].elem_is_handle) ||
+        !r.Bool(aas[i].key_is_handle) || !r.U32(aas[i].elem_max_bound) || !r.U32(ns)) {
       return fail("truncated checkpoint HVL assoc_array header");
     }
     for (uint32_t k = 0; k < ns; ++k) {

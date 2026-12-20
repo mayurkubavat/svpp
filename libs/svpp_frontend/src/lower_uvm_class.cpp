@@ -458,12 +458,18 @@ void Lowerer::RegisterClassStaticField(ir::SimClassDef& def, const lang::VarDecl
       .net_kind = NetKind::kVar,
       .hvl_kind = hk,
       .class_id = fcid,
+      .enum_id = (hk == ir::HvlKind::kNone) ? RegisterEnumType(frt) : std::nullopt,
       .hvl_key_is_string = key_is_str,
       .hvl_key_class_id = key_cid,
       .hvl_key_enum_id = key_eid,
       .hvl_elem_is_string = elem_is_str,
+      .hvl_elem_kind = eff_udims.size() == 1u && ClassifyHvlKind(frt, {}) == ir::HvlKind::kProcess
+                           ? ir::HvlKind::kProcess
+                           : LookupInnerElemHvlKind(f.type, f.unpacked_dims, std::nullopt),
       .hvl_elem_width = elem_w,
       .hvl_elem_signed = elem_sg,
+      .queue_capacity = QueueCapacity(eff_udims, scopes_.size()),
+      .elem_queue_capacity = InnerQueueCapacity(f.type, f.unpacked_dims, std::nullopt),
       .init_val = std::move(init_val),
       .struct_fields = std::move(sfields),
       .loc = f.loc,
@@ -471,6 +477,9 @@ void Lowerer::RegisterClassStaticField(ir::SimClassDef& def, const lang::VarDecl
       .is_shortreal = frt.is_shortreal,
       .is_const = f.is_const,
   });
+  if (eff_udims.size() == 1u) {
+    BindStaticProcessArray(design_.signals.back(), eff_udims[0], scopes_.size());
+  }
   const auto* cls = class_ast_by_id_[def.id.Index()];
   if (needs_init && (cls->params.empty() || def.name != cls->name)) {
     global_inits_.push_back({.decl = &f,

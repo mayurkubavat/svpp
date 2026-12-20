@@ -746,17 +746,9 @@ Status Lowerer::ValidateForeachTargetDims(const lang::ForeachStmt& node, std::op
   const size_t nvars = node.loop_vars.size();
   std::optional<size_t> max_dims;
 
-  if (TryResolveAssocArrayExpr(*node.array_expr, sidx, fb, pkg_ctx).has_value()) {
-    max_dims = 1u;
-    if (const auto* aid = std::get_if<lang::IdentExpr>(&node.array_expr->node);
-        aid != nullptr && fb != nullptr) {
-      if (const auto lit = fb->slot_by_name.find(aid->name);
-          lit != fb->slot_by_name.end() && lit->second < fb->slots->size()) {
-        if ((*fb->slots)[lit->second].hvl_elem_kind != ir::HvlKind::kNone) {
-          max_dims = 2u;
-        }
-      }
-    }
+  if (const auto assoc = TryResolveAssocArrayExpr(*node.array_expr, sidx, fb, pkg_ctx);
+      assoc.has_value()) {
+    max_dims = (assoc->elem_kind != ir::HvlKind::kNone) ? 2u : 1u;
   } else if (const auto* id = std::get_if<lang::IdentExpr>(&node.array_expr->node); id != nullptr) {
     if (fb != nullptr) {
       if (const auto lit = fb->slot_by_name.find(id->name);
@@ -765,9 +757,10 @@ Status Lowerer::ValidateForeachTargetDims(const lang::ForeachStmt& node, std::op
         if (lm.hvl_kind == ir::HvlKind::kQueue || lm.hvl_kind == ir::HvlKind::kDynArray ||
             lm.hvl_kind == ir::HvlKind::kAssocArray || lm.hvl_kind == ir::HvlKind::kString ||
             lm.hvl_kind == ir::HvlKind::kFixedArrayRef) {
-          max_dims = 1u;
+          const size_t nested = (lm.hvl_elem_kind != ir::HvlKind::kNone) ? 1u : 0u;
+          max_dims = 1u + nested;
           if (const auto tit = fb->type_by_name.find(id->name); tit != fb->type_by_name.end()) {
-            max_dims = 1u + CountExplicitPackedDims(tit->second);
+            max_dims = 1u + nested + CountExplicitPackedDims(tit->second);
           }
         } else if (lm.hvl_kind == ir::HvlKind::kClassObject ||
                    lm.hvl_kind == ir::HvlKind::kSemaphore || lm.hvl_kind == ir::HvlKind::kMailbox ||
@@ -790,7 +783,7 @@ Status Lowerer::ValidateForeachTargetDims(const lang::ForeachStmt& node, std::op
         if (fm.is_array || fm.hvl_kind == ir::HvlKind::kQueue ||
             fm.hvl_kind == ir::HvlKind::kDynArray || fm.hvl_kind == ir::HvlKind::kAssocArray ||
             fm.hvl_kind == ir::HvlKind::kString) {
-          max_dims = 1u;
+          max_dims = (fm.hvl_elem_kind != ir::HvlKind::kNone) ? 2u : 1u;
         } else if (fm.hvl_kind != ir::HvlKind::kNone || fm.is_real || fm.width <= 1u) {
           max_dims = 0u;
         }
@@ -809,10 +802,11 @@ Status Lowerer::ValidateForeachTargetDims(const lang::ForeachStmt& node, std::op
         const ir::SimSignal& s = design_.signals[sig->Index()];
         if (s.hvl_kind == ir::HvlKind::kQueue || s.hvl_kind == ir::HvlKind::kDynArray ||
             s.hvl_kind == ir::HvlKind::kAssocArray || s.hvl_kind == ir::HvlKind::kString) {
-          max_dims = 1u;
+          const size_t nested = (s.hvl_elem_kind != ir::HvlKind::kNone) ? 1u : 0u;
+          max_dims = 1u + nested;
           if (const auto stit = scopes_[*sidx].signal_types.find(id->name);
               stit != scopes_[*sidx].signal_types.end()) {
-            max_dims = 1u + CountExplicitPackedDims(stit->second);
+            max_dims = 1u + nested + CountExplicitPackedDims(stit->second);
           }
         } else if (s.hvl_kind == ir::HvlKind::kClassObject ||
                    s.hvl_kind == ir::HvlKind::kSemaphore || s.hvl_kind == ir::HvlKind::kMailbox ||

@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -769,6 +770,49 @@ endmodule
 // 6. InFormal SEC Translation Validation (Equivalence Proof + Mutant CEX)
 // =============================================================================
 
+TEST(SvppExecTierValsemTvTest, RejectsUnsubstantiatedInformalSecResults) {
+  ScopedTempDir tmp("sec_controls");
+  auto design =
+      CompileString("dut.sv", "module dut(input bit a, output bit y); assign y=a; endmodule");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  const auto solver = tmp.dir / "test solver";
+  const auto run = [&](const std::string& report, int code) {
+    std::ofstream script(solver);
+    script << "#!/bin/sh\ncat <<'END_REPORT'\n" << report << "\nEND_REPORT\nexit " << code << '\n';
+    script.close();
+    std::error_code ec;
+    std::filesystem::permissions(solver, std::filesystem::perms::owner_exec,
+                                 std::filesystem::perm_options::add, ec);
+    EXPECT_FALSE(ec) << ec.message();
+    return RunInformalSecValidation(*design, tmp.dir, true, false, solver);
+  };
+  const auto model = (tmp.dir / "sec_miter_equiv.btor2").string();
+  const auto prefix =
+      R"({"schema":"informal.check/1","model":")" + model +
+      R"(","winner":"informal-kind","runs":[{"engine":"informal-kind","verdict":"safe"},{"engine":"informal-bmc","verdict":"unknown"}],)";
+  const std::string valid = prefix + R"("verdict":"safe"})";
+  auto accepted = run(valid, 20);
+  ASSERT_TRUE(accepted.has_value()) << accepted.error().Format();
+  EXPECT_TRUE(accepted->equivalent);
+  EXPECT_FALSE(accepted->counterexample_found);
+  EXPECT_FALSE(run("", 20).has_value());
+  EXPECT_FALSE(run(valid, 10).has_value());
+  EXPECT_FALSE(run(valid, 1).has_value());
+  EXPECT_FALSE(run(valid + " trailing", 20).has_value());
+  EXPECT_FALSE(run(prefix + R"("verdict":"unknown"})", 0).has_value());
+  EXPECT_FALSE(run(prefix + R"("verdict":"unsafe"})", 10).has_value());
+  EXPECT_FALSE(run(prefix + R"("verdict":"safe","verdict":"unsafe"})", 20).has_value());
+  std::string wrong_winner = valid;
+  wrong_winner.replace(wrong_winner.find("informal-kind"), 13, "informal-bmc");
+  EXPECT_FALSE(run(wrong_winner, 20).has_value());
+  std::string other = valid;
+  other.replace(other.find(model), model.size(), "another-model.btor2");
+  EXPECT_FALSE(run(other, 20).has_value());
+  std::string conflict = valid;
+  conflict.replace(conflict.find("unknown"), 7, "unsafe");
+  EXPECT_FALSE(run(conflict, 20).has_value());
+}
+
 TEST(SvppExecTierValsemTvTest, InformalSecTranslationValidationAndMutantDetection) {
   ScopedTempDir tmp("sec_tv");
   constexpr std::string_view kSecDut = R"sv(
@@ -793,7 +837,14 @@ endmodule
   ASSERT_TRUE(mut_btor.has_value()) << mut_btor.error().Format();
   EXPECT_NE(mut_btor->find(" bad "), std::string::npos);
 
-  // Golden RTL vs fused/2-state-specialized RTL -> PROVED EQUIVALENT (`safe`).
+  // An explicit solver takes precedence over a configured or default executable.
+  // A broken path is a setup error and must never trigger the optional-tool skip.
+  auto missing = RunInformalSecValidation(*design, tmp.dir, true, false, tmp.dir / "absent");
+  ASSERT_FALSE(missing.has_value());
+  EXPECT_NE(missing.error().message.find("invalid informal executable"), std::string::npos);
+
+  // The miter currently builds both sides from the same IR. Check the solver
+  // contract here. Native model parity is tested separately above.
   auto eq_res = RunInformalSecValidation(*design, tmp.dir, /*specialize_two_state=*/true,
                                          /*inject_mutant=*/false);
   if (!eq_res.has_value() &&
@@ -801,13 +852,18 @@ endmodule
     GTEST_SKIP() << eq_res.error().message;
   }
   ASSERT_TRUE(eq_res.has_value()) << eq_res.error().Format();
+  if (const char* configured = std::getenv("SVPP_INFORMAL_BIN");
+      configured != nullptr && configured[0] != '\0') {
+    EXPECT_EQ(eq_res->solver_used, configured);
+  }
   EXPECT_TRUE(eq_res->equivalent) << eq_res->solver_output;
   EXPECT_FALSE(eq_res->counterexample_found) << eq_res->solver_output;
 
-  // Golden RTL vs intentionally buggy fused mutant -> COUNTEREXAMPLE CAUGHT (`unsafe`).
+  // Flipping one next-state bit must produce a counterexample.
   auto mut_res = RunInformalSecValidation(*design, tmp.dir, /*specialize_two_state=*/true,
                                           /*inject_mutant=*/true);
   ASSERT_TRUE(mut_res.has_value()) << mut_res.error().Format();
+  EXPECT_EQ(mut_res->solver_used, eq_res->solver_used);
   EXPECT_FALSE(mut_res->equivalent) << mut_res->solver_output;
   EXPECT_TRUE(mut_res->counterexample_found) << mut_res->solver_output;
 }

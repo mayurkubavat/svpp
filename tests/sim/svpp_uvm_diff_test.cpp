@@ -48,8 +48,10 @@ std::string ExtractMarkerLines(const std::string& stdout_text, std::string_view 
 
 void RunUvmDiffAndCompareOracle(std::string_view src, std::string_view filename,
                                 std::string_view marker_prefix,
-                                std::string_view expected_oracle_transcript) {
-  const std::filesystem::path uvm_dir = std::filesystem::path(SVPP_SHARE_DIR) / "uvm";
+                                std::string_view expected_oracle_transcript,
+                                const char* library = "uvm") {
+  const std::filesystem::path uvm_dir = std::filesystem::path(SVPP_SHARE_DIR) / library;
+  SCOPED_TRACE(library);
   CompileOptions copts;
   copts.features.enable_crv = true;
   copts.features.enable_coverage = true;
@@ -73,6 +75,9 @@ void RunUvmDiffAndCompareOracle(std::string_view src, std::string_view filename,
     if (!r.has_value()) {
       return "";
     }
+    EXPECT_FALSE(r->hit_time_limit);
+    EXPECT_FALSE(r->stopped_externally);
+    EXPECT_TRUE(r->finished_by_system_task);
     EXPECT_NE(r->stdout_text.find("UVM_ERROR :    0"), std::string::npos) << r->stdout_text;
     EXPECT_NE(r->stdout_text.find("UVM_FATAL :    0"), std::string::npos) << r->stdout_text;
     return ExtractMarkerLines(r->stdout_text, marker_prefix);
@@ -178,6 +183,59 @@ endmodule
       "ORACLE:report:uvm_test_top@20\n";
 
   RunUvmDiffAndCompareOracle(kSrc, "uvm_diff_area1_phases.sv", "ORACLE:", kGolden);
+}
+
+TEST(SvppUvmDiffTest, Area1ReraiseCancelsPendingDrain) {
+  constexpr const char* kSrc = R"sv(
+`include "uvm_macros.svh"
+package drain_test_pkg;
+  import uvm_pkg::*;
+  class drain_test extends uvm_test;
+    `uvm_component_utils(drain_test)
+    function new(string name, uvm_component parent);
+      super.new(name, parent);
+    endfunction
+    virtual task run_phase(uvm_phase phase);
+      uvm_objection obj;
+      obj = phase.get_objection();
+      obj.set_drain_time(this, 10);
+      phase.raise_objection(this);
+      #10;
+      phase.drop_objection(this);
+      $display("ORACLE:drop@%0d", $time);
+      #5;
+      phase.raise_objection(this);
+      $display("ORACLE:raise@%0d", $time);
+      #2;
+      phase.drop_objection(this);
+      $display("ORACLE:drop@%0d", $time);
+    endtask
+    virtual function void check_phase(uvm_phase phase);
+      super.check_phase(phase);
+      $display("ORACLE:check@%0d", $time);
+    endfunction
+    virtual function void report_phase(uvm_phase phase);
+      super.report_phase(phase);
+      $display("ORACLE:report@%0d", $time);
+    endfunction
+  endclass
+endpackage
+module top;
+  import uvm_pkg::*;
+  import drain_test_pkg::*;
+  initial run_test("drain_test");
+endmodule
+)sv";
+
+  // Raising at 15 must cancel the drain due at 20. The last drop starts a full new drain.
+  constexpr const char* kGolden =
+      "ORACLE:drop@10\n"
+      "ORACLE:raise@15\n"
+      "ORACLE:drop@17\n"
+      "ORACLE:check@27\n"
+      "ORACLE:report@27\n";
+  RunUvmDiffAndCompareOracle(kSrc, "uvm_diff_drain.sv", "ORACLE:", kGolden);
+  RunUvmDiffAndCompareOracle(kSrc, "uvm2020_diff_drain.sv", "ORACLE:", kGolden, "uvm2020");
 }
 
 // -----------------------------------------------------------------------------

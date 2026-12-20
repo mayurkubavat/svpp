@@ -323,6 +323,12 @@ void Lowerer::RegisterAllClassDefinitions() {
             embedded_offs.push_back(sf.lsb_offset);
           }
         }
+        auto elem_kind = LookupInnerElemHvlKind(f.type, f.unpacked_dims, std::nullopt);
+        // Other object arrays keep their concrete class_id for typed element assignments.
+        if (elem_kind == ir::HvlKind::kNone && f_udims.size() == 1u &&
+            ClassifyHvlKind(frt, {}) == ir::HvlKind::kProcess) {
+          elem_kind = ir::HvlKind::kProcess;
+        }
         def.fields.push_back(ir::ClassFieldMeta{
             .name = f.name,
             .field_index = fidx,
@@ -338,6 +344,7 @@ void Lowerer::RegisterAllClassDefinitions() {
             .is_array = is_array,
             .is_dynamic_array = is_dyn_array,
             .queue_capacity = QueueCapacity(f_udims, 0),
+            .elem_queue_capacity = InnerQueueCapacity(f.type, f.unpacked_dims, std::nullopt),
             .fixed_array_size = fixed_arr_sz,
             .fixed_array_lo = fixed_arr_lo,
             .fixed_array_descending = fixed_arr_desc,
@@ -347,7 +354,7 @@ void Lowerer::RegisterAllClassDefinitions() {
             .hvl_key_class_id = key_cid,
             .hvl_key_enum_id = key_eid,
             .hvl_elem_is_string = elem_is_str,
-            .hvl_elem_kind = LookupInnerElemHvlKind(f.type, f.unpacked_dims, std::nullopt),
+            .hvl_elem_kind = elem_kind,
             .is_local = f.is_local,
             .is_protected = f.is_protected,
             .is_const = f.is_const,

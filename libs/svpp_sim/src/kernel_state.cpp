@@ -439,9 +439,9 @@ Logic4 Kernel::Impl::CloneContainerIfNeeded(ir::HvlKind dst_hk, ir::HvlKind src_
                                   : dst_hk;
   if (dst_hk == ir::HvlKind::kAssocArray) {
     if (const auto* src = hvl_heap.GetAssocArray(src_h); src != nullptr) {
-      const uint32_t dst_h = hvl_heap.AllocAssocArray(src->elem_width, src->elem_signed,
-                                                      src->key_is_string, src->elem_is_handle,
-                                                      src->key_is_handle, src->elem_handle_offsets);
+      const uint32_t dst_h = hvl_heap.AllocAssocArray(
+          src->elem_width, src->elem_signed, src->key_is_string, src->elem_is_handle,
+          src->key_is_handle, src->elem_handle_offsets, src->elem_string, src->elem_max_bound);
       const auto* src2 = hvl_heap.GetAssocArray(src_h);
       auto* dst = hvl_heap.GetAssocArray(dst_h);
       if (src2 != nullptr && dst != nullptr) {
@@ -457,7 +457,7 @@ Logic4 Kernel::Impl::CloneContainerIfNeeded(ir::HvlKind dst_hk, ir::HvlKind src_
     const auto clone = [&](const auto* src, auto get_source) {
       const uint32_t dst_h =
           hvl_heap.AllocQueue(src->elem_width, src->elem_signed, src->elem_string, capacity,
-                              src->elem_is_handle, src->elem_handle_offsets);
+                              src->elem_is_handle, src->elem_handle_offsets, src->elem_max_bound);
       auto* dst = hvl_heap.GetQueue(dst_h);
       if (!dst) {
         ReportHeapLimitIfExceeded();
@@ -488,9 +488,9 @@ Logic4 Kernel::Impl::CloneContainerIfNeeded(ir::HvlKind dst_hk, ir::HvlKind src_
   } else if (dst_hk == ir::HvlKind::kDynArray) {
     if (eff_src == ir::HvlKind::kQueue) {
       if (const auto* src = hvl_heap.GetQueue(src_h); src != nullptr) {
-        const uint32_t dst_h =
-            hvl_heap.AllocDynArray(src->elem_width, src->elem_signed, src->elem_string, 0u, false,
-                                   0, false, src->elem_is_handle, src->elem_handle_offsets);
+        const uint32_t dst_h = hvl_heap.AllocDynArray(
+            src->elem_width, src->elem_signed, src->elem_string, 0u, false, 0, false,
+            src->elem_is_handle, src->elem_handle_offsets, src->elem_max_bound);
         const auto* src2 = hvl_heap.GetQueue(src_h);
         auto* dst = hvl_heap.GetDynArray(dst_h);
         if (src2 != nullptr && dst != nullptr) {
@@ -499,9 +499,10 @@ Logic4 Kernel::Impl::CloneContainerIfNeeded(ir::HvlKind dst_hk, ir::HvlKind src_
         return Logic4::FromU64(64u, dst_h, false);
       }
     } else if (const auto* src = hvl_heap.GetDynArray(src_h); src != nullptr) {
-      const uint32_t dst_h = hvl_heap.AllocDynArray(
-          src->elem_width, src->elem_signed, src->elem_string, 0u, false, src->index_lo,
-          src->index_descending, src->elem_is_handle, src->elem_handle_offsets);
+      const uint32_t dst_h =
+          hvl_heap.AllocDynArray(src->elem_width, src->elem_signed, src->elem_string, 0u, false,
+                                 src->index_lo, src->index_descending, src->elem_is_handle,
+                                 src->elem_handle_offsets, src->elem_max_bound);
       const auto* src2 = hvl_heap.GetDynArray(src_h);
       auto* dst = hvl_heap.GetDynArray(dst_h);
       if (src2 != nullptr && dst != nullptr) {
@@ -818,6 +819,9 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
             }
           } else if (target.kind == ir::HvlKind::kDynArray) {
             if (auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
+              if (!kv.logic.IsKnown()) {
+                return;
+              }
               const auto raw_idx = static_cast<int64_t>(
                   kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
               if (const auto pos = da->ResolveIndex(raw_idx); pos.has_value()) {
@@ -847,6 +851,9 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                 }
                 aa->str_map.insert_or_assign(kv.str, hv);
               } else {
+                if (!kv.logic.IsKnown()) {
+                  return;
+                }
                 const auto key = static_cast<int64_t>(
                     kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
                 const auto it = aa->int_map.find(key);

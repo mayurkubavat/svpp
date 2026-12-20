@@ -256,6 +256,124 @@ TEST(SvppProcessIpcTest, ProcessSelfStatusKillRecursiveAndParenless) {
             "FIN_ST=1\n");
 }
 
+TEST(SvppProcessIpcTest, IndexedKillEvaluatesKeyOnceAndLeavesSiblingRunning) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      process pending[int];
+      int calls;
+      function automatic int next_key();
+        calls++;
+        return 42;
+      endfunction
+      initial begin
+        calls = 0;
+        fork
+          begin pending[42] = process::self(); #10; $display("stale"); end
+          begin pending[-1] = process::self(); #11; $display("sibling"); end
+        join_none
+        #5;
+        pending[next_key()].kill();
+        $display("killed=%0d calls=%0d", pending[42].status() == process::KILLED, calls);
+        #7;
+        $display("done=%0d", $time);
+      end
+    endmodule
+  )sv";
+
+  auto res = RunSv(kSv);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "killed=1 calls=1\nsibling\ndone=12\n");
+}
+
+TEST(SvppProcessIpcTest, IndexedFixedArrayRetainsDeclaredBoundsAndNullHandles) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      process pending[4:2];
+      initial begin
+        fork
+          begin pending[4] = process::self(); #6; $display("stale"); end
+          begin pending[2] = process::self(); #8; $display("sibling"); end
+        join_none
+        #1;
+        $display("null=%0d", pending[3] == null);
+        pending[4].kill();
+        pending[2].await();
+        $display("killed=%0d finished=%0d time=%0d", pending[4].status() == process::KILLED,
+                 pending[2].status() == process::FINISHED, $time);
+      end
+    endmodule
+  )sv";
+
+  auto res = RunSv(kSv);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "null=1\nsibling\nkilled=1 finished=1 time=8\n");
+}
+
+TEST(SvppProcessIpcTest, FixedPackageAndStaticProcessArraysRetainIndependentSlots) {
+  constexpr std::string_view kSv = R"sv(
+    package work_pkg;
+      process workers[5:7];
+    endpackage
+    class jobs;
+      static process workers[9:7];
+    endclass
+    module top;
+      initial begin
+        fork
+          begin work_pkg::workers[6] = process::self(); #5; $display("stale package"); end
+          begin jobs::workers[7] = process::self(); #6; $display("stale static"); end
+          begin jobs::workers[9] = process::self(); #8; $display("sibling"); end
+        join_none
+        #2;
+        $display("null=%0d,%0d", work_pkg::workers[5] == null, jobs::workers[8] == null);
+        work_pkg::workers[6].kill();
+        jobs::workers[7].kill();
+        jobs::workers[9].await();
+        $display("killed=%0d,%0d time=%0d", work_pkg::workers[6].status() == process::KILLED,
+                 jobs::workers[7].status() == process::KILLED, $time);
+      end
+    endmodule
+  )sv";
+  auto res = RunSv(kSv);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "null=1,1\nsibling\nkilled=1,1 time=8\n");
+}
+
+TEST(SvppProcessIpcTest, IndexedClassFieldControlsProcessFromFunctionAndTask) {
+  constexpr std::string_view kSv = R"sv(
+    class owner;
+      process pending[string];
+      function void pause_job();
+        pending["job"].suspend();
+      endfunction
+      task run_job();
+        pending["job"] = process::self();
+        #5;
+        $display("woke=%0d", $time);
+        #2;
+      endtask
+    endclass
+    module top;
+      owner obj;
+      initial begin
+        obj = new();
+        fork obj.run_job(); join_none
+        #1;
+        obj.pause_job();
+        $display("suspended=%0d", obj.pending["job"].status() == process::SUSPENDED);
+        #6;
+        obj.pending["job"].resume();
+        obj.pending["job"].await();
+        $display("done=%0d", $time);
+      end
+    endmodule
+  )sv";
+
+  auto res = RunSv(kSv);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "suspended=1\nwoke=7\ndone=9\n");
+}
+
 TEST(SvppProcessIpcTest, ProcessAwaitSuspendResumeAndEarlyResumeSafety) {
   constexpr std::string_view kSv = R"sv(
     module top;

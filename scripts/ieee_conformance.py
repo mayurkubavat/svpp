@@ -14,9 +14,11 @@ Classifies every test honestly:
   - CRASH   : signal termination (rc < 0 or rc >= 126) — MUST be 0
   - TIMEOUT : wall-clock timeout exceeded — MUST be 0
 
-Gracefully reports SKIPPED (exit 0) if the external `sv-tests` corpus is not
-present on CI machines, while still running any in-repo regression fixtures under
-`tests/compliance/svtests_regressions/` when present.
+Missing external corpus or empty selections exit 2. Use --chapter in-repo or
+--smoke for local fixtures. Any failed, incomplete, crashed or timed-out test
+exits 1. Negative cases default to compiler rejection. New negatives outside the
+reviewed set must provide :expected_diagnostic:. Fixtures may also declare
+:rejection_phase: runtime and :assert_count: for dynamic marker counts.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ from __future__ import annotations
 import argparse
 import ast
 import concurrent.futures
+import hashlib
 import json
 import os
 import re
@@ -33,12 +36,17 @@ import sys
 import tempfile
 import time
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-DEFAULT_SV_TESTS_DIR = Path("/Users/mkubavat/Silicon/git/svlang/references/corpus/sv-tests")
+if __package__:
+    from . import ieee_verdict as verdict
+else:
+    import ieee_verdict as verdict
+
+DEFAULT_SV_TESTS_DIR = Path(__file__).resolve().parents[2] / "svlang/references/corpus/sv-tests"
 
 IEEE_CHAPTER_TITLES: dict[str, str] = {
     "chapter-5": "§5 Lexical conventions",
@@ -86,6 +94,12 @@ class TestSpec:
     mode: str  # "simulation", "preprocessing" or "check"
     uses_uvm: bool = False
     sim_input: Path | None = None
+    seed_coverage: bool = False
+    expected_markers: int | None = None
+    require_uvm_summary: bool = False
+    require_native_assertion: bool = False
+    rejection_phase: str = "compile"
+    expected_diagnostic: str = ""
 
 
 @dataclass
@@ -101,6 +115,7 @@ class TestResult:
     elapsed_ms: float
     reason: str = ""
     diagnostic: str = ""
+    evidence: dict[str, Any] = field(default_factory=dict)
 
 
 def _safe_eval_ast(node: ast.AST) -> Any:
@@ -206,12 +221,16 @@ def _safe_eval_ast(node: ast.AST) -> Any:
     raise ValueError(f"unsupported AST node: {type(node).__name__}")
 
 
-def check_svtests_sim_log(stdout: str) -> tuple[bool, str]:
+def check_svtests_sim_log(stdout: str, expected: int | None = None) -> tuple[bool, str]:
     """Verify every `:assert:` line in simulation stdout evaluates truthy."""
+    count = 0
     for raw_line in stdout.splitlines():
         m = ASSERT_LINE_RE.search(raw_line.strip())
         if not m:
+            if ":assert:" in raw_line:
+                return False, "empty :assert: expression"
             continue
+        count += 1
         expr = m.group(1).strip()
         try:
             tree = ast.parse(expr, mode="eval")
@@ -220,6 +239,8 @@ def check_svtests_sim_log(stdout: str) -> tuple[bool, str]:
                 return False, f"sim assertion failed: :assert: {expr}"
         except Exception as exc:
             return False, f"sim assertion eval error ({exc}): :assert: {expr}"
+    if expected is not None and count != expected:
+        return False, f"expected {expected} :assert: marker(s), observed {count}"
     return True, ""
 
 
@@ -309,6 +330,16 @@ def parse_test_file(
     except ValueError:
         rel_path = sv_file.name
 
+    # sv-tests primarily uses literal $display markers. Do not count comments or
+    # failure-only branches. Dynamic tests can state their executed count explicitly.
+    code = re.sub(r'//[^\n]*|/\*.*?\*/', '', text, flags=re.S)
+    markers = re.findall(r'\$(?:display|write)\s*\(\s*"[^"\n]*:assert:\s*([^"\n]*)', code)
+    expected = sum(not re.fullmatch(r"\s*\(?\s*False\s*\)?\s*", m) for m in markers)
+    expected = verdict.MARKER_COUNTS.get(hashlib.sha256(sv_file.read_bytes()).hexdigest(), expected or None)
+    if "assert_count" in meta:
+        expected = int(meta["assert_count"])
+        if expected < 0:
+            raise ValueError(f"negative :assert_count: for {rel_path}")
     return TestSpec(
         chapter=chapter,
         rel_path=rel_path,
@@ -325,6 +356,11 @@ def parse_test_file(
         top_module=top_module,
         mode=mode,
         uses_uvm=uses_uvm,
+        expected_markers=expected,
+        require_uvm_summary=uses_uvm and bool(re.search(r"\brun_test\s*\(", code)),
+        require_native_assertion=bool(re.search(r"\bassert\s*(?:#0\s*|final\s*)?\(", code)),
+        rejection_phase=meta.get("rejection_phase", "compile"),
+        expected_diagnostic=meta.get("expected_diagnostic", ""),
     )
 
 
@@ -437,7 +473,8 @@ def run_one_test(
         if spec.mode == "preprocessing":
             cmd.append("--preprocess-only")
     else:
-        cmd.extend(["--max-time", str(sim_max_time)])
+        cmd.extend(["--max-time", str(sim_max_time), "--strict-time-limit", "--json"])
+    cmd.append("--diag-format=json")
 
     if spec.top_module:
         cmd.extend(["--top", spec.top_module])
@@ -452,6 +489,29 @@ def run_one_test(
     try:
         if spec.mode == "simulation":
             with tempfile.TemporaryDirectory(prefix="svpp_ieee_sim_") as sim_cwd:
+                if spec.seed_coverage:
+                    # The source loads a cumulative database. Require real output from
+                    # this binary and an independently successful fixture simulation.
+                    seed = Path(sim_cwd) / "seed.sv"
+                    db = Path(sim_cwd) / "coverage.db"
+                    seed.write_text("module seed; initial $finish; endmodule\n", encoding="utf-8")
+                    setup = subprocess.run(
+                        [svpp_bin, "--json", "--cov-out", db, seed], cwd=sim_cwd,
+                        capture_output=True, text=True, timeout=timeout_s, check=False,
+                    )
+                    rc = setup.returncode
+                    problem = verdict.run_error(verdict.read_payload(setup.stdout), "scalar")
+                    if rc or problem or not db.is_file() or db.stat().st_size == 0:
+                        detail = first_diag_line(setup.stdout, setup.stderr)
+                        return TestResult(
+                            chapter=spec.chapter, rel_path=spec.rel_path, name=spec.name,
+                            mode=spec.mode, should_fail=spec.should_fail, uses_uvm=spec.uses_uvm,
+                            status="CRASH" if rc < 0 or rc >= 126 else "FAIL", returncode=rc,
+                            elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                            reason="coverage fixture setup failed",
+                            diagnostic=(detail if rc else problem) or "missing or empty coverage database",
+                            evidence={"stage": "seed_coverage"},
+                        )
                 if spec.sim_input is not None:
                     shutil.copyfile(spec.sim_input, Path(sim_cwd) / spec.sim_input.name)
                 proc = subprocess.run(
@@ -506,83 +566,65 @@ def run_one_test(
             diagnostic=diag,
         )
 
+    data = verdict.read_payload(proc.stdout)
+    errors = verdict.compiler_errors(data)
+    stdout = data.get("stdout", "")
+    if not isinstance(stdout, str):
+        stdout = ""
+    evidence = {
+        "source_sha256": hashlib.sha256(spec.abs_path.read_bytes()).hexdigest(),
+        "input_sha256": [hashlib.sha256(f.read_bytes()).hexdigest() for f in spec.files],
+        "schema": data.get("schema"),
+        "backend": data.get("backend"),
+        "verdict": data.get("verdict"),
+        "stop_reason": data.get("stop_reason"),
+        "assertions_passed": data.get("assertions_passed"),
+        "assertions_failed": data.get("assertions_failed"),
+        "first_assertion_failure": data.get("first_assertion_failure"),
+        "markers": stdout.count(":assert:"),
+        "expected_markers": spec.expected_markers,
+        "transcript_sha256": hashlib.sha256(stdout.encode()).hexdigest(),
+    }
+    if errors:
+        first = errors[0]
+        diag = f"{first['code']}: {first['message']}"
+        evidence["first_error"] = {k: first.get(k) for k in ("code", "message", "location")}
+    elif data:
+        diag = first_diag_line(stdout, proc.stderr)
+
+    problem = ""
     if spec.should_fail:
-        # A failed log expression can mean an incorrect result from an accepted
-        # program. Require the compiler or simulator itself to reject the input.
-        if rc == 1 or (spec.mode == "simulation" and rc == 2):
-            return TestResult(
-                chapter=spec.chapter,
-                rel_path=spec.rel_path,
-                name=spec.name,
-                mode=spec.mode,
-                should_fail=True,
-                uses_uvm=spec.uses_uvm,
-                status="PASS",
-                returncode=rc,
-                elapsed_ms=elapsed_ms,
-                reason="expected failure rejected cleanly",
-                diagnostic=diag,
-            )
-        return TestResult(
-            chapter=spec.chapter,
-            rel_path=spec.rel_path,
-            name=spec.name,
-            mode=spec.mode,
-            should_fail=True,
-            uses_uvm=spec.uses_uvm,
-            status="FAIL",
-            returncode=rc,
-            elapsed_ms=elapsed_ms,
-            reason=(
-                f"false accept on should_fail test ({spec.should_fail_because or 'should_fail=1'})"
-                if rc == 0 else f"unexpected exit on should_fail test (rc={rc})"
-            ),
-            diagnostic=diag,
-        )
-
-    # Expected pass
-    if rc != 0:
-        return TestResult(
-            chapter=spec.chapter,
-            rel_path=spec.rel_path,
-            name=spec.name,
-            mode=spec.mode,
-            should_fail=False,
-            uses_uvm=spec.uses_uvm,
-            status="FAIL",
-            returncode=rc,
-            elapsed_ms=elapsed_ms,
-            reason=f"non-zero exit (rc={rc})",
-            diagnostic=diag,
-        )
-
-    if spec.mode == "simulation":
-        sim_ok, sim_reason = check_svtests_sim_log(proc.stdout)
-        if not sim_ok:
-            return TestResult(
-                chapter=spec.chapter,
-                rel_path=spec.rel_path,
-                name=spec.name,
-                mode=spec.mode,
-                should_fail=False,
-                uses_uvm=spec.uses_uvm,
-                status="FAIL",
-                returncode=rc,
-                elapsed_ms=elapsed_ms,
-                reason=sim_reason,
-                diagnostic=sim_reason,
-            )
+        problem = verdict.rejection_error(spec, rc, data)
+    elif rc:
+        problem = f"non-zero exit (rc={rc})"
+    elif spec.mode != "simulation":
+        if errors != []:
+            problem = "expected clean compiler diagnostics"
+    else:
+        problem = verdict.run_error(data, "scalar")
+        if not problem and spec.require_native_assertion and not data["assertions_passed"]:
+            problem = "no native assertion was observed"
+        if not problem and spec.require_uvm_summary:
+            for level in ("ERROR", "FATAL"):
+                if re.findall(rf"^UVM_{level}\s*:\s*(\d+)\s*$", stdout, re.M) != ["0"]:
+                    problem = f"expected one zero UVM_{level} report count"
+                    break
+        if not problem:
+            _, problem = check_svtests_sim_log(stdout, spec.expected_markers)
 
     return TestResult(
         chapter=spec.chapter,
         rel_path=spec.rel_path,
         name=spec.name,
         mode=spec.mode,
-        should_fail=False,
+        should_fail=spec.should_fail,
         uses_uvm=spec.uses_uvm,
-        status="PASS",
+        status="FAIL" if problem else "PASS",
         returncode=rc,
         elapsed_ms=elapsed_ms,
+        reason=problem,
+        diagnostic=(diag if (errors or rc) and diag else problem) if problem else "",
+        evidence=evidence,
     )
 
 
@@ -679,6 +721,8 @@ def summarize_results(
             "sim_pass": sum(1 for x in results if x.mode == "simulation" and x.status == "PASS"),
         },
         "chapters": chapters_summary,
+        "results": [asdict(r) for r in results],
+        "svpp_sha256": hashlib.sha256(svpp_bin.read_bytes()).hexdigest(),
         "top_failure_buckets": top_buckets,
         "failures": [
             {
@@ -810,8 +854,8 @@ def render_markdown_scoreboard(
             "## Methodology & Honesty Rules",
             "",
             "1. **Zero skipped hard cases:** Every `.sv` test across `chapter-5` through `chapter-26` in the local `sv-tests` corpus is executed and counted.",
-            "2. **Execution modes:** Tests whose `:type:` includes `simulation` execute with `sv++ --max-time 100000` and verify all `:assert:` lines printed to stdout. Preprocessing-only tests use `sv++ check --preprocess-only`. Parsing and elaboration tests use `sv++ check`.",
-            "3. **Negative tests:** Tests tagged `:should_fail: 1` or `:should_fail_because:` pass **only** on a compiler rejection (exit 1) or simulation failure (exit 2). A log comparison alone cannot establish rejection.",
+            "2. **Execution modes:** Tests whose `:type:` includes `simulation` require a completed structured outcome and validate expected log markers. Preprocessing-only tests use `sv++ check --preprocess-only`. Parsing and elaboration tests use `sv++ check`.",
+            "3. **Negative tests:** Tests tagged `:should_fail: 1` or `:should_fail_because:` require a structured error at the expected phase (compile by default). A log comparison alone cannot establish rejection.",
             "4. **UVM-tagged tests:** Chapter 16 and Chapter 18 include 92 tests tagged `:tags: ... uvm`; these are run against `sv++`'s built-in `share/uvm/uvm_pkg.sv` (`-I share/uvm`). Both overall and non-UVM pass rates are reported above.",
             "5. **Zero-crash / zero-hang invariant:** Any signal termination (`rc < 0` or `rc >= 126`) is counted as `CRASH`; any wall-clock expiration is counted as `TIMEOUT` and fails the harness exit status.",
             "",
@@ -939,7 +983,8 @@ def main() -> int:
     if args.reviewed_fixtures and tests_root is None:
         parser.error("--reviewed-fixtures requires an external corpus")
     has_in_repo = args.in_repo_dir.is_dir() and any(args.in_repo_dir.rglob("*.sv"))
-    if tests_root is None and not has_in_repo:
+    local_only = args.smoke or args.chapter == ["in-repo"]
+    if tests_root is None and not (has_in_repo and local_only):
         skipped_payload = {
             "schema": "svpp.ieee_conformance/1",
             "skipped": True,
@@ -953,7 +998,7 @@ def main() -> int:
         if args.json is not None:
             args.json.parent.mkdir(parents=True, exist_ok=True)
             args.json.write_text(json.dumps(skipped_payload, indent=2) + "\n", encoding="utf-8")
-        return 0
+        return 2
 
     chapters_filter = set(args.chapter) if args.chapter else None
     specs = discover_tests(
@@ -966,6 +1011,14 @@ def main() -> int:
         smoke_per_chapter=args.smoke_per_chapter,
     )
 
+    if not specs:
+        parser.error("no tests match the requested selection")
+    missing = (chapters_filter or set()) - {s.chapter for s in specs}
+    if missing:
+        parser.error("no tests selected for chapter(s): " + ", ".join(sorted(missing)))
+    if len({(s.chapter, s.rel_path) for s in specs}) != len(specs):
+        parser.error("duplicate case identity in selection")
+
     t0 = time.monotonic()
     results: list[TestResult] = []
     corrections = {}
@@ -976,7 +1029,7 @@ def main() -> int:
             else:
                 from ieee_review import prepare
             try:
-                corrections = prepare(specs, Path(work), args.svpp, args.timeout)
+                corrections = prepare(specs, Path(work))
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 parser.error(str(exc))
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
@@ -1044,9 +1097,7 @@ def main() -> int:
                 file=sys.stderr,
             )
 
-    if tot["crash"] > 0 or tot["timeout"] > 0:
-        return 1
-    return 0
+    return int(tot["pass"] != tot["total"])
 
 
 if __name__ == "__main__":

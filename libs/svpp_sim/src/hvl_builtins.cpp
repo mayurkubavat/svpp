@@ -73,7 +73,7 @@ Logic4 Kernel::Impl::AllocInitialLocalValue(const ir::LocalSlotMeta& m) {
         hvl_heap.AllocQueue(m.hvl_elem_width, m.hvl_elem_signed, m.hvl_elem_is_string,
                             m.queue_capacity,
                             m.class_id.IsValid() || m.hvl_elem_kind != ir::HvlKind::kNone,
-                            m.embedded_handle_offsets),
+                            m.embedded_handle_offsets, m.elem_queue_capacity),
         false);
   }
   if (m.hvl_kind == ir::HvlKind::kDynArray) {
@@ -84,7 +84,7 @@ Logic4 Kernel::Impl::AllocInitialLocalValue(const ir::LocalSlotMeta& m) {
                                m.fixed_array_size, outer_4s, m.fixed_array_lo,
                                m.fixed_array_descending,
                                m.class_id.IsValid() || m.hvl_elem_kind != ir::HvlKind::kNone,
-                               m.embedded_handle_offsets),
+                               m.embedded_handle_offsets, m.elem_queue_capacity),
         false);
   }
   if (m.hvl_kind == ir::HvlKind::kAssocArray) {
@@ -92,7 +92,8 @@ Logic4 Kernel::Impl::AllocInitialLocalValue(const ir::LocalSlotMeta& m) {
         64,
         hvl_heap.AllocAssocArray(m.hvl_elem_width, m.hvl_elem_signed, m.hvl_key_is_string,
                                  m.class_id.IsValid() || m.hvl_elem_kind != ir::HvlKind::kNone,
-                                 m.hvl_key_class_id.IsValid(), m.embedded_handle_offsets),
+                                 m.hvl_key_class_id.IsValid(), m.embedded_handle_offsets,
+                                 m.hvl_elem_is_string, m.elem_queue_capacity),
         false);
   }
   return m.init_val;
@@ -545,7 +546,7 @@ bool Kernel::Impl::InitObjectFields(const ir::SimDesign& design, const StateBuff
           fm.elem_width, fm.elem_signed, fm.hvl_elem_is_string, fm.fixed_array_size, outer_4s,
           fm.fixed_array_lo, fm.fixed_array_descending,
           fm.class_id.IsValid() || fm.hvl_elem_kind != ir::HvlKind::kNone,
-          fm.embedded_handle_offsets);
+          fm.embedded_handle_offsets, fm.elem_queue_capacity);
       if (dh == 0u) {
         ReportHeapLimitIfExceeded();
         return false;
@@ -557,7 +558,7 @@ bool Kernel::Impl::InitObjectFields(const ir::SimDesign& design, const StateBuff
       const uint32_t qh = hvl_heap.AllocQueue(
           fm.elem_width, fm.elem_signed, fm.hvl_elem_is_string, fm.queue_capacity,
           fm.class_id.IsValid() || fm.hvl_elem_kind != ir::HvlKind::kNone,
-          fm.embedded_handle_offsets);
+          fm.embedded_handle_offsets, fm.elem_queue_capacity);
       if (auto* obj = hvl_heap.GetObject(oid); obj != nullptr) {
         obj->fields[i] = HvlValue::FromHandle(qh);
       }
@@ -565,7 +566,8 @@ bool Kernel::Impl::InitObjectFields(const ir::SimDesign& design, const StateBuff
       const uint32_t ah =
           hvl_heap.AllocAssocArray(fm.elem_width, fm.elem_signed, fm.hvl_key_is_string,
                                    fm.class_id.IsValid() || fm.hvl_elem_kind != ir::HvlKind::kNone,
-                                   fm.hvl_key_class_id.IsValid(), fm.embedded_handle_offsets);
+                                   fm.hvl_key_class_id.IsValid(), fm.embedded_handle_offsets,
+                                   fm.hvl_elem_is_string, fm.elem_queue_capacity);
       if (auto* obj = hvl_heap.GetObject(oid); obj != nullptr) {
         obj->fields[i] = HvlValue::FromHandle(ah);
       }
@@ -657,9 +659,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalShallowCopyObject(const ir::SimDesign& d
       const auto ah = static_cast<uint32_t>(copied_fields[i].bits.ToU64().value_or(0));
       if (const auto* src_aa = hvl_heap.GetAssocArray(ah); src_aa != nullptr) {
         const auto copy_aa = *src_aa;
-        const uint32_t new_ah =
-            hvl_heap.AllocAssocArray(copy_aa.elem_width, copy_aa.elem_signed, copy_aa.key_is_string,
-                                     copy_aa.elem_is_handle, copy_aa.key_is_handle);
+        const uint32_t new_ah = hvl_heap.AllocAssocArray(
+            copy_aa.elem_width, copy_aa.elem_signed, copy_aa.key_is_string, copy_aa.elem_is_handle,
+            copy_aa.key_is_handle, copy_aa.elem_handle_offsets, copy_aa.elem_string,
+            copy_aa.elem_max_bound);
         if (auto* dst_aa = hvl_heap.GetAssocArray(new_ah); dst_aa != nullptr) {
           dst_aa->int_map = copy_aa.int_map;
           dst_aa->str_map = copy_aa.str_map;

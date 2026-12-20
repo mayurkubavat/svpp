@@ -276,7 +276,7 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
                                          const ir::HvlMethodCallIrStmt& node,
                                          std::vector<Logic4>& locals, uint64_t now,
                                          uint32_t rec_depth) {
-  const EvalVal recv = EvalExpr(design, state, *node.receiver, locals, now, rec_depth + 1);
+  const EvalVal recv = EvalHvlStmtReceiver(design, state, node, locals, now, rec_depth + 1);
   const ir::HvlKind rkind = InferReceiverHvlKind(design, *node.receiver);
   const auto h = static_cast<uint32_t>(recv.logic.ToU64().value_or(0));
 
@@ -347,12 +347,7 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
   }
 
   if (rkind == ir::HvlKind::kQueue) {
-    uint32_t qh = h;
-    if (qh == 0u &&
-        (node.method == "push_back" || node.method == "push_front" || node.method == "insert")) {
-      qh = EnsureNestedQueueHandle(design, state, *node.receiver, locals, now, rec_depth);
-    }
-    if (auto st = ExecQueueBuiltinStmt(design, state, qh, node, locals, now, SourceLoc::Unknown(),
+    if (auto st = ExecQueueBuiltinStmt(design, state, h, node, locals, now, SourceLoc::Unknown(),
                                        rec_depth);
         !st.has_value()) {
       runtime_error = st.error();

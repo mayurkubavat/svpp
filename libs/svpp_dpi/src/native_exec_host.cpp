@@ -8,6 +8,7 @@
 // =============================================================================
 
 #include <fmt/format.h>
+#include <yyjson.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -19,8 +20,10 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -58,16 +61,87 @@ std::string RunCommandCapture(const std::string& cmd, int& exit_code) {
     return out;
   }
   std::array<char, 512> buf{};
-  while (std::fgets(buf.data(), static_cast<int>(buf.size()), pipe) != nullptr) {
-    out += buf.data();
+  while (const size_t n = std::fread(buf.data(), 1, buf.size(), pipe)) {
+    out.append(buf.data(), n);
   }
+  const bool read_error = std::ferror(pipe) != 0;
 #ifdef _WIN32
   exit_code = _pclose(pipe);
 #else
   const int st = pclose(pipe);
-  exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : st;
+  exit_code = st >= 0 && WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 #endif
+  if (read_error) {
+    exit_code = -1;
+  }
   return out;
+}
+
+// Reject duplicate evidence fields rather than silently choosing the first.
+yyjson_val* UniqueField(yyjson_val* object, const char* field) {
+  if (!yyjson_is_obj(object)) {
+    return nullptr;
+  }
+  yyjson_val* result = nullptr;
+  yyjson_val* key = nullptr;
+  yyjson_val* value = nullptr;
+  size_t index = 0;
+  size_t count = 0;
+  yyjson_obj_foreach(object, index, count, key, value) {
+    if (yyjson_equals_str(key, field)) {
+      if (result != nullptr) {
+        return nullptr;
+      }
+      result = value;
+    }
+  }
+  return result;
+}
+
+// The portfolio can include an inconclusive engine alongside the winner.
+// Check the top-level result, process exit, model and winning run together.
+bool ValidSecReport(const std::string& out, int rc, const std::string& model) {
+  if ((rc != 20 && rc != 10) || out.find('\0') != std::string::npos) {
+    return false;
+  }
+  std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> doc(
+      yyjson_read(out.data(), out.size(), 0), yyjson_doc_free);
+  if (!doc) {
+    return false;
+  }
+  auto* root = yyjson_doc_get_root(doc.get());
+  const char* expected = rc == 20 ? "safe" : "unsafe";
+  auto* winner = UniqueField(root, "winner");
+  auto* runs = UniqueField(root, "runs");
+  if (!yyjson_equals_str(UniqueField(root, "schema"), "informal.check/1") ||
+      !yyjson_equals_strn(UniqueField(root, "model"), model.data(), model.size()) ||
+      !yyjson_equals_str(UniqueField(root, "verdict"), expected) || !yyjson_is_str(winner) ||
+      !yyjson_is_arr(runs)) {
+    return false;
+  }
+  bool matched = false;
+  bool kind_seen = false;
+  bool bmc_seen = false;
+  for (size_t i = 0; i < yyjson_arr_size(runs); ++i) {
+    auto* run = yyjson_arr_get(runs, i);
+    auto* engine = UniqueField(run, "engine");
+    auto* verdict = UniqueField(run, "verdict");
+    const bool kind = yyjson_equals_str(engine, "informal-kind");
+    const bool bmc = yyjson_equals_str(engine, "informal-bmc");
+    if ((!kind && !bmc) || (kind && kind_seen) || (bmc && bmc_seen)) {
+      return false;
+    }
+    kind_seen |= kind;
+    bmc_seen |= bmc;
+    if (yyjson_equals_str(verdict, "unknown")) {
+      continue;
+    }
+    if (!yyjson_equals_str(verdict, expected)) {
+      return false;
+    }
+    matched |= yyjson_equals_strn(winner, yyjson_get_str(engine), yyjson_get_len(engine));
+  }
+  return matched;
 }
 
 }  // namespace
@@ -290,15 +364,20 @@ Result<SecValidationResult> RunInformalSecValidation(const ir::SimDesign& design
 
   std::filesystem::path solver = informal_bin;
   if (solver.empty()) {
-    const std::filesystem::path default_informal =
-        "/Users/mkubavat/Silicon/git/informal/target/release/informal";
-    if (std::filesystem::exists(default_informal)) {
-      solver = default_informal;
+    if (const char* configured = std::getenv("SVPP_INFORMAL_BIN");
+        configured != nullptr && configured[0] != '\0') {
+      solver = configured;
+    } else {
+      solver = "/Users/mkubavat/Silicon/git/informal/target/release/informal";
+      if (!std::filesystem::is_regular_file(solver, ec)) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kRuntime, "informal binary not found (set SVPP_INFORMAL_BIN)"));
+      }
     }
   }
-  if (solver.empty() || !std::filesystem::exists(solver)) {
-    return std::unexpected(Error::Make(ErrorCode::kRuntime,
-                                       "informal binary not found for SEC translation validation"));
+  if (!std::filesystem::is_regular_file(solver, ec)) {
+    return std::unexpected(Error::Make(
+        ErrorCode::kRuntime, fmt::format("invalid informal executable: {}", solver.string())));
   }
 
   const std::string cmd =
@@ -306,11 +385,14 @@ Result<SecValidationResult> RunInformalSecValidation(const ir::SimDesign& design
                   QuoteShellArg(solver), QuoteShellArg(miter_path));
   int rc = 0;
   const std::string out = RunCommandCapture(cmd, rc);
-  const bool is_safe = (out.find(R"("verdict": "safe")") != std::string::npos || rc == 20);
-  const bool is_unsafe = (out.find(R"("verdict": "unsafe")") != std::string::npos || rc == 10);
+  if (!ValidSecReport(out, rc, miter_path.string())) {
+    return std::unexpected(Error::Make(
+        ErrorCode::kRuntime, fmt::format("invalid or inconclusive informal SEC report (rc={}): {}",
+                                         rc, out.substr(0, 1024))));
+  }
   return SecValidationResult{
-      .equivalent = is_safe && !is_unsafe,
-      .counterexample_found = is_unsafe,
+      .equivalent = rc == 20,
+      .counterexample_found = rc == 10,
       .solver_used = solver.string(),
       .solver_output = out,
       .miter_path = miter_path,

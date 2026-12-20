@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -18,8 +17,18 @@ def replace_once(text: str, old: str, new: str) -> str:
     return text.replace(old, new, 1)
 
 
+# Each pair removes a masking issue while keeping the tested construct illegal.
+NEGATIVE_REPAIRS = {
+    "vectored_net": ("logic vectored [15:0] a = 0;", "wire vectored [15:0] a;"),
+    "stream_lifetime": ("int d = {<<", "automatic int d = {<<"),
+    "named_production": ("zero2 :", "zero :"),
+}
+
+
 def amend(text: str, action: str, lines: list[int]) -> str:
     """Preserve assertion values, operands and design logic."""
+    if action in NEGATIVE_REPAIRS:
+        return replace_once(text, *NEGATIVE_REPAIRS[action])
     if action == "explicit_static":
         parts = text.splitlines(keepends=True)
         if not lines or len(set(lines)) != len(lines):
@@ -45,7 +54,7 @@ def amend(text: str, action: str, lines: list[int]) -> str:
     raise ValueError(f"unknown fixture action {action!r}")
 
 
-def prepare(specs: list[TestSpec], directory: Path, binary: Path, timeout: float) -> dict:
+def prepare(specs: list[TestSpec], directory: Path) -> dict:
     """Reject stale inputs and never convert a negative test to a positive one."""
     manifest = json.loads(Path(__file__).with_name("ieee_fixtures.json").read_text(encoding="utf-8"))
     applied = {}
@@ -54,23 +63,22 @@ def prepare(specs: list[TestSpec], directory: Path, binary: Path, timeout: float
         if entry is None:
             continue
         source = spec.abs_path.read_bytes()
-        if spec.should_fail or hashlib.sha256(source).hexdigest() != entry["sha256"]:
+        digest = hashlib.sha256(source).hexdigest()
+        # sv-tests f0c58e9 includes fixes for three old cases. Run these exact
+        # sources unchanged and exclude them from the correction count.
+        if not spec.should_fail and digest == entry.get("upstream_fixed_sha256"):
+            continue
+        if spec.should_fail != (entry["action"] in NEGATIVE_REPAIRS) or digest != entry["sha256"]:
             raise ValueError(f"fixture changed, review required for {spec.rel_path}")
         work = directory / str(index)
         work.mkdir()
         action = entry["action"]
         if action == "seed_coverage":
-            # The fixture loads a cumulative database. Create a real one with the binary under test.
-            seed = work / "seed.sv"
-            seed.write_text("module seed; initial $finish; endmodule\n", encoding="utf-8")
-            db = work / "coverage.db"
-            subprocess.run(
-                [binary, "--cov-out", db, seed], cwd=work, capture_output=True,
-                timeout=timeout, check=True,
-            )
-            if db.stat().st_size == 0:
-                raise ValueError("empty seed coverage database")
-            spec.sim_input = db
+            # Run setup inside this test's timeout and result handling. A missing
+            # adapter must fail this one test without masking unrelated results.
+            if spec.mode != "simulation":
+                raise ValueError(f"coverage input requires a simulation for {spec.rel_path}")
+            spec.seed_coverage = True
         else:
             target = work / spec.abs_path.name
             revised = amend(source.decode("utf-8"), action, entry.get("lines", []))

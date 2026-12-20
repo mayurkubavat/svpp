@@ -310,13 +310,21 @@ void Lowerer::RegisterGlobalVars(std::span<const lang::ModuleItem> unit_items,
           .net_kind = NetKind::kVar,
           .hvl_kind = hk,
           .class_id = cid,
+          .enum_id = (hk == ir::HvlKind::kNone) ? RegisterEnumType(rt) : std::nullopt,
           .hvl_key_is_string = key_is_str,
           .hvl_key_class_id = key_cid,
           .hvl_key_enum_id = key_eid,
           .hvl_elem_is_string = (rt.kind == lang::BaseTypeKind::kString),
           .hvl_elem_is_real = is_real && hk != ir::HvlKind::kNone,
+          .hvl_elem_kind =
+              vd->unpacked_dims.size() == 1u && ClassifyHvlKind(rt, {}) == ir::HvlKind::kProcess
+                  ? ir::HvlKind::kProcess
+                  : LookupInnerElemHvlKind(vd->type, vd->unpacked_dims, std::nullopt),
           .hvl_elem_width = rt.width,
           .hvl_elem_signed = rt.is_signed,
+          .queue_capacity = QueueCapacity(
+              *EffectiveUnpackedDims(vd->type, &vd->unpacked_dims, std::nullopt), scopes_.size()),
+          .elem_queue_capacity = InnerQueueCapacity(vd->type, vd->unpacked_dims, std::nullopt),
           .is_port = false,
           .is_inout = false,
           .init_val = std::move(init_val),
@@ -325,6 +333,9 @@ void Lowerer::RegisterGlobalVars(std::span<const lang::ModuleItem> unit_items,
           .is_real = is_real && hk == ir::HvlKind::kNone,
           .is_shortreal = rt.is_shortreal,
       });
+      if (vd->unpacked_dims.size() == 1u) {
+        BindStaticProcessArray(design_.signals.back(), vd->unpacked_dims[0], scopes_.size());
+      }
       pmap.emplace(vd->name, sid);
       if (needs_init) {
         global_inits_.push_back({.decl = vd, .signal = sid, .pkg_name = is_unit ? "" : pname});

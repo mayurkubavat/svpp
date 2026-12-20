@@ -729,7 +729,7 @@ endmodule
       << res->stdout_text;
 }
 
-TEST(SvppUvmConformanceFixesTest, CrvEnumConstantsAndUnconstrainedDiversity) {
+[[nodiscard]] svpp::frontend::CompileResult CompileCrvEnumCase() {
   constexpr const char* kSrc = R"sv(
 package crv_enum_pkg;
   typedef enum bit [2:0] {
@@ -779,18 +779,35 @@ endmodule
 
   svpp::frontend::CompileOptions copts;
   copts.features.enable_crv = true;
-  auto comp = svpp::frontend::CompileStringWithDiagnostics("crv_enum_div.sv", kSrc, copts);
+  return svpp::frontend::CompileStringWithDiagnostics("crv_enum_div.sv", kSrc, copts);
+}
+
+// The kernel must diagnose the missing solver even in builds that can attach one.
+TEST(SvppUvmConformanceFixesTest, CrvEnumRandomizeRequiresAttachedSolver) {
+  auto comp = CompileCrvEnumCase();
   ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
   svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_FALSE(res.has_value());
+  EXPECT_EQ(res.error().code, svpp::ErrorCode::kUnsupportedConstruct);
+  EXPECT_EQ(res.error().message,
+            "randomize() invoked without a ConstraintSolver attached (disabled in --sim-only mode "
+            "or built with SVPP_ENABLE_CRAVE=OFF)");
+}
+
 #ifdef SVPP_HAS_CRAVE
+TEST(SvppUvmConformanceFixesTest, CrvEnumConstantsAndUnconstrainedDiversity) {
+  auto comp = CompileCrvEnumCase();
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
   auto solver = svpp::crave_adapter::CreateCraveSolver(svpp::crave_adapter::CraveOptions{
       .backend = svpp::crave_adapter::CraveBackend::kZ3, .seed = 12345});
   kernel.SetConstraintSolver(solver.get());
-#endif
   auto res = kernel.Run();
   ASSERT_TRUE(res.has_value()) << res.error().message;
   EXPECT_NE(res->stdout_text.find("CHK:crv=1:1:8:5:3"), std::string::npos) << res->stdout_text;
 }
+#endif
 
 TEST(SvppUvmConformanceFixesTest, StringCastFromIntegralAndStringConversions) {
   constexpr const char* kSrc = R"sv(
@@ -1447,6 +1464,104 @@ endmodule
       << res->stdout_text;
 }
 
+TEST(SvppUvmConformanceFixesTest, NestedQueuePushEvaluatesIndexOnce) {
+  constexpr const char* kSrc = R"sv(
+class queue_box;
+  longint q[0:2][$];
+endclass
+
+module top;
+  queue_box boxes[2];
+  int receivers;
+  longint fixed_q[0:2][$];
+  longint dyn_q[][$];
+  longint assoc_q[int][$];
+  int count;
+
+  function automatic int choose();
+    receivers = receivers + 1;
+    return 0;
+  endfunction
+
+  function automatic int key();
+    int n;
+    n = count;
+    count = count + 1;
+    return n;
+  endfunction
+
+  function automatic void add_one();
+    dyn_q[key()].push_front(42);
+  endfunction
+
+  initial begin
+    dyn_q = new[3];
+    count = 0;
+    fixed_q[key()].push_back(41);
+    $display("CHK:fixed=%0d:%0d:%0d", count, fixed_q[0].size(), fixed_q[1].size());
+    count = 0;
+    add_one();
+    $display("CHK:dyn=%0d:%0d:%0d", count, dyn_q[0].size(), dyn_q[1].size());
+    count = 0;
+    assoc_q[key()].insert(0, 43);
+    $display("CHK:assoc=%0d:%0d:%0d", count, assoc_q[0].size(), assoc_q[1].size());
+    count = 0;
+    fixed_q[key()].push_back(44);
+    $display("CHK:values=%0d:%0d:%0d:%0d:%0d", count, fixed_q[0][0], dyn_q[0][0],
+             assoc_q[0][0], fixed_q[0][1]);
+    boxes[0] = new();
+    receivers = 0;
+    count = 0;
+    boxes[choose()].q[key()].push_back(45);
+    $display("CHK:receiver=%0d:%0d:%0d", receivers, count, boxes[0].q[0][0]);
+    $finish;
+  end
+endmodule
+)sv";
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("nested_queue_index.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  for (const char* check : {"CHK:fixed=1:1:0", "CHK:dyn=1:1:0", "CHK:assoc=1:1:0",
+                            "CHK:values=1:41:42:43:44", "CHK:receiver=1:1:45"}) {
+    EXPECT_NE(res->stdout_text.find(check), std::string::npos) << res->stdout_text;
+  }
+}
+
+TEST(SvppUvmConformanceFixesTest, UnknownNestedQueueIndexDoesNotSelectZero) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  longint fixed_q[0:2][$];
+  longint dyn_q[][$];
+  logic [3:0] k;
+
+  function automatic void add_one();
+    dyn_q[k].push_front(99);
+  endfunction
+
+  initial begin
+    dyn_q = new[3];
+    fixed_q[0].push_back(11);
+    dyn_q[0].push_back(12);
+    k = 4'b00x0;
+    fixed_q[k].push_back(99);
+    k = 4'b0z00;
+    add_one();
+    $display("CHK:unknown=%0d:%0d:%0d:%0d", fixed_q[0].size(), dyn_q[0].size(),
+             fixed_q[0][0], dyn_q[0][0]);
+    $finish;
+  end
+endmodule
+)sv";
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("nested_queue_unknown.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:unknown=1:1:11:12"), std::string::npos) << res->stdout_text;
+}
+
 TEST(SvppUvmConformanceFixesTest, ClassMethodAssignPatternFormalArgHintAndLeftAlignFmt) {
   constexpr const char* kSrc = R"sv(
 typedef struct {
@@ -1598,6 +1713,178 @@ endmodule
   EXPECT_NE(out.find("CHK:uvm2020_cfg=writable_a:1"), std::string::npos) << out;
   EXPECT_EQ(out.find("UVM_WARNING"), std::string::npos) << out;
   EXPECT_EQ(out.find("UVM_ERROR"), std::string::npos) << out;
+}
+
+TEST(SvppUvmConformanceFixesTest, NestedBoundedQueueEnforcesCapacityAcrossFixedDynAndAssoc) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  longint fixed_q[0:2][$:1];
+  longint dyn_q[][$:1];
+  longint assoc_q[int][$:1];
+  initial begin
+    dyn_q = new[3];
+    fixed_q[0].push_back(1);
+    fixed_q[0].push_back(2);
+    fixed_q[0].push_back(3);
+    fixed_q[0].push_front(4);
+    dyn_q[0].push_back(1);
+    dyn_q[0].push_back(2);
+    dyn_q[0].push_back(3);
+    dyn_q[0].push_front(4);
+    assoc_q[0].push_back(1);
+    assoc_q[0].push_back(2);
+    assoc_q[0].push_back(3);
+    assoc_q[0].push_front(4);
+    $display("CHK:bounded=%0d:%0d:%0d:%0d:%0d:%0d",
+             fixed_q[0].size(), fixed_q[0][1],
+             dyn_q[0].size(), dyn_q[0][1],
+             assoc_q[0].size(), assoc_q[0][1]);
+    $finish;
+  end
+endmodule
+)sv";
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("nested_bounded_queue.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:bounded=2:1:2:1:2:1"), std::string::npos)
+      << res->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, FixedArrayOfStringQueuesPreservesValues) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  string fixed_sq[0:2][$];
+  string assoc_sq[int][$];
+  initial begin
+    fixed_sq[0].push_back("blue");
+    fixed_sq[2].push_back("red");
+    assoc_sq[5].push_back("green");
+    $display("CHK:sq=%0s:%0s:%0s", fixed_sq[0][0], fixed_sq[2].pop_front(), assoc_sq[5][0]);
+    $finish;
+  end
+endmodule
+)sv";
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("fixed_string_queues.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:sq=blue:red:green"), std::string::npos) << res->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, MultiDimForeachOnRawAndTypedefAssocAndNestedQueues) {
+  constexpr const char* kSrc = R"sv(
+typedef longint unit_q_t[$];
+package p_fe;
+  typedef longint pkg_q_t[$];
+endpackage
+
+module top;
+  typedef longint mod_q_t[$];
+  longint raw_aa[int][$];
+  mod_q_t mod_aa[int];
+  unit_q_t unit_aa[int];
+  p_fe::pkg_q_t pkg_aa[int];
+  longint fixed_q[0:1][$];
+  longint s_raw, s_mod, s_unit, s_pkg, s_fix;
+  initial begin
+    raw_aa[23].push_back(21); raw_aa[23].push_back(22); raw_aa[17].push_back(11);
+    mod_aa[23].push_back(21); mod_aa[23].push_back(22); mod_aa[17].push_back(11);
+    unit_aa[23].push_back(21); unit_aa[23].push_back(22); unit_aa[17].push_back(11);
+    pkg_aa[23].push_back(21); pkg_aa[23].push_back(22); pkg_aa[17].push_back(11);
+    fixed_q[0].push_back(5); fixed_q[1].push_back(7); fixed_q[1].push_back(9);
+    foreach (raw_aa[i, j]) s_raw += raw_aa[i][j];
+    foreach (mod_aa[i, j]) s_mod += mod_aa[i][j];
+    foreach (unit_aa[i, j]) s_unit += unit_aa[i][j];
+    foreach (pkg_aa[i, j]) s_pkg += pkg_aa[i][j];
+    foreach (fixed_q[i, j]) s_fix += fixed_q[i][j];
+    $display("CHK:fe=%0d:%0d:%0d:%0d:%0d", s_raw, s_mod, s_unit, s_pkg, s_fix);
+    $finish;
+  end
+endmodule
+)sv";
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("multidim_foreach_nested.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:fe=54:54:54:54:21"), std::string::npos) << res->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, StaticClassAndPackageEnumNameMethod) {
+  constexpr const char* kSrc = R"sv(
+package modes_pkg;
+  typedef enum {ALL_ACTIVE, ONE_ACTIVE, ANY_ACTIVE, NO_MODE} mode_t;
+  mode_t pkg_mode = ONE_ACTIVE;
+endpackage
+
+package mon_pkg;
+  import modes_pkg::*;
+  class monitor_c;
+    static protected mode_t m_mode = ANY_ACTIVE;
+    extern static task check_mode();
+  endclass
+  task monitor_c::check_mode();
+    mode_t copy;
+    string label;
+    copy = m_mode;
+    label = m_mode.name();
+    $display("CHK:enum=%0d:%s:%s:%s:%s", copy, copy.name(), m_mode.name(), label, pkg_mode.name());
+  endtask
+endpackage
+
+module top;
+  import mon_pkg::*;
+  initial begin
+    monitor_c::check_mode();
+    $finish;
+  end
+endmodule
+)sv";
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("static_enum_name.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:enum=2:ANY_ACTIVE:ANY_ACTIVE:ANY_ACTIVE:ONE_ACTIVE"),
+            std::string::npos)
+      << res->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, UnknownIndexIgnoredForDynArrayAssocArrayAndString) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  int da[];
+  int aa[int];
+  string s;
+  logic [3:0] xidx;
+  int rd_da, rd_aa;
+  byte rd_ch;
+  initial begin
+    da = new[2];
+    da[0] = 11;
+    da[1] = 22;
+    aa[0] = 33;
+    s = "AB";
+    xidx = 4'b00x0;
+    da[xidx] = 99;
+    aa[xidx] = 88;
+    rd_da = da[xidx];
+    rd_aa = aa[xidx];
+    rd_ch = s[xidx];
+    $display("CHK:xidx=%0d:%0d:%0d:%0d:%0d", da[0], aa[0], rd_da, rd_aa, rd_ch);
+    $finish;
+  end
+endmodule
+)sv";
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("unknown_index_safety.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:xidx=11:33:0:0:0"), std::string::npos) << res->stdout_text;
 }
 
 }  // namespace

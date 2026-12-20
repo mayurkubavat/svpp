@@ -4,6 +4,18 @@
 
 ## Current Milestone
 
+**External solver evidence**
+
+- Set `SVPP_INFORMAL_BIN` to the solver executable for the sequential equivalence test. An explicit path passed to the API takes priority. Missing configured paths fail the test.
+- The checker requires the reported model, winning engine, top-level verdict and process exit to agree. Its positive and negative controls compare two copies of the same IR and a planted bit flip. Independent equivalence of generated native code remains open.
+
+**Indexed process handles, nested queue conformance, static enum `.name()`, and UVM objection drains**
+
+- Preserve the declared element type when an indexed process receives a method call. Fixed module arrays and one-dimensional package and static class arrays retain their bounds and initialize each handle to null. The [runtime notes](docs/internals/03-sim-only-hvl-runtime.md#indexed-process-handles) describe dispatch and the timing regression.
+- Single-evaluation nested queue receiver resolution (`EvalHvlStmtReceiver` + `EvalHvlIndexRead(..., create_queue)`), `elem_queue_capacity` / `elem_max_bound` propagation across `SimSignal`/`LocalSlotMeta`/`ClassFieldMeta`/`HvlNewIrExpr`/`HvlHeap`/`CloneContainerIfNeeded`/`checkpoint_hvl.cpp`, fixed arrays of string queues (`outer_is_fixed_unpacked` + `elem_is_handle`-first initialization in `AllocDynArray`), raw and typedef multidimensional `foreach` (`ValidateForeachTargetDims` + `LowerForeachStmt`), static class and package enum `.name()` metadata (`enum_id` in `RegisterClassStaticField` and `RegisterGlobalVars`), and `X`/`Z` index guards across queues, dynamic arrays, associative arrays, and strings.
+- The process tests cover a side-effecting key, an unaffected sibling, ascending and descending bounds, suspend, resume and await. The UVM differential test checks that a raise at time 15 cancels a drain due at 20. A new drop at 17 starts a fresh ten-unit drain, so check and report must run at 27 on both backends and both bundled libraries.
+- The missing-solver test checks the unsupported-construct code and diagnostic on every build. The enum constraints and randomization diversity test requires an attached solver and runs when the optional constraint adapter is enabled.
+
 **IEEE 1800-2023 SVA Runtime Control Tasks, Vacuity Accounting, Abort Operators & `disable iff`, Procedural Blocking `expect`, Deferred Immediate Assertions & Procedural `checker`/`let` (`libs/svpp_{ir,frontend,sim}/`, `tests/sim/`):**
 
 - **§20.11–§20.12 Assertion Control Tasks & §16.14.8 Vacuity (`lower_sva_control.cpp`, `kernel_sva_control.cpp`, `kernel_sva*.cpp`):** Added `$asserton`/`$assertoff`/`$assertkill`/`$assertpasson`/`$assertpassoff`/`$assertfailon`/`$assertfailoff`/`$assertnonvacuouson`/`$assertvacuousoff`/`$assertcontrol` with hierarchy/level/type/directive filtering and separate vacuous vs. non-vacuous pass accounting across overlapping concurrent attempts.

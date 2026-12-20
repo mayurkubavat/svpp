@@ -55,6 +55,18 @@ Each procedural thread lives in `Kernel::Impl::procs` (indexed by `ProcessId`):
 - `fork..join` and `fork..join_any` suspend the parent with `waiting_fork = true`. When any child empties its `frames` stack, `NotifyForkChildFinished` wakes the parent once the `join` (all in group) or `join_any` (first in group) condition is met.
 - `disable fork` calls `DisableDescendants(pid)` recursively, marking descendant threads `finished = true` and purging their `ProcessId` from every `HvlHeap` event/semaphore/mailbox wait queue via `HvlHeap::CancelWaiter`.
 
+### Indexed process handles
+
+IEEE 1800-2023 §9.7 defines the process methods used here. For a declaration such as `process pending[int]`, the receiver of `pending[key()].kill()` is the selected process. The numeric handle alone cannot identify its type because different runtime tables can reuse an integer ID.
+
+The frontend records the declared element kind on signal and field metadata. It carries the kind through `HvlIndexReadIrExpr::elem_kind` for collection reads. For fixed module arrays of processes, `SimArray` stores the element kind and a null initial value for each 64-bit slot. An `ArrayReadExpr` selects a process once the number of supplied indices matches the number of declared dimensions.
+
+Package variables and static class members resolve through a `SignalId`. For a one-dimensional fixed array of processes, `SimSignal` retains the element count, lower bound and direction in `fixed_array_size`, `fixed_array_lo` and `fixed_array_descending`. The kernel allocates that many null handles in the same array store used by automatic variables. The regression checks an ascending package declaration and a descending class declaration, leaves two slots null, kills distinct processes and awaits a surviving sibling.
+
+`Kernel::Impl::InferReceiverHvlKind` reads this metadata without evaluating the index. The expression evaluator reads the key once, even if calling the key function changes state. The process regression increments a counter in that function, checks `process::KILLED` on the intended child, and verifies that a sibling still runs.
+
+The [UVM differential regression](../../tests/sim/svpp_uvm_diff_test.cpp) exercises the same path through an objection. The first drop at time 10 starts a ten-unit drain. Raising the objection at 15 must cancel that process. The drop at 17 starts a new drain. The test requires both check and report at 27, normal completion, and zero UVM errors and fatals under each bundled UVM library. A transcript ending at 20 identifies the earlier drain waking after cancellation.
+
 ---
 
 ## 4. Preponed `#1step` Clocking Sampling

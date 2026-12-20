@@ -48,9 +48,10 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
     } else if (s.hvl_kind == ir::HvlKind::kQueue) {
       init = Logic4::FromU64(
           64,
-          impl_->hvl_heap.AllocQueue(
-              s.hvl_elem_width, s.hvl_elem_signed, s.hvl_elem_is_string, s.queue_capacity,
-              s.class_id.IsValid() || s.hvl_elem_kind != ir::HvlKind::kNone, elem_offs),
+          impl_->hvl_heap.AllocQueue(s.hvl_elem_width, s.hvl_elem_signed, s.hvl_elem_is_string,
+                                     s.queue_capacity,
+                                     s.class_id.IsValid() || s.hvl_elem_kind != ir::HvlKind::kNone,
+                                     elem_offs, s.elem_queue_capacity),
           false);
     } else if (s.hvl_kind == ir::HvlKind::kDynArray) {
       const bool outer_4s = (s.hvl_elem_kind != ir::HvlKind::kNone) ? false : s.hvl_elem_four_state;
@@ -59,15 +60,17 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
           impl_->hvl_heap.AllocDynArray(
               s.hvl_elem_width, s.hvl_elem_signed, s.hvl_elem_is_string, s.fixed_array_size,
               outer_4s, s.fixed_array_lo, s.fixed_array_descending,
-              s.class_id.IsValid() || s.hvl_elem_kind != ir::HvlKind::kNone, elem_offs),
+              s.class_id.IsValid() || s.hvl_elem_kind != ir::HvlKind::kNone, elem_offs,
+              s.elem_queue_capacity),
           false);
     } else if (s.hvl_kind == ir::HvlKind::kAssocArray) {
-      init = Logic4::FromU64(64,
-                             impl_->hvl_heap.AllocAssocArray(
-                                 s.hvl_elem_width, s.hvl_elem_signed, s.hvl_key_is_string,
-                                 s.class_id.IsValid() || s.hvl_elem_kind != ir::HvlKind::kNone,
-                                 s.hvl_key_class_id.IsValid(), elem_offs),
-                             false);
+      init = Logic4::FromU64(
+          64,
+          impl_->hvl_heap.AllocAssocArray(
+              s.hvl_elem_width, s.hvl_elem_signed, s.hvl_key_is_string,
+              s.class_id.IsValid() || s.hvl_elem_kind != ir::HvlKind::kNone,
+              s.hvl_key_class_id.IsValid(), elem_offs, s.hvl_elem_is_string, s.elem_queue_capacity),
+          false);
     }
     (void)state_.AddSignal(s.width, s.is_signed, s.four_state, init);
   }

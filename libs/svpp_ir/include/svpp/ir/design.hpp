@@ -169,7 +169,8 @@ struct SimSignal {
   uint32_t hvl_elem_width = 32;
   bool hvl_elem_signed = true;
   bool hvl_elem_four_state = false;
-  uint32_t queue_capacity = 0;  ///< Declared upper bound plus one, zero if unbounded.
+  uint32_t queue_capacity = 0;       ///< Declared upper bound plus one, zero if unbounded.
+  uint32_t elem_queue_capacity = 0;  ///< Inner queue bound plus one for nested `T a[...][$:N]`.
   uint32_t fixed_array_size = 0;
   int64_t fixed_array_lo = 0;
   bool fixed_array_descending = false;
@@ -201,6 +202,7 @@ struct SimArray {
   uint32_t elem_width = 1;
   bool elem_signed = false;
   bool elem_four_state = true;
+  HvlKind hvl_elem_kind = HvlKind::kNone;
   std::vector<ArrayDimInfo> dims;
   uint32_t total_elems = 0;
   Logic4 elem_init = Logic4::AllX(1);
@@ -547,6 +549,7 @@ struct HvlNewIrExpr {
   bool elem_signed = false;
   bool elem_is_string = false;
   bool elem_is_handle = false;
+  uint32_t elem_max_bound = 0;
   bool is_shallow_copy = false;  ///< True for IEEE 1800-2023 §8.12 shallow copy (`b = new a;`).
 };
 
@@ -562,8 +565,9 @@ struct HvlIndexReadIrExpr {
   std::optional<uint32_t> local_slot;
   IrExprPtr handle_expr;  ///< Optional dynamic base expression (e.g. `obj.arr[i]`).
   HvlKind kind = HvlKind::kQueue;
-  HvlKind elem_kind = HvlKind::kNone;  ///< Inner container kind (e.g. assoc array of queues).
-  bool elem_is_real = false;           ///< True when indexing a dynamic array/queue of `real`.
+  HvlKind elem_kind =
+      HvlKind::kNone;         ///< Kind after indexing, including process handles and nested queues.
+  bool elem_is_real = false;  ///< True when indexing a dynamic array/queue of `real`.
   IrExprPtr key_expr;
 };
 
@@ -1253,6 +1257,7 @@ struct LocalSlotMeta {
   bool hvl_elem_is_real = false;
   HvlKind hvl_elem_kind = HvlKind::kNone;
   uint32_t queue_capacity = 0;
+  uint32_t elem_queue_capacity = 0;
   uint32_t fixed_array_size = 0;
   int64_t fixed_array_lo = 0;
   bool fixed_array_descending = false;
@@ -1285,6 +1290,7 @@ struct ClassFieldMeta {
   bool is_array = false;
   bool is_dynamic_array = false;
   uint32_t queue_capacity = 0;
+  uint32_t elem_queue_capacity = 0;
   uint32_t fixed_array_size = 0;
   int64_t fixed_array_lo = 0;
   bool fixed_array_descending = false;

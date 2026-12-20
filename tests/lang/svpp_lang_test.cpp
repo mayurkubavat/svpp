@@ -118,12 +118,13 @@ class packet;
   randc bit [3:0] id;
   rand bit [7:0] payload[4];
   bit [7:0] limit;
+  rand bit [1:0] region;
 
   constraint c_addr {
     addr inside {[8'h10:8'h7F], 8'hFF};
     soft addr == 8'h20;
     addr dist { 8'h10 := 3, [8'h20:8'h2F] :/ 5 };
-    solve id before addr;
+    solve region before addr;
     (id == 4'h0) -> { addr == 8'h10; }
     (id == 4'h1) <-> (addr == 8'hFF);
     if (limit > 0) {
@@ -155,17 +156,58 @@ endmodule
   const auto* cls = std::get_if<ClassDecl>(&cu->unit_items[0].node);
   ASSERT_NE(cls, nullptr);
   EXPECT_EQ(cls->name, "packet");
-  ASSERT_EQ(cls->fields.size(), 4u);
+  ASSERT_EQ(cls->fields.size(), 5u);
   EXPECT_EQ(cls->fields[0].rand_qual, AstRandQual::kRand);
   EXPECT_EQ(cls->fields[1].rand_qual, AstRandQual::kRandc);
   EXPECT_EQ(cls->fields[2].rand_qual, AstRandQual::kRand);
   EXPECT_EQ(cls->fields[3].rand_qual, AstRandQual::kNone);
+  EXPECT_EQ(cls->fields[4].rand_qual, AstRandQual::kRand);
   ASSERT_EQ(cls->constraints.size(), 1u);
   EXPECT_EQ(cls->constraints[0].name, "c_addr");
   EXPECT_EQ(cls->constraints[0].items.size(), 9u);
 
   const auto elab = Elaborate(*cu);
   ASSERT_TRUE(elab.has_value()) << elab.error().Format();
+}
+
+TEST(ParserTest, ChecksPackedSelectionsOnVectoredNets) {
+  auto check = [](const std::string& assignment, bool valid) {
+    SourceManager sm;
+    const auto cu = ParseSourceString(
+        sm, "vectored.sv",
+        "module top; wire vectored [7:0] nets [0:1]; assign " + assignment + "; endmodule");
+    ASSERT_TRUE(cu.has_value()) << cu.error().Format();
+    const auto elab = Elaborate(*cu);
+    ASSERT_EQ(elab.has_value(), valid) << assignment;
+    if (!valid) {
+      EXPECT_NE(elab.error().Format().find("vectored nets"), std::string::npos)
+          << elab.error().Format();
+    }
+  };
+  check("nets[1] = 8'h01", true);
+  check("nets[1][0] = 1'b1", false);
+  check("nets[0][4:3] = 2'b01", false);
+}
+
+TEST(ParserTest, RejectsRandcSolveBeforeDuringElaboration) {
+  SourceManager sm;
+  const FeatureFlags crv_on{.enable_crv = true, .enable_coverage = false};
+  const auto cu = ParseSourceString(sm, "randc_solve.sv", R"(
+class packet;
+  rand bit [7:0] addr;
+  randc bit [3:0] id;
+  constraint c_order { solve id before addr; }
+endclass
+module top;
+  packet p;
+endmodule
+)",
+                                    {}, crv_on);
+  ASSERT_TRUE(cu.has_value()) << cu.error().Format();
+  const auto elab = Elaborate(*cu);
+  ASSERT_FALSE(elab.has_value());
+  EXPECT_NE(elab.error().Format().find("randc variable cannot appear in solve"), std::string::npos)
+      << elab.error().Format();
 }
 
 TEST(ParserTest, ParsesFunctionalCoverageWhenEnabled) {

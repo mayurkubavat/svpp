@@ -348,6 +348,25 @@ uint32_t Lowerer::QueueCapacity(std::span<const lang::RangeDim> dims, size_t sid
   return static_cast<uint32_t>(*last + 1);
 }
 
+uint32_t Lowerer::InnerQueueCapacity(const lang::DataType& dt,
+                                     const lang::CompactVector<lang::RangeDim>& var_udims,
+                                     std::optional<size_t> sidx) const {
+  const size_t eval_sidx = sidx.value_or(0);
+  if (!var_udims.empty()) {
+    if (var_udims.size() >= 2u) {
+      return QueueCapacity(std::span<const lang::RangeDim>(var_udims).subspan(1u), eval_sidx);
+    }
+    if (const auto* td_udims = LookupTypedefUnpackedDims(dt, sidx);
+        td_udims != nullptr && !td_udims->empty()) {
+      return QueueCapacity(*td_udims, eval_sidx);
+    }
+  } else if (const auto* td_udims = LookupTypedefUnpackedDims(dt, sidx);
+             td_udims != nullptr && td_udims->size() >= 2u) {
+    return QueueCapacity(std::span<const lang::RangeDim>(*td_udims).subspan(1u), eval_sidx);
+  }
+  return 0u;
+}
+
 Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
                                           ScopeId parent_scope,
                                           std::optional<size_t> parent_ctx_idx,
@@ -565,22 +584,23 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
   }
 
   // The SDK flattens queue dimensions without retaining the upper bound.
-  // Evaluate it in this instance so parameter overrides affect the capacity.
+  // Evaluate outer and nested bounds in this instance so parameter overrides apply.
   if (inst.decl) {
     for (const auto& item : inst.decl->items) {
       const auto* decl = std::get_if<lang::VarDecl>(&item.node);
-      if (!decl || decl->unpacked_dims.empty()) {
-        continue;
-      }
-      const auto& dim = decl->unpacked_dims.front();
-      if (dim.kind != lang::RangeDim::Kind::kQueue || !dim.msb) {
+      if (!decl) {
         continue;
       }
       const auto sid_it = scopes_[ctx_idx].signals.find(decl->name);
-      if (sid_it != scopes_[ctx_idx].signals.end()) {
-        design_.signals[sid_it->second.Index()].queue_capacity =
-            QueueCapacity(decl->unpacked_dims, ctx_idx);
+      if (sid_it == scopes_[ctx_idx].signals.end()) {
+        continue;
       }
+      auto& sig = design_.signals[sid_it->second.Index()];
+      const auto* eff_udims = EffectiveUnpackedDims(decl->type, &decl->unpacked_dims, ctx_idx);
+      if (eff_udims != nullptr && !eff_udims->empty()) {
+        sig.queue_capacity = QueueCapacity(*eff_udims, ctx_idx);
+      }
+      sig.elem_queue_capacity = InnerQueueCapacity(decl->type, decl->unpacked_dims, ctx_idx);
     }
   }
 
@@ -623,11 +643,22 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
       inner_hvl_kind = ir::HvlKind::kAssocArray;
     }
   }
+  if (inner_hvl_kind == ir::HvlKind::kNone && ctx.elab != nullptr && ctx.elab->decl != nullptr) {
+    for (const auto& item : ctx.elab->decl->items) {
+      if (const auto* decl = std::get_if<lang::VarDecl>(&item.node);
+          decl != nullptr && decl->name == esig.name) {
+        inner_hvl_kind = LookupInnerElemHvlKind(decl->type, decl->unpacked_dims, ctx_idx);
+        break;
+      }
+    }
+  }
   uint32_t fixed_arr_sz = 0u;
   int64_t fixed_arr_lo = 0;
   bool fixed_arr_desc = false;
-  if (!esig.unpacked_dims.empty() && hvl_kind == ir::HvlKind::kNone &&
-      inner_hvl_kind != ir::HvlKind::kNone) {
+  const bool outer_is_fixed_unpacked =
+      !esig.unpacked_dims.empty() && (esig.unpacked_dims[0].kind == lang::RangeDim::Kind::kRange ||
+                                      esig.unpacked_dims[0].kind == lang::RangeDim::Kind::kSize);
+  if (outer_is_fixed_unpacked && inner_hvl_kind != ir::HvlKind::kNone) {
     const lang::ResolvedUnpackedDim& d0 = esig.unpacked_dims[0];
     hvl_kind = ir::HvlKind::kDynArray;
     fixed_arr_sz = std::max<uint32_t>(1u, d0.count);
@@ -635,7 +666,10 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
     fixed_arr_desc = (d0.left > d0.right);
   }
 
-  if (!esig.unpacked_dims.empty() && hvl_kind == ir::HvlKind::kNone) {
+  // Fixed dimensions retain the element kind, unlike queues and associative arrays.
+  // Allocate a slot per process handle so bounds, indexing and null initialization are preserved.
+  const bool process_elem = hvl_kind == ir::HvlKind::kProcess;
+  if (!esig.unpacked_dims.empty() && (hvl_kind == ir::HvlKind::kNone || process_elem)) {
     const ArrayId aid(static_cast<uint32_t>(design_.arrays.size()));
     std::vector<ir::ArrayDimInfo> dims;
     uint32_t total = 1;
@@ -648,12 +682,15 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
         .scope = ctx.scope_id,
         .name = esig.name,
         .full_path = full_path,
-        .elem_width = esig.type.width,
-        .elem_signed = esig.type.is_signed,
-        .elem_four_state = esig.type.four_state,
+        .elem_width = process_elem ? 64u : esig.type.width,
+        .elem_signed = !process_elem && esig.type.is_signed,
+        .elem_four_state = !process_elem && esig.type.four_state,
+        .hvl_elem_kind = hvl_kind,
         .dims = std::move(dims),
         .total_elems = total,
-        .elem_init = ComputeStructDefaultInit(nullptr, esig.type, ctx_idx, esig.name),
+        .elem_init = process_elem
+                         ? Logic4::Zero(64, false)
+                         : ComputeStructDefaultInit(nullptr, esig.type, ctx_idx, esig.name),
         .loc = esig.loc,
     });
     design_.scopes[ctx.scope_id.Index()].arrays.push_back(aid);
@@ -722,7 +759,10 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
       .hvl_elem_is_string = (esig.type.kind == lang::BaseTypeKind::kString),
       .hvl_elem_is_real =
           (esig.type.kind == lang::BaseTypeKind::kReal && hvl_kind != ir::HvlKind::kNone),
-      .hvl_elem_kind = inner_hvl_kind,
+      .hvl_elem_kind = esig.unpacked_dims.size() == 1u &&
+                               ClassifyHvlKind(esig.type, {}, ctx_idx) == ir::HvlKind::kProcess
+                           ? ir::HvlKind::kProcess
+                           : inner_hvl_kind,
       .hvl_elem_width = esig.type.width,
       .hvl_elem_signed = esig.type.is_signed,
       .hvl_elem_four_state = esig.type.four_state,

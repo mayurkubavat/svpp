@@ -433,6 +433,9 @@ class Lowerer {
                                                           const std::string& pkg_ctx);
   std::optional<ArrayId> LookupFrameArray(size_t sidx, const std::string& name,
                                           const LocalFrameBuilder* fb) const;
+  Result<ir::ArrayDimInfo> FixedArrayBounds(const lang::RangeDim& dim, size_t sidx,
+                                            SourceLoc loc) const;
+  void BindStaticProcessArray(ir::SimSignal& signal, const lang::RangeDim& dim, size_t sidx);
   Result<bool> BindBlockArray(const lang::VarDecl& var, lang::ResolvedType type, size_t sidx,
                               LocalFrameBuilder& fb, ir::BlockIrStmt& block);
   Result<ir::IrExprPtr> LowerArrayField(const lang::AssignPatternExpr& pattern,
@@ -692,6 +695,9 @@ class Lowerer {
   Result<uint32_t> IndexedPartWidth(const lang::Expr& width, size_t sidx) const;
   Result<int64_t> EvalStaticI64(const lang::Expr& e, size_t sidx) const;
   uint32_t QueueCapacity(std::span<const lang::RangeDim> dims, size_t sidx) const;
+  uint32_t InnerQueueCapacity(const lang::DataType& dt,
+                              const lang::CompactVector<lang::RangeDim>& var_udims,
+                              std::optional<size_t> sidx) const;
   uint32_t InferAstExprWidth(const lang::Expr& e, size_t sidx, const LocalFrameBuilder* fb) const;
   [[nodiscard]] uint32_t LookupPackedElemWidth(const lang::Expr& base, std::optional<size_t> sidx,
                                                const LocalFrameBuilder* fb) const;

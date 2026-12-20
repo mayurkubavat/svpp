@@ -45,7 +45,8 @@
   },
   "chapter-7/unions/tagged/basic.sv": {
     "sha256": "b5946fba5214354912546dc03d66fdf3551e600a4bd6eec029745d22193c27cb",
-    "action": "quote_pattern"
+    "action": "quote_pattern",
+    "upstream_fixed_sha256": "b1e9e3f1c909258f63a80ab2801563997e4b1c74ed96edda2cef586c281d994b"
   },
   "chapter-8/8.7--constructor.sv": {
     "sha256": "cf5962c48f7cbde9689de8f3c6541a270a63ef1d01a6e134db2bb3d1f2f4e6f4",
@@ -63,7 +64,8 @@
   },
   "chapter-9/9.4.2--event_control_sim_minimal.sv": {
     "sha256": "6f878737b2c4e4811cbed7280fb34408b36183be1263e07e91b48797dfa002df",
-    "action": "arm_waiter"
+    "action": "arm_waiter",
+    "upstream_fixed_sha256": "72c7993b56a6adbd00ddb6d5be6eb0b6d07cab222527d76cfe1e73d2e056a6db"
   },
   "chapter-11/11.4.14.3--unpack_stream-sim.sv": {
     "sha256": "8032ef34b771c073072d72c30c3fe4520bca3be633b4a626b08de9bc17f38b4d",
@@ -275,6 +277,19 @@
   },
   "chapter-21/21.3--ungetc.sv": {
     "sha256": "d08a924ead24905ee121f21e3fa58547cf82021321f8a5450d739e2d48fb0035",
-    "action": "readable_file"
+    "action": "readable_file",
+    "upstream_fixed_sha256": "daafc4b873628060f107ff92f1f2a46de59c7f62155c384c2bde9a99e7b4cfa2"
+  },
+  "chapter-6/6.9.2--vector_vectored_inv.sv": {
+    "sha256": "9caab15b7a9f2cd1f79c1eff19006f63706c579a51dedaa1ee0565069069a332",
+    "action": "vectored_net"
+  },
+  "chapter-11/11.4.14.3--unpack_stream_inv.sv": {
+    "sha256": "204d0a064d5ddffe1b66a89671241a850149d833dc403951df8938731a33c52d",
+    "action": "stream_lifetime"
+  },
+  "chapter-18/18.17.3--case-production-statements_0_fail.sv": {
+    "sha256": "c28caffeb05e37f29f9620e9a8fb07c7b5e97b3586cf99dc282352b6cf1b53a8",
+    "action": "named_production"
   }
 }

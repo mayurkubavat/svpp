@@ -19,6 +19,7 @@ target_link_libraries(svpp_dpi
     svpp::sim
   PRIVATE
     fmt::fmt
+    yyjson::yyjson
     ${CMAKE_DL_LIBS}
 )
 

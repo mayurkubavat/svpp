@@ -556,13 +556,22 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                   lit != fb->slot_by_name.end()) {
                 const ir::LocalSlotMeta& lmeta = (*fb->slots)[lit->second];
                 if (is_hvl_coll(lmeta.hvl_kind)) {
+                  // hvl_elem_kind tracks nested containers for foreach. A single dimension
+                  // instead selects the base type recorded when the local was bound.
+                  auto elem_kind = lmeta.hvl_elem_kind;
+                  if (const auto type = fb->type_by_name.find(aid->name);
+                      elem_kind == ir::HvlKind::kNone && lmeta.hvl_kind != ir::HvlKind::kString &&
+                      type != fb->type_by_name.end() &&
+                      ClassifyHvlKind(type->second, {}, sidx) == ir::HvlKind::kProcess) {
+                    elem_kind = ir::HvlKind::kProcess;
+                  }
                   SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
                                         LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
                   return std::make_unique<ir::IrExpr>(ir::IrExpr{
                       .node = ir::HvlIndexReadIrExpr{.handle_sig = SignalId::Invalid(),
                                                      .local_slot = lit->second,
                                                      .kind = lmeta.hvl_kind,
-                                                     .elem_kind = lmeta.hvl_elem_kind,
+                                                     .elem_kind = elem_kind,
                                                      .elem_is_real = lmeta.hvl_elem_is_real,
                                                      .key_expr = std::move(ke)},
                       .loc = expr.loc,

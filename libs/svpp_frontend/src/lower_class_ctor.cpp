@@ -619,6 +619,7 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
     hn.elem_signed = s.hvl_elem_signed;
     hn.elem_is_string = s.hvl_elem_is_string;
     hn.elem_is_handle = s.class_id.IsValid() || s.hvl_elem_kind != ir::HvlKind::kNone;
+    hn.elem_max_bound = s.elem_queue_capacity;
   } else if (const auto* ll = std::get_if<ir::LocalLval>(&lhs.target);
              ll != nullptr && fb != nullptr && ll->slot < fb->slots->size()) {
     const ir::LocalSlotMeta& lm = (*fb->slots)[ll->slot];
@@ -630,6 +631,7 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
     hn.elem_signed = lm.hvl_elem_signed;
     hn.elem_is_string = lm.hvl_elem_is_string;
     hn.elem_is_handle = lm.class_id.IsValid() || lm.hvl_elem_kind != ir::HvlKind::kNone;
+    hn.elem_max_bound = lm.elem_queue_capacity;
   } else if (const auto* ofl = std::get_if<ir::ObjFieldLval>(&lhs.target); ofl != nullptr) {
     const ir::ClassFieldMeta* fmeta = nullptr;
     if (const auto* mem = std::get_if<lang::MemberExpr>(&lhs_ast.node); mem != nullptr) {
@@ -663,6 +665,7 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
       hn.elem_signed = fmeta->elem_signed;
       hn.elem_is_string = fmeta->hvl_elem_is_string;
       hn.elem_is_handle = fmeta->class_id.IsValid() || fmeta->hvl_elem_kind != ir::HvlKind::kNone;
+      hn.elem_max_bound = fmeta->elem_queue_capacity;
     }
   } else if (lhs.class_id.IsValid()) {
     hn.kind = (ne.array_size != nullptr) ? ir::HvlKind::kDynArray : lhs.hvl_kind;
@@ -1194,7 +1197,44 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
   }
 
   const uint32_t idx_slot = fb->AddSlot(iter_name, int_rt, Logic4::Zero(32, true));
-  SVPP_ASSIGN_OR_RETURN(ir::IrStmtPtr body_s, LowerStmt(*node.body, sidx, fb, pkg_ctx));
+  ir::IrStmtPtr body_s;
+  if (node.loop_vars.size() >= 2u && !node.loop_vars[1].empty()) {
+    ir::HvlKind outer_hk = ir::HvlKind::kDynArray;
+    ir::HvlKind inner_hk = ir::HvlKind::kQueue;
+    if (const auto* sr = std::get_if<ir::SignalReadExpr>(&arr_e->node);
+        sr != nullptr && sr->signal.IsValid() && sr->signal.Index() < design_.signals.size()) {
+      const ir::SimSignal& s = design_.signals[sr->signal.Index()];
+      outer_hk = s.hvl_kind;
+      if (s.hvl_elem_kind != ir::HvlKind::kNone) {
+        inner_hk = s.hvl_elem_kind;
+      }
+    } else if (const auto* lr = std::get_if<ir::LocalReadExpr>(&arr_e->node);
+               lr != nullptr && lr->slot < fb->slots->size()) {
+      const ir::LocalSlotMeta& lm = (*fb->slots)[lr->slot];
+      outer_hk = lm.hvl_kind;
+      if (lm.hvl_elem_kind != ir::HvlKind::kNone) {
+        inner_hk = lm.hvl_elem_kind;
+      }
+    }
+    const uint32_t j_slot = fb->AddSlot(node.loop_vars[1], int_rt, Logic4::Zero(32, true));
+    SVPP_ASSIGN_OR_RETURN(ir::IrStmtPtr inner_body, LowerStmt(*node.body, sidx, fb, pkg_ctx));
+    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr outer_arr,
+                          LowerExpr(*node.array_expr, sidx, fb, nullptr, pkg_ctx));
+    auto outer_elem = std::make_unique<ir::IrExpr>(ir::IrExpr{
+        .node = ir::HvlIndexReadIrExpr{.handle_expr = std::move(outer_arr),
+                                       .kind = outer_hk,
+                                       .elem_kind = inner_hk,
+                                       .key_expr = std::make_unique<ir::IrExpr>(ir::IrExpr{
+                                           .node = ir::LocalReadExpr{.slot = idx_slot,
+                                                                     .width = 32,
+                                                                     .is_signed = true,
+                                                                     .four_state = false},
+                                           .loc = loc})},
+        .loc = loc});
+    body_s = build_index_for(j_slot, std::move(outer_elem), std::move(inner_body));
+  } else {
+    SVPP_ASSIGN_OR_RETURN(body_s, LowerStmt(*node.body, sidx, fb, pkg_ctx));
+  }
   fb->slot_by_name = std::move(saved_slots);
   fb->type_by_name = std::move(saved_types);
   return build_index_for(idx_slot, std::move(arr_e), std::move(body_s));

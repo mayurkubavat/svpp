@@ -12,7 +12,7 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
                                        ProcessId pid, const ir::IrStmt* cur_stmt,
                                        const ir::HvlMethodCallIrStmt& node, uint64_t now,
                                        bool& suspended) {
-  const EvalVal recv = EvalExpr(design, state, *node.receiver, procs[pid.Index()].locals, now, 0);
+  const EvalVal recv = EvalHvlStmtReceiver(design, state, node, procs[pid.Index()].locals, now, 0);
   const ir::HvlKind rkind = InferReceiverHvlKind(design, *node.receiver);
   const auto h = static_cast<uint32_t>(recv.logic.ToU64().value_or(0));
 
@@ -175,13 +175,7 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
   }
 
   if (rkind == ir::HvlKind::kQueue) {
-    uint32_t qh = h;
-    if (qh == 0u &&
-        (node.method == "push_back" || node.method == "push_front" || node.method == "insert")) {
-      qh = EnsureNestedQueueHandle(design, state, *node.receiver, procs[pid.Index()].locals, now,
-                                   0);
-    }
-    return ExecQueueBuiltinStmt(design, state, qh, node, procs[pid.Index()].locals, now,
+    return ExecQueueBuiltinStmt(design, state, h, node, procs[pid.Index()].locals, now,
                                 cur_stmt->loc, 0);
   }
 

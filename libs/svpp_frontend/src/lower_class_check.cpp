@@ -979,9 +979,14 @@ SignalId Lowerer::RegisterStaticLocalSignal(const lang::VarDecl& lv, const lang:
       .hvl_key_class_id = key_cid,
       .hvl_key_enum_id = key_eid,
       .hvl_elem_is_string = elem_is_str,
+      .hvl_elem_kind =
+          lv.unpacked_dims.size() == 1u && ClassifyHvlKind(lrt, {}, sidx) == ir::HvlKind::kProcess
+              ? ir::HvlKind::kProcess
+              : LookupInnerElemHvlKind(lv.type, lv.unpacked_dims, sidx),
       .hvl_elem_width = lrt.width,
       .hvl_elem_signed = lrt.is_signed,
       .queue_capacity = QueueCapacity(lv.unpacked_dims, sidx.value_or(0)),
+      .elem_queue_capacity = InnerQueueCapacity(lv.type, lv.unpacked_dims, sidx),
       .is_port = false,
       .is_inout = false,
       .init_val = std::move(init_val),
@@ -989,6 +994,9 @@ SignalId Lowerer::RegisterStaticLocalSignal(const lang::VarDecl& lv, const lang:
       .loc = lv.loc,
       .is_real = (lrt.kind == lang::BaseTypeKind::kReal) && hk == ir::HvlKind::kNone,
   });
+  if (lv.unpacked_dims.size() == 1u) {
+    BindStaticProcessArray(design_.signals.back(), lv.unpacked_dims[0], sidx.value_or(0));
+  }
   return ssid;
 }
 
