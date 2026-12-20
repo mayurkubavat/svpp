@@ -642,6 +642,9 @@ Result<ir::IrExprPtr> Lowerer::LowerCastExprExt(const lang::CastExpr& node,
     lang::ResolvedType rt = ResolveDataTypeFull(named_dt, sidx);
     if (rt.kind == lang::BaseTypeKind::kString) {
       cast.to_string = true;
+    } else if (rt.kind == lang::BaseTypeKind::kReal) {
+      cast.target_width = 64;
+      cast.to_real = true;
     } else {
       cast.target_width = rt.width;
       cast.target_signed = rt.is_signed;

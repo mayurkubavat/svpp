@@ -753,8 +753,26 @@ std::optional<ir::DisplayKind> SeverityTaskKind(std::string_view name) {
 Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::optional<size_t> sidx,
                                                LocalFrameBuilder* fb, const std::string& pkg_ctx) {
   // 0. `void'(expr);` — unwrap void cast statement (e.g. `void'(obj.randomize());`).
+  // IEEE 1800-2023 §6.24.2: `void'($cast(dst, src))` invokes the function form of `$cast` and
+  // discards its boolean return value without raising a runtime error on type/enum mismatch.
   if (const auto* cast = std::get_if<lang::CastExpr>(&expr.node);
       cast != nullptr && cast->target_type == "void" && cast->operand != nullptr) {
+    if (const auto* inner_call = std::get_if<lang::CallExpr>(&cast->operand->node);
+        inner_call != nullptr && inner_call->args.size() >= 2 && inner_call->args[0] != nullptr &&
+        inner_call->args[1] != nullptr) {
+      if (const auto* cid = std::get_if<lang::IdentExpr>(&inner_call->callee->node);
+          cid != nullptr && cid->name == "$cast") {
+        SVPP_ASSIGN_OR_RETURN(ir::IrLvalue dst, LowerLvalue(*inner_call->args[0], sidx, fb));
+        SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr src,
+                              LowerExpr(*inner_call->args[1], sidx, fb, nullptr, pkg_ctx));
+        return std::make_unique<ir::IrStmt>(ir::IrStmt{
+            .node =
+                ir::CastIrStmt{
+                    .dest = std::move(dst), .src = std::move(src), .silent_on_fail = true},
+            .loc = expr.loc,
+        });
+      }
+    }
     return LowerExprAsStmt(*cast->operand, sidx, fb, pkg_ctx);
   }
 
@@ -1127,13 +1145,21 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
           mc.receiver_lval = std::move(*rlv);
         }
         mc.method = mem->member;
+        std::optional<uint32_t> method_sub_id;
+        if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb);
+            cdef != nullptr) {
+          if (const auto mit = cdef->vtable.find(mem->member); mit != cdef->vtable.end()) {
+            method_sub_id = mit->second;
+          }
+        }
         const lang::ResolvedType* q_elem_hint =
-            (mem->member == "push_back" || mem->member == "push_front" || mem->member == "insert")
+            (!method_sub_id.has_value() &&
+             (mem->member == "push_back" || mem->member == "push_front" || mem->member == "insert"))
                 ? InferBaseStructType(*mem->base, sidx, fb)
                 : nullptr;
         SVPP_RETURN_IF_ERROR(LowerHvlCallArgs(call->args, sidx, fb, pkg_ctx, q_elem_hint,
                                               mem->member == "insert", expr.loc, mc.args,
-                                              mc.arg_lvals));
+                                              mc.arg_lvals, method_sub_id));
         return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(mc), .loc = expr.loc});
       }
     }
@@ -1162,14 +1188,14 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
         }
         return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(tc), .loc = expr.loc});
       }
-      if (cdef.vtable.contains(cid->name)) {
+      if (const auto vit = cdef.vtable.find(cid->name); vit != cdef.vtable.end()) {
         SVPP_RETURN_IF_ERROR(CheckMethodAccess(cdef, cid->name, expr.loc));
         ir::HvlMethodCallIrStmt mc;
         mc.receiver =
             std::make_unique<ir::IrExpr>(ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = expr.loc});
         mc.method = cid->name;
         SVPP_RETURN_IF_ERROR(LowerHvlCallArgs(call->args, sidx, fb, pkg_ctx, nullptr, false,
-                                              expr.loc, mc.args, mc.arg_lvals));
+                                              expr.loc, mc.args, mc.arg_lvals, vit->second));
         return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(mc), .loc = expr.loc});
       }
     }

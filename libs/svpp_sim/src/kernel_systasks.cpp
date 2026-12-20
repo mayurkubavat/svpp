@@ -513,7 +513,7 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
                 design, *mut_state_for_calls_, node.dest, src_v.logic,
                 src_v.is_string ? std::optional<std::string_view>(src_v.str) : std::nullopt, locals,
                 now, current_proc_);
-            if (!ok) {
+            if (!ok && !node.silent_on_fail) {
               runtime_error =
                   Error::Make(ErrorCode::kRuntime,
                               "$cast failed: incompatible runtime type or enum value", stmt.loc);
@@ -854,6 +854,11 @@ std::string Kernel::Impl::FormatDisplayArgs(const ir::SimDesign& design, const S
         ++p;
         continue;
       }
+      bool left_align = false;
+      if (p < fmt_str.size() && fmt_str[p] == '-') {
+        left_align = true;
+        ++p;
+      }
       bool has_width = false;
       bool leading_zero = false;
       uint32_t field_width = 0;
@@ -861,7 +866,7 @@ std::string Kernel::Impl::FormatDisplayArgs(const ir::SimDesign& design, const S
       uint32_t prec = 6u;
       if (p < fmt_str.size() && std::isdigit(static_cast<unsigned char>(fmt_str[p])) != 0) {
         has_width = true;
-        leading_zero = (fmt_str[p] == '0');
+        leading_zero = (!left_align && fmt_str[p] == '0');
         while (p < fmt_str.size() && std::isdigit(static_cast<unsigned char>(fmt_str[p])) != 0) {
           const auto d = static_cast<uint32_t>(fmt_str[p] - '0');
           if (field_width < 1024u) {
@@ -888,6 +893,9 @@ std::string Kernel::Impl::FormatDisplayArgs(const ir::SimDesign& design, const S
           return s;
         }
         const size_t pad_len = field_width - s.size();
+        if (left_align) {
+          return s + std::string(pad_len, ' ');
+        }
         const char pad_ch = leading_zero ? '0' : (is_decimal ? ' ' : '0');
         if (pad_ch == '0' && !s.empty() && s[0] == '-') {
           return "-" + std::string(pad_len, '0') + s.substr(1);
@@ -944,10 +952,17 @@ std::string Kernel::Impl::FormatDisplayArgs(const ir::SimDesign& design, const S
           break;
         case 's': {
           const auto text = arg.is_string ? arg.str : FormatPackedString(arg.logic, has_width);
-          if (field_width > text.size()) {
-            out.append(field_width - text.size(), ' ');
+          if (left_align) {
+            out += text;
+            if (field_width > text.size()) {
+              out.append(field_width - text.size(), ' ');
+            }
+          } else {
+            if (field_width > text.size()) {
+              out.append(field_width - text.size(), ' ');
+            }
+            out += text;
           }
-          out += text;
           break;
         }
         case 'p':

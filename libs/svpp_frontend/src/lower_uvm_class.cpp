@@ -432,6 +432,18 @@ void Lowerer::RegisterClassStaticField(ir::SimClassDef& def, const lang::VarDecl
     }
   }
 
+  std::vector<ir::StructFieldInfo> sfields;
+  sfields.reserve(frt.struct_fields.size());
+  for (const lang::ResolvedStructField& sf : frt.struct_fields) {
+    sfields.push_back(ir::StructFieldInfo{
+        .name = sf.name,
+        .lsb_offset = sf.lsb_offset,
+        .width = sf.width,
+        .is_signed = sf.is_signed,
+        .four_state = sf.four_state,
+        .is_real = sf.is_real,
+    });
+  }
   const SignalId ssid(static_cast<uint32_t>(design_.signals.size()));
   design_.signals.push_back(ir::SimSignal{
       .id = ssid,
@@ -453,6 +465,7 @@ void Lowerer::RegisterClassStaticField(ir::SimClassDef& def, const lang::VarDecl
       .hvl_elem_width = elem_w,
       .hvl_elem_signed = elem_sg,
       .init_val = std::move(init_val),
+      .struct_fields = std::move(sfields),
       .loc = f.loc,
       .is_real = is_real && hk == ir::HvlKind::kNone,
       .is_shortreal = frt.is_shortreal,
@@ -509,8 +522,7 @@ Status Lowerer::EmitClassStaticInitProcess() {
     if (const auto* ne = std::get_if<lang::NewExpr>(&vd->init->node); ne != nullptr) {
       SVPP_ASSIGN_OR_RETURN(rhs, LowerNewExpr(*ne, lhs, *vd->init, sidx, &fb, pname, vd->loc));
     } else if (IsCollectionLiteral(*vd->init, lhs.hvl_kind)) {
-      SVPP_ASSIGN_OR_RETURN(rhs,
-                            LowerCollectionLiteral(*vd->init, lhs, sidx, &fb, pname, vd->loc));
+      SVPP_ASSIGN_OR_RETURN(rhs, LowerCollectionLiteral(*vd->init, lhs, sidx, &fb, pname, vd->loc));
     } else {
       SVPP_ASSIGN_OR_RETURN(rhs, LowerExpr(*vd->init, sidx, &fb, nullptr, pname));
     }
@@ -922,7 +934,8 @@ std::optional<Lowerer::AssocKeyInfo> Lowerer::TryResolveAssocArrayExpr(
     }
     return AssocKeyInfo{.is_string = s.hvl_key_is_string,
                         .key_class_id = s.hvl_key_class_id,
-                        .key_enum_id = s.hvl_key_enum_id};
+                        .key_enum_id = s.hvl_key_enum_id,
+                        .elem_kind = s.hvl_elem_kind};
   };
   auto from_field = [](const ir::ClassFieldMeta& fm) -> std::optional<AssocKeyInfo> {
     if (fm.hvl_kind != ir::HvlKind::kAssocArray) {
@@ -930,7 +943,8 @@ std::optional<Lowerer::AssocKeyInfo> Lowerer::TryResolveAssocArrayExpr(
     }
     return AssocKeyInfo{.is_string = fm.hvl_key_is_string,
                         .key_class_id = fm.hvl_key_class_id,
-                        .key_enum_id = fm.hvl_key_enum_id};
+                        .key_enum_id = fm.hvl_key_enum_id,
+                        .elem_kind = fm.hvl_elem_kind};
   };
   if (const auto* id = std::get_if<lang::IdentExpr>(&expr.node); id != nullptr) {
     if (!id->scope_chain.empty() || !id->package_scope.empty()) {
@@ -947,7 +961,8 @@ std::optional<Lowerer::AssocKeyInfo> Lowerer::TryResolveAssocArrayExpr(
         if (m.hvl_kind == ir::HvlKind::kAssocArray) {
           return AssocKeyInfo{.is_string = m.hvl_key_is_string,
                               .key_class_id = m.hvl_key_class_id,
-                              .key_enum_id = m.hvl_key_enum_id};
+                              .key_enum_id = m.hvl_key_enum_id,
+                              .elem_kind = m.hvl_elem_kind};
         }
         return std::nullopt;
       }

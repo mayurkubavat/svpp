@@ -717,7 +717,8 @@ Status Lowerer::LowerHvlCallArgs(const std::vector<lang::ExprPtr>& ast_args,
                                  const std::string& pkg_ctx, const lang::ResolvedType* elem_hint,
                                  bool insert_shift, SourceLoc loc,
                                  std::vector<ir::IrExprPtr>& out_args,
-                                 std::vector<std::optional<ir::IrLvalue>>& out_lvals) {
+                                 std::vector<std::optional<ir::IrLvalue>>& out_lvals,
+                                 std::optional<uint32_t> callee_sub_id) {
   for (size_t ai = 0; ai < ast_args.size(); ++ai) {
     const lang::ExprPtr& a = ast_args[ai];
     if (a == nullptr) {
@@ -725,7 +726,11 @@ Status Lowerer::LowerHvlCallArgs(const std::vector<lang::ExprPtr>& ast_args,
       out_lvals.emplace_back(std::nullopt);
       continue;
     }
-    const lang::ResolvedType* ah = insert_shift ? (ai == 1u ? elem_hint : nullptr) : elem_hint;
+    const lang::ResolvedType* ah =
+        callee_sub_id.has_value() ? LookupSubprogramArgType(*callee_sub_id, ai) : nullptr;
+    if (ah == nullptr) {
+      ah = insert_shift ? (ai == 1u ? elem_hint : nullptr) : elem_hint;
+    }
     SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae, LowerExpr(*a, sidx, fb, ah, pkg_ctx));
     out_args.push_back(std::move(ae));
     if (auto lv = LowerLvalue(*a, sidx, fb); lv.has_value()) {

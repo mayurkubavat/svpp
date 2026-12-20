@@ -149,7 +149,8 @@ const MailboxSlot* HvlHeap::GetMailbox(uint32_t handle) const noexcept {
 }
 
 uint32_t HvlHeap::AllocQueue(uint32_t elem_width, bool elem_signed, bool elem_string,
-                             uint32_t max_bound, bool elem_is_handle) {
+                             uint32_t max_bound, bool elem_is_handle,
+                             std::vector<uint32_t> elem_handle_offsets) {
   if (!TryAccountBytes(sizeof(QueueSlot))) {
     return 0u;
   }
@@ -159,6 +160,7 @@ uint32_t HvlHeap::AllocQueue(uint32_t elem_width, bool elem_signed, bool elem_st
       .elem_string = elem_string,
       .elem_is_handle = elem_is_handle,
       .max_bound = max_bound,
+      .elem_handle_offsets = std::move(elem_handle_offsets),
       .elems = {},
   };
   uint32_t id = 0u;
@@ -192,7 +194,8 @@ const QueueSlot* HvlHeap::GetQueue(uint32_t handle) const noexcept {
 
 uint32_t HvlHeap::AllocDynArray(uint32_t elem_width, bool elem_signed, bool elem_string,
                                 uint32_t fixed_size, bool elem_four_state, int64_t index_lo,
-                                bool index_descending, bool elem_is_handle) {
+                                bool index_descending, bool elem_is_handle,
+                                std::vector<uint32_t> elem_handle_offsets) {
   const uint64_t cost = sizeof(DynArraySlot) + static_cast<uint64_t>(fixed_size) * sizeof(HvlValue);
   if (!TryAccountBytes(cost)) {
     return 0u;
@@ -204,6 +207,7 @@ uint32_t HvlHeap::AllocDynArray(uint32_t elem_width, bool elem_signed, bool elem
       .elem_is_handle = elem_is_handle,
       .index_lo = index_lo,
       .index_descending = index_descending,
+      .elem_handle_offsets = std::move(elem_handle_offsets),
       .elems = {},
   };
   if (fixed_size > 0u) {
@@ -245,7 +249,8 @@ const DynArraySlot* HvlHeap::GetDynArray(uint32_t handle) const noexcept {
 }
 
 uint32_t HvlHeap::AllocAssocArray(uint32_t elem_width, bool elem_signed, bool key_is_string,
-                                  bool elem_is_handle, bool key_is_handle) {
+                                  bool elem_is_handle, bool key_is_handle,
+                                  std::vector<uint32_t> elem_handle_offsets) {
   if (!TryAccountBytes(sizeof(AssocArraySlot))) {
     return 0u;
   }
@@ -255,6 +260,7 @@ uint32_t HvlHeap::AllocAssocArray(uint32_t elem_width, bool elem_signed, bool ke
       .key_is_string = key_is_string,
       .elem_is_handle = elem_is_handle,
       .key_is_handle = key_is_handle,
+      .elem_handle_offsets = std::move(elem_handle_offsets),
       .str_map = {},
       .int_map = {},
   };

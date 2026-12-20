@@ -1287,4 +1287,317 @@ endmodule
   EXPECT_NE(out.find("UVM_FATAL :    0"), std::string::npos) << out;
 }
 
+TEST(SvppUvmConformanceFixesTest, VoidCastFunctionFormSilentlyDiscardsMismatch) {
+  constexpr const char* kSrc = R"sv(
+class alpha_c;
+  int a = 1;
+endclass
+class beta_c;
+  int b = 2;
+endclass
+module top;
+  function automatic int try_void_cast();
+    alpha_c a;
+    beta_c b = new();
+    void'($cast(a, b));
+    return (a == null) ? 1 : 0;
+  endfunction
+  initial begin
+    automatic alpha_c a;
+    automatic beta_c b = new();
+    void'($cast(a, b));
+    $display("CHK:void_cast=%0d:%0d", (a == null), try_void_cast());
+  end
+endmodule
+)sv";
+
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("void_cast_fn_form.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:void_cast=1:1"), std::string::npos) << res->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, RealToIntegralStaticCastsRoundPerIeee) {
+  constexpr const char* kSrc = R"sv(
+typedef real my_real_t;
+module top;
+  initial begin
+    automatic real r1 = 5200.0;
+    automatic real r2 = 2.5;
+    automatic real r3 = -2.5;
+    automatic longint li = longint'(r1);
+    automatic shortint si = shortint'(r2);
+    automatic byte by = byte'(r3);
+    automatic integer ig = integer'(r2);
+    automatic time tm = time'(r1);
+    automatic bit b1 = bit'(1.0);
+    automatic my_real_t mr = my_real_t'(42);
+    $display("CHK:real_cast=%0d:%0d:%0d:%0d:%0d:%0d:%0d", li, si, by, ig, tm, b1, longint'(mr));
+  end
+endmodule
+)sv";
+
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("real_to_integral_casts.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:real_cast=5200:3:-3:3:5200:1:42"), std::string::npos)
+      << res->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, HierarchicalStringQueueIndexAndFixedArrayForeach) {
+  constexpr const char* kSrc = R"sv(
+module sub_probe #(parameter string NAMES = "retiring,frontend,backend,bad_spec") ();
+  string names[$];
+  longint cnt[4];
+  longint desc_arr[3:0];
+  initial begin
+    automatic int s = 0;
+    for (int i = 0; i <= NAMES.len(); i++) begin
+      if (i == NAMES.len() || NAMES.substr(i, i) == ",") begin
+        names.push_back(NAMES.substr(s, i - 1));
+        s = i + 1;
+      end
+    end
+    cnt[0] = 10; cnt[1] = 20; cnt[2] = 30; cnt[3] = 40;
+    desc_arr[3] = 300; desc_arr[2] = 200; desc_arr[1] = 100; desc_arr[0] = 50;
+  end
+  function automatic longint sum_and_clear();
+    longint tot = 0;
+    foreach (cnt[i]) begin
+      tot += cnt[i];
+      cnt[i] = 0;
+    end
+    foreach (desc_arr[j]) begin
+      tot += desc_arr[j];
+      desc_arr[j] = 0;
+    end
+    return tot;
+  endfunction
+endmodule
+
+module top;
+  sub_probe u_td();
+  initial begin
+    #1;
+    $display("CHK:hier_q=%s:%s:%0d:%0d", u_td.names[0], u_td.names[3],
+             u_td.sum_and_clear(), u_td.sum_and_clear());
+  end
+endmodule
+)sv";
+
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("hier_q_and_foreach.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:hier_q=retiring:bad_spec:750:0"), std::string::npos)
+      << res->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, NestedArraysOfQueuesAndTwoDimAssocForeach) {
+  constexpr const char* kSrc = R"sv(
+typedef longint long_q_t[$];
+
+class box_c;
+  longint arr_q[4][$];
+endclass
+
+module top;
+  longint mod_arr_q[4][$];
+  longint mod_aa_q[int][$];
+  longint mod_dyn_q[][$];
+
+  initial begin
+    automatic box_c b = new();
+    automatic long_q_t all[int];
+    automatic longint acc = 0;
+
+    mod_arr_q[0].push_back(11);
+    mod_arr_q[2].push_back(22);
+    mod_arr_q[0].push_back(33);
+    mod_aa_q[5].push_back(44);
+    mod_dyn_q = new[2];
+    mod_dyn_q[1].push_back(55);
+    b.arr_q[3].push_back(66);
+
+    all[10].push_back(1);
+    all[10].push_back(2);
+    all[20].push_back(3);
+    foreach (all[k, j]) begin
+      acc += all[k][j];
+    end
+
+    $display("CHK:nested_q=%0d:%0d:%0d:%0d:%0d:%0d:%0d",
+             mod_arr_q[0].pop_front(), mod_arr_q[2].pop_front(), mod_arr_q[0].pop_front(),
+             mod_aa_q[5].pop_front(), mod_dyn_q[1].pop_front(), b.arr_q[3].pop_front(), acc);
+  end
+endmodule
+)sv";
+
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("nested_arrays_of_queues.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:nested_q=11:22:33:44:55:66:6"), std::string::npos)
+      << res->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, ClassMethodAssignPatternFormalArgHintAndLeftAlignFmt) {
+  constexpr const char* kSrc = R"sv(
+typedef struct {
+  string name;
+  string tag;
+} pair_s;
+
+class my_q #(type T = int);
+  T q[$];
+  function void push_back(T item);
+    q.push_back(item);
+  endfunction
+  function T pop_front();
+    return q.pop_front();
+  endfunction
+endclass
+
+module top;
+  initial begin
+    automatic my_q#(pair_s) mq = new();
+    automatic pair_s p1, p2;
+    automatic string fmt_s;
+    mq.push_back('{"alpha", "one"});
+    mq.push_back('{name:"beta", tag:"two"});
+    p1 = mq.pop_front();
+    p2 = mq.pop_front();
+    fmt_s = $sformatf("[%-6s][%-4d]", "hi", 7);
+    $display("CHK:pat_fmt=%s:%s:%s:%s:%s", p1.name, p1.tag, p2.name, p2.tag, fmt_s);
+  end
+endmodule
+)sv";
+
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("class_method_pat_hint.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:pat_fmt=alpha:one:beta:two:[hi    ][7   ]"),
+            std::string::npos)
+      << res->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, HvlGcPreservesEmbeddedStringsAndHandlesInStructQueues) {
+  constexpr const char* kSrc = R"sv(
+class leaf_c;
+  int id;
+  function new(int i);
+    id = i;
+  endfunction
+endclass
+
+typedef struct {
+  string name;
+  bit [1:0] flags;
+  string tag;
+  leaf_c obj;
+} entry_s;
+
+class churn_c;
+  int dummy;
+endclass
+
+module top;
+  function automatic void run_gc_stress();
+    entry_s q[$];
+    int ok = 1;
+    for (int i = 0; i < 6; i++) begin
+      entry_s e;
+      leaf_c leaf_h = new(100 + i);
+      e.name = $sformatf("fld_%0d", i);
+      e.flags = i[1:0];
+      e.tag = $sformatf("tag_%0d", i);
+      e.obj = leaf_h;
+      q.push_back(e);
+    end
+    for (int i = 0; i < q.size(); i++) begin
+      entry_s cur = q[i];
+      // Churn >600 short-lived objects to trigger auto-GC safepoint mid-loop.
+      for (int k = 0; k < 150; k++) begin
+        churn_c tmp = new();
+        tmp.dummy = k;
+      end
+      if (cur.name != $sformatf("fld_%0d", i) || cur.tag != $sformatf("tag_%0d", i) ||
+          cur.obj == null || cur.obj.id != (100 + i)) begin
+        ok = 0;
+      end
+    end
+    $display("CHK:gc_struct_q=%0d", ok);
+  endfunction
+
+  initial begin
+    run_gc_stress();
+  end
+endmodule
+)sv";
+
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("gc_struct_queue.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::RunOptions opts;
+  opts.enable_hvl_gc = true;
+  opts.hvl_gc_threshold = 64u;
+  svpp::sim::Kernel kernel(*comp.design, opts);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:gc_struct_q=1"), std::string::npos) << res->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, Uvm2020FieldCheckAndResourceSortByPrecedence) {
+  constexpr const char* kSrc = R"sv(
+`include "uvm_macros.svh"
+import uvm_pkg::*;
+
+class cfg_obj extends uvm_object;
+  int writable_a = 1;
+  int readonly_b = 2;
+  `uvm_object_utils_begin(cfg_obj)
+    `uvm_field_int(writable_a, UVM_DEFAULT)
+    `uvm_field_int(readonly_b, UVM_DEFAULT | UVM_READONLY)
+  `uvm_object_utils_end
+  function new(string name = "cfg_obj");
+    super.new(name);
+  endfunction
+endclass
+
+module top;
+  initial begin
+    automatic cfg_obj c = cfg_obj::type_id::create("c");
+    automatic uvm_field_op op = uvm_field_op::m_get_available_op();
+    automatic uvm_queue#(uvm_acs_name_struct) names = new("names");
+    automatic uvm_resource_pool rp = uvm_resource_pool::get();
+    automatic uvm_resource_types::rsrc_q_t rq;
+    automatic uvm_acs_name_struct item;
+    op.set(UVM_CHECK_FIELDS, null, names);
+    c.do_execute_op(op);
+    op.m_recycle();
+    if (names.size() == 1) begin
+      item = names.pop_front();
+    end
+    uvm_config_db#(int)::set(null, "top.c", "writable_a", 77);
+    rq = rp.lookup_name("top.c", "writable_a", null, 0);
+    uvm_resource_pool::sort_by_precedence(rq);
+    $display("CHK:uvm2020_cfg=%s:%0d", item.name, (rq != null) ? rq.size() : -1);
+  end
+endmodule
+)sv";
+
+  const std::string out =
+      RunUvmTestWithSubdir(kSrc, "uvm2020_field_check_sort.sv", "uvm2020", {"UVM_NO_RELNOTES"});
+  EXPECT_NE(out.find("CHK:uvm2020_cfg=writable_a:1"), std::string::npos) << out;
+  EXPECT_EQ(out.find("UVM_WARNING"), std::string::npos) << out;
+  EXPECT_EQ(out.find("UVM_ERROR"), std::string::npos) << out;
+}
+
 }  // namespace

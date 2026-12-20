@@ -317,6 +317,12 @@ void Lowerer::RegisterAllClassDefinitions() {
         }
         const std::optional<uint32_t> feid =
             (!is_array && hk == ir::HvlKind::kNone) ? RegisterEnumType(frt) : std::nullopt;
+        std::vector<uint32_t> embedded_offs;
+        for (const lang::ResolvedStructField& sf : frt.struct_fields) {
+          if (sf.width == 64u && !sf.is_real && !sf.is_void) {
+            embedded_offs.push_back(sf.lsb_offset);
+          }
+        }
         def.fields.push_back(ir::ClassFieldMeta{
             .name = f.name,
             .field_index = fidx,
@@ -350,6 +356,7 @@ void Lowerer::RegisterAllClassDefinitions() {
             .init_val = std::move(f_init),
             .init_str = std::move(f_init_str),
             .init_new = f_init_new,
+            .embedded_handle_offsets = std::move(embedded_offs),
         });
       }
     }
@@ -506,6 +513,11 @@ uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
   meta.fixed_array_size = fixed_arr_sz;
   meta.fixed_array_lo = fixed_arr_lo;
   meta.fixed_array_descending = fixed_arr_desc;
+  for (const lang::ResolvedStructField& sf : rt.struct_fields) {
+    if (sf.width == 64u && !sf.is_real && !sf.is_void) {
+      meta.embedded_handle_offsets.push_back(sf.lsb_offset);
+    }
+  }
   return slot;
 }
 

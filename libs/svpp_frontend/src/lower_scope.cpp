@@ -126,6 +126,7 @@ Result<ir::SimDesign> Lowerer::Run(std::span<const lang::ModuleItem> unit_items,
                                    std::span<const lang::Token> tokens,
                                    const std::unordered_map<std::string, lang::NetKind>& net_types,
                                    const UnitDirectiveInfo* directives) {
+  unit_items_ = unit_items;
   const size_t errs_before = (diags_ != nullptr) ? diags_->ErrorCount() : 0u;
   design_.timescale = ir::TimescaleInfo{
       .unit_exp = elab_.timescale.unit_exp,
@@ -610,7 +611,29 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
                                     bool is_port) {
   ScopeContext& ctx = scopes_[ctx_idx];
   const std::string full_path = design_.scopes[ctx.scope_id.Index()].full_path + "." + esig.name;
-  const ir::HvlKind hvl_kind = ClassifyHvlKind(esig.type, esig.unpacked_dims, ctx_idx);
+  ir::HvlKind hvl_kind = ClassifyHvlKind(esig.type, esig.unpacked_dims, ctx_idx);
+  ir::HvlKind inner_hvl_kind = ir::HvlKind::kNone;
+  if (esig.unpacked_dims.size() >= 2u) {
+    const lang::RangeDim::Kind dk = esig.unpacked_dims[1].kind;
+    if (dk == lang::RangeDim::Kind::kQueue) {
+      inner_hvl_kind = ir::HvlKind::kQueue;
+    } else if (dk == lang::RangeDim::Kind::kDynamic) {
+      inner_hvl_kind = ir::HvlKind::kDynArray;
+    } else if (dk == lang::RangeDim::Kind::kAssociative) {
+      inner_hvl_kind = ir::HvlKind::kAssocArray;
+    }
+  }
+  uint32_t fixed_arr_sz = 0u;
+  int64_t fixed_arr_lo = 0;
+  bool fixed_arr_desc = false;
+  if (!esig.unpacked_dims.empty() && hvl_kind == ir::HvlKind::kNone &&
+      inner_hvl_kind != ir::HvlKind::kNone) {
+    const lang::ResolvedUnpackedDim& d0 = esig.unpacked_dims[0];
+    hvl_kind = ir::HvlKind::kDynArray;
+    fixed_arr_sz = std::max<uint32_t>(1u, d0.count);
+    fixed_arr_lo = std::min(d0.left, d0.right);
+    fixed_arr_desc = (d0.left > d0.right);
+  }
 
   if (!esig.unpacked_dims.empty() && hvl_kind == ir::HvlKind::kNone) {
     const ArrayId aid(static_cast<uint32_t>(design_.arrays.size()));
@@ -699,8 +722,13 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
       .hvl_elem_is_string = (esig.type.kind == lang::BaseTypeKind::kString),
       .hvl_elem_is_real =
           (esig.type.kind == lang::BaseTypeKind::kReal && hvl_kind != ir::HvlKind::kNone),
+      .hvl_elem_kind = inner_hvl_kind,
       .hvl_elem_width = esig.type.width,
       .hvl_elem_signed = esig.type.is_signed,
+      .hvl_elem_four_state = esig.type.four_state,
+      .fixed_array_size = fixed_arr_sz,
+      .fixed_array_lo = fixed_arr_lo,
+      .fixed_array_descending = fixed_arr_desc,
       .is_port = is_port,
       .is_input_port = (is_port && esig.port_dir == lang::PortDir::kInput),
       .is_inout = (esig.port_dir == lang::PortDir::kInout),

@@ -164,10 +164,15 @@ struct SimSignal {
   std::optional<uint32_t> hvl_key_enum_id;  ///< For `kAssocArray`: enum key type if enum-keyed.
   bool hvl_elem_is_string = false;  ///< For `kQueue`/`kDynArray`: true if element type is `string`.
   bool hvl_elem_is_real = false;    ///< For `kQueue`/`kDynArray`: true if element type is `real`.
+  HvlKind hvl_elem_kind =
+      HvlKind::kNone;  ///< Inner collection kind for nested `T arr[N][$]` / `T aa[K][$]`.
   uint32_t hvl_elem_width = 32;
   bool hvl_elem_signed = true;
   bool hvl_elem_four_state = false;
   uint32_t queue_capacity = 0;  ///< Declared upper bound plus one, zero if unbounded.
+  uint32_t fixed_array_size = 0;
+  int64_t fixed_array_lo = 0;
+  bool fixed_array_descending = false;
   bool is_port = false;
   bool is_input_port = false;
   bool is_inout = false;
@@ -1050,6 +1055,7 @@ struct DisableBlockIrStmt {
 struct CastIrStmt {
   IrLvalue dest;
   IrExprPtr src;
+  bool silent_on_fail = false;  ///< True for `void'($cast(dst, src))` (IEEE 1800-2023 §6.24.2).
 };
 struct FileIoIrStmt {
   enum class Kind : uint8_t {
@@ -1252,6 +1258,8 @@ struct LocalSlotMeta {
   bool fixed_array_descending = false;
   Logic4 init_val = Logic4::Zero(32, true);
   std::string init_str;
+  std::vector<uint32_t>
+      embedded_handle_offsets;  ///< Bit LSBs of 64-bit string/handle struct fields.
 };
 
 struct ClassMemberAccess {
@@ -1296,6 +1304,8 @@ struct ClassFieldMeta {
   std::string init_str;
   bool init_new =
       false;  ///< True for inline `= new(...)` class/semaphore/mailbox field initializers.
+  std::vector<uint32_t>
+      embedded_handle_offsets;  ///< Bit LSBs of 64-bit string/handle struct fields.
 };
 
 struct SimClassDef {

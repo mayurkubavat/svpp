@@ -749,7 +749,7 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
                 design, state, node.dest, src_v.logic,
                 src_v.is_string ? std::optional<std::string_view>(src_v.str) : std::nullopt,
                 procs[pid.Index()].locals, now, pid);
-            if (!ok) {
+            if (!ok && !node.silent_on_fail) {
               runtime_error = Error::Make(ErrorCode::kRuntime,
                                           "$cast failed: incompatible runtime type or enum value",
                                           cur_stmt->loc);

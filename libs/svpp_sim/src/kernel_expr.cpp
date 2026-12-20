@@ -560,9 +560,16 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
             const uint64_t sid = InternLocalString(op.str);
             return EvalVal{.is_string = false, .logic = Logic4::FromU64(64, sid, false)};
           }
-          if (node.from_real_to_int && op.is_real) {
+          if (op.is_real && !node.to_real && !node.to_string && !node.to_string_id) {
             const uint32_t w = node.target_width > 0 ? node.target_width : 32u;
             const bool sg = node.target_signed.value_or(true);
+            if (!std::isfinite(op.real_val)) {
+              return EvalVal{.is_string = false, .logic = Logic4::Zero(w, sg)};
+            }
+            if (w == 64u && !sg && op.real_val >= 0.0) {
+              const auto uv = static_cast<uint64_t>(std::round(op.real_val));
+              return EvalVal{.is_string = false, .logic = Logic4::FromU64(w, uv, false)};
+            }
             const auto iv = static_cast<int64_t>(std::llround(op.real_val));
             return EvalVal{.is_string = false, .logic = Logic4::FromI64(w, iv, sg)};
           }

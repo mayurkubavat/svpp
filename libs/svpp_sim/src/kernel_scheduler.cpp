@@ -35,26 +35,39 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
   impl_->string_signals.resize(design_.signals.size());
   for (const ir::SimSignal& s : design_.signals) {
     Logic4 init = s.init_val;
+    std::vector<uint32_t> elem_offs;
+    if (!s.struct_fields.empty()) {
+      for (const ir::StructFieldInfo& sf : s.struct_fields) {
+        if (sf.width == 64u && !sf.is_real) {
+          elem_offs.push_back(sf.lsb_offset);
+        }
+      }
+    }
     if (s.hvl_kind == ir::HvlKind::kEvent) {
       init = Logic4::FromU64(64, impl_->hvl_heap.AllocEvent(), false);
     } else if (s.hvl_kind == ir::HvlKind::kQueue) {
       init = Logic4::FromU64(
           64,
-          impl_->hvl_heap.AllocQueue(s.hvl_elem_width, s.hvl_elem_signed, s.hvl_elem_is_string,
-                                     s.queue_capacity, s.class_id.IsValid()),
+          impl_->hvl_heap.AllocQueue(
+              s.hvl_elem_width, s.hvl_elem_signed, s.hvl_elem_is_string, s.queue_capacity,
+              s.class_id.IsValid() || s.hvl_elem_kind != ir::HvlKind::kNone, elem_offs),
           false);
     } else if (s.hvl_kind == ir::HvlKind::kDynArray) {
+      const bool outer_4s = (s.hvl_elem_kind != ir::HvlKind::kNone) ? false : s.hvl_elem_four_state;
       init = Logic4::FromU64(
           64,
-          impl_->hvl_heap.AllocDynArray(s.hvl_elem_width, s.hvl_elem_signed, s.hvl_elem_is_string,
-                                        0u, false, 0, false, s.class_id.IsValid()),
+          impl_->hvl_heap.AllocDynArray(
+              s.hvl_elem_width, s.hvl_elem_signed, s.hvl_elem_is_string, s.fixed_array_size,
+              outer_4s, s.fixed_array_lo, s.fixed_array_descending,
+              s.class_id.IsValid() || s.hvl_elem_kind != ir::HvlKind::kNone, elem_offs),
           false);
     } else if (s.hvl_kind == ir::HvlKind::kAssocArray) {
-      init = Logic4::FromU64(
-          64,
-          impl_->hvl_heap.AllocAssocArray(s.hvl_elem_width, s.hvl_elem_signed, s.hvl_key_is_string,
-                                          s.class_id.IsValid(), s.hvl_key_class_id.IsValid()),
-          false);
+      init = Logic4::FromU64(64,
+                             impl_->hvl_heap.AllocAssocArray(
+                                 s.hvl_elem_width, s.hvl_elem_signed, s.hvl_key_is_string,
+                                 s.class_id.IsValid() || s.hvl_elem_kind != ir::HvlKind::kNone,
+                                 s.hvl_key_class_id.IsValid(), elem_offs),
+                             false);
     }
     (void)state_.AddSignal(s.width, s.is_signed, s.four_state, init);
   }

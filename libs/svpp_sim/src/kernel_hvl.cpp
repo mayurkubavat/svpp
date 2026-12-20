@@ -313,16 +313,17 @@ uint32_t Kernel::Impl::EnsureNestedQueueHandle(const ir::SimDesign& design,
                                                const std::vector<Logic4>& locals, uint64_t now,
                                                uint32_t rec_depth) {
   const auto* rd = std::get_if<ir::HvlIndexReadIrExpr>(&recv.node);
-  if (rd == nullptr || rd->kind != ir::HvlKind::kAssocArray ||
-      rd->elem_kind != ir::HvlKind::kQueue) {
+  if (rd == nullptr || rd->elem_kind != ir::HvlKind::kQueue ||
+      (rd->kind != ir::HvlKind::kAssocArray && rd->kind != ir::HvlKind::kDynArray &&
+       rd->kind != ir::HvlKind::kQueue)) {
     return 0u;
   }
-  uint32_t aa_h = 0u;
+  uint32_t outer_h = 0u;
   if (rd->handle_expr != nullptr) {
     const EvalVal hv = EvalExpr(design, state, *rd->handle_expr, locals, now, rec_depth + 1);
-    aa_h = static_cast<uint32_t>(hv.logic.ToU64().value_or(0));
+    outer_h = static_cast<uint32_t>(hv.logic.ToU64().value_or(0));
   } else if (rd->handle_sig.IsValid()) {
-    aa_h = static_cast<uint32_t>(
+    outer_h = static_cast<uint32_t>(
         state.ReadEffective(rd->handle_sig).value_or(Logic4::Zero(64)).ToU64().value_or(0));
   } else if (rd->local_slot.has_value()) {
     const uint32_t slot = *rd->local_slot;
@@ -330,36 +331,96 @@ uint32_t Kernel::Impl::EnsureNestedQueueHandle(const ir::SimDesign& design,
         (*active_ref_bindings_)[slot].has_value()) {
       const EvalVal hv =
           ReadRefBinding(design, state, *(*active_ref_bindings_)[slot], now, rec_depth + 1);
-      aa_h = static_cast<uint32_t>(hv.logic.ToU64().value_or(0));
+      outer_h = static_cast<uint32_t>(hv.logic.ToU64().value_or(0));
     } else if (slot < locals.size()) {
-      aa_h = static_cast<uint32_t>(ReadLocalSlot(slot, locals).ToU64().value_or(0));
+      outer_h = static_cast<uint32_t>(ReadLocalSlot(slot, locals).ToU64().value_or(0));
     }
   }
-  const auto* aa0 = hvl_heap.GetAssocArray(aa_h);
-  if (aa0 == nullptr) {
-    return 0u;
-  }
-  const uint32_t ew = aa0->elem_width;
-  const bool es = aa0->elem_signed;
-  const bool e_is_h = aa0->elem_is_handle;
-  const bool key_is_str = aa0->key_is_string;
-  const EvalVal kv = EvalExpr(design, state, *rd->key_expr, locals, now, rec_depth + 1);
-  const uint32_t qh = hvl_heap.AllocQueue(ew, es, false, 0u, e_is_h);
-  if (qh == 0u) {
-    ReportHeapLimitIfExceeded();
-    return 0u;
-  }
-  if (auto* aa = hvl_heap.GetAssocArray(aa_h); aa != nullptr) {
-    const HvlValue hv = HvlValue::FromHandle(qh);
-    if (key_is_str) {
-      aa->str_map.insert_or_assign(kv.str, hv);
-    } else {
-      const auto key =
-          static_cast<int64_t>(kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
-      aa->int_map.insert_or_assign(key, hv);
+  if (rd->kind == ir::HvlKind::kAssocArray) {
+    const auto* aa0 = hvl_heap.GetAssocArray(outer_h);
+    if (aa0 == nullptr) {
+      return 0u;
     }
+    const uint32_t ew = aa0->elem_width;
+    const bool es = aa0->elem_signed;
+    const bool e_is_h = aa0->elem_is_handle;
+    const bool key_is_str = aa0->key_is_string;
+    const EvalVal kv = EvalExpr(design, state, *rd->key_expr, locals, now, rec_depth + 1);
+    const uint32_t qh = hvl_heap.AllocQueue(ew, es, false, 0u, e_is_h);
+    if (qh == 0u) {
+      ReportHeapLimitIfExceeded();
+      return 0u;
+    }
+    if (auto* aa = hvl_heap.GetAssocArray(outer_h); aa != nullptr) {
+      const HvlValue hv = HvlValue::FromHandle(qh);
+      if (key_is_str) {
+        aa->str_map.insert_or_assign(kv.str, hv);
+      } else {
+        const auto key =
+            static_cast<int64_t>(kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
+        aa->int_map.insert_or_assign(key, hv);
+      }
+    }
+    return qh;
   }
-  return qh;
+  if (rd->kind == ir::HvlKind::kDynArray) {
+    const auto* da0 = hvl_heap.GetDynArray(outer_h);
+    if (da0 == nullptr) {
+      return 0u;
+    }
+    const uint32_t ew = da0->elem_width;
+    const bool es = da0->elem_signed;
+    const bool estr = da0->elem_string;
+    const bool e_is_h = da0->elem_is_handle;
+    const EvalVal kv = EvalExpr(design, state, *rd->key_expr, locals, now, rec_depth + 1);
+    if (!kv.logic.IsKnown()) {
+      return 0u;
+    }
+    const auto raw_idx =
+        static_cast<int64_t>(kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
+    const auto pos = da0->ResolveIndex(raw_idx);
+    if (!pos.has_value()) {
+      return 0u;
+    }
+    const uint32_t qh = hvl_heap.AllocQueue(ew, es, estr, 0u, e_is_h);
+    if (qh == 0u) {
+      ReportHeapLimitIfExceeded();
+      return 0u;
+    }
+    if (auto* da = hvl_heap.GetDynArray(outer_h); da != nullptr && *pos < da->elems.size()) {
+      da->elems[*pos] = HvlValue::FromHandle(qh);
+    }
+    return qh;
+  }
+  if (rd->kind == ir::HvlKind::kQueue) {
+    const auto* q0 = hvl_heap.GetQueue(outer_h);
+    if (q0 == nullptr) {
+      return 0u;
+    }
+    const uint32_t ew = q0->elem_width;
+    const bool es = q0->elem_signed;
+    const bool estr = q0->elem_string;
+    const bool e_is_h = q0->elem_is_handle;
+    const EvalVal kv =
+        EvalQueueIndex(design, state, outer_h, *rd->key_expr, locals, now, rec_depth + 1);
+    if (!kv.logic.IsKnown()) {
+      return 0u;
+    }
+    const size_t pos = kv.logic.ToU64().value_or(q0->elems.size());
+    if (pos >= q0->elems.size()) {
+      return 0u;
+    }
+    const uint32_t qh = hvl_heap.AllocQueue(ew, es, estr, 0u, e_is_h);
+    if (qh == 0u) {
+      ReportHeapLimitIfExceeded();
+      return 0u;
+    }
+    if (auto* q = hvl_heap.GetQueue(outer_h); q != nullptr && pos < q->elems.size()) {
+      q->elems[pos] = HvlValue::FromHandle(qh);
+    }
+    return qh;
+  }
+  return 0u;
 }
 
 std::optional<uint32_t> Kernel::Impl::InferReceiverEnumId(const ir::SimDesign& design,
@@ -501,9 +562,12 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
           const auto rv = std::bit_cast<double>(e.bits.Resize(64, false).ToU64().value_or(0));
           return EvalVal{.is_string = false, .is_real = true, .real_val = rv, .logic = e.bits};
         }
+        if (rd.elem_kind != ir::HvlKind::kNone) {
+          return EvalVal{.is_string = false, .logic = e.bits};
+        }
         return EvalVal{.is_string = e.is_string, .logic = e.bits, .str = e.str};
       }
-      return EvalVal{.is_string = da->elem_string,
+      return EvalVal{.is_string = (rd.elem_kind == ir::HvlKind::kNone) && da->elem_string,
                      .logic = Logic4::Zero(da->elem_width, da->elem_signed),
                      .str = {}};
     }

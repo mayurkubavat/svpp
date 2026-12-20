@@ -320,6 +320,7 @@ class Lowerer {
     bool is_string = false;
     ClassId key_class_id = ClassId::Invalid();
     std::optional<uint32_t> key_enum_id;
+    ir::HvlKind elem_kind = ir::HvlKind::kNone;
   };
   [[nodiscard]] std::optional<AssocKeyInfo> TryResolveAssocKeyDim(const lang::RangeDim& ud);
   [[nodiscard]] std::optional<AssocKeyInfo> TryResolveAssocArrayExpr(
@@ -716,7 +717,8 @@ class Lowerer {
                           LocalFrameBuilder* fb, const std::string& pkg_ctx,
                           const lang::ResolvedType* elem_hint, bool insert_shift, SourceLoc loc,
                           std::vector<ir::IrExprPtr>& out_args,
-                          std::vector<std::optional<ir::IrLvalue>>& out_lvals);
+                          std::vector<std::optional<ir::IrLvalue>>& out_lvals,
+                          std::optional<uint32_t> callee_sub_id = std::nullopt);
   [[nodiscard]] std::optional<SignalId> LookupScopeSignal(size_t sidx,
                                                           const std::string& name) const;
   [[nodiscard]] std::optional<ArrayId> LookupScopeArray(size_t sidx, const std::string& name) const;
@@ -805,6 +807,7 @@ class Lowerer {
   };
   std::vector<SynthesizedCtor> synthesized_ctors_;
   std::unordered_map<std::string, lang::ResolvedType> block_typedefs_;
+  std::span<const lang::ModuleItem> unit_items_;
   std::optional<lang::ResolvedType> current_return_type_;
   std::unordered_set<uint32_t> var_init_proc_ids_;
   std::vector<ir::SimProcess> static_stream_inits_;

@@ -219,17 +219,27 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
     }
   };
 
+  auto mark_embedded_handles = [&](const Logic4& val, const std::vector<uint32_t>& offsets) {
+    for (uint32_t off : offsets) {
+      if (off + 64u <= val.Width()) {
+        const Logic4 sl = detail::ExtractSlice(val, off, 64u, false);
+        mark_conservative_val(sl);
+      }
+    }
+  };
+
   // 1. Roots: all design signals (modules, interfaces, packages, class static fields, UVM DBs).
   for (size_t i = 0; i < design.signals.size(); ++i) {
     const ir::SimSignal& s = design.signals[i];
     const SignalId sid(static_cast<uint32_t>(i));
     if (s.hvl_kind != ir::HvlKind::kNone) {
+      const bool trace_elems = s.class_id.IsValid() || s.hvl_elem_kind != ir::HvlKind::kNone;
       if (const auto eff = state.ReadEffective(sid); eff.has_value()) {
-        mark_typed_handle(s.hvl_kind, *eff, s.class_id.IsValid(), s.hvl_key_class_id.IsValid());
+        mark_typed_handle(s.hvl_kind, *eff, trace_elems, s.hvl_key_class_id.IsValid());
       }
       if (state.IsForced(sid)) {
         if (const auto drv = state.ReadDriven(sid); drv.has_value()) {
-          mark_typed_handle(s.hvl_kind, *drv, s.class_id.IsValid(), s.hvl_key_class_id.IsValid());
+          mark_typed_handle(s.hvl_kind, *drv, trace_elems, s.hvl_key_class_id.IsValid());
         }
       }
     } else if (!s.struct_fields.empty()) {
@@ -246,9 +256,7 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
           for (const ir::StructFieldInfo& sf : s.struct_fields) {
             if (sf.width == 64u && !sf.is_real) {
               const Logic4 sl = detail::ExtractSlice(*eff, sf.lsb_offset, sf.width, false);
-              if (sl.IsKnown()) {
-                mark_string_id(sl.ToU64().value_or(0u));
-              }
+              mark_conservative_val(sl);
             }
           }
         }
@@ -270,7 +278,11 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
       if (metas != nullptr && si < metas->size()) {
         const ir::LocalSlotMeta& lm = (*metas)[si];
         if (lm.hvl_kind != ir::HvlKind::kNone) {
-          mark_typed_handle(lm.hvl_kind, *lv, lm.class_id.IsValid(), lm.hvl_key_class_id.IsValid());
+          mark_typed_handle(lm.hvl_kind, *lv,
+                            lm.class_id.IsValid() || lm.hvl_elem_kind != ir::HvlKind::kNone,
+                            lm.hvl_key_class_id.IsValid());
+        } else if (!lm.embedded_handle_offsets.empty()) {
+          mark_embedded_handles(*lv, lm.embedded_handle_offsets);
         } else if (lv->Width() == 64u && !lv->IsSigned()) {
           // Struct locals or untyped 64-bit slots may carry interned string IDs.
           if (lv->IsKnown()) {
@@ -295,12 +307,17 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
     const auto* active_metas = ActiveLocalMetasForProc(design, pid);
     trace_locals_with_metas(pr.locals, pr.shared_local_cells, active_metas);
 
+    const std::vector<ir::LocalSlotMeta>* prev_frame_metas =
+        (pi < design.processes.size()) ? &design.processes[pi].locals : nullptr;
     for (const ExecFrame& fr : pr.frames) {
       if (fr.saved_this.IsValid()) {
         mark_object(fr.saved_this.raw);
       }
       if (!fr.saved_locals.empty()) {
-        trace_locals_with_metas(fr.saved_locals, fr.saved_shared_local_cells, nullptr);
+        trace_locals_with_metas(fr.saved_locals, fr.saved_shared_local_cells, prev_frame_metas);
+      }
+      if (fr.kind == ExecFrame::Kind::kTaskCall && fr.subprogram_id < design.subprograms.size()) {
+        prev_frame_metas = &design.subprograms[fr.subprogram_id].locals;
       }
       for (const auto& rb_opt : fr.ref_bindings) {
         if (rb_opt.has_value() && rb_opt->queue_handle > 0u) {
@@ -316,7 +333,8 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
       if (nw.sig.IsValid() && nw.sig.Index() < design.signals.size()) {
         const ir::SimSignal& s = design.signals[nw.sig.Index()];
         if (s.hvl_kind != ir::HvlKind::kNone) {
-          mark_typed_handle(s.hvl_kind, nw.value, s.class_id.IsValid(),
+          mark_typed_handle(s.hvl_kind, nw.value,
+                            s.class_id.IsValid() || s.hvl_elem_kind != ir::HvlKind::kNone,
                             s.hvl_key_class_id.IsValid());
         }
       }
@@ -389,12 +407,16 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
         const ir::ClassFieldMeta& fm = cdef.fields[fi];
         const HvlValue& fv = obj->fields[fi];
         if (fm.is_array) {
-          mark_dyn_array(fv.AsHandle(), fm.class_id.IsValid());
+          mark_dyn_array(fv.AsHandle(),
+                         fm.class_id.IsValid() || fm.hvl_elem_kind != ir::HvlKind::kNone);
         } else if (fm.hvl_kind != ir::HvlKind::kNone) {
           if (!fv.is_string) {
-            mark_typed_handle(fm.hvl_kind, fv.bits, fm.class_id.IsValid(),
+            mark_typed_handle(fm.hvl_kind, fv.bits,
+                              fm.class_id.IsValid() || fm.hvl_elem_kind != ir::HvlKind::kNone,
                               fm.hvl_key_class_id.IsValid());
           }
+        } else if (!fm.embedded_handle_offsets.empty()) {
+          mark_embedded_handles(fv.bits, fm.embedded_handle_offsets);
         }
       }
     } else if (item.kind == WorkItemKind::kQueue) {
@@ -414,6 +436,16 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
           }
         }
       }
+      if (!q->elem_handle_offsets.empty()) {
+        for (const HvlValue& ev : q->elems) {
+          mark_embedded_handles(ev.bits, q->elem_handle_offsets);
+        }
+        for (const QueueSlot::Reference& ref : q->references) {
+          if (!ref.token.expired() && !ref.index.has_value()) {
+            mark_embedded_handles(ref.detached.bits, q->elem_handle_offsets);
+          }
+        }
+      }
     } else if (item.kind == WorkItemKind::kDynArray) {
       const auto* da = hvl_heap.GetDynArray(item.handle);
       if (da == nullptr) {
@@ -424,6 +456,11 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
       if (trace_h) {
         for (const HvlValue& ev : da->elems) {
           mark_hvl_value_as_handle(ev, item.trace_elem_handles || da->elem_is_handle);
+        }
+      }
+      if (!da->elem_handle_offsets.empty()) {
+        for (const HvlValue& ev : da->elems) {
+          mark_embedded_handles(ev.bits, da->elem_handle_offsets);
         }
       }
     } else if (item.kind == WorkItemKind::kAssocArray) {
@@ -446,6 +483,19 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
         if (aa->default_value.has_value()) {
           mark_hvl_value_as_handle(*aa->default_value,
                                    item.trace_elem_handles || aa->elem_is_handle);
+        }
+      }
+      if (!aa->elem_handle_offsets.empty()) {
+        for (const auto& [k, v] : aa->str_map) {
+          (void)k;
+          mark_embedded_handles(v.bits, aa->elem_handle_offsets);
+        }
+        for (const auto& [k, v] : aa->int_map) {
+          (void)k;
+          mark_embedded_handles(v.bits, aa->elem_handle_offsets);
+        }
+        if (aa->default_value.has_value()) {
+          mark_embedded_handles(aa->default_value->bits, aa->elem_handle_offsets);
         }
       }
       if (trace_k) {

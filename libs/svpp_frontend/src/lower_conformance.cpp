@@ -445,8 +445,8 @@ const lang::CompactVector<lang::RangeDim>* Lowerer::LookupTypedefUnpackedDims(
   if (dt.kind != lang::BaseTypeKind::kNamed || dt.type_name.empty()) {
     return nullptr;
   }
-  auto check_items = [&](const std::vector<lang::ModuleItem>& items)
-      -> const lang::CompactVector<lang::RangeDim>* {
+  auto check_items =
+      [&](std::span<const lang::ModuleItem> items) -> const lang::CompactVector<lang::RangeDim>* {
     for (const lang::ModuleItem& it : items) {
       if (const auto* td = std::get_if<lang::TypedefDecl>(&it.node);
           td != nullptr && td->name == dt.type_name && !td->unpacked_dims.empty()) {
@@ -509,6 +509,21 @@ const lang::CompactVector<lang::RangeDim>* Lowerer::LookupTypedefUnpackedDims(
         pit != elab_.packages.end() && pit->second != nullptr) {
       if (const auto* u = check_items(pit->second->items); u != nullptr) {
         return u;
+      }
+    }
+  }
+  if (!unit_items_.empty()) {
+    if (const auto* u = check_items(unit_items_); u != nullptr) {
+      return u;
+    }
+  }
+  if (dt.package_name.empty()) {
+    for (const auto& [pname, pdecl] : elab_.packages) {
+      (void)pname;
+      if (pdecl != nullptr) {
+        if (const auto* u = check_items(pdecl->items); u != nullptr) {
+          return u;
+        }
       }
     }
   }

@@ -81,6 +81,7 @@ struct QueueSlot {
   bool elem_string = false;
   bool elem_is_handle = false;
   uint32_t max_bound = 0;  ///< `0` means unbounded.
+  std::vector<uint32_t> elem_handle_offsets;
   std::deque<HvlValue> elems;
 
   // A ref argument follows its element as other entries shift (§7.10.3).
@@ -105,6 +106,7 @@ struct DynArraySlot {
   bool elem_is_handle = false;
   int64_t index_lo = 0;
   bool index_descending = false;
+  std::vector<uint32_t> elem_handle_offsets;
   std::vector<HvlValue> elems;
 
   [[nodiscard]] std::optional<size_t> ResolveIndex(int64_t raw_idx) const noexcept {
@@ -126,6 +128,7 @@ struct AssocArraySlot {
   bool key_is_string = false;
   bool elem_is_handle = false;
   bool key_is_handle = false;
+  std::vector<uint32_t> elem_handle_offsets;
   std::map<std::string, HvlValue> str_map;
   std::map<int64_t, HvlValue> int_map;
   std::optional<HvlValue> default_value;
@@ -183,19 +186,22 @@ class HvlHeap {
 
   // Queues (`T q[$]`), dynamic arrays (`T d[]`), associative arrays (`T m[K]`) — 1-based handles.
   [[nodiscard]] uint32_t AllocQueue(uint32_t elem_width, bool elem_signed, bool elem_string = false,
-                                    uint32_t max_bound = 0, bool elem_is_handle = false);
+                                    uint32_t max_bound = 0, bool elem_is_handle = false,
+                                    std::vector<uint32_t> elem_handle_offsets = {});
   [[nodiscard]] QueueSlot* GetQueue(uint32_t handle) noexcept;
   [[nodiscard]] const QueueSlot* GetQueue(uint32_t handle) const noexcept;
 
   [[nodiscard]] uint32_t AllocDynArray(uint32_t elem_width, bool elem_signed,
                                        bool elem_string = false, uint32_t fixed_size = 0,
                                        bool elem_four_state = false, int64_t index_lo = 0,
-                                       bool index_descending = false, bool elem_is_handle = false);
+                                       bool index_descending = false, bool elem_is_handle = false,
+                                       std::vector<uint32_t> elem_handle_offsets = {});
   [[nodiscard]] DynArraySlot* GetDynArray(uint32_t handle) noexcept;
   [[nodiscard]] const DynArraySlot* GetDynArray(uint32_t handle) const noexcept;
 
   [[nodiscard]] uint32_t AllocAssocArray(uint32_t elem_width, bool elem_signed, bool key_is_string,
-                                         bool elem_is_handle = false, bool key_is_handle = false);
+                                         bool elem_is_handle = false, bool key_is_handle = false,
+                                         std::vector<uint32_t> elem_handle_offsets = {});
   [[nodiscard]] AssocArraySlot* GetAssocArray(uint32_t handle) noexcept;
   [[nodiscard]] const AssocArraySlot* GetAssocArray(uint32_t handle) const noexcept;
 
