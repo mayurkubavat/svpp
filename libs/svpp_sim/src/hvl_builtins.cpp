@@ -141,6 +141,30 @@ std::optional<Kernel::Impl::EvalVal> Kernel::Impl::EvalStringBuiltinMethod(
         .logic = Logic4::FromU64(32, std::strtoull(clean.c_str(), nullptr, 16), true),
     };
   }
+  if (mc.method == "atobin") {
+    const std::string clean = StripUnderscores(recv.str);
+    return EvalVal{
+        .is_string = false,
+        .logic = Logic4::FromU64(32, std::strtoull(clean.c_str(), nullptr, 2), true),
+    };
+  }
+  if (mc.method == "atooct") {
+    const std::string clean = StripUnderscores(recv.str);
+    return EvalVal{
+        .is_string = false,
+        .logic = Logic4::FromU64(32, std::strtoull(clean.c_str(), nullptr, 8), true),
+    };
+  }
+  if (mc.method == "atoreal") {
+    const std::string clean = StripUnderscores(recv.str);
+    const double dv = std::strtod(clean.c_str(), nullptr);
+    return EvalVal{
+        .is_string = false,
+        .is_real = true,
+        .real_val = dv,
+        .logic = Logic4::FromU64(64, std::bit_cast<uint64_t>(dv), false),
+    };
+  }
   if (mc.method == "compare" && !mc.args.empty()) {
     const EvalVal rhs = EvalExpr(design, state, *mc.args[0], locals, now, rec_depth + 1);
     const int cmp = recv.str.compare(rhs.str);
@@ -172,6 +196,34 @@ bool Kernel::Impl::ExecStringBuiltinStmt(const ir::SimDesign& design, StateBuffe
     const EvalVal nv = EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
     const int64_t val = EvalAsSignedI64(nv.logic);
     const std::string formatted = std::to_string(val);
+    if (node.receiver_lval.has_value()) {
+      CommitBlockingLvalue(design, state, *node.receiver_lval, Logic4::Zero(64, false), locals, now,
+                           pid, std::string_view(formatted));
+    }
+    return true;
+  }
+  if ((node.method == "hextoa" || node.method == "octtoa" || node.method == "bintoa") &&
+      !node.args.empty()) {
+    const EvalVal nv = EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
+    const uint64_t val = nv.logic.ToU64().value_or(0);
+    std::string formatted;
+    if (node.method == "hextoa") {
+      formatted = fmt::format("{:x}", val);
+    } else if (node.method == "octtoa") {
+      formatted = fmt::format("{:o}", val);
+    } else {
+      formatted = fmt::format("{:b}", val);
+    }
+    if (node.receiver_lval.has_value()) {
+      CommitBlockingLvalue(design, state, *node.receiver_lval, Logic4::Zero(64, false), locals, now,
+                           pid, std::string_view(formatted));
+    }
+    return true;
+  }
+  if (node.method == "realtoa" && !node.args.empty()) {
+    const EvalVal nv = EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
+    const double dv = nv.is_real ? nv.real_val : static_cast<double>(EvalAsSignedI64(nv.logic));
+    const std::string formatted = fmt::format("{:g}", dv);
     if (node.receiver_lval.has_value()) {
       CommitBlockingLvalue(design, state, *node.receiver_lval, Logic4::Zero(64, false), locals, now,
                            pid, std::string_view(formatted));

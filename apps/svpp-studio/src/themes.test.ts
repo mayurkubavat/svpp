@@ -16,19 +16,23 @@ describe("SV++ Studio swappable theme engine", () => {
     delete document.documentElement.dataset.theme;
   });
 
-  it("defaults to graphite-mono-light when localStorage is empty or invalid", () => {
-    expect(DEFAULT_THEME_ID).toBe("graphite-mono-light");
-    expect(loadSavedTheme()).toBe("graphite-mono-light");
+  it("defaults to archival-lab-light when localStorage is empty or invalid", () => {
+    expect(DEFAULT_THEME_ID).toBe("archival-lab-light");
+    expect(loadSavedTheme()).toBe("archival-lab-light");
 
     window.localStorage.setItem(THEME_STORAGE_KEY, "nonexistent-preset");
-    expect(loadSavedTheme()).toBe("graphite-mono-light");
+    expect(loadSavedTheme()).toBe("archival-lab-light");
     expect(isThemeId("nonexistent-preset")).toBe(false);
+    expect(isThemeId("archival-lab-light")).toBe(true);
+    expect(isThemeId("archival-lab-dark")).toBe(true);
     expect(isThemeId("graphite-mono-light")).toBe(true);
     expect(isThemeId("graphite-mono-dark")).toBe(true);
   });
 
-  it("applies dataset.theme, CSS custom properties, and persists svpp.theme across all 8 presets", () => {
+  it("applies dataset.theme, CSS custom properties, and persists svpp.theme across all 10 presets", () => {
     expect(STUDIO_THEMES.map((t) => t.id)).toEqual([
+      "archival-lab-light",
+      "archival-lab-dark",
       "graphite-mono-light",
       "graphite-mono-dark",
       "apple-calendar-light",

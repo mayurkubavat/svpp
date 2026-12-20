@@ -242,6 +242,7 @@ Status WriteExpr(BinWriter& w, const ir::IrExpr* expr) {
           w.Bool(n.target_signed.has_value());
           w.Bool(n.target_signed.value_or(false));
           w.Bool(n.to_real);
+          w.Bool(n.to_string);
           w.Bool(n.to_string_id);
           w.Bool(n.from_real_to_int);
           w.Bool(n.to_two_state);
@@ -421,6 +422,7 @@ Result<ir::IrExprPtr> ReadExpr(BinReader& r) {
         c.target_signed = sg;
       }
       c.to_real = r.Bool();
+      c.to_string = r.Bool();
       c.to_string_id = r.Bool();
       c.from_real_to_int = r.Bool();
       c.to_two_state = r.Bool();

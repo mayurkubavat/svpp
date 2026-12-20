@@ -182,6 +182,10 @@ ir::IrExprPtr Lowerer::TryLowerPackageConstIdent(const lang::IdentExpr& node,
         return e;
       }
     }
+    if (const auto ueit = elab_.unit_enums.find(node.name); ueit != elab_.unit_enums.end()) {
+      return std::make_unique<ir::IrExpr>(
+          ir::IrExpr{.node = ir::ConstExpr{.value = ueit->second}, .loc = loc});
+    }
     if (const auto sid = LookupUnitVariable(node, loc); sid.has_value()) {
       return std::make_unique<ir::IrExpr>(
           ir::IrExpr{.node = ir::SignalReadExpr{.signal = *sid}, .loc = loc});

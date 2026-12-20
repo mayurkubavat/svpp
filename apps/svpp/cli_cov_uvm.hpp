@@ -33,6 +33,7 @@ struct CovUvmCliOptions {
   std::optional<std::filesystem::path> code_cov_json_path;
   std::optional<std::filesystem::path> ucis_path;
   bool enable_uvm = false;
+  bool enable_uvm_2020 = false;
   bool enable_uvm_ms = false;
 
   [[nodiscard]] bool NeedsCodeCoverage() const noexcept {
@@ -40,16 +41,19 @@ struct CovUvmCliOptions {
   }
 };
 
-[[nodiscard]] inline std::optional<std::filesystem::path> DiscoverUvmShareDir(const char* argv0) {
+[[nodiscard]] inline std::optional<std::filesystem::path> DiscoverUvmShareDir(
+    const char* argv0, std::string_view subdir = "uvm") {
   std::error_code ec;
   std::vector<std::filesystem::path> candidates;
   if (const char* env_share = std::getenv("SVPP_SHARE_DIR");
       env_share != nullptr && env_share[0] != '\0') {
     const std::filesystem::path env_path(env_share);
-    candidates.push_back(env_path / "uvm");
-    candidates.push_back(env_path);
+    candidates.push_back(env_path / subdir);
+    if (subdir == "uvm") {
+      candidates.push_back(env_path);
+    }
   }
-  candidates.emplace_back(std::filesystem::current_path(ec) / "share" / "uvm");
+  candidates.emplace_back(std::filesystem::current_path(ec) / "share" / subdir);
   std::filesystem::path bin;
 #ifdef __linux__
   if (std::filesystem::exists("/proc/self/exe", ec)) {
@@ -62,8 +66,8 @@ struct CovUvmCliOptions {
   if (!bin.empty()) {
     auto dir = bin.parent_path();
     for (int depth = 0; depth < 6 && !dir.empty(); ++depth) {
-      candidates.push_back(dir / "share" / "svpp" / "uvm");
-      candidates.push_back(dir / "share" / "uvm");
+      candidates.push_back(dir / "share" / "svpp" / subdir);
+      candidates.push_back(dir / "share" / subdir);
       const auto parent = dir.parent_path();
       if (parent == dir) {
         break;
@@ -72,7 +76,7 @@ struct CovUvmCliOptions {
     }
   }
 #ifdef SVPP_SHARE_DIR
-  candidates.emplace_back(std::filesystem::path(SVPP_SHARE_DIR) / "uvm");
+  candidates.emplace_back(std::filesystem::path(SVPP_SHARE_DIR) / subdir);
 #endif
   for (const auto& c : candidates) {
     ec.clear();
@@ -106,8 +110,14 @@ inline bool TryConsumeCovUvmOption(int argc, char** argv, int& i, CovUvmCliOptio
     opts.ucis_path = std::string(arg.substr(7));
     return true;
   }
-  if (arg == "-uvm" || arg == "--uvm") {
+  if (arg == "-uvm" || arg == "--uvm" || arg == "--uvm=1.2") {
     opts.enable_uvm = true;
+    opts.enable_uvm_2020 = false;
+    return true;
+  }
+  if (arg == "-uvm-2020" || arg == "--uvm-2020" || arg == "--uvm=2020" || arg == "--uvm=1800.2") {
+    opts.enable_uvm = true;
+    opts.enable_uvm_2020 = true;
     return true;
   }
   if (arg == "-uvm-ms" || arg == "--uvm-ms") {
@@ -154,10 +164,12 @@ inline svpp::Status PrepareUvmCompileInputs(const char* argv0, const CovUvmCliOp
   if (!opts.enable_uvm) {
     return svpp::OkStatus();
   }
-  const auto uvm_dir = DiscoverUvmShareDir(argv0);
+  const std::string_view uvm_subdir = opts.enable_uvm_2020 ? "uvm2020" : "uvm";
+  const auto uvm_dir = DiscoverUvmShareDir(argv0, uvm_subdir);
   if (!uvm_dir.has_value()) {
     return std::unexpected(svpp::Error::Make(
-        svpp::ErrorCode::kIo, "unable to locate built-in UVM package directory (share/uvm)"));
+        svpp::ErrorCode::kIo,
+        fmt::format("unable to locate built-in UVM package directory (share/{})", uvm_subdir)));
   }
   comp_opts.include_dirs.push_back(*uvm_dir);
   // Accellera UVM 1.2: use pure-SV HDL backdoor and sv++'s built-in DPI-C cmdline + POSIX regex

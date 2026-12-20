@@ -532,6 +532,30 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
                            .real_val = rv,
                            .logic = Logic4::FromU64(64, std::bit_cast<uint64_t>(rv), false)};
           }
+          if (node.to_string) {
+            if (op.is_string) {
+              return EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = op.str};
+            }
+            // IEEE 1800-2023 §6.16: `string'(integral)` unpacks MSB-first 8-bit ASCII bytes,
+            // skipping 0x00 bytes.
+            const uint32_t w = op.logic.Width();
+            const uint32_t nbytes = (w + 7u) / 8u;
+            std::string out;
+            out.reserve(nbytes);
+            for (uint32_t bi = nbytes; bi > 0u; --bi) {
+              const uint32_t lo = (bi - 1u) * 8u;
+              uint8_t ch = 0u;
+              for (uint32_t b = 0; b < 8u && (lo + b) < w; ++b) {
+                if (op.logic.Bit(lo + b) == Bit4::kOne) {
+                  ch |= static_cast<uint8_t>(1u << b);
+                }
+              }
+              if (ch != 0u) {
+                out.push_back(static_cast<char>(ch));
+              }
+            }
+            return EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = std::move(out)};
+          }
           if (node.to_string_id) {
             const uint64_t sid = InternLocalString(op.str);
             return EvalVal{.is_string = false, .logic = Logic4::FromU64(64, sid, false)};

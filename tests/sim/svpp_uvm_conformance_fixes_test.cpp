@@ -41,9 +41,10 @@ namespace {
   return ss.str();
 }
 
-[[nodiscard]] svpp::frontend::CompileResult CompileWithUvm(const std::string& tb_src,
-                                                           const std::string& tb_name) {
-  const std::filesystem::path uvm_dir = std::filesystem::path(SVPP_SHARE_DIR) / "uvm";
+[[nodiscard]] svpp::frontend::CompileResult CompileWithUvmDir(const std::string& tb_src,
+                                                              const std::string& tb_name,
+                                                              const std::string& uvm_subdir) {
+  const std::filesystem::path uvm_dir = std::filesystem::path(SVPP_SHARE_DIR) / uvm_subdir;
   const auto tmp_dir = std::filesystem::temp_directory_path() / "svpp_uvm_conformance_fixes";
   std::filesystem::create_directories(tmp_dir);
   const auto tb_path = tmp_dir / tb_name;
@@ -64,10 +65,12 @@ namespace {
   return svpp::frontend::CompileFilesWithDiagnostics(files, opts);
 }
 
-[[nodiscard]] std::string RunUvmTest(const std::string& tb_src, const std::string& tb_name,
-                                     std::vector<std::string> plusargs = {},
-                                     uint64_t max_time = 200000) {
-  auto comp = CompileWithUvm(tb_src, tb_name);
+[[nodiscard]] std::string RunUvmTestWithSubdir(const std::string& tb_src,
+                                               const std::string& tb_name,
+                                               const std::string& uvm_subdir,
+                                               std::vector<std::string> plusargs = {},
+                                               uint64_t max_time = 200000) {
+  auto comp = CompileWithUvmDir(tb_src, tb_name, uvm_subdir);
   EXPECT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
   if (!comp.Ok() || !comp.design.has_value()) {
     return {};
@@ -84,6 +87,12 @@ namespace {
   auto res = kernel.Run();
   EXPECT_TRUE(res.has_value()) << (res.has_value() ? "" : res.error().message);
   return res.has_value() ? res->stdout_text : std::string{};
+}
+
+[[nodiscard]] std::string RunUvmTest(const std::string& tb_src, const std::string& tb_name,
+                                     std::vector<std::string> plusargs = {},
+                                     uint64_t max_time = 200000) {
+  return RunUvmTestWithSubdir(tb_src, tb_name, "uvm", std::move(plusargs), max_time);
 }
 
 TEST(SvppUvmConformanceFixesTest, UvmRsrcRegexDpiEnabled) {
@@ -583,6 +592,232 @@ endmodule
   auto res = kernel.Run();
   ASSERT_TRUE(res.has_value()) << res.error().message;
   EXPECT_NE(res->stdout_text.find("CHK:aa=2abb1942:0000005a:12ef"), std::string::npos)
+      << res->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, IntegralDefaultArgFromStringLiteralAndUvm12Topology) {
+  constexpr const char* kSrc = R"sv(
+`include "uvm_macros.svh"
+import uvm_pkg::*;
+
+class sep_helper #(byte SEP = ".", int TAG = "AB");
+  static function int get_sep(byte s = ".");
+    return int'(s);
+  endfunction
+  static function int get_tag();
+    return TAG;
+  endfunction
+endclass
+
+class topo_leaf extends uvm_component;
+  `uvm_component_utils(topo_leaf)
+  function new(string name, uvm_component parent); super.new(name, parent); endfunction
+endclass
+
+class topo_test extends uvm_test;
+  `uvm_component_utils(topo_test)
+  topo_leaf child_h;
+  function new(string name, uvm_component parent); super.new(name, parent); endfunction
+  virtual function void build_phase(uvm_phase phase);
+    super.build_phase(phase);
+    child_h = topo_leaf::type_id::create("child_h", this);
+  endfunction
+  virtual function void end_of_elaboration_phase(uvm_phase phase);
+    $display("CHK:sep=%0d:tag=%04h", sep_helper#()::get_sep(), sep_helper#()::get_tag());
+    uvm_top.print_topology();
+  endfunction
+endclass
+
+module top;
+  initial run_test("topo_test");
+endmodule
+)sv";
+
+  const std::string out =
+      RunUvmTest(kSrc, "uvm12_string_default_topo.sv", {"UVM_NO_RELNOTES"});
+  EXPECT_NE(out.find("CHK:sep=46:tag=4142"), std::string::npos) << out;
+  EXPECT_NE(out.find("child_h"), std::string::npos) << out;
+  EXPECT_NE(out.find("topo_leaf"), std::string::npos) << out;
+}
+
+TEST(SvppUvmConformanceFixesTest, ParenlessZeroArgMethodAndUvm2020DriverAndPrinter) {
+  constexpr const char* kSrc = R"sv(
+`include "uvm_macros.svh"
+import uvm_pkg::*;
+
+class paren_item extends uvm_sequence_item;
+  `uvm_object_utils(paren_item)
+  int val = 123;
+  function new(string name = "paren_item"); super.new(name); endfunction
+  virtual function int get_val(); return val; endfunction
+  function int nonvirt_val(); return val + 1; endfunction
+  static function int static_val(); return 77; endfunction
+  virtual function void do_print(uvm_printer printer);
+    super.do_print(printer);
+    printer.print_field_int("val", val, 32, UVM_DEC);
+  endfunction
+endclass
+
+class paren_drv extends uvm_driver #(paren_item);
+  `uvm_component_utils(paren_drv)
+  function new(string name, uvm_component parent); super.new(name, parent); endfunction
+endclass
+
+class paren_test extends uvm_test;
+  `uvm_component_utils(paren_test)
+  paren_drv drv_h;
+  uvm_sequencer #(paren_item) sqr_h;
+  function new(string name, uvm_component parent); super.new(name, parent); endfunction
+  virtual function void build_phase(uvm_phase phase);
+    super.build_phase(phase);
+    drv_h = paren_drv::type_id::create("drv_h", this);
+    sqr_h = uvm_sequencer#(paren_item)::type_id::create("sqr_h", this);
+  endfunction
+  virtual function void connect_phase(uvm_phase phase);
+    drv_h.seq_item_port.connect(sqr_h.seq_item_export);
+  endfunction
+  virtual function void end_of_elaboration_phase(uvm_phase phase);
+    paren_item it = new("it");
+    $display("CHK:paren=%0d:%0d:%0d:port=%0d",
+             it.get_val, it.nonvirt_val, it.static_val, drv_h.seq_item_port.size);
+    it.print();
+    uvm_top.print_topology();
+  endfunction
+endclass
+
+module top;
+  initial run_test("paren_test");
+endmodule
+)sv";
+
+  const std::string out = RunUvmTestWithSubdir(kSrc, "uvm2020_parenless_printer.sv", "uvm2020",
+                                               {"UVM_NO_RELNOTES"});
+  EXPECT_NE(out.find("CHK:paren=123:124:77:port=1"), std::string::npos) << out;
+  EXPECT_EQ(out.find("DRVCONNECT"), std::string::npos) << out;
+  EXPECT_NE(out.find("val"), std::string::npos) << out;
+  EXPECT_NE(out.find("'d123"), std::string::npos) << out;
+  EXPECT_NE(out.find("drv_h"), std::string::npos) << out;
+  EXPECT_NE(out.find("sqr_h"), std::string::npos) << out;
+}
+
+TEST(SvppUvmConformanceFixesTest, StaticLocalDynamicInitInClassMethod) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  class Counter;
+    int n;
+    function new(int init_n); n = init_n; endfunction
+    function int bump(); n = n + 1; return n; endfunction
+  endclass
+  class Holder;
+    function int next_val();
+      static Counter c = new(10);
+      return c.bump();
+    endfunction
+  endclass
+  initial begin
+    automatic Holder h = new();
+    $display("CHK:static_local=%0d:%0d:%0d", h.next_val(), h.next_val(), h.next_val());
+  end
+endmodule
+)sv";
+
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("static_local_init.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:static_local=11:12:13"), std::string::npos)
+      << res->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, CrvEnumConstantsAndUnconstrainedDiversity) {
+  constexpr const char* kSrc = R"sv(
+package crv_enum_pkg;
+  typedef enum bit [2:0] {
+    BURST_SINGLE = 3'd1,
+    BURST_INCR4  = 3'd3,
+    BURST_WRAP8  = 3'd5
+  } burst_t;
+  localparam int MIN_ADDR = 16;
+endpackage
+
+typedef enum bit [1:0] {
+  UNIT_LO = 2'd1,
+  UNIT_HI = 2'd3
+} unit_mode_t;
+
+module top;
+  import crv_enum_pkg::*;
+  class Packet;
+    rand bit [31:0] addr;
+    rand bit [31:0] data;
+    rand burst_t    burst;
+    rand unit_mode_t mode;
+    constraint c_addr { addr >= MIN_ADDR; }
+  endclass
+
+  initial begin
+    automatic Packet p = new();
+    automatic bit [31:0] seen_data = 0;
+    automatic int non_zero_data = 0;
+    automatic int legal_enums = 0;
+    automatic int ok_inline = 1;
+    for (int i = 0; i < 8; ++i) begin
+      if (!p.randomize()) ok_inline = 0;
+      if (p.data != 0) non_zero_data++;
+      seen_data |= p.data;
+      if ((p.burst == BURST_SINGLE || p.burst == BURST_INCR4 || p.burst == BURST_WRAP8) &&
+          (p.mode == UNIT_LO || p.mode == UNIT_HI) && (p.addr >= MIN_ADDR)) begin
+        legal_enums++;
+      end
+    end
+    if (!p.randomize() with { burst == BURST_WRAP8; mode == UNIT_HI; }) ok_inline = 0;
+    $display("CHK:crv=%0d:%0d:%0d:%0d:%0d",
+             ok_inline, (non_zero_data > 0 && seen_data != 0), legal_enums, p.burst, p.mode);
+  end
+endmodule
+)sv";
+
+  svpp::frontend::CompileOptions copts;
+  copts.features.enable_crv = true;
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("crv_enum_div.sv", kSrc, copts);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+#ifdef SVPP_HAS_CRAVE
+  auto solver = svpp::crave_adapter::CreateCraveSolver(svpp::crave_adapter::CraveOptions{
+      .backend = svpp::crave_adapter::CraveBackend::kZ3, .seed = 12345});
+  kernel.SetConstraintSolver(solver.get());
+#endif
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:crv=1:1:8:5:3"), std::string::npos) << res->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, StringCastFromIntegralAndStringConversions) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  initial begin
+    automatic byte unsigned c = 8'h41;
+    automatic bit [31:0] packed_chars = 32'h48_00_69_21;
+    automatic string s = "";
+    automatic string num_s = "3.5";
+    automatic string bin_s = "1011_01";
+    automatic string oct_s = "75";
+    automatic string fmt_s = "";
+    s = {s, string'(c), ":", string'(packed_chars)};
+    fmt_s.hextoa(255);
+    $display("CHK:str=%s:r=%.2f:b=%0d:o=%0d:h=%s",
+             s, num_s.atoreal(), bin_s.atobin(), oct_s.atooct(), fmt_s);
+  end
+endmodule
+)sv";
+
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("str_cast_conv.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:str=A:Hi!:r=3.50:b=45:o=61:h=ff"), std::string::npos)
       << res->stdout_text;
 }
 

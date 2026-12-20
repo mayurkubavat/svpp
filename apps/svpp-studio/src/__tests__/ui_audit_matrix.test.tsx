@@ -138,11 +138,11 @@ describe("SV++ Studio v1.0.0 — Layer 1 Exhaustive UI Audit Matrix", () => {
 
     // Cycle theme button
     await user.click(screen.getByTestId("tb-theme-toggle"));
-    expect(document.documentElement.dataset.theme).toBe("graphite-mono-light");
+    expect(document.documentElement.dataset.theme).toBe("archival-lab-light");
 
     // Keyboard shortcut `T` cycles to next theme
     fireEvent.keyDown(window, { key: "t" });
-    expect(document.documentElement.dataset.theme).toBe("graphite-mono-dark");
+    expect(document.documentElement.dataset.theme).toBe("archival-lab-dark");
   });
 
   // ---------------------------------------------------------------------------

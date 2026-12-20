@@ -8,7 +8,15 @@ import { backend, isNativeInProcessBridge, isTauriRuntime } from "../backend";
 import { DEFAULT_THEME_ID, STUDIO_THEMES, type ThemeId } from "../themes";
 import { resolveTimescale, snapToTimescale } from "../waveform/timescale";
 import { createPanelsAndSessionSlice } from "./panelsAndSessionSlice";
-import { applyThemeAttr, initialTheme, type StoreGet, type StoreSet, type StudioStore } from "./storeTypes";
+import {
+  applyThemeAttr,
+  initialFocusMode,
+  initialTheme,
+  saveFocusMode,
+  type StoreGet,
+  type StoreSet,
+  type StudioStore,
+} from "./storeTypes";
 import { createWaveLayoutSlice } from "./waveLayoutSlice";
 import type {
   CopilotMessage,
@@ -91,6 +99,7 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   selectedSignal: null,
   radix: "hex",
   layoutPreset: "debug",
+  focusMode: initialFocusMode(),
   theme: initialTheme(),
   showWelcome: false,
   paletteOpen: false,
@@ -610,7 +619,39 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   },
 
   setLayoutPreset(layoutPreset) {
-    set({ layoutPreset });
+    const focusMode =
+      layoutPreset === "uvm" || layoutPreset === "signoff" || layoutPreset === "whatif"
+        ? layoutPreset
+        : "debug";
+    saveFocusMode(focusMode);
+    set({ layoutPreset, focusMode });
+  },
+
+  setFocusMode(focusMode) {
+    saveFocusMode(focusMode);
+    const nextPreset = focusMode === "debug" ? "debug" : focusMode;
+    set({
+      focusMode,
+      layoutPreset: nextPreset,
+      activeDockPanel:
+        focusMode === "uvm"
+          ? "uvm"
+          : focusMode === "signoff"
+            ? "coverage"
+            : focusMode === "whatif"
+              ? "breakpoints"
+              : "waveform",
+    });
+    if (focusMode === "uvm") {
+      void get().refreshUvm();
+    } else if (focusMode === "signoff") {
+      void get().refreshCoverage();
+      void get().refreshAssertions();
+      void get().refreshPower();
+      void get().refreshDiagnostics();
+    } else if (focusMode === "whatif") {
+      void get().refreshBreakpoints();
+    }
   },
 
   toggleTheme() {

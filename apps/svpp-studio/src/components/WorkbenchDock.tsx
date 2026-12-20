@@ -175,6 +175,152 @@ function applyPresetLayout(api: DockviewApi, preset: LayoutPreset, showRight = f
     pTree.group.api.setSize({ width: 245 });
     pSource.api.setActive();
     pTrace.api.setActive();
+  } else if (preset === "uvm") {
+    // Focus Mode: UVM & RAL — svTree (left) | svUVM + svWave (top) | svSource + svConsole (bottom)
+    const pTree = api.addPanel({
+      id: "panel-tree",
+      component: "slot",
+      title: "svTree",
+      params: { slot: "tree" },
+    });
+    const pUvm = api.addPanel({
+      id: "panel-uvm",
+      component: "slot",
+      title: "svUVM",
+      params: { slot: "uvm" },
+      position: { referencePanel: pTree, direction: "right" },
+    });
+    api.addPanel({
+      id: "panel-trace",
+      component: "slot",
+      title: "svWave",
+      params: { slot: "trace" },
+      position: { referencePanel: pUvm, direction: "within" },
+    });
+    if (showRight) {
+      const pProp = api.addPanel({
+        id: "panel-proposals",
+        component: "slot",
+        title: "svAgent",
+        params: { slot: "proposals" },
+        position: { referencePanel: pUvm, direction: "right" },
+      });
+      pProp.group.api.setSize({ width: 325 });
+    }
+    const pSource = api.addPanel({
+      id: "panel-source",
+      component: "slot",
+      title: "svSource",
+      params: { slot: "source" },
+      position: { referencePanel: pUvm, direction: "below" },
+    });
+    api.addPanel({
+      id: "panel-evidence",
+      component: "slot",
+      title: "svConsole",
+      params: { slot: "evidence" },
+      position: { referencePanel: pSource, direction: "within" },
+    });
+    pTree.group.api.setSize({ width: 250 });
+    pSource.api.setActive();
+    pUvm.api.setActive();
+  } else if (preset === "signoff") {
+    // Focus Mode: Signoff — svCov + svAssert + svPower + svDiag (top) over svSource + svConsole (bottom)
+    const pCov = api.addPanel({
+      id: "panel-coverage",
+      component: "slot",
+      title: "svCov",
+      params: { slot: "coverage" },
+    });
+    const pAssert = api.addPanel({
+      id: "panel-assertions",
+      component: "slot",
+      title: "svAssert",
+      params: { slot: "assertions" },
+      position: { referencePanel: pCov, direction: "right" },
+    });
+    api.addPanel({
+      id: "panel-power",
+      component: "slot",
+      title: "svPower",
+      params: { slot: "power" },
+      position: { referencePanel: pCov, direction: "within" },
+    });
+    api.addPanel({
+      id: "panel-diagnostics",
+      component: "slot",
+      title: "svDiag",
+      params: { slot: "diagnostics" },
+      position: { referencePanel: pAssert, direction: "within" },
+    });
+    if (showRight) {
+      const pProp = api.addPanel({
+        id: "panel-proposals",
+        component: "slot",
+        title: "svAgent",
+        params: { slot: "proposals" },
+        position: { referencePanel: pAssert, direction: "right" },
+      });
+      pProp.group.api.setSize({ width: 325 });
+    }
+    const pSource = api.addPanel({
+      id: "panel-source",
+      component: "slot",
+      title: "svSource",
+      params: { slot: "source" },
+      position: { direction: "below" },
+    });
+    api.addPanel({
+      id: "panel-evidence",
+      component: "slot",
+      title: "svConsole",
+      params: { slot: "evidence" },
+      position: { referencePanel: pSource, direction: "within" },
+    });
+    pSource.api.setActive();
+    pAssert.api.setActive();
+    pCov.api.setActive();
+  } else if (preset === "whatif") {
+    // Focus Mode: What-If & Replay — full-width svWave (top) over svDebug + svCone + svConsole (bottom)
+    const pTrace = api.addPanel({
+      id: "panel-trace",
+      component: "slot",
+      title: "svWave",
+      params: { slot: "trace" },
+    });
+    if (showRight) {
+      const pProp = api.addPanel({
+        id: "panel-proposals",
+        component: "slot",
+        title: "svAgent",
+        params: { slot: "proposals" },
+        position: { referencePanel: pTrace, direction: "right" },
+      });
+      pProp.group.api.setSize({ width: 325 });
+    }
+    const pDebug = api.addPanel({
+      id: "panel-breakpoints",
+      component: "slot",
+      title: "svDebug",
+      params: { slot: "breakpoints" },
+      position: { referencePanel: pTrace, direction: "below" },
+    });
+    const pCone = api.addPanel({
+      id: "panel-schematic",
+      component: "slot",
+      title: "svCone",
+      params: { slot: "schematic" },
+      position: { referencePanel: pDebug, direction: "right" },
+    });
+    api.addPanel({
+      id: "panel-evidence",
+      component: "slot",
+      title: "svConsole",
+      params: { slot: "evidence" },
+      position: { referencePanel: pCone, direction: "within" },
+    });
+    pDebug.api.setActive();
+    pTrace.api.setActive();
   } else {
     // Default "debug" preset: svTree | svWave over (svSource / svCone / svConsole); svAgent right pane OFF unless toggled
     const pTree = api.addPanel({

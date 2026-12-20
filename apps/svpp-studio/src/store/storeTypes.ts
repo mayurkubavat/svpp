@@ -23,6 +23,7 @@ import type {
   DemoKey,
   DiagnosticsReportPayload,
   DiffOverlayPayload,
+  FocusMode,
   LayoutPreset,
   OllamaChunkEvent,
   OllamaJobStatus,
@@ -65,6 +66,7 @@ export interface StudioStore {
   selectedSignal: string | null;
   radix: Radix;
   layoutPreset: LayoutPreset;
+  focusMode: FocusMode;
   theme: ThemeMode;
   showWelcome: boolean;
   paletteOpen: boolean;
@@ -170,6 +172,7 @@ export interface StudioStore {
   selectSignal: (path: string | null) => void;
   setRadix: (radix: Radix) => void;
   setLayoutPreset: (preset: LayoutPreset) => void;
+  setFocusMode: (mode: FocusMode) => void;
   toggleTheme: () => void;
   setTheme: (theme: ThemeMode) => void;
   setShowWelcome: (open: boolean) => void;
@@ -279,6 +282,30 @@ export type StoreSet = (
   partial: Partial<StudioStore> | ((state: StudioStore) => Partial<StudioStore>),
 ) => void;
 export type StoreGet = () => StudioStore;
+
+export const FOCUS_MODE_STORAGE_KEY = "svpp.focusMode";
+
+export function initialFocusMode(): FocusMode {
+  if (typeof window === "undefined") return "debug";
+  try {
+    const saved = window.localStorage.getItem(FOCUS_MODE_STORAGE_KEY);
+    if (saved === "debug" || saved === "uvm" || saved === "signoff" || saved === "whatif") {
+      return saved;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return "debug";
+}
+
+export function saveFocusMode(mode: FocusMode): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(FOCUS_MODE_STORAGE_KEY, mode);
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export function initialTheme(): ThemeId {
   return loadSavedTheme();

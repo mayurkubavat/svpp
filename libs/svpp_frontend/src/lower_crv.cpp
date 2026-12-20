@@ -184,6 +184,8 @@ void Lowerer::BuildAllConstraintClassIrs() {
     }
 
     current_class_ = def.id;
+    const std::string cls_pkg =
+        (i < class_pkg_by_id_.size()) ? class_pkg_by_id_[i] : std::string{};
     std::vector<std::pair<std::string, ir::IrExprPtr>> unused_captures;
     for (const std::string& bname : block_order) {
       const lang::ConstraintDecl* cd = block_by_name[bname];
@@ -194,13 +196,76 @@ void Lowerer::BuildAllConstraintClassIrs() {
       blk.loc = cd->loc;
       std::unordered_map<std::string, std::pair<uint32_t, bool>> iter_vars;
       for (const lang::AstConstraintItem& item : cd->items) {
-        if (auto lowered = LowerConstraintItem(item, &def, nullptr, std::nullopt, nullptr, "",
+        if (auto lowered = LowerConstraintItem(item, &def, nullptr, std::nullopt, nullptr, cls_pkg,
                                                iter_vars, unused_captures);
             lowered.has_value()) {
           blk.items.push_back(std::move(*lowered));
         }
       }
       ccir.constraints.push_back(std::move(blk));
+    }
+    // IEEE 1800-2023 §6.19 / §18.5: Implicitly restrict active `rand`/`randc` enum fields
+    // (and enum arrays) to their declared enum member values.
+    ir::ConstraintBlockIR enum_blk;
+    enum_blk.name = "__svpp_enum_domains";
+    enum_blk.is_soft = false;
+    enum_blk.enabled_by_default = true;
+    for (const ir::ClassFieldMeta& fm : def.fields) {
+      if (fm.rand_qual == ir::RandQualifier::kNone || fm.class_id.IsValid()) {
+        continue;
+      }
+      const bool is_arr_or_q = fm.is_array || fm.hvl_kind == ir::HvlKind::kQueue ||
+                               fm.hvl_kind == ir::HvlKind::kDynArray;
+      const std::optional<uint32_t> eid = fm.enum_id;
+      if (!eid.has_value() || *eid >= design_.enums.size() ||
+          design_.enums[*eid].members.empty()) {
+        continue;
+      }
+      const ir::SimEnumDef& edef = design_.enums[*eid];
+      std::vector<ir::CInsideRange> ranges;
+      ranges.reserve(edef.members.size());
+      for (const auto& [mname, mval] : edef.members) {
+        (void)mname;
+        auto cv = std::make_shared<ir::ConstraintExpr>(
+            ir::ConstraintExpr{.node = ir::CConstExpr{.value = mval}, .loc = SourceLoc::Unknown()});
+        ranges.push_back(ir::CInsideRange{.low = cv, .high = nullptr});
+      }
+      if (!is_arr_or_q) {
+        auto target = std::make_shared<ir::ConstraintExpr>(ir::ConstraintExpr{
+            .node = ir::CVarRefExpr{.name = fm.name, .width = fm.width, .is_signed = fm.is_signed},
+            .loc = SourceLoc::Unknown()});
+        auto ins = std::make_shared<ir::ConstraintExpr>(ir::ConstraintExpr{
+            .node = ir::CInsideExpr{.value = std::move(target), .ranges = std::move(ranges)},
+            .loc = SourceLoc::Unknown()});
+        enum_blk.items.push_back(ir::ConstraintItem{
+            .node = ir::ConstraintExprItem{.expr = std::move(ins), .is_soft = false},
+            .loc = SourceLoc::Unknown()});
+      } else {
+        const std::string ivar = "__enum_i";
+        auto idx_e = std::make_shared<ir::ConstraintExpr>(ir::ConstraintExpr{
+            .node = ir::CVarRefExpr{.name = ivar, .width = 32u, .is_signed = true},
+            .loc = SourceLoc::Unknown()});
+        auto elem = std::make_shared<ir::ConstraintExpr>(ir::ConstraintExpr{
+            .node = ir::CArrayIndexExpr{.array_name = fm.name,
+                                        .index = std::move(idx_e),
+                                        .elem_width = std::max<uint32_t>(1u, fm.elem_width),
+                                        .elem_signed = fm.elem_signed},
+            .loc = SourceLoc::Unknown()});
+        auto ins = std::make_shared<ir::ConstraintExpr>(ir::ConstraintExpr{
+            .node = ir::CInsideExpr{.value = std::move(elem), .ranges = std::move(ranges)},
+            .loc = SourceLoc::Unknown()});
+        ir::ForeachConstraintItem fe;
+        fe.array_name = fm.name;
+        fe.iter_var = ivar;
+        fe.body.push_back(ir::ConstraintItem{
+            .node = ir::ConstraintExprItem{.expr = std::move(ins), .is_soft = false},
+            .loc = SourceLoc::Unknown()});
+        enum_blk.items.push_back(
+            ir::ConstraintItem{.node = std::move(fe), .loc = SourceLoc::Unknown()});
+      }
+    }
+    if (!enum_blk.items.empty()) {
+      ccir.constraints.push_back(std::move(enum_blk));
     }
     current_class_ = ClassId::Invalid();
     design_.constraint_classes.push_back(std::move(ccir));
@@ -255,11 +320,31 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
         return make_node(
             ir::CVarRefExpr{.name = fm.name, .width = fm.width, .is_signed = fm.is_signed});
       }
-      // Class value parameter
-      if (current_class_.IsValid() && current_class_.Index() < class_param_envs_.size()) {
-        const auto& vmap = class_param_envs_[current_class_.Index()].val_params;
-        if (const auto pit = vmap.find(id->name); pit != vmap.end()) {
-          return make_node(ir::CConstExpr{.value = pit->second});
+      // Class value parameter / class-local enum constant (walk inheritance chain)
+      if (id->package_scope.empty()) {
+        ClassId walk = target_cls->id;
+        for (uint32_t g = 0; g < 32u && walk.IsValid() && walk.Index() < class_param_envs_.size();
+             ++g) {
+          const auto& vmap = class_param_envs_[walk.Index()].val_params;
+          if (const auto pit = vmap.find(id->name); pit != vmap.end()) {
+            return make_node(ir::CConstExpr{.value = pit->second});
+          }
+          walk = design_.classes[walk.Index()].base_class;
+        }
+      }
+    }
+    // Scoped class enum constant / parameter (`cls::ENUM_LIT`)
+    if (!id->package_scope.empty()) {
+      if (const auto cit = design_.class_by_name.find(id->package_scope);
+          cit != design_.class_by_name.end() && cit->second.Index() < class_param_envs_.size()) {
+        ClassId walk = cit->second;
+        for (uint32_t g = 0; g < 32u && walk.IsValid() && walk.Index() < class_param_envs_.size();
+             ++g) {
+          const auto& vmap = class_param_envs_[walk.Index()].val_params;
+          if (const auto pit = vmap.find(id->name); pit != vmap.end()) {
+            return make_node(ir::CConstExpr{.value = pit->second});
+          }
+          walk = design_.classes[walk.Index()].base_class;
         }
       }
     }
@@ -271,7 +356,7 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
                                          .is_signed = ait->second.is_signed});
       }
     }
-    // 4. Compile-time parameter / enum constant in scope
+    // 4. Compile-time parameter / enum constant in scope, owning package, imported packages, or $unit
     if (sidx.has_value() && scopes_[*sidx].elab != nullptr) {
       const ScopeContext& sc = scopes_[*sidx];
       if (const auto pit = sc.elab->params.find(id->name); pit != sc.elab->params.end()) {
@@ -282,6 +367,21 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
       if (const auto eit = sc.elab->enum_constants.find(id->name);
           eit != sc.elab->enum_constants.end()) {
         return make_node(ir::CConstExpr{.value = eit->second});
+      }
+    }
+    {
+      const std::string eff_pkg =
+          !pkg_ctx.empty()
+              ? pkg_ctx
+              : ((target_cls != nullptr && target_cls->id.IsValid() &&
+                  target_cls->id.Index() < class_pkg_by_id_.size())
+                     ? class_pkg_by_id_[target_cls->id.Index()]
+                     : std::string{});
+      if (auto pkg_e = TryLowerPackageConstIdent(*id, sidx, eff_pkg, expr.loc);
+          pkg_e != nullptr) {
+        if (const auto* ce = std::get_if<ir::ConstExpr>(&pkg_e->node); ce != nullptr) {
+          return make_node(ir::CConstExpr{.value = ce->value});
+        }
       }
     }
     // 5. Capture outer local or module signal (for inline `with { x == limit; }`)

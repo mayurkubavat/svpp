@@ -11,6 +11,7 @@ import { CommandPalette, type PaletteCommand } from "./components/CommandPalette
 import { ConeSchematic } from "./components/ConeSchematic";
 import { ContextBar } from "./components/ContextBar";
 import { CoveragePanel } from "./components/CoveragePanel";
+import { DebugStoryStrip } from "./components/DebugStoryStrip";
 import { DesignTree } from "./components/DesignTree";
 import { DiagnosticsPanel } from "./components/DiagnosticsPanel";
 import { EvidenceConsole } from "./components/EvidenceConsole";
@@ -32,6 +33,7 @@ import {
   TreeRailIcon,
   UvmRailIcon,
   WaveRailIcon,
+  WhatIfIcon,
   WideWaveLayoutIcon,
 } from "./components/Icons";
 import { MenuBar, type MenuDef } from "./components/MenuBar";
@@ -87,6 +89,7 @@ export function App() {
     selectedSignal,
     radix,
     layoutPreset,
+    focusMode,
     theme,
     showWelcome,
     paletteOpen,
@@ -250,6 +253,12 @@ export function App() {
         return;
       }
       // Direct pane focus shortcuts: ⌘1 svTree, ⌘2 svWave, ⌘3 svSource, ⌘4 svCone, ⌘5 svAgent
+      if (e.altKey && !mod && !e.shiftKey && /^[1-4]$/.test(e.key)) {
+        e.preventDefault();
+        const modes = ["debug", "uvm", "signoff", "whatif"] as const;
+        st.setFocusMode(modes[Number(e.key) - 1]);
+        return;
+      }
       if (mod && !e.shiftKey && !e.altKey && /^[1-5]$/.test(e.key)) {
         e.preventDefault();
         const paneIdx = Number(e.key);
@@ -400,6 +409,11 @@ export function App() {
       {
         label: "View",
         items: [
+          { label: "Focus Mode: Debug Wave", keys: "⌥1", checked: focusMode === "debug", onClick: () => store.setFocusMode("debug") },
+          { label: "Focus Mode: UVM & RAL", keys: "⌥2", checked: focusMode === "uvm", onClick: () => store.setFocusMode("uvm") },
+          { label: "Focus Mode: Signoff (Cov / SVA / UPF)", keys: "⌥3", checked: focusMode === "signoff", onClick: () => store.setFocusMode("signoff") },
+          { label: "Focus Mode: What-If & Replay", keys: "⌥4", checked: focusMode === "whatif", onClick: () => store.setFocusMode("whatif") },
+          { sep: true },
           { label: "Layout: Debug", checked: layoutPreset === "debug", onClick: () => store.setLayoutPreset("debug") },
           { label: "Layout: Wide svWave", checked: layoutPreset === "wide-wave", onClick: () => store.setLayoutPreset("wide-wave") },
           { label: "Layout: Wave + Source", checked: layoutPreset === "wave-source", onClick: () => store.setLayoutPreset("wave-source") },
@@ -522,6 +536,7 @@ export function App() {
     [
       workspace,
       layoutPreset,
+      focusMode,
       theme,
       showWelcome,
       selectedSignal,
@@ -585,6 +600,10 @@ export function App() {
       { id: "sim-stop", group: "Sim", label: "Simulation: Stop / Pause", shortcut: "⇧F6", run: () => void store.simControl("stop") },
       { id: "inspect-all", group: "Evidence", label: "Inspect Full Scope @ C1", detail: "Seam 1 inspect_state", run: () => void store.runInspectAll() },
       { id: "ollama-diag", group: "Copilot", label: "Diagnose @ C1 with Ollama", detail: workspace?.ollama_url, run: () => void store.diagnoseOllama() },
+      { id: "focus-debug", group: "Focus Mode", label: "Focus Mode: Debug Wave", detail: "svTree · svWave · svSource · svCone", shortcut: "⌥1", run: () => store.setFocusMode("debug") },
+      { id: "focus-uvm", group: "Focus Mode", label: "Focus Mode: UVM & RAL", detail: "svTree · svUVM · svSource · svConsole", shortcut: "⌥2", run: () => store.setFocusMode("uvm") },
+      { id: "focus-signoff", group: "Focus Mode", label: "Focus Mode: Signoff", detail: "svCov · svAssert · svPower · svDiag", shortcut: "⌥3", run: () => store.setFocusMode("signoff") },
+      { id: "focus-whatif", group: "Focus Mode", label: "Focus Mode: What-If & Replay", detail: "svWave · svDebug · svCone · What-If", shortcut: "⌥4", run: () => store.setFocusMode("whatif") },
       { id: "layout-debug", group: "Layout", label: "Preset: Debug", run: () => store.setLayoutPreset("debug") },
       { id: "layout-wide-wave", group: "Layout", label: "Preset: Wide svWave", run: () => store.setLayoutPreset("wide-wave") },
       { id: "layout-ws", group: "Layout", label: "Preset: Wave + Source", run: () => store.setLayoutPreset("wave-source") },
@@ -1056,21 +1075,25 @@ export function App() {
             >
               {STUDIO_THEMES.map((t) => {
                 const compactLabel =
-                  t.id === "graphite-mono-light"
-                    ? "Graphite"
-                    : t.id === "graphite-mono-dark"
-                      ? "Graphite Dk"
-                      : t.id === "apple-calendar-light"
-                        ? "Cal Light"
-                        : t.id === "apple-calendar-dark"
-                          ? "Cal Dark"
-                          : t.id === "silicon-dark"
-                            ? "Silicon"
-                            : t.id === "obsidian-eda-dark"
-                              ? "Obsidian"
-                              : t.id === "slate-eda-hybrid"
-                                ? "Slate Hyb"
-                                : "Hi-Con";
+                  t.id === "archival-lab-light"
+                    ? "Archival"
+                    : t.id === "archival-lab-dark"
+                      ? "Archival Dk"
+                      : t.id === "graphite-mono-light"
+                        ? "Graphite"
+                        : t.id === "graphite-mono-dark"
+                          ? "Graphite Dk"
+                          : t.id === "apple-calendar-light"
+                            ? "Cal Light"
+                            : t.id === "apple-calendar-dark"
+                              ? "Cal Dark"
+                              : t.id === "silicon-dark"
+                                ? "Silicon"
+                                : t.id === "obsidian-eda-dark"
+                                  ? "Obsidian"
+                                  : t.id === "slate-eda-hybrid"
+                                    ? "Slate Hyb"
+                                    : "Hi-Con";
                 return (
                   <option key={t.id} value={t.id}>
                     {compactLabel}
@@ -1119,6 +1142,32 @@ export function App() {
         </div>
       )}
 
+      {!showWelcome && (
+        <DebugStoryStrip
+          workspace={workspace}
+          focusMode={focusMode}
+          selectedSignal={selectedSignal}
+          sourcePath={sourcePath}
+          sourceLine={sourceLine}
+          assertionFailCount={assertionFailCount}
+          activeForceCount={activeForces.length}
+          onJumpWave={() => store.openDockPanel("waveform")}
+          onJumpSource={() => {
+            if (!paneVisibility.bottom) setPaneVisibility((v) => ({ ...v, bottom: true }));
+            store.openDockPanel("source");
+          }}
+          onJumpCone={() => {
+            if (!paneVisibility.bottom) setPaneVisibility((v) => ({ ...v, bottom: true }));
+            store.openDockPanel("cone");
+          }}
+          onJumpAssertions={() => {
+            store.setFocusMode("signoff");
+            store.openDockPanel("assertions");
+          }}
+          onOpenWhatIf={() => store.openWhatIf(selectedSignal, "whatif")}
+        />
+      )}
+
       <main className="workbench-host">
         {showWelcome ? (
           <WelcomePane
@@ -1133,6 +1182,60 @@ export function App() {
         ) : (
           <>
             <nav className="activity-rail" data-testid="activity-rail" aria-label="Workbench views">
+              <div className="focus-mode-group" role="group" aria-label="Focus modes" data-testid="focus-mode-group">
+                <button
+                  type="button"
+                  className={`rail-btn focus-mode-btn ${focusMode === "debug" ? "active" : ""}`}
+                  data-testid="focus-mode-debug"
+                  aria-label="Focus Mode: Debug Wave"
+                  aria-pressed={focusMode === "debug"}
+                  title="Focus Mode: Debug Wave (⌥1)"
+                  onClick={() => store.setFocusMode("debug")}
+                >
+                  <WaveRailIcon size={14} />
+                  <span className="focus-mode-tag">DBG</span>
+                </button>
+                <button
+                  type="button"
+                  className={`rail-btn focus-mode-btn ${focusMode === "uvm" ? "active" : ""}`}
+                  data-testid="focus-mode-uvm"
+                  aria-label="Focus Mode: UVM & RAL"
+                  aria-pressed={focusMode === "uvm"}
+                  title="Focus Mode: UVM & RAL (⌥2)"
+                  onClick={() => store.setFocusMode("uvm")}
+                >
+                  <UvmRailIcon size={14} />
+                  <span className="focus-mode-tag">UVM</span>
+                </button>
+                <button
+                  type="button"
+                  className={`rail-btn focus-mode-btn ${focusMode === "signoff" ? "active" : ""}`}
+                  data-testid="focus-mode-signoff"
+                  aria-label="Focus Mode: Signoff"
+                  aria-pressed={focusMode === "signoff"}
+                  title="Focus Mode: Signoff — Coverage, SVA & UPF (⌥3)"
+                  onClick={() => store.setFocusMode("signoff")}
+                >
+                  <CoverageIcon size={14} />
+                  <span className="focus-mode-tag">SIG</span>
+                  {assertionFailCount > 0 && <span className="rail-dot err" />}
+                </button>
+                <button
+                  type="button"
+                  className={`rail-btn focus-mode-btn ${focusMode === "whatif" ? "active" : ""}`}
+                  data-testid="focus-mode-whatif"
+                  aria-label="Focus Mode: What-If & Replay"
+                  aria-pressed={focusMode === "whatif"}
+                  title="Focus Mode: What-If & Replay (⌥4)"
+                  onClick={() => store.setFocusMode("whatif")}
+                >
+                  <WhatIfIcon size={14} />
+                  <span className="focus-mode-tag">WIF</span>
+                </button>
+              </div>
+
+              <span className="rail-sep" aria-hidden="true" />
+
               <button
                 type="button"
                 className={`rail-btn ${paneVisibility.left ? "active" : ""}`}

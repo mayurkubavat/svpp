@@ -392,6 +392,17 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               return std::make_unique<ir::IrExpr>(
                   ir::IrExpr{.node = ir::SignalReadExpr{.signal = sfit->second}, .loc = expr.loc});
             }
+            // IEEE 1800-2023 §8.10 / §13.5.5: Paren-less zero-arg static method call on handle.
+            if (!cdef->field_index.contains(node.member)) {
+              SVPP_ASSIGN_OR_RETURN(const std::optional<uint32_t> static_id,
+                                    TryResolveStaticMethodOnHandle(node, sidx, fb, expr.loc));
+              if (static_id.has_value()) {
+                ir::FuncCallIrExpr fc;
+                fc.subprogram_id = *static_id;
+                return std::make_unique<ir::IrExpr>(
+                    ir::IrExpr{.node = std::move(fc), .loc = expr.loc});
+              }
+            }
           }
           SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr obj_e,
                                 LowerExpr(*node.base, sidx, fb, nullptr, pkg_ctx));

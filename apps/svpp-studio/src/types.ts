@@ -4,7 +4,8 @@
 import type { ThemeId } from "./themes";
 
 export type Radix = "hex" | "bin" | "dec" | "signed" | "oct" | "ascii";
-export type LayoutPreset = "debug" | "wave-source" | "full" | "wide-wave";
+export type LayoutPreset = "debug" | "wave-source" | "full" | "wide-wave" | "uvm" | "signoff" | "whatif";
+export type FocusMode = "debug" | "uvm" | "signoff" | "whatif";
 export type ThemeMode = ThemeId;
 export type DemoKey = "x-origin" | "counter" | "tristate";
 export type SseTransportMode = "sse" | "polling" | "mock";

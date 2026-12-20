@@ -356,6 +356,27 @@ void Lowerer::RegisterAllClassDefinitions() {
   BuildAllConstraintClassIrs();
 }
 
+Logic4 Lowerer::PackStringLiteralToLogic4(std::string_view text, uint32_t width, bool is_signed) {
+  const uint32_t w = std::max<uint32_t>(1u, width);
+  Logic4 out = Logic4::Zero(w, is_signed);
+  // IEEE 1800-2023 §5.9: String literals pack into integral vectors as MSB-first 8-bit ASCII
+  // bytes, right-aligned (last character at bits [7:0]), zero-padded or truncated on the MSB.
+  const size_t n = text.size();
+  for (size_t idx = 0; idx < n; ++idx) {
+    const auto byte_val = static_cast<uint8_t>(text[n - 1u - idx]);
+    const uint32_t bit_base = static_cast<uint32_t>(idx * 8u);
+    if (bit_base >= w) {
+      break;
+    }
+    for (uint32_t b = 0; b < 8u && (bit_base + b) < w; ++b) {
+      if (((byte_val >> b) & 1u) != 0u) {
+        out.SetBit(bit_base + b, Bit4::kOne);
+      }
+    }
+  }
+  return out;
+}
+
 void Lowerer::BindDefaultClassParams(ClassId cid, const lang::ClassDecl& cls) {
   const ClassId saved = current_class_;
   current_class_ = cid;
@@ -366,7 +387,20 @@ void Lowerer::BindDefaultClassParams(ClassId cid, const lang::ClassDecl& cls) {
     } else if (p.default_value != nullptr) {
       if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&p.default_value->node);
           sl != nullptr) {
-        penv.str_params.insert_or_assign(p.name, sl->value);
+        const bool is_explicit_integral =
+            p.type.kind == lang::BaseTypeKind::kByte || p.type.kind == lang::BaseTypeKind::kBit ||
+            p.type.kind == lang::BaseTypeKind::kInt ||
+            p.type.kind == lang::BaseTypeKind::kInteger ||
+            p.type.kind == lang::BaseTypeKind::kShortint ||
+            p.type.kind == lang::BaseTypeKind::kLongint ||
+            (p.type.kind == lang::BaseTypeKind::kLogic && !p.type.packed_dims.empty());
+        if (is_explicit_integral) {
+          const lang::ResolvedType prt = ResolveAstTypeQuick(p.type, std::nullopt);
+          penv.val_params.insert_or_assign(
+              p.name, PackStringLiteralToLogic4(sl->value, prt.width, prt.is_signed));
+        } else {
+          penv.str_params.insert_or_assign(p.name, sl->value);
+        }
       } else if (auto cv = EvalStaticLogic(*p.default_value, 0); cv.has_value()) {
         penv.val_params.insert_or_assign(p.name, *cv);
       }
@@ -1044,7 +1078,13 @@ Status Lowerer::LowerAllSubprogramBodies() {
       if (arg.default_value != nullptr) {
         if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&arg.default_value->node);
             sl != nullptr) {
-          arg_init_str = sl->value;
+          if (art.kind == lang::BaseTypeKind::kString) {
+            arg_init_str = sl->value;
+          } else {
+            // IEEE 1800-2023 §5.9 / §13.5.3: Integral default argument initialized from a string
+            // literal (e.g., `byte separator = "."`) packs MSB-first ASCII bytes into `arg_init`.
+            arg_init = PackStringLiteralToLogic4(sl->value, art.width, art.is_signed);
+          }
         } else if (const auto* rl = std::get_if<lang::RealLiteralExpr>(&arg.default_value->node);
                    rl != nullptr) {
           arg_init = Logic4::FromU64(64, std::bit_cast<uint64_t>(rl->value), false);
@@ -1118,6 +1158,31 @@ Status Lowerer::LowerAllSubprogramBodies() {
         if (ps.owner_class.IsValid() && ps.owner_class.Index() < design_.classes.size()) {
           design_.classes[ps.owner_class.Index()].static_fields.emplace(sub.name + "." + lv.name,
                                                                         ssid);
+        }
+        // IEEE 1800-2023 §6.21: Static local variables with non-constant initializers
+        // (e.g., `static uvm_printer_element_proxy proxy = new("proxy");`, strings, queues,
+        // or expressions) execute once before any `initial` block.
+        if (lv.init != nullptr) {
+          const ir::SimSignal& ssig = design_.signals[ssid.Index()];
+          const bool folded_const =
+              (ssig.hvl_kind == ir::HvlKind::kNone) &&
+              ((lrt.kind == lang::BaseTypeKind::kReal &&
+                std::holds_alternative<lang::RealLiteralExpr>(lv.init->node)) ||
+               (lrt.kind != lang::BaseTypeKind::kReal && has_const_init));
+          bool is_unspecialized_template = false;
+          if (ps.owner_class.IsValid() && ps.owner_class.Index() < class_ast_by_id_.size()) {
+            const lang::ClassDecl* ocls = class_ast_by_id_[ps.owner_class.Index()];
+            const ir::SimClassDef& odef = design_.classes[ps.owner_class.Index()];
+            is_unspecialized_template =
+                (ocls != nullptr) && !ocls->params.empty() && (odef.name == ocls->name);
+          }
+          if (!folded_const && !is_unspecialized_template) {
+            global_inits_.push_back({.decl = &lv,
+                                     .signal = ssid,
+                                     .pkg_name = ps.pkg_name,
+                                     .owner_class = ps.owner_class,
+                                     .scope_idx = ps.scope_idx});
+          }
         }
       } else {
         const uint32_t slot = AddLocalSlot(

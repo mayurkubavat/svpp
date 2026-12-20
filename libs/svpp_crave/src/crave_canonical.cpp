@@ -229,7 +229,7 @@ std::unordered_map<int, Logic4> CanonicalizeMultiVarZ3Partitions(
       active_by_id.emplace(evi.id, evi);
     }
   }
-  if (active_by_id.size() < 2u) {
+  if (active_by_id.empty()) {
     return overrides;
   }
 
@@ -260,8 +260,27 @@ std::unordered_map<int, Logic4> CanonicalizeMultiVarZ3Partitions(
         free_vars.push_back(ait->second);
       }
     }
-    if (has_dist_ref || free_vars.size() < 2u) {
+    if (has_dist_ref || free_vars.empty()) {
       continue;
+    }
+    // Fast-path: truly unconstrained single-variable partition containing only the synthetic
+    // `__var_*` tautology anchor -> draw uniformly from `active_rng` without invoking Z3.
+    if (free_vars.size() == 1u && pinned_vars.empty()) {
+      bool only_var_taut = true;
+      for (const crave::ConstraintPtr& c : cp) {
+        if (!c) {
+          continue;
+        }
+        if (!c->name().starts_with("__var_")) {
+          only_var_taut = false;
+          break;
+        }
+      }
+      if (only_var_taut) {
+        const VarInfo& fv = free_vars[0];
+        overrides.emplace(fv.id, DrawRandomLogic4(fv.width, fv.is_signed, active_rng));
+        continue;
+      }
     }
     CanonicalizeOnePartition(cp, inactive_softs, pinned_vars, free_vars, var_gen, active_rng,
                              overrides);

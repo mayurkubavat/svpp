@@ -405,6 +405,7 @@ struct CastIrExpr {
   uint32_t target_width = 0;  ///< `0` means preserve width (e.g. `signed'(x)`).
   std::optional<bool> target_signed;
   bool to_real = false;
+  bool to_string = false;     ///< IEEE 1800-2023 §6.16 `string'(x)` integral/string -> string cast.
   bool to_string_id = false;  ///< Intern a `string` operand into a 64-bit string pool ID.
   bool from_real_to_int = false;
   bool to_two_state = false;  ///< True for 2-state target types (`bit`, `byte`, `int`, etc.).

@@ -279,6 +279,7 @@ class Lowerer {
                                                            const std::string& pkg_ctx,
                                                            SourceLoc loc);
   void BindDefaultClassParams(ClassId cid, const lang::ClassDecl& cls);
+  static Logic4 PackStringLiteralToLogic4(std::string_view text, uint32_t width, bool is_signed);
   std::string FormatCanonicalClassSpecName(std::string_view base_name, const lang::ClassDecl& cls,
                                            const ClassParamEnv& penv) const;
   void InstantiateClassSpecialization(const std::string& mangled,
@@ -790,6 +791,7 @@ class Lowerer {
     SignalId signal;
     std::string pkg_name;
     ClassId owner_class = ClassId::Invalid();
+    std::optional<size_t> scope_idx;
   };
   std::vector<PendingGlobalInit> global_inits_;
   std::set<std::array<uint32_t, 5>> early_unit_uses_;

@@ -1110,7 +1110,9 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
       if (!is_hier_scope_call) {
         if (mem->member == "push_back" || mem->member == "push_front" ||
             mem->member == "pop_back" || mem->member == "pop_front" || mem->member == "insert" ||
-            mem->member == "delete" || mem->member == "itoa" || mem->member == "putc") {
+            mem->member == "delete" || mem->member == "itoa" || mem->member == "hextoa" ||
+            mem->member == "octtoa" || mem->member == "bintoa" || mem->member == "realtoa" ||
+            mem->member == "putc") {
           SVPP_RETURN_IF_ERROR(CheckNotConstRefWrite(*mem->base, fb, expr.loc));
         }
         SVPP_ASSIGN_OR_RETURN(auto static_stmt, TryLowerStaticHandleMethodStmt(

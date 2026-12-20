@@ -611,6 +611,18 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalObjFieldRead(const ir::SimDesign& design
       }
       return EvalVal{.is_string = false, .logic = v};
     }
+    // IEEE 1800-2023 §13.5.5: Paren-less zero-argument class method call (`obj.size`,
+    // `op.get_op_type`) dispatches dynamically when no field of that name exists.
+    if (const auto mit = cdef.vtable.find(rd.field_name);
+        mit != cdef.vtable.end() && mit->second < design.subprograms.size()) {
+      ir::FuncCallIrExpr call;
+      call.subprogram_id = mit->second;
+      const ObjectId saved = current_this_;
+      current_this_ = ObjectId(raw_handle);
+      const EvalVal res = EvalPureOrMutatingFunc(design, state, call, locals, now, rec_depth + 1);
+      current_this_ = saved;
+      return res;
+    }
   } else if (rkind == ir::HvlKind::kClassObject && raw_handle == 0u) {
     ReportNullHandleDeref("reading member", rd.field_name, rd.obj_expr->loc);
   }

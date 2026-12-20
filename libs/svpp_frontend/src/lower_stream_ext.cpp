@@ -567,6 +567,8 @@ Result<ir::IrExprPtr> Lowerer::LowerCastExprExt(const lang::CastExpr& node,
              node.target_type == "realtime") {
     cast.target_width = 64;
     cast.to_real = true;
+  } else if (node.target_type == "string") {
+    cast.to_string = true;
   } else if (node.target_type == "int") {
     cast.target_width = 32;
     cast.target_signed = true;
@@ -602,9 +604,13 @@ Result<ir::IrExprPtr> Lowerer::LowerCastExprExt(const lang::CastExpr& node,
     named_dt.kind = lang::BaseTypeKind::kNamed;
     named_dt.type_name = node.target_type;
     lang::ResolvedType rt = ResolveDataTypeFull(named_dt, sidx);
-    cast.target_width = rt.width;
-    cast.target_signed = rt.is_signed;
-    cast.to_two_state = !rt.four_state;
+    if (rt.kind == lang::BaseTypeKind::kString) {
+      cast.to_string = true;
+    } else {
+      cast.target_width = rt.width;
+      cast.target_signed = rt.is_signed;
+      cast.to_two_state = !rt.four_state;
+    }
     type_hint = std::move(rt);
   } else if (node.width_expr != nullptr) {
     SVPP_ASSIGN_OR_RETURN(const int64_t w, EvalStaticI64(*node.width_expr, sidx.value_or(0)));

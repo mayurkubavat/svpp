@@ -738,10 +738,11 @@ class SvppCraveSolver final : public sim::ConstraintSolver {
 
     outcome.inactive_softs = var_gen.getInactiveSofts();
 
-    // Canonicalize coupled multi-variable Z3 partitions deterministically from `active_rng`
-    // so solutions never drift across calls due to metaSMT's monotonic Z3 symbol counter.
+    // Canonicalize Z3 partitions deterministically from `active_rng` so both unconstrained
+    // single-variable fields and constrained partitions produce uniform seeded draws independent
+    // of Z3's fixed minimal model or metaSMT's monotonic symbol counter.
     std::unordered_map<int, Logic4> canonical_overrides;
-    if (backend_ == CraveBackend::kZ3 && req.rng_seed.has_value()) {
+    if (backend_ == CraveBackend::kZ3) {
       canonical_overrides = detail::CanonicalizeMultiVarZ3Partitions(
           vcon, partitioner.getPartitions(), solve_order, outcome.inactive_softs,
           active_rand_scalars, active_rand_arrays, var_gen, active_rng);

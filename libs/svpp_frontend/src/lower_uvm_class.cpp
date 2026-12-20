@@ -229,7 +229,20 @@ void Lowerer::ApplyClassSpecOverrides(ClassId cid, const lang::ClassDecl& cls,
     } else if (p.default_value != nullptr) {
       if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&p.default_value->node);
           sl != nullptr) {
-        penv.str_params.insert_or_assign(p.name, sl->value);
+        const bool is_explicit_integral =
+            p.type.kind == lang::BaseTypeKind::kByte || p.type.kind == lang::BaseTypeKind::kBit ||
+            p.type.kind == lang::BaseTypeKind::kInt ||
+            p.type.kind == lang::BaseTypeKind::kInteger ||
+            p.type.kind == lang::BaseTypeKind::kShortint ||
+            p.type.kind == lang::BaseTypeKind::kLongint ||
+            (p.type.kind == lang::BaseTypeKind::kLogic && !p.type.packed_dims.empty());
+        if (is_explicit_integral) {
+          const lang::ResolvedType prt = ResolveAstTypeQuick(p.type, std::nullopt);
+          penv.val_params.insert_or_assign(
+              p.name, PackStringLiteralToLogic4(sl->value, prt.width, prt.is_signed));
+        } else {
+          penv.str_params.insert_or_assign(p.name, sl->value);
+        }
       } else if (auto cv = EvalStaticLogic(*p.default_value, 0); cv.has_value()) {
         penv.val_params.insert_or_assign(p.name, *cv);
       }
@@ -295,7 +308,20 @@ void Lowerer::PopulateClassLocalParamsAndTypedefs(ClassId cid, const lang::Class
     } else if (lp.default_value != nullptr) {
       if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&lp.default_value->node);
           sl != nullptr) {
-        class_param_envs_[cid.Index()].str_params.insert_or_assign(lp.name, sl->value);
+        const bool is_explicit_integral =
+            lp.type.kind == lang::BaseTypeKind::kByte || lp.type.kind == lang::BaseTypeKind::kBit ||
+            lp.type.kind == lang::BaseTypeKind::kInt ||
+            lp.type.kind == lang::BaseTypeKind::kInteger ||
+            lp.type.kind == lang::BaseTypeKind::kShortint ||
+            lp.type.kind == lang::BaseTypeKind::kLongint ||
+            (lp.type.kind == lang::BaseTypeKind::kLogic && !lp.type.packed_dims.empty());
+        if (is_explicit_integral) {
+          const lang::ResolvedType prt = ResolveAstTypeQuick(lp.type, std::nullopt);
+          class_param_envs_[cid.Index()].val_params.insert_or_assign(
+              lp.name, PackStringLiteralToLogic4(sl->value, prt.width, prt.is_signed));
+        } else {
+          class_param_envs_[cid.Index()].str_params.insert_or_assign(lp.name, sl->value);
+        }
       } else if (auto cv = EvalStaticLogic(*lp.default_value, 0); cv.has_value()) {
         class_param_envs_[cid.Index()].val_params.insert_or_assign(lp.name, *cv);
       }
@@ -452,7 +478,7 @@ Status Lowerer::EmitClassStaticInitProcess() {
     });
   }
   const std::string prev_pkg = current_pkg_ctx_;
-  for (const auto& [vd, sid, pname, owner] : global_inits_) {
+  for (const auto& [vd, sid, pname, owner, sidx] : global_inits_) {
     current_class_ = owner;
     current_pkg_ctx_ = pname;
     const ir::SimSignal& s = design_.signals[sid.Index()];
@@ -468,10 +494,12 @@ Status Lowerer::EmitClassStaticInitProcess() {
     };
     ir::IrExprPtr rhs;
     if (const auto* ne = std::get_if<lang::NewExpr>(&vd->init->node); ne != nullptr) {
+      SVPP_ASSIGN_OR_RETURN(rhs, LowerNewExpr(*ne, lhs, *vd->init, sidx, &fb, pname, vd->loc));
+    } else if (IsCollectionLiteral(*vd->init, lhs.hvl_kind)) {
       SVPP_ASSIGN_OR_RETURN(rhs,
-                            LowerNewExpr(*ne, lhs, *vd->init, std::nullopt, &fb, pname, vd->loc));
+                            LowerCollectionLiteral(*vd->init, lhs, sidx, &fb, pname, vd->loc));
     } else {
-      SVPP_ASSIGN_OR_RETURN(rhs, LowerExpr(*vd->init, std::nullopt, &fb, nullptr, pname));
+      SVPP_ASSIGN_OR_RETURN(rhs, LowerExpr(*vd->init, sidx, &fb, nullptr, pname));
     }
     init_blk.stmts.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
         .node = ir::AssignIrStmt{.non_blocking = false,
