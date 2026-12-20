@@ -175,7 +175,13 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
   }
 
   if (rkind == ir::HvlKind::kQueue) {
-    return ExecQueueBuiltinStmt(design, state, h, node, procs[pid.Index()].locals, now,
+    uint32_t qh = h;
+    if (qh == 0u &&
+        (node.method == "push_back" || node.method == "push_front" || node.method == "insert")) {
+      qh = EnsureNestedQueueHandle(design, state, *node.receiver, procs[pid.Index()].locals, now,
+                                   0);
+    }
+    return ExecQueueBuiltinStmt(design, state, qh, node, procs[pid.Index()].locals, now,
                                 cur_stmt->loc, 0);
   }
 

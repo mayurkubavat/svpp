@@ -318,8 +318,18 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
           }
         }
       }
-      if (const auto cit = LookupClassByName(dt.package_name, sidx); cit.has_value()) {
-        ClassId walk = *cit;
+      // IEEE 1800-2023 §8.25: Inside a specialized class method (`function codec::ham_t
+      // codec::mask_ham(...)`), resolve `codec::ham_t` in the active specialization first.
+      std::optional<ClassId> scoped_cid;
+      if (current_class_.IsValid() && current_class_.Index() < class_ast_by_id_.size() &&
+          class_ast_by_id_[current_class_.Index()] != nullptr &&
+          class_ast_by_id_[current_class_.Index()]->name == dt.package_name) {
+        scoped_cid = current_class_;
+      } else {
+        scoped_cid = LookupClassByName(dt.package_name, sidx);
+      }
+      if (scoped_cid.has_value()) {
+        ClassId walk = *scoped_cid;
         for (uint32_t g = 0; g < 32u && walk.IsValid(); ++g) {
           if (walk.Index() < class_param_envs_.size()) {
             const auto& penv = class_param_envs_[walk.Index()];
@@ -373,6 +383,14 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
         return tit->second;
       }
     } else {
+      if (current_class_.IsValid() && current_class_.Index() < class_owner_inst_by_id_.size()) {
+        if (const lang::ElaboratedInstance* owner = class_owner_inst_by_id_[current_class_.Index()];
+            owner != nullptr) {
+          if (const auto tit = owner->typedefs.find(dt.type_name); tit != owner->typedefs.end()) {
+            return tit->second;
+          }
+        }
+      }
       for (const ScopeContext& sc : scopes_) {
         if (const auto tit = sc.elab->typedefs.find(dt.type_name); tit != sc.elab->typedefs.end()) {
           return tit->second;
@@ -636,6 +654,21 @@ Result<Logic4> Lowerer::EvalStaticLogic(const lang::Expr& e, size_t sidx) const 
       const auto& vparams = class_param_envs_[current_class_.Index()].val_params;
       if (const auto vpit = vparams.find(id->name); vpit != vparams.end()) {
         return vpit->second;
+      }
+    }
+    if (id->package_scope.empty() && current_class_.IsValid() &&
+        current_class_.Index() < class_owner_inst_by_id_.size()) {
+      if (const lang::ElaboratedInstance* owner = class_owner_inst_by_id_[current_class_.Index()];
+          owner != nullptr) {
+        if (const auto pit = owner->params.find(id->name); pit != owner->params.end()) {
+          if (const auto* lv = std::get_if<Logic4>(&pit->second)) {
+            return *lv;
+          }
+        }
+        if (const auto eit = owner->enum_constants.find(id->name);
+            eit != owner->enum_constants.end()) {
+          return eit->second;
+        }
       }
     }
     auto lookup_pkg = [&](const std::string& pname) -> std::optional<Logic4> {

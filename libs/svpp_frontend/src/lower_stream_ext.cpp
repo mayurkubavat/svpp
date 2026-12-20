@@ -515,6 +515,42 @@ Result<ir::IrExprPtr> Lowerer::LowerCollectionLiteral(const lang::Expr& expr,
       // Keep the runtime queue-concatenation path for late-bound receivers.
       return LowerExpr(expr, sidx, fb, nullptr, pkg_ctx);
     }
+  } else if (const auto* hidx = std::get_if<ir::HvlIndexLval>(&lhs.target); hidx != nullptr) {
+    if (hidx->handle_sig.IsValid()) {
+      const ir::SimSignal& s = design_.signals[hidx->handle_sig.Index()];
+      clit.elem_width = s.hvl_elem_width;
+      clit.elem_signed = s.hvl_elem_signed;
+      clit.elem_is_string = s.hvl_elem_is_string;
+    } else if (hidx->local_slot.has_value() && fb != nullptr &&
+               *hidx->local_slot < fb->slots->size()) {
+      const ir::LocalSlotMeta& lm = (*fb->slots)[*hidx->local_slot];
+      clit.elem_width = lm.hvl_elem_width;
+      clit.elem_signed = lm.hvl_elem_signed;
+      clit.elem_is_string = lm.hvl_elem_is_string;
+    } else if (hidx->handle_expr != nullptr) {
+      if (const auto* of = std::get_if<ir::ObjFieldReadIrExpr>(&hidx->handle_expr->node);
+          of != nullptr) {
+        ClassId owner = ClassId::Invalid();
+        const auto& object = of->obj_expr->node;
+        if (std::holds_alternative<ir::ThisIrExpr>(object)) {
+          owner = current_class_;
+        } else if (const auto* sig = std::get_if<ir::SignalReadExpr>(&object)) {
+          owner = design_.signals[sig->signal.Index()].class_id;
+        } else if (const auto* local = std::get_if<ir::LocalReadExpr>(&object);
+                   local != nullptr && fb != nullptr && local->slot < fb->slots->size()) {
+          owner = (*fb->slots)[local->slot].class_id;
+        }
+        if (owner.IsValid() && owner.Index() < design_.classes.size()) {
+          const auto& cls = design_.classes[owner.Index()];
+          if (const auto it = cls.field_index.find(of->field_name); it != cls.field_index.end()) {
+            const ir::ClassFieldMeta& meta = cls.fields[it->second];
+            clit.elem_width = meta.elem_width;
+            clit.elem_signed = meta.elem_signed;
+            clit.elem_is_string = meta.hvl_elem_is_string;
+          }
+        }
+      }
+    }
   }
   auto append = [&](const lang::Expr& element) -> Status {
     SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ev, LowerExpr(element, sidx, fb, nullptr, pkg_ctx));

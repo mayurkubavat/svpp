@@ -282,14 +282,53 @@ void Lowerer::PopulateClassLocalParamsAndTypedefs(ClassId cid, const lang::Class
     }
   };
   const bool is_concrete = cls.params.empty() || design_.classes[cid.Index()].name != cls.name;
-  for (const lang::TypedefDecl& td : cls.typedefs) {
-    if (is_concrete && td.type.kind == lang::BaseTypeKind::kNamed &&
-        !td.type.class_param_args.empty()) {
-      InstantiateNestedClassSpec(td.type.type_name, td.type.class_param_args);
+  auto eval_local_params = [&]() {
+    for (const lang::ParamDecl& lp : cls.local_params) {
+      if (lp.is_type_param) {
+        class_param_envs_[cid.Index()].type_params.insert_or_assign(
+            lp.name, ResolveAstTypeQuick(lp.type, std::nullopt));
+      } else if (lp.default_value != nullptr) {
+        if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&lp.default_value->node);
+            sl != nullptr) {
+          const bool is_explicit_integral =
+              lp.type.kind == lang::BaseTypeKind::kByte ||
+              lp.type.kind == lang::BaseTypeKind::kBit ||
+              lp.type.kind == lang::BaseTypeKind::kInt ||
+              lp.type.kind == lang::BaseTypeKind::kInteger ||
+              lp.type.kind == lang::BaseTypeKind::kShortint ||
+              lp.type.kind == lang::BaseTypeKind::kLongint ||
+              (lp.type.kind == lang::BaseTypeKind::kLogic && !lp.type.packed_dims.empty());
+          if (is_explicit_integral) {
+            const lang::ResolvedType prt = ResolveAstTypeQuick(lp.type, std::nullopt);
+            class_param_envs_[cid.Index()].val_params.insert_or_assign(
+                lp.name, PackStringLiteralToLogic4(sl->value, prt.width, prt.is_signed));
+          } else {
+            class_param_envs_[cid.Index()].str_params.insert_or_assign(lp.name, sl->value);
+          }
+        } else if (auto cv = EvalStaticLogic(*lp.default_value, 0); cv.has_value()) {
+          class_param_envs_[cid.Index()].val_params.insert_or_assign(lp.name, *cv);
+        }
+      }
     }
-    const lang::ResolvedType rt = ResolveAstTypeQuick(td.type, std::nullopt);
-    register_enum_members(td.type);
-    class_param_envs_[cid.Index()].typedefs.insert_or_assign(td.name, rt);
+  };
+  auto eval_typedefs = [&]() {
+    for (const lang::TypedefDecl& td : cls.typedefs) {
+      if (is_concrete && td.type.kind == lang::BaseTypeKind::kNamed &&
+          !td.type.class_param_args.empty()) {
+        InstantiateNestedClassSpec(td.type.type_name, td.type.class_param_args);
+      }
+      const lang::ResolvedType rt = ResolveAstTypeQuick(td.type, std::nullopt);
+      register_enum_members(td.type);
+      class_param_envs_[cid.Index()].typedefs.insert_or_assign(td.name, rt);
+    }
+  };
+  // Evaluate localparams before typedefs so `localparam W = ...; typedef logic [W-1:0] t;`
+  // resolves widths accurately, then re-evaluate once so `localparam N = $bits(t);` also resolves.
+  eval_local_params();
+  eval_typedefs();
+  if (!cls.local_params.empty() && !cls.typedefs.empty()) {
+    eval_local_params();
+    eval_typedefs();
   }
   for (const lang::VarDecl& f : cls.fields) {
     if (is_concrete && f.type.kind == lang::BaseTypeKind::kNamed &&
@@ -300,32 +339,6 @@ void Lowerer::PopulateClassLocalParamsAndTypedefs(ClassId cid, const lang::Class
   }
   if (is_concrete && !cls.base_param_args.empty()) {
     InstantiateNestedClassSpec(cls.base_name, cls.base_param_args);
-  }
-  for (const lang::ParamDecl& lp : cls.local_params) {
-    if (lp.is_type_param) {
-      class_param_envs_[cid.Index()].type_params.insert_or_assign(
-          lp.name, ResolveAstTypeQuick(lp.type, std::nullopt));
-    } else if (lp.default_value != nullptr) {
-      if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&lp.default_value->node);
-          sl != nullptr) {
-        const bool is_explicit_integral =
-            lp.type.kind == lang::BaseTypeKind::kByte || lp.type.kind == lang::BaseTypeKind::kBit ||
-            lp.type.kind == lang::BaseTypeKind::kInt ||
-            lp.type.kind == lang::BaseTypeKind::kInteger ||
-            lp.type.kind == lang::BaseTypeKind::kShortint ||
-            lp.type.kind == lang::BaseTypeKind::kLongint ||
-            (lp.type.kind == lang::BaseTypeKind::kLogic && !lp.type.packed_dims.empty());
-        if (is_explicit_integral) {
-          const lang::ResolvedType prt = ResolveAstTypeQuick(lp.type, std::nullopt);
-          class_param_envs_[cid.Index()].val_params.insert_or_assign(
-              lp.name, PackStringLiteralToLogic4(sl->value, prt.width, prt.is_signed));
-        } else {
-          class_param_envs_[cid.Index()].str_params.insert_or_assign(lp.name, sl->value);
-        }
-      } else if (auto cv = EvalStaticLogic(*lp.default_value, 0); cv.has_value()) {
-        class_param_envs_[cid.Index()].val_params.insert_or_assign(lp.name, *cv);
-      }
-    }
   }
   current_class_ = saved;
 }

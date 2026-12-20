@@ -495,11 +495,13 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                 SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
                                       LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
                 return std::make_unique<ir::IrExpr>(ir::IrExpr{
-                    .node = ir::HvlIndexReadIrExpr{.handle_sig = SignalId::Invalid(),
-                                                   .local_slot = std::nullopt,
-                                                   .handle_expr = std::move(he),
-                                                   .kind = hk,
-                                                   .key_expr = std::move(ke)},
+                    .node = ir::HvlIndexReadIrExpr{
+                        .handle_sig = SignalId::Invalid(),
+                        .local_slot = std::nullopt,
+                        .handle_expr = std::move(he),
+                        .kind = hk,
+                        .elem_kind = cdef->fields[fit->second].hvl_elem_kind,
+                        .key_expr = std::move(ke)},
                     .loc = expr.loc,
                 });
               }
@@ -590,11 +592,13 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                 SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
                                       LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
                 return std::make_unique<ir::IrExpr>(ir::IrExpr{
-                    .node = ir::HvlIndexReadIrExpr{.handle_sig = SignalId::Invalid(),
-                                                   .local_slot = std::nullopt,
-                                                   .handle_expr = std::move(he),
-                                                   .kind = hk,
-                                                   .key_expr = std::move(ke)},
+                    .node = ir::HvlIndexReadIrExpr{
+                        .handle_sig = SignalId::Invalid(),
+                        .local_slot = std::nullopt,
+                        .handle_expr = std::move(he),
+                        .kind = hk,
+                        .elem_kind = cdef.fields[fit->second].hvl_elem_kind,
+                        .key_expr = std::move(ke)},
                     .loc = expr.loc,
                 });
               }
@@ -637,29 +641,49 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               }
             }
           }
-          // Nested HVL collection read (`all[aa_iter][q_iter]` where outer element is a
-          // queue/array).
+          // Nested HVL collection read (`all[aa_iter][q_iter]` or `obj.m_q[key][i]`).
           if (const auto* inner_idx = std::get_if<lang::IndexExpr>(&node.base->node);
               inner_idx != nullptr) {
+            ir::HvlKind nested_hk = ir::HvlKind::kNone;
             if (const auto* outer_id = std::get_if<lang::IdentExpr>(&inner_idx->base->node);
-                outer_id != nullptr && fb != nullptr && outer_id->scope_chain.empty() &&
+                outer_id != nullptr && outer_id->scope_chain.empty() &&
                 outer_id->package_scope.empty()) {
-              if (const auto lit = fb->slot_by_name.find(outer_id->name);
-                  lit != fb->slot_by_name.end() &&
-                  (*fb->slots)[lit->second].hvl_elem_kind != ir::HvlKind::kNone) {
-                SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr he,
-                                      LowerExpr(*node.base, sidx, fb, nullptr, pkg_ctx));
-                SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
-                                      LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
-                return std::make_unique<ir::IrExpr>(ir::IrExpr{
-                    .node = ir::HvlIndexReadIrExpr{.handle_sig = SignalId::Invalid(),
-                                                   .local_slot = std::nullopt,
-                                                   .handle_expr = std::move(he),
-                                                   .kind = (*fb->slots)[lit->second].hvl_elem_kind,
-                                                   .key_expr = std::move(ke)},
-                    .loc = expr.loc,
-                });
+              if (fb != nullptr) {
+                if (const auto lit = fb->slot_by_name.find(outer_id->name);
+                    lit != fb->slot_by_name.end()) {
+                  nested_hk = (*fb->slots)[lit->second].hvl_elem_kind;
+                }
               }
+              if (nested_hk == ir::HvlKind::kNone && current_class_.IsValid()) {
+                const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
+                if (const auto fit = cdef.field_index.find(outer_id->name);
+                    fit != cdef.field_index.end()) {
+                  nested_hk = cdef.fields[fit->second].hvl_elem_kind;
+                }
+              }
+            } else if (const auto* omem = std::get_if<lang::MemberExpr>(&inner_idx->base->node);
+                       omem != nullptr) {
+              if (const ir::SimClassDef* cdef = InferClassDefOfExpr(*omem->base, sidx, fb);
+                  cdef != nullptr) {
+                if (const auto fit = cdef->field_index.find(omem->member);
+                    fit != cdef->field_index.end()) {
+                  nested_hk = cdef->fields[fit->second].hvl_elem_kind;
+                }
+              }
+            }
+            if (nested_hk != ir::HvlKind::kNone) {
+              SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr he,
+                                    LowerExpr(*node.base, sidx, fb, nullptr, pkg_ctx));
+              SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
+                                    LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
+              return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                  .node = ir::HvlIndexReadIrExpr{.handle_sig = SignalId::Invalid(),
+                                                 .local_slot = std::nullopt,
+                                                 .handle_expr = std::move(he),
+                                                 .kind = nested_hk,
+                                                 .key_expr = std::move(ke)},
+                  .loc = expr.loc,
+              });
             }
           }
           // Collect chained indices for multi-dim unpacked arrays `grid[r][c]`.

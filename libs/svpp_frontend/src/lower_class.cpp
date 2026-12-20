@@ -337,6 +337,7 @@ void Lowerer::RegisterAllClassDefinitions() {
             .hvl_key_class_id = key_cid,
             .hvl_key_enum_id = key_eid,
             .hvl_elem_is_string = elem_is_str,
+            .hvl_elem_kind = LookupInnerElemHvlKind(f.type, f.unpacked_dims, std::nullopt),
             .is_local = f.is_local,
             .is_protected = f.is_protected,
             .is_const = f.is_const,

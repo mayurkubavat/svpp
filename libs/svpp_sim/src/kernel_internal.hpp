@@ -752,6 +752,9 @@ struct Kernel::Impl {
                      const ir::HvlNewIrExpr& ne, const std::vector<Logic4>& locals, uint64_t now,
                      uint32_t rec_depth);
   ir::HvlKind InferReceiverHvlKind(const ir::SimDesign& design, const ir::IrExpr& recv) const;
+  uint32_t EnsureNestedQueueHandle(const ir::SimDesign& design, const StateBuffer& state,
+                                   const ir::IrExpr& recv, const std::vector<Logic4>& locals,
+                                   uint64_t now, uint32_t rec_depth);
   std::optional<uint32_t> InferReceiverEnumId(const ir::SimDesign& design,
                                               const ir::IrExpr& recv) const;
   int64_t queue_last_index = -1;

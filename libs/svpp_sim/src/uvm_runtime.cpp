@@ -347,7 +347,12 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
   }
 
   if (rkind == ir::HvlKind::kQueue) {
-    if (auto st = ExecQueueBuiltinStmt(design, state, h, node, locals, now, SourceLoc::Unknown(),
+    uint32_t qh = h;
+    if (qh == 0u &&
+        (node.method == "push_back" || node.method == "push_front" || node.method == "insert")) {
+      qh = EnsureNestedQueueHandle(design, state, *node.receiver, locals, now, rec_depth);
+    }
+    if (auto st = ExecQueueBuiltinStmt(design, state, qh, node, locals, now, SourceLoc::Unknown(),
                                        rec_depth);
         !st.has_value()) {
       runtime_error = st.error();

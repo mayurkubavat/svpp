@@ -538,6 +538,10 @@ struct HvlNewIrExpr {
   std::string inst_name;
   IrExprPtr size_or_bound;
   std::vector<IrExprPtr> args;
+  uint32_t elem_width = 64;
+  bool elem_signed = false;
+  bool elem_is_string = false;
+  bool elem_is_handle = false;
   bool is_shallow_copy = false;  ///< True for IEEE 1800-2023 §8.12 shallow copy (`b = new a;`).
 };
 
@@ -1282,6 +1286,7 @@ struct ClassFieldMeta {
   ClassId hvl_key_class_id = ClassId::Invalid();
   std::optional<uint32_t> hvl_key_enum_id;
   bool hvl_elem_is_string = false;
+  HvlKind hvl_elem_kind = HvlKind::kNone;
   bool is_local = false;
   bool is_protected = false;
   bool is_const = false;        ///< True for IEEE 1800-2023 §8.19 `const` class property.

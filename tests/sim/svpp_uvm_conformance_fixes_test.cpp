@@ -821,4 +821,274 @@ endmodule
       << res->stdout_text;
 }
 
+TEST(SvppUvmConformanceFixesTest, RealClassParamNew) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  class box #(type T = int);
+    string name;
+    T      val;
+    function new(string n = "");
+      name = n;
+    endfunction
+  endclass
+
+  function automatic void run_test_fn();
+    box#(real) b = new("pi");
+    b.val = 3.14;
+    $display("CHK:real_box=%s:%.2f", b.name, b.val);
+  endfunction
+
+  initial begin
+    run_test_fn();
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("real_class_param_new.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:real_box=pi:3.14"), std::string::npos) << res->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, BindInterfaceTypeParameter) {
+  constexpr const char* kSrc = R"sv(
+package demo_pkg;
+  typedef enum logic [1:0] {
+    ST_IDLE = 2'd0,
+    ST_RUN  = 2'd1
+  } my_state_e;
+endpackage
+
+interface probe_if #(type T = logic) (
+  input logic clk,
+  input T     sig
+);
+endinterface
+
+module dut (
+  input logic clk
+);
+  import demo_pkg::*;
+  my_state_e state;
+  initial state = ST_RUN;
+endmodule
+
+module top;
+  import demo_pkg::*;
+  logic clk = 1'b0;
+  dut u_dut (.clk(clk));
+
+  bind dut probe_if #(.T(my_state_e)) u_prb (
+    .clk(clk),
+    .sig(state)
+  );
+
+  initial begin
+    #1;
+    $display("CHK:bind_sig=%s:%0d", u_dut.u_prb.sig.name(), u_dut.u_prb.sig);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("bind_type_param.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:bind_sig=ST_RUN:1"), std::string::npos) << res->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, AssocQueueOfStructsEmptyPattern) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  typedef struct {
+    longint unsigned ts;
+    int unsigned     len;
+    int unsigned     lane;
+    string           tag;
+  } beg_t;
+
+  class tracker;
+    beg_t m_q[longint][$];
+
+    function int push_then_clear(longint key);
+      beg_t item;
+      int sz_before;
+      item = '{ts: 64'd10, len: 32'd4, lane: 32'd1, tag: "a"};
+      m_q[key].push_back(item);
+      sz_before = m_q[key].size();
+      m_q[key] = '{};
+      return sz_before;
+    endfunction
+  endclass
+
+  initial begin
+    tracker tr;
+    int before_sz;
+    tr = new();
+    before_sz = tr.push_then_clear(64'd7);
+    $display("CHK:assoc_q=%0d:%0d", before_sz, tr.m_q[64'd7].size());
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("assoc_queue_struct_empty.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:assoc_q=1:0"), std::string::npos) << res->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, DynArrayUnpackedStructFieldAccess) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  typedef struct {
+    int unsigned     ded_max;
+    int unsigned     ded_avail;
+    int unsigned     ded_in_use;
+    longint unsigned total_consumed;
+  } vc_state_t;
+
+  class vc_pool;
+    vc_state_t   m_vc[];
+    int unsigned m_shared_avail;
+
+    function void configure(
+      input int unsigned num_vc,
+      const ref int unsigned vc_ded[],
+      input int unsigned shr
+    );
+      m_shared_avail = shr;
+      m_vc = new[num_vc];
+      for (int unsigned v = 32'd0; v < num_vc; v++) begin
+        m_vc[v].ded_max        = vc_ded[v];
+        m_vc[v].ded_avail      = vc_ded[v];
+        m_vc[v].ded_in_use     = 32'd0;
+        m_vc[v].total_consumed = 64'd0;
+      end
+    endfunction
+
+    function int unsigned avail(input int unsigned v);
+      return m_vc[v].ded_avail + m_shared_avail;
+    endfunction
+  endclass
+
+  initial begin
+    vc_pool      p;
+    int unsigned ded[];
+    int unsigned av;
+    p = new();
+    ded = new[3];
+    ded[0] = 32'd4;
+    ded[1] = 32'd4;
+    ded[2] = 32'd2;
+    p.configure(32'd3, ded, 32'd6);
+    av = p.avail(32'd0);
+    $display("CHK:dyn_struct=%0d:%0d:%0d", p.m_vc[0].ded_avail, p.m_vc[2].ded_max, av);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("dyn_array_struct_field.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:dyn_struct=4:2:10"), std::string::npos) << res->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, ClassScopedTypedefEnclosingLocalparam) {
+  constexpr const char* kSrc = R"sv(
+package fifo_demo_pkg;
+  class fifo_ref #(type T = logic [31:0], int unsigned DEPTH = 32'd16);
+    function int unsigned get_depth();
+      return DEPTH;
+    endfunction
+  endclass
+endpackage
+
+module top;
+  import fifo_demo_pkg::*;
+  localparam int unsigned MY_DEPTH = 32'd8;
+
+  class fifo_test;
+    typedef fifo_ref #(logic [31:0], MY_DEPTH) ref_t;
+    ref_t r;
+
+    function void run();
+      r = new();
+      $display("CHK:nested_depth=%0d:%0d", r.DEPTH, r.get_depth());
+    endfunction
+  endclass
+
+  initial begin
+    fifo_test t;
+    t = new();
+    t.run();
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("param_class_nested_depth.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:nested_depth=8:8"), std::string::npos) << res->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, ParamClassLocalparamTypedefWidth) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  class codec #(
+    int unsigned DATA_W = 32'd64,
+    int unsigned ECC_W  = 32'd8
+  );
+    localparam int unsigned HAM_W = (ECC_W > 32'd1) ? (ECC_W - 32'd1) : 32'd1;
+    typedef logic [ECC_W-1:0] ecc_t;
+    typedef logic [HAM_W-1:0] ham_t;
+
+    extern static function ham_t mask_ham(ecc_t e);
+    extern static function int unsigned ham_bits();
+  endclass
+
+  function codec::ham_t codec::mask_ham(ecc_t e);
+    ham_t h;
+    h = e[HAM_W-1:0];
+    return h;
+  endfunction
+
+  function int unsigned codec::ham_bits();
+    return $bits(ham_t);
+  endfunction
+
+  initial begin
+    int unsigned bw;
+    logic [3:0]  h;
+    bw = codec#(32'd8, 32'd5)::ham_bits();
+    h  = codec#(32'd8, 32'd5)::mask_ham(5'h03);
+    $display("CHK:localparam_td=%0d:%0d:%0h", codec#(32'd8, 32'd5)::HAM_W, bw, h);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto comp =
+      svpp::frontend::CompileStringWithDiagnostics("param_class_localparam_typedef.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:localparam_td=4:4:3"), std::string::npos)
+      << res->stdout_text;
+}
+
 }  // namespace

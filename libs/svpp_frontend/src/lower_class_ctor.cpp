@@ -160,6 +160,10 @@ void Lowerer::DiscoverInstanceClassSpecs() {
               ndt.package_name = id->package_scope;
               sa.is_type = true;
               sa.type_val = ResolveAstTypeQuick(ndt, std::nullopt);
+              if (sa.type_val.kind == lang::BaseTypeKind::kNamed &&
+                  !design_.class_by_name.contains(sa.type_val.type_name)) {
+                return;
+              }
             }
           }
         } else if (auto iv = eval_inst_i64(*arg.expr_val, inst); iv.has_value()) {
@@ -297,13 +301,64 @@ void Lowerer::DiscoverInstanceClassSpecs() {
         st->node);
   };
 
+  auto scan_sub = [&](const lang::SubprogramDecl& sub, const lang::ElaboratedInstance& inst) {
+    if (!sub.return_type.class_param_args.empty()) {
+      register_spec_for_inst(sub.return_type.type_name, sub.return_type.class_param_args, inst);
+    }
+    for (const lang::SubprogramArg& arg : sub.args) {
+      if (!arg.type.class_param_args.empty()) {
+        register_spec_for_inst(arg.type.type_name, arg.type.class_param_args, inst);
+      }
+      scan_expr(scan_expr, arg.default_value.get(), inst);
+    }
+    for (const lang::TypedefDecl& td : sub.local_typedefs) {
+      if (!td.type.class_param_args.empty()) {
+        register_spec_for_inst(td.type.type_name, td.type.class_param_args, inst);
+      }
+    }
+    for (const lang::VarDecl& lv : sub.local_vars) {
+      if (!lv.type.class_param_args.empty()) {
+        register_spec_for_inst(lv.type.type_name, lv.type.class_param_args, inst);
+      }
+      scan_expr(scan_expr, lv.init.get(), inst);
+    }
+    for (const auto& st : sub.body) {
+      scan_stmt(scan_stmt, st.get(), inst);
+    }
+  };
+
   auto walk_inst = [&](auto&& self, const lang::ElaboratedInstance& inst) -> void {
     if (inst.decl != nullptr) {
       for (const lang::ModuleItem& item : inst.decl->items) {
         if (const auto* vd = std::get_if<lang::VarDecl>(&item.node);
             vd != nullptr && !vd->type.class_param_args.empty()) {
           register_spec_for_inst(vd->type.type_name, vd->type.class_param_args, inst);
+        } else if (const auto* td = std::get_if<lang::TypedefDecl>(&item.node);
+                   td != nullptr && !td->type.class_param_args.empty()) {
+          register_spec_for_inst(td->type.type_name, td->type.class_param_args, inst);
         }
+      }
+    }
+    for (const lang::ClassDecl* cls : inst.classes) {
+      if (cls == nullptr || !cls->params.empty()) {
+        continue;
+      }
+      if (!cls->base_name.empty() && !cls->base_param_args.empty()) {
+        register_spec_for_inst(cls->base_name, cls->base_param_args, inst);
+      }
+      for (const lang::TypedefDecl& td : cls->typedefs) {
+        if (!td.type.class_param_args.empty()) {
+          register_spec_for_inst(td.type.type_name, td.type.class_param_args, inst);
+        }
+      }
+      for (const lang::VarDecl& f : cls->fields) {
+        if (!f.type.class_param_args.empty()) {
+          register_spec_for_inst(f.type.type_name, f.type.class_param_args, inst);
+        }
+        scan_expr(scan_expr, f.init.get(), inst);
+      }
+      for (const lang::SubprogramDecl& m : cls->methods) {
+        scan_sub(m, inst);
       }
     }
     for (const lang::ProcessDecl* p : inst.processes) {
@@ -313,9 +368,7 @@ void Lowerer::DiscoverInstanceClassSpecs() {
     }
     for (const lang::SubprogramDecl* sub : inst.subprograms) {
       if (sub != nullptr) {
-        for (const auto& st : sub->body) {
-          scan_stmt(scan_stmt, st.get(), inst);
-        }
+        scan_sub(*sub, inst);
       }
     }
     for (const lang::ElaboratedInstance& child : inst.children) {
@@ -562,27 +615,54 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
     hn.class_id = s.class_id;
     hn.covergroup_id = s.covergroup_id;
     hn.inst_name = s.full_path;
+    hn.elem_width = s.hvl_elem_width;
+    hn.elem_signed = s.hvl_elem_signed;
+    hn.elem_is_string = s.hvl_elem_is_string;
+    hn.elem_is_handle = s.class_id.IsValid();
   } else if (const auto* ll = std::get_if<ir::LocalLval>(&lhs.target);
              ll != nullptr && fb != nullptr && ll->slot < fb->slots->size()) {
-    hn.kind = (ne.array_size != nullptr) ? ir::HvlKind::kDynArray : (*fb->slots)[ll->slot].hvl_kind;
-    hn.class_id = (*fb->slots)[ll->slot].class_id;
-    hn.covergroup_id = (*fb->slots)[ll->slot].covergroup_id;
-    hn.inst_name = (*fb->slots)[ll->slot].name;
+    const ir::LocalSlotMeta& lm = (*fb->slots)[ll->slot];
+    hn.kind = (ne.array_size != nullptr) ? ir::HvlKind::kDynArray : lm.hvl_kind;
+    hn.class_id = lm.class_id;
+    hn.covergroup_id = lm.covergroup_id;
+    hn.inst_name = lm.name;
+    hn.elem_width = lm.hvl_elem_width;
+    hn.elem_signed = lm.hvl_elem_signed;
+    hn.elem_is_string = lm.hvl_elem_is_string;
+    hn.elem_is_handle = lm.class_id.IsValid();
   } else if (const auto* ofl = std::get_if<ir::ObjFieldLval>(&lhs.target); ofl != nullptr) {
+    const ir::ClassFieldMeta* fmeta = nullptr;
+    if (const auto* mem = std::get_if<lang::MemberExpr>(&lhs_ast.node); mem != nullptr) {
+      if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb);
+          cdef != nullptr) {
+        if (const auto fit = cdef->field_index.find(ofl->field_name);
+            fit != cdef->field_index.end()) {
+          fmeta = &cdef->fields[fit->second];
+        }
+      }
+    }
+    if (fmeta == nullptr && current_class_.IsValid()) {
+      const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
+      if (const auto fit = cdef.field_index.find(ofl->field_name); fit != cdef.field_index.end()) {
+        fmeta = &cdef.fields[fit->second];
+      }
+    }
     if (lhs.class_id.IsValid() || lhs.hvl_kind != ir::HvlKind::kNone) {
       hn.kind = (ne.array_size != nullptr) ? ir::HvlKind::kDynArray : lhs.hvl_kind;
       hn.class_id = lhs.class_id;
       hn.covergroup_id = lhs.covergroup_id;
       hn.inst_name = ofl->field_name;
-    } else if (current_class_.IsValid()) {
-      const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
-      if (const auto fit = cdef.field_index.find(ofl->field_name); fit != cdef.field_index.end()) {
-        const ir::ClassFieldMeta& fm = cdef.fields[fit->second];
-        hn.kind = (ne.array_size != nullptr) ? ir::HvlKind::kDynArray : fm.hvl_kind;
-        hn.class_id = fm.class_id;
-        hn.covergroup_id = fm.covergroup_id;
-        hn.inst_name = cdef.name + "." + fm.name;
-      }
+    } else if (fmeta != nullptr) {
+      hn.kind = (ne.array_size != nullptr) ? ir::HvlKind::kDynArray : fmeta->hvl_kind;
+      hn.class_id = fmeta->class_id;
+      hn.covergroup_id = fmeta->covergroup_id;
+      hn.inst_name = ofl->field_name;
+    }
+    if (fmeta != nullptr) {
+      hn.elem_width = fmeta->elem_width;
+      hn.elem_signed = fmeta->elem_signed;
+      hn.elem_is_string = fmeta->hvl_elem_is_string;
+      hn.elem_is_handle = fmeta->class_id.IsValid();
     }
   } else if (lhs.class_id.IsValid()) {
     hn.kind = (ne.array_size != nullptr) ? ir::HvlKind::kDynArray : lhs.hvl_kind;
