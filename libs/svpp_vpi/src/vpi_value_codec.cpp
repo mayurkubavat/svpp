@@ -179,7 +179,8 @@ Logic4 ParseDecimalStringToLogic4(std::string_view raw, uint32_t width, bool is_
   if (negative) {
     uint64_t carry = 1u;
     for (uint32_t& word : limbs) {
-      const uint64_t acc = static_cast<uint64_t>(~word) + carry;
+      const uint32_t inv = ~word;
+      const uint64_t acc = static_cast<uint64_t>(inv) + carry;
       word = static_cast<uint32_t>(acc & 0xFFFF'FFFFu);
       carry = acc >> 32u;
     }
