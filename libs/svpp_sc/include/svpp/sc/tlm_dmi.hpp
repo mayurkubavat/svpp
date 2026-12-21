@@ -317,7 +317,7 @@ class TlmMemoryTarget {
   uint64_t b_transport_count_ = 0;
   uint64_t dmi_grant_count_ = 0;
   uint64_t dmi_invalidate_count_ = 0;
-  std::shared_ptr<uint8_t> lifetime_token_ = std::make_shared<uint8_t>(1u);
+  std::shared_ptr<uint8_t> lifetime_token_ = std::make_shared<uint8_t>(static_cast<uint8_t>(1u));
 };
 
 /// @brief IEEE 1666 TLM-2.0 initiator DMI cache with direct fast path, range invalidation, and

@@ -54,7 +54,7 @@ struct ScopedTempDir {
   }
 };
 
-frontend::CompileOptions CrvCovCompileOpts() {
+[[maybe_unused]] frontend::CompileOptions CrvCovCompileOpts() {
   frontend::CompileOptions opts;
   opts.features.enable_crv = true;
   opts.features.enable_coverage = true;
