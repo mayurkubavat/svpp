@@ -8,7 +8,8 @@
 ///   - `sv++ cosim` / `sv++ cocotb`: lockstep co-sim & Python VPI bridge.
 ///   - `sv++ cov-merge` / `sv++ cov-report`: UCIS XML coverage merge & reporting.
 ///   - `sv++ mcp`: 34-tool stdio JSON-RPC 2.0 MCP server.
-///   - `sv++ -gui [file.sv]`: safe argv launch of native SV++ Studio host (zero shell invocation).
+///   - `sv++ -gui [file.sv]`: safe argv launch of native `svpp-studio` host (zero shell
+///   invocation).
 ///
 /// Exit codes (frozen v1 contract):
 ///   0 = pass
@@ -232,6 +233,7 @@ int main(int argc, char** argv) {
   bool stats_json = false;
   bool launch_gui = false;
   bool interactive_mode = false;
+  TclCliOptions tcl_opts;
   bool sim_only = false;
   uint32_t crv_seed = 1;
   std::string solver_name = "z3";
@@ -382,7 +384,19 @@ int main(int argc, char** argv) {
       fst_filter.scope = argv[++i];
       continue;
     }
+    std::string tcl_err;
+    if (TryConsumeTclOption(argc, argv, i, tcl_opts, tcl_err)) {
+      if (!tcl_err.empty()) {
+        const auto err = svpp::Error::Make(svpp::ErrorCode::kInvalidOption, tcl_err);
+        PrintCliError(err, in.diag_opts, json_mode || stats_json);
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
+      continue;
+    }
     if (arg == "-i" || arg == "--interactive") {
+      if (TryConsumeUcliInputShortFlag(argc, argv, i, !in.files.empty(), tcl_opts)) {
+        continue;
+      }
       interactive_mode = true;
       continue;
     }
@@ -431,6 +445,11 @@ int main(int argc, char** argv) {
     return LaunchGuiHost(argv[0], in.files);
   }
 
+  if (auto tst = ValidateTclCliOptions(tcl_opts); !tst.has_value()) {
+    PrintCliError(tst.error(), in.diag_opts, json_mode || stats_json);
+    return static_cast<int>(tst.error().CliExitCode());
+  }
+
   if (in.files.empty() && in.comp_opts.libmap_files.empty()) {
     PrintBriefUsage();
     return static_cast<int>(svpp::ExitCode::kUsage);
@@ -477,8 +496,14 @@ int main(int argc, char** argv) {
   run_opts.xprop = in.xprop;
   run_opts.stop_flag = sig_guard.StopFlag();
 
+  const bool tcl_active = tcl_opts.Active() || (tcl_opts.ucli_mode && interactive_mode);
+  if (tcl_opts.ucli_mode && interactive_mode) {
+    tcl_opts.interactive_tcl = true;
+  }
+  const bool scripted_or_interactive = interactive_mode || tcl_active;
+
   // Preserve the kernel result for JSON and JUnit even when the CLI requires exit 5.
-  const bool strict_limit = run_opts.strict_time_limit && !interactive_mode;
+  const bool strict_limit = run_opts.strict_time_limit && !scripted_or_interactive;
   if (strict_limit) {
     run_opts.strict_time_limit = false;
   }
@@ -489,13 +514,28 @@ int main(int argc, char** argv) {
   bopts.crv_seed = crv_seed;
   bopts.solver_name = solver_name;
   bopts.enable_code_cov = cov_uvm_opts.NeedsCodeCoverage();
-  bopts.restart_ckpt_path = restart_ckpt_path;
+  bopts.restart_ckpt_path = std::move(restart_ckpt_path);
   bopts.fst_path = fst_path;
-  bopts.fst_filter = fst_filter;
-  bopts.attach_fst_recorder = !interactive_mode;
+  bopts.fst_filter = std::move(fst_filter);
+  bopts.attach_fst_recorder = !interactive_mode || tcl_active;
   if (auto bst = BootstrapCliSimSession(design, in, run_opts, bopts, sess); !bst.has_value()) {
     PrintCliError(bst.error(), in.diag_opts, json_mode || stats_json);
     return static_cast<int>(bst.error().CliExitCode());
+  }
+
+  if (tcl_active) {
+    TclSessionContext tcl_ctx;
+    tcl_ctx.vcd_path = &run_opts.vcd_path;
+    tcl_ctx.fst_path = &fst_path;
+    tcl_ctx.save_ckpt_path = &save_ckpt_path;
+    tcl_ctx.cov_out_path = &cov_out_path;
+    tcl_ctx.junit_path = &junit_path;
+    tcl_ctx.cov_uvm_opts = &cov_uvm_opts;
+    tcl_ctx.sig_guard = &sig_guard;
+    tcl_ctx.backend_name = backend_name;
+    tcl_ctx.json_mode = json_mode;
+    tcl_ctx.stats_json = stats_json;
+    return RunTclControlSession(design, sess, in, tcl_opts, tcl_ctx);
   }
 
   if (interactive_mode) {

@@ -16,7 +16,7 @@
 
 All core libraries compile with `-std=c++23 -fno-exceptions -fno-rtti -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Werror` and return errors via `svpp::Result<T>` (`std::expected<T, svpp::Error>`).
 
-`CMakeLists.txt` and `scripts/gate.sh` (Stage 4) enforce a strict acyclic dependency graph across the `svlang/c++` frontend and the 16 C++23 libraries under `libs/`:
+`CMakeLists.txt` and `scripts/gate.sh` (Stage 4) enforce a strict acyclic dependency graph across the `svlang/c++` frontend and the 18 C++23 libraries under `libs/`:
 
 ```text
 svlang/c++:  sv::base ──▶ sv::syntax ──▶ sv::sema
@@ -30,8 +30,10 @@ svpp_base (Result, Arena, Logic4, StateBuffer, 128B PartitionWriteLog, UiState, 
 svpp_ir ──▶ svpp_sim (IEEE 1800 §4.4 Kernel, Taskflow parallel wave, IR cache codegen, GLS/SDF,
                       X-prop, code coverage & UCIS, checkpoints, HvlHeap, UVM runtime, abstract ports)
               ├── svpp_wavedb (5 svpp.evidence/1 seams, 4-stage compactor, VCD & FST reader/writer)
+              │     ├── svpp_control (Tcl-free SimController + WaveDumpManager multi-DB FST/VCD fan-out)
+              │     │     └── [LEAF] svpp_tcl (optional embedded Tcl 8.6/9.x engine + dialect shims)
               │     ├── svpp_query (TraceIndex, RunWhatIf, ActionJournal, SyncUiFromEvidence)
-              │     │     └── svpp_mcp (34-tool stdio JSON-RPC 2.0 `sv++ mcp`)
+              │     │     └── svpp_mcp (34-tool stdio JSON-RPC 2.0 `sv++ mcp` + `sim_script`; also links svpp_control)
               │     ├── svpp_sc    (in-process SystemC 3.0 / TLM-2.0 lockstep + DMI + XGuard)
               │     └── svpp_ai    (ISOLATED loopback-only POSIX HTTP -> local Ollama 127.0.0.1:11434)
               ├── svpp_vpi   (IEEE 1800 §36-§38 vpi_user.h + cocotb discovery)
@@ -42,22 +44,23 @@ svpp_ir ──▶ svpp_sim (IEEE 1800 §4.4 Kernel, Taskflow parallel wave, IR c
               └── [LEAF, -fexceptions -frtti] svpp_ams   (optional Accellera SystemC-AMS 1666.1 adapter)
 ```
 
-### Library Inventory (16 Libraries under `libs/`)
+### Library Inventory (18 Libraries under `libs/`)
 
 | Layer | Libraries | Key Responsibility |
 | :--- | :--- | :--- |
 | **Foundation** | `svpp_base` | Dense typed IDs, zero-exception `Result<T>`, bump `Arena`, planar 4-state `Logic4`, flat SoA `StateBuffer`, 128-byte aligned `PartitionWriteLog`, `UiState` / `FileMailboxUiBridge` |
 | **IR & Lowering** | `svpp_ir`, `svpp_frontend` | Immutable simulation IR decoupled from `svlang/c++` AST; hierarchical elaboration, `inout` slice aliasing, SDF back-annotation, IEEE 1735 decryption, separate-compile snapshots |
 | **Execution** | `svpp_sim` | Stratified §4.4 event kernel, deterministic Taskflow parallel waves, compiled IR cache codegen, checkpoints, HVL heap, UVM 1.2/2020 hooks, X-prop, code coverage & UCIS |
+| **Control** | `svpp_control` | Tcl-free `SimController` & live multi-database FST/VCD `WaveDumpManager` shared across CLI, Tcl, and MCP |
 | **Evidence & AI** | `svpp_wavedb`, `svpp_query`, `svpp_mcp`, `svpp_ai` | Bounded `svpp.evidence/1` packets, VCD/FST I/O, counterfactual `RunWhatIf`, 34-tool stdio MCP server, loopback-only local Ollama companion |
 | **Co-Sim & SDK** | `svpp_sc`, `svpp_dpi`, `svpp_vpi`, `svpp_sdk` | Native SystemC/TLM-2.0 lockstep, standard `svdpi.h` & `vpi_user.h` C ABIs, frozen v1 PIMPL C++23 embedder SDK |
-| **Optional Leaf Adapters** | `svpp_crave`, `svpp_fc4sc`, `svpp_lp`, `svpp_ams` | Isolated `-fexceptions -frtti` adapters for CRAVE, FC4SC, UPF 3.1 (`systemc-lp`), and SystemC-AMS (`1666.1`) |
+| **Optional Leaf Adapters** | `svpp_crave`, `svpp_fc4sc`, `svpp_lp`, `svpp_ams`, `svpp_tcl` | Isolated adapters: `-fexceptions -frtti` Accellera adapters (CRAVE, FC4SC, `systemc-lp`, SystemC-AMS `1666.1`) and `-fno-exceptions -fno-rtti` embedded Tcl 8.6/9.x engine (`svpp_tcl`, `SVPP_ENABLE_TCL=AUTO\|ON\|OFF`) |
 
 ---
 
 ## 3. Core Purity & Security Invariants
 
-1. **Zero-HTTP Core Boundary:** `svpp_base`, `svpp_ir`, `svpp_frontend`, `svpp_sim`, `svpp_wavedb`, `svpp_query`, `svpp_mcp`, `svpp_sc`, `svpp_dpi`, `svpp_vpi`, `svpp_sdk`, and all four optional leaf adapters contain zero socket, HTTP, or LLM headers. Network access is strictly isolated to `svpp_ai`, which enforces loopback-only (`127.0.0.1` / `localhost`) validation before opening a POSIX TCP socket to a local Ollama daemon.
+1. **Zero-HTTP & Zero-Tcl Core Boundary:** `svpp_base`, `svpp_ir`, `svpp_frontend`, `svpp_sim`, `svpp_wavedb`, `svpp_control`, `svpp_query`, `svpp_mcp`, `svpp_sc`, `svpp_dpi`, `svpp_vpi`, `svpp_sdk`, and all Accellera leaf adapters (`svpp_crave`, `svpp_fc4sc`, `svpp_lp`, `svpp_ams`) contain zero socket, HTTP, LLM, or Tcl headers. Network access is strictly isolated to `svpp_ai` (loopback-only `127.0.0.1` / `localhost` Ollama), and embedded `libtcl` is strictly isolated to `libs/svpp_tcl/src/` inside the optional leaf `svpp_tcl` library (`SVPP_ENABLE_TCL=AUTO|ON|OFF`; forced `OFF` when `SVPP_MAS_SANDBOX=ON`).
 2. **Mac App Store Sandbox Purity (`SVPP_MAS_SANDBOX=ON`):** MAS builds exclude the HTTP `DriverServer` entirely, serve the workbench UI in-process via `WKURLSchemeHandler` (`svpp://app/`) and `WKScriptMessageHandlerWithReply` (`svppRpc`), link zero `_bind`/`_listen`/`_accept`/`_system`/`_popen`/`_fork`/`_posix_spawn`/`_dlopen` symbols, and restrict `packaging/macos/entitlements-mas.plist` to `app-sandbox`, `files.user-selected.read-write`, and `network.client`.
 3. **File-Size & Modularity Discipline:** `scripts/gate.sh` Stage 4 checks every `.cpp` under `libs/` and `apps/` against a soft 800 LOC target and hard 1,200 LOC failure limit.
 

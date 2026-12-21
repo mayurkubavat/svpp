@@ -318,6 +318,21 @@ PYEOF
     else
       pass "MAS svpp-studio imports zero server-socket (_bind/_listen/_accept) or forbidden process/dlopen symbols"
     fi
+
+    # 4d. Verify MAS bundle has zero Tcl.framework or libtcl linkage
+    local tcl_refs=""
+    local bin_tcl=""
+    for bin in "${targets[@]}"; do
+      bin_tcl="$(otool -L "${bin}" | tail -n +2 | awk '{print $1}' | grep -E '(Tcl\.framework|libtcl)' || true)"
+      if [[ -n "${bin_tcl}" ]]; then
+        tcl_refs+="${bin}: $(echo "${bin_tcl}" | tr '\n' ' ') "
+      fi
+    done
+    if [[ -n "${tcl_refs}" ]]; then
+      fail "MAS bundle links forbidden Tcl library: ${tcl_refs}"
+    else
+      pass "MAS bundle has zero Tcl.framework or libtcl linkage"
+    fi
   fi
 
   # 5. Code signature, entitlements, .pkg & .dmg checks

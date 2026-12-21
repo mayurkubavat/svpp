@@ -92,6 +92,11 @@ Simulation Options:
   --fst-depth <N>         Selective $dumpvars depth for --fst (0 = all)
   --fst-scope <scope>     Selective $dumpvars scope prefix for --fst
   -i, --interactive       Launch interactive simulation console
+  -input <file.tcl>       Execute a Tcl simulation control script
+  -do <file.tcl|cmd>      Execute a Tcl script file or inline Tcl command
+  -ucli                   Select unified Tcl command dialect (REPL or -ucli -i <file.tcl>)
+  -tcl                    Launch interactive Tcl simulation console
+  --tcl-flavor <mode>     Tcl command flavor: auto|svpp|ucli|probe|do (default: auto)
   --save <ckpt>           Save deterministic simulation checkpoint at pause/end
   --restart <ckpt>        Restore simulation state from checkpoint before running
   -timescale <u/p>        Override default simulation timescale (e.g. 1ns/1ps)

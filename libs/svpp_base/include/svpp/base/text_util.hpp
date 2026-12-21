@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -74,7 +75,8 @@ inline constexpr uint64_t kFnv1a64Prime = 1099511628211ULL;
 /// @param text Raw UTF-8 / ASCII string view.
 /// @return Escaped JSON string content without surrounding double quotes.
 [[nodiscard]] inline std::string EscapeJson(std::string_view text) {
-  static constexpr char kHexDigits[] = "0123456789abcdef";
+  static constexpr std::array<char, 16> kHexDigits = {'0', '1', '2', '3', '4', '5', '6', '7',
+                                                      '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'};
   std::string out;
   out.reserve(text.size() + 8u);
   for (const char ch : text) {
@@ -103,9 +105,10 @@ inline constexpr uint64_t kFnv1a64Prime = 1099511628211ULL;
         break;
       default:
         if (byte < 0x20u) {
+          const auto ubyte = static_cast<unsigned int>(byte);
           out.append("\\u00");
-          out.push_back(kHexDigits[(byte >> 4u) & 0x0Fu]);
-          out.push_back(kHexDigits[byte & 0x0Fu]);
+          out.push_back(kHexDigits[static_cast<size_t>((ubyte >> 4u) & 0x0Fu)]);
+          out.push_back(kHexDigits[static_cast<size_t>(ubyte & 0x0Fu)]);
         } else {
           out.push_back(ch);
         }

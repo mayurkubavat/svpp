@@ -186,6 +186,62 @@ int HandleAnalyzeSubcommand(int argc, char** argv);
 int HandleElaborateSubcommand(int argc, char** argv);
 int HandleSimulateSubcommand(int argc, char** argv);
 svpp::Result<svpp::ir::TimescaleInfo> ParseTimescaleFlag(std::string_view spec);
+struct CovUvmCliOptions;
+
+/// One ordered Tcl CLI action (`-input <file>` or `-do <file|cmd>`).
+struct TclAction {
+  enum class Kind : uint8_t {
+    kInputFile = 0,
+    kDoCmdOrFile = 1,
+  };
+  Kind kind = Kind::kInputFile;
+  std::string value;
+};
+
+/// Options controlling embedded Tcl simulation scripting (`-input`, `-do`, `-ucli`, `-tcl`).
+struct TclCliOptions {
+  std::vector<TclAction> actions;
+  std::string flavor = "auto";
+  bool explicit_flavor = false;
+  bool ucli_mode = false;
+  bool interactive_tcl = false;
+  bool any_tcl_flag = false;
+
+  [[nodiscard]] bool Active() const noexcept {
+    return !actions.empty() || interactive_tcl || ucli_mode;
+  }
+};
+
+/// Optional outputs and runtime context forwarded into `RunTclControlSession`.
+struct TclSessionContext {
+  const std::optional<std::filesystem::path>* vcd_path = nullptr;
+  const std::optional<std::filesystem::path>* fst_path = nullptr;
+  const std::optional<std::filesystem::path>* save_ckpt_path = nullptr;
+  const std::optional<std::filesystem::path>* cov_out_path = nullptr;
+  const std::optional<std::filesystem::path>* junit_path = nullptr;
+  const CovUvmCliOptions* cov_uvm_opts = nullptr;
+  const ScopedSignalStopGuard* sig_guard = nullptr;
+  std::string_view backend_name = "scalar";
+  bool json_mode = false;
+  bool stats_json = false;
+};
+
+/// Consumes one Tcl CLI flag (`-ucli`, `-tcl`, `--tcl`, `-input`, `--input`, `--input=...`,
+/// `-do`, `--do`, `--do=...`, `--tcl-flavor`, `--tcl-flavor=...`).
+[[nodiscard]] bool TryConsumeTclOption(int argc, char** argv, int& i, TclCliOptions& tcl_opts,
+                                       std::string& err);
+
+/// Consumes `-i <script>` as a UCLI input file only when `-ucli` is active and the following
+/// argument is clearly a non-flag script file (never swallowing flags or a sole design input).
+[[nodiscard]] bool TryConsumeUcliInputShortFlag(int argc, char** argv, int& i,
+                                                bool has_design_input, TclCliOptions& tcl_opts);
+
+/// Validates Tcl CLI options and enforces early `SVPP_ENABLE_TCL=OFF` rejection.
+[[nodiscard]] svpp::Status ValidateTclCliOptions(const TclCliOptions& tcl_opts);
+
+int RunTclControlSession(svpp::ir::SimDesign& design, CliSimSession& sess, const ParsedInputs& in,
+                         const TclCliOptions& tcl_opts, const TclSessionContext& ctx);
+
 int RunInteractiveConsole(svpp::ir::SimDesign& design, svpp::sim::Kernel& kernel,
                           svpp::wavedb::WaveDb& wavedb, std::istream& in, std::ostream& out);
 

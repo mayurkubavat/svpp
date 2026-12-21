@@ -799,3 +799,23 @@ target_compile_definitions(svpp_cosim_services_regression_test PRIVATE
 add_dependencies(svpp_cosim_services_regression_test svpp)
 svpp_apply_test_cxx(svpp_cosim_services_regression_test)
 gtest_discover_tests(svpp_cosim_services_regression_test)
+
+# Embedded Tcl simulation-control & WaveDumpManager suite
+add_executable(svpp_tcl_control_test
+  sim/svpp_tcl_control_test.cpp
+  sim/svpp_tcl_hardening_test.cpp)
+target_link_libraries(svpp_tcl_control_test PRIVATE
+  svpp::frontend svpp::sim svpp::wavedb svpp::control svpp::mcp GTest::gtest_main)
+target_compile_definitions(svpp_tcl_control_test PRIVATE
+  SVPP_CLI_BIN_PATH="$<TARGET_FILE:svpp>"
+)
+if(SVPP_HAS_TCL)
+  target_link_libraries(svpp_tcl_control_test PRIVATE svpp::tcl)
+  target_compile_definitions(svpp_tcl_control_test PRIVATE SVPP_HAS_TCL=1)
+  if(SVPP_TCL_RPATH_DIRS)
+    set_target_properties(svpp_tcl_control_test PROPERTIES BUILD_RPATH "${SVPP_TCL_RPATH_DIRS}")
+  endif()
+endif()
+add_dependencies(svpp_tcl_control_test svpp)
+svpp_apply_test_cxx(svpp_tcl_control_test)
+gtest_discover_tests(svpp_tcl_control_test)

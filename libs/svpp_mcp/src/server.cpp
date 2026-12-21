@@ -12,15 +12,15 @@
 #include <yyjson.h>
 
 #include <array>
-#include <cctype>
-#include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <sstream>
 #include <thread>
 #include <vector>
 
 #include "server_internal.hpp"
 #include "svpp/base/text_util.hpp"
+#include "svpp/control/sim_controller.hpp"
 #include "svpp/frontend/lower.hpp"
 
 namespace svpp::mcp {
@@ -132,33 +132,7 @@ std::string FormatSvVal(const Logic4& v) {
 }
 
 Result<Logic4> ParseValLiteral(std::string_view lit, uint32_t width, bool is_signed) {
-  if (lit.empty()) {
-    return std::unexpected(Error::Make(ErrorCode::kInvalidOption, "empty value literal"));
-  }
-  if (lit.find('\'') != std::string_view::npos) {
-    auto lv = Logic4::ParseSvLiteral(lit);
-    if (!lv.has_value()) {
-      return std::unexpected(
-          Error::Make(ErrorCode::kInvalidOption, fmt::format("invalid SV literal '{}'", lit)));
-    }
-    return lv->Resize(width, is_signed);
-  }
-  const std::string s(lit);
-  char* end = nullptr;
-  errno = 0;
-  const long long v = std::strtoll(s.c_str(), &end, 0);
-  if (end == s.c_str() || errno == ERANGE) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kInvalidOption, fmt::format("invalid value literal '{}'", lit)));
-  }
-  while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end)) != 0) {
-    ++end;
-  }
-  if (*end != '\0') {
-    return std::unexpected(
-        Error::Make(ErrorCode::kInvalidOption, fmt::format("invalid value literal '{}'", lit)));
-  }
-  return Logic4::FromI64(width, static_cast<int64_t>(v), is_signed);
+  return control::ParseSignalValue(lit, width, is_signed);
 }
 
 }  // namespace detail
@@ -192,6 +166,8 @@ void McpToolDispatcher::InitOrResetSessionKernel(McpServer& server, McpServer::S
   if (clear_wavedb) {
     session.wavedb = wavedb::WaveDb();
   }
+  session.script_stdout_len = 0;
+  session.script_scope.clear();
 
   session.kernel = std::make_unique<sim::Kernel>(session.design, session.options);
   if (!session.sim_only && server.factories_.create_solver) {
@@ -226,7 +202,6 @@ using detail::GetOptU64;
 using detail::GetStrArray;
 using detail::ParseMcpLpCorrupt;
 using detail::ParseMcpLpLint;
-using detail::ParseValLiteral;
 using detail::WriteMutDoc;
 
 constexpr std::array<const char*, 34> kToolNames = {
@@ -573,6 +548,7 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
       }
 
       s->has_run = true;
+      s->script_stdout_len = s->last_result.stdout_text.size();
       s->journal.Record(s->last_result.end_time, *tool_name, s->id,
                         fmt::format("deltas={}", s->last_result.delta_count));
 
@@ -609,8 +585,47 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
 
     if (*tool_name == "sim_script") {
       SVPP_ASSIGN_OR_RETURN(Session * s, McpToolDispatcher::LookupSession(*this, args));
+      const auto script = GetOptStr(args, "script");
+      if (!script.has_value()) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kInvalidOption, "missing required argument 'script'"));
+      }
+      std::ostringstream script_out;
+      if (!script->empty()) {
+        control::WaveDumpManager dumps(s->design);
+        dumps.Attach(*s->kernel);
+        control::SimController ctrl(s->design, *s->kernel, dumps, &s->wavedb);
+        ctrl.SetPolicy(control::ControlPolicy{.read_only = false, .allow_file_io = false});
+        ctrl.SetPrintedStdoutLen(s->script_stdout_len);
+        if (!s->script_scope.empty()) {
+          const auto sc_st = ctrl.SetScope(s->script_scope);
+          (void)sc_st;
+        }
+        const Status exec_st = ctrl.ExecLineScript(*script, script_out);
+        dumps.Detach();
+        const Status close_st = dumps.CloseAll();
+        s->script_stdout_len = ctrl.PrintedStdoutLen();
+        s->script_scope = ctrl.CurrentScope();
+        if (ctrl.HasRun()) {
+          s->last_result = ctrl.LastResult();
+          s->has_run = true;
+        }
+        if (!exec_st.has_value()) {
+          return std::unexpected(exec_st.error());
+        }
+        if (!close_st.has_value()) {
+          return std::unexpected(close_st.error());
+        }
+      }
       s->journal.Record(s->kernel->CurrentTime(), "sim_script", s->id, "executed");
-      return fmt::format(R"({{"ok":true,"time":{}}})", s->kernel->CurrentTime());
+      yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
+      yyjson_mut_val* r = yyjson_mut_obj(d);
+      yyjson_mut_doc_set_root(d, r);
+      yyjson_mut_obj_add_bool(d, r, "ok", true);
+      yyjson_mut_obj_add_uint(d, r, "time", s->kernel->CurrentTime());
+      const std::string out_s = script_out.str();
+      yyjson_mut_obj_add_strncpy(d, r, "output", out_s.data(), out_s.size());
+      return WriteMutDoc(d);
     }
 
     if (*tool_name == "design_hierarchy") {
@@ -620,6 +635,9 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
       yyjson_mut_doc_set_root(d, r);
       yyjson_mut_val* scopes = yyjson_mut_arr(d);
       for (const ir::SimScope& sc : s->design.scopes) {
+        if (!s->design.IsScopeDebugAllowed(sc.id)) {
+          continue;
+        }
         yyjson_mut_val* so = yyjson_mut_obj(d);
         yyjson_mut_obj_add_strncpy(d, so, "name", sc.name.data(), sc.name.size());
         yyjson_mut_obj_add_strncpy(d, so, "full_path", sc.full_path.data(), sc.full_path.size());
@@ -637,7 +655,7 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
         return std::unexpected(Error::Make(ErrorCode::kInvalidOption, "missing 'path'"));
       }
       const auto sid = s->design.FindSignal(*path);
-      if (!sid.has_value()) {
+      if (!sid.has_value() || !s->design.IsSignalDebugAllowed(*sid)) {
         return std::unexpected(
             Error::Make(ErrorCode::kInvalidOption, fmt::format("unknown signal '{}'", *path)));
       }
@@ -661,7 +679,7 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
         return std::unexpected(Error::Make(ErrorCode::kInvalidOption, "missing 'path'"));
       }
       const auto sid = s->design.FindSignal(*path);
-      if (!sid.has_value()) {
+      if (!sid.has_value() || !s->design.IsSignalDebugAllowed(*sid)) {
         return std::unexpected(
             Error::Make(ErrorCode::kSignalNotFound, fmt::format("unknown signal '{}'", *path)));
       }
@@ -671,7 +689,8 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
           return std::unexpected(Error::Make(ErrorCode::kInvalidOption, "missing 'value'"));
         }
         const ir::SimSignal& meta = s->design.signals[sid->Index()];
-        SVPP_ASSIGN_OR_RETURN(const Logic4 val, ParseValLiteral(*lit, meta.width, meta.is_signed));
+        SVPP_ASSIGN_OR_RETURN(const Logic4 val,
+                              control::ParseSignalValue(*lit, meta.width, meta.is_signed));
         SVPP_RETURN_IF_ERROR(s->kernel->ForceSignal(*path, val));
         s->journal.Record(s->kernel->CurrentTime(), "force", *path, *lit);
       } else if (*tool_name == "sim_deposit") {
@@ -680,7 +699,8 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
           return std::unexpected(Error::Make(ErrorCode::kInvalidOption, "missing 'value'"));
         }
         const ir::SimSignal& meta = s->design.signals[sid->Index()];
-        SVPP_ASSIGN_OR_RETURN(const Logic4 val, ParseValLiteral(*lit, meta.width, meta.is_signed));
+        SVPP_ASSIGN_OR_RETURN(const Logic4 val,
+                              control::ParseSignalValue(*lit, meta.width, meta.is_signed));
         SVPP_RETURN_IF_ERROR(s->kernel->DepositSignal(*path, val));
         s->journal.Record(s->kernel->CurrentTime(), "deposit", *path, *lit);
       } else {

@@ -13,6 +13,7 @@ INPUT                  = libs/svpp_sdk/include \
                          libs/svpp_frontend/include \
                          libs/svpp_sim/include \
                          libs/svpp_wavedb/include \
+                         libs/svpp_control/include \
                          libs/svpp_query/include \
                          libs/svpp_mcp/include \
                          libs/svpp_ai/include \
@@ -20,7 +21,8 @@ INPUT                  = libs/svpp_sdk/include \
                          libs/svpp_crave/include \
                          libs/svpp_fc4sc/include \
                          libs/svpp_lp/include \
-                         libs/svpp_ams/include
+                         libs/svpp_ams/include \
+                         libs/svpp_tcl/include
 RECURSIVE              = YES
 FILE_PATTERNS          = *.hpp *.h
 EXTRACT_ALL            = NO

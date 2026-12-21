@@ -381,3 +381,222 @@ if(NOT _svpp_ams_mode MATCHES "^(OFF|0|FALSE|NO)$")
 else()
   message(STATUS "svpp: Accellera SystemC-AMS explicitly disabled (SVPP_ENABLE_AMS=OFF)")
 endif()
+
+# 9. Optional embedded libtcl (Tcl 8.6+ / 9.x) — leaf adapter svpp_tcl only.
+#    Strictly disabled in Mac App Store sandbox builds (`SVPP_MAS_SANDBOX=ON`) and
+#    rejects deprecated Apple SDK Tcl.framework 8.5.9 as well as header/library
+#    major-version mismatches.
+set(SVPP_HAS_TCL FALSE)
+set(SVPP_TCL_INCLUDE_DIRS "")
+set(SVPP_TCL_LIBRARIES "")
+set(SVPP_TCL_RPATH_DIRS "")
+
+function(_svpp_parse_tcl_header_version hdr out_major out_minor)
+  set(_maj "")
+  set(_min "")
+  if(EXISTS "${hdr}")
+    file(STRINGS "${hdr}" _maj_lines REGEX "^[ \t]*#[ \t]*define[ \t]+TCL_MAJOR_VERSION[ \t]+[0-9]+")
+    file(STRINGS "${hdr}" _min_lines REGEX "^[ \t]*#[ \t]*define[ \t]+TCL_MINOR_VERSION[ \t]+[0-9]+")
+    if(_maj_lines)
+      list(GET _maj_lines 0 _maj_line)
+      string(REGEX REPLACE "^.*TCL_MAJOR_VERSION[ \t]+([0-9]+).*$" "\\1" _maj "${_maj_line}")
+    endif()
+    if(_min_lines)
+      list(GET _min_lines 0 _min_line)
+      string(REGEX REPLACE "^.*TCL_MINOR_VERSION[ \t]+([0-9]+).*$" "\\1" _min "${_min_line}")
+    endif()
+  endif()
+  set(${out_major} "${_maj}" PARENT_SCOPE)
+  set(${out_minor} "${_min}" PARENT_SCOPE)
+endfunction()
+
+function(_svpp_validate_tcl_pair inc_dir lib_path out_ok out_major out_minor)
+  set(_ok FALSE)
+  set(_maj "")
+  set(_min "")
+  if(inc_dir AND lib_path AND EXISTS "${inc_dir}/tcl.h" AND EXISTS "${lib_path}" AND
+     NOT IS_DIRECTORY "${lib_path}" AND
+     NOT "${lib_path}" MATCHES "(^/System/Library/|Tcl\\.framework)")
+    _svpp_parse_tcl_header_version("${inc_dir}/tcl.h" _maj _min)
+    if(NOT "${_maj}" STREQUAL "" AND NOT "${_min}" STREQUAL "")
+      if(_maj GREATER 8 OR (_maj EQUAL 8 AND _min GREATER_EQUAL 6))
+        set(_real_lib "${lib_path}")
+        file(REAL_PATH "${lib_path}" _real_lib)
+        if(NOT IS_DIRECTORY "${_real_lib}" AND
+           NOT "${_real_lib}" MATCHES "(^/System/Library/|Tcl\\.framework)")
+          get_filename_component(_lib_name "${_real_lib}" NAME)
+          string(TOLOWER "${_lib_name}" _lib_name_low)
+          set(_ver_match TRUE)
+          if(_maj EQUAL 9)
+            if(_lib_name_low MATCHES "tcl8")
+              set(_ver_match FALSE)
+            endif()
+          elseif(_maj EQUAL 8)
+            if(_lib_name_low MATCHES "tcl9")
+              set(_ver_match FALSE)
+            endif()
+          endif()
+          if(_ver_match)
+            set(_ok TRUE)
+          endif()
+        endif()
+      endif()
+    endif()
+  endif()
+  set(${out_ok} "${_ok}" PARENT_SCOPE)
+  set(${out_major} "${_maj}" PARENT_SCOPE)
+  set(${out_minor} "${_min}" PARENT_SCOPE)
+endfunction()
+
+string(TOUPPER "${SVPP_ENABLE_TCL}" _svpp_tcl_mode)
+if(SVPP_MAS_SANDBOX)
+  if(_svpp_tcl_mode MATCHES "^(ON|1|TRUE|YES)$")
+    message(FATAL_ERROR
+      "SVPP_ENABLE_TCL=ON is incompatible with SVPP_MAS_SANDBOX=ON "
+      "(Mac App Store builds must not link Tcl.framework or Homebrew libtcl).")
+  endif()
+  message(STATUS "svpp: Embedded Tcl control disabled for Mac App Store sandbox (SVPP_MAS_SANDBOX=ON)")
+elseif(NOT _svpp_tcl_mode MATCHES "^(OFF|0|FALSE|NO)$")
+  set(_svpp_tcl_inc "")
+  set(_svpp_tcl_lib "")
+  set(_svpp_tcl_maj "")
+  set(_svpp_tcl_min "")
+
+  if(APPLE)
+    set(_svpp_had_find_framework FALSE)
+    if(DEFINED CMAKE_FIND_FRAMEWORK)
+      set(_svpp_had_find_framework TRUE)
+      set(_svpp_saved_find_framework "${CMAKE_FIND_FRAMEWORK}")
+    endif()
+    set(CMAKE_FIND_FRAMEWORK NEVER)
+  endif()
+
+  # First honor explicit user-supplied cache paths if they form a valid Tcl >= 8.6 pair.
+  if(TCL_INCLUDE_PATH AND TCL_LIBRARY)
+    _svpp_validate_tcl_pair("${TCL_INCLUDE_PATH}" "${TCL_LIBRARY}" _pair_ok _maj _min)
+    if(_pair_ok)
+      set(_svpp_tcl_inc "${TCL_INCLUDE_PATH}")
+      set(_svpp_tcl_lib "${TCL_LIBRARY}")
+      set(_svpp_tcl_maj "${_maj}")
+      set(_svpp_tcl_min "${_min}")
+    endif()
+  endif()
+
+  # Search modern Tcl 8.6 / 9.x prefixes in preference order (matching header & library per prefix).
+  if(NOT _svpp_tcl_inc OR NOT _svpp_tcl_lib)
+    set(_svpp_tcl_hints "")
+    foreach(_p
+        "$ENV{TCL_HOME}"
+        "/opt/homebrew/opt/tcl-tk@8"
+        "/opt/homebrew/opt/tcl-tk"
+        "/usr/local/opt/tcl-tk@8"
+        "/usr/local/opt/tcl-tk"
+        "/opt/homebrew"
+        "/usr/local"
+        "/usr")
+      if(_p AND EXISTS "${_p}")
+        list(APPEND _svpp_tcl_hints "${_p}")
+      endif()
+    endforeach()
+    list(REMOVE_DUPLICATES _svpp_tcl_hints)
+
+    foreach(_hint IN LISTS _svpp_tcl_hints)
+      foreach(_inc_sfx include/tcl-tk include/tcl9.1 include/tcl9.0 include/tcl8.6 include)
+        if(EXISTS "${_hint}/${_inc_sfx}/tcl.h")
+          _svpp_parse_tcl_header_version("${_hint}/${_inc_sfx}/tcl.h" _cmaj _cmin)
+          if(NOT "${_cmaj}" STREQUAL "" AND NOT "${_cmin}" STREQUAL "" AND
+             (_cmaj GREATER 8 OR (_cmaj EQUAL 8 AND _cmin GREATER_EQUAL 6)))
+            if(_cmaj EQUAL 9)
+              set(_cand_lib_names tcl9.1 tcl9.0 tcl91 tcl91t tcl90 tcl90t tcl)
+            else()
+              set(_cand_lib_names tcl8.6 tcl86 tcl86t tcl)
+            endif()
+
+            unset(_cand_lib CACHE)
+            find_library(_cand_lib
+              NAMES ${_cand_lib_names}
+              PATHS "${_hint}"
+              PATH_SUFFIXES lib lib64 lib/x86_64-linux-gnu lib/aarch64-linux-gnu
+              NO_DEFAULT_PATH)
+            if(_cand_lib)
+              _svpp_validate_tcl_pair("${_hint}/${_inc_sfx}" "${_cand_lib}" _pair_ok _maj _min)
+              if(_pair_ok)
+                set(_svpp_tcl_inc "${_hint}/${_inc_sfx}")
+                set(_svpp_tcl_lib "${_cand_lib}")
+                set(_svpp_tcl_maj "${_maj}")
+                set(_svpp_tcl_min "${_min}")
+                unset(_cand_lib CACHE)
+                break()
+              endif()
+            endif()
+            unset(_cand_lib CACHE)
+          endif()
+        endif()
+      endforeach()
+      if(_svpp_tcl_inc AND _svpp_tcl_lib)
+        break()
+      endif()
+    endforeach()
+  endif()
+
+  # Standard system fallback (still enforcing Tcl >= 8.6 and header/library major match).
+  if(NOT _svpp_tcl_inc OR NOT _svpp_tcl_lib)
+    unset(_fb_inc CACHE)
+    unset(_fb_lib CACHE)
+    find_path(_fb_inc NAMES tcl.h
+      PATH_SUFFIXES include/tcl-tk include/tcl9.1 include/tcl9.0 include/tcl8.6 tcl-tk tcl9.1 tcl9.0 tcl8.6 tcl include)
+    if(_fb_inc)
+      _svpp_parse_tcl_header_version("${_fb_inc}/tcl.h" _fmaj _fmin)
+      if(NOT "${_fmaj}" STREQUAL "" AND NOT "${_fmin}" STREQUAL "" AND
+         (_fmaj GREATER 8 OR (_fmaj EQUAL 8 AND _fmin GREATER_EQUAL 6)))
+        if(_fmaj EQUAL 9)
+          set(_fb_names tcl9.1 tcl9.0 tcl91 tcl91t tcl90 tcl90t tcl)
+        else()
+          set(_fb_names tcl8.6 tcl86 tcl86t tcl)
+        endif()
+        find_library(_fb_lib NAMES ${_fb_names})
+        if(_fb_lib)
+          _svpp_validate_tcl_pair("${_fb_inc}" "${_fb_lib}" _pair_ok _maj _min)
+          if(_pair_ok)
+            set(_svpp_tcl_inc "${_fb_inc}")
+            set(_svpp_tcl_lib "${_fb_lib}")
+            set(_svpp_tcl_maj "${_maj}")
+            set(_svpp_tcl_min "${_min}")
+          endif()
+        endif()
+      endif()
+    endif()
+    unset(_fb_inc CACHE)
+    unset(_fb_lib CACHE)
+  endif()
+
+  if(APPLE)
+    if(_svpp_had_find_framework)
+      set(CMAKE_FIND_FRAMEWORK "${_svpp_saved_find_framework}")
+    else()
+      unset(CMAKE_FIND_FRAMEWORK)
+    endif()
+  endif()
+
+  if(_svpp_tcl_inc AND _svpp_tcl_lib)
+    set(SVPP_HAS_TCL TRUE)
+    set(SVPP_TCL_INCLUDE_DIRS "${_svpp_tcl_inc}")
+    set(SVPP_TCL_LIBRARIES "${_svpp_tcl_lib}")
+    get_filename_component(_svpp_tcl_lib_dir "${_svpp_tcl_lib}" DIRECTORY)
+    if(_svpp_tcl_lib_dir AND EXISTS "${_svpp_tcl_lib_dir}" AND
+       NOT _svpp_tcl_lib_dir MATCHES "^(/usr/lib|/System/Library)")
+      set(SVPP_TCL_RPATH_DIRS "${_svpp_tcl_lib_dir}")
+    endif()
+    message(STATUS
+      "svpp: Found Tcl ${_svpp_tcl_maj}.${_svpp_tcl_min} at ${_svpp_tcl_lib} "
+      "(headers: ${_svpp_tcl_inc}, SVPP_HAS_TCL=ON)")
+  elseif(_svpp_tcl_mode MATCHES "^(ON|1|TRUE|YES)$")
+    message(FATAL_ERROR
+      "SVPP_ENABLE_TCL=ON requested, but a matching Tcl >= 8.6 libtcl + tcl.h pair was not found "
+      "(deprecated Tcl 8.5.x is unsupported).")
+  else()
+    message(STATUS "svpp: Tcl >= 8.6 not found (SVPP_HAS_TCL=OFF; embedded Tcl control disabled)")
+  endif()
+else()
+  message(STATUS "svpp: Embedded Tcl control explicitly disabled (SVPP_ENABLE_TCL=OFF)")
+endif()

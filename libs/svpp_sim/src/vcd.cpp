@@ -96,24 +96,35 @@ std::string VcdWriter::EncodeId(uint32_t index) {
 }
 
 bool VcdWriter::WriteChecked(std::string_view chunk) {
-  if (!file_.is_open() || hit_limit_) {
+  if (!file_.is_open() || hit_limit_ || has_error_) {
     return false;
   }
-  if (dump_limit_bytes_ > 0u && (bytes_written_ + chunk.size()) > dump_limit_bytes_) {
+  if (dump_limit_bytes_ > 0u &&
+      (chunk.size() > dump_limit_bytes_ || bytes_written_ > dump_limit_bytes_ - chunk.size())) {
     hit_limit_ = true;
     file_.flush();
+    if (!file_.good()) {
+      has_error_ = true;
+    }
     return false;
   }
   file_.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+  if (!file_.good()) {
+    has_error_ = true;
+    return false;
+  }
   bytes_written_ += chunk.size();
-  return file_.good();
+  return true;
 }
 
 Status VcdWriter::Open(const std::filesystem::path& path, const ir::SimDesign& design,
                        const std::vector<VcdDumpRule>& rules) {
   Close();
+  has_error_ = false;
+  file_.clear();
   file_.open(path, std::ios::binary | std::ios::trunc);
   if (!file_.is_open()) {
+    has_error_ = true;
     return std::unexpected(
         Error::Make(ErrorCode::kIo, fmt::format("failed to open VCD output '{}'", path.string())));
   }
@@ -141,16 +152,18 @@ Status VcdWriter::Open(const std::filesystem::path& path, const ir::SimDesign& d
   // Register multidimensional unpacked arrays (up to 4096 elements per array for bounded headers).
   array_elem_ids_.assign(design.arrays.size(), {});
   array_elem_widths_.assign(design.arrays.size(), 1u);
-  for (size_t i = 0; i < design.arrays.size(); ++i) {
-    const ir::SimArray& a = design.arrays[i];
-    array_elem_widths_[i] = a.elem_width;
-    if (!design.IsArrayWaveformAllowed(a.id) || a.total_elems == 0u || a.total_elems > 4096u ||
-        !MatchesRules(a.full_path, rules)) {
-      continue;
-    }
-    array_elem_ids_[i].resize(a.total_elems);
-    for (uint32_t k = 0; k < a.total_elems; ++k) {
-      array_elem_ids_[i][k] = EncodeId(next_id++);
+  if (include_memories_) {
+    for (size_t i = 0; i < design.arrays.size(); ++i) {
+      const ir::SimArray& a = design.arrays[i];
+      array_elem_widths_[i] = a.elem_width;
+      if (!design.IsArrayWaveformAllowed(a.id) || a.total_elems == 0u || a.total_elems > 4096u ||
+          !MatchesRules(a.full_path, rules)) {
+        continue;
+      }
+      array_elem_ids_[i].resize(a.total_elems);
+      for (uint32_t k = 0; k < a.total_elems; ++k) {
+        array_elem_ids_[i][k] = EncodeId(next_id++);
+      }
     }
   }
 
@@ -186,6 +199,11 @@ Status VcdWriter::Open(const std::filesystem::path& path, const ir::SimDesign& d
     }
   }
   (void)WriteChecked("$enddefinitions $end\n");
+  if (has_error_ || (!hit_limit_ && !file_.good())) {
+    has_error_ = true;
+    return std::unexpected(Error::Make(
+        ErrorCode::kIo, fmt::format("failed writing VCD header to '{}'", path.string())));
+  }
   return OkStatus();
 }
 
@@ -287,7 +305,7 @@ void VcdWriter::WriteInitial(uint64_t time, const std::vector<Logic4>& values) {
 }
 
 void VcdWriter::WriteInitialArrays(const ir::SimDesign& design, const StateBuffer& state) {
-  if (!file_.is_open() || !dump_enabled_ || hit_limit_) {
+  if (!file_.is_open() || !dump_enabled_ || hit_limit_ || !include_memories_) {
     return;
   }
   for (size_t i = 0; i < design.arrays.size() && i < array_elem_ids_.size(); ++i) {
@@ -321,7 +339,7 @@ void VcdWriter::RecordChange(uint64_t time, SignalId id, const Logic4& value) {
 
 void VcdWriter::RecordArrayChange(uint64_t time, ArrayId arr, uint32_t linear_idx,
                                   const Logic4& value) {
-  if (!file_.is_open() || !dump_enabled_ || hit_limit_) {
+  if (!file_.is_open() || !dump_enabled_ || hit_limit_ || !include_memories_) {
     return;
   }
   if (arr.Index() >= array_elem_ids_.size() || linear_idx >= array_elem_ids_[arr.Index()].size()) {
@@ -377,13 +395,22 @@ VcdWriter::~VcdWriter() {
 void VcdWriter::Flush() {
   if (file_.is_open()) {
     file_.flush();
+    if (!file_.good()) {
+      has_error_ = true;
+    }
   }
 }
 
 void VcdWriter::Close() {
   if (file_.is_open()) {
     file_.flush();
+    if (!file_.good()) {
+      has_error_ = true;
+    }
     file_.close();
+    if (file_.fail() || file_.bad()) {
+      has_error_ = true;
+    }
   }
 }
 

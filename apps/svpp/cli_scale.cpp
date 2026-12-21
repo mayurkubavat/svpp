@@ -235,6 +235,8 @@ int HandleSimulateSubcommand(int argc, char** argv) {
   bool json_mode = false;
   bool stats_json = false;
   bool sim_only = false;
+  bool interactive_mode = false;
+  TclCliOptions tcl_opts;
   uint32_t crv_seed = 1;
   std::string solver_name = "z3";
   std::string backend_name = "scalar";
@@ -346,6 +348,21 @@ int HandleSimulateSubcommand(int argc, char** argv) {
       restart_ckpt_path = argv[++i];
       continue;
     }
+    std::string tcl_err;
+    if (TryConsumeTclOption(argc, argv, i, tcl_opts, tcl_err)) {
+      if (!tcl_err.empty()) {
+        const auto err = svpp::Error::Make(svpp::ErrorCode::kInvalidOption, tcl_err);
+        PrintCliError(err, in.diag_opts, json_mode || stats_json);
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
+      continue;
+    }
+    if (arg == "-i" && tcl_opts.ucli_mode) {
+      if (!TryConsumeUcliInputShortFlag(argc, argv, i, snapshot_path.has_value(), tcl_opts)) {
+        interactive_mode = true;
+      }
+      continue;
+    }
     svpp::Status st = svpp::OkStatus();
     if (TryConsumeCommonOption(argc, argv, i, in, run_opts.max_time, st)) {
       if (!st.has_value()) {
@@ -361,7 +378,14 @@ int HandleSimulateSubcommand(int argc, char** argv) {
       PrintCliError(err, in.diag_opts, json_mode || stats_json);
       return static_cast<int>(svpp::ExitCode::kUsage);
     }
-    snapshot_path = std::filesystem::path(arg);
+    snapshot_path = (in.cli_cwd.has_value() && std::filesystem::path(arg).is_relative())
+                        ? (*in.cli_cwd / arg)
+                        : std::filesystem::path(arg);
+  }
+
+  if (auto tst = ValidateTclCliOptions(tcl_opts); !tst.has_value()) {
+    PrintCliError(tst.error(), in.diag_opts, json_mode || stats_json);
+    return static_cast<int>(tst.error().CliExitCode());
   }
 
   if (!snapshot_path.has_value()) {
@@ -388,7 +412,12 @@ int HandleSimulateSubcommand(int argc, char** argv) {
   run_opts.xprop = in.xprop;
   run_opts.stop_flag = sig_guard.StopFlag();
 
-  const bool strict_limit = run_opts.strict_time_limit;
+  const bool tcl_active = tcl_opts.Active() || (tcl_opts.ucli_mode && interactive_mode);
+  if (tcl_opts.ucli_mode && interactive_mode) {
+    tcl_opts.interactive_tcl = true;
+  }
+
+  const bool strict_limit = run_opts.strict_time_limit && !tcl_active;
   if (strict_limit) {
     run_opts.strict_time_limit = false;
   }
@@ -398,13 +427,25 @@ int HandleSimulateSubcommand(int argc, char** argv) {
   bopts.sim_only = sim_only;
   bopts.crv_seed = crv_seed;
   bopts.solver_name = solver_name;
-  bopts.restart_ckpt_path = restart_ckpt_path;
+  bopts.restart_ckpt_path = std::move(restart_ckpt_path);
   bopts.fst_path = fst_path;
-  bopts.fst_filter = fst_filter;
+  bopts.fst_filter = std::move(fst_filter);
   bopts.attach_fst_recorder = true;
   if (auto bst = BootstrapCliSimSession(design, in, run_opts, bopts, sess); !bst.has_value()) {
     PrintCliError(bst.error(), in.diag_opts, json_mode || stats_json);
     return static_cast<int>(bst.error().CliExitCode());
+  }
+
+  if (tcl_active) {
+    TclSessionContext tcl_ctx;
+    tcl_ctx.vcd_path = &run_opts.vcd_path;
+    tcl_ctx.fst_path = &fst_path;
+    tcl_ctx.save_ckpt_path = &save_ckpt_path;
+    tcl_ctx.sig_guard = &sig_guard;
+    tcl_ctx.backend_name = backend_name;
+    tcl_ctx.json_mode = json_mode;
+    tcl_ctx.stats_json = stats_json;
+    return RunTclControlSession(design, sess, in, tcl_opts, tcl_ctx);
   }
 
   std::string vpi_log;

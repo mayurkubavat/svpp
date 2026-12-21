@@ -11,6 +11,7 @@ add_executable(svpp
   cli_sim_setup.cpp
   cli_studio.cpp
   cli_studio_diagram.cpp
+  cli_tcl.cpp
   runtime_limits.cpp
   main.cpp
 )
@@ -23,6 +24,7 @@ target_link_libraries(svpp PRIVATE
   svpp::frontend
   svpp::sim
   svpp::wavedb
+  svpp::control
   svpp::query
   svpp::mcp
   svpp::ai
@@ -48,6 +50,13 @@ if(SVPP_HAS_LP)
   target_compile_definitions(svpp PRIVATE SVPP_HAS_LP=1)
   if(SVPP_LP_RPATH_DIRS)
     list(APPEND _svpp_rpath_dirs ${SVPP_LP_RPATH_DIRS})
+  endif()
+endif()
+if(SVPP_HAS_TCL)
+  target_link_libraries(svpp PRIVATE svpp::tcl)
+  target_compile_definitions(svpp PRIVATE SVPP_HAS_TCL=1)
+  if(SVPP_TCL_RPATH_DIRS)
+    list(APPEND _svpp_rpath_dirs ${SVPP_TCL_RPATH_DIRS})
   endif()
 endif()
 if(_svpp_rpath_dirs)

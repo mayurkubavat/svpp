@@ -93,6 +93,13 @@ class VcdWriter {
   /// @param limit_bytes Maximum number of bytes to write before stopping output.
   void SetDumpLimitBytes(uint64_t limit_bytes) noexcept { dump_limit_bytes_ = limit_bytes; }
 
+  /// @brief Enables or disables unpacked memory array declarations and value dumps.
+  ///
+  /// Must be called before `Open()` to omit unpacked array `$var` declarations from the header.
+  ///
+  /// @param include True to include unpacked memory arrays; false to exclude them.
+  void SetIncludeMemories(bool include) noexcept { include_memories_ = include; }
+
   /// @brief Flushes buffered VCD output to disk (`$dumpflush`).
   void Flush();
 
@@ -102,6 +109,18 @@ class VcdWriter {
   /// @brief Returns true if the VCD output stream is currently open.
   /// @return True when open.
   [[nodiscard]] bool IsOpen() const noexcept { return file_.is_open(); }
+
+  /// @brief Returns true if no I/O error has occurred on the VCD output stream.
+  /// @return True when healthy (no latched write, flush, or close error).
+  [[nodiscard]] bool Good() const noexcept {
+    return !has_error_ && (!file_.is_open() || file_.good());
+  }
+
+  /// @brief Returns true if an I/O write, flush, or close error occurred on the VCD stream.
+  /// @return True when an I/O error has been observed.
+  [[nodiscard]] bool HasError() const noexcept {
+    return has_error_ || (file_.is_open() && !file_.good());
+  }
 
   /// @brief Returns true if waveform recording is currently enabled (`$dumpon`).
   /// @return True when recording is active.
@@ -143,6 +162,8 @@ class VcdWriter {
   uint64_t dump_limit_bytes_ = 0;  ///< `0` = unlimited.
   bool dump_enabled_ = true;
   bool hit_limit_ = false;
+  bool include_memories_ = true;
+  bool has_error_ = false;
 };
 
 }  // namespace svpp::sim

@@ -101,6 +101,7 @@ if [[ "${SKIP_BUILD}" -eq 0 ]]; then
       -DSVPP_ENABLE_FC4SC=OFF \
       -DSVPP_ENABLE_LP=OFF \
       -DSVPP_ENABLE_AMS=OFF \
+      -DSVPP_ENABLE_TCL=OFF \
       -DSVPP_MAS_SANDBOX=ON
     cmake --build "${MAS_BUILD_DIR}" --target svpp-studio -j 6
   else

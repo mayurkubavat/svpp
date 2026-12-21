@@ -84,6 +84,7 @@
         "SVPP_ENABLE_FC4SC": "OFF",
         "SVPP_ENABLE_LP": "OFF",
         "SVPP_ENABLE_AMS": "OFF",
+        "SVPP_ENABLE_TCL": "OFF",
         "SVPP_USE_STATIC_FMT": "ON"
       }
     }

@@ -109,6 +109,8 @@ class McpServer {
     query::ActionJournal journal;
     sim::RunResult last_result;
     bool has_run = false;
+    size_t script_stdout_len = 0;
+    std::string script_scope;
   };
 
   SessionFactories factories_;

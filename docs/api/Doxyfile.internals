@@ -10,6 +10,7 @@ INPUT                  = libs/svpp_base \
                          libs/svpp_frontend \
                          libs/svpp_sim \
                          libs/svpp_wavedb \
+                         libs/svpp_control \
                          libs/svpp_query \
                          libs/svpp_mcp \
                          libs/svpp_ai \
@@ -21,6 +22,7 @@ INPUT                  = libs/svpp_base \
                          libs/svpp_fc4sc \
                          libs/svpp_lp \
                          libs/svpp_ams \
+                         libs/svpp_tcl \
                          apps/svpp \
                          apps/svpp-studio/host
 RECURSIVE              = YES

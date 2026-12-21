@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -37,6 +38,11 @@ bool IsTimeOnlyExpr(const ir::IrExpr& expr) noexcept {
     return sf->kind == ir::SysFuncKind::kTime || sf->kind == ir::SysFuncKind::kStime;
   }
   return false;
+}
+
+[[nodiscard]] uint64_t SaturatingAddTime(uint64_t now, uint64_t delay) noexcept {
+  return (delay > std::numeric_limits<uint64_t>::max() - now) ? std::numeric_limits<uint64_t>::max()
+                                                              : (now + delay);
 }
 
 }  // namespace
@@ -336,7 +342,8 @@ void Kernel::ScheduleAfterDelay(uint64_t delay, ExternalCallback cb) {
   if (delay == 0u) {
     impl_->rw_synch_callbacks.push_back(std::move(cb));
   } else {
-    impl_->time_wheel[now_ + delay].ext_callbacks.push_back(std::move(cb));
+    const uint64_t target = SaturatingAddTime(now_, delay);
+    impl_->time_wheel[target].ext_callbacks.push_back(std::move(cb));
   }
 }
 
@@ -362,7 +369,8 @@ void Kernel::ScheduleNbaSynch(uint64_t delay, ExternalCallback cb) {
   if (delay == 0u) {
     impl_->nba_synch_callbacks.push_back(std::move(cb));
   } else {
-    impl_->time_wheel[now_ + delay].nba_synch_callbacks.push_back(std::move(cb));
+    const uint64_t target = SaturatingAddTime(now_, delay);
+    impl_->time_wheel[target].nba_synch_callbacks.push_back(std::move(cb));
   }
 }
 
@@ -379,7 +387,8 @@ void Kernel::ScheduleReadWriteSynchAfterDelay(uint64_t delay, ExternalCallback c
   if (delay == 0u) {
     impl_->rw_synch_callbacks.push_back(std::move(cb));
   } else {
-    impl_->time_wheel[now_ + delay].rw_synch_callbacks.push_back(std::move(cb));
+    const uint64_t target = SaturatingAddTime(now_, delay);
+    impl_->time_wheel[target].rw_synch_callbacks.push_back(std::move(cb));
   }
 }
 
@@ -396,7 +405,8 @@ void Kernel::ScheduleReadOnlySynchAfterDelay(uint64_t delay, ExternalCallback cb
   if (delay == 0u) {
     impl_->ro_synch_callbacks.push_back(std::move(cb));
   } else {
-    impl_->time_wheel[now_ + delay].ro_synch_callbacks.push_back(std::move(cb));
+    const uint64_t target = SaturatingAddTime(now_, delay);
+    impl_->time_wheel[target].ro_synch_callbacks.push_back(std::move(cb));
   }
 }
 

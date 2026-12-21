@@ -15,6 +15,7 @@ target_link_libraries(svpp_mcp
     svpp::frontend
     svpp::sim
     svpp::wavedb
+    svpp::control
     svpp::query
   PRIVATE
     yyjson::yyjson
